@@ -22720,8 +22720,11 @@ decision gives the operator, could itself lose a mark made at that moment.
   marker back when the file is gone, or when the last write of it failed; a file
   that exists is then written again as it reads, so that a failed write which had
   already renamed a stronger reason into place is not undone. What a mark is
-  remembered by (a proof, a first `snapshot`) is recorded only after that. A
-  write that fails still gates the member and wakes what waits on the gate.
+  remembered by (a proof, a first `snapshot`) is recorded only after that.
+  Where the held marker is gated again, a write that fails still gates the
+  member and wakes what waits on the gate. A stronger mark whose write fails
+  installs nothing: the member is gated, or not, as it was before it, and the
+  mark still holds off the rules of a tick it arrived during.
 - **No clear rule is applied, and the owed latch is not opened, in a tick during
   which new evidence arrived.** What the tick read may be older than the mark.
   The loop reads a count of such marks ahead of the tick's first contact; a
