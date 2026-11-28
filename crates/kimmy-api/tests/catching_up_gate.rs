@@ -482,6 +482,7 @@ async fn an_open_change_stream_is_closed_when_the_gate_closes_again() {
         mine_witnessed: &mine,
         mine_servable: &mine,
         snapshot_pending: false,
+        stalled: &[],
         live: None,
         expected_members: None,
         now,
@@ -666,6 +667,7 @@ fn into_owed_replay(catch_up: &CatchUp) -> kimmy_core::NodeId {
             mine_witnessed: &mine,
             mine_servable: &mine,
             snapshot_pending: false,
+            stalled: &[],
             live: Some(&live),
             expected_members: None,
             now,
@@ -679,6 +681,60 @@ fn into_owed_replay(catch_up: &CatchUp) -> kimmy_core::NodeId {
         "premise: C owes the replay past its hold"
     );
     c
+}
+
+/// Drive `catch_up` into `unknown (stalled_snapshot)`: a tick in which a clear rule holds
+/// but for a stalled pull, with peer A (node 2). Returns A's id.
+fn into_stalled_snapshot(catch_up: &CatchUp) -> kimmy_core::NodeId {
+    use kimmy_cluster::catchup::{Reached, StalledPull, Tick};
+    use kimmy_core::{NodeId, VersionVector};
+    let id = |n: u8| NodeId::from_bytes([n; 16]);
+    let (me, b, a) = (id(9), id(1), id(2));
+    let reached = [Reached {
+        node: b,
+        servable: VersionVector::new(),
+        witnessed: VersionVector::new(),
+        facts: None,
+    }];
+    let stalled = [StalledPull { peer: a, pages: 3, idle: Duration::from_secs(200) }];
+    let mine = VersionVector::new();
+    catch_up.evaluate(&Tick {
+        me,
+        reached: &reached,
+        mine_witnessed: &mine,
+        mine_servable: &mine,
+        snapshot_pending: false,
+        stalled: &stalled,
+        live: None,
+        expected_members: None,
+        now: std::time::Instant::now(),
+        since: catch_up.marks_seen(),
+    });
+    a
+}
+
+/// A member serving as `unknown` because a pull has stalled says so in `/readyz`, by cause,
+/// with each stalled pull; the header names the state, as for any other cause.
+#[tokio::test]
+async fn in_stalled_snapshot_readyz_names_the_cause_and_the_stalled_pull() {
+    let member = member(Some(CatchUpReason::Snapshot), Duration::from_secs(120)).await;
+    let peer = into_stalled_snapshot(&member.catch_up);
+    let ready = get(&member, "/readyz").await;
+    assert_eq!(ready.status, 200, "{}", ready.text);
+    assert_eq!(
+        keys(&ready.body),
+        ["catching_up", "node", "owed_members", "stalled_pulls", "status", "unknown_because"]
+            .map(String::from)
+            .into(),
+        "{}",
+        ready.text
+    );
+    assert_eq!(ready.body["unknown_because"], "stalled_snapshot");
+    assert_eq!(
+        ready.body["stalled_pulls"],
+        serde_json::json!([{ "peer": peer.to_string(), "pages": 3, "idle_seconds": 200 }])
+    );
+    assert_eq!(ready.header.as_deref(), Some("unknown"));
 }
 
 fn keys(body: &Value) -> std::collections::BTreeSet<String> {

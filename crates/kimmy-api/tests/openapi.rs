@@ -2738,6 +2738,47 @@ fn walk_refs(root: &Value, node: &Value, dangling: &mut Vec<String>) {
     }
 }
 
+/// `/readyz` of a member serving as `unknown` for a stalled pull is what the document
+/// says it is.
+#[tokio::test]
+async fn readyz_for_a_stalled_pull_matches_the_document() {
+    use kimmy_cluster::CatchUpReason;
+    use kimmy_cluster::catchup::{CatchUp, Reached, StalledPull, Tick};
+    use kimmy_core::{NodeId, VersionVector};
+    let server = Server::start().await;
+    let marker = tempfile::tempdir().unwrap();
+    kimmy_cluster::catchup::write_marker(marker.path(), CatchUpReason::Snapshot).unwrap();
+    let catch_up = CatchUp::open(marker.path(), std::time::Duration::from_secs(120));
+    server.state.set_catch_up(Arc::clone(&catch_up));
+    let id = |n: u8| NodeId::from_bytes([n; 16]);
+    let reached = [Reached {
+        node: id(1),
+        servable: VersionVector::new(),
+        witnessed: VersionVector::new(),
+        facts: None,
+    }];
+    let stalled =
+        [StalledPull { peer: id(2), pages: 3, idle: std::time::Duration::from_secs(200) }];
+    let mine = VersionVector::new();
+    catch_up.evaluate(&Tick {
+        me: id(9),
+        reached: &reached,
+        mine_witnessed: &mine,
+        mine_servable: &mine,
+        snapshot_pending: false,
+        stalled: &stalled,
+        live: None,
+        expected_members: None,
+        now: std::time::Instant::now(),
+        since: catch_up.marks_seen(),
+    });
+    let ready = server.request("GET", "/readyz", None, None).await;
+    assert_eq!(ready.status, 200);
+    let body = ready.json();
+    assert_eq!(body["unknown_because"], "stalled_snapshot", "{body}");
+    validate_response("GET", "/readyz", 200, &body);
+}
+
 /// Drive `catch_up` into `unknown (owed)` with virtual instants (ADR-212): B
 /// (node 1) reached and answered, C (node 2) listed live and never answering,
 /// judged five seconds after the arming and past C's hold.
@@ -2775,6 +2816,7 @@ fn into_owed_replay(catch_up: &kimmy_cluster::catchup::CatchUp) {
             mine_witnessed: &mine,
             mine_servable: &mine,
             snapshot_pending: false,
+            stalled: &[],
             live: Some(&live),
             expected_members: None,
             now,

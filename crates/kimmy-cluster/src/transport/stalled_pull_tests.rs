@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant as Clock};
 
 use kimmy_core::{Hlc, NodeId};
-use kimmy_storage::Engine;
+use kimmy_storage::{ARMED_FAULT, Engine, FailPoint};
 use tokio::io::DuplexStream;
 
 use super::*;
@@ -49,19 +49,55 @@ enum Says {
     Nothing,
     /// It holds what this member lacks, and serves a window (an empty one, at its tail).
     Window,
+    /// It also holds a write of this member's own origin (node `me`, at `epoch`) that this
+    /// member does not hold, and serves it to the replay: a creation whose body no member can
+    /// read. It answers every later ask for entries as [`Says::Behind`] does.
+    LostWrite { me: NodeId, epoch: kimmy_core::Epoch },
+}
+
+/// The lost write of [`Says::LostWrite`].
+fn the_lost_entry(me: NodeId, epoch: kimmy_core::Epoch) -> OplogEntry {
+    OplogEntry {
+        stamp: kimmy_core::Stamp::new(Hlc::new(100, 0), me, epoch),
+        kind: kimmy_core::OpKind::CreateCollection,
+        collection: CollectionId::derive("shop", "lost"),
+        doc_id: None,
+        body: Some(vec![0xde, 0xad]),
+        meta: None,
+    }
 }
 
 /// More pages than any sender here has.
 const EVERY_PAGE: [Ask; 64] = [Ask::Page; 64];
 
-async fn scripted(mut stream: DuplexStream, sender: Arc<Engine>, says: Says, script: Vec<Ask>) {
+/// Answers as `says` and `script` say, and gives back what it was asked, in order.
+async fn scripted(
+    mut stream: DuplexStream,
+    sender: Arc<Engine>,
+    says: Says,
+    script: Vec<Ask>,
+) -> Vec<&'static str> {
     let mut script = script.into_iter();
+    let mut asked = Vec::new();
+    let mut lost_served = false;
     while let Ok(message) = read_frame(&mut stream).await {
+        asked.push(match &message {
+            Message::AskVersions { .. } => "versions",
+            Message::AskEntries { .. } => "entries",
+            Message::AskSnapshot { .. } => "snapshot",
+            Message::AskDivergence { .. } => "divergence",
+            _ => "another",
+        });
         let answer = match message {
             Message::AskVersions { .. } => {
                 let theirs = match says {
                     Says::Nothing => VersionVector::new(),
                     Says::Behind | Says::Window => sender.version_vector().unwrap(),
+                    Says::LostWrite { me, epoch } => {
+                        let mut theirs = sender.version_vector().unwrap();
+                        theirs.insert(kimmy_core::Origin::new(me, epoch), Hlc::new(100, 0));
+                        theirs
+                    }
                 };
                 Message::Vectors {
                     servable: theirs.clone(),
@@ -80,7 +116,17 @@ async fn scripted(mut stream: DuplexStream, sender: Arc<Engine>, says: Says, scr
                     exhausted: true,
                     passed_through: None,
                 },
-                Says::Behind | Says::Nothing => Message::BeyondHorizon {},
+                Says::LostWrite { me, epoch } if !lost_served => {
+                    lost_served = true;
+                    let entry = the_lost_entry(me, epoch);
+                    Message::Entries {
+                        scanned_to: entry.stamp.hlc,
+                        entries: vec![entry],
+                        exhausted: true,
+                        passed_through: None,
+                    }
+                }
+                Says::Behind | Says::Nothing | Says::LostWrite { .. } => Message::BeyondHorizon {},
             },
             Message::AskSnapshot { after, collection } => match script.next() {
                 Some(Ask::Page) => {
@@ -96,11 +142,11 @@ async fn scripted(mut stream: DuplexStream, sender: Arc<Engine>, says: Says, scr
                 Some(Ask::ButNotTheLast) => {
                     let page = sender.snapshot_page(after, collection).unwrap();
                     if page.next.is_none() {
-                        return;
+                        return asked;
                     }
                     Message::Snapshot(Box::new(page))
                 }
-                Some(Ask::Cut) | None => return,
+                Some(Ask::Cut) | None => return asked,
             },
             Message::AskDivergence { .. } => Message::Divergence {
                 collections: Vec::new(),
@@ -113,9 +159,10 @@ async fn scripted(mut stream: DuplexStream, sender: Arc<Engine>, says: Says, scr
             other => panic!("unexpected {other:?}"),
         };
         if write_frame(&mut stream, &answer).await.is_err() {
-            return;
+            return asked;
         }
     }
+    asked
 }
 
 fn open_engine() -> (Engine, tempfile::TempDir) {
@@ -294,6 +341,8 @@ struct World {
     stalls: PeerStalls,
     members: Option<Members>,
     marker_dir: tempfile::TempDir,
+    /// What the peer of the last round was asked, in order.
+    asked: Vec<&'static str>,
     _dirs: (tempfile::TempDir, tempfile::TempDir),
     _more_dirs: Vec<tempfile::TempDir>,
 }
@@ -318,7 +367,8 @@ impl World {
             members
         });
         let _dirs = (j_dir, a_dir);
-        World { j, a, catch_up, stalls, members, marker_dir, _dirs, _more_dirs: Vec::new() }
+        let (asked, _more_dirs) = (Vec::new(), Vec::new());
+        World { j, a, catch_up, stalls, members, marker_dir, asked, _dirs, _more_dirs }
     }
 
     fn listed() -> Self {
@@ -397,7 +447,7 @@ impl World {
         )
         .await;
         drop(ours);
-        peer.await.unwrap();
+        self.asked = peer.await.unwrap();
         self.stalls.round_ended(dialled, self.members.as_ref(), &result);
         result
     }
@@ -1149,4 +1199,332 @@ async fn the_operators_delete_stands_through_attempts_of_a_pull_with_no_page() {
     w.a_failed_round().await;
     w.a_failed_round().await;
     assert_eq!(w.state(Clock::now()), CLEAR);
+}
+
+// ---------------------------------------------------------------------------
+// This member's own failures
+// ---------------------------------------------------------------------------
+
+/// What `f` returns, with the warnings it logged.
+fn warnings_during<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    let written: Arc<std::sync::Mutex<Vec<u8>>> = Arc::default();
+    let _second = crate::second_dispatcher::a_second_dispatcher();
+    let sink = Arc::clone(&written);
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || Sink(Arc::clone(&sink)))
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .finish();
+    let out = tracing::subscriber::with_default(subscriber, f);
+    let text = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+    (out, text.lines().map(String::from).collect())
+}
+
+struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Sink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The warnings among `lines` that lay a fault of this member's own storage, in a round with
+/// `peer`, quoting the fault the test armed.
+fn own_fault_warnings(lines: &[String], peer: NodeId) -> usize {
+    lines
+        .iter()
+        .filter(|line| {
+            line.contains("own storage")
+                && line.contains(ARMED_FAULT)
+                && line.contains(&peer.to_string())
+        })
+        .count()
+}
+
+/// A dial of A refused: the end of a round that counts against A's pull. No stream here can
+/// refuse a dial, so the error is built.
+fn a_refused_dial_of_a(w: &mut World) {
+    let refused = Err(ProtocolError::Io(std::io::ErrorKind::ConnectionRefused.into()));
+    w.stalls.round_ended(a_at(), w.members.as_ref(), &refused);
+}
+
+/// The replay of J's own origin armed, B having answered it, and A first seen at the returned
+/// time, so that A's owed hold is past [`PAST_THE_WAIT`] later.
+fn armed_with_a_owing(w: &World) -> Clock {
+    let begun = Clock::now();
+    w.catch_up.arm_replay_at(Hlc::new(50, 0), None, begun).unwrap();
+    w.catch_up.replay_finished(b());
+    w.judge(begun);
+    begun
+}
+
+fn a_lost_write(w: &World) -> Says {
+    Says::LostWrite { me: w.j.node_id(), epoch: w.j.epoch() }
+}
+
+#[test]
+fn a_local_storage_failure_is_local_whatever_the_caller_offers() {
+    use kimmy_storage::StorageError as E;
+    let full = E::Io(std::io::ErrorKind::StorageFull.into());
+    let mapped = from_storage(full, ProtocolError::Malformed);
+    assert!(matches!(mapped, ProtocolError::Local(_)), "this member's own: {mapped:?}");
+    let unreadable = E::Corrupt("a document too short".into());
+    let mapped = from_storage(unreadable, ProtocolError::Malformed);
+    assert!(matches!(mapped, ProtocolError::Malformed(_)), "the sender's: {mapped:?}");
+}
+
+/// A guard on the source text: in the functions of a pull's round, no statement that reads this
+/// member's own store calls its failure a malformed frame of the peer's.
+#[test]
+fn no_read_of_this_members_own_in_a_pull_round_is_called_the_peers_fault() {
+    let source = include_str!("../transport.rs");
+    let mut found = Vec::new();
+    for name in ["async fn sync_round<", "fn behind_beyond_horizon(", "async fn ask_divergence<"] {
+        let from = &source[source.find(name).expect("premise: the function")..];
+        let body = &from[..from.find("\n}\n").expect("premise: its end")];
+        for statement in body.split(';') {
+            let dense: String = statement.split_whitespace().collect();
+            if dense.contains("engine.")
+                && dense.contains("map_err(")
+                && dense.contains("ProtocolError::Malformed(")
+            {
+                found.push(dense);
+            }
+        }
+    }
+    assert!(found.is_empty(), "own reads called the peer's fault: {found:#?}");
+}
+
+#[tokio::test]
+async fn pages_that_fail_on_this_members_own_storage_keep_it_gated_and_name_the_fault() {
+    let mut w = World::listed();
+    w.one_page().await;
+    a_refused_dial_of_a(&mut w);
+    let late = Clock::now() + PAST_THE_WAIT;
+    let mut seen = Vec::new();
+    for after in [0, 60, 601] {
+        w.j.fail_next_for_test(FailPoint::SnapshotPageApply, 1);
+        let result = w.round(Says::Behind, &[Ask::Page]).await;
+        assert!(
+            format!("{result:?}").contains(ARMED_FAULT),
+            "premise: the apply fails on the armed fault: {result:?}"
+        );
+        let at = late + Duration::from_secs(after);
+        w.a_rule_would_hold(at);
+        let (_, lines) = warnings_during(|| w.judge(at));
+        seen.push((w.state(at), own_fault_warnings(&lines, w.a.node_id())));
+    }
+    assert_eq!(
+        seen,
+        vec![(GATED, 1), (GATED, 0), (GATED, 1)],
+        "(the state; warnings of the fault): at once, not at one minute, again at ten"
+    );
+}
+
+#[tokio::test]
+async fn a_page_that_fails_on_this_members_own_storage_gates_a_stalled_member_and_wakes() {
+    let mut w = World::listed();
+    let late = w.stalled_and_judged().await;
+    let latched = w.state(late);
+    let changes = watching(&w.catch_up);
+    w.j.fail_next_for_test(FailPoint::SnapshotPageApply, 1);
+    let result = w.round(Says::Behind, &[Ask::Page]).await;
+    assert!(format!("{result:?}").contains(ARMED_FAULT), "premise: {result:?}");
+    assert_eq!((latched, w.state(late), woken_since(&changes)), (STALLED, GATED, true));
+}
+
+/// The control of the two rows above: a page that fails for the sender's fault counts.
+#[tokio::test]
+async fn pages_that_are_the_senders_fault_count_and_the_pull_stalls() {
+    let mut w = World::with_field_merges();
+    w.one_page().await;
+    for _ in 0..2 {
+        let result = w.round(Says::Behind, &[Ask::BadPage]).await;
+        assert!(result.is_err(), "premise: the page is refused: {result:?}");
+    }
+    let late = Clock::now() + PAST_THE_WAIT;
+    w.a_rule_would_hold(late);
+    assert_eq!((w.judge(late), w.state(late)), (Decision::Kept, STALLED));
+}
+
+#[tokio::test]
+async fn a_replay_that_fails_on_this_members_own_storage_takes_back_what_was_counted() {
+    let mut w = World::listed();
+    w.one_page().await;
+    a_refused_dial_of_a(&mut w);
+    let begun = armed_with_a_owing(&w);
+    let mut seen = Vec::new();
+    for after in [0, 60] {
+        w.j.fail_next_for_test(FailPoint::BatchApply, 1);
+        let lost = a_lost_write(&w);
+        let result = w.round(lost, &[]).await;
+        assert!(format!("{result:?}").contains(ARMED_FAULT), "premise: {result:?}");
+        assert!(!w.asked.contains(&"snapshot"), "premise: ahead of the whole ask");
+        let at = begun + PAST_THE_WAIT + Duration::from_secs(after);
+        w.a_rule_would_hold(at);
+        let (_, lines) = warnings_during(|| w.judge(at));
+        seen.push((w.state(at), own_fault_warnings(&lines, w.a.node_id())));
+    }
+    assert_eq!(seen, vec![(GATED, 1), (GATED, 0)], "(the state; warnings of the fault)");
+}
+
+/// With the owed latch open beside it, what the take-back moves is the stalled list.
+#[tokio::test]
+async fn a_replay_that_fails_here_leaves_no_pull_stalled() {
+    let mut w = World::listed();
+    w.one_page().await;
+    // Proven once while unmarked to the replay's rounds, so that the rounds below bring no new
+    // evidence.
+    let begun = armed_with_a_owing(&w);
+    w.j.fail_next_for_test(FailPoint::BatchApply, 1);
+    let lost = a_lost_write(&w);
+    let _ = w.round(lost, &[]).await;
+    a_refused_dial_of_a(&mut w);
+    let late = begun + PAST_THE_WAIT;
+    w.judge(late);
+    let before = w.catch_up.stalled_pulls().len();
+    w.j.fail_next_for_test(FailPoint::BatchApply, 1);
+    let lost = a_lost_write(&w);
+    let result = w.round(lost, &[]).await;
+    assert!(format!("{result:?}").contains(ARMED_FAULT), "premise: {result:?}");
+    w.judge(late);
+    assert_eq!((before, w.catch_up.stalled_pulls().len()), (1, 0), "(stalled before; after)");
+}
+
+/// A failure of this member's own before it reaches the peer says nothing of the peer: what
+/// was counted stands. (The error is built, and no round is run.)
+#[tokio::test]
+async fn a_local_failure_that_never_reached_the_peer_leaves_what_was_counted() {
+    let mut w = World::listed();
+    w.one_page().await;
+    a_refused_dial_of_a(&mut w);
+    let local = Err(ProtocolError::Local("a handshake's own read".into()));
+    w.stalls.round_ended(a_at(), w.members.as_ref(), &local);
+    let late = Clock::now() + PAST_THE_WAIT;
+    w.a_rule_would_hold(late);
+    assert_eq!((w.judge(late), w.state(late)), (Decision::Kept, STALLED));
+}
+
+/// A read of this member's own ahead of the ask, spent where the row says: the peer saw the
+/// vectors asked for and nothing after.
+#[tokio::test]
+async fn a_read_of_this_members_own_that_fails_ahead_of_the_ask_takes_back_what_was_counted() {
+    let mut w = World::listed();
+    w.one_page().await;
+    a_refused_dial_of_a(&mut w);
+    w.j.fail_next_for_test(FailPoint::WitnessedRead, 1);
+    let result = w.round(Says::Behind, &[Ask::Page]).await;
+    assert!(format!("{result:?}").contains(ARMED_FAULT), "premise: {result:?}");
+    assert_eq!(w.asked, vec!["versions"], "premise: the read ahead of the entries ask failed");
+    let local = matches!(result, Err(ProtocolError::Local(_)));
+    let late = Clock::now() + PAST_THE_WAIT;
+    w.a_rule_would_hold(late);
+    w.judge(late);
+    assert_eq!((local, w.state(late)), (true, GATED), "(the round ended local; the state)");
+}
+
+/// An apply can fail after its page is committed: the pull has moved, and this is no fault to
+/// warn of.
+#[tokio::test]
+async fn an_apply_that_fails_after_its_commit_has_moved_the_pull() {
+    let mut w = World::listed();
+    w.one_page().await;
+    a_refused_dial_of_a(&mut w);
+    let before = w.pages().unwrap();
+    w.j.fail_next_for_test(FailPoint::SnapshotPageAfterCommit, 1);
+    let result = w.round(Says::Behind, &[Ask::Page]).await;
+    assert!(format!("{result:?}").contains(ARMED_FAULT), "premise: {result:?}");
+    assert_eq!(w.pages(), Some(before + 1), "premise: the page landed");
+    let late = Clock::now() + PAST_THE_WAIT;
+    w.a_rule_would_hold(late);
+    let (_, lines) = warnings_during(|| w.judge(late));
+    assert_eq!((w.state(late), own_fault_warnings(&lines, w.a.node_id())), (GATED, 0));
+}
+
+/// A replayed entry that this member cannot apply for the entry's own fault counts against the
+/// peer. Each round proves a loss before it fails, so the judgement is of a later tick; and the
+/// stall is read from the stalled list, since A owes the replay too.
+#[tokio::test]
+async fn a_peers_unreadable_replay_entry_counts_against_the_peer() {
+    let mut w = World::listed();
+    w.one_page().await;
+    let begun = armed_with_a_owing(&w);
+    for _ in 0..2 {
+        let lost = a_lost_write(&w);
+        let result = w.round(lost, &[]).await;
+        assert!(format!("{result:?}").contains("bson"), "premise: {result:?}");
+    }
+    let late = begun + PAST_THE_WAIT;
+    w.a_rule_would_hold(late);
+    let (_, lines) = warnings_during(|| w.judge(late));
+    let stalled: Vec<NodeId> = w.catch_up.stalled_pulls().iter().map(|pull| pull.peer).collect();
+    let laid_here = lines.iter().filter(|line| line.contains("own storage")).count();
+    assert_eq!(
+        (stalled, w.catch_up.gated(late), laid_here),
+        (vec![w.a.node_id()], false, 0),
+        "(the stalled pulls; gated; warnings laying it on this member's storage)"
+    );
+}
+
+/// Where the address dialled is one member's and another answers, a round that ends local takes
+/// back only what was counted against the one it reached.
+#[tokio::test]
+async fn a_local_failure_takes_back_only_the_counts_of_the_peer_it_reached() {
+    let mut w = World::listed();
+    let (c, _c_dir) = a_sender("invoices");
+    w.members.as_ref().unwrap().insert_for_test(c_at(), c.node_id());
+    let _ = w
+        .round_to(
+            &c,
+            c_at(),
+            c.node_id(),
+            Says::Behind,
+            &[Ask::Page, Ask::Cut],
+            &RoundClock::default(),
+        )
+        .await;
+    w.one_page().await;
+    a_refused_dial_of_a(&mut w);
+    let refused = Err(ProtocolError::Io(std::io::ErrorKind::ConnectionRefused.into()));
+    w.stalls.round_ended(c_at(), w.members.as_ref(), &refused);
+    // A's address, and C answers.
+    w.j.fail_next_for_test(FailPoint::WitnessedRead, 1);
+    let result = w
+        .round_to(&c, a_at(), c.node_id(), Says::Behind, &[Ask::Page], &RoundClock::default())
+        .await;
+    assert!(format!("{result:?}").contains(ARMED_FAULT), "premise: {result:?}");
+    // C then has nothing to pull, so that A's pull alone is left to judge.
+    let _ = w.round_to(&c, c_at(), c.node_id(), Says::Nothing, &[], &RoundClock::default()).await;
+    assert!(!w.stalls.snapshots.contains_key(&c.node_id()), "premise: C's cursor is dropped");
+    let late = Clock::now() + PAST_THE_WAIT;
+    w.a_rule_would_hold(late);
+    assert_eq!((w.judge(late), w.state(late)), (Decision::Kept, STALLED));
+}
+
+#[tokio::test]
+async fn the_stall_latch_warns_of_the_pull_and_of_the_override_once_and_again_at_ten_minutes() {
+    let mut w = World::listed();
+    w.one_page().await;
+    w.a_failed_round().await;
+    let late = Clock::now() + PAST_THE_WAIT;
+    w.a_rule_would_hold(late);
+    let a = w.a.node_id().to_string();
+    let told: Vec<usize> = [0, 60, 601]
+        .into_iter()
+        .map(|after| {
+            let (_, lines) = warnings_during(|| w.judge(late + Duration::from_secs(after)));
+            lines
+                .iter()
+                .filter(|line| {
+                    line.contains("stalled") && line.contains(&a) && line.contains("delet")
+                })
+                .count()
+        })
+        .collect();
+    assert_eq!(told, vec![1, 0, 1], "at once, not at one minute, again at ten");
 }

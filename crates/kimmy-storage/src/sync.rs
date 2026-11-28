@@ -1186,6 +1186,8 @@ impl Engine {
     /// commit per run; a batch with no schema change in it is exactly one
     /// commit. See [`Self::apply_batch_absorbing`] for the shape.
     pub fn apply_batch(&self, entries: &[OplogEntry]) -> Result<SyncOutcome> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.fail_if_armed(crate::engine::FailPoint::BatchApply)?;
         self.apply_batch_absorbing(entries, None)
     }
 

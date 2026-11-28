@@ -244,6 +244,8 @@ pub struct Tick<'a> {
     pub mine_servable: &'a VersionVector,
     /// A whole-database snapshot pull from a current member is still under way.
     pub snapshot_pending: bool,
+    /// The held whole-database pulls that have stalled.
+    pub stalled: &'a [StalledPull],
     /// The members SWIM lists live, or `None` with no membership.
     pub live: Option<&'a BTreeSet<NodeId>>,
     /// `cluster.expected_members`, when set.
@@ -2276,6 +2278,7 @@ mod tests {
             mine_witnessed: mine,
             mine_servable: mine,
             snapshot_pending: false,
+            stalled: &[],
             live,
             expected_members: None,
             now,
@@ -5210,6 +5213,7 @@ mod tests {
             mine_witnessed: mine,
             mine_servable: mine,
             snapshot_pending: false,
+            stalled: &[],
             live: None,
             expected_members: None,
             now: Instant::now(),

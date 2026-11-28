@@ -14565,6 +14565,7 @@ mod tests {
                 mine_witnessed: &mine,
                 mine_servable: &servable,
                 snapshot_pending: false,
+                stalled: &[],
                 live: Some(&live),
                 expected_members: None,
                 now: at,

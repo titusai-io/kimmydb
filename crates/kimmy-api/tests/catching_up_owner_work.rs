@@ -269,6 +269,7 @@ fn into_owed_replay(catch_up: &CatchUp) {
             mine_witnessed: &mine,
             mine_servable: &mine,
             snapshot_pending: false,
+            stalled: &[],
             live: Some(&live),
             expected_members: None,
             now,

@@ -91,6 +91,25 @@ struct Identity {
     founding_epoch: bool,
 }
 
+/// A point at which a test can make this engine's storage fail
+/// ([`Engine::fail_next_for_test`]).
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailPoint {
+    /// A snapshot page's apply, before anything of the page is written.
+    SnapshotPageApply,
+    /// A snapshot page's apply, after the page is committed and its progress moved.
+    SnapshotPageAfterCommit,
+    /// [`Engine::apply_batch`]: what a replay of this member's own origin applies with.
+    BatchApply,
+    /// A read of the witnessed vector.
+    WitnessedRead,
+}
+
+/// What an armed fault's error says.
+#[cfg(any(test, feature = "test-hooks"))]
+pub const ARMED_FAULT: &str = "a fault a test armed";
+
 pub struct Engine {
     db: Database,
     /// Whether the storage has hit an I/O error, shared with the backend that
@@ -183,6 +202,9 @@ pub struct Engine {
     pub(crate) definition_fail_in: std::sync::atomic::AtomicU32,
     /// Fail the next refusal-hint write (a test hook).
     pub(crate) hint_write_fails: std::sync::atomic::AtomicBool,
+    /// The faults a test has armed, one entry for each call that is to fail.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) armed_faults: Mutex<Vec<FailPoint>>,
     /// Durable write transactions committed, since start.
     ///
     /// redb has a single writer and every commit is an fsync, so the number of
@@ -1882,6 +1904,8 @@ impl Engine {
             digest_fail_in: std::sync::atomic::AtomicU32::new(0),
             definition_fail_in: std::sync::atomic::AtomicU32::new(0),
             hint_write_fails: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-hooks"))]
+            armed_faults: Mutex::new(Vec::new()),
             commits: std::sync::atomic::AtomicU64::new(0),
             purge_deferral_ms: std::sync::atomic::AtomicU64::new(0),
             max_clock_skew_ms: std::sync::atomic::AtomicU64::new(
@@ -4673,7 +4697,24 @@ impl Engine {
     /// this node can *serve* — and is what a peer receives. Conflating them
     /// made every cluster re-request the same entries forever (ADR-054).
     pub fn witnessed_vector(&self) -> Result<kimmy_core::VersionVector> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.fail_if_armed(FailPoint::WitnessedRead)?;
         Self::read_versions(&self.db, tables::OPLOG_WITNESSED)
+    }
+
+    /// Make the next `times` calls at `point` answer an I/O error, as a full disk would
+    /// (a test hook).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn fail_next_for_test(&self, point: FailPoint, times: usize) {
+        self.armed_faults.lock().extend(std::iter::repeat_n(point, times));
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn fail_if_armed(&self, point: FailPoint) -> Result<()> {
+        let mut armed = self.armed_faults.lock();
+        let Some(at) = armed.iter().position(|held| *held == point) else { return Ok(()) };
+        armed.remove(at);
+        Err(StorageError::Io(std::io::Error::new(std::io::ErrorKind::StorageFull, ARMED_FAULT)))
     }
 
     /// This node's side of a divergence count probe (ADR-168): the witnessed

@@ -2127,6 +2127,8 @@ impl Engine {
         // not news and not staged, and the pull relies on the copy staying until it completes, so the collector of the options rows leaves
         // every row alone while a pull is registered. In memory only: a pull a restart interrupts is sent again from page one.
         self.pulls_in_flight.lock().insert((peer, progress.scope));
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.fail_if_armed(crate::engine::FailPoint::SnapshotPageApply)?;
         let applied = match self.apply_snapshot_page_inner(peer, progress, page) {
             // The one place the refusal is turned into the page's stop: nothing else matches it.
             Err(crate::StorageError::ClockRefused(stop)) => {
@@ -2147,6 +2149,10 @@ impl Engine {
         // The pull is over when its last page applied: nothing relies on a held copy after the grant.
         if applied.is_ok() && progress.is_complete() {
             self.pulls_in_flight.lock().remove(&(peer, progress.scope));
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if applied.is_ok() {
+            self.fail_if_armed(crate::engine::FailPoint::SnapshotPageAfterCommit)?;
         }
         applied
     }

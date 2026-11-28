@@ -3054,6 +3054,7 @@ pub(crate) fn judge_catch_up_since(
             mine_witnessed: &mine_witnessed,
             mine_servable: &mine_servable,
             snapshot_pending: stalls.snapshot_pending(snapshot_from.as_ref()),
+            stalled: &[],
             live: live.as_ref(),
             expected_members,
             now,
