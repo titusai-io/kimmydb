@@ -482,6 +482,9 @@ struct State {
     warned: Option<Instant>,
     /// Marks that were evidence, this run.
     marks: u64,
+    /// A marker write made by a mark failed, and none has succeeded since: the file, if
+    /// there is one, may not last, so the next mark writes it again.
+    write_failed: bool,
 }
 
 impl CatchUp {
@@ -518,6 +521,7 @@ impl CatchUp {
                 reached: BTreeMap::new(),
                 warned: None,
                 marks: 0,
+                write_failed: false,
             }),
             created_this_run: AtomicBool::new(false),
             guard_hold: AtomicBool::new(false),
@@ -531,18 +535,21 @@ impl CatchUp {
                 since_ms = marker.since_ms,
                 "the catching-up marker is set: this member is behind until it has caught up"
             );
-            this.install(marker, Instant::now());
+            this.install(&mut this.state.lock(), marker, Instant::now());
+            this.changes.send_modify(|n| *n += 1);
         }
         this
     }
 
-    fn install(&self, marker: Marker, now: Instant) {
+    /// Hold `marker`, under the state guard `state`. The flags and the memory change only
+    /// here and in [`Self::clear_under`], each under the guard, so that the member is set
+    /// exactly while a marker is held. The caller wakes what waits on the gate.
+    fn install(&self, state: &mut State, marker: Marker, now: Instant) {
         self.reason.store(marker.reason.code(), Relaxed);
         self.set.store(true, Relaxed);
         // The bound counts from the moment it is set.
         self.counting_ms.store(self.ms(now), Relaxed);
-        self.state.lock().marker = Some(marker);
-        self.changes.send_modify(|n| *n += 1);
+        state.marker = Some(marker);
     }
 
     /// This run created the store and wrote its `seeded_empty` marker: the
@@ -769,7 +776,9 @@ impl CatchUp {
     /// unattributed proof of loss); or the first `snapshot` mark since the marker
     /// was set (a snapshot that has started is knowledge). Gating resets the wait
     /// and the owed latch and wakes what waits on the gate if it was open. The
-    /// file is rewritten only for a stronger reason. Anything else does nothing.
+    /// file is rewritten only for a stronger reason; a mark that is new evidence
+    /// also writes the marker back if its file is gone, or if the last write of it
+    /// failed. Anything else does nothing.
     pub fn mark_at(&self, reason: CatchUpReason, now: Instant) -> std::io::Result<()> {
         self.mark_with(reason, None, now)
     }
@@ -799,59 +808,118 @@ impl CatchUp {
         proof: Option<(NodeId, kimmy_core::Hlc)>,
         now: Instant,
     ) -> std::io::Result<()> {
-        let state = self.state.lock();
+        // One hold from the look at what is held to the end: a clear, or another mark,
+        // comes wholly before this one or wholly after it.
+        let mut state = self.state.lock();
         let held = state.marker.clone();
         let had_marker = held.is_some();
         let stronger = held.as_ref().is_none_or(|held| reason.strength() > held.reason.strength());
-        let fresh_proof = proof.is_some_and(|(peer, lost_max)| {
-            let mut replay = self.replay.lock();
-            let fresh = replay.proven.get(&peer).is_none_or(|proven| lost_max > *proven);
-            if fresh {
-                replay.proven.insert(peer, lost_max);
-            }
-            fresh
+        // Asked here and recorded only once the marker is known to be on disk: a mark
+        // whose write failed must still be evidence when it is made again.
+        let fresh = proof.filter(|(peer, lost_max)| {
+            self.replay.lock().proven.get(peer).is_none_or(|proven| lost_max > proven)
         });
         let first_snapshot =
-            reason == CatchUpReason::Snapshot && !self.snapshot_marked.swap(true, Relaxed);
+            reason == CatchUpReason::Snapshot && !self.snapshot_marked.load(Relaxed);
         let evidence = stronger
-            || fresh_proof
+            || fresh.is_some()
             || first_snapshot
             || (proof.is_none() && reason == CatchUpReason::Restored);
         if !evidence {
             return Ok(());
         }
+        // Ahead of any write: a rule judged on what was read before this mark is held
+        // off even where the write fails.
+        state.marks += 1;
         let was_open = self.unknown(now);
-        if stronger {
-            let marker = match held {
-                Some(mut held) => {
-                    held.reason = reason;
-                    held
-                }
-                None => Marker::new(reason),
-            };
-            kimmy_storage::blocking(|| write_atomic(&self.path, &marker.render()))?;
-            drop(state);
-            info!(reason = reason.label(), regated = was_open, "the catching-up marker was set");
-            // A held marker gated again; a new one relies on the clear that
-            // removed the last one having dropped the latch.
-            if had_marker {
+        match held {
+            Some(held) if !stronger => {
+                // The same marker, gated again: the latch drops and the wait restarts,
+                // ahead of the write, so that a write that fails leaves the member gated.
                 self.owed_open.store(false, Relaxed);
+                self.counting_ms.store(self.ms(now), Relaxed);
+                let written = self.keep_on_disk(&mut state, &held);
+                if written.is_ok() {
+                    self.remember_mark(reason, fresh);
+                }
+                drop(state);
+                // Said and woken whatever the write did: the member is gated, and its
+                // retry will find it so.
+                if was_open {
+                    info!(
+                        reason = reason.label(),
+                        regated = true,
+                        "the catching-up marker was set"
+                    );
+                    self.changes.send_modify(|n| *n += 1);
+                }
+                written
             }
-            #[cfg(test)]
-            hooks::at(hooks::Point::BeforeInstall);
-            self.install(marker, now);
+            held => {
+                let marker = match held {
+                    Some(mut held) => {
+                        held.reason = reason;
+                        held
+                    }
+                    None => Marker::new(reason),
+                };
+                self.write_under(&mut state, &marker.render())?;
+                self.remember_mark(reason, fresh);
+                // A held marker gated again; a new one relies on the clear that
+                // removed the last one having dropped the latch.
+                if had_marker {
+                    self.owed_open.store(false, Relaxed);
+                }
+                #[cfg(test)]
+                hooks::at(hooks::Point::BeforeInstall);
+                self.install(&mut state, marker, now);
+                drop(state);
+                info!(
+                    reason = reason.label(),
+                    regated = was_open,
+                    "the catching-up marker was set"
+                );
+                self.changes.send_modify(|n| *n += 1);
+                Ok(())
+            }
+        }
+    }
+
+    /// Keep what a mark is remembered by: the proof, so that the same one again is not
+    /// evidence, and that a snapshot has been counted.
+    fn remember_mark(&self, reason: CatchUpReason, proof: Option<(NodeId, kimmy_core::Hlc)>) {
+        if let Some((peer, lost_max)) = proof {
+            self.replay.lock().proven.insert(peer, lost_max);
+        }
+        if reason == CatchUpReason::Snapshot {
+            self.snapshot_marked.store(true, Relaxed);
+        }
+    }
+
+    /// Write the marker file with `text`, under the state guard, noting whether the
+    /// write failed.
+    fn write_under(&self, state: &mut State, text: &str) -> std::io::Result<()> {
+        let written = kimmy_storage::blocking(|| write_atomic(&self.path, text));
+        state.write_failed = written.is_err();
+        written
+    }
+
+    /// See that the held marker is on disk, under the state guard. Nothing is written
+    /// while the file is there and the last write of it succeeded. A file that is gone
+    /// gets the held marker. One that is there after a write that failed is written
+    /// again as it reads: the failure may have come after the rename, which then may not
+    /// last, and what was renamed may be stronger than what is held.
+    fn keep_on_disk(&self, state: &mut State, held: &Marker) -> std::io::Result<()> {
+        let there = kimmy_storage::blocking(|| self.path.exists());
+        if there && !state.write_failed {
             return Ok(());
         }
-        drop(state);
-        // The same marker, gated again: the wait restarts, the latch drops, and
-        // what waits on the gate is woken if it was open.
-        self.owed_open.store(false, Relaxed);
-        self.counting_ms.store(self.ms(now), Relaxed);
-        if was_open {
-            info!(reason = reason.label(), regated = true, "the catching-up marker was set");
-            self.changes.send_modify(|n| *n += 1);
-        }
-        Ok(())
+        let text = if there {
+            kimmy_storage::blocking(|| std::fs::read_to_string(&self.path))?
+        } else {
+            held.render()
+        };
+        self.write_under(state, &text)
     }
 
     /// Settle this member's marker as its guard's pass says (ADR-274), before the guard's hold is
@@ -917,26 +985,39 @@ impl CatchUp {
 
     /// Remove the marker: `how` says which rule cleared it.
     pub fn clear(&self, how: &str) {
-        let mut state = self.state.lock();
+        self.clear_under(self.state.lock(), true, how);
+    }
+
+    /// Every clear, in one hold from the take to the last flag, under the guard it is
+    /// handed: the memory, the file where `remove_file` says so (the operator's clear
+    /// found it gone, and removes nothing), and the flags. A caller that decides to
+    /// clear decides under the same guard, so that no mark comes between.
+    fn clear_under(
+        &self,
+        mut state: parking_lot::MutexGuard<'_, State>,
+        remove_file: bool,
+        how: &str,
+    ) {
         if state.marker.take().is_none() {
             return;
         }
         state.reached.clear();
         state.warned = None;
-        drop(state);
         #[cfg(test)]
         hooks::at(hooks::Point::BeforeRemoval);
-        kimmy_storage::blocking(|| {
-            if let Err(e) = std::fs::remove_file(&self.path) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    warn!(error = %e, "could not remove the catching-up marker file");
+        if remove_file {
+            kimmy_storage::blocking(|| {
+                if let Err(e) = std::fs::remove_file(&self.path) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        warn!(error = %e, "could not remove the catching-up marker file");
+                    }
+                } else if let Some(dir) = self.path.parent()
+                    && let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all())
+                {
+                    warn!(error = %e, "could not sync the data directory after removing the marker");
                 }
-            } else if let Some(dir) = self.path.parent()
-                && let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all())
-            {
-                warn!(error = %e, "could not sync the data directory after removing the marker");
-            }
-        });
+            });
+        }
         #[cfg(test)]
         hooks::at(hooks::Point::BeforeFlags);
         self.set.store(false, Relaxed);
@@ -945,17 +1026,25 @@ impl CatchUp {
         // open latch, nor a snapshot already counted.
         self.owed_open.store(false, Relaxed);
         self.snapshot_marked.store(false, Relaxed);
+        drop(state);
         info!(how, "the catching-up marker was cleared");
     }
 
     /// The operator's clear: deleting the file takes effect live. Called every
     /// tick, and by the gate's refresh, so it is not a start-time check.
     pub fn refresh(&self) {
-        if self.is_set() && !kimmy_storage::blocking(|| self.path.exists()) {
-            #[cfg(test)]
-            hooks::at(hooks::Point::RefreshBeforeClear);
-            self.clear("the operator (the file was deleted)");
+        if !self.is_set() || kimmy_storage::blocking(|| self.path.exists()) {
+            return;
         }
+        let state = self.state.lock();
+        // Looked at again under the guard: a mark made since the look above has put
+        // the file back.
+        if kimmy_storage::blocking(|| self.path.exists()) {
+            return;
+        }
+        #[cfg(test)]
+        hooks::at(hooks::Point::RefreshBeforeClear);
+        self.clear_under(state, false, "the operator (the file was deleted)");
     }
 
     /// Remove the marker file and forget the marker, when this member has nobody
@@ -1514,10 +1603,9 @@ impl CatchUp {
             // Rewritten only when it grew, and never over a file the operator
             // has just removed: recreating it would undo their clear.
             if !kimmy_storage::blocking(|| self.path.exists()) {
-                drop(state);
                 #[cfg(test)]
                 hooks::at(hooks::Point::DeleteBranchBeforeClear);
-                self.clear("the operator (the file was deleted)");
+                self.clear_under(state, false, "the operator (the file was deleted)");
                 return Decision::Cleared("operator");
             }
             if let Err(e) = kimmy_storage::blocking(|| write_atomic(&self.path, &grown.render())) {
@@ -1629,10 +1717,13 @@ impl CatchUp {
         } else {
             None
         };
+        // No rule is applied in a tick during which new evidence arrived (ADR-202):
+        // what the tick read may be older than the mark, so neither the clear nor the
+        // latch stands on it. The next tick judges what it reads itself.
+        let rule = rule.filter(|_| state.marks == tick.since.0);
         if let Some((how, name)) = rule {
             if !owed {
-                drop(state);
-                self.clear(how);
+                self.clear_under(state, true, how);
                 return Decision::Cleared(name);
             }
             // A rule holds, and every member that owes is past its hold: serve as

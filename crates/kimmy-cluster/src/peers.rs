@@ -1092,6 +1092,9 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                 // line that says afterwards how long it was and that it was
                 // this loop.
                 let tick_started = Instant::now();
+                // The marks made so far, ahead of this tick's first contact: a rule is
+                // not applied over one made later (ADR-202).
+                let marks_before = config.catch_up.as_ref().map(|catch_up| catch_up.marks_seen());
                 sync_ticks += 1;
                 stalls.begin_tick(sync_ticks);
                 // This member's own block goes on every request of the tick
@@ -1831,14 +1834,16 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                 }
                 // The catching-up marker (ADR-202): the operator's clear is read
                 // live, and a set marker is judged on what this tick reached.
-                if let Some(catch_up) = &config.catch_up {
-                    judge_catch_up(
+                if let (Some(catch_up), Some(marks_before)) = (&config.catch_up, marks_before) {
+                    judge_catch_up_since(
                         catch_up,
                         &engine,
                         &stalls,
                         config.members.as_ref(),
                         &tick_reached,
                         config.expected_members,
+                        marks_before,
+                        Instant::now(),
                     );
                 }
                 // A draining peer left with time still worth having: rather
@@ -2996,26 +3001,18 @@ async fn resolve(seeds: &[SeedSource], local: SocketAddr) -> BTreeSet<SocketAddr
 /// successful contacts read (ADR-202): the operator's clear is read live, and a
 /// set marker is evaluated against this member's own vectors, the members SWIM
 /// holds, and whether a whole-database snapshot pull from a current member is
-/// still under way, **whichever peers this tick happened to reach**.
-fn judge_catch_up(
+/// still under way, **whichever peers this tick happened to reach**. `since` is
+/// what [`CatchUp::marks_seen`](crate::catchup::CatchUp::marks_seen) gave ahead
+/// of the tick's first contact, and the judgement is made at `now`.
+#[allow(clippy::too_many_arguments)]
+fn judge_catch_up_since(
     catch_up: &crate::catchup::CatchUp,
     engine: &Engine,
     stalls: &PeerStalls,
     members: Option<&Members>,
     reached: &[crate::catchup::Reached],
     expected_members: Option<usize>,
-) -> crate::catchup::Decision {
-    judge_catch_up_at(catch_up, engine, stalls, members, reached, expected_members, Instant::now())
-}
-
-/// [`judge_catch_up`], judged at `now`.
-fn judge_catch_up_at(
-    catch_up: &crate::catchup::CatchUp,
-    engine: &Engine,
-    stalls: &PeerStalls,
-    members: Option<&Members>,
-    reached: &[crate::catchup::Reached],
-    expected_members: Option<usize>,
+    since: crate::catchup::MarksSeen,
     now: Instant,
 ) -> crate::catchup::Decision {
     let live = members.map(Members::node_ids);
@@ -3060,13 +3057,41 @@ fn judge_catch_up_at(
             live: live.as_ref(),
             expected_members,
             now,
-            since: catch_up.marks_seen(),
+            since,
         }),
         Err(e) => {
             warn!(error = %e, "could not read this member's vectors to judge the catching-up marker");
             crate::catchup::Decision::Kept
         }
     }
+}
+
+/// A judgement, now, of a tick whose first contact came after every mark made so far.
+#[cfg(test)]
+fn judge_catch_up(
+    catch_up: &crate::catchup::CatchUp,
+    engine: &Engine,
+    stalls: &PeerStalls,
+    members: Option<&Members>,
+    reached: &[crate::catchup::Reached],
+    expected_members: Option<usize>,
+) -> crate::catchup::Decision {
+    judge_catch_up_at(catch_up, engine, stalls, members, reached, expected_members, Instant::now())
+}
+
+/// [`judge_catch_up`], judged at `now`.
+#[cfg(test)]
+fn judge_catch_up_at(
+    catch_up: &crate::catchup::CatchUp,
+    engine: &Engine,
+    stalls: &PeerStalls,
+    members: Option<&Members>,
+    reached: &[crate::catchup::Reached],
+    expected_members: Option<usize>,
+    now: Instant,
+) -> crate::catchup::Decision {
+    let since = catch_up.marks_seen();
+    judge_catch_up_since(catch_up, engine, stalls, members, reached, expected_members, since, now)
 }
 
 /// Fold one checked contact with `node` into the tracker (ADR-133): the existence half and
@@ -4999,12 +5024,16 @@ mod tests {
         let read = dense
             .find("letmarks_before=config.catch_up.as_ref().map(|catch_up|catch_up.marks_seen());")
             .expect("the count is read for the tick");
+        let tick = dense.find("_=sync.tick()=>").expect("the tick's arm");
+        assert!(tick < read, "read by each tick, and not once ahead of the loop");
         let contact = dense.find("dial_for_round(").expect("the tick's first contact");
         assert!(read < contact, "read ahead of the first contact");
+        // What follows the call's own name and parenthesis: the name holds `since`.
+        let call = "judge_catch_up_since(";
+        let after = &dense[dense.find(call).expect("the judgement takes it") + call.len()..];
+        let arguments = &after[..after.find(");").expect("the end of the call")];
+        assert!(arguments.contains("marks_before,"), "the judgement is handed it: {arguments}");
         assert_eq!(dense.matches("marks_seen()").count(), 1, "read once");
-        let judged = &dense[dense.find("judge_catch_up_since(").expect("the judgement takes it")..];
-        let arguments = &judged[..judged.find(");").expect("the end of the call")];
-        assert!(arguments.contains("since"), "{arguments}");
     }
 
     /// UNIT P, P12b: the replication tick forgets the pulls of members the live list has lacked for the grace. A source guard: the call stands in `replicate`,
