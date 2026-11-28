@@ -11733,8 +11733,18 @@ any stop. A window is not subject to it: a window comes in stamp order
 and carries the parked event first, which takes effect there. A local
 write is not the apply of a replicated entry and is not subject to it.
 The replay of a member's own origin answers this stop with its own
-reason and asks the page again; the ordinary pull brings the event and
-what follows it in position, and the replay then finishes.
+reason. The round's ordinary pull brings the parked event in position, by
+its held mark where the member's later writes stand above it. Once the
+entry the replay stopped on no longer stands behind a parked event, the
+same round asks the replay again, for as long as its pull releases what
+the replay stopped on, the round has time and its connection is fresh. A
+member that kept its epoch and wrote again would otherwise hold the event
+without what followed it until a later contact. A release by a contact
+whose own replay did not stop there (that peer had already answered, or
+the replay that stopped was another peer's) is not followed in that
+contact. A later contact with a holder that still owes the replay and has
+the rest brings it, while the replay is still armed; with no such contact
+the replay does not.
 
 *Detection becomes repair.* A collection the cross-member divergence
 check confirms against a peer (ADR-145's tracker, read through

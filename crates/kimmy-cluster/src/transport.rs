@@ -2324,6 +2324,128 @@ where
     sync_over_within(engine, stream, peer, their_node, probe, stalls, REQUEST_TIMEOUT).await
 }
 
+/// Whether the round under way is to be followed, on its connection, by another pass, and if so
+/// the contact is marked to go on.
+///
+/// It is where this round's own replay stopped on `stopped_behind`, an entry behind an event this
+/// member held parked, and the round's pull has released that event: the entries from there on are
+/// the replay's to bring, where this member's own later writes stand above them, so without another
+/// pass the member would hold the event without them until another contact (ADR-148). Not where
+/// the entry is no further on than the one the contact last went on for, not on a connection that
+/// has been quiet too long, and not past the round's deadline.
+fn goes_on(
+    engine: &Engine,
+    stalls: &mut PeerStalls,
+    stopped_behind: Option<kimmy_core::Stamp>,
+    snapshot_deadline: Instant,
+    clock: &RoundClock,
+) -> Result<bool, ProtocolError> {
+    let Some(at) = stopped_behind else {
+        return Ok(false);
+    };
+    // The contact's own guard, which rests on no clock: each pass goes on from further on.
+    if stalls.gone_on_for.is_some_and(|last| at <= last) {
+        return Ok(false);
+    }
+    if clock.quiet_too_long() {
+        return Ok(false);
+    }
+    if Instant::now() >= snapshot_deadline {
+        return Ok(false);
+    }
+    let still_behind = kimmy_storage::blocking(|| engine.stands_behind_a_parked_event(&at))
+        .map_err(|e| ProtocolError::Local(e.to_string()))?;
+    if still_behind {
+        return Ok(false);
+    }
+    stalls.gone_on_for = Some(at);
+    stalls.goes_on = true;
+    Ok(true)
+}
+
+/// One contact's outcome from two passes on its connection. What a pass did adds up; where the
+/// contact stands is the later pass's to say. A later pass the peer could not serve, set aside as
+/// `horizon_deferred`, adds nothing: the contact did pull, and is not reported deferred.
+///
+/// Both sides name every field, so a new one has to be given its rule here.
+fn join_passes(earlier: SyncOutcome, later: SyncOutcome) -> SyncOutcome {
+    if later.horizon_deferred {
+        return earlier;
+    }
+    let SyncOutcome {
+        applied,
+        superseded,
+        ddl,
+        ddl_held,
+        unknown_collection,
+        unknown,
+        ddl_refused,
+        ddl_declined,
+        refused_at,
+        deferred,
+        purge_pending,
+        purge_pending_at,
+        parked_stop,
+        parked_stop_at,
+        clock_refused,
+        clock_refused_at,
+        peer: _,
+        behind_ms: _,
+        lag_ms: _,
+        exhausted: _,
+        divergent: _,
+        count_probe: _,
+        count_probe_deferred: _,
+        digest: _,
+        definitions: _,
+        truncated: _,
+        partial,
+        advanced,
+        coverage_raised,
+        repairing,
+        count_repair,
+        peer_catching_up: _,
+        horizon_deferred: _,
+        writer_wait,
+    } = earlier;
+    SyncOutcome {
+        applied: applied + later.applied,
+        superseded: superseded + later.superseded,
+        ddl: ddl + later.ddl,
+        ddl_held: ddl_held + later.ddl_held,
+        unknown_collection: unknown_collection + later.unknown_collection,
+        unknown: unknown.or(later.unknown),
+        ddl_refused: ddl_refused + later.ddl_refused,
+        ddl_declined: ddl_declined + later.ddl_declined,
+        refused_at: refused_at.into_iter().chain(later.refused_at).collect(),
+        deferred: deferred + later.deferred,
+        purge_pending: purge_pending + later.purge_pending,
+        purge_pending_at: purge_pending_at.or(later.purge_pending_at),
+        parked_stop: parked_stop + later.parked_stop,
+        parked_stop_at: parked_stop_at.or(later.parked_stop_at),
+        clock_refused: clock_refused + later.clock_refused,
+        clock_refused_at: clock_refused_at.or(later.clock_refused_at),
+        peer: later.peer,
+        behind_ms: later.behind_ms,
+        lag_ms: later.lag_ms,
+        exhausted: later.exhausted,
+        divergent: later.divergent,
+        count_probe: later.count_probe,
+        count_probe_deferred: later.count_probe_deferred,
+        digest: later.digest,
+        definitions: later.definitions,
+        truncated: later.truncated,
+        partial: partial || later.partial,
+        advanced: advanced || later.advanced,
+        coverage_raised: coverage_raised || later.coverage_raised,
+        repairing: repairing || later.repairing,
+        count_repair: count_repair || later.count_repair,
+        peer_catching_up: later.peer_catching_up,
+        horizon_deferred: later.horizon_deferred,
+        writer_wait: writer_wait + later.writer_wait,
+    }
+}
+
 /// [`sync_over`] with `limit` for [`REQUEST_TIMEOUT`], for a test that cannot
 /// wait thirty seconds.
 async fn sync_over_within<S>(
@@ -2345,13 +2467,51 @@ where
     // the tick; the deadline below, which excludes this node's applies
     // (ADR-177), judges only the peer and would not.
     let snapshot_deadline = Instant::now() + limit.saturating_sub(SNAPSHOT_PAGE_RESERVE);
-    within_exchange_budget(
-        limit,
-        &clock,
-        sync_round(engine, &mut stream, peer, their_node, probe, stalls, snapshot_deadline, &clock),
-    )
-    .await
-    .ok_or_else(|| ProtocolError::TimedOut("sync round".into()))?
+    // One contact: a round, and while a round is marked to go on, another on the same
+    // connection (`goes_on`), all in the one exchange budget.
+    let contact = async {
+        stalls.goes_on = false;
+        stalls.gone_on_for = None;
+        let mut joined = sync_round(
+            engine,
+            &mut stream,
+            peer,
+            their_node,
+            probe.clone(),
+            stalls,
+            snapshot_deadline,
+            &clock,
+        )
+        .await?;
+        while std::mem::take(&mut stalls.goes_on) {
+            // The reached list keeps one pass's entry, the last served one's: a deferred pass
+            // clears it, so the earlier pass's is put back then, and a contact that fails drops it
+            // whole. The other reads stay where they are and a later pass's follow them, as two
+            // contacts' would: nothing a cancelled pass could take with it is held here.
+            let reached = std::mem::take(&mut stalls.reached_candidates);
+            let later = sync_round(
+                engine,
+                &mut stream,
+                peer,
+                their_node,
+                probe.clone(),
+                stalls,
+                snapshot_deadline,
+                &clock,
+            )
+            .await?;
+            let deferred = later.horizon_deferred;
+            joined = join_passes(joined, later);
+            if deferred {
+                stalls.reached_candidates = reached;
+                break;
+            }
+        }
+        Ok::<SyncOutcome, ProtocolError>(joined)
+    };
+    within_exchange_budget(limit, &clock, contact)
+        .await
+        .ok_or_else(|| ProtocolError::TimedOut("sync round".into()))?
 }
 
 /// Ask `peer` what it holds of this member's own origin above the replay floor
@@ -2643,7 +2803,7 @@ pub(crate) fn replay_apply(
             // Whatever stopped the batch, the page is not done: the replay asks for it again. The
             // stall names the cause (a clock stop applies once the entry is due).
             replay_counters().bump(via, ReplayResult::Stalled);
-            return Ok(ReplayPage::Stalled(if outcome.unknown.is_some() {
+            let why = if outcome.unknown.is_some() {
                 crate::protocol::ReplayStall::UnknownCollection
             } else if outcome.purge_pending > 0 {
                 crate::protocol::ReplayStall::PurgePending
@@ -2651,7 +2811,16 @@ pub(crate) fn replay_apply(
                 crate::protocol::ReplayStall::ParkedEvent
             } else {
                 crate::protocol::ReplayStall::ClockRefused
-            }));
+            };
+            // Kept for the round that asked for this page, so only for a replay this member asked
+            // for: one a peer serves on its own contact is applied beside that round.
+            if why == crate::protocol::ReplayStall::ParkedEvent
+                && via == Via::Outbound
+                && let Some(at) = outcome.stopped_at()
+            {
+                catch_up.replay_stopped_behind_a_park(their_node, at);
+            }
+            return Ok(ReplayPage::Stalled(why));
         }
     }
     if !own.is_empty() {
@@ -3167,6 +3336,10 @@ where
         return Ok(SyncOutcome::default());
     }
 
+    // What an earlier round left here, if it ended before reading it, is not this round's.
+    if let Some(catch_up) = &stalls.catch_up {
+        catch_up.take_replay_stop_behind_a_park(their_node);
+    }
     // This run's replay of its own origin (ADR-202), once against each distinct
     // peer, the first time it is reached: what that peer holds of this member's
     // origin above the persisted floor, which no ordinary pull would serve,
@@ -3189,6 +3362,12 @@ where
         )
         .await?;
     }
+
+    // What this round's own replay stopped behind, where it stopped behind a parked event.
+    let stopped_behind = stalls
+        .catch_up
+        .as_ref()
+        .and_then(|catch_up| catch_up.take_replay_stop_behind_a_park(their_node));
 
     // What we have *seen*, not what we could serve. Asking against the
     // servable vector re-requests everything a node processed without
@@ -3272,6 +3451,15 @@ where
         // the position says there is nothing below the horizon to pull.
         stalls.snapshot_forgotten(their_node, None);
         stalls.horizon_resolved(their_node);
+        if goes_on(engine, stalls, stopped_behind, snapshot_deadline, clock)? {
+            return Ok(SyncOutcome {
+                peer: Some(their_node),
+                behind_ms: behind_beyond_horizon(engine, &theirs, &mine)?,
+                exhausted: true,
+                peer_catching_up,
+                ..SyncOutcome::default()
+            });
+        }
         let position = stalls.position(their_node, processed, &mine, &theirs, probe.as_ref());
         let busy = probe.as_ref().map(|p| p.id);
         let catching_up = count_catching_up(peer_catching_up, stalls.catch_up.as_deref());
@@ -3865,7 +4053,12 @@ where
     // each comfortably under the batch cap — still get checked on
     // nearly every round, unlike a single global "nothing to pull" gate,
     // which a continuous trickle of new writes can starve indefinitely.
-    if window_exhausted && clock.quiet_too_long() {
+    // Ahead of the questions about the tail: a pull that did not reach it may still have released
+    // what this round's replay stopped behind.
+    let followed = goes_on(engine, stalls, stopped_behind, snapshot_deadline, clock)?;
+    if followed {
+        // The check is the last pass's: made now it would see what the replay has yet to bring.
+    } else if window_exhausted && clock.quiet_too_long() {
         // The apply (its writer wait, a replicated index build) took so long that the
         // serving side has ended the connection, or is about to: the check would send
         // a request on a stream it has dropped, and the round would fail and back a
@@ -4258,6 +4451,11 @@ pub struct PeerStalls {
     /// another contact is waiting in the tick or a peer can be added to it.
     /// `false` for a bare `sync_once`, which snapshots at once.
     deferral_open: bool,
+    /// Set by a round of the contact under way that is to be followed by another pass
+    /// ([`goes_on`]); taken by the contact.
+    goes_on: bool,
+    /// The stalled entry the contact under way last went on for.
+    gone_on_for: Option<kimmy_core::Stamp>,
 }
 
 /// What a round does when its peer answers `BeyondHorizon` to an ordinary pull.

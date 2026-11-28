@@ -3236,6 +3236,209 @@ async fn a_replay_stopped_by_another_cause_makes_one_pass() {
     assert!(!catch_up.replay_answered(holder.node_id()), "premise: and is still owed");
 }
 
+/// A round whose connection has been quiet too long after its pull is not marked to go on.
+#[tokio::test]
+async fn a_quiet_round_is_not_marked_to_go_on() {
+    let mut r = Rolled::new(Gone::BindingAndRow);
+    let (mut ours, far) = tokio::io::duplex(MAX_FRAME);
+    let serving = serve_peer(
+        &r.holder,
+        far,
+        SECRET,
+        BINDING,
+        None,
+        ServeBudgets::serving(),
+        None::<&Members>,
+    );
+    // The bound is shortened, and the pull's apply made to outlast it (the standing quiet rows' way).
+    let clock = RoundClock { reuse_within: Duration::from_secs(2), ..RoundClock::default() };
+    r.stalls.set_catch_up(Some(Arc::clone(&r.catch_up)));
+    let peer = r.holder.node_id();
+    let asking = async {
+        open_handshake(&r.b, &mut ours, SECRET, BINDING).await.unwrap();
+        test_hooks::APPLY_TAKES.with(|takes| takes.set(Duration::from_secs(3)));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let outcome =
+            sync_round(&r.b, &mut ours, addr(), peer, None, &mut r.stalls, deadline, &clock).await;
+        test_hooks::APPLY_TAKES.with(|takes| takes.set(Duration::ZERO));
+        drop(ours);
+        outcome
+    };
+    let (_, outcome) = tokio::join!(serving, asking);
+    outcome.expect("the round succeeds");
+    assert!(serves(&r.b, STAGE) && !holds(&r.b, STAGE, 4), "premise: released, the row not here");
+    assert!(clock.quiet_too_long(), "premise: quiet too long");
+    assert!(!r.stalls.goes_on, "a quiet round is not marked to go on");
+}
+
+/// Only the replay a member asked for is kept for its round: not one a peer serves on its own contact.
+#[test]
+fn only_a_replay_this_member_asked_for_is_kept_for_its_round() {
+    let s = Swap::new();
+    let from = s.cursor();
+    let holder = s.f.c.node_id();
+    assert_eq!(s.apply(from, Via::Inbound), ReplayPage::Stalled(ReplayStall::ParkedEvent));
+    assert_eq!(s.f.catch_up.take_replay_stop_behind_a_park(holder), None, "inbound keeps nothing");
+    assert_eq!(s.apply(from, Via::Outbound), ReplayPage::Stalled(ReplayStall::ParkedEvent));
+    assert_eq!(
+        s.f.catch_up.take_replay_stop_behind_a_park(holder),
+        Some(s.page[2].stamp),
+        "outbound keeps the entry it stopped on"
+    );
+}
+
+/// The contact's own guard, which rests on no clock: a round is marked to go on only for a stamp strictly above the last one
+/// the contact went on for, whatever the replay says it stopped behind.
+#[test]
+fn a_contact_goes_on_only_for_a_stamp_above_the_last_it_went_on_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+    let node = NodeId::generate();
+    let at = |ms: u64| Stamp::new(Hlc::new(ms, 0), node, Epoch::ZERO);
+    let (mut stalls, clock) = (PeerStalls::new(), RoundClock::default());
+    // Nothing is parked here, so no stamp stands behind a parked event: the guard alone can refuse one.
+    let mut marked = |stamp: Stamp| {
+        stalls.goes_on = false;
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let goes = goes_on(&engine, &mut stalls, Some(stamp), deadline, &clock).unwrap();
+        assert_eq!(goes, stalls.goes_on, "the answer is the mark");
+        goes
+    };
+    assert!(marked(at(2)), "premise: the first stamp is gone on for");
+    assert!(!marked(at(2)), "the same stamp is not gone on for again");
+    assert!(!marked(at(1)), "nor one below it");
+    assert!(marked(at(3)), "one strictly above it is");
+}
+
+/// How two passes of one contact are one outcome: what they did adds up, a stop and what stopped it
+/// are the first pass's, a repair of either is the contact's, where it stands is the later's, and a
+/// later pass that was deferred adds nothing.
+#[test]
+fn two_passes_join_field_by_field() {
+    let node = NodeId::generate();
+    let at = |ms: u64| Stamp::new(Hlc::new(ms, 0), node, Epoch::ZERO);
+    let unknown = |ms: u64| kimmy_storage::UnknownCollection {
+        id: kimmy_core::CollectionId::derive("shop", "theirs"),
+        name: None,
+        stamp: at(ms),
+    };
+    let first = SyncOutcome {
+        applied: 1,
+        superseded: 2,
+        ddl: 3,
+        ddl_held: 4,
+        unknown_collection: 5,
+        unknown: Some(unknown(1)),
+        ddl_refused: 6,
+        ddl_declined: 7,
+        refused_at: vec![at(1)],
+        deferred: 8,
+        purge_pending: 9,
+        purge_pending_at: Some(at(1)),
+        parked_stop: 10,
+        parked_stop_at: Some(at(1)),
+        clock_refused: 11,
+        clock_refused_at: Some(test_hooks::a_clock_stop()),
+        divergent: Some(std::collections::BTreeSet::new()),
+        count_probe: Some((kimmy_core::CollectionId::derive("shop", "orders"), true)),
+        count_probe_deferred: true,
+        digest: Some(kimmy_storage::DigestRound::new(kimmy_storage::DigestAnswered::Unanswered)),
+        definitions: Some(kimmy_storage::DefinitionRound::new(
+            kimmy_storage::DefinitionAnswered::Unanswered,
+        )),
+        behind_ms: 100,
+        lag_ms: 100,
+        truncated: true,
+        partial: true,
+        advanced: true,
+        coverage_raised: true,
+        repairing: true,
+        count_repair: true,
+        writer_wait: Duration::from_millis(1),
+        ..SyncOutcome::default()
+    };
+    // The later side holds another value wherever the rule could be told from "the earlier's" or "the later's".
+    let mut another_stop = test_hooks::a_clock_stop();
+    another_stop.stamp = at(2);
+    let second = SyncOutcome {
+        applied: 100,
+        superseded: 100,
+        ddl: 100,
+        ddl_held: 100,
+        unknown_collection: 100,
+        unknown: Some(unknown(2)),
+        ddl_refused: 100,
+        ddl_declined: 100,
+        refused_at: vec![at(2)],
+        deferred: 100,
+        purge_pending: 100,
+        purge_pending_at: Some(at(2)),
+        parked_stop: 100,
+        parked_stop_at: Some(at(2)),
+        clock_refused: 100,
+        clock_refused_at: Some(another_stop),
+        divergent: Some(std::collections::BTreeSet::from([kimmy_core::CollectionId::derive(
+            "shop", "theirs",
+        )])),
+        count_probe: Some((kimmy_core::CollectionId::derive("shop", "theirs"), false)),
+        digest: Some(kimmy_storage::DigestRound::new(kimmy_storage::DigestAnswered::Busy)),
+        definitions: Some(kimmy_storage::DefinitionRound::new(
+            kimmy_storage::DefinitionAnswered::Failed,
+        )),
+        peer: Some(node),
+        behind_ms: 2,
+        lag_ms: 3,
+        exhausted: true,
+        peer_catching_up: true,
+        writer_wait: Duration::from_millis(2),
+        ..SyncOutcome::default()
+    };
+    let later = second.clone();
+    let joined = join_passes(first.clone(), second);
+    assert_eq!(
+        (joined.applied, joined.superseded, joined.ddl, joined.ddl_held),
+        (101, 102, 103, 104)
+    );
+    assert_eq!(
+        (joined.unknown_collection, joined.ddl_refused, joined.ddl_declined, joined.deferred),
+        (105, 106, 107, 108)
+    );
+    assert_eq!((joined.purge_pending, joined.parked_stop, joined.clock_refused), (109, 110, 111));
+    assert_eq!(joined.writer_wait, Duration::from_millis(3));
+    assert_eq!(joined.refused_at, vec![at(1), at(2)]);
+    assert_eq!(joined.unknown, Some(unknown(1)), "the first stop stands");
+    assert_eq!(joined.purge_pending_at, Some(at(1)), "the first stop stands");
+    assert_eq!(joined.parked_stop_at, Some(at(1)), "the first stop stands");
+    assert_eq!(joined.clock_refused_at, first.clock_refused_at, "the first stop stands");
+    assert_eq!(
+        (&joined.divergent, joined.count_probe, joined.count_probe_deferred),
+        (&later.divergent, later.count_probe, false),
+        "the later's"
+    );
+    assert_eq!((&joined.digest, &joined.definitions), (&later.digest, &later.definitions));
+    assert!(joined.repairing && joined.count_repair, "a repair of either pass is the contact's");
+    assert!(joined.partial && joined.advanced && joined.coverage_raised);
+    assert_eq!((joined.peer, joined.behind_ms, joined.lag_ms), (Some(node), 2, 3), "the later's");
+    assert!(joined.exhausted && !joined.truncated && joined.peer_catching_up, "the later's");
+    // The mirror of the OR fields: what only the later pass did is the contact's as well.
+    let only_later = SyncOutcome {
+        partial: true,
+        advanced: true,
+        coverage_raised: true,
+        repairing: true,
+        count_repair: true,
+        ..SyncOutcome::default()
+    };
+    let mirrored = join_passes(SyncOutcome::default(), only_later);
+    assert!(mirrored.repairing && mirrored.count_repair, "a repair of the later pass alone");
+    assert!(
+        mirrored.partial && mirrored.advanced && mirrored.coverage_raised,
+        "of the later alone"
+    );
+    let deferred = SyncOutcome { horizon_deferred: true, applied: 100, ..SyncOutcome::default() };
+    assert_eq!(join_passes(first.clone(), deferred), first, "a deferred later pass adds nothing");
+}
+
 /// A round whose time is spent starts no further pass; the next contact finishes.
 #[tokio::test]
 async fn a_round_past_its_deadline_makes_one_pass_and_the_next_contact_finishes() {

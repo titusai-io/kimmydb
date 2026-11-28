@@ -1096,6 +1096,15 @@ impl Engine {
         Ok(window)
     }
 
+    /// Whether the entry stamped `stamp` stands behind an event this member holds
+    /// parked: one of its origin, stamped below it. The parked stop's own question
+    /// (ADR-148), asked by the replay of a member's own origin after a pull, to
+    /// learn whether the pull released what the replay stopped behind.
+    pub fn stands_behind_a_parked_event(&self, stamp: &Stamp) -> Result<bool> {
+        let txn = self.db().begin_read()?;
+        crate::register::parked_below(&txn, stamp)
+    }
+
     /// The spans of each origin's history this node holds as state at or below
     /// `witnessed` (ADR-172): per origin, its lowest and highest held mark
     /// that the vector covers. What a pull names in `AskEntries::marked` so

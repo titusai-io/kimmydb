@@ -367,6 +367,10 @@ struct Replay {
     /// For each peer, the highest own-origin stamp its replay has proven lost in
     /// this run: a proof at or below it is not new evidence.
     proven: BTreeMap<NodeId, kimmy_core::Hlc>,
+    /// For each peer, the entry a replay this member asked it for last stopped on
+    /// because the entry stands behind an event held parked, until the round that
+    /// asked takes it.
+    stopped_behind: BTreeMap<NodeId, kimmy_core::Stamp>,
     /// The owed ids last written to the floor file, or last tried.
     recorded_owed: BTreeSet<NodeId>,
     /// The members that owed at the last tick judged while the owed latch was
@@ -1011,6 +1015,7 @@ impl CatchUp {
         replay.recorded_owed = loaded;
         replay.loss_reported.clear();
         replay.progress.clear();
+        replay.stopped_behind.clear();
         Ok(())
     }
 
@@ -1069,6 +1074,17 @@ impl CatchUp {
     /// is reported once and not once per page.
     pub fn replay_first_loss_from(&self, peer: NodeId) -> bool {
         self.replay.lock().loss_reported.insert(peer)
+    }
+
+    /// A replay this member asked `peer` for stopped on `at`, which stands behind
+    /// an event this member holds parked.
+    pub(crate) fn replay_stopped_behind_a_park(&self, peer: NodeId, at: kimmy_core::Stamp) {
+        self.replay.lock().stopped_behind.insert(peer, at);
+    }
+
+    /// The entry [`Self::replay_stopped_behind_a_park`] kept for `peer`, taken.
+    pub(crate) fn take_replay_stop_behind_a_park(&self, peer: NodeId) -> Option<kimmy_core::Stamp> {
+        self.replay.lock().stopped_behind.remove(&peer)
     }
 
     /// One page of `peer`'s replay was applied, carrying `entries` of this member's
