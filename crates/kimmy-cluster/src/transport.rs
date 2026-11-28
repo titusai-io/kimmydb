@@ -14503,6 +14503,7 @@ mod tests {
                 live: Some(&live),
                 expected_members: None,
                 now: at,
+                since: catch_up.marks_seen(),
             })
         };
         let secs = Duration::from_secs;

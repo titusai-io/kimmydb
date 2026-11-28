@@ -9889,6 +9889,7 @@ async fn a_live_peer_that_holds_the_tail_holds_the_clear_until_it_has_answered()
             live: Some(&live),
             expected_members: None,
             now: std::time::Instant::now(),
+            since: catch_up.marks_seen(),
         })
     };
 
@@ -9953,6 +9954,7 @@ async fn a_restored_member_owed_by_a_live_holder_serves_as_unknown_until_it_answ
             live: Some(&live),
             expected_members: None,
             now: at,
+            since: catch_up.marks_seen(),
         })
     };
     let secs = Duration::from_secs;

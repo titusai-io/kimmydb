@@ -216,6 +216,11 @@ pub struct Reached {
     pub facts: Option<Arc<Facts>>,
 }
 
+/// How many marks that were evidence this run had made, as of one look: what a tick
+/// reads before its first contact. [`CatchUp::marks_seen`] is its one maker.
+#[derive(Clone, Copy, Debug)]
+pub struct MarksSeen(u64);
+
 /// What one tick gives the marker to judge.
 pub struct Tick<'a> {
     pub me: NodeId,
@@ -230,6 +235,8 @@ pub struct Tick<'a> {
     /// `cluster.expected_members`, when set.
     pub expected_members: Option<usize>,
     pub now: Instant,
+    /// The marks seen before this tick's first contact.
+    pub since: MarksSeen,
 }
 
 /// What one tick tells the replay of this member's own origin about who can
@@ -473,9 +480,16 @@ struct State {
     /// marker clears, and pruned of entries far older than the wait.
     reached: BTreeMap<NodeId, (Instant, Reached)>,
     warned: Option<Instant>,
+    /// Marks that were evidence, this run.
+    marks: u64,
 }
 
 impl CatchUp {
+    /// The marks that were evidence so far, for [`Tick::since`].
+    pub fn marks_seen(&self) -> MarksSeen {
+        MarksSeen(self.state.lock().marks)
+    }
+
     /// Read the marker file in `data_dir`, if there is one. `wait` is
     /// `cluster.catch_up_wait_secs`.
     pub fn open(data_dir: &Path, wait: Duration) -> Arc<Self> {
@@ -499,7 +513,12 @@ impl CatchUp {
             ticked: AtomicBool::new(false),
             changes: tokio::sync::watch::channel(0).0,
             replay: Mutex::new(Replay::default()),
-            state: Mutex::new(State { marker: None, reached: BTreeMap::new(), warned: None }),
+            state: Mutex::new(State {
+                marker: None,
+                reached: BTreeMap::new(),
+                warned: None,
+                marks: 0,
+            }),
             created_this_run: AtomicBool::new(false),
             guard_hold: AtomicBool::new(false),
             guard_waits: Mutex::new(None),
@@ -818,6 +837,8 @@ impl CatchUp {
             if had_marker {
                 self.owed_open.store(false, Relaxed);
             }
+            #[cfg(test)]
+            hooks::at(hooks::Point::BeforeInstall);
             self.install(marker, now);
             return Ok(());
         }
@@ -903,6 +924,8 @@ impl CatchUp {
         state.reached.clear();
         state.warned = None;
         drop(state);
+        #[cfg(test)]
+        hooks::at(hooks::Point::BeforeRemoval);
         kimmy_storage::blocking(|| {
             if let Err(e) = std::fs::remove_file(&self.path) {
                 if e.kind() != std::io::ErrorKind::NotFound {
@@ -914,6 +937,8 @@ impl CatchUp {
                 warn!(error = %e, "could not sync the data directory after removing the marker");
             }
         });
+        #[cfg(test)]
+        hooks::at(hooks::Point::BeforeFlags);
         self.set.store(false, Relaxed);
         self.reason.store(0, Relaxed);
         // By any rule, the operator's included: a later mark must not inherit an
@@ -927,6 +952,8 @@ impl CatchUp {
     /// tick, and by the gate's refresh, so it is not a start-time check.
     pub fn refresh(&self) {
         if self.is_set() && !kimmy_storage::blocking(|| self.path.exists()) {
+            #[cfg(test)]
+            hooks::at(hooks::Point::RefreshBeforeClear);
             self.clear("the operator (the file was deleted)");
         }
     }
@@ -1488,6 +1515,8 @@ impl CatchUp {
             // has just removed: recreating it would undo their clear.
             if !kimmy_storage::blocking(|| self.path.exists()) {
                 drop(state);
+                #[cfg(test)]
+                hooks::at(hooks::Point::DeleteBranchBeforeClear);
                 self.clear("the operator (the file was deleted)");
                 return Decision::Cleared("operator");
             }
@@ -1785,6 +1814,10 @@ pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
+    #[cfg(test)]
+    if hooks::take_sync_failure() {
+        return Err(std::io::Error::other("a directory sync made to fail"));
+    }
     std::fs::File::open(dir)?.sync_all()
 }
 
@@ -1973,6 +2006,70 @@ pub fn write_marker(data_dir: &Path, reason: CatchUpReason) -> std::io::Result<(
     write_atomic(&data_dir.join(FILE), &Marker::new(reason).render())
 }
 
+/// Test-only points inside the marker's windows, for rows that force an order between two
+/// threads. Armed per thread, and each runs once. **Each is the last step of its window**: a
+/// change that lets the state lock go early has let it go by the time the point runs.
+#[cfg(test)]
+pub(crate) mod hooks {
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Point {
+        /// The operator's refresh has decided; the clear is next.
+        RefreshBeforeClear,
+        /// The judgement has found the file deleted; the clear is next.
+        DeleteBranchBeforeClear,
+        /// A clear has taken the marker; the file's removal, where there is one, is next.
+        BeforeRemoval,
+        /// A clear is past its removal; the flags are next.
+        BeforeFlags,
+        /// A mark has written its marker; installing it is next.
+        BeforeInstall,
+    }
+
+    type Run = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static ARMED: RefCell<Vec<(Point, Run)>> = const { RefCell::new(Vec::new()) };
+        static FAIL_SYNC: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Takes back, when dropped, whatever this thread armed and did not reach.
+    pub(crate) struct Armed;
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            drop(ARMED.take());
+            FAIL_SYNC.set(false);
+        }
+    }
+
+    pub(crate) fn arm(point: Point, run: impl FnOnce() + 'static) -> Armed {
+        ARMED.with_borrow_mut(|armed| armed.push((point, Box::new(run))));
+        Armed
+    }
+
+    pub(crate) fn at(point: Point) {
+        let run = ARMED.with_borrow_mut(|armed| {
+            armed.iter().position(|(held, _)| *held == point).map(|i| armed.remove(i).1)
+        });
+        if let Some(run) = run {
+            run();
+        }
+    }
+
+    /// The next `write_atomic` on this thread renames its file into place and then fails
+    /// as though the directory sync had.
+    pub(crate) fn fail_next_directory_sync() -> Armed {
+        FAIL_SYNC.set(true);
+        Armed
+    }
+
+    pub(crate) fn take_sync_failure() -> bool {
+        FAIL_SYNC.replace(false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2056,6 +2153,7 @@ mod tests {
     }
 
     fn tick<'a>(
+        catchup: &CatchUp,
         reached: &'a [Reached],
         mine: &'a VersionVector,
         live: Option<&'a BTreeSet<NodeId>>,
@@ -2070,6 +2168,7 @@ mod tests {
             live,
             expected_members: None,
             now,
+            since: catchup.marks_seen(),
         }
     }
 
@@ -2169,11 +2268,11 @@ mod tests {
         let peer = reached(1, vector(&[(1, 100)]), Some(vector(&[(1, 100)])), block(None));
         let behind = vector(&[(1, 50)]);
         let one = [peer.clone()];
-        assert_eq!(f.catchup.evaluate(&tick(&one, &behind, None, now)), Decision::Kept);
+        assert_eq!(f.catchup.evaluate(&tick(&f.catchup, &one, &behind, None, now)), Decision::Kept);
         assert!(f.catchup.is_set(), "behind a counting peer");
         let caught_up = vector(&[(1, 100)]);
         assert_eq!(
-            f.catchup.evaluate(&tick(&one, &caught_up, None, now)),
+            f.catchup.evaluate(&tick(&f.catchup, &one, &caught_up, None, now)),
             Decision::Cleared("dominance")
         );
         assert!(!f.catchup.is_set());
@@ -2186,7 +2285,7 @@ mod tests {
         let now = Instant::now();
         let mine = vector(&[(1, 100)]);
         let one = [reached(1, vector(&[(1, 100)]), None, block(None))];
-        let mut t = tick(&one, &mine, None, now);
+        let mut t = tick(&f.catchup, &one, &mine, None, now);
         t.snapshot_pending = true;
         assert_eq!(f.catchup.evaluate(&t), Decision::Kept);
         t.snapshot_pending = false;
@@ -2201,10 +2300,10 @@ mod tests {
         // Catching up itself: its vector is not a statement of what the cluster holds.
         let gated =
             [reached(1, vector(&[(1, 100)]), None, block(Some(CatchUpReason::SeededEmpty)))];
-        assert_eq!(f.catchup.evaluate(&tick(&gated, &mine, None, now)), Decision::Kept);
+        assert_eq!(f.catchup.evaluate(&tick(&f.catchup, &gated, &mine, None, now)), Decision::Kept);
         // A peer that holds less of its own origin than this member holds of it.
         let lost = [reached(1, vector(&[(1, 10)]), None, block(None))];
-        assert_eq!(f.catchup.evaluate(&tick(&lost, &mine, None, now)), Decision::Kept);
+        assert_eq!(f.catchup.evaluate(&tick(&f.catchup, &lost, &mine, None, now)), Decision::Kept);
     }
 
     /// A peer that lost its old epoch's tail and has written under a new one since (a volume
@@ -2232,11 +2331,11 @@ mod tests {
         // old one only to 10. Its highest position, 200, is not less than this member's.
         let mine = of(&[at(1, 100), at(2, 200)]);
         let lost = [reached(1, of(&[at(1, 10), at(2, 200)]), None, block(None))];
-        assert_eq!(f.catchup.evaluate(&tick(&lost, &mine, None, now)), Decision::Kept);
+        assert_eq!(f.catchup.evaluate(&tick(&f.catchup, &lost, &mine, None, now)), Decision::Kept);
         // The same peer holding the old epoch's tail counts, and clears by dominance.
         let whole = [reached(1, of(&[at(1, 100), at(2, 200)]), None, block(None))];
         assert_eq!(
-            f.catchup.evaluate(&tick(&whole, &mine, None, now)),
+            f.catchup.evaluate(&tick(&f.catchup, &whole, &mine, None, now)),
             Decision::Cleared("dominance")
         );
     }
@@ -2268,7 +2367,7 @@ mod tests {
         let witnessed = of(&[at(1, 100), at(2, 200)]);
         let caught_up = [reached(1, servable, Some(witnessed), block(None))];
         assert_eq!(
-            f.catchup.evaluate(&tick(&caught_up, &mine, None, now)),
+            f.catchup.evaluate(&tick(&f.catchup, &caught_up, &mine, None, now)),
             Decision::Cleared("dominance")
         );
     }
@@ -2279,7 +2378,7 @@ mod tests {
         let mine = vector(&[(1, 100)]);
         let old = [reached(1, vector(&[(1, 100)]), None, None)];
         assert_eq!(
-            f.catchup.evaluate(&tick(&old, &mine, None, Instant::now())),
+            f.catchup.evaluate(&tick(&f.catchup, &old, &mine, None, Instant::now())),
             Decision::Cleared("dominance")
         );
     }
@@ -2299,7 +2398,10 @@ mod tests {
             reached(2, vector(&[(2, 5)]), Some(vector(&[(2, 5), (9, 5)])), seeded.clone()),
         ];
         // Mutual coverage needs each side to hold the other's: ours does not yet.
-        assert_eq!(f.catchup.evaluate(&tick(&both, &mine, Some(&live), now)), Decision::Kept);
+        assert_eq!(
+            f.catchup.evaluate(&tick(&f.catchup, &both, &mine, Some(&live), now)),
+            Decision::Kept
+        );
         // Once they have converged on each other's registrations, each holds all three.
         let converged = vector(&[(1, 5), (2, 5), (9, 5)]);
         let both = [
@@ -2307,7 +2409,7 @@ mod tests {
             reached(2, vector(&[(2, 5)]), Some(converged.clone()), seeded.clone()),
         ];
         assert_eq!(
-            f.catchup.evaluate(&tick(&both, &converged, Some(&live), now)),
+            f.catchup.evaluate(&tick(&f.catchup, &both, &converged, Some(&live), now)),
             Decision::Cleared("mutual")
         );
     }
@@ -2322,7 +2424,7 @@ mod tests {
         let live: BTreeSet<NodeId> = [node(1), node(2)].into();
         let only_one = [reached(1, vector(&[(1, 5)]), Some(vector(&[(1, 5), (9, 5)])), seeded)];
         assert_eq!(
-            f.catchup.evaluate(&tick(&only_one, &converged, Some(&live), now)),
+            f.catchup.evaluate(&tick(&f.catchup, &only_one, &converged, Some(&live), now)),
             Decision::Kept
         );
         assert!(f.catchup.marker().unwrap().seen.contains(&node(2)), "seen, and required");
@@ -2342,7 +2444,10 @@ mod tests {
             Some(vector(&[(1, 5), (7, 3), (9, 5)])),
             seeded,
         )];
-        assert_eq!(f.catchup.evaluate(&tick(&only, &mine, Some(&live), now)), Decision::Kept);
+        assert_eq!(
+            f.catchup.evaluate(&tick(&f.catchup, &only, &mine, Some(&live), now)),
+            Decision::Kept
+        );
     }
 
     #[test]
@@ -2353,7 +2458,10 @@ mod tests {
         let live: BTreeSet<NodeId> = [node(1)].into();
         let mine = vector(&[(1, 5), (9, 5)]);
         let only = [reached(1, vector(&[(1, 5)]), Some(vector(&[(1, 5), (9, 5)])), seeded)];
-        assert_eq!(f.catchup.evaluate(&tick(&only, &mine, Some(&live), now)), Decision::Kept);
+        assert_eq!(
+            f.catchup.evaluate(&tick(&f.catchup, &only, &mine, Some(&live), now)),
+            Decision::Kept
+        );
     }
 
     #[test]
@@ -2372,7 +2480,10 @@ mod tests {
             ),
             reached(2, vector(&[(2, 5)]), Some(mine.clone()), block(Some(CatchUpReason::Restored))),
         ];
-        assert_eq!(f.catchup.evaluate(&tick(&both, &mine, Some(&live), now)), Decision::Kept);
+        assert_eq!(
+            f.catchup.evaluate(&tick(&f.catchup, &both, &mine, Some(&live), now)),
+            Decision::Kept
+        );
     }
 
     #[test]
@@ -2385,12 +2496,12 @@ mod tests {
         // Unset: two members clear against each other, as documented.
         let f = marked(CatchUpReason::SeededEmpty);
         assert_eq!(
-            f.catchup.evaluate(&tick(&only, &mine, Some(&live), now)),
+            f.catchup.evaluate(&tick(&f.catchup, &only, &mine, Some(&live), now)),
             Decision::Cleared("mutual")
         );
         // Set to three: reached plus this member is two.
         let g = marked(CatchUpReason::SeededEmpty);
-        let mut t = tick(&only, &mine, Some(&live), now);
+        let mut t = tick(&g.catchup, &only, &mine, Some(&live), now);
         t.expected_members = Some(3);
         assert_eq!(g.catchup.evaluate(&t), Decision::Kept);
         t.expected_members = Some(2);
@@ -2415,7 +2526,7 @@ mod tests {
         // A counting peer that is ahead: not cleared, and the bound restarts.
         let behind = vector(&[(1, 1)]);
         let ahead = [reached(1, vector(&[(1, 100)]), None, block(None))];
-        assert_eq!(catchup.evaluate(&tick(&ahead, &behind, None, later)), Decision::Kept);
+        assert_eq!(catchup.evaluate(&tick(&catchup, &ahead, &behind, None, later)), Decision::Kept);
         // Judged at the tick's own instant: a wall-clock read here would flake on a
         // host loaded enough to take the bound between the two lines.
         assert!(catchup.gated(later), "gated again");
@@ -2438,7 +2549,10 @@ mod tests {
         }
         let live: BTreeSet<NodeId> = [node(1)].into();
         let peer = [reached(1, big.clone(), Some(big.clone()), seeded)];
-        assert_eq!(f.catchup.evaluate(&tick(&peer, &big, Some(&live), now)), Decision::Kept);
+        assert_eq!(
+            f.catchup.evaluate(&tick(&f.catchup, &peer, &big, Some(&live), now)),
+            Decision::Kept
+        );
         let marker = f.catchup.marker().unwrap();
         assert!(marker.overflowed && marker.seen.len() <= MAX_SEEN);
         // Read back from the file it is still capped and still overflowed.
@@ -2452,11 +2566,11 @@ mod tests {
         let now = Instant::now();
         let mine = vector(&[(9, 5)]);
         let peer = [reached(1, vector(&[(1, 5)]), None, block(None))];
-        f.catchup.evaluate(&tick(&peer, &mine, None, now));
+        f.catchup.evaluate(&tick(&f.catchup, &peer, &mine, None, now));
         let path = f._dir.path().join(FILE);
         let first = std::fs::metadata(&path).unwrap().modified().unwrap();
         std::thread::sleep(Duration::from_millis(30));
-        f.catchup.evaluate(&tick(&peer, &mine, None, now));
+        f.catchup.evaluate(&tick(&f.catchup, &peer, &mine, None, now));
         assert_eq!(
             std::fs::metadata(&path).unwrap().modified().unwrap(),
             first,
@@ -2481,11 +2595,11 @@ mod tests {
         // Covers the first peer and not the second.
         let f = marked(CatchUpReason::Restored);
         let mine = vector(&[(1, 100)]);
-        assert_eq!(f.catchup.evaluate(&tick(&both, &mine, None, now)), Decision::Kept);
+        assert_eq!(f.catchup.evaluate(&tick(&f.catchup, &both, &mine, None, now)), Decision::Kept);
         let g = marked(CatchUpReason::Restored);
         let mine = vector(&[(1, 100), (2, 100)]);
         assert_eq!(
-            g.catchup.evaluate(&tick(&both, &mine, None, now)),
+            g.catchup.evaluate(&tick(&g.catchup, &both, &mine, None, now)),
             Decision::Cleared("dominance")
         );
     }
@@ -2506,7 +2620,7 @@ mod tests {
             marker.overflowed = overflowed;
             write_atomic(&dir.path().join(FILE), &marker.render()).unwrap();
             let catchup = CatchUp::open(dir.path(), Duration::from_secs(120));
-            let decision = catchup.evaluate(&tick(&only, &mine, Some(&live), now));
+            let decision = catchup.evaluate(&tick(&catchup, &only, &mine, Some(&live), now));
             let expected = if overflowed { Decision::Kept } else { Decision::Cleared("mutual") };
             assert_eq!(decision, expected, "overflowed: {overflowed}");
         }
@@ -2523,10 +2637,13 @@ mod tests {
         let down: BTreeSet<NodeId> = BTreeSet::new();
         let up: BTreeSet<NodeId> = [node(1)].into();
         let f = marked(CatchUpReason::SeededEmpty);
-        assert_eq!(f.catchup.evaluate(&tick(&only, &mine, Some(&down), now)), Decision::Kept);
+        assert_eq!(
+            f.catchup.evaluate(&tick(&f.catchup, &only, &mine, Some(&down), now)),
+            Decision::Kept
+        );
         let g = marked(CatchUpReason::SeededEmpty);
         assert_eq!(
-            g.catchup.evaluate(&tick(&only, &mine, Some(&up), now)),
+            g.catchup.evaluate(&tick(&g.catchup, &only, &mine, Some(&up), now)),
             Decision::Cleared("mutual")
         );
     }
@@ -2543,11 +2660,14 @@ mod tests {
         // what this member holds.
         let lacking = [reached(1, vector(&[(1, 5)]), Some(vector(&[(1, 5)])), seeded.clone())];
         let f = marked(CatchUpReason::SeededEmpty);
-        assert_eq!(f.catchup.evaluate(&tick(&lacking, &mine, Some(&live), now)), Decision::Kept);
+        assert_eq!(
+            f.catchup.evaluate(&tick(&f.catchup, &lacking, &mine, Some(&live), now)),
+            Decision::Kept
+        );
         let covering = [reached(1, vector(&[(1, 5)]), Some(vector(&[(1, 5), (9, 5)])), seeded)];
         let g = marked(CatchUpReason::SeededEmpty);
         assert_eq!(
-            g.catchup.evaluate(&tick(&covering, &mine, Some(&live), now)),
+            g.catchup.evaluate(&tick(&g.catchup, &covering, &mine, Some(&live), now)),
             Decision::Cleared("mutual")
         );
     }
@@ -2588,7 +2708,10 @@ mod tests {
         };
         let mine = vector(&[(9, 5)]);
         let both = [populated, fresh(&[(2, 5), (9, 5)])];
-        assert_eq!(f.catchup.evaluate(&tick(&both, &mine, Some(&live), start)), Decision::Kept);
+        assert_eq!(
+            f.catchup.evaluate(&tick(&f.catchup, &both, &mine, Some(&live), start)),
+            Decision::Kept
+        );
 
         // A second later only the fresh peer is reached, and it and this member hold
         // each other's writes. Peer 1's writes are still missing from this member.
@@ -2596,7 +2719,7 @@ mod tests {
         let only_fresh = [fresh(&[(2, 5), (9, 5)])];
         let later = start + Duration::from_secs(1);
         assert_eq!(
-            f.catchup.evaluate(&tick(&only_fresh, &converged, Some(&live), later)),
+            f.catchup.evaluate(&tick(&f.catchup, &only_fresh, &converged, Some(&live), later)),
             Decision::Kept,
             "a peer reached in the window and not this tick still counts"
         );
@@ -2613,18 +2736,21 @@ mod tests {
         let empty = reached(2, vector(&[]), None, block(None));
         let mine = vector(&[(9, 5)]);
         let both = [ahead, empty.clone()];
-        assert_eq!(f.catchup.evaluate(&tick(&both, &mine, None, start)), Decision::Kept);
+        assert_eq!(
+            f.catchup.evaluate(&tick(&f.catchup, &both, &mine, None, start)),
+            Decision::Kept
+        );
         let only_empty = [empty];
         let later = start + Duration::from_secs(1);
         assert_eq!(
-            f.catchup.evaluate(&tick(&only_empty, &mine, None, later)),
+            f.catchup.evaluate(&tick(&f.catchup, &only_empty, &mine, None, later)),
             Decision::Kept,
             "the ahead peer, reached in the window, is still ahead"
         );
         // Out of the window, it no longer stands in the way: the wait is 120 s.
         let much_later = start + Duration::from_secs(400);
         assert_eq!(
-            f.catchup.evaluate(&tick(&only_empty, &mine, None, much_later)),
+            f.catchup.evaluate(&tick(&f.catchup, &only_empty, &mine, None, much_later)),
             Decision::Cleared("dominance")
         );
     }
@@ -2638,7 +2764,7 @@ mod tests {
         let mine = vector(&[(1, 5), (9, 5)]);
         let only = [reached(1, vector(&[(1, 5)]), Some(mine.clone()), seeded)];
         let f = marked(CatchUpReason::SeededEmpty);
-        let mut t = tick(&only, &mine, Some(&live), now);
+        let mut t = tick(&f.catchup, &only, &mine, Some(&live), now);
         t.snapshot_pending = true;
         assert_eq!(f.catchup.evaluate(&t), Decision::Kept);
         t.snapshot_pending = false;
@@ -2655,7 +2781,10 @@ mod tests {
         let mine = vector(&[(9, 5)]);
         let live = BTreeSet::new();
         let itself = [reached(9, mine.clone(), Some(mine.clone()), seeded)];
-        assert_eq!(f.catchup.evaluate(&tick(&itself, &mine, Some(&live), now)), Decision::Kept);
+        assert_eq!(
+            f.catchup.evaluate(&tick(&f.catchup, &itself, &mine, Some(&live), now)),
+            Decision::Kept
+        );
         assert!(f.catchup.is_set());
         // And it does not count towards `expected_members`, or restart the wait.
         assert!(f.catchup.reached_within(now).is_empty());
@@ -2673,7 +2802,7 @@ mod tests {
         // A tick that names a member this marker has not seen: the seen set grows.
         let seeded = block(Some(CatchUpReason::SeededEmpty));
         let one = [reached(1, vector(&[(1, 5)]), None, seeded)];
-        f.catchup.evaluate(&tick(&one, &mine, None, now));
+        f.catchup.evaluate(&tick(&f.catchup, &one, &mine, None, now));
         assert!(!path.exists(), "the file the operator removed was recreated");
         assert!(!f.catchup.is_set());
     }
@@ -2695,13 +2824,13 @@ mod tests {
         let both = [ordinary, fresh.clone()];
         // The first tick only records the two (a snapshot is under way, which holds
         // both clears); the second reaches only the fresh one.
-        let mut first = tick(&both, &mine, Some(&live), start);
+        let mut first = tick(&f.catchup, &both, &mine, Some(&live), start);
         first.snapshot_pending = true;
         assert_eq!(f.catchup.evaluate(&first), Decision::Kept);
         let later = start + Duration::from_secs(1);
         let only = [fresh];
         assert_eq!(
-            f.catchup.evaluate(&tick(&only, &mine, Some(&live), later)),
+            f.catchup.evaluate(&tick(&f.catchup, &only, &mine, Some(&live), later)),
             Decision::Kept,
             "peer 1, reached in the window, is not seeded_empty"
         );
@@ -2722,11 +2851,14 @@ mod tests {
             reached(1, vector(&[(1, 7)]), Some(vector(&[(1, 7), (2, 5), (9, 5)])), seeded.clone());
         let fresh = reached(2, vector(&[(2, 5)]), Some(vector(&[(2, 5), (9, 5)])), seeded);
         let both = [ahead, fresh.clone()];
-        assert_eq!(f.catchup.evaluate(&tick(&both, &mine, Some(&live), start)), Decision::Kept);
+        assert_eq!(
+            f.catchup.evaluate(&tick(&f.catchup, &both, &mine, Some(&live), start)),
+            Decision::Kept
+        );
         let later = start + Duration::from_secs(1);
         let only = [fresh];
         assert_eq!(
-            f.catchup.evaluate(&tick(&only, &mine, Some(&live), later)),
+            f.catchup.evaluate(&tick(&f.catchup, &only, &mine, Some(&live), later)),
             Decision::Kept,
             "peer 1's write is missing from this member"
         );
@@ -2744,11 +2876,11 @@ mod tests {
         let f = marked(CatchUpReason::Restored);
         f.catchup.arm_replay(kimmy_core::Hlc::new(50, 0), None).unwrap();
         assert!(f.catchup.replay_armed());
-        assert_eq!(f.catchup.evaluate(&tick(&one, &mine, None, now)), Decision::Kept);
+        assert_eq!(f.catchup.evaluate(&tick(&f.catchup, &one, &mine, None, now)), Decision::Kept);
         assert!(f.catchup.is_set());
         f.catchup.replay_finished(node(1));
         assert_eq!(
-            f.catchup.evaluate(&tick(&one, &mine, None, now)),
+            f.catchup.evaluate(&tick(&f.catchup, &one, &mine, None, now)),
             Decision::Cleared("dominance")
         );
 
@@ -2762,10 +2894,10 @@ mod tests {
         let g = marked(CatchUpReason::Restored);
         g.catchup.arm_replay(kimmy_core::Hlc::new(50, 0), None).unwrap();
         g.catchup.replay_finished(node(1));
-        assert_eq!(g.catchup.evaluate(&tick(&two, &mine, None, now)), Decision::Kept);
+        assert_eq!(g.catchup.evaluate(&tick(&g.catchup, &two, &mine, None, now)), Decision::Kept);
         g.catchup.replay_finished(node(2));
         assert_eq!(
-            g.catchup.evaluate(&tick(&two, &mine, None, now)),
+            g.catchup.evaluate(&tick(&g.catchup, &two, &mine, None, now)),
             Decision::Cleared("dominance")
         );
 
@@ -2776,10 +2908,13 @@ mod tests {
         let both = [reached(1, vector(&[(1, 5)]), Some(mine.clone()), seeded)];
         let h = marked(CatchUpReason::SeededEmpty);
         h.catchup.arm_replay(kimmy_core::Hlc::new(50, 0), None).unwrap();
-        assert_eq!(h.catchup.evaluate(&tick(&both, &mine, Some(&live), now)), Decision::Kept);
+        assert_eq!(
+            h.catchup.evaluate(&tick(&h.catchup, &both, &mine, Some(&live), now)),
+            Decision::Kept
+        );
         h.catchup.replay_finished(node(1));
         assert_eq!(
-            h.catchup.evaluate(&tick(&both, &mine, Some(&live), now)),
+            h.catchup.evaluate(&tick(&h.catchup, &both, &mine, Some(&live), now)),
             Decision::Cleared("mutual")
         );
     }
@@ -3013,13 +3148,13 @@ mod tests {
         f.catchup.arm_replay(kimmy_core::Hlc::new(50, 0), None).unwrap();
         f.catchup.replay_finished(node(1));
         assert_eq!(
-            f.catchup.evaluate(&tick(&one, &mine, Some(&live), now)),
+            f.catchup.evaluate(&tick(&f.catchup, &one, &mine, Some(&live), now)),
             Decision::Kept,
             "member 2 is live and has not answered"
         );
         f.catchup.replay_finished(node(2));
         assert_eq!(
-            f.catchup.evaluate(&tick(&one, &mine, Some(&live), now)),
+            f.catchup.evaluate(&tick(&f.catchup, &one, &mine, Some(&live), now)),
             Decision::Cleared("dominance"),
             "this member is not one it waits on"
         );
@@ -3068,10 +3203,10 @@ mod tests {
         let mine = vector(&[(1, 100)]);
         f.catchup.arm_replay(kimmy_core::Hlc::new(50, 0), None).unwrap();
         f.catchup.replay_beyond_horizon(node(1), t0);
-        assert_eq!(f.catchup.evaluate(&tick(&one, &mine, None, t0)), Decision::Kept);
+        assert_eq!(f.catchup.evaluate(&tick(&f.catchup, &one, &mine, None, t0)), Decision::Kept);
         f.catchup.replay_beyond_horizon(node(1), t0 + wait);
         assert_eq!(
-            f.catchup.evaluate(&tick(&one, &mine, None, t0 + wait)),
+            f.catchup.evaluate(&tick(&f.catchup, &one, &mine, None, t0 + wait)),
             Decision::Cleared("dominance")
         );
     }
@@ -3185,13 +3320,13 @@ mod tests {
             let fresh = reached(2, vector(&[(9, 5)]), Some(vector(&[(9, 5)])), seeded);
             let both = [elsewhere, fresh.clone()];
             // The first tick only records them (a snapshot is under way).
-            let mut first = tick(&both, &mine, Some(&live), start);
+            let mut first = tick(&f.catchup, &both, &mine, Some(&live), start);
             first.snapshot_pending = true;
             assert_eq!(f.catchup.evaluate(&first), Decision::Kept);
             let later = start + Duration::from_secs(1);
             let only = [fresh];
             assert_eq!(
-                f.catchup.evaluate(&tick(&only, &mine, Some(&live), later)),
+                f.catchup.evaluate(&tick(&f.catchup, &only, &mine, Some(&live), later)),
                 Decision::Kept,
                 "peer 1 is catching up for {other:?}, and was reached in the window"
             );
@@ -3250,7 +3385,7 @@ mod tests {
         }
         catchup.refresh();
         let ids = live.node_ids();
-        let mut t = tick(reached, mine, Some(&ids), now);
+        let mut t = tick(catchup, reached, mine, Some(&ids), now);
         t.expected_members = expected_members;
         catchup.evaluate(&t)
     }
@@ -3274,7 +3409,7 @@ mod tests {
             catchup.replay_settle();
         }
         catchup.refresh();
-        let mut t = tick(reached, mine, None, now);
+        let mut t = tick(catchup, reached, mine, None, now);
         t.expected_members = expected_members;
         catchup.evaluate(&t)
     }
@@ -4821,5 +4956,514 @@ mod tests {
 
         let third = another_run(f._dir.path(), 50, t0 + secs(3));
         assert!(third.awaited_members().contains(&node(2)), "read again after a second restart");
+    }
+
+    // -----------------------------------------------------------------------
+    // A mark and a clear: orders forced at the test points
+    // -----------------------------------------------------------------------
+
+    /// How long a row waits for the other side before it fails.
+    const OTHER_SIDE: Duration = Duration::from_secs(30);
+
+    /// The other side of a forced order, started from a test point.
+    struct Other<T> {
+        started: std::rc::Rc<std::cell::RefCell<Option<Started<T>>>>,
+        _armed: hooks::Armed,
+    }
+
+    struct Started<T> {
+        ran_inside: bool,
+        ended: std::sync::mpsc::Receiver<()>,
+        thread: std::thread::JoinHandle<T>,
+    }
+
+    /// Run `side` on another thread when this thread reaches `point`. Where the point holds no
+    /// state lock, `side` runs to its end before the point returns. Where it holds it, `side`
+    /// is started and waits for the lock, and [`Other::finish`] waits for it.
+    fn at_point<T: Send + 'static>(
+        catchup: &Arc<CatchUp>,
+        point: hooks::Point,
+        side: impl FnOnce(&CatchUp) -> T + Send + 'static,
+    ) -> Other<T> {
+        let started = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let (slot, theirs) = (std::rc::Rc::clone(&started), Arc::clone(catchup));
+        let armed = hooks::arm(point, move || {
+            // The guard `try_lock` gives is dropped here, before the other side starts.
+            let free = theirs.state.try_lock().is_some();
+            let (end, ended) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let out = side(&theirs);
+                let _ = end.send(());
+                out
+            });
+            if free {
+                ended
+                    .recv_timeout(OTHER_SIDE)
+                    .expect("the other side ran to its end in the window");
+            }
+            *slot.borrow_mut() = Some(Started { ran_inside: free, ended, thread });
+        });
+        Other { started, _armed: armed }
+    }
+
+    impl<T> Other<T> {
+        fn finish(self) -> T {
+            let started =
+                self.started.borrow_mut().take().expect("premise: the test point was reached");
+            if !started.ran_inside {
+                started.ended.recv_timeout(OTHER_SIDE).expect("the other side ran to its end");
+            }
+            started.thread.join().expect("the other side did not panic")
+        }
+    }
+
+    /// Where a row ends: every fact at once, so that a failing row names them all.
+    #[derive(Debug, PartialEq, Eq)]
+    struct End {
+        set: bool,
+        gated: bool,
+        owner_work_held: bool,
+        memory: Option<CatchUpReason>,
+        file: Option<CatchUpReason>,
+    }
+
+    fn file_reason(f: &Fixture) -> Option<CatchUpReason> {
+        std::fs::read_to_string(f._dir.path().join(FILE))
+            .ok()
+            .map(|text| Marker::parse(&text).reason)
+    }
+
+    fn end(f: &Fixture, at: Instant) -> End {
+        End {
+            set: f.catchup.is_set(),
+            gated: f.catchup.gated(at),
+            owner_work_held: f.catchup.holds_owner_work(),
+            memory: f.catchup.marker().map(|marker| marker.reason),
+            file: file_reason(f),
+        }
+    }
+
+    fn marked_as(reason: CatchUpReason) -> End {
+        End {
+            set: true,
+            gated: true,
+            owner_work_held: true,
+            memory: Some(reason),
+            file: Some(reason),
+        }
+    }
+
+    const CLEARED: End =
+        End { set: false, gated: false, owner_work_held: false, memory: None, file: None };
+
+    fn delete_the_file(f: &Fixture) {
+        std::fs::remove_file(f._dir.path().join(FILE)).unwrap();
+    }
+
+    /// The mark a replay page makes: `restored`, proven by what it showed lost, up to
+    /// `lost_max`.
+    fn prove(catchup: &CatchUp, lost_max: u64) -> std::io::Result<()> {
+        catchup.mark_proven(
+            CatchUpReason::Restored,
+            node(2),
+            kimmy_core::Hlc::new(lost_max, 0),
+            Instant::now(),
+        )
+    }
+
+    /// A tick that reaches peer 3, which this member covers ([`covers_it`]): dominance holds,
+    /// and the peer is new to the marker, so the judgement rewrites the file first.
+    fn covered_peer() -> [Reached; 1] {
+        [reached(3, vector(&[(3, 100)]), None, block(None))]
+    }
+
+    fn covers_it() -> VersionVector {
+        vector(&[(3, 100)])
+    }
+
+    /// A tick that reaches peer 3 ahead of a member holding nothing: no rule holds.
+    fn peer_ahead() -> [Reached; 1] {
+        [reached(3, vector(&[(3, 900)]), None, block(None))]
+    }
+
+    /// A judgement of a tick whose first contact came after `since` was read.
+    fn judge_since(
+        catchup: &CatchUp,
+        since: MarksSeen,
+        reached: &[Reached],
+        mine: &VersionVector,
+    ) -> Decision {
+        catchup.evaluate(&Tick {
+            me: node(9),
+            reached,
+            mine_witnessed: mine,
+            mine_servable: mine,
+            snapshot_pending: false,
+            live: None,
+            expected_members: None,
+            now: Instant::now(),
+            since,
+        })
+    }
+
+    #[test]
+    fn a_mark_made_as_the_operators_refresh_is_about_to_clear_is_not_lost() {
+        let f = marked(CatchUpReason::Restored);
+        delete_the_file(&f);
+        let other = at_point(&f.catchup, hooks::Point::RefreshBeforeClear, |catchup| {
+            prove(catchup, 5).unwrap();
+        });
+        f.catchup.refresh();
+        other.finish();
+        assert_eq!(end(&f, Instant::now()), marked_as(CatchUpReason::Restored));
+    }
+
+    #[test]
+    fn a_mark_made_as_a_judgement_that_found_the_file_deleted_is_about_to_clear_is_not_lost() {
+        let f = marked(CatchUpReason::Restored);
+        delete_the_file(&f);
+        let since = f.catchup.marks_seen();
+        let other = at_point(&f.catchup, hooks::Point::DeleteBranchBeforeClear, |catchup| {
+            prove(catchup, 5).unwrap();
+        });
+        let decision = judge_since(&f.catchup, since, &peer_ahead(), &VersionVector::new());
+        other.finish();
+        assert_eq!(decision, Decision::Cleared("operator"), "premise: the delete branch");
+        assert_eq!(end(&f, Instant::now()), marked_as(CatchUpReason::Restored));
+    }
+
+    #[test]
+    fn a_mark_made_inside_a_rules_clear_before_the_removal_is_not_lost() {
+        let f = marked(CatchUpReason::Restored);
+        let mut changes = f.catchup.subscribe();
+        changes.mark_unchanged();
+        let other = at_point(&f.catchup, hooks::Point::BeforeRemoval, |catchup| {
+            prove(catchup, 5).unwrap();
+        });
+        f.catchup.clear("a rule");
+        other.finish();
+        assert_eq!(end(&f, Instant::now()), marked_as(CatchUpReason::Restored));
+        // A clear sends no notice, so the one seen here is the mark's.
+        assert!(changes.has_changed().unwrap(), "what waits on the gate is woken");
+    }
+
+    #[test]
+    fn a_mark_made_inside_the_operators_clear_is_not_lost() {
+        let f = marked(CatchUpReason::Restored);
+        delete_the_file(&f);
+        let other = at_point(&f.catchup, hooks::Point::BeforeRemoval, |catchup| {
+            prove(catchup, 5).unwrap();
+        });
+        f.catchup.refresh();
+        other.finish();
+        assert_eq!(end(&f, Instant::now()), marked_as(CatchUpReason::Restored));
+    }
+
+    #[test]
+    fn a_mark_made_inside_a_clear_between_the_removal_and_the_flags_is_not_lost() {
+        let f = marked(CatchUpReason::Restored);
+        let other = at_point(&f.catchup, hooks::Point::BeforeFlags, |catchup| {
+            prove(catchup, 5).unwrap();
+        });
+        f.catchup.clear("a rule");
+        other.finish();
+        assert_eq!(end(&f, Instant::now()), marked_as(CatchUpReason::Restored));
+    }
+
+    #[test]
+    fn a_judgement_due_while_a_mark_is_being_installed_keeps_the_marker() {
+        // A weaker marker held: with none, a judgement at the point finds nothing to rewrite.
+        let f = marked(CatchUpReason::Snapshot);
+        assert!(
+            !f.catchup.marker().unwrap().seen.contains(&node(3)),
+            "premise: the judgement grows the seen set, and so rewrites the file"
+        );
+        let since = f.catchup.marks_seen();
+        let other = at_point(&f.catchup, hooks::Point::BeforeInstall, move |catchup| {
+            judge_since(catchup, since, &covered_peer(), &covers_it())
+        });
+        prove(&f.catchup, 5).unwrap();
+        let decision = other.finish();
+        assert_eq!(
+            (decision, end(&f, Instant::now())),
+            (Decision::Kept, marked_as(CatchUpReason::Restored))
+        );
+    }
+
+    #[test]
+    fn a_rule_judged_on_what_was_read_before_a_stronger_mark_does_not_clear_it() {
+        let f = marked(CatchUpReason::Snapshot);
+        let since = f.catchup.marks_seen();
+        prove(&f.catchup, 5).unwrap();
+        let decision = judge_since(&f.catchup, since, &covered_peer(), &covers_it());
+        assert_eq!(
+            (decision, end(&f, Instant::now())),
+            (Decision::Kept, marked_as(CatchUpReason::Restored))
+        );
+    }
+
+    #[test]
+    fn a_rule_judged_on_what_was_read_after_a_mark_clears_it() {
+        let f = marked(CatchUpReason::Snapshot);
+        prove(&f.catchup, 5).unwrap();
+        let since = f.catchup.marks_seen();
+        let decision = judge_since(&f.catchup, since, &covered_peer(), &covers_it());
+        assert_eq!((decision, end(&f, Instant::now())), (Decision::Cleared("dominance"), CLEARED));
+    }
+
+    #[test]
+    fn a_rule_judged_on_what_was_read_before_a_fresh_proof_of_a_held_marker_does_not_clear_it() {
+        let f = marked(CatchUpReason::Restored);
+        let since = f.catchup.marks_seen();
+        prove(&f.catchup, 5).unwrap();
+        let decision = judge_since(&f.catchup, since, &covered_peer(), &covers_it());
+        assert_eq!(
+            (decision, end(&f, Instant::now())),
+            (Decision::Kept, marked_as(CatchUpReason::Restored))
+        );
+    }
+
+    #[test]
+    fn two_marks_at_once_leave_memory_and_file_with_one_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let catchup = CatchUp::open(dir.path(), Duration::from_secs(120));
+        let f = Fixture { _dir: dir, catchup };
+        let other = at_point(&f.catchup, hooks::Point::BeforeInstall, |catchup| {
+            prove(catchup, 5).unwrap();
+        });
+        f.catchup.mark(CatchUpReason::Snapshot).unwrap();
+        other.finish();
+        assert_eq!(end(&f, Instant::now()), marked_as(CatchUpReason::Restored));
+    }
+
+    #[test]
+    fn a_repeated_proof_does_not_hold_a_rule_off() {
+        let f = marked(CatchUpReason::Restored);
+        prove(&f.catchup, 5).unwrap();
+        let since = f.catchup.marks_seen();
+        prove(&f.catchup, 5).unwrap();
+        let decision = judge_since(&f.catchup, since, &covered_peer(), &covers_it());
+        assert_eq!((decision, end(&f, Instant::now())), (Decision::Cleared("dominance"), CLEARED));
+    }
+
+    /// [`judge`], for a tick whose first contact came after `since` was read.
+    fn judge_from(
+        catchup: &CatchUp,
+        since: MarksSeen,
+        live: &Members,
+        reached: &[Reached],
+        mine: &VersionVector,
+        now: Instant,
+    ) -> Decision {
+        catchup.replay_note_members(&ReplayTick {
+            me: node(9),
+            members: Some(live),
+            reached,
+            expected_members: None,
+            now,
+        });
+        catchup.replay_settle();
+        catchup.refresh();
+        let ids = live.node_ids();
+        let mut t = tick(catchup, reached, mine, Some(&ids), now);
+        t.since = since;
+        catchup.evaluate(&t)
+    }
+
+    /// A member inside C's owed hold, then a fresh proof, then the judgement past the hold, of
+    /// a tick that read the marks before the proof (`before`) or after it.
+    fn judged_past_the_hold_around_a_proof(before: bool) -> (Decision, Option<UnknownCause>, bool) {
+        let (f, t0) = restored_armed();
+        let live = members_of(&[1, 2]);
+        let b = [peer_b()];
+        assert_eq!(
+            judge(&f.catchup, &live, &b, &covering(), t0 + secs(5)),
+            Decision::Kept,
+            "premise: C's hold"
+        );
+        let earlier = f.catchup.marks_seen();
+        f.catchup
+            .mark_proven(
+                CatchUpReason::Restored,
+                node(2),
+                kimmy_core::Hlc::new(5, 0),
+                t0 + secs(129),
+            )
+            .unwrap();
+        let since = if before { earlier } else { f.catchup.marks_seen() };
+        let at = t0 + secs(130);
+        let decision = judge_from(&f.catchup, since, &live, &b, &covering(), at);
+        (decision, f.catchup.unknown_because(at), f.catchup.gated(at))
+    }
+
+    #[test]
+    fn a_rule_judged_on_what_was_read_before_a_proof_does_not_open_the_owed_latch() {
+        assert_eq!(judged_past_the_hold_around_a_proof(true), (Decision::Kept, None, true));
+    }
+
+    #[test]
+    fn a_rule_judged_on_what_was_read_after_a_proof_opens_the_owed_latch() {
+        assert_eq!(
+            judged_past_the_hold_around_a_proof(false),
+            (Decision::Kept, Some(UnknownCause::OwedReplay), false)
+        );
+    }
+
+    #[test]
+    fn a_mark_whose_write_fails_still_holds_a_rule_off() {
+        let f = marked(CatchUpReason::Snapshot);
+        let since = f.catchup.marks_seen();
+        let in_the_way = tmp_beside(&f._dir.path().join(FILE));
+        std::fs::create_dir(&in_the_way).unwrap();
+        let refused = f.catchup.mark(CatchUpReason::Restored);
+        std::fs::remove_dir(&in_the_way).unwrap();
+        assert!(refused.is_err(), "premise: the stronger write fails");
+        let decision = judge_since(&f.catchup, since, &covered_peer(), &covers_it());
+        assert_eq!(
+            (decision, end(&f, Instant::now())),
+            (Decision::Kept, marked_as(CatchUpReason::Snapshot))
+        );
+    }
+
+    #[test]
+    fn a_fresh_proof_after_the_operators_delete_survives_the_refresh() {
+        let f = marked(CatchUpReason::Restored);
+        delete_the_file(&f);
+        prove(&f.catchup, 5).unwrap();
+        f.catchup.refresh();
+        assert_eq!(end(&f, Instant::now()), marked_as(CatchUpReason::Restored));
+    }
+
+    #[test]
+    fn a_fresh_proof_after_the_operators_delete_survives_the_judgement() {
+        let f = marked(CatchUpReason::Restored);
+        delete_the_file(&f);
+        prove(&f.catchup, 5).unwrap();
+        let since = f.catchup.marks_seen();
+        let decision = judge_since(&f.catchup, since, &peer_ahead(), &VersionVector::new());
+        assert_eq!(
+            (decision, end(&f, Instant::now())),
+            (Decision::Kept, marked_as(CatchUpReason::Restored))
+        );
+    }
+
+    #[test]
+    fn a_proof_whose_write_fails_gates_and_wakes_and_is_written_by_its_retry() {
+        let f = marked(CatchUpReason::Restored);
+        f.catchup.first_tick(Instant::now());
+        let past = Instant::now() + secs(600);
+        assert!(f.catchup.unknown(past), "premise: serving, the wait run out");
+        let mut changes = f.catchup.subscribe();
+        changes.mark_unchanged();
+        delete_the_file(&f);
+        let in_the_way = tmp_beside(&f._dir.path().join(FILE));
+        std::fs::create_dir(&in_the_way).unwrap();
+        let proof = || {
+            f.catchup.mark_proven(
+                CatchUpReason::Restored,
+                node(2),
+                kimmy_core::Hlc::new(5, 0),
+                past,
+            )
+        };
+        let refused = proof();
+        assert_eq!(
+            (refused.is_err(), f.catchup.gated(past), changes.has_changed().unwrap()),
+            (true, true, true),
+            "(the write's error is returned, the member is gated, what waits is woken)"
+        );
+        std::fs::remove_dir(&in_the_way).unwrap();
+        proof().unwrap();
+        f.catchup.refresh();
+        assert_eq!(end(&f, past), marked_as(CatchUpReason::Restored), "the retry writes");
+    }
+
+    #[test]
+    fn a_repeated_proof_after_the_operators_delete_does_not_undo_it_before_the_refresh() {
+        let f = marked(CatchUpReason::Restored);
+        prove(&f.catchup, 5).unwrap();
+        delete_the_file(&f);
+        prove(&f.catchup, 5).unwrap();
+        f.catchup.refresh();
+        assert_eq!(end(&f, Instant::now()), CLEARED);
+    }
+
+    #[test]
+    fn a_first_snapshot_mark_whose_write_fails_is_written_by_its_retry() {
+        let f = marked(CatchUpReason::Restored);
+        delete_the_file(&f);
+        let in_the_way = tmp_beside(&f._dir.path().join(FILE));
+        std::fs::create_dir(&in_the_way).unwrap();
+        let refused = f.catchup.mark(CatchUpReason::Snapshot);
+        assert!(refused.is_err(), "the write's error is returned");
+        std::fs::remove_dir(&in_the_way).unwrap();
+        f.catchup.mark(CatchUpReason::Snapshot).unwrap();
+        f.catchup.refresh();
+        assert_eq!(end(&f, Instant::now()), marked_as(CatchUpReason::Restored));
+    }
+
+    #[cfg(unix)]
+    fn inode(f: &Fixture) -> u64 {
+        std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(f._dir.path().join(FILE)).unwrap())
+    }
+
+    /// A write that fails after its rename leaves a file that is there and may not last: the
+    /// next mark writes it again, and once one has succeeded the next does not.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_that_failed_after_its_rename_is_made_again_and_once_only() {
+        let f = marked(CatchUpReason::Restored);
+        delete_the_file(&f);
+        let _failing = hooks::fail_next_directory_sync();
+        let refused = prove(&f.catchup, 5);
+        assert_eq!(
+            (refused.is_err(), file_reason(&f)),
+            (true, Some(CatchUpReason::Restored)),
+            "(the write's error is returned, the renamed file is there)"
+        );
+        let unsynced = inode(&f);
+        prove(&f.catchup, 5).unwrap();
+        let written = inode(&f);
+        assert_ne!(written, unsynced, "the retry writes it again");
+        prove(&f.catchup, 6).unwrap();
+        assert_eq!(inode(&f), written, "a write that succeeded is not made again");
+        assert_eq!(end(&f, Instant::now()), marked_as(CatchUpReason::Restored));
+    }
+
+    /// Where it was a stronger mark's write that failed so, the file holds the stronger
+    /// reason and memory the weaker: writing again must not put the weaker one on disk.
+    #[cfg(unix)]
+    #[test]
+    fn writing_again_after_a_failed_stronger_mark_never_weakens_the_file() {
+        let f = marked(CatchUpReason::Snapshot);
+        let _failing = hooks::fail_next_directory_sync();
+        let refused = f.catchup.mark(CatchUpReason::Restored);
+        assert_eq!(
+            (refused.is_err(), f.catchup.reason(), file_reason(&f)),
+            (true, Some(CatchUpReason::Snapshot), Some(CatchUpReason::Restored)),
+            "premise: the stronger write failed after its rename"
+        );
+        let unsynced = inode(&f);
+        f.catchup
+            .mark_proven(
+                CatchUpReason::Snapshot,
+                node(2),
+                kimmy_core::Hlc::new(5, 0),
+                Instant::now(),
+            )
+            .unwrap();
+        assert_eq!(
+            (inode(&f) != unsynced, file_reason(&f)),
+            (true, Some(CatchUpReason::Restored)),
+            "(written again, and not weaker)"
+        );
+    }
+
+    #[test]
+    fn a_mark_after_a_clear_that_nothing_raced_holds() {
+        let f = marked(CatchUpReason::Restored);
+        f.catchup.clear("a rule");
+        prove(&f.catchup, 5).unwrap();
+        assert_eq!(end(&f, Instant::now()), marked_as(CatchUpReason::Restored));
     }
 }

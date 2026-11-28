@@ -3060,6 +3060,7 @@ fn judge_catch_up_at(
             live: live.as_ref(),
             expected_members,
             now,
+            since: catch_up.marks_seen(),
         }),
         Err(e) => {
             warn!(error = %e, "could not read this member's vectors to judge the catching-up marker");
@@ -4983,6 +4984,27 @@ mod tests {
         }
         assert_eq!(engine.snapshots_to_resume().unwrap().len(), 1, "a listed member's pull stays");
         assert!(stalls.pulls_held_for_test().contains(&peer), "in memory too");
+    }
+
+    /// The count a judgement is held to is read ahead of the tick's first contact, once, and
+    /// handed to the judgement: read any later, it would take in the marks made while the tick
+    /// was reading what it is judged on. A guard on the source text.
+    #[test]
+    fn the_tick_reads_the_marks_ahead_of_its_first_contact() {
+        let source = include_str!("peers.rs");
+        let production = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+        let from = &production[production.find("pub async fn replicate(").expect("replicate")..];
+        let body = &from[..from.find("\n}\n").expect("the end of replicate")];
+        let dense: String = body.split_whitespace().collect();
+        let read = dense
+            .find("letmarks_before=config.catch_up.as_ref().map(|catch_up|catch_up.marks_seen());")
+            .expect("the count is read for the tick");
+        let contact = dense.find("dial_for_round(").expect("the tick's first contact");
+        assert!(read < contact, "read ahead of the first contact");
+        assert_eq!(dense.matches("marks_seen()").count(), 1, "read once");
+        let judged = &dense[dense.find("judge_catch_up_since(").expect("the judgement takes it")..];
+        let arguments = &judged[..judged.find(");").expect("the end of the call")];
+        assert!(arguments.contains("since"), "{arguments}");
     }
 
     /// UNIT P, P12b: the replication tick forgets the pulls of members the live list has lacked for the grace. A source guard: the call stands in `replicate`,

@@ -485,6 +485,7 @@ async fn an_open_change_stream_is_closed_when_the_gate_closes_again() {
         live: None,
         expected_members: None,
         now,
+        since: member.catch_up.marks_seen(),
     });
     assert!(member.catch_up.gated(now), "premise: gated again");
 
@@ -668,6 +669,7 @@ fn into_owed_replay(catch_up: &CatchUp) -> kimmy_core::NodeId {
             live: Some(&live),
             expected_members: None,
             now,
+            since: catch_up.marks_seen(),
         });
         assert_eq!(decision, Decision::Kept, "{at} s");
     }

@@ -272,6 +272,7 @@ fn into_owed_replay(catch_up: &CatchUp) {
             live: Some(&live),
             expected_members: None,
             now,
+            since: catch_up.marks_seen(),
         });
         assert_eq!(decision, Decision::Kept, "{at} s");
     }
