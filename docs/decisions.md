@@ -22704,6 +22704,33 @@ report's `peers_known`; and the re-resolution is counted in the reports
 (`discoveries`): four or five by the fourth retry, and no more through 200 s of
 the ticker's own peerless ticks. Each was broken to watch it fail.
 
+**Addendum, 2026-11-28: a mark is not lost to a clear.** A clear let the
+marker's lock go before it removed the file and stored its flags, and the
+operator's two paths (the refresh, and a judgement that found the file deleted)
+looked before they took it. A mark made in between, a replay's proof arriving on
+the cluster listener for one, was dropped with the old marker, or left a marker
+held that did not gate the member. So deleting the marker, the way out this
+decision gives the operator, could itself lose a mark made at that moment.
+
+- **One hold.** A mark holds the marker's state from the look at what is held to
+  the end, and every clear from the look that decides it to the last flag. The
+  operator's paths look again under the lock. The member is set exactly while a
+  marker is held.
+- **A mark that is new evidence leaves the file there.** It writes the held
+  marker back when the file is gone, or when the last write of it failed; a file
+  that exists is then written again as it reads, so that a failed write which had
+  already renamed a stronger reason into place is not undone. What a mark is
+  remembered by (a proof, a first `snapshot`) is recorded only after that. A
+  write that fails still gates the member and wakes what waits on the gate.
+- **No clear rule is applied, and the owed latch is not opened, in a tick during
+  which new evidence arrived.** What the tick read may be older than the mark.
+  The loop reads a count of such marks ahead of the tick's first contact; a
+  repeated proof is not evidence and raises nothing. **Not covered:** a later
+  tick still counts what it holds, within the wait, from peers it reached before
+  the mark.
+- **Not changed:** with no marker held every mark sets one, so a mark made after
+  the operator's clear has been read sets the marker again.
+
 ---
 
 ## ADR-203 — A vector record carries the configuration that made it
@@ -24668,7 +24695,9 @@ deadline). Two things then went wrong:
   this run); the first `snapshot` mark since the marker was set; or a `restored`
   mark that names no peer. Gating resets the wait and the latch, and wakes
   change streams if the gate was open; the file is rewritten only for a stronger
-  reason. A repeated proof does nothing: the replay re-reads the same lost
+  reason, and a mark that is new evidence also writes the marker back if its file
+  is gone, or if the last write of it failed (ADR-202's addendum of 2026-11-28).
+  A repeated proof does nothing: the replay re-reads the same lost
   entries every round while a collection they name is missing, and gating on
   each would flap the gate and close every stream every tick. A second peer that
   re-proves the same entries gates once more, which bounds the flap to one per
