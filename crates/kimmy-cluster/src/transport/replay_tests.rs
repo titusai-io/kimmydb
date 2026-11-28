@@ -2227,18 +2227,19 @@ async fn a_stalled_inbound_replay_behind_a_parked_event_finishes_after_an_ordina
 }
 
 /// The outbound route: the stall does not end the contact, so the member's ordinary pull from the same holder runs on it and
-/// releases the event; the next contact finds nothing lost and finishes.
+/// releases the event; the same contact then asks the replay again, which finds nothing lost and finishes.
 #[tokio::test]
-async fn a_stalled_outbound_replay_behind_a_parked_event_is_released_in_the_same_contact() {
+async fn a_stalled_outbound_replay_behind_a_parked_event_is_released_and_finished_in_the_same_contact()
+ {
     let s = Swap::new();
-    let from = s.cursor();
     let stalled = replay_counters().get(false, ReplayResult::Stalled);
-    s.a_dials_c(true).await;
-    s.assert_replay_owed(from, "stalled");
+    let mut stalls = PeerStalls::new();
+    let (_, asked) =
+        contact(&s.f.a, &s.f.c, Some(&s.f.catch_up), &mut stalls, REQUEST_TIMEOUT).await;
     assert!(replay_counters().get(false, ReplayResult::Stalled) > stalled, "counted, by way");
+    assert_eq!(asked.vectors, 2, "the contact asks for the vectors twice: {}", asked.order);
     s.assert_released("by the ordinary pull of the same contact");
-    s.a_dials_c(true).await;
-    assert!(s.f.catch_up.replay_answered(s.f.c.node_id()), "the next contact finishes");
+    assert!(s.f.catch_up.replay_answered(s.f.c.node_id()), "the same contact finishes");
 }
 
 /// The page given twice at once, as by two peers: both stall, whichever builds its list of lost entries first, and neither takes
@@ -2714,4 +2715,596 @@ fn a_pass_that_runs_during_the_lookups_is_covered() {
     assert!(unrun.is_none(), "premise: the pass ran");
     assert!(!f.a.has_oplog_entry(&document).unwrap(), "premise: it removed a document's entry");
     assert_eq!(f.catch_up.reason(), None, "A removed those entries itself, during the contact");
+}
+
+// -- A member that kept its epoch ---------------------------------------------------------------
+//
+// `Swap` restores its member, which mints a new epoch: what that member writes afterwards leaves its vector at the lost origin
+// below what it lost, and its ordinary pull brings back whatever stands behind a parked event. A member whose FILE is put
+// back keeps its epoch. What it writes then is of the same origin, its vector passes what it lost, and below its vector the
+// ordinary pull asks only for the entries it holds marked.
+
+/// The second stage of the world that loses two bindings.
+const SECOND_STAGE: &str = "orders.__stg.a2";
+
+/// A member's stream, keeping what the member writes on it, so that a test can read back the requests its round made; and,
+/// where a test says so, broken at the contact's second pass.
+struct Recording<S> {
+    inner: S,
+    written: Arc<std::sync::Mutex<Vec<u8>>>,
+    broken: Option<Break>,
+}
+
+/// How a test breaks a member's contact at its second pass, told from what the member has written.
+#[derive(Clone, Copy)]
+enum Break {
+    /// The reply to its second ask for vectors is never given to it.
+    NoSecondVectors,
+    /// It is given that reply, and its first read after its next request fails.
+    FailAfterSecondVectors,
+}
+
+impl Break {
+    fn has_struck(self, written: &[u8]) -> bool {
+        let sent = requests(written);
+        let second_ask = sent
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| matches!(message, Message::AskVersions { .. }))
+            .nth(1)
+            .map(|(at, _)| at);
+        second_ask.is_some_and(|at| match self {
+            Break::NoSecondVectors => true,
+            Break::FailAfterSecondVectors => sent.len() > at + 1,
+        })
+    }
+}
+
+/// The whole frames of what a member has written, decoded.
+fn requests(written: &[u8]) -> Vec<Message> {
+    let mut left = written;
+    let mut sent = Vec::new();
+    while let Some((length, rest)) = left.split_first_chunk::<4>() {
+        let Some((body, after)) = rest.split_at_checked(u32::from_be_bytes(*length) as usize)
+        else {
+            break;
+        };
+        sent.push(bson::deserialize_from_slice(body).expect("what the member wrote reads back"));
+        left = after;
+    }
+    sent
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Recording<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if let Some(how) = self.broken
+            && how.has_struck(&self.written.lock().unwrap())
+        {
+            return match how {
+                // No waker is kept: the exchange budget's timer wakes the contact, and ends it.
+                Break::NoSecondVectors => std::task::Poll::Pending,
+                Break::FailAfterSecondVectors => std::task::Poll::Ready(Err(
+                    std::io::Error::other("the test ends the connection"),
+                )),
+            };
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(context, buffer)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Recording<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let wrote = std::pin::Pin::new(&mut self.inner).poll_write(context, data);
+        if let std::task::Poll::Ready(Ok(taken)) = &wrote {
+            self.written.lock().unwrap().extend_from_slice(&data[..*taken]);
+        }
+        wrote
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(context)
+    }
+}
+
+/// What a round asked its peer: how often for its vectors, which a round asks once, how often for the divergence check, and
+/// the two in the order they were asked (`V`, `D`).
+struct Asked {
+    vectors: usize,
+    divergence: usize,
+    order: String,
+}
+
+async fn asked(written: &[u8]) -> Asked {
+    let mut left = written;
+    let mut order = String::new();
+    while !left.is_empty() {
+        match read_frame(&mut left).await.expect("what the member wrote reads back") {
+            Message::AskVersions { .. } => order.push('V'),
+            Message::AskDivergence { .. } => order.push('D'),
+            _ => {}
+        }
+    }
+    Asked { vectors: order.matches('V').count(), divergence: order.matches('D').count(), order }
+}
+
+/// `member` dials `peer` for one contact over the real serve and sync code, with `limit` for the round, its replay run first
+/// where `catch_up` is given.
+async fn contact(
+    member: &Engine,
+    peer: &Engine,
+    catch_up: Option<&Arc<CatchUp>>,
+    stalls: &mut PeerStalls,
+    limit: Duration,
+) -> (SyncOutcome, Asked) {
+    let (outcome, asked) = contact_broken(member, peer, catch_up, stalls, limit, None, None).await;
+    (outcome.expect("the contact succeeds"), asked)
+}
+
+/// [`contact`], broken where `broken` says, and served by a peer with `serving_as` for its members where given; answers what
+/// the contact came to.
+async fn contact_broken(
+    member: &Engine,
+    peer: &Engine,
+    catch_up: Option<&Arc<CatchUp>>,
+    stalls: &mut PeerStalls,
+    limit: Duration,
+    broken: Option<Break>,
+    serving_as: Option<&Members>,
+) -> (Result<SyncOutcome, ProtocolError>, Asked) {
+    let (mut ours, far) = tokio::io::duplex(MAX_FRAME);
+    let serving = serve_peer(peer, far, SECRET, BINDING, None, ServeBudgets::serving(), serving_as);
+    let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = Arc::clone(&written);
+    stalls.set_catch_up(catch_up.cloned());
+    let asking = async {
+        open_handshake(member, &mut ours, SECRET, BINDING).await.unwrap();
+        let outcome = {
+            let stream = Recording { inner: &mut ours, written: kept, broken };
+            sync_over_within(member, stream, addr(), peer.node_id(), None, stalls, limit).await
+        };
+        drop(ours);
+        outcome
+    };
+    let (_, outcome) = tokio::join!(serving, asking);
+    let written = written.lock().unwrap().clone();
+    (outcome, asked(&written).await)
+}
+
+/// What the member loses with its file.
+#[derive(Clone, Copy, Debug)]
+enum Gone {
+    /// The binding of `orders` to its stage.
+    Binding,
+    /// The binding, and a document written into the stage after it.
+    BindingAndRow,
+    /// The binding, a document, a second stage's creation, a document in it, the binding of `orders` to that stage, and a
+    /// document in it after that.
+    TwoBindings,
+}
+
+/// `B`, whose file was put back to before what it lost, with its epoch kept and its replay armed, after it has written once
+/// more; `holder`, which holds all it lost; and `behind`, a member standing where B's file was saved.
+struct Rolled {
+    b: Engine,
+    holder: Engine,
+    behind: Engine,
+    catch_up: Arc<CatchUp>,
+    /// B's memory of its peers, one for all its contacts, as the sync loop keeps one.
+    stalls: PeerStalls,
+    _dirs: Vec<tempfile::TempDir>,
+}
+
+/// A binding of `orders` to `stage`, made by hand as `Swap` makes it, stamped just after the last entry `by` holds.
+fn binding_to(by: &Engine, stage: &str) -> OplogEntry {
+    std::thread::sleep(Duration::from_millis(5));
+    let last = whole_oplog(by).last().expect("premise: it holds entries").stamp;
+    OplogEntry {
+        stamp: Stamp::new(Hlc::new(last.hlc.wall_ms + 1, 0), by.node_id(), by.epoch()),
+        kind: OpKind::BindCollection,
+        collection: kimmy_core::CollectionId::derive("shop", "orders"),
+        doc_id: None,
+        body: Some(
+            bson::serialize_to_vec(&kimmy_core::CollectionBind {
+                db: "shop".into(),
+                name: "orders".into(),
+                physical: stage.into(),
+            })
+            .unwrap(),
+        ),
+        meta: None,
+    }
+}
+
+fn bind(by: &Engine, stage: &str) {
+    let entry = binding_to(by, stage);
+    take_in_position(by, std::slice::from_ref(&entry));
+    by.advance_clock_past(&entry.stamp);
+    assert_eq!(by.resolve("shop", "orders").unwrap().physical, stage, "premise: bound");
+}
+
+fn a_stage(by: &Engine, name: &str) {
+    std::thread::sleep(Duration::from_millis(5));
+    let deadline = Hlc::new(kimmy_storage::physical_now_ms() + 60_000, 0);
+    by.create_stage("shop", name, kimmy_core::MergePolicy::Document, deadline).unwrap();
+}
+
+fn put(by: &Engine, collection: &str, id: i64) {
+    std::thread::sleep(Duration::from_millis(2));
+    let held = by.get_collection("shop", collection).unwrap();
+    by.insert(&held, bson::doc! { "_id": id }).unwrap();
+}
+
+/// The engine closed, `with` done to its file while nothing holds it, and opened on it again. No restore: whatever epoch the
+/// file holds is the one it opens with.
+fn with_its_file(engine: Engine, path: &std::path::Path, with: impl FnOnce()) -> Engine {
+    engine.close().unwrap();
+    with();
+    Engine::open(path).unwrap()
+}
+
+impl Rolled {
+    fn new(gone: Gone) -> Self {
+        let b_dir = tempfile::tempdir().unwrap();
+        let b_path = b_dir.path().join("kimmy.redb");
+        let b = Engine::open(&b_path).unwrap();
+        b.create_collection("shop", "orders").unwrap();
+        b.create_collection("shop", "items").unwrap();
+        a_stage(&b, STAGE);
+        for id in 1..=3 {
+            put(&b, STAGE, id);
+        }
+        let stage = b.get_collection("shop", STAGE).unwrap();
+        assert!(b.delete(&stage, &kimmy_core::DocId::Int64(2)).unwrap(), "premise: deleted");
+        let holder_dir = tempfile::tempdir().unwrap();
+        let holder = Engine::open(&holder_dir.path().join("kimmy.redb")).unwrap();
+        take_in_position(&holder, &whole_oplog(&b));
+        let behind_dir = tempfile::tempdir().unwrap();
+        let behind = Engine::open(&behind_dir.path().join("kimmy.redb")).unwrap();
+        take_in_position(&behind, &whole_oplog(&b));
+
+        let save_dir = tempfile::tempdir().unwrap();
+        let saved = save_dir.path().join("saved.redb");
+        let b = with_its_file(b, &b_path, || {
+            std::fs::copy(&b_path, &saved).unwrap();
+        });
+        let (node, epoch) = (b.node_id(), b.epoch());
+        let held_at_the_save = whole_oplog(&b).len();
+
+        bind(&b, STAGE);
+        if matches!(gone, Gone::BindingAndRow | Gone::TwoBindings) {
+            put(&b, STAGE, 4);
+        }
+        if matches!(gone, Gone::TwoBindings) {
+            a_stage(&b, SECOND_STAGE);
+            put(&b, SECOND_STAGE, 5);
+            bind(&b, SECOND_STAGE);
+            put(&b, SECOND_STAGE, 6);
+        }
+        let lost: Vec<Stamp> =
+            whole_oplog(&b).iter().skip(held_at_the_save).map(|entry| entry.stamp).collect();
+        assert!(!lost.is_empty(), "premise: there is something to lose");
+        take_in_position(&holder, &whole_oplog(&b));
+
+        let b = with_its_file(b, &b_path, || {
+            std::fs::copy(&saved, &b_path).unwrap();
+        });
+        assert_eq!((b.node_id(), b.epoch()), (node, epoch), "premise: the same node and epoch");
+        for stamp in &lost {
+            assert!(!b.has_oplog_entry(stamp).unwrap(), "premise: B lost it");
+            assert!(holder.has_oplog_entry(stamp).unwrap(), "premise: the holder has it");
+        }
+        let marker_dir = tempfile::tempdir().unwrap();
+        let catch_up = CatchUp::open(marker_dir.path(), Duration::from_secs(120));
+        catch_up.arm_replay(b.own_position_at_open(), None).unwrap();
+        // B's own write under the epoch it kept.
+        put(&b, "items", 100);
+        let top = *lost.last().unwrap();
+        assert!(
+            b.witnessed_vector().unwrap().get(top.origin()) > top.hlc,
+            "premise: B's vector is above all it lost"
+        );
+        Rolled {
+            b,
+            holder,
+            behind,
+            catch_up,
+            stalls: PeerStalls::new(),
+            _dirs: vec![b_dir, holder_dir, behind_dir, save_dir, marker_dir],
+        }
+    }
+
+    /// B dials the holder, its replay first.
+    async fn dials_the_holder(&mut self, limit: Duration) -> (SyncOutcome, Asked) {
+        contact(&self.b, &self.holder, Some(&self.catch_up), &mut self.stalls, limit).await
+    }
+
+    fn answered(&self) -> bool {
+        self.catch_up.replay_answered(self.holder.node_id())
+    }
+
+    /// B holds the binding only as an event behind which it stands: a write to the name is refused for it.
+    fn parked(&self) -> bool {
+        matches!(
+            self.b.resolve_for_write("shop", "orders"),
+            Err(kimmy_storage::StorageError::NameSuperseded { parked: true, .. })
+        )
+    }
+}
+
+fn holds(member: &Engine, collection: &str, id: i64) -> bool {
+    member
+        .get_collection("shop", collection)
+        .is_ok_and(|held| member.get(&held, &kimmy_core::DocId::Int64(id)).unwrap().is_some())
+}
+
+fn serves(member: &Engine, physical: &str) -> bool {
+    member.resolve("shop", "orders").is_ok_and(|resolved| resolved.physical == physical)
+}
+
+fn stalls_counted() -> u64 {
+    replay_counters().get(false, ReplayResult::Stalled)
+}
+
+/// One contact releases the lost binding and brings the document written after it.
+#[tokio::test]
+async fn a_row_lost_behind_a_parked_event_is_held_after_one_contact() {
+    let mut r = Rolled::new(Gone::BindingAndRow);
+    let (_, asked) = r.dials_the_holder(REQUEST_TIMEOUT).await;
+    assert!(holds(&r.b, STAGE, 4), "one contact: the row written after the binding is held");
+    assert!(serves(&r.b, STAGE), "bound");
+    assert_eq!(r.b.resolve_for_write("shop", "orders").unwrap().physical, STAGE);
+    assert!(holds(&r.b, STAGE, 1) && holds(&r.b, STAGE, 3), "the rows it kept");
+    assert!(!holds(&r.b, STAGE, 2), "the delete it kept");
+    assert!(r.answered(), "the replay is finished in the contact");
+    assert_eq!(asked.vectors, 2, "the contact asks for the vectors twice");
+    assert_eq!(
+        r.stalls.reached_candidates.len(),
+        1,
+        "one reached entry for the peer, though the contact made two passes"
+    );
+}
+
+/// The row is what the member then serves onward: a member behind pulls the binding and the row from it.
+#[tokio::test]
+async fn a_member_behind_pulls_the_row_after_that_contact() {
+    let mut r = Rolled::new(Gone::BindingAndRow);
+    assert!(
+        serves(&r.behind, "orders") && holds(&r.behind, STAGE, 1),
+        "premise: before the binding"
+    );
+    r.dials_the_holder(REQUEST_TIMEOUT).await;
+    contact(&r.behind, &r.b, None, &mut PeerStalls::new(), REQUEST_TIMEOUT).await;
+    assert!(serves(&r.behind, STAGE), "premise: the member behind took the binding from B");
+    assert!(holds(&r.behind, STAGE, 4), "the member behind holds the row");
+}
+
+/// Two parked events, one behind the other: each release lets the replay reach the next.
+#[tokio::test]
+async fn two_events_lost_with_rows_behind_them_finish_in_one_contact() {
+    let mut r = Rolled::new(Gone::TwoBindings);
+    let (outcome, asked) = r.dials_the_holder(REQUEST_TIMEOUT).await;
+    assert!(serves(&r.b, SECOND_STAGE), "one contact: bound to the second stage");
+    assert!(holds(&r.b, SECOND_STAGE, 5) && holds(&r.b, SECOND_STAGE, 6), "with its rows");
+    assert!(r.answered(), "the replay is finished in the contact");
+    assert_eq!(asked.vectors, 3, "a pass for each release and one to finish");
+    assert_eq!(outcome.ddl_held, 2, "the contact's outcome counts both releases");
+}
+
+/// The divergence check is made once in a contact that goes on, and after the replay has finished.
+#[tokio::test]
+async fn the_contact_that_goes_on_checks_for_divergence_once_and_last() {
+    let mut r = Rolled::new(Gone::BindingAndRow);
+    let (_, asked) = r.dials_the_holder(REQUEST_TIMEOUT).await;
+    assert_eq!(asked.vectors, 2, "the contact asks for the vectors twice: {}", asked.order);
+    assert_eq!(asked.divergence, 1, "one check: {}", asked.order);
+    assert_eq!(asked.order, "VVD", "after the last pass");
+}
+
+/// The replay is first served on a contact the holder opens, which stalls it; the member's own contact then finishes it.
+#[tokio::test]
+async fn after_an_inbound_replay_stalled_the_members_own_contact_finishes() {
+    let mut r = Rolled::new(Gone::BindingAndRow);
+    {
+        let members = Members::default();
+        members.set_catch_up(Arc::clone(&r.catch_up));
+        let (mut ours, far) = tokio::io::duplex(MAX_FRAME);
+        let serving =
+            serve_peer(&r.b, far, SECRET, BINDING, None, ServeBudgets::serving(), Some(&members));
+        let mut of_the_holder = PeerStalls::new();
+        let asking = async {
+            open_handshake(&r.holder, &mut ours, SECRET, BINDING).await.unwrap();
+            let outcome =
+                sync_over(&r.holder, &mut ours, addr(), r.b.node_id(), None, &mut of_the_holder)
+                    .await;
+            drop(ours);
+            outcome
+        };
+        let (_, outcome) = tokio::join!(serving, asking);
+        outcome.expect("the holder's contact succeeds");
+    }
+    assert!(r.parked() && !r.answered(), "premise: the inbound replay stalled behind the binding");
+    let (_, asked) = r.dials_the_holder(REQUEST_TIMEOUT).await;
+    assert!(holds(&r.b, STAGE, 4), "the member's own contact: the row is held");
+    assert!(r.answered(), "the replay is finished in it");
+    assert_eq!(asked.vectors, 2, "in two passes");
+}
+
+/// The pull that releases the event need not reach the holder's tail.
+#[tokio::test]
+async fn a_releasing_pull_short_of_the_tail_still_goes_on() {
+    let mut r = Rolled::new(Gone::BindingAndRow);
+    let items = r.holder.get_collection("shop", "items").unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    let more = i64::try_from(MAX_BATCH).unwrap() + 100;
+    for chunk in (1_000..1_000 + more).collect::<Vec<_>>().chunks(200) {
+        r.holder
+            .insert_many(&items, chunk.iter().map(|id| bson::doc! { "_id": *id }).collect())
+            .unwrap();
+    }
+    let mine = r.b.witnessed_vector().unwrap();
+    let lacked = r
+        .holder
+        .entries_for_peer(Hlc::ZERO, 4 * MAX_BATCH, kimmy_storage::WalkScope::Background)
+        .unwrap()
+        .entries
+        .iter()
+        .filter(|e| e.stamp.hlc > mine.get(e.stamp.origin()))
+        .count();
+    assert!(lacked > MAX_BATCH, "premise: more than a window stands before the tail: {lacked}");
+    let (_, asked) = r.dials_the_holder(REQUEST_TIMEOUT).await;
+    assert!(holds(&r.b, STAGE, 4), "a pull short of the tail: the row is held");
+    assert_eq!(asked.vectors, 2, "in two passes");
+}
+
+/// A round that names no held mark releases nothing, and so goes on nowhere.
+#[tokio::test]
+async fn a_contact_that_releases_nothing_makes_one_pass() {
+    let mut r = Rolled::new(Gone::BindingAndRow);
+    let items = kimmy_core::CollectionId::derive("shop", "items");
+    // A repair's round names no held mark.
+    assert!(r.stalls.plan_repair(r.holder.node_id(), items, Repair::Snapshot), "premise");
+    let stalled = stalls_counted();
+    let (outcome, asked) = r.dials_the_holder(REQUEST_TIMEOUT).await;
+    assert_eq!(asked.vectors, 1, "one pass");
+    assert!(outcome.repairing, "premise: the round was the repair's");
+    assert!(stalls_counted() > stalled, "premise: the replay stalled");
+    assert!(r.parked(), "premise: nothing released the binding");
+}
+
+/// With nothing behind the lost event the replay finishes at once, though the pull releases it.
+#[tokio::test]
+async fn a_replay_with_nothing_behind_the_event_makes_one_pass() {
+    let mut r = Rolled::new(Gone::Binding);
+    let (_, asked) = r.dials_the_holder(REQUEST_TIMEOUT).await;
+    assert!(serves(&r.b, STAGE), "released in the contact");
+    assert!(r.answered(), "and finished");
+    assert_eq!(asked.vectors, 1, "one pass");
+}
+
+/// A replay stopped for another cause, here a collection the member lacks, is not asked again in the round.
+#[tokio::test]
+async fn a_replay_stopped_by_another_cause_makes_one_pass() {
+    let b_dir = tempfile::tempdir().unwrap();
+    let b_path = b_dir.path().join("kimmy.redb");
+    let b = Engine::open(&b_path).unwrap();
+    b.create_collection("shop", "orders").unwrap();
+    let holder_dir = tempfile::tempdir().unwrap();
+    let holder = Engine::open(&holder_dir.path().join("kimmy.redb")).unwrap();
+    take_in_position(&holder, &whole_oplog(&b));
+    let save_dir = tempfile::tempdir().unwrap();
+    let saved = save_dir.path().join("saved.redb");
+    let b = with_its_file(b, &b_path, || {
+        std::fs::copy(&b_path, &saved).unwrap();
+    });
+    // The holder makes a collection; B takes it, writes into it, and the holder takes the write.
+    std::thread::sleep(Duration::from_millis(5));
+    holder.create_collection("shop", "theirs").unwrap();
+    take_in_position(&b, &whole_oplog(&holder));
+    std::thread::sleep(Duration::from_millis(5));
+    put(&b, "theirs", 1);
+    take_in_position(&holder, &whole_oplog(&b));
+    let b = with_its_file(b, &b_path, || {
+        std::fs::copy(&saved, &b_path).unwrap();
+    });
+    assert!(b.get_collection("shop", "theirs").is_err(), "premise: B lost the creation");
+    let marker_dir = tempfile::tempdir().unwrap();
+    let catch_up = CatchUp::open(marker_dir.path(), Duration::from_secs(120));
+    catch_up.arm_replay(b.own_position_at_open(), None).unwrap();
+    let stalled = stalls_counted();
+    let (_, asked) =
+        contact(&b, &holder, Some(&catch_up), &mut PeerStalls::new(), REQUEST_TIMEOUT).await;
+    assert_eq!(asked.vectors, 1, "one pass");
+    assert!(stalls_counted() > stalled, "premise: the replay stalled");
+    assert!(!catch_up.replay_answered(holder.node_id()), "premise: and is still owed");
+}
+
+/// A round whose time is spent starts no further pass; the next contact finishes.
+#[tokio::test]
+async fn a_round_past_its_deadline_makes_one_pass_and_the_next_contact_finishes() {
+    let mut r = Rolled::new(Gone::BindingAndRow);
+    // The round's own deadline is its limit less the reserve a snapshot page keeps: with the reserve as the limit it has
+    // passed when the round begins, while the exchange still has the reserve to run in.
+    let (_, asked) = r.dials_the_holder(SNAPSHOT_PAGE_RESERVE).await;
+    assert_eq!(asked.vectors, 1, "one pass");
+    r.dials_the_holder(REQUEST_TIMEOUT).await;
+    assert!(holds(&r.b, STAGE, 4), "the next contact brings the row");
+    assert!(r.answered(), "and finishes the replay");
+}
+
+/// A holder that sends its own block with its vectors, so that a round reads facts besides the vectors and the echo.
+fn a_holder_with_a_block() -> Members {
+    let members = Members::default();
+    members.set_facts_source(Arc::new(crate::facts::Facts::default));
+    members
+}
+
+/// A later pass cut by the contact's exchange budget takes with it nothing the earlier pass read: the loop applies a failed
+/// contact's vectors, facts and echo. The clock is paused: the first pass takes none of the round's time, so the later
+/// pass starts, and the budget runs out only once nothing but its timer is left to wake the contact. The cut is forced,
+/// not raced.
+#[tokio::test(start_paused = true)]
+async fn a_later_pass_cut_by_the_budget_keeps_the_first_pass_s_reads() {
+    let mut r = Rolled::new(Gone::BindingAndRow);
+    let block = a_holder_with_a_block();
+    let (outcome, _) = contact_broken(
+        &r.b,
+        &r.holder,
+        Some(&r.catch_up),
+        &mut r.stalls,
+        REQUEST_TIMEOUT,
+        Some(Break::NoSecondVectors),
+        Some(&block),
+    )
+    .await;
+    assert!(
+        matches!(outcome, Err(ProtocolError::TimedOut(_))),
+        "the later pass is cut: the contact times out: {outcome:?}"
+    );
+    assert_eq!(r.stalls.take_vectors_read().len(), 1, "the first pass's vectors are kept");
+    assert_eq!(r.stalls.take_facts_read().len(), 1, "and its facts");
+    assert_eq!(r.stalls.take_echoes_read().len(), 1, "and its echo");
+}
+
+/// A later pass that fails once it has read its vectors keeps what it read, after the earlier pass's, as a second contact
+/// would.
+#[tokio::test]
+async fn a_later_pass_that_fails_after_its_vectors_keeps_its_own_reads() {
+    let mut r = Rolled::new(Gone::BindingAndRow);
+    let block = a_holder_with_a_block();
+    let (outcome, _) = contact_broken(
+        &r.b,
+        &r.holder,
+        Some(&r.catch_up),
+        &mut r.stalls,
+        REQUEST_TIMEOUT,
+        Some(Break::FailAfterSecondVectors),
+        Some(&block),
+    )
+    .await;
+    assert!(outcome.is_err(), "the later pass fails: the contact fails: {outcome:?}");
+    assert_eq!(
+        r.stalls.take_vectors_read().len(),
+        2,
+        "the later pass's vectors follow the first's"
+    );
+    assert_eq!(r.stalls.take_facts_read().len(), 2, "and its facts");
+    assert_eq!(r.stalls.take_echoes_read().len(), 2, "and its echo");
 }
