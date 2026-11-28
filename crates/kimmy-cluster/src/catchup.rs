@@ -115,6 +115,19 @@ pub enum UnknownCause {
     /// A member the cluster lists live owes the replay of this member's own
     /// origin past its hold.
     OwedReplay,
+    /// A whole-database pull from a member the cluster lists is held and has
+    /// stalled: a clear rule holds but for it.
+    StalledSnapshot,
+}
+
+/// A whole-database pull that has stalled, as the judgement last saw it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StalledPull {
+    pub peer: NodeId,
+    /// The pages of it applied.
+    pub pages: usize,
+    /// How long since anything moved it.
+    pub idle: Duration,
 }
 
 impl UnknownCause {
@@ -123,6 +136,7 @@ impl UnknownCause {
         match self {
             Self::NoCountingPeer => "no_counting_peer",
             Self::OwedReplay => "owed_replay",
+            Self::StalledSnapshot => "stalled_snapshot",
         }
     }
 }
@@ -715,6 +729,12 @@ impl CatchUp {
         } else {
             None
         }
+    }
+
+    /// The stalled pulls the `unknown (stalled_snapshot)` state stands on, as of the last
+    /// judgement.
+    pub fn stalled_pulls(&self) -> Vec<StalledPull> {
+        Vec::new()
     }
 
     /// The members that owe the replay of this member's own origin, sorted:

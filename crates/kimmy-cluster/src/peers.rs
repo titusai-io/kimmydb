@@ -3005,7 +3005,7 @@ async fn resolve(seeds: &[SeedSource], local: SocketAddr) -> BTreeSet<SocketAddr
 /// what [`CatchUp::marks_seen`](crate::catchup::CatchUp::marks_seen) gave ahead
 /// of the tick's first contact, and the judgement is made at `now`.
 #[allow(clippy::too_many_arguments)]
-fn judge_catch_up_since(
+pub(crate) fn judge_catch_up_since(
     catch_up: &crate::catchup::CatchUp,
     engine: &Engine,
     stalls: &PeerStalls,
@@ -5049,6 +5049,25 @@ mod tests {
         let arguments = &after[..after.find(");").expect("the end of the call")];
         assert!(arguments.contains("marks_before,"), "the judgement is handed it: {arguments}");
         assert_eq!(dense.matches("marks_seen()").count(), 1, "read once");
+    }
+
+    /// The end of every contact is recorded at one point, ahead of the match on what it came
+    /// to, which several ends leave by arms of their own (ADR-202). A guard on the source text.
+    #[test]
+    fn the_tick_records_each_contacts_end_ahead_of_the_match() {
+        let source = include_str!("peers.rs");
+        let production = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+        let from = &production[production.find("pub async fn replicate(").expect("replicate")..];
+        let body = &from[..from.find("\n}\n").expect("the end of replicate")];
+        let dense: String = body.split_whitespace().collect();
+        let call = "stalls.round_ended(";
+        let at = dense.find(call).expect("the contact's end is recorded");
+        let matched = dense.find("matchpulled{").expect("the match on the contact's end");
+        assert!(at < matched, "ahead of the match");
+        assert_eq!(dense.matches(call).count(), 1, "at one point");
+        let after = &dense[at + call.len()..];
+        let arguments = &after[..after.find(");").expect("the end of the call")];
+        assert_eq!(arguments.trim_end_matches(','), "peer,config.members.as_ref(),&pulled");
     }
 
     /// UNIT P, P12b: the replication tick forgets the pulls of members the live list has lacked for the grace. A source guard: the call stands in `replicate`,

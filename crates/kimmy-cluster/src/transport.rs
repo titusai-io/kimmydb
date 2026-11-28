@@ -4326,6 +4326,10 @@ pub enum PeerPosition {
 /// inside the round, against the peer the round is with.
 #[derive(Debug, Default)]
 pub struct PeerStalls {
+    /// The time a held pull's record is stamped with, where a test holds it.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    hold_clock: Option<std::time::Instant>,
     by_peer: HashMap<NodeId, Stall>,
     /// The vectors rounds have read since the loop last took them: each
     /// peer's `theirs`, for the lag gauge (ADR-175's addendum).
@@ -5292,6 +5296,26 @@ impl PeerStalls {
     /// Hand the rounds the catching-up marker.
     pub fn set_catch_up(&mut self, catch_up: Option<Arc<crate::catchup::CatchUp>>) {
         self.catch_up = catch_up;
+    }
+
+    /// A contact with `dialled` has ended with `pulled`: the one point where what a round came
+    /// to is recorded for the whole-database pulls held here (ADR-202).
+    #[allow(dead_code)]
+    pub(crate) fn round_ended(
+        &mut self,
+        dialled: SocketAddr,
+        members: Option<&Members>,
+        pulled: &Result<SyncOutcome, ProtocolError>,
+    ) {
+        let _ = (dialled, members, pulled);
+    }
+
+    /// The time a held pull's movement, its begin and a clock wait are stamped with, held at
+    /// `now`, or the real one with `None`.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn set_hold_clock_for_test(&mut self, now: Option<std::time::Instant>) {
+        self.hold_clock = now;
     }
 
     /// What the contacts since the last call read, for the catching-up marker.
@@ -7042,6 +7066,8 @@ where
         // this is the point a cancelled round resumes from.
         let progress = stalls.snapshot_progress(node, scope, policy);
         let before = progress.pages();
+        #[cfg(test)]
+        test_hooks::run_before_a_page_is_applied();
         let applying = std::time::Instant::now();
         // A definition repair builds an index over the collection's documents, which is
         // long enough to take this async worker off its other tasks (up to the size gate);
@@ -7373,6 +7399,37 @@ where
 /// Test-only ways to make a round's own apply slow. `cfg(test)`.
 #[cfg(test)]
 pub(crate) mod test_hooks {
+    type PageHook = Box<dyn Fn()>;
+
+    thread_local! {
+        static BEFORE_A_PAGE: std::cell::RefCell<Option<PageHook>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Takes the hook of [`before_a_page_is_applied`] off this thread when dropped.
+    pub struct BeforeAPage;
+
+    impl Drop for BeforeAPage {
+        fn drop(&mut self) {
+            drop(BEFORE_A_PAGE.take());
+        }
+    }
+
+    /// Run `run` on this thread as each snapshot page is about to be applied: the last thing
+    /// before the apply.
+    pub fn before_a_page_is_applied(run: impl Fn() + 'static) -> BeforeAPage {
+        BEFORE_A_PAGE.set(Some(Box::new(run)));
+        BeforeAPage
+    }
+
+    pub(super) fn run_before_a_page_is_applied() {
+        BEFORE_A_PAGE.with_borrow(|hook| {
+            if let Some(hook) = hook {
+                hook();
+            }
+        });
+    }
+
     /// Rounds against this peer fail right after their window is applied and
     /// counted. Keyed by the peer's address, so a test's replication loop,
     /// which runs on the runtime's threads, can set it without touching any
@@ -7668,6 +7725,9 @@ mod yield_tests;
 
 #[cfg(test)]
 mod replay_tests;
+
+#[cfg(test)]
+mod stalled_pull_tests;
 
 #[cfg(test)]
 mod clock_stop_site_tests;
@@ -14335,16 +14395,21 @@ mod tests {
         }
     }
 
-    /// A snapshot that has applied no page holds nothing, and neither does one
-    /// that is complete but has not yet been dropped from the map (applying the
-    /// last page marks it complete before steps that can still fail): only an
-    /// unfinished pull that has landed a page is pending.
+    /// A whole-database pull holds the catching-up marker from its begin, with a page
+    /// applied or with none, and one that is complete holds nothing, though it is not yet
+    /// dropped from the map (applying the last page marks it complete before steps that can
+    /// still fail).
+    ///
+    /// **What a pull with no page holds was changed on purpose** (ADR-202): it held nothing,
+    /// so a member whose first page never arrived marked at each ask and was cleared by a
+    /// later tick, over and over, and a join that restarted from page one stopped holding
+    /// in the middle of its join.
     #[test]
-    fn a_snapshot_with_no_page_applied_or_a_complete_one_holds_nothing() {
+    fn a_whole_pull_holds_with_or_without_a_page_and_not_once_complete() {
         let peer = NodeId::from_bytes([5; 16]);
         let mut stalls = PeerStalls::new();
         stalls.snapshot_progress(peer, None, kimmy_storage::SnapshotPolicy::All);
-        assert!(!stalls.snapshot_pending(None), "begun, no page yet");
+        assert!(stalls.snapshot_pending(None), "begun, no page yet");
 
         let a_dir = tempfile::tempdir().unwrap();
         let a = Engine::open(&a_dir.path().join("kimmy.redb")).unwrap();
