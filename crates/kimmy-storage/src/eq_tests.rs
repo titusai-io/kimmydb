@@ -30,8 +30,10 @@
 //! keeps these burial marks apart from the collection tombstone and takes whether there is one, and its stamp, from the facts.
 //! The identity's stamp is each member's own and is not held to any.
 //!
+//! **Pins of single rows** of swapped names stand beside those rows ([`swapped`]).
+//!
 //! **What is drawn.** The generated run draws the plain collection only: no stage, binding or recreation, no delivery out of causal
-//! order, no garbage collection (a tombstone one member has collected and another has not is no difference of state), and no shadow
+//! order (some fixed rows of [`swapped`] deliver so), no garbage collection (a tombstone one member has collected and another has not is no difference of state), and no shadow
 //! ([`SHADOWS`]). Swapped names are drawn by fixed rows ([`swapped`]). Index definitions are not a compared column; the
 //! convergence model compares them.
 //!
@@ -47,7 +49,7 @@ use kimmy_core::register_function::{
     Answer, FoldEvent, FoldFact, FoldKind, Serves, fold, is_a_touch,
 };
 use kimmy_core::{
-    CollectionId, DocId, Hlc, OpKind, OplogEntry, RegisterEvent, Stamp, VersionVector,
+    CollectionId, DocId, Hlc, OpKind, OplogEntry, Origin, RegisterEvent, Stamp, VersionVector,
     database_drop_id,
 };
 use redb::{ReadableDatabase, ReadableTableMetadata};
@@ -59,8 +61,8 @@ use super::{
 use crate::engine::WriterHolder;
 use crate::register::{Carried, carried_rows, stored_row_count_for_tests, stored_row_for_tests};
 use crate::{
-    CollectionMeta, Engine, MarkedRange, PeerWindow, ServeVerdict, SnapshotProgress, StorageError,
-    SyncOutcome, WalkScope, codec, tables,
+    CollectionMeta, Engine, MarkedRange, PeerWindow, ServeVerdict, SnapshotPage, SnapshotProgress,
+    StorageError, SyncOutcome, WalkScope, codec, tables,
 };
 
 /// Whether the vector shadows are compared. They come with the commits that build the shadow's rules; no schedule here makes one.
@@ -980,6 +982,16 @@ fn deliver(to: &Engine, entry: &OplogEntry) -> Res<()> {
 
 /// A pull of snapshot pages from `from` into `to`, to its end. Answers how many pages were applied.
 fn pages(to: &Engine, from: &Engine, scope: Option<CollectionId>) -> Res<usize> {
+    pages_bringing(to, from, scope, &mut Brought::default())
+}
+
+/// [`pages`], noting into `brought` what the pages carried.
+fn pages_bringing(
+    to: &Engine,
+    from: &Engine,
+    scope: Option<CollectionId>,
+    brought: &mut Brought,
+) -> Res<usize> {
     let mut progress =
         scope.map_or_else(SnapshotProgress::whole_database, SnapshotProgress::of_collection);
     let (mut applied_pages, mut waits) = (0, 0);
@@ -987,6 +999,7 @@ fn pages(to: &Engine, from: &Engine, scope: Option<CollectionId>) -> Res<usize> 
         let page = from
             .snapshot_page(progress.after().cloned(), progress.scope())
             .map_err(|e| err("snapshot_page", e))?;
+        brought.page(&page);
         let applied = to
             .apply_snapshot_page(from.node_id(), &mut progress, &page)
             .map_err(|e| err("apply_snapshot_page", e))?;
@@ -1014,6 +1027,16 @@ fn entries(to: &Engine, from: &Engine) -> Res<()> {
 
 /// [`entries`], counting into `taken` each time it takes pages instead.
 fn entries_counting(to: &Engine, from: &Engine, taken: &mut JoinerLevel) -> Res<()> {
+    entries_bringing(to, from, taken, &mut Brought::default())
+}
+
+/// [`entries_counting`], noting into `brought` what the windows and pages carried.
+fn entries_bringing(
+    to: &Engine,
+    from: &Engine,
+    taken: &mut JoinerLevel,
+    brought: &mut Brought,
+) -> Res<()> {
     let mut stopped_at = None;
     for _ in 0..32 {
         let theirs = from.version_vector().map_err(|e| err("version_vector", e))?;
@@ -1033,12 +1056,13 @@ fn entries_counting(to: &Engine, from: &Engine, taken: &mut JoinerLevel) -> Res<
         let Some(start) = start else { return Ok(()) };
         if from.serve_verdict(&mine).map_err(|e| err("serve_verdict", e))? != ServeVerdict::Serve {
             taken.whole_pages += 1;
-            pages(to, from, None)?;
+            pages_bringing(to, from, None, brought)?;
             return Ok(());
         }
         let window = from
             .entries_for_peer_marked(start, 1024, Some(&mine), &marked, WalkScope::Background)
             .map_err(|e| err("entries_for_peer", e))?;
+        brought.entries(&window.entries);
         let mut outcome = SyncOutcome::default();
         to.apply_peer_window_into(
             &theirs,
@@ -1063,7 +1087,7 @@ fn entries_counting(to: &Engine, from: &Engine, taken: &mut JoinerLevel) -> Res<
             }
             stopped_at = Some(unknown.stamp);
             taken.scoped_pages += 1;
-            pages(to, from, Some(unknown.id))?;
+            pages_bringing(to, from, Some(unknown.id), brought)?;
             continue;
         }
         if window.exhausted {
@@ -1071,6 +1095,413 @@ fn entries_counting(to: &Engine, from: &Engine, taken: &mut JoinerLevel) -> Res<
         }
     }
     Err("a pull that never ended".into())
+}
+
+/// A window that names ONE origin: the next `n` entries of `origin` that `from`'s oplog holds above `to`'s witnessed position
+/// for it, read by the serving walk (which leaves out what no window carries), in stamp order, introduced by a vector that names
+/// that origin alone at the last entry's `Hlc`, and exhausted. So `to` can take what one origin wrote before what another wrote
+/// below it, which no pull does. Answers what it carried and what the window did.
+///
+/// **Its premises, asserted every time:** `from` would serve `to`; nothing stopped and nothing was deferred; `to`'s position for
+/// every other origin is unchanged and for this one is the last entry's; and every entry of the origin that `from` holds in the
+/// range is in `to`'s oplog, but for those the caller names in `late` ([`all_taken`]).
+///
+/// **Limits.** Held marks are not asked. Nothing is drawn. An entry of a collection `to` lacks would stop the window, which the
+/// second premise fails.
+fn free_window(
+    to: &Engine,
+    from: &Engine,
+    origin: Origin,
+    n: usize,
+    late: &[Stamp],
+) -> Res<(Vec<OplogEntry>, SyncOutcome)> {
+    let mine = to.witnessed_vector().map_err(|e| err("witnessed_vector", e))?;
+    let verdict = from.serve_verdict(&mine).map_err(|e| err("serve_verdict", e))?;
+    assert_eq!(verdict, ServeVerdict::Serve, "free premise 1: the holder serves the member");
+    let of_the_origin = |above: Hlc| -> Res<Vec<OplogEntry>> {
+        let mut held: Vec<OplogEntry> = entries_held(from)?
+            .into_iter()
+            .filter(|entry| entry.stamp.origin() == origin && entry.stamp.hlc > above)
+            .collect();
+        held.sort_by_key(|entry| entry.stamp);
+        Ok(held)
+    };
+    let mut carried = of_the_origin(mine.get(origin))?;
+    carried.truncate(n);
+    let last = carried.last().ok_or("a free step with nothing to carry")?.stamp;
+    let mut theirs = VersionVector::default();
+    theirs.observe(last);
+    let mut outcome = SyncOutcome::default();
+    to.apply_peer_window_into(
+        &theirs,
+        Some(&mine),
+        &carried,
+        PeerWindow {
+            scanned_to: last.hlc,
+            exhausted: true,
+            passed_through: None,
+            asked_partial: false,
+        },
+        &mut outcome,
+    )
+    .map_err(|e| err("apply_peer_window", e))?;
+    to.finish_purges_now().map_err(|e| err("finish_purges_now", e))?;
+    assert!(
+        !outcome.stopped() && outcome.deferred == 0,
+        "free premise 2: nothing stopped, nothing deferred: {outcome:?}"
+    );
+    let after = to.witnessed_vector().map_err(|e| err("witnessed_vector", e))?;
+    let others: BTreeSet<Origin> =
+        mine.iter().chain(after.iter()).map(|(of, _)| of).filter(|of| *of != origin).collect();
+    for of in others {
+        assert_eq!(
+            after.get(of),
+            mine.get(of),
+            "free premise 3: the position of another origin is unchanged"
+        );
+    }
+    assert_eq!(after.get(origin), last.hlc, "free premise 4: the position is the last entry's");
+    let in_range: Vec<Stamp> = of_the_origin(mine.get(origin))?
+        .into_iter()
+        .map(|entry| entry.stamp)
+        .filter(|stamp| stamp.hlc <= after.get(origin))
+        .collect();
+    let held = |stamp: &Stamp| to.has_oplog_entry(stamp).unwrap();
+    if let Err(why) = all_taken(&in_range, held, late, outcome.superseded) {
+        panic!("free premise 5: {why}: {outcome:?}");
+    }
+    Ok((carried, outcome))
+}
+
+/// Free premise 5. Of the entries `wanted`, those a member does not hold are exactly the ones the row names as `late`, and the
+/// window counted at least that many superseded: a document judged history is taken, its origin witnessed, and nothing is
+/// appended. Not "witnessed": a window that leaves an entry out witnesses it all the same.
+fn all_taken(
+    wanted: &[Stamp],
+    held: impl Fn(&Stamp) -> bool,
+    late: &[Stamp],
+    superseded: usize,
+) -> Res<()> {
+    let missing: Vec<Stamp> = wanted.iter().copied().filter(|stamp| !held(stamp)).collect();
+    if missing != late {
+        return Err(format!("not in the oplog {missing:?}, the row names as late {late:?}"));
+    }
+    if superseded < late.len() {
+        return Err(format!("{superseded} counted superseded, {} named late", late.len()));
+    }
+    Ok(())
+}
+
+// -- Arrivals --------------------------------------------------------------------------------
+//
+// What a delivery the harness made brought, counted from what the receiver's STORE shows, read before and after it: never from
+// what was delivered. A count is filled only at a stamp the delivery CARRIED and that the ledger holds as a fact of that kind;
+// anything else is tallied apart as not carried, which meets no floor.
+
+/// The kinds of fact whose arrivals are counted. A touch is not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Arrived {
+    Stage,
+    Bind,
+    SwappedDrop,
+    Recreate,
+    Create,
+    Drop,
+    DatabaseDrop,
+}
+
+/// How a delivery the harness made went, as the harness knows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum By {
+    Window,
+    Free,
+    Replay,
+    WholePull,
+    ScopedPull,
+}
+
+/// The routes a floor names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ArrivalRoute {
+    Window,
+    Free,
+    ReplayApplied,
+    ReplayParked,
+    ReleasedByWindow,
+    ReleasedByWholePull,
+    WholePull,
+    ScopedPull,
+}
+
+/// What in the store showed the arrival.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Sign {
+    /// A register stamp newly in effect.
+    InEffect,
+    /// A register stamp newly parked.
+    Parked,
+    /// A stage row newly held.
+    Row,
+    /// A collection newly held: a stage's or a recreation's physical, or a plain collection.
+    Made,
+    /// A plain collection's tombstone, or the database's, newly written or raised.
+    Tombstone,
+}
+
+/// How many arrivals: of what, by which route, shown by what, and whether the delivery carried the fact.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Tally(BTreeMap<(Arrived, ArrivalRoute, Sign, bool), usize>);
+
+/// A [`Tally`] as a row states it.
+type Counts = &'static [(Arrived, ArrivalRoute, Sign, bool, usize)];
+
+impl Tally {
+    fn of(counts: Counts) -> Tally {
+        Tally(
+            counts
+                .iter()
+                .map(|(arrived, route, sign, carried, n)| ((*arrived, *route, *sign, *carried), *n))
+                .collect(),
+        )
+    }
+
+    /// The cells (kind, route) an arrival the delivery carried fills. One it did not carry fills none.
+    fn cells_met(&self) -> BTreeSet<(Arrived, ArrivalRoute)> {
+        self.0.keys().filter(|(_, _, _, carried)| *carried).map(|(a, r, _, _)| (*a, *r)).collect()
+    }
+
+    fn text(&self) -> String {
+        self.0
+            .iter()
+            .map(|((arrived, route, sign, carried), count)| {
+                let carried = if *carried { "" } else { " UNCARRIED" };
+                format!("    {arrived:?} {route:?} {sign:?}{carried} x{count}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// What a delivery carried: the stamps of its entries, register events, stage rows and drops; and of each creation it carried,
+/// the name and the `Hlc`, which is all a page's definition says of a plain collection's or a recreation's.
+#[derive(Clone, Debug, Default)]
+struct Brought {
+    stamps: BTreeSet<Stamp>,
+    creations: BTreeSet<(String, Hlc)>,
+}
+
+/// The creation an entry carries.
+fn creation_in(entry: &OplogEntry) -> Option<kimmy_core::CollectionCreate> {
+    if entry.kind != OpKind::CreateCollection {
+        return None;
+    }
+    let body = entry.body.as_ref()?;
+    Some(bson::deserialize_from_slice(body).expect("a creation's body decodes"))
+}
+
+/// The creation's stamp in a stored stage row, which is its first part.
+fn stage_row_stamp(value: &[u8]) -> Stamp {
+    Stamp::from_key_bytes(value[..Stamp::KEY_LEN].try_into().expect("a stage row holds a stamp"))
+}
+
+impl Brought {
+    fn entries(&mut self, entries: &[OplogEntry]) {
+        for entry in entries {
+            self.stamps.insert(entry.stamp);
+            if let Some(made) = creation_in(entry).filter(|made| made.db == DB) {
+                self.creations.insert((made.name, entry.stamp.hlc));
+            }
+        }
+    }
+
+    fn page(&mut self, page: &SnapshotPage) {
+        if let Some(carry) = &page.register {
+            for (key, _) in &carry.events {
+                // the key is the logical name's id, then the stamp
+                let stamp: [u8; Stamp::KEY_LEN] =
+                    key[8..].try_into().expect("a register row's key ends in a stamp");
+                self.stamps.insert(Stamp::from_key_bytes(stamp));
+            }
+            for (_, value) in &carry.stages {
+                self.stamps.insert(stage_row_stamp(value));
+            }
+        }
+        for state in page.collections.iter().filter(|state| state.db == DB) {
+            self.creations.insert((state.name.clone(), state.created));
+            if let Some(stage) = state.stage {
+                self.stamps.insert(stage.created);
+            }
+        }
+        self.stamps.extend(page.dropped);
+        self.stamps.extend(page.dropped_database);
+        self.stamps.extend(page.dropped_collections.iter().map(|(_, stamp)| *stamp));
+    }
+}
+
+/// What a member's store shows of what can arrive.
+#[derive(Clone, Debug, Default)]
+struct Holding {
+    in_effect: BTreeSet<Stamp>,
+    parked: BTreeSet<Stamp>,
+    rows: BTreeSet<Stamp>,
+    /// By name: the collection's creation `Hlc`, and a stage's creation stamp.
+    made: BTreeMap<String, (Hlc, Option<Stamp>)>,
+    own_tombstones: BTreeMap<&'static str, Stamp>,
+    database_tombstone: Option<Stamp>,
+}
+
+fn holding(e: &Engine) -> Res<Holding> {
+    let mut held = Holding::default();
+    {
+        let txn = e.db().begin_read().map_err(|e| err("begin_read", e))?;
+        for name in NAMES {
+            let in_effect = crate::register::timeline_read(&txn, DB, name)
+                .map_err(|e| err("timeline_read", e))?;
+            held.in_effect.extend(in_effect.events().iter().map(|(stamp, _)| *stamp));
+            let parked =
+                crate::register::parked_read(&txn, DB, name).map_err(|e| err("parked_read", e))?;
+            held.parked.extend(parked.events().iter().map(|(stamp, _)| *stamp));
+        }
+        for (_, value) in carried_rows(&txn, Carried::Stages).map_err(|e| err("carried_rows", e))? {
+            held.rows.insert(stage_row_stamp(&value));
+        }
+    }
+    for c in e.all_collections().map_err(|e| err("all_collections", e))? {
+        let of_a_name = NAMES.iter().any(|n| c.name == *n || c.name.starts_with(&format!("{n}.")));
+        if c.db == DB && of_a_name && !kimmy_core::vector_meta::is_shadow(&c.name) {
+            held.made.insert(c.name.clone(), (c.created, c.stage.map(|stage| stage.created)));
+        }
+    }
+    for name in NAMES {
+        let id = CollectionId::derive(DB, name);
+        if let Some(stamp) =
+            e.collection_dropped_at(id).map_err(|e| err("collection_dropped_at", e))?
+        {
+            held.own_tombstones.insert(name, stamp);
+        }
+    }
+    held.database_tombstone =
+        e.database_dropped_at(DB).map_err(|e| err("database_dropped_at", e))?;
+    Ok(held)
+}
+
+/// What a register event at `stamp` is an arrival of.
+fn event_kind(ledger: &Ledger, stamp: Stamp) -> Arrived {
+    let (entry, _) = ledger
+        .entries
+        .get(&stamp)
+        .unwrap_or_else(|| panic!("a register event at a stamp of no fact: {stamp:?}"));
+    match entry.kind {
+        OpKind::BindCollection => Arrived::Bind,
+        OpKind::CreateCollection => Arrived::Recreate,
+        OpKind::DropCollection if entry.collection == database_drop_id(DB) => Arrived::DatabaseDrop,
+        OpKind::DropCollection => Arrived::SwappedDrop,
+        other => panic!("a register event made by an entry of kind {other:?}"),
+    }
+}
+
+/// The ledger's creation of `name` at `created`: a page's definition says no more of a plain collection or a recreation. No row
+/// ties two at one `Hlc`.
+fn creation_at(ledger: &Ledger, name: &str, created: Hlc) -> Option<Stamp> {
+    let found: Vec<Stamp> = ledger
+        .entries
+        .values()
+        .map(|(entry, _)| entry)
+        .filter(|entry| entry.stamp.hlc == created)
+        .filter(|entry| creation_in(entry).is_some_and(|made| made.db == DB && made.name == name))
+        .map(|entry| entry.stamp)
+        .collect();
+    assert!(found.len() <= 1, "premise: one creation of {name} at {created:?}: {found:?}");
+    found.first().copied()
+}
+
+/// Count into `tally` what a receiver's store shows arrived between `before` and `after`, by a delivery of the way `by` that
+/// carried `brought`. A tombstone is counted only at a plain drop's stamp, or at the database's: a burial by anything else, a
+/// database drop's burials of collections among them, is no arrival of a drop, and the drop of a swapped name is its event.
+fn observe(
+    ledger: &Ledger,
+    before: &Holding,
+    after: &Holding,
+    by: By,
+    brought: &Brought,
+    tally: &mut Tally,
+) {
+    let route = |stamp: Option<Stamp>| {
+        let newly_parked =
+            stamp.is_some_and(|s| after.parked.contains(&s) && !before.parked.contains(&s));
+        let released = stamp.is_some_and(|s| {
+            before.parked.contains(&s)
+                && after.in_effect.contains(&s)
+                && !before.in_effect.contains(&s)
+        });
+        match by {
+            By::Window | By::Free if released => ArrivalRoute::ReleasedByWindow,
+            By::Window => ArrivalRoute::Window,
+            By::Free => ArrivalRoute::Free,
+            By::Replay if newly_parked => ArrivalRoute::ReplayParked,
+            By::Replay => ArrivalRoute::ReplayApplied,
+            By::WholePull if released => ArrivalRoute::ReleasedByWholePull,
+            By::WholePull => ArrivalRoute::WholePull,
+            By::ScopedPull => ArrivalRoute::ScopedPull,
+        }
+    };
+    let mut count = |arrived, route, sign, carried| {
+        *tally.0.entry((arrived, route, sign, carried)).or_default() += 1;
+    };
+    for (newly, sign) in [
+        (after.parked.difference(&before.parked), Sign::Parked),
+        (after.in_effect.difference(&before.in_effect), Sign::InEffect),
+    ] {
+        for stamp in newly {
+            let carried = brought.stamps.contains(stamp);
+            count(event_kind(ledger, *stamp), route(Some(*stamp)), sign, carried);
+        }
+    }
+    for stamp in after.rows.difference(&before.rows) {
+        count(Arrived::Stage, route(Some(*stamp)), Sign::Row, brought.stamps.contains(stamp));
+    }
+    for (name, held) in &after.made {
+        if before.made.get(name) == Some(held) {
+            continue;
+        }
+        let (created, stage) = *held;
+        let arrived = if kimmy_core::is_stage_name(name) {
+            Arrived::Stage
+        } else if kimmy_core::logical_of_recreation(name).is_some() {
+            Arrived::Recreate
+        } else {
+            Arrived::Create
+        };
+        let fact = stage.or_else(|| creation_at(ledger, name, created));
+        let in_it = match stage {
+            Some(stamp) => brought.stamps.contains(&stamp),
+            None => brought.creations.contains(&(name.clone(), created)),
+        };
+        let carried = in_it && fact.is_some_and(|stamp| ledger.entries.contains_key(&stamp));
+        count(arrived, route(fact), Sign::Made, carried);
+    }
+    for (name, stamp) in &after.own_tombstones {
+        if before.own_tombstones.get(name) == Some(stamp) {
+            continue;
+        }
+        let a_drop_of_it = ledger.entries.get(stamp).is_some_and(|(entry, burial)| {
+            entry.kind == OpKind::DropCollection
+                && entry.collection == CollectionId::derive(DB, name)
+                && burial.is_none()
+        });
+        let of_the_swap =
+            fold(name, &ledger.facts(name)).register.iter().any(|(at, _)| at == stamp);
+        if a_drop_of_it && !of_the_swap {
+            let carried = brought.stamps.contains(stamp);
+            count(Arrived::Drop, route(Some(*stamp)), Sign::Tombstone, carried);
+        }
+    }
+    if let Some(stamp) = after.database_tombstone
+        && before.database_tombstone != Some(stamp)
+    {
+        let carried = brought.stamps.contains(&stamp) && ledger.entries.contains_key(&stamp);
+        count(Arrived::DatabaseDrop, route(Some(stamp)), Sign::Tombstone, carried);
+    }
 }
 
 /// A member that joins by snapshot: a fresh engine, in no step of the schedule, so it writes nothing.
@@ -1086,10 +1517,15 @@ struct Joiner {
 impl Joiner {
     /// A whole-database pull from the first page to the grant. After it the joiner has taken everything `source` has.
     fn join(base: u64, source: &Engine) -> Res<Joiner> {
+        Joiner::join_bringing(base, source, &mut Brought::default())
+    }
+
+    /// [`Joiner::join`], noting into `brought` what the pages carried.
+    fn join_bringing(base: u64, source: &Engine, brought: &mut Brought) -> Res<Joiner> {
         let dir = tempfile::tempdir().map_err(|e| err("tempdir", e))?;
         let engine = Engine::open(&dir.path().join("joiner.redb")).map_err(|e| err("open", e))?;
         model_clock(&engine, base);
-        let applied = pages(&engine, source, None)?;
+        let applied = pages_bringing(&engine, source, None, brought)?;
         if applied == 0 {
             return Err("the join applied no page".into());
         }
