@@ -56,6 +56,7 @@ use super::{
     A, B, C, Cluster, DB, LETTERS, NAMES, Op, Res, Route, Step, Track, base, env_u64, err,
     generate, model_clock, op, parse, show,
 };
+use crate::engine::WriterHolder;
 use crate::register::{Carried, carried_rows, stored_row_count_for_tests, stored_row_for_tests};
 use crate::{
     CollectionMeta, Engine, MarkedRange, PeerWindow, ServeVerdict, SnapshotProgress, StorageError,
@@ -431,8 +432,10 @@ fn tombstones_wanted(want: &Expected, seat: Seat) -> Vec<(Option<&str>, Tombston
 /// One member's answer for one name, read from its store.
 #[derive(Clone, Debug)]
 struct View {
-    /// What this is a view of. [`view`] reads a member; a joiner's is set by who made the joiner.
+    /// What this is a view of: [`view`] takes it from who it reads.
     seat: Seat,
+    /// How far a joiner stood at the read, and what it took as pages instead of entries. Empty on a member.
+    level: JoinerLevel,
     serves: Serves,
     /// The collection named like the name is held, whether or not the register shows it.
     identity_stands: bool,
@@ -455,6 +458,25 @@ struct View {
     names: Option<Vec<u8>>,
     /// What the member holds of each physical the facts name.
     physicals: BTreeMap<String, Physical>,
+}
+
+/// How a joiner stands to the members.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct JoinerLevel {
+    /// The members the joiner was behind at the read, each with where it was behind from.
+    behind: Vec<(usize, Hlc)>,
+    /// How often the joiner took a member's whole pages where it asked for entries.
+    whole_pages: u32,
+    /// How often it took one collection's pages, where it stopped at an entry of a collection it lacked.
+    scoped_pages: u32,
+}
+
+/// Who a [`view`] is read from. A view is of a member or of a joiner, never of an engine alone, so that no joiner is read as a
+/// member and every read of one says how far it stands.
+#[derive(Clone, Copy)]
+enum Reader<'a> {
+    Member(&'a Cluster, usize),
+    Joiner(&'a Cluster, &'a Joiner),
 }
 
 /// What one member holds of one physical of a name, held or ended.
@@ -559,7 +581,22 @@ fn found<T>(read: crate::error::Result<T>, what: &str) -> Res<Option<T>> {
     }
 }
 
-fn view(e: &Engine, name: &str, want: &Expected) -> Res<View> {
+fn view(of: Reader<'_>, name: &str, want: &Expected) -> Res<View> {
+    match of {
+        Reader::Member(cluster, m) => held_by(cluster.e(m), name, want),
+        Reader::Joiner(cluster, joiner) => {
+            // Asked here, at the read, with nothing pulled for it.
+            let level = joiner.level(cluster)?;
+            let mut view = held_by(&joiner.engine, name, want)?;
+            view.seat = joiner.seat;
+            view.level = level;
+            Ok(view)
+        }
+    }
+}
+
+/// What `e` holds of `name`, as a member's view: only [`view`] calls it.
+fn held_by(e: &Engine, name: &str, want: &Expected) -> Res<View> {
     let id = CollectionId::derive(DB, name);
     let identity = found(e.get_collection(DB, name), "get_collection")?;
     let resolved = found(e.resolve(DB, name), "resolve")?;
@@ -622,6 +659,7 @@ fn view(e: &Engine, name: &str, want: &Expected) -> Res<View> {
     }
     Ok(View {
         seat: Seat::Member,
+        level: JoinerLevel::default(),
         serves,
         identity_stands: identity.is_some(),
         alive,
@@ -716,6 +754,8 @@ enum Column {
     PhysicalNames,
     // of a swapped name's ended collections, against what is wanted of each view ([`tombstones_wanted`])
     Presence,
+    // of a joiner: whether it was behind a member when it was read
+    Level,
 }
 
 /// The columns compared for a name, `swapped` or not (the module's note on floors; the documents of a swapped name have no oracle
@@ -743,6 +783,7 @@ fn columns(swapped: bool) -> Vec<Column> {
         PhysicalOptions,
         PhysicalNames,
         Presence,
+        Level,
     ];
     all.into_iter()
         .filter(|c| !(swapped && matches!(c, Floor | Documents | OwnTombstone | EffectiveFloor)))
@@ -892,6 +933,9 @@ fn compare(want: &Expected, views: &[View]) -> Vec<Difference> {
             })
             .collect();
         check(Column::Presence, unmet.is_empty(), &|| unmet.join("; "));
+        check(Column::Level, v.level.behind.is_empty(), &|| {
+            format!("read while behind members, from: {:?}", v.level.behind)
+        });
     }
     differences
 }
@@ -965,6 +1009,11 @@ fn pages(to: &Engine, from: &Engine, scope: Option<CollectionId>) -> Res<usize> 
 
 /// Pull `from`'s entries into `to` until nothing of `from`'s is left, with the transport's fallbacks to pages.
 fn entries(to: &Engine, from: &Engine) -> Res<()> {
+    entries_counting(to, from, &mut JoinerLevel::default())
+}
+
+/// [`entries`], counting into `taken` each time it takes pages instead.
+fn entries_counting(to: &Engine, from: &Engine, taken: &mut JoinerLevel) -> Res<()> {
     let mut stopped_at = None;
     for _ in 0..32 {
         let theirs = from.version_vector().map_err(|e| err("version_vector", e))?;
@@ -983,6 +1032,7 @@ fn entries(to: &Engine, from: &Engine) -> Res<()> {
         });
         let Some(start) = start else { return Ok(()) };
         if from.serve_verdict(&mine).map_err(|e| err("serve_verdict", e))? != ServeVerdict::Serve {
+            taken.whole_pages += 1;
             pages(to, from, None)?;
             return Ok(());
         }
@@ -1012,6 +1062,7 @@ fn entries(to: &Engine, from: &Engine) -> Res<()> {
                 return Err(format!("stuck at an entry of an unknown collection: {unknown:?}"));
             }
             stopped_at = Some(unknown.stamp);
+            taken.scoped_pages += 1;
             pages(to, from, Some(unknown.id))?;
             continue;
         }
@@ -1027,6 +1078,8 @@ struct Joiner {
     engine: Engine,
     /// Where it joined: after the release, unless who made it says it joined while an event was parked.
     seat: Seat,
+    /// The pages its pulls of entries have taken instead. `behind` is never kept here: it is asked at each read.
+    taken: std::cell::RefCell<JoinerLevel>,
     _dir: tempfile::TempDir,
 }
 
@@ -1040,18 +1093,44 @@ impl Joiner {
         if applied == 0 {
             return Err("the join applied no page".into());
         }
-        let joiner = Joiner { engine, seat: Seat::JoinerAfterRelease, _dir: dir };
+        let taken = std::cell::RefCell::new(JoinerLevel::default());
+        let joiner = Joiner { engine, seat: Seat::JoinerAfterRelease, taken, _dir: dir };
         joiner.has_taken(source)?;
         Ok(joiner)
     }
 
-    fn has_taken(&self, member: &Engine) -> Res<()> {
+    /// Where the joiner is behind `member` from, if it is: whether it has taken everything `member` serves.
+    fn behind(&self, member: &Engine) -> Res<Option<Hlc>> {
         let theirs = member.version_vector().map_err(|e| err("version_vector", e))?;
         let mine = self.engine.witnessed_vector().map_err(|e| err("witnessed_vector", e))?;
-        match mine.behind(&theirs) {
+        Ok(mine.behind(&theirs))
+    }
+
+    fn has_taken(&self, member: &Engine) -> Res<()> {
+        match self.behind(member)? {
             None => Ok(()),
             Some(from) => Err(format!("the joiner is behind a member from {from:?}")),
         }
+    }
+
+    /// How the joiner stands to the members now, with nothing pulled, and what it has taken as pages.
+    fn level(&self, cluster: &Cluster) -> Res<JoinerLevel> {
+        let mut level = self.taken.borrow().clone();
+        for m in 0..3 {
+            if let Some(from) = self.behind(cluster.e(m))? {
+                level.behind.push((m, from));
+            }
+        }
+        Ok(level)
+    }
+
+    /// The joiner's engine, to read something of it a view does not carry: refused while it is behind a member.
+    fn read(&self, cluster: &Cluster) -> Res<&Engine> {
+        let level = self.level(cluster)?;
+        if !level.behind.is_empty() {
+            return Err(format!("a joiner read while behind members, from: {:?}", level.behind));
+        }
+        Ok(&self.engine)
     }
 
     /// Take what the members hold, by the route the cluster quiesced by.
@@ -1061,7 +1140,9 @@ impl Joiner {
                 Route::Pages => {
                     pages(&self.engine, cluster.e(m), None)?;
                 }
-                Route::Entries | Route::Repaired => entries(&self.engine, cluster.e(m))?,
+                Route::Entries | Route::Repaired => {
+                    entries_counting(&self.engine, cluster.e(m), &mut self.taken.borrow_mut())?
+                }
             }
         }
         for m in 0..3 {
@@ -1092,10 +1173,10 @@ fn quiet(cluster: &mut Cluster, ledger: &Ledger, joiner: &Joiner, route: Route) 
     for name in NAMES {
         let want = ledger.expected(name);
         let mut views = Vec::new();
-        for e in members {
-            views.push(view(e, name, &want)?);
+        for m in 0..3 {
+            views.push(view(Reader::Member(cluster, m), name, &want)?);
         }
-        views[3].seat = joiner.seat;
+        views.push(view(Reader::Joiner(cluster, joiner), name, &want)?);
         names.push((name, want, views));
     }
     let wants: Vec<(&str, &Expected)> = names.iter().map(|(name, want, _)| (*name, want)).collect();
@@ -1237,8 +1318,9 @@ fn documents_run(variant: Variant, delivery: Delivery, route: Route) -> Res<(Qui
     }
     let quiet = quiet(&mut cluster, &ledger, &joiner, route)?;
     if variant == Variant::Definition {
+        let of_the_joiner = joiner.read(&cluster)?;
         for (m, e) in
-            [cluster.e(0), cluster.e(1), cluster.e(2), &joiner.engine].into_iter().enumerate()
+            [cluster.e(0), cluster.e(1), cluster.e(2), of_the_joiner].into_iter().enumerate()
         {
             let held = holds(e)?.is_some_and(|c| c.indexes.iter().any(|i| i.name == "j_1"));
             assert!(held, "{delivery:?} {route:?}: member {} has not the index", member_letter(m));
@@ -1342,7 +1424,15 @@ fn each_column_changed_on_one_member_is_reported() {
     assert!(found.is_empty(), "premise: the members agree with the physical held: {found:?}");
     type Change<'a> = Box<dyn Fn(&mut View) + 'a>;
     // an array with its type written out, so that each box and each list is coerced where it stands
-    let changes: [(&str, Change<'_>, &[Column]); 18] = [
+    let changes: [(&str, Change<'_>, &[Column]); 19] = [
+        (
+            "a joiner behind a member",
+            Box::new(|v: &mut View| {
+                v.seat = Seat::JoinerAfterRelease;
+                v.level.behind = vec![(1, later.hlc)];
+            }),
+            &[Column::Level],
+        ),
         ("serves", Box::new(|v: &mut View| v.serves = Serves::Absent), &[Column::Serves]),
         ("identity", Box::new(|v: &mut View| v.identity_stands = false), &[Column::Identity]),
         (
@@ -1633,6 +1723,98 @@ fn each_column_changed_on_one_member_is_reported() {
     }
 }
 
+/// A joiner is judged where it is read. Brought level, nothing is reported of it; once a member has written, the same read, with
+/// nothing pulled, names that member, and the comparer reports it.
+#[test]
+fn a_joiner_read_behind_a_member_is_reported() {
+    let cluster = Cluster::new(base());
+    let joiner = Joiner::join(base(), cluster.e(0)).unwrap();
+    joiner.catch_up(&cluster, Route::Entries).unwrap();
+    let want = Ledger::default().expected(NAMES[0]);
+    let read = || view(Reader::Joiner(&cluster, &joiner), NAMES[0], &want).unwrap();
+    let of_level = |v: &View| {
+        compare(&want, std::slice::from_ref(v))
+            .into_iter()
+            .filter(|d| d.column == Column::Level)
+            .count()
+    };
+    let caught_up = read();
+    assert_eq!(caught_up.level.behind, Vec::new(), "premise: brought level");
+    assert_eq!(of_level(&caught_up), 0, "nothing is reported of a joiner that is level");
+    cluster.e(1).create_collection(DB, "late").unwrap();
+    let behind = read();
+    let members: Vec<usize> = behind.level.behind.iter().map(|(m, _)| *m).collect();
+    assert_eq!(members, vec![1], "the read names the member that has written since");
+    assert_eq!(of_level(&behind), 1, "and the comparer reports it");
+    assert!(joiner.read(&cluster).is_err(), "nor is it read for anything else");
+}
+
+/// The documents run's joiner is brought level by entries alone.
+#[test]
+fn a_plain_runs_joiner_takes_no_pages_for_entries() {
+    let (quiet, _, _) =
+        documents_run(Variant::Write, Delivery::ATakesTheDropFirst, Route::Entries).unwrap();
+    let (_, _, views) = &quiet.names[0];
+    assert_eq!(views[3].level, JoinerLevel::default(), "no pages, and behind nobody");
+}
+
+/// A member that holds its own write only as state refuses the joiner a window across it, and the joiner takes its pages.
+#[test]
+fn a_whole_pull_taken_for_entries_is_counted() {
+    let cluster = Cluster::new(base());
+    let joiner = Joiner::join(base(), cluster.e(0)).unwrap();
+    joiner.catch_up(&cluster, Route::Entries).unwrap();
+    assert_eq!(
+        joiner.level(&cluster).unwrap(),
+        JoinerLevel::default(),
+        "premise: level, by entries"
+    );
+    let c = cluster.e(2);
+    c.create_collection(DB, "late").unwrap();
+    let origin = c.origin();
+    let at = c.version_vector().unwrap().get(origin);
+    let txn = c.begin_write(WriterHolder::Replication).unwrap();
+    Engine::record_state_held_at_in_txn(&txn, origin, at).unwrap();
+    txn.commit().unwrap();
+    let held = joiner.engine.witnessed_vector().unwrap();
+    assert_eq!(c.serve_verdict(&held).unwrap(), ServeVerdict::StateHeld, "premise: refused");
+    joiner.catch_up(&cluster, Route::Entries).unwrap();
+    let level = joiner.level(&cluster).unwrap();
+    assert_eq!((level.whole_pages, level.scoped_pages), (1, 0), "{level:?}");
+}
+
+/// A joiner that has processed a collection's creation without applying it stops at a write into it, and takes that
+/// collection's pages.
+#[test]
+fn a_collections_pages_taken_for_entries_are_counted() {
+    let cluster = Cluster::new(base());
+    let joiner = Joiner::join(base(), cluster.e(0)).unwrap();
+    joiner.catch_up(&cluster, Route::Entries).unwrap();
+    assert_eq!(
+        joiner.level(&cluster).unwrap(),
+        JoinerLevel::default(),
+        "premise: level, by entries"
+    );
+    let c = cluster.e(2);
+    let late = c.create_collection(DB, "late").unwrap();
+    c.insert(&late, bson::doc! { "_id": 1_i64 }).unwrap();
+    let creation = entries_held(c)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == OpKind::CreateCollection && e.collection == late.id)
+        .expect("premise: the creation is an entry");
+    let mut processed = VersionVector::default();
+    processed.observe(creation.stamp);
+    joiner.engine.absorb_version_vector(&processed).unwrap();
+    joiner.catch_up(&cluster, Route::Entries).unwrap();
+    let level = joiner.level(&cluster).unwrap();
+    assert_eq!((level.whole_pages, level.scoped_pages), (0, 1), "{level:?}");
+    assert!(
+        joiner.engine.get(&late, &DocId::Int64(1)).unwrap().is_some(),
+        "premise: and holds the write"
+    );
+}
+
 // -- The generated run: the measured floor ------------------------------------------------------
 
 /// The schedules of the plain collection: the convergence model's, without its garbage collections.
@@ -1792,7 +1974,7 @@ fn a_live_row_with_no_collection_over_it_is_read() {
         ledger.step(&mut cluster, *op).unwrap();
     }
     let want = ledger.expected("orders");
-    let before = view(cluster.e(B as usize), "orders", &want).unwrap();
+    let before = view(Reader::Member(&cluster, B as usize), "orders", &want).unwrap();
     assert!(!before.identity_stands, "premise: B holds no collection");
     assert!(
         before.documents.get(&1).is_some_and(|(_, body)| body.starts_with("no collection held")),
@@ -1800,7 +1982,7 @@ fn a_live_row_with_no_collection_over_it_is_read() {
         before.documents
     );
     cluster.finish_purges().unwrap();
-    let after = view(cluster.e(B as usize), "orders", &want).unwrap();
+    let after = view(Reader::Member(&cluster, B as usize), "orders", &want).unwrap();
     assert!(after.documents.is_empty(), "premise: the purge removes it: {:?}", after.documents);
 }
 
@@ -1978,6 +2160,8 @@ fn shows(column: Column, want: &Expected, v: &View, first: &View) -> bool {
             of_any(v, |p| p.collection_tombstone.is_some())
                 || !tombstones_wanted(want, v.seat).is_empty()
         }
+        // of a view in a joiner's seat: its read asked how far it stood
+        Column::Level => v.seat != Seat::Member,
     }
 }
 
@@ -1996,8 +2180,9 @@ fn held_nothing(seen: Option<&BTreeSet<Column>>) -> BTreeSet<Column> {
 #[test]
 fn a_column_holds_something_where_either_side_does() {
     use Column::*;
+    // `Level` is of the view alone: the first member is no side of it, and neither is the function.
     let against_the_function =
-        [Serves, Identity, Floor, Alive, Register, Superseded, Invalid, Documents, Presence];
+        [Serves, Identity, Floor, Alive, Register, Superseded, Invalid, Documents, Presence, Level];
     let cluster = Cluster::new(base());
     let author = cluster.e(0);
     let stamp = Stamp::new(Hlc::new(1, 0), author.node_id(), author.epoch());
@@ -2005,6 +2190,7 @@ fn a_column_holds_something_where_either_side_does() {
     let no_function = Ledger::default().expected(NAMES[0]);
     let no_member = View {
         seat: Seat::Member,
+        level: Default::default(),
         serves: kimmy_core::register_function::Serves::Absent,
         identity_stands: false,
         alive: BTreeMap::new(),
@@ -2066,6 +2252,7 @@ fn a_column_holds_something_where_either_side_does() {
             Presence => {
                 member.physicals.entry(stage()).or_default().collection_tombstone = Some(stamp);
             }
+            Level => member.seat = Seat::JoinerAfterRelease,
         }
         let neither = shows(column, &no_function, &no_member, &no_member);
         check(neither, false, format!("{column:?}: neither side holds anything"));
@@ -2078,6 +2265,9 @@ fn a_column_holds_something_where_either_side_does() {
         }
         let first = shows(column, &no_function, &no_member, &member);
         check(first, false, format!("{column:?}: the first member is no side of it"));
+        if column == Level {
+            continue;
+        }
         let mut function = no_function.clone();
         match column {
             Serves => function.answer.serves = kimmy_core::register_function::Serves::Identity,

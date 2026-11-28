@@ -152,7 +152,7 @@ impl World {
     fn assert_rows_held(&self, physical: &str) {
         let want = self.ledger.expected("orders");
         for m in 0..3 {
-            let seen = view(self.cluster.e(m), "orders", &want).unwrap();
+            let seen = view(Reader::Member(&self.cluster, m), "orders", &want).unwrap();
             let held = &seen.physicals[physical];
             assert!(
                 held.rows.contains_key(&1) && held.tombstones.contains_key(&2),
@@ -246,7 +246,10 @@ impl World {
         let oplog: Vec<Stamp> = entries_held(b).unwrap().iter().map(|entry| entry.stamp).collect();
         let views: Vec<View> = NAMES
             .into_iter()
-            .map(|name| view(b, name, &self.ledger.expected(name)).unwrap())
+            .map(|name| {
+                view(Reader::Member(&self.cluster, CREATOR), name, &self.ledger.expected(name))
+                    .unwrap()
+            })
             .collect();
         format!(
             "servable {:?}\nwitnessed {:?}\nregister {:?}\noplog {oplog:?}\n{views:?}",
@@ -503,7 +506,7 @@ fn a_lost_binding_is_parked_and_the_next_window_releases_it() {
     // the read of what is held for an invalid fact: asked of a want that calls the binding invalid, it finds the binding
     let mut called_invalid = want.clone();
     called_invalid.answer.invalid.insert(bind.stamp);
-    let read = view(world.cluster.e(HOLDER), "orders", &called_invalid).unwrap();
+    let read = view(Reader::Member(&world.cluster, HOLDER), "orders", &called_invalid).unwrap();
     assert_eq!(read.invalid_held, BTreeSet::from([bind.stamp]), "premise: the read finds a row");
     // `leftovers` told of no physical of `orders` reports the stage's two rows, each by its id
     let mut told_nothing = want.clone();
