@@ -3066,34 +3066,6 @@ fn judge_catch_up_since(
     }
 }
 
-/// A judgement, now, of a tick whose first contact came after every mark made so far.
-#[cfg(test)]
-fn judge_catch_up(
-    catch_up: &crate::catchup::CatchUp,
-    engine: &Engine,
-    stalls: &PeerStalls,
-    members: Option<&Members>,
-    reached: &[crate::catchup::Reached],
-    expected_members: Option<usize>,
-) -> crate::catchup::Decision {
-    judge_catch_up_at(catch_up, engine, stalls, members, reached, expected_members, Instant::now())
-}
-
-/// [`judge_catch_up`], judged at `now`.
-#[cfg(test)]
-fn judge_catch_up_at(
-    catch_up: &crate::catchup::CatchUp,
-    engine: &Engine,
-    stalls: &PeerStalls,
-    members: Option<&Members>,
-    reached: &[crate::catchup::Reached],
-    expected_members: Option<usize>,
-    now: Instant,
-) -> crate::catchup::Decision {
-    let since = catch_up.marks_seen();
-    judge_catch_up_since(catch_up, engine, stalls, members, reached, expected_members, since, now)
-}
-
 /// Fold one checked contact with `node` into the tracker (ADR-133): the existence half and
 /// the count probe it compared, or, when the gate deferred the tick's `probe` (ADR-168), that
 /// it compared nothing, which suspends a count finding of that collection until a compared
@@ -4869,6 +4841,49 @@ mod tests {
             witnessed: kimmy_core::VersionVector::new(),
             facts: None,
         }]
+    }
+
+    /// A judgement, now, of a tick whose first contact came after every mark made so far.
+    fn judge_catch_up(
+        catch_up: &crate::catchup::CatchUp,
+        engine: &Engine,
+        stalls: &PeerStalls,
+        members: Option<&Members>,
+        reached: &[crate::catchup::Reached],
+        expected_members: Option<usize>,
+    ) -> crate::catchup::Decision {
+        judge_catch_up_at(
+            catch_up,
+            engine,
+            stalls,
+            members,
+            reached,
+            expected_members,
+            Instant::now(),
+        )
+    }
+
+    /// [`judge_catch_up`], judged at `now`.
+    fn judge_catch_up_at(
+        catch_up: &crate::catchup::CatchUp,
+        engine: &Engine,
+        stalls: &PeerStalls,
+        members: Option<&Members>,
+        reached: &[crate::catchup::Reached],
+        expected_members: Option<usize>,
+        now: Instant,
+    ) -> crate::catchup::Decision {
+        let since = catch_up.marks_seen();
+        judge_catch_up_since(
+            catch_up,
+            engine,
+            stalls,
+            members,
+            reached,
+            expected_members,
+            since,
+            now,
+        )
     }
 
     /// A snapshot pull from one peer is still under way, and the tick reached only
