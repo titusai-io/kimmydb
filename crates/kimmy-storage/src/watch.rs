@@ -4642,7 +4642,7 @@ mod tests {
                     Op::Remote { origin, wall, position } => {
                         let position = match position {
                             0 => Position::Raise,
-                            1 => Position::InWindow,
+                            1 => Position::pushed(self.engine().origin()),
                             _ => Position::Hold,
                         };
                         self.remote(origin, wall, position);
@@ -4650,7 +4650,7 @@ mod tests {
                     Op::Release(pick) => {
                         if !self.applied.is_empty() {
                             let entry = self.applied[pick % self.applied.len()].clone();
-                            self.apply(&entry, Position::InWindow);
+                            self.apply(&entry, Position::pushed(self.engine().origin()));
                         }
                     }
                     Op::Absorb { mask, wall } => {

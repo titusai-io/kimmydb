@@ -9369,8 +9369,9 @@ mod tests {
         assert_eq!(b.held_len().unwrap(), 1, "premise: a mark on the key");
 
         let txn = b.begin_write(crate::engine::WriterHolder::Replication).unwrap();
-        let applied =
-            b.apply_remote_in_txn(&txn, &cb, &delete, crate::engine::Position::InWindow).unwrap();
+        let applied = b
+            .apply_remote_in_txn(&txn, &cb, &delete, crate::engine::Position::pushed(b.origin()))
+            .unwrap();
         assert!(matches!(applied, RemoteApplied::Applied { .. }), "{applied:?}");
         txn.commit().unwrap();
 

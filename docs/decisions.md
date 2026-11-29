@@ -11739,12 +11739,75 @@ entry the replay stopped on no longer stands behind a parked event, the
 same round asks the replay again, for as long as its pull releases what
 the replay stopped on, the round has time and its connection is fresh. A
 member that kept its epoch and wrote again would otherwise hold the event
-without what followed it until a later contact. A release by a contact
-whose own replay did not stop there (that peer had already answered, or
-the replay that stopped was another peer's) is not followed in that
-contact. A later contact with a holder that still owes the replay and has
-the rest brings it, while the replay is still armed; with no such contact
-the replay does not.
+without what followed it until a later contact.
+
+*A parked event of the member's own current origin takes effect only
+through what has read behind it.* Releasing its held mark raises the
+vectors past it, so what stood above it is asked for by no pull again: a
+peer that could release it and could not serve what followed would lose
+that for good. So it takes effect only in one of three ways. (a) Through a
+peer whose replay of this member's node has read through it in this armed
+replay and has not refused since. This is judged twice: when the pull's
+request is built (no held mark at or above the lowest such event the peer
+does not vouch for is asked of it, and the list of marks is cut with the
+span, so the mark is asked again once the peer vouches), and again in the
+release's own write transaction, since a refusal can be recorded between
+the two. A release declined there is asked of the same peer again as soon
+as it vouches. What a peer vouches for is a range of this member's stamps,
+from above where its page started through the last entry it gave, or to
+just below the entry the page stopped on; a later page that starts past
+the end of the range replaces it, since what lies between was not read; a
+refusal from that peer, the one that gives it up included, drops it; it is
+held in memory and cleared when the replay is armed. (b) At the grant of a
+completed whole-database pull that covers it. (c) In a window that walks
+the origin from below it: a push, a repair replay (its request names
+nothing held), or a pull above what its request named as held. How a
+window arrived is a value with no default, so that no caller reads as
+walked from below by saying nothing. **And no release on an arrival
+crosses a parked event of the same origin, whoever's it is:** a held mark
+above one is not released, since raising the vectors to it would claim the
+origin across an event this member does not act on. A grant needs no such
+rule: one that covers a parked event covers every one below it, in one
+transaction.
+
+*What a replay page held behind it is kept.* A page that stops behind a
+parked event is kept in memory, for its peer, from the entry it stopped
+on, and is applied, by the function that applies a page, as soon as that
+entry no longer stands behind a parked event, whatever released it and
+before anything else is asked: this is checked after a pull's window,
+after the last page of a whole pull, after a push, and at the head of a
+round. A later page of the same peer that stops is merged with what is
+kept, by stamp, and never takes its place, within the entries and bytes of
+one batch, the entries nearest the park being the ones kept. What is kept
+and does not apply (a collection not here yet, a purge, a clock not yet
+due, an error) stays kept and is tried again. An error ends no round and
+no connection; it is logged and counted
+(`kimmy_replay_total{result="kept_failed_local"}` and
+`kept_failed_entry`). While a parked event of the member's own is held, or
+anything kept is not applied, the member is gated and the replay is not
+settled ([ADR-212](#adr-212--a-catching-up-member-is-not-cleared-while-a-member-that-owes-it-the-replay-has-neither-answered-nor-left)).
+
+*What this leaves.* A release that cannot be followed can still happen, in
+two ways: a restart after the release has committed and before what is
+kept is applied, with the peer refusing afterwards; and what the peer
+holds beyond that one page when it refuses the next request (a page that
+ended at the parked event has nothing behind it in hand). In both the
+event is in effect, the member has seen nothing more, and is refused, and
+[ADR-202](#adr-202--a-member-that-knows-it-is-behind-says-so-refuses-requests-and-does-no-owner-work-until-it-has-caught-up)'s
+rule for a peer that refuses applies: after the whole wait it is given up
+on and counts as an answer. A whole-database pull puts a parked event of
+the member's own origin in effect with what its sender holds of that
+origin. A write of the member's own that it lost and that the sender does
+not hold is not brought by it. The replay brings it from a member that
+still owes and holds it; otherwise it is a lost document, which the
+divergence check's document comparisons see. And a window from below
+carries what followed only as far as it goes: if it is cut after the
+parked event and before what stands behind it, and the member then writes,
+no pull asks for the rest again, and only a replay from a peer that has not
+answered brings it. A window from a server that lacks the parked event and
+holds nothing as state for it can still carry the member's position past
+it, by a new entry above it or by its coverage; no rule on releases stops
+that.
 
 *Detection becomes repair.* A collection the cross-member divergence
 check confirms against a peer (ADR-145's tracker, read through
@@ -22574,7 +22637,7 @@ The consumers: a top-ranked member without the index, with a stale listing, catc
 
 - **The gate rests on a fact the member knows locally and durably: a marker file, `kimmy.catching-up`, in the data directory.** It is not a key in the store: a backup copies the store's meta table, so a restored or copied store would carry the marker, or lose it, for the wrong reason. It holds a few `key = value` lines (`reason`, `since`, and the node ids seen since it was set), and is written atomically (a temporary file, fsynced, renamed, the directory fsynced). An older build ignores an unknown file in its data directory, so there is **no rollback boundary**. The two keys this adds to `[cluster]`, `catch_up_wait_secs` and `expected_members`, are a configuration change and not a stored one: an older build refuses an unknown key in `[cluster]` when it parses the file, so a rollback removes them first (a real rollback to 0.42.0 found this).
 - **When it is set.** A start that creates the store (`kimmy.redb` did not exist), with clustering enabled and a non-empty seed list, writes it with `seeded_empty` **after the HTTP port is bound and before the store is opened**: a bind that fails leaves no marker, and a marker that cannot be written fails the start before the open, like a bind that fails does (the port was bound, but the answer is "failed to start" and never "catching up"). A crash after the marker and before the store leaves a marker, and the next start finds the file and stays gated: it is the file, not the absence of a store, that carries the gate. A wiped directory gets a new node identity (the id lives in the store), so a wiped member is a stranger to the cluster and to its own earlier writes, and is recognised as fresh by the absence of a store. **Seeds that name only this member do not count**: a static address equal to the member's own cluster address is taken out, the way discovery takes it out of what a seed resolves to, so a member that starts alone is not held for a wait with nobody to hear from; a name (`k8s:`, `dns:`, `dns-srv:`) is resolved by the discovery loop and not at the start, and is taken to name others. **A member with no peers to catch up from discards the file at the start** (clustering off, or seeds that name only itself), so a stale file from a node that left a cluster, or a marker the restore command wrote for a node that then runs standalone, cannot gate it for ever. `restored` and `snapshot` are stronger reasons that replace a weaker one (they clear by fewer rules). **`kimmyd restore` writes `restored`** beside the exit marker it already writes. **A peer's `BeyondHorizon` answer** to a pull, when this member goes on to take a whole-database snapshot (a repair's snapshot of one collection is the ordinary machinery on a member that is otherwise current, and marks nothing), writes `snapshot` before the first page lands: the member is stale until the snapshot has, and an open change stream is closed as it is for any mark.
-- **Every clustered start replays the member's own origin, against each peer.** A member that lost writes it made (a volume restored from a backup, a crash under `coalesced` durability after a peer had pulled a commit that was not yet flushed) writes again at start (the root user, its topology record) at a stamp above the lost ones, and a version vector keeps only the highest stamp per origin, so its vector then says it holds everything of its own origin that a peer has, and no ordinary pull serves the lost entries again. With clustering on, **the first time each distinct peer is reached in a run** the member asks it for its entries of this member's origin above the replay floor (an ordinary `AskEntries` naming everything else as held, which an older peer answers), page by page and resumably; a peer that holds nothing of the origin above the floor answers at once. **A peer that is behind on this origin settles nothing for a peer that is not**: the peer that holds the tail may be reached later, or never first. **An entry it returns that the member's own oplog does not hold is proof of loss** (narrowed in 0.62.0 by [ADR-212](#adr-212--a-catching-up-member-is-not-cleared-while-a-member-that-owes-it-the-replay-has-neither-answered-nor-left)'s addendum on what the replay may call lost: not one the member's own retention removed): this run's own writes are in the oplog before any peer can be served them, so a plain restart finds nothing, and this is exact where a comparison with the run's first own stamp is not (a wall clock behind the lost writes after a rollback puts them above it). The member is marked `restored` before the entries are applied, whether or not a marker was set before. **The marker does not clear while a member owes the replay, and not before at least one has answered**: a live member that has not been reached yet may be the one that holds the tail, and a clear before it answers would serve, and run owner work, without the lost writes until the replay re-marked the member. A member owes it from when it is first present in the run (listed live by SWIM, or reached) until it answers, or has been gone from the cluster continuously for the dwell ([ADR-212](#adr-212--a-catching-up-member-is-not-cleared-while-a-member-that-owes-it-the-replay-has-neither-answered-nor-left)). **The hold on an owing member is bounded**: it gates the member for `cluster.catch_up_wait_secs` from the later of the replay's arming and the owing member first being present in this run (the gate's own `unknown` bound is reset by every counting peer reached, so it cannot be the bound here). Past that, while it still owes, the member serves as `unknown` with owner work off and does not clear ([ADR-212](#adr-212--a-catching-up-member-is-not-cleared-while-a-member-that-owes-it-the-replay-has-neither-answered-nor-left)); it keeps the floor, and the replay still asks it when it is reached. A peer reached in the window that has not answered is an owing member like any other, and the replay's give-up on a peer (below) is an answer. Every stamp read, lost or not, moves the local clock past itself (`Engine::advance_clock_past`), so a write made from here on is stamped above the lost ones whatever the wall clock says. **A `BeyondHorizon` answer is "cannot tell", not an answer.** A peer that has collected the oplog the replay asks from cannot say what it holds of this member's origin, and no snapshot follows for the replay's sake (the ordinary pull takes one, and marks `snapshot`, only when the member is itself behind the horizon). The replay stays owed by that peer, is reported once at `WARN`, and asks again next round from a position that has moved on with the retention. **It gives up on a peer that has answered `BeyondHorizon` for `cluster.catch_up_wait_secs` running** (an answer in between starts the count again): one `WARN` names the peer, it counts as settled for the clear and the floor, and it is not asked again this run, since it cannot serve those entries. It is never finished silently. **The clamp assumes `storage.oplog_retention_secs` is the same on every member**, because the clamp uses this member's value and the answer depends on the peer's: a peer that keeps the oplog for less than this member does is given up on after the wait (the entries between the two horizons are not read back from it: a member whose own vector is current takes no snapshot, so nothing else fetches them from that peer, and only another member that still holds them can serve them); a peer that keeps it for more is asked from a position younger than it could serve, and entries between are not read back from it.
+- **Every clustered start replays the member's own origin, against each peer.** A member that lost writes it made (a volume restored from a backup, a crash under `coalesced` durability after a peer had pulled a commit that was not yet flushed) writes again at start (the root user, its topology record) at a stamp above the lost ones, and a version vector keeps only the highest stamp per origin, so its vector then says it holds everything of its own origin that a peer has, and no ordinary pull serves the lost entries again. With clustering on, **the first time each distinct peer is reached in a run** the member asks it for its entries of this member's origin above the replay floor (an ordinary `AskEntries` naming everything else as held, which an older peer answers), page by page and resumably; a peer that holds nothing of the origin above the floor answers at once. **A peer that is behind on this origin settles nothing for a peer that is not**: the peer that holds the tail may be reached later, or never first. **An entry it returns that the member's own oplog does not hold is proof of loss** (narrowed in 0.62.0 by [ADR-212](#adr-212--a-catching-up-member-is-not-cleared-while-a-member-that-owes-it-the-replay-has-neither-answered-nor-left)'s addendum on what the replay may call lost: not one the member's own retention removed): this run's own writes are in the oplog before any peer can be served them, so a plain restart finds nothing, and this is exact where a comparison with the run's first own stamp is not (a wall clock behind the lost writes after a rollback puts them above it). The member is marked `restored` before the entries are applied, whether or not a marker was set before, except that after the operator's delete a proof already shown does not mark (below). **The marker does not clear while a member owes the replay, and not before at least one has answered**: a live member that has not been reached yet may be the one that holds the tail, and a clear before it answers would serve, and run owner work, without the lost writes until the replay re-marked the member. A member owes it from when it is first present in the run (listed live by SWIM, or reached) until it answers, or has been gone from the cluster continuously for the dwell ([ADR-212](#adr-212--a-catching-up-member-is-not-cleared-while-a-member-that-owes-it-the-replay-has-neither-answered-nor-left)). **The hold on an owing member is bounded**: it gates the member for `cluster.catch_up_wait_secs` from the later of the replay's arming and the owing member first being present in this run (the gate's own `unknown` bound is reset by every counting peer reached, so it cannot be the bound here). Past that, while it still owes, the member serves as `unknown` with owner work off and does not clear ([ADR-212](#adr-212--a-catching-up-member-is-not-cleared-while-a-member-that-owes-it-the-replay-has-neither-answered-nor-left)); it keeps the floor, and the replay still asks it when it is reached. A peer reached in the window that has not answered is an owing member like any other, and the replay's give-up on a peer (below) is an answer. Every stamp read, lost or not, moves the local clock past itself (`Engine::advance_clock_past`), so a write made from here on is stamped above the lost ones whatever the wall clock says. **A `BeyondHorizon` answer is "cannot tell", not an answer.** A peer that has collected the oplog the replay asks from cannot say what it holds of this member's origin, and no snapshot follows for the replay's sake (the ordinary pull takes one, and marks `snapshot`, only when the member is itself behind the horizon). The replay stays owed by that peer, is reported once at `WARN`, and asks again next round from a position that has moved on with the retention. **It gives up on a peer that has answered `BeyondHorizon` for `cluster.catch_up_wait_secs` running** (an answer in between starts the count again): one `WARN` names the peer, it counts as settled for the clear and the floor, and it is not asked again this run, since it cannot serve those entries. It is never finished silently. **The clamp assumes `storage.oplog_retention_secs` is the same on every member**, because the clamp uses this member's value and the answer depends on the peer's: a peer that keeps the oplog for less than this member does is given up on after the wait (the entries between the two horizons are not read back from it: a member whose own vector is current takes no snapshot, so nothing else fetches them from that peer, and only another member that still holds them can serve them); a peer that keeps it for more is asked from a position younger than it could serve, and entries between are not read back from it.
 - **The replay floor is persisted** (`kimmy.replay-floor`, in the data directory, written atomically). At open, before the run writes anything, it becomes the lower of what an earlier start left and the own-origin position the store has, **clamped to no older than `now − storage.oplog_retention_secs`** (entries below the peers' oplog horizon cannot be read back by any replay, and a floor older than every peer's horizon would be answered `BeyondHorizon` and blind the replay to a newer loss; with retention collection off there is no clamp); `kimmyd restore` writes the backup's own position. A floor file that cannot be read (permission denied, an I/O error) counts as the lowest floor, not as no floor, and a floor that cannot be written fails the start, as the marker does. **An unwritable floor path is refused before the open; the floor's contents are written right after the open, before anything is served.** The contents need the open's own-origin position, so they cannot be written earlier, but a path that can never take them is known without it: a clustered start checks, before the open and before the marker is written, that `kimmy.replay-floor` is absent or a regular file (judged on what a symlink points at, which is followed) and that the data directory takes the temporary file the write goes through, and refuses the start otherwise, tagged as a failure before the open (the store is not created or touched, and the failed start is recorded where the start holds the directory lock). A write that fails after its temporary file exists removes it, and a stale temporary file, or a link planted at its name, is removed before the new one is created, never followed. A start that writes and stops before it reaches a peer would otherwise open the next time with a position past the entries it lost, and find nothing to read back. **It is removed only when nobody owes the replay any longer and at least one member has answered it** ([ADR-212](#adr-212--a-catching-up-member-is-not-cleared-while-a-member-that-owes-it-the-replay-has-neither-answered-nor-left)): every member present in this run (listed live, or reached) has answered, or has been gone from the cluster continuously for the dwell, and the start-race guard does not hold. The origins named in a contact's version vector do not count: a vector keeps the id of a departed or wiped member for ever, and such an origin holds nothing a live peer cannot also serve, so waiting on it would keep the floor until it aged past every peer's horizon. Until the floor is removed every newly reached peer is asked once, even after the marker has cleared: the lost entries sit below the member's own vector, so the replay is the only path that fetches them. **What it costs:** one request per distinct peer per run, plus the pages that carry this member's own entries above the floor (a peer that holds a long tail of them, or a floor kept since an earlier run, reads them all, page by page), and one request per round to a peer that answers `BeyondHorizon` until it answers otherwise. A live member that never answers keeps the floor, and the cost, until it has been gone for the dwell or the operator deletes the file. It is a file for the reason the marker is: a backup copies the store.
 - **Armed whenever clustering is on.** A restored node whose static seeds name only itself can still have SWIM peers: it discards the *marker* at its start (nobody in its seeds to catch up from), but keeps the replay armed, and marks itself `restored` then if the replay proves a loss. With clustering off, both are dropped.
 - **A narrow interaction, accepted:** a start whose clock is behind the lost writes stamps its own startup writes (the topology record) below them, and the replay's entries beat those writes under last-writer-wins. The write is the member's own registration, rewritten by the next start; the replay moves the clock, so nothing written after it is affected.
@@ -22731,8 +22794,14 @@ decision gives the operator, could itself lose a mark made at that moment.
   repeated proof is not evidence and raises nothing. **Not covered:** a later
   tick still counts what it holds, within the wait, from peers it reached before
   the mark.
-- **Not changed:** with no marker held every mark sets one, so a mark made after
-  the operator's clear has been read sets the marker again.
+- **With no marker held a mark sets one, with one exception (amended for a
+  member's own parked write, 0.62.0):** while the last clear was the
+  operator's, a mark that carries a proof of loss already shown in this run
+  sets nothing, and holds off no rule. A proof that is new, a mark with no
+  proof (a whole-database pull that begins or lands a page among them), and
+  any mark after a later clear by a rule set the marker as before. The
+  delete was otherwise undone at once wherever a peer's page showed the same
+  lost writes at every contact.
 
 **Addendum, 2026-11-28: a stalled snapshot pull does not hold the gate.** A
 whole-database pull held the marker until it completed, and the marker held the
@@ -24878,8 +24947,13 @@ deadline). Two things then went wrong:
   replay is still owed past the hold logs a `WARN` every ten minutes saying it is
   not marked, serves and does owner work, and would be marked `restored` if an
   owing member answered with a loss. The operator's deletion of the marker
-  leaves the replay armed and the floor kept: a later answer with a loss marks
-  the member again, and it refuses again, possibly long after the deletion.
+  leaves the replay armed and the floor kept: a later answer showing a loss not
+  shown in this run marks the member again, and it refuses again, possibly long
+  after the deletion. A loss already shown in this run does not. What is
+  remembered is, for each peer, the highest lost entry it has shown, so lower
+  lost entries first shown after the delete do not mark either; after a restart
+  any loss shown marks; and once a rule has cleared the member since the delete,
+  a loss shown before marks again.
 
 **What this changes for owner work: nothing in the rule.** Owner work stays off
 while the marker is set, both `unknown` causes included, and `facts.catching_up`
@@ -25341,6 +25415,53 @@ through `$expr` and `$literal` and still refused bare. The refusals this ADR
 keeps are pinned where they were built: the `$` positional refusal and the
 `$push` unrecognized clause in `update`, the closed key sets in `expr` and
 `aggregate`, and the combined `$lookup` in `aggregate`.
+
+**Addendum, 2026-11-28: a write of the member's own held parked.** A member that
+keeps its epoch can read back a write it lost and have to hold it parked
+([ADR-148](#adr-148--a-window-is-trusted-only-up-to-the-vector-that-introduced-it-and-a-stamp-is-minted-only-under-the-writer)).
+While a write of its own is parked, or entries kept behind one are not applied:
+
+- **The replay does not settle**, so `kimmy.replay-floor` stays and the replay
+  stays armed. Once no member owes it and no member that has answered vouches
+  for a parked write, one `WARN` for the armed replay says so: that none of
+  those that answered vouches now for having read behind it (none has, or one
+  that had has refused since). It names the write, the floor the replay can read
+  from now (moved on by the retention) and the members that have answered; where
+  that floor is above the write it says that no replay can read from below it
+  any more, so only a whole-database pull can end it.
+- **The member stays marked and gated.** No clear rule applies and neither
+  `unknown` latch opens; it does not serve as `unknown` while this lasts, the
+  wait running out included; a guard that passes alone clears nothing. Every
+  time the member is gated by it, what waits on the gate is woken.
+- **The member is marked where a replay page makes a new park, and at a start
+  that finds one**; a start that cannot write that mark does not go on. A mark
+  that has not reached the disk is made again at each tick while no marker is
+  held. A park that no replay page answered for is found by a tick, which marks
+  the member unless a marker already on disk answers for it.
+- **The tick alone lets go**, once it reads nothing of the member's own parked
+  and nothing kept, with no replay page being applied while it read. A tick
+  that cannot read the parked writes lets go of nothing and settles nothing.
+  The rules are applied again from that same tick, as before, so it can clear
+  the member at once.
+- **Deleting the marker file is still the operator's override** while this
+  lasts. It does not stop the replay being owed, and the member is marked again
+  by a new park, by a restart that finds the park, by a whole-database pull
+  that begins or lands a page, by a loss not shown in this run, and once where
+  the park's own mark never reached the disk.
+- **A line every ten minutes** names the write, what is kept behind it and how
+  its last try ended (and, for a failure, whether it failed on this member or on
+  the entry), the members that owe, the stalled pulls, and the override. It is
+  said even where nothing else of the judgement runs.
+- **The record that this member has met a peer is written again** each second
+  until a write succeeds, with a `WARN` at the first failure and every ten
+  minutes: until it is on disk, a restart reads the member as having met nobody.
+
+**A limit, accepted.** A restored member can be left `503` with nobody to catch
+up from: it parked a write of its own and stopped before it recorded that it had
+met a peer, or still cannot record it, and at its next start no peer answers. A
+guard that then passes alone clears nothing, and the member does not turn to
+`unknown`; a restart does not clear it. Only the operator's delete of the marker
+lets it serve, and a restart marks it again while the write is parked.
 
 ---
 

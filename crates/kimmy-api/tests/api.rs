@@ -12122,6 +12122,12 @@ async fn the_metrics_body_exposes_exactly_these_series_in_exactly_this_order() {
         "kimmy_replay_total",
         "kimmy_replay_total",
         "kimmy_replay_total",
+        // With a write of a member's own held parked (ADR-212, amended): `kept_failed_local` and
+        // `kept_failed_entry`, each way.
+        "kimmy_replay_total",
+        "kimmy_replay_total",
+        "kimmy_replay_total",
+        "kimmy_replay_total",
         "kimmy_sync_ddl_relogged_total",
         "kimmy_sync_horizon_state_held_total",
         "kimmy_sync_divergent_collections",

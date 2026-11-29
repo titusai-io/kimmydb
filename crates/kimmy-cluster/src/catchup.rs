@@ -59,6 +59,7 @@ use kimmy_core::{NodeId, VersionVector};
 use parking_lot::Mutex;
 use tracing::{info, warn};
 
+use crate::behind_park::BehindPark;
 use crate::facts::{CatchUpReason, Facts};
 use crate::membership::Members;
 
@@ -379,6 +380,13 @@ pub struct CatchUp {
     /// A `snapshot` mark has gated the member since the marker was set: a
     /// snapshot that resumes does not gate it again.
     snapshot_marked: AtomicBool,
+    /// A write of this member's own is not in effect: held parked, or released with what was kept
+    /// behind it not yet applied (ADR-212, amended). While it is up the member is gated, no rule
+    /// clears it and the replay does not settle. Written only under the state guard.
+    own_flag: AtomicBool,
+    /// What each peer's replay has read behind a parked write of this member's own, and the pages
+    /// kept from where they stopped.
+    pub(crate) behind: BehindPark,
 }
 
 /// Where the replay of this member's own origin stands in this run.
@@ -467,6 +475,9 @@ struct Replay {
     /// When it was last said that the replay is kept only for want of a round of this
     /// member's own.
     round_warned: Option<Instant>,
+    /// It has been said in this armed episode that no member that has answered vouches for
+    /// having read behind a write held parked.
+    nobody_read_said: bool,
 }
 
 /// A member that owes the replay.
@@ -565,6 +576,66 @@ struct State {
     /// marker has been cleared: the file, if there is one, may not last, so the next
     /// mark writes it again.
     write_failed: bool,
+    /// The last clear was the operator's (the file deleted): until a clear by a rule, a loss a
+    /// peer has already shown in this run does not mark again.
+    cleared_by_operator: bool,
+    /// A park made whose mark has not reached the disk: made again by each tick while no marker
+    /// is held. A clear does not drop it; a mark that is written, or the flag falling, does.
+    park_owed: bool,
+    /// The replay applies in progress, and a count raised as each begins and ends: what a tick
+    /// that read this member's parked writes outside the guard checks before it acts on them.
+    applies: u32,
+    apply_epoch: u64,
+    /// The parked writes of this member's own as the last tick read them, and the last of them any
+    /// tick read, for the lines that say what holds it.
+    own_parked: Vec<kimmy_core::Stamp>,
+    own_event: Option<kimmy_core::Stamp>,
+    /// When that line was last said.
+    own_warned: Option<Instant>,
+}
+
+/// What a mark does once the state guard is let go: it says so, and wakes what waits on the gate.
+#[derive(Clone, Copy)]
+enum Woke {
+    No,
+    Regated(CatchUpReason),
+    Set(CatchUpReason, bool),
+}
+
+/// What a settle came to.
+enum Settled {
+    Not,
+    /// The replay is disarmed.
+    Done,
+    /// A write of this member's own is held parked, no member owes, and none of those that
+    /// answered vouches for having read behind it.
+    NobodyRead {
+        event: kimmy_core::Stamp,
+        floor: kimmy_core::Hlc,
+        floor_above: bool,
+        answered: Vec<NodeId>,
+    },
+}
+
+/// Where a tick stood before it read this member's parked writes: [`CatchUp::own_park_reading`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OwnParkReading {
+    applies: u32,
+    epoch: u64,
+}
+
+/// A replay apply in progress: no rule clears the member and the replay does not settle while one
+/// is held.
+pub(crate) struct ReplayApplying<'a> {
+    catch_up: &'a CatchUp,
+}
+
+impl Drop for ReplayApplying<'_> {
+    fn drop(&mut self) {
+        let mut state = self.catch_up.state.lock();
+        state.applies -= 1;
+        state.apply_epoch += 1;
+    }
 }
 
 impl CatchUp {
@@ -603,6 +674,13 @@ impl CatchUp {
                 marks: 0,
                 stall_warned: None,
                 write_failed: false,
+                cleared_by_operator: false,
+                park_owed: false,
+                applies: 0,
+                apply_epoch: 0,
+                own_parked: Vec::new(),
+                own_event: None,
+                own_warned: None,
             }),
             created_this_run: AtomicBool::new(false),
             guard_hold: AtomicBool::new(false),
@@ -611,6 +689,8 @@ impl CatchUp {
             stall_open: AtomicBool::new(false),
             latched_stalled: Mutex::new(Vec::new()),
             snapshot_marked: AtomicBool::new(false),
+            own_flag: AtomicBool::new(false),
+            behind: BehindPark::default(),
         });
         if let Some(marker) = marker {
             info!(
@@ -673,6 +753,7 @@ impl CatchUp {
     /// gate is open, the state reads `unknown`, and owner work is still off.
     pub fn unknown(&self, now: Instant) -> bool {
         self.is_set()
+            && !self.own_flag.load(Relaxed)
             && (self.owed_open.load(Relaxed)
                 || self.stall_open.load(Relaxed)
                 || self.no_counting_peer(now))
@@ -797,7 +878,7 @@ impl CatchUp {
     /// When more than one cause holds it is the owed replay, then the stalled
     /// pull: under either latch a peer that is ahead does not gate it again.
     pub fn unknown_because(&self, now: Instant) -> Option<UnknownCause> {
-        if !self.is_set() {
+        if !self.is_set() || self.own_flag.load(Relaxed) {
             None
         } else if self.owed_open.load(Relaxed) {
             Some(UnknownCause::OwedReplay)
@@ -923,8 +1004,34 @@ impl CatchUp {
         // One hold from the look at what is held to the end: a clear, or another mark,
         // comes wholly before this one or wholly after it.
         let mut state = self.state.lock();
+        let (marked, woke) = self.mark_under(&mut state, reason, proof, only_if_unwritten, now);
+        drop(state);
+        self.say_mark(woke);
+        marked
+    }
+
+    /// What a mark made under the guard says, once the guard is let go.
+    fn say_mark(&self, woke: Woke) {
+        let (reason, regated) = match woke {
+            Woke::No => return,
+            Woke::Regated(reason) => (reason, true),
+            Woke::Set(reason, regated) => (reason, regated),
+        };
+        info!(reason = reason.label(), regated, "the catching-up marker was set");
+        self.changes.send_modify(|n| *n += 1);
+    }
+
+    /// [`Self::mark_with`] under the state guard the caller holds.
+    fn mark_under(
+        &self,
+        state: &mut State,
+        reason: CatchUpReason,
+        proof: Option<(NodeId, kimmy_core::Hlc)>,
+        only_if_unwritten: bool,
+        now: Instant,
+    ) -> (std::io::Result<()>, Woke) {
         if only_if_unwritten && !(state.marker.is_none() && state.write_failed) {
-            return Ok(());
+            return (Ok(()), Woke::No);
         }
         let held = state.marker.clone();
         let had_marker = held.is_some();
@@ -941,7 +1048,13 @@ impl CatchUp {
             || first_snapshot
             || (proof.is_none() && reason == CatchUpReason::Restored);
         if !evidence {
-            return Ok(());
+            return (Ok(()), Woke::No);
+        }
+        // The operator's delete stands against a loss a peer has already shown in this run
+        // (ADR-202, amended): with no marker held, a proof that is not new marks nothing, and is
+        // no evidence. A mark with no proof, a new proof, and a clear by a rule since, mark.
+        if held.is_none() && state.cleared_by_operator && proof.is_some() && fresh.is_none() {
+            return (Ok(()), Woke::No);
         }
         // Ahead of any write: a rule judged on what was read before this mark is held
         // off even where the write fails.
@@ -954,22 +1067,14 @@ impl CatchUp {
                 self.owed_open.store(false, Relaxed);
                 self.stall_open.store(false, Relaxed);
                 self.counting_ms.store(self.ms(now), Relaxed);
-                let written = self.keep_on_disk(&mut state, &held);
+                let written = self.keep_on_disk(state, &held);
                 if written.is_ok() {
                     self.remember_mark(reason, fresh);
+                    state.park_owed = false;
                 }
-                drop(state);
                 // Said and woken whatever the write did: the member is gated, and its
                 // retry will find it so.
-                if was_open {
-                    info!(
-                        reason = reason.label(),
-                        regated = true,
-                        "the catching-up marker was set"
-                    );
-                    self.changes.send_modify(|n| *n += 1);
-                }
-                written
+                (written, if was_open { Woke::Regated(reason) } else { Woke::No })
             }
             held => {
                 let marker = match held {
@@ -979,8 +1084,11 @@ impl CatchUp {
                     }
                     None => Marker::new(reason),
                 };
-                self.write_under(&mut state, &marker.render())?;
+                if let Err(e) = self.write_under(state, &marker.render()) {
+                    return (Err(e), Woke::No);
+                }
                 self.remember_mark(reason, fresh);
+                state.park_owed = false;
                 // A held marker gated again; a new one relies on the clear that
                 // removed the last one having dropped the latch.
                 if had_marker {
@@ -989,17 +1097,120 @@ impl CatchUp {
                 self.stall_open.store(false, Relaxed);
                 #[cfg(test)]
                 hooks::at(hooks::Point::BeforeInstall);
-                self.install(&mut state, marker, now);
-                drop(state);
-                info!(
-                    reason = reason.label(),
-                    regated = was_open,
-                    "the catching-up marker was set"
-                );
-                self.changes.send_modify(|n| *n += 1);
-                Ok(())
+                self.install(state, marker, now);
+                (Ok(()), Woke::Set(reason, was_open))
             }
         }
+    }
+
+    // -- a write of this member's own that is not in effect (ADR-212, amended) ----------------------------------------
+
+    /// Whether the flag is up, for a row's premise.
+    #[cfg(test)]
+    pub(crate) fn own_flag_raised(&self) -> bool {
+        self.own_flag.load(Relaxed)
+    }
+
+    /// Raise the flag, under the state guard. The answer is whether a member that was serving is
+    /// gated by it, which the caller wakes what waits on the gate for: **the one place the flag
+    /// rises**, since a mark made after it reads the member as gated already and wakes nothing.
+    fn raise_own_flag(&self, now: Instant) -> bool {
+        let serving = !self.gated(now);
+        self.own_flag.store(true, Relaxed);
+        serving && self.gated(now)
+    }
+
+    /// A park of a write of this member's own has been made, or found at a start: raise the flag,
+    /// owe the mark and make it, in one hold. A mark that cannot be written stays owed.
+    pub fn park_made(&self, now: Instant) -> std::io::Result<()> {
+        let mut state = self.state.lock();
+        let gated_by_the_flag = self.raise_own_flag(now);
+        state.park_owed = true;
+        let (marked, woke) = self.mark_under(&mut state, CatchUpReason::Restored, None, false, now);
+        drop(state);
+        if gated_by_the_flag {
+            self.changes.send_modify(|n| *n += 1);
+        }
+        self.say_mark(woke);
+        marked
+    }
+
+    /// Make the mark a park is owed, where no marker is held. Made at each tick while the flag is
+    /// up; never for a park whose mark reached the disk, which the operator's delete answers.
+    pub(crate) fn mark_park_if_owed(&self, now: Instant) -> std::io::Result<()> {
+        let mut state = self.state.lock();
+        if !(state.park_owed && self.own_flag.load(Relaxed) && state.marker.is_none()) {
+            return Ok(());
+        }
+        let (marked, woke) = self.mark_under(&mut state, CatchUpReason::Restored, None, false, now);
+        drop(state);
+        self.say_mark(woke);
+        marked
+    }
+
+    /// Where a tick stands before it reads this member's parked writes, outside the guard.
+    pub(crate) fn own_park_reading(&self) -> OwnParkReading {
+        let state = self.state.lock();
+        OwnParkReading { applies: state.applies, epoch: state.apply_epoch }
+    }
+
+    /// What a tick read of this member's own parked writes, and the settle it may then make, in one
+    /// hold. A park read raises the flag (and, where the flag was down, no apply answered for it:
+    /// the mark is owed). **Only here is the flag lowered:** where nothing is parked, and no replay
+    /// apply was in progress at the read or has begun or ended since. A read that failed neither
+    /// lowers nor settles.
+    pub(crate) fn own_park_read(
+        &self,
+        reading: OwnParkReading,
+        parked: Option<Vec<kimmy_core::Stamp>>,
+        now: Instant,
+    ) {
+        let Some(parked) = parked else { return };
+        let mut state = self.state.lock();
+        let mut woken = false;
+        if !parked.is_empty() || !self.behind.nothing_kept() {
+            if !self.own_flag.load(Relaxed) {
+                woken = self.raise_own_flag(now);
+                // A park no apply answered for. A marker held that is on the disk answers for
+                // it, and the operator's delete of it is honoured; with none, or one whose file
+                // is gone or was not written, the mark is owed.
+                let on_disk = state.marker.is_some()
+                    && !state.write_failed
+                    && kimmy_storage::blocking(|| self.path.exists());
+                state.park_owed = !on_disk;
+            }
+            if let Some(lowest) = parked.iter().min() {
+                state.own_event = Some(*lowest);
+            }
+            state.own_parked = parked;
+        } else if reading.applies == 0 && state.applies == 0 && state.apply_epoch == reading.epoch {
+            self.own_flag.store(false, Relaxed);
+            state.park_owed = false;
+            state.own_parked.clear();
+            state.own_event = None;
+            state.own_warned = None;
+        } else {
+            return;
+        }
+        let settled = self.settle_under(&state);
+        drop(state);
+        if woken {
+            self.changes.send_modify(|n| *n += 1);
+        }
+        self.say_settled(settled);
+    }
+
+    /// Take a replay apply into account: no rule clears the member and the replay does not settle
+    /// while the answer is held. With `needs_armed`, nothing where the replay is no longer armed,
+    /// looked at in the same hold, so that a page that finds the replay over applies nothing.
+    pub(crate) fn replay_applying(&self, needs_armed: bool) -> Option<ReplayApplying<'_>> {
+        let mut state = self.state.lock();
+        if needs_armed && !self.replay.lock().armed {
+            return None;
+        }
+        state.applies += 1;
+        state.apply_epoch += 1;
+        Some(ReplayApplying { catch_up: self })
     }
 
     /// A whole-database pull begins: the `snapshot` mark, and since a moving pull
@@ -1129,13 +1340,7 @@ impl CatchUp {
                 }
                 marked.is_ok()
             });
-            if self.is_set() {
-                info!(
-                    "no member of another node answered the guard or was listed to it, and every \
-                     seed is this host or this node: there is nobody to catch up from"
-                );
-                self.clear("alone at the guard's pass");
-            }
+            self.clear_when_alone();
         } else if !self.is_set() {
             self.mark(CatchUpReason::Restored)?;
         }
@@ -1162,7 +1367,22 @@ impl CatchUp {
 
     /// Remove the marker: `how` says which rule cleared it.
     pub fn clear(&self, how: &str) {
-        self.clear_under(self.state.lock(), true, how);
+        self.clear_under(self.state.lock(), true, false, how);
+    }
+
+    /// The clear of a guard that passed alone. It is no clear rule while a write of this member's
+    /// own is not in effect, or a replay apply is in progress: the looks and the clear are one
+    /// hold.
+    fn clear_when_alone(&self) {
+        let state = self.state.lock();
+        if state.marker.is_none() || self.own_flag.load(Relaxed) || state.applies > 0 {
+            return;
+        }
+        info!(
+            "no member of another node answered the guard or was listed to it, and every seed is \
+             this host or this node: there is nobody to catch up from"
+        );
+        self.clear_under(state, true, false, "alone at the guard's pass");
     }
 
     /// Every clear, in one hold from the take to the last flag, under the guard it is
@@ -1173,11 +1393,13 @@ impl CatchUp {
         &self,
         mut state: parking_lot::MutexGuard<'_, State>,
         remove_file: bool,
+        by_operator: bool,
         how: &str,
     ) {
         if state.marker.take().is_none() {
             return;
         }
+        state.cleared_by_operator = by_operator;
         // Nothing is owed a write once a marker is cleared.
         state.write_failed = false;
         state.reached.clear();
@@ -1225,7 +1447,7 @@ impl CatchUp {
         }
         #[cfg(test)]
         hooks::at(hooks::Point::RefreshBeforeClear);
-        self.clear_under(state, false, "the operator (the file was deleted)");
+        self.clear_under(state, false, true, "the operator (the file was deleted)");
     }
 
     /// Remove the marker file and forget the marker, when this member has nobody
@@ -1313,6 +1535,8 @@ impl CatchUp {
         replay.loss_reported.clear();
         replay.progress.clear();
         replay.stopped_behind.clear();
+        replay.nobody_read_said = false;
+        self.behind.clear();
         Ok(())
     }
 
@@ -1348,6 +1572,9 @@ impl CatchUp {
     /// on the peer's, so members that keep the oplog for different times reach
     /// this.
     pub fn replay_beyond_horizon(&self, peer: NodeId, now: Instant) -> Horizon {
+        // A peer that refuses can no longer be asked for what it read behind a parked write: what
+        // it vouched for is taken back, the give-up among its refusals (ADR-148, amended).
+        self.behind.drop_range(peer);
         let mut replay = self.replay.lock();
         let since = *replay.horizon_since.entry(peer).or_insert(now);
         if now.saturating_duration_since(since) >= self.wait {
@@ -1680,21 +1907,84 @@ impl CatchUp {
     /// that then failed or set a refused pull aside, answers for that peer and
     /// settles nothing. A member whose own rounds never succeed stays armed.
     pub fn replay_settle(&self) {
-        let file = self.replay_floor_path();
+        let state = self.state.lock();
+        let settled = self.settle_under(&state);
+        drop(state);
+        self.say_settled(settled);
+    }
+
+    /// [`Self::replay_settle`] under the state guard the caller holds, so that the look at the flag,
+    /// the look at the applies in progress and the disarm are one hold. While a write of this
+    /// member's own is not in effect it disarms nothing, and says once, where no member owes, that
+    /// none of those that answered vouches for having read behind it.
+    fn settle_under(&self, state: &State) -> Settled {
+        let mut replay = self.replay.lock();
+        if !replay.armed
+            || replay.first_contact_at.is_none()
+            || replay.answered.is_empty()
+            || !replay.owing.is_empty()
+            || replay.guard_holds
+            || state.applies > 0
         {
-            let mut replay = self.replay.lock();
-            if !replay.armed
-                || replay.first_contact_at.is_none()
-                || replay.answered.is_empty()
-                || !replay.owing.is_empty()
-                || replay.guard_holds
-            {
-                return;
-            }
-            replay.armed = false;
+            return Settled::Not;
         }
-        kimmy_storage::blocking(|| remove_replay_floor(&file));
-        info!("every member that can answer has answered the replay of this member's own origin");
+        if !self.own_flag.load(Relaxed) {
+            replay.armed = false;
+            return Settled::Done;
+        }
+        if replay.nobody_read_said {
+            return Settled::Not;
+        }
+        let unread = state
+            .own_parked
+            .iter()
+            .find(|at| !replay.answered.iter().any(|peer| self.behind.vouches(*peer, at)));
+        let Some(event) = unread.copied() else {
+            return Settled::Not;
+        };
+        replay.nobody_read_said = true;
+        // Where the replay can read from now: its floor, which the retention moves on. Judged
+        // and printed as one value.
+        let floor = replay.floor.max(oldest_readable(replay.retention));
+        Settled::NobodyRead {
+            event,
+            floor,
+            floor_above: floor >= event.hlc,
+            answered: replay.answered.iter().copied().collect(),
+        }
+    }
+
+    /// What a settle says and does once the state guard is let go.
+    fn say_settled(&self, settled: Settled) {
+        match settled {
+            Settled::Not => {}
+            Settled::Done => {
+                let file = self.replay_floor_path();
+                kimmy_storage::blocking(|| remove_replay_floor(&file));
+                info!(
+                    "every member that can answer has answered the replay of this member's own \
+                     origin"
+                );
+            }
+            Settled::NobodyRead { event, floor, floor_above, answered } => {
+                // All of it in the message: the event, the floor, and who answered.
+                let answered: Vec<String> = answered.iter().map(ToString::to_string).collect();
+                let ends = if floor_above {
+                    "The replay's floor is now above it: no replay can read from below it any more \
+                     (retention), so only a whole-database pull from a member that holds what \
+                     followed it can end this"
+                } else {
+                    "It takes effect through a member whose replay reads behind it, or through a \
+                     whole-database pull from a member that holds what followed it"
+                };
+                warn!(
+                    "a write of this member's own is held parked, and no member that has answered \
+                     the replay vouches now for having read behind it (none has, or one that had \
+                     has refused since): the write {event:?}, the replay's floor {floor:?}, the \
+                     members that have answered: {answered:?}. {ends}"
+                );
+            }
+        }
     }
 
     /// Forget the replay altogether, and its persisted floor: a member with
@@ -1729,6 +2019,31 @@ impl CatchUp {
     /// The marker as it stands, for a test or a topology answer.
     pub fn marker(&self) -> Option<Marker> {
         self.state.lock().marker.clone()
+    }
+
+    /// The line of a member held by a write of its own that is not in effect: all of it in the
+    /// message. It is said under the state guard.
+    fn say_own_park(&self, state: &State, stalled: &[StalledPull]) {
+        let event =
+            state.own_event.map_or_else(|| "none read yet".to_string(), |at| format!("{at:?}"));
+        let holds = if state.own_parked.is_empty() {
+            "released, with entries kept behind it not yet applied"
+        } else {
+            "held parked"
+        };
+        let owed = self.replay.lock().owed_ids();
+        let pulls = stalled
+            .iter()
+            .map(|pull| format!("from {} ({} pages applied)", pull.peer, pull.pages))
+            .collect::<Vec<_>>();
+        warn!(
+            "this member holds a write of its own that is not in effect, and stays gated until it \
+             is: the write {event} is {holds}. Kept: {}. Members that owe the replay: {owed:?}. \
+             Stalled whole-database pulls: {pulls:?}. Deleting the {FILE} file in the data \
+             directory overrides this, and leaves owner work running over data that lacks what \
+             followed the write",
+            self.behind.describe_kept()
+        );
     }
 
     /// Judge one tick (see the module documentation). Records the peers reached
@@ -1786,7 +2101,7 @@ impl CatchUp {
             if !kimmy_storage::blocking(|| self.path.exists()) {
                 #[cfg(test)]
                 hooks::at(hooks::Point::DeleteBranchBeforeClear);
-                self.clear_under(state, false, "the operator (the file was deleted)");
+                self.clear_under(state, false, true, "the operator (the file was deleted)");
                 return Decision::Cleared("operator");
             }
             if let Err(e) = kimmy_storage::blocking(|| write_atomic(&self.path, &grown.render())) {
@@ -1857,6 +2172,17 @@ impl CatchUp {
                 self.changes.send_modify(|n| *n += 1);
             }
         }
+        // While a write of this member's own holds it, a line every `WARN_EVERY`: ahead of every
+        // way out below, since the world it is for, a holder that is gone, leaves at the first.
+        if self.own_flag.load(Relaxed)
+            && state
+                .own_warned
+                .is_none_or(|at| tick.now.saturating_duration_since(at) >= WARN_EVERY)
+        {
+            state.own_warned = Some(tick.now);
+            self.say_own_park(&state, tick.stalled);
+        }
+
         // Every peer reached in the window, by what its last successful contact
         // read (this tick's, for the ones this tick reached). A peer reached
         // earlier and in health back-off now is still a peer this member must
@@ -1915,11 +2241,15 @@ impl CatchUp {
         // No rule is applied in a tick during which new evidence arrived (ADR-202):
         // what the tick read may be older than the mark, so neither the clear nor the
         // latch stands on it. The next tick judges what it reads itself.
-        let rule = rule.filter(|_| state.marks == tick.since.0);
+        // Nor while a write of this member's own is not in effect, or a replay apply is in
+        // progress: its batch commits a park before the flag is raised for it.
+        let rule = rule.filter(|_| {
+            state.marks == tick.since.0 && !self.own_flag.load(Relaxed) && state.applies == 0
+        });
         if let Some((how, name)) = rule {
             let stalled = !tick.stalled.is_empty();
             if !owed && !stalled {
-                self.clear_under(state, true, how);
+                self.clear_under(state, true, false, how);
                 return Decision::Cleared(name);
             }
             // A rule holds but for pulls that have stalled: serve as `unknown`,
@@ -2281,12 +2611,22 @@ pub fn replay_after(hlc: kimmy_core::Hlc, node: NodeId) -> kimmy_core::Stamp {
 
 fn oldest_readable(retention: Option<Duration>) -> kimmy_core::Hlc {
     match retention {
-        Some(retention) => kimmy_core::Hlc::new(
-            kimmy_storage::physical_now_ms().saturating_sub(retention.as_millis() as u64),
-            0,
-        ),
+        Some(retention) => {
+            let now_ms = kimmy_storage::physical_now_ms();
+            #[cfg(test)]
+            let now_ms = now_ms + TEST_RETENTION_CLOCK_AHEAD_MS.with(std::cell::Cell::get);
+            kimmy_core::Hlc::new(now_ms.saturating_sub(retention.as_millis() as u64), 0)
+        }
         None => kimmy_core::Hlc::ZERO,
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How far ahead of the clock this thread reads what the retention keeps: for a row that moves
+    /// the retention past a write without waiting for it.
+    pub(crate) static TEST_RETENTION_CLOCK_AHEAD_MS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
 }
 
 fn write_replay_floor_file(path: &Path, floor: kimmy_core::Hlc) -> std::io::Result<()> {
@@ -5449,6 +5789,118 @@ mod tests {
         assert_eq!(end(&f, Instant::now()), marked_as(CatchUpReason::Restored));
     }
 
+    /// E36: the flag's rise wakes what waits on the gate where it gates a member that was serving: the mark that
+    /// follows it reads the member as gated already and wakes nothing.
+    #[test]
+    fn the_rise_of_the_flag_wakes_what_waits_on_the_gate() {
+        let f = marked(CatchUpReason::Restored);
+        let begun = Instant::now();
+        f.catchup.first_tick(begun);
+        let past_the_wait = begun + f.catchup.wait() + Duration::from_secs(1);
+        assert_eq!(
+            (f.catchup.reason(), f.catchup.unknown(past_the_wait)),
+            (Some(CatchUpReason::Restored), true),
+            "premise: (the marker's reason, serving as unknown)"
+        );
+        let mut changes = f.catchup.subscribe();
+        changes.mark_unchanged();
+        f.catchup.park_made(past_the_wait).unwrap();
+        assert_eq!(
+            (f.catchup.gated(past_the_wait), changes.has_changed().unwrap()),
+            (true, true),
+            "(gated, the subscriber has a change)"
+        );
+    }
+
+    /// E44: a park made between the two steps of a page's arrival: the page, ending with nothing landed, does not put
+    /// back the stall latch it closed, so once the flag has fallen the member is still gated.
+    #[test]
+    fn a_page_that_ends_after_a_park_puts_no_latch_back() {
+        let (engine, _store) = an_engine();
+        let f = marked(CatchUpReason::Restored);
+        let now = Instant::now();
+        // A snapshot already counted, so that the page's own mark is no evidence and the page closes the latch itself.
+        f.catchup.mark_at(CatchUpReason::Snapshot, now).unwrap();
+        let stalled = [StalledPull { peer: node(1), pages: 1, idle: Duration::from_secs(600) }];
+        let covered = [reached(1, vector(&[(1, 5)]), None, block(None))];
+        let mine = vector(&[(1, 5), (9, 5)]);
+        let decision = f
+            .catchup
+            .evaluate(&Tick { stalled: &stalled, ..tick(&f.catchup, &covered, &mine, None, now) });
+        assert_eq!(
+            (decision, f.catchup.unknown_because(now), f.catchup.gated(now)),
+            (Decision::Kept, Some(UnknownCause::StalledSnapshot), false),
+            "premise: the stall latch open"
+        );
+        let (arriving, marked_the_page) = f.catchup.page_arrives(now);
+        marked_the_page.unwrap();
+        assert!(arriving.closed_latch, "premise: the page closed the latch");
+        f.catchup.park_made(now).unwrap();
+        drop(arriving);
+        let reading = f.catchup.own_park_reading();
+        let parked = engine.own_parked_events().unwrap();
+        assert!(parked.is_empty(), "premise: a tick that reads nothing parked");
+        f.catchup.own_park_read(reading, Some(parked), now);
+        assert!(!f.catchup.own_flag_raised(), "premise: the flag has fallen");
+        assert!(f.catchup.gated(now), "still gated");
+    }
+
+    /// No latch opens while a write of the member's own is not in effect. A rule that holds but for a stalled pull opens
+    /// none and nothing says the member serves as unknown; and once the flag has fallen, with no judgement since, the
+    /// member is still gated.
+    #[test]
+    fn no_latch_opens_while_a_write_of_the_members_own_holds_it() {
+        let events = Events::default();
+        let _not_alone = a_second_dispatcher();
+        let _recording = tracing::subscriber::set_default(events.clone());
+        let (engine, _store) = an_engine();
+        let now = Instant::now();
+        let stalled = [StalledPull { peer: node(1), pages: 1, idle: Duration::from_secs(600) }];
+        let covered = [reached(1, vector(&[(1, 5)]), None, block(None))];
+        let mine = vector(&[(1, 5), (9, 5)]);
+        let judged = |f: &Fixture| {
+            f.catchup.evaluate(&Tick {
+                stalled: &stalled,
+                ..tick(&f.catchup, &covered, &mine, None, now)
+            })
+        };
+        let free = marked(CatchUpReason::Restored);
+        assert_eq!(
+            (judged(&free), free.catchup.unknown_because(now)),
+            (Decision::Kept, Some(UnknownCause::StalledSnapshot)),
+            "premise: a rule holds at this judgement but for the stalled pull, and opens the latch"
+        );
+        let said_by_the_free_one = events.matching("serves as unknown").len();
+        let f = marked(CatchUpReason::Restored);
+        f.catchup.park_made(now).unwrap();
+        let decision = judged(&f);
+        let said_while_parked = events.matching("serves as unknown").len() - said_by_the_free_one;
+        let reading = f.catchup.own_park_reading();
+        let parked = engine.own_parked_events().unwrap();
+        assert!(parked.is_empty(), "premise: a tick that reads nothing parked");
+        f.catchup.own_park_read(reading, Some(parked), now);
+        assert!(!f.catchup.own_flag_raised(), "premise: the flag has fallen");
+        assert_eq!(
+            (decision, said_while_parked, f.catchup.gated(now)),
+            (Decision::Kept, 0, true),
+            "(the decision, lines saying it serves as unknown while parked, gated once the flag has fallen)"
+        );
+    }
+
+    /// E17 leg 5: a guard that passes alone while a replay apply is in progress clears nothing: its batch may have
+    /// committed a park the flag is not yet up for. **The product cannot make this world** (no apply runs at a guard's
+    /// pass): the row holds a defence, and is no evidence that the state is reached.
+    #[test]
+    fn a_guard_that_passes_alone_clears_nothing_while_a_replay_apply_is_in_progress() {
+        let (engine, _store) = an_engine();
+        let f = marked(CatchUpReason::Restored);
+        assert!(!f.catchup.own_flag_raised(), "premise: the flag down");
+        let _applying = f.catchup.replay_applying(false).expect("premise: an apply in progress");
+        let alone = crate::guard_rounds::AtPass { alone: true, ..Default::default() };
+        f.catchup.at_guard_pass(&engine, &alone).unwrap();
+        assert!(f.catchup.is_set(), "the marker is held");
+    }
+
     /// E31: after the operator's clear, a new loss whose mark could not be written is not taken as shown: made again, it
     /// marks.
     #[test]
@@ -5458,6 +5910,12 @@ mod tests {
         delete_the_file(&f);
         f.catchup.refresh();
         assert_eq!(end(&f, Instant::now()), CLEARED, "premise: the delete is read");
+        prove(&f.catchup, 5).unwrap();
+        assert_eq!(
+            end(&f, Instant::now()),
+            CLEARED,
+            "premise: the last clear was the operator's, so the loss already shown marks nothing"
+        );
         let in_the_way = f._dir.path().join(format!("{FILE}.tmp"));
         std::fs::create_dir(&in_the_way).unwrap();
         let first = prove(&f.catchup, 6);

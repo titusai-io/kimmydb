@@ -290,6 +290,14 @@ impl Probe {
 async fn a_peer_that_refuses_the_replay_releases_no_parked_event_of_the_members_own() {
     let mut p = Probe::new(Fed::PagesThenAWindow, Duration::from_secs(120));
     p.the_holder_dials_and_the_binding_is_parked().await;
+    assert_eq!(
+        (
+            p.catch_up.behind.vouches(p.holder.node_id(), &p.binding),
+            p.catch_up.behind.vouches(p.s.node_id(), &p.binding)
+        ),
+        (true, false),
+        "premise: H's replay has read through the binding, and S's has not"
+    );
     let before = p.s.state_held_refusals();
     let asks = contact_noting_the_asks(&p.b, &p.s, &p.catch_up, &mut p.stalls).await;
     let refused = p.s.state_held_refusals() - before;
@@ -313,9 +321,11 @@ async fn a_peer_whose_replay_reads_through_releases_the_parked_event_and_brings_
     let mut p = Probe::new(Fed::Entries, Duration::from_secs(120));
     p.the_holder_dials_and_the_binding_is_parked().await;
     let (refused, passes) = p.dials_s().await;
+    // H is answered too: what was kept of its page reached the end of what it held, and is applied
+    // once S's contact releases the binding.
     assert_eq!(
         (refused, passes, p.state()),
-        (0, 2, (false, true, true, true, false)),
+        (0, 2, (false, true, true, true, true)),
         "(refusals, passes, (parked, bound, row held, S answered, H answered))"
     );
 }
@@ -714,6 +724,11 @@ fn a_rule_would_hold(
     );
 }
 
+/// How many times a judgement on this thread has read the member's own parked writes.
+fn tick_parked_reads() -> u64 {
+    crate::peers::TEST_TICK_PARKED_READS.with(std::cell::Cell::get)
+}
+
 /// A, reached and covered: what [`judges`] hands a judgement.
 fn a_covered(a: NodeId) -> [crate::catchup::Reached; 1] {
     [crate::catchup::Reached {
@@ -835,8 +850,15 @@ async fn a_tick_does_not_settle_on_what_it_read_before_a_newcomers_page_parked()
     let inside = Arc::new(std::sync::Mutex::new(None));
     let (b, n, catch_up, seen) =
         (Arc::clone(&w.b), Arc::clone(&w.n), Arc::clone(&w.catch_up), Arc::clone(&inside));
+    let reads = tick_parked_reads();
     crate::peers::TEST_BEFORE_SETTLE.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(move || {
+            assert_eq!(
+                tick_parked_reads(),
+                reads + 1,
+                "premise: the tick has read the parked rows"
+            );
+            assert!(!catch_up.own_flag_raised(), "premise: the flag down");
             let before = (catch_up.replay_armed(), catch_up.owed_members(), is_parked(&b));
             std::thread::scope(|scope| {
                 scope
@@ -899,8 +921,14 @@ async fn no_rule_clears_while_an_apply_has_committed_a_park_and_not_ended() {
     let (b, holder, catch_up) = (Arc::clone(&w.b), Arc::clone(&w.holder), Arc::clone(&w.catch_up));
     let inside = Arc::new(std::sync::Mutex::new(None));
     let seen = Arc::clone(&inside);
+    let reads = tick_parked_reads();
     crate::peers::TEST_BEFORE_SETTLE.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(move || {
+            assert_eq!(
+                tick_parked_reads(),
+                reads + 1,
+                "premise: the tick has read the parked rows"
+            );
             let before = is_parked(&b);
             let (b_there, catch_up_there) = (Arc::clone(&b), Arc::clone(&catch_up));
             // UNSUPERVISED: a test's own thread, joined by the row below, where its panic fails the row.
@@ -919,10 +947,12 @@ async fn no_rule_clears_while_an_apply_has_committed_a_park_and_not_ended() {
                 .recv_timeout(Duration::from_secs(30))
                 .expect("premise: the apply reached its hold");
             *held.lock().unwrap() = Some(thread);
+            assert!(!catch_up.own_flag_raised(), "premise: parked, and the flag still down");
             *seen.lock().unwrap() = Some((before, is_parked(&b), catch_up.is_set()));
         }));
     });
     let decision = judges(&w.b, &w.catch_up, another_member());
+    assert_eq!(w.catch_up.owed_members(), Vec::new(), "premise: no member owes after the tick");
     let set_while_held = w.catch_up.is_set();
     let marks_after = format!("{:?}", w.catch_up.marks_seen());
     go_tx.send(()).unwrap();
@@ -1014,6 +1044,7 @@ async fn a_tick_that_cannot_read_the_parked_rows_does_not_settle() {
         ((true, true, true), Vec::new(), true),
         "premise: ((armed, floor, parked), who owes, gated)"
     );
+    assert!(w.catch_up.behind.nothing_kept(), "premise: nothing is kept");
     w.b.fail_next_for_test(kimmy_storage::FailPoint::ParkedStampsRead, 1);
     judges(&w.b, &w.catch_up, w.a);
     assert_eq!(
@@ -1028,7 +1059,8 @@ async fn a_tick_that_cannot_read_the_parked_rows_does_not_settle() {
 // -- the rows of a parked event nobody present has read behind -------------------------------------------------------
 
 /// What the one warning of an episode says of an event no member that was asked has read through.
-const NOBODY_READ_THROUGH: &str = "no member that has answered the replay read through it";
+const NOBODY_READ_THROUGH: &str =
+    "no member that has answered the replay vouches now for having read behind it";
 
 impl Probe {
     /// One tick that listed and reached `of` alone, with the vectors it holds now.
@@ -1081,11 +1113,113 @@ async fn with_the_holder_gone_the_event_stays_parked_and_one_warning_says_so() {
                 && !message.contains(&h)
         })
         .count();
-    assert!(!p.b.has_oplog_entry(&p.row).unwrap(), "premise: B never has the row's entry");
     assert_eq!(
         (p.state(), (p.catch_up.replay_armed(), p.floor_file.exists()), said),
         ((true, false, false, true, false), (true, true), 1),
         "((parked, bound, row held, S answered, H answered), (armed, the floor file there), warnings)"
+    );
+}
+
+/// E4's second leg, in E13's world: the holder's page parked the binding as its last entry, which answered the holder, and
+/// it has read through it. While that stands the holder can release it at the next dial, and no warning is said. Once the
+/// holder refuses, and so takes back what it vouched for, the warning is said.
+#[tokio::test]
+async fn no_warning_says_nobody_read_through_while_a_member_that_answered_still_has() {
+    let seen = Seen::default();
+    let lines = Arc::clone(&seen.0);
+    let _not_alone = a_second_dispatcher();
+    let _recording = tracing::subscriber::set_default(seen);
+    let w = Newcomer::new();
+    dials_in(&w.n, &w.b, &w.catch_up).await.expect("premise: the newcomer's contact");
+    assert_eq!(
+        (
+            is_parked(&w.b),
+            w.catch_up.replay_answered(w.n.node_id()),
+            w.catch_up.behind.vouches(w.n.node_id(), &w.lost[1])
+        ),
+        (true, true, true),
+        "premise: (parked, the holder answered, and it vouches at the binding)"
+    );
+    let said = || {
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(level, message)| {
+                *level == tracing::Level::WARN && message.contains(NOBODY_READ_THROUGH)
+            })
+            .count()
+    };
+    judges(&w.b, &w.catch_up, w.a);
+    assert_eq!(w.catch_up.owed_members(), Vec::new(), "premise: no peer owes");
+    let while_it_vouches = said();
+    // The holder refuses: what it read is taken back. This is also the control that the tick above could have said it.
+    w.catch_up.replay_beyond_horizon(w.n.node_id(), std::time::Instant::now());
+    judges(&w.b, &w.catch_up, w.a);
+    assert_eq!(
+        (while_it_vouches, said(), w.catch_up.replay_armed(), is_parked(&w.b)),
+        (0, 1, true, true),
+        "(warnings while the holder vouches, warnings after it refused, the replay armed, parked)"
+    );
+}
+
+/// E4's third leg: retention has moved past the parked write since the replay was armed. The warning says that no
+/// replay can read from below it, and the floor it prints is the one it judged, which is not below the write.
+#[tokio::test]
+async fn once_retention_has_passed_the_event_the_warning_says_so_with_the_floor_it_judged() {
+    let seen = Seen::default();
+    let lines = Arc::clone(&seen.0);
+    let _not_alone = a_second_dispatcher();
+    let _recording = tracing::subscriber::set_default(seen);
+    let mut w = Newcomer::new();
+    let binding = w.lost[1];
+    // Armed to keep the oplog a day: a replay can read the binding as the page parks it. The judgement then reads the
+    // retention two days ahead of the clock, past the binding by a day.
+    let (retention, two_days_ms) = (Duration::from_secs(86_400), 2 * 86_400_000);
+    let floor = w.b.own_position_at_open();
+    w.catch_up = CatchUp::open(w.marker_dir.path(), Duration::from_secs(120));
+    w.catch_up.arm_replay(floor, Some(retention)).unwrap();
+    w.catch_up.replay_finished(w.a);
+    dials_in(&w.n, &w.b, &w.catch_up).await.expect("premise: the newcomer's contact");
+    assert!(
+        is_parked(&w.b) && w.catch_up.replay_floor() < binding.hlc,
+        "premise: parked, and the floor stored at the arm is below the binding"
+    );
+    // The holder refuses from here on, so no member that answered vouches.
+    w.catch_up.replay_beyond_horizon(w.n.node_id(), std::time::Instant::now());
+    assert!(
+        kimmy_storage::physical_now_ms() + two_days_ms
+            - u64::try_from(retention.as_millis()).unwrap()
+            > binding.hlc.wall_ms,
+        "premise: read two days ahead, the retention has passed the binding"
+    );
+    crate::catchup::TEST_RETENTION_CLOCK_AHEAD_MS.with(|ahead| ahead.set(two_days_ms));
+    judges(&w.b, &w.catch_up, w.a);
+    crate::catchup::TEST_RETENTION_CLOCK_AHEAD_MS.with(|ahead| ahead.set(0));
+    let said: Vec<String> = lines
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(level, message)| {
+            *level == tracing::Level::WARN && message.contains(NOBODY_READ_THROUGH)
+        })
+        .map(|(_, message)| message.clone())
+        .collect();
+    assert_eq!(said.len(), 1, "premise: the warning is said once");
+    let printed: u64 = said[0]
+        .split("the replay's floor Hlc(")
+        .nth(1)
+        .and_then(|rest| rest.split('.').next())
+        .and_then(|wall| wall.parse().ok())
+        .expect("the warning prints the floor");
+    assert_eq!(
+        (
+            said[0].contains("no replay can read from below it any more"),
+            printed >= binding.hlc.wall_ms
+        ),
+        (true, true),
+        "(it says no replay can read from below the write, the floor printed is not below it): {}",
+        said[0]
     );
 }
 
@@ -1148,7 +1282,10 @@ async fn a_delete_is_not_undone_by_lost_writes_a_peer_has_already_shown() {
     p.the_holder_dials_and_the_binding_is_parked().await;
     std::fs::remove_file(&p.marker_file).unwrap();
     judges(&p.b, &p.catch_up, another_member());
-    assert!(!p.catch_up.is_set(), "premise: the delete is read");
+    assert!(
+        !p.catch_up.is_set(),
+        "the operator's delete stands through the tick that reads it: that tick marks nothing"
+    );
     assert_eq!(p.b.snapshots_to_resume().unwrap().len(), 0, "premise: no whole pull is stored");
     let stalled = stalled_here();
     dials_in(&p.holder, &p.b, &p.catch_up).await.expect("premise: H's contact succeeds");
@@ -1414,9 +1551,14 @@ async fn a_whole_pull_from_a_sender_without_what_followed_leaves_it_to_a_holder_
     );
     takes_the_whole_state(&w.b, &sender);
     assert_eq!(
-        (is_parked(&w.b), serves(&w.b, STAGE), holds(&w.b, STAGE, 4)),
-        (false, true, false),
-        "after the pull: (parked, bound, row held)"
+        (
+            is_parked(&w.b),
+            serves(&w.b, STAGE),
+            holds(&w.b, STAGE, 4),
+            w.b.own_parked_events().unwrap().is_empty()
+        ),
+        (false, true, false, true),
+        "after the pull: (parked, bound, row held, nothing of its own still recorded as parked)"
     );
     contact(&w.b, &w.n, Some(&w.catch_up), &mut PeerStalls::new(), REQUEST_TIMEOUT).await;
     assert!(holds(&w.b, STAGE, 4), "one contact with the holder brings the row");
@@ -1596,6 +1738,11 @@ async fn what_stood_behind_the_event_in_a_page_is_applied_once_another_member_re
     assert!(holds(&w.b, STAGE, 4), "the row is held");
 }
 
+/// The count of kept applies that came to `result`, both ways.
+fn kept_failures(result: ReplayResult) -> u64 {
+    replay_counters().get(true, result) + replay_counters().get(false, result)
+}
+
 /// E35: what was kept fails to apply, twice: neither round with the peer fails, the second brings what the peer holds, and a
 /// later round applies what was kept. (Its counts are asserted at the fix, which adds them.)
 #[tokio::test]
@@ -1615,6 +1762,8 @@ async fn a_failed_apply_of_what_was_kept_fails_no_round_and_is_made_again() {
     // More failures than any number of tries two rounds can make: how often a fix tries is not the row's.
     const ARMED: usize = 100;
     w.b.fail_next_for_test(kimmy_storage::FailPoint::BatchApply, ARMED);
+    // The counters are the process's: no other row of this binary fails a kept apply on this member's own storage.
+    let failed_here = kept_failures(ReplayResult::KeptFailedLocal);
     let mut stalls = PeerStalls::new();
     contact(&w.b, &sender, Some(&w.catch_up), &mut stalls, REQUEST_TIMEOUT).await;
     put(&sender, "items", 901);
@@ -1660,6 +1809,10 @@ async fn a_failed_apply_of_what_was_kept_fails_no_round_and_is_made_again() {
     assert!(
         left_armed <= ARMED - 2,
         "premise: what was kept was tried, and failed, at both rounds"
+    );
+    assert!(
+        kept_failures(ReplayResult::KeptFailedLocal) > failed_here,
+        "the counter of what is kept failing on this member has risen"
     );
 }
 
@@ -1720,10 +1873,23 @@ async fn a_page_that_advances_past_the_parked_event_from_above_it_lets_its_peer_
         (true, true, binding),
         "premise: (parked, the row held as state, the other holder asked from the binding)"
     );
+    // Of B's writes the other holder holds the row and, from the newcomer's own pull of B, what B has written since: a
+    // page asked from the binding runs to the last of them.
+    let last_it_holds = whole_oplog(&other)
+        .iter()
+        .map(|entry| entry.stamp)
+        .filter(|stamp| stamp.node == w.b.node_id())
+        .max()
+        .expect("premise: it holds writes of B's");
+    assert!(last_it_holds >= row, "premise: as far as the row at least");
     let asks = contact_noting_the_asks(&w.b, &other, &w.catch_up, &mut PeerStalls::new()).await;
-    assert!(
-        w.catch_up.replay_answered(other.node_id()),
-        "premise: the other holder's page advanced to its end"
+    assert_eq!(
+        (
+            w.catch_up.replay_answered(other.node_id()),
+            w.catch_up.replay_from(other.node_id(), w.b.node_id())
+        ),
+        (true, last_it_holds),
+        "premise: the other holder's page was asked and advanced to its end"
     );
     assert_eq!(
         (asks.spans_holding(&binding), is_parked(&w.b), serves(&w.b, STAGE)),
@@ -1745,11 +1911,16 @@ impl TakenBack {
     async fn between_the_ask_and_the_apply() -> TakenBack {
         let w = Newcomer::build(true, true);
         let seen = Arc::new(std::sync::Mutex::new(None));
+        let binding = w.lost[1];
         let (b, n, catch_up, kept) =
             (Arc::clone(&w.b), Arc::clone(&w.n), Arc::clone(&w.catch_up), Arc::clone(&seen));
         TEST_BEFORE_THE_WINDOW_APPLIES.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move || {
                 let parked = is_parked(&b);
+                assert!(
+                    catch_up.behind.vouches(n.node_id(), &binding),
+                    "premise: the round's replay has vouched for the holder at the binding"
+                );
                 let servable = b.version_vector().unwrap();
                 put(&n, "items", 900);
                 collect_all_but_the_newest(&n);
@@ -1768,6 +1939,18 @@ impl TakenBack {
                         .join()
                         .unwrap();
                 });
+                // Read here, after the refusal and ahead of the apply: a release made by the apply lets what is kept of
+                // this holder's page be applied, which answers the holder.
+                assert!(
+                    !catch_up.replay_answered(n.node_id()),
+                    "premise: the refusing holder has not answered"
+                );
+                // A second refusal said now reads as one more only where one was recorded before.
+                assert_eq!(
+                    catch_up.replay_beyond_horizon(n.node_id(), std::time::Instant::now()),
+                    crate::catchup::Horizon::Again,
+                    "premise: the holder's refusal was recorded"
+                );
                 *kept.lock().unwrap() = Some((parked, servable));
             }));
         });
@@ -1780,16 +1963,6 @@ impl TakenBack {
         let (parked, servable_then) =
             seen.lock().unwrap().take().expect("premise: the pull reached its apply");
         assert!(parked, "premise: the round's replay had parked the binding");
-        assert!(
-            !w.catch_up.replay_answered(w.n.node_id()),
-            "premise: the refusing holder has not answered"
-        );
-        // A second refusal said now reads as one more only where one was recorded before.
-        assert_eq!(
-            w.catch_up.replay_beyond_horizon(w.n.node_id(), std::time::Instant::now()),
-            crate::catchup::Horizon::Again,
-            "premise: the holder's refusal was recorded"
-        );
         let claimed_then = servable_then.get(w.lost[1].origin());
         TakenBack { w, stalls, claimed_then }
     }
@@ -1865,7 +2038,8 @@ async fn what_was_kept_and_cannot_be_read_fails_no_round_and_is_named() {
         page,
         to,
         true,
-        Via::Inbound,
+        // As a page this member asked for: its failures are counted that way, apart from E35's.
+        Via::Outbound,
     );
     assert_eq!(
         applied.expect("premise: the page is applied as far as the park"),
@@ -1882,6 +2056,9 @@ async fn what_was_kept_and_cannot_be_read_fails_no_round_and_is_named() {
         w.catch_up.replay_answered(sender.node_id()),
         "premise: the sender has answered, so no replay is asked of it in the round"
     );
+    let counted = |result| replay_counters().get(false, result);
+    let (entry_before, local_before) =
+        (counted(ReplayResult::KeptFailedEntry), counted(ReplayResult::KeptFailedLocal));
     let mut stalls = PeerStalls::new();
     contact(&w.b, &sender, Some(&w.catch_up), &mut stalls, REQUEST_TIMEOUT).await;
     let reached = [crate::catchup::Reached {
@@ -1913,6 +2090,15 @@ async fn what_was_kept_and_cannot_be_read_fails_no_round_and_is_named() {
     assert_eq!(
         named, 1,
         "the periodic line names what is kept as failing on the entry, and the error"
+    );
+    assert_eq!(
+        (
+            counted(ReplayResult::KeptFailedEntry) > entry_before,
+            counted(ReplayResult::KeptFailedLocal) > local_before,
+            w.catch_up.behind.nothing_kept()
+        ),
+        (true, false, false),
+        "(counted as failing on the entry, counted as failing here, nothing kept)"
     );
 }
 
@@ -1989,8 +2175,9 @@ impl Asks {
         self.marked.iter().filter(|span| span.contains(stamp)).count()
     }
 
-    /// Whether the round's pull was answered with a window: it asked with its resume position, and for no snapshot, which
-    /// it would have where the peer refused the pull.
+    /// Whether the round's pull was refused by nothing: it asked for no snapshot, which it would have where the peer
+    /// refused a pull. That does the work: a replay's ask sends a resume position too, so the first half says only that
+    /// something was asked with one. A round may make no pull at all, its one mark withheld: nothing is refused then.
     fn answered_with_a_window(&self) -> bool {
         self.resumes.iter().any(Option::is_some) && !self.snapshot
     }
@@ -2062,6 +2249,10 @@ async fn a_repair_replay_from_below_releases_the_parked_event_with_no_vouch() {
     assert!(
         stalls.plan_repair(late.node_id(), items, Repair::Replay { from: Hlc::ZERO }),
         "premise: the repair is planned"
+    );
+    assert!(
+        !w.catch_up.behind.vouches(late.node_id(), &w.lost[1]),
+        "premise: nothing this peer has read vouches for it at the binding"
     );
     let asks = contact_noting_the_asks(&w.b, &late, &w.catch_up, &mut stalls).await;
     assert!(
@@ -2147,6 +2338,10 @@ impl Newcomer {
 #[tokio::test]
 async fn a_refusal_takes_back_what_a_peer_had_read_behind_the_event() {
     let w = Newcomer::a_holder_that_read_behind_and_now_refuses(Duration::from_secs(120)).await;
+    assert!(
+        w.catch_up.behind.vouches(w.n.node_id(), &w.lost[1]),
+        "premise: the holder's page vouched for it at the binding"
+    );
     let (refused, by_a_window, naming_the_binding) =
         w.dials_the_holder(&mut PeerStalls::new(), 910).await;
     assert_eq!(
@@ -2197,6 +2392,10 @@ async fn the_give_up_on_a_peer_lets_it_release_nothing() {
         is_parked(&w.b) && !w.catch_up.replay_answered(w.n.node_id()),
         "premise: parked, and the holder still owes"
     );
+    assert!(
+        w.catch_up.behind.vouches(w.n.node_id(), &w.lost[1]),
+        "premise: the holder's page vouched for it at the binding"
+    );
     let (refused, by_a_window, naming_the_binding) = w.dials_the_holder(&mut stalls, 911).await;
     assert_eq!(
         (refused, by_a_window),
@@ -2229,4 +2428,412 @@ async fn a_tick_that_finds_a_park_nobody_answered_marks_the_member() {
         (Some(crate::facts::CatchUpReason::Restored), true, true),
         "after one tick: (the marker's reason, gated, parked)"
     );
+}
+
+// -- the rows placed at the fix: what needs the fix's surface, or 1.5 --------------------------------------------------
+
+impl Late {
+    /// The holder's page of what B lost, handed to the apply as a contact the holder opened would hand it.
+    fn shows_again(&self) -> Result<ReplayPage, ProtocolError> {
+        let from = self.catch_up.replay_from(self.holder.node_id(), self.b.node_id());
+        let page: Vec<OplogEntry> = whole_oplog(&self.holder)
+            .into_iter()
+            .filter(|entry| entry.stamp.node == self.b.node_id() && entry.stamp > from)
+            .collect();
+        let to = page.last().expect("premise: the holder holds what B lost").stamp;
+        replay_apply(
+            &self.b,
+            &self.catch_up,
+            &"the holder",
+            self.holder.node_id(),
+            from,
+            page,
+            to,
+            true,
+            Via::Inbound,
+        )
+    }
+
+    /// The first showing, and then the operator's delete of the marker, read: from here the same page, shown again,
+    /// proves nothing that marks.
+    async fn shown_once_and_the_marker_deleted() -> Late {
+        let mut w = Late::new();
+        w.first_showing().await;
+        std::fs::remove_file(w.marker_file()).unwrap();
+        w.catch_up.refresh();
+        assert!(!w.catch_up.is_set(), "premise: the delete is read");
+        w
+    }
+
+    /// (whether what stood behind the binding in the page is kept, and whether the holder vouches for the binding)
+    fn kept_and_vouched(&self) -> (bool, bool) {
+        let holder = self.holder.node_id();
+        (
+            self.catch_up.behind.kept_firsts() == vec![(holder, self.row)],
+            self.catch_up.behind.vouches(holder, &self.binding),
+        )
+    }
+}
+
+/// E34 leg 1: with no marker held after the operator's delete, a page shown again parks the binding while every write
+/// of the marker fails. The mark is owed: once the disk works, one tick makes it.
+#[tokio::test]
+async fn a_park_made_with_no_marker_held_is_marked_once_the_disk_works() {
+    let w = Late::shown_once_and_the_marker_deleted().await;
+    w.block_marker_writes();
+    let applied = w.shows_again();
+    assert!(
+        matches!(applied, Err(ProtocolError::Local(_))),
+        "premise: the apply returned the error: {applied:?}"
+    );
+    assert_eq!(
+        (w.holds().3, w.catch_up.is_set(), w.stored_pulls()),
+        (true, false, 0),
+        "premise: (the binding newly parked, a marker held, stored whole pulls)"
+    );
+    w.free_marker_writes();
+    judges(&w.b, &w.catch_up, another_member());
+    assert_eq!(
+        (
+            w.catch_up.reason(),
+            w.catch_up.gated(std::time::Instant::now()),
+            w.marker_file().exists()
+        ),
+        (Some(crate::facts::CatchUpReason::Restored), true, true),
+        "one tick with a working disk: (the marker's reason, gated, the file there)"
+    );
+}
+
+/// E39: one batch parks the binding and stops behind it while the mark cannot be written. What stood behind it in the
+/// page is kept and what its peer read is recorded all the same, and it is held once the binding is released.
+#[tokio::test]
+async fn a_park_whose_mark_fails_loses_nothing_of_its_page() {
+    let mut w = Late::shown_once_and_the_marker_deleted().await;
+    w.block_marker_writes();
+    let applied = w.shows_again();
+    assert!(
+        matches!(applied, Err(ProtocolError::Local(_))),
+        "premise: the apply returned the error: {applied:?}"
+    );
+    assert_eq!(
+        (w.holds(), w.catch_up.is_set()),
+        ((true, true, false, true), false),
+        "premise: ((the late write, the binding, the row held, parked), a marker held)"
+    );
+    assert_eq!(
+        w.kept_and_vouched(),
+        (true, true),
+        "(the row kept, the holder vouches for the binding)"
+    );
+    w.free_marker_writes();
+    contact(&w.b, &w.holder, Some(&w.catch_up), &mut w.stalls, REQUEST_TIMEOUT).await;
+    assert_eq!(w.holds(), (true, true, true, false), "once released: the row held, nothing parked");
+}
+
+/// E39 leg 2: the same batch, the read of the parked writes after it made to fail. Taken as a new park: what stood
+/// behind the binding is kept, what its peer read is recorded, and the member is marked.
+#[tokio::test]
+async fn a_park_whose_after_read_fails_loses_nothing_of_its_page_and_marks() {
+    let w = Late::shown_once_and_the_marker_deleted().await;
+    let b = Arc::clone(&w.b);
+    TEST_AFTER_REPLAY_BATCH.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            b.fail_next_for_test(kimmy_storage::FailPoint::ParkedStampsRead, 1);
+        }));
+    });
+    let applied = w.shows_again();
+    assert!(
+        format!("{applied:?}").contains(kimmy_storage::ARMED_FAULT),
+        "premise: the apply returned the after-read's error: {applied:?}"
+    );
+    assert_eq!(
+        w.kept_and_vouched(),
+        (true, true),
+        "(the row kept, the holder vouches for the binding)"
+    );
+    assert_eq!(
+        (w.catch_up.is_set(), w.catch_up.own_flag_raised(), w.holds().3),
+        (true, true, true),
+        "(marked, the flag up, parked)"
+    );
+}
+
+/// E45: a park no apply of the replay answered for, found by a tick while a marker is held whose file the operator has
+/// deleted, unread. That delete answers nothing about the park: the same tick marks the member again.
+#[tokio::test]
+async fn a_park_a_tick_finds_under_a_marker_whose_file_is_gone_is_marked() {
+    let w = Newcomer::new();
+    w.catch_up.mark(crate::facts::CatchUpReason::Restored).unwrap();
+    let marker = w.marker_dir.path().join(crate::catchup::FILE);
+    std::fs::remove_file(&marker).unwrap();
+    let lost: Vec<OplogEntry> =
+        whole_oplog(&w.n).into_iter().filter(|entry| w.lost.contains(&entry.stamp)).collect();
+    w.b.apply_batch(&lost).unwrap();
+    assert_eq!(
+        (is_parked(&w.b), w.catch_up.is_set(), marker.exists(), w.catch_up.own_flag_raised()),
+        (true, true, false, false),
+        "premise: (parked, a marker held, its file there, the flag up)"
+    );
+    judges(&w.b, &w.catch_up, w.a);
+    assert_eq!(
+        (w.catch_up.is_set(), w.catch_up.gated(std::time::Instant::now()), marker.exists()),
+        (true, true, true),
+        "after one tick: (marked, gated, the file there)"
+    );
+}
+
+/// B keeps its epoch and loses, in this order: the binding of `orders` to its stage; a write into `shop.late`, a
+/// collection H created after B's file was saved, so the restored B lacks it; and a write into `shop.items`.
+struct BehindAMissingCollection {
+    b: Arc<Engine>,
+    holder: Arc<Engine>,
+    /// Holds the binding, and neither `late` nor the two writes after it.
+    sender: Engine,
+    catch_up: Arc<CatchUp>,
+    binding: Stamp,
+    late_write: Stamp,
+    items_write: Stamp,
+    marker_dir: tempfile::TempDir,
+    _dirs: Vec<tempfile::TempDir>,
+}
+
+impl BehindAMissingCollection {
+    fn new() -> Self {
+        let b_dir = tempfile::tempdir().unwrap();
+        let b_path = b_dir.path().join("kimmy.redb");
+        let b = Engine::open(&b_path).unwrap();
+        b.create_collection("shop", "orders").unwrap();
+        b.create_collection("shop", "items").unwrap();
+        a_stage(&b, STAGE);
+        for id in 1..=3 {
+            put(&b, STAGE, id);
+        }
+        let holder_dir = tempfile::tempdir().unwrap();
+        let holder = Engine::open(&holder_dir.path().join("kimmy.redb")).unwrap();
+        take_in_position(&holder, &whole_oplog(&b));
+        let save_dir = tempfile::tempdir().unwrap();
+        let saved = save_dir.path().join("saved.redb");
+        let b = with_its_file(b, &b_path, || {
+            std::fs::copy(&b_path, &saved).unwrap();
+        });
+        let held_at_the_save = whole_oplog(&b).len();
+
+        std::thread::sleep(Duration::from_millis(5));
+        holder.create_collection("shop", "late").unwrap();
+        let creation: Vec<OplogEntry> = whole_oplog(&holder)
+            .into_iter()
+            .filter(|e| e.stamp.node == holder.node_id() && e.kind == OpKind::CreateCollection)
+            .collect();
+        take_in_position(&b, &creation);
+        bind(&b, STAGE);
+        put(&b, "late", 1);
+        put(&b, "items", 7);
+        let lost: Vec<OplogEntry> = whole_oplog(&b)
+            .into_iter()
+            .skip(held_at_the_save)
+            .filter(|e| e.stamp.node == b.node_id())
+            .collect();
+        assert_eq!(
+            lost.iter().map(|e| e.kind).collect::<Vec<_>>(),
+            vec![OpKind::BindCollection, OpKind::Insert, OpKind::Insert],
+            "premise: the three lost entries, in order"
+        );
+        let (binding, late_write, items_write) = (lost[0].stamp, lost[1].stamp, lost[2].stamp);
+        take_in_position(&holder, &whole_oplog(&b));
+
+        let sender_dir = tempfile::tempdir().unwrap();
+        let sender = Engine::open(&sender_dir.path().join("kimmy.redb")).unwrap();
+        let without: Vec<OplogEntry> = whole_oplog(&holder)
+            .into_iter()
+            .filter(|e| {
+                e.stamp != late_write && e.stamp != items_write && e.stamp != creation[0].stamp
+            })
+            .collect();
+        take_in_position(&sender, &without);
+        assert!(sender.get_collection("shop", "late").is_err(), "premise: the sender lacks `late`");
+
+        let b = with_its_file(b, &b_path, || {
+            std::fs::copy(&saved, &b_path).unwrap();
+        });
+        let marker_dir = tempfile::tempdir().unwrap();
+        let catch_up = CatchUp::open(marker_dir.path(), Duration::from_secs(120));
+        catch_up.arm_replay(b.own_position_at_open(), None).unwrap();
+        put(&b, STAGE, 100);
+        assert!(b.get_collection("shop", "late").is_err(), "premise: B lacks `late`");
+        BehindAMissingCollection {
+            b: Arc::new(b),
+            holder: Arc::new(holder),
+            sender,
+            catch_up,
+            binding,
+            late_write,
+            items_write,
+            marker_dir,
+            _dirs: vec![b_dir, holder_dir, save_dir, sender_dir],
+        }
+    }
+
+    /// (the write into `late` held, the write into `items` held)
+    fn writes_held(&self) -> (bool, bool) {
+        let has = |stamp| self.b.has_oplog_entry(stamp).unwrap();
+        (has(&self.late_write), has(&self.items_write))
+    }
+}
+
+/// E27: what is kept stops again, for a collection this member lacks, once the binding is released. It stays kept, and
+/// while it does the member is not ready and its replay is not settled, whoever else refuses; once the collection has
+/// come by the ordinary pull, both writes are applied.
+#[tokio::test]
+async fn what_was_kept_and_stops_for_another_cause_holds_the_member_until_it_is_applied() {
+    let seen = Seen::default();
+    let lines = Arc::clone(&seen.0);
+    let _not_alone = a_second_dispatcher();
+    let _recording = tracing::subscriber::set_default(seen);
+    let w = BehindAMissingCollection::new();
+    let holder = w.holder.node_id();
+    let from = w.catch_up.replay_from(holder, w.b.node_id());
+    let page: Vec<OplogEntry> = whole_oplog(&w.holder)
+        .into_iter()
+        .filter(|entry| entry.stamp.node == w.b.node_id() && entry.stamp > from)
+        .collect();
+    let applied = replay_apply(
+        &w.b,
+        &w.catch_up,
+        &"the holder",
+        holder,
+        from,
+        page,
+        w.items_write,
+        true,
+        Via::Inbound,
+    );
+    assert_eq!(
+        applied.expect("premise: the page is applied as far as the park"),
+        ReplayPage::Stalled(ReplayStall::ParkedEvent),
+        "premise: stopped behind the binding"
+    );
+    // The holder refuses from here on, for the whole wait: it is given up on, and owes nothing.
+    let (started, wait) = (std::time::Instant::now(), w.catch_up.wait());
+    assert_eq!(w.catch_up.replay_beyond_horizon(holder, started), crate::catchup::Horizon::First);
+    assert_eq!(
+        w.catch_up.replay_beyond_horizon(holder, started + wait),
+        crate::catchup::Horizon::GaveUp
+    );
+    takes_the_whole_state(&w.b, &w.sender);
+    assert!(
+        !is_parked(&w.b) && w.writes_held() == (false, false),
+        "premise: another member's grant releases the binding, and brings neither write"
+    );
+    w.catch_up.replay_finished(w.sender.node_id());
+    let counted_stalled = stalled_here();
+    let mut stalls = PeerStalls::new();
+    contact(&w.b, &w.sender, Some(&w.catch_up), &mut stalls, REQUEST_TIMEOUT).await;
+    let reached = [crate::catchup::Reached {
+        node: w.sender.node_id(),
+        servable: w.sender.version_vector().unwrap(),
+        witnessed: w.sender.witnessed_vector().unwrap(),
+        facts: None,
+    }];
+    assert_eq!(w.catch_up.owed_members(), Vec::new(), "premise: no peer owes");
+    let judged_at = started + wait + wait;
+    judges_at(&w.b, &w.catch_up, w.sender.node_id(), &reached, judged_at);
+    judges_at(
+        &w.b,
+        &w.catch_up,
+        w.sender.node_id(),
+        &reached,
+        judged_at + crate::catchup::WARN_EVERY,
+    );
+    let floor = w.marker_dir.path().join(crate::catchup::REPLAY_FLOOR_FILE);
+    let named = lines.lock().unwrap().iter().any(|(_, message)| {
+        message.contains(HOLDS_A_WRITE_OF_ITS_OWN)
+            && message.contains(crate::catchup::FILE)
+            && message.contains(&format!("2 from {holder}"))
+            && message.contains("UnknownCollection")
+    });
+    assert_eq!(
+        (
+            w.writes_held(),
+            w.catch_up.is_set(),
+            w.catch_up.gated(judged_at),
+            w.catch_up.replay_armed(),
+            floor.exists(),
+            named
+        ),
+        ((false, false), true, true, true, true, true),
+        "held back: (the writes held, marked, gated, the replay armed, the floor file, the line names what is kept)"
+    );
+    assert_eq!(
+        stalled_here(),
+        counted_stalled,
+        "a try of what is kept, which stopped again, counts no page as stalled once more"
+    );
+    // The ordinary machinery brings the collection, from the member that refuses the replay: it is asked none.
+    contact(&w.b, &w.holder, Some(&w.catch_up), &mut stalls, REQUEST_TIMEOUT).await;
+    assert!(w.b.get_collection("shop", "late").is_ok(), "premise: the pull brought `late`");
+    let reached = [crate::catchup::Reached {
+        node: w.holder.node_id(),
+        servable: w.holder.version_vector().unwrap(),
+        witnessed: w.holder.witnessed_vector().unwrap(),
+        facts: None,
+    }];
+    let later = judged_at + crate::catchup::WARN_EVERY + wait + wait;
+    judges_at(&w.b, &w.catch_up, w.holder.node_id(), &reached, later);
+    assert_eq!(
+        (w.writes_held(), w.catch_up.gated(later), w.b.has_oplog_entry(&w.binding).unwrap()),
+        ((true, true), false, true),
+        "after a later round: (both writes held, gated, the binding held)"
+    );
+}
+
+/// E28: a later page of the same peer, cut short before the end of what is kept of its earlier one, also stops behind
+/// the binding. What is kept is both together: nothing in hand is thrown away for a shorter page.
+#[tokio::test]
+async fn a_shorter_page_that_stops_again_takes_nothing_from_what_is_kept() {
+    let w = Newcomer::build_with_more(true, true, 2);
+    let holder = w.n.node_id();
+    let from = w.catch_up.replay_from(holder, w.b.node_id());
+    let all: Vec<OplogEntry> = everything_of(&w.n)
+        .into_iter()
+        .filter(|entry| entry.stamp.node == w.b.node_id() && entry.stamp > from)
+        .collect();
+    // (the first write, the binding, the row, and two more)
+    assert_eq!(all.len(), 5, "premise: what the holder holds of B's after the replay's start");
+    let (first_ends, short_ends) = (all[4].stamp, all[2].stamp);
+    w.is_handed(all.clone(), first_ends);
+    // As a contact the holder opens cuts a page it serves, by time or by rows: made here by hand, ending at the row.
+    let applied = replay_apply(
+        &w.b,
+        &w.catch_up,
+        &"the holder",
+        holder,
+        w.catch_up.replay_from(holder, w.b.node_id()),
+        all[..3].to_vec(),
+        short_ends,
+        false,
+        Via::Inbound,
+    );
+    assert_eq!(
+        applied.expect("premise: the short page is applied as far as the park"),
+        ReplayPage::Stalled(ReplayStall::ParkedEvent),
+        "premise: the short page stopped behind the binding"
+    );
+    assert!(
+        short_ends > w.lost[1] && short_ends < first_ends,
+        "premise: it carried an entry behind the binding, and ended below the first page's last"
+    );
+    let sender_dir = tempfile::tempdir().unwrap();
+    let sender = Engine::open(&sender_dir.path().join("kimmy.redb")).unwrap();
+    let up_to_the_binding: Vec<OplogEntry> = everything_of(&w.n)
+        .into_iter()
+        .filter(|entry| !(entry.stamp.node == w.b.node_id() && entry.stamp > w.lost[1]))
+        .collect();
+    take_in_position(&sender, &up_to_the_binding);
+    takes_the_whole_state(&w.b, &sender);
+    assert!(!is_parked(&w.b), "premise: another member's grant releases the binding");
+    w.catch_up.replay_finished(sender.node_id());
+    contact(&w.b, &sender, Some(&w.catch_up), &mut PeerStalls::new(), REQUEST_TIMEOUT).await;
+    let held: Vec<bool> =
+        all.iter().map(|entry| w.b.has_oplog_entry(&entry.stamp).unwrap()).collect();
+    assert_eq!(held, vec![true; 5], "every entry of the first page held");
 }

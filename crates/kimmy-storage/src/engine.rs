@@ -7964,8 +7964,8 @@ impl Engine {
 }
 
 /// Whether appending an entry moves this node's version vectors to its stamp.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Position {
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Position<'a> {
     /// The entry is the next thing this node has seen of its origin — a
     /// local write, or a replicated window served contiguously from this
     /// node's own position — so both vectors move to it: appending is the
@@ -7990,7 +7990,76 @@ pub(crate) enum Position {
     /// plain `Raise` — a local write, a hand-applied `apply_remote`, a batch
     /// with no window behind it — says nothing about contiguity and releases
     /// nothing.
-    InWindow,
+    InWindow(Window<'a>),
+}
+
+/// Positions are equal where they are the same kind: what a window says of how it arrived is no
+/// part of what the vectors do.
+impl PartialEq for Position<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+    }
+}
+
+impl Eq for Position<'_> {}
+
+#[cfg(test)]
+impl Position<'static> {
+    /// In a window that a push to `own` carried.
+    pub(crate) fn pushed(own: kimmy_core::Origin) -> Self {
+        Position::InWindow(Window { own, arrival: Arrival::Push })
+    }
+}
+
+/// A window an entry is applied from, as its release is judged.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Window<'a> {
+    /// This member's current origin: whose parked writes are its own.
+    pub(crate) own: kimmy_core::Origin,
+    pub(crate) arrival: Arrival<'a>,
+}
+
+/// How a window of a peer's entries arrived: what a release of a write of this member's own that
+/// is held parked stands on (ADR-148, amended). **There is no default:** whoever applies a window
+/// says which it is, so that none reads as walked from below by being left unsaid.
+#[derive(Clone, Copy)]
+pub enum Arrival<'a> {
+    /// A push: walked from below what it carries, from a position the pusher has just asked this
+    /// member for.
+    Push,
+    /// A pull.
+    Pull {
+        /// The vector the request **sent** as what this member holds; `None` for a repair
+        /// replay, which sends none and is walked from its floor.
+        held: Option<&'a kimmy_core::VersionVector>,
+        /// Whether the member that served the window has read behind a stamp of this member's
+        /// own. Asked inside the release's write transaction.
+        vouched: &'a dyn Fn(&Stamp) -> bool,
+    },
+}
+
+impl std::fmt::Debug for Arrival<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Arrival::Push => f.write_str("Push"),
+            Arrival::Pull { held, .. } => f.debug_struct("Pull").field("held", held).finish(),
+        }
+    }
+}
+
+impl Arrival<'_> {
+    /// Whether this arrival releases `parked`, a write of this member's own held parked. A walk
+    /// from below it carries what follows it: a push, a pull that sent nothing held, and a pull
+    /// above what it sent as held. At or below that, the window carries an entry only inside a
+    /// span the request named, which walks nothing from below: the peer's own reading is asked.
+    fn releases_own_parked(&self, parked: &Stamp) -> bool {
+        match self {
+            Arrival::Push | Arrival::Pull { held: None, .. } => true,
+            Arrival::Pull { held: Some(held), vouched } => {
+                parked.hlc > held.get(parked.origin()) || vouched(parked)
+            }
+        }
+    }
 }
 
 pub(crate) fn append_oplog(txn: &WriteTxn<'_>, entry: &OplogEntry) -> Result<()> {
@@ -8026,13 +8095,13 @@ pub(crate) fn append_oplog_at(
     // It must still release a held mark when it arrives in position: that is
     // the entry reaching this node as history after all (ADR-160, ADR-169).
     if existed {
-        if position == Position::InWindow {
+        if let Position::InWindow(window) = position {
             // The oplog table is still open on `txn`, and redb refuses a second
             // open of it; the release reads the same table. Without this the
             // release failed the whole batch, and every later round with that
             // peer failed the same way.
             drop(oplog);
-            return release_held_in_position(txn, &entry.stamp);
+            return release_held_in_position(txn, &entry.stamp, &window);
         }
         return Ok(false);
     }
@@ -8044,7 +8113,7 @@ pub(crate) fn append_oplog_at(
     // witnessed stays at or above servable by construction (ADR-054). Not for
     // a snapshot document, whose coverage is granted once at the end — see
     // [`Position::Hold`].
-    if matches!(position, Position::Raise | Position::InWindow) {
+    if matches!(position, Position::Raise | Position::InWindow(_)) {
         raise_version(txn, tables::OPLOG_VERSIONS, &entry.stamp)?;
         raise_version(txn, tables::OPLOG_WITNESSED, &entry.stamp)?;
         // An entry appended in POSITION is not state, so any mark on its key
@@ -8160,10 +8229,28 @@ pub(crate) mod relog_hooks {
 /// serve. Such a mark is removed and nothing is raised. No arrival is added and
 /// nothing is published: the entry already has its arrival position and its
 /// change-stream event, both from when it was applied under `Hold`.
+///
+/// **Nothing is released above an event of the same origin that is held parked** (ADR-148, amended): raising the vectors
+/// to a stamp above it would claim the origin across an event this member does not act on. Then nothing is removed or
+/// raised, and the answer is that no mark was released. A grant's release does not come here and needs no such test: a
+/// grant that covers a parked event covers every one below it, in one transaction.
+///
+/// **And a parked event of this member's own is released only as `window` allows** ([`Arrival`]): then too nothing is
+/// removed or raised.
 pub(crate) fn release_held_in_position(
     txn: &redb::WriteTransaction,
     stamp: &Stamp,
+    window: &Window<'_>,
 ) -> Result<bool> {
+    let parked = crate::register::parked_around_under_writer(txn, stamp)?;
+    if parked.below {
+        return Ok(false);
+    }
+    // A write of this member's own that is held parked takes effect only through an arrival that
+    // brings what followed it, judged here, in the release's transaction.
+    if parked.itself && stamp.origin() == window.own && !window.arrival.releases_own_parked(stamp) {
+        return Ok(false);
+    }
     let key = codec::oplog_key(stamp);
     if txn.open_table(tables::OPLOG_HELD)?.remove(key.as_slice())?.is_none() {
         return Ok(false);

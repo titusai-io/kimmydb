@@ -125,7 +125,11 @@ const BOUNDED_READS: &[(&str, &str)] = &[
     ),
     (
         "register::parked_stamps_of",
-        "the information table of the register: the events known ahead of their position, which a window or a grant puts in effect and removes, so it is empty or a handful of rows; read whole in its own read transaction, for the events of one origin that this member holds parked",
+        "the information table of the register: the events known ahead of their position, which a window or a grant puts in effect and removes, so it is empty or a handful of rows; read whole in its own read transaction by a sync tick, a replay page's apply and a pull's request, for this member's own parked writes (ADR-212, amended)",
+    ),
+    (
+        "register::parked_around_under_writer",
+        "the information table of the register: the events known ahead of their position, which a window or a grant puts in effect and removes, so it is empty or a handful of rows; read whole inside the write transaction of a release, which asks it what is parked at and below the entry released (ADR-148, amended)",
     ),
     (
         "register::parked_among",

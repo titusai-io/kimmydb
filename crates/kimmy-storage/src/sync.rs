@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use crate::docs::RemoteApplied;
-use crate::engine::{Engine, WriteTxn, WriterHolder};
+use crate::engine::{Arrival, Engine, WriteTxn, WriterHolder};
 use crate::error::Result;
 use crate::hold_meter::{ServeWalk, WalkPath};
 use crate::index::UniqueViolation;
@@ -291,7 +291,7 @@ pub struct SyncOutcome {
     /// not this batch's progress -- comparing against the fixed `mine`
     /// this round already sent avoids that race by construction, rather
     /// than by hoping nothing else touches the same row before a later
-    /// re-raise notices. Set by [`Engine::apply_peer_window_into`].
+    /// re-raise notices. Set by [`Engine::apply_peer_window_arrived_into`].
     pub coverage_raised: bool,
     /// Whether this round was spent repairing (ADR-148): re-serving the
     /// peer's oplog from below this node's position, or pulling its
@@ -545,6 +545,8 @@ struct Introduced<'a> {
     /// when this node asked for a partial window.
     passed_through: Option<Stamp>,
     asked_partial: bool,
+    /// How the window arrived.
+    arrival: Arrival<'a>,
 }
 
 /// Where a window a peer served ended, as the peer said (ADR-127, ADR-194).
@@ -743,7 +745,9 @@ impl Engine {
     }
 
     /// [`Self::apply_peer_batch`], filling `outcome` as it goes, so a caller
-    /// still holds what the batch decided before an error ended it.
+    /// still holds what the batch decided before an error ended it. **The window
+    /// is taken as a push** ([`Arrival::Push`]); a pull's is applied by
+    /// [`Self::apply_peer_window_arrived_into`], which is told how it asked.
     ///
     /// After an error, `outcome`'s counts of refused, declined, deferred and
     /// unknown entries hold exactly the decisions a commit made final, and a
@@ -764,7 +768,28 @@ impl Engine {
         // repair replay both land here with no pull's own `held` behind
         // them, and neither reads `outcome.coverage_raised`, so there is
         // nothing to compare it against and no reason to pay a read for one.
-        self.apply_peer_window_into(theirs, None, entries, window, outcome)
+        self.apply_peer_window_arrived_into(theirs, None, entries, window, Arrival::Push, outcome)
+    }
+
+    /// [`Self::apply_peer_window_arrived_into`] as a pull that sent `mine`, with
+    /// nobody vouching for the member that served it: it releases no parked write
+    /// of this member's own that `mine` covers.
+    ///
+    /// **Built for tests only.** Its `mine: None` reads as a window whose request
+    /// sent nothing held, which releases such a write with nothing asked: the
+    /// default [`Arrival`] exists to rule out. A node says how each window
+    /// arrived, so no code that ships can call this.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn apply_peer_window_into(
+        &self,
+        theirs: &VersionVector,
+        mine: Option<&VersionVector>,
+        entries: &[OplogEntry],
+        window: PeerWindow,
+        outcome: &mut SyncOutcome,
+    ) -> Result<()> {
+        let arrival = Arrival::Pull { held: mine, vouched: &|_| false };
+        self.apply_peer_window_arrived_into(theirs, mine, entries, window, arrival, outcome)
     }
 
     /// [`Self::apply_peer_batch_into`], for a window whose end the peer
@@ -776,17 +801,30 @@ impl Engine {
     /// here: see [`SyncOutcome::coverage_raised`]. `None` for a caller with
     /// no pull behind this window, or that does not read
     /// `coverage_raised`.
-    pub fn apply_peer_window_into(
+    ///
+    /// `arrival` says how the window arrived ([`Arrival`]): what a release of a
+    /// parked write of this member's own stands on (ADR-148, amended). What a
+    /// pull's request sent as held is not always `mine`: a repair replay sends
+    /// none.
+    pub fn apply_peer_window_arrived_into(
         &self,
         theirs: &VersionVector,
         mine: Option<&VersionVector>,
         entries: &[OplogEntry],
         window: PeerWindow,
+        arrival: Arrival<'_>,
         outcome: &mut SyncOutcome,
     ) -> Result<()> {
         let PeerWindow { scanned_to, exhausted, passed_through, asked_partial } = window;
-        let introduced =
-            Introduced { theirs, mine, scanned_to, exhausted, passed_through, asked_partial };
+        let introduced = Introduced {
+            theirs,
+            mine,
+            scanned_to,
+            exhausted,
+            passed_through,
+            asked_partial,
+            arrival,
+        };
         self.test_apply_delay();
         let (applied, waited) = crate::engine::metered_writer_wait(|| {
             self.apply_batch_absorbing_into(entries, Some(introduced), outcome)
@@ -1361,7 +1399,12 @@ impl Engine {
         // may an entry already held as state be released (ADR-169). A batch
         // with no window behind it vouches for nothing.
         let position = match introduced {
-            Some(_) => crate::engine::Position::InWindow,
+            Some(Introduced { arrival, .. }) => {
+                crate::engine::Position::InWindow(crate::engine::Window {
+                    own: self.origin(),
+                    arrival,
+                })
+            }
             None => crate::engine::Position::Raise,
         };
         // Whether this member holds any event parked, as last read; `None` until read. Asked only of a batch with no window.
@@ -1522,7 +1565,7 @@ impl Engine {
         // A window served from this node's own position has raised the servable vector over what it carried; a held
         // mark the vector now covers whose entry is superseded at its key is history, and is dropped (ADR-169's
         // addendum), not asked for again every `MARKS_REASK_AFTER`.
-        if position == crate::engine::Position::InWindow
+        if matches!(position, crate::engine::Position::InWindow(_))
             && let Some(txn) = run.txn.as_ref()
         {
             crate::engine::drop_superseded_covered_marks(txn)?;
@@ -2715,8 +2758,8 @@ impl Engine {
                 let released = crate::engine::append_oplog_at(txn, entry, position)?;
                 run.released += u64::from(released);
                 self.witness(&entry.stamp);
-            } else if position == crate::engine::Position::InWindow
-                && crate::engine::release_held_in_position(txn, &entry.stamp)?
+            } else if let crate::engine::Position::InWindow(window) = position
+                && crate::engine::release_held_in_position(txn, &entry.stamp, &window)?
             {
                 run.released += 1;
             }
@@ -3023,7 +3066,7 @@ impl Engine {
                 // and the physical it made stays hidden until it is visible. The creation itself is applied as any is.
                 if let Some(logical) = kimmy_core::logical_of_recreation(&target.name) {
                     let mode = match position {
-                        crate::engine::Position::InWindow => RegisterMode::Effect,
+                        crate::engine::Position::InWindow(_) => RegisterMode::Effect,
                         crate::engine::Position::Raise => RegisterMode::Park,
                         crate::engine::Position::Hold => {
                             return Err(crate::StorageError::Corrupt(
@@ -3074,7 +3117,7 @@ impl Engine {
                 // would go on one that did not.
                 if self.drop_is_a_logical_drop(&target, entry)? {
                     let mode = match position {
-                        crate::engine::Position::InWindow => RegisterMode::Effect,
+                        crate::engine::Position::InWindow(_) => RegisterMode::Effect,
                         crate::engine::Position::Raise => RegisterMode::Park,
                         crate::engine::Position::Hold => {
                             return Err(crate::StorageError::Corrupt(
@@ -3596,7 +3639,7 @@ impl Engine {
                 // Rule B (decision 3): a register event takes effect only in position. In a window it does; with no window behind
                 // it, it is information until it arrives in one; as a held entry it never arrives (decision 13): refused by name.
                 let mode = match position {
-                    crate::engine::Position::InWindow => RegisterMode::Effect,
+                    crate::engine::Position::InWindow(_) => RegisterMode::Effect,
                     crate::engine::Position::Raise => RegisterMode::Park,
                     crate::engine::Position::Hold => {
                         return Err(crate::StorageError::Corrupt(
@@ -3778,15 +3821,24 @@ impl Engine {
             let txn = self.db().begin_read()?;
             let held = held_as_sent(&txn.open_table(crate::tables::OPLOG)?, &key, &sent)?;
             // Read only for an entry in position: nothing else may release it.
-            let marked = held
-                && position == crate::engine::Position::InWindow
-                && txn.open_table(crate::tables::OPLOG_HELD)?.get(key.as_slice())?.is_some();
+            let marked = match position {
+                crate::engine::Position::InWindow(window)
+                    if held
+                        && txn
+                            .open_table(crate::tables::OPLOG_HELD)?
+                            .get(key.as_slice())?
+                            .is_some() =>
+                {
+                    Some(window)
+                }
+                _ => None,
+            };
             (held, marked)
         };
         let outcome = if held {
             self.record_collection_drops(&owed)?;
-            if marked {
-                self.release_ddl_mark_with_effect(entry)?;
+            if let Some(window) = marked {
+                self.release_ddl_mark_with_effect(entry, &window)?;
             }
             DdlOutcome::Held
         } else {
@@ -3798,8 +3850,8 @@ impl Engine {
                 #[cfg(test)]
                 race_hooks::absorbed(race_hooks::Race::DdlAppend);
                 self.record_collection_drops(&owed)?;
-                if position == crate::engine::Position::InWindow {
-                    self.release_ddl_mark_with_effect(entry)?;
+                if let crate::engine::Position::InWindow(window) = position {
+                    self.release_ddl_mark_with_effect(entry, &window)?;
                 }
                 DdlOutcome::Held
             } else {
@@ -3946,23 +3998,23 @@ impl Engine {
         stamp: &Stamp,
         position: crate::engine::Position,
     ) -> Result<()> {
-        if position != crate::engine::Position::InWindow {
+        let crate::engine::Position::InWindow(window) = position else {
             return Ok(());
-        }
+        };
         let key = crate::codec::oplog_key(stamp);
         let marked = {
             let txn = self.db().begin_read()?;
             txn.open_table(crate::tables::OPLOG_HELD)?.get(key.as_slice())?.is_some()
         };
-        if marked { self.release_ddl_mark(stamp) } else { Ok(()) }
+        if marked { self.release_ddl_mark(stamp, &window) } else { Ok(()) }
     }
 
     /// Release the held mark on a schema change's entry, which has just arrived
     /// in position ([`crate::engine::release_held_in_position`]). A no-op, with
     /// no commit, when the entry carries no mark.
-    fn release_ddl_mark(&self, stamp: &Stamp) -> Result<()> {
+    fn release_ddl_mark(&self, stamp: &Stamp, window: &crate::engine::Window<'_>) -> Result<()> {
         let txn = self.begin_write(WriterHolder::Replication)?;
-        if crate::engine::release_held_in_position(&txn, stamp)? {
+        if crate::engine::release_held_in_position(&txn, stamp, window)? {
             txn.commit()?;
         } else {
             txn.abort()?;
@@ -3973,9 +4025,13 @@ impl Engine {
     /// [`Self::release_ddl_mark`] for an entry that arrived in position and may be a register event: if its mark is released and
     /// it was parked ahead of its position, it takes effect IN THE SAME TRANSACTION (build item (a): releasing the mark alone
     /// would serve a coverage the register does not yet act on).
-    fn release_ddl_mark_with_effect(&self, entry: &OplogEntry) -> Result<()> {
+    fn release_ddl_mark_with_effect(
+        &self,
+        entry: &OplogEntry,
+        window: &crate::engine::Window<'_>,
+    ) -> Result<()> {
         let txn = self.begin_write(WriterHolder::Replication)?;
-        if crate::engine::release_held_in_position(&txn, &entry.stamp)? {
+        if crate::engine::release_held_in_position(&txn, &entry.stamp, window)? {
             if matches!(
                 entry.kind,
                 OpKind::BindCollection | OpKind::DropCollection | OpKind::CreateCollection
@@ -4480,7 +4536,7 @@ mod tests {
         let (outer, competitor) = race_hooks::race(
             race_hooks::Race::DdlAppend,
             move || competing.0.apply_ddl(&competing.1, crate::engine::Position::Raise).unwrap(),
-            || b.apply_ddl(&bind, crate::engine::Position::InWindow).unwrap(),
+            || b.apply_ddl(&bind, crate::engine::Position::pushed(b.origin())).unwrap(),
         );
         assert!(matches!(competitor, DdlOutcome::Parked), "{competitor:?}");
         assert!(matches!(outer, DdlOutcome::Held), "{outer:?}");

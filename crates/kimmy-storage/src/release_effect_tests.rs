@@ -187,7 +187,8 @@ fn a_release_that_left_a_binding_as_information_is_caught_by_the_check() {
     let c = case();
     let (b, _db) = parked_member(&c);
     let txn = b.begin_write(WriterHolder::Replication).unwrap();
-    assert!(crate::engine::release_held_in_position(&txn, &c.bind.stamp).unwrap());
+    let window = crate::engine::Window { own: b.origin(), arrival: crate::Arrival::Push };
+    assert!(crate::engine::release_held_in_position(&txn, &c.bind.stamp, &window).unwrap());
     let caught = crate::register::check_released_took_effect(&txn, &c.bind.stamp);
     txn.abort().unwrap();
     match caught {
@@ -203,7 +204,8 @@ fn the_check_passes_when_the_release_took_effect() {
     let c = case();
     let (b, _db) = parked_member(&c);
     let txn = b.begin_write(WriterHolder::Replication).unwrap();
-    assert!(crate::engine::release_held_in_position(&txn, &c.bind.stamp).unwrap());
+    let window = crate::engine::Window { own: b.origin(), arrival: crate::Arrival::Push };
+    assert!(crate::engine::release_held_in_position(&txn, &c.bind.stamp, &window).unwrap());
     crate::register::release(&txn, DB, "orders", &c.bind.stamp).unwrap();
     crate::register::check_released_took_effect(&txn, &c.bind.stamp).unwrap();
     txn.abort().unwrap();

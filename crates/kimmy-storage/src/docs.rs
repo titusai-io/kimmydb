@@ -1806,8 +1806,12 @@ impl Engine {
                 // now arrived as history, so its mark goes and the vectors
                 // cover it (ADR-169). Nothing is appended and nothing
                 // published; the entry already has both.
-                let released = position == Position::InWindow
-                    && crate::engine::release_held_in_position(txn, &entry.stamp)?;
+                let released = match position {
+                    Position::InWindow(window) => {
+                        crate::engine::release_held_in_position(txn, &entry.stamp, &window)?
+                    }
+                    Position::Raise | Position::Hold => false,
+                };
                 self.witness(&entry.stamp);
                 return Ok(RemoteApplied::Superseded { released });
             }
@@ -2412,11 +2416,13 @@ impl Engine {
         } else if crate::engine::entry_is_owed_to_the_oplog(txn, &entry.stamp)? {
             (crate::engine::append_oplog_at(txn, entry, position)?, true)
         } else {
-            (
-                position == Position::InWindow
-                    && crate::engine::release_held_in_position(txn, &entry.stamp)?,
-                false,
-            )
+            let released = match position {
+                Position::InWindow(window) => {
+                    crate::engine::release_held_in_position(txn, &entry.stamp, &window)?
+                }
+                Position::Raise | Position::Hold => false,
+            };
+            (released, false)
         };
         self.witness(&entry.stamp);
         let wrote = row_written || appended || released;

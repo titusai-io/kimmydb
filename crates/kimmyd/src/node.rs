@@ -921,6 +921,13 @@ async fn start_and_serve(
         catch_up
             .arm_replay(engine.own_position_at_open(), retention)
             .context("writing the replay floor")?;
+        // A write of this member's own that is already held parked: gated and marked from the
+        // start, and a start that cannot write the mark does not go on (ADR-212, amended).
+        if !engine.own_parked_events().context("reading this member's parked writes")?.is_empty() {
+            catch_up
+                .park_made(std::time::Instant::now())
+                .context("writing the catching-up marker for a parked write")?;
+        }
     }
     engine.set_multi_chunk_docs(config.storage.multi_chunk_docs);
     apply_clock_bound(&engine, &config.storage);
@@ -2905,22 +2912,35 @@ fn spawn_guard(
 /// counts for no restore), a start knows that a member is not alone and keeps its marker, and a
 /// restore that has joined is not guarded again.
 fn spawn_met_recorder(engine: Arc<Engine>) {
-    // UNSUPERVISED: a one-shot that ends with the write, which may never come. A panic in it leaves
-    // the bit unwritten, as a stop before the write does, and the next run's first meeting writes it.
+    // UNSUPERVISED: it ends only once the write has succeeded, which may never come. A panic in it
+    // leaves the bit unwritten, as a stop before the write does, and the next run's first meeting
+    // writes it.
     tokio::spawn(record_met_a_peer(engine, Duration::from_secs(1)));
 }
 
-/// Wait, looking every `look`, for this epoch to have met a peer, and write that down.
+/// How often a record of the first meeting that goes on failing is said again.
+const MET_WARN_EVERY: Duration = Duration::from_secs(600);
+
+/// Wait, looking every `look`, for this epoch to have met a peer, and write that down; a write that
+/// fails is made again at the next look. It ends only once the record is made.
 async fn record_met_a_peer(engine: Arc<Engine>, look: Duration) {
-    while !engine.has_met_a_peer() {
+    let mut warned: Option<std::time::Instant> = None;
+    loop {
+        if engine.has_met_a_peer() {
+            match kimmy_storage::blocking(|| engine.persist_met_a_peer()) {
+                Ok(()) => return,
+                Err(e) if warned.is_none_or(|at| at.elapsed() >= MET_WARN_EVERY) => {
+                    warn!(
+                        error = %e,
+                        "could not record that this epoch has met a peer, and trying again: until \
+                         it is recorded, a restart reads this member as one that has met nobody"
+                    );
+                    warned = Some(std::time::Instant::now());
+                }
+                Err(_) => {}
+            }
+        }
         tokio::time::sleep(look).await;
-    }
-    if let Err(e) = kimmy_storage::blocking(|| engine.persist_met_a_peer()) {
-        warn!(
-            error = %e,
-            "could not record that this epoch has met a peer: after a restart it reads as one \
-             that has met nobody until it meets one again"
-        );
     }
 }
 

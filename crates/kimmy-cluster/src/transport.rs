@@ -36,6 +36,7 @@ use tracing::{debug, info, warn};
 
 use kimmy_core::oplog::OplogEntry;
 
+use crate::behind_park::{KeptPage, LastTry, Through, Vouch};
 use crate::catchup::PageEnd;
 use crate::membership::Members;
 use crate::protocol::{
@@ -1689,6 +1690,11 @@ where
                 if let Some(hook) = on_pushed {
                     hook(&outcome);
                 }
+                // A push can release a parked write, as a pulled window can. (No row holds this
+                // point either.)
+                if let Some(catch_up) = members.and_then(Members::catch_up) {
+                    apply_kept(engine, catch_up);
+                }
                 if let Err(e) = applied {
                     let reason = format!("the pushed window could not be applied: {e}");
                     let _ = write_frame(&mut stream, &Message::Fault(reason.clone())).await;
@@ -2705,6 +2711,118 @@ pub(crate) enum ReplayPage {
     Empty { next: kimmy_core::Stamp },
 }
 
+/// What a page that did not stop has read behind a parked write: through its last entry, or, with
+/// no entry and more to come, through where its walk reached. An end with no entry adds nothing.
+fn record_page_read(
+    catch_up: &crate::catchup::CatchUp,
+    peer: kimmy_core::NodeId,
+    from: kimmy_core::Stamp,
+    own: &[kimmy_core::OplogEntry],
+    scanned_to: kimmy_core::Stamp,
+    exhausted: bool,
+) {
+    let through = match own.last() {
+        Some(last) => last.stamp,
+        None if !exhausted => scanned_to,
+        None => return,
+    };
+    if let Some(read) = Vouch::new(from, Through::To(through)) {
+        catch_up.behind.read_behind(peer, read);
+    }
+}
+
+/// The spans a pull would name, cut below the lowest parked write of this member's own that
+/// `peer` does not vouch for: a mark at or above it is not asked of this peer. The list of marks is
+/// cut with the span, since the record of what was asked is compared with it, and a mark that comes
+/// back once the peer vouches then counts as added. Nothing changes where nothing of this member's
+/// own is parked.
+fn without_what_is_not_vouched(
+    engine: &Engine,
+    catch_up: Option<&crate::catchup::CatchUp>,
+    peer: NodeId,
+    spans: Vec<(kimmy_storage::MarkedRange, Vec<Hlc>)>,
+) -> Result<Vec<(kimmy_storage::MarkedRange, Vec<Hlc>)>, ProtocolError> {
+    let own = engine.origin();
+    if !spans.iter().any(|(span, _)| span.origin == own) {
+        return Ok(spans);
+    }
+    let parked = kimmy_storage::blocking(|| engine.own_parked_events())
+        .map_err(|e| from_storage(e, ProtocolError::Malformed))?;
+    let Some(lowest) = parked
+        .iter()
+        .filter(|at| !catch_up.is_some_and(|catch_up| catch_up.behind.vouches(peer, at)))
+        .min()
+        .map(|at| at.hlc)
+    else {
+        return Ok(spans);
+    };
+    Ok(spans
+        .into_iter()
+        .filter_map(|(span, mut marks)| {
+            if span.origin != own {
+                return Some((span, marks));
+            }
+            marks.retain(|mark| *mark < lowest);
+            let through = *marks.last()?;
+            Some((kimmy_storage::MarkedRange { through, ..span }, marks))
+        })
+        .collect())
+}
+
+/// Apply what is kept of each peer's replay pages, where its first entry no longer stands behind
+/// an event held parked, by the function that applies a page: whatever released the event, and
+/// whether or not the replay is still armed. **It fails nothing of its caller's:** what is not
+/// applied stays kept, to be tried again at the next of these points, and why is logged, counted
+/// and named by the periodic line.
+pub(crate) fn apply_kept(engine: &Engine, catch_up: &crate::catchup::CatchUp) {
+    if catch_up.behind.nothing_kept() {
+        return;
+    }
+    for (peer, first) in catch_up.behind.kept_firsts() {
+        match kimmy_storage::blocking(|| engine.stands_behind_a_parked_event(&first)) {
+            Ok(false) => {}
+            Ok(true) => continue,
+            Err(e) => {
+                warn!(error = %e, "could not read whether what is kept may be applied");
+                continue;
+            }
+        }
+        // Counted as any apply, and not asked whether the replay is armed: turned away, what is
+        // kept would read as applied.
+        let Some(_applying) = catch_up.replay_applying(false) else { continue };
+        let Some(mut kept) = catch_up.behind.take(peer) else { continue };
+        let applied = apply_replay_page(
+            engine,
+            catch_up,
+            &peer,
+            peer,
+            kept.from,
+            kept.entries(),
+            kept.scanned_to,
+            kept.exhausted,
+            kept.via,
+            PageIs::Kept,
+        );
+        // A stop has put back what it did not take. An error leaves all of it kept.
+        if let Err(e) = applied {
+            let local = !matches!(e, ProtocolError::Malformed(_));
+            let result =
+                if local { ReplayResult::KeptFailedLocal } else { ReplayResult::KeptFailedEntry };
+            replay_counters().bump(kept.via, result);
+            warn!(
+                %peer,
+                entries = kept.len(),
+                error = %e,
+                local,
+                "what is kept of this peer's replay, behind a write of this member's own, could \
+                 not be applied; it stays kept and is tried again"
+            );
+            kept.last_try = Some(LastTry::Failed { local, error: e.to_string() });
+            catch_up.behind.put_back(peer, kept);
+        }
+    }
+}
+
 /// Which way a replay page travelled, for the counters and the log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Via {
@@ -2744,6 +2862,51 @@ pub(crate) fn replay_apply(
     if let Some(hook) = TEST_BEFORE_REPLAY_APPLY.with(|slot| slot.borrow_mut().take()) {
         hook();
     }
+    // First, and in one hold with the look at whether the replay is armed: while the page is in
+    // hand no rule clears this member and the replay does not settle. A page that finds the replay
+    // over applies nothing, and nothing is answered.
+    let Some(_applying) = catch_up.replay_applying(true) else {
+        return Ok(ReplayPage::Done { next: from });
+    };
+    apply_replay_page(
+        engine,
+        catch_up,
+        peer,
+        their_node,
+        from,
+        entries,
+        scanned_to,
+        exhausted,
+        via,
+        PageIs::Served,
+    )
+}
+
+/// Where a page handed to [`apply_replay_page`] comes from, which says what is kept of it when it
+/// stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageIs {
+    /// A peer has just served it: kept from where it stopped only where that is behind a parked
+    /// event.
+    Served,
+    /// It was kept: what is not applied is kept again, whatever stopped it.
+    Kept,
+}
+
+/// The body of [`replay_apply`], under the guard its caller holds.
+#[allow(clippy::too_many_arguments)]
+fn apply_replay_page(
+    engine: &Engine,
+    catch_up: &crate::catchup::CatchUp,
+    peer: &dyn std::fmt::Display,
+    their_node: kimmy_core::NodeId,
+    from: kimmy_core::Stamp,
+    entries: Vec<kimmy_core::OplogEntry>,
+    scanned_to: kimmy_core::Stamp,
+    exhausted: bool,
+    via: Via,
+    page_is: PageIs,
+) -> Result<ReplayPage, ProtocolError> {
     let me = engine.node_id();
     // After `from` in stamp order: an entry of another epoch at `from`'s HLC is after it.
     let own: Vec<_> =
@@ -2809,37 +2972,97 @@ pub(crate) fn replay_apply(
         if let Some(hook) = TEST_BEFORE_REPLAY_BATCH.with(|slot| slot.borrow_mut().take()) {
             hook();
         }
-        // What this member's store did is this member's; anything else is what the peer
-        // sent.
-        let outcome = kimmy_storage::blocking(|| engine.apply_batch(&missing))
-            .map_err(|e| from_storage(e, ProtocolError::Malformed))?;
+        // The parked writes of this member's own before the batch, and after it: one that is
+        // there only after is a park this batch made. A read that fails ahead of the batch
+        // applies nothing.
+        let parked_before = kimmy_storage::blocking(|| engine.own_parked_events())
+            .map_err(|e| ProtocolError::Local(e.to_string()))?;
+        let batch = kimmy_storage::blocking(|| engine.apply_batch(&missing));
         #[cfg(test)]
-        if let Some(hook) = TEST_AFTER_REPLAY_BATCH.with(|slot| slot.borrow_mut().take()) {
+        if batch.is_ok()
+            && let Some(hook) = TEST_AFTER_REPLAY_BATCH.with(|slot| slot.borrow_mut().take())
+        {
             hook();
         }
-        if outcome.stopped() {
-            // Whatever stopped the batch, the page is not done: the replay asks for it again. The
-            // stall names the cause (a clock stop applies once the entry is due).
-            replay_counters().bump(via, ReplayResult::Stalled);
-            let why = if outcome.unknown.is_some() {
-                crate::protocol::ReplayStall::UnknownCollection
-            } else if outcome.purge_pending > 0 {
-                crate::protocol::ReplayStall::PurgePending
-            } else if outcome.parked_stop > 0 {
-                crate::protocol::ReplayStall::ParkedEvent
-            } else {
-                crate::protocol::ReplayStall::ClockRefused
-            };
-            // Kept for the round that asked for this page, so only for a replay this member asked
-            // for: one a peer serves on its own contact is applied beside that round.
-            if why == crate::protocol::ReplayStall::ParkedEvent
-                && via == Via::Outbound
-                && let Some(at) = outcome.stopped_at()
-            {
-                catch_up.replay_stopped_behind_a_park(their_node, at);
+        // Read whether the batch succeeded or failed. One that fails here is taken as a new park:
+        // where there was none, the next tick's read lowers what was raised.
+        let parked_after = kimmy_storage::blocking(|| engine.own_parked_events());
+        let new_park = match &parked_after {
+            Ok(after) => after.iter().any(|at| !parked_before.contains(at)),
+            Err(_) => true,
+        };
+        // What the page vouches for and what is kept of it are recorded first: neither is lost
+        // to a mark that cannot be written.
+        let stalled = match &batch {
+            Ok(outcome) if outcome.stopped() => {
+                // Whatever stopped the batch, the page is not done: the replay asks for it
+                // again. The stall names the cause (a clock stop applies once the entry is
+                // due). A page is counted when it is first stopped: what is kept of it is
+                // tried again and again, and no try counts it once more.
+                if page_is == PageIs::Served {
+                    replay_counters().bump(via, ReplayResult::Stalled);
+                }
+                let why = if outcome.unknown.is_some() {
+                    crate::protocol::ReplayStall::UnknownCollection
+                } else if outcome.purge_pending > 0 {
+                    crate::protocol::ReplayStall::PurgePending
+                } else if outcome.parked_stop > 0 {
+                    crate::protocol::ReplayStall::ParkedEvent
+                } else {
+                    crate::protocol::ReplayStall::ClockRefused
+                };
+                if let Some(at) = outcome.stopped_at() {
+                    let parked = why == crate::protocol::ReplayStall::ParkedEvent;
+                    // Read as far as just below the stop. A stop for another cause on the
+                    // page's first entry has read nothing.
+                    if (parked || own.first().is_some_and(|first| first.stamp < at))
+                        && let Some(read) = Vouch::new(from, Through::Below(at))
+                    {
+                        catch_up.behind.read_behind(their_node, read);
+                    }
+                    if parked || page_is == PageIs::Kept {
+                        let tail: Vec<_> =
+                            own.iter().filter(|entry| entry.stamp >= at).cloned().collect();
+                        if let Some(mut tail) =
+                            KeptPage::new(tail, from, scanned_to, exhausted, via)
+                        {
+                            match page_is {
+                                PageIs::Served => catch_up.behind.keep(their_node, tail),
+                                PageIs::Kept => {
+                                    tail.last_try = Some(LastTry::Stalled(why));
+                                    catch_up.behind.put_back(their_node, tail);
+                                }
+                            }
+                        }
+                    }
+                    // Kept for the round that asked for this page, so only for a replay this
+                    // member asked for: one a peer serves on its own contact is applied beside
+                    // that round.
+                    if parked && via == Via::Outbound {
+                        catch_up.replay_stopped_behind_a_park(their_node, at);
+                    }
+                }
+                Some(why)
             }
+            Ok(_) => {
+                record_page_read(catch_up, their_node, from, &own, scanned_to, exhausted);
+                None
+            }
+            Err(_) => None,
+        };
+        let marked = if new_park { catch_up.park_made(std::time::Instant::now()) } else { Ok(()) };
+        // The batch's error first, else the read's, else the mark's. What this member's store
+        // did is this member's; anything else is what the peer sent.
+        batch.map_err(|e| from_storage(e, ProtocolError::Malformed))?;
+        parked_after.map_err(|e| ProtocolError::Local(e.to_string()))?;
+        marked.map_err(|e| {
+            ProtocolError::Local(format!("writing the catching-up marker for a parked write: {e}"))
+        })?;
+        if let Some(why) = stalled {
             return Ok(ReplayPage::Stalled(why));
         }
+    } else {
+        record_page_read(catch_up, their_node, from, &own, scanned_to, exhausted);
     }
     if !own.is_empty() {
         replay_counters().applied(via);
@@ -2883,7 +3106,7 @@ pub(crate) fn replay_apply(
 /// `inbound` is the replay a peer served on a connection it opened, `outbound` the
 /// one this member asked for on a connection it dialled.
 pub struct ReplayCounters {
-    cells: [[std::sync::atomic::AtomicU64; 5]; 2],
+    cells: [[std::sync::atomic::AtomicU64; 7]; 2],
 }
 
 /// The result a replay page ended in.
@@ -2902,11 +3125,23 @@ pub enum ReplayResult {
     /// not applied, and the replay goes on at a later contact, once an ordinary
     /// round has brought the collection.
     Stalled,
+    /// What was kept of a peer's replay behind a write of this member's own could not be
+    /// applied, on this member's own storage: it stays kept.
+    KeptFailedLocal,
+    /// The same, on what the entry is.
+    KeptFailedEntry,
 }
 
 impl ReplayResult {
-    pub const ALL: [Self; 5] =
-        [Self::Served, Self::Applied, Self::Refused, Self::AckTimeout, Self::Stalled];
+    pub const ALL: [Self; 7] = [
+        Self::Served,
+        Self::Applied,
+        Self::Refused,
+        Self::AckTimeout,
+        Self::Stalled,
+        Self::KeptFailedLocal,
+        Self::KeptFailedEntry,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -2915,6 +3150,8 @@ impl ReplayResult {
             Self::Refused => "refused",
             Self::AckTimeout => "ack_timeout",
             Self::Stalled => "stalled",
+            Self::KeptFailedLocal => "kept_failed_local",
+            Self::KeptFailedEntry => "kept_failed_entry",
         }
     }
 }
@@ -2923,8 +3160,8 @@ impl ReplayCounters {
     const fn new() -> Self {
         Self {
             cells: [
-                [const { std::sync::atomic::AtomicU64::new(0) }; 5],
-                [const { std::sync::atomic::AtomicU64::new(0) }; 5],
+                [const { std::sync::atomic::AtomicU64::new(0) }; 7],
+                [const { std::sync::atomic::AtomicU64::new(0) }; 7],
             ],
         }
     }
@@ -3264,6 +3501,11 @@ where
     stalls.round.reached = Some(their_node);
     // The scoped pulls an earlier round abandoned (a repair that did not advance, or ended): their stored rows go now (ADR-272, unit P).
     flush_forgotten_pulls(engine, stalls);
+    // What is kept behind a write of this member's own that has since taken effect is applied
+    // before anything is asked.
+    if let Some(catch_up) = &stalls.catch_up {
+        apply_kept(engine, catch_up);
+    }
     // Both of the peer's vectors, on the one frame every round spends
     // anyway (ADR-146): what it can serve drives the pull, and what it
     // has processed drives the count half's gate below.
@@ -3341,7 +3583,7 @@ where
     // by what only reads it: the lag gauge and the catching-up judgement. A component far ahead would
     // otherwise never be covered (the member stays catching up for ever) or would settle a replay that
     // was not answered. The pull itself and the apply keep the vectors as sent: the apply clamps what it
-    // takes as coverage (`apply_peer_window_into`), and an entry the peer holds is applied or refused
+    // takes as coverage (`apply_peer_window_arrived_into`), and an entry the peer holds is applied or refused
     // by the rule of its own collection, not by what the peer claims of its clock.
     let (believed_servable, believed_witnessed) =
         engine.clamp_peer_vectors(&theirs, &their_witnessed);
@@ -3465,6 +3707,8 @@ where
                 })
             })
             .collect();
+        let reachable =
+            without_what_is_not_vouched(engine, stalls.catch_up.as_deref(), their_node, reachable)?;
         stalls.marks_to_ask(their_node, reachable, std::time::Instant::now())
     } else {
         Vec::new()
@@ -3570,6 +3814,9 @@ where
     // a budget bounds. A replay sends no `held` and keeps every row it reads,
     // so it fills at `limit` as it always did.
     let asked_partial = held.is_some();
+    // What the request sends as held, none for a repair replay: what the apply judges the release
+    // of a parked write of this member's own against.
+    let held_as_sent = held.clone();
     // Where the sender's scan starts, as this request names it: the floor a
     // partial window must pass is measured from here.
     let start_sent = marked.iter().map(|span| span.from).fold(from, Hlc::min);
@@ -3791,6 +4038,22 @@ where
             {
                 hook();
             }
+            // A parked write of this member's own that this window carries inside a span the
+            // request named is released only where the peer still vouches for it, asked in the
+            // release's own transaction. A decline is noted for the record of what was asked.
+            let vouching = stalls.catch_up.clone();
+            let declined = std::cell::Cell::new(false);
+            let vouched = |parked: &kimmy_core::Stamp| {
+                let vouched = vouching
+                    .as_ref()
+                    .is_some_and(|catch_up| catch_up.behind.vouches(their_node, parked));
+                if !vouched {
+                    declined.set(true);
+                }
+                vouched
+            };
+            let arrival =
+                kimmy_storage::Arrival::Pull { held: held_as_sent.as_ref(), vouched: &vouched };
             // Timed from inside the closure, not around `blocking()`: on a
             // multi-thread runtime `blocking` is `block_in_place`, which can
             // itself take a moment to hand this worker's queued tasks to
@@ -3801,11 +4064,12 @@ where
             // rather than being misread as either.
             let (applied, apply_time) = kimmy_storage::blocking(|| {
                 let started = std::time::Instant::now();
-                let applied = engine.apply_peer_window_into(
+                let applied = engine.apply_peer_window_arrived_into(
                     &theirs,
                     Some(&mine),
                     &entries,
                     window,
+                    arrival,
                     &mut outcome,
                 );
                 (applied, started.elapsed())
@@ -3835,6 +4099,13 @@ where
             } else {
                 applied
             };
+            // A window can release a parked write, whether or not it then failed: what was kept
+            // behind it is applied before anything else is asked.
+            if let Some(catch_up) = &stalls.catch_up {
+                let started = std::time::Instant::now();
+                apply_kept(engine, catch_up);
+                clock.applied_for(started.elapsed());
+            }
             applied.map_err(|e| from_storage(e, ProtocolError::Malformed))?;
             #[cfg(test)]
             if test_hooks::fails_after_apply(peer) {
@@ -3893,6 +4164,12 @@ where
                 let ended = partial_end.or_else(|| entries.last().map(|entry| entry.stamp));
                 spans_resumed = exhausted || ended.is_some();
                 stalls.marks_served(their_node, ended, exhausted, std::time::Instant::now());
+            }
+            // A release declined for want of a vouch: what was just recorded as walked past is
+            // dropped, after it was recorded, so that the mark is asked of this peer again as
+            // soon as it vouches. Until then the ask is cut below it.
+            if declined.get() {
+                stalls.marks_ask_again(their_node, engine.origin());
             }
             match (repair, &outcome.unknown) {
                 // A replay under way: done when it reached the tail,
@@ -4038,6 +4315,12 @@ where
                 clock,
             )
             .await?;
+            // A whole pull's last page can release a parked write. Here, and not between a
+            // page's two steps. (No row holds this point: the head of the next round would
+            // apply it too, and the member is gated until then.)
+            if let Some(catch_up) = &stalls.catch_up {
+                apply_kept(engine, catch_up);
+            }
             window_exhausted = pulled.complete;
             if let Some((collection, _)) = repair
                 && pulled.complete
@@ -4109,7 +4392,7 @@ where
     // `start_sent`'s successor), so an accepted partial window has already
     // been proven to have passed a point beyond where this request's own
     // scan started — there is no case where it is accepted and did not
-    // move. `outcome.coverage_raised` is `Engine::apply_peer_window_into`'s
+    // move. `outcome.coverage_raised` is `Engine::apply_peer_window_arrived_into`'s
     // own answer, from comparing the batch's own witnessed vector against
     // the `held` this pull's own `AskEntries` sent (`mine`, passed into
     // that call above) rather than against a fresh read of the current
@@ -5728,6 +6011,12 @@ impl PeerStalls {
         }
         self.marks_pending.insert(peer, pending);
         named
+    }
+
+    /// Forget what `peer` has served of `origin`'s span, so that the whole span is asked of it
+    /// again.
+    fn marks_ask_again(&mut self, peer: NodeId, origin: kimmy_core::Origin) {
+        self.marks_asked.remove(&(peer, origin));
     }
 
     /// Record where the spans the last request to `peer` named resume, from

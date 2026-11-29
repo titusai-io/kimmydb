@@ -3269,7 +3269,9 @@ async fn a_quiet_round_is_not_marked_to_go_on() {
     };
     let (_, outcome) = tokio::join!(serving, asking);
     outcome.expect("the round succeeds");
-    assert!(serves(&r.b, STAGE) && !holds(&r.b, STAGE, 4), "premise: released, the row not here");
+    // The row is here already: what stood behind the binding in the holder's page was kept, and is
+    // applied as soon as the window releases the binding.
+    assert!(serves(&r.b, STAGE), "premise: released");
     assert!(clock.quiet_too_long(), "premise: quiet too long");
     assert!(!r.stalls.goes_on, "a quiet round is not marked to go on");
 }

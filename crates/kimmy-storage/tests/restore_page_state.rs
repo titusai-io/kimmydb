@@ -21,7 +21,7 @@ fn pull_all(to: &Engine, from: &Engine) {
         let window =
             from.entries_for_peer_holding(start, 1024, Some(&mine), WalkScope::Background).unwrap();
         let mut outcome = SyncOutcome::default();
-        to.apply_peer_window_into(
+        to.apply_peer_window_arrived_into(
             &theirs,
             Some(&mine),
             &window.entries,
@@ -31,6 +31,8 @@ fn pull_all(to: &Engine, from: &Engine) {
                 passed_through: None,
                 asked_partial: false,
             },
+            // As a pull that sent `mine`.
+            kimmy_storage::Arrival::Pull { held: Some(&mine), vouched: &|_| false },
             &mut outcome,
         )
         .unwrap();

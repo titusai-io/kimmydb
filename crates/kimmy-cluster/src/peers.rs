@@ -3003,9 +3003,13 @@ async fn resolve(seeds: &[SeedSource], local: SocketAddr) -> BTreeSet<SocketAddr
 #[cfg(test)]
 thread_local! {
     /// A test seam: run once, by the next judgement on this thread, between what the tick
-    /// tells the replay and the replay's settle.
+    /// reads (this member's own parked writes the last of it) and the replay's settle.
     pub(crate) static TEST_BEFORE_SETTLE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// How many times a judgement on this thread has read this member's own parked writes: what
+    /// a row that hooks [`TEST_BEFORE_SETTLE`] asserts had happened.
+    pub(crate) static TEST_TICK_PARKED_READS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// Judge the catching-up marker once, at the end of a tick, from what the tick's
@@ -3040,13 +3044,24 @@ pub(crate) fn judge_catch_up_since(
         expected_members,
         now,
     });
+    // This member's own parked writes, read outside the marker's guard: what holds it gated, and
+    // what the replay's settle waits for. The read is taken to stand only where no replay apply
+    // was in progress at it or has begun or ended since; one that fails lowers and settles
+    // nothing, and the rest of the judgement runs.
+    let reading = catch_up.own_park_reading();
+    let parked = kimmy_storage::blocking(|| engine.own_parked_events());
+    #[cfg(test)]
+    TEST_TICK_PARKED_READS.with(|reads| reads.set(reads.get() + 1));
     #[cfg(test)]
     if let Some(hook) = TEST_BEFORE_SETTLE.with(|slot| slot.borrow_mut().take()) {
         hook();
     }
-    if catch_up.replay_armed() {
-        catch_up.replay_settle();
-    }
+    let parked = parked
+        .inspect_err(|e| {
+            warn!(error = %e, "could not read this member's own parked writes at this tick");
+        })
+        .ok();
+    catch_up.own_park_read(reading, parked, now);
     catch_up.refresh();
     // A held pull's mark that could not be written is made again at each tick too, since no
     // later ask may come.
@@ -3054,6 +3069,11 @@ pub(crate) fn judge_catch_up_since(
         && let Err(e) = catch_up.mark_again_if_unwritten(now)
     {
         warn!(error = %e, "could not write the catching-up marker for a snapshot");
+    }
+    // A park whose mark has not reached the disk is marked again, ahead of the answer that this
+    // member holds no marker: that is the member it is for.
+    if let Err(e) = catch_up.mark_park_if_owed(now) {
+        warn!(error = %e, "could not write the catching-up marker for a parked write");
     }
     if !catch_up.is_set() {
         return crate::catchup::Decision::NotSet;

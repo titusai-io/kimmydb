@@ -873,6 +873,30 @@ fn any_parked(txn: &redb::ReadTransaction, wanted: impl Fn(&Stamp) -> bool) -> R
     Ok(false)
 }
 
+/// What is held parked about one entry, as a release asks it.
+pub(crate) struct ParkedAround {
+    /// An event of the entry's origin is held parked strictly below it ([`parked_below`]).
+    pub(crate) below: bool,
+    /// The entry's own event is held parked.
+    pub(crate) itself: bool,
+}
+
+/// [`parked_below`] and [`is_parked`] in one read under the writer, where a release asks both.
+pub(crate) fn parked_around_under_writer(
+    txn: &redb::WriteTransaction,
+    stamp: &Stamp,
+) -> Result<ParkedAround> {
+    let info = txn.open_table(tables::REGISTER_INFO)?;
+    let mut around = ParkedAround { below: false, itself: false };
+    for row in info.iter()? {
+        let (key, _) = row?;
+        let held = crate::codec::decode_oplog_key(&key.value()[8..])?;
+        around.below |= held.origin() == stamp.origin() && held < *stamp;
+        around.itself |= held == *stamp;
+    }
+    Ok(around)
+}
+
 /// The stamps of the events of `origin` this member holds parked, in stamp order.
 pub(crate) fn parked_stamps_of(
     txn: &redb::ReadTransaction,

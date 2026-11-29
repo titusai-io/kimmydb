@@ -351,6 +351,7 @@ pub use divergence::{
     PeerAnswer as DivergencePeerAnswer, compare as compare_divergence, next_probe,
 };
 pub use docs::{BulkInsertError, ID_FIELD, Seen, WriteOutcome, WriteScope};
+pub use engine::Arrival;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use engine::{ARMED_FAULT, FailPoint};
 pub use engine::{
