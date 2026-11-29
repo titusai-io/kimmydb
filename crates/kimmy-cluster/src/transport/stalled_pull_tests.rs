@@ -433,6 +433,8 @@ impl World {
         script: &[Ask],
         clock: &RoundClock,
     ) -> Result<SyncOutcome, ProtocolError> {
+        // The rounds hold the member list, as the replication loop gives it to them.
+        self.stalls.set_members(self.members.clone());
         let (mut ours, peer_end) = tokio::io::duplex(MAX_FRAME);
         let peer = tokio::spawn(scripted(peer_end, Arc::clone(sender), says, script.to_vec()));
         let result = sync_round(
@@ -498,6 +500,20 @@ impl World {
     /// count of marks is read as it begins.
     fn judge(&self, at: Clock) -> Decision {
         self.judge_with(at, self.catch_up.marks_seen(), &covered())
+    }
+
+    /// [`Self::judge`] with `cluster.expected_members` set to `expected`.
+    fn judge_expecting(&self, expected: usize, at: Clock) -> Decision {
+        crate::peers::judge_catch_up_since(
+            &self.catch_up,
+            &self.j,
+            &self.stalls,
+            self.members.as_ref(),
+            &covered(),
+            Some(expected),
+            self.catch_up.marks_seen(),
+            at,
+        )
     }
 
     fn state(&self, at: Clock) -> State {
@@ -851,6 +867,60 @@ async fn a_pull_that_begins_marks_at_its_ask() {
     assert_eq!(w.catch_up.reason(), Some(CatchUpReason::Snapshot));
 }
 
+/// Makes each write of the marker fail until the directory returned is removed: it stands
+/// where the write's temporary file goes.
+fn in_the_way_of_marker_writes(w: &World) -> std::path::PathBuf {
+    let in_the_way = w.marker_dir.path().join(format!("{FILE}.tmp"));
+    std::fs::create_dir(&in_the_way).unwrap();
+    in_the_way
+}
+
+/// A pull that begins with the marker's write failing, and the writes then whole again.
+async fn a_begin_whose_mark_fails(w: &mut World) {
+    let in_the_way = in_the_way_of_marker_writes(w);
+    w.a_failed_round().await;
+    std::fs::remove_dir(&in_the_way).unwrap();
+    assert_eq!(
+        (w.catch_up.is_set(), w.pages()),
+        (false, Some(0)),
+        "premise: begun, and the member is not marked"
+    );
+}
+
+#[tokio::test]
+async fn a_begins_mark_that_failed_is_made_at_the_pulls_next_ask() {
+    let mut w = World::listed();
+    a_begin_whose_mark_fails(&mut w).await;
+    w.a_failed_round().await;
+    assert_eq!(w.catch_up.reason(), Some(CatchUpReason::Snapshot));
+}
+
+#[tokio::test]
+async fn a_begins_mark_that_failed_is_made_at_a_tick_with_no_ask_after_it() {
+    let mut w = World::listed();
+    a_begin_whose_mark_fails(&mut w).await;
+    let now = Clock::now();
+    // The tick that marks reads nothing newer than the mark, so no rule of its own clears it.
+    let decision = w.judge(now);
+    assert_eq!((decision, w.catch_up.reason()), (Decision::Kept, Some(CatchUpReason::Snapshot)));
+}
+
+/// A write that failed while a marker was held is forgotten with the marker: after the
+/// operator's delete neither an ask nor a tick marks again.
+#[tokio::test]
+async fn the_operators_delete_stands_after_a_mark_whose_write_failed() {
+    let mut w = World::listed();
+    w.one_page().await;
+    let in_the_way = in_the_way_of_marker_writes(&w);
+    let refused = w.catch_up.mark(CatchUpReason::Restored);
+    std::fs::remove_dir(&in_the_way).unwrap();
+    assert!(refused.is_err(), "premise: the stronger mark's write fails");
+    w.operator_deletes_the_marker();
+    w.a_failed_round().await;
+    w.judge(Clock::now());
+    assert_eq!(w.state(Clock::now()), CLEAR);
+}
+
 #[tokio::test]
 async fn the_operators_delete_stands_through_failed_attempts_of_a_held_pull() {
     let mut w = World::listed();
@@ -1110,10 +1180,72 @@ async fn the_latch_drops_when_the_peer_leaves_though_nobody_is_reached_that_tick
     let without_a = Members::default();
     without_a.insert_for_test(b_at(), b());
     w.members = Some(without_a);
-    // Past the window too, so that this tick has nobody who can say anything.
+    // The replay is settled at the first judgement, so this tick runs past the early returns.
     let later = late + PAST_THE_WAIT;
     w.judge_with(later, w.catch_up.marks_seen(), &[]);
     assert_eq!((latched, w.state(later)), (STALLED, GATED));
+}
+
+#[tokio::test]
+async fn the_latch_drops_when_the_peer_leaves_on_a_tick_the_start_race_guard_holds() {
+    let mut w = World::listed();
+    w.one_page().await;
+    w.a_failed_round().await;
+    let late = Clock::now() + PAST_THE_WAIT;
+    w.a_rule_would_hold(late);
+    // Three are expected, and J, A and B are three. This tick is the first to tell the replay
+    // of a contact, so the start-race guard's window opens here.
+    w.judge_expecting(3, late);
+    let latched = w.state(late);
+    let without_a = Members::default();
+    without_a.insert_for_test(b_at(), b());
+    w.members = Some(without_a);
+    // Inside the window, with A gone, two are listed of three: the guard holds, and the
+    // judgement leaves early. B is reached and covered, so a judgement that went on to the
+    // rules would clear.
+    let soon = late + Duration::from_secs(5);
+    let changes = watching(&w.catch_up);
+    let decision = w.judge_expecting(3, soon);
+    assert_eq!(
+        (latched, decision, w.state(soon), woken_since(&changes)),
+        (STALLED, Decision::Kept, GATED, true),
+        "(latched; what the guard's tick decided; the state after it; whether streams were woken)"
+    );
+}
+
+#[tokio::test]
+async fn the_latch_drops_with_nobody_reached_while_armed_so_the_member_gates_once_nobody_owes() {
+    let mut w = World::listed();
+    w.one_page().await;
+    w.a_failed_round().await;
+    let armed = Clock::now();
+    w.catch_up.arm_replay_at(Hlc::new(50, 0), None, armed).unwrap();
+    // A and B, which both owe, are first seen live here, so their holds run from here.
+    w.judge(armed);
+    let late = armed + PAST_THE_WAIT;
+    w.judge(late);
+    let latched = (w.state(late), w.catch_up.stalled_pulls().len());
+    w.members = Some(Members::default());
+    // Both have only just left, so both still owe; B was last reached before the window. The
+    // judgement leaves early, and the owed latch keeps the member `unknown`.
+    let gone = late + PAST_THE_WAIT;
+    let first = w.judge_with(gone, w.catch_up.marks_seen(), &[]);
+    let as_they_leave = (first, w.state(gone), w.catch_up.stalled_pulls().len());
+    // The dwell on, both have left with neither having answered: nobody owes and the owed latch
+    // drops, but the replay stays armed, so this judgement leaves early too. A stall latch
+    // still open here would be all that let the member serve.
+    let dwelt = gone + w.catch_up.dwell();
+    let second = w.judge_with(dwelt, w.catch_up.marks_seen(), &[]);
+    assert!(
+        w.catch_up.replay_armed() && w.catch_up.owed_members().is_empty(),
+        "premise: still armed, and nobody owes"
+    );
+    let owed: State = (true, false, Some(UnknownCause::OwedReplay));
+    assert_eq!(
+        (latched, as_they_leave, (second, w.state(dwelt))),
+        ((owed, 1), (Decision::Kept, owed, 0), (Decision::Kept, GATED)),
+        "(latched, with its stalled pulls; the tick they left; the tick the dwell ran out)"
+    );
 }
 
 #[tokio::test]
@@ -1276,6 +1408,10 @@ fn a_local_storage_failure_is_local_whatever_the_caller_offers() {
     let unreadable = E::Corrupt("a document too short".into());
     let mapped = from_storage(unreadable, ProtocolError::Malformed);
     assert!(matches!(mapped, ProtocolError::Malformed(_)), "the sender's: {mapped:?}");
+    // A stop is local to this member too, and stays a stop.
+    let stopping = E::Stopping(kimmy_storage::StopReason::Shutdown);
+    let mapped = from_storage(stopping, ProtocolError::Malformed);
+    assert!(matches!(mapped, ProtocolError::Stopping(_)), "a stop: {mapped:?}");
 }
 
 /// A guard on the source text: in the functions of a pull's round, no statement that reads this
@@ -1393,6 +1529,8 @@ async fn a_replay_that_fails_here_leaves_no_pull_stalled() {
     let result = w.round(lost, &[]).await;
     assert!(format!("{result:?}").contains(ARMED_FAULT), "premise: {result:?}");
     w.judge(late);
+    // A list is empty too where the pull is gone or the marker is: neither is so.
+    assert_eq!((w.catch_up.is_set(), w.pages()), (true, Some(1)), "premise: marked, and held");
     assert_eq!((before, w.catch_up.stalled_pulls().len()), (1, 0), "(stalled before; after)");
 }
 

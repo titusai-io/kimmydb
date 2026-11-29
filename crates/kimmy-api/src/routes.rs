@@ -814,13 +814,25 @@ async fn readyz(State(state): State<SharedState>) -> Result<Json<Value>, ApiErro
     if let Some(catch_up) = catching_up {
         // Serving as `unknown`: why, and who owes the replay (ADR-212).
         body["catching_up"] = json!(catch_up.state_label(now));
-        body["unknown_because"] = json!(
-            catch_up
-                .unknown_because(now)
-                .unwrap_or(kimmy_cluster::catchup::UnknownCause::NoCountingPeer)
-                .label()
-        );
+        let because = catch_up
+            .unknown_because(now)
+            .unwrap_or(kimmy_cluster::catchup::UnknownCause::NoCountingPeer);
+        body["unknown_because"] = json!(because.label());
         body["owed_members"] = json!(owed_members(catch_up));
+        // The pulls the state stands on, where a stalled pull is its cause.
+        if because == kimmy_cluster::catchup::UnknownCause::StalledSnapshot {
+            body["stalled_pulls"] = catch_up
+                .stalled_pulls()
+                .iter()
+                .map(|pull| {
+                    json!({
+                        "peer": pull.peer.to_string(),
+                        "pages": pull.pages,
+                        "idle_seconds": pull.idle.as_secs(),
+                    })
+                })
+                .collect();
+        }
     }
     Ok(Json(body))
 }

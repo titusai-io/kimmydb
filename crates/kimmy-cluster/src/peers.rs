@@ -1470,6 +1470,9 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                     report.entries_skipped_purge_pending += applied.purge_pending;
                     report.entries_skipped_clock_refused += applied.clock_refused;
                     tick_reached.extend(stalls.take_reached_after(&pulled));
+                    // Every end of a contact, a refused dial among them, ahead of the
+                    // arms below (ADR-202).
+                    stalls.round_ended(peer, config.members.as_ref(), &pulled);
                     match pulled {
                         Ok(outcome) if outcome.horizon_deferred => {
                             // The peer answered, so it is up. Nothing else of a pull's
@@ -3033,6 +3036,13 @@ pub(crate) fn judge_catch_up_since(
         catch_up.replay_settle();
     }
     catch_up.refresh();
+    // A held pull's mark that could not be written is made again at each tick too, since no
+    // later ask may come.
+    if stalls.snapshot_pending(None)
+        && let Err(e) = catch_up.mark_again_if_unwritten(now)
+    {
+        warn!(error = %e, "could not write the catching-up marker for a snapshot");
+    }
     if !catch_up.is_set() {
         return crate::catchup::Decision::NotSet;
     }
@@ -3047,14 +3057,16 @@ pub(crate) fn judge_catch_up_since(
     let vectors = kimmy_storage::blocking(|| {
         Ok::<_, kimmy_storage::StorageError>((engine.witnessed_vector()?, engine.version_vector()?))
     });
+    // The pulls that can hold this member, and whether any of them is still moving.
+    let (moving, stalled) = stalls.held_pulls(snapshot_from.as_ref(), catch_up.wait(), now);
     match vectors {
         Ok((mine_witnessed, mine_servable)) => catch_up.evaluate(&crate::catchup::Tick {
             me: engine.node_id(),
             reached,
             mine_witnessed: &mine_witnessed,
             mine_servable: &mine_servable,
-            snapshot_pending: stalls.snapshot_pending(snapshot_from.as_ref()),
-            stalled: &[],
+            snapshot_pending: moving,
+            stalled: &stalled,
             live: live.as_ref(),
             expected_members,
             now,

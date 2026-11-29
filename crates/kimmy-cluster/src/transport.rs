@@ -36,6 +36,7 @@ use tracing::{debug, info, warn};
 
 use kimmy_core::oplog::OplogEntry;
 
+use crate::catchup::PageEnd;
 use crate::membership::Members;
 use crate::protocol::{
     MAX_BATCH, MAX_FRAME, Message, ProtocolError, Standing, nonce, proof_is_valid, prove,
@@ -945,7 +946,9 @@ pub async fn serve_with(
 
 /// A storage error as the protocol names it: this node's own stop is
 /// [`ProtocolError::Stopping`], which is neither the peer's failure nor the
-/// round's, and anything else is what `otherwise` makes of its text.
+/// round's; a failure of this node's own storage is [`ProtocolError::Local`]
+/// whatever the caller offers; and anything else is what `otherwise` makes of
+/// its text.
 pub(crate) fn from_storage(
     e: kimmy_storage::StorageError,
     otherwise: impl FnOnce(String) -> ProtocolError,
@@ -956,6 +959,7 @@ pub(crate) fn from_storage(
         }
         // Not a fault of the peer's frame or of this node's storage (U1): retried on the tick.
         e @ kimmy_storage::StorageError::ClockRefused(_) => ProtocolError::ClockStop(e.to_string()),
+        e if is_local_failure(&e) => ProtocolError::Local(e.to_string()),
         e => otherwise(e.to_string()),
     }
 }
@@ -2797,8 +2801,10 @@ pub(crate) fn replay_apply(
                 "entries of this member's own that its retention removed: they prove no loss"
             );
         }
+        // What this member's store did is this member's; anything else is what the peer
+        // sent.
         let outcome = kimmy_storage::blocking(|| engine.apply_batch(&missing))
-            .map_err(|e| ProtocolError::Local(e.to_string()))?;
+            .map_err(|e| from_storage(e, ProtocolError::Malformed))?;
         if outcome.stopped() {
             // Whatever stopped the batch, the page is not done: the replay asks for it again. The
             // stall names the cause (a clock stop applies once the entry is due).
@@ -3214,6 +3220,9 @@ async fn sync_round<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // Noted for the contact's end, which the loop records (`round_ended`): the peer is reached,
+    // its handshake done. The rest of the notes stand, since one contact can run several rounds.
+    stalls.round.reached = Some(their_node);
     // The scoped pulls an earlier round abandoned (a repair that did not advance, or ended): their stored rows go now (ADR-272, unit P).
     flush_forgotten_pulls(engine, stalls);
     // Both of the peer's vectors, on the one frame every round spends
@@ -3376,7 +3385,7 @@ where
     // never sent, such as a withheld `UniqueViolation` — on every round,
     // forever (ADR-054). Replicated DDL that applies is *not* among them:
     // `apply_ddl` appends the originating entry.
-    let mine = engine.witnessed_vector().map_err(|e| ProtocolError::Malformed(e.to_string()))?;
+    let mine = engine.witnessed_vector().map_err(|e| from_storage(e, ProtocolError::Malformed))?;
 
     // A repair planned against this peer (ADR-148) asks from below
     // this node's position — from the earlier of the divergent collection's
@@ -3946,11 +3955,28 @@ where
             if scope.is_none() {
                 stalls.whole_database_takes_over(their_node);
             }
-            if scope.is_none()
-                && let Some(catch_up) = &stalls.catch_up
-                && let Err(e) = catch_up.mark(crate::facts::CatchUpReason::Snapshot)
-            {
-                warn!(error = %e, "could not write the catching-up marker for a snapshot");
+            // Marked at the ask only as the pull begins; one already held marks when a
+            // page of it arrives (`pull_snapshot`), so that an operator's delete of the
+            // marker stands through attempts that bring nothing. A mark that could not
+            // be written at the begin is made again at a later ask. The begin makes the
+            // pull's record and is this round's movement.
+            if scope.is_none() {
+                let begins = stalls.whole_pull_would_begin(their_node);
+                if begins {
+                    stalls.hold_begins(their_node);
+                    stalls.hold_moved(their_node);
+                }
+                if let Some(catch_up) = &stalls.catch_up {
+                    let now = std::time::Instant::now();
+                    let marked = if begins {
+                        catch_up.pull_begins(now)
+                    } else {
+                        catch_up.mark_again_if_unwritten(now)
+                    };
+                    if let Err(e) = marked {
+                        warn!(error = %e, "could not write the catching-up marker for a snapshot");
+                    }
+                }
             }
             let pulled = pull_snapshot(
                 engine,
@@ -4019,7 +4045,7 @@ where
     // stamps all lay within a second (ADR-122). `theirs` is a round old
     // by now, so this is a floor — a peer that raced ahead during the
     // round shows up next round.
-    let after = engine.witnessed_vector().map_err(|e| ProtocolError::Malformed(e.to_string()))?;
+    let after = engine.witnessed_vector().map_err(|e| from_storage(e, ProtocolError::Malformed))?;
     // What ADR-157's ceiling counts: a pull that moved the position, which a
     // partial window can do without applying anything (ADR-194).
     //
@@ -4118,7 +4144,7 @@ fn behind_beyond_horizon(
     mine: &kimmy_core::VersionVector,
 ) -> Result<u64, ProtocolError> {
     let collected =
-        engine.oplog_collected().map_err(|e| ProtocolError::Malformed(e.to_string()))?;
+        engine.oplog_collected().map_err(|e| from_storage(e, ProtocolError::Malformed))?;
     Ok(kimmy_storage::lag_beyond_horizon_ms(theirs, mine, &collected))
 }
 
@@ -4287,6 +4313,46 @@ pub enum PeerPosition {
     Frozen,
 }
 
+/// What is kept of one whole-database pull for the catching-up marker's judgement
+/// (ADR-202): when anything last moved it, and what its peer's rounds have come to
+/// since. A held pull with no record is moving.
+#[derive(Debug)]
+struct PullHold {
+    /// A page landed, the join started again, a wait that moves it was met, it was
+    /// loaded at a start, or it began.
+    moved_at: std::time::Instant,
+    /// A round with its peer has ended without moving it since then.
+    counted: bool,
+    /// The cursor a page last waited at for this member's clock, and when the first
+    /// refusal at that cursor said the page would be due.
+    clock_wait: Option<(Option<kimmy_storage::SnapshotCursor>, std::time::Instant)>,
+    /// Set while the last round that reached the peer ended on a failure of this
+    /// member's own and did not move the pull.
+    own_fault: Option<OwnFault>,
+}
+
+#[derive(Debug)]
+struct OwnFault {
+    error: String,
+    /// When the judgement last warned of it.
+    warned: parking_lot::Mutex<Option<std::time::Instant>>,
+}
+
+/// What the contact under way has noted for [`PeerStalls::round_ended`], which
+/// takes it at every call: of all the rounds the contact ran.
+#[derive(Debug, Default)]
+struct RoundNotes {
+    /// The peer the handshake proved.
+    reached: Option<NodeId>,
+    /// The round moved that peer's whole-database pull.
+    moved: bool,
+    /// The round asked for a page of a whole-database pull.
+    asked: bool,
+}
+
+/// How often a fault of this member's own that holds a pull up is said again.
+const OWN_FAULT_WARN_EVERY: Duration = Duration::from_secs(600);
+
 /// Where each peer last stood behind this node, and for how many contacts
 /// it has stood there (ADR-145).
 ///
@@ -4328,8 +4394,11 @@ pub enum PeerPosition {
 pub struct PeerStalls {
     /// The time a held pull's record is stamped with, where a test holds it.
     #[cfg(test)]
-    #[allow(dead_code)]
     hold_clock: Option<std::time::Instant>,
+    /// A record for each whole-database pull begun or loaded in this run, by peer.
+    /// Read only for a pull held in `snapshots`; a pull that begins replaces it.
+    holds: HashMap<NodeId, PullHold>,
+    round: RoundNotes,
     by_peer: HashMap<NodeId, Stall>,
     /// The vectors rounds have read since the loop last took them: each
     /// peer's `theirs`, for the lag gauge (ADR-175's addendum).
@@ -5300,20 +5369,198 @@ impl PeerStalls {
 
     /// A contact with `dialled` has ended with `pulled`: the one point where what a round came
     /// to is recorded for the whole-database pulls held here (ADR-202).
-    #[allow(dead_code)]
+    ///
+    /// A round that did not move a pull counts against it where it failed, or asked for a
+    /// page of it. It is recorded for the peer the round reached and for every member listed
+    /// at the address dialled, since a refused dial proves no id. A round that ended on a
+    /// failure of this member's own counts against nobody, and where it reached the peer it
+    /// takes back what was counted against that peer's pull: the peer can deliver.
     pub(crate) fn round_ended(
         &mut self,
         dialled: SocketAddr,
         members: Option<&Members>,
         pulled: &Result<SyncOutcome, ProtocolError>,
     ) {
-        let _ = (dialled, members, pulled);
+        let round = std::mem::take(&mut self.round);
+        let own = match pulled {
+            Err(e @ (ProtocolError::Local(_) | ProtocolError::Stopping(_))) => Some(e),
+            _ => None,
+        };
+        if let Some(hold) = round.reached.and_then(|peer| self.holds.get_mut(&peer)) {
+            if own.is_some() && !round.moved {
+                hold.counted = false;
+            }
+            // A shutdown is no fault of the storage: only a local failure is kept to be said.
+            match own {
+                Some(e @ ProtocolError::Local(_)) if !round.moved => {
+                    let error = e.to_string();
+                    match &mut hold.own_fault {
+                        Some(fault) => fault.error = error,
+                        None => {
+                            hold.own_fault = Some(OwnFault { error, warned: Default::default() });
+                        }
+                    }
+                }
+                _ => hold.own_fault = None,
+            }
+        }
+        let nothing_to_count = match pulled {
+            Ok(_) => !round.asked,
+            Err(e) => own.is_some() || matches!(e, ProtocolError::SelfContact),
+        };
+        if nothing_to_count {
+            return;
+        }
+        let listed_there = members.into_iter().flat_map(Members::entries);
+        let against: BTreeSet<NodeId> = listed_there
+            .filter(|(at, _)| *at == dialled)
+            .map(|(_, node)| node)
+            .chain(round.reached)
+            .collect();
+        for peer in against {
+            if round.moved && round.reached == Some(peer) {
+                continue;
+            }
+            if let Some(hold) = self.holds.get_mut(&peer) {
+                hold.counted = true;
+            }
+        }
+    }
+
+    /// The held whole-database pulls as the catching-up marker is judged on them at `now`:
+    /// whether any is moving, and those that have stalled. Held is what
+    /// [`Self::snapshot_pending`] counts. **Stalled is both** that nothing has moved the pull
+    /// for `wait` and that a round has ended without moving it since it last moved. Says, at
+    /// once and every ten minutes, where a held pull's peer is answering and this member's own
+    /// storage is what fails.
+    pub(crate) fn held_pulls(
+        &self,
+        live: Option<&BTreeSet<NodeId>>,
+        wait: Duration,
+        now: std::time::Instant,
+    ) -> (bool, Vec<crate::catchup::StalledPull>) {
+        let mut moving = false;
+        let mut stalled = Vec::new();
+        for (peer, progress) in &self.snapshots {
+            if !Self::is_held(peer, progress, live) {
+                continue;
+            }
+            let Some(hold) = self.holds.get(peer) else {
+                moving = true;
+                continue;
+            };
+            if let Some(fault) = &hold.own_fault {
+                let mut warned = fault.warned.lock();
+                if warned.is_none_or(|at| now.saturating_duration_since(at) >= OWN_FAULT_WARN_EVERY)
+                {
+                    *warned = Some(now);
+                    warn!(
+                        %peer,
+                        pages = progress.pages(),
+                        error = %fault.error,
+                        "this member is catching up, and a round with this peer fails on this \
+                         member's own storage: the snapshot pull cannot go on until that is put \
+                         right, and such a round counts nothing against the peer"
+                    );
+                }
+            }
+            let idle = now.saturating_duration_since(hold.moved_at);
+            if hold.counted && idle > wait {
+                stalled.push(crate::catchup::StalledPull {
+                    peer: *peer,
+                    pages: progress.pages(),
+                    idle,
+                });
+            } else {
+                moving = true;
+            }
+        }
+        stalled.sort_by_key(|pull| pull.peer);
+        (moving, stalled)
+    }
+
+    /// A whole-database pull, incomplete, of a peer in `live`: with pages applied or none.
+    fn is_held(
+        peer: &NodeId,
+        progress: &SnapshotProgress,
+        live: Option<&BTreeSet<NodeId>>,
+    ) -> bool {
+        progress.scope().is_none()
+            && !progress.is_complete()
+            && live.is_none_or(|live| live.contains(peer))
+    }
+
+    /// Whether a whole-database pull from `peer` is about to begin: none is in memory for it,
+    /// whether or not it is listed.
+    fn whole_pull_would_begin(&self, peer: NodeId) -> bool {
+        !self
+            .snapshots
+            .get(&peer)
+            .is_some_and(|progress| progress.scope().is_none() && !progress.is_complete())
+    }
+
+    /// The time a held pull's record is stamped with.
+    fn hold_now(&self) -> std::time::Instant {
+        #[cfg(test)]
+        if let Some(now) = self.hold_clock {
+            return now;
+        }
+        std::time::Instant::now()
+    }
+
+    /// The record of a pull that begins, or is loaded at a start: moved now.
+    fn hold_begins(&mut self, peer: NodeId) {
+        let moved_at = self.hold_now();
+        self.holds
+            .insert(peer, PullHold { moved_at, counted: false, clock_wait: None, own_fault: None });
+    }
+
+    /// Something moved `peer`'s whole-database pull in this round.
+    fn hold_moved(&mut self, peer: NodeId) {
+        self.round.moved = true;
+        let now = self.hold_now();
+        if let Some(hold) = self.holds.get_mut(&peer) {
+            hold.moved_at = now;
+            hold.counted = false;
+            hold.own_fault = None;
+        }
+    }
+
+    /// The pages of `peer`'s pull moved its cursor: a page landed, or the join started again.
+    fn hold_cursor_moved(&mut self, peer: NodeId) {
+        if let Some(hold) = self.holds.get_mut(&peer) {
+            hold.clock_wait = None;
+        }
+        self.hold_moved(peer);
+    }
+
+    /// A page at `cursor` was refused for this member's clock, due in `due_in`: whether the
+    /// wait moves the pull. It does where the page comes due within `wait`, and for one cursor
+    /// only until the time its first refusal said: a sender whose clock runs ahead and keeps
+    /// writing would otherwise answer every ask with a page due soon and never due.
+    fn hold_waits_for_the_clock(
+        &mut self,
+        peer: NodeId,
+        cursor: Option<kimmy_storage::SnapshotCursor>,
+        due_in: Duration,
+        wait: Duration,
+    ) -> bool {
+        let now = self.hold_now();
+        let Some(hold) = self.holds.get_mut(&peer) else { return due_in <= wait };
+        match &hold.clock_wait {
+            Some((at, first_due)) if *at == cursor => due_in <= wait && now < *first_due,
+            _ => {
+                // A due time past what an `Instant` holds is never reached.
+                let first_due = now.checked_add(due_in).unwrap_or(now);
+                hold.clock_wait = Some((cursor, first_due));
+                due_in <= wait
+            }
+        }
     }
 
     /// The time a held pull's movement, its begin and a clock wait are stamped with, held at
     /// `now`, or the real one with `None`.
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) fn set_hold_clock_for_test(&mut self, now: Option<std::time::Instant>) {
         self.hold_clock = now;
     }
@@ -5332,21 +5579,17 @@ impl PeerStalls {
         if round.is_ok() { candidates } else { Vec::new() }
     }
 
-    /// Whether a whole-database snapshot pull from a current member is still
-    /// under way, which the catching-up marker waits out (ADR-202): the filter
-    /// `resume_snapshots` applies. One that is complete is not (applying the last
-    /// page sets it complete before steps that can still fail, and the entry stays
-    /// until the round ends), nor one that has applied no page; a repair's scoped
-    /// pull is the ordinary anti-entropy machinery on a member that is otherwise
-    /// current, and does not hold it; and a departed peer's cursor cannot hold
-    /// this member.
+    /// Whether a whole-database snapshot pull from a current member is held, which
+    /// the catching-up marker waits out while it moves (ADR-202,
+    /// [`Self::held_pulls`]): the filter `resume_snapshots` applies, but that a pull
+    /// with no page counts. Its first page may yet land, and a join that started
+    /// again is at no page while it is half applied. One that is complete is not
+    /// (applying the last page sets it complete before steps that can still fail, and
+    /// the entry stays until the round ends); a repair's scoped pull is the ordinary
+    /// anti-entropy machinery on a member that is otherwise current, and does not hold
+    /// it; and a departed peer's cursor cannot hold this member.
     pub fn snapshot_pending(&self, live: Option<&std::collections::BTreeSet<NodeId>>) -> bool {
-        self.snapshots.iter().any(|(peer, progress)| {
-            progress.scope().is_none()
-                && !progress.is_complete()
-                && progress.pages() > 0
-                && live.is_none_or(|live| live.contains(peer))
-        })
+        self.snapshots.iter().any(|(peer, progress)| Self::is_held(peer, progress, live))
     }
 
     /// The peers whose block did not decode since the last call.
@@ -5508,6 +5751,9 @@ impl PeerStalls {
                 cursor = ?progress.after().map(ToString::to_string),
                 "resuming a snapshot pull this node was part-way through"
             );
+            if progress.scope().is_none() {
+                self.hold_begins(peer);
+            }
             self.snapshots.insert(peer, progress);
         }
     }
@@ -6702,14 +6948,14 @@ where
     // rather than caching it across the tick's peer loop is not the cost
     // this module bounds (see the module docs on `Engine::all_collection_ids`).
     let mine_collections =
-        engine.all_collection_ids().map_err(|e| ProtocolError::Malformed(e.to_string()))?;
+        engine.all_collection_ids().map_err(|e| from_storage(e, ProtocolError::Malformed))?;
     // Read on the same rhythm and for the same reason: one row per dropped
     // collection, no document. Without it a collection this node destroyed
     // on purpose reads as one it is merely missing, and the repair the
     // finding plans pulls it back from whichever peer has not applied the
     // drop yet.
     let mine_dropped =
-        engine.collection_tombstones().map_err(|e| ProtocolError::Malformed(e.to_string()))?;
+        engine.collection_tombstones().map_err(|e| from_storage(e, ProtocolError::Malformed))?;
 
     // The cut digest's `T1` (B3 design 2.4), before the request goes out and
     // with nothing held across the exchange. Planned in full only for a peer
@@ -7023,6 +7269,9 @@ where
             });
         }
         write_frame(stream, &Message::AskSnapshot { after, collection: scope }).await?;
+        if scope.is_none() {
+            stalls.round.asked = true;
+        }
         let page = match read_frame(stream).await? {
             Message::Snapshot(page) => {
                 clock.heard_now();
@@ -7062,10 +7311,22 @@ where
                 "this peer sent no tombstone horizon: young rows are not admitted from it"
             );
         }
+        // A page of a whole-database pull is applied by a member that is marked and not
+        // serving through the stall latch: the first of two steps, the second once it is
+        // known what became of the page, with no await between them.
+        let catch_up = stalls.catch_up.clone().filter(|_| scope.is_none());
+        let arriving = catch_up.as_ref().map(|catch_up| {
+            let (arriving, marked) = catch_up.page_arrives(std::time::Instant::now());
+            if let Err(e) = marked {
+                warn!(error = %e, "could not write the catching-up marker for a snapshot page");
+            }
+            arriving
+        });
         // Applied, and the progress moved, before anything else is awaited:
         // this is the point a cancelled round resumes from.
         let progress = stalls.snapshot_progress(node, scope, policy);
         let before = progress.pages();
+        let asked_at = progress.after().cloned();
         #[cfg(test)]
         test_hooks::run_before_a_page_is_applied();
         let applying = std::time::Instant::now();
@@ -7088,6 +7349,40 @@ where
         if advanced {
             stalls.snapshot_advanced(node);
             pages += 1;
+        }
+        if scope.is_none() {
+            // What became of the page, asked in this order: did it land or move the pull
+            // (an error after the commit included); did it fail on this member's own
+            // storage; else nothing. Settled ahead of the `?` below.
+            let mut end = PageEnd::LandedNothing;
+            match &applied {
+                _ if advanced => {
+                    stalls.hold_cursor_moved(node);
+                    end = PageEnd::MovedThePull;
+                }
+                Ok(applied) if applied.restarts > 0 => {
+                    stalls.hold_cursor_moved(node);
+                    end = PageEnd::MovedThePull;
+                }
+                Ok(applied) => {
+                    if let Some(stop) = &applied.clock_refused {
+                        let wait = catch_up.as_ref().map_or(Duration::ZERO, |c| c.wait());
+                        let due_in = Duration::from_millis(stop.due_in_ms);
+                        if stalls.hold_waits_for_the_clock(node, asked_at, due_in, wait) {
+                            stalls.hold_moved(node);
+                            end = PageEnd::MovedThePull;
+                        }
+                    } else if applied.purge_pending.is_some() {
+                        stalls.hold_moved(node);
+                        end = PageEnd::MovedThePull;
+                    }
+                }
+                Err(e) if is_local_failure(e) => end = PageEnd::FailedHere,
+                Err(_) => {}
+            }
+            if let Some(mut arriving) = arriving {
+                arriving.end(end);
+            }
         }
         let applied = applied.map_err(|e| from_storage(e, ProtocolError::Malformed))?;
         // The last page found a stage the sender buried after the first page read it, by an event that page's grant does not cover: it

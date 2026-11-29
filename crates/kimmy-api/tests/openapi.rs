@@ -2777,6 +2777,33 @@ async fn readyz_for_a_stalled_pull_matches_the_document() {
     let body = ready.json();
     assert_eq!(body["unknown_because"], "stalled_snapshot", "{body}");
     validate_response("GET", "/readyz", 200, &body);
+    // The schema allows a member it does not name, so that the field is documented is
+    // asked of the document itself.
+    let field = &spec()["paths"]["/readyz"]["get"]["responses"]["200"]["content"]["application/json"]
+        ["schema"]["properties"]["stalled_pulls"];
+    let items = &field["items"];
+    let mut required: Vec<&str> =
+        items["required"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    required.sort_unstable();
+    assert_eq!(
+        (
+            field["type"].as_str(),
+            required,
+            items["properties"]["peer"]["type"].as_str(),
+            items["properties"]["peer"]["format"].as_str(),
+            items["properties"]["pages"]["type"].as_str(),
+            items["properties"]["idle_seconds"]["type"].as_str(),
+        ),
+        (
+            Some("array"),
+            vec!["idle_seconds", "pages", "peer"],
+            Some("string"),
+            Some("uuid"),
+            Some("integer"),
+            Some("integer"),
+        ),
+        "{field}"
+    );
 }
 
 /// Drive `catch_up` into `unknown (owed)` with virtual instants (ADR-212): B

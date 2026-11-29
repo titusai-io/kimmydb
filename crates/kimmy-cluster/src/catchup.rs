@@ -40,6 +40,13 @@
 //! serves as `unknown` (the owed latch) rather than clearing, until nobody owes.
 //! The replay itself is not settled before a sync round of this member's own has
 //! succeeded in the run: until one has, the guard has nothing to judge from.
+//!
+//! **Nor for ever behind a pull that cannot move.** A whole-database snapshot
+//! pull from a listed member holds the clear. One that nothing has moved for the
+//! wait, and that a round has since ended without moving, is stalled: where no
+//! other held pull is moving and a rule would hold, the member serves as
+//! `unknown` (the stall latch), marked and with owner work off, until a pull
+//! moves again or none is stalled.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -235,6 +242,45 @@ pub struct Reached {
 #[derive(Clone, Copy, Debug)]
 pub struct MarksSeen(u64);
 
+/// What became of a page that arrived (see [`CatchUp::page_arrives`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PageEnd {
+    /// Nothing landed and nothing moved, and the reason is not this member's own:
+    /// a page not due for longer than the wait, or a fault of the sender's.
+    LandedNothing,
+    /// A page landed, or the pull was moved otherwise.
+    MovedThePull,
+    /// The apply failed on this member's own storage: the member stays gated.
+    FailedHere,
+}
+
+/// A page between its arrival and the end of its apply.
+#[must_use]
+pub(crate) struct ArrivingPage {
+    catch_up: Arc<CatchUp>,
+    now: Instant,
+    /// The member served before the first step.
+    was_open: bool,
+    /// The first step closed the stall latch.
+    closed_latch: bool,
+    /// The marks that were evidence, as of the first step.
+    marks: u64,
+    end: PageEnd,
+}
+
+impl ArrivingPage {
+    /// What became of the page. Until told, nothing landed.
+    pub(crate) fn end(&mut self, end: PageEnd) {
+        self.end = end;
+    }
+}
+
+impl Drop for ArrivingPage {
+    fn drop(&mut self) {
+        self.catch_up.page_ended(self);
+    }
+}
+
 /// What one tick gives the marker to judge.
 pub struct Tick<'a> {
     pub me: NodeId,
@@ -242,9 +288,11 @@ pub struct Tick<'a> {
     /// This member's own vectors, read after the contacts.
     pub mine_witnessed: &'a VersionVector,
     pub mine_servable: &'a VersionVector,
-    /// A whole-database snapshot pull from a current member is still under way.
+    /// A whole-database snapshot pull from a current member is held and still
+    /// moving: no rule is applied while one is.
     pub snapshot_pending: bool,
-    /// The held whole-database pulls that have stalled.
+    /// The held whole-database pulls that have stalled. With none moving, a rule
+    /// that holds opens the stall latch instead of clearing.
     pub stalled: &'a [StalledPull],
     /// The members SWIM lists live, or `None` with no membership.
     pub live: Option<&'a BTreeSet<NodeId>>,
@@ -315,6 +363,12 @@ pub struct CatchUp {
     /// The owed latch (ADR-212): the marker's clear rule held while members still
     /// owed the replay past their hold, so the member serves as `unknown`.
     owed_open: AtomicBool,
+    /// The stall latch: a clear rule held while a held pull was stalled and none
+    /// was moving, so the member serves as `unknown`.
+    stall_open: AtomicBool,
+    /// The stalled pulls as of the last tick judged while the stall latch was
+    /// open. Apart from the state guard, which is held over file writes.
+    latched_stalled: Mutex<Vec<StalledPull>>,
     /// A `snapshot` mark has gated the member since the marker was set: a
     /// snapshot that resumes does not gate it again.
     snapshot_marked: AtomicBool,
@@ -498,8 +552,11 @@ struct State {
     warned: Option<Instant>,
     /// Marks that were evidence, this run.
     marks: u64,
-    /// A marker write made by a mark failed, and none has succeeded since: the file, if
-    /// there is one, may not last, so the next mark writes it again.
+    /// When the stall latch was last warned of.
+    stall_warned: Option<Instant>,
+    /// A marker write made by a mark failed, and since then none has succeeded and no
+    /// marker has been cleared: the file, if there is one, may not last, so the next
+    /// mark writes it again.
     write_failed: bool,
 }
 
@@ -537,12 +594,15 @@ impl CatchUp {
                 reached: BTreeMap::new(),
                 warned: None,
                 marks: 0,
+                stall_warned: None,
                 write_failed: false,
             }),
             created_this_run: AtomicBool::new(false),
             guard_hold: AtomicBool::new(false),
             guard_waits: Mutex::new(None),
             owed_open: AtomicBool::new(false),
+            stall_open: AtomicBool::new(false),
+            latched_stalled: Mutex::new(Vec::new()),
             snapshot_marked: AtomicBool::new(false),
         });
         if let Some(marker) = marker {
@@ -602,10 +662,18 @@ impl CatchUp {
         self.is_set().then(|| CatchUpReason::from_code(self.reason.load(Relaxed))).flatten()
     }
 
-    /// Set with no counting peer reached for the bound: the gate is open, the
-    /// state reads `unknown`, and owner work is still off.
+    /// Set with a latch open, or with no counting peer reached for the bound: the
+    /// gate is open, the state reads `unknown`, and owner work is still off.
     pub fn unknown(&self, now: Instant) -> bool {
-        self.is_set() && (self.owed_open.load(Relaxed) || self.no_counting_peer(now))
+        self.is_set()
+            && (self.owed_open.load(Relaxed)
+                || self.stall_open.load(Relaxed)
+                || self.no_counting_peer(now))
+    }
+
+    /// `cluster.catch_up_wait_secs`.
+    pub(crate) fn wait(&self) -> Duration {
+        self.wait
     }
 
     /// The first sync tick begins at `now`: the wait counts from here, and not
@@ -719,13 +787,15 @@ impl CatchUp {
     }
 
     /// Why the member serves as `unknown` at `now`, when it does.
-    /// When both causes hold it is the owed replay: that is the one that governs
-    /// what happens next (a peer that is ahead does not gate it again).
+    /// When more than one cause holds it is the owed replay, then the stalled
+    /// pull: under either latch a peer that is ahead does not gate it again.
     pub fn unknown_because(&self, now: Instant) -> Option<UnknownCause> {
         if !self.is_set() {
             None
         } else if self.owed_open.load(Relaxed) {
             Some(UnknownCause::OwedReplay)
+        } else if self.stall_open.load(Relaxed) {
+            Some(UnknownCause::StalledSnapshot)
         } else if self.no_counting_peer(now) {
             Some(UnknownCause::NoCountingPeer)
         } else {
@@ -736,7 +806,10 @@ impl CatchUp {
     /// The stalled pulls the `unknown (stalled_snapshot)` state stands on, as of the last
     /// judgement.
     pub fn stalled_pulls(&self) -> Vec<StalledPull> {
-        Vec::new()
+        if !self.stall_open.load(Relaxed) {
+            return Vec::new();
+        }
+        self.latched_stalled.lock().clone()
     }
 
     /// The members that owe the replay of this member's own origin, sorted:
@@ -802,7 +875,16 @@ impl CatchUp {
     /// also writes the marker back if its file is gone, or if the last write of it
     /// failed. Anything else does nothing.
     pub fn mark_at(&self, reason: CatchUpReason, now: Instant) -> std::io::Result<()> {
-        self.mark_with(reason, None, now)
+        self.mark_with(reason, None, false, now)
+    }
+
+    /// The `snapshot` mark made again where a mark's write failed with no marker
+    /// held. A whole-database pull marks at its ask only as it begins, so without
+    /// this one failed write would leave a member that holds such a pull unmarked
+    /// until a page of it arrived. Nothing otherwise: a clear forgets the failed
+    /// write, the operator's among them, so this never undoes one.
+    pub(crate) fn mark_again_if_unwritten(&self, now: Instant) -> std::io::Result<()> {
+        self.mark_with(CatchUpReason::Snapshot, None, true, now)
     }
 
     /// The replay against `peer` proved entries of this member's own origin
@@ -821,18 +903,22 @@ impl CatchUp {
         lost_max: kimmy_core::Hlc,
         now: Instant,
     ) -> std::io::Result<()> {
-        self.mark_with(reason, Some((peer, lost_max)), now)
+        self.mark_with(reason, Some((peer, lost_max)), false, now)
     }
 
     fn mark_with(
         &self,
         reason: CatchUpReason,
         proof: Option<(NodeId, kimmy_core::Hlc)>,
+        only_if_unwritten: bool,
         now: Instant,
     ) -> std::io::Result<()> {
         // One hold from the look at what is held to the end: a clear, or another mark,
         // comes wholly before this one or wholly after it.
         let mut state = self.state.lock();
+        if only_if_unwritten && !(state.marker.is_none() && state.write_failed) {
+            return Ok(());
+        }
         let held = state.marker.clone();
         let had_marker = held.is_some();
         let stronger = held.as_ref().is_none_or(|held| reason.strength() > held.reason.strength());
@@ -859,6 +945,7 @@ impl CatchUp {
                 // The same marker, gated again: the latch drops and the wait restarts,
                 // ahead of the write, so that a write that fails leaves the member gated.
                 self.owed_open.store(false, Relaxed);
+                self.stall_open.store(false, Relaxed);
                 self.counting_ms.store(self.ms(now), Relaxed);
                 let written = self.keep_on_disk(&mut state, &held);
                 if written.is_ok() {
@@ -892,6 +979,7 @@ impl CatchUp {
                 if had_marker {
                     self.owed_open.store(false, Relaxed);
                 }
+                self.stall_open.store(false, Relaxed);
                 #[cfg(test)]
                 hooks::at(hooks::Point::BeforeInstall);
                 self.install(&mut state, marker, now);
@@ -904,6 +992,66 @@ impl CatchUp {
                 self.changes.send_modify(|n| *n += 1);
                 Ok(())
             }
+        }
+    }
+
+    /// A whole-database pull begins: the `snapshot` mark, and since a moving pull
+    /// exists from this moment, the stall latch closed at its ask.
+    pub(crate) fn pull_begins(&self, now: Instant) -> std::io::Result<()> {
+        let marked = self.mark_at(CatchUpReason::Snapshot, now);
+        let state = self.state.lock();
+        let closed = self.stall_open.swap(false, Relaxed);
+        drop(state);
+        if closed && self.gated(now) {
+            self.changes.send_modify(|n| *n += 1);
+        }
+        marked
+    }
+
+    /// A page of a whole-database pull has arrived and is about to be applied: the
+    /// `snapshot` mark, and the gate closed against the stall latch, with nothing
+    /// said of the latch yet. What it gives back takes the second step when it is
+    /// dropped, with what [`ArrivingPage::end`] was told, so that no way out of
+    /// the apply leaves the step out. The caller applies the page with no await
+    /// between the two.
+    pub(crate) fn page_arrives(
+        self: &Arc<Self>,
+        now: Instant,
+    ) -> (ArrivingPage, std::io::Result<()>) {
+        let was_open = !self.gated(now);
+        let marked = self.mark_at(CatchUpReason::Snapshot, now);
+        let state = self.state.lock();
+        let closed_latch = self.stall_open.swap(false, Relaxed);
+        let marks = state.marks;
+        drop(state);
+        let arriving = ArrivingPage {
+            catch_up: Arc::clone(self),
+            now,
+            was_open,
+            closed_latch,
+            marks,
+            end: PageEnd::LandedNothing,
+        };
+        (arriving, marked)
+    }
+
+    /// The second step of [`Self::page_arrives`].
+    fn page_ended(&self, arrived: &ArrivingPage) {
+        let state = self.state.lock();
+        // Put back only for a page that landed nothing for a reason not this
+        // member's own, and only where no mark that was evidence came between.
+        if arrived.end == PageEnd::LandedNothing
+            && arrived.closed_latch
+            && state.marks == arrived.marks
+            && state.marker.is_some()
+        {
+            self.stall_open.store(true, Relaxed);
+        }
+        drop(state);
+        // Said by the two ends: a member that served before the page and does not
+        // after it wakes what waits on the gate, whatever closed it.
+        if arrived.was_open && self.gated(arrived.now) {
+            self.changes.send_modify(|n| *n += 1);
         }
     }
 
@@ -1023,8 +1171,11 @@ impl CatchUp {
         if state.marker.take().is_none() {
             return;
         }
+        // Nothing is owed a write once a marker is cleared.
+        state.write_failed = false;
         state.reached.clear();
         state.warned = None;
+        state.stall_warned = None;
         #[cfg(test)]
         hooks::at(hooks::Point::BeforeRemoval);
         if remove_file {
@@ -1047,6 +1198,7 @@ impl CatchUp {
         // By any rule, the operator's included: a later mark must not inherit an
         // open latch, nor a snapshot already counted.
         self.owed_open.store(false, Relaxed);
+        self.stall_open.store(false, Relaxed);
         self.snapshot_marked.store(false, Relaxed);
         drop(state);
         info!(how, "the catching-up marker was cleared");
@@ -1677,6 +1829,18 @@ impl CatchUp {
             let mut replay = self.replay.lock();
             replay.latched_owed = replay.owing.keys().copied().collect();
         }
+        // The stall latch is open only while no held pull is moving and one is
+        // stalled. Dropped here, ahead of every way out below.
+        if self.stall_open.load(Relaxed) && (tick.snapshot_pending || tick.stalled.is_empty()) {
+            let was_open = self.unknown(tick.now);
+            self.stall_open.store(false, Relaxed);
+            if was_open && !self.unknown(tick.now) {
+                self.changes.send_modify(|n| *n += 1);
+            }
+        }
+        if self.stall_open.load(Relaxed) {
+            *self.latched_stalled.lock() = tick.stalled.to_vec();
+        }
         // Reaching one this tick restarts the wait, and wakes what waits on the
         // gate only if that closes it: under the latch it stays open.
         if tick.reached.iter().any(counts) {
@@ -1720,8 +1884,8 @@ impl CatchUp {
         }
 
         // Dominance: a contact this tick, and this member's witnessed vector
-        // covers what every counting peer in the window serves, and no
-        // whole-database snapshot is under way.
+        // covers what every counting peer in the window serves, and no held
+        // whole-database pull is moving.
         let counting: Vec<&&Reached> = window.iter().filter(|peer| counts(peer)).collect();
         let dominance = tick.reached.iter().any(counts)
             && !tick.snapshot_pending
@@ -1744,10 +1908,52 @@ impl CatchUp {
         // latch stands on it. The next tick judges what it reads itself.
         let rule = rule.filter(|_| state.marks == tick.since.0);
         if let Some((how, name)) = rule {
-            if !owed {
+            let stalled = !tick.stalled.is_empty();
+            if !owed && !stalled {
                 self.clear_under(state, true, how);
                 return Decision::Cleared(name);
             }
+            // A rule holds but for pulls that have stalled: serve as `unknown`,
+            // marked and with owner work still off. Said below, as it opens.
+            if stalled {
+                *self.latched_stalled.lock() = tick.stalled.to_vec();
+                if !self.stall_open.swap(true, Relaxed) {
+                    state.stall_warned = None;
+                }
+            }
+        }
+        // Serving through the stall latch: said as it opens, and every ten minutes.
+        if self.stall_open.load(Relaxed)
+            && state
+                .stall_warned
+                .is_none_or(|at| tick.now.saturating_duration_since(at) >= WARN_EVERY)
+        {
+            state.stall_warned = Some(tick.now);
+            let pulls: Vec<String> = self
+                .latched_stalled
+                .lock()
+                .iter()
+                .map(|pull| {
+                    format!(
+                        "{} ({} pages applied, not moved for {} s)",
+                        pull.peer,
+                        pull.pages,
+                        pull.idle.as_secs()
+                    )
+                })
+                .collect();
+            warn!(
+                reason = marker.reason.label(),
+                stalled = ?pulls,
+                "this member is catching up and serves as unknown: a whole-database snapshot \
+                 pull from a member the cluster lists has stalled; it serves reads that may lack \
+                 what the pull has not brought, and expires, embeds and delivers nothing. \
+                 Restore the pull from that member; deleting the catching-up marker turns owner \
+                 work back on while this member knows that a listed member is ahead of it, and a \
+                 page of the pull that then arrives marks it again"
+            );
+        }
+        if rule.is_some() && owed {
             // A rule holds, and every member that owes is past its hold: serve as
             // `unknown`, owner work still off, until each has answered or left.
             // The list first, so a reader that sees the latch sees who owes.
@@ -1782,7 +1988,8 @@ impl CatchUp {
         }
 
         // Past the bound, or owed, still set: say so, and why.
-        if self.unknown(tick.now)
+        if (self.owed_open.load(Relaxed) || !self.stall_open.load(Relaxed))
+            && self.unknown(tick.now)
             && state.warned.is_none_or(|at| tick.now.saturating_duration_since(at) >= WARN_EVERY)
         {
             state.warned = Some(tick.now);
