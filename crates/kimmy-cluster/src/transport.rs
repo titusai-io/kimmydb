@@ -4666,6 +4666,25 @@ struct PullHold {
     /// Set while the last round that reached the peer ended on a failure of this
     /// member's own and did not move the pull.
     own_fault: Option<OwnFault>,
+    /// When a round with its peer last ended, however it ended: whose turn the next tick's
+    /// pull contact is ([`PeerStalls::pull_turns`]).
+    round_at: Option<std::time::Instant>,
+    /// The address the last round that reached its peer was dialled at.
+    dialled: Option<SocketAddr>,
+    /// When its turn last came and its peer could be given no contact.
+    missed_turn_at: Option<std::time::Instant>,
+}
+
+/// An incomplete whole-database pull as a tick's choice of its pull contact walks them
+/// ([`PeerStalls::pull_turns`], in the order of their turns).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PullTurn {
+    pub node: NodeId,
+    /// The address the last round that reached the peer was dialled at, if any has since
+    /// this run began.
+    pub dialled: Option<SocketAddr>,
+    /// Whether the catching-up marker's judge would hold this member for it.
+    pub held: bool,
 }
 
 #[derive(Debug)]
@@ -4732,6 +4751,9 @@ pub struct PeerStalls {
     /// The time a held pull's record is stamped with, where a test holds it.
     #[cfg(test)]
     hold_clock: Option<std::time::Instant>,
+    /// The member whose loop this is, for the test's record of that loop.
+    #[cfg(test)]
+    member: Option<NodeId>,
     /// A record for each whole-database pull begun or loaded in this run, by peer.
     /// Read only for a pull held in `snapshots`; a pull that begins replaces it.
     holds: HashMap<NodeId, PullHold>,
@@ -5725,6 +5747,24 @@ impl PeerStalls {
         pulled: &Result<SyncOutcome, ProtocolError>,
     ) {
         let round = std::mem::take(&mut self.round);
+        let listed_there: BTreeSet<NodeId> = members
+            .into_iter()
+            .flat_map(Members::entries)
+            .filter(|(at, _)| *at == dialled)
+            .map(|(_, node)| node)
+            .collect();
+        // The turn counts every round, however it ended, ahead of every way out below: the
+        // pull of the peer it reached, of every member listed at the address dialled, and of
+        // any whose last round reached it there.
+        let ended_at = self.hold_now();
+        for (peer, hold) in &mut self.holds {
+            if round.reached == Some(*peer) {
+                hold.dialled = Some(dialled);
+            }
+            if listed_there.contains(peer) || hold.dialled == Some(dialled) {
+                hold.round_at = Some(ended_at);
+            }
+        }
         let own = match pulled {
             Err(e @ (ProtocolError::Local(_) | ProtocolError::Stopping(_))) => Some(e),
             _ => None,
@@ -5754,12 +5794,7 @@ impl PeerStalls {
         if nothing_to_count {
             return;
         }
-        let listed_there = members.into_iter().flat_map(Members::entries);
-        let against: BTreeSet<NodeId> = listed_there
-            .filter(|(at, _)| *at == dialled)
-            .map(|(_, node)| node)
-            .chain(round.reached)
-            .collect();
+        let against: BTreeSet<NodeId> = listed_there.into_iter().chain(round.reached).collect();
         for peer in against {
             if round.moved && round.reached == Some(peer) {
                 continue;
@@ -5768,6 +5803,79 @@ impl PeerStalls {
                 hold.counted = true;
             }
         }
+    }
+
+    /// A pull of `peer` as a row of the turn's holds one: of the whole database, begun now by the
+    /// hold's clock, or with `scope` a repair's pull of one collection. No page.
+    #[cfg(test)]
+    pub(crate) fn hold_a_pull_for_test(
+        &mut self,
+        peer: NodeId,
+        scope: Option<CollectionId>,
+    ) -> &mut SnapshotProgress {
+        if scope.is_none() {
+            self.hold_begins(peer);
+        }
+        self.snapshot_progress(peer, scope, kimmy_storage::SnapshotPolicy::All)
+    }
+
+    /// What the contact under way noted: the peer its handshake proved, and whether it asked
+    /// for a page of a whole pull.
+    #[cfg(test)]
+    pub(crate) fn note_a_round_for_test(&mut self, reached: Option<NodeId>, asked: bool) {
+        self.round.reached = reached;
+        self.round.asked = asked;
+    }
+
+    /// When a round with `peer` last ended, and when its turn was last missed.
+    #[cfg(test)]
+    pub(crate) fn turn_record_for_test(
+        &self,
+        peer: NodeId,
+    ) -> (Option<std::time::Instant>, Option<std::time::Instant>) {
+        self.holds.get(&peer).map_or((None, None), |h| (h.round_at, h.missed_turn_at))
+    }
+
+    /// Every incomplete whole-database pull, in the order of their turns at a tick's pull
+    /// contact: those with no round since they were begun or loaded first, then the one
+    /// whose last round is oldest, then by node id. `held_by` is the set the catching-up
+    /// marker's judge holds this member for ([`Self::is_held`]). One it does not hold is
+    /// listed all the same: its turn is walked, and recorded as missed.
+    pub(crate) fn pull_turns(&self, held_by: Option<&BTreeSet<NodeId>>) -> Vec<PullTurn> {
+        let mut turns: Vec<(Option<std::time::Instant>, PullTurn)> = self
+            .snapshots
+            .iter()
+            .filter(|(_, progress)| progress.scope().is_none() && !progress.is_complete())
+            .map(|(node, progress)| {
+                let hold = self.holds.get(node);
+                let turn = PullTurn {
+                    node: *node,
+                    dialled: hold.and_then(|hold| hold.dialled),
+                    held: Self::is_held(node, progress, held_by),
+                };
+                (hold.and_then(|hold| hold.round_at), turn)
+            })
+            .collect();
+        turns.sort_by_key(|(round_at, turn)| (*round_at, turn.node));
+        turns.into_iter().map(|(_, turn)| turn).collect()
+    }
+
+    /// The turn of `peer`'s pull came and its peer could be given no contact. The turn is
+    /// not spent: it keeps its place, and has the next one it can take.
+    pub(crate) fn turn_missed(&mut self, peer: NodeId) {
+        let now = self.hold_now();
+        if let Some(hold) = self.holds.get_mut(&peer) {
+            hold.missed_turn_at = Some(now);
+            #[cfg(test)]
+            if let Some(member) = self.member {
+                crate::loop_seam::note(member, crate::loop_seam::Seen::TurnMissed { node: peer });
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watched_as(&mut self, member: NodeId) {
+        self.member = Some(member);
     }
 
     /// The held whole-database pulls as the catching-up marker is judged on them at `now`:
@@ -5854,8 +5962,16 @@ impl PeerStalls {
     /// The record of a pull that begins, or is loaded at a start: moved now.
     fn hold_begins(&mut self, peer: NodeId) {
         let moved_at = self.hold_now();
-        self.holds
-            .insert(peer, PullHold { moved_at, counted: false, clock_wait: None, own_fault: None });
+        let hold = PullHold {
+            moved_at,
+            counted: false,
+            clock_wait: None,
+            own_fault: None,
+            round_at: None,
+            dialled: None,
+            missed_turn_at: None,
+        };
+        self.holds.insert(peer, hold);
     }
 
     /// Something moved `peer`'s whole-database pull in this round.

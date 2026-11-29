@@ -15,8 +15,8 @@ use crate::membership::Members;
 use crate::protocol::ProtocolError;
 use crate::repair_ledger::Judged;
 use crate::transport::{
-    Dialled, DivergenceProbe, PeerStalls, Repair, dial_for_round, dial_unlisted, sync_once_dialled,
-    sync_once_with,
+    Dialled, DivergenceProbe, PeerStalls, PullTurn, Repair, dial_for_round, dial_unlisted,
+    sync_once_dialled, sync_once_with,
 };
 
 /// How often to run a round against every known peer.
@@ -842,6 +842,8 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
     // peer's vector exists.
     let mut stalls = PeerStalls::new();
     stalls.set_catch_up(config.catch_up.clone());
+    #[cfg(test)]
+    stalls.watched_as(engine.node_id());
     // What the loop guard of the document repair judges time by: the time since here.
     let loop_started = Instant::now();
     digest_state.repair_planned = config.divergence_repair;
@@ -1274,13 +1276,34 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                     engine.node_id(),
                     crate::loop_seam::Seen::Tick { carried: carried.clone() },
                 );
-                let mut chosen: Vec<SocketAddr> = carried.iter().copied().collect();
-                chosen.extend(health.select_excluding(
+                // And, where this member holds a whole-database pull, one contact for the
+                // pull whose turn it is, asked last. "Held" is the judge's own test with
+                // the judge's own set: the member list, or without one the peers reached
+                // within the wait.
+                let held_by = match &config.members {
+                    Some(members) => Some(members.node_ids()),
+                    None => config
+                        .catch_up
+                        .as_ref()
+                        .map(|catch_up| catch_up.reached_within(Instant::now())),
+                };
+                let listed_at =
+                    config.members.as_ref().map(Members::entries).unwrap_or_default();
+                let contacts = choose_contacts(
                     &peers,
                     &carried,
+                    &stalls.pull_turns(held_by.as_ref()),
+                    &listed_at,
+                    &mut health,
                     Instant::now(),
-                    carried.len(),
-                ));
+                );
+                for node in &contacts.missed {
+                    stalls.turn_missed(*node);
+                }
+                let mut pull_contact = contacts.pull;
+                #[cfg(test)]
+                let pull_added = contacts.added;
+                let chosen = contacts.queue;
                 // Chosen once: `select`/`select_excluding` advances its own
                 // rotation, so asking it again mid-tick would move on to
                 // other peers rather than hand back the ones this tick is
@@ -1291,7 +1314,9 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                 // whole budget.
                 // Every peer this tick has contacted or queued, so a peer added when a
                 // snapshot is set aside is one that was not already going to be asked.
-                let mut tried: BTreeSet<SocketAddr> = chosen.iter().copied().collect();
+                // The held pull's peer among them: it is going to be asked.
+                let mut tried: BTreeSet<SocketAddr> =
+                    chosen.iter().copied().chain(pull_contact).collect();
                 // Every chosen peer is dialled now, together, and its round runs
                 // when its turn comes. The dials were one after the other with the
                 // rounds, so each peer that did not answer cost its whole dial
@@ -1353,9 +1378,21 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                             Some(contact) => {
                                 carry_deferred.insert(contact.peer);
                                 carry_deferred.extend(set_aside.drain(..).map(|c| c.peer));
-                                break;
+                                // On to the held pull's contact, which nothing else of
+                                // this tick stands in for.
+                                continue;
                             }
-                            None => break,
+                            // Last, the held pull's contact: dialled now, with no
+                            // question of the time left.
+                            None => match pull_contact.take() {
+                                Some(peer) => Contact {
+                                    pull: true,
+                                    #[cfg(test)]
+                                    added: pull_added,
+                                    ..Contact::new(peer)
+                                },
+                                None => break,
+                            },
                         },
                     };
                     let peer = contact.peer;
@@ -1363,8 +1400,11 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                     // else can serve this member first: another contact waits in the
                     // tick, or a live peer that is not backing off can be added. With
                     // nobody, the snapshot is taken at once, as in a cluster of two.
-                    let can_defer = !draining.is_empty()
-                        || !health.extras(&peers, &tried, Instant::now(), 1).is_empty();
+                    // Never for the held pull's contact: set aside, its refusal would
+                    // count nothing against the pull and take a slot of the next tick.
+                    let can_defer = !contact.pull
+                        && (!draining.is_empty()
+                            || !health.extras(&peers, &tried, Instant::now(), 1).is_empty());
                     stalls.allow_horizon_deferral(can_defer);
                     // Sequential rather than concurrent: a round is cheap when
                     // converged, and syncing with every peer at once would make
@@ -1480,8 +1520,11 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                         engine.node_id(),
                         crate::loop_seam::Seen::Round(crate::loop_seam::Round {
                             peer,
-                            // No contact of a tick is a held pull's own.
-                            of: crate::loop_seam::Of::Ordinary,
+                            of: match (contact.pull, contact.added) {
+                                (false, _) => crate::loop_seam::Of::Ordinary,
+                                (true, false) => crate::loop_seam::Of::PullPicked,
+                                (true, true) => crate::loop_seam::Of::PullAdded,
+                            },
                             began: started,
                             at: Instant::now(),
                             ended: match &pulled {
@@ -1534,6 +1577,14 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                             let fits = outcome.truncated && contact.fits_before(deadline);
                             let ended = match after_pull(outcome.truncated, fits, contact.pulls) {
                                 AfterPull::Again => {
+                                    // The held pull's contact is taken with nothing else
+                                    // left, and adds nothing: queued again it is alone, so
+                                    // no other contact counts it as one to ask first.
+                                    debug_assert!(
+                                        !contact.pull
+                                            || (draining.is_empty() && set_aside.is_empty()),
+                                        "the held pull's contact is not alone"
+                                    );
                                     draining.push_back(contact);
                                     continue;
                                 }
@@ -1551,7 +1602,9 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                             // for the ordinary next tick, the unbounded share
                             // of every tick ADR-157 exists to prevent,
                             // reached through `Ceiling` rather than `Budget`.
-                            if ended == ContactEnd::Budget && outcome.advanced {
+                            // The held pull's contact is never carried: it has its turn,
+                            // and otherwise the rotation has it as any peer.
+                            if ended == ContactEnd::Budget && outcome.advanced && !contact.pull {
                                 resume_next_tick.insert(peer);
                             }
                             // A completed round, which is what re-measures the
@@ -2004,6 +2057,99 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
     }
 }
 
+/// What a sync tick contacts.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TickContacts {
+    /// In the order they are first asked: the carried peers, then the rotation's picks.
+    pub queue: Vec<SocketAddr>,
+    /// The tick's one contact of a held whole-database pull's peer, asked after everything
+    /// else. It is never also in `queue`.
+    pub pull: Option<SocketAddr>,
+    /// Whether that contact is one the rotation did not pick: one more than the fanout gave.
+    pub added: bool,
+    /// The pulls whose turn came and whose peer could be given no contact.
+    pub missed: Vec<NodeId>,
+}
+
+/// Choose a tick's contacts: the carried peers and the rotation's picks, and, apart from
+/// them, **the contact of one held whole-database pull.**
+///
+/// A whole pull's round does not come back truncated, so its peer is never carried, and
+/// carried peers take the fanout's slots first: with `cluster.fanout` of them the rotation
+/// hands out nobody, and without a contact of its own the pull gets no round for as long
+/// as they drain (ADR-202's addendum).
+///
+/// `turns` is walked in order. A pull whose node is among the carried peers has its
+/// contact. One that can be given none (not held; no address; none of its addresses in
+/// `peers` and ready) is answered in `missed`, and the turn passes on. The first of the
+/// rest takes the turn; a pull behind it waits.
+///
+/// **The rotation is asked exactly as it would be with no pull held,** so no other peer's
+/// contacts change: leaving the pull's address out of its choice changes the list its
+/// cursor indexes from tick to tick, and the cursor can lock into a cycle that never
+/// reaches some other peer. Where the rotation picks an address of the pull's node, that
+/// pick is the pull's contact; otherwise one more is added.
+///
+/// `listed` is the member list's addresses and their nodes. A node's addresses are those
+/// listed for it; with an empty list, the one its pull's last round reached it at. Of
+/// those that can be dialled, that last one is taken, else the lowest.
+pub(crate) fn choose_contacts(
+    peers: &BTreeSet<SocketAddr>,
+    carried: &BTreeSet<SocketAddr>,
+    turns: &[PullTurn],
+    listed: &[(SocketAddr, NodeId)],
+    health: &mut PeerHealth,
+    now: Instant,
+) -> TickContacts {
+    // The address taken of `among`: the one the pull's last round reached its peer at, else
+    // the lowest.
+    let taken = |among: &[SocketAddr], last: Option<SocketAddr>| {
+        last.filter(|last| among.contains(last)).or_else(|| among.iter().copied().min())
+    };
+    let mut missed = Vec::new();
+    let mut chosen = None;
+    for turn in turns {
+        let addresses: Vec<SocketAddr> = if listed.is_empty() {
+            turn.dialled.into_iter().collect()
+        } else {
+            listed.iter().filter(|(_, node)| *node == turn.node).map(|(at, _)| *at).collect()
+        };
+        if addresses.iter().any(|at| carried.contains(at)) {
+            continue;
+        }
+        let usable: Vec<SocketAddr> = addresses
+            .iter()
+            .copied()
+            .filter(|at| turn.held && peers.contains(at) && health.ready(*at, now))
+            .collect();
+        match taken(&usable, turn.dialled) {
+            Some(otherwise) => {
+                chosen = Some((addresses, otherwise, turn.dialled));
+                break;
+            }
+            None => missed.push(turn.node),
+        }
+    }
+    let mut picks = health.select_excluding(peers, carried, now, carried.len());
+    let mut added = false;
+    let pull = chosen.map(|(addresses, otherwise, last)| {
+        let of_its_node: Vec<SocketAddr> =
+            picks.iter().copied().filter(|pick| addresses.contains(pick)).collect();
+        match taken(&of_its_node, last) {
+            Some(pick) => {
+                picks.retain(|other| *other != pick);
+                pick
+            }
+            None => {
+                added = true;
+                otherwise
+            }
+        }
+    });
+    let queue = carried.iter().copied().chain(picks).collect();
+    TickContacts { queue, pull, added, missed }
+}
+
 /// One tick's contact with one peer: the pulls it made, what they merged,
 /// and how long the slowest of them took (ADR-157).
 ///
@@ -2016,6 +2162,13 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
 /// a cluster keeping up, a number that keeps rising is one that is not.
 struct Contact {
     peer: SocketAddr,
+    /// This is the tick's contact of a held whole pull ([`choose_contacts`]): no refusal
+    /// of its is set aside, nobody waits on it as someone else to ask first, and it is not
+    /// carried into the next tick.
+    pull: bool,
+    /// And the rotation did not pick it.
+    #[cfg(test)]
+    added: bool,
     /// One span per peer per contact, not one per tick: an anti-entropy
     /// tick against three peers is three conversations with three different
     /// outcomes, and folding them into one span would lose which peer was
@@ -2057,6 +2210,9 @@ impl Contact {
     fn new(peer: SocketAddr) -> Self {
         Self {
             peer,
+            pull: false,
+            #[cfg(test)]
+            added: false,
             span: None,
             pulls: 0,
             applied: 0,

@@ -292,9 +292,11 @@ fn told(world: &World, ticks: &[Tick]) -> String {
 struct Run {
     interval: Duration,
     catch_up: Option<Arc<CatchUp>>,
+    /// The member has no member list: its peers come from its seeds, which are the addresses it would have listed.
+    no_list: bool,
 }
 
-const AT_THE_SHORT_INTERVAL: Run = Run { interval: SHORT, catch_up: None };
+const AT_THE_SHORT_INTERVAL: Run = Run { interval: SHORT, catch_up: None, no_list: false };
 
 /// Run the member's loop over `listed`, watched, until `enough` says so of the ticks that have ended, or [`WITHIN`].
 /// `enough` may list another member while the loop runs. Answers the ticks that ended.
@@ -306,15 +308,20 @@ async fn run_until(
     mut enough: impl FnMut(&Members, &[Tick]) -> bool,
 ) -> Vec<Tick> {
     let members = Members::default();
+    let mut seeds = Vec::new();
     for peer in listed {
-        members.insert_for_test(peer.addr, peer.id());
+        if how.no_list {
+            seeds.push(peer.addr);
+        } else {
+            members.insert_for_test(peer.addr, peer.id());
+        }
     }
     let mut config =
-        ReplicationConfig::new(vec![SeedSource::Static(Vec::new())], SECRET.into(), member.addr);
+        ReplicationConfig::new(vec![SeedSource::Static(seeds)], SECRET.into(), member.addr);
     config.fanout = FANOUT;
     config.sync_interval = how.interval;
     config.discovery_interval = Duration::from_secs(600);
-    config.members = Some(members.clone());
+    config.members = (!how.no_list).then(|| members.clone());
     config.catch_up = how.catch_up;
     let looping = tokio::spawn(replicate(Arc::clone(&member.engine), config));
     let deadline = Instant::now() + WITHIN;
@@ -457,7 +464,7 @@ async fn a_held_pull_whose_asked_pages_all_fault_is_judged_stalled_after_the_wai
     let ticks = run_until(
         &world.member,
         &world.everyone(),
-        Run { interval: SHORT, catch_up: Some(Arc::clone(&catch_up)) },
+        Run { interval: SHORT, catch_up: Some(Arc::clone(&catch_up)), no_list: false },
         &watch,
         |_, ticks| {
             if faults.is_none() && the_first_full_carry(ticks, &drains).is_some() {
@@ -524,7 +531,7 @@ async fn the_held_pulls_round_comes_after_every_draining_pull_of_the_tick() {
             .filter(|&at| world.drains.iter().any(|d| ticks[at].rounds_with(d).len() >= 2))
             .collect()
     };
-    let how = Run { interval: Duration::from_millis(1_500), catch_up: None };
+    let how = Run { interval: Duration::from_millis(1_500), catch_up: None, no_list: false };
     let ticks = run_until(&world.member, &world.everyone(), how, &watch, |_, ticks| {
         !with_two(ticks).is_empty() || has_from_the_full_carry(ticks, &drains, LOOKED)
     })
@@ -565,8 +572,10 @@ async fn the_held_pulls_round_displaces_no_draining_peer() {
 }
 
 /// **Back-off.** The held pull's peer stops answering its port under a full carry. The round it is given fails at
-/// the dial, and the dials after it are spaced by the loop's back-off, which that failure earned: after the k-th failure
-/// the next dial comes no sooner than the interval times two to the k-1.
+/// the dial, and the dials after it are spaced by the loop's back-off, which that failure earned: once the back-off
+/// outlasts a tick, ticks pass with no dial of the peer, and after the k-th failure the next dial comes no sooner than
+/// the interval times two to the k-1. **The ticks with no dial are the claim that does not rest on the clock:** a tick
+/// here can take longer than every back-off the gaps are asked about, and then the gaps show nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_held_pulls_added_round_earns_the_loops_back_off() {
     let _alone = ONE_WORLD_AT_A_TIME.lock().await;
@@ -583,6 +592,14 @@ async fn the_held_pulls_added_round_earns_the_loops_back_off() {
             .map(|r| r.at)
             .collect()
     };
+    // The first tick of a full carry, after the first failed dial, in which the pull's peer is not dialled.
+    let passed_over = |ticks: &[Tick]| {
+        let failing = ticks
+            .iter()
+            .position(|t| t.rounds_with(holder).iter().any(|r| r.ended == Ended::Failed))?;
+        (failing + 1..ticks.len())
+            .find(|&at| ticks[at].carried == drains && ticks[at].rounds_with(holder).is_empty())
+    };
     let mut stopped = false;
     let ticks =
         run_until(&world.member, &world.everyone(), AT_THE_SHORT_INTERVAL, &watch, |_, ticks| {
@@ -590,7 +607,8 @@ async fn the_held_pulls_added_round_earns_the_loops_back_off() {
                 holder.serving.abort();
                 stopped = true;
             }
-            failed(ticks).len() >= FAILURES || has_from_the_full_carry(ticks, &drains, 60)
+            (failed(ticks).len() >= FAILURES && passed_over(ticks).is_some())
+                || has_from_the_full_carry(ticks, &drains, 40)
         })
         .await;
     let said = told(&world, &ticks);
@@ -600,6 +618,11 @@ async fn the_held_pulls_added_round_earns_the_loops_back_off() {
     assert!(
         at.len() >= FAILURES,
         "the pull's peer is dialled under the full carry, and fails: {} failure(s). {said}",
+        at.len()
+    );
+    assert!(
+        passed_over(&ticks).is_some(),
+        "its failures space its dials: a tick of the full carry passes with no dial of it ({} failure(s)). {said}",
         at.len()
     );
     for k in 1..FAILURES {
@@ -781,6 +804,53 @@ async fn the_held_pulls_refused_window_is_not_set_aside() {
     assert_eq!(ticks[at].rounds_with(holder).len(), 1, "one round, which asks the page. {said}");
 }
 
+/// **No deferral for a contact the rotation picked either.** A held pull with no page, no draining peer, and more ready
+/// peers than the fanout, so that the rotation picks the pull's peer in most ticks and leaves one peer out. Its refused
+/// window is not set aside then either: it has one round in every tick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_picked_contact_of_a_held_pull_is_not_set_aside_either() {
+    let _alone = ONE_WORLD_AT_A_TIME.lock().await;
+    const LOOKED: usize = 8;
+    let shape = Shape { drains: 0, level: 3, ..FIVE };
+    let world = World::new(shape).await;
+    let holder = &world.holders[0];
+    // No page at any time: the pull is begun and stays held, and each contact asks a window first.
+    let watch = Watch::of(world.member.id(), Some(0));
+    // The first tick in which a round with the pull's peer is answered: its pull is held from it.
+    let begun = |ticks: &[Tick]| {
+        ticks.iter().position(|t| {
+            t.rounds_with(holder).iter().any(|r| matches!(r.ended, Ended::Answered { .. }))
+        })
+    };
+    let ticks =
+        run_until(&world.member, &world.everyone(), AT_THE_SHORT_INTERVAL, &watch, |_, ticks| {
+            begun(ticks).is_some_and(|at| ticks.len() > at + LOOKED)
+        })
+        .await;
+    let said = told(&world, &ticks);
+    let at = begun(&ticks).unwrap_or_else(|| panic!("premise: the pull's peer answers. {said}"));
+    assert!(ticks.len() > at + LOOKED, "premise: {LOOKED} ticks after it. {said}");
+    let read = &ticks[at + 1..=at + LOOKED];
+    // Claimed ahead of the premise on which contact it was: a refusal set aside changes what the next ticks choose.
+    for (n, tick) in read.iter().enumerate() {
+        let rounds = tick.rounds_with(holder);
+        assert!(
+            rounds.len() == 1 && rounds[0].ended != Ended::SetAside,
+            "tick {}: one round, not set aside: {rounds:?}. {said}",
+            at + 1 + n
+        );
+    }
+    let picked = read
+        .iter()
+        .filter(|t| t.rounds_with(holder).iter().any(|r| r.of == Of::PullPicked))
+        .filter(|t| world.level.iter().any(|peer| t.rounds_with(peer).is_empty()))
+        .count();
+    assert!(
+        picked >= 2,
+        "premise: the rotation picks the pull's peer in some of these ticks and leaves a ready peer out ({picked}). {said}"
+    );
+}
+
 /// **Never carried.** The held pull's peer comes to serve this member a window, past what one tick takes: the pull
 /// is dropped as moot, and the contact ends on time and advancing. It is not carried into the next tick.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -820,7 +890,8 @@ async fn the_held_pulls_contact_is_not_carried() {
         })
         .await;
     let said = told(&world, &ticks);
-    let first = a_carry_that_stays(&world, &ticks, READ);
+    let first = the_first_full_carry(&ticks, &drains)
+        .unwrap_or_else(|| panic!("premise: a tick carrying every draining peer. {said}"));
     the_pulls_have_begun(&world, &ticks, first);
     assert!(caught_up, "premise: the member took what the holder lacked it for. {said}");
     assert!(
@@ -833,6 +904,10 @@ async fn the_held_pulls_contact_is_not_carried() {
     let at = window(&ticks).unwrap_or_else(|| {
         panic!("the pull's peer is contacted under the full carry and serves a window. {said}")
     });
+    // The carry is a premise as far as the tick of that window. What the tick after it carries is what is claimed.
+    for (n, tick) in ticks.iter().enumerate().take(at + 1).skip(first) {
+        assert_eq!(tick.carried, drains, "premise: the carry stays, tick {n}. {said}");
+    }
     assert!(ticks.len() > at + 1, "premise: the tick after it ended. {said}");
     assert_eq!(
         ticks[at].rounds_with(holder).len(),
@@ -846,7 +921,11 @@ async fn the_held_pulls_contact_is_not_carried() {
             .any(|r| matches!(r.ended, Ended::Answered { truncated: true, advanced: true })),
         "premise: that pull advanced, and so would carry a contact that could be carried. {said}"
     );
-    assert_eq!(ticks[at + 1].carried, drains, "it is not carried into the next tick. {said}");
+    assert!(
+        !ticks[at + 1].carried.contains(&holder.addr),
+        "it is not carried into the next tick. {said}"
+    );
+    assert_eq!(ticks[at + 1].carried, drains, "and the draining peers stay carried. {said}");
 }
 
 /// **Never carried, with nothing else carried:** the rotation itself picks the held pull's peer, which then serves a window past
@@ -866,7 +945,7 @@ async fn the_held_pulls_contact_the_rotation_picked_is_not_carried_either() {
         })
     };
     // A slow interval, so that the member is made level with the origin while the pull is far from complete.
-    let how = Run { interval: Duration::from_millis(1), catch_up: None };
+    let how = Run { interval: Duration::from_millis(1), catch_up: None, no_list: false };
     let mut feed = Some((Arc::clone(&world.member.engine), origin.addr));
     let ticks = run_until(&world.member, &[holder], how, &watch, |_, ticks| {
         if ticks.iter().any(|t| t.asked_a_page_of(holder))
@@ -937,6 +1016,44 @@ async fn a_loaded_pull_is_given_a_round_in_the_first_tick_that_leaves_its_peer_o
     assert!(ticks[0].asked_a_page_of(holder), "the loaded pull has its round in it. {said}");
 }
 
+/// **No member list.** A member without membership takes its peers from its seeds, and the catching-up judge holds it
+/// for a pull while the pull's peer has been reached within the wait. Such a pull has its round in every tick of a full
+/// carry too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_with_no_member_list_gives_its_held_pull_a_round_in_every_tick() {
+    let _alone = ONE_WORLD_AT_A_TIME.lock().await;
+    // Longer than the row can run: a peer once reached counts as reached to its end.
+    const WAIT: Duration = Duration::from_secs(600);
+    let world = World::new(FIVE).await;
+    let holder = &world.holders[0];
+    let marker = tempfile::tempdir().unwrap();
+    crate::catchup::write_marker(marker.path(), CatchUpReason::SeededEmpty).unwrap();
+    let catch_up = CatchUp::open(marker.path(), WAIT);
+    let watch = Watch::of(world.member.id(), Some(1));
+    let drains = world.drain_addresses();
+    // Read when the first full carry is seen: whether the judge's set holds the pull's peer.
+    let mut reached = None;
+    let how = Run { interval: SHORT, catch_up: Some(Arc::clone(&catch_up)), no_list: true };
+    let ticks = run_until(&world.member, &world.everyone(), how, &watch, |_, ticks| {
+        if reached.is_none() && the_first_full_carry(ticks, &drains).is_some() {
+            reached = Some(catch_up.reached_within(Instant::now()).contains(&holder.id()));
+        }
+        has_from_the_full_carry(ticks, &drains, READ)
+    })
+    .await;
+    let first = a_carry_that_stays(&world, &ticks, READ);
+    the_pulls_have_begun(&world, &ticks, first);
+    let said = told(&world, &ticks);
+    assert_eq!(
+        reached,
+        Some(true),
+        "premise: the pull's peer is in the judge's set, so the unfinished pull is held. {said}"
+    );
+    let with_a_page: Vec<bool> =
+        ticks[first..first + READ].iter().map(|tick| tick.asked_a_page_of(holder)).collect();
+    assert_eq!(with_a_page, vec![true; READ], "the pull's peer, tick by tick. {said}");
+}
+
 /// **A missed turn.** Of two held pulls the one whose turn comes cannot be contacted, its peer backing off from
 /// its own failed rounds: the miss is recorded, and the other has the contact in that tick.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -984,7 +1101,7 @@ async fn a_second_refusal_beside_a_held_pull(level: usize) -> (World, Vec<Tick>)
     let asked_late = |ticks: &[Tick]| ticks.iter().position(|t| !t.rounds_with(late).is_empty());
     let mut joined = false;
     // A long interval: a refusal set aside is asked again in the same tick while time is left.
-    let how = Run { interval: Duration::from_secs(3), catch_up: None };
+    let how = Run { interval: Duration::from_secs(3), catch_up: None, no_list: false };
     let ticks = run_until(&world.member, &[holder], how, &watch, |members, ticks| {
         if !joined && ticks.iter().any(|t| t.asked_a_page_of(holder)) {
             for peer in std::iter::once(late).chain(&world.level) {

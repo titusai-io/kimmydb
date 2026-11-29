@@ -22881,6 +22881,53 @@ reproduced through the real replication loop.
 **Rejected:** *forgetting a stalled pull*, which would let the member clear and
 run owner work past what it knows it lacks; *a lapse by time alone*, above.
 
+### Addendum: a held whole pull is given a round at its turn
+
+A whole-database pull's round does not come back truncated, so its peer was
+never carried into the next tick, and carried peers take the fanout's slots
+first. With `cluster.fanout` peers being drained, five members at the default,
+the rotation handed out nobody and the pull's peer got no round: the pull did not
+move, nothing counted against it, and by the rule above the member answered `503`
+for as long as the drain lasted. Any backlog that three peers can serve keeps
+every slot carried while it drains.
+
+**While this member holds a whole-database pull, one such pull's peer has the
+tick's pull contact**, where its node is not among the carried peers already.
+
+- **The rotation is asked exactly as it would be with no pull held.** Where it
+  picks the pull's peer, that pick is the pull's contact and the slot goes to
+  nobody else; otherwise one contact is added. Leaving the pull's address out of
+  the rotation's choice was tried on paper and refused: its cursor indexes the
+  filtered list, which then changes from tick to tick where two pulls are held,
+  and the cursor can lock into a cycle that never reaches some healthy peer.
+- **It is asked last**, after the queue and the second asks of peers set aside
+  (ADR-224), and also where a set-aside runs out of time. Its dial is made then.
+  So the drained peers have the sync interval first.
+- **Its own refusal is never set aside** (a set-aside counts nothing against the
+  pull and takes a slot of the next tick), **nobody counts it as someone else to
+  ask first**, and **it is never carried**: it has its turn, and otherwise the
+  rotation has it as any peer.
+- **One a tick, held pulls in turn:** the one with no round yet first, then the one
+  whose last round is oldest, then by node id; a round counts for the turn
+  however it ended. A pull whose turn comes and whose peer can be given no
+  contact (not held, no address, not among the tick's peers, or backing off)
+  passes the turn on and keeps its place; the miss is recorded with the pull.
+  "Held" is the marker's own test, on its own set: the member list, or without
+  membership the peers reached within the wait. With a member list that is
+  configured and empty nothing is held, so no pull has a contact. The address is
+  one the member list gives for the node, or without membership the one the
+  pull's last round reached it at. Of those that can be dialled, that last one is
+  taken, else the lowest.
+
+**What it costs ADR-224.** In a cluster of four or fewer the held pull's peer sat
+in the rotation, so another peer's refusal could be set aside to ask it first. It
+no longer counts there, and such a tick can take that second snapshot at once,
+where it would have waited one tick. That costs a round of pages only where the
+held pull would have completed in that very round.
+
+A round with a held pull's pages makes the tick longer than the sync interval,
+so the overrun warning (ADR-154) is logged for it.
+
 ---
 
 ## ADR-203 — A vector record carries the configuration that made it

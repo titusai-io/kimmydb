@@ -158,6 +158,11 @@ impl PeerHealth {
         (0..n.min(ready.len())).map(|i| ready[(start + i) % ready.len()]).collect()
     }
 
+    /// Whether `peer` may be dialled at `now`: it is not backing off.
+    pub fn ready(&self, peer: SocketAddr, now: Instant) -> bool {
+        self.state.get(&peer).is_none_or(|s| s.next_attempt <= now)
+    }
+
     /// Record a round that worked.
     pub fn succeeded(&mut self, peer: SocketAddr) {
         self.state.remove(&peer);

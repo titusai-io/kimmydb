@@ -59,6 +59,9 @@ mod guard_rounds_tests;
 mod join_retention_tests;
 
 #[cfg(test)]
+mod held_pull_choice_tests;
+
+#[cfg(test)]
 mod held_pull_turn_tests;
 
 #[cfg(test)]
