@@ -423,11 +423,16 @@ async fn a_held_pull_is_given_a_round_in_every_tick_while_every_slot_is_carried(
         .map(|tick| tick.asked_a_page_of(&world.holders[0]))
         .collect();
     assert_eq!(with_a_page, vec![true; READ], "the pull's peer, tick by tick. {said}");
-    assert_eq!(
-        documents_of_the_pull(&world.member),
-        HOLE_DOCS as usize,
-        "and the pull completes within the carry. {said}"
+    // The pull's eight pages come one a tick, so this many ticks from the full carry see the last of them. A run whose
+    // time ran out sooner says that, and not that the pull did not complete.
+    let landed = documents_of_the_pull(&world.member);
+    let needed = 8 - page_rounds_before(&ticks, first, &world.holders[0]);
+    assert!(
+        landed == HOLE_DOCS as usize || ticks.len() - first >= needed,
+        "premise: not enough ticks for the last page: {} from the full carry, of {needed}. {said}",
+        ticks.len() - first
     );
+    assert_eq!(landed, HOLE_DOCS as usize, "and the pull completes within the carry. {said}");
 }
 
 /// **It can stall.** The pull moves on its pages until a tick whose every slot is carried has ended; from then its peer
@@ -615,6 +620,14 @@ async fn the_held_pulls_added_round_earns_the_loops_back_off() {
     let first = a_carry_that_stays(&world, &ticks, READ);
     the_pulls_have_begun(&world, &ticks, first);
     let at = failed(&ticks);
+    // The two claims below ask for the failed dials and a tick with none, which the loop's pace spreads over about a
+    // dozen ticks. A run whose time ran out short of them says that. A loop that leaves them out has ticks to spare.
+    const FLOOR: usize = 20;
+    assert!(
+        (at.len() >= FAILURES && passed_over(&ticks).is_some()) || ticks.len() - first >= FLOOR,
+        "premise: not enough ticks for the failed dials and one passed over: {} from the full carry, of {FLOOR}. {said}",
+        ticks.len() - first
+    );
     assert!(
         at.len() >= FAILURES,
         "the pull's peer is dialled under the full carry, and fails: {} failure(s). {said}",
@@ -870,7 +883,8 @@ async fn the_held_pulls_contact_is_not_carried() {
             })
         })
     };
-    let mut caught_up = false;
+    // How many ticks had ended when the member was first seen level.
+    let mut level_after = None;
     let (tx, mut level) = tokio::sync::mpsc::channel::<()>(1);
     let (member, from) = (Arc::clone(&world.member.engine), origin.addr);
     let mut feed = Some(async move {
@@ -884,7 +898,9 @@ async fn the_held_pulls_contact_is_not_carried() {
             {
                 tokio::spawn(feed);
             }
-            caught_up |= level.try_recv().is_ok();
+            if level.try_recv().is_ok() {
+                level_after = Some(ticks.len());
+            }
             window(ticks).is_some_and(|at| ticks.len() > at + 1)
                 || has_from_the_full_carry(ticks, &drains, 40)
         })
@@ -893,13 +909,22 @@ async fn the_held_pulls_contact_is_not_carried() {
     let first = the_first_full_carry(&ticks, &drains)
         .unwrap_or_else(|| panic!("premise: a tick carrying every draining peer. {said}"));
     the_pulls_have_begun(&world, &ticks, first);
-    assert!(caught_up, "premise: the member took what the holder lacked it for. {said}");
+    let level_after = level_after.unwrap_or_else(|| {
+        panic!("premise: the member took what the holder lacked it for. {said}")
+    });
     assert!(
         holder
             .engine
             .can_serve_peer_holding(&world.member.engine.version_vector().unwrap())
             .unwrap(),
         "premise: the holder can serve the member by entries. {said}"
+    );
+    // The window comes at the next contact of the pull's peer once the member is level, and the claims read the tick
+    // after it. A run whose time ran out before three ticks past the one then running says that.
+    assert!(
+        window(&ticks).is_some() || ticks.len() > level_after + 3,
+        "premise: not enough ticks since the member was level: {} ended after the one then running, of 3. {said}",
+        ticks.len().saturating_sub(level_after + 1)
     );
     let at = window(&ticks).unwrap_or_else(|| {
         panic!("the pull's peer is contacted under the full carry and serves a window. {said}")
@@ -971,6 +996,7 @@ async fn the_held_pulls_contact_the_rotation_picked_is_not_carried_either() {
             .any(|r| matches!(r.ended, Ended::Answered { truncated: true, advanced: true })),
         "premise: that pull advanced, and so would carry a contact that could be carried. {said}"
     );
+    assert!(ticks.len() > at + 1, "premise: the tick after it ended. {said}");
     assert!(!ticks[at + 1].carried.contains(&holder.addr), "it is not carried. {said}");
 }
 
@@ -1078,6 +1104,14 @@ async fn a_turn_that_gets_no_contact_is_recorded_and_passes_on() {
     let said = told(&world, &ticks);
     let first = a_carry_that_stays(&world, &ticks, READ);
     the_pulls_have_begun(&world, &ticks, first);
+    // A turn is missed only once the pull's back-off outlasts the one tick between its turns. That takes more failures,
+    // and so more ticks, the slower the ticks are. A run whose time ran out short of them says that.
+    const FLOOR: usize = 24;
+    assert!(
+        missed(&ticks).is_some() || ticks.len() - first >= FLOOR,
+        "premise: not enough ticks for a back-off to outlast one: {} from the full carry, of {FLOOR}. {said}",
+        ticks.len() - first
+    );
     let at =
         missed(&ticks).unwrap_or_else(|| panic!("a turn that got no contact is recorded. {said}"));
     assert!(
