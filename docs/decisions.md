@@ -22734,6 +22734,84 @@ decision gives the operator, could itself lose a mark made at that moment.
 - **Not changed:** with no marker held every mark sets one, so a mark made after
   the operator's clear has been read sets the marker again.
 
+**Addendum, 2026-11-28: a stalled snapshot pull does not hold the gate.** A
+whole-database pull held the marker until it completed, and the marker held the
+gate. A pull that could not move, its peer's port refusing or every later page
+cut off, refused requests for as long as the peer stayed listed; both were
+reproduced through the real replication loop.
+
+- **Held** is a whole-database, incomplete pull kept for a listed member, with
+  pages applied or none. **Stalled** is both: nothing has moved it for the
+  catch-up wait, and a round with that peer has ended since without moving it.
+  Else it is moving. Time alone would lapse a pull nobody has tried, and a
+  failed round alone would lapse one that moved a moment ago.
+- **Moved:** a page landed; a join started again; a wait on this member's own
+  drop purger; a wait on its clock that comes due within the catch-up wait, once
+  for one cursor and only until the time its first refusal said (a sender whose
+  clock runs ahead and keeps writing otherwise answers every ask with a page due
+  soon and never due; without the first limit, a page a day ahead would hold the
+  gate for a day); loaded at a start; begun.
+- **Any held pull moving: no clear rule is applied. None moving and one stalled:
+  where a rule would hold, a second latch opens** and the member serves as
+  `unknown` (`unknown_because: "stalled_snapshot"`), marked, with owner work
+  off. The rule never clears the member past a pull and never forgets one. The
+  latch is open only while that is the state: it is dropped by the judgement,
+  ahead of every other way out of it, at the ask of a pull that begins, as a
+  page lands or moves its pull, by a mark that is new evidence, and by any
+  clear. No latch is opened in a tick during which evidence arrived. A peer seen
+  ahead while it is open does not gate the member again. It is not persisted.
+- **When a pull marks.** At its ask only as it begins (no whole-database pull
+  with that peer is in memory, listed or not); else when a page arrives, in two
+  steps around the apply: the mark and the latch closed before it; after it the
+  latch is dropped (the page landed or moved the pull), left down (the apply
+  failed on this member's own storage) or put back (neither, and no evidence
+  came between). Open change streams are closed by what the member was before
+  and is after. So no page of a whole-database pull is applied by a member that
+  is unmarked or serving through this latch, unless the marker cannot be written
+  (the failure is warned of and the page applied), and an operator's delete
+  stands through attempts that bring nothing. It does not cover a member serving as
+  `owed_replay` or `no_counting_peer`, which takes pages without gating again
+  once its first `snapshot` mark is spent.
+- **A mark that could not be written at a begin** with no marker held is made
+  again at the pull's later asks and at each tick. Any clear drops the failed
+  write, the operator's among them, so the retry never undoes one. **A limit:** a
+  write that failed after its rename leaves a file the member never held, so an
+  operator who deletes it leaves no record, and the retry writes it again.
+- **A pull with no page applied holds the marker.** It was marked at its ask and
+  held by nothing, so a tick cleared it between attempts; and a paged join that
+  started again was at no page while half applied. Nothing is stored for such a
+  pull, so after a restart nothing holds until the peer is asked again.
+- **This member's own failures do not count against the peer.** A round that
+  reached the peer and ended on a failure of this member's own counts as no
+  attempt and takes back the counted ones: the peer can deliver, and leaving the
+  gate would serve reads that lack the pull's pages and hide a local fault behind
+  the rule for a remote one. The member stays gated, with a `WARN` naming the
+  error, for as long as nothing counts against the pull again: a later failure of
+  the peer's, a refused connection included, counts.
+  Whose failure it is, is asked where a storage error is converted. Through the
+  shared conversion, what this member's store did is local: in a pulling round
+  that covers its own reads and its applies of what the peer sent, and in a schema
+  change's push the walk of the entries it pushes. Two reads at the head of that
+  push (this member's version vector, and its check of what it may serve) still
+  report their failure as a malformed frame. A replayed entry that cannot be
+  applied for its own fault is the sender's. **A limit:** a record of this member's own that does not
+  decode is the same error as a peer's bad entry, so it counts against the peer,
+  and **such a member can reach `unknown` and serve from its damaged store**; the
+  corruption shows on other routes too (reads, scans).
+- **Counted** is every failed round that is not this member's own, and a
+  successful one that asked for a page and did not move the pull; a successful
+  round that was set aside, or ended before its ask, is not. It is recorded for the peer reached and
+  for every member listed at the address dialled, since a refused dial proves no
+  id.
+- **The bound is the catch-up wait**, and there is no new metric or header value:
+  `/readyz` and the `WARN` name the cause. `unknown` comes at the later of the
+  wait and the next counted round. A pull that lands a page at every attempt
+  never stalls. Without membership a pull whose peer is not reached within the
+  wait holds nothing, as before.
+
+**Rejected:** *forgetting a stalled pull*, which would let the member clear and
+run owner work past what it knows it lacks; *a lapse by time alone*, above.
+
 ---
 
 ## ADR-203 — A vector record carries the configuration that made it

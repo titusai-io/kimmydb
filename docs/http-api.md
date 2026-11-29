@@ -1047,18 +1047,29 @@ Past `cluster.catch_up_wait_secs` with no peer reached that could say whether it
 behind, the member serves as `unknown`: `/readyz` is `200` and carries
 `"catching_up": "unknown"`. It also serves as `unknown`, rather than clearing, while a
 member the cluster lists live still owes it the replay of its own origin past that
-wait ([ADR-212](decisions.md)). Beside `catching_up`, `/readyz` then carries
-`unknown_because`, `"no_counting_peer"` or `"owed_replay"` (the second when both hold),
-and `owed_members`, the node ids of the members that owe the replay, sorted (never
-empty under `owed_replay`):
+wait ([ADR-212](decisions.md)), and while a whole-database snapshot pull it is making
+has stalled where it would otherwise clear ([ADR-202](decisions.md)). Beside
+`catching_up`, `/readyz` then carries `unknown_because`, which is `"no_counting_peer"`,
+`"owed_replay"` or `"stalled_snapshot"` (when more than one holds, the first of
+`owed_replay`, `stalled_snapshot` and `no_counting_peer`), and `owed_members`, the node
+ids of the members that owe the replay, sorted (never empty under `owed_replay`).
+Under `stalled_snapshot` it also carries `stalled_pulls`, each with the `peer`, the
+`pages` applied and `idle_seconds` since anything moved it:
 
 ```json
 {"status":"ready","node":"9d5200f2-…","catching_up":"unknown",
  "unknown_because":"owed_replay","owed_members":["4c1e07a9-…"]}
 ```
 
-The two differ in what comes next: `no_counting_peer` returns to `503` when a peer that
-is ahead is reached, `owed_replay` does not, and either returns to `503` when the replay
+```json
+{"status":"ready","node":"9d5200f2-…","catching_up":"unknown",
+ "unknown_because":"stalled_snapshot","owed_members":[],
+ "stalled_pulls":[{"peer":"4c1e07a9-…","pages":3,"idle_seconds":200}]}
+```
+
+They differ in what comes next: `no_counting_peer` returns to `503` when a peer that is
+ahead is reached, and the other two do not; `stalled_snapshot` returns to `503` when a
+snapshot pull begins or one moves again; and each returns to `503` when the replay
 proves this member lost writes. While a member is gated and members owe it the replay,
 the `503` carries `owed_members` beside `reason`. `GET /v1/topology` marks the member (`catchingUp` with the
 state) and a peer that says it is catching up (`catchingUp: true`).

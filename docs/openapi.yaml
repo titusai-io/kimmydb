@@ -287,7 +287,7 @@ paths:
                       sync round had since ended without moving, while no other
                       such pull was moving; `stalled_pulls` names it. A peer
                       that is ahead does not return it to `503`; a pull that
-                      begins, or a page that lands, does. When more than one
+                      begins, or one that moves again, does. When more than one
                       holds, the first of `owed_replay`, `stalled_snapshot` and
                       `no_counting_peer`. Each returns to `503` when the replay
                       proves writes lost.
