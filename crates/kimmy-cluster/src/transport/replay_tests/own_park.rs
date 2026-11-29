@@ -1945,10 +1945,9 @@ impl TakenBack {
                     !catch_up.replay_answered(n.node_id()),
                     "premise: the refusing holder has not answered"
                 );
-                // A second refusal said now reads as one more only where one was recorded before.
-                assert_eq!(
-                    catch_up.replay_beyond_horizon(n.node_id(), std::time::Instant::now()),
-                    crate::catchup::Horizon::Again,
+                // A read, so that what takes back what the holder read ahead of the apply is the refusal that came in.
+                assert!(
+                    catch_up.replay_refusal_recorded(n.node_id()),
                     "premise: the holder's refusal was recorded"
                 );
                 *kept.lock().unwrap() = Some((parked, servable));
@@ -1963,6 +1962,13 @@ impl TakenBack {
         let (parked, servable_then) =
             seen.lock().unwrap().take().expect("premise: the pull reached its apply");
         assert!(parked, "premise: the round's replay had parked the binding");
+        // A second refusal said now reads as one more only where one was recorded before. Said after the apply: saying
+        // one takes back what the holder had read.
+        assert_eq!(
+            w.catch_up.replay_beyond_horizon(w.n.node_id(), std::time::Instant::now()),
+            crate::catchup::Horizon::Again,
+            "premise: the refusal said after the apply is not the holder's first"
+        );
         let claimed_then = servable_then.get(w.lost[1].origin());
         TakenBack { w, stalls, claimed_then }
     }

@@ -1584,6 +1584,13 @@ impl CatchUp {
         if replay.horizon_reported.insert(peer) { Horizon::First } else { Horizon::Again }
     }
 
+    /// Whether a refusal of `peer`'s stands recorded as reported. A read: saying a refusal, as
+    /// [`Self::replay_beyond_horizon`] does, also takes back what the peer had read.
+    #[cfg(test)]
+    pub(crate) fn replay_refusal_recorded(&self, peer: NodeId) -> bool {
+        self.replay.lock().horizon_reported.contains(&peer)
+    }
+
     /// The replay against `peer` has read and applied everything through `at`, a stamp of this
     /// member's own; it never moves back.
     pub fn replay_advanced(&self, peer: NodeId, at: kimmy_core::Stamp) {
@@ -5871,6 +5878,10 @@ mod tests {
             "premise: a rule holds at this judgement but for the stalled pull, and opens the latch"
         );
         let said_by_the_free_one = events.matching("serves as unknown").len();
+        assert!(
+            said_by_the_free_one > 0,
+            "premise: the free member's latch is said, so the capture hears the line"
+        );
         let f = marked(CatchUpReason::Restored);
         f.catchup.park_made(now).unwrap();
         let decision = judged(&f);
@@ -5882,6 +5893,51 @@ mod tests {
         assert!(!f.catchup.own_flag_raised(), "premise: the flag has fallen");
         assert_eq!(
             (decision, said_while_parked, f.catchup.gated(now)),
+            (Decision::Kept, 0, true),
+            "(the decision, lines saying it serves as unknown while parked, gated once the flag has fallen)"
+        );
+    }
+
+    /// The owed latch is held shut the same way. A rule that holds but for a member that owes the replay past its hold
+    /// opens none and nothing says the member serves as unknown; and once the flag has fallen, with no judgement since,
+    /// the member is still gated.
+    #[test]
+    fn no_owed_latch_opens_while_a_write_of_the_members_own_holds_it() {
+        let events = Events::default();
+        let _not_alone = a_second_dispatcher();
+        let _recording = tracing::subscriber::set_default(events.clone());
+        let (engine, _store) = an_engine();
+        // The free member's world, judged to the open latch.
+        let _free = latched();
+        let said_by_the_free_one = events.matching("serves as unknown").len();
+        assert!(
+            said_by_the_free_one > 0,
+            "premise: the free member's latch is said, so the capture hears the line"
+        );
+        // The same world and the same two judgements, of a member with a park made.
+        let (f, t0) = restored_armed();
+        let live = members_of(&[1, 2]);
+        let b = [peer_b()];
+        f.catchup.park_made(t0 + secs(1)).unwrap();
+        assert_eq!(
+            judge(&f.catchup, &live, &b, &covering(), t0 + secs(5)),
+            Decision::Kept,
+            "premise: kept while C is inside its hold"
+        );
+        let decision = judge(&f.catchup, &live, &b, &covering(), t0 + secs(130));
+        let said_while_parked = events.matching("serves as unknown").len() - said_by_the_free_one;
+        assert_eq!(
+            (f.catchup.own_flag_raised(), f.catchup.replay_armed(), f.catchup.owed_members()),
+            (true, true, vec![node(2)]),
+            "premise: (the flag up, the replay armed, who owes)"
+        );
+        let reading = f.catchup.own_park_reading();
+        let parked = engine.own_parked_events().unwrap();
+        assert!(parked.is_empty(), "premise: a tick that reads nothing parked");
+        f.catchup.own_park_read(reading, Some(parked), t0 + secs(130));
+        assert!(!f.catchup.own_flag_raised(), "premise: the flag has fallen");
+        assert_eq!(
+            (decision, said_while_parked, f.catchup.gated(t0 + secs(130))),
             (Decision::Kept, 0, true),
             "(the decision, lines saying it serves as unknown while parked, gated once the flag has fallen)"
         );
