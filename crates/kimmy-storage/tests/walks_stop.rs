@@ -92,6 +92,14 @@ const STOP_AWARE_WALKS: &[&str] = &[
 /// `(file::function, why it cannot hold a stop up)`.
 const BOUNDED_READS: &[(&str, &str)] = &[
     (
+        "cut_origin_tests::dropped_index_stamps",
+        "test code reading the dropped-index records of one collection in a store it wrote itself",
+    ),
+    (
+        "cut_origin_tests::oplog_bytes_from",
+        "test code summing the bytes of the oplog from a stamp, a few hundred rows of a store it wrote itself",
+    ),
+    (
         "register::options_rows_nothing_holds",
         "the base options table, one row per collection this member has held, read whole in a retention pass that serves no client and bounded by its catalogue, as check_restored reads the same table; a stop is answered by the next pass (ADR-272, unit P)",
     ),
