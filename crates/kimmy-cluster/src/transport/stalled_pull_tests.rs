@@ -19,6 +19,7 @@ use tokio::io::DuplexStream;
 use super::*;
 use crate::catchup::{CatchUp, Decision, FILE, Reached, UnknownCause};
 use crate::facts::CatchUpReason;
+use crate::second_dispatcher::a_second_dispatcher;
 
 /// `cluster.catch_up_wait_secs` of every row.
 const WAIT: Duration = Duration::from_secs(120);
@@ -1340,7 +1341,7 @@ async fn the_operators_delete_stands_through_attempts_of_a_pull_with_no_page() {
 /// What `f` returns, with the warnings it logged.
 fn warnings_during<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
     let written: Arc<std::sync::Mutex<Vec<u8>>> = Arc::default();
-    let _second = crate::second_dispatcher::a_second_dispatcher();
+    let _not_alone = a_second_dispatcher();
     let sink = Arc::clone(&written);
     let subscriber = tracing_subscriber::fmt()
         .with_writer(move || Sink(Arc::clone(&sink)))
