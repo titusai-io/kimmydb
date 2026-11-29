@@ -13,6 +13,7 @@
 //! stamp is each member's own (D4-2), and the function's floor is not stored apart from it yet.
 //!
 //! **Three pins**, each a value wanted that is not the one the function or the members would give, so that any other value fails.
+//! Each, like every pin of this module and of [`swapped`], has a [`Key`]: the changes still to come that lift it.
 //!
 //! **PIN B.** A database drop's burial of a collection is today an entry with a stamp of its own, above the drop, and a member
 //! that buries by it keeps that stamp as the collection's floor. So where such a burial sorts above the floor the function names,
@@ -104,13 +105,73 @@ fn kinds_of(facts: &[FoldFact]) -> Kinds {
         .collect()
 }
 
-/// The kinds whose arrivals are converted: a name whose facts are all of these kinds is held to the function in every column,
-/// and no pin applies to it. None yet; a commit that converts a kind adds it here.
+/// The kinds whose arrivals are converted. None yet; a commit that converts a kind adds it here.
 const CONVERTED: &[Kind] = &[];
 
-fn converted(kinds: &Kinds) -> bool {
-    kinds.iter().all(|kind| CONVERTED.contains(kind))
+// -- What lifts a pin ------------------------------------------------------------------------
+
+/// A change still to come that a pin is lifted by: each is a step in building storage on the register function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    /// The seed is deleted.
+    NoSeed,
+    /// A drop is logical only with a stage or an event below it.
+    DropRule,
+    /// A database drop's own burials are stamped at the drop.
+    DatabaseBurials,
+    /// The creation arm asks the register function, not the tombstone.
+    CreationArm,
+    /// The first of the stored forms: a physical's burial mark is kept apart from the collection tombstone and taken from
+    /// the facts.
+    FirstRow,
+    /// The readers of the collection tombstone read the marks.
+    Readers,
+    /// A scoped pull makes no stage and no recreation.
+    NoScopedStage,
 }
+
+/// The changes that are in. None yet; a commit that lands one adds it here, as [`CONVERTED`] takes a kind.
+const LANDED: &[Change] = &[];
+
+/// Which of its changes lift a pin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lifts {
+    /// Every one of these.
+    All(&'static [Change]),
+    /// Any one of these: the first to land is to be looked at.
+    Any(&'static [Change]),
+}
+
+/// What lifts a pin: its changes, and every kind it names converted. A pin that names no kind lifts on its changes alone.
+/// Until it is lifted the pinned difference must be there, and no other; once lifted the pin is ignored and equality is
+/// required, and the commit that lifts it deletes it (`no_pin_in_the_tree_is_lifted`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Key {
+    lifts: Lifts,
+    kinds: &'static [Kind],
+}
+
+impl Key {
+    const fn on(lifts: Lifts) -> Key {
+        Key { lifts, kinds: &[] }
+    }
+
+    /// Whether it is lifted with the changes `landed` in and the kinds `converted` converted.
+    fn lifted(self, landed: &[Change], converted: &[Kind]) -> bool {
+        let changes_are_in = match self.lifts {
+            Lifts::All(all) => all.iter().all(|change| landed.contains(change)),
+            Lifts::Any(any) => any.iter().any(|change| landed.contains(change)),
+        };
+        changes_are_in && self.kinds.iter().all(|kind| converted.contains(kind))
+    }
+}
+
+/// PIN B's key: it goes with the change that stamps a database drop's burials at the drop.
+const PIN_B: Key = Key::on(Lifts::All(&[Change::DatabaseBurials]));
+/// PIN P's key. The change that keeps the marks apart converts no kind, so neither this pin nor the stamp pin names one.
+const PIN_P: Key = Key::on(Lifts::All(&[Change::FirstRow]));
+/// The stamp pin's key.
+const STAMP_PIN: Key = Key::on(Lifts::All(&[Change::FirstRow]));
 
 // -- The ledger ------------------------------------------------------------------------------
 
@@ -340,14 +401,15 @@ struct Expected {
 }
 
 impl Expected {
-    /// The stamp PIN B holds this name's floor at, if it applies.
-    fn pinned_at(&self) -> Option<Stamp> {
-        if converted(&self.kinds) { None } else { self.burial_above_the_floor }
+    /// The stamp PIN B holds this name's floor at, if it applies with the changes `landed` in and the kinds `converted`
+    /// converted. The tree's own are [`LANDED`] and [`CONVERTED`]; a test of the pin passes others.
+    fn pinned_at(&self, landed: &[Change], converted: &[Kind]) -> Option<Stamp> {
+        if PIN_B.lifted(landed, converted) { None } else { self.burial_above_the_floor }
     }
 
     /// The floor every member must hold for the name today: PIN B's, or the function's.
     fn floor_today(&self) -> Option<Stamp> {
-        self.pinned_at().or(self.answer.floor)
+        self.pinned_at(LANDED, CONVERTED).or(self.answer.floor)
     }
 }
 
@@ -387,15 +449,25 @@ impl Tombstone {
 
 /// PIN P: whether a view in `seat` is wanted not to hold the identity's tombstone. So where a binding is the register's first
 /// event, which bound the identity out, and the view's member joined after it was in effect.
-fn pin_p(want: &Expected, seat: Seat) -> bool {
-    seat == Seat::JoinerAfterRelease
+fn pin_p(want: &Expected, seat: Seat, landed: &[Change], converted: &[Kind]) -> bool {
+    !PIN_P.lifted(landed, converted)
+        && seat == Seat::JoinerAfterRelease
         && matches!(want.answer.register.first(), Some((_, FoldEvent::Bind { .. })))
 }
 
 /// The stamp pin: the stamp a view in `seat` is wanted to hold the tombstone of `stage` at, where a drop of the name ended it:
 /// the register's next event after the stage's binding is that drop. The drop's, or, for a member that joined after a recreation
 /// above the drop was in effect, the recreation's. `None` for a collection no such drop ended.
-fn stamp_pin(want: &Expected, stage: &str, seat: Seat) -> Option<Stamp> {
+fn stamp_pin(
+    want: &Expected,
+    stage: &str,
+    seat: Seat,
+    landed: &[Change],
+    converted: &[Kind],
+) -> Option<Stamp> {
+    if STAMP_PIN.lifted(landed, converted) {
+        return None;
+    }
     let mut from_its_binding = want.answer.register.iter().skip_while(
         |(_, event)| !matches!(event, FoldEvent::Bind { physical } if physical == stage),
     );
@@ -418,12 +490,13 @@ fn tombstones_wanted(want: &Expected, seat: Seat) -> Vec<(Option<&str>, Tombston
         .dead
         .keys()
         .map(|physical| {
-            let pinned = stamp_pin(want, physical, seat);
+            let pinned = stamp_pin(want, physical, seat, LANDED, CONVERTED);
             (Some(physical.as_str()), pinned.map_or(Tombstone::Held, Tombstone::At))
         })
         .collect();
     if !a.register.is_empty() && !a.identity_stands {
-        let identity = if pin_p(want, seat) { Tombstone::NotHeld } else { Tombstone::Held };
+        let identity =
+            if pin_p(want, seat, LANDED, CONVERTED) { Tombstone::NotHeld } else { Tombstone::Held };
         wanted.push((None, identity));
     }
     wanted
@@ -597,7 +670,8 @@ fn view(of: Reader<'_>, name: &str, want: &Expected) -> Res<View> {
     }
 }
 
-/// What `e` holds of `name`, as a member's view: only [`view`] calls it.
+/// What `e` holds of `name`, as a member's view: [`view`] calls it, and the pinned rows whose receivers are no member of
+/// the cluster ([`swapped`]).
 fn held_by(e: &Engine, name: &str, want: &Expected) -> Res<View> {
     let id = CollectionId::derive(DB, name);
     let identity = found(e.get_collection(DB, name), "get_collection")?;
@@ -850,7 +924,7 @@ fn compare(want: &Expected, views: &[View]) -> Vec<Difference> {
                 v.effective_floor(),
                 want.floor_today(),
                 a.floor,
-                want.pinned_at()
+                want.pinned_at(LANDED, CONVERTED)
             )
         });
         let alive: BTreeMap<String, Option<Hlc>> = a
@@ -2758,7 +2832,7 @@ fn generated_plain_schedules_hold_the_measured_floor() {
             for (name, want, views) in &run.names {
                 let of_these_kinds = drawn.entry(want.kinds.clone()).or_default();
                 of_these_kinds.0 += 1;
-                of_these_kinds.1 += usize::from(want.pinned_at().is_some());
+                of_these_kinds.1 += usize::from(want.pinned_at(LANDED, CONVERTED).is_some());
                 let differences = compare(want, views);
                 for column in columns(!want.answer.register.is_empty()) {
                     if views.iter().any(|v| shows(column, want, v, &views[0])) {

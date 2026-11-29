@@ -60,12 +60,13 @@ struct World {
 }
 
 impl World {
+    /// Members that hold nothing, and nothing in the ledger.
+    fn empty() -> World {
+        World { cluster: Cluster::new(base()), ledger: Ledger::default(), tally: Tally::default() }
+    }
+
     fn new() -> World {
-        let mut world = World {
-            cluster: Cluster::new(base()),
-            ledger: Ledger::default(),
-            tally: Tally::default(),
-        };
+        let mut world = World::empty();
         world.steps("A.create(orders)@110; A.create(items)@111; B<-A entries; C<-A entries");
         // the arrivals of a row are what it does, not what every row starts from
         world.tally = Tally::default();
@@ -245,9 +246,14 @@ impl World {
 
     /// B makes a stage of `orders`.
     fn stage(&mut self, t: u32) -> OplogEntry {
-        self.cluster.clock(CREATOR, t);
+        self.stage_by(CREATOR, t)
+    }
+
+    /// Member `m` makes a stage of `orders`.
+    fn stage_by(&mut self, m: usize, t: u32) -> OplogEntry {
+        self.cluster.clock(m, t);
         let deadline = Hlc::new(self.cluster.base + u64::from(t) + 60_000, 0);
-        let appended = self.does(CREATOR, |b| {
+        let appended = self.does(m, |b| {
             b.create_stage(DB, STAGE, MergePolicy::Document, deadline)
                 .map(drop)
                 .map_err(|e| err("create_stage", e))
@@ -255,9 +261,14 @@ impl World {
         the_one(appended, OpKind::CreateCollection)
     }
 
-    /// THE ONE HAND-BUILT ENTRY: a binding of the stage by its creator (the node and epoch of the stage's creation), stamped
-    /// inside the stage's deadline. It reaches its author in a window that carries it alone.
+    /// B binds its stage ([`World::bind_by`]).
     fn bind(&mut self, t: u32, stage: &OplogEntry) -> OplogEntry {
+        self.bind_by(CREATOR, t, stage)
+    }
+
+    /// THE ONE HAND-BUILT ENTRY: a binding of the stage by its creator, member `m` (the node and epoch of the stage's
+    /// creation), stamped inside the stage's deadline. It reaches its author in a window that carries it alone.
+    fn bind_by(&mut self, m: usize, t: u32, stage: &OplogEntry) -> OplogEntry {
         let stamp = Stamp::new(
             Hlc::new(self.cluster.base + u64::from(t), 0),
             stage.stamp.node,
@@ -273,13 +284,13 @@ impl World {
             body: Some(bson::serialize_to_vec(&body).unwrap()),
             meta: None,
         };
-        let appended = self.does(CREATOR, |b| {
+        let appended = self.does(m, |b| {
             deliver(b, &entry)?;
             b.advance_clock_past(&entry.stamp);
             Ok(())
         });
         assert_eq!(the_one(appended, OpKind::BindCollection).stamp, stamp, "premise");
-        let (in_effect, parked) = register_of(self.cluster.e(CREATOR));
+        let (in_effect, parked) = register_of(self.cluster.e(m));
         assert!(
             in_effect.contains(&stamp) && parked.is_empty(),
             "premise: the author's binding is in effect: {in_effect:?}, parked {parked:?}"
@@ -683,6 +694,9 @@ impl World {
     }
 }
 
+/// The key of the pin of [`World::end_with_the_creators_joiner_stopped`].
+const THE_STOPPED_JOINER_PIN: Key = Key::on(Lifts::All(&[Change::FirstRow, Change::Readers]));
+
 /// Every member holds, of `physical`, the live document and the tombstone [`World::write_what_is_served`] left.
 fn assert_rows_to_compare(run: &Quiet, physical: &str) {
     let (_, _, views) = &run.names[0];
@@ -700,7 +714,8 @@ fn assert_rows_to_compare(run: &Quiet, physical: &str) {
 /// at the recreation's. Where it did not apply, the stage would be wanted held at any stamp and the row would still pass.
 fn assert_stamp_pin_applies(run: &Quiet, dropped: &OplogEntry, recreated: &OplogEntry) {
     let (_, want, _) = &run.names[0];
-    let pinned = [Seat::Member, Seat::JoinerAfterRelease].map(|seat| stamp_pin(want, STAGE, seat));
+    let pinned = [Seat::Member, Seat::JoinerAfterRelease]
+        .map(|seat| stamp_pin(want, STAGE, seat, LANDED, CONVERTED));
     assert_eq!(pinned, [Some(dropped.stamp), Some(recreated.stamp)], "premise: the pin applies");
 }
 
@@ -732,7 +747,10 @@ fn a_lost_binding_is_parked_and_the_next_window_releases_it() {
     assert_rows_to_compare(&run, &served);
 
     let (_, want, views) = &run.names[0];
-    assert!(pin_p(want, Seat::JoinerAfterRelease), "premise: PIN P applies to the bound-out name");
+    assert!(
+        pin_p(want, Seat::JoinerAfterRelease, LANDED, CONVERTED),
+        "premise: PIN P applies to the bound-out name"
+    );
     for (m, v) in views.iter().enumerate() {
         let m = member_letter(m);
         let stages = BTreeMap::from([(STAGE.to_string(), Some(stage.stamp.hlc))]);
@@ -824,7 +842,7 @@ fn a_lost_drop_of_a_swapped_name_is_parked_and_the_stage_still_served() {
     let (_, want, views) = &run.names[0];
     // no recreation follows the drop, so a member that joins afterwards is wanted at the drop's stamp, as the members are
     assert_eq!(
-        stamp_pin(want, STAGE, Seat::JoinerAfterRelease),
+        stamp_pin(want, STAGE, Seat::JoinerAfterRelease, LANDED, CONVERTED),
         Some(dropped.stamp),
         "premise: the stamp pin's control"
     );
@@ -1503,6 +1521,9 @@ fn the_plain_kinds_arrive_by_scoped_pulls() {
 
 // -- Decision 13 R1, not enforced ----------------------------------------------------------------
 
+/// The key of the pin of a scoped pull that makes a stage or a recreation.
+const R1_NOT_ENFORCED_PIN: Key = Key::on(Lifts::All(&[Change::NoScopedStage]));
+
 /// Where a line of an end was found: between the members, or with the member that joined from A or from B.
 type EndLine = (&'static str, &'static str, char, Column);
 
@@ -1545,6 +1566,7 @@ fn end_lines(world: &mut World) -> BTreeSet<EndLine> {
 /// change that has the creation arm ask whether the name has swap history, not only how the stamp compares.** The members that
 /// met the stage after the later life agree with the function because the seed buried that life: if the seed goes before that
 /// change, they will show this difference too.
+const THE_HIDDEN_IDENTITY_PIN: Key = Key::on(Lifts::All(&[Change::CreationArm]));
 const THE_CREATOR_MAKES_A_HIDDEN_IDENTITY: [EndLine; 3] = [
     ("members", "orders", 'B', Column::Identity),
     ("from A", "orders", 'B', Column::Identity),
@@ -1556,6 +1578,7 @@ const THE_CREATOR_MAKES_A_HIDDEN_IDENTITY: [EndLine; 3] = [
 /// identity's only where its sender still held the identity: here B does, and A does not. [`pin_p`] excuses the same absence
 /// only where the register's first event is a binding, and is not widened here. **It goes with the change PIN P goes with:**
 /// every ended identity's burial mark taken from the facts, held or not.
+const THE_LACKING_JOINER_PIN: Key = Key::on(Lifts::All(&[Change::FirstRow]));
 const THE_JOINER_FROM_A_LACKS_THE_TOMBSTONE: EndLine = ("from A", "orders", 'J', Column::Presence);
 /// The same pin, where no sender holds the identity.
 const THE_JOINER_FROM_B_LACKS_THE_TOMBSTONE: EndLine = ("from B", "orders", 'J', Column::Presence);
@@ -2180,3 +2203,767 @@ const EVERY_ROW: [Counts; 28] = [
     WRITES_INTO_A_STAGE,
     WRITES_INTO_A_RECREATION,
 ];
+
+// -- Pins of whole worlds: the matcher ------------------------------------------------------------------------------
+
+/// A receiver of a pinned world: the member the entries were delivered to, or the joiner taken from it.
+const MEMBER: usize = 0;
+const JOINER: usize = 1;
+
+/// One line of a pinned world: the view of `seat` differs in `column` and holds exactly `held`, until `key` lifts it. The
+/// value is spelled in the world's labels, so that it does not move with the clock.
+#[derive(Clone, Copy, Debug)]
+struct Line {
+    seat: usize,
+    column: Column,
+    held: &'static str,
+    key: Key,
+}
+
+/// The world's name of each of its entries.
+type Labels = [(&'static str, Stamp)];
+
+fn label(labels: &Labels, stamp: Option<Stamp>) -> String {
+    let Some(stamp) = stamp else { return "none".into() };
+    labels
+        .iter()
+        .find(|(_, s)| *s == stamp)
+        .map_or_else(|| format!("{stamp:?}"), |(name, _)| (*name).to_string())
+}
+
+/// What `view` holds in `column`, as a line spells it. Identity has two values, whether the collection named like the name
+/// is held: a view has no creation to spell. Presence is the collection tombstones the view holds, the identity's and then
+/// that of each physical the facts name, as they are read, whatever the pins want of them.
+fn held_value(labels: &Labels, view: &View, column: Column) -> String {
+    let each = |rows: Vec<(String, Option<Stamp>)>| -> String {
+        let rows: Vec<String> =
+            rows.into_iter().map(|(of, at)| format!("{of}={}", label(labels, at))).collect();
+        rows.join(", ")
+    };
+    match column {
+        Column::Identity => {
+            if view.identity_stands { "stands" } else { "does not stand" }.to_string()
+        }
+        Column::Register => {
+            let events: Vec<String> = view
+                .register
+                .iter()
+                .map(|(stamp, event)| {
+                    let kind = match event {
+                        RegisterEvent::Bind { .. } => "Bind",
+                        RegisterEvent::Create { .. } => "Create",
+                        RegisterEvent::LogicalDrop => "LogicalDrop",
+                    };
+                    format!("{}:{kind}", label(labels, Some(*stamp)))
+                })
+                .collect();
+            format!("{{{}}}", events.join(", "))
+        }
+        Column::Superseded => {
+            each(view.superseded.iter().map(|(of, at)| (of.clone(), *at)).collect())
+        }
+        // the collection tombstones a view holds: the identity's, then each physical's
+        Column::Presence => each(
+            std::iter::once(("orders".to_string(), view.own_tombstone))
+                .chain(view.physicals.iter().map(|(of, p)| (of.clone(), p.collection_tombstone)))
+                .collect(),
+        ),
+        other => panic!("no pinned value is spelled for {other:?}"),
+    }
+}
+
+/// How `views` (the member's, then its joiner's) miss the `lines`, with the changes `landed` in and the kinds `converted`
+/// converted: empty where the differences, by receiver and column, are exactly those of the lines not lifted, and each such
+/// line's view holds the line's value.
+fn pins_missed(
+    want: &Expected,
+    views: &[View],
+    lines: &[Line],
+    labels: &Labels,
+    (landed, converted): (&[Change], &[Kind]),
+) -> Vec<String> {
+    let differences = compare(want, views);
+    let held: Vec<&Line> =
+        lines.iter().filter(|line| !line.key.lifted(landed, converted)).collect();
+    let mut missed = Vec::new();
+    for d in &differences {
+        if !held.iter().any(|line| line.seat == d.member && line.column == d.column) {
+            missed.push(format!(
+                "no line: receiver {} differs in {:?}: {}",
+                d.member, d.column, d.detail
+            ));
+        }
+    }
+    for line in held {
+        if !differences.iter().any(|d| d.member == line.seat && d.column == line.column) {
+            missed
+                .push(format!("no difference: receiver {} agrees in {:?}", line.seat, line.column));
+            continue;
+        }
+        let value = held_value(labels, &views[line.seat], line.column);
+        if value != line.held {
+            missed.push(format!(
+                "another value: receiver {} in {:?} holds {value}, pinned {}",
+                line.seat, line.column, line.held
+            ));
+        }
+    }
+    missed
+}
+
+/// A receiver that is no member of the cluster, in `seat`.
+fn receiver_view(e: &Engine, seat: Seat, want: &Expected) -> View {
+    let mut view = held_by(e, "orders", want).unwrap();
+    view.seat = seat;
+    view
+}
+
+/// A fresh member on the world's clock.
+fn fresh_member(base: u64) -> (Engine, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+    model_clock(&engine, base);
+    (engine, dir)
+}
+
+/// Both receivers of a pinned world as their rows need them: the stage served, nothing parked and nothing left over.
+/// Answers their views, the member's and then the joiner's it was taken from.
+fn receivers(base: u64, member: &Engine, want: &Expected, what: &str) -> [View; 2] {
+    let joiner = Joiner::join(base, member).unwrap_or_else(|e| panic!("{what}: no joiner: {e}"));
+    let views = [
+        receiver_view(member, Seat::Member, want),
+        receiver_view(&joiner.engine, joiner.seat, want),
+    ];
+    for (receiver, (e, view)) in [member, &joiner.engine].iter().zip(&views).enumerate() {
+        assert_eq!(
+            view.serves,
+            Serves::Stage(STAGE.into()),
+            "premise: {what}, receiver {receiver}"
+        );
+        // a parked event is among what may not be left over
+        assert_eq!(
+            leftovers(e, &[("orders", want)]).unwrap(),
+            Vec::<String>::new(),
+            "premise: {what}, receiver {receiver}"
+        );
+    }
+    views
+}
+
+// -- One history, every causal order --------------------------------------------------------------------------------
+
+/// What an order of the one history ends as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    /// B arrives after C2: equal to the function.
+    Equal,
+    /// B arrives before D and before C2: D takes effect after the binding, as a logical drop.
+    DropAfterBinding,
+    /// D arrives before B and B before C2: the binding seeds D, and C2 is made, hidden.
+    SeededThenMade,
+}
+
+/// The ten interleavings of A's and B's C0 < D < C2 with C's S < B.
+const HISTORY_ORDERS: [(&str, Shape); 10] = [
+    ("S B C0 D C2", Shape::DropAfterBinding),
+    ("S C0 B D C2", Shape::DropAfterBinding),
+    ("S C0 D B C2", Shape::SeededThenMade),
+    ("S C0 D C2 B", Shape::Equal),
+    ("C0 S B D C2", Shape::DropAfterBinding),
+    ("C0 S D B C2", Shape::SeededThenMade),
+    ("C0 S D C2 B", Shape::Equal),
+    ("C0 D S B C2", Shape::SeededThenMade),
+    ("C0 D S C2 B", Shape::Equal),
+    ("C0 D C2 S B", Shape::Equal),
+];
+
+const HISTORY_KINDS: &[Kind] = &[Kind::Create, Kind::Drop, Kind::Stage, Kind::Bind];
+
+const fn history_line(seat: usize, column: Column, held: &'static str, lifts: Lifts) -> Line {
+    Line { seat, column, held, key: Key { lifts, kinds: HISTORY_KINDS } }
+}
+
+const THE_SEEDED_DROP: &str = "{D:LogicalDrop, B:Bind}";
+const SUPERSEDED_AT_THE_DROP: &str = "orders=D, orders.__stg.a1=none";
+
+const BY_THE_DROP_RULE: Lifts = Lifts::All(&[Change::DropRule]);
+const BY_THE_SEED: Lifts = Lifts::All(&[Change::NoSeed]);
+const BY_THE_CREATION_ARM: Lifts = Lifts::All(&[Change::CreationArm]);
+/// The joiner's tombstone of the identity the member holds hidden: whichever of the two lands first reds it.
+const BY_THE_CREATION_ARM_OR_THE_FIRST_ROW: Lifts =
+    Lifts::Any(&[Change::CreationArm, Change::FirstRow]);
+
+const DROP_AFTER_BINDING: [Line; 4] = [
+    history_line(MEMBER, Column::Register, THE_SEEDED_DROP, BY_THE_DROP_RULE),
+    history_line(MEMBER, Column::Superseded, SUPERSEDED_AT_THE_DROP, BY_THE_DROP_RULE),
+    history_line(JOINER, Column::Register, THE_SEEDED_DROP, BY_THE_DROP_RULE),
+    history_line(JOINER, Column::Superseded, SUPERSEDED_AT_THE_DROP, BY_THE_DROP_RULE),
+];
+
+const SEEDED_THEN_MADE: [Line; 6] = [
+    history_line(MEMBER, Column::Register, THE_SEEDED_DROP, BY_THE_SEED),
+    history_line(MEMBER, Column::Superseded, SUPERSEDED_AT_THE_DROP, BY_THE_SEED),
+    history_line(MEMBER, Column::Identity, "stands", BY_THE_CREATION_ARM),
+    history_line(JOINER, Column::Register, THE_SEEDED_DROP, BY_THE_SEED),
+    history_line(JOINER, Column::Superseded, SUPERSEDED_AT_THE_DROP, BY_THE_SEED),
+    history_line(
+        JOINER,
+        Column::Presence,
+        "orders=B, orders.__stg.a1=none",
+        BY_THE_CREATION_ARM_OR_THE_FIRST_ROW,
+    ),
+];
+
+fn history_lines(shape: Shape) -> &'static [Line] {
+    match shape {
+        Shape::Equal => &[],
+        Shape::DropAfterBinding => &DROP_AFTER_BINDING,
+        Shape::SeededThenMade => &SEEDED_THEN_MADE,
+    }
+}
+
+/// The one history: A makes `orders` (C0) and drops it (D); B takes both and makes it again (C2); C, having heard nothing,
+/// makes a stage (S) and binds it (B).
+struct OneHistory {
+    world: World,
+    entries: [(&'static str, OplogEntry); 5],
+    labels: [(&'static str, Stamp); 5],
+    want: Expected,
+}
+
+impl OneHistory {
+    fn new() -> OneHistory {
+        let mut world = World::empty();
+        let c0 = world.made("A.create(orders)@110");
+        let d = world.made("A.drop(orders)@120");
+        world.steps("B<-A entries");
+        let c2 = world.made("B.create(orders)@130");
+        let s = world.stage_by(C as usize, 140);
+        let bind = world.bind_by(C as usize, 150, &s);
+        let entries = [("C0", c0), ("D", d), ("C2", c2), ("S", s), ("B", bind)];
+        let labels = entries.each_ref().map(|(name, entry)| (*name, entry.stamp));
+        assert!(
+            labels.windows(2).all(|pair| pair[0].1 < pair[1].1),
+            "premise: C0 < D < C2 < S < B: {labels:?}"
+        );
+        let want = world.ledger.expected("orders");
+        OneHistory { world, entries, labels, want }
+    }
+
+    fn entry(&self, name: &str) -> &OplogEntry {
+        &self.entries.iter().find(|(n, _)| *n == name).expect("an entry of the history").1
+    }
+
+    /// A fresh member that takes the history in `order`, one window an entry.
+    fn member_taking(&self, order: &str) -> (Engine, tempfile::TempDir) {
+        let (member, dir) = fresh_member(self.world.cluster.base);
+        for name in order.split(' ') {
+            deliver(&member, self.entry(name))
+                .unwrap_or_else(|e| panic!("premise: {order}: {name} is taken: {e}"));
+        }
+        (member, dir)
+    }
+}
+
+/// **PIN: one history in every causal order, and a joiner from each member.** A member differs from the function
+/// exactly where the binding arrives before the later creation: its register holds the drop, which the function does not
+/// (the drop rule lifts it where the drop arrives after the binding, deleting the seed where the binding seeds it), and
+/// where the drop arrived first the later creation is made, hidden (the creation arm). The joiner from such a member
+/// holds a tombstone of that identity.
+#[test]
+fn pin_one_history_in_every_causal_order_and_a_joiner_from_each() {
+    let history = OneHistory::new();
+    let interleavings: BTreeSet<String> = (0..5)
+        .flat_map(|at_s| ((at_s + 1)..5).map(move |at_b| (at_s, at_b)))
+        .map(|(at_s, at_b)| {
+            let mut chain = ["C0", "D", "C2"].into_iter();
+            let order: Vec<&str> = (0..5)
+                .map(|i| match i {
+                    i if i == at_s => "S",
+                    i if i == at_b => "B",
+                    _ => chain.next().expect("three of the chain"),
+                })
+                .collect();
+            order.join(" ")
+        })
+        .collect();
+    assert_eq!(
+        HISTORY_ORDERS.iter().map(|(order, _)| (*order).to_string()).collect::<BTreeSet<_>>(),
+        interleavings,
+        "premise: every causal order is a row"
+    );
+    let mut of_the_recorded_first = None;
+    for (order, shape) in HISTORY_ORDERS {
+        let (member, dir) = history.member_taking(order);
+        let views = receivers(history.world.cluster.base, &member, &history.want, order);
+        assert_eq!(
+            pins_missed(
+                &history.want,
+                &views,
+                history_lines(shape),
+                &history.labels,
+                (LANDED, CONVERTED)
+            ),
+            Vec::<String>::new(),
+            "{order}"
+        );
+        if shape == Shape::SeededThenMade {
+            let made = found(member.get_collection(DB, "orders"), "get_collection").unwrap();
+            assert_eq!(
+                made.map(|c| c.created),
+                Some(history.entry("C2").stamp.hlc),
+                "{order}: the identity that stands is the later creation's"
+            );
+        }
+        if order == "C0 D C2 S B" {
+            of_the_recorded_first = Some((member, dir, views));
+        }
+    }
+    // The joiner of the history as it was first recorded: A, which made C0 and D, joins the member of the recorded first
+    // order by pages. It is an old member that holds its own tombstone of the identity, so it is seated as a member.
+    let (first, _dir, views) =
+        of_the_recorded_first.expect("premise: the recorded first order ran");
+    let a = history.world.cluster.e(A as usize);
+    a.finish_purges_now().unwrap();
+    assert!(pages(a, &first, None).unwrap() > 0, "premise: a page was applied");
+    let joined = receiver_view(a, Seat::Member, &history.want);
+    assert_eq!(
+        pins_missed(
+            &history.want,
+            &[views[MEMBER].clone(), joined.clone()],
+            &[],
+            &history.labels,
+            (LANDED, CONVERTED)
+        ),
+        Vec::<String>::new(),
+        "the old member that joins"
+    );
+    assert_eq!(
+        label(&history.labels, joined.own_tombstone),
+        "B",
+        "its tombstone of the identity is at the binding after the join (no column compares its stamp)"
+    );
+}
+
+/// `view` with `column` made to agree with the function.
+fn made_to_agree(want: &Expected, mut view: View, column: Column) -> View {
+    match column {
+        Column::Register => view.register = as_stored(&want.answer.register),
+        Column::Superseded => view.superseded = want.answer.superseded.clone(),
+        Column::Identity => view.identity_stands = want.answer.identity_stands,
+        Column::Presence => view.own_tombstone = None,
+        other => panic!("no line is of {other:?}"),
+    }
+    view
+}
+
+/// `view` with a third value in `column`: neither the pinned one nor the function's. `None` for a column that has two.
+fn made_otherwise(labels: &Labels, mut view: View, column: Column) -> Option<View> {
+    let at = |name: &str| labels.iter().find(|(n, _)| *n == name).map(|(_, stamp)| *stamp);
+    match column {
+        Column::Register => {
+            view.register = vec![(at("B")?, RegisterEvent::LogicalDrop)];
+        }
+        Column::Superseded => {
+            view.superseded.insert("orders".into(), Some(at("C2")?));
+        }
+        Column::Presence => view.own_tombstone = Some(at("D")?),
+        Column::Identity => return None,
+        other => panic!("no line is of {other:?}"),
+    }
+    Some(view)
+}
+
+/// What the matcher is for, on the one history's own views: for every line, the receiver made to agree misses it, and so
+/// does the receiver holding a third value of the column; and a difference in a column no line names is missed.
+#[test]
+fn a_member_made_to_agree_or_to_differ_otherwise_misses_its_pin() {
+    let history = OneHistory::new();
+    let (mut agreed, mut otherwise, mut unnamed) = (0, 0, 0);
+    for (order, shape) in HISTORY_ORDERS {
+        let (member, _dir) = history.member_taking(order);
+        let views = receivers(history.world.cluster.base, &member, &history.want, order);
+        let missed_with = |receiver: usize, view: View| {
+            let mut views = views.to_vec();
+            views[receiver] = view;
+            pins_missed(
+                &history.want,
+                &views,
+                history_lines(shape),
+                &history.labels,
+                (LANDED, CONVERTED),
+            )
+        };
+        assert_eq!(missed_with(MEMBER, views[MEMBER].clone()), Vec::<String>::new(), "{order}");
+        let starts =
+            |missed: &[String], with: &str| missed.len() == 1 && missed[0].starts_with(with);
+        for line in history_lines(shape) {
+            let view = &views[line.seat];
+            let missed =
+                missed_with(line.seat, made_to_agree(&history.want, view.clone(), line.column));
+            assert!(starts(&missed, "no difference:"), "{order} {line:?}: {missed:?}");
+            agreed += 1;
+            if let Some(view) = made_otherwise(&history.labels, view.clone(), line.column) {
+                let missed = missed_with(line.seat, view);
+                assert!(starts(&missed, "another value:"), "{order} {line:?}: {missed:?}");
+                otherwise += 1;
+            }
+        }
+        for receiver in [MEMBER, JOINER] {
+            let mut view = views[receiver].clone();
+            view.alive.clear();
+            let missed = missed_with(receiver, view);
+            assert!(starts(&missed, "no line:"), "{order} receiver {receiver}: {missed:?}");
+            unnamed += 1;
+        }
+    }
+    // three orders of four lines and three of six; of those six, one is of a column that has two values
+    assert_eq!(
+        (agreed, otherwise, unnamed),
+        (30, 27, 20),
+        "every line and every receiver was changed"
+    );
+}
+
+/// Once a line is lifted the matcher does not hold it: the difference it excused is reported as one with no line, and the
+/// lines not lifted are held as before. On the one history's own views, with every line lifted and with some.
+#[test]
+fn a_lifted_line_is_ignored_and_its_difference_reported() {
+    let history = OneHistory::new();
+    let (mut lifted_all, mut lifted_some) = (0, 0);
+    for (order, shape) in HISTORY_ORDERS {
+        let (member, _dir) = history.member_taking(order);
+        let views = receivers(history.world.cluster.base, &member, &history.want, order);
+        let lines = history_lines(shape);
+        let missed = |landed: &[Change], converted: &[Kind]| {
+            pins_missed(&history.want, &views, lines, &history.labels, (landed, converted))
+        };
+        let reported = |missed: &[String]| {
+            assert!(missed.iter().all(|m| m.starts_with("no line:")), "{order}: {missed:?}");
+            missed.len()
+        };
+        let of_all = reported(&missed(&EVERY_CHANGE, &EVERY_KIND));
+        assert_eq!(of_all, lines.len(), "{order}: every line is lifted, each difference reported");
+        lifted_all += of_all;
+        if shape == Shape::SeededThenMade {
+            // the seed's change alone: the four lines it keys lift, the two others are held
+            let of_some = reported(&missed(&[Change::NoSeed], HISTORY_KINDS));
+            assert_eq!(of_some, 4, "{order}: the register and superseded lines alone");
+            lifted_some += of_some;
+        }
+    }
+    // three orders of four lines and three of six; the three of six again with the four of the seed's
+    assert_eq!((lifted_all, lifted_some), (30, 12), "premise: every line was lifted");
+}
+
+// -- A parked binding above a drop and a write, released ------------------------------------------------------------
+
+const RELEASE_KINDS: &[Kind] = &[Kind::Drop, Kind::Stage, Kind::Bind];
+
+const fn release_line(seat: usize, column: Column, held: &'static str) -> Line {
+    Line { seat, column, held, key: Key { lifts: BY_THE_SEED, kinds: RELEASE_KINDS } }
+}
+
+const THE_DROP_FIRST_LINES: [Line; 4] = [
+    release_line(MEMBER, Column::Register, THE_SEEDED_DROP),
+    release_line(MEMBER, Column::Superseded, SUPERSEDED_AT_THE_DROP),
+    release_line(JOINER, Column::Register, THE_SEEDED_DROP),
+    release_line(JOINER, Column::Superseded, SUPERSEDED_AT_THE_DROP),
+];
+
+/// **PIN: a binding held parked while the drop below it and a write above it arrive, then released.** A makes
+/// `orders` with a document; B takes it and drops it (D); C makes a stage above D and binds it (B); W is a write of A's
+/// above B. **The stage and the parked binding arrive by a batch with no window: a TEST DELIVERY,** no route of a cluster.
+/// The member that met the drop while the binding was parked holds the drop in its register after the release; the one that
+/// met the write first does not. Each joiner equals its member.
+#[test]
+fn pin_a_parked_binding_above_a_drop_and_a_write_released() {
+    let mut world = World::empty();
+    let create = world.made("A.create(orders)@110");
+    let new_of_a = |world: &mut World, step: &str| {
+        let before: BTreeSet<Stamp> =
+            own_entries(world.cluster.e(A as usize)).unwrap().keys().copied().collect();
+        world.steps(step);
+        let mut new: Vec<OplogEntry> = own_entries(world.cluster.e(A as usize))
+            .unwrap()
+            .into_values()
+            .filter(|entry| !before.contains(&entry.stamp))
+            .collect();
+        assert_eq!(new.len(), 1, "premise: {step} appends one entry: {new:?}");
+        new.remove(0)
+    };
+    let document = new_of_a(&mut world, "A.write(orders/1)@111");
+    world.steps("B<-A entries");
+    let d = world.made("B.drop(orders)@120");
+    let s = world.stage_by(C as usize, 140);
+    let bind = world.bind_by(C as usize, 150, &s);
+    let w = new_of_a(&mut world, "A.write(orders/2)@160");
+    assert!(
+        create.stamp < d.stamp && d.stamp < s.stamp && s.stamp < bind.stamp && bind.stamp < w.stamp,
+        "premise: create < D < S < B < W"
+    );
+    let labels = [("D", d.stamp), ("S", s.stamp), ("B", bind.stamp), ("W", w.stamp)];
+    let want = world.ledger.expected("orders");
+    let rows: [(&str, [&str; 4], &[Line]); 2] = [
+        ("the drop first", ["S", "B", "D", "W"], &THE_DROP_FIRST_LINES),
+        ("the write first", ["S", "W", "B", "D"], &[]),
+    ];
+    for (what, order, lines) in rows {
+        let (member, _dir) = fresh_member(world.cluster.base);
+        deliver(&member, &create).unwrap();
+        deliver(&member, &document).unwrap();
+        for step in order {
+            match step {
+                "S" => {
+                    member.apply_batch(std::slice::from_ref(&s)).unwrap();
+                }
+                "B" => {
+                    member.apply_batch(std::slice::from_ref(&bind)).unwrap();
+                }
+                "D" => deliver(&member, &d).unwrap(),
+                "W" => deliver(&member, &w).unwrap(),
+                other => panic!("no step {other}"),
+            }
+            member.finish_purges_now().unwrap();
+        }
+        let (in_effect, parked) = register_of(&member);
+        assert_eq!(
+            (in_effect, parked),
+            (Vec::new(), vec![bind.stamp]),
+            "premise: {what}: the binding is parked before its release"
+        );
+        deliver(&member, &bind).unwrap();
+        member.finish_purges_now().unwrap();
+        let views = receivers(world.cluster.base, &member, &want, what);
+        assert_eq!(
+            pins_missed(&want, &views, lines, &labels, (LANDED, CONVERTED)),
+            Vec::<String>::new(),
+            "{what}"
+        );
+    }
+}
+
+// -- The keys -------------------------------------------------------------------------------------------------------
+
+/// A pin lifts by its changes and its kinds. And on the tree's own lines of the one history: two of one set of kinds with
+/// different changes lift apart.
+#[test]
+fn a_pin_lifts_by_its_changes_and_its_kinds() {
+    use Change::*;
+    let both = Key::on(Lifts::All(&[NoSeed, CreationArm]));
+    assert!(!both.lifted(&[NoSeed], &[]), "all: one of the two");
+    assert!(both.lifted(&[CreationArm, NoSeed], &[]), "all: the two");
+    let either = Key::on(Lifts::Any(&[CreationArm, FirstRow]));
+    assert!(!either.lifted(&[NoSeed], &[]), "any: neither");
+    assert!(either.lifted(&[FirstRow], &[]), "any: the second alone");
+    assert!(either.lifted(&[CreationArm], &[]), "any: the first alone");
+    let of_a_kind = Key { lifts: Lifts::All(&[NoSeed]), kinds: &[Kind::Drop] };
+    assert!(!of_a_kind.lifted(&[NoSeed], &[]), "a kind not converted keeps the pin");
+    assert!(!of_a_kind.lifted(&[], &[Kind::Drop]), "the kind converted and the change not in");
+    assert!(of_a_kind.lifted(&[NoSeed], &[Kind::Drop]), "both in");
+    // The one history's lines with the four kinds they name PASSED AS CONVERTED (the tree has converted none) and one
+    // change in: exactly these lift
+    let lifted_by = |change: Change| -> Vec<(Shape, usize, Column)> {
+        [Shape::DropAfterBinding, Shape::SeededThenMade]
+            .into_iter()
+            .flat_map(|shape| history_lines(shape).iter().map(move |line| (shape, line)))
+            .filter(|(_, line)| line.key.lifted(&[change], HISTORY_KINDS))
+            .map(|(shape, line)| (shape, line.seat, line.column))
+            .collect()
+    };
+    use Shape::{DropAfterBinding as Late, SeededThenMade as Seeded};
+    assert_eq!(
+        lifted_by(NoSeed),
+        vec![
+            (Seeded, MEMBER, Column::Register),
+            (Seeded, MEMBER, Column::Superseded),
+            (Seeded, JOINER, Column::Register),
+            (Seeded, JOINER, Column::Superseded),
+        ],
+        "S"
+    );
+    assert_eq!(
+        lifted_by(DropRule),
+        vec![
+            (Late, MEMBER, Column::Register),
+            (Late, MEMBER, Column::Superseded),
+            (Late, JOINER, Column::Register),
+            (Late, JOINER, Column::Superseded),
+        ],
+        "R"
+    );
+    assert_eq!(
+        lifted_by(CreationArm),
+        vec![(Seeded, MEMBER, Column::Identity), (Seeded, JOINER, Column::Presence)],
+        "C"
+    );
+    assert_eq!(
+        lifted_by(FirstRow),
+        vec![(Seeded, JOINER, Column::Presence)],
+        "the marks kept apart"
+    );
+}
+
+/// The pins of the tree that are lifted with the changes `landed` in and the kinds `converted` converted, each by name,
+/// once for each key: every key of the tree is in this one list.
+fn pins_lifted(landed: &[Change], converted: &[Kind]) -> Vec<&'static str> {
+    let of_single_rows = [
+        ("PIN B", PIN_B),
+        ("PIN P", PIN_P),
+        ("the stamp pin", STAMP_PIN),
+        ("the creator's hidden identity", THE_HIDDEN_IDENTITY_PIN),
+        ("the joiner that lacks the identity's tombstone", THE_LACKING_JOINER_PIN),
+        ("the stopped joiner", THE_STOPPED_JOINER_PIN),
+        ("R1 not enforced", R1_NOT_ENFORCED_PIN),
+    ];
+    let of_lines = DROP_AFTER_BINDING
+        .iter()
+        .chain(&SEEDED_THEN_MADE)
+        .map(|line| ("a line of the one history", line.key))
+        .chain(THE_DROP_FIRST_LINES.iter().map(|line| ("a line of the parked release", line.key)));
+    of_single_rows
+        .into_iter()
+        .chain(of_lines)
+        .filter(|(_, key)| key.lifted(landed, converted))
+        .map(|(what, _)| what)
+        .collect()
+}
+
+/// The guard: no pin of the tree is lifted. A commit that lands a pin's changes and converts its kinds deletes the pin.
+#[test]
+fn no_pin_in_the_tree_is_lifted() {
+    assert_eq!(pins_lifted(LANDED, CONVERTED), Vec::<&str>::new(), "lifted, and still in the tree");
+}
+
+/// The guard, told of one set of changes at a time with the kinds of the one history's lines converted (the parked
+/// release's are among them), names exactly the pins that set lifts: every key of the tree is in one of these answers.
+#[test]
+fn the_guard_names_what_each_change_lifts() {
+    use Change::*;
+    let line1 = "a line of the one history";
+    let line2 = "a line of the parked release";
+    let rows: [(&[Change], Vec<&str>); 9] = [
+        (&[], vec![]),
+        (&[NoSeed], [[line1; 4], [line2; 4]].concat()),
+        (&[DropRule], vec![line1; 4]),
+        (&[DatabaseBurials], vec!["PIN B"]),
+        (&[CreationArm], [&["the creator's hidden identity"][..], &[line1; 2]].concat()),
+        (
+            &[FirstRow],
+            vec!["PIN P", "the stamp pin", "the joiner that lacks the identity's tombstone", line1],
+        ),
+        (&[Readers], vec![]),
+        (
+            &[FirstRow, Readers],
+            vec![
+                "PIN P",
+                "the stamp pin",
+                "the joiner that lacks the identity's tombstone",
+                "the stopped joiner",
+                line1,
+            ],
+        ),
+        (&[NoScopedStage], vec!["R1 not enforced"]),
+    ];
+    for (landed, named) in rows {
+        assert_eq!(pins_lifted(landed, HISTORY_KINDS), named, "{landed:?}");
+    }
+}
+
+/// A kind not converted keeps the pin, on the tree's own keys: with every change in, no line comes off while a kind it
+/// names is not converted. The keys of single rows name no kind and come off with their changes alone.
+#[test]
+fn a_kind_not_converted_keeps_every_line_that_names_it() {
+    let single_rows = [
+        "PIN B",
+        "PIN P",
+        "the stamp pin",
+        "the creator's hidden identity",
+        "the joiner that lacks the identity's tombstone",
+        "the stopped joiner",
+        "R1 not enforced",
+    ];
+    assert_eq!(pins_lifted(&EVERY_CHANGE, &[]), single_rows, "no kind converted");
+    for left_out in HISTORY_KINDS {
+        let converted: Vec<Kind> = EVERY_KIND.into_iter().filter(|kind| kind != left_out).collect();
+        let mut lifted = single_rows.to_vec();
+        // the parked release's lines name every kind of the history's but the creation
+        if !RELEASE_KINDS.contains(left_out) {
+            lifted.extend(["a line of the parked release"; 4]);
+        }
+        assert_eq!(pins_lifted(&EVERY_CHANGE, &converted), lifted, "all but {left_out:?}");
+    }
+}
+
+// -- The pins the comparison consults -------------------------------------------------------------------------------
+
+/// Every change.
+const EVERY_CHANGE: [Change; 7] = [
+    Change::NoSeed,
+    Change::DropRule,
+    Change::DatabaseBurials,
+    Change::CreationArm,
+    Change::FirstRow,
+    Change::Readers,
+    Change::NoScopedStage,
+];
+
+/// Every kind of fact.
+const EVERY_KIND: [Kind; 7] = [
+    Kind::Create,
+    Kind::Touch,
+    Kind::Drop,
+    Kind::DatabaseDrop,
+    Kind::Stage,
+    Kind::Bind,
+    Kind::Recreate,
+];
+
+fn every_change_but(change: Change) -> Vec<Change> {
+    EVERY_CHANGE.into_iter().filter(|other| *other != change).collect()
+}
+
+/// PIN B, PIN P and the stamp pin themselves, each asked with its change in and nothing else, and with every change but
+/// its own in and every kind converted: the first takes it away and the second leaves it.
+#[test]
+fn each_pin_the_comparison_consults_goes_with_its_own_change() {
+    // PIN B: a database drop's burial sorts above the drop, which is the function's floor
+    let mut world = World::empty();
+    world.steps("A.create(orders)@110; B<-A entries");
+    world.steps("B.dropdb@130");
+    let buried = world.ledger.expected("orders");
+    let burial = buried.pinned_at(&[], &[]);
+    assert!(burial.is_some() && burial > buried.answer.floor, "premise: PIN B applies: {burial:?}");
+    assert_eq!(buried.pinned_at(&[Change::DatabaseBurials], &[]), None, "PIN B: its change alone");
+    assert_eq!(
+        buried.pinned_at(&every_change_but(Change::DatabaseBurials), &EVERY_KIND),
+        burial,
+        "PIN B: every kind converted and every change but its own"
+    );
+    // PIN P and the stamp pin: a binding is the name's first event, and a drop ends what it bound
+    let mut world = World::empty();
+    let stage = world.stage_by(C as usize, 140);
+    world.bind_by(C as usize, 150, &stage);
+    let dropped = world.made("C.drop(orders)@160");
+    let want = world.ledger.expected("orders");
+    let seat = Seat::JoinerAfterRelease;
+    assert!(pin_p(&want, seat, &[], &[]), "premise: PIN P applies");
+    assert_eq!(
+        stamp_pin(&want, STAGE, seat, &[], &[]),
+        Some(dropped.stamp),
+        "premise: the stamp pin applies"
+    );
+    assert!(!pin_p(&want, seat, &[Change::FirstRow], &[]), "PIN P: its change alone");
+    assert_eq!(
+        stamp_pin(&want, STAGE, seat, &[Change::FirstRow], &[]),
+        None,
+        "the stamp pin: its change alone"
+    );
+    let others = every_change_but(Change::FirstRow);
+    assert!(pin_p(&want, seat, &others, &EVERY_KIND), "PIN P: every change but its own");
+    assert_eq!(
+        stamp_pin(&want, STAGE, seat, &others, &EVERY_KIND),
+        Some(dropped.stamp),
+        "the stamp pin: every change but its own"
+    );
+}
