@@ -27621,6 +27621,39 @@ stopped walk followed by a 0.47.2 start, exact counts at the end; **stop a force
 to ready, stop it, start 0.48: the walk restarts from zero, with the reason logged, and does not resume**;
 a backup restored across the builds; a mixed pair.
 
+**Addendum, 0.62.0: a stamp with no origin is covered by every cut, in this digest and in the definition digest.**
+A snapshot page that ends a dropped life on its floor alone ([ADR-235](#adr-235--a-snapshot-page-whose-life-began-after-a-drop-ends-the-life-standing-here-that-the-drop-ended-when-no-tombstone-arrives-to-say-so)) knows when the drop was and not who
+made it, so what it does is stamped with that time and the **zero node**: the sweep's removals, which raise the
+collection's kept row (`maxw` and `bare_max`), the definitions the sweep drops, and the drop record it leaves. No
+member is the zero node and no vector holds it, so a cut's component for it is zero for ever. Judged by that
+component each of those stamps was above every cut. For as long as the row or the record held one, this digest held
+the collection busy, deferred it for a bare tombstone (`bare_tombstone`) or started its scan of the oplog from the
+beginning (`budget`); the definition digest deferred it (`incarnation`, `definition_above_cut`). Either digest or
+both, by what still held such a stamp: where the drop's own entry later replaced the record, the kept row alone did,
+and its maxima never fall. A real divergence in the collection then went unreported, retention included. 0.61.0 has
+this.
+
+**The rule: a stamp with no origin is never tested against a cut. It is covered.** One function,
+`digest_probe::above_cut`, is the only place either digest reads a cut to judge a stamp: the coverage half of the
+test of a drop record, the kept row's quiet test and bare-tombstone test, the scan's starting point and the scan
+itself, and the definition digest's test for a definition above the cut. A test over the two files' source holds
+that. What else those tests ask is unchanged: a life that is not newer than a drop still defers, and so does a bare
+tombstone under a real origin until the cut covers it.
+
+**Why comparing is right.** The removal has no entry, so there is no lag that a cut could wait out. A tombstone adds
+nothing to a digest: a peer that ended the same life compares equal, and a peer that still holds it compares
+unequal, which is true. **It changes a read and no stored row.**
+
+**The cost.** A collection is now compared while a peer may still hold records of the ended life. That is a finding,
+and this member's repair from such a peer takes nothing of the old life, which is below its floor. A peer still
+**on the old life** is expected to learn of the drop from its own repair, which meets the newer life and plans a full
+snapshot. A peer **on the newer life that still holds records of the old one** may not be healed by a repair: a
+repair's pull runs no floor branch, and a carried delete under a stamp with no origin fails the coverage test, so
+where this member's removals carry such a stamp the repair removes nothing there. Those records go if that peer later
+takes the drop's own entry, or a snapshot that is not a repair's. Until then the finding is true and stands, and the
+operator's steps for a digest finding apply ([operations.md](operations.md#the-cut-digest)). All of this is read from
+the code, not run.
+
 ---
 
 ## ADR-231 — A drop that reaches a newer life sets its floor at the drop and removes what that life took in of the one before
@@ -27950,6 +27983,11 @@ the pinned-transaction tests; the wire in both directions across a version bound
 members; and a mutation table (one row per validity clause of the hint, per deferral, per predicate read in a
 pinned transaction, per framing term of the hash, and for the WARN cap and the stuck count), every row of which
 is killed, argued equivalent, or listed as unreachable in the pull request.
+
+**Addendum, 0.62.0: a definition's stamp with no origin is covered by every cut**
+([ADR-230's addendum](#adr-230--the-cut-digest-a-kept-xor-per-collection-compared-at-the-cut-two-members-have-both-processed-finds-the-lost-update-the-count-cannot-see)). A sweep that drops a dropped life's definitions at a drop known by its time alone
+records them under the zero node, as it does the drop record. This digest judges both through the cut digest's one
+read, so neither defers a collection.
 
 ## ADR-233 — A snapshot page moves the clock past what it restores, and honours the receiver's own index tombstone
 

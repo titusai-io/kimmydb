@@ -35,7 +35,7 @@ use crate::codec;
 use crate::definition_digest::{
     DefinitionHash, DefinitionKey, DefinitionKind, FORMAT, definition_list,
 };
-use crate::digest_probe::drop_defers;
+use crate::digest_probe::{above_cut, drop_defers};
 use crate::engine::{Engine, PairedShadows};
 use crate::error::Result;
 use crate::meta::CollectionMeta;
@@ -392,7 +392,7 @@ impl Engine {
         meta: &CollectionMeta,
         cut: &VersionVector,
     ) -> Result<Option<Origin>> {
-        let above = |stamp: &Stamp| stamp.hlc > cut.get(stamp.origin());
+        let above = |stamp: &Stamp| above_cut(cut, stamp.origin(), stamp.hlc).is_some();
         if let Some(stamp) = meta
             .indexes
             .iter()

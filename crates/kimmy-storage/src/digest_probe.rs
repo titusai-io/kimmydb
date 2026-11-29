@@ -5,7 +5,8 @@
 //! stamp per origin both have witnessed. Anything stamped at or below `V` was
 //! processed by both before the exchange began and cannot change for the
 //! length of it; anything above is *uncovered*, and its keys are excluded from
-//! both digests.
+//! both digests. **A stamp with no origin is below every cut** ([`above_cut`],
+//! the one read of a cut for a stamp, which the definition digest uses too).
 //!
 //! **The invariant: a comparison is valid only if both sides excluded the same
 //! keys.** A collection is *quiet* at a cut when no record in it is stamped
@@ -34,7 +35,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use kimmy_core::{CollectionId, Hlc, Stamp, VersionVector};
+use kimmy_core::{CollectionId, Hlc, NodeId, Origin, Stamp, VersionVector};
 use redb::{ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
@@ -405,6 +406,23 @@ enum ScanFor {
     Only(Option<CollectionId>),
 }
 
+/// The cut's component for `origin` where a stamp at `at` is **above** the cut, and `None` where the cut covers it:
+/// the one place either probe reads a cut to judge a stamp.
+///
+/// **A stamp with no origin, one under the zero node, is covered by every cut.** The zero node is no member: no
+/// vector holds it, so a cut's component for it is zero for ever, and judged like any other such a stamp would be
+/// above every cut and its collection never compared again. It is the stamp of what was done at a drop known by its
+/// time alone (a snapshot page that ends a life on its floor, ADR-235): the sweep's removals, the definitions it
+/// drops and the record it leaves. No entry carries them, so there is no lag that a cut could wait out. Whatever
+/// the epoch beside the zero node; no member's id is zero. It changes a read and no stored row.
+pub(crate) fn above_cut(cut: &VersionVector, origin: Origin, at: Hlc) -> Option<Hlc> {
+    if origin.node == NodeId::from_bytes([0; 16]) {
+        return None;
+    }
+    let component = cut.get(origin);
+    (at > component).then_some(component)
+}
+
 /// Whether a drop tombstone defers a collection at this cut (B3 coverage fix).
 ///
 /// A drop leaves its tombstone for the retention, long after both members have
@@ -419,7 +437,7 @@ enum ScanFor {
 /// A drop older than the retention is no longer held: that case is the
 /// horizon's (`tombstone_retention_secs >= oplog_retention_secs`).
 pub(crate) fn drop_defers(tombstone: Option<Stamp>, created: Hlc, cut: &VersionVector) -> bool {
-    tombstone.is_some_and(|at| at.hlc > cut.get(at.origin()) || created <= at.hlc)
+    tombstone.is_some_and(|at| above_cut(cut, at.origin(), at.hlc).is_some() || created <= at.hlc)
 }
 
 /// What subtracting a set of keys from a row came to.
@@ -676,8 +694,11 @@ impl Engine {
         for meta in &metas {
             let row = live_digest::kept_row(&rows, meta.id.0)?.unwrap_or_default();
             let dropped = Self::collection_dropped_at_in(txn, meta.id)?;
-            let quiet = row.maxw.iter().all(|(node, hlc)| *hlc <= cut.get(*node));
-            let deferred = if row.bare_max.iter().any(|(node, hlc)| *hlc > cut.get(*node)) {
+            let quiet =
+                row.maxw.iter().all(|(origin, hlc)| above_cut(cut, *origin, *hlc).is_none());
+            let bare =
+                row.bare_max.iter().any(|(origin, hlc)| above_cut(cut, *origin, *hlc).is_some());
+            let deferred = if bare {
                 Some(Defer::BareTombstone)
             } else if drop_defers(dropped, meta.created, cut)
                 // A life that owes ADR-231's sweep for this drop (created above
@@ -738,8 +759,8 @@ impl Engine {
         // (a frozen or retired one) does not drag the scan back (review N3).
         let from = busy
             .iter()
-            .flat_map(|id| facets[id].row.maxw.iter().filter(|(node, hlc)| **hlc > cut.get(**node)))
-            .map(|(node, _)| cut.get(*node))
+            .flat_map(|id| facets[id].row.maxw.iter())
+            .filter_map(|(origin, hlc)| above_cut(cut, *origin, *hlc))
             .min()
             .unwrap_or(Hlc::ZERO);
         match self.scan_uncovered(txn, cut, &busy, from, spend)? {
@@ -780,7 +801,7 @@ impl Engine {
                 return Ok(None);
             }
             let stamp = codec::decode_oplog_key(key)?;
-            if stamp.hlc <= cut.get(stamp.origin()) {
+            if above_cut(cut, stamp.origin(), stamp.hlc).is_none() {
                 continue;
             }
             let (_, collection) = codec::decode_oplog_kind_and_collection(value)?;
