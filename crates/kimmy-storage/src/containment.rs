@@ -222,6 +222,8 @@ impl Engine {
         if !self.met_peer.load(SeqCst) || self.met_peer_written.load(SeqCst) {
             return Ok(());
         }
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.fail_if_armed(crate::engine::FailPoint::MetPeerWrite)?;
         let txn = self.begin_write(WriterHolder::Ddl)?;
         txn.open_table(tables::META)?.insert(tables::META_MET_PEER, self.epoch().0.as_slice())?;
         txn.commit()?;

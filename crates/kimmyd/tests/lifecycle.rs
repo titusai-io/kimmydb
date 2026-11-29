@@ -3577,3 +3577,108 @@ async fn a_start_serves_a_store_that_holds_the_stragglers_of_a_late_drop_without
     second.signal("TERM");
     assert!(second.wait_exit().success());
 }
+
+// A write of the member's own parked, at a start (ADR-212)
+
+/// A data directory a member has run with a peer in, whose store holds a write of its own parked: the binding of a name to a
+/// stage it made, shown to it again as a write it lost, stamped with its own origin. No catching-up marker.
+fn a_data_directory_with_a_write_of_its_own_parked(data: &Path) {
+    use kimmy_core::{CollectionBind, CollectionId, Hlc, MergePolicy, OpKind, OplogEntry, Stamp};
+    const STAGE: &str = "orders.__stg.a1";
+    std::fs::create_dir_all(data).unwrap();
+    let engine = kimmy_storage::Engine::open(&data.join("kimmy.redb")).unwrap();
+    let deadline = Hlc::new(kimmy_storage::physical_now_ms() + 60_000, 0);
+    engine.create_stage("app", STAGE, MergePolicy::Document, deadline).unwrap();
+    let creation = engine
+        .entries_for_peer(Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+        .unwrap()
+        .entries
+        .into_iter()
+        .find(|entry| entry.kind == OpKind::CreateCollection)
+        .expect("premise: the stage's creation");
+    let binding = OplogEntry {
+        stamp: Stamp::new(
+            Hlc::new(creation.stamp.hlc.wall_ms + 1, 0),
+            engine.node_id(),
+            engine.epoch(),
+        ),
+        kind: OpKind::BindCollection,
+        collection: CollectionId::derive("app", "orders"),
+        doc_id: None,
+        body: Some(
+            bson::serialize_to_vec(&CollectionBind {
+                db: "app".into(),
+                name: "orders".into(),
+                physical: STAGE.into(),
+            })
+            .unwrap(),
+        ),
+        meta: None,
+    };
+    engine.apply_batch(std::slice::from_ref(&binding)).unwrap();
+    assert_eq!(engine.own_parked_events().unwrap(), vec![binding.stamp], "premise: parked");
+    // It has met a peer, so its start is judged by no restore guard.
+    engine.note_met_a_peer();
+    engine.persist_met_a_peer().unwrap();
+}
+
+/// E17's start leg: a start over a parked write of the member's own marks it, whatever became of the marker file.
+#[tokio::test]
+async fn a_start_with_a_write_of_its_own_parked_marks_the_member() {
+    let client = reqwest::Client::new();
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    a_data_directory_with_a_write_of_its_own_parked(&data);
+    assert!(!data.join(CATCHING_UP_FILE).exists(), "premise: no marker before the start");
+    let mut run = Run::spawn_clustered(dir.path(), "parked", dead_port(), 120);
+    run.wait_live(&client).await;
+    // Until the node answers for itself: ready, or catching up and saying so.
+    let deadline = Instant::now() + PATIENCE;
+    let (status, header) = loop {
+        let (status, header, _) = readyz(&run, &client).await;
+        if status == 200 || header.is_some() {
+            break (status, header);
+        }
+        assert!(Instant::now() < deadline, "never answered for itself; log: {}", run.log());
+        tokio::time::sleep(POLL).await;
+    };
+    assert_eq!(
+        (status, header.is_some(), data.join(CATCHING_UP_FILE).exists()),
+        (503, true, true),
+        "(readyz, says it is catching up, the marker file); log: {}",
+        run.log()
+    );
+    run.signal("TERM");
+    assert!(run.wait_exit().success());
+}
+
+/// E17's leg of a mark that cannot be written: the start fails, rather than serve a member that should be held. Without a
+/// marker file the mark has to be written.
+#[tokio::test]
+async fn a_start_with_a_write_of_its_own_parked_fails_where_the_member_cannot_be_marked() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    a_data_directory_with_a_write_of_its_own_parked(&data);
+    // A directory where the marker's temporary file goes: every write of the marker fails, and the replay floor's do not.
+    std::fs::create_dir(data.join(format!("{CATCHING_UP_FILE}.tmp"))).unwrap();
+    assert!(!data.join(CATCHING_UP_FILE).exists(), "premise: no marker before the start");
+    let run = Run::spawn_clustered(dir.path(), "unmarkable", dead_port(), 120);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let exited = loop {
+        if let Some(status) = run.child.lock().unwrap().try_wait().unwrap() {
+            break Some(status.success());
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        tokio::time::sleep(POLL).await;
+    };
+    assert_eq!(
+        exited,
+        Some(false),
+        "(the start fails: Some(false) is an exit that is not a success); log: {}",
+        run.log()
+    );
+    assert!(data.join("kimmy.replay-floor").exists(), "premise: the floor was written");
+    assert!(run.log().contains("catching-up marker"), "the error names the marker: {}", run.log());
+}

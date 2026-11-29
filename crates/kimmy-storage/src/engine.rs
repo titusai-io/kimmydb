@@ -104,6 +104,10 @@ pub enum FailPoint {
     BatchApply,
     /// A read of the witnessed vector.
     WitnessedRead,
+    /// [`Engine::persist_met_a_peer`]'s write, before anything of it is written.
+    MetPeerWrite,
+    /// [`Engine::own_parked_events`]: the read of this member's own parked stamps.
+    ParkedStampsRead,
 }
 
 /// What an armed fault's error says.

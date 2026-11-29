@@ -2740,6 +2740,10 @@ pub(crate) fn replay_apply(
     exhausted: bool,
     via: Via,
 ) -> Result<ReplayPage, ProtocolError> {
+    #[cfg(test)]
+    if let Some(hook) = TEST_BEFORE_REPLAY_APPLY.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
     let me = engine.node_id();
     // After `from` in stamp order: an entry of another epoch at `from`'s HLC is after it.
     let own: Vec<_> =
@@ -2801,10 +2805,18 @@ pub(crate) fn replay_apply(
                 "entries of this member's own that its retention removed: they prove no loss"
             );
         }
+        #[cfg(test)]
+        if let Some(hook) = TEST_BEFORE_REPLAY_BATCH.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
         // What this member's store did is this member's; anything else is what the peer
         // sent.
         let outcome = kimmy_storage::blocking(|| engine.apply_batch(&missing))
             .map_err(|e| from_storage(e, ProtocolError::Malformed))?;
+        #[cfg(test)]
+        if let Some(hook) = TEST_AFTER_REPLAY_BATCH.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
         if outcome.stopped() {
             // Whatever stopped the batch, the page is not done: the replay asks for it again. The
             // stall names the cause (a clock stop applies once the entry is due).
@@ -2918,6 +2930,10 @@ impl ReplayCounters {
     }
 
     fn bump(&self, via: Via, result: ReplayResult) {
+        #[cfg(test)]
+        if result == ReplayResult::Stalled {
+            TEST_STALLED_HERE.with(|stalls| stalls.set(stalls.get() + 1));
+        }
         self.cells[via as usize][result as usize]
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -2968,6 +2984,29 @@ thread_local! {
     /// Run once, by the next replay page applied on this thread, inside its lookups and before
     /// the first of them: what runs on a member during a contact.
     static TEST_BEFORE_REPLAY_LOOKUPS: std::cell::Cell<Option<fn(&Engine)>> = const { std::cell::Cell::new(None) };
+    /// A test seam: run once, by the next replay page applied on this thread, ahead of all
+    /// of it: after the arm's test that the replay is armed, and before anything of the apply.
+    static TEST_BEFORE_REPLAY_APPLY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// A test seam: run once, by the next round on this thread that replays this member's own
+    /// origin, after that replay and before the round's pull asks.
+    static TEST_AFTER_THE_REPLAY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// A test seam: run once, by the next pull on this thread, with its ask answered and
+    /// before its window is applied.
+    static TEST_BEFORE_THE_WINDOW_APPLIES: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// How many replay pages applied on this thread have stalled: for rows that need a count
+    /// no other row of the binary moves.
+    pub(crate) static TEST_STALLED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// A test seam: run once, by the next replay page applied on this thread that has a
+    /// batch, after its proof of loss has marked and before the batch.
+    static TEST_BEFORE_REPLAY_BATCH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// A test seam: run once, by the next replay page applied on this thread that has a
+    /// batch, after the batch has committed and before anything is made of its outcome.
+    static TEST_AFTER_REPLAY_BATCH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn replay_examine_time(left: Duration) -> Duration {
@@ -3370,6 +3409,10 @@ where
             clock,
         )
         .await?;
+        #[cfg(test)]
+        if let Some(hook) = TEST_AFTER_THE_REPLAY.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
     }
 
     // What this round's own replay stopped behind, where it stopped behind a parked event.
@@ -3743,6 +3786,11 @@ where
             };
             #[cfg(test)]
             std::thread::sleep(test_hooks::BEFORE_APPLY_TAKES.with(|t| t.get()));
+            #[cfg(test)]
+            if let Some(hook) = TEST_BEFORE_THE_WINDOW_APPLIES.with(|slot| slot.borrow_mut().take())
+            {
+                hook();
+            }
             // Timed from inside the closure, not around `blocking()`: on a
             // multi-thread runtime `blocking` is `block_in_place`, which can
             // itself take a moment to hand this worker's queued tasks to

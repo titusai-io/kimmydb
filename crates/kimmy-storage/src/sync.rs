@@ -1096,6 +1096,15 @@ impl Engine {
         Ok(window)
     }
 
+    /// The events of this member's own current origin that it holds parked, in stamp
+    /// order: writes it made, lost and has been shown again, not yet in effect.
+    pub fn own_parked_events(&self) -> Result<Vec<Stamp>> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.fail_if_armed(crate::engine::FailPoint::ParkedStampsRead)?;
+        let txn = self.db().begin_read()?;
+        crate::register::parked_stamps_of(&txn, self.origin())
+    }
+
     /// Whether the entry stamped `stamp` stands behind an event this member holds
     /// parked: one of its origin, stamped below it. The parked stop's own question
     /// (ADR-148), asked by the replay of a member's own origin after a pull, to

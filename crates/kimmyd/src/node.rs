@@ -2907,18 +2907,21 @@ fn spawn_guard(
 fn spawn_met_recorder(engine: Arc<Engine>) {
     // UNSUPERVISED: a one-shot that ends with the write, which may never come. A panic in it leaves
     // the bit unwritten, as a stop before the write does, and the next run's first meeting writes it.
-    tokio::spawn(async move {
-        while !engine.has_met_a_peer() {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-        if let Err(e) = kimmy_storage::blocking(|| engine.persist_met_a_peer()) {
-            warn!(
-                error = %e,
-                "could not record that this epoch has met a peer: after a restart it reads as one \
-                 that has met nobody until it meets one again"
-            );
-        }
-    });
+    tokio::spawn(record_met_a_peer(engine, Duration::from_secs(1)));
+}
+
+/// Wait, looking every `look`, for this epoch to have met a peer, and write that down.
+async fn record_met_a_peer(engine: Arc<Engine>, look: Duration) {
+    while !engine.has_met_a_peer() {
+        tokio::time::sleep(look).await;
+    }
+    if let Err(e) = kimmy_storage::blocking(|| engine.persist_met_a_peer()) {
+        warn!(
+            error = %e,
+            "could not record that this epoch has met a peer: after a restart it reads as one \
+             that has met nobody until it meets one again"
+        );
+    }
 }
 
 async fn spawn_cluster(
@@ -3818,6 +3821,28 @@ mod tests {
         let storage = crate::config::StorageConfig { max_clock_skew_secs: 7, ..Default::default() };
         super::apply_clock_bound(&engine, &storage);
         assert_eq!(engine.clock_bound().skew_ms, 7_000, "the configured value reached the engine");
+    }
+
+    /// E43: a write of "this epoch has met a peer" that fails is made again. Left unwritten, the
+    /// next start reads the epoch as one that has met nobody, and guards it again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_record_of_the_first_meeting_that_fails_is_written_again() {
+        use kimmy_storage::FailPoint;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DATABASE_FILE);
+        let reads_as_met = || Engine::open(&path).unwrap().has_met_a_peer();
+        assert!(!reads_as_met(), "premise: nothing is recorded before the recorder runs");
+
+        let engine = std::sync::Arc::new(Engine::open(&path).unwrap());
+        engine.note_met_a_peer();
+        engine.fail_next_for_test(FailPoint::MetPeerWrite, 1);
+        let recorder =
+            super::record_met_a_peer(Arc::clone(&engine), std::time::Duration::from_millis(10));
+        tokio::time::timeout(std::time::Duration::from_secs(30), recorder)
+            .await
+            .expect("the recorder ends");
+        drop(engine);
+        assert!(reads_as_met(), "the record is made although its first write failed");
     }
 
     /// Row 31, the daemon's half: its own sinks, driven against a real catching-up state. While

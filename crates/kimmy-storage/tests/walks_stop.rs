@@ -124,6 +124,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "the information table of the register: the events known ahead of their position, which a window or a grant puts in effect and removes, so it is empty or a handful of rows; read in its own read transaction by an apply with no window, and the walk ends at the first row that answers (ADR-148, amended)",
     ),
     (
+        "register::parked_stamps_of",
+        "the information table of the register: the events known ahead of their position, which a window or a grant puts in effect and removes, so it is empty or a handful of rows; read whole in its own read transaction, for the events of one origin that this member holds parked",
+    ),
+    (
         "register::parked_among",
         "the information table of the register: the events known ahead of their position, which a window or a grant puts in effect and removes, so it is empty or a handful of rows; read inside the write transaction of the release (ADR-272)",
     ),

@@ -1667,3 +1667,79 @@ async fn the_stall_latch_warns_of_the_pull_and_of_the_override_once_and_again_at
         .collect();
     assert_eq!(told, vec![1, 0, 1], "at once, not at one minute, again at ten");
 }
+
+// ---------------------------------------------------------------------------
+// A stalled pull on a member with an event of its own parked
+// ---------------------------------------------------------------------------
+
+/// Park on `member` an event of its own: the binding of a name to a stage it made, shown to it again as a write it lost,
+/// stamped with its own origin. A batch with no window parks it.
+fn park_an_event_of_its_own(member: &Engine) {
+    use kimmy_core::{CollectionBind, MergePolicy, OpKind, OplogEntry, Stamp};
+    const STAGE: &str = "other.__stg.a1";
+    let deadline = Hlc::new(kimmy_storage::physical_now_ms() + 60_000, 0);
+    member.create_stage("app", STAGE, MergePolicy::Document, deadline).unwrap();
+    let creation = member
+        .entries_for_peer(Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+        .unwrap()
+        .entries
+        .into_iter()
+        .rev()
+        .find(|entry| {
+            entry.kind == OpKind::CreateCollection && entry.stamp.node == member.node_id()
+        })
+        .expect("premise: the stage's creation");
+    let binding = OplogEntry {
+        stamp: Stamp::new(
+            Hlc::new(creation.stamp.hlc.wall_ms + 1, 0),
+            member.node_id(),
+            member.epoch(),
+        ),
+        kind: OpKind::BindCollection,
+        collection: kimmy_core::CollectionId::derive("app", "other"),
+        doc_id: None,
+        body: Some(
+            bson::serialize_to_vec(&CollectionBind {
+                db: "app".into(),
+                name: "other".into(),
+                physical: STAGE.into(),
+            })
+            .unwrap(),
+        ),
+        meta: None,
+    };
+    member.apply_batch(std::slice::from_ref(&binding)).unwrap();
+    assert_eq!(member.own_parked_events().unwrap(), vec![binding.stamp], "premise: parked");
+}
+
+/// E41, a characterization of the accepted state: an event of the member's own parked and a whole pull stalled. The member
+/// stays gated where a stalled pull alone would let it serve; its periodic line names the pull; the operator's delete is
+/// honoured, with owner work on; and the pull's next page marks it again.
+#[tokio::test]
+async fn a_member_with_its_own_event_parked_stays_gated_past_a_stalled_pull() {
+    let mut w = World::listed();
+    w.one_page().await;
+    w.a_failed_round().await;
+    let late = Clock::now() + PAST_THE_WAIT;
+    // Before the park: once an event is parked, every judgement holds every rule off.
+    w.a_rule_would_hold(late);
+    park_an_event_of_its_own(&w.j);
+    w.judge(late);
+    let gated = w.state(late);
+    let (_, said) = warnings_during(|| w.judge(late + crate::catchup::WARN_EVERY));
+    let a = w.a.node_id().to_string();
+    let named = said.iter().any(|line| {
+        line.contains("holds a write of its own that is not in effect") && line.contains(&a)
+    });
+    w.operator_deletes_the_marker();
+    w.judge(late + crate::catchup::WARN_EVERY);
+    let parked = !w.j.own_parked_events().unwrap().is_empty();
+    let after_the_delete = (w.catch_up.is_set(), w.catch_up.holds_owner_work(), parked);
+    w.one_page().await;
+    let after_a_page = (w.catch_up.is_set(), w.catch_up.gated(Clock::now()));
+    assert_eq!(
+        (gated, named, after_the_delete, after_a_page),
+        ((true, true, None), true, (false, false, true), (true, true)),
+        "((marked, gated, why unknown), the line names the pull, (marked, owner work held, parked), (marked, gated))"
+    );
+}

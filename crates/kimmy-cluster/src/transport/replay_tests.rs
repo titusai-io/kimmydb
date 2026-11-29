@@ -18,6 +18,9 @@ use crate::second_dispatcher::a_second_dispatcher;
 const SECRET: &str = "a-replay-inbound-secret";
 const BINDING: &[u8] = b"a-replay-inbound-binding";
 
+/// A parked event of the member's own origin, and what may release it.
+mod own_park;
+
 fn addr() -> SocketAddr {
     "127.0.0.1:7199".parse().unwrap()
 }

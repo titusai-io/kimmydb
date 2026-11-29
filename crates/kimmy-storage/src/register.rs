@@ -873,6 +873,24 @@ fn any_parked(txn: &redb::ReadTransaction, wanted: impl Fn(&Stamp) -> bool) -> R
     Ok(false)
 }
 
+/// The stamps of the events of `origin` this member holds parked, in stamp order.
+pub(crate) fn parked_stamps_of(
+    txn: &redb::ReadTransaction,
+    origin: kimmy_core::Origin,
+) -> Result<Vec<Stamp>> {
+    let info = txn.open_table(tables::REGISTER_INFO)?;
+    let mut found = Vec::new();
+    for row in info.iter()? {
+        let (key, _) = row?;
+        let stamp = crate::codec::decode_oplog_key(&key.value()[8..])?;
+        if stamp.origin() == origin {
+            found.push(stamp);
+        }
+    }
+    found.sort_unstable();
+    Ok(found)
+}
+
 /// Whether this member holds any event parked.
 pub(crate) fn anything_parked(txn: &redb::ReadTransaction) -> Result<bool> {
     any_parked(txn, |_| true)

@@ -3000,6 +3000,14 @@ async fn resolve(seeds: &[SeedSource], local: SocketAddr) -> BTreeSet<SocketAddr
     out
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test seam: run once, by the next judgement on this thread, between what the tick
+    /// tells the replay and the replay's settle.
+    pub(crate) static TEST_BEFORE_SETTLE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Judge the catching-up marker once, at the end of a tick, from what the tick's
 /// successful contacts read (ADR-202): the operator's clear is read live, and a
 /// set marker is evaluated against this member's own vectors, the members SWIM
@@ -3032,6 +3040,10 @@ pub(crate) fn judge_catch_up_since(
         expected_members,
         now,
     });
+    #[cfg(test)]
+    if let Some(hook) = TEST_BEFORE_SETTLE.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
     if catch_up.replay_armed() {
         catch_up.replay_settle();
     }

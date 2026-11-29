@@ -105,7 +105,14 @@ pub fn slot_of(state: &str) -> usize {
 }
 
 /// How often, past the bound, the marker says it is still set.
-const WARN_EVERY: Duration = Duration::from_secs(600);
+pub(crate) const WARN_EVERY: Duration = Duration::from_secs(600);
+
+#[cfg(test)]
+thread_local! {
+    /// A test seam: how often a judgement on this thread has returned because the replay is armed and nobody is in the
+    /// window.
+    pub(crate) static TEST_LEFT_WITH_NOBODY: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// The least time a member that owes the replay must have been gone from the
 /// cluster, continuously, before it is treated as having left (ADR-212): the
@@ -1864,6 +1871,8 @@ impl CatchUp {
         let armed = self.replay_armed();
         // Nobody reached in the window can say anything.
         if armed && window.is_empty() {
+            #[cfg(test)]
+            TEST_LEFT_WITH_NOBODY.with(|left| left.set(left.get() + 1));
             return Decision::Kept;
         }
         // The start-race guard (ADR-212): within its window, until the members the
@@ -5426,6 +5435,40 @@ mod tests {
             now: Instant::now(),
             since,
         })
+    }
+
+    /// E29: after a clear BY RULE, a loss a peer has already shown marks again. A rule can clear on a vector that was not
+    /// true.
+    #[test]
+    fn a_proof_shown_before_a_rules_clear_marks_again() {
+        let f = marked(CatchUpReason::Restored);
+        prove(&f.catchup, 5).unwrap();
+        f.catchup.clear("a rule");
+        assert_eq!(end(&f, Instant::now()), CLEARED, "premise: the rule's clear");
+        prove(&f.catchup, 5).unwrap();
+        assert_eq!(end(&f, Instant::now()), marked_as(CatchUpReason::Restored));
+    }
+
+    /// E31: after the operator's clear, a new loss whose mark could not be written is not taken as shown: made again, it
+    /// marks.
+    #[test]
+    fn a_new_loss_whose_mark_failed_after_the_operators_clear_marks_when_made_again() {
+        let f = marked(CatchUpReason::Restored);
+        prove(&f.catchup, 5).unwrap();
+        delete_the_file(&f);
+        f.catchup.refresh();
+        assert_eq!(end(&f, Instant::now()), CLEARED, "premise: the delete is read");
+        let in_the_way = f._dir.path().join(format!("{FILE}.tmp"));
+        std::fs::create_dir(&in_the_way).unwrap();
+        let first = prove(&f.catchup, 6);
+        assert_eq!(
+            (first.is_err(), f.catchup.is_set()),
+            (true, false),
+            "the write fails and nothing is held: (an error, marked)"
+        );
+        std::fs::remove_dir(&in_the_way).unwrap();
+        prove(&f.catchup, 6).unwrap();
+        assert_eq!(end(&f, Instant::now()), marked_as(CatchUpReason::Restored));
     }
 
     #[test]
