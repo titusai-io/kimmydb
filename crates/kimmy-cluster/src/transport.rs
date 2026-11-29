@@ -1505,6 +1505,12 @@ where
                 }
             }
             Message::AskSnapshot { after, collection } => {
+                #[cfg(test)]
+                if crate::loop_seam::page_is_faulted(engine.node_id()) {
+                    let reason = "a page the test's seam faults".to_string();
+                    write_frame(&mut stream, &Message::Fault(reason.clone())).await?;
+                    return Err(ProtocolError::Local(reason));
+                }
                 // The whole database, or the one collection a repair named
                 // (ADR-152); resumed from wherever the requester says.
                 let page = match engine.snapshot_page(after, collection) {
@@ -5698,6 +5704,12 @@ impl PeerStalls {
         self.catch_up = catch_up;
     }
 
+    /// Whether the contact's rounds since the last [`Self::round_ended`] asked for a page of a whole-database pull.
+    #[cfg(test)]
+    pub(crate) fn asked_a_page(&self) -> bool {
+        self.round.asked
+    }
+
     /// A contact with `dialled` has ended with `pulled`: the one point where what a round came
     /// to is recorded for the whole-database pulls held here (ADR-202).
     ///
@@ -7598,6 +7610,17 @@ where
             // replay's, or the previous page's) and the serving side may have ended the
             // connection. The snapshot resumes from the page recorded, next round.
             debug!(%peer, "the snapshot is left to the next round: this connection has been quiet too long");
+            return Ok(SnapshotPulled {
+                outcome,
+                complete: false,
+                sender_dropped: false,
+                history: false,
+            });
+        }
+        #[cfg(test)]
+        if scope.is_none()
+            && crate::loop_seam::pages_per_round(engine.node_id()).is_some_and(|most| pages >= most)
+        {
             return Ok(SnapshotPulled {
                 outcome,
                 complete: false,

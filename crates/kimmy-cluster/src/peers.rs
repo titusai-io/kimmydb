@@ -1269,6 +1269,11 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                 // their next refusal is a snapshot (ADR-224).
                 carried.extend(carry_deferred.iter().copied().filter(|peer| peers.contains(peer)));
                 carry_deferred.clear();
+                #[cfg(test)]
+                crate::loop_seam::note(
+                    engine.node_id(),
+                    crate::loop_seam::Seen::Tick { carried: carried.clone() },
+                );
                 let mut chosen: Vec<SocketAddr> = carried.iter().copied().collect();
                 chosen.extend(health.select_excluding(
                     &peers,
@@ -1470,6 +1475,28 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                     report.entries_skipped_purge_pending += applied.purge_pending;
                     report.entries_skipped_clock_refused += applied.clock_refused;
                     tick_reached.extend(stalls.take_reached_after(&pulled));
+                    #[cfg(test)]
+                    crate::loop_seam::note(
+                        engine.node_id(),
+                        crate::loop_seam::Seen::Round(crate::loop_seam::Round {
+                            peer,
+                            // No contact of a tick is a held pull's own.
+                            of: crate::loop_seam::Of::Ordinary,
+                            began: started,
+                            at: Instant::now(),
+                            ended: match &pulled {
+                                Ok(o) if o.horizon_deferred => crate::loop_seam::Ended::SetAside,
+                                Ok(o) => {
+                                    crate::loop_seam::Ended::Answered {
+                                        truncated: o.truncated,
+                                        advanced: o.advanced,
+                                    }
+                                }
+                                Err(_) => crate::loop_seam::Ended::Failed,
+                            },
+                            asked_a_page: stalls.asked_a_page(),
+                        }),
+                    );
                     // Every end of a contact, a refused dial among them, ahead of the
                     // arms below (ADR-202).
                     stalls.round_ended(peer, config.members.as_ref(), &pulled);
@@ -3091,6 +3118,14 @@ pub(crate) fn judge_catch_up_since(
     });
     // The pulls that can hold this member, and whether any of them is still moving.
     let (moving, stalled) = stalls.held_pulls(snapshot_from.as_ref(), catch_up.wait(), now);
+    #[cfg(test)]
+    crate::loop_seam::note(
+        engine.node_id(),
+        crate::loop_seam::Seen::Judged {
+            at: now,
+            stalled: stalled.iter().map(|s| s.peer).collect(),
+        },
+    );
     match vectors {
         Ok((mine_witnessed, mine_servable)) => catch_up.evaluate(&crate::catchup::Tick {
             me: engine.node_id(),
