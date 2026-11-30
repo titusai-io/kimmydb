@@ -1018,15 +1018,17 @@ fn a_shadows_own_drop_does_not_refuse_a_vector_of_a_live_document() {
     taken_whole(&y, &entries(&x));
     assert!(shadow_of(&y).is_some(), "premise: the second member holds the new shadow");
     later();
-    written_unheard(&x, 1, made_from, [1.0, 0.0, 0.0, 0.0], "new one");
-    let row: Vec<OplogEntry> =
-        shadow_rows_of(&x).into_iter().filter(|e| e.stamp.hlc > floor).collect();
-    assert_eq!(row.len(), 1, "premise: one row written to the new shadow: {row:?}");
-    y.apply_batch(&row).unwrap();
     let text_of = |e: &Engine| -> Vec<String> {
         let Some(shadow) = shadow_of(e) else { return Vec::new() };
         e.get_vectors(&shadow, &DocId::Int64(1)).unwrap().into_iter().map(|r| r.text).collect()
     };
+    assert_eq!(text_of(&x), Vec::<String>::new(), "premise: the new shadow holds nothing yet");
+    written_unheard(&x, 1, made_from, [1.0, 0.0, 0.0, 0.0], "new one");
+    assert_eq!(text_of(&x), ["new one"], "CLAIM: the member that writes the vector stores it");
+    let row: Vec<OplogEntry> =
+        shadow_rows_of(&x).into_iter().filter(|e| e.stamp.hlc > floor).collect();
+    assert_eq!(row.len(), 1, "premise: one row written to the new shadow: {row:?}");
+    y.apply_batch(&row).unwrap();
     assert_eq!(
         (text_of(&x), text_of(&y), served(&x), served(&y)),
         (

@@ -2334,8 +2334,11 @@ fn the_same_vector_offered_again_by_a_page_is_refused() {
             m.apply_snapshot_page(world.w.node_id(), &mut progress, &page).unwrap().superseded;
     }
     assert!(carried >= 1, "premise: the page carries W's vector");
-    assert!(superseded >= 1, "premise: and M counts a row of it superseded");
-    assert_eq!(vectors_held_of(m, 1), 0, "CLAIM: it is not taken back");
+    assert_eq!(
+        (vectors_held_of(m, 1), superseded >= 1),
+        (0, true),
+        "CLAIM: it is not taken back, and M counts the row superseded"
+    );
 }
 
 /// The bound first: M has heard the drop before any of the old document arrives, so the document is thinned as it is
@@ -2688,24 +2691,12 @@ fn drops_orders(a: &Engine) -> Stamp {
     a.collection_dropped_at(orders_id()).unwrap().expect("premise: the record")
 }
 
-/// What a member tells its listeners it has buried.
-type Burials = tokio::sync::broadcast::Receiver<Arc<crate::database_tombstone::Buried>>;
-
-/// Every id a burial named since `notices` began to listen.
-fn ids_buried(notices: &mut Burials) -> Vec<CollectionId> {
-    let mut ids = Vec::new();
-    while let Ok(notice) = notices.try_recv() {
-        ids.extend(notice.collections.iter().flat_map(|buried| buried.ids.clone()));
-    }
-    ids
-}
-
 /// The claim of each of these rows: the member recorded the drop under the vector collection's id, which it holds no
-/// collection under; **what is recorded is not what is buried,** so no burial names that id; and a vector of the
+/// collection under; **what is recorded is not what is buried,** so that id is not among those a burial hands to the
+/// purger (every burial hands over what it buried, whether or not it sends a notice of it); and a vector of the
 /// dropped life offered afterwards is history, so the batch goes on.
 fn claim_the_dropped_lifes_vector_is_history(
     x: &Engine,
-    notices: &mut Burials,
     buries: bool,
     dropped: Stamp,
     row: &[OplogEntry],
@@ -2713,13 +2704,15 @@ fn claim_the_dropped_lifes_vector_is_history(
     let vectors = shadow_name("orders");
     assert!(x.get_collection("shop", &vectors).is_err(), "premise: no vector collection here");
     let recorded = x.collection_dropped_at(CollectionId::derive("shop", &vectors)).unwrap();
-    let named = ids_buried(notices);
-    if buries {
-        assert!(named.contains(&orders_id()), "premise: the burial of the collection is told");
-    }
+    let buried = x.queued_purges();
+    assert_eq!(
+        buried.contains(&orders_id()),
+        buries,
+        "premise: whether this route buried the collection: {buried:?}"
+    );
     assert!(
-        !named.contains(&CollectionId::derive("shop", &vectors)),
-        "CLAIM: no burial names the vector collection this member never held"
+        !buried.contains(&CollectionId::derive("shop", &vectors)),
+        "CLAIM: no burial takes the vector collection this member never held"
     );
     let outcome = x.apply_batch(row).unwrap();
     assert_eq!(
@@ -2758,10 +2751,9 @@ fn a_databases_drop_is_recorded_under_the_unheld_vector_collections_id() {
         assert!(held.is_none(), "premise: no options of the vector collection here");
     }
     later();
-    let mut notices = x.subscribe_buried();
     assert!(x.drop_database("shop").unwrap());
     let dropped = x.collection_dropped_at(orders_id()).unwrap().expect("premise: the record");
-    claim_the_dropped_lifes_vector_is_history(&x, &mut notices, true, dropped, &row);
+    claim_the_dropped_lifes_vector_is_history(&x, true, dropped, &row);
 }
 
 /// A page's drop of a collection that holds a write made since, which is kept.
@@ -2775,11 +2767,10 @@ fn a_pages_drop_that_keeps_a_later_write_is_recorded_under_the_vector_collection
     later();
     let orders = x.get_collection("shop", "orders").unwrap();
     x.insert(&orders, doc! { "_id": 2_i64 }).unwrap();
-    let mut notices = x.subscribe_buried();
     takes_a_page_that_names_the_collection_alone(&x, &a);
     let orders = x.get_collection("shop", "orders").expect("premise: the collection is kept");
     assert!(x.get(&orders, &DocId::Int64(2)).unwrap().is_some(), "premise: with the later write");
-    claim_the_dropped_lifes_vector_is_history(&x, &mut notices, false, dropped, &row);
+    claim_the_dropped_lifes_vector_is_history(&x, false, dropped, &row);
 }
 
 /// A page's drop of the life before the one standing.
@@ -2791,10 +2782,9 @@ fn a_pages_drop_of_an_earlier_life_is_recorded_under_the_vector_collections_id()
     later();
     let (x, _dx) = engine();
     x.create_collection("shop", "orders").unwrap();
-    let mut notices = x.subscribe_buried();
     takes_a_page_that_names_the_collection_alone(&x, &a);
     assert!(x.get_collection("shop", "orders").is_ok(), "premise: the newer life stands");
-    claim_the_dropped_lifes_vector_is_history(&x, &mut notices, false, dropped, &row);
+    claim_the_dropped_lifes_vector_is_history(&x, false, dropped, &row);
 }
 
 /// A page's drop that removes the collection held.
@@ -2805,10 +2795,9 @@ fn a_pages_drop_that_removes_the_collection_is_recorded_under_the_vector_collect
     x.apply_batch(&everything(&a)).unwrap();
     let (_w, _dw, row) = a_member_whose_vectors_nobody_else_heard_of(&a);
     let dropped = drops_orders(&a);
-    let mut notices = x.subscribe_buried();
     takes_a_page_that_names_the_collection_alone(&x, &a);
     assert!(x.get_collection("shop", "orders").is_err(), "premise: the collection is gone");
-    claim_the_dropped_lifes_vector_is_history(&x, &mut notices, true, dropped, &row);
+    claim_the_dropped_lifes_vector_is_history(&x, true, dropped, &row);
 }
 
 /// A page of one collection the receiver does not hold, whose sender dropped it: the page names it by the options the
@@ -2819,7 +2808,6 @@ fn a_drop_on_a_page_of_an_unheld_collection_is_recorded_under_the_vector_collect
     let (_w, _dw, row) = a_member_whose_vectors_nobody_else_heard_of(&a);
     let dropped = drops_orders(&a);
     let (x, _dx) = engine();
-    let mut notices = x.subscribe_buried();
     let mut progress = SnapshotProgress::of_collection(orders_id());
     while !progress.is_complete() {
         let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
@@ -2831,7 +2819,7 @@ fn a_drop_on_a_page_of_an_unheld_collection_is_recorded_under_the_vector_collect
         Some(dropped),
         "premise: the collection's drop is recorded"
     );
-    claim_the_dropped_lifes_vector_is_history(&x, &mut notices, false, dropped, &row);
+    claim_the_dropped_lifes_vector_is_history(&x, false, dropped, &row);
 }
 
 // -- A vector collection takes its collection's bound by every route (ADR-231) -----------------------------------
@@ -2873,6 +2861,8 @@ fn a_vector_collection_from_a_page_takes_the_bound(the_sender_heard_an_older_dro
         let (o, _do) = orders_with_a_document();
         let dropped = drops_orders(&o);
         s.apply_batch(&everything(&o)).unwrap();
+        // S makes the name again below: once its own removal is done (ADR-189).
+        s.finish_purges_now().unwrap();
         dropped
     });
     later();
@@ -3106,7 +3096,19 @@ fn the_commit_that_makes_a_collection_marks_the_old_vector_collection_it_holds()
 /// The collection arrives by a page that carries its floor, on a member that has not heard the drop.
 fn takes_the_collection_by_a_page_with_the_floor(m: &Engine, world: &LaterDropped) {
     let (s, _ds) = engine();
-    s.apply_batch(&everything(&world.o)).unwrap();
+    // S hears all O did. A name made again over one just dropped waits for S's removal of the old one, which here runs
+    // between two pulls.
+    let all = everything(&world.o);
+    for _ in 0..2 {
+        s.apply_batch(&all).unwrap();
+        s.finish_purges_now().unwrap();
+    }
+    assert_eq!(
+        s.collection_dropped_at(orders_id()).unwrap(),
+        Some(world.dropped),
+        "premise: S has heard the drop"
+    );
+    assert!(s.get_collection("shop", "orders").is_err(), "premise: and holds no collection");
     later();
     make_orders(&s).unwrap();
     let mut progress = SnapshotProgress::of_collection(orders_id());
