@@ -24159,12 +24159,15 @@ async fn a_shadow_without_its_parent_is_refused_by_name_on_every_route() {
 }
 
 /// A PLANTED STATE: a drop record of the collection stands above a live document, with nothing swept. A vector made from
-/// that document is of a life the drop ended, and is not stored; the answer says what was stored.
+/// that document is of a life the drop ended, and is not stored; the answer says what was stored. **The document has a
+/// field:** under merge policy `field`, which this collection has, a document of its `_id` alone holds no cell a drop
+/// takes, and a vector of it is no history under any bound.
 #[tokio::test]
 async fn the_vector_write_answers_with_what_it_stored() {
     let server = Server::start().await;
     let token = byo_collection(&server).await;
-    let res = server.post("/v1/db/shop/coll/docs/docs", Some(&token), json!({ "_id": "a" })).await;
+    let of_a_life = json!({ "_id": "a", "text": "written before the drop" });
+    let res = server.post("/v1/db/shop/coll/docs/docs", Some(&token), of_a_life).await;
     assert_eq!(res.status, 200, "{:?}", res.body);
     let engine = &server.state.engine;
     let docs = engine.get_collection("shop", "docs").unwrap();
@@ -24184,6 +24187,12 @@ async fn the_vector_write_answers_with_what_it_stored() {
     std::thread::sleep(std::time::Duration::from_millis(5));
     assert_eq!(engine.collection_dropped_at(docs.id).unwrap(), Some(record), "premise: the record");
     assert!(engine.get(&docs, &id).unwrap().is_some(), "premise: the document is live");
+    let read = engine.read_source(&docs, &id, &[]).unwrap().expect("premise: the document");
+    assert!(
+        read.oldest.is_some_and(|oldest| oldest <= record.hlc),
+        "premise: a vector of it is made from a cell the recorded drop takes: {read:?}"
+    );
+    let refused = engine.vector_source_refusals();
 
     let res = server
         .put(
@@ -24194,9 +24203,14 @@ async fn the_vector_write_answers_with_what_it_stored() {
         .await;
     let shadow = engine.vector_collection("shop", "docs").unwrap().unwrap();
     assert_eq!(
-        (res.status, res.body["stored"].as_u64(), engine.get_vectors(&shadow, &id).unwrap().len()),
-        (200, Some(0), 0),
-        "CLAIM: the write is no error, stores nothing, and answers that it stored nothing"
+        (
+            res.status,
+            res.body["stored"].as_u64(),
+            engine.get_vectors(&shadow, &id).unwrap().len(),
+            engine.vector_source_refusals() - refused,
+        ),
+        (200, Some(0), 0, 1),
+        "CLAIM: the write is no error, stores nothing, answers that it stored nothing, and the chunk is counted refused"
     );
 }
 
@@ -24389,6 +24403,7 @@ fn pipelines() -> Vec<Way> {
     } });
     let graph = json!({ "$graphLookup": {
         "from": name, "startWith": "$want", "connectFromField": "none", "connectToField": "_id", "as": "got",
+        "maxDepth": 0,
     } });
     vec![
         by_post("an aggregation of it", own.clone(), json!({ "pipeline": [{ "$match": {} }] })),
