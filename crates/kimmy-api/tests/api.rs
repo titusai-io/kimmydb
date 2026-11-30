@@ -25045,8 +25045,11 @@ async fn a_clients_delete_of_its_own_vectors_stays_whichever_member_serves_it() 
         let res = first.put(path, Some(&tokens[0]), body).await;
         assert_eq!(res.status, 200, "premise: the client's vector is taken: {:?}", res.body);
         // The two collections alone: each server has users of its own.
-        let ids =
-            ["docs", "docs__vectors"].map(|name| kimmy_core::CollectionId::derive("shop", name));
+        let vectors = engine
+            .vector_collection("shop", "docs")
+            .unwrap()
+            .expect("premise: its vector collection");
+        let ids = [docs_of(&engine).id, vectors.id];
         let of_shop = |engine: &Engine| -> Vec<kimmy_core::OplogEntry> {
             log_of(engine)
                 .into_iter()
