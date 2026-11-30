@@ -3372,3 +3372,39 @@ fn every_writer_of_the_documents_table_is_listed() {
     }
     assert_eq!(found, listed, "CLAIM: these are the writers of the documents table, and no others");
 }
+
+// -- A refused row is covered, so it is kept ------------------------------------------------------------------------
+
+/// A vector row refused because it is made from what a drop ended is still covered by the refusing member's vectors: it
+/// is kept in that member's log, so that a member behind it can be sent it and judge it by its own bound.
+#[test]
+fn a_vector_row_refused_as_made_from_removed_text_is_kept_in_the_log() {
+    let old = documents_of_their_id_alone_of_a_dropped_life(&[1]);
+    let (heard, _heard_dir) = a_new_life_holding_them(&old);
+    let (behind, _behind_dir) = a_new_life_holding_them(&old);
+    heard.apply_batch(std::slice::from_ref(&old.the_drop)).unwrap();
+    let (stored, carried) = a_clients_vector(&behind, 1);
+    assert_eq!(stored, 1, "premise: stored where the drop was not heard");
+    assert!(
+        carried.is_some_and(|oldest| oldest <= old.dropped.hlc),
+        "premise: it is made from what the drop ended"
+    );
+    let vectors = CollectionId::derive("shop", &shadow_name("orders"));
+    let sent = everything(&behind)
+        .into_iter()
+        .rfind(|e| e.stamp.node == behind.node_id() && e.collection == vectors)
+        .expect("premise: the vector's entry");
+
+    let outcome = heard.apply_batch(std::slice::from_ref(&sent)).unwrap();
+
+    assert_eq!(
+        (outcome.superseded, vectors_held_of(&heard, 1)),
+        (1, 0),
+        "premise: refused where the drop was heard"
+    );
+    assert!(
+        heard.witnessed_vector().unwrap().get(sent.stamp.origin()) >= sent.stamp.hlc,
+        "premise: the refusing member's vector covers the row"
+    );
+    assert!(heard.has_oplog_entry(&sent.stamp).unwrap(), "CLAIM: the refused row is in its log");
+}
