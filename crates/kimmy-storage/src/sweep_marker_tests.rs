@@ -644,6 +644,172 @@ fn a_drop_held_for_the_parent_alone_sweeps_its_shadow_at_the_next_start() {
     claim_both_swept(&b, world.dropped);
 }
 
+// -- The shadow judged by its parent's life -----------------------------------------------------------------
+
+fn shadow_of_orders() -> CollectionId {
+    CollectionId::derive("shop", &shadow_name("orders"))
+}
+
+/// B stands a life of `shop.orders` made after A's drop and has taken the dropped life's history afterwards, its vector
+/// shadow with it, made at or below the drop and holding more than a sweep takes in one chunk. B has not heard the drop.
+struct OldShadow {
+    b: Arc<Engine>,
+    dir: tempfile::TempDir,
+    _dirs: tempfile::TempDir,
+    dropped: Stamp,
+    the_drop: OplogEntry,
+}
+
+fn the_dropped_lifes_shadow_on_a_life_that_owes_a_sweep() -> OldShadow {
+    let shadow = shadow_name("orders");
+    let (a, da) = engine();
+    let (b, db) = engine();
+    let first = a.create_collection("shop", "orders").unwrap();
+    a.configure_vectors("shop", "orders", byo_config()).unwrap();
+    a.insert(&first, doc! { "_id": 1, "text": "old" }).unwrap();
+    let old_shadow = a.get_collection("shop", &shadow).unwrap();
+    a.put_vectors(&old_shadow, &DocId::Int64(1), &chunks_of(1, SHADOW_ROWS)).unwrap();
+    let before_the_drop = everything(&a);
+    later();
+    a.drop_collection("shop", "orders").unwrap();
+    a.finish_purges_now().unwrap();
+    let dropped = a.collection_dropped_at(orders_id()).unwrap().expect("premise: the record");
+    let the_drop = everything(&a)
+        .into_iter()
+        .find(|e| e.kind == OpKind::DropCollection && e.collection == orders_id())
+        .expect("premise: the drop's entry");
+    later();
+    b.create_collection("shop", "orders").unwrap();
+    b.apply_batch(&before_the_drop).unwrap();
+    let parent = b.get_collection("shop", "orders").unwrap();
+    assert!(crate::late_drop::owes_a_sweep(&parent, dropped.hlc), "premise: the parent owes");
+    assert!(
+        b.get_collection("shop", &shadow).unwrap().created <= dropped.hlc,
+        "premise: the shadow was made at or below the drop"
+    );
+    assert_eq!(records(&b, &shadow), SHADOW_ROWS as u64, "premise: the old vectors are taken in");
+    OldShadow { b: Arc::new(b), dir: db, _dirs: da, dropped, the_drop }
+}
+
+#[test]
+fn the_parents_sweep_marks_the_old_shadow_before_a_stop_can_lose_it() {
+    let world = the_dropped_lifes_shadow_on_a_life_that_owes_a_sweep();
+    let shadow = shadow_name("orders");
+    let fired = Rc::new(Cell::new(false));
+    let seen = Rc::clone(&fired);
+    let stopper = Arc::clone(&world.b);
+    // The collection's one chunk is its last.
+    crate::late_drop::hooks::run_after_the_next_chunk(move || {
+        seen.set(true);
+        stopper.stop_walks();
+    });
+    // The outcome is not asked: with nothing left to walk, the apply may finish.
+    let outcome = world.b.apply_batch(std::slice::from_ref(&world.the_drop));
+    assert!(fired.get(), "premise: the collection's chunk ran: {outcome:?}");
+    assert_eq!(
+        floor_of_row(&world.b, "orders"),
+        Some(world.dropped.hlc),
+        "premise: the collection's sweep is done"
+    );
+    assert_eq!(
+        records(&world.b, &shadow),
+        SHADOW_ROWS as u64,
+        "premise: nothing of the shadow is swept at the stop"
+    );
+    let created = world.b.get_collection("shop", &shadow).unwrap().created;
+    assert_eq!(
+        (marker_of(&world.b, &shadow), created > world.dropped.hlc),
+        (Some(world.dropped), true),
+        "CLAIM: at the stop the shadow's row says the sweep is owed, and is re-dated above the drop"
+    );
+    let b = reopen(world.b, &world.dir);
+    b.reconcile_late_drops().unwrap();
+    assert_eq!(records(&b, &shadow), 0, "CLAIM: one reconcile leaves the old shadow clean");
+}
+
+/// A shadow made while the parent's sweep is owed takes the marker's time, which is the parent's floor in force.
+#[test]
+fn a_shadow_made_while_its_parents_sweep_is_owed_takes_the_markers_time() {
+    // A vector row of a third member's, of the life before: written first, so that it is below the drop.
+    let (v, _dv) = engine();
+    let on_v = v.create_collection("shop", "orders").unwrap();
+    v.configure_vectors("shop", "orders", byo_config()).unwrap();
+    v.insert(&on_v, doc! { "_id": 1, "text": "old" }).unwrap();
+    let shadow_on_v = v.get_collection("shop", &shadow_name("orders")).unwrap();
+    v.put_vectors(&shadow_on_v, &DocId::Int64(1), &chunks_of(1, 1)).unwrap();
+    let row: Vec<OplogEntry> = everything(&v)
+        .into_iter()
+        .filter(|e| e.collection == shadow_of_orders() && e.kind.is_document())
+        .collect();
+    assert_eq!(row.len(), 1, "premise: one vector row: {row:?}");
+    later();
+    let world = a_life_that_owes_a_long_sweep(false);
+    let dropped = world.dropped;
+    assert!(row[0].stamp.hlc < dropped.hlc, "premise: the row is below the drop");
+    stop_the_page_after_a_chunk(&world, |_| {});
+    let b = reopen(world.b, &world.dir);
+    assert_eq!(
+        (marker_of(&b, "orders").map(|owed| owed.hlc), floor_of_row(&b, "orders")),
+        (Some(dropped.hlc), None),
+        "premise: the marker, and no floor yet"
+    );
+    b.configure_vectors("shop", "orders", byo_config()).unwrap();
+    let floor = floor_of_row(&b, &shadow_name("orders"));
+    b.apply_batch(&row).unwrap();
+    assert_eq!(
+        (floor, records(&b, &shadow_name("orders"))),
+        (Some(dropped.hlc), 0),
+        "CLAIM: the new shadow's floor is the marker's time, and the old row is refused"
+    );
+}
+
+/// A planted state: a standing shadow above a drop record of its own which is above the parent's drop, with no floor.
+#[test]
+fn keeping_the_parent_does_not_move_a_shadow_below_its_own_record() {
+    let shadow = shadow_name("orders");
+    let (a, _da) = engine();
+    let (m, dm) = engine();
+    let (d, _dd) = engine();
+    a.create_collection("shop", "orders").unwrap();
+    m.apply_batch(&everything(&a)).unwrap();
+    later();
+    a.drop_collection("shop", "orders").unwrap();
+    let dropped = a.collection_dropped_at(orders_id()).unwrap().expect("premise: the record");
+    let the_drop = everything(&a)
+        .into_iter()
+        .find(|e| e.kind == OpKind::DropCollection && e.collection == orders_id())
+        .expect("premise: the drop's entry");
+    later();
+    d.create_collection("shop", "other").unwrap();
+    let own = everything(&d).last().expect("premise: an entry").stamp;
+    assert!(own.hlc > dropped.hlc.successor(), "premise: well above the parent's drop");
+    later();
+    m.configure_vectors("shop", "orders", byo_config()).unwrap();
+    m.record_database_tombstone_for_test(shadow_of_orders(), own).unwrap();
+    let before = m.get_collection("shop", &shadow).unwrap();
+    assert_eq!(
+        (m.collection_dropped_at(shadow_of_orders()).unwrap(), before.incarnation_floor),
+        (Some(own), None),
+        "premise: the shadow's own record, and no floor"
+    );
+    assert!(before.created > own.hlc, "premise: the shadow stands above its record");
+    m.apply_batch(std::slice::from_ref(&the_drop)).unwrap();
+    assert_eq!(
+        m.get_collection("shop", "orders").unwrap().created,
+        dropped.hlc.successor(),
+        "premise: the parent is kept and re-dated"
+    );
+    let created = m.get_collection("shop", &shadow).unwrap().created;
+    assert!(created > own.hlc, "CLAIM: the shadow stays above its own record: {created:?}");
+    let m = reopen(Arc::new(m), &dm);
+    m.reconcile_late_drops().unwrap();
+    assert_eq!(
+        floor_of_row(&m, &shadow),
+        Some(own.hlc),
+        "CLAIM: a start sweeps the shadow at its own record"
+    );
+}
+
 // -- Two stamps ----------------------------------------------------------------------------------------------
 
 fn remote_insert(stamp: Stamp, id: i64) -> OplogEntry {

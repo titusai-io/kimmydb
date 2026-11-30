@@ -50,6 +50,9 @@ mod containment_marker_tests;
 mod containment_tests;
 
 #[cfg(test)]
+mod gone_arm_replay_tests;
+
+#[cfg(test)]
 mod guard_tests;
 
 #[cfg(test)]
