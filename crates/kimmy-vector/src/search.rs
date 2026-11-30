@@ -541,6 +541,7 @@ mod tests {
                 vector: vector.to_vec(),
                 text: (*text).to_string(),
                 config: None,
+                text_fp: None,
             });
         }
         for (source, records) in by_source {
@@ -1166,6 +1167,7 @@ mod tests {
                 vector: vector.to_vec(),
                 text: "shared words".into(),
                 config: None,
+                text_fp: None,
             };
             assert_eq!(engine.put_vectors(&shadow, &DocId::Int64(source), &[record]).unwrap(), 1);
         }

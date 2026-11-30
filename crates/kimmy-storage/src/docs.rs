@@ -256,6 +256,22 @@ impl WriteScope<'_> {
         Ok(())
     }
 
+    /// [`Engine::mark_if_left_without_a_vector_in_txn`], in this scope's transaction. A mark written is a write: a
+    /// scope that wrote nothing else commits for it.
+    pub(crate) fn mark_if_left_without_a_vector(
+        &mut self,
+        parent: &CollectionMeta,
+        source: &DocId,
+    ) -> Result<()> {
+        self.refuse_if_poisoned()?;
+        let marked = self
+            .engine
+            .mark_if_left_without_a_vector_in_txn(&self.txn, parent, source)
+            .map_err(|e| self.poison(e))?;
+        self.wrote |= marked;
+        Ok(())
+    }
+
     /// Note that this scope changed a shadow collection's vectors, so
     /// `write_batch` bumps its generation once the commit has landed.
     pub(crate) fn touch_vector_generation(&mut self, shadow: CollectionId) {
@@ -1856,6 +1872,25 @@ impl Engine {
                 &codec::encode_doc_record(&winner),
             )?;
             drop(docs);
+
+            // A row of a vector collection that another member wrote, a put or a removal, whatever brought it, can
+            // leave the vectors of a document here stale with no write of the document, and no entry wakes the
+            // embedding worker for a vector's row. The document it names is noted, and its set is judged once, before
+            // this transaction commits. The row's id names it; where the id cannot (a chunk id of a Decimal128 that is
+            // not canonical), the record the row replaced does.
+            if let Some(base) = kimmy_core::vector_meta::base_name(&coll.name) {
+                let named = kimmy_core::VectorRecord::parse_id(&id)
+                    .and_then(|(source, _)| source.document())
+                    .or_else(|| {
+                        let held = previous.clone()?;
+                        bson::deserialize_from_document::<kimmy_core::VectorRecord>(held)
+                            .ok()
+                            .map(|record| record.source)
+                    });
+                if let Some(source) = named {
+                    txn.note_a_replicated_vector_row(&coll.db, base, source);
+                }
+            }
 
             // Secondary indexes are maintained here for the same reason they
             // are on the local path: an index that does not see a replicated

@@ -7040,6 +7040,7 @@ async fn a_member_whose_snapshot_changes_a_client_supplied_width_completes_it_in
                 vector: vec![0.5; 8],
                 text: "eight".into(),
                 config: None,
+                text_fp: None,
             }],
         )
         .unwrap();

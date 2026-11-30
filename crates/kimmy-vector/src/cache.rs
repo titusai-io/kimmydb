@@ -1770,6 +1770,7 @@ mod tests {
                         vector: vec![i as f32, 1.0, 0.0, 0.0],
                         text: "t".into(),
                         config: None,
+                        text_fp: None,
                     }],
                 )
                 .unwrap();
@@ -2087,6 +2088,7 @@ mod tests {
                     vector: vec![1.0, 0.0, 0.0, 0.0],
                     text: "new".into(),
                     config: None,
+                    text_fp: None,
                 }],
             )
             .unwrap();
@@ -2129,6 +2131,7 @@ mod tests {
             vector: vec![1.0, 0.0, 0.0, 0.0],
             text: "replicated".into(),
             config: None,
+            text_fp: None,
         };
         let mut body = bson::serialize_to_document(&record).unwrap();
         body.insert("_id", chunk_id.to_bson());
@@ -2201,6 +2204,7 @@ mod tests {
                     vector: vec![1.0, 0.0, 0.0, 0.0],
                     text: "new".into(),
                     config: None,
+                    text_fp: None,
                 }],
             )
             .unwrap();
@@ -2350,6 +2354,7 @@ mod tests {
                     vector: vec![-1000.0, -1000.0, 7.0, 7.0],
                     text: "edited".into(),
                     config: None,
+                    text_fp: None,
                 }],
             )
             .unwrap();
@@ -2405,6 +2410,7 @@ mod tests {
                     vector: vec![-1000.0, -1000.0, 7.0, 7.0],
                     text: "edited".into(),
                     config: None,
+                    text_fp: None,
                 }],
             )
             .unwrap();
@@ -2585,6 +2591,7 @@ mod tests {
                     vector: vec![1.0, 0.0, 0.0, 0.0],
                     text: "written while down".into(),
                     config: None,
+                    text_fp: None,
                 }],
             )
             .unwrap();
@@ -2895,6 +2902,7 @@ mod tests {
                     vector: vec![0.0, 0.0, 0.0, 1.0],
                     text: "moved".into(),
                     config: None,
+                    text_fp: None,
                 }],
             )
             .unwrap();
@@ -3378,6 +3386,7 @@ mod tests {
                     vector: vec![1.0, 0.0, 0.0, 0.0],
                     text: "new".into(),
                     config: None,
+                    text_fp: None,
                 }],
             )
             .unwrap();
@@ -3792,6 +3801,7 @@ mod tests {
                     vector: vec![1.0, 0.0, 0.0, 0.0],
                     text: "new".into(),
                     config: None,
+                    text_fp: None,
                 }],
             )
             .unwrap();
@@ -3848,6 +3858,7 @@ mod tests {
                     vector: vec![1.0, 0.0, 0.0, 0.0],
                     text: "new".into(),
                     config: None,
+                    text_fp: None,
                 }],
             )
             .unwrap();

@@ -334,6 +334,7 @@ fn chunk_of(source: i64) -> VectorRecord {
         vector: vec![1.0, 0.0, 0.0, 0.0],
         text: "old".into(),
         config: None,
+        text_fp: None,
     }
 }
 

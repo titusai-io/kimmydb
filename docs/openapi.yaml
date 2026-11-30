@@ -3120,6 +3120,10 @@ paths:
       tags: [vectors]
       operationId: deleteDocumentVectors
       summary: Discard one document's vectors.
+      description: >-
+        In a collection the server embeds, a delete served by a member that holds
+        all of the document's chunks is followed by the server's own vectors of
+        the stored text. In a `byo` collection the vectors stay deleted.
       x-kimmy-action: write
       responses:
         "200":

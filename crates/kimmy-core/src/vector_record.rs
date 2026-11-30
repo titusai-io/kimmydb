@@ -8,8 +8,11 @@
 //! That single field does most of the work in the pipeline:
 //!
 //! - **Staleness is detectable.** If a document's current stamp is newer than
-//!   its vectors', they need re-embedding — no separate dirty flag to keep in
-//!   sync with the data.
+//!   its vectors', or its embedded text is not the text they were made from,
+//!   they need re-embedding — no separate dirty flag to keep in sync with the
+//!   data. The text has to be asked about too: under merge policy `field` a
+//!   record's stamp is the newest write merged into it, so an older edit that
+//!   arrives late changes the text and leaves the stamp.
 //! - **Re-embedding is idempotent.** Embedding the same version twice writes
 //!   the same records.
 //! - **Out-of-order work is safe.** A worker that processes an older version
@@ -261,6 +264,22 @@ pub struct VectorRecord {
     /// serde ask for the key).
     #[serde(deserialize_with = "Option::deserialize")]
     pub source_oldest: Option<Hlc>,
+    /// A fingerprint of the exact string the chunker was given, the same on every chunk of a set, compared against the
+    /// stored document's where the stamps are equal ([`SourceVersion`]). **No door asks it:** a member that lags would
+    /// refuse a right chunk and never be sent it again.
+    ///
+    /// `None` on a record of a `byo` collection, which nothing judges: such a record is judged by its version alone. As
+    /// for `source_oldest`, **`None` is a stored value of its own:** a record that lacks the field does not decode.
+    #[serde(with = "text_fp_bytes")]
+    pub text_fp: Option<[u8; 16]>,
+}
+
+/// The version of a stored document that its vectors are judged against: the record's stamp, and the fingerprint of the
+/// text a vector of it is made from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceVersion {
+    pub stamp: Hlc,
+    pub text: [u8; 16],
 }
 
 /// How a record that carries no configuration fingerprint is judged; see
@@ -341,11 +360,20 @@ impl VectorRecord {
     }
 
     /// Whether this record needs making again: it was derived from an older
-    /// version than `current`, or made under a configuration other than the
-    /// one fingerprinted `config`. A record with no fingerprint is judged as
-    /// `unstamped` says.
-    pub fn is_stale(&self, current: Hlc, config: u64, unstamped: Unstamped) -> bool {
-        self.source_hlc < current || self.made_under_another(config, unstamped)
+    /// version than `current`, or from that version's stamp and another text,
+    /// or made under a configuration other than the one fingerprinted
+    /// `config`. A record with no configuration fingerprint is judged as
+    /// `unstamped` says. One made from a stamp **above** `current` is left,
+    /// whatever its text: this member lags the one that made it.
+    pub fn is_stale(&self, current: SourceVersion, config: u64, unstamped: Unstamped) -> bool {
+        self.source_hlc < current.stamp
+            || (self.source_hlc == current.stamp && !self.may_be_of(current.text))
+            || self.made_under_another(config, unstamped)
+    }
+
+    /// Whether this record can be of the text fingerprinted `text`: it says it is, or says nothing.
+    pub fn may_be_of(&self, text: [u8; 16]) -> bool {
+        self.text_fp.is_none_or(|own| own == text)
     }
 
     /// Whether this record was made under a configuration other than the one
@@ -372,6 +400,69 @@ mod fingerprint_bits {
         deserializer: D,
     ) -> Result<Option<u64>, D::Error> {
         Ok(Option::<i64>::deserialize(deserializer)?.map(|bits| bits as u64))
+    }
+}
+
+/// The text's fingerprint as sixteen bytes of BSON binary, and back. The key is always written, with a null for none,
+/// and has to be there to be read.
+mod text_fp_bytes {
+    use serde::de::{Error, SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        value: &Option<[u8; 16]>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        struct Bytes<'a>(&'a [u8]);
+        impl serde::Serialize for Bytes<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_bytes(self.0)
+            }
+        }
+        match value {
+            Some(bytes) => serializer.serialize_some(&Bytes(bytes)),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    struct Fingerprint;
+
+    impl<'de> Visitor<'de> for Fingerprint {
+        type Value = Option<[u8; 16]>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("sixteen bytes, or a null")
+        }
+
+        fn visit_none<E: Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_bytes(Fingerprint)
+        }
+
+        fn visit_bytes<E: Error>(self, bytes: &[u8]) -> Result<Self::Value, E> {
+            <[u8; 16]>::try_from(bytes).map(Some).map_err(|_| E::invalid_length(bytes.len(), &self))
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut bytes = Vec::with_capacity(16);
+            while let Some(byte) = seq.next_element::<u8>()? {
+                bytes.push(byte);
+            }
+            self.visit_bytes(&bytes)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<[u8; 16]>, D::Error> {
+        deserializer.deserialize_option(Fingerprint)
     }
 }
 
@@ -426,7 +517,13 @@ mod tests {
             vector: vec![1.0, 0.0],
             text: "hello".into(),
             config: None,
+            text_fp: None,
         }
+    }
+
+    /// The version stamped `at` whose text is the one fingerprinted `[1; 16]`.
+    fn version(at: Hlc) -> SourceVersion {
+        SourceVersion { stamp: at, text: [1; 16] }
     }
 
     #[test]
@@ -900,7 +997,7 @@ mod tests {
         for config in [None, Some(current)] {
             for unstamped in [Unstamped::ByVersion, Unstamped::Stale] {
                 let r = VectorRecord { config, ..record(0, 100) };
-                let stale = |hlc_ms| r.is_stale(Hlc::new(hlc_ms, 0), current, unstamped);
+                let stale = |hlc_ms| r.is_stale(version(Hlc::new(hlc_ms, 0)), current, unstamped);
                 assert!(stale(200), "a newer document makes vectors stale");
                 if config.is_some() || unstamped == Unstamped::ByVersion {
                     assert!(!stale(100), "the same version is not stale");
@@ -918,8 +1015,11 @@ mod tests {
         let at = Hlc::new(100, 0);
         let under = |config| VectorRecord { config: Some(config), ..record(0, 100) };
         for unstamped in [Unstamped::ByVersion, Unstamped::Stale] {
-            assert!(under(HIGH).is_stale(at, 7, unstamped), "made under another configuration");
-            assert!(!under(HIGH).is_stale(at, HIGH, unstamped), "made under this one");
+            assert!(
+                under(HIGH).is_stale(version(at), 7, unstamped),
+                "made under another configuration"
+            );
+            assert!(!under(HIGH).is_stale(version(at), HIGH, unstamped), "made under this one");
         }
     }
 
@@ -930,8 +1030,59 @@ mod tests {
     #[test]
     fn a_record_without_a_fingerprint_is_judged_as_the_caller_says() {
         let r = record(0, 100);
-        assert!(!r.is_stale(Hlc::new(100, 0), HIGH, Unstamped::ByVersion));
-        assert!(r.is_stale(Hlc::new(100, 0), HIGH, Unstamped::Stale));
+        assert!(!r.is_stale(version(Hlc::new(100, 0)), HIGH, Unstamped::ByVersion));
+        assert!(r.is_stale(version(Hlc::new(100, 0)), HIGH, Unstamped::Stale));
+    }
+
+    /// At the document's own stamp the text decides.
+    #[test]
+    fn at_an_equal_stamp_another_text_is_stale() {
+        let r = VectorRecord { text_fp: Some([2; 16]), ..record(0, 100) };
+        let at = |ms| version(Hlc::new(ms, 0));
+        assert!(r.is_stale(at(100), 7, Unstamped::ByVersion), "made from another text");
+        let same = VectorRecord { text_fp: Some([1; 16]), ..record(0, 100) };
+        assert!(!same.is_stale(at(100), 7, Unstamped::ByVersion), "made from this one");
+    }
+
+    /// A record made from a stamp above this member's is of a document this member has yet to take: made again here it
+    /// would be made from the older text, over the newer.
+    #[test]
+    fn above_the_stored_stamp_another_text_is_left() {
+        let r = VectorRecord { text_fp: Some([2; 16]), ..record(0, 100) };
+        assert!(!r.is_stale(version(Hlc::new(50, 0)), 7, Unstamped::ByVersion));
+    }
+
+    #[test]
+    fn a_record_with_no_text_fingerprint_is_judged_by_its_version_alone() {
+        let r = record(0, 100);
+        assert!(!r.is_stale(version(Hlc::new(100, 0)), 7, Unstamped::ByVersion));
+        assert!(r.is_stale(version(Hlc::new(101, 0)), 7, Unstamped::ByVersion));
+    }
+
+    /// The stored form: sixteen bytes of binary or a null, under a key that is always there. A record that lacks the
+    /// key does not decode, and is never read as one with no fingerprint.
+    #[test]
+    fn the_text_fingerprint_is_a_stored_value_whether_or_not_there_is_one() {
+        let fingerprint: [u8; 16] = std::array::from_fn(|i| i as u8 * 16);
+        for text_fp in [None, Some(fingerprint)] {
+            let r = VectorRecord { text_fp, ..record(1, 5) };
+            let doc = bson::serialize_to_document(&r).unwrap();
+            match (text_fp, doc.get("text_fp")) {
+                (None, Some(bson::Bson::Null)) => {}
+                (Some(bytes), Some(bson::Bson::Binary(stored))) => {
+                    assert_eq!(stored.bytes, bytes);
+                }
+                other => panic!("the stored value: {other:?}"),
+            }
+            let bytes = bson::serialize_to_vec(&r).unwrap();
+            assert_eq!(bson::deserialize_from_slice::<VectorRecord>(&bytes).unwrap(), r);
+            assert_eq!(bson::deserialize_from_document::<VectorRecord>(doc.clone()).unwrap(), r);
+            let text = serde_json::to_string(&r).unwrap();
+            assert_eq!(serde_json::from_str::<VectorRecord>(&text).unwrap(), r);
+            let mut lacking = doc;
+            lacking.remove("text_fp");
+            assert!(bson::deserialize_from_document::<VectorRecord>(lacking).is_err());
+        }
     }
 
     #[test]

@@ -277,8 +277,8 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "at most one chunk of a thousand vector chunks of one shadow, inside the write that removes those made from what a drop removed; the stop is looked for before each chunk (ADR-231)",
     ),
     (
-        "vector_source::visit_run",
-        "one document's run of chunks in one shadow, removed ones included, ending at the first key outside the run; read through the writer's transaction that marks, counts or removes for that document, a sweep's commit doing so for at most a thousand documents, and ending early once their records and the records of the vectors it takes with them pass the sweep's byte bound (ADR-231, ADR-239)",
+        "vector_source::visit_run_records",
+        "one document's run of chunks in one shadow, removed ones included, ending at the first key outside the run; read through the writer's transaction that marks, counts or removes for that document, a sweep's commit doing so for at most a thousand documents, and ending early once their records and the records of the vectors it takes with them pass the sweep's byte bound; and a transaction that stores other members' vector rows doing so once for each document they name, after its last row (ADR-231, ADR-239)",
     ),
     (
         "late_drop::Engine::remove_stragglers",

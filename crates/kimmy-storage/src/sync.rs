@@ -8469,6 +8469,7 @@ mod tests {
                 vector: vec![1.0, 0.0, 0.0, 0.0],
                 text: "t".into(),
                 config: None,
+                text_fp: None,
             }],
         )
         .unwrap();

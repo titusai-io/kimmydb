@@ -404,7 +404,9 @@ pub use sync::{
     EntryWait, MarkedRange, PeerWindow, PullTiming, SyncOutcome, UnknownCollection, WindowEnd,
     coverage_up_to, lacks_collected, lag_behind_ms, lag_beyond_horizon_ms,
 };
-pub use vector_source::{SourceRead, oldest_counted_cell};
+pub use vector_source::{
+    SourceRead, extract_text, oldest_counted_cell, source_version, text_fingerprint,
+};
 pub use vectors::{RescanPut, VectorWrite, VectorsOff};
 pub use watch::{
     ChangeEvent, ChangeStream, ExamineBudget, InvalidateReason, OplogWindow, WatchOptions,

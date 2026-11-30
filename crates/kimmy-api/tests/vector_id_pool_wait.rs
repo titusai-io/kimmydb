@@ -55,6 +55,7 @@ fn an_id_pinned_filter_waiting_in_the_pool_does_not_hold_an_async_worker() {
         vector: vec![1.0, 0.0],
         text: "d0".into(),
         config: None,
+        text_fp: None,
     };
     state.engine.put_vectors(&shadow, &DocId::Int64(0), &[record]).unwrap();
     let memory = state.aggregate_memory();

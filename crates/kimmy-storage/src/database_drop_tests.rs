@@ -516,6 +516,7 @@ fn a_never_held_vector_configured_collections_shadow_inserts_are_superseded_afte
             vector: vec![1.0, 0.0, 0.0, 0.0],
             text: "t".into(),
             config: None,
+            text_fp: None,
         }],
     )
     .unwrap();
@@ -1562,6 +1563,7 @@ fn a_database_drop_covers_a_never_held_vector_configured_collection_and_its_chun
                 vector: vec![1.0, 0.0, 0.0, 0.0],
                 text: "t".into(),
                 config: None,
+                text_fp: None,
             }],
         )
         .unwrap();
@@ -2073,6 +2075,7 @@ fn a_held_collection_without_its_shadow_still_leaves_the_shadows_tombstone() {
             vector: vec![1.0, 0.0, 0.0, 0.0],
             text: "t".into(),
             config: None,
+            text_fp: None,
         }],
     )
     .unwrap();

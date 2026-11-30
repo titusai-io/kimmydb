@@ -356,14 +356,24 @@ wrong. It also stamps each record with the `byo` configuration's fingerprint, so
 if the collection later switches to a server-side provider, every member reads
 the client's vectors as made under another configuration and the new provider
 replaces them ([ADR-203](decisions.md)). Vectors stored this way into a
-collection the server embeds carry no fingerprint, and stay until the document
-changes or its configuration does.
+collection the server embeds carry no configuration fingerprint, and carry the
+fingerprint of the text the document held when they were stored: they stay
+until the document, its text among it, or the collection's configuration
+changes.
 
 | | |
 |---|---|
 | `GET` | Read back what is stored for one document |
 | `PUT` | Replace the whole set |
-| `DELETE` | Remove every chunk for that document |
+| `DELETE` | Remove every chunk for that document (see below) |
+
+In a collection the server embeds, the vectors are the server's: a `DELETE`
+served by a member that holds all of a document's chunks is followed by the
+server's own vectors of the stored text. In a `byo` collection they stay
+deleted. A `DELETE` and a `PUT` made on two members at once are concurrent
+writes, and the newest stamp wins: a `DELETE` served by a member that has not
+yet received a newer `PUT`, and whose clock is behind, loses to it, and the
+newer set stands.
 
 Requires `write` on the collection — this is derived data about a document you
 can already write, not an administrative act. The document must exist (there is
@@ -401,6 +411,7 @@ struct VectorRecord {
     vector: Vec<f32>,
     text: String,
     config: Option<u64>, // the configuration this was embedded under (0.43.0)
+    text_fp: Option<[u8; 16]>, // the text this was made from (0.62.0)
 }
 ```
 
@@ -409,11 +420,30 @@ shadow collection directly sees it as an `int64`, which may be negative: it
 holds the fingerprint's 64 bits in a signed integer, since BSON has no unsigned
 64-bit type.
 
-That one field does the work of a queue:
+`text_fp` is a fingerprint of the whole text the document's embedded fields
+gave, before it was cut into chunks (XXH3, 128 bits; every chunk of a set
+carries the same one). It is `null` in a `byo` collection, and a record without
+the field does not read. It is needed because a version does not always say
+what the text is: under merge policy `field` a record's HLC is the newest write
+merged into it, so an older edit of the text that arrives after a newer edit of
+another field changes the text and leaves the HLC.
+
+The version does the work of a queue:
 
 - **Staleness is a comparison, not a state machine.** If a document's current
-  HLC exceeds its vectors' `source_hlc`, the vectors are stale. Nothing tracks
-  pending work; the answer is derivable at any moment from what is stored.
+  HLC exceeds its vectors' `source_hlc`, or equals it and its text is not the
+  one `text_fp` names, the vectors are stale. A vector made from an HLC above
+  the document's is left: this member has yet to take the write it was made
+  from. Nothing tracks pending work; the answer is derivable at any moment from
+  what is stored.
+- **A vector that arrives from another member is checked too.** A member that
+  lags can make or remove a vector from the older text, under the same HLC.
+  Where a vector's record arrives, by replication or in a snapshot, and leaves
+  a document's set stale on this member, the collection is marked and the member
+  that makes its vectors embeds the stored text again. No member refuses a
+  chunk for its text. While two members both take themselves for the owner and
+  one of them lags, each can embed over the other; it ends when the lagging one
+  receives the edit it lacks.
 - **Re-processing is free.** Replay the same oplog entry twice and the second
   pass sees vectors already at that HLC and does nothing. That is what makes the
   worker safe to restart, and safe to run behind an at-least-once log.
@@ -427,8 +457,8 @@ That one field does the work of a queue:
   current one is stale wherever it is read, so a reindex that stopped part-way
   is finished by whichever member next scans the collection, and what it had
   already re-embedded is not sent again ([ADR-203](decisions.md)).
-- **A record with no fingerprint** (written by a client into a collection the
-  server embeds) is judged by its HLC
+- **A record with no configuration fingerprint** (written by a client into a
+  collection the server embeds) is judged by its HLC and its text
   alone, except in a *forced* scan, which re-embeds it: a configuration
   change's own backfill on the member that owns the collection, and the
   recovery of a lost stream position, each unless this member has already

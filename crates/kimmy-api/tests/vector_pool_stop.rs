@@ -56,6 +56,7 @@ fn a_filtered_search_waiting_in_the_pool_for_its_ids_is_ended_by_the_stop() {
         vector: vec![1.0, 0.0],
         text: "d0".into(),
         config: None,
+        text_fp: None,
     };
     state.engine.put_vectors(&shadow, &DocId::Int64(0), &[record]).unwrap();
     let memory = state.aggregate_memory();

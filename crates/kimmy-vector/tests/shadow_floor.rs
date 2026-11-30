@@ -83,6 +83,7 @@ fn chunk(id: i64, source_hlc: Hlc, vector: [f32; 4], text: &str) -> VectorRecord
         vector: vector.to_vec(),
         text: text.into(),
         config: None,
+        text_fp: None,
     }
 }
 

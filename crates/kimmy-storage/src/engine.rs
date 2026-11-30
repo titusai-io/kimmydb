@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kimmy_core::{
-    CollectionId, Error as CoreError, Hlc, HlcClock, NodeId, OpKind, OplogEntry, Stamp, vector_meta,
+    CollectionId, DocId, Error as CoreError, Hlc, HlcClock, NodeId, OpKind, OplogEntry, Stamp,
+    vector_meta,
 };
 use parking_lot::{Condvar, Mutex};
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata};
@@ -1169,6 +1170,10 @@ pub(crate) struct WriteTxn<'a> {
     /// (ADR-159), so a long hold names its cause and the hold histogram can
     /// be split by it.
     holder: WriterHolder,
+    /// The documents named by the rows of vector collections that other members wrote and this transaction stored, as
+    /// (database, collection, `_id`), each once: [`Self::commit`] judges each one's set after the last row, and leaves
+    /// the mark where it is stale. Judged row by row, a set part-way in would mark at every row.
+    replicated_vector_rows: parking_lot::Mutex<std::collections::BTreeSet<(String, String, DocId)>>,
     /// What this transaction owes the live-count tables, gathered as it writes
     /// and written once by [`Self::commit`] before the inner commit (ADR-174).
     ///
@@ -1196,6 +1201,12 @@ pub(crate) struct WriteTxn<'a> {
 }
 
 impl WriteTxn<'_> {
+    /// Note that this transaction stored a row of the vector collection of `db.collection` that another member wrote,
+    /// naming the document `source` ([`Self::replicated_vector_rows`]).
+    pub(crate) fn note_a_replicated_vector_row(&self, db: &str, collection: &str, source: DocId) {
+        self.replicated_vector_rows.lock().insert((db.to_string(), collection.to_string(), source));
+    }
+
     /// Let go of the writer and record how long it was held.
     fn release(&mut self) {
         if self.gate.is_some() {
@@ -1239,6 +1250,13 @@ impl WriteTxn<'_> {
         // configured a collector, and if none is configured this is the same
         // disabled-span check every other `tracing` call site already pays.
         let _span = tracing::info_span!("storage.commit").entered();
+        // Still work: it reads documents and vectors and writes the marks, after every row the transaction stores.
+        let rows = std::mem::take(&mut *self.replicated_vector_rows.lock());
+        for (db, collection, source) in &rows {
+            self.engine.mark_if_a_replicated_row_left_the_set_stale_in_txn(
+                &self, db, collection, source,
+            )?;
+        }
         #[cfg(test)]
         crate::hold_meter::test_hooks::at_phase(crate::hold_meter::Phase::Work);
         self.commit_from = Some(std::time::Instant::now());
@@ -5196,6 +5214,7 @@ impl Engine {
             commit_from: None,
             counted_at: None,
             holder,
+            replicated_vector_rows: Default::default(),
             live_counts: Default::default(),
             loss_minted: Default::default(),
             burials: Default::default(),

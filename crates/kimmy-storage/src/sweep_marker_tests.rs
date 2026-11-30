@@ -515,6 +515,7 @@ fn chunks_of(source: i64, n: usize) -> Vec<VectorRecord> {
             vector: vec![1.0, 0.0, 0.0, 0.0],
             text: "old".into(),
             config: None,
+            text_fp: None,
         })
         .collect()
 }
@@ -3307,4 +3308,64 @@ fn a_clients_vector_of_a_document_of_its_id_alone_is_refused_where_the_drop_was_
         0,
         "CLAIM: and where it was held it went with the document"
     );
+}
+
+// -- The writers of the documents table, and what wakes the embedding worker for each ------------------------------
+
+/// **A write that can leave a document's vectors stale wakes the embedding worker, by an entry that takes a new place
+/// in this member's log or by the mark.** This holds the LIST of the writers, not the property: a new product call of
+/// `put_record` or `put_bare_tombstone` reds it, and is to be added here with what wakes the worker for a row of a
+/// collection with vectors (a document) and for a row of a vector collection.
+///
+/// | Where | A document's row | A vector collection's row |
+/// |---|---|---|
+/// | `docs.rs`, three local writes; `modify.rs`, one | the write's own entry | this member's own writes of vectors |
+/// | `docs.rs`, the replicated apply, policy `document` | its entry, under a newer stamp | **the mark, judged at commit** |
+/// | `docs.rs`, a loss record relayed | the held body is kept | the same |
+/// | `docs.rs`, the apply under merge policy `field` | a new place, or the mark | no vector collection is `field` |
+/// | `late_drop.rs`, the sweep's thinning, its bare tombstone among them | the mark | the same |
+/// | `late_drop.rs`, two removals of chunks | not a document | the mark, for this member's own removal |
+/// | `snapshot.rs`, a carried delete with no live row under it | no live document is left | no live chunk is removed |
+/// | `rewind.rs`, three, with the member stopped | not decided here | not decided here |
+/// | `live_count.rs`, one: `put_bare_tombstone` writing through `put_record` | its callers' | its callers' |
+#[test]
+fn every_writer_of_the_documents_table_is_listed() {
+    let listed: std::collections::BTreeMap<String, usize> = [
+        ("docs.rs", 6),
+        ("late_drop.rs", 4),
+        ("live_count.rs", 1),
+        ("modify.rs", 1),
+        ("rewind.rs", 3),
+        ("snapshot.rs", 1),
+    ]
+    .into_iter()
+    .map(|(file, calls)| (file.to_string(), calls))
+    .collect();
+    let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut found = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(sources).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if !name.ends_with(".rs") || name.ends_with("_tests.rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let calls = text
+            .lines()
+            .take_while(|line| {
+                !line.starts_with("mod tests {") && !line.starts_with("pub(crate) mod tests {")
+            })
+            .map(str::trim_start)
+            .filter(|line| !line.starts_with("//"))
+            .filter(|line| {
+                ["put_record(", "put_bare_tombstone("]
+                    .iter()
+                    .any(|call| line.contains(call) && !line.contains(&format!("fn {call}")))
+            })
+            .count();
+        if calls > 0 {
+            found.insert(name, calls);
+        }
+    }
+    assert_eq!(found, listed, "CLAIM: these are the writers of the documents table, and no others");
 }

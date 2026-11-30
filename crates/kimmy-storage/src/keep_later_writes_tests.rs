@@ -96,6 +96,7 @@ fn chunk_of(source: i64, at: Hlc) -> VectorRecord {
         vector: vec![0.1, 0.2, 0.3, 0.4],
         text: "t".into(),
         config: None,
+        text_fp: None,
     }
 }
 

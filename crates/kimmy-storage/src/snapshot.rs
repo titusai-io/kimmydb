@@ -11039,6 +11039,7 @@ mod tests {
                 vector: vec![0.5; 8],
                 text: "eight".into(),
                 config: None,
+                text_fp: None,
             }],
         )
         .unwrap();

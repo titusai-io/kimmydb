@@ -11,8 +11,8 @@
 use std::collections::HashMap;
 
 use kimmy_core::{
-    ChunkSource, CollectionId, DocId, Error as CoreError, Hlc, ResumeToken, Unstamped,
-    VectorConfig, VectorRecord, vector_meta,
+    ChunkSource, CollectionId, DocId, Error as CoreError, Hlc, ResumeToken, SourceVersion,
+    Unstamped, VectorConfig, VectorRecord, vector_meta,
 };
 use tracing::info;
 
@@ -994,6 +994,23 @@ impl crate::Engine {
         self.write_batch(WriterHolder::Embedding, |scope| scope.delete_vectors(shadow, source))
     }
 
+    /// A client's delete of the vectors of `source`, a document of `parent`. Where the server makes the vectors it
+    /// makes them again: nothing arrives to wake the embedding worker, so the mark that brings the document back is
+    /// written here, **in the removal's own transaction,** since a stop between two would lose it. It is asked whether
+    /// or not a chunk was removed. A `byo` collection's vectors stay deleted.
+    pub fn delete_vectors_of_a_client(
+        &self,
+        parent: &CollectionMeta,
+        shadow: &CollectionMeta,
+        source: &DocId,
+    ) -> Result<usize> {
+        self.write_batch(WriterHolder::Embedding, |scope| {
+            let removed = scope.delete_vectors(shadow, source)?;
+            scope.mark_if_left_without_a_vector(parent, source)?;
+            Ok(removed)
+        })
+    }
+
     /// What a delete entry stamped `delete` takes of the vectors of `source`
     /// ([`WriteScope::delete_vectors_a_delete_ends`]), in a scope of its own:
     /// one writer reads the record and removes. A delete that ends nothing
@@ -1080,9 +1097,10 @@ impl crate::Engine {
     ///
     /// - (a) none is held at all, since a document that has never been
     ///   embedded also needs work;
-    /// - (b) one is older than the document itself, or was made under a
-    ///   configuration other than the one fingerprinted `config` (ADR-203; a
-    ///   record with no fingerprint is judged as `unstamped` says,
+    /// - (b) one is older than the document itself, or is of its stamp and
+    ///   made from another text, or was made under a configuration other than
+    ///   the one fingerprinted `config` (ADR-203; a record with no
+    ///   configuration fingerprint is judged as `unstamped` says,
     ///   [`VectorRecord::is_stale`]);
     /// - (c) the document's run holds a chunk whose record names another
     ///   document, or none: debris at its ids, which only its own put removes,
@@ -1094,7 +1112,7 @@ impl crate::Engine {
         &self,
         shadow: &CollectionMeta,
         source: &DocId,
-        current: Hlc,
+        current: SourceVersion,
         config: u64,
         unstamped: Unstamped,
     ) -> Result<bool> {
@@ -1395,7 +1413,7 @@ impl Held {
     }
 
     /// Rules (a) to (c) of [`crate::Engine::vectors_are_stale`].
-    fn is_stale(&self, current: Hlc, config: u64, unstamped: Unstamped) -> bool {
+    fn is_stale(&self, current: SourceVersion, config: u64, unstamped: Unstamped) -> bool {
         let none = self.named().next().is_none();
         let behind = self.named().any(|r| r.is_stale(current, config, unstamped));
         let debris = self.named().count() < self.run.len();
@@ -1564,6 +1582,12 @@ mod tests {
     use super::*;
     use crate::Engine;
 
+    /// The version stamped `stamp`. The records of these tests carry no text fingerprint unless one is set, and such a
+    /// record is judged by its stamp alone.
+    fn version_of(stamp: Hlc) -> SourceVersion {
+        SourceVersion { stamp, text: [0; 16] }
+    }
+
     fn engine() -> (Engine, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
@@ -1652,6 +1676,7 @@ mod tests {
             vector: vec![1.0, 0.0, 0.0, 0.0],
             text: "t".into(),
             config: None,
+            text_fp: None,
         };
         let first = engine.document_stamp(&docs, &id).unwrap().expect("premise").hlc;
         engine.put_vectors(&shadow, &id, &[chunk(first)]).unwrap();
@@ -2054,6 +2079,7 @@ mod tests {
             vector: vec![chunk as f32, 1.0],
             text: text.into(),
             config: None,
+            text_fp: None,
         }
     }
 
@@ -2376,12 +2402,23 @@ mod tests {
         assert_eq!(engine.get_vectors(&shadow, &b).unwrap().len(), 1);
     }
 
+    /// The fingerprint of one string is one value, on every build and every machine: a chunk carries it from the member
+    /// that made it to the members that judge it. XXH3, 128 bits, unseeded, most significant byte first.
+    #[test]
+    fn the_fingerprint_of_a_text_is_a_fixed_value() {
+        assert_eq!(
+            crate::text_fingerprint(""),
+            0x99aa_06d3_0147_98d8_6001_c324_468d_497f_u128.to_be_bytes()
+        );
+    }
+
     #[test]
     fn staleness_is_derived_from_the_document_version() {
         let (engine, shadow, _dir) = with_vectors();
         let source = DocId::Int64(1);
         let stale = |ms| {
-            engine.vectors_are_stale(&shadow, &source, Hlc::new(ms, 0), 7, Unstamped::ByVersion)
+            let version = version_of(Hlc::new(ms, 0));
+            engine.vectors_are_stale(&shadow, &source, version, 7, Unstamped::ByVersion)
         };
 
         // Never embedded: work is needed.
@@ -2400,7 +2437,7 @@ mod tests {
     fn staleness_reads_the_configuration_each_chunk_carries() {
         let (engine, shadow, _dir) = with_vectors();
         let source = DocId::Int64(1);
-        let at = Hlc::new(10, 0);
+        let at = version_of(Hlc::new(10, 0));
         let stamped = |chunk, config| VectorRecord { config, ..record(chunk, 10, "t") };
 
         engine.put_vectors(&shadow, &source, &[stamped(0, Some(u64::MAX))]).unwrap();
@@ -2431,7 +2468,7 @@ mod tests {
         engine
             .put_vectors(&shadow, &source, &[record(0, 20, "fresh"), record(1, 10, "stale")])
             .unwrap();
-        let at = Hlc::new(20, 0);
+        let at = version_of(Hlc::new(20, 0));
         assert!(engine.vectors_are_stale(&shadow, &source, at, 7, Unstamped::ByVersion).unwrap());
     }
 
@@ -2519,7 +2556,7 @@ mod tests {
         // nor read as debris at `1`'s ids (ADR-239).
         put(DocId::Int64(1), &[0]);
         assert_eq!(texts(DocId::String("1#2".into())), vec!["1#2/0"]);
-        let at = Hlc::new(10, 0);
+        let at = version_of(Hlc::new(10, 0));
         let stale =
             engine.vectors_are_stale(&shadow, &DocId::Int64(1), at, 7, Unstamped::ByVersion);
         assert!(!stale.unwrap(), "only `1`'s own chunk is in its run");
@@ -2559,7 +2596,7 @@ mod tests {
 
         // The malformed record sits at one of the document's ids, so the
         // document reads as stale until its own put removes it (ADR-239).
-        let at = Hlc::new(10, 0);
+        let at = version_of(Hlc::new(10, 0));
         let stale = |engine: &Engine| {
             engine
                 .vectors_are_stale(&shadow, &DocId::Int64(1), at, 7, Unstamped::ByVersion)
@@ -2653,6 +2690,7 @@ mod tests {
                     vector: vec![0.5; 8],
                     text: "text that is about to be dropped".into(),
                     config: None,
+                    text_fp: None,
                 }],
             )
             .unwrap();
@@ -2787,7 +2825,8 @@ mod tests {
     const AT: u64 = 10;
 
     fn stale(engine: &Engine, shadow: &CollectionMeta, source: &DocId) -> bool {
-        engine.vectors_are_stale(shadow, source, Hlc::new(AT, 0), 7, Unstamped::ByVersion).unwrap()
+        let at = version_of(Hlc::new(AT, 0));
+        engine.vectors_are_stale(shadow, source, at, 7, Unstamped::ByVersion).unwrap()
     }
 
     /// Test 7, S8 inverted: two 16-byte binary ids keep their own chunks, each

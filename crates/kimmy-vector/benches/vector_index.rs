@@ -91,6 +91,7 @@ fn fixture(count: usize) -> (Engine, CollectionMeta, tempfile::TempDir) {
             vector: pseudo_random(i as u64 + 1, DIM),
             text: format!("document {i}"),
             config: None,
+            text_fp: None,
         };
         engine.put_vectors(&shadow, &source, &[record]).unwrap();
     }

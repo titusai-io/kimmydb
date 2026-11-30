@@ -115,6 +115,7 @@ fn the_stored_vectors_of_the_old_width_are_kept_as_for_an_off() {
             vector: vec![0.5; 8],
             text: "eight".into(),
             config: None,
+            text_fp: None,
         }],
     )
     .unwrap();

@@ -97,6 +97,7 @@ fn put(e: &Engine, id: i64, texts: &[&str]) {
             vector: vec![1.0, 0.0, 0.0, 0.0],
             text: (*text).to_string(),
             config: Some(orders_of(e).vector.expect("premise: configured").fingerprint()),
+            text_fp: None,
         })
         .collect();
     e.put_vectors(&shadow_of(e).expect("premise: a shadow"), &source, &records).unwrap();

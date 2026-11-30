@@ -66,5 +66,5 @@ pub use swap::{
 };
 pub use validator::{ValidationAction, ValidationLevel, ValidatorSpec};
 pub use vector_meta::{ChunkConfig, Metric, ProviderConfig, VectorConfig};
-pub use vector_record::{ChunkSource, Unstamped, VectorRecord, similarity};
+pub use vector_record::{ChunkSource, SourceVersion, Unstamped, VectorRecord, similarity};
 pub use version::VersionVector;

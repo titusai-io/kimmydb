@@ -16296,6 +16296,7 @@ fn fill_and_build(
             vector: vec![chunk as f32, 1.0, 0.0],
             text: "t".into(),
             config: None,
+            text_fp: None,
         })
         .collect();
     engine.put_vectors(shadow, &source, &records).unwrap();
@@ -16333,6 +16334,7 @@ async fn a_collection_worth_a_graph(server: &Server, token: &str) -> kimmy_stora
             vector: vec![1.0, chunk as f32 / 100.0, 0.0],
             text: "t".into(),
             config: None,
+            text_fp: None,
         })
         .collect();
     engine.put_vectors(&shadow, &source, &records).unwrap();
@@ -16519,6 +16521,7 @@ async fn dropping_a_database_takes_an_orphan_shadow_and_its_vector_index_with_it
             vector: vec![chunk as f32, 0.0, 1.0],
             text: "t".into(),
             config: None,
+            text_fp: None,
         })
         .collect();
     engine.put_vectors(&orphan, &source, &records).unwrap();
@@ -24089,6 +24092,7 @@ async fn a_shadow_without_its_parent_is_refused_by_name_on_every_route() {
         vector: vec![1.0, 0.0, 0.0],
         text: REMOVED_TEXT.into(),
         config: None,
+        text_fp: None,
     };
     engine.put_vectors(&orphan, &source, std::slice::from_ref(&record)).unwrap();
     assert!(engine.get_collection("shop", "docs").is_err(), "premise: no parent");
@@ -24236,6 +24240,7 @@ fn chunk_made_from(source: i64, from: kimmy_core::Hlc, text: &str) -> kimmy_core
         vector: vec![1.0, 0.0, 0.0],
         text: text.into(),
         config: None,
+        text_fp: None,
     }
 }
 
@@ -24982,4 +24987,98 @@ async fn a_clients_delete_through_the_owner_ends_with_the_servers_vector_on_both
         (vec![FIRST_TEXT.to_string()], vec![FIRST_TEXT.to_string()]),
         "CLAIM: the owner, and after the exchange both members, hold the server's vector of the stored text"
     );
+}
+
+/// The control of the test above: an older edit of a field that is not embedded leaves the client's vector as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clients_vector_stays_when_an_older_edit_leaves_the_text() {
+    let mut on = Embedding::start().await;
+    let engine = Arc::clone(&on.server.state.engine);
+    let dir = tempfile::tempdir().unwrap();
+    let other = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+    other.apply_batch(&log_of(&engine)).unwrap();
+    a_moment_later();
+    sets_a_field(&other, "note", "the other member's");
+    let theirs: Vec<kimmy_core::OplogEntry> = log_of(&other)
+        .into_iter()
+        .filter(|entry| entry.stamp.node == other.node_id() && entry.kind.is_document())
+        .collect();
+    assert_eq!(theirs.len(), 1, "premise: one write of the other member's: {theirs:?}");
+    a_moment_later();
+    sets_a_field(&engine, "tag", "y");
+    let (_, record) = document_one(&engine);
+    on.comes_to_rest().await;
+    on.the_client_puts_its_vector().await;
+    on.comes_to_rest().await;
+    assert_eq!(vector_texts(&engine, "docs", 1), [THE_CLIENTS], "premise: the client's vector");
+
+    engine.apply_batch(&theirs).unwrap();
+    let docs = docs_of(&engine);
+    let held = engine.get(&docs, &kimmy_core::DocId::Int64(1)).unwrap().expect("premise");
+    assert_eq!(
+        (held.get_str("note").ok(), document_one(&engine)),
+        (Some("the other member's"), (Some(FIRST_TEXT.to_string()), record)),
+        "premise: the older edit is taken, and moves neither the text nor the stamp"
+    );
+    on.comes_to_rest().await;
+    assert_eq!(vector_texts(&engine, "docs", 1), [THE_CLIENTS], "CLAIM: the client's vector stays");
+}
+
+/// The control of the delete's test for a collection whose vectors the client supplies: what it deletes stays deleted,
+/// whichever member serves the delete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clients_delete_of_its_own_vectors_stays_whichever_member_serves_it() {
+    let policy = kimmy_core::MergePolicy::Field;
+    let mut config = embedded_by_the_server();
+    config.provider = kimmy_core::ProviderConfig::Byo {};
+    let path = "/v1/db/shop/coll/docs/docs/1/vectors";
+    for through_the_one_that_took_the_put in [true, false] {
+        let first = Server::start().await;
+        let second = Server::start().await;
+        let tokens = [first.root().await, second.root().await];
+        let engine = Arc::clone(&first.state.engine);
+        let other = Arc::clone(&second.state.engine);
+        engine.create_collection_with_policy("shop", "docs", policy, None).unwrap();
+        engine.configure_vectors("shop", "docs", config.clone()).unwrap();
+        engine.insert(&docs_of(&engine), bson::doc! { "_id": 1i64, "text": FIRST_TEXT }).unwrap();
+        let body = json!([{ "chunk": 0, "vector": [0.0, 1.0, 0.0], "text": THE_CLIENTS }]);
+        let res = first.put(path, Some(&tokens[0]), body).await;
+        assert_eq!(res.status, 200, "premise: the client's vector is taken: {:?}", res.body);
+        // The two collections alone: each server has users of its own.
+        let ids =
+            ["docs", "docs__vectors"].map(|name| kimmy_core::CollectionId::derive("shop", name));
+        let of_shop = |engine: &Engine| -> Vec<kimmy_core::OplogEntry> {
+            log_of(engine)
+                .into_iter()
+                .filter(|entry| {
+                    entry.stamp.node == engine.node_id() && ids.contains(&entry.collection)
+                })
+                .collect()
+        };
+        other.apply_batch(&of_shop(&engine)).unwrap();
+        assert_eq!(
+            (vector_texts(&engine, "docs", 1), vector_texts(&other, "docs", 1)),
+            (vec![THE_CLIENTS.to_string()], vec![THE_CLIENTS.to_string()]),
+            "premise: both members hold it"
+        );
+        let (server, token, from, to) = if through_the_one_that_took_the_put {
+            (&first, &tokens[0], &engine, &other)
+        } else {
+            (&second, &tokens[1], &other, &engine)
+        };
+        let res = server.delete(path, Some(token)).await;
+        assert_eq!(
+            (res.status, res.body["deleted"].as_u64()),
+            (200, Some(1)),
+            "premise: {:?}",
+            res.body
+        );
+        to.apply_batch(&of_shop(from)).unwrap();
+        assert_eq!(
+            (vector_texts(&engine, "docs", 1), vector_texts(&other, "docs", 1)),
+            (Vec::<String>::new(), Vec::<String>::new()),
+            "CLAIM: neither member holds a vector"
+        );
+        assert!(from.vector_rescans().unwrap().is_empty(), "CLAIM: and the delete leaves no mark");
+    }
 }

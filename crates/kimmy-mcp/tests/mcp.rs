@@ -367,6 +367,7 @@ fn seed_vector_documents(server: &Server, coll: &str, rows: &[(bson::Document, [
             vector: vector.to_vec(),
             text: text.to_string(),
             config: None,
+            text_fp: None,
         };
         server.engine.put_vectors(&shadow, &source, &[record]).unwrap();
     }
@@ -2278,6 +2279,7 @@ async fn a_keyed_join_past_the_deadline_answers_timeout() {
             vector: vec![(i as f32 * 0.37).cos(), (i as f32 * 0.37).sin()],
             text: format!("d{i}c0"),
             config: None,
+            text_fp: None,
         };
         server.engine.put_vectors(&shadow, &DocId::Int64(i), &[record]).unwrap();
     };
@@ -2373,6 +2375,7 @@ async fn an_embedding_provider_that_never_answers_is_cut_at_the_deadline() {
                 vector: vec![1.0, 0.0],
                 text: "green paint".into(),
                 config: None,
+                text_fp: None,
             }],
         )
         .unwrap();

@@ -10,8 +10,8 @@
 use bson::Document;
 use kimmy_core::merge_state::{MergeState, Path};
 use kimmy_core::{
-    CollectionId, DocId, Epoch, Hlc, MergePolicy, NodeId, OplogEntry, Stamp, VectorRecord,
-    database_drop_id,
+    CollectionId, DocId, Epoch, Hlc, MergePolicy, NodeId, OplogEntry, SourceVersion, Stamp,
+    Unstamped, VectorConfig, VectorRecord, database_drop_id,
 };
 use redb::{ReadableDatabase, ReadableTable};
 
@@ -50,6 +50,45 @@ pub fn oldest_counted_cell(state: &MergeState, paths: &[String]) -> Option<Hlc> 
         .filter(|((_, path, _, _), _)| counted(path))
         .map(|(_, slot)| slot.stamp.hlc);
     registers.chain(slots).min()
+}
+
+/// The string a vector of `document` is made from, as the chunker is given it: the string values of the
+/// configuration's fields, and of the arrays of strings among them, in the fields' order, joined by a blank line so that
+/// a chunk boundary falling between two of them does not glue unrelated sentences together. Empty where there is
+/// nothing to embed.
+pub fn extract_text(document: &Document, config: &VectorConfig) -> String {
+    let mut parts = Vec::new();
+    for field in &config.fields {
+        for value in kimmy_core::path::resolve(document, field) {
+            match value {
+                bson::Bson::String(s) if !s.trim().is_empty() => parts.push(s.clone()),
+                // Arrays of strings are common (tags, paragraphs) and worth
+                // including; other types have no meaningful text.
+                bson::Bson::Array(items) => {
+                    for item in items {
+                        if let bson::Bson::String(s) = item
+                            && !s.trim().is_empty()
+                        {
+                            parts.push(s.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    parts.join("\n\n")
+}
+
+/// The fingerprint of a string [`extract_text`] gave, as a chunk carries it ([`VectorRecord::text_fp`]): the same on
+/// every build and every machine.
+pub fn text_fingerprint(text: &str) -> [u8; 16] {
+    xxhash_rust::xxh3::xxh3_128(text.as_bytes()).to_be_bytes()
+}
+
+/// The version of the document `document`, stored under `stamp`, that a vector made under `config` is judged against.
+pub fn source_version(stamp: Hlc, document: &Document, config: &VectorConfig) -> SourceVersion {
+    SourceVersion { stamp, text: text_fingerprint(&extract_text(document, config)) }
 }
 
 /// A stored document as a vector is made from it, all of it from one read.
@@ -191,18 +230,18 @@ fn live_stamp_in(
     })
 }
 
-/// Visit the chunks of the document `source` that the shadow `shadow` holds in `docs`, each with its key, the length
-/// of its record as stored, the record's document and the chunk it reads as, until `visit` answers `false`.
+/// Visit the records that stand in the run of `source`'s chunk ids in the shadow `shadow`, each with its key and the
+/// length of its record as stored, until `visit` answers `false`; `false` where one did.
 ///
 /// **The end of the document's run is judged by the key and never by the record:** a removed chunk's record holds no
 /// document, and a scan that looked for one would run on through every removed chunk after this run, under the
 /// writer.
-pub(crate) fn visit_run(
+fn visit_run_records(
     docs: &impl ReadableTable<(u64, &'static [u8]), &'static [u8]>,
     shadow: CollectionId,
     source: &DocId,
-    mut visit: impl FnMut(&[u8], usize, Document, VectorRecord) -> bool,
-) -> Result<()> {
+    mut visit: impl FnMut(&[u8], usize, Document) -> bool,
+) -> Result<bool> {
     let after = kimmy_core::keyenc::encode(&bson::Bson::String(VectorRecord::run_prefix(source)))?;
     // A string's key is its escaped bytes and a two-byte end, so every key of the run begins with the prefix's key
     // less that end, and the run's keys sort together.
@@ -217,34 +256,101 @@ pub(crate) fn visit_run(
         let Some(document) = codec::decode_doc_record(value.value())?.document()? else {
             continue;
         };
-        let Ok(chunk) = bson::deserialize_from_document::<VectorRecord>(document.clone()) else {
-            continue;
-        };
-        // The prefix is not proof of the owner: a String `_id` may hold a `#`.
-        if chunk.source == *source && !visit(key.value().1, value.value().len(), document, chunk) {
-            break;
+        if !visit(key.value().1, value.value().len(), document) {
+            return Ok(false);
         }
     }
+    Ok(true)
+}
+
+/// Visit the chunks of the document `source` that the shadow `shadow` holds in `docs`, each with its key, the length
+/// of its record as stored, the record's document and the chunk it reads as, until `visit` answers `false`.
+pub(crate) fn visit_run(
+    docs: &impl ReadableTable<(u64, &'static [u8]), &'static [u8]>,
+    shadow: CollectionId,
+    source: &DocId,
+    mut visit: impl FnMut(&[u8], usize, Document, VectorRecord) -> bool,
+) -> Result<()> {
+    visit_run_records(docs, shadow, source, |key, stored, document| {
+        let Ok(chunk) = bson::deserialize_from_document::<VectorRecord>(document.clone()) else {
+            return true;
+        };
+        // The prefix is not proof of the owner: a String `_id` may hold a `#`.
+        chunk.source != *source || visit(key, stored, document, chunk)
+    })?;
     Ok(())
 }
 
-/// Whether the shadow `shadow` holds, as `txn` has it, a chunk of `source` made from the version `version` under the
-/// configuration `fingerprint`. A chunk with no fingerprint is current by its version.
-fn has_a_current_chunk_in(
+/// The live document `id` of `coll`, as `txn` has it, with its record's stamp.
+fn live_document_in(
+    txn: &crate::engine::WriteTxn<'_>,
+    coll: &CollectionMeta,
+    id: &DocId,
+) -> Result<Option<(Stamp, Document)>> {
+    let key = crate::docs::doc_key(id)?;
+    let docs = txn.open_table(tables::DOCS)?;
+    let Some(raw) = docs.get((coll.id.0, key.as_slice()))? else {
+        return Ok(None);
+    };
+    let record = codec::decode_doc_record(raw.value())?;
+    Ok(record.document()?.map(|document| (record.stamp, document)))
+}
+
+/// The set the shadow `shadow` holds of `source`, as `txn` has it: whether it holds any record at the document's chunk
+/// ids, and whether every one of them is a chunk of it that `passes`. A record there that names another document, or
+/// none, is debris, and passes nothing. The read ends at the first that does not pass; a set that passes is read whole.
+fn set_in(
     txn: &crate::engine::WriteTxn<'_>,
     shadow: CollectionId,
     source: &DocId,
-    version: Hlc,
-    fingerprint: u64,
-) -> Result<bool> {
+    mut passes: impl FnMut(&VectorRecord) -> bool,
+) -> Result<(bool, bool)> {
     let docs = txn.open_table(tables::DOCS)?;
-    let mut found = false;
-    visit_run(&docs, shadow, source, |_, _, _, chunk| {
-        found =
-            chunk.source_hlc == version && chunk.config.is_none_or(|config| config == fingerprint);
-        !found
-    })?;
-    Ok(found)
+    let mut held = false;
+    visit_run_records(&docs, shadow, source, |_, _, document| {
+        // A String `_id` may hold a `#`, so another document's chunk can sit inside this run: its key says whose it is.
+        let of_this = document
+            .get("_id")
+            .and_then(|id| DocId::try_from_bson(id).ok())
+            .and_then(|id| VectorRecord::parse_id(&id))
+            .is_some_and(|(named, _)| named.is_of(source));
+        if !of_this {
+            return true;
+        }
+        held = true;
+        bson::deserialize_from_document::<VectorRecord>(document)
+            .is_ok_and(|chunk| chunk.source == *source && passes(&chunk))
+    })
+    .map(|all_passed| (held, all_passed))
+}
+
+/// The mark of both tests above: written where the server makes `parent`'s vectors and `source` is live, unless the set
+/// is held and every record of it `passes`, or none is held and the document has no text to embed. The document and
+/// its set are of one read, `txn`'s.
+fn mark_unless_the_set_passes(
+    txn: &crate::engine::WriteTxn<'_>,
+    parent: &CollectionMeta,
+    source: &DocId,
+    passes: impl Fn(&VectorRecord, SourceVersion, u64) -> bool,
+) -> Result<bool> {
+    let Some(config) = parent.vector.as_ref().filter(|config| config.provider.embeds_server_side())
+    else {
+        return Ok(false);
+    };
+    let Some((stamp, document)) = live_document_in(txn, parent, source)? else {
+        return Ok(false);
+    };
+    let text = extract_text(&document, config);
+    let version = SourceVersion { stamp: stamp.hlc, text: text_fingerprint(&text) };
+    let fingerprint = config.fingerprint();
+    let shadow =
+        CollectionId::derive(&parent.db, &kimmy_core::vector_meta::shadow_name(&parent.name));
+    let (held, passed) = set_in(txn, shadow, source, |chunk| passes(chunk, version, fingerprint))?;
+    let settled = if held { passed } else { text.is_empty() };
+    if !settled {
+        crate::vectors::mark_for_rescan_in_txn(txn, parent.id, false)?;
+    }
+    Ok(!settled)
 }
 
 /// Whether the shadow `shadow` holds, as `txn` has it, any chunk of `source`.
@@ -366,7 +472,8 @@ impl Engine {
             return Ok(());
         };
         if config.provider.embeds_server_side() {
-            return self.mark_if_left_without_a_vector_in_txn(txn, parent, source);
+            self.mark_if_left_without_a_vector_in_txn(txn, parent, source)?;
+            return Ok(());
         }
         let shadow =
             CollectionId::derive(&parent.db, &kimmy_core::vector_meta::shadow_name(&parent.name));
@@ -385,30 +492,51 @@ impl Engine {
         Ok(())
     }
 
-    /// **The store leaves the mark that brings a document back (ADR-231).** Where the server makes `parent`'s
-    /// vectors and `source` is live and holds no current chunk, mark the collection to be scanned, in `txn`. It is
-    /// asked wherever the store changes what a vector of the document would be made from, or removes one, **and no
-    /// entry will wake the embedding worker for the document:** a chunk removed, a sweep's thinning, and a field
-    /// apply that writes the row and gives the entry naming the document no new place in this member's log.
+    /// **The store leaves the mark that brings a document back (ADR-231).** It is asked wherever the store changes
+    /// what a vector of the document `source` would be made from, or removes one, **and no entry will wake the
+    /// embedding worker for the document:** a chunk removed, a sweep's thinning, a client's delete of its vectors, and
+    /// a field apply that writes the row and gives the entry naming the document no new place in this member's log.
+    ///
+    /// Where the server makes `parent`'s vectors and `source` is live, the collection is marked for a check, in `txn`,
+    /// **unless the set is current:** every record of it a chunk made from the stored stamp, of the stored text and
+    /// under this configuration; or no record at all beside a document with no text to embed. One current chunk is not
+    /// the set: a set can hold chunks of two texts. `true` where the mark was written.
     pub(crate) fn mark_if_left_without_a_vector_in_txn(
         &self,
         txn: &crate::engine::WriteTxn<'_>,
         parent: &CollectionMeta,
         source: &DocId,
+    ) -> Result<bool> {
+        mark_unless_the_set_passes(txn, parent, source, |chunk, version, fingerprint| {
+            chunk.source_hlc == version.stamp
+                && chunk.may_be_of(version.text)
+                && chunk.config.is_none_or(|config| config == fingerprint)
+        })
+    }
+
+    /// [`Self::mark_if_left_without_a_vector_in_txn`] for a row of a vector collection that another member wrote, put or
+    /// removed, asked of the document it names: **no entry wakes the embedding worker for a vector's row either.** The
+    /// mark is written where the set is stale by the stored set's own rule ([`Engine::vectors_are_stale`]), the same
+    /// empty set beside no text apart. That differs from the document's own test in one thing: **a chunk made from a
+    /// stamp above the stored one leaves no mark.** This member lags the writer, and the document will reach it by a
+    /// write that wakes the worker or marks.
+    pub(crate) fn mark_if_a_replicated_row_left_the_set_stale_in_txn(
+        &self,
+        txn: &crate::engine::WriteTxn<'_>,
+        db: &str,
+        base: &str,
+        source: &DocId,
     ) -> Result<()> {
-        let Some(config) =
-            parent.vector.as_ref().filter(|config| config.provider.embeds_server_side())
-        else {
-            return Ok(());
+        let parent = {
+            let collections = txn.open_table(tables::COLLECTIONS)?;
+            match collections.get((db, base))? {
+                Some(row) => serde_json::from_slice::<CollectionMeta>(row.value())?,
+                None => return Ok(()),
+            }
         };
-        let Some(stamp) = live_stamp_in(txn, parent, source)? else {
-            return Ok(());
-        };
-        let shadow =
-            CollectionId::derive(&parent.db, &kimmy_core::vector_meta::shadow_name(&parent.name));
-        if !has_a_current_chunk_in(txn, shadow, source, stamp.hlc, config.fingerprint())? {
-            crate::vectors::mark_for_rescan_in_txn(txn, parent.id, false)?;
-        }
+        mark_unless_the_set_passes(txn, &parent, source, |chunk, version, fingerprint| {
+            !chunk.is_stale(version, fingerprint, Unstamped::ByVersion)
+        })?;
         Ok(())
     }
 
@@ -483,7 +611,7 @@ impl Engine {
     }
 }
 
-/// Test-only: how many rows [`has_a_current_chunk_in`] has read on this thread. Where it ends is not seen in its
+/// Test-only: how many rows [`visit_run_records`] has read on this thread. Where it ends is not seen in its
 /// answer, only in what it reads, under the writer.
 #[cfg(test)]
 pub(crate) mod run_rows {

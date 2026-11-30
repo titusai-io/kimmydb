@@ -196,6 +196,7 @@ fn the_vectors_of_a_document_whose_id_is_within_the_cap_can_be_stored() {
         vector: vec![1.0, 0.0, 0.0],
         text: "t".into(),
         config: None,
+        text_fp: None,
     };
     let mut failures = Vec::new();
     for source in [

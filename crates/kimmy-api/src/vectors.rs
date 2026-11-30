@@ -689,6 +689,20 @@ pub async fn put_document_vectors(
         .vector_collection(&db, &coll)?
         .ok_or_else(|| ApiError::not_found("vector collection is missing"))?;
 
+    // Into a collection the server embeds the records carry the fingerprint of
+    // the text the stored document holds, from that same read, as the worker's
+    // do: such a record is kept until the document changes, and under merge
+    // policy `field` a change of the text can leave the stamp. A `byo`
+    // collection has no embedded text, and nothing judges its records by one.
+    let made_of = config
+        .provider
+        .embeds_server_side()
+        .then(|| {
+            read.document.as_ref().map(|document| kimmy_storage::extract_text(document, &config))
+        })
+        .flatten()
+        .map(|text| kimmy_storage::text_fingerprint(&text));
+
     // Into a `byo` collection the records carry the configuration's
     // fingerprint, as the worker's do (ADR-203). Nothing judges a `byo`
     // collection's records, but a later switch to a server-side provider does,
@@ -708,6 +722,7 @@ pub async fn put_document_vectors(
             vector: c.vector,
             text: c.text,
             config: made_under,
+            text_fp: made_of,
         })
         .collect();
 
@@ -754,21 +769,23 @@ pub async fn get_document_vectors(
     Ok(Json(json!({ "count": chunks.len(), "chunks": chunks })))
 }
 
-/// Delete every vector stored for one document.
+/// Delete every vector stored for one document. In a collection the server
+/// embeds, the server then makes them again from the stored document: the
+/// vectors there are the server's.
 pub async fn delete_document_vectors(
     State(state): State<SharedState>,
     auth: Auth,
     Path((db, coll, id)): Path<(String, String, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = authorize_write(&state, &auth, &db, &coll)?;
+    let meta = authorize_write(&state, &auth, &db, &coll)?;
     let doc_id = crate::exec::parse_id(&id)?;
     let Some(shadow) = state.engine.vector_collection(&db, &coll)? else {
         return Err(ApiError::not_found("vector collection is missing"));
     };
-    // No cache invalidation, for the reason `put_document_vectors` gives:
-    // `delete_vectors` bumps the generation when it removed anything, and the
-    // snapshot left behind is not trusted past that.
-    let removed = state.engine.delete_vectors(&shadow, &doc_id)?;
+    // No cache invalidation, for the reason `put_document_vectors` gives: the
+    // removal bumps the generation when it removed anything, and the snapshot
+    // left behind is not trusted past that.
+    let removed = state.engine.delete_vectors_of_a_client(&meta, &shadow, &doc_id)?;
     Ok(Json(json!({ "deleted": removed })))
 }
 
@@ -1648,6 +1665,7 @@ mod tests {
                 vector: vec![(i as f32 * 0.37).cos(), (i as f32 * 0.37).sin()],
                 text: format!("d{i}c0"),
                 config: None,
+                text_fp: None,
             };
             state.engine.put_vectors(&shadow, &DocId::Int64(i), &[record]).unwrap();
         }
@@ -2029,6 +2047,7 @@ mod tests {
                         vector: vec![angle.cos(), angle.sin()],
                         text: format!("d{i}c{chunk}"),
                         config: None,
+                        text_fp: None,
                     }
                 })
                 .collect();
@@ -2510,6 +2529,7 @@ mod tests {
             vector: vec![1.0, 0.0],
             text: "d0".into(),
             config: None,
+            text_fp: None,
         };
         state.engine.put_vectors(&shadow, &DocId::Int64(0), &[record]).unwrap();
         let auth = Auth(kimmy_auth::Principal::superuser("test"));
@@ -2811,6 +2831,7 @@ mod tests {
             vector: vec![angle.cos(), angle.sin()],
             text: text.into(),
             config: None,
+            text_fp: None,
         }
     }
 
@@ -3044,6 +3065,7 @@ mod tests {
             vector: vec![1.0, 0.0],
             text: text.into(),
             config: None,
+            text_fp: None,
         }
     }
 

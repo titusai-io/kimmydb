@@ -170,6 +170,7 @@ fn member_with_vectors(stages: &[&OplogEntry]) -> (Engine, tempfile::TempDir) {
             vector: vec![1.0, 0.0, 0.0, 0.0],
             text: "old".into(),
             config: None,
+            text_fp: None,
         }],
     )
     .expect("the shadow takes a chunk");

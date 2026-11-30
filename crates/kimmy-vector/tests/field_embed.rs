@@ -24,9 +24,9 @@ use bson::{Document, doc};
 use kimmy_cluster::transport::{serve_with, sync_once};
 use kimmy_core::{
     CollectionId, DocId, Hlc, MergePolicy, OpKind, OplogEntry, ProviderConfig, ResumeToken, Stamp,
-    VectorConfig, VectorRecord, VersionVector,
+    Unstamped, VectorConfig, VectorRecord, VersionVector,
 };
-use kimmy_storage::{CollectionMeta, Engine, WalkScope};
+use kimmy_storage::{CollectionMeta, Engine, WalkScope, source_version, text_fingerprint};
 use kimmy_vector::search::{SearchOptions, vector_search};
 use kimmy_vector::worker::CONSUMER;
 use kimmy_vector::{
@@ -258,14 +258,30 @@ impl Worker {
         Self::run_in_batches(on, provider, written, BatchSettings::default())
     }
 
+    /// A run of a member that owns the witness's collection and not `orders`.
+    fn run_not_owning_orders(on: &Arc<Engine>, provider: Arc<Recorder>, written: i64) -> Self {
+        Self::run_set_up(on, provider, written, |worker| {
+            worker.set_owner_check(Box::new(|collection: &str| collection != "shop/orders"));
+        })
+    }
+
     fn run_in_batches(
         on: &Arc<Engine>,
         provider: Arc<Recorder>,
         written: i64,
         batches: BatchSettings,
     ) -> Self {
+        Self::run_set_up(on, provider, written, |worker| worker.set_batching(batches))
+    }
+
+    fn run_set_up(
+        on: &Arc<Engine>,
+        provider: Arc<Recorder>,
+        written: i64,
+        set_up: impl FnOnce(&mut EmbeddingWorker),
+    ) -> Self {
         let mut worker = EmbeddingWorker::new(Arc::clone(on));
-        worker.set_batching(batches);
+        set_up(&mut worker);
         for name in ["orders", "guard"] {
             worker.set_provider(CollectionId::derive("shop", name).0, provider.clone());
         }
@@ -583,6 +599,7 @@ async fn an_older_delete_that_leaves_the_document_alive_removes_no_client_vector
         vector: vec![1.0, 0.0, 0.0, 0.0],
         text: "the client's".into(),
         config: None,
+        text_fp: None,
     };
     world.a.put_vectors(&shadow, &one(), &[record]).unwrap();
     assert_eq!(chunks(&world.a), ["the client's"], "premise: the client's vector is stored");
@@ -1349,6 +1366,7 @@ fn the_client_puts_a_vector(m: &Engine) {
         vector: vec![1.0, 0.0, 0.0, 0.0],
         text: "the client's".to_string(),
         config: None,
+        text_fp: None,
     };
     assert_eq!(m.put_vectors(&shadow, &one(), &[record]).unwrap(), 1, "premise: stored");
 }
@@ -1833,9 +1851,21 @@ fn stores_a_mixed_set(a: &Engine) {
         vector: vec![1.0, 0.0, 0.0, 0.0],
         text: text.into(),
         config: Some(config),
+        text_fp: Some(text_fingerprint(text)),
     };
     a.put_vectors(&shadow, &one(), &[chunk(0, ORIGINAL), chunk(1, NEW)]).unwrap();
     assert_eq!(chunks(a), [ORIGINAL, NEW], "premise: the mixed set is stored");
+}
+
+/// How many chunks of document 1's set are of the version `a` stores: its stamp, its text and the configuration.
+fn current_chunks(a: &Engine) -> usize {
+    let config = orders_of(a).vector.expect("premise: configured");
+    let document = a.get(&orders_of(a), &one()).unwrap().expect("premise: the document");
+    let version = source_version(stored_stamp(a), &document, &config);
+    records_of(a, "orders", &one())
+        .iter()
+        .filter(|record| !record.is_stale(version, config.fingerprint(), Unstamped::ByVersion))
+        .count()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1844,6 +1874,7 @@ async fn a_set_with_one_chunk_of_the_new_text_is_made_again_after_a_page() {
     stores_a_mixed_set(&p.a);
     takes_a_page_of_orders_alone(&p.a, &p.b);
     the_older_edit_is_taken(&p.a, record);
+    assert_eq!(current_chunks(&p.a), 1, "premise: one chunk of the two is current after the page");
     p.worker.has_caught_up(&p.a).await;
     settled(&p.worker.provider).await;
     assert_eq!(chunks(&p.a), [NEW], "CLAIM: every chunk ends of the stored text");
@@ -1854,14 +1885,14 @@ async fn a_set_that_turns_mixed_during_the_provider_call_is_made_again() {
     let mut p = pair(doc! { "_id": 1i64, "text": ORIGINAL, "tag": "x" }).await;
     set(&p.b, "text", NEW);
     later();
-    let done: Arc<Mutex<bool>> = Arc::default();
+    let done: Arc<Mutex<Option<usize>>> = Arc::default();
     let (a, b, seen) = (Arc::clone(&p.a), Arc::clone(&p.b), Arc::clone(&done));
     *p.worker.provider.during.lock().unwrap() = Some((
         ORIGINAL,
         Box::new(move || {
             stores_a_mixed_set(&a);
             takes_a_page_of_orders_alone(&a, &b);
-            *seen.lock().unwrap() = true;
+            *seen.lock().unwrap() = Some(current_chunks(&a));
             false
         }),
     ));
@@ -1869,9 +1900,14 @@ async fn a_set_that_turns_mixed_during_the_provider_call_is_made_again() {
     set(&p.a, "tag", "y");
     let record = stored_stamp(&p.a);
     until("premise: the set turns mixed and A takes the page during a call", || {
-        *done.lock().unwrap()
+        done.lock().unwrap().is_some()
     })
     .await;
+    assert_eq!(
+        *done.lock().unwrap(),
+        Some(1),
+        "premise: one chunk of the two is current after the page"
+    );
     the_older_edit_is_taken(&p.a, record);
     p.worker.has_caught_up(&p.a).await;
     settled(&p.worker.provider).await;
@@ -1908,4 +1944,326 @@ fn a_page_that_leaves_a_document_with_no_text_and_no_vector_stores_no_mark() {
         "premise: the page empties the text, and the stamp stays"
     );
     assert_eq!(a.vector_rescan_sequence().unwrap(), marks, "CLAIM: no mark is stored");
+}
+
+// -- The lagging new owner ----------------------------------------------------------------------------------------
+
+/// L comes to own while it lacks W's edit of the text, at the stamp it shares with O. Handed O's vector of the newer
+/// text, L makes its own of the older one over it, rightly by what it stores; the edit it lacked then reaches it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lagging_new_owner_ends_with_the_newer_text_once_the_edit_reaches_it() {
+    let three = three_that_hold(doc! { "_id": 1i64, "text": ORIGINAL, "tag": "x" });
+    set(&three.w, "text", NEW);
+    let ws = own_writes(&three.w);
+    let record = o_edits_another_field_and_takes_ws_writes(&three, &ws);
+    let mut ls_worker = Worker::start(&three.l);
+    until("premise: L's worker embeds the text L stores", || chunks(&three.l) == [ORIGINAL]).await;
+    ls_worker.has_caught_up(&three.l).await;
+    later();
+    let os_worker = o_embeds(&three.o).await;
+    os_worker.stop().await;
+    let rows = own_vector_writes(&three.o);
+    let mark = ls_worker.provider.asked();
+    three.l.apply_batch(&rows).unwrap();
+    assert!(
+        three.l.has_oplog_entry(&rows.last().expect("premise: a row").stamp).unwrap(),
+        "premise: L takes O's row"
+    );
+    ls_worker.has_caught_up(&three.l).await;
+    settled(&ls_worker.provider).await;
+    assert_eq!(
+        (ls_worker.provider.asked_since(mark).first().map(String::as_str), chunks(&three.l)),
+        (Some(ORIGINAL), vec![ORIGINAL.to_string()]),
+        "premise: L makes its older text's vector over O's"
+    );
+    three.l.apply_batch(&ws).unwrap();
+    assert_eq!(
+        (stored_text(&three.l).as_deref(), stored_stamp(&three.l)),
+        (Some(NEW), record),
+        "premise: L takes W's edit, and its stamp stays"
+    );
+    ls_worker.has_caught_up(&three.l).await;
+    settled(&ls_worker.provider).await;
+    assert_eq!(chunks(&three.l), [NEW], "CLAIM: the chunks are of the newer text");
+}
+
+// -- No door asks the text ----------------------------------------------------------------------------------------
+
+/// L lacks W's edit and holds its own vector of the older text. O's vector of the newer one, at the same stamp, is
+/// taken: a door that compared the text would refuse it, and L would never be sent it again.
+async fn a_member_that_lags_takes_a_chunk_of_a_text_it_does_not_store(route: Route) {
+    let three = three_that_hold(doc! { "_id": 1i64, "text": ORIGINAL, "tag": "x" });
+    set(&three.w, "text", NEW);
+    let record = o_edits_another_field_and_takes_ws_writes(&three, &own_writes(&three.w));
+    let mut ls_worker = Worker::start(&three.l);
+    until("premise: L's worker embeds the text L stores", || chunks(&three.l) == [ORIGINAL]).await;
+    ls_worker.has_caught_up(&three.l).await;
+    ls_worker.stop().await;
+    later();
+    let os_worker = o_embeds(&three.o).await;
+    os_worker.stop().await;
+    assert_eq!(
+        (stored_text(&three.l).as_deref(), stored_stamp(&three.l)),
+        (Some(ORIGINAL), record),
+        "premise: L stores the older text under the same stamp"
+    );
+    hands_over(&three.l, &three.o, route, &own_vector_writes(&three.o));
+    assert_eq!(chunks(&three.l), [NEW], "CLAIM: the chunk is accepted ({route:?})");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_door_refuses_a_chunk_for_its_text_by_an_entry() {
+    a_member_that_lags_takes_a_chunk_of_a_text_it_does_not_store(Route::Entry).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_door_refuses_a_chunk_for_its_text_by_a_page() {
+    a_member_that_lags_takes_a_chunk_of_a_text_it_does_not_store(Route::Page).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_door_refuses_a_chunk_for_its_text_by_a_converging_page() {
+    a_member_that_lags_takes_a_chunk_of_a_text_it_does_not_store(Route::Converge).await;
+}
+
+// -- Nothing more is asked ----------------------------------------------------------------------------------------
+
+/// A second scan over documents that have not changed asks the provider nothing: what is compared is what was written.
+/// The scan is a check, not a forced one, and has run to its end when its mark is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_of_unchanged_documents_asks_the_provider_nothing() {
+    let two_fields = made_by_the_server(&["text", "note"]);
+    let mut with_a_prefix = made_by_the_server(&["text"]);
+    with_a_prefix.document_prefix = Some("passage: ".into());
+    for policy in [MergePolicy::Field, MergePolicy::Document] {
+        for config in [two_fields.clone(), with_a_prefix.clone()] {
+            let (a, _da) = engine();
+            a.create_collection_with_policy("shop", "orders", policy, None).unwrap();
+            a.configure_vectors("shop", "orders", config.clone()).unwrap();
+            let mut worker = Worker::start(&a);
+            worker.has_caught_up(&a).await;
+            a.insert(&orders_of(&a), doc! { "_id": 1i64, "text": ORIGINAL, "note": "a note" })
+                .unwrap();
+            until("premise: the first embedding", || !chunks(&a).is_empty()).await;
+            worker.has_caught_up(&a).await;
+            settled(&worker.provider).await;
+            let mark = worker.provider.asked();
+            assert!(mark > 0, "premise: the provider was asked");
+            a.put_vector_rescan(orders_id(), false).unwrap();
+            until("premise: the scan runs to its end", || a.vector_rescans().unwrap().is_empty())
+                .await;
+            worker.has_caught_up(&a).await;
+            settled(&worker.provider).await;
+            assert_eq!(
+                worker.provider.asked_since(mark),
+                Vec::<String>::new(),
+                "CLAIM: the provider is asked nothing ({policy:?}, {config:?})"
+            );
+        }
+    }
+}
+
+// -- What leaves no mark ------------------------------------------------------------------------------------------
+
+/// A and B hold document 1 of a `field` collection under `config`, with no worker on either.
+fn two_that_hold(
+    text: &str,
+    config: VectorConfig,
+) -> (Arc<Engine>, Arc<Engine>, [tempfile::TempDir; 2]) {
+    let (a, da) = engine();
+    let (b, db) = engine();
+    a.create_collection_with_policy("shop", "orders", MergePolicy::Field, None).unwrap();
+    a.configure_vectors("shop", "orders", config).unwrap();
+    a.insert(&orders_of(&a), doc! { "_id": 1i64, "text": text, "tag": "x" }).unwrap();
+    b.apply_batch(&entries(&a)).unwrap();
+    later();
+    (a, b, [da, db])
+}
+
+/// Store on `a` a set of two chunks of the version it holds, **made by hand**, as one write of the server's would.
+fn stores_a_current_set(a: &Engine) {
+    let shadow = a
+        .get_collection("shop", &kimmy_core::vector_meta::shadow_name("orders"))
+        .expect("premise: a shadow");
+    let config = orders_of(a).vector.expect("premise: configured");
+    let document = a.get(&orders_of(a), &one()).unwrap().expect("premise: the document");
+    let record = stored_stamp(a);
+    let version = source_version(record, &document, &config);
+    let chunk = |chunk: u32| VectorRecord {
+        source: one(),
+        chunk,
+        source_hlc: record,
+        source_oldest: Some(record),
+        vector: vec![1.0, 0.0, 0.0, 0.0],
+        text: format!("chunk {chunk}"),
+        config: Some(config.fingerprint()),
+        text_fp: Some(version.text),
+    };
+    a.put_vectors(&shadow, &one(), &[chunk(0), chunk(1)]).unwrap();
+    assert_eq!(current_chunks(a), 2, "premise: the set is current");
+}
+
+/// What `from` wrote after `held` of its own entries, in one run.
+fn vector_rows_after(from: &Engine, held: usize) -> Vec<OplogEntry> {
+    let rows: Vec<OplogEntry> = own_vector_writes(from).into_iter().skip(held).collect();
+    assert!(!rows.is_empty(), "premise: rows to give");
+    rows
+}
+
+#[test]
+fn a_run_that_brings_a_whole_current_set_stores_no_mark() {
+    let (a, b, _dirs) = two_that_hold(ORIGINAL, made_by_the_server(&["text"]));
+    stores_a_current_set(&a);
+    b.apply_batch(&vector_rows_after(&a, 0)).unwrap();
+    let held = own_vector_writes(&a).len();
+    set(&a, "text", NEW);
+    let edit: Vec<OplogEntry> =
+        own_writes(&a).into_iter().filter(|entry| entry.stamp.hlc == stored_stamp(&a)).collect();
+    b.apply_batch(&edit).unwrap();
+    stores_a_current_set(&a);
+    assert_eq!(current_chunks(&b), 0, "premise: B's set is of the older text");
+    let marks = b.vector_rescan_sequence().unwrap();
+    b.apply_batch(&vector_rows_after(&a, held)).unwrap();
+    assert_eq!(current_chunks(&b), 2, "premise: the run brings the whole set");
+    assert_eq!(b.vector_rescan_sequence().unwrap(), marks, "CLAIM: no mark is stored");
+}
+
+#[test]
+fn a_chunk_made_from_a_stamp_above_the_stored_one_leaves_no_mark() {
+    let (a, b, _dirs) = two_that_hold(ORIGINAL, made_by_the_server(&["text"]));
+    set(&a, "text", NEW);
+    stores_a_current_set(&a);
+    assert!(stored_stamp(&b) < stored_stamp(&a), "premise: B lags");
+    let marks = b.vector_rescan_sequence().unwrap();
+    b.apply_batch(&vector_rows_after(&a, 0)).unwrap();
+    assert_eq!(records_of(&b, "orders", &one()).len(), 2, "premise: B takes the rows");
+    assert_eq!(b.vector_rescan_sequence().unwrap(), marks, "CLAIM: no mark is stored");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_does_not_own_is_asked_nothing_for_a_stale_set_it_takes() {
+    let (a, b, _dirs) = two_that_hold(ORIGINAL, made_by_the_server(&["text"]));
+    stores_a_current_set(&a);
+    later();
+    set(&b, "tag", "y");
+    b.create_collection("shop", "guard").unwrap();
+    b.configure_vectors("shop", "guard", made_by_the_server(&["text"])).unwrap();
+    let mut worker = Worker::run_not_owning_orders(&b, Arc::new(Recorder::default()), 0);
+    worker.has_caught_up(&b).await;
+    let mark = worker.provider.asked();
+    b.apply_batch(&vector_rows_after(&a, 0)).unwrap();
+    assert_eq!(current_chunks(&b), 0, "premise: the set B takes is stale there");
+    until("premise: B has no mark left", || b.vector_rescans().unwrap().is_empty()).await;
+    worker.has_caught_up(&b).await;
+    settled(&worker.provider).await;
+    assert_eq!(
+        worker.provider.asked_since(mark),
+        Vec::<String>::new(),
+        "CLAIM: the provider is asked nothing"
+    );
+}
+
+#[test]
+fn a_byo_collection_that_takes_a_stale_chunk_stores_no_mark() {
+    let (a, b, _dirs) = two_that_hold(ORIGINAL, supplied_by_the_client(&["text"]));
+    stores_a_current_set(&a);
+    later();
+    set(&b, "tag", "y");
+    let marks = b.vector_rescan_sequence().unwrap();
+    b.apply_batch(&vector_rows_after(&a, 0)).unwrap();
+    assert_eq!(current_chunks(&b), 0, "premise: the set B takes is behind what B stores");
+    assert_eq!(b.vector_rescan_sequence().unwrap(), marks, "CLAIM: no mark is stored");
+}
+
+/// The document's stored text is empty, and the removals of its chunks arrive together, leaving no set.
+#[test]
+fn removals_that_leave_no_set_beside_no_text_store_no_mark() {
+    let (a, b, _dirs) = two_that_hold(ORIGINAL, made_by_the_server(&["text"]));
+    stores_a_current_set(&a);
+    b.apply_batch(&vector_rows_after(&a, 0)).unwrap();
+    set(&a, "text", "");
+    let edit: Vec<OplogEntry> =
+        own_writes(&a).into_iter().filter(|entry| entry.stamp.hlc == stored_stamp(&a)).collect();
+    b.apply_batch(&edit).unwrap();
+    assert_eq!(
+        (stored_text(&b).as_deref(), records_of(&b, "orders", &one()).len()),
+        (Some(""), 2),
+        "premise: B stores no text, and holds the chunks"
+    );
+    let held = own_vector_writes(&a).len();
+    let shadow = a
+        .get_collection("shop", &kimmy_core::vector_meta::shadow_name("orders"))
+        .expect("premise: a shadow");
+    assert_eq!(a.delete_vectors(&shadow, &one()).unwrap(), 2, "premise: A removes both");
+    let marks = b.vector_rescan_sequence().unwrap();
+    b.apply_batch(&vector_rows_after(&a, held)).unwrap();
+    assert_eq!(records_of(&b, "orders", &one()).len(), 0, "premise: no chunk is left");
+    assert_eq!(b.vector_rescan_sequence().unwrap(), marks, "CLAIM: no mark is stored");
+}
+
+#[test]
+fn a_page_that_gives_a_document_with_no_vector_a_text_stores_a_mark() {
+    let (a, b, _dirs) = two_that_hold("", made_by_the_server(&["text"]));
+    set(&a, "text", NEW);
+    assert_eq!(records_of(&b, "orders", &one()).len(), 0, "premise: no chunk is held");
+    let marks = b.vector_rescan_sequence().unwrap();
+    takes_a_page_of_orders_alone(&b, &a);
+    assert_eq!(stored_text(&b).as_deref(), Some(NEW), "premise: the page gives the text");
+    assert!(b.vector_rescan_sequence().unwrap() > marks, "CLAIM: the mark is stored");
+}
+
+// -- A chunk from ahead of the owner ------------------------------------------------------------------------------
+
+/// L is ahead of O by a write of another field and lacks W's edit of the text. Its vector, stamped above O's document,
+/// replaces O's and leaves no mark; then the write O lacked reaches O.
+async fn a_chunk_from_ahead_is_set_right_when_the_document_arrives(route: Route) {
+    let three = three_that_hold(doc! { "_id": 1i64, "text": ORIGINAL, "tag": "x" });
+    set(&three.w, "text", NEW);
+    three.o.apply_batch(&own_writes(&three.w)).unwrap();
+    let mut worker = o_embeds(&three.o).await;
+    later();
+    set(&three.l, "tag", "y");
+    let ahead = stored_stamp(&three.l);
+    assert!(ahead > stored_stamp(&three.o), "premise: L is ahead of O");
+    let mut ls_worker = Worker::start(&three.l);
+    until("premise: L's worker embeds the text L stores", || {
+        let held = records_of(&three.l, "orders", &one());
+        held.len() == 1 && held[0].text == ORIGINAL && held[0].source_hlc == ahead
+    })
+    .await;
+    ls_worker.has_caught_up(&three.l).await;
+    ls_worker.stop().await;
+    let marks = three.o.vector_rescan_sequence().unwrap();
+    three.o.apply_batch(&own_vector_writes(&three.l)).unwrap();
+    assert_eq!(
+        (chunks(&three.o), three.o.vector_rescan_sequence().unwrap()),
+        (vec![ORIGINAL.to_string()], marks),
+        "premise: L's chunk replaces O's, and no mark is stored"
+    );
+    let write: Vec<OplogEntry> =
+        own_writes(&three.l).into_iter().filter(|entry| entry.stamp.hlc == ahead).collect();
+    match route {
+        Route::Entry => {
+            three.o.apply_batch(&write).unwrap();
+        }
+        _ => takes_a_page_of_orders_alone(&three.o, &three.l),
+    }
+    assert_eq!(
+        (stored_text(&three.o).as_deref(), stored_stamp(&three.o)),
+        (Some(NEW), ahead),
+        "premise: O holds both edits, under L's stamp"
+    );
+    worker.has_caught_up(&three.o).await;
+    settled(&worker.provider).await;
+    assert_eq!(chunks(&three.o), [NEW], "CLAIM: O's chunks end of O's stored text ({route:?})");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chunk_from_ahead_is_set_right_when_the_write_arrives_by_its_entry() {
+    a_chunk_from_ahead_is_set_right_when_the_document_arrives(Route::Entry).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chunk_from_ahead_is_set_right_when_the_write_arrives_by_a_page() {
+    a_chunk_from_ahead_is_set_right_when_the_document_arrives(Route::Page).await;
 }

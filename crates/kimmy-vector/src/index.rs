@@ -1470,6 +1470,7 @@ mod tests {
                 vector: pseudo_random(i as u64 + 1, dim),
                 text: format!("document {i}"),
                 config: None,
+                text_fp: None,
             };
             engine.put_vectors(&shadow, &source, &[record]).unwrap();
         }
@@ -1529,6 +1530,7 @@ mod tests {
                             vector: vector(i),
                             text: format!("document {i}"),
                             config: None,
+                            text_fp: None,
                         };
                         let write = kimmy_storage::VectorWrite::encode(
                             &source,
@@ -2629,6 +2631,7 @@ mod tests {
                         vector: vec![1.0, 0.0, 0.0, 0.0],
                         text: "the same".into(),
                         config: None,
+                        text_fp: None,
                     };
                     let write = kimmy_storage::VectorWrite::encode(
                         &source,
@@ -2724,6 +2727,7 @@ mod tests {
                             vector: vector(i),
                             text: String::new(),
                             config: None,
+                            text_fp: None,
                         };
                         let write = kimmy_storage::VectorWrite::encode(
                             &source,
@@ -3226,6 +3230,7 @@ mod tests {
             vector,
             text: text.into(),
             config: None,
+            text_fp: None,
         };
         let write = kimmy_storage::VectorWrite::encode(id, &source, &[record]).unwrap();
         engine
@@ -3273,6 +3278,7 @@ mod tests {
             vector: vec![1.0, 0.0],
             text: "debris".into(),
             config: None,
+            text_fp: None,
         };
         let doc = bson::serialize_to_document(&debris).unwrap();
         engine.replace(&shadow, &DocId::String(format!("~b:{hex}.04#1")), doc, true).unwrap();
@@ -3337,6 +3343,7 @@ mod tests {
                 vector: vec![0.999, 0.04],
                 text: "old tilde".into(),
                 config: None,
+                text_fp: None,
             };
             let doc = bson::serialize_to_document(&record).unwrap();
             engine.replace(&shadow, &DocId::String("~s:~x#0".into()), doc, true).unwrap();

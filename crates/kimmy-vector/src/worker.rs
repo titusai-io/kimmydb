@@ -30,13 +30,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use kimmy_core::{
-    ChunkConfig, ChunkSource, Hlc, OpKind, Unstamped, VectorConfig, VectorRecord, path,
-};
+use kimmy_core::{ChunkConfig, ChunkSource, Hlc, OpKind, Unstamped, VectorConfig, VectorRecord};
 use kimmy_storage::class_step;
 use kimmy_storage::{
     ChangeEvent, CollectionMeta, Engine, SourceRead, VectorWrite, WatchOptions, WatchScope,
-    WriterHolder,
+    WriterHolder, extract_text, source_version, text_fingerprint,
 };
 use tracing::{debug, error, info, warn};
 
@@ -278,6 +276,10 @@ struct Job {
     /// provider call: a document that moved meanwhile has its own entry
     /// behind this one, and a deleted one has nothing to store vectors for.
     hlc: Hlc,
+    /// The fingerprint of the text the chunks were cut from, as they will
+    /// carry it. Compared with the stored document's after the provider call
+    /// too: under merge policy `field` the text can change and the stamp stay.
+    text_fp: [u8; 16],
     /// The oldest cell of the state the text was read from that the
     /// configuration's fields read, as the chunks will carry it
     /// ([`VectorRecord::source_oldest`]), from the same read as the text.
@@ -1808,12 +1810,12 @@ impl EmbeddingWorker {
             }));
         };
 
-        // Vectors at the stored version are current, unless made under another
-        // configuration.
+        // Vectors of the stored version, its text included, are current, unless
+        // made under another configuration.
         if !self.engine.vectors_are_stale(
             &shadow,
             &source,
-            read.stamp.hlc,
+            source_version(read.stamp.hlc, &document, &config),
             config.fingerprint(),
             Unstamped::ByVersion,
         )? {
@@ -2217,8 +2219,9 @@ impl EmbeddingWorker {
             return Ok(None);
         };
         let Judgement { fingerprint, unstamped, handed_over } = judgement;
+        let version = source_version(read.stamp.hlc, &document, config);
         let stale = |unstamped| {
-            self.engine.vectors_are_stale(shadow, source, read.stamp.hlc, fingerprint, unstamped)
+            self.engine.vectors_are_stale(shadow, source, version, fingerprint, unstamped)
         };
         let wanted = if handed_over {
             !stale(Unstamped::ByVersion)? && stale(Unstamped::Stale)?
@@ -2253,6 +2256,7 @@ impl EmbeddingWorker {
             return Ok(None);
         }
         let text = extract_text(document, config);
+        let text_fp = text_fingerprint(&text);
         let chunks = config.chunk.split(&text);
         if chunks.is_empty() {
             self.engine.delete_vectors(shadow, &source)?;
@@ -2262,7 +2266,17 @@ impl EmbeddingWorker {
         let tokens = inputs.iter().map(|input| ChunkConfig::estimate_tokens(input)).sum();
         let chunk_source = ChunkSource::from(&source);
         let (hlc, oldest) = (read.stamp.hlc, read.oldest);
-        Ok(Some(Job { source, chunk_source, hlc, oldest, chunks, inputs, tokens, unstamped }))
+        Ok(Some(Job {
+            source,
+            chunk_source,
+            hlc,
+            text_fp,
+            oldest,
+            chunks,
+            inputs,
+            tokens,
+            unstamped,
+        }))
     }
 
     /// Whether what a job is read from is data a drop removed, which is not sent
@@ -2467,16 +2481,17 @@ impl EmbeddingWorker {
                     vector,
                     text,
                     config: Some(fingerprint),
+                    text_fp: Some(job.text_fp),
                 })
                 .collect();
             let write = VectorWrite::encode(&job.source, &job.chunk_source, &records)?;
-            writes.push((job.source, job.hlc, count, write));
+            writes.push((job.source, job.hlc, job.text_fp, count, write));
         }
 
         let position = checkpoint.token.clone();
         let written: Vec<usize> = self.engine.write_batch(WriterHolder::Embedding, |scope| {
             let mut written = Vec::new();
-            for (source, hlc, count, write) in writes {
+            for (source, hlc, text_fp, count, write) in writes {
                 // The provider call is the long part, and the document can
                 // move while it runs. Writing vectors for a version that has
                 // since been deleted would leave chunks with no source — and
@@ -2485,10 +2500,26 @@ impl EmbeddingWorker {
                 // different ending: its own entry is behind this one and
                 // will do the work, so this write would only be overwritten.
                 // Either way, nothing to store.
-                match self.engine.document_stamp(collection, &source)? {
-                    Some(current) if current.hlc == hlc => {}
-                    Some(_) => {
+                //
+                // The stored stamp and the stored text are both the job's, or
+                // nothing is stored: under merge policy `field` an older edit
+                // of the text changes it and leaves the stamp. What brings
+                // such a document back is whatever changed it, which took a
+                // new place in this member's log or left the mark.
+                let stored = self
+                    .engine
+                    .read_source(collection, &source, &config.fields)?
+                    .and_then(|read| Some((read.stamp.hlc, read.document?)));
+                match stored {
+                    Some((stamp, document))
+                        if stamp == hlc
+                            && text_fingerprint(&extract_text(&document, config)) == text_fp => {}
+                    Some((stamp, _)) if stamp != hlc => {
                         debug!("document moved while it was being embedded; its own entry follows");
+                        continue;
+                    }
+                    Some(_) => {
+                        debug!("document's text changed while it was being embedded");
                         continue;
                     }
                     None => {
@@ -3238,10 +3269,6 @@ fn is_lost_position(e: &kimmy_storage::StorageError) -> bool {
     matches!(e, kimmy_storage::StorageError::Core(kimmy_core::Error::ResumeTokenExpired))
 }
 
-/// Gather the configured fields into one block of text.
-///
-/// Fields are joined with a blank line so that a chunk boundary falling
-/// between two fields does not glue unrelated sentences together.
 /// What the provider is sent for each chunk: the chunk, behind the
 /// collection's document prefix when it has one. The stored chunk text stays
 /// bare — the prefix is the model's business, not the caller's.
@@ -3250,30 +3277,6 @@ fn prefixed(config: &VectorConfig, chunks: &[String]) -> Vec<String> {
         Some(prefix) => chunks.iter().map(|c| format!("{prefix}{c}")).collect(),
         None => chunks.to_vec(),
     }
-}
-
-fn extract_text(document: &bson::Document, config: &VectorConfig) -> String {
-    let mut parts = Vec::new();
-    for field in &config.fields {
-        for value in path::resolve(document, field) {
-            match value {
-                bson::Bson::String(s) if !s.trim().is_empty() => parts.push(s.clone()),
-                // Arrays of strings are common (tags, paragraphs) and worth
-                // including; other types have no meaningful text.
-                bson::Bson::Array(items) => {
-                    for item in items {
-                        if let bson::Bson::String(s) = item
-                            && !s.trim().is_empty()
-                        {
-                            parts.push(s.clone());
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    parts.join("\n\n")
 }
 
 /// What an error says of **this member's health** to the yield evaluator (ADR-213),
@@ -3922,6 +3925,7 @@ pub(crate) mod tests {
                     vector: vec![1.0, 0.0, 0.0, 0.0],
                     text: "text".into(),
                     config: None,
+                    text_fp: None,
                 }],
             )
             .unwrap();
@@ -5508,6 +5512,7 @@ pub(crate) mod tests {
             source: kimmy_core::DocId::Int64(1),
             chunk_source: ChunkSource::Int64(1),
             hlc: Hlc::ZERO,
+            text_fp: [0; 16],
             oldest: None,
             chunks: vec!["hello".into()],
             inputs: vec!["hello".into()],
@@ -6787,6 +6792,7 @@ pub(crate) mod tests {
                     vector: vec![0.1; 4],
                     text: "hello".into(),
                     config: None,
+                    text_fp: None,
                 }],
             )
             .unwrap();
@@ -7068,7 +7074,9 @@ pub(crate) mod tests {
         let stamp = engine.document_stamp(&coll, &ids[3]).unwrap().unwrap();
         let stale = || {
             let fingerprint = config.fingerprint();
-            engine.vectors_are_stale(&shadow, &ids[3], stamp.hlc, fingerprint, Unstamped::ByVersion)
+            let held = engine.get(&coll, &ids[3]).unwrap().unwrap();
+            let version = source_version(stamp.hlc, &held, &config);
+            engine.vectors_are_stale(&shadow, &ids[3], version, fingerprint, Unstamped::ByVersion)
         };
         assert!(stale().unwrap());
         let fake = rescan_at_first_sight(&engine, &coll).await;
@@ -7450,6 +7458,7 @@ pub(crate) mod tests {
                 vector: vec![1.0, 0.0, 0.0, 0.0],
                 text: "client".into(),
                 config,
+                text_fp: None,
             };
             engine.put_vectors(&shadow, &id, &[record]).unwrap();
             ids.push(id);
@@ -8639,11 +8648,12 @@ pub(crate) mod tests {
         for (id, (_, _, body)) in ids.iter().zip(FOUR) {
             assert_eq!(texts(&engine, &shadow, id), [body]);
             let stamp = engine.document_stamp(&coll, id).unwrap().unwrap();
+            let held = engine.get(&coll, id).unwrap().unwrap();
             let stale = engine
                 .vectors_are_stale(
                     &shadow,
                     id,
-                    stamp.hlc,
+                    source_version(stamp.hlc, &held, &config),
                     config.fingerprint(),
                     Unstamped::ByVersion,
                 )
