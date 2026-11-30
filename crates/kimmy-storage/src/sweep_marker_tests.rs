@@ -3152,3 +3152,159 @@ fn the_floor_a_collection_arrives_with_is_swept_to_and_not_an_older_record() {
     takes_the_collection_by_a_page_with_the_floor(&m, &world);
     claim_the_old_vector_is_gone(&m, world.dropped.hlc);
 }
+
+// -- A client's vector of a document of its `_id` alone (ADR-231) ---------------------------------------------------
+
+/// `shop.orders`, a `field` collection with a `byo` vector configuration, as O made it with the documents `ids`, each
+/// of its `_id` alone, and then dropped it.
+struct IdAlone {
+    before_the_drop: Vec<OplogEntry>,
+    the_drop: OplogEntry,
+    dropped: Stamp,
+    _o: (Engine, tempfile::TempDir),
+}
+
+fn documents_of_their_id_alone_of_a_dropped_life(ids: &[i64]) -> IdAlone {
+    let (o, dir) = engine();
+    let first = o
+        .create_collection_with_policy("shop", "orders", kimmy_core::MergePolicy::Field, None)
+        .unwrap();
+    o.configure_vectors("shop", "orders", byo_config()).unwrap();
+    for id in ids {
+        o.insert(&first, doc! { "_id": *id }).unwrap();
+    }
+    let before_the_drop = everything(&o);
+    later();
+    o.drop_collection("shop", "orders").unwrap();
+    o.finish_purges_now().unwrap();
+    let dropped = o.collection_dropped_at(orders_id()).unwrap().expect("premise: the record");
+    let the_drop = everything(&o)
+        .into_iter()
+        .find(|e| e.kind == OpKind::DropCollection && e.collection == orders_id())
+        .expect("premise: the drop's entry");
+    IdAlone { before_the_drop, the_drop, dropped, _o: (o, dir) }
+}
+
+/// A member that makes the name again without having heard the drop, and takes those documents in. Its vector
+/// collection is then swept for a drop of itself alone at that time (run by hand), so that it owes the drop nothing:
+/// when the drop arrives, only what the collection's sweep takes with a document, and the pass, can take a vector.
+fn a_new_life_holding_them(old: &IdAlone) -> (Engine, tempfile::TempDir) {
+    let vectors = shadow_name("orders");
+    let (m, dir) = engine();
+    later();
+    m.create_collection_with_policy("shop", "orders", kimmy_core::MergePolicy::Field, None)
+        .unwrap();
+    m.configure_vectors("shop", "orders", byo_config()).unwrap();
+    m.apply_batch(&old.before_the_drop).unwrap();
+    let shadow = m.get_collection("shop", &vectors).unwrap();
+    m.sweep_after_an_ignored_drop(&shadow, old.dropped).unwrap();
+    let shadow = m.get_collection("shop", &vectors).unwrap();
+    assert!(
+        !crate::late_drop::owes_a_sweep(&shadow, old.dropped.hlc),
+        "premise: the vector collection owes the drop nothing: {shadow:?}"
+    );
+    (m, dir)
+}
+
+/// A client's vector of document `id` as the route writes it: made from a read that asks for no path, and carrying
+/// what that read gives. How many chunks were stored, and what they carry.
+fn a_clients_vector(m: &Engine, id: i64) -> (usize, Option<Hlc>) {
+    let parent = m.get_collection("shop", "orders").unwrap();
+    let shadow = m.get_collection("shop", &shadow_name("orders")).unwrap();
+    let source = DocId::Int64(id);
+    let read = m.read_source(&parent, &source, &[]).unwrap().expect("premise: the document");
+    let mut chunk = chunks_of(id, 1);
+    chunk[0].source_hlc = read.stamp.hlc;
+    chunk[0].source_oldest = read.oldest;
+    (m.put_vectors(&shadow, &source, &chunk).unwrap(), read.oldest)
+}
+
+/// Three vectors a client wrote before the member heard the drop. Document 1, of the dropped life and of its `_id`
+/// alone, goes with the sweep and its vector with it. Document 3 was the same and was then given a field, so it stands:
+/// its earlier vector goes too, counted as the client's loss. Document 2 was made after the drop and keeps its own.
+#[test]
+fn the_sweep_takes_a_clients_vector_with_a_document_of_its_id_alone() {
+    let old = documents_of_their_id_alone_of_a_dropped_life(&[1, 3]);
+    let (m, _dir) = a_new_life_holding_them(&old);
+    let parent = m.get_collection("shop", "orders").unwrap();
+    m.insert(&parent, doc! { "_id": 2_i64 }).unwrap();
+    assert_eq!(
+        [1, 2, 3].map(|id| a_clients_vector(&m, id).0),
+        [1, 1, 1],
+        "premise: stored, the member having heard no drop"
+    );
+    m.replace(&parent, &DocId::Int64(3), doc! { "tag": "new" }, false).unwrap();
+    let counted = m.client_vectors_removed();
+
+    m.apply_batch(std::slice::from_ref(&old.the_drop)).unwrap();
+
+    let parent = m.get_collection("shop", "orders").unwrap();
+    assert_eq!(
+        [1, 2, 3].map(|id| m.get(&parent, &DocId::Int64(id)).unwrap()),
+        [None, Some(doc! { "_id": 2_i64 }), Some(doc! { "_id": 3_i64, "tag": "new" })],
+        "premise: the sweep removed document 1, left 2, and kept 3 for its later field"
+    );
+    assert_eq!(
+        ([1, 2, 3].map(|id| vectors_held_of(&m, id)), m.client_vectors_removed() - counted),
+        ([0, 1, 0], 1),
+        "CLAIM: the vectors of the dropped life are gone, the new document keeps its own, and the one document kept \
+         that lost its vector is counted"
+    );
+    let (stored, carried) = a_clients_vector(&m, 3);
+    assert_eq!(
+        (stored, carried.is_some_and(|oldest| oldest > old.dropped.hlc), vectors_held_of(&m, 3)),
+        (1, true, 1),
+        "CLAIM: the kept document's next vector is made from its later field, and is stored and kept"
+    );
+    m.insert(&parent, doc! { "_id": 1_i64 }).unwrap();
+    assert_eq!(
+        vectors_held_of(&m, 1),
+        0,
+        "CLAIM: and a new document under the removed one's `_id` has no vector"
+    );
+}
+
+/// A member that has not heard the drop takes a client's vector of the old document and sends it to one that has. It
+/// carries the stamp of the document's life, so it is refused there; and where it is held, it goes with the document
+/// when the drop arrives.
+#[test]
+fn a_clients_vector_of_a_document_of_its_id_alone_is_refused_where_the_drop_was_heard() {
+    let old = documents_of_their_id_alone_of_a_dropped_life(&[1]);
+    let (heard, _heard_dir) = a_new_life_holding_them(&old);
+    let (behind, _behind_dir) = a_new_life_holding_them(&old);
+    heard.apply_batch(std::slice::from_ref(&old.the_drop)).unwrap();
+    let parent = heard.get_collection("shop", "orders").unwrap();
+    assert_eq!(heard.get(&parent, &DocId::Int64(1)).unwrap(), None, "premise: gone here");
+    let (stored, carried) = a_clients_vector(&behind, 1);
+    assert_eq!(stored, 1, "premise: stored where the drop was not heard");
+    let vectors = CollectionId::derive("shop", &shadow_name("orders"));
+    let sent = everything(&behind)
+        .into_iter()
+        .rfind(|e| e.stamp.node == behind.node_id() && e.collection == vectors)
+        .expect("premise: the vector's entry");
+
+    let outcome = heard.apply_batch(std::slice::from_ref(&sent)).unwrap();
+
+    assert_eq!(
+        (
+            carried.is_some_and(|oldest| oldest <= old.dropped.hlc),
+            outcome.superseded,
+            vectors_held_of(&heard, 1)
+        ),
+        (true, 1, 0),
+        "CLAIM: it is made from what the drop ended, and is refused and counted where the drop was heard"
+    );
+    heard.insert(&parent, doc! { "_id": 1_i64 }).unwrap();
+    assert_eq!(vectors_held_of(&heard, 1), 0, "CLAIM: a new document under the `_id` has none");
+
+    behind.apply_batch(std::slice::from_ref(&old.the_drop)).unwrap();
+
+    let parent = behind.get_collection("shop", "orders").unwrap();
+    assert_eq!(behind.get(&parent, &DocId::Int64(1)).unwrap(), None, "premise: gone there too");
+    behind.insert(&parent, doc! { "_id": 1_i64 }).unwrap();
+    assert_eq!(
+        vectors_held_of(&behind, 1),
+        0,
+        "CLAIM: and where it was held it went with the document"
+    );
+}

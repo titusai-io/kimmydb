@@ -632,9 +632,10 @@ mod tests {
         assert_eq!(below_the_bound(&state, &["a"]), Some(true), "CLAIM");
     }
 
-    /// With no counted cell there is no oldest one, and a row that says so is history under no bound.
+    /// With no counted cell there is no oldest one, and a row that says so is history under no bound. A server-made
+    /// vector of such a state carries that; a client's carries the stamp of the document's life.
     #[test]
-    fn a_state_with_no_counted_cell_has_no_oldest_and_is_never_history() {
+    fn a_state_with_no_counted_cell_gives_a_servers_vector_no_oldest_and_a_clients_its_lifes() {
         let mut server = writer(1);
         inserted(&mut server, OLD, &[("_id", Value::Int64(1)), ("tag", text("old"))]);
         let mut clients = writer(1);
@@ -644,8 +645,77 @@ mod tests {
             oldest_counted_cell(&clients.state, &[]),
         );
         assert_eq!(found, (None, None), "CLAIM: nothing is counted");
+        let filled =
+            (source_oldest(&server.state, &["a".to_string()]), source_oldest(&clients.state, &[]));
+        assert_eq!(
+            filled,
+            (None, Some(Hlc::new(OLD, 1))),
+            "CLAIM: a server's vector carries none, a client's the life's stamp"
+        );
+        assert_eq!(
+            (
+                source_is_history(filled.1, Some(Hlc::new(BOUND, 0))),
+                source_is_history(filled.1, Some(Hlc::new(FIRST, 0))),
+            ),
+            (true, false),
+            "CLAIM: which is history under a bound at or above the life, and under none below it"
+        );
         let latest = Some(Hlc::new(u64::MAX >> 16, 0));
         assert!(!source_is_history(None, latest), "CLAIM: and none is below no bound");
+    }
+
+    /// Two members that each made a deleted `_id` again leave two lives alive: the older one's stamp is a client's.
+    #[test]
+    fn of_two_lives_of_no_counted_cell_a_clients_vector_carries_the_olders_stamp() {
+        let id = [("_id", Value::Int64(1))];
+        let mut older = writer(1);
+        inserted(&mut older, FIRST, &id);
+        let mut stamp = at(&older, FIRST + 1);
+        older.write_delete_stamped(&mut stamp).unwrap().expect("premise: the delete");
+        let mut newer = Writer::from_state(writer(2).id, older.state.clone(), options());
+        inserted(&mut older, OLD, &id);
+        inserted(&mut newer, NEW, &id);
+        let (state, _) = join(&older.state, &newer.state, &options());
+        assert_eq!(state.alive(&options()).len(), 2, "premise: both lives stand");
+        assert_eq!(oldest_counted_cell(&state, &[]), None, "premise: and no cell is counted");
+        assert_eq!(source_oldest(&state, &[]), Some(Hlc::new(OLD, 1)), "CLAIM");
+    }
+
+    /// A record carries the stamp of the newest write merged into it, which can be one that left nothing: here a write
+    /// to a life that a delete had ended. A floor judges the document by its life, so that is what a client's vector
+    /// carries, and not the record's stamp.
+    #[test]
+    fn a_clients_read_of_a_document_of_its_id_alone_gives_its_lifes_stamp_not_the_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let a = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        let b = Engine::open(&other.path().join("kimmy.redb")).unwrap();
+        let coll = a.create_collection_with_policy("shop", "f", MergePolicy::Field, None).unwrap();
+        let id = DocId::Int64(1);
+        let later = || std::thread::sleep(std::time::Duration::from_millis(5));
+        a.insert(&coll, bson::doc! { "_id": 1_i64 }).unwrap();
+        let everything = |from: &Engine| {
+            from.entries_for_peer(Hlc::ZERO, 10_000, crate::WalkScope::Background).unwrap().entries
+        };
+        b.apply_batch(&everything(&a)).unwrap();
+        later();
+        a.delete(&coll, &id).unwrap();
+        a.insert(&coll, bson::doc! { "_id": 1_i64 }).unwrap();
+        let the_life_is_made = a.next_stamp().hlc;
+        later();
+        let on_b = b.get_collection("shop", "f").unwrap();
+        b.replace(&on_b, &id, bson::doc! { "a": "late" }, false).unwrap();
+        a.apply_batch(&everything(&b)).unwrap();
+        let read = a.read_source(&coll, &id, &[]).unwrap().expect("premise: the record");
+        assert_eq!(read.document, Some(bson::doc! { "_id": 1_i64 }), "premise: nothing of it");
+        assert!(
+            read.stamp.hlc > the_life_is_made,
+            "premise: and the record is stamped above the life: {read:?} {the_life_is_made:?}"
+        );
+        assert!(
+            read.oldest.is_some_and(|oldest| oldest < the_life_is_made),
+            "CLAIM: the life's stamp: {read:?} {the_life_is_made:?}"
+        );
     }
 
     /// A field the configuration does not read is not counted for a server-made vector. A client's vector can be made
