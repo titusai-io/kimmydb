@@ -737,8 +737,17 @@ mod tests {
         }
         engine.bury_collection("shop", "orders", None).unwrap().expect("dropped");
         let cutoff = Hlc::new(much_later(), 0);
+        // A drop leaves a second tombstone, under the id the collection's vector
+        // collection has or would have (ADR-231).
+        let shadow = kimmy_core::CollectionId::derive(
+            "shop",
+            &kimmy_core::vector_meta::shadow_name("orders"),
+        );
+        assert!(engine.collection_dropped_at(shadow).unwrap().is_some(), "premise: the second");
 
-        assert_eq!(engine.collect_dropped_collections(cutoff).unwrap(), 0, "rows still owed");
+        // No rows are owed under that one, so it alone is collected.
+        assert_eq!(engine.collect_dropped_collections(cutoff).unwrap(), 1, "rows still owed");
+        assert!(engine.collection_dropped_at(shadow).unwrap().is_none());
         assert!(engine.collection_dropped_at(coll.id).unwrap().is_some());
 
         engine.purge_dropped_collection(coll.id).unwrap();

@@ -1,0 +1,478 @@
+//! What a vector is made from, and whether that is history (ADR-231).
+//!
+//! A vector's own stamp says when it was written, not what it was made from. A member that has not heard a collection's
+//! drop goes on writing vectors of the old documents after it, each stamped above the drop, and a `field` document
+//! thinned by a floor keeps its stamp while the text under it goes. So each chunk says the oldest cell of the document
+//! state it was made from ([`kimmy_core::VectorRecord::source_oldest`]), and a chunk is history where that is at or
+//! below the bound of the collection whose vectors its shadow holds. This is beside the test of the chunk's own stamp
+//! against the shadow's floor and record, which stays as it is.
+
+use bson::Document;
+use kimmy_core::merge_state::{MergeState, Path};
+use kimmy_core::{
+    CollectionId, DocId, Epoch, Hlc, MergePolicy, NodeId, OplogEntry, Stamp, VectorRecord,
+    database_drop_id,
+};
+use redb::{ReadableDatabase, ReadableTable};
+
+use crate::error::Result;
+use crate::meta::CollectionMeta;
+use crate::{Engine, codec, field_write, tables};
+
+/// The oldest stamp among the cells of `state` that a vector made from it reads: the registers and counter slots whose
+/// path is a prefix of, equal to, or an extension of one of `paths`, every one of them where no path is given, `_id`
+/// apart. A cell above a field's path can supply its text, and one below makes the field a map; where in doubt this
+/// counts, which costs one more embedding, where the other error serves removed text. No delete counts: no stored state
+/// holds a dead life with a cell, so taking a delete out of one brings no text back. `None` where no cell is counted.
+///
+/// **It names how the embedding worker reads a field** (every value reachable at the path, following arrays, keeping
+/// strings and arrays of strings). A change to that is a change to this.
+pub fn oldest_counted_cell(state: &MergeState, paths: &[String]) -> Option<Hlc> {
+    let fields: Vec<Vec<&str>> =
+        paths.iter().map(|path| kimmy_core::path::segments(path)).collect();
+    let counted = |path: &Path| {
+        let cell = path.segments();
+        if cell.len() == 1 && cell[0] == "_id" {
+            return false;
+        }
+        // `zip` ends with the shorter: prefix, equal or extension are one test.
+        fields.is_empty()
+            || fields.iter().any(|field| cell.iter().zip(field).all(|(c, f)| c.as_str() == *f))
+    };
+    let registers = state
+        .regs
+        .iter()
+        .filter(|((_, path), _)| counted(path))
+        .map(|(_, register)| register.stamp.hlc);
+    let slots = state
+        .slots
+        .iter()
+        .filter(|((_, path, _, _), _)| counted(path))
+        .map(|(_, slot)| slot.stamp.hlc);
+    registers.chain(slots).min()
+}
+
+/// A stored document as a vector is made from it, all of it from one read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SourceRead {
+    /// The record's stamp: the version a vector made now is of.
+    pub stamp: Stamp,
+    /// The document; `None` where the record is a tombstone.
+    pub document: Option<Document>,
+    /// What a vector made from this state carries as its `source_oldest`: under merge policy `document` the stamp's
+    /// time, under `field` [`oldest_counted_cell`] over the paths asked for.
+    pub oldest: Option<Hlc>,
+}
+
+/// Whether something made from cells as old as `oldest` is history under `bound`: a time at or before it, the tie being
+/// the drop's. Neither "no cell counted" nor "no bound" is ever history.
+pub(crate) fn source_is_history(oldest: Option<Hlc>, bound: Option<Hlc>) -> bool {
+    matches!((oldest, bound), (Some(oldest), Some(bound)) if oldest <= bound)
+}
+
+/// The bound of the collection `db.base`: the latest, by time, of its standing row's floor in force, the drop record
+/// under its id, and its database's. It is read whether the collection stands or only a record of it is held.
+pub(crate) fn bound_in(
+    collections: &impl ReadableTable<(&'static str, &'static str), &'static [u8]>,
+    dropped: &impl ReadableTable<u64, &'static [u8]>,
+    db: &str,
+    base: &str,
+) -> Result<Option<Hlc>> {
+    let mut bound = match collections.get((db, base))? {
+        Some(row) => serde_json::from_slice::<CollectionMeta>(row.value())?.floor_in_force(),
+        None => None,
+    };
+    for id in [CollectionId::derive(db, base), database_drop_id(db)] {
+        if let Some(raw) = dropped.get(id.0)? {
+            bound = bound.max(Some(codec::decode_oplog_key(raw.value())?.hlc));
+        }
+    }
+    Ok(bound)
+}
+
+/// Whether the record `body` of the shadow `shadow` is a vector chunk made from what its parent's bound has ended. A
+/// body that does not read as a chunk is not judged here.
+pub(crate) fn chunk_source_is_history(
+    collections: &impl ReadableTable<(&'static str, &'static str), &'static [u8]>,
+    dropped: &impl ReadableTable<u64, &'static [u8]>,
+    shadow: &CollectionMeta,
+    body: &[u8],
+) -> Result<bool> {
+    let Some(base) = kimmy_core::vector_meta::base_name(&shadow.name) else {
+        return Ok(false);
+    };
+    let Ok(record) = bson::deserialize_from_slice::<VectorRecord>(body) else {
+        return Ok(false);
+    };
+    Ok(source_is_history(record.source_oldest, bound_in(collections, dropped, &shadow.db, base)?))
+}
+
+/// The ids a drop of `db.name`, whose id is `id`, is **recorded** under (ADR-231): the collection's, and its vector
+/// shadow's derived id where `name` is not itself a shadow's, **whether or not this member holds that shadow.** A later
+/// shadow takes its floor from its parent's bound, and a vector row that names a shadow this member does not hold is
+/// judged by the shadow's id alone: with nothing under it, a member that dropped a collection before it had pulled its
+/// vector configuration took the dropped life's rows back from a member that had not heard.
+///
+/// What is **buried** is another list, the ids this member holds, and is not this one.
+pub(crate) fn ids_a_drop_is_recorded_under(
+    db: &str,
+    name: &str,
+    id: CollectionId,
+) -> Vec<CollectionId> {
+    let mut ids = vec![id];
+    if !kimmy_core::vector_meta::is_shadow(name) {
+        ids.push(CollectionId::derive(db, &kimmy_core::vector_meta::shadow_name(name)));
+    }
+    ids
+}
+
+/// Whether `entry` reads as a vector chunk's: its key parses as a chunk's id and, where it has a body, the body reads
+/// as a chunk. **A delete has no body and is judged by its key alone,** so an ordinary document whose String `_id`
+/// happens to read as a chunk's is taken for one when it is deleted: it is then left, as a chunk's delete is, until its
+/// collection arrives. Nothing is lost by that.
+pub(crate) fn is_a_chunk_entry(entry: &OplogEntry) -> bool {
+    entry.kind.is_document()
+        && entry.doc_id.as_ref().is_some_and(|id| VectorRecord::parse_id(id).is_some())
+        && entry
+            .body
+            .as_deref()
+            .is_none_or(|body| bson::deserialize_from_slice::<VectorRecord>(body).is_ok())
+}
+
+/// The documents the chunk records `chunks` are of, each once, in the order met. A record that does not read as a
+/// chunk is of none.
+pub(crate) fn sources_of(chunks: &[&Document]) -> Vec<DocId> {
+    let mut seen = std::collections::HashSet::new();
+    chunks
+        .iter()
+        .filter_map(|chunk| bson::deserialize_from_document::<VectorRecord>((*chunk).clone()).ok())
+        .map(|chunk| chunk.source)
+        .filter(|source| seen.insert(source.clone()))
+        .collect()
+}
+
+/// The stamp of the live document `id` of `coll` as `txn` has it.
+fn live_stamp_in(
+    txn: &crate::engine::WriteTxn<'_>,
+    coll: &CollectionMeta,
+    id: &DocId,
+) -> Result<Option<Stamp>> {
+    let key = crate::docs::doc_key(id)?;
+    let docs = txn.open_table(tables::DOCS)?;
+    Ok(match docs.get((coll.id.0, key.as_slice()))? {
+        Some(raw) => {
+            let (stamp, live) = codec::doc_record_header(raw.value())?;
+            live.then_some(stamp)
+        }
+        None => None,
+    })
+}
+
+/// Visit the chunks of the document `source` that the shadow `shadow` holds in `docs`, each with its key, the length
+/// of its record as stored, the record's document and the chunk it reads as, until `visit` answers `false`.
+///
+/// **The end of the document's run is judged by the key and never by the record:** a removed chunk's record holds no
+/// document, and a scan that looked for one would run on through every removed chunk after this run, under the
+/// writer.
+pub(crate) fn visit_run(
+    docs: &impl ReadableTable<(u64, &'static [u8]), &'static [u8]>,
+    shadow: CollectionId,
+    source: &DocId,
+    mut visit: impl FnMut(&[u8], usize, Document, VectorRecord) -> bool,
+) -> Result<()> {
+    let after = kimmy_core::keyenc::encode(&bson::Bson::String(VectorRecord::run_prefix(source)))?;
+    // A string's key is its escaped bytes and a two-byte end, so every key of the run begins with the prefix's key
+    // less that end, and the run's keys sort together.
+    let run = &after[..after.len() - 2];
+    for row in docs.range(crate::engine::doc_range_after(shadow, Some(&after)))? {
+        let (key, value) = row?;
+        #[cfg(test)]
+        run_rows::note();
+        if key.value().0 != shadow.0 || !key.value().1.starts_with(run) {
+            break;
+        }
+        let Some(document) = codec::decode_doc_record(value.value())?.document()? else {
+            continue;
+        };
+        let Ok(chunk) = bson::deserialize_from_document::<VectorRecord>(document.clone()) else {
+            continue;
+        };
+        // The prefix is not proof of the owner: a String `_id` may hold a `#`.
+        if chunk.source == *source && !visit(key.value().1, value.value().len(), document, chunk) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the shadow `shadow` holds, as `txn` has it, a chunk of `source` made from the version `version` under the
+/// configuration `fingerprint`. A chunk with no fingerprint is current by its version.
+fn has_a_current_chunk_in(
+    txn: &crate::engine::WriteTxn<'_>,
+    shadow: CollectionId,
+    source: &DocId,
+    version: Hlc,
+    fingerprint: u64,
+) -> Result<bool> {
+    let docs = txn.open_table(tables::DOCS)?;
+    let mut found = false;
+    visit_run(&docs, shadow, source, |_, _, _, chunk| {
+        found =
+            chunk.source_hlc == version && chunk.config.is_none_or(|config| config == fingerprint);
+        !found
+    })?;
+    Ok(found)
+}
+
+/// Whether the shadow `shadow` holds, as `txn` has it, any chunk of `source`.
+fn holds_a_chunk_in(
+    txn: &crate::engine::WriteTxn<'_>,
+    shadow: CollectionId,
+    source: &DocId,
+) -> Result<bool> {
+    let docs = txn.open_table(tables::DOCS)?;
+    let mut found = false;
+    visit_run(&docs, shadow, source, |_, _, _, _| {
+        found = true;
+        false
+    })?;
+    Ok(found)
+}
+
+impl Engine {
+    /// [`chunk_source_is_history`] over what is committed, counting a refusal: for a row about to be taken into the
+    /// standing shadow `shadow`.
+    pub(crate) fn refuses_chunk_of_history(
+        &self,
+        shadow: &CollectionMeta,
+        body: &[u8],
+    ) -> Result<bool> {
+        if kimmy_core::vector_meta::base_name(&shadow.name).is_none() {
+            return Ok(false);
+        }
+        let txn = self.db().begin_read()?;
+        let collections = txn.open_table(tables::COLLECTIONS)?;
+        let dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
+        let history = chunk_source_is_history(&collections, &dropped, shadow, body)?;
+        if history {
+            self.count_vector_source_refusals(1);
+        }
+        Ok(history)
+    }
+
+    /// [`Self::refuses_chunk_of_history`] as the writer `txn` sees it, for a row judged inside the transaction that
+    /// would take it, which can already hold what moved the bound.
+    pub(crate) fn refuses_chunk_of_history_in(
+        &self,
+        txn: &crate::engine::WriteTxn<'_>,
+        shadow: &CollectionMeta,
+        body: &[u8],
+    ) -> Result<bool> {
+        if kimmy_core::vector_meta::base_name(&shadow.name).is_none() {
+            return Ok(false);
+        }
+        let history = {
+            let collections = txn.open_table(tables::COLLECTIONS)?;
+            let dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
+            chunk_source_is_history(&collections, &dropped, shadow, body)?
+        };
+        if history {
+            self.count_vector_source_refusals(1);
+        }
+        Ok(history)
+    }
+
+    /// What an answer of **history** leaves behind for a vector shadow that was not made (ADR-231): a drop record
+    /// under the shadow's id. A later vector row names the shadow by its id alone, and with no record there it would
+    /// stop the batch as for a collection this member knows nothing of.
+    ///
+    /// `created` is the stamp of what was refused, a creation or a configuration. Nothing is written where the shadow
+    /// stands, or where nothing about the parent covers `created`, so any route may ask after any answer. **The
+    /// record is of what made it history, never of the refused entry** (a record is a drop, and drops travel): the
+    /// parent's drop record or its database's, or, for the parent's floor, which is a time, the parent's drop record
+    /// at that time where one is held and otherwise a stamp with no origin built from it. The latest of those; an
+    /// older record under a floor taken later from a page would stop short of it. A record already at or above it is
+    /// kept.
+    pub(crate) fn record_a_shadow_refused_as_history(
+        &self,
+        db: &str,
+        shadow: &str,
+        created: Hlc,
+    ) -> Result<()> {
+        let Some(base) = kimmy_core::vector_meta::base_name(shadow) else {
+            return Ok(());
+        };
+        let floor = {
+            let txn = self.db().begin_read()?;
+            let collections = txn.open_table(tables::COLLECTIONS)?;
+            if collections.get((db, shadow))?.is_some() {
+                return Ok(());
+            }
+            match collections.get((db, base))? {
+                Some(row) => {
+                    serde_json::from_slice::<CollectionMeta>(row.value())?.floor_in_force()
+                }
+                None => None,
+            }
+        };
+        let record = self.collection_dropped_at(CollectionId::derive(db, base))?;
+        let by_floor = floor.map(|floor| {
+            record
+                .filter(|record| record.hlc == floor)
+                .unwrap_or_else(|| Stamp::new(floor, NodeId::from_bytes([0; 16]), Epoch::ZERO))
+        });
+        let made_it_history =
+            [record, self.database_dropped_at(db)?, by_floor].into_iter().flatten().max();
+        match made_it_history.filter(|at| created <= at.hlc) {
+            Some(at) => self.record_ids_at(&[CollectionId::derive(db, shadow)], at),
+            None => Ok(()),
+        }
+    }
+
+    /// What follows the removal of chunks of the document `source`, made from what a bound ended, in the
+    /// transaction that removed them. Where the document is live: a vector the server makes is marked to be made
+    /// again where none that is current is left; a client's is counted and logged, since only the client can write it
+    /// again, and the document has none until it does.
+    pub(crate) fn after_chunks_removed_in_txn(
+        &self,
+        txn: &crate::engine::WriteTxn<'_>,
+        parent: &CollectionMeta,
+        source: &DocId,
+    ) -> Result<()> {
+        let Some(config) = parent.vector.as_ref() else {
+            return Ok(());
+        };
+        if config.provider.embeds_server_side() {
+            return self.mark_if_left_without_a_vector_in_txn(txn, parent, source);
+        }
+        let shadow =
+            CollectionId::derive(&parent.db, &kimmy_core::vector_meta::shadow_name(&parent.name));
+        // Once, by the removal that leaves it with none: a client's set can be removed over more than one commit.
+        if live_stamp_in(txn, parent, source)?.is_some() && !holds_a_chunk_in(txn, shadow, source)?
+        {
+            self.count_client_vectors_removed();
+            tracing::info!(
+                db = %parent.db,
+                collection = %parent.name,
+                id = %source,
+                "removed a client's vectors that were made from what a drop of the collection removed; the \
+                 document has no vector until the client writes it again"
+            );
+        }
+        Ok(())
+    }
+
+    /// **The store leaves the mark that brings a document back (ADR-231).** Where the server makes `parent`'s
+    /// vectors and `source` is live and holds no current chunk, mark the collection to be scanned, in `txn`. It is
+    /// asked wherever the store changes what a vector of the document would be made from, or removes one, **and no
+    /// entry will wake the embedding worker for the document:** a chunk removed, a sweep's thinning, and a field
+    /// apply that writes the row and gives the entry naming the document no new place in this member's log.
+    pub(crate) fn mark_if_left_without_a_vector_in_txn(
+        &self,
+        txn: &crate::engine::WriteTxn<'_>,
+        parent: &CollectionMeta,
+        source: &DocId,
+    ) -> Result<()> {
+        let Some(config) =
+            parent.vector.as_ref().filter(|config| config.provider.embeds_server_side())
+        else {
+            return Ok(());
+        };
+        let Some(stamp) = live_stamp_in(txn, parent, source)? else {
+            return Ok(());
+        };
+        let shadow =
+            CollectionId::derive(&parent.db, &kimmy_core::vector_meta::shadow_name(&parent.name));
+        if !has_a_current_chunk_in(txn, shadow, source, stamp.hlc, config.fingerprint())? {
+            crate::vectors::mark_for_rescan_in_txn(txn, parent.id, false)?;
+        }
+        Ok(())
+    }
+
+    /// Whether a client's read of `db.name` by its name is to wait (ADR-231): it is a vector shadow whose row says it
+    /// still owes the walk over what its vectors were made from, or whose collection does not stand here. **Both are
+    /// read in one transaction,** so the two are of one moment: read apart, a row with no mark because there is no
+    /// collection yet can be followed by a collection that is there, over a chunk the walk has not reached, and a
+    /// collection that stands by a shadow left with none. `false` for a name that is no shadow's, and where no shadow
+    /// is held, which is for the caller's resolve to answer.
+    pub fn vector_shadow_is_unsettled(&self, db: &str, name: &str) -> Result<bool> {
+        let Some(base) = kimmy_core::vector_meta::base_name(name) else {
+            return Ok(false);
+        };
+        let txn = self.db().begin_read()?;
+        let collections = txn.open_table(tables::COLLECTIONS)?;
+        let Some(row) = collections.get((db, name))? else {
+            return Ok(false);
+        };
+        let shadow = serde_json::from_slice::<CollectionMeta>(row.value())?;
+        Ok(shadow.source_walk_owed.is_some() || collections.get((db, base))?.is_none())
+    }
+
+    /// The stored record of `id`, read once: its stamp, its document and the oldest cell of it that a vector over
+    /// `paths` reads. `None` where no record is held. **A vector's text, `source_hlc` and `source_oldest` all come from
+    /// one such read,** or they can be of three states.
+    pub fn read_source(
+        &self,
+        coll: &CollectionMeta,
+        id: &DocId,
+        paths: &[String],
+    ) -> Result<Option<SourceRead>> {
+        let key = crate::docs::doc_key(id)?;
+        let txn = self.db().begin_read()?;
+        let docs = txn.open_table(tables::DOCS)?;
+        let Some(raw) = docs.get((coll.id.0, key.as_slice()))? else {
+            return Ok(None);
+        };
+        let (record, oldest) = match coll.merge_policy {
+            MergePolicy::Document => {
+                let record = codec::decode_doc_record(raw.value())?;
+                let oldest = Some(record.stamp.hlc);
+                (record, oldest)
+            }
+            MergePolicy::Field => {
+                let record = codec::decode_doc_record_with_meta(raw.value())?;
+                let state = field_write::load(record.meta.as_deref())?;
+                let oldest = oldest_counted_cell(&state, paths);
+                (record, oldest)
+            }
+        };
+        let document = record.document()?;
+        Ok(Some(SourceRead { stamp: record.stamp, document, oldest }))
+    }
+
+    /// Whether the chunk `record`, of the shadow `shadow`, was made from what its parent's bound has ended: the test
+    /// every route that brings or keeps a chunk asks, as one read. The embedding worker asks it before a provider call,
+    /// so that removed text is not sent.
+    pub fn vector_source_is_history(
+        &self,
+        shadow: &CollectionMeta,
+        oldest: Option<Hlc>,
+    ) -> Result<bool> {
+        let Some(base) = kimmy_core::vector_meta::base_name(&shadow.name) else {
+            return Ok(false);
+        };
+        let txn = self.db().begin_read()?;
+        let collections = txn.open_table(tables::COLLECTIONS)?;
+        let dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
+        Ok(source_is_history(oldest, bound_in(&collections, &dropped, &shadow.db, base)?))
+    }
+}
+
+/// Test-only: how many rows [`has_a_current_chunk_in`] has read on this thread. Where it ends is not seen in its
+/// answer, only in what it reads, under the writer.
+#[cfg(test)]
+pub(crate) mod run_rows {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn note() {
+        COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn count() -> usize {
+        COUNT.with(Cell::get)
+    }
+}

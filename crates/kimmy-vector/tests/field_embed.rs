@@ -522,6 +522,7 @@ async fn an_older_delete_that_leaves_the_document_alive_removes_no_client_vector
         source: one(),
         chunk: 0,
         source_hlc: stored_stamp(&world.a),
+        source_oldest: Some(stored_stamp(&world.a)),
         vector: vec![1.0, 0.0, 0.0, 0.0],
         text: "the client's".into(),
         config: None,

@@ -70,6 +70,7 @@ pub mod sync;
 pub mod tables;
 mod tombstone_horizon;
 pub mod validator;
+mod vector_source;
 pub mod vectors;
 pub mod verified;
 pub mod violations_table;
@@ -403,7 +404,8 @@ pub use sync::{
     EntryWait, MarkedRange, PeerWindow, PullTiming, SyncOutcome, UnknownCollection, WindowEnd,
     coverage_up_to, lacks_collected, lag_behind_ms, lag_beyond_horizon_ms,
 };
-pub use vectors::{VectorWrite, VectorsOff};
+pub use vector_source::{SourceRead, oldest_counted_cell};
+pub use vectors::{RescanPut, VectorWrite, VectorsOff};
 pub use watch::{
     ChangeEvent, ChangeStream, ExamineBudget, InvalidateReason, OplogWindow, WatchOptions,
     WatchScope, set_test_serve_walk_budget, set_test_serve_walk_linear,

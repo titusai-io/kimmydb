@@ -2597,6 +2597,27 @@ impl TelemetryGuard {
         );
         observe!(
             u64_observable_counter,
+            "kimmy.embed.removed_text_not_sent",
+            "{document}",
+            "Embeddings not asked for because the text was made from what a drop of the collection removed.",
+            embed_removed_text_not_sent
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.vector.source_refusals",
+            "{chunk}",
+            "Vector chunks refused because they were made from what a drop of their collection removed.",
+            vector_source_refusals
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.vector.client_vectors_removed",
+            "{document}",
+            "Documents whose client-written vectors were removed because they were made from what a drop removed.",
+            vector_client_vectors_removed
+        );
+        observe!(
+            u64_observable_counter,
             "kimmy.embed.failures",
             "{document}",
             "Embedding attempts that failed.",

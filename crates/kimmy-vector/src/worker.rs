@@ -25,7 +25,7 @@
 //! written in one commit, with the worker's oplog position in the same
 //! commit when the flush that sent the batch had one to record (ADR-149).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -35,7 +35,8 @@ use kimmy_core::{
 };
 use kimmy_storage::class_step;
 use kimmy_storage::{
-    ChangeEvent, CollectionMeta, Engine, VectorWrite, WatchOptions, WatchScope, WriterHolder,
+    ChangeEvent, CollectionMeta, Engine, SourceRead, VectorWrite, WatchOptions, WatchScope,
+    WriterHolder,
 };
 use tracing::{debug, error, info, warn};
 
@@ -277,6 +278,10 @@ struct Job {
     /// provider call: a document that moved meanwhile has its own entry
     /// behind this one, and a deleted one has nothing to store vectors for.
     hlc: Hlc,
+    /// The oldest cell of the state the text was read from that the
+    /// configuration's fields read, as the chunks will carry it
+    /// ([`VectorRecord::source_oldest`]), from the same read as the text.
+    oldest: Option<Hlc>,
     /// Bare chunk text, as stored.
     chunks: Vec<String>,
     /// What the provider is sent: the chunks behind the document prefix.
@@ -549,12 +554,29 @@ struct Backoff {
     /// held back instead, as the last resort: nothing durable says what a
     /// restart must scan.
     unwritten: Option<Unscanned>,
+    /// The number of the mark this entry read or wrote last (ADR-231). It is
+    /// the one the entry clears when it is gone: the store writes marks too,
+    /// and one written since, behind where a running scan had read, stays.
+    sequence: Option<u64>,
 }
 
 impl Backoff {
     fn new(now: tokio::time::Instant) -> Self {
-        Self { failures: 0, due: now, held: None, rescan: None, marked: None, unwritten: None }
+        Self {
+            failures: 0,
+            due: now,
+            held: None,
+            rescan: None,
+            marked: None,
+            unwritten: None,
+            sequence: None,
+        }
     }
+}
+
+/// The scan a stored mark asks for.
+fn scan_kind(force: bool) -> Unscanned {
+    if force { Unscanned::Force } else { Unscanned::Check }
 }
 
 /// The stronger of two scan kinds: `Force` stays over `Check`.
@@ -633,6 +655,9 @@ pub struct EmbeddingWorker {
     /// said once; every document behind it is skipped quietly until the
     /// collection is reconfigured, which evicts the entry.
     refused: HashMap<u64, (VectorConfig, String)>,
+    /// The collections, by their shadow's id, for which this run has said that
+    /// a document's removed text is held back from the provider.
+    said_removed_text: std::sync::Mutex<HashSet<u64>>,
     /// Documents written by another node, waiting to see whether that node
     /// embeds them. Ordered by deadline, which insertion order already gives.
     deferred: VecDeque<Deferred>,
@@ -643,6 +668,8 @@ pub struct EmbeddingWorker {
     deferred_retrying: bool,
     /// Collections whose provider is failing, by collection id ([`Backoff`]).
     backoff: HashMap<u64, Backoff>,
+    /// The store's count of marks as it was when they were last read.
+    marks_read_to: u64,
     /// The last error told to the class cell, so one that travels up is not told twice.
     noted: Noted,
     /// A test's way to make every scan mark fail to write.
@@ -714,6 +741,10 @@ pub struct WorkerCounters {
     /// number climbing while `documents_embedded` does not move is the
     /// "provider is down" signature.
     pub failures: AtomicU64,
+    /// Documents not sent to the provider because they still hold text that a
+    /// drop of their collection removed, which no sweep has reached yet
+    /// (ADR-231). Each time one was held back, not each document.
+    pub removed_text_not_sent: AtomicU64,
     /// The transport failures among `failures`, by what failed — connect,
     /// timeout, reset, other — in [`TransportKind::ALL`] order. Splitting
     /// them is what lets an operator tell a DNS or firewall problem from a
@@ -753,6 +784,7 @@ impl WorkerCounters {
         deferred: u64,
         skipped_not_owned: u64,
         skipped_no_shadow: u64,
+        removed_text_not_sent: u64,
         failures: u64,
         transport: [u64; 4],
     ) -> Self {
@@ -763,6 +795,7 @@ impl WorkerCounters {
             skipped_not_owned: AtomicU64::new(skipped_not_owned),
             skipped_no_shadow: AtomicU64::new(skipped_no_shadow),
             failures: AtomicU64::new(failures),
+            removed_text_not_sent: AtomicU64::new(removed_text_not_sent),
             transport: transport.map(AtomicU64::new),
             last_progress: parking_lot::Mutex::new(last_progress),
         }
@@ -849,9 +882,11 @@ impl EmbeddingWorker {
             providers: HashMap::new(),
             policy: ProviderPolicy::default(),
             refused: HashMap::new(),
+            said_removed_text: std::sync::Mutex::new(HashSet::new()),
             deferred: VecDeque::new(),
             deferred_retrying: false,
             backoff: HashMap::new(),
+            marks_read_to: 0,
             noted: Noted::default(),
             #[cfg(test)]
             refuse_marks: false,
@@ -1018,7 +1053,13 @@ impl EmbeddingWorker {
         loop {
             // The next collection whose provider failed and whose attempt has
             // come due, before anything else, so a start sees the scans its
-            // marks owe at once and every other turn ends here.
+            // marks owe at once and every other turn ends here. The store
+            // writes marks of its own (ADR-231), where it removed or changed
+            // something no entry will wake this worker for: where it has
+            // written one since they were last read, they are read first.
+            if self.engine.vector_rescan_sequence()? != self.marks_read_to {
+                self.load_marks().await?;
+            }
             self.retry_one_collection().await?;
             // A collection whose ownership moved to this member is rescanned
             // once the move has held (ADR-201). What was gathered goes first,
@@ -1724,28 +1765,55 @@ impl EmbeddingWorker {
         // Until 0.14.0 this branch sat below the bail and a deleted `byo`
         // document's vectors stayed searchable until someone called the
         // explicit vectors DELETE route by hand.
+        //
+        // **A delete does not say its document is gone (ADR-231):** under
+        // merge policy `field` it takes only what it had seen, and the `_id`
+        // can have been inserted again before this is read. So what it ends is
+        // asked of the stored record, under the writer that removes: every
+        // chunk where nothing live stands, and otherwise the chunks made from a
+        // version older than the delete. The document is then judged as for
+        // any other entry.
         if entry.kind == OpKind::Delete {
-            let removed = self.engine.delete_vectors(&shadow, &source)?;
-            debug!(chunks = removed, "removed vectors for a deleted document");
-            return Ok(Prepared::Done(Outcome::Removed));
+            let removed = self.engine.delete_vectors_a_delete_ends(
+                &collection,
+                &shadow,
+                &source,
+                entry.stamp.hlc,
+            )?;
+            debug!(chunks = removed, "removed the vectors a delete ended");
         }
 
         // `byo` means the client supplies vectors, so there is nothing to embed.
         if !config.provider.embeds_server_side() {
-            return Ok(Prepared::Done(Outcome::Skipped));
+            return Ok(Prepared::Done(match entry.kind {
+                OpKind::Delete => Outcome::Removed,
+                _ => Outcome::Skipped,
+            }));
         }
 
-        let Some(document) = entry.document()? else {
-            return Ok(Prepared::Done(Outcome::Skipped));
+        // **The entry is a wake-up: neither its body nor its stamp is used.**
+        // For a replicated change the body is the writer's own copy of the
+        // document, and what this member stores under merge policy `field` is
+        // the merge of it with its own: the copy can lack a newer edit, or
+        // still carry text this member has removed. So the stored record is
+        // read, once: the text, the version and what the text was made from
+        // are all of that one read.
+        let Some((read, document)) = self.read_live(&collection, &source, &config)? else {
+            // With nothing there to remove, any other entry of a document that has since gone is passed over.
+            let removed = self.engine.delete_vectors(&shadow, &source)?;
+            return Ok(Prepared::Done(match entry.kind {
+                OpKind::Delete => Outcome::Removed,
+                _ if removed > 0 => Outcome::Removed,
+                _ => Outcome::Skipped,
+            }));
         };
 
-        // The entry carries the version this work is for. Anything newer has
-        // its own entry coming, so redoing older work would be wasted. Vectors
-        // at that version made under another configuration are redone.
+        // Vectors at the stored version are current, unless made under another
+        // configuration.
         if !self.engine.vectors_are_stale(
             &shadow,
             &source,
-            entry.stamp.hlc,
+            read.stamp.hlc,
             config.fingerprint(),
             Unstamped::ByVersion,
         )? {
@@ -1757,29 +1825,36 @@ impl EmbeddingWorker {
         // a bulk load the owner's re-checks then found everything the writer
         // had not reached yet and embedded it too — 570 provider calls for
         // 361 documents on a three-member cluster. Now the owner embeds every write
-        // it sees, from its own oplog image, the moment it sees it (the write
-        // reaches it by replication within a sync round), and a non-owner
-        // holds the document only against the owner leaving.
+        // it sees, the moment it sees it (the write reaches it by replication
+        // within a sync round), and a non-owner holds the document only against
+        // the owner leaving.
         if !self.is_owner_of(&collection.db, &collection.name) {
             self.defer(entry.collection, source);
             return Ok(Prepared::Done(Outcome::Deferred));
         }
 
-        // Embedding from the entry's own image is what makes this path cheap:
-        // no re-read of the document. The version is the entry's, and the
-        // stamp check after the provider call is what keeps that honest.
-        let Some(job) = self.prepare(
-            &shadow,
-            &config,
-            source,
-            entry.stamp.hlc,
-            &document,
-            Unstamped::ByVersion,
-        )?
+        // The stamp check after the provider call is what keeps the version
+        // honest, and the store refuses what a bound has since ended.
+        let Some(job) =
+            self.prepare(&shadow, &config, source, &read, &document, Unstamped::ByVersion)?
         else {
             return Ok(Prepared::Done(Outcome::Skipped));
         };
         Ok(Prepared::Embed(Box::new(Item { collection, shadow, config, job })))
+    }
+
+    /// The stored record of a live document, and the document: one read. `None`
+    /// where the record is absent or a tombstone.
+    fn read_live(
+        &self,
+        collection: &CollectionMeta,
+        source: &kimmy_core::DocId,
+        config: &VectorConfig,
+    ) -> Result<Option<(SourceRead, bson::Document)>> {
+        Ok(self.engine.read_source(collection, source, &config.fields)?.and_then(|mut read| {
+            let document = read.document.take()?;
+            Some((read, document))
+        }))
     }
 
     /// React to a `ConfigureVectors` entry: scan the collection and bring
@@ -2134,16 +2209,16 @@ impl EmbeddingWorker {
         source: &kimmy_core::DocId,
         judgement: Judgement,
     ) -> Result<Option<Job>> {
-        // The stamp is the document's *current* version, read fresh — a
-        // document replaced mid-scan is embedded at whichever version the
-        // read sees, and the newer version's own oplog entry follows behind
-        // this backfill in the stream.
-        let Some(stamp) = self.engine.document_stamp(collection, source)? else {
+        // The stamp is the document's *current* version, read fresh, with the
+        // document and what a vector of it is made from — a document replaced
+        // mid-scan is embedded at whichever version the read sees, and the newer
+        // version's own oplog entry follows behind this backfill in the stream.
+        let Some((read, document)) = self.read_live(collection, source, config)? else {
             return Ok(None);
         };
         let Judgement { fingerprint, unstamped, handed_over } = judgement;
         let stale = |unstamped| {
-            self.engine.vectors_are_stale(shadow, source, stamp.hlc, fingerprint, unstamped)
+            self.engine.vectors_are_stale(shadow, source, read.stamp.hlc, fingerprint, unstamped)
         };
         let wanted = if handed_over {
             !stale(Unstamped::ByVersion)? && stale(Unstamped::Stale)?
@@ -2153,10 +2228,7 @@ impl EmbeddingWorker {
         if !wanted {
             return Ok(None);
         }
-        let Some(document) = self.engine.get(collection, source)? else {
-            return Ok(None);
-        };
-        self.prepare(shadow, config, source.clone(), stamp.hlc, &document, unstamped)
+        self.prepare(shadow, config, source.clone(), &read, &document, unstamped)
     }
 
     /// Text to chunks to provider inputs, for one version of one document.
@@ -2168,10 +2240,18 @@ impl EmbeddingWorker {
         shadow: &CollectionMeta,
         config: &VectorConfig,
         source: kimmy_core::DocId,
-        hlc: Hlc,
+        read: &SourceRead,
         document: &bson::Document,
         unstamped: Unstamped,
     ) -> Result<Option<Job>> {
+        // **Text a drop removed is not sent to the provider (ADR-231).** While a
+        // bound stands over a document that no sweep has reached yet, the store
+        // would refuse its vectors; the test it would refuse them by is asked
+        // here first, and again where the job is sent. Nothing is written: what
+        // thins the document brings it back.
+        if self.holds_removed_text(shadow, read.oldest)? {
+            return Ok(None);
+        }
         let text = extract_text(document, config);
         let chunks = config.chunk.split(&text);
         if chunks.is_empty() {
@@ -2181,7 +2261,52 @@ impl EmbeddingWorker {
         let inputs = prefixed(config, &chunks);
         let tokens = inputs.iter().map(|input| ChunkConfig::estimate_tokens(input)).sum();
         let chunk_source = ChunkSource::from(&source);
-        Ok(Some(Job { source, chunk_source, hlc, chunks, inputs, tokens, unstamped }))
+        let (hlc, oldest) = (read.stamp.hlc, read.oldest);
+        Ok(Some(Job { source, chunk_source, hlc, oldest, chunks, inputs, tokens, unstamped }))
+    }
+
+    /// Whether what a job is read from is data a drop removed, which is not sent
+    /// to the provider (ADR-231). One that is, is counted, and said once a
+    /// collection, so that a document with no vector has a sign of why.
+    fn holds_removed_text(
+        &self,
+        shadow: &CollectionMeta,
+        oldest: Option<Hlc>,
+    ) -> kimmy_storage::Result<bool> {
+        if !self.engine.vector_source_is_history(shadow, oldest)? {
+            return Ok(false);
+        }
+        self.counters.removed_text_not_sent.fetch_add(1, Ordering::Relaxed);
+        if self.said_removed_text.lock().expect("the lock").insert(shadow.id.0) {
+            info!(
+                db = %shadow.db,
+                shadow = %shadow.name,
+                "a document still holds text that a drop of its collection removed; it is not sent to the \
+                 embedding provider until it has been swept"
+            );
+        }
+        Ok(true)
+    }
+
+    /// Of `jobs`, those that may still be sent. **Asked at the send,** because a
+    /// job can wait between being built and being sent: in a batch that is being
+    /// gathered, behind the calls of a batch that is taken apart, or held for a
+    /// provider that is failing, for as long as it fails. A drop that arrived
+    /// meanwhile bounds the text the job already holds.
+    fn still_to_send(
+        &self,
+        shadow: &CollectionMeta,
+        jobs: Vec<Job>,
+    ) -> kimmy_storage::Result<Vec<Job>> {
+        kimmy_storage::blocking(|| {
+            let mut kept = Vec::with_capacity(jobs.len());
+            for job in jobs {
+                if !self.holds_removed_text(shadow, job.oldest)? {
+                    kept.push(job);
+                }
+            }
+            Ok(kept)
+        })
     }
 
     /// One provider call for every chunk of every job, in job order.
@@ -2338,6 +2463,7 @@ impl EmbeddingWorker {
                     source: job.source.clone(),
                     chunk: i as u32,
                     source_hlc: job.hlc,
+                    source_oldest: job.oldest,
                     vector,
                     text,
                     config: Some(fingerprint),
@@ -2370,7 +2496,11 @@ impl EmbeddingWorker {
                         continue;
                     }
                 }
-                scope.put_vectors(shadow, write)?;
+                // Stored nothing: made from what a bound has ended since the
+                // read. No document was embedded here.
+                if scope.put_vectors(shadow, write)? == 0 && count > 0 {
+                    continue;
+                }
                 written.push(count);
             }
             // Last, so that the position covers every write before it in
@@ -2471,6 +2601,25 @@ impl EmbeddingWorker {
             return 0;
         }
         let Batch { collection, shadow, config, jobs, .. } = batch;
+        let jobs = match self.still_to_send(&shadow, jobs) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    db = %collection.db,
+                    collection = %collection.name,
+                    "could not tell whether a batch's text may be sent; none of it is, and the collection is scanned \
+                     later"
+                );
+                // The batch may be one held for a retry, whose entry would else be left owing nothing.
+                self.scan_later(collection.id.0).await;
+                checkpoint.deferred = true;
+                return 0;
+            }
+        };
+        if jobs.is_empty() {
+            return 0;
+        }
         if jobs.len() == 1 {
             let job = jobs.into_iter().next().expect("one job");
             // A batch of one proves nothing about a refusal: see below.
@@ -2525,6 +2674,24 @@ impl EmbeddingWorker {
                 let mut refused = Vec::new();
                 let mut rest = jobs.into_iter().enumerate();
                 while let Some((at, job)) = rest.next() {
+                    // Sent after the calls before it: asked again.
+                    match kimmy_storage::blocking(|| self.holds_removed_text(&shadow, job.oldest)) {
+                        Ok(false) => {}
+                        Ok(true) => continue,
+                        Err(e) => {
+                            warn!(
+                                error = %e,
+                                db = %collection.db,
+                                collection = %collection.name,
+                                doc = %job.source,
+                                "could not tell whether a document's text may be sent; it is not, and the collection \
+                                 is scanned later"
+                            );
+                            self.scan_later(collection.id.0).await;
+                            checkpoint.deferred = true;
+                            continue;
+                        }
+                    }
                     match self.embed_alone(&collection, &shadow, &config, job, &mut alone).await {
                         Alone::Stored(stored) => {
                             written += stored;
@@ -2615,8 +2782,16 @@ impl EmbeddingWorker {
         });
         let Some(entry) = self.backoff.get_mut(&collection) else { return };
         match written {
-            Ok(()) => {
-                entry.marked = Some(want);
+            Ok(put) => {
+                // The write replaced a mark this entry had not read: its scan
+                // is taken on here, or clearing this one would lose it.
+                if let Some((force, sequence)) = put.replaced
+                    && entry.sequence != Some(sequence)
+                {
+                    entry.rescan = Some(stronger(entry.rescan, scan_kind(force)));
+                }
+                entry.marked = Some(scan_kind(put.force));
+                entry.sequence = Some(put.sequence);
                 entry.unwritten = None;
             }
             Err(e) => {
@@ -2642,18 +2817,46 @@ impl EmbeddingWorker {
         self.mark(collection, how).await;
     }
 
-    /// Load the marks a previous run left, as scans to run: the collections
-    /// whose batches were held, or skipped, when that run ended.
+    /// Note that a collection needs a scan, for work this member could not do just now: not before a retry's first
+    /// delay has passed, so that what failed is not asked again at once.
+    async fn scan_later(&mut self, collection: u64) {
+        self.note_rescan(collection, Unscanned::Check).await;
+        if let Some(entry) = self.backoff.get_mut(&collection) {
+            entry.due = entry.due.max(tokio::time::Instant::now() + RETRY_DELAY);
+        }
+    }
+
+    /// Load the marks the store holds that this worker has not read, as scans
+    /// to run: the collections whose batches were held, or skipped, when a
+    /// previous run ended, and those the store has marked itself.
     async fn load_marks(&mut self) -> Result<()> {
         let engine = Arc::clone(&self.engine);
-        let owed = kimmy_storage::blocking(move || engine.vector_rescans())?;
+        let (read_to, owed) = kimmy_storage::blocking(move || {
+            // The counter first: a mark written between the reads moves it
+            // past this, and is read at the next turn.
+            let read_to = engine.vector_rescan_sequence()?;
+            let mut owed = Vec::new();
+            for (collection, _) in engine.vector_rescans()? {
+                if let Some(mark) = engine.vector_rescan(collection)? {
+                    owed.push((collection, mark));
+                }
+            }
+            Ok::<_, kimmy_storage::StorageError>((read_to, owed))
+        })?;
         let now = tokio::time::Instant::now();
-        for (collection, force) in owed {
-            let how = if force { Unscanned::Force } else { Unscanned::Check };
+        for (collection, (force, sequence)) in owed {
             let entry = self.backoff.entry(collection.0).or_insert_with(|| Backoff::new(now));
+            // One this entry has read or written is already its debt: noted
+            // again, a scan that is running would be asked for a second time.
+            if entry.sequence == Some(sequence) {
+                continue;
+            }
+            let how = scan_kind(force);
             entry.rescan = Some(stronger(entry.rescan, how));
             entry.marked = Some(stronger(entry.marked, how));
+            entry.sequence = Some(sequence);
         }
+        self.marks_read_to = read_to;
         Ok(())
     }
 
@@ -2724,15 +2927,17 @@ impl EmbeddingWorker {
         self.retry_collection(key, held, rescan).await?;
         if self.backoff.get(&key).is_some_and(|b| b.held.is_none() && b.rescan.is_none()) {
             // Nothing is owed any more: recovered, reconfigured, no longer
-            // owned, or dropped.
-            self.backoff.remove(&key);
-            let engine = Arc::clone(&self.engine);
-            let cleared = kimmy_storage::blocking(move || {
-                engine.clear_vector_rescan(kimmy_core::CollectionId(key))
-            });
-            if let Err(e) = cleared {
-                // Costs one scan at the next start, which finds nothing to do.
-                warn!(error = %e, collection = key, "could not clear a collection's scan mark");
+            // owned, or dropped. With no number, no mark was ever read or
+            // written for the entry.
+            if let Some(sequence) = self.backoff.remove(&key).and_then(|b| b.sequence) {
+                let engine = Arc::clone(&self.engine);
+                let cleared = kimmy_storage::blocking(move || {
+                    engine.clear_vector_rescan_at(kimmy_core::CollectionId(key), sequence)
+                });
+                if let Err(e) = cleared {
+                    // Costs one scan at the next start, which finds nothing to do.
+                    warn!(error = %e, collection = key, "could not clear a collection's scan mark");
+                }
             }
         }
         Ok(holding && !self.holding_work())
@@ -3006,8 +3211,9 @@ enum StreamEnd {
     Invalidated(kimmy_storage::InvalidateReason),
 }
 
-/// The position this worker stored, if any. A stored value that is not a token of the
-/// current single-stamp form (44 bytes, `hlc ‖ node ‖ epoch`) is a named
+/// The position this worker stored, if any: the token its stream gave, kept whole, with
+/// what the stream had delivered. A stored value that does not read as a resume token
+/// ([`kimmy_core::ResumeToken::decode`], which reads the single-stamp form too) is a named
 /// [`VectorError::StoredPositionUnusable`], not a silent restart from nothing.
 fn stored_position(engine: &Engine) -> Result<Option<kimmy_core::ResumeToken>> {
     named_position(engine.consumer_position(CONSUMER))
@@ -3712,6 +3918,7 @@ pub(crate) mod tests {
                     source: id.clone(),
                     chunk: 0,
                     source_hlc: stamp.hlc,
+                    source_oldest: None,
                     vector: vec![1.0, 0.0, 0.0, 0.0],
                     text: "text".into(),
                     config: None,
@@ -3727,8 +3934,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn an_embed_that_finishes_after_the_delete_writes_nothing() {
-        // The streaming path embeds from the entry's image while the document
-        // is free to move. If the provider call outlasts a delete, the chunks
+        // The document is free to move while the streaming path works on it. If
+        // the provider call outlasts a delete, the chunks
         // would land after the `Delete` entry that should have removed them,
         // with nothing left to remove them ever.
         let (engine, coll, mut worker, _dir) = setup().await;
@@ -3746,20 +3953,25 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn an_embed_of_a_superseded_version_writes_nothing() {
-        // Same shape as a delete, different ending: the newer version has its
-        // own entry behind this one, and that entry does the work.
+    async fn an_entry_of_a_superseded_version_embeds_what_is_stored() {
+        // An entry wakes the worker and says which document: neither its body
+        // nor its version is embedded (ADR-231). What is stored is, once, and
+        // the newer version's own entry then finds it current.
         let (engine, coll, mut worker, _dir) = setup().await;
         let id = engine.insert(&coll, doc! { "_id": 1i64, "title": "before" }).unwrap();
         let insert_entry = last_entry(&engine);
         engine.replace(&coll, &id, doc! { "title": "after" }, false).unwrap();
 
-        assert_eq!(worker.process(&insert_entry).await.unwrap(), Outcome::Skipped);
+        let newer = last_entry(&engine);
+        assert!(matches!(worker.process(&insert_entry).await.unwrap(), Outcome::Embedded { .. }));
         let shadow = engine.vector_collection("app", "docs").unwrap().unwrap();
-        assert!(engine.get_vectors(&shadow, &id).unwrap().is_empty(), "nothing stale landed");
+        assert_eq!(
+            engine.get_vectors(&shadow, &id).unwrap()[0].text,
+            "after",
+            "nothing stale landed"
+        );
 
-        worker.process(&last_entry(&engine)).await.unwrap();
-        assert_eq!(engine.get_vectors(&shadow, &id).unwrap()[0].text, "after");
+        assert_eq!(worker.process(&newer).await.unwrap(), Outcome::Skipped);
     }
 
     #[tokio::test]
@@ -4379,10 +4591,10 @@ pub(crate) mod tests {
         assert!(matches!(other, Err(VectorError::Storage(_))));
     }
 
-    /// The single-stamp position the worker stores is 44 bytes, and `decode` refuses the
+    /// The single-stamp form of a position is 44 bytes, and `decode` refuses the
     /// 26-byte form from before epochs.
     #[test]
-    fn the_stored_position_is_the_44_byte_form() {
+    fn the_single_stamp_form_of_a_position_is_44_bytes() {
         let token = kimmy_core::ResumeToken::new(
             Hlc::new(5, 0),
             kimmy_core::Origin::new(
@@ -5296,6 +5508,7 @@ pub(crate) mod tests {
             source: kimmy_core::DocId::Int64(1),
             chunk_source: ChunkSource::Int64(1),
             hlc: Hlc::ZERO,
+            oldest: None,
             chunks: vec!["hello".into()],
             inputs: vec!["hello".into()],
             tokens: 2,
@@ -5585,8 +5798,8 @@ pub(crate) mod tests {
     async fn the_owner_embeds_a_document_written_elsewhere_without_waiting() {
         // The other half of the fix. The owner used to hold a foreign write
         // for the full grace before looking at it; now a replicated write is
-        // embedded the moment the owner's stream delivers it, from the
-        // entry's own image, exactly as a local write always was.
+        // embedded the moment the owner's stream delivers it, exactly as a
+        // local write always was.
         let (engine, coll, mut worker, _dir) = setup().await;
         let fake = FakeProvider::new(4);
         worker.set_provider(coll.id.0, Arc::clone(&fake) as Arc<dyn EmbeddingProvider>);
@@ -6570,6 +6783,7 @@ pub(crate) mod tests {
                     source: kimmy_core::DocId::String("a".into()),
                     chunk: 0,
                     source_hlc: stamp.hlc,
+                    source_oldest: None,
                     vector: vec![0.1; 4],
                     text: "hello".into(),
                     config: None,
@@ -7232,6 +7446,7 @@ pub(crate) mod tests {
                 source: id.clone(),
                 chunk: 0,
                 source_hlc: stamp.hlc,
+                source_oldest: None,
                 vector: vec![1.0, 0.0, 0.0, 0.0],
                 text: "client".into(),
                 config,

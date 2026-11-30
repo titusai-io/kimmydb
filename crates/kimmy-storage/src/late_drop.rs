@@ -28,7 +28,7 @@
 //! ([`Engine::reconcile_late_drops`]), which also heals a store that holds the
 //! stragglers of a drop applied before this rule existed.
 
-use kimmy_core::{CollectionId, Hlc, Stamp};
+use kimmy_core::{CollectionId, DocId, Hlc, Stamp};
 use redb::ReadableTable;
 use tracing::{debug, info, warn};
 
@@ -37,6 +37,7 @@ use crate::engine::{Engine, WriterHolder, doc_range_after};
 use crate::error::Result;
 use crate::meta::CollectionMeta;
 use crate::tables;
+use crate::vector_source::{bound_in, source_is_history, sources_of, visit_run};
 
 /// Records examined in one chunk, and removed at most: one transaction holds
 /// the writer for no more than this.
@@ -162,6 +163,8 @@ struct Chunk {
     first_arrival: Option<u64>,
     /// Whether this chunk left a record stamped after the drop, a tombstone included.
     kept: bool,
+    /// The vector shadow this commit removed held vectors from, with the documents it removed or thinned.
+    shadow_thinned: Option<CollectionId>,
 }
 
 /// A record the sweep removes: its key, the document it held (for the index entries that move), and for a
@@ -184,6 +187,53 @@ struct Rewrite {
     record: kimmy_core::DocRecord,
 }
 
+impl Buried {
+    /// The `_id` of the document buried, which its vectors are stored under.
+    fn source(&self) -> Option<DocId> {
+        self.document.as_ref().and_then(id_in).or_else(|| self.id.clone())
+    }
+}
+
+fn id_in(document: &bson::Document) -> Option<DocId> {
+    document.get("_id").and_then(|id| DocId::try_from_bson(id).ok())
+}
+
+/// The held vector chunks of what one commit of a sweep removes or thins: those made from data as old as the sweep's
+/// stamp ([`kimmy_core::VectorRecord::source_oldest`] at or below its time), each with its key and record, and the
+/// documents they are of. A vector made from data after the drop is not taken.
+#[derive(Default)]
+struct HeldChunks {
+    chunks: Vec<(Vec<u8>, bson::Document)>,
+    of: Vec<DocId>,
+}
+
+impl HeldChunks {
+    /// Take in the chunks of `source` that `shadow` holds, and answer the bytes of their records.
+    fn take_in(
+        &mut self,
+        docs: &impl redb::ReadableTable<(u64, &'static [u8]), &'static [u8]>,
+        shadow: Option<CollectionId>,
+        source: Option<DocId>,
+        dropped: Stamp,
+    ) -> Result<usize> {
+        let (Some(shadow), Some(source)) = (shadow, source) else {
+            return Ok(0);
+        };
+        let (before, mut bytes) = (self.chunks.len(), 0);
+        visit_run(docs, shadow, &source, |key, stored, document, chunk| {
+            if source_is_history(chunk.source_oldest, Some(dropped.hlc)) {
+                bytes += key.len() + stored;
+                self.chunks.push((key.to_vec(), document));
+            }
+            true
+        })?;
+        if self.chunks.len() > before {
+            self.of.push(source);
+        }
+        Ok(bytes)
+    }
+}
+
 /// What the sweep makes of a record of a `field` collection stamped after the drop.
 enum Thinned {
     /// Nothing of it is at or below the drop.
@@ -203,6 +253,14 @@ fn bare_state(meta: Option<&[u8]>, dropped: Hlc) -> Vec<u8> {
     let mut state = crate::field_write::load(meta).unwrap_or_default();
     state.drop_at_or_below(dropped);
     state.encode_compact()
+}
+
+/// Whether `standing`'s records are swept as far as the sweep its row records, which stays recorded until the pass over
+/// its vector shadow's rows is done.
+fn the_pass_still_owed(standing: &CollectionMeta) -> Option<Stamp> {
+    standing
+        .sweep_owed
+        .filter(|owed| standing.incarnation_floor.is_some_and(|floor| floor >= owed.hlc))
 }
 
 /// Whether a collection standing here owes a sweep for a drop stamped
@@ -274,9 +332,14 @@ impl Engine {
         // A shadow is decided by its parent: the parent is swept first, and
         // buries the shadow with itself if it is left with nothing. Whatever
         // order a start, a replay or a drop's own path reaches them in.
+        // **Only where the drop run is one that ends the parent's earlier life** (ADR-231): a record of the parent's, or
+        // its database's, or a sweep it owes, at or above this time. A drop of the shadow alone (vectors turned off
+        // with their vectors dropped) says nothing of the parent's documents, and sweeping the parent at its time would
+        // remove documents no drop of the parent ended.
         if let Some(parent) = kimmy_core::vector_meta::base_name(name)
             && let Ok(standing) = self.get_collection(db, parent)
             && owes_a_sweep(&standing, dropped.hlc)
+            && self.the_parents_life_is_ended_at(&standing, dropped.hlc)?
         {
             self.sweep_until_with(db, parent, dropped, stop, kept_by_the_page)?;
         }
@@ -301,6 +364,13 @@ impl Engine {
             };
             if !owes_a_sweep(&standing, dropped.hlc) {
                 txn.abort()?;
+                // The records are swept. Where the pass over the shadow's rows is still owed, since an earlier run
+                // failed or was stopped after the last chunk of them, this run goes on to it.
+                if !kimmy_core::vector_meta::is_shadow(name)
+                    && the_pass_still_owed(&standing).is_some()
+                {
+                    break;
+                }
                 return Ok(SweepEnd { removed, survived: true });
             }
             if !started {
@@ -384,7 +454,18 @@ impl Engine {
                     // What this floor covers is no longer owed. Compared by `Hlc`, which is what a sweep removes by:
                     // a stamp of this time from another node is covered too. A later one, recorded between two
                     // chunks by another apply, stays.
-                    if standing.sweep_owed.is_some_and(|owed| owed.hlc <= dropped.hlc) {
+                    // **Where the collection holds a vector shadow, the record stays until the pass over the shadow's
+                    // rows is done** (`finish_the_pass_over_the_shadow`), so that a stop leaves the pass owed.
+                    let a_pass_is_owed = !kimmy_core::vector_meta::is_shadow(&standing.name)
+                        && read_collection(
+                            &txn,
+                            db,
+                            &kimmy_core::vector_meta::shadow_name(&standing.name),
+                        )?
+                        .is_some();
+                    if !a_pass_is_owed
+                        && standing.sweep_owed.is_some_and(|owed| owed.hlc <= dropped.hlc)
+                    {
                         standing.sweep_owed = None;
                     }
                     Engine::put_collection_meta(&txn, &standing)?;
@@ -400,6 +481,9 @@ impl Engine {
             if kimmy_core::vector_meta::is_shadow(&standing.name) && chunk.removed > 0 {
                 self.bump_vector_generation(standing.id);
             }
+            if let Some(shadow) = chunk.shadow_thinned {
+                self.bump_vector_generation(shadow);
+            }
             if chunk.exhausted {
                 break;
             }
@@ -414,6 +498,9 @@ impl Engine {
                 removed +=
                     self.sweep_until_with(db, &shadow, owed, stop, kept_by_the_page)?.removed;
             }
+            // And whether or not the shadow owed a sweep of its own: the pass over its rows by what they were made
+            // from, after which the collection's record is cleared.
+            removed += self.finish_the_pass_over_the_shadow(db, name, stop)?;
         }
         if skipped > 0 {
             warn!(
@@ -540,20 +627,29 @@ impl Engine {
             Engine::put_collection_meta(&txn, &standing)?;
             changed = true;
         }
-        // The shadow's rows are the collection's vectors. It is marked where it owes the sweep itself, in every commit
-        // that records or raises its parent's, so that a start finds it if the parent's sweep ends and its own has not.
+        // The shadow's rows are the collection's vectors, and **a shadow is judged by its parent's life** (ADR-231).
+        // One made at or below what the parent owes is of the life before, or took its history in: it is re-dated just
+        // above, so that it owes the sweep as the parent does, its rows at or below the time go and those above stay,
+        // and it is buried at the sweep's end only if it is left empty with no vector configuration on the parent. It is
+        // then marked, in every commit that records or raises its parent's, so that a start finds it if the parent's
+        // sweep ends and its own has not.
         if !kimmy_core::vector_meta::is_shadow(name)
             && let Some(mut shadow) =
-                read_collection(&txn, db, &kimmy_core::vector_meta::shadow_name(name))?.filter(
-                    |shadow| {
-                        owes_a_sweep(shadow, owed.hlc)
-                            && shadow.sweep_owed.is_none_or(|own| own < owed)
-                    },
-                )
+                read_collection(&txn, db, &kimmy_core::vector_meta::shadow_name(name))?
         {
-            shadow.sweep_owed = Some(owed);
-            Engine::put_collection_meta(&txn, &shadow)?;
-            changed = true;
+            let mut moved = false;
+            if shadow.created <= owed.hlc {
+                redate(&mut shadow, owed.hlc);
+                moved = true;
+            }
+            if owes_a_sweep(&shadow, owed.hlc) && shadow.sweep_owed.is_none_or(|own| own < owed) {
+                shadow.sweep_owed = Some(owed);
+                moved = true;
+            }
+            if moved {
+                Engine::put_collection_meta(&txn, &shadow)?;
+                changed = true;
+            }
         }
         if changed {
             txn.commit()?;
@@ -639,6 +735,17 @@ impl Engine {
         // state its burial tombstone keeps; and each record of a `field` collection it rewrites.
         let mut found: Vec<Buried> = Vec::new();
         let mut rewrites: Vec<Rewrite> = Vec::new();
+        // And the vectors held of those documents, which go in this commit: their bytes count to its bound.
+        let shadow = match kimmy_core::vector_meta::is_shadow(&standing.name) {
+            true => None,
+            false => read_collection(
+                txn,
+                &standing.db,
+                &kimmy_core::vector_meta::shadow_name(&standing.name),
+            )?,
+        };
+        let mut held = HeldChunks::default();
+        let shadow_id = shadow.as_ref().map(|shadow| shadow.id);
         let field = standing.merge_policy == kimmy_core::MergePolicy::Field;
         let (mut examined, mut bytes, mut skipped) = (0usize, 0usize, 0usize);
         let mut last = after.clone();
@@ -652,6 +759,16 @@ impl Engine {
         // (`document_stamp`); this is the same test for what it wrote before.
         let parent = kimmy_core::vector_meta::base_name(&standing.name)
             .map(|base| CollectionId::derive(&standing.db, base));
+        // What a drop of the parent has ended, which a chunk's source is judged by: this sweep's drop can be the
+        // shadow's own.
+        let parents_bound = match kimmy_core::vector_meta::base_name(&standing.name) {
+            Some(base) => {
+                let collections = txn.open_table(tables::COLLECTIONS)?;
+                let tombstones = txn.open_table(tables::COLLECTIONS_DROPPED)?;
+                bound_in(&collections, &tombstones, &standing.db, base)?
+            }
+            None => None,
+        };
         // The entries of what the life keeps, by arrival, for a re-dated one: the
         // stream that opens without a token begins there and not at a walk of
         // the log. Tombstones stamped after the drop count: a stream that missed
@@ -694,8 +811,13 @@ impl Engine {
                         value.value(),
                     )? {
                         Thinned::Same => {}
-                        Thinned::Rewrite(rewrite) => rewrites.push(rewrite),
+                        Thinned::Rewrite(rewrite) => {
+                            let id = rewrite.previous.as_ref().and_then(id_in);
+                            bytes += held.take_in(&docs, shadow_id, id, dropped)?;
+                            rewrites.push(rewrite);
+                        }
                         Thinned::History(buried) => {
+                            bytes += held.take_in(&docs, shadow_id, buried.source(), dropped)?;
                             found.push(buried);
                             continue;
                         }
@@ -714,6 +836,7 @@ impl Engine {
                         crate::vectors::chunk_has_no_live_parent(
                             &docs,
                             parent,
+                            parents_bound,
                             dropped.hlc,
                             value.value(),
                         )
@@ -735,7 +858,9 @@ impl Engine {
                     // left with when everything at or below the drop is dropped, which for a record
                     // at or below it is its version vector alone.
                     let state = field.then(|| bare_state(meta.as_deref(), dropped.hlc));
-                    found.push(Buried { key: key.value().1.to_vec(), document, state, id });
+                    let buried = Buried { key: key.value().1.to_vec(), document, state, id };
+                    bytes += held.take_in(&docs, shadow_id, buried.source(), dropped)?;
+                    found.push(buried);
                 }
             }
         }
@@ -769,11 +894,28 @@ impl Engine {
             // A removal has no document to key and so no violation to report.
             crate::index::maintain_remote(self, txn, standing, previous.as_ref(), None, key)?;
         }
+        // Of a shadow, each removal is a chunk's: what is left of its document's vectors is asked once all are gone.
+        if let Some(base) = kimmy_core::vector_meta::base_name(&standing.name)
+            && let Some(parent) = read_collection(txn, &standing.db, base)?
+        {
+            let removed: Vec<&bson::Document> =
+                found.iter().filter_map(|buried| buried.document.as_ref()).collect();
+            for source in sources_of(&removed) {
+                self.after_chunks_removed_in_txn(txn, &parent, &source)?;
+            }
+        }
         let mut killed = 0usize;
         for rewrite in &rewrites {
             killed += usize::from(rewrite.previous.is_some() && rewrite.next.is_none());
             if rewrite.previous.is_none() && rewrite.next.is_none() {
                 continue;
+            }
+            // The thinned document keeps its stamp and no entry names it again, so nothing wakes the embedding worker
+            // for what is left of it: where it holds no vector of its version, the store says so.
+            if let (Some(_), Some(next)) = (&standing.vector, &rewrite.next)
+                && let Some(id) = next.get("_id").and_then(|id| DocId::try_from_bson(id).ok())
+            {
+                self.mark_if_left_without_a_vector_in_txn(txn, standing, &id)?;
             }
             // Fields only go, so no violation can come of it; a key it stops holding moves the index
             // entry, and the multikey flag can only stay.
@@ -787,7 +929,60 @@ impl Engine {
             )?;
             crate::index::mark_multikey(txn, &standing.db, &standing.name, &multikey)?;
         }
-        Ok(Chunk { removed: found.len(), killed, skipped, last, exhausted, first_arrival, kept })
+        // **A held vector made from what this commit removes or thins goes in this commit (ADR-231).** Left to the
+        // shadow's own sweep, or to the pass over it, which come after every commit of this one, a search would answer
+        // a document thinned here with the text taken out of it.
+        let shadow_thinned = match &shadow {
+            Some(shadow) => self.remove_held_chunks_in_txn(txn, standing, shadow, held, dropped)?,
+            None => None,
+        };
+        Ok(Chunk {
+            removed: found.len(),
+            killed,
+            skipped,
+            last,
+            exhausted,
+            first_arrival,
+            kept,
+            shadow_thinned,
+        })
+    }
+
+    /// Remove from `shadow`, the vector shadow of `parent`, the chunks `held` took in, as the sweep removes: a
+    /// tombstone at the sweep's stamp with no entry behind it, in `txn`, **which is the commit that removes or thins
+    /// their documents.** What follows a removal is written with it. Returns the shadow where something went.
+    fn remove_held_chunks_in_txn(
+        &self,
+        txn: &crate::engine::WriteTxn<'_>,
+        parent: &CollectionMeta,
+        shadow: &CollectionMeta,
+        held: HeldChunks,
+        dropped: Stamp,
+    ) -> Result<Option<CollectionId>> {
+        let HeldChunks { chunks, of } = held;
+        if chunks.is_empty() {
+            return Ok(None);
+        }
+        let tombstone = codec::encode_doc_record(&kimmy_core::DocRecord::tombstone(dropped));
+        {
+            let mut docs = txn.open_table(tables::DOCS)?;
+            for (key, _) in &chunks {
+                crate::live_count::put_bare_tombstone(
+                    txn,
+                    &mut docs,
+                    shadow.id.0,
+                    key,
+                    &tombstone,
+                )?;
+            }
+        }
+        for (key, previous) in &chunks {
+            crate::index::maintain_remote(self, txn, shadow, Some(previous), None, key)?;
+        }
+        for source in &of {
+            self.after_chunks_removed_in_txn(txn, parent, source)?;
+        }
+        Ok(Some(shadow.id))
     }
 
     /// A replicated drop of the collection `db.name` has reached a member whose
@@ -850,6 +1045,9 @@ impl Engine {
     ) -> Result<Dropped> {
         let shadow_name = kimmy_core::vector_meta::shadow_name(name);
         if kimmy_core::vector_meta::is_shadow(name) {
+            if let Some(kept) = self.judge_a_shadows_drop_by_its_parent(db, name, dropped, stop)? {
+                return Ok(kept);
+            }
             return Ok(Dropped::Buried(self.drop_collection_inner(db, name, Some(dropped))?));
         }
         // Nothing to bury, answered without taking the writer. Only that: what is
@@ -907,7 +1105,7 @@ impl Engine {
             [Some(meta.id), shadow.as_ref().map(|s| s.id)].into_iter().flatten().collect();
         {
             let mut tombstones = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-            for id in &ids {
+            for id in &crate::vector_source::ids_a_drop_is_recorded_under(db, name, meta.id) {
                 let newer = match tombstones.get(id.0)? {
                     Some(existing) => dropped > codec::decode_oplog_key(existing.value())?,
                     None => true,
@@ -927,7 +1125,9 @@ impl Engine {
                 meta.created = at;
                 meta.redated = None;
                 Engine::put_collection_meta(&txn, &meta)?;
-                if let Some(shadow) = shadow.as_mut() {
+                if let Some(shadow) = shadow.as_mut()
+                    && what_a_shadow_owes(&txn, shadow)?.is_none_or(|owes| at > owes)
+                {
                     shadow.created = at;
                     shadow.redated = None;
                     Engine::put_collection_meta(&txn, shadow)?;
@@ -940,7 +1140,12 @@ impl Engine {
                     marker.arrivals_from = Some(next);
                 }
                 Engine::put_collection_meta(&txn, &meta)?;
-                if let Some(shadow) = shadow.as_mut() {
+                // A shadow with a drop of its own above this one is not moved to or below what it owes: moved there,
+                // it would never be swept at its own.
+                if let Some(shadow) = shadow.as_mut()
+                    && what_a_shadow_owes(&txn, shadow)?
+                        .is_none_or(|owes| dropped.hlc.successor() > owes)
+                {
                     redate(shadow, dropped.hlc);
                     Engine::put_collection_meta(&txn, shadow)?;
                 }
@@ -1112,7 +1317,7 @@ impl Engine {
             })
             .collect();
         if owed.is_empty() {
-            return Ok(0);
+            return self.finish_the_owed_walks();
         }
         let before = crate::open_progress::open_snapshot().phase;
         crate::open_progress::set_open_phase_of(OpenPhase::Reconciling, owed.len() as u64);
@@ -1138,6 +1343,7 @@ impl Engine {
         })();
         set_open_phase(before);
         result?;
+        removed += self.finish_the_owed_walks()?;
         info!(
             collections = owed.len(),
             records = removed,
@@ -1145,6 +1351,318 @@ impl Engine {
         );
         Ok(removed)
     }
+}
+
+// -- A vector shadow is judged by its parent's life (ADR-231) --------------------------------------------------
+
+impl Engine {
+    /// Whether a drop that ends the earlier life of `parent` stands at or above `at`: the parent's record, its
+    /// database's, or a sweep its row says it owes.
+    fn the_parents_life_is_ended_at(&self, parent: &CollectionMeta, at: Hlc) -> Result<bool> {
+        let records =
+            [self.collection_dropped_at(parent.id)?, self.database_dropped_at(&parent.db)?];
+        Ok(records.into_iter().flatten().chain(parent.sweep_owed).any(|drop| drop.hlc >= at))
+    }
+
+    /// A drop **addressed to a shadow**, stamped at or below its standing parent's `created`: the parent's life began
+    /// after it, so the shadow is not buried for it. It is re-dated just above the drop where it was made at or below
+    /// it, marked, and swept. `None` where the drop is not such a one (no parent stands, or the drop is above the
+    /// parent's `created`: a client's "drop vectors" of the standing life), and the caller buries as it did.
+    fn judge_a_shadows_drop_by_its_parent(
+        &self,
+        db: &str,
+        name: &str,
+        dropped: Stamp,
+        stop: StopCheck<'_>,
+    ) -> Result<Option<Dropped>> {
+        let Some(base) = kimmy_core::vector_meta::base_name(name) else {
+            return Ok(None);
+        };
+        self.witness_hlc(dropped.hlc);
+        let txn = self.begin_write_as(WriterHolder::Drop, crate::engine::Continuing::No)?;
+        let judged = match (read_collection(&txn, db, base)?, read_collection(&txn, db, name)?) {
+            (Some(parent), Some(shadow)) if dropped.hlc <= parent.created => Some(shadow),
+            _ => None,
+        };
+        let Some(mut shadow) = judged else {
+            txn.abort()?;
+            return Ok(None);
+        };
+        {
+            let mut tombstones = txn.open_table(tables::COLLECTIONS_DROPPED)?;
+            let newer = match tombstones.get(shadow.id.0)? {
+                Some(existing) => dropped > codec::decode_oplog_key(existing.value())?,
+                None => true,
+            };
+            if newer {
+                tombstones.insert(shadow.id.0, codec::oplog_key(&dropped).as_slice())?;
+            }
+        }
+        if shadow.created <= dropped.hlc {
+            redate(&mut shadow, dropped.hlc);
+        }
+        if owes_a_sweep(&shadow, dropped.hlc) && shadow.sweep_owed.is_none_or(|own| own < dropped) {
+            shadow.sweep_owed = Some(dropped);
+        }
+        Engine::put_collection_meta(&txn, &shadow)?;
+        txn.commit()?;
+        self.sweep_until_with(db, name, dropped, stop, false)?;
+        Ok(Some(Dropped::Kept))
+    }
+
+    /// In the commit that makes the collection `parent`, or raises the floor it is made with, over a vector shadow this
+    /// member already holds: what the shadow now owes of the parent's bound, written on its row. **In that commit,** or
+    /// a stop between leaves a floored collection over a shadow with nothing to say it owes anything.
+    ///
+    /// Two things, both resumed by a start. Where the shadow's floor is below the bound it is re-dated just above it
+    /// (if it was made at or below) and **marked**, not floored: floored, it would owe no sweep while the rows it took
+    /// still stand. And in every case a **walk** of its rows is owed ([`CollectionMeta::source_walk_owed`]), since a
+    /// chunk it holds can be made from text the bound ended, under a stamp no floor refuses.
+    pub(crate) fn owe_a_held_shadow_in_txn(
+        &self,
+        txn: &crate::engine::WriteTxn<'_>,
+        parent: &CollectionMeta,
+    ) -> Result<()> {
+        if kimmy_core::vector_meta::is_shadow(&parent.name) {
+            return Ok(());
+        }
+        let shadow_name = kimmy_core::vector_meta::shadow_name(&parent.name);
+        let Some(mut shadow) = read_collection(txn, &parent.db, &shadow_name)? else {
+            return Ok(());
+        };
+        let (record, database) = {
+            let tombstones = txn.open_table(tables::COLLECTIONS_DROPPED)?;
+            let mut held = [None, None];
+            for (slot, id) in
+                held.iter_mut().zip([parent.id, kimmy_core::database_drop_id(&parent.db)])
+            {
+                if let Some(raw) = tombstones.get(id.0)? {
+                    *slot = Some(codec::decode_oplog_key(raw.value())?);
+                }
+            }
+            (held[0], held[1])
+        };
+        let bound =
+            [parent.floor_in_force(), record.map(|drop| drop.hlc), database.map(|drop| drop.hlc)]
+                .into_iter()
+                .flatten()
+                .max();
+        let Some(bound) = bound else {
+            return Ok(());
+        };
+        // The drop record at the bound's time where one is held, else a stamp built from it: never an older record.
+        let at = [record, database].into_iter().flatten().find(|drop| drop.hlc == bound).unwrap_or(
+            Stamp::new(bound, kimmy_core::NodeId::from_bytes([0; 16]), kimmy_core::Epoch::ZERO),
+        );
+        shadow.source_walk_owed = shadow.source_walk_owed.max(Some(at));
+        if shadow.incarnation_floor.is_none_or(|floor| floor < bound) {
+            if shadow.created <= bound {
+                redate(&mut shadow, bound);
+            }
+            if shadow.sweep_owed.is_none_or(|own| own < at) {
+                shadow.sweep_owed = Some(at);
+            }
+        }
+        Engine::put_collection_meta(txn, &shadow)
+    }
+
+    /// After the commit that [`Self::owe_a_held_shadow_in_txn`] wrote in: run what it wrote, the shadow's sweep and
+    /// then the walk. A start runs what a stop leaves.
+    pub(crate) fn finish_what_a_held_shadow_owes(&self, db: &str, name: &str) -> Result<()> {
+        if kimmy_core::vector_meta::is_shadow(name) {
+            return Ok(());
+        }
+        let shadow_name = kimmy_core::vector_meta::shadow_name(name);
+        let Some(shadow) = Self::unless_gone(self.get_collection(db, &shadow_name))? else {
+            return Ok(());
+        };
+        if let Some(owed) = shadow.sweep_owed {
+            self.sweep_late_drop(db, &shadow_name, owed)?;
+        }
+        if let Some(owed) = Self::unless_gone(self.get_collection(db, &shadow_name))?
+            .and_then(|shadow| shadow.source_walk_owed)
+        {
+            self.walk_the_shadows_sources(db, &shadow_name, owed, &|| {
+                self.check_walk(crate::WalkScope::Background)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The pass a collection's sweep makes over its vector shadow's rows, after its own records are swept and its floor
+    /// taken, whether or not the shadow owed a sweep: a shadow whose floor is at or above the drop owes none, and can
+    /// still hold a chunk made from text of the life before (it took it before this member heard the drop). The
+    /// collection's record of the sweep it owes is what says the pass is owed, and is cleared when it is done. Nothing
+    /// to do while the records are still being swept.
+    fn finish_the_pass_over_the_shadow(
+        &self,
+        db: &str,
+        name: &str,
+        stop: StopCheck<'_>,
+    ) -> Result<usize> {
+        let Some(standing) = Self::unless_gone(self.get_collection(db, name))? else {
+            return Ok(0);
+        };
+        let Some(owed) = the_pass_still_owed(&standing) else {
+            return Ok(0);
+        };
+        let shadow_name = kimmy_core::vector_meta::shadow_name(name);
+        let removed = self.walk_the_shadows_sources(db, &shadow_name, owed, stop)?;
+        let txn = self.begin_write(WriterHolder::Drop)?;
+        match read_collection(&txn, db, name)? {
+            // A later one, recorded while the pass ran, stays.
+            Some(mut standing)
+                if standing.sweep_owed.is_some_and(|marker| marker.hlc <= owed.hlc) =>
+            {
+                standing.sweep_owed = None;
+                Engine::put_collection_meta(&txn, &standing)?;
+                txn.commit()?;
+            }
+            _ => txn.abort()?,
+        }
+        Ok(removed)
+    }
+
+    /// Remove from the shadow `db.name` every chunk made from what `owed` ended
+    /// ([`kimmy_core::VectorRecord::source_oldest`] at or below its time), a chunk of rows a commit. The removal is the
+    /// sweep's kind: a tombstone at `owed` with no entry behind it. The same chunk arriving again is refused by what it
+    /// was made from. The last commit clears the shadow's own record of the walk, where it covers it.
+    pub(crate) fn walk_the_shadows_sources(
+        &self,
+        db: &str,
+        name: &str,
+        owed: Stamp,
+        stop: StopCheck<'_>,
+    ) -> Result<usize> {
+        let mut after: Option<Vec<u8>> = None;
+        let mut removed = 0usize;
+        loop {
+            stop()?;
+            let txn = self.begin_write(WriterHolder::Drop)?;
+            let Some(mut shadow) = read_collection(&txn, db, name)? else {
+                txn.abort()?;
+                return Ok(removed);
+            };
+            let mut found: Vec<(Vec<u8>, bson::Document)> = Vec::new();
+            let mut exhausted = true;
+            {
+                let docs = txn.open_table(tables::DOCS)?;
+                let (mut examined, mut bytes) = (0usize, 0usize);
+                let mut last = after.clone();
+                for row in docs.range(doc_range_after(shadow.id, after.as_deref()))? {
+                    if examined == SWEEP_CHUNK || bytes >= SWEEP_CHUNK_BYTES {
+                        exhausted = false;
+                        break;
+                    }
+                    let (key, value) = row?;
+                    examined += 1;
+                    bytes += key.value().1.len() + value.value().len();
+                    last = Some(key.value().1.to_vec());
+                    let Ok(Some(document)) = codec::decode_doc_record(value.value())
+                        .and_then(|record| Ok(record.document()?))
+                    else {
+                        continue;
+                    };
+                    let made_from_the_ended = bson::deserialize_from_document::<
+                        kimmy_core::VectorRecord,
+                    >(document.clone())
+                    .is_ok_and(|chunk| {
+                        chunk.source_oldest.is_some_and(|oldest| oldest <= owed.hlc)
+                    });
+                    if made_from_the_ended {
+                        found.push((key.value().1.to_vec(), document));
+                    }
+                }
+                after = last;
+            }
+            let tombstone = codec::encode_doc_record(&kimmy_core::DocRecord::tombstone(owed));
+            {
+                let mut docs = txn.open_table(tables::DOCS)?;
+                for (key, _) in &found {
+                    crate::live_count::put_bare_tombstone(
+                        &txn,
+                        &mut docs,
+                        shadow.id.0,
+                        key,
+                        &tombstone,
+                    )?;
+                }
+            }
+            for (key, previous) in &found {
+                crate::index::maintain_remote(self, &txn, &shadow, Some(previous), None, key)?;
+            }
+            if let Some(base) = kimmy_core::vector_meta::base_name(name)
+                && let Some(parent) = read_collection(&txn, db, base)?
+            {
+                let documents: Vec<&bson::Document> =
+                    found.iter().map(|(_, document)| document).collect();
+                for source in sources_of(&documents) {
+                    self.after_chunks_removed_in_txn(&txn, &parent, &source)?;
+                }
+            }
+            let clears =
+                exhausted && shadow.source_walk_owed.is_some_and(|walk| walk.hlc <= owed.hlc);
+            if clears {
+                shadow.source_walk_owed = None;
+                Engine::put_collection_meta(&txn, &shadow)?;
+            }
+            if found.is_empty() && !clears {
+                txn.abort()?;
+            } else {
+                txn.commit()?;
+            }
+            if !found.is_empty() {
+                removed += found.len();
+                self.bump_vector_generation(shadow.id);
+                info!(
+                    db,
+                    shadow = name,
+                    chunks = found.len(),
+                    "removed vector chunks made from what a drop of their collection removed"
+                );
+            }
+            if exhausted {
+                return Ok(removed);
+            }
+        }
+    }
+
+    /// What a stop left of the walks: the pass a swept collection still owes over its shadow, and the walk a shadow's
+    /// own row says it owes.
+    fn finish_the_owed_walks(&self) -> Result<usize> {
+        let stop = || {
+            if crate::open_progress::open_stop_requested() {
+                return Err(crate::error::StorageError::Stopping(crate::StopReason::Shutdown));
+            }
+            self.check_walk(crate::WalkScope::Background)
+        };
+        let mut removed = 0;
+        for standing in self.all_collections()? {
+            if kimmy_core::vector_meta::is_shadow(&standing.name) {
+                if let Some(owed) = standing.source_walk_owed {
+                    removed +=
+                        self.walk_the_shadows_sources(&standing.db, &standing.name, owed, &stop)?;
+                }
+            } else if standing.sweep_owed.is_some() {
+                removed +=
+                    self.finish_the_pass_over_the_shadow(&standing.db, &standing.name, &stop)?;
+            }
+        }
+        Ok(removed)
+    }
+}
+
+/// The time up to which `shadow`'s own facts say it owes a sweep: its drop record, or the sweep its row records.
+fn what_a_shadow_owes(
+    txn: &crate::engine::WriteTxn<'_>,
+    shadow: &CollectionMeta,
+) -> Result<Option<Hlc>> {
+    let tombstones = txn.open_table(tables::COLLECTIONS_DROPPED)?;
+    let record = match tombstones.get(shadow.id.0)? {
+        Some(raw) => Some(codec::decode_oplog_key(raw.value())?.hlc),
+        None => None,
+    };
+    Ok(record.max(shadow.sweep_owed.map(|owed| owed.hlc)))
 }
 
 /// The arrival position the next entry appended to this node's log will take.

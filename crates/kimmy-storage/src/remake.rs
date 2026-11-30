@@ -190,7 +190,7 @@ impl Engine {
     }
 
     /// [`Self::remake_in_txn`] in a transaction of its own, for the entries route: the writer is taken here, the collection made and
-    /// committed when it is made.
+    /// committed when it is made, and what a vector shadow held for it owes is then run (ADR-231).
     pub(crate) fn remake_from_the_row(
         &self,
         id: CollectionId,
@@ -208,6 +208,7 @@ impl Engine {
                     created = ?meta.created,
                     "made a collection again from its base options: a fact stamped above its floor reached it"
                 );
+                self.finish_what_a_held_shadow_owes(&meta.db, &meta.name)?;
             }
             _ => txn.abort()?,
         }

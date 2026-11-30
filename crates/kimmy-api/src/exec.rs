@@ -149,6 +149,13 @@ fn collection_via(
         state.engine.resolve(db, coll)
     };
     match resolved.map(|resolved| resolved.meta) {
+        // A vector shadow is not read by its name while the walk over what its vectors were made from is owed, or
+        // while its collection does not stand (ADR-231; a late drop's sweep on a standing collection sets neither):
+        // this is the one place every client's read, write and subscription by name passes. A search and the
+        // document's vectors read reach the shadow past it, and drop such chunks themselves.
+        Ok(meta) if state.engine.vector_shadow_is_unsettled(&meta.db, &meta.name)? => {
+            Err(ApiError::vectors_settling(db, coll))
+        }
         Ok(meta) => Ok(meta),
         Err(kimmy_storage::StorageError::Core(kimmy_core::Error::CollectionNotFound {
             ..

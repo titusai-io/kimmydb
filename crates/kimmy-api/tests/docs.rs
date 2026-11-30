@@ -553,6 +553,8 @@ fn nothing_the_endpoint_exposes_depends_on_the_engine_readings() {
         register_resolve_fallbacks: 0,
         snapshot_join_restarts: 0,
         snapshot_listed_stages_left: 0,
+        vector_source_refusals: 0,
+        vector_client_vectors_removed: 0,
         register_life_burials: Vec::new(),
         register_hidden_creations: 0,
         sync_reserved_names_refused: 0,

@@ -291,6 +291,8 @@ impl AppState {
             register_resolve_fallbacks: self.engine.register_resolve_fallbacks(),
             snapshot_join_restarts: self.engine.snapshot_join_restarts(),
             snapshot_listed_stages_left: self.engine.snapshot_listed_stages_left(),
+            vector_source_refusals: self.engine.vector_source_refusals(),
+            vector_client_vectors_removed: self.engine.client_vectors_removed(),
             register_life_burials: self.engine.register_life_burials(),
             register_hidden_creations: self.engine.register_hidden_creations(),
             sync_reserved_names_refused: self.engine.sync_reserved_names_refused(),

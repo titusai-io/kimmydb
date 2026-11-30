@@ -488,6 +488,11 @@ fn both_probes_defer_a_collection_whose_sweep_is_owed() {
 
 const SHADOW_ROWS: usize = SWEEP_CHUNK + 17;
 
+/// The document the old vectors of the two worlds below are of, which their collections never hold: a collection's
+/// sweep takes a held vector with the document it removes or thins (ADR-231), and these are to be left for the
+/// shadow's.
+const NOT_HELD: i64 = 999;
+
 fn byo_config() -> VectorConfig {
     VectorConfig {
         fields: vec!["text".into()],
@@ -506,6 +511,7 @@ fn chunks_of(source: i64, n: usize) -> Vec<VectorRecord> {
             source: DocId::Int64(source),
             chunk: u32::try_from(chunk).unwrap(),
             source_hlc: Hlc::new(1, 0),
+            source_oldest: Some(Hlc::new(1, 0)),
             vector: vec![1.0, 0.0, 0.0, 0.0],
             text: "old".into(),
             config: None,
@@ -534,7 +540,7 @@ fn a_life_with_vectors_that_owes_a_sweep() -> OwingVectors {
     a.configure_vectors("shop", "orders", byo_config()).unwrap();
     a.insert(&first, doc! { "_id": 1, "text": "old" }).unwrap();
     let old_shadow = a.get_collection("shop", &shadow).unwrap();
-    a.put_vectors(&old_shadow, &DocId::Int64(1), &chunks_of(1, SHADOW_ROWS)).unwrap();
+    a.put_vectors(&old_shadow, &DocId::Int64(NOT_HELD), &chunks_of(NOT_HELD, SHADOW_ROWS)).unwrap();
     let before_the_drop = everything(&a);
     later();
     a.drop_collection("shop", "orders").unwrap();
@@ -613,7 +619,7 @@ fn a_shadow_made_above_the_drop_is_finished_with_its_parent() {
 }
 
 #[test]
-fn a_drop_held_for_the_parent_alone_sweeps_its_shadow_at_the_next_start() {
+fn a_drop_stopped_before_its_sweep_sweeps_the_collection_and_its_shadow_at_the_next_start() {
     let world = a_life_with_vectors_that_owes_a_sweep();
     let shadow = shadow_name("orders");
     world.b.stop_walks();
@@ -624,10 +630,11 @@ fn a_drop_held_for_the_parent_alone_sweeps_its_shadow_at_the_next_start() {
         Some(world.dropped),
         "premise: the collection's record is held"
     );
+    // A drop is recorded under the collection's id and under its shadow's, before anything is swept (ADR-231).
     assert_eq!(
         world.b.collection_dropped_at(CollectionId::derive("shop", &shadow)).unwrap(),
-        None,
-        "premise: and none for the shadow"
+        Some(world.dropped),
+        "premise: and under the shadow's"
     );
     assert_eq!(
         (records(&world.b, "orders"), records(&world.b, &shadow)),
@@ -668,7 +675,7 @@ fn the_dropped_lifes_shadow_on_a_life_that_owes_a_sweep() -> OldShadow {
     a.configure_vectors("shop", "orders", byo_config()).unwrap();
     a.insert(&first, doc! { "_id": 1, "text": "old" }).unwrap();
     let old_shadow = a.get_collection("shop", &shadow).unwrap();
-    a.put_vectors(&old_shadow, &DocId::Int64(1), &chunks_of(1, SHADOW_ROWS)).unwrap();
+    a.put_vectors(&old_shadow, &DocId::Int64(NOT_HELD), &chunks_of(NOT_HELD, SHADOW_ROWS)).unwrap();
     let before_the_drop = everything(&a);
     later();
     a.drop_collection("shop", "orders").unwrap();
@@ -1442,6 +1449,15 @@ fn the_floor_is_read_directly_only_where_the_list_says() {
         ),
         // The write of the floor, by the sweep's last chunk.
         ("late_drop.rs", "standing.incarnation_floor = Some(dropped.hlc);"),
+        // Whether the sweep a marker records is done, before the pass it owes over the shadow clears the marker: read as
+        // a floor in force, the marker itself would say it is.
+        (
+            "late_drop.rs",
+            ".filter(|owed| standing.incarnation_floor.is_some_and(|floor| floor >= owed.hlc))",
+        ),
+        // Whether a held shadow still has the sweep to its parent's bound ahead of it, and so is to be marked: a marker
+        // already on it says nothing of that sweep being done.
+        ("late_drop.rs", "if shadow.incarnation_floor.is_none_or(|floor| floor < bound) {"),
         // The one read of both: the floor in force.
         ("meta.rs", "self.incarnation_floor.max(self.sweep_owed.map(|owed| owed.hlc))"),
         // A page's state carries the row's own floor: what a member owes does not travel.
@@ -1473,5 +1489,93 @@ fn the_floor_is_read_directly_only_where_the_list_says() {
         unlisted.is_empty() && gone.is_empty() && found.len() == allowed.len(),
         "CLAIM: the row's own floor is read directly only where the list says.\n\
          unlisted: {unlisted:#?}\ngone: {gone:#?}"
+    );
+}
+
+// -- A drop of the shadow alone ends nothing of its parent's documents --------------------------------------------
+
+/// The shadow's own sweep runs too for a drop of the shadow alone (vectors turned off with their vectors dropped, on a
+/// member whose shadow this one does not hold). A vector of a live document last written before that drop is no
+/// history by it, and a client's could not be made again.
+#[test]
+fn a_drop_of_the_shadow_alone_removes_no_vector_of_a_document_no_drop_ended() {
+    let shadow = shadow_name("orders");
+    let (a, _da) = engine();
+    let (b, _db) = engine();
+    let first = a.create_collection("shop", "orders").unwrap();
+    a.insert(&first, doc! { "_id": 1, "text": "kept" }).unwrap();
+    // The shadow's drop: above the document, below the life B makes of the name and below its shadow.
+    later();
+    let dropped = a.next_stamp();
+    later();
+    b.create_collection("shop", "orders").unwrap();
+    b.apply_batch(&everything(&a)).unwrap();
+    b.configure_vectors("shop", "orders", byo_config()).unwrap();
+    let parent = b.get_collection("shop", "orders").unwrap();
+    let read = b
+        .read_source(&parent, &DocId::Int64(1), &["text".to_string()])
+        .unwrap()
+        .expect("premise: the document");
+    let mut chunk = chunks_of(1, 1);
+    chunk[0].source_hlc = read.stamp.hlc;
+    chunk[0].source_oldest = read.oldest;
+    let on_b = b.get_collection("shop", &shadow).unwrap();
+    assert_eq!(b.put_vectors(&on_b, &DocId::Int64(1), &chunk).unwrap(), 1, "premise: stored");
+    assert!(read.stamp.hlc < dropped.hlc, "premise: the document is older than the drop");
+    for name in ["orders", shadow.as_str()] {
+        let standing = b.get_collection("shop", name).unwrap();
+        assert!(
+            crate::late_drop::owes_a_sweep(&standing, dropped.hlc),
+            "premise: {name} was made above the drop"
+        );
+    }
+
+    b.sweep_after_an_ignored_drop(&on_b, dropped).unwrap();
+
+    assert_eq!(floor_of_row(&b, &shadow), Some(dropped.hlc), "premise: the shadow was swept");
+    assert_eq!(
+        (has(&b, 1), records(&b, &shadow)),
+        (true, 1),
+        "CLAIM: the document is there, and so is the client's vector of it"
+    );
+}
+
+/// Whether a document is left without a vector is asked under the writer, once a document, by every removal. The
+/// answer is the same wherever the look ends, so this reads how far it went: **over its own run and one row past it,**
+/// with every other document's vectors removed behind it, as a sweep leaves them.
+#[test]
+fn the_look_for_a_current_chunk_ends_with_the_documents_own_run() {
+    const DOCUMENTS: i64 = 50;
+    let shadow = shadow_name("orders");
+    let (e, _d) = engine();
+    let orders = e.create_collection("shop", "orders").unwrap();
+    let mut config = byo_config();
+    config.provider =
+        ProviderConfig::Ollama { model: "m".into(), endpoint: "http://127.0.0.1:1".into() };
+    e.configure_vectors("shop", "orders", config).unwrap();
+    let standing = e.get_collection("shop", &shadow).unwrap();
+    for id in 1..=DOCUMENTS {
+        e.insert(&orders, doc! { "_id": id, "text": "t" }).unwrap();
+        assert_eq!(e.put_vectors(&standing, &DocId::Int64(id), &chunks_of(id, 1)).unwrap(), 1);
+    }
+    for id in 2..=DOCUMENTS {
+        assert_eq!(e.delete_vectors(&standing, &DocId::Int64(id)).unwrap(), 1, "premise: removed");
+    }
+    assert_eq!(records(&e, &shadow), 1, "premise: document 1's chunk is the one left");
+    let parent = e.get_collection("shop", "orders").unwrap();
+    e.clear_vector_rescan(parent.id).unwrap();
+
+    let before = crate::vector_source::run_rows::count();
+    let txn = e.begin_write(crate::engine::WriterHolder::Embedding).unwrap();
+    e.mark_if_left_without_a_vector_in_txn(&txn, &parent, &DocId::Int64(1)).unwrap();
+    txn.commit().unwrap();
+
+    // The chunk is of an earlier version, so the look goes to the end of the run and the document is marked.
+    assert!(e.vector_rescan(parent.id).unwrap().is_some(), "premise: no chunk is current");
+    assert_eq!(
+        crate::vector_source::run_rows::count() - before,
+        2,
+        "CLAIM: the look reads the document's one chunk and the row that ends its run, and none of the \
+         removed chunks after it"
     );
 }

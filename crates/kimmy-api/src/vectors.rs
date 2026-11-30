@@ -674,11 +674,14 @@ pub async fn put_document_vectors(
     }
 
     // The document has to exist: `source_hlc` comes from it, and without one
-    // there is nothing for staleness to compare against.
+    // there is nothing for staleness to compare against. `source_oldest` comes
+    // from the same read, over every cell of the document: the server cannot
+    // know what the client read to make its vectors (ADR-231).
     let doc_id = crate::exec::parse_id(&id)?;
-    let stamp = state
+    let read = state
         .engine
-        .document_stamp(&meta, &doc_id)?
+        .read_source(&meta, &doc_id, &[])?
+        .filter(|read| read.document.is_some())
         .ok_or_else(|| ApiError::not_found(format!("no document with _id {id}")))?;
 
     let shadow = state
@@ -700,14 +703,14 @@ pub async fn put_document_vectors(
         .map(|c| kimmy_core::VectorRecord {
             source: doc_id.clone(),
             chunk: c.chunk,
-            source_hlc: stamp.hlc,
+            source_hlc: read.stamp.hlc,
+            source_oldest: read.oldest,
             vector: c.vector,
             text: c.text,
             config: made_under,
         })
         .collect();
 
-    let stored = records.len();
     // No cache invalidation: `put_vectors` bumps the collection's vector
     // generation, which is what the search path reads to notice a write, and
     // it is all the embedding worker does for the identical write. Forgetting
@@ -716,7 +719,9 @@ pub async fn put_document_vectors(
     // staleness the index is designed around. The snapshot that stays behind
     // is not trusted past this write: the cache remembers the generation it
     // wrote it at and will not call it fresh again (`IndexCache::try_snapshot`).
-    state.engine.put_vectors(&shadow, &doc_id, &records)?;
+    // What was stored, as the write says it: a set made from what a drop of the
+    // collection has ended is not stored, and is no error.
+    let stored = state.engine.put_vectors(&shadow, &doc_id, &records)?;
 
     Ok(Json(json!({ "stored": stored, "_id": id })))
 }
@@ -729,14 +734,19 @@ pub async fn get_document_vectors(
 ) -> Result<Json<Value>, ApiError> {
     auth.require(Action::Read, &db, Some(&coll))?;
     let doc_id = crate::exec::parse_id(&id)?;
+    // The collection, then its shadow's row, then the chunks, in that order, as a search reads them (ADR-231): a
+    // request that found the collection reads a row that carries a walk's mark, or reads its chunks after the walk.
+    let source = crate::exec::collection(&state, &db, &coll)?;
     let Some(shadow) = state.engine.vector_collection(&db, &coll)? else {
         return Err(ApiError::not_found("vector collection is missing"));
     };
+    let records = state.engine.get_vectors(&shadow, &doc_id)?;
+    // A document that is gone has no chunks to serve, whatever the worker has not removed yet.
+    let live = state.engine.document_stamp(&source, &doc_id)?.is_some();
 
-    let chunks: Vec<Value> = state
-        .engine
-        .get_vectors(&shadow, &doc_id)?
+    let chunks: Vec<Value> = records
         .into_iter()
+        .filter(|r| live && !made_from_what_a_walk_will_remove(&shadow, r.source_oldest))
         .map(|r| json!({ "chunk": r.chunk, "vector": r.vector, "text": r.text }))
         .collect();
     Ok(Json(json!({ "count": chunks.len(), "chunks": chunks })))
@@ -961,7 +971,7 @@ async fn search_hits(
     let allowed = allowed_ids(state, auth, db, coll, body.filter.as_ref(), budget)?;
 
     let hits = knn(state, &shadow, &config, &query, &options, allowed.as_ref()).await?;
-    let hits = only_live(state, &source, hits)?;
+    let hits = only_live(state, &source, &shadow, hits)?;
     Ok((source, hits))
 }
 
@@ -1124,7 +1134,7 @@ pub async fn run_hybrid_search(
         &[(dense.as_slice(), weights.dense as f32), (lexical.as_slice(), weights.lexical as f32)],
         options.k,
     );
-    Ok(render(&only_live(state, &source, fused)?))
+    Ok(render(&only_live(state, &source, &shadow, fused)?))
 }
 
 /// Shared setup: authorize, resolve the shadow collection, read the options.
@@ -1193,21 +1203,42 @@ fn prepare(
 /// on whatever they ranked: one point read per hit, after ranking, against the
 /// collection the caller actually asked about.
 ///
+/// While `shadow`'s row says it still owes a walk over what its vectors were made
+/// from, a hit made from what that walk will remove is dropped here too
+/// ([`made_from_what_a_walk_will_remove`], ADR-231). **The row is the one read
+/// before anything was ranked**, after the collection's: it carries the mark, or
+/// the walk had ended and everything ranked was read later still.
+///
 /// A hit lost here is not replaced, so a result can be shorter than `k` by the
 /// number of deletions the worker has not caught up with. That is the honest
 /// answer; padding it would mean ranking again.
 fn only_live(
     state: &SharedState,
     source: &kimmy_storage::CollectionMeta,
+    shadow: &kimmy_storage::CollectionMeta,
     hits: Vec<Hit>,
 ) -> Result<Vec<Hit>, ApiError> {
     let mut live = Vec::with_capacity(hits.len());
     for hit in hits {
-        if state.engine.document_stamp(source, &hit.id)?.is_some() {
+        if !made_from_what_a_walk_will_remove(shadow, hit.source_oldest)
+            && state.engine.document_stamp(source, &hit.id)?.is_some()
+        {
             live.push(hit);
         }
     }
     Ok(live)
+}
+
+/// Whether a chunk of `shadow` made from cells as old as `oldest` is one the walk the shadow's row says it owes
+/// will remove: the walk's own test with the walk's own stamp. No mark, or no cell counted, is never such a one.
+///
+/// **It is asked of the record whose text is served,** never of the record read again: the walk removes a chunk and
+/// the worker stores another under its key, which would pass for the text already in hand.
+fn made_from_what_a_walk_will_remove(
+    shadow: &kimmy_storage::CollectionMeta,
+    oldest: Option<kimmy_core::Hlc>,
+) -> bool {
+    shadow.source_walk_owed.is_some_and(|walk| oldest.is_some_and(|oldest| oldest <= walk.hlc))
 }
 
 /// Turn the request into a query vector.
@@ -1611,6 +1642,7 @@ mod tests {
                 source: DocId::Int64(i),
                 chunk: 0,
                 source_hlc: kimmy_core::Hlc::new(1, 0),
+                source_oldest: None,
                 vector: vec![(i as f32 * 0.37).cos(), (i as f32 * 0.37).sin()],
                 text: format!("d{i}c0"),
                 config: None,
@@ -1991,6 +2023,7 @@ mod tests {
                         source: DocId::Int64(i),
                         chunk,
                         source_hlc: kimmy_core::Hlc::new(1, 0),
+                        source_oldest: None,
                         vector: vec![angle.cos(), angle.sin()],
                         text: format!("d{i}c{chunk}"),
                         config: None,
@@ -2204,7 +2237,7 @@ mod tests {
         };
         let query = body.vector.clone().unwrap();
         let hits = ran(knn(state, shadow, &config, &query, &options, Some(allowed))).unwrap();
-        render(&only_live(state, source, hits).unwrap())
+        render(&only_live(state, source, shadow, hits).unwrap())
     }
 
     /// A hybrid search the way `run_hybrid_search` runs it, over `allowed` handed in.
@@ -2242,7 +2275,7 @@ mod tests {
             ],
             options.k,
         );
-        render(&only_live(state, source, fused).unwrap())
+        render(&only_live(state, source, shadow, fused).unwrap())
     }
 
     #[test]
@@ -2471,6 +2504,7 @@ mod tests {
             source: DocId::Int64(0),
             chunk: 0,
             source_hlc: kimmy_core::Hlc::new(1, 0),
+            source_oldest: None,
             vector: vec![1.0, 0.0],
             text: "d0".into(),
             config: None,
@@ -2771,6 +2805,7 @@ mod tests {
             source: id.clone(),
             chunk: 0,
             source_hlc: kimmy_core::Hlc::new(1, 0),
+            source_oldest: None,
             vector: vec![angle.cos(), angle.sin()],
             text: text.into(),
             config: None,

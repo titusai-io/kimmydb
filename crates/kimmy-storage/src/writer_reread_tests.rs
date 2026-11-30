@@ -58,13 +58,14 @@ fn a_collection_tombstone_recorded_again_after_the_scan_is_kept() {
     let (plain, _) = dropped_collection(&engine, "plain");
     let cutoff = much_later();
     let expired = engine.scan_dropped_collections(cutoff).unwrap();
-    assert_eq!(expired.len(), 2, "premise: the scan offers both: {expired:?}");
+    // Each drop is recorded under the collection's id and under its vector shadow's (ADR-231).
+    assert_eq!(expired.len(), 4, "premise: the scan offers both drops' records: {expired:?}");
 
     // A drop of one of them lands between the scan and the removal.
     let newer = after(kept_stamp);
     engine.record_collection_drop(kept, newer).unwrap();
 
-    assert_eq!(engine.remove_dropped_collections(&expired, cutoff).unwrap(), 1);
+    assert_eq!(engine.remove_dropped_collections(&expired, cutoff).unwrap(), 3, "all but one");
     assert_eq!(engine.collection_dropped_at(kept).unwrap(), Some(newer), "the newer drop stands");
     assert_eq!(engine.collection_dropped_at(plain).unwrap(), None, "the unchanged one is gone");
 }

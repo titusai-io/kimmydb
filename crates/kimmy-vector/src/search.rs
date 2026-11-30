@@ -12,7 +12,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use kimmy_core::{DocId, Metric, VectorRecord, similarity};
+use kimmy_core::{DocId, Hlc, Metric, VectorRecord, similarity};
 use kimmy_storage::{CollectionMeta, Engine};
 
 use crate::error::{Result, VectorError};
@@ -27,6 +27,9 @@ pub struct Hit {
     /// Which chunk matched, and its text — so a caller can show *why*.
     pub chunk: u32,
     pub text: String,
+    /// [`VectorRecord::source_oldest`] **of the record this hit's text was taken from**, so that what judges the hit
+    /// judges that text, and not whatever is stored under its key by the time it is asked (ADR-231).
+    pub source_oldest: Option<Hlc>,
 }
 
 /// Search options shared by both entry points.
@@ -113,6 +116,7 @@ pub fn vector_search_until(
             id: record.source,
             chunk: record.chunk,
             text: record.text,
+            source_oldest: record.source_oldest,
         });
         Ok(true)
     })?;
@@ -204,6 +208,7 @@ pub fn vector_search_among_until(
                 id: record.source,
                 chunk: record.chunk,
                 text: record.text,
+                source_oldest: record.source_oldest,
             });
             Ok(true)
         })?;
@@ -477,7 +482,13 @@ pub fn keyword_search(
         let matched = terms.iter().filter(|t| haystack.contains(t)).count();
         // Normalized by length so a long chunk does not win on size alone.
         let score = matched as f32 / haystack.len() as f32;
-        top.offer(Hit { score, id: record.source, chunk: record.chunk, text: record.text });
+        top.offer(Hit {
+            score,
+            id: record.source,
+            chunk: record.chunk,
+            text: record.text,
+            source_oldest: record.source_oldest,
+        });
         Ok(true)
     })?;
 
@@ -526,6 +537,7 @@ mod tests {
                 source: DocId::Int64(*source),
                 chunk: *chunk,
                 source_hlc: kimmy_core::Hlc::new(1, 0),
+                source_oldest: None,
                 vector: vector.to_vec(),
                 text: (*text).to_string(),
                 config: None,
@@ -675,6 +687,7 @@ mod tests {
             score,
             chunk: 0,
             text: String::new(),
+            source_oldest: None,
         };
         let vector = vec![hit(1, 0.9), hit(2, 0.8)];
         let keyword = vec![hit(3, 0.9), hit(2, 0.8)];
@@ -692,6 +705,7 @@ mod tests {
             score,
             chunk: 0,
             text: String::new(),
+            source_oldest: None,
         };
         let vector = vec![hit(1, 0.99)];
         let keyword = vec![hit(2, 0.0001)];
@@ -705,7 +719,13 @@ mod tests {
 
     #[test]
     fn fusion_truncates_to_the_limit() {
-        let hit = |id: i64| Hit { id: DocId::Int64(id), score: 1.0, chunk: 0, text: String::new() };
+        let hit = |id: i64| Hit {
+            id: DocId::Int64(id),
+            score: 1.0,
+            chunk: 0,
+            text: String::new(),
+            source_oldest: None,
+        };
         let ranking: Vec<Hit> = (1..=10).map(hit).collect();
         assert_eq!(reciprocal_rank_fusion(&[ranking], 3).len(), 3);
     }
@@ -755,7 +775,13 @@ mod tests {
                 let doc = (lcg(&mut state) % 7) as i64;
                 let chunk = (lcg(&mut state) % 40) as u32;
                 let score = (lcg(&mut state) % 5) as f32 / 4.0;
-                Hit { id: DocId::Int64(doc), score, chunk, text: format!("{doc}/{chunk}") }
+                Hit {
+                    id: DocId::Int64(doc),
+                    score,
+                    chunk,
+                    text: format!("{doc}/{chunk}"),
+                    source_oldest: None,
+                }
             })
             // One chunk of one document can only be offered once.
             .fold(Vec::<Hit>::new(), |mut acc, hit| {
@@ -818,6 +844,7 @@ mod tests {
             score,
             chunk,
             text: String::new(),
+            source_oldest: None,
         };
         top.offer(hit(1, 0, 0.5));
         top.offer(hit(2, 0, 0.4));
@@ -834,6 +861,7 @@ mod tests {
             score: 1.0,
             chunk,
             text: String::new(),
+            source_oldest: None,
         };
         let options = SearchOptions { k: 3, per_document: 2, ..Default::default() };
         let forwards = rank_hits(vec![hit(1, 0), hit(1, 1), hit(2, 0), hit(3, 0)], &options);
@@ -1014,7 +1042,13 @@ mod tests {
         //
         //   equal:   doc 1 = 1/61 + 1/80 = 0.02889   doc 2 = 1/70 + 1/63 = 0.03016
         //   0.7/0.3: doc 1 = 0.7/61 + 0.3/80 = 0.01523   doc 2 = 0.7/70 + 0.3/63 = 0.01476
-        let hit = |id: i64| Hit { id: DocId::Int64(id), score: 0.0, chunk: 0, text: String::new() };
+        let hit = |id: i64| Hit {
+            id: DocId::Int64(id),
+            score: 0.0,
+            chunk: 0,
+            text: String::new(),
+            source_oldest: None,
+        };
         let filler = |from: i64, n: i64| -> Vec<Hit> { (from..from + n).map(hit).collect() };
 
         let mut dense = vec![hit(1)];
@@ -1044,7 +1078,13 @@ mod tests {
 
     #[test]
     fn a_zero_weight_switches_a_half_off_rather_than_admitting_it_at_zero() {
-        let hit = |id: i64| Hit { id: DocId::Int64(id), score: 0.0, chunk: 0, text: String::new() };
+        let hit = |id: i64| Hit {
+            id: DocId::Int64(id),
+            score: 0.0,
+            chunk: 0,
+            text: String::new(),
+            source_oldest: None,
+        };
         let dense = vec![hit(1), hit(2)];
         let lexical = vec![hit(3), hit(2)];
 
@@ -1058,8 +1098,20 @@ mod tests {
         // total_cmp keeps the sort well-defined; partial_cmp would make the
         // comparator inconsistent and the order undefined.
         let hits = vec![
-            Hit { id: DocId::Int64(1), score: f32::NAN, chunk: 0, text: String::new() },
-            Hit { id: DocId::Int64(2), score: 0.5, chunk: 0, text: String::new() },
+            Hit {
+                id: DocId::Int64(1),
+                score: f32::NAN,
+                chunk: 0,
+                text: String::new(),
+                source_oldest: None,
+            },
+            Hit {
+                id: DocId::Int64(2),
+                score: 0.5,
+                chunk: 0,
+                text: String::new(),
+                source_oldest: None,
+            },
         ];
         let out = rank_hits(hits, &SearchOptions::default());
         assert_eq!(out.len(), 2, "a NaN must not drop results or panic");
@@ -1077,8 +1129,13 @@ mod tests {
             DocId::Binary { subtype: 4, bytes: vec![1; 16] },
             DocId::Binary { subtype: 0, bytes: vec![1; 16] },
         );
-        let hit =
-            |id: &DocId, score: f32| Hit { id: id.clone(), score, chunk: 0, text: String::new() };
+        let hit = |id: &DocId, score: f32| Hit {
+            id: id.clone(),
+            score,
+            chunk: 0,
+            text: String::new(),
+            source_oldest: None,
+        };
         let options = SearchOptions { k: 2, per_document: 1, ..Default::default() };
         let ranked = rank_hits(vec![hit(&x, 0.9), hit(&y, 0.8)], &options);
         assert_eq!(ranked.iter().map(|h| h.id.clone()).collect::<Vec<_>>(), [x.clone(), y.clone()]);

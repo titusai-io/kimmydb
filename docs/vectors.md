@@ -377,6 +377,14 @@ itself. A query vector is held to the same test,
 and a provider's answer holding one is refused as unusable
 ([ADR-241](decisions.md)).
 
+`stored` in the answer is what was stored. It is `0`, with status `200`, where
+the document still holds data that a drop of the collection removed and this
+member has not yet swept; a document that is gone answers `404`. A client's
+vectors that were made from removed data are removed
+([What a drop removes from the vectors](#what-a-drop-removes-from-the-vectors)).
+**The server cannot make a `byo` vector again: such a document has no vector
+until you write one.** `GET` answers no chunks for a deleted document.
+
 ---
 
 ## Staleness, and why re-embedding is idempotent
@@ -389,6 +397,7 @@ struct VectorRecord {
     source: DocId,       // the source document
     chunk: u32,          // which chunk
     source_hlc: Hlc,     // the version this was embedded from
+    source_oldest: Option<Hlc>, // the oldest data the text was made from
     vector: Vec<f32>,
     text: String,
     config: Option<u64>, // the configuration this was embedded under (0.43.0)
@@ -428,6 +437,14 @@ That one field does the work of a queue:
   configuration and has not yet processed the change. Nowhere else: not on the
   stream, not in a deferred re-check, and not in an ownership rescan on a
   member with nothing recorded.
+
+**What is embedded is the document this member stores.** A change in the
+stream only wakes the worker and names the document: the worker reads it once
+and embeds that, not the copy the change carried, which under merge policy
+`field` can differ from what the member holds
+([ADR-077](decisions.md), addendum). A delete removes a document's vectors where
+nothing live stands under the `_id`; where the document was inserted again, it
+removes only the vectors older than the delete.
 
 The worker records its oplog position **after** doing the work, never before.
 Crashing mid-embed replays the entry; crashing after writing vectors but before
@@ -472,6 +489,42 @@ current configuration, only behind the document, always stay. A `WARN` names
 the document and the chunks removed. The refused document then has no vectors,
 so every later scan sends it again, as it does any document that has never
 been embedded.
+
+---
+
+## What a drop removes from the vectors
+
+A member that has not yet heard of a collection's drop can go on writing vectors
+of the old documents. So each chunk records the oldest data its text was made
+from (`source_oldest`), and a member takes no chunk made from data its drop of
+the collection removed, whenever the chunk was written and however it arrives: a
+client's write, replication, a snapshot or a restore. A sweep after a late drop
+removes such chunks too, and a new vector collection starts from its
+collection's drop ([ADR-231](decisions.md), addendum).
+
+- **Vectors the server makes** are made again from what is stored.
+- **Vectors a client supplies (`byo`) are not.** The document has none until the
+  client writes them again. Each such document is logged at `INFO` with its
+  database, collection and `_id`, and counted
+  (`kimmy_vector_client_vectors_removed_total`).
+- **A member that makes a collection over vectors it already held,** or raises
+  the floor that collection is made with over them, checks them before they can
+  be read. Until it has, a search leaves out what the check will
+  remove, so it can answer fewer than `k` hits, reading a document's vectors
+  leaves them out too, and reading or writing `<collection>.__vectors` by name (a
+  `find`, a `$lookup`, a change stream's open, a webhook's registration, a
+  write) is refused with `503 vectors_settling`; retry.
+- **The same refusal answers where the vector collection stands and its
+  collection does not.** Nothing bounds how long that lasts. A schema change
+  addressed to the name is not refused, so where the collection never arrives,
+  drop the vector collection by its name.
+- **A drop that reaches a member late, on a collection that stands, refuses
+  nothing.** The member's sweep removes a document's old vectors in the commit
+  that removes or thins the document. Until the sweep, or its pass over the
+  vector collection, reaches a vector, a read by name, a search or a vectors read
+  can still answer it.
+- **What still holds the text** until retention removes it: the operation log, so
+  a change stream on the vector collection can replay it, and backups.
 
 ---
 
@@ -886,7 +939,9 @@ same estimate ([ADR-103](decisions.md)).
 
 ### What a page over the shadow collection costs
 
-The shadow is an ordinary collection, so an ordinary `find` reads it — and its
+The shadow is an ordinary collection, so an ordinary `find` reads it (but see
+[What a drop removes from the vectors](#what-a-drop-removes-from-the-vectors)
+for when it is refused) — and its
 documents are the largest this server stores. A chunk's vector is a BSON array
 of doubles: `dim × 8` bytes stored, **32 KB per chunk at 4,096 dimensions**,
 12 KB at 1,536. Decoded it is a `Vec<Bson>` of `dim` elements, and a `Bson` is

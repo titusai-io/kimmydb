@@ -758,11 +758,12 @@ kept. They are `bad_request`, `payload_too_large`, `document_too_large`,
 `answer_too_large`, `id_too_large`, `validation_failed`, `unsupported_media_type`,
 `unauthorized`, `forbidden`, `not_found`, `conflict`, `duplicate_key`,
 `unique_violation`, `stage_collection`, `no_vectors`, `resume_token_expired`, `rate_limited`,
-`stale`, `collection_purging` and `swap_in_progress`. Count them with `kimmy_responses_total{class="4xx"}`,
-except `collection_purging`, a `503` the drop purger's own log lines already
-account for, and `swap_in_progress`, a `503` a member answers while it holds a swap's
+`stale`, `collection_purging`, `swap_in_progress` and `vectors_settling`. Count them with `kimmy_responses_total{class="4xx"}`,
+except three that are `503`s: `collection_purging`, which the drop purger's own log lines already
+account for; `vectors_settling`, which a member answers for a vector collection that cannot yet be read
+by its name; and `swap_in_progress`, which a member answers while it holds a swap's
 binding it cannot yet make visible (`kimmy_register_waiting_for_stage` and its
-sync logs say why); those two are also counted by code, in
+sync logs say why). `swap_in_progress` is also counted by code, in
 `kimmy_api_refused_total{code}`, which counts one refusal that is logged beside them; read the authorization decisions among them in
 [the audit log](#the-audit-log), and see [HTTP API](http-api.md#errors) for what
 each one means to the client.
@@ -1360,6 +1361,9 @@ the series; every series the endpoint exposes has a row.
 | `kimmy_embed_deferred_total` | Documents this member holds but does not own the embedding of, held for a later re-check rather than embedded on arrival — including a document written here, whose writer holds it until the owner embeds it |
 | `kimmy_embed_skipped_not_owned_total` | Documents this node dropped un-embedded because another node owns embedding for the collection ([Vectors](vectors.md#throughput-and-why-more-nodes-do-not-embed-one-collection-faster)). Each is a duplicate provider call not made: before ownership, every member embedded every document, and on a three-member cluster that was three calls for one |
 | `kimmy_embed_skipped_no_shadow_total` | Documents, rescans and backfills the embedding worker skipped because a collection is configured for vectors and its shadow collection, where its vectors are stored, is not on this node ([ADR-178](decisions.md)). **Should read 0.** A configuration can stand without its shadow when it was restored from a snapshot page that did not carry the shadow, or applied from an entry older than a drop of the shadow this node holds; the worker skips such a collection, warns once per scan, and goes on, where it used to stop for good. Configuring the collection again makes the shadow |
+| `kimmy_embed_removed_text_not_sent_total` | Embeddings the worker **did not ask the provider for** because the text was made from what a drop of the collection removed ([ADR-231](decisions.md)): a stored document can still show such text until this member's sweep reaches it, and the worker does not send it. Counted per embedding not asked for; the worker also logs one line a collection, the first time in its run. The document gets a vector once what is stored of it is clean. Short rises around a drop are expected. One that goes on names a sweep that has not finished: restart the member |
+| `kimmy_vector_source_refusals_total` | Vector chunks this member **refused**, from a client's write or from a peer, because they were made from what a drop of their collection removed ([ADR-231](decisions.md)). A refused write is not an error: the answer's `stored` says what was stored. Expected to rise only around a drop that a writer had not yet heard of |
+| `kimmy_vector_client_vectors_removed_total` | Documents whose **client-written** vectors this member **removed** because they were made from what a drop of the collection removed ([ADR-231](decisions.md)). **The document has no vector until its client writes one again**, since the server cannot make it; each is logged at `INFO` with the database, the collection and the `_id`. **Alert on any rise** if you supply vectors yourself, and write those documents' vectors again |
 | `kimmy_embed_failures_total` | Failed provider calls, counting each retry. A call whose endpoint lookup failed counts too, though no request was made: the egress check before the call could not resolve the host, timed out, or was refused for busy lookups. Climbing while `kimmy_embed_documents_total` stays flat is a provider outage |
 | `kimmy_embed_provider_errors_total{kind}` | Provider calls that failed before any response, by what failed: `connect` (DNS, the egress check's lookup of the endpoint's host included, TCP, TLS), `timeout`, `reset` (the far side closed an open connection), `other`. Where `kimmy_embed_failures_total` says a call failed, this says at which layer |
 | `kimmy_databases`, `kimmy_collections` | Counts, not names |

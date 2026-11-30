@@ -87,6 +87,7 @@ fn fixture(count: usize) -> (Engine, CollectionMeta, tempfile::TempDir) {
             source: source.clone(),
             chunk: 0,
             source_hlc: Hlc::new(1, 0),
+            source_oldest: None,
             vector: pseudo_random(i as u64 + 1, DIM),
             text: format!("document {i}"),
             config: None,

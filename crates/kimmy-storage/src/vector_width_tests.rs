@@ -111,6 +111,7 @@ fn the_stored_vectors_of_the_old_width_are_kept_as_for_an_off() {
             source: kimmy_core::DocId::Int64(1),
             chunk: 0,
             source_hlc: Hlc::new(1, 0),
+            source_oldest: None,
             vector: vec![0.5; 8],
             text: "eight".into(),
             config: None,

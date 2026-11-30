@@ -51,6 +51,7 @@ fn an_id_pinned_filter_waiting_in_the_pool_does_not_hold_an_async_worker() {
         source: DocId::Int64(0),
         chunk: 0,
         source_hlc: kimmy_core::Hlc::new(1, 0),
+        source_oldest: None,
         vector: vec![1.0, 0.0],
         text: "d0".into(),
         config: None,

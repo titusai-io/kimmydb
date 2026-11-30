@@ -77,7 +77,7 @@ const STOP_AWARE_WALKS: &[&str] = &[
     // Where a change stream starts, and what it replays.
     "watch::Engine::first_arrival_at_or_after",
     "watch::Engine::first_arrival_stamped_after",
-    "watch::Engine::read_arrival_batch",
+    "watch::Engine::read_arrival_batch_until",
     "watch::Seek::new",
     "watch::Seek::step",
     "watch::Walk::new",
@@ -273,8 +273,16 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "the refusal hints of one collection, inside the write that buries it: the same handful",
     ),
     (
+        "late_drop::Engine::walk_the_shadows_sources",
+        "at most one chunk of a thousand vector chunks of one shadow, inside the write that removes those made from what a drop removed; the stop is looked for before each chunk (ADR-231)",
+    ),
+    (
+        "vector_source::visit_run",
+        "one document's run of chunks in one shadow, removed ones included, ending at the first key outside the run; read through the writer's transaction that marks, counts or removes for that document, a sweep's commit doing so for at most a thousand documents, and ending early once their records and the records of the vectors it takes with them pass the sweep's byte bound (ADR-231, ADR-239)",
+    ),
+    (
         "late_drop::Engine::remove_stragglers",
-        "at most one chunk of a thousand rows of one collection, inside the write that removes them; the stop is looked for between two chunks (ADR-231)",
+        "at most one chunk of a thousand rows of one collection, ended early by the bytes of those rows and of the held vectors that go with them, inside the write that removes them; the stop is looked for between two chunks (ADR-231)",
     ),
     (
         "docs::WriteScope::for_each_doc_after",

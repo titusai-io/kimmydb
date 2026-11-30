@@ -68,6 +68,9 @@ struct Opened {
     /// The token that set `skip` was issued by ANOTHER member (`issued.by != this origin`), whose vector says nothing about what
     /// this member's own loss entries were rendered as: see `ChangeStream::accept`.
     foreign: bool,
+    /// The arrival position from which `skip` passes over no document entry on a stream of the whole cluster
+    /// (`ChangeStream::spares_documents_from`).
+    boundary: Option<u64>,
 }
 
 fn expired() -> StorageError {
@@ -170,9 +173,19 @@ impl Engine {
         let Resolved { opened, start, incarnation_floor, floor_in_force, passes_drops_below } =
             resolved?;
 
+        // Of the cluster scope alone, whose one reader in the product is the embedding worker, which reads the stored
+        // document an entry names. A stream of a collection renders the entry's own body, which for an entry passed
+        // over here can be an old one.
+        let spares_documents_from = match scope {
+            WatchScope::Cluster => opened.boundary,
+            _ => None,
+        };
+
         Ok(ChangeStream {
             rx,
             buried,
+            spares_documents_from,
+            batch_spares_documents: false,
             scope,
             next_replay_from: Some(start),
             resume_floor: start,
@@ -227,6 +240,7 @@ impl Engine {
                     delivered: VersionVector::new(),
                     skip: None,
                     foreign: false,
+                    boundary: None,
                 }
             }
             // No resume point: start live, skipping all history.
@@ -533,12 +547,16 @@ impl Engine {
                     delivered: issued.delivered.clone(),
                     skip: Some(issued.delivered.clone()),
                     foreign: false,
+                    boundary: Some(seq + 1),
                 }),
                 // This member held every entry its streams delivered, until
                 // retention collected it. Whatever came between is gone.
                 None => Err(expired()),
             },
             Some(issued) => {
+                // Read before anything else of this resume: what arrives from here on is not what the issuer's
+                // vector can be taken to have covered here.
+                let boundary = self.next_arrival_seq()?;
                 // An origin collected past what the client has: entries above
                 // the token's vector may be gone from here, and nothing can
                 // say whether the client was sent them.
@@ -568,6 +586,7 @@ impl Engine {
                     delivered: issued.delivered.clone(),
                     skip: Some(issued.delivered.clone()),
                     foreign: true,
+                    boundary: Some(boundary),
                 })
             }
             None => {
@@ -582,7 +601,13 @@ impl Engine {
                     None if self.stamp_collected(&stamp)? => return Err(expired()),
                     None => self.first_arrival_stamped_after(0, stamp, walked)?,
                 };
-                Ok(Opened { start, delivered: VersionVector::new(), skip: None, foreign: false })
+                Ok(Opened {
+                    start,
+                    delivered: VersionVector::new(),
+                    skip: None,
+                    foreign: false,
+                    boundary: None,
+                })
             }
         }
     }
@@ -600,7 +625,7 @@ impl Engine {
             arrival.last()?.map_or(0, |(seq, _)| seq.value() + 1)
         };
         let delivered = Engine::read_versions_in(&txn, tables::OPLOG_WITNESSED)?;
-        Ok(Opened { start, delivered, skip: None, foreign: false })
+        Ok(Opened { start, delivered, skip: None, foreign: false, boundary: None })
     }
 
     /// The first arrival position holding an entry above `delivered` for its
@@ -797,6 +822,16 @@ impl Engine {
         Ok(out)
     }
 
+    /// [`Self::read_arrival_batch_until`] with nowhere to stop short.
+    #[cfg(test)]
+    fn read_arrival_batch(
+        &self,
+        from: u64,
+        limit: usize,
+    ) -> Result<(Vec<OplogEntry>, Option<VersionVector>, Option<u64>)> {
+        self.read_arrival_batch_until(from, None, limit)
+    }
+
     /// [`Self::read_arrival_from`], and — when the read reached the end of the
     /// arrival index — this member's witnessed vector, from the same
     /// transaction.
@@ -810,9 +845,13 @@ impl Engine {
     /// the next read starts after. Positions are not contiguous: a rewind and
     /// retention both remove rows from the middle of the index, so the count of
     /// entries read says nothing about how far the read went.
-    fn read_arrival_batch(
+    ///
+    /// It reads no position at or past `until`, which is past `from`. A read that stops there has not reached the
+    /// tail, and answers the position before it as the last it passed.
+    fn read_arrival_batch_until(
         &self,
         from: u64,
+        until: Option<u64>,
         limit: usize,
     ) -> Result<(Vec<OplogEntry>, Option<VersionVector>, Option<u64>)> {
         let txn = self.db().begin_read()?;
@@ -825,6 +864,13 @@ impl Engine {
             let oplog = open_walk_table(&txn, tables::OPLOG, self.walk(WalkScope::Background))?;
             for row in arrival.range(from..)? {
                 let (seq, key) = row?;
+                if let Some(until) = until
+                    && seq.value() >= until
+                {
+                    last = until.checked_sub(1);
+                    reached_tail = false;
+                    break;
+                }
                 last = Some(seq.value());
                 let Some(raw) = oplog.get(key.value())? else {
                     warn!("arrival index points at a missing oplog entry");
@@ -1487,6 +1533,13 @@ pub struct ChangeStream {
     skip: Option<VersionVector>,
     /// `skip` came from another member's token (see [`Opened::foreign`]).
     foreign_resume: bool,
+    /// On a resumed stream of the whole cluster, the arrival position from which `skip` passes over no document entry,
+    /// of any merge policy (ADR-231): the stream's own start for a token this member issued, so none is passed over,
+    /// and for another member's the next position as it was at the resume. A member's vector can claim an entry its
+    /// log lacks, and the entry, brought later, takes a new place here that nothing else tells the stream's reader of.
+    spares_documents_from: Option<u64>,
+    /// Whether the batch being handed over was read from that position on.
+    batch_spares_documents: bool,
     /// For a collection stream resumed from another member's token, the drop
     /// its incarnation began after: entries of the collection stamped at or
     /// before it belong to the previous one, and so does a creation in the
@@ -1561,6 +1614,8 @@ impl ChangeStream {
             }
 
             let from = self.next_replay_from.unwrap_or(self.resume_floor);
+            // One batch is wholly below the boundary, or wholly from it on.
+            let until = self.spares_documents_from.filter(|boundary| from < *boundary);
 
             // Phase 2: has retention collected the range we were about to read?
             // Detecting it here is what turns a silent gap into an event the
@@ -1597,7 +1652,7 @@ impl ChangeStream {
                         hook();
                     }
                 }
-                engine.read_arrival_batch(from, REPLAY_BATCH)
+                engine.read_arrival_batch_until(from, until, REPLAY_BATCH)
             });
             match read {
                 Ok((batch, witnessed, last)) => {
@@ -1609,8 +1664,14 @@ impl ChangeStream {
                         self.next_replay_from = Some(last + 1);
                     }
                     if !batch.is_empty() {
+                        self.batch_spares_documents =
+                            self.spares_documents_from.is_some_and(|boundary| from >= boundary);
                         self.replay = batch.into_iter();
                         self.pending = witnessed;
+                        continue;
+                    }
+                    // Nothing left below the boundary and more past it: read on, with nothing to wait for.
+                    if witnessed.is_none() && until.is_some() && self.next_replay_from == until {
                         continue;
                     }
                     // Nothing past the stream's position: it has taken
@@ -1728,6 +1789,7 @@ impl ChangeStream {
         // issuer sends only ITS OWN loss entries, so it can cover this member's stamps without the client ever having been told
         // this member's records. A token this member issued itself (`issued.by == origin`) skips them as it skips any entry.
         if let Some(skip) = &self.skip
+            && !(self.batch_spares_documents && entry.kind.is_document())
             && !entry.kind.is_local_observation()
             && !(self.foreign_resume && entry.kind.is_loss_record())
             && entry.stamp.hlc <= skip.get(entry.stamp.origin())
@@ -1900,9 +1962,9 @@ mod tests {
             ("first_arrival_stamped_after", |(e, _, middle)| {
                 e.first_arrival_stamped_after(0, *middle, &mut Walked::default()).map(drop)
             }),
-            // covers: watch::Engine::read_arrival_batch
+            // covers: watch::Engine::read_arrival_batch_until
             ("read_arrival_batch to the tail", |(e, _, _)| e.read_arrival_batch(0, 100).map(drop)),
-            // covers: watch::Engine::read_arrival_batch
+            // covers: watch::Engine::read_arrival_batch_until
             ("read_arrival_batch short of it", |(e, _, _)| e.read_arrival_batch(0, 5).map(drop)),
         ];
         for (name, walk) in walks {

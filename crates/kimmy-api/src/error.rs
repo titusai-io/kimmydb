@@ -36,6 +36,10 @@ pub const COLLECTION_PURGING_RETRY_AFTER_SECS: u64 = 5;
 /// register event visible, which a join or the next sync round does.
 pub const SWAP_IN_PROGRESS_RETRY_AFTER_SECS: u64 = 2;
 
+/// `Retry-After` on a `503 vectors_settling` (ADR-231): a hint. The refusal lasts while the member has not checked the
+/// vectors it held before it made their collection, or while that collection has not arrived, which nothing bounds.
+pub const VECTORS_SETTLING_RETRY_AFTER_SECS: u64 = 2;
+
 /// The `Retry-After` an aggregation refused by the node's memory pool carries, in seconds.
 pub const AGGREGATE_POOL_RETRY_AFTER_SECS: u64 = 1;
 
@@ -99,6 +103,10 @@ pub enum ErrorCode {
     /// A write to a name this member knows has been superseded by a register event it cannot yet make visible (ADR-272, decision 7;
     /// D10): `503`, nothing written, retry. The refusal ends when the member makes the newer event visible.
     SwapInProgress,
+    /// A vector collection was addressed by its name while this member has not yet checked what it held in it before it
+    /// made the collection, or while that collection does not stand here (ADR-231): `503`, nothing read or written, retry.
+    /// A late drop's sweep on a collection that stands does not set it off.
+    VectorsSettling,
     /// A schema change was addressed to a hidden staging copy of a replacing `$out` (ADR-272, decision 15): `400`, refused on the
     /// name mark before any lookup. Nothing was written, and no retry changes the answer.
     StageCollection,
@@ -224,7 +232,7 @@ impl fmt::Display for LogLevel {
 
 impl ErrorCode {
     /// Every variant, for the tests that hold the specification to this set.
-    pub const ALL: [ErrorCode; 34] = [
+    pub const ALL: [ErrorCode; 35] = [
         Self::BadRequest,
         Self::PayloadTooLarge,
         Self::DocumentTooLarge,
@@ -250,6 +258,7 @@ impl ErrorCode {
         Self::Timeout,
         Self::CollectionPurging,
         Self::SwapInProgress,
+        Self::VectorsSettling,
         Self::ClockAhead,
         Self::StageCollection,
         Self::OutcomeUnknown,
@@ -289,6 +298,7 @@ impl ErrorCode {
             Self::Timeout => "timeout",
             Self::CollectionPurging => "collection_purging",
             Self::SwapInProgress => "swap_in_progress",
+            Self::VectorsSettling => "vectors_settling",
             Self::ClockAhead => "clock_ahead",
             Self::StageCollection => "stage_collection",
             Self::OutcomeUnknown => "outcome_unknown",
@@ -359,6 +369,9 @@ impl ErrorCode {
             // The member that refuses is the one that has not yet made the newer event visible, and it does so by itself when the
             // event arrives in position; another member may already have, and a retry here finds it too. Wait.
             Self::SwapInProgress => Retry::Wait,
+            // The check ends by itself on this member, and a vector collection that arrived ahead of its own is usually
+            // followed by it in a sync round. Wait; where its collection never arrives, dropping it is the way out.
+            Self::VectorsSettling => Retry::Wait,
             // This member's own clock, or a peer's view of it, is what is wrong, and another member's is not: the
             // change is worth sending there.
             Self::ClockAhead => Retry::Elsewhere,
@@ -444,7 +457,9 @@ impl ErrorCode {
             // drop purger's own log lines are the operator's record.
             | Self::CollectionPurging
             // Expected while a member holds a swap's binding it cannot yet make visible; the refusal explains itself.
-            | Self::SwapInProgress => None,
+            | Self::SwapInProgress
+            // Expected, and explained by the response itself.
+            | Self::VectorsSettling => None,
 
             // Reserved and unbuilt, by default. The reference says this will
             // be refused, the caller asked for it anyway, and there is no
@@ -665,6 +680,23 @@ impl ApiError {
         Self {
             retry_after_secs: Some(SWAP_IN_PROGRESS_RETRY_AFTER_SECS),
             ..Self::new(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::SwapInProgress, message)
+        }
+    }
+
+    /// A vector collection addressed by name while this member has not yet checked what it held in it before it made the
+    /// collection, or while that collection does not stand here (ADR-231). Nothing was read or written.
+    pub fn vectors_settling(db: &str, name: &str) -> Self {
+        Self {
+            retry_after_secs: Some(VECTORS_SETTLING_RETRY_AFTER_SECS),
+            ..Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::VectorsSettling,
+                format!(
+                    "{db}.{name} is a vector collection that cannot be read by name here yet: its collection does \
+                     not stand here, or the vectors held before the collection was made are still being checked. \
+                     Nothing was read or written; retry. If its collection never arrives, drop it by this name"
+                ),
+            )
         }
     }
 
@@ -1486,7 +1518,7 @@ mod tests {
         // Each level is a claim about what an alert on it would mean, and
         // ADR-136 argues them one at a time; this is that argument's fixture.
         use ErrorCode::*;
-        let expected: [(ErrorCode, Option<LogLevel>); 34] = [
+        let expected: [(ErrorCode, Option<LogLevel>); 35] = [
             // The caller's, every one, and answered in full by the response.
             (BadRequest, None),
             (PayloadTooLarge, None),
@@ -1507,6 +1539,7 @@ mod tests {
             (Stale, None),
             (CollectionPurging, None),
             (SwapInProgress, None),
+            (VectorsSettling, None),
             (StageCollection, None),
             (ClockAhead, Some(LogLevel::Warn)),
             // Refused on purpose, with no operator action to take. The

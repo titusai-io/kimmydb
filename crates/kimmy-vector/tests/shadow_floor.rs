@@ -79,6 +79,7 @@ fn chunk(id: i64, source_hlc: Hlc, vector: [f32; 4], text: &str) -> VectorRecord
         source: DocId::Int64(id),
         chunk: 0,
         source_hlc,
+        source_oldest: Some(source_hlc),
         vector: vector.to_vec(),
         text: text.into(),
         config: None,
@@ -564,8 +565,12 @@ fn the_dropped_lifes_shadow_does_not_outlive_the_drop_on_a_life_made_again() {
             < world.late[0].stamp.hlc,
         "premise: B does not cover the late row"
     );
-    world.b.apply_batch(&world.late).unwrap();
-    let late_taken = old_rows(&world.b).contains(&3);
+    // The row's own outcome: once the old shadow is gone, there is nowhere to look for a row that was taken.
+    let outcome = world.b.apply_batch(&world.late).unwrap();
+    let late_row = (outcome.unknown_collection, outcome.superseded);
+    // The old life's vector collection, left with nothing and its parent with no vectors, is buried with the drop, and
+    // vectors are not turned on over a collection still being removed: the purge runs first, as a node's does.
+    world.b.finish_purges_now().unwrap();
     let after = with_vectors_on(&world.b);
 
     // The control: a member that never took the old life, made the same way.
@@ -575,9 +580,9 @@ fn the_dropped_lifes_shadow_does_not_outlive_the_drop_on_a_life_made_again() {
     let control = with_vectors_on(&m);
 
     assert_eq!(
-        (after_the_drop, late_taken, after),
-        (Vec::new(), false, control),
-        "CLAIM: no old row is held after the drop, a late one is refused, and the search serves what a member without \
+        (after_the_drop, late_row, after),
+        (Vec::new(), (0, 1), control),
+        "CLAIM: no old row is held after the drop, a late one is superseded, and the search serves what a member without \
          the old life serves"
     );
 }

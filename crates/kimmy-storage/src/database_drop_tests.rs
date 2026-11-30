@@ -512,6 +512,7 @@ fn a_never_held_vector_configured_collections_shadow_inserts_are_superseded_afte
             source: source.clone(),
             chunk: 0,
             source_hlc: Hlc::new(1, 0),
+            source_oldest: None,
             vector: vec![1.0, 0.0, 0.0, 0.0],
             text: "t".into(),
             config: None,
@@ -1535,7 +1536,9 @@ fn a_database_drop_that_lands_while_a_definition_is_restored_still_refuses_it() 
 }
 
 /// A refused collection with vectors leaves its shadow's tombstone too: the
-/// chunks that follow are judged by the shadow's id.
+/// chunks that follow are judged by the shadow's id. One stamped below the drop
+/// is history. One stamped above it, by a member that has not heard the drop, is
+/// left: the vector collection it names may yet arrive (ADR-231).
 #[test]
 fn a_database_drop_covers_a_never_held_vector_configured_collection_and_its_chunks() {
     let (a, _da) = engine();
@@ -1555,6 +1558,7 @@ fn a_database_drop_covers_a_never_held_vector_configured_collection_and_its_chun
                 source: source.clone(),
                 chunk: 0,
                 source_hlc: Hlc::new(1, 0),
+                source_oldest: None,
                 vector: vec![1.0, 0.0, 0.0, 0.0],
                 text: "t".into(),
                 config: None,
@@ -1591,6 +1595,25 @@ fn a_database_drop_covers_a_never_held_vector_configured_collection_and_its_chun
         .into_iter()
         .filter(|e| e.collection == shadow_id && e.kind != OpKind::CreateCollection)
         .collect();
+    let dropped = c.database_dropped_at("shop").unwrap().expect("premise: c records the drop");
+    let above = more.iter().filter(|e| e.stamp > dropped).count();
+    assert_eq!((above, more.last().is_some_and(|e| e.stamp > dropped)), (1, true), "premise");
+    let outcome = c.apply_batch(&more).unwrap();
+    assert_eq!(outcome.unknown_collection, 1, "{:?}", outcome.unknown);
+    assert_eq!(outcome.unknown.map(|unknown| unknown.id), Some(shadow_id));
+    assert!(!holds(&c, "shop", "late"));
+
+    // And the stop ends. `b` hears the drop, which takes its vector collection;
+    // asked for that collection alone it then holds none, and its page answers
+    // for everything it has covered, the second chunk with the rest.
+    pull(&b, &a);
+    let late_vectors = kimmy_core::vector_meta::shadow_name("late");
+    assert!(!holds(&b, "shop", &late_vectors), "premise: b holds no vector collection");
+    let mut progress = SnapshotProgress::of_collection(shadow_id);
+    while !progress.is_complete() {
+        let page = b.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+        c.apply_snapshot_page(b.node_id(), &mut progress, &page).unwrap();
+    }
     let outcome = c.apply_batch(&more).unwrap();
     assert_eq!(outcome.unknown_collection, 0, "{:?}", outcome.unknown);
     assert!(!holds(&c, "shop", "late"));
@@ -2046,6 +2069,7 @@ fn a_held_collection_without_its_shadow_still_leaves_the_shadows_tombstone() {
             source: source.clone(),
             chunk: 0,
             source_hlc: Hlc::new(1, 0),
+            source_oldest: None,
             vector: vec![1.0, 0.0, 0.0, 0.0],
             text: "t".into(),
             config: None,

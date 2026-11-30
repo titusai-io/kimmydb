@@ -248,6 +248,17 @@ pub struct VectorRecord {
     /// `u64` above `i64::MAX` and half of all fingerprints are.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "fingerprint_bits")]
     pub config: Option<u64>,
+    /// The oldest stamp among the cells of the document state this was made from that the vector read (ADR-231): the
+    /// registers and counter slots under an embedded field's path for a vector the server makes, every one of them for
+    /// a client's, `_id` apart and no delete; under merge policy `document`, the version's stamp. A vector is history
+    /// where this is at or below its parent collection's bound: it was made from text a drop removed, whatever its own
+    /// stamp says.
+    ///
+    /// `None` is "no cell counted", which is never at or below a bound. **It is a stored value of its own:** a record
+    /// that lacks the field does not decode, and is never read as `None` (hence the deserializer, which makes serde ask
+    /// for the key).
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub source_oldest: Option<Hlc>,
 }
 
 /// How a record that carries no configuration fingerprint is judged; see
@@ -409,6 +420,7 @@ mod tests {
             source: DocId::Int64(7),
             chunk,
             source_hlc: Hlc::new(hlc_ms, 0),
+            source_oldest: None,
             vector: vec![1.0, 0.0],
             text: "hello".into(),
             config: None,

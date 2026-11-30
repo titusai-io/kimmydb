@@ -2412,6 +2412,22 @@ impl Engine {
                     crate::remake::GoneLoss::Old => {}
                 }
             }
+            // **For a vector chunk a record under the id is a bound, not a
+            // verdict (ADR-231).** At or below it the chunk is history, which
+            // [`Self::is_history`] has answered. Above it, it can be of a later
+            // life of the name whose shadow has not arrived yet, so it is left:
+            // the batch stops before it, it is not witnessed, and the pull of
+            // the shadow is planned, as for a collection with no record. Taken
+            // as history, a member that came back from a backup passed its own
+            // replayed vector rows, counted itself caught up, and ended without
+            // them. The stop ends when the shadow arrives, or when a page from
+            // a member that holds no life of it leaves it absent here and
+            // names the entry: then it is history, with a record or with none.
+            let chunk = crate::vector_source::is_a_chunk_entry(entry);
+            if chunk && self.answered_by_a_page(entry) {
+                outcome.superseded += 1;
+                return Ok(Judged::History { staging: false });
+            }
             // Gone here, and a tombstone says so: history, whichever way the
             // stamps fall (ADR-148). [`Self::is_history`] turns away a write
             // from *before* a drop even when the collection was recreated;
@@ -2420,7 +2436,7 @@ impl Engine {
             // before hearing the drop. Waiting for that collection would be
             // waiting for something that is never coming, which is ADR-123's
             // case and must not stop the batch.
-            if self.memo_dropped_at(memo, entry.collection)?.is_some() {
+            if !chunk && self.memo_dropped_at(memo, entry.collection)?.is_some() {
                 outcome.superseded += 1;
                 let staging = self.may_be_a_staging_write(memo, entry, position)?;
                 return Ok(Judged::History { staging });
@@ -2438,11 +2454,48 @@ impl Engine {
             }
             return Ok(Judged::Decided(Step::Unknown(None)));
         };
+        // A vector chunk made from what its parent's bound has ended is
+        // history, whatever its own stamp says (ADR-231, `vector_source`).
+        if let Some(body) = &entry.body
+            && self.refuses_chunk_of_history(&collection, body)?
+        {
+            outcome.superseded += 1;
+            return Ok(Judged::History { staging: false });
+        }
         Ok(Judged::Apply(collection))
     }
 }
 
 impl Engine {
+    /// After a replicated creation or vector configuration: where it names a vector shadow that does not stand, and its
+    /// stamp is covered by what ended the parent's life, the record that says so ([`Engine::record_a_shadow_refused_as_history`],
+    /// which asks both and writes nothing otherwise). A body that does not read names nothing.
+    fn record_a_refused_shadow_of(&self, entry: &OplogEntry) -> Result<()> {
+        let Some(body) = &entry.body else {
+            return Ok(());
+        };
+        let named = match entry.kind {
+            OpKind::CreateCollection => {
+                bson::deserialize_from_slice::<kimmy_core::CollectionCreate>(body)
+                    .ok()
+                    .filter(|target| kimmy_core::vector_meta::is_shadow(&target.name))
+                    .map(|target| (target.db, target.name))
+            }
+            OpKind::ConfigureVectors => {
+                bson::deserialize_from_slice::<kimmy_core::VectorSet>(body).ok().map(|target| {
+                    (target.db, kimmy_core::vector_meta::shadow_name(&target.collection))
+                })
+            }
+            _ => None,
+        };
+        match named {
+            Some((db, shadow)) => {
+                self.record_a_shadow_refused_as_history(&db, &shadow, entry.stamp.hlc)
+            }
+            None => Ok(()),
+        }
+    }
+
     /// The drop a definition change for a collection this node does not hold is
     /// judged against (`defines_a_later_life`): the later of the collection's own
     /// tombstone and its database's, since no life of the name can begin at or
@@ -2564,7 +2617,9 @@ impl Engine {
                     return Ok(Step::PurgePending(name));
                 }
             }
-            match self.apply_ddl(entry, position)? {
+            let applied = self.apply_ddl(entry, position)?;
+            self.record_a_refused_shadow_of(entry)?;
+            match applied {
                 DdlOutcome::Applied => outcome.ddl += 1,
                 DdlOutcome::Held => outcome.ddl_held += 1,
                 DdlOutcome::AppliedThenFailed(e) => {
@@ -3238,7 +3293,14 @@ impl Engine {
                             // The tombstone is still worth remembering (it never
                             // moves backwards), so a straggling pre-drop write
                             // is superseded here as it would be anywhere else.
-                            self.record_collection_drop(entry.collection, entry.stamp)?;
+                            self.record_ids_at(
+                                &crate::vector_source::ids_a_drop_is_recorded_under(
+                                    &target.db,
+                                    &target.name,
+                                    entry.collection,
+                                ),
+                                entry.stamp,
+                            )?;
                             // And what the life standing here took in of the one
                             // that drop ended, before the drop was known (ADR-231).
                             self.sweep_after_an_ignored_drop(&current, entry.stamp)?;
@@ -8403,6 +8465,7 @@ mod tests {
                 source: source.clone(),
                 chunk: 0,
                 source_hlc: Hlc::new(1, 0),
+                source_oldest: None,
                 vector: vec![1.0, 0.0, 0.0, 0.0],
                 text: "t".into(),
                 config: None,

@@ -192,6 +192,7 @@ fn the_vectors_of_a_document_whose_id_is_within_the_cap_can_be_stored() {
         source,
         chunk: 0,
         source_hlc: kimmy_core::Hlc::new(1, 0),
+        source_oldest: None,
         vector: vec![1.0, 0.0, 0.0],
         text: "t".into(),
         config: None,

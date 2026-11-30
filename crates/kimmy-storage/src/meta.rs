@@ -115,6 +115,14 @@ pub struct CollectionMeta {
     /// ([`Self::floor_in_force`]). It never travels: a page's state carries `incarnation_floor`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sweep_owed: Option<kimmy_core::Stamp>,
+    /// On a vector shadow's row: a walk of its rows is owed, up to this stamp (ADR-231). A collection made with a
+    /// floor over a shadow this member already holds writes it in the commit that makes the collection: the bound now
+    /// stands over chunks no sweep of that collection will pass. The walk removes every chunk made from what the stamp
+    /// ends, in commits of its own, and its last clears this; a start resumes a row that holds it, and a later stamp
+    /// replaces an earlier one only upwards. While it stands, a search leaves out each chunk the walk would remove and
+    /// a client's read of the shadow by name is refused. It never travels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_walk_owed: Option<kimmy_core::Stamp>,
     /// Set when a replicated drop met writes stamped after it and the life was
     /// **re-dated** instead of buried: `created` was moved to just after the
     /// drop (ADR-231, extended). Holds that `created` and, once the sweep is
@@ -210,6 +218,7 @@ impl CollectionMeta {
             incarnation_floor,
             definition_floor: None,
             sweep_owed: None,
+            source_walk_owed: None,
             redated: None,
         }
     }

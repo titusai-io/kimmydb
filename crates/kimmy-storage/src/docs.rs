@@ -127,6 +127,25 @@ pub struct WriteScope<'a> {
 }
 
 impl WriteScope<'_> {
+    /// Whether a chunk set whose oldest source cell is `oldest` was made from what the bound of `shadow`'s parent has
+    /// ended, as this scope's transaction has it (`vector_source`).
+    pub(crate) fn chunks_made_from_history(
+        &self,
+        shadow: &CollectionMeta,
+        oldest: Option<kimmy_core::Hlc>,
+    ) -> Result<bool> {
+        let Some(base) = kimmy_core::vector_meta::base_name(&shadow.name) else {
+            return Ok(false);
+        };
+        if oldest.is_none() {
+            return Ok(false);
+        }
+        let collections = self.txn.open_table(tables::COLLECTIONS)?;
+        let dropped = self.txn.open_table(tables::COLLECTIONS_DROPPED)?;
+        let bound = crate::vector_source::bound_in(&collections, &dropped, &shadow.db, base)?;
+        Ok(crate::vector_source::source_is_history(oldest, bound))
+    }
+
     /// [`Engine::replace`], into this scope's transaction.
     pub fn replace(
         &mut self,
@@ -2369,11 +2388,23 @@ impl Engine {
         let next: Option<Document> =
             if joined.alive { Some(bson::deserialize_from_slice(&joined.body)?) } else { None };
         if previous == next {
+            // Whether the entry takes a new place in this member's log here, asked before it can be appended.
+            let new_arrival = position != Position::Hold
+                && crate::engine::entry_is_owed_to_the_oplog(txn, &entry.stamp)?;
             // The merged state moved and the document did not: the row is written (above), so the outcome
             // says so, and a page that commits only on a write commits it.
             let kept = self.field_entry_kept(txn, entry, position, true)?;
             if let Some((named, fresh)) = to_mint {
                 self.append_own_loss_entries(txn, coll, &named, fresh)?;
+            }
+            // The row can carry a newer stamp over the same document, so its vector is of an earlier version. Where
+            // nothing new in the log names the document, nothing wakes the embedding worker for it (a loss entry
+            // describes no change to embed), and the store says so.
+            if !new_arrival
+                && next.is_some()
+                && let Some(id) = &kept_id
+            {
+                self.mark_if_left_without_a_vector_in_txn(txn, coll, id)?;
             }
             return Ok(kept);
         }
@@ -2383,6 +2414,12 @@ impl Engine {
         let (violations, newly_multikey, filings) =
             index::maintain_remote(self, txn, coll, previous.as_ref(), next.as_ref(), &key)?;
         index::mark_multikey(txn, &coll.db, &coll.name, &newly_multikey)?;
+        // An entry the log already holds keeps its place, which a reader may have passed.
+        let new_arrival = position != Position::Hold
+            && txn
+                .open_table(tables::OPLOG)?
+                .get(codec::oplog_key(&entry.stamp).as_slice())?
+                .is_none();
         // A snapshot document is state, not history: no entry, no held mark.
         let released = if position == Position::Hold {
             false
@@ -2394,6 +2431,10 @@ impl Engine {
             self.append_own_loss_entries(txn, coll, &named, fresh)?;
         }
         let unkeyed = self.append_unkeyed(txn, unkeyed_details(coll.id, &id, &filings))?;
+        // As above: a document this write moved, with nothing new in the log to wake the embedding worker for it.
+        if !new_arrival && next.is_some() {
+            self.mark_if_left_without_a_vector_in_txn(txn, coll, &id)?;
+        }
         Ok(RemoteApplied::Applied { id, violations, unkeyed, released })
     }
 

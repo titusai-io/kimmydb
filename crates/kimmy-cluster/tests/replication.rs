@@ -7036,6 +7036,7 @@ async fn a_member_whose_snapshot_changes_a_client_supplied_width_completes_it_in
                 source: kimmy_core::DocId::Int64(1),
                 chunk: 0,
                 source_hlc: kimmy_core::Hlc::new(1, 0),
+                source_oldest: None,
                 vector: vec![0.5; 8],
                 text: "eight".into(),
                 config: None,

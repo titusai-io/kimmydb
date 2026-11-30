@@ -3810,6 +3810,34 @@ is latency: a write made on a non-owner gets its vectors after one round of
 replication rather than immediately, which is the same trade this record
 already made for backfill.
 
+**Addendum, 2026-11-30: the entry is a wake-up, and the stored document is what is embedded.**
+
+**Withdrawn, by name: "writes and replicated ones alike, from the entry's image".** A replicated entry carries its
+writer's copy of the document. Under merge policy `field` this member stores the merge of that copy with its own, so
+the copy can lack a newer edit, or still carry text this member has removed. **For any entry that names a document of
+a collection whose vectors the server makes, a member reads the stored record once, before it asks whether the embedding
+is its own,** and takes the text, the version
+and what the text was made from ([ADR-231](#adr-231--a-drop-that-reaches-a-newer-life-sets-its-floor-at-the-drop-and-removes-what-that-life-took-in-of-the-one-before), addendum) from that one read. Neither the entry's body nor its
+stamp is used. An entry of a version already embedded finds the vectors current, so a delivery costs at most one more
+look. 0.61.0 embedded the entry's copy (measured). **This closes that route alone:** a document that changes with no
+new entry in a member's log depends on the store's mark.
+
+**A delete does not say its document is gone.** It removes every chunk where no live document stands, and otherwise
+the chunks made from a version older than the delete; the document is then judged as for any entry.
+
+**The worker does not send what a drop removed.** It asks whether the text was made from what the collection's bound
+has ended when it reads a document's text into a job, and **asks again where it sends it:** a job can wait between the
+two, in a batch being gathered, or held for as long as its provider fails, and a drop that arrives meanwhile bounds the
+text it holds. Such text is not sent; each time it is asked and refused is counted
+(`kimmy_embed_removed_text_not_sent_total`), and the collection is named once in a run.
+
+**The worker's resumed stream passes over no document change that arrives after the resume.** Its saved position says
+what the stream had delivered, and a member's record of that can name a change its log lacked; the change, brought
+later, takes a new place in the log, and the resumed stream is the only thing that tells the worker. For a position
+another member issued, the same holds from the next place in the log as it was at the resume. This is of the
+cluster-wide stream alone, whose one reader in the server is the worker; a collection's or a database's stream renders
+an entry's own body and is unchanged.
+
 ## ADR-078 — Role mappings reach the environment as one JSON document
 
 **Decision.** `auth.oidc.role_mappings` can be set through
@@ -12011,6 +12039,23 @@ this ADR adds a second way to reach it, since a stopped batch plans a
 snapshot. Fixing it belongs with the drop rules (ADR-034, ADR-123), not
 with the coverage rules, and wants its own record. And `exhausted` remains a claim a receiver
 cannot check, as ADR-127 left it.
+
+**Addendum, 2026-11-30: for a vector chunk, a drop record is a bound and not a verdict.** A change for a collection a
+member does not hold, with a drop record under its id, is history. A vector row is addressed to its shadow by id
+alone, and every drop now leaves a record under that id ([ADR-231](#adr-231--a-drop-that-reaches-a-newer-life-sets-its-floor-at-the-drop-and-removes-what-that-life-took-in-of-the-one-before), addendum), so a row **above** the record
+can be of a later life whose shadow has not arrived. At or below the record it is history at once. Above it, and with
+no record, the batch stops before it, as for an unknown collection: it is not witnessed, and the shadow is pulled. The
+stop ends when the shadow arrives, or when a snapshot page from a member that holds no life of it names the row's
+origin past it; then it is history. A delete has no body and is judged by its key alone, so a delete in an ordinary
+collection whose String `_id` reads as a chunk's waits the same way until its collection arrives.
+
+**The stop holds back everything behind the row from that sender, not that collection alone.** After any drop, a member
+that has not heard it and writes a vector stops, at that entry, each member that has heard it and takes entries from
+that member, until the sender hears the drop and its page is asked for, or the shadow arrives. That is short where the
+two can pull from each other, and lasts as long as they can pull in one direction alone.
+
+**What it fixes:** a member restored from a backup passed over its own replayed vector rows as history, counted itself
+caught up, and ended without them.
 
 ---
 
@@ -27914,6 +27959,77 @@ a recreation, and with the write reaching a member before or after the recreatio
 3. **The last chunk clears it, with the floor, where that floor covers its time,** compared by `Hlc`: a sweep removes by `Hlc`, so it covers a stamp of the same time from any node. The stamp a sweep builds from a page's floor and the drop's own stamp share that time, and compared whole, a mark raised from the first to the second while the first ran would never be cleared. A later time, recorded between two chunks by another apply, stays.
 4. **The vector shadow goes with its collection.** In every commit that records or raises a collection's mark, the shadow's row is marked where the shadow owes the sweep itself, and the collection's sweep sweeps a marked shadow before it returns. A start takes a marked row as owed beside the rows a held tombstone makes owe, at the greater of the two.
 5. **It is read as a floor.** What refuses by a floor, or asks whether a drop has been taken, reads the floor *in force*, the later of the floor and the mark's time: a write, a definition or a drop at or below it is of an ended life; field state is thinned and a join passes definitions on by it; a rewind to below it is refused; a clock opens above it. Both digests defer a marked collection (`incarnation`), and a repair writes no young row into one. **Whether a row owes a sweep is asked of its own floor alone,** or the mark would say the sweep it records is done. The mark is on no snapshot page and in no digest. The places that read a row's own floor directly are a list a test holds.
+
+**Addendum, 2026-11-30: a vector is judged by what it was made from, and a vector shadow by its collection's life.**
+
+**The fault.** A vector's stamp says when it was written, not what it was made from. A member that has not heard a
+collection's drop goes on writing vectors of the old documents after it, each stamped above the drop, and a `field`
+document that a floor thins keeps its stamp while text under it goes. A member that had dropped took such vectors into
+the shadow of the name's next life and served them. A new shadow took no floor from its collection, and a drop on a
+member that did not hold the shadow left nothing under the shadow's id.
+
+**The rules.** Below, a shadow's **parent** is the collection whose vectors it holds, and the parent's **bound** is the
+latest, by `Hlc`, of its floor in force, the drop record under its id and its database's.
+
+1. **A drop is recorded under the collection's id and under its shadow's derived id, whether or not the member holds
+   the shadow** (where a member cannot say the dropped collection's name, as for one it does not hold that a
+   whole-database page carries, or a page with no row naming it, it records the collection's id alone), because a shadow
+   can arrive ahead of its parent ([ADR-178](#adr-178--a-vector-shadow-is-created-at-the-stamp-of-the-change-that-needs-it-and-only-a-clients-configuration-logs-its-creation)). What is buried is still
+   only what is held. **The price: every dropped collection leaves two drop tombstones, with vectors or without.**
+   Retention collects twice as many, the divergence check's map of tombstones carries both, and a whole-database page
+   carries both.
+2. **A shadow is decided by its parent.** The parent is swept before its shadow where the drop being run is one that
+   ends the parent's earlier life: a record of the parent's or its database's, or a sweep its row owes, at or above that
+   time. **A drop of the shadow alone sweeps the shadow alone,** since it ends nothing of the parent's documents. A drop
+   addressed to a shadow and stamped at or below its parent's `created` does not bury it: it is re-dated, marked and
+   swept. A commit that marks the parent marks a shadow that owes the sweep, re-dating one made at or before it; a keep
+   does not move a shadow's `created` to or below what the shadow's own facts owe; and the parent keeps its marker
+   until a pass over its shadow has run.
+3. **A new shadow takes the later of its own floor and its parent's bound.** One that comes from elsewhere with a
+   `created` at or below that bound is history, and the member keeps a record under the shadow's id of **what made it
+   history,** never of the entry or page it refused.
+4. **Each chunk carries `source_oldest`:** the oldest stamp among the registers and counter slots of the document state
+   it was made from whose path is a prefix of, equal to or an extension of an embedded field's path, `_id` apart; every
+   register and slot for a client's own vector; the document's stamp under merge policy `document`. No delete counts,
+   since no stored state holds a dead life with a cell. Where in doubt it counts more, which costs one embedding.
+5. **A chunk is history where its `source_oldest` is at or below its parent's bound,** on every route: a client's
+   write (answered `stored: 0`), a replicated entry, a snapshot page of either kind, and a restore. A sweep removes by
+   it, **judged by the parent's bound and never by the drop the sweep runs**. **A parent's sweep removes a held chunk
+   made from what it removes or thins in the commit that does it,** at the stamp the sweep runs at; its pass over the
+   shadow, after its last commit, takes what was made from data another road had already thinned. This is beside the test of the chunk's
+   own stamp against the shadow's floor and record.
+6. **A shadow held when its parent is made owes a sweep to the bound and a walk over its chunks' sources.** The row
+   says so (`source_walk_owed`) from the parent's creation commit, and both run after it, on every route that makes the
+   collection, a remake from its options row among them. A start runs what a stop left.
+7. **While the walk is owed,** a search drops each hit made from what the walk will remove, judged on the record the
+   hit's text came from, and the read of one document's vectors does the same and answers nothing of a deleted
+   document. **A client's read of the shadow by its name is refused, `503 vectors_settling`, then and while the parent
+   does not stand;** both are read in one transaction, and the next page of a cursor is a new request.
+8. **A removal is followed up.** Where the server makes the vectors and the document is left with none of its version,
+   the collection is marked to be scanned; a client's vectors are counted and logged with the database, the collection
+   and the `_id`, and are not made again. The store also marks where it thins a document, or applies a `field` change
+   that gets no new place in its log, since nothing else wakes the embedding worker for it. Marks are numbered: the
+   running worker reads them again when the count moves and clears only the number it read.
+
+**The bet.** The embedding worker is brought back to a document by an entry that takes a new place in this member's
+log or by a mark the store writes ([ADR-077](#adr-077--embedding-work-is-owned-per-collection-by-rendezvous-hash), addendum). The store marks where it removes a chunk,
+where its sweep thins a document, and where a `field` apply gets no new place in the log. A path that changed a stored
+document and did neither would leave it without a current vector until another scan. **One such path is known and not
+covered: a snapshot page that replaces a document under merge policy `document` writes no entry and no mark.**
+
+**Limits.** **Rule 7 is of the walk of rule 6 alone. While the sweep of a late drop runs on a collection that
+stands, reads by name, searches and the vectors read can still answer a chunk made from what it ends, until the sweep,
+or its pass over the shadow, reaches it** (a document the sweep removes or thins loses such a chunk in the same commit).
+A vector collection can stand without its collection for any length of time and is refused by name meanwhile; a schema
+change by that name is not, and dropping it is the way out. The operation log and backups hold the removed text until
+retention, a backup taken in the meantime among them. A webhook subscription made on a shadow before a refusal applied, a request already running when the bound or
+the mark appears, and a change stream on a shadow, which reads the log, are not stopped. A search answer can be
+shorter than `k`. **Until a restart:** a sweep that fails where nothing brings its route again (a repair abandoned at
+its stall limit) leaves old text stored and shown by ordinary reads; the embedding worker does not send it, and counts
+that. By reading, not built: the drop path that finds the name buried and made again ahead of the writer records the
+drop and runs no sweep. And under merge policy `field`, a vector stamped above a delete can hold text the delete
+removes where a member held both lives alive before the delete reached it, which takes a re-insert or upsert made
+longer than the retention after a delete its writer never held.
 
 ## ADR-232 — The definition digest: a hash of what a collection's indexes and vector configuration say, compared at the cut two members share, finds the schema drift no count and no document digest can see
 

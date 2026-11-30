@@ -192,6 +192,12 @@ pub struct Engine {
     /// holds only as a snapshot's state (ADR-224), since start. Counted by the
     /// listener when it answers, not by the check, which push and replay also ask.
     state_held_refusals: std::sync::atomic::AtomicU64,
+    /// Vector chunks refused because they were made from what their parent
+    /// collection's bound had ended (ADR-231).
+    vector_source_refusals: std::sync::atomic::AtomicU64,
+    /// Documents whose client-written vectors were removed for having been made
+    /// from what a drop removed (ADR-231).
+    client_vectors_removed: std::sync::atomic::AtomicU64,
     /// A digest probe is being answered: one at a time (B3 design 2.6).
     pub(crate) digest_probe_busy: std::sync::atomic::AtomicBool,
     /// A digest self-check is running: one at a time (B3 design 2.7).
@@ -1905,6 +1911,8 @@ impl Engine {
             unkeyed_refusals: std::sync::atomic::AtomicU64::new(0),
             ddl_relogged: std::sync::atomic::AtomicU64::new(0),
             state_held_refusals: std::sync::atomic::AtomicU64::new(0),
+            vector_source_refusals: std::sync::atomic::AtomicU64::new(0),
+            client_vectors_removed: std::sync::atomic::AtomicU64::new(0),
             digest_probe_busy: std::sync::atomic::AtomicBool::new(false),
             digest_check_busy: std::sync::atomic::AtomicBool::new(false),
             digest_drift: std::sync::atomic::AtomicU64::new(0),
@@ -3162,6 +3170,29 @@ impl Engine {
     /// (ADR-224). A refusal for retention is not counted here.
     pub fn state_held_refusals(&self) -> u64 {
         self.state_held_refusals.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many vector chunks this node has refused since start because they
+    /// were made from a document of a life their collection's drop ended,
+    /// or from cells a floor has taken (ADR-231): from a local write, an
+    /// entry or a snapshot page. A refusal is no error to its writer.
+    pub fn vector_source_refusals(&self) -> u64 {
+        self.vector_source_refusals.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many documents this node has removed a client's vectors from since
+    /// start because they were made from what a drop removed (ADR-231). Each
+    /// has no vector until its client writes one again.
+    pub fn client_vectors_removed(&self) -> u64 {
+        self.client_vectors_removed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn count_client_vectors_removed(&self) {
+        self.client_vectors_removed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn count_vector_source_refusals(&self, chunks: usize) {
+        self.vector_source_refusals.fetch_add(chunks as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Where this store lives, for a test that closes the engine and opens it
@@ -6017,11 +6048,14 @@ impl Engine {
                 }
                 if changed {
                     Self::put_collection_meta(&txn, &meta)?;
+                    // The floor adopted above can stand over a held shadow too.
+                    self.owe_a_held_shadow_in_txn(&txn, &meta)?;
                 }
                 txn.commit()?;
                 if let Some(entry) = logged {
                     self.publish(vec![entry]);
                 }
+                self.finish_what_a_held_shadow_owes(db, name)?;
                 info!(db, collection = name, id = %meta.id, "created collection");
                 Ok(Some(*meta))
             }
@@ -6123,6 +6157,26 @@ impl Engine {
             let database_dropped = self.database_dropped_at(db)?;
             let incarnation_floor =
                 [dropped, database_dropped].into_iter().flatten().max().map(|stamp| stamp.hlc);
+
+            // **A vector shadow is never made below its parent's bound (ADR-231):** the later of the parent's floor in
+            // force, the drop record under the parent's id and the database's, read where the parent stands or where
+            // only a record is held. Without it a new shadow took no floor from its parent, and took in the dropped
+            // life's vector rows from a member that was behind: search answered with text the client had deleted. A
+            // shadow from elsewhere made at or before the bound is of a life the drop ended, and is not made.
+            let parent_bound = match vector_meta::base_name(name) {
+                Some(base) => {
+                    let tombstones = txn.open_table(tables::COLLECTIONS_DROPPED)?;
+                    crate::vector_source::bound_in(&collections, &tombstones, db, base)?
+                }
+                None => None,
+            };
+            if !log
+                && let (Some(created), Some(bound)) = (origin, parent_bound)
+                && created <= bound
+            {
+                return Ok(InTxn::History);
+            }
+            let incarnation_floor = incarnation_floor.max(parent_bound);
 
             // A vector shadow from elsewhere whose parent this node has buried
             // since the shadow was created is a life that drop ended, though
@@ -6295,6 +6349,10 @@ impl Engine {
             (meta, stamp)
         };
 
+        // A collection made with a bound over a vector shadow this member already holds writes what the shadow owes
+        // of it here, in the commit that makes the collection (ADR-231).
+        self.owe_a_held_shadow_in_txn(txn, &meta)?;
+
         // Databases are created implicitly by their first collection.
         {
             let mut dbs = txn.open_table(tables::DATABASES)?;
@@ -6440,6 +6498,7 @@ impl Engine {
                 if let Some(entry) = logged {
                     self.publish(vec![entry]);
                 }
+                self.finish_what_a_held_shadow_owes(db, &meta.name)?;
                 info!(db, collection = name, id = %meta.id, "recreated collection");
                 Ok(Some(*meta))
             }
@@ -7377,9 +7436,8 @@ impl Engine {
             // does: without one, a peer still replaying pre-drop vector writes
             // would recreate it and repopulate the chunks the purge is about to
             // remove.
-            let ids: Vec<CollectionId> =
-                [Some(meta.id), shadow.as_ref().map(|s| s.id)].into_iter().flatten().collect();
-            for id in &ids {
+            // **Recorded** under the shadow's id held or not; **buried** are the ids held (ADR-231).
+            for id in crate::vector_source::ids_a_drop_is_recorded_under(db, name, meta.id) {
                 let newer = match dropped.get(id.0)? {
                     Some(existing) => stamp > codec::decode_oplog_key(existing.value())?,
                     None => true,
@@ -7388,7 +7446,7 @@ impl Engine {
                     dropped.insert(id.0, codec::oplog_key(&stamp).as_slice())?;
                 }
             }
-            ids
+            [Some(meta.id), shadow.as_ref().map(|s| s.id)].into_iter().flatten().collect()
         };
 
         let logged = if log {

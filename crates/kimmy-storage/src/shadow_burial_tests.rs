@@ -166,6 +166,7 @@ fn member_with_vectors(stages: &[&OplogEntry]) -> (Engine, tempfile::TempDir) {
             source: source.clone(),
             chunk: 0,
             source_hlc: Hlc::new(1, 0),
+            source_oldest: None,
             vector: vec![1.0, 0.0, 0.0, 0.0],
             text: "old".into(),
             config: None,

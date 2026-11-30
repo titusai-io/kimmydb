@@ -93,6 +93,7 @@ fn put(e: &Engine, id: i64, texts: &[&str]) {
             source: source.clone(),
             chunk: u32::try_from(chunk).unwrap(),
             source_hlc: version.hlc,
+            source_oldest: Some(version.hlc),
             vector: vec![1.0, 0.0, 0.0, 0.0],
             text: (*text).to_string(),
             config: Some(orders_of(e).vector.expect("premise: configured").fingerprint()),

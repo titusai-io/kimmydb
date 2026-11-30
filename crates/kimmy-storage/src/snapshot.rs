@@ -1334,22 +1334,35 @@ impl Engine {
         // judged by the shadow's own id. The database and the name are the page's own judged rows', and the register's deferral is asked
         // of the PARENT's id, as `restore_collection_drop` asks it: what the register owns is recorded for neither.
         if !held {
-            let rows = page
-                .carried
-                .iter()
-                .map(|row| (row.table, row.key.as_slice(), row.value.as_slice()));
-            if let Some((db, name)) = crate::register::database_and_name_of(rows)
-                && !kimmy_core::vector_meta::is_shadow(&name)
-            {
-                let owned = {
-                    let txn = self.db().begin_read()?;
-                    crate::register::owns_id(&txn, id)?
-                };
-                if !owned {
-                    let shadow =
-                        CollectionId::derive(&db, &kimmy_core::vector_meta::shadow_name(&name));
-                    self.record_ids_at(&[shadow], stamp)?;
-                }
+            self.record_the_shadow_a_page_names(id, stamp, page)?;
+        }
+        Ok(())
+    }
+
+    /// A scoped page's drop of a collection this member does not hold is recorded under its vector shadow's id too, as a
+    /// drop is on every other route (ADR-231). An id does not give a name: the database and the name are those of the
+    /// page's own judged rows, and a page that carries none leaves the collection's id alone recorded. The register's
+    /// deferral is asked of the collection's id, as `restore_collection_drop` asks it: what the register owns is
+    /// recorded for neither.
+    fn record_the_shadow_a_page_names(
+        &self,
+        id: CollectionId,
+        stamp: Stamp,
+        page: &SnapshotPage,
+    ) -> Result<()> {
+        let rows =
+            page.carried.iter().map(|row| (row.table, row.key.as_slice(), row.value.as_slice()));
+        if let Some((db, name)) = crate::register::database_and_name_of(rows)
+            && !kimmy_core::vector_meta::is_shadow(&name)
+        {
+            let owned = {
+                let txn = self.db().begin_read()?;
+                crate::register::owns_id(&txn, id)?
+            };
+            if !owned {
+                let shadow =
+                    CollectionId::derive(&db, &kimmy_core::vector_meta::shadow_name(&name));
+                self.record_ids_at(&[shadow], stamp)?;
             }
         }
         Ok(())
@@ -2311,7 +2324,11 @@ impl Engine {
         }
         if let (Some(dropped), Some(id)) = (page.dropped, progress.scope) {
             self.witness_covered(&dropped, &page.versions);
+            let held = self.collection_by_id(id)?.is_some();
             self.restore_collection_drop(id, dropped)?;
+            if !held {
+                self.record_the_shadow_a_page_names(id, dropped, page)?;
+            }
         }
         if let Some(id) = progress.scope {
             self.apply_page_database_drop(id, page)?;
@@ -2364,7 +2381,14 @@ impl Engine {
                     page.dropped_collections.iter().find(|(c, _)| *c == id).map(|(_, s)| *s)
                 }
             };
-            match self.restore_collection(state, &page.versions, carried, seed_grant.as_ref()) {
+            let restored =
+                self.restore_collection(state, &page.versions, carried, seed_grant.as_ref());
+            // A vector shadow the page named and this member did not make, for being history by its parent, leaves a
+            // record under its id (ADR-231).
+            if restored.is_ok() && kimmy_core::vector_meta::is_shadow(&state.name) {
+                self.record_a_shadow_refused_as_history(&state.db, &state.name, state.created)?;
+            }
+            match restored {
                 // The one place a step's "gone" is judged, on a page. Gone on, the page would be credited with the
                 // definitions it could not put anywhere, and what the carried options row or a document then makes
                 // again holds none of them.
@@ -2480,6 +2504,8 @@ impl Engine {
             let mut memo = Memo::default();
             let txn = self.begin_write(WriterHolder::Repair)?;
             let mut pending = Vec::new();
+            // The collections this page makes again from their rows, which can stand over a held vector shadow.
+            let mut remade: Vec<(String, String)> = Vec::new();
             // The rows of the carry, merged before the first document of the pull: this is the page that ends the carry's walk.
             let mut merged_before_the_documents = false;
             if merges_here {
@@ -2492,6 +2518,7 @@ impl Engine {
                 for id in named {
                     match self.remake_in_txn(&txn, id, None)? {
                         Remade::Made(meta) => {
+                            remade.push((meta.db.clone(), meta.name.clone()));
                             memo.put_collection(*meta);
                             merged_before_the_documents = true;
                         }
@@ -2518,7 +2545,10 @@ impl Engine {
                         .wants(Some(document.stamp.hlc))
                 {
                     match self.remake_in_txn(&txn, document.collection, Some(document.stamp.hlc))? {
-                        Remade::Made(meta) => collection = Some(memo.put_collection(*meta)),
+                        Remade::Made(meta) => {
+                            remade.push((meta.db.clone(), meta.name.clone()));
+                            collection = Some(memo.put_collection(*meta));
+                        }
                         Remade::Purging { id, .. } => {
                             txn.abort()?;
                             return Ok(SnapshotApplied {
@@ -2546,6 +2576,14 @@ impl Engine {
                     document.collection,
                     document.stamp,
                 )? {
+                    superseded += 1;
+                    continue;
+                }
+                // And a vector chunk made from what its parent's bound has ended (ADR-231).
+                if let (Some(shadow), Some(body)) =
+                    (collection.as_deref(), document.body.as_deref())
+                    && self.refuses_chunk_of_history_in(&txn, shadow, body)?
+                {
                     superseded += 1;
                     continue;
                 }
@@ -2612,6 +2650,7 @@ impl Engine {
                 &mut pending,
                 &mut superseded,
                 None,
+                &mut remade,
             ) {
                 Ok(recorded) => recorded,
                 // a delete above the floor of a gone collection whose drop's rows are not purged yet: the page waits whole
@@ -2725,6 +2764,9 @@ impl Engine {
             }
             if wrote {
                 txn.commit()?;
+                for (db, name) in &remade {
+                    self.finish_what_a_held_shadow_owes(db, name)?;
+                }
             } else {
                 // Nothing was written, so nothing is committed — a page
                 // this node already holds must not cost an fsync.
@@ -2884,6 +2926,14 @@ impl Engine {
                     superseded += 1;
                     continue;
                 }
+                // And a vector chunk made from what its parent's bound has ended (ADR-231).
+                if let (Some(shadow), Some(body)) =
+                    (collection.as_deref(), document.body.as_deref())
+                    && self.refuses_chunk_of_history_in(&txn, shadow, body)?
+                {
+                    superseded += 1;
+                    continue;
+                }
                 // No collection here: nothing for the policy to judge, and it
                 // creates none. A tombstone for it is history and counted above.
                 let Some(collection) = collection else {
@@ -2977,6 +3027,8 @@ impl Engine {
                     replaced_at_cut: &mut replaced_at_cut,
                     at_cut: &at_cut,
                 }),
+                // Under `Converge` nothing is made again.
+                &mut Vec::new(),
             )?;
             applied_at_cut += replaced_at_cut
                 + pending[documents_applied..].iter().filter(|p| at_cut(p.entry.stamp)).count();
@@ -3212,6 +3264,7 @@ impl Engine {
         pending: &mut Vec<Pending>,
         superseded: &mut usize,
         converge: Option<ConvergeTombstones<'_>>,
+        remade: &mut Vec<(String, String)>,
     ) -> Result<usize> {
         // Under `Converge` (`converge` carries the count of rows left) a tombstone
         // is applied only over a live document it out-stamps: where this node holds
@@ -3239,7 +3292,10 @@ impl Engine {
                 && self.memo_gone_plan(memo, tombstone.collection)?.wants(Some(tombstone.stamp.hlc))
             {
                 match self.remake_in_txn(txn, tombstone.collection, Some(tombstone.stamp.hlc))? {
-                    Remade::Made(meta) => collection = Some(memo.put_collection(*meta)),
+                    Remade::Made(meta) => {
+                        remade.push((meta.db.clone(), meta.name.clone()));
+                        collection = Some(memo.put_collection(*meta));
+                    }
                     Remade::Purging { db, name, id } => {
                         return Err(crate::StorageError::CollectionPurging { db, name, id });
                     }
@@ -3748,7 +3804,11 @@ impl Engine {
         dropped: Stamp,
         kept_by_the_page: bool,
     ) -> Result<()> {
+        // What the drop is recorded under (ADR-231): the shadow's id too, where this member can say the name.
+        let mut recorded = vec![id];
         if let Some(current) = self.collection_by_id(id)? {
+            recorded =
+                crate::vector_source::ids_a_drop_is_recorded_under(&current.db, &current.name, id);
             // The burial of a swapped name, or of one of its stages, is the register's to judge (ADR-272, decisions 5 and 6; Q6.4
             // item 1b-2). A bare tombstone cannot say whether the burial of the identity is a drop of the name or the loser of
             // a swap, nor whether the burial of a stage is the drop or a later binding's; applied by the stamp rule it takes
@@ -3770,7 +3830,7 @@ impl Engine {
                 debug!(collection = %id, "a snapshot carried a drop of a life of this collection that has already ended; ignored, its tombstone recorded");
                 // Recorded first, as the entries arm does, so a straggler that
                 // arrives while the sweep runs is refused as history.
-                self.record_collection_drop(id, dropped)?;
+                self.record_ids_at(&recorded, dropped)?;
                 // The life standing here may hold what the one before put in it
                 // (ADR-231).
                 return self.sweep_after_an_ignored_drop(&current, dropped);
@@ -3796,7 +3856,7 @@ impl Engine {
                 kept_by_the_page,
             )? {
                 crate::late_drop::Dropped::Kept => {
-                    return self.record_collection_drop(id, dropped);
+                    return self.record_ids_at(&recorded, dropped);
                 }
                 crate::late_drop::Dropped::Buried(buried) => {
                     if buried {
@@ -3834,7 +3894,9 @@ impl Engine {
         // the sender's stamp in its own transaction, and a node that never
         // held the collection still needs one. The pair `sync::apply_ddl`'s
         // drop arm writes, for its reasons.
-        self.record_collection_drop(id, dropped)
+        // A collection not held is recorded by its id alone here, since an id does not give a name. The scoped route
+        // names it from the page's rows (`record_the_shadow_a_page_names`); the whole-database list carries ids only.
+        self.record_ids_at(&recorded, dropped)
     }
 
     /// Whether the register owns `id` although this member holds no collection under it, in which case the carried burial is NOT recorded:
@@ -8179,9 +8241,11 @@ mod tests {
             a.insert(&keep, doc! { "_id": 1 }).unwrap();
 
             let page = a.snapshot_page(None, None).unwrap();
+            // Two for each drop: the collection's, and its vector collection's
+            // id (ADR-231).
             assert_eq!(
                 page.dropped_collections.len(),
-                tombstones,
+                2 * tombstones,
                 "the fixture must carry the whole list, or it measures nothing"
             );
 
@@ -10971,6 +11035,7 @@ mod tests {
                 source: kimmy_core::DocId::Int64(1),
                 chunk: 0,
                 source_hlc: Hlc::new(1, 0),
+                source_oldest: None,
                 vector: vec![0.5; 8],
                 text: "eight".into(),
                 config: None,

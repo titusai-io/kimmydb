@@ -379,6 +379,7 @@ fn vector_writes(c: &mut Criterion) {
                         source: source.clone(),
                         chunk: chunk as u32,
                         source_hlc: Hlc::new(1, 0),
+                        source_oldest: None,
                         vector: vector.clone(),
                         text: "a chunk of document text".into(),
                         config: None,

@@ -185,6 +185,10 @@ pub struct StorageReadings {
     /// Stages a snapshot's last page listed as not alive that this member left standing and did not restart for
     /// (`Engine::snapshot_listed_stages_left`): the series `kimmy_snapshot_listed_stages_left_total`. A monotonic count; expected 0.
     pub snapshot_listed_stages_left: u64,
+    /// Vector chunks refused for being made from what a drop removed (`Engine::vector_source_refusals`; ADR-231).
+    pub vector_source_refusals: u64,
+    /// Documents whose client-written vectors were removed for it (`Engine::client_vectors_removed`; ADR-231).
+    pub vector_client_vectors_removed: u64,
     /// Standing lives the register buried, by the route that buried them (`Engine::register_life_burials`): the series
     /// `kimmy_register_life_burials_total{by}`. A monotonic count; expected 0.
     pub register_life_burials: Vec<(&'static str, u64)>,
@@ -721,6 +725,9 @@ pub struct MetricsSnapshot {
     pub embed_deferred: u64,
     pub embed_skipped_not_owned: u64,
     pub embed_skipped_no_shadow: u64,
+    pub embed_removed_text_not_sent: u64,
+    pub vector_source_refusals: u64,
+    pub vector_client_vectors_removed: u64,
     pub embed_failures: u64,
     /// Transport failures among `embed_failures`, in the order connect,
     /// timeout, reset, other.
@@ -1782,6 +1789,12 @@ impl Metrics {
                 .vector_counters
                 .get()
                 .map_or(0, |c| c.skipped_no_shadow.load(Ordering::Relaxed)),
+            embed_removed_text_not_sent: self
+                .vector_counters
+                .get()
+                .map_or(0, |c| c.removed_text_not_sent.load(Ordering::Relaxed)),
+            vector_source_refusals: readings.vector_source_refusals,
+            vector_client_vectors_removed: readings.vector_client_vectors_removed,
             embed_failures: self
                 .vector_counters
                 .get()
@@ -1945,6 +1958,7 @@ impl Metrics {
                 None => (0, 0, 0, 0, 0, [0; 4]),
             };
         let embed_no_shadow = vc.map_or(0, |c| c.skipped_no_shadow.load(Ordering::Relaxed));
+        let embed_removed_text = vc.map_or(0, |c| c.removed_text_not_sent.load(Ordering::Relaxed));
         let [t_connect, t_timeout, t_reset, t_other] = transport;
         // Copied once, so the counters and the histograms below are the same
         // ticks' worth.
@@ -2308,6 +2322,15 @@ impl Metrics {
              # HELP kimmy_embed_skipped_no_shadow_total Documents and scans skipped because a collection is configured for vectors and its shadow collection is not on this node. Should read 0; rising means a configuration without the collection its vectors are stored in.\n\
              # TYPE kimmy_embed_skipped_no_shadow_total counter\n\
              kimmy_embed_skipped_no_shadow_total {embed_no_shadow}\n\
+             # HELP kimmy_embed_removed_text_not_sent_total Embeddings the worker did not ask the provider for because the text was made from what a drop of the collection removed. The document gets a vector when what is stored of it is clean.\n\
+             # TYPE kimmy_embed_removed_text_not_sent_total counter\n\
+             kimmy_embed_removed_text_not_sent_total {embed_removed_text}\n\
+             # HELP kimmy_vector_source_refusals_total Vector chunks this member refused, from a client or a peer, because they were made from what a drop of their collection removed.\n\
+             # TYPE kimmy_vector_source_refusals_total counter\n\
+             kimmy_vector_source_refusals_total {vector_source_refusals}\n\
+             # HELP kimmy_vector_client_vectors_removed_total Documents whose client-written vectors this member removed because they were made from what a drop of the collection removed. Each has no vector until its client writes one again.\n\
+             # TYPE kimmy_vector_client_vectors_removed_total counter\n\
+             kimmy_vector_client_vectors_removed_total {vector_client_vectors_removed}\n\
              # HELP kimmy_embed_failures_total Failed provider calls, including each retry, and calls whose endpoint lookup failed before any request was made. Climbing while embed_documents stays flat is a provider outage.\n\
              # TYPE kimmy_embed_failures_total counter\n\
              kimmy_embed_failures_total {embed_failures}\n\
@@ -2507,6 +2530,8 @@ impl Metrics {
             register_resolve_fallback = readings.register_resolve_fallbacks,
             snapshot_join_restart = readings.snapshot_join_restarts,
             snapshot_listed_stage_left = readings.snapshot_listed_stages_left,
+            vector_source_refusals = readings.vector_source_refusals,
+            vector_client_vectors_removed = readings.vector_client_vectors_removed,
             register_hidden_creations = readings.register_hidden_creations,
             sync_reserved_names_refused = readings.sync_reserved_names_refused,
             register_life_burial_lines = kimmy_storage::LIFE_BURIAL_LABELS
@@ -3316,6 +3341,7 @@ mod tests {
             303,
             304,
             305,
+            307,
             306,
             [311, 312, 313, 314],
         )));
@@ -3616,6 +3642,8 @@ mod tests {
             register_resolve_fallbacks: 8_261,
             snapshot_join_restarts: 8_262,
             snapshot_listed_stages_left: 8_263,
+            vector_source_refusals: 8_401,
+            vector_client_vectors_removed: 8_402,
             register_life_burials: vec![("seed", 8_264), ("drop", 8_265)],
             register_hidden_creations: 8_267,
             sync_reserved_names_refused: 8_266,
@@ -4536,6 +4564,15 @@ kimmy_embed_skipped_not_owned_total 304
 # HELP kimmy_embed_skipped_no_shadow_total Documents and scans skipped because a collection is configured for vectors and its shadow collection is not on this node. Should read 0; rising means a configuration without the collection its vectors are stored in.
 # TYPE kimmy_embed_skipped_no_shadow_total counter
 kimmy_embed_skipped_no_shadow_total 305
+# HELP kimmy_embed_removed_text_not_sent_total Embeddings the worker did not ask the provider for because the text was made from what a drop of the collection removed. The document gets a vector when what is stored of it is clean.
+# TYPE kimmy_embed_removed_text_not_sent_total counter
+kimmy_embed_removed_text_not_sent_total 307
+# HELP kimmy_vector_source_refusals_total Vector chunks this member refused, from a client or a peer, because they were made from what a drop of their collection removed.
+# TYPE kimmy_vector_source_refusals_total counter
+kimmy_vector_source_refusals_total 8401
+# HELP kimmy_vector_client_vectors_removed_total Documents whose client-written vectors this member removed because they were made from what a drop of the collection removed. Each has no vector until its client writes one again.
+# TYPE kimmy_vector_client_vectors_removed_total counter
+kimmy_vector_client_vectors_removed_total 8402
 # HELP kimmy_embed_failures_total Failed provider calls, including each retry, and calls whose endpoint lookup failed before any request was made. Climbing while embed_documents stays flat is a provider outage.
 # TYPE kimmy_embed_failures_total counter
 kimmy_embed_failures_total 306
@@ -5282,6 +5319,15 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
         expect(&format!("kimmy_embed_deferred_total {}\n", s.embed_deferred));
         expect(&format!("kimmy_embed_skipped_not_owned_total {}\n", s.embed_skipped_not_owned));
         expect(&format!("kimmy_embed_skipped_no_shadow_total {}\n", s.embed_skipped_no_shadow));
+        expect(&format!(
+            "kimmy_embed_removed_text_not_sent_total {}\n",
+            s.embed_removed_text_not_sent
+        ));
+        expect(&format!("kimmy_vector_source_refusals_total {}\n", s.vector_source_refusals));
+        expect(&format!(
+            "kimmy_vector_client_vectors_removed_total {}\n",
+            s.vector_client_vectors_removed
+        ));
         expect(&format!("kimmy_embed_failures_total {}\n", s.embed_failures));
         expect(&format!("kimmy_embed_provider_requests_total {}\n", s.embed_provider_requests));
         expect(&format!("kimmy_embed_provider_tokens_total {}\n", s.embed_provider_tokens));
@@ -5399,6 +5445,15 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
         expect(&format!("kimmy_embed_deferred_total {}\n", s.embed_deferred));
         expect(&format!("kimmy_embed_skipped_not_owned_total {}\n", s.embed_skipped_not_owned));
         expect(&format!("kimmy_embed_skipped_no_shadow_total {}\n", s.embed_skipped_no_shadow));
+        expect(&format!(
+            "kimmy_embed_removed_text_not_sent_total {}\n",
+            s.embed_removed_text_not_sent
+        ));
+        expect(&format!("kimmy_vector_source_refusals_total {}\n", s.vector_source_refusals));
+        expect(&format!(
+            "kimmy_vector_client_vectors_removed_total {}\n",
+            s.vector_client_vectors_removed
+        ));
         expect(&format!("kimmy_embed_failures_total {}\n", s.embed_failures));
         for (kind, failures) in kimmy_vector::TransportKind::ALL.iter().zip(s.embed_transport) {
             expect(&format!(
@@ -5618,6 +5673,8 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
                 + kimmy_storage::OUT_BURIAL_CAUSES.len()
                 // The vector configurations discarded for a swapped name (ADR-272, decision 12; Q6.5-4).
                 + 1
+                // Vectors made from what a drop removed (ADR-231): not sent to be made, refused, and a client's removed.
+                + 3
                 // Peer connections this node failed to serve, by reason.
                 + kimmy_cluster::ServeFailure::COUNT
                 // Accept errors a listener had, by listener.

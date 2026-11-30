@@ -288,10 +288,10 @@ impl ResumeToken {
 
     /// A token a client handed back: one a member issued, with its `issued`.
     ///
-    /// The single-stamp form (`hlc ‖ node ‖ epoch`, 44 bytes) is a background consumer's
-    /// stored position, never issued to a client. It is refused here as any other malformed
-    /// token is, with the same error. [`Self::decode`] still reads it, because it is the form
-    /// a background consumer's position is stored in. A token of an earlier layout (26 bytes
+    /// The single-stamp form (`hlc ‖ node ‖ epoch`, 44 bytes) names a position with no
+    /// issuer and is never issued to a client. It is refused here as any other malformed
+    /// token is, with the same error. [`Self::decode`] still reads it, as a position a
+    /// member keeps for itself can be of that form. A token of an earlier layout (26 bytes
     /// single, or an issued token of version 2) is refused by both.
     pub fn decode_client(s: &str) -> Result<Self> {
         let token = Self::decode(s)?;
@@ -504,7 +504,7 @@ mod tests {
         assert_eq!(back.issued.unwrap().delivered.len(), 2);
     }
 
-    /// A background consumer's stored position: `hlc ‖ node ‖ epoch`, 44 bytes, no
+    /// The single-stamp form: `hlc ‖ node ‖ epoch`, 44 bytes, no
     /// version byte. Built here from the layout rather than through `encode`,
     /// so a change to how a single-stamp token is written cannot also change
     /// what this test expects of one.

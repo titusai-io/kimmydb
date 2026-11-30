@@ -46,6 +46,9 @@ pub struct VectorWrite {
     /// The document, as its key identifies it.
     document: DocId,
     docs: Vec<(DocId, bson::Document)>,
+    /// The oldest [`VectorRecord::source_oldest`] among the records: what the writer judges the set by, so that it
+    /// decodes nothing. `None` where no record has one.
+    oldest: Option<kimmy_core::Hlc>,
 }
 
 impl VectorWrite {
@@ -79,7 +82,8 @@ impl VectorWrite {
                 Ok((VectorRecord::id(source, record.chunk), doc))
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(Self { document: document.clone(), docs })
+        let oldest = records.iter().filter_map(|record| record.source_oldest).min();
+        Ok(Self { document: document.clone(), docs, oldest })
     }
 }
 
@@ -808,15 +812,11 @@ impl crate::Engine {
     /// that passes the entries the held or skipped work came from, so a restart
     /// finds the debt without replaying the oplog for it. Cleared by
     /// [`Self::clear_vector_rescan`] when the scan has run.
-    pub fn put_vector_rescan(&self, collection: CollectionId, force: bool) -> Result<()> {
+    pub fn put_vector_rescan(&self, collection: CollectionId, force: bool) -> Result<RescanPut> {
         let txn = self.begin_write(WriterHolder::Embedding)?;
-        {
-            let mut meta = txn.open_table(crate::tables::META)?;
-            let value: &[u8] = if force { b"force" } else { b"check" };
-            meta.insert(rescan_key(collection).as_str(), value)?;
-        }
+        let put = mark_for_rescan_in_txn(&txn, collection, force)?;
         txn.commit()?;
-        Ok(())
+        Ok(put)
     }
 
     /// Forget the debt [`Self::put_vector_rescan`] recorded. Commits only when
@@ -834,6 +834,55 @@ impl crate::Engine {
         Ok(())
     }
 
+    /// Forget the mark of `collection` **where it is still the one numbered
+    /// `sequence`** (ADR-231): what a scan clears is the debt it loaded. A mark
+    /// written while the scan ran, behind where it had read, has another number
+    /// and stays.
+    pub fn clear_vector_rescan_at(&self, collection: CollectionId, sequence: u64) -> Result<()> {
+        if self.vector_rescan(collection)?.is_none_or(|(_, held)| held != sequence) {
+            return Ok(());
+        }
+        let txn = self.begin_write(WriterHolder::Embedding)?;
+        let cleared = {
+            let mut meta = txn.open_table(crate::tables::META)?;
+            let key = rescan_key(collection);
+            let held = match meta.get(key.as_str())? {
+                Some(raw) => Some(decode_rescan(raw.value())?.1),
+                None => None,
+            };
+            held == Some(sequence) && meta.remove(key.as_str())?.is_some()
+        };
+        if cleared {
+            txn.commit()?;
+        } else {
+            txn.abort()?;
+        }
+        Ok(())
+    }
+
+    /// The mark of one collection: whether its scan must be forced, and the
+    /// mark's number.
+    pub fn vector_rescan(&self, collection: CollectionId) -> Result<Option<(bool, u64)>> {
+        let txn = self.db().begin_read()?;
+        let meta = txn.open_table(crate::tables::META)?;
+        match meta.get(rescan_key(collection).as_str())? {
+            Some(raw) => Ok(Some(decode_rescan(raw.value())?)),
+            None => Ok(None),
+        }
+    }
+
+    /// The number of the last mark this store has written, `0` before the
+    /// first. It only rises and is never given out twice while the store
+    /// lives, so a running worker that sees it moved reads the marks again.
+    pub fn vector_rescan_sequence(&self) -> Result<u64> {
+        let txn = self.db().begin_read()?;
+        let meta = txn.open_table(crate::tables::META)?;
+        Ok(match meta.get(RESCAN_SEQUENCE)? {
+            Some(raw) => decode_sequence(raw.value())?,
+            None => 0,
+        })
+    }
+
     /// Every collection that owes a scan, with whether it must be forced.
     pub fn vector_rescans(&self) -> Result<Vec<(CollectionId, bool)>> {
         let txn = self.db().begin_read()?;
@@ -846,15 +895,7 @@ impl crate::Engine {
             else {
                 return Err(StorageError::Corrupt("vector rescan key is not an id".into()));
             };
-            let force = match value.value() {
-                b"force" => true,
-                b"check" => false,
-                _ => {
-                    return Err(StorageError::Corrupt(
-                        "vector rescan is not check or force".into(),
-                    ));
-                }
-            };
+            let (force, _) = decode_rescan(value.value())?;
             owed.push((CollectionId(id), force));
         }
         Ok(owed)
@@ -898,7 +939,7 @@ impl crate::Engine {
         shadow: &CollectionMeta,
         source: &DocId,
         records: &[VectorRecord],
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let write = VectorWrite::encode(source, &ChunkSource::from(source), records)?;
         self.write_batch(WriterHolder::Embedding, |scope| scope.put_vectors(shadow, write))
     }
@@ -951,6 +992,22 @@ impl crate::Engine {
     /// was removed; a document with no chunks costs no commit.
     pub fn delete_vectors(&self, shadow: &CollectionMeta, source: &DocId) -> Result<usize> {
         self.write_batch(WriterHolder::Embedding, |scope| scope.delete_vectors(shadow, source))
+    }
+
+    /// What a delete entry stamped `delete` takes of the vectors of `source`
+    /// ([`WriteScope::delete_vectors_a_delete_ends`]), in a scope of its own:
+    /// one writer reads the record and removes. A delete that ends nothing
+    /// costs no commit.
+    pub fn delete_vectors_a_delete_ends(
+        &self,
+        collection: &CollectionMeta,
+        shadow: &CollectionMeta,
+        source: &DocId,
+        delete: kimmy_core::Hlc,
+    ) -> Result<usize> {
+        self.write_batch(WriterHolder::Embedding, |scope| {
+            scope.delete_vectors_a_delete_ends(collection, shadow, source, delete)
+        })
     }
 
     /// [`WriteScope::delete_vectors_made_under_another`], in a scope of its
@@ -1072,8 +1129,17 @@ impl WriteScope<'_> {
     /// set over a document that has none writes nothing and records
     /// nothing. A write that removed a chunk it did not rewrite also counts a
     /// move of the shadow's ids ([`crate::Engine::vector_renames`]).
-    pub fn put_vectors(&mut self, shadow: &CollectionMeta, write: VectorWrite) -> Result<()> {
-        let VectorWrite { document, docs } = write;
+    pub fn put_vectors(&mut self, shadow: &CollectionMeta, write: VectorWrite) -> Result<usize> {
+        let VectorWrite { document, docs, oldest } = write;
+        // **A set made from what the parent's bound has ended is not stored (ADR-231),** whatever its own stamp would
+        // be: it holds text a drop removed. Asked under the writer, so the bound it is judged by is the bound it lands
+        // under. The whole write is refused, since a set is replaced whole: nothing is written and nothing removed,
+        // the caller is told it stored none, and it is no error.
+        if self.chunks_made_from_history(shadow, oldest)? {
+            self.engine.count_vector_source_refusals(docs.len());
+            return Ok(0);
+        }
+        let stored = docs.len();
         let mut run = Vec::new();
         visit_document(&*self, shadow, &document, |id, _, _, _| run.push(id))?;
 
@@ -1098,7 +1164,7 @@ impl WriteScope<'_> {
         if removed > 0 {
             self.note_vector_renames(shadow.id);
         }
-        Ok(())
+        Ok(stored)
     }
 
     /// Remove every chunk of one source document when any was made under a
@@ -1125,6 +1191,45 @@ impl WriteScope<'_> {
             return Ok(0);
         }
         self.delete_vectors(shadow, source)
+    }
+
+    /// The chunks of `source` that a delete stamped `delete` ends, removed
+    /// (ADR-231). A delete can leave its document alive: under merge policy
+    /// `field` it takes only what it had seen, and an `_id` can have been
+    /// inserted again before the delete is read. **Where the record is live,
+    /// the chunks made from a version older than the delete go; where it is
+    /// absent or a tombstone, every chunk.** For a client's vectors as for the
+    /// server's. The record is read in the transaction that removes: read
+    /// outside it, a new document and its client's vectors could arrive
+    /// between, and be taken for the old one's.
+    pub fn delete_vectors_a_delete_ends(
+        &mut self,
+        collection: &CollectionMeta,
+        shadow: &CollectionMeta,
+        source: &DocId,
+        delete: kimmy_core::Hlc,
+    ) -> Result<usize> {
+        if self.get(collection, source)?.is_none() {
+            return self.delete_vectors(shadow, source);
+        }
+        let mut older = Vec::new();
+        visit_document(&*self, shadow, source, |id, _, _, doc| {
+            if decode_vector(doc)
+                .is_ok_and(|record| record.source == *source && record.source_hlc < delete)
+            {
+                older.push(id);
+            }
+        })?;
+        let mut removed = 0;
+        for id in older {
+            if self.delete(shadow, &id)? {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.touch_vector_generation(shadow.id);
+        }
+        Ok(removed)
     }
 
     /// [`crate::Engine::delete_vectors`], into this scope's transaction.
@@ -1339,6 +1444,64 @@ fn fingerprint_key(collection: CollectionId) -> String {
 
 const RESCAN_PREFIX: &str = "vector_rescan:";
 const RESCAN_END: &str = "vector_rescan;";
+/// The counter the marks are numbered from, outside the marks' own range: kept apart from them, so that clearing a mark
+/// never gives its number out again.
+const RESCAN_SEQUENCE: &str = "vector_rescan_sequence";
+
+/// What writing a mark did ([`crate::Engine::put_vector_rescan`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RescanPut {
+    /// The mark this one replaced: whether it forced, and its number.
+    pub replaced: Option<(bool, u64)>,
+    /// Whether the mark now stored forces the scan: the stronger kind of the two stands.
+    pub force: bool,
+    /// The new mark's number.
+    pub sequence: u64,
+}
+
+fn decode_sequence(raw: &[u8]) -> Result<u64> {
+    let bytes: [u8; 8] = raw
+        .try_into()
+        .map_err(|_| StorageError::Corrupt("the vector rescan sequence is not a number".into()))?;
+    Ok(u64::from_be_bytes(bytes))
+}
+
+/// A stored mark: `check` or `force`, `:`, and its number.
+fn decode_rescan(raw: &[u8]) -> Result<(bool, u64)> {
+    let corrupt = || StorageError::Corrupt("vector rescan is not check or force".into());
+    let text = std::str::from_utf8(raw).map_err(|_| corrupt())?;
+    let (kind, sequence) = text.split_once(':').ok_or_else(corrupt)?;
+    let force = match kind {
+        "force" => true,
+        "check" => false,
+        _ => return Err(corrupt()),
+    };
+    Ok((force, sequence.parse().map_err(|_| corrupt())?))
+}
+
+/// Write the mark of `collection` into `txn`, under a new number. **A mark write keeps the stronger kind:** a `check`
+/// written over a standing `force` would lose a forced backfill at the next start.
+pub(crate) fn mark_for_rescan_in_txn(
+    txn: &redb::WriteTransaction,
+    collection: CollectionId,
+    force: bool,
+) -> Result<RescanPut> {
+    let mut meta = txn.open_table(crate::tables::META)?;
+    let key = rescan_key(collection);
+    let replaced = match meta.get(key.as_str())? {
+        Some(raw) => Some(decode_rescan(raw.value())?),
+        None => None,
+    };
+    let sequence = match meta.get(RESCAN_SEQUENCE)? {
+        Some(raw) => decode_sequence(raw.value())?,
+        None => 0,
+    } + 1;
+    meta.insert(RESCAN_SEQUENCE, sequence.to_be_bytes().as_slice())?;
+    let force = force || replaced.is_some_and(|(forced, _)| forced);
+    let kind = if force { "force" } else { "check" };
+    meta.insert(key.as_str(), format!("{kind}:{sequence}").as_bytes())?;
+    Ok(RescanPut { replaced, force, sequence })
+}
 
 fn rescan_key(collection: CollectionId) -> String {
     format!("{RESCAN_PREFIX}{}", collection.0)
@@ -1350,7 +1513,13 @@ fn decode_vector(doc: bson::Document) -> Result<VectorRecord> {
 }
 
 /// Whether the vector chunk record `raw` belongs to a document of `parent` that
-/// cannot be live there after a drop stamped `dropped`.
+/// cannot be live there after a drop stamped `dropped`, or was made from what
+/// the parent's bound `ended` ([`VectorRecord::source_oldest`] at or below it).
+///
+/// **The second is judged by the parent's bound and never by `dropped`:** a
+/// sweep can be for a drop of the shadow alone, which ends nothing of the
+/// parent's documents, and a client's vectors of a document unchanged since
+/// before it could not be made again.
 ///
 /// - The document is **there and deleted**: yes.
 /// - The document is **there and live**: no.
@@ -1366,6 +1535,7 @@ fn decode_vector(doc: bson::Document) -> Result<VectorRecord> {
 pub(crate) fn chunk_has_no_live_parent(
     docs: &impl ReadableTable<(u64, &'static [u8]), &'static [u8]>,
     parent: CollectionId,
+    ended: Option<Hlc>,
     dropped: Hlc,
     raw: &[u8],
 ) -> bool {
@@ -1374,6 +1544,11 @@ pub(crate) fn chunk_has_no_live_parent(
         return false;
     };
     let Ok(record) = decode_vector(document) else { return false };
+    // Made from a cell a drop of the parent took (ADR-231): history, whatever
+    // the parent's table holds under its source now.
+    if crate::vector_source::source_is_history(record.source_oldest, ended) {
+        return true;
+    }
     let Ok(key) = crate::docs::doc_key(&record.source) else { return false };
     match docs.get((parent.0, key.as_slice())) {
         Ok(Some(row)) => crate::codec::doc_record_header(row.value()).is_ok_and(|(_, live)| !live),
@@ -1760,6 +1935,7 @@ mod tests {
             source: DocId::Int64(1),
             chunk,
             source_hlc: Hlc::new(hlc_ms, 0),
+            source_oldest: None,
             vector: vec![chunk as f32, 1.0],
             text: text.into(),
             config: None,
@@ -2358,6 +2534,7 @@ mod tests {
                     source: DocId::String("ghost".into()),
                     chunk: 0,
                     source_hlc: Hlc::ZERO,
+                    source_oldest: None,
                     vector: vec![0.5; 8],
                     text: "text that is about to be dropped".into(),
                     config: None,

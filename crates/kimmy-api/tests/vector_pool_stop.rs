@@ -52,6 +52,7 @@ fn a_filtered_search_waiting_in_the_pool_for_its_ids_is_ended_by_the_stop() {
         source: DocId::Int64(0),
         chunk: 0,
         source_hlc: kimmy_core::Hlc::new(1, 0),
+        source_oldest: None,
         vector: vec![1.0, 0.0],
         text: "d0".into(),
         config: None,

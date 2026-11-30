@@ -330,6 +330,7 @@ fn chunk_of(source: i64) -> VectorRecord {
         source: DocId::Int64(source),
         chunk: 0,
         source_hlc: Hlc::new(1, 0),
+        source_oldest: None,
         vector: vec![1.0, 0.0, 0.0, 0.0],
         text: "old".into(),
         config: None,
