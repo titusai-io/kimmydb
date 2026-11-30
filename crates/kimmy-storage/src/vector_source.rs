@@ -60,8 +60,31 @@ pub struct SourceRead {
     /// The document; `None` where the record is a tombstone.
     pub document: Option<Document>,
     /// What a vector made from this state carries as its `source_oldest`: under merge policy `document` the stamp's
-    /// time, under `field` [`oldest_counted_cell`] over the paths asked for.
+    /// time, under `field` [`oldest_counted_cell`] over the paths asked for, and for a read that asks for none, a
+    /// client's, the stamp of the document's life where no cell is counted.
     pub oldest: Option<Hlc>,
+}
+
+fn is_the_id(path: &Path) -> bool {
+    let cell = path.segments();
+    cell.len() == 1 && cell[0] == "_id"
+}
+
+/// What a vector made from `state`, a `field` record's, over `paths` carries as its `source_oldest`:
+/// [`oldest_counted_cell`], and where that counts none and no path is asked for, the stamp of the document's **life**,
+/// the oldest of `_id`'s registers. No path is a client's vector's read, and a client's vector of a live document is
+/// never without one: a floor keeps a life that holds no other cell exactly where this is above it
+/// ([`MergeState::drop_at_or_below`]), so it is what makes the vector of such a document history. A server-made vector
+/// of no counted cell holds no text a floor takes, and stays without.
+fn source_oldest(state: &MergeState, paths: &[String]) -> Option<Hlc> {
+    oldest_counted_cell(state, paths).or_else(|| {
+        state
+            .regs
+            .iter()
+            .filter(|((_, path), _)| paths.is_empty() && is_the_id(path))
+            .map(|(_, register)| register.stamp.hlc)
+            .min()
+    })
 }
 
 /// Whether something made from cells as old as `oldest` is history under `bound`: a time at or before it, the tie being
@@ -434,7 +457,7 @@ impl Engine {
             MergePolicy::Field => {
                 let record = codec::decode_doc_record_with_meta(raw.value())?;
                 let state = field_write::load(record.meta.as_deref())?;
-                let oldest = oldest_counted_cell(&state, paths);
+                let oldest = source_oldest(&state, paths);
                 (record, oldest)
             }
         };

@@ -254,9 +254,11 @@ pub struct VectorRecord {
     /// where this is at or below its parent collection's bound: it was made from text a drop removed, whatever its own
     /// stamp says.
     ///
-    /// `None` is "no cell counted", which is never at or below a bound. **It is a stored value of its own:** a record
-    /// that lacks the field does not decode, and is never read as `None` (hence the deserializer, which makes serde ask
-    /// for the key).
+    /// `None` is "no cell counted", which is never at or below a bound. Only a vector the server makes carries it: a
+    /// client's vector of a `field` document with no counted cell carries the stamp of the document's life, the oldest
+    /// of `_id`'s registers, which is what a floor judges such a document by. **`None` is a stored value of its own:**
+    /// a record that lacks the field does not decode, and is never read as `None` (hence the deserializer, which makes
+    /// serde ask for the key).
     #[serde(deserialize_with = "Option::deserialize")]
     pub source_oldest: Option<Hlc>,
 }

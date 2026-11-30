@@ -27992,6 +27992,11 @@ latest, by `Hlc`, of its floor in force, the drop record under its id and its da
    it was made from whose path is a prefix of, equal to or an extension of an embedded field's path, `_id` apart; every
    register and slot for a client's own vector; the document's stamp under merge policy `document`. No delete counts,
    since no stored state holds a dead life with a cell. Where in doubt it counts more, which costs one embedding.
+   **A client's vector never carries none.** Where a `field` document has no counted cell, its client's vector carries
+   the stamp of the document's life, the oldest of `_id`'s registers, which is what a floor judges such a document by:
+   it keeps the life where that stamp is above it. The record's own stamp would not do, since it is the newest write
+   merged in, one that left nothing among them. None is then what a server-made vector of a document with no counted
+   cell would carry, which holds no text a floor takes.
 5. **A chunk is history where its `source_oldest` is at or below its parent's bound,** on every route: a client's
    write (answered `stored: 0`), a replicated entry, a snapshot page of either kind, and a restore. A sweep removes by
    it, **judged by the parent's bound and never by the drop the sweep runs**. **A parent's sweep removes a held chunk
@@ -28024,18 +28029,10 @@ A vector collection can stand without its collection for any length of time and 
 change by that name is not, and dropping it is the way out. The operation log and backups hold the removed text until
 retention, a backup taken in the meantime among them. A webhook subscription made on a shadow before a refusal applied, a request already running when the bound or
 the mark appears, and a change stream on a shadow, which reads the log, are not stopped. A search answer can be
-shorter than `k`. **A client's vector of a document that holds only its `_id`, under merge policy `field`, can outlive
-that document's removal by a late drop, and be served with a new document under the `_id`.** No cell of such a document
-is counted, so its vector's `source_oldest` is none and rule 5 never takes it: the sweep's hook, the walk and the doors
-all pass it. By reading, not built, three ways. (1) It is held when the sweep removes the document and the vector
-collection owes a sweep of its own: that sweep runs after the collection's, and where the `_id` is inserted again in
-between, it reads the row as a live document's and keeps it (the row is one stamped above the drop; an older one goes by
-its stamp). (2) It is held when the sweep removes the document and the vector collection owes nothing. (3) It arrives
-after the document is removed: a client of a member that has not heard of the drop writes a vector for the old document,
-and that member sends it on; where the vector collection owes nothing, no door refuses it and no sweep comes for it.
-Such a vector stays until the client writes that document's vectors again, deletes them, or deletes the document, or a
-later sweep of the collection takes it. While no document stands under the `_id`, a search and the vectors read leave it
-out. **Until a restart:** a sweep that fails where nothing brings its route again (a repair abandoned at
+shorter than `k`. **A client's vector of a document made before the drop and kept by a later write is removed,** even
+one the client made when the document held only its `_id`: the server cannot know what it was made from, so it is
+judged by the oldest thing the document then held, its life among them where it held nothing else. The client writes
+it again. **Until a restart:** a sweep that fails where nothing brings its route again (a repair abandoned at
 its stall limit) leaves old text stored and shown by ordinary reads; the embedding worker does not send it, and counts
 that. By reading, not built: the drop path that finds the name buried and made again ahead of the writer records the
 drop and runs no sweep. And under merge policy `field`, a vector stamped above a delete can hold text the delete
