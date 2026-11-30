@@ -291,10 +291,37 @@ async fn a_write_of_a_dropped_life_that_a_member_answers_as_history_is_kept_and_
     assert!(holds(&world.r.engine, &w.stamp), "CLAIM: R's log holds the write of the dropped life");
 }
 
-/// A write made after the drop by a member that has not heard it reaches X, which holds no row of the collection.
+/// W, Q and R hold the collections, and X holds nothing yet. The creation of `shop.orders` is taken out of Q's log, as
+/// retention would take an old entry, so that a member that learns of the collections from Q hears of that one only when
+/// it is dropped. Returns the creation's stamp with them.
+async fn four_of_which_one_will_not_hear_orders_created() -> (Dropped, Stamp) {
+    let (w, q) = (member().await, member().await);
+    let (x, r) = (member().await, member().await);
+    w.engine.create_collection("shop", "orders").unwrap();
+    w.engine.create_collection("shop", "other").unwrap();
+    for to in [&q, &r] {
+        pull(to, &w).await;
+    }
+    let creation = w
+        .engine
+        .entries_for_peer(kimmy_core::Hlc::ZERO, 10_000, WalkScope::Background)
+        .unwrap()
+        .entries
+        .into_iter()
+        .find(|e| e.kind == OpKind::CreateCollection && e.collection == id_of("orders"))
+        .expect("premise: the creation")
+        .stamp;
+    q.engine.collect_oplog_entry_for_test(&creation);
+    later();
+    (Dropped { w, q, x, r }, creation)
+}
+
+/// A write made after the drop by a member that has not heard it reaches X, which holds the drop and never heard the
+/// collection created. X so keeps no row of the name that it could make the collection again from, and the write is
+/// history there. (A member that holds the row makes the collection again for such a write, and applies it.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_into_a_collection_a_member_does_not_hold_is_kept_and_served() {
-    let world = four_that_hold_the_collections().await;
+    let (world, creation) = four_of_which_one_will_not_hear_orders_created().await;
     q_drops_orders(&world);
     let drop = world.q.engine.collection_dropped_at(id_of("orders")).unwrap().expect("premise");
     later();
@@ -306,10 +333,23 @@ async fn a_write_into_a_collection_a_member_does_not_hold_is_kept_and_served() {
     assert!(drop.hlc < w.stamp.hlc, "premise: the write is made after the drop");
 
     pull(&world.x, &world.q).await;
+    assert_eq!(
+        world.x.engine.collection_dropped_at(id_of("orders")).unwrap(),
+        Some(drop),
+        "premise: X holds the drop"
+    );
     pull(&world.x, &world.w).await;
-    assert!(world.x.engine.get_collection("shop", "orders").is_err(), "premise: X has no row");
+    assert!(!holds(&world.x.engine, &creation), "premise: X never heard the collection created");
+    assert!(
+        world.x.engine.get_collection("shop", "orders").is_err(),
+        "premise: X does not hold the collection, the write notwithstanding"
+    );
     assert!(holds(&world.x.engine, &after.stamp), "premise: X takes the writer's later write");
 
+    // R holds the collection's row. Should the write reach it, it makes the collection again once what the drop buried
+    // is purged, and a window that meets the purge still pending ends ahead of the write.
+    sync_once(&world.r.engine, world.x.addr, SECRET, None).await.expect("premise: a pull");
+    world.r.engine.finish_purges_now().unwrap();
     pull(&world.r, &world.x).await;
     assert!(claims(&world.r.engine, &w.stamp), "premise: R's vector covers the write");
     assert!(holds(&world.r.engine, &w.stamp), "CLAIM: R's log holds the write");
