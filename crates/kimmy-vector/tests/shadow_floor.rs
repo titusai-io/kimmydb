@@ -18,7 +18,8 @@
 //! the record it is history, and above it the row is left, for the shadow that may be on its way.
 //!
 //! The rows here are SWS-1, SWS-4's two entry legs, SWS-6, SWN-1, SWN-2's two entry routes, SWN-6, SWN-7 to SWN-10,
-//! SWN-13, SWV-1 (with its database leg), SWV-2, SWV-3, SWV-5, SWV-6's two sides of the bound and SWG-1 to SWG-5.
+//! SWN-13, SWV-1 (with its database leg), SWV-2, SWV-3, SWV-5, SWV-6's two sides of the bound and SWG-1 to SWG-5
+//! (SWG-2 with its leg where no record is held).
 
 use std::time::Duration;
 
@@ -26,7 +27,7 @@ use bson::doc;
 use kimmy_core::{
     CollectionId, DocId, Epoch, Hlc, NodeId, OpKind, OplogEntry, Stamp, VectorConfig, VectorRecord,
 };
-use kimmy_storage::{CollectionMeta, Engine, SnapshotProgress, WalkScope};
+use kimmy_storage::{CollectionMeta, Engine, RetentionPolicy, SnapshotProgress, WalkScope};
 use kimmy_vector::search::{SearchOptions, vector_search};
 
 const OLD_TEXT: &str = "OLD CONTENT, DELETED BY THE CLIENT";
@@ -1130,6 +1131,41 @@ fn a_row_left_for_a_shadow_that_never_comes_is_history_after_a_page_from_a_membe
     assert_eq!(
         (left, (again.unknown_collection, not_witnessed(&world.m, &late[0]), old_rows(&world.m)),),
         ((1, true), (0, false, Vec::new())),
+        "CLAIM: the row is left, and after the page it is history and the window goes on"
+    );
+}
+
+/// The same stop where the member holds no record at all under the shadow's id. The page's sender holds none either, its
+/// retention having removed it, so the page carries no drop.
+#[test]
+fn a_row_left_with_no_record_is_history_after_a_page_from_a_member_without_the_shadow() {
+    let world = dropped_by_its_entry();
+    let (n, _dir) = engine();
+    let made_from = made_from_on(&world.w, 1);
+    written_unheard(&world.w, 1, made_from, [1.0, 0.0, 0.0, 0.0], OLD_TEXT);
+    let late: Vec<OplogEntry> =
+        shadow_rows_of(&world.w).into_iter().filter(|e| e.stamp.hlc > world.dropped.hlc).collect();
+    assert_eq!(late.len(), 1, "premise: W's late row: {late:?}");
+    let first = n.apply_batch(&late).unwrap();
+    let left = (first.unknown_collection, not_witnessed(&n, &late[0]));
+    world.w.apply_batch(&world.drop_entry).unwrap();
+    world.w.finish_purges_now().unwrap();
+    // Every drop record past its age, and no oplog entry.
+    let an_hour_on = kimmy_storage::physical_now_ms() + 3_600_000;
+    world.w.collect_garbage_at(an_hour_on, RetentionPolicy::new(u64::MAX, 1)).unwrap();
+    assert_eq!(record_under_the_shadow(&world.w), None, "premise: W's record is gone");
+    assert!(shadow_of(&world.w).is_none(), "premise: W holds no shadow");
+    assert!(!not_witnessed(&world.w, &late[0]), "premise: W's position names the row");
+    pages(&n, &world.w, shadow_id());
+    assert_eq!(
+        (record_under_the_shadow(&n), shadow_of(&n).is_some()),
+        (None, false),
+        "premise: the page brought no record and no shadow"
+    );
+    let again = n.apply_batch(&late).unwrap();
+    assert_eq!(
+        (left, (again.unknown_collection, not_witnessed(&n, &late[0]))),
+        ((1, true), (0, false)),
         "CLAIM: the row is left, and after the page it is history and the window goes on"
     );
 }

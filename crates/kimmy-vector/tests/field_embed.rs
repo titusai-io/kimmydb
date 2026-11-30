@@ -7,7 +7,11 @@
 //! heard a collection's drop brought removed text back into a vector. A delivered delete removed every vector of a
 //! document that the merge had left alive.
 //!
-//! The rows here are SWT-11, SWT-12, SWT-13's two arrival orders and SWT-14's two legs.
+//! An entry that the worker's saved position covers, and that the member did not hold, was passed over by the resumed
+//! worker, so the document it changed kept its old vectors.
+//!
+//! The rows here are SWT-11, SWT-12, SWT-13's two arrival orders, SWT-14's two legs and SWT-24's legs (a), (a2), (b)
+//! and (e).
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,11 +19,12 @@ use std::time::{Duration, Instant};
 use bson::{Document, doc};
 use kimmy_cluster::transport::{serve_with, sync_once};
 use kimmy_core::{
-    CollectionId, DocId, Hlc, MergePolicy, OpKind, OplogEntry, ProviderConfig, VectorConfig,
-    VectorRecord,
+    CollectionId, DocId, Hlc, MergePolicy, OpKind, OplogEntry, ProviderConfig, ResumeToken, Stamp,
+    VectorConfig, VectorRecord, VersionVector,
 };
 use kimmy_storage::{CollectionMeta, Engine, WalkScope};
 use kimmy_vector::search::{SearchOptions, vector_search};
+use kimmy_vector::worker::CONSUMER;
 use kimmy_vector::{EmbeddingProvider, EmbeddingWorker, Result};
 use tokio::net::TcpListener;
 
@@ -197,10 +202,14 @@ impl Drop for Worker {
 impl Worker {
     /// Started on a member that is the owner of every collection (no owner check is set).
     fn start(on: &Arc<Engine>) -> Self {
-        let provider = Arc::new(Recorder::default());
-        let mut worker = EmbeddingWorker::new(Arc::clone(on));
         on.create_collection("shop", "guard").unwrap();
         on.configure_vectors("shop", "guard", made_by_the_server(&["text"])).unwrap();
+        Self::run(on, Arc::new(Recorder::default()), 0)
+    }
+
+    /// A new run on the same member, which resumes from what the last one saved.
+    fn run(on: &Arc<Engine>, provider: Arc<Recorder>, written: i64) -> Self {
+        let mut worker = EmbeddingWorker::new(Arc::clone(on));
         for name in ["orders", "guard"] {
             worker.set_provider(CollectionId::derive("shop", name).0, provider.clone());
         }
@@ -208,7 +217,14 @@ impl Worker {
             let ended = worker.run().await;
             println!("the worker ended: {ended:?}");
         });
-        Self { provider, written: 0, task }
+        Self { provider, written, task }
+    }
+
+    /// Stop the run, and hand back what a new one needs.
+    async fn stop(mut self) -> (Arc<Recorder>, i64) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+        (Arc::clone(&self.provider), self.written)
     }
 
     /// Two writes in turn, each seen embedded: whatever was handed to the worker before the call has been handled.
@@ -513,4 +529,128 @@ async fn an_older_delete_that_leaves_the_document_alive_removes_no_client_vector
     takes_the_delete(&world);
     worker.has_caught_up(&world.a).await;
     assert_eq!(chunks(&world.a), ["the client's"], "CLAIM: the client's vector stays");
+}
+
+// SWT-24: an entry that the saved position covers, and that the member did not hold, reaches a resumed worker.
+// A PLANTED DIVERGENCE: A's witnessed position is raised over a write of W's that A's log and document lack.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arrives {
+    AfterTheResume,
+    WhileTheWorkerIsStopped,
+}
+
+/// Whose stream the saved position says it was issued by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IssuedBy {
+    ThisMember,
+    AnotherMember,
+}
+
+fn saved_position_covers(e: &Engine, stamp: Stamp) -> bool {
+    e.consumer_position(CONSUMER)
+        .unwrap()
+        .and_then(|token| token.issued)
+        .is_some_and(|issued| issued.delivered.get(stamp.origin()) >= stamp.hlc)
+}
+
+/// A takes the covered write, as a window from below brings it: it takes a place in A's log that it did not have.
+fn takes_the_covered_write(a: &Engine, write: &[OplogEntry]) {
+    assert!(!a.has_oplog_entry(&write[0].stamp).unwrap(), "premise: A does not hold it yet");
+    a.apply_batch(write).unwrap();
+    assert!(a.has_oplog_entry(&write[0].stamp).unwrap(), "premise: A's log has it now");
+    assert_eq!(stored_text(a).as_deref(), Some(NEW), "premise: A's document has its text");
+    assert!(a.vector_rescans().unwrap().is_empty(), "premise: the apply stored no mark");
+}
+
+async fn a_covered_write_reaches_a_resumed_worker(
+    policy: MergePolicy,
+    arrives: Arrives,
+    issued_by: IssuedBy,
+) {
+    let (a, _da) = engine();
+    let (w, _dw) = engine();
+    a.create_collection_with_policy("shop", "orders", policy, None).unwrap();
+    a.configure_vectors("shop", "orders", made_by_the_server(&["text"])).unwrap();
+    a.insert(&orders_of(&a), doc! { "_id": 1i64, "text": ORIGINAL }).unwrap();
+    w.apply_batch(&entries(&a)).unwrap();
+    later();
+    set(&w, "text", NEW);
+    let write = own_writes(&w);
+    assert_eq!(write.len(), 1, "premise: one write of W's own: {write:?}");
+    let covered = write[0].stamp;
+    let mut claimed = VersionVector::new();
+    claimed.observe(covered);
+    a.absorb_witnessed(&claimed).unwrap();
+    assert!(!a.has_oplog_entry(&covered).unwrap(), "premise: A's log lacks it");
+    assert_eq!(stored_text(&a).as_deref(), Some(ORIGINAL), "premise: and so does its document");
+
+    let mut worker = Worker::start(&a);
+    until("premise: A's worker embeds the document", || chunks(&a) == [ORIGINAL]).await;
+    worker.has_caught_up(&a).await;
+    until("premise: the worker saves a position that covers the write", || {
+        saved_position_covers(&a, covered)
+    })
+    .await;
+    let (provider, written) = worker.stop().await;
+    let saved = a.consumer_position(CONSUMER).unwrap().expect("premise: a saved position");
+    let issued = saved.issued.clone().expect("premise: an issued token");
+    assert_eq!(issued.by, a.origin(), "premise: issued by this member");
+    assert!(issued.delivered.get(covered.origin()) >= covered.hlc, "premise: it covers the write");
+    if issued_by == IssuedBy::AnotherMember {
+        let theirs = ResumeToken::issued(saved.to_stamp(), w.origin(), issued.delivered.clone());
+        a.put_consumer_position(CONSUMER, theirs).unwrap();
+    }
+    assert!(a.vector_rescans().unwrap().is_empty(), "premise: no mark is stored");
+    if arrives == Arrives::WhileTheWorkerIsStopped {
+        takes_the_covered_write(&a, &write);
+    }
+    let mut worker = Worker::run(&a, provider, written);
+    worker.has_caught_up(&a).await;
+    if arrives == Arrives::AfterTheResume {
+        takes_the_covered_write(&a, &write);
+    }
+    worker.has_caught_up(&a).await;
+    settled(&worker.provider).await;
+    assert_eq!(chunks(&a), [NEW], "CLAIM: the document is embedded as it is now stored");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_covered_write_that_comes_after_the_resume_is_embedded() {
+    a_covered_write_reaches_a_resumed_worker(
+        MergePolicy::Field,
+        Arrives::AfterTheResume,
+        IssuedBy::ThisMember,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_covered_write_that_comes_while_the_worker_is_stopped_is_embedded() {
+    a_covered_write_reaches_a_resumed_worker(
+        MergePolicy::Field,
+        Arrives::WhileTheWorkerIsStopped,
+        IssuedBy::ThisMember,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_covered_write_is_embedded_after_a_resume_from_another_members_position() {
+    a_covered_write_reaches_a_resumed_worker(
+        MergePolicy::Field,
+        Arrives::AfterTheResume,
+        IssuedBy::AnotherMember,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_covered_write_of_a_document_collection_is_embedded_too() {
+    a_covered_write_reaches_a_resumed_worker(
+        MergePolicy::Document,
+        Arrives::AfterTheResume,
+        IssuedBy::ThisMember,
+    )
+    .await;
 }

@@ -24003,3 +24003,192 @@ async fn a_flip_that_buries_a_collection_with_vectors_forgets_the_graph_of_its_s
     assert!(!snapshot_of(&server, shadow).exists(), "and kept its snapshot on disk");
     consumer.abort();
 }
+
+// -- What a client reads and is told of a collection's vectors (ADR-231) --------------------------------------
+
+/// Text of a document the client has deleted, which no answer may carry.
+const REMOVED_TEXT: &str = "OLD CONTENT, DELETED BY THE CLIENT";
+
+/// `shop.docs`, `byo`, with documents `a` and `z` and one chunk each.
+async fn two_documents_with_vectors(server: &Server) -> String {
+    let token = byo_collection(server).await;
+    for (id, text) in [("a", REMOVED_TEXT), ("z", "kept")] {
+        let res =
+            server.post("/v1/db/shop/coll/docs/docs", Some(&token), json!({ "_id": id })).await;
+        assert_eq!(res.status, 200, "{:?}", res.body);
+        let res = server
+            .put(
+                &format!("/v1/db/shop/coll/docs/docs/{id}/vectors"),
+                Some(&token),
+                json!([{ "chunk": 0, "vector": [1.0, 0.0, 0.0], "text": text }]),
+            )
+            .await;
+        assert_eq!(res.status, 200, "{:?}", res.body);
+    }
+    token
+}
+
+/// The texts of the chunks the document's vectors read answers with.
+async fn texts_read(server: &Server, token: &str, id: &str) -> Vec<String> {
+    let res = server.get(&format!("/v1/db/shop/coll/docs/docs/{id}/vectors"), Some(token)).await;
+    res.body["chunks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|chunk| chunk["text"].as_str().expect("a chunk's text").to_string())
+        .collect()
+}
+
+/// A deleted document's chunks stay in the shadow until the embedding worker removes them. No worker runs here.
+#[tokio::test]
+async fn the_vectors_read_answers_nothing_of_a_deleted_document() {
+    let server = Server::start().await;
+    let token = two_documents_with_vectors(&server).await;
+    assert_eq!(
+        (texts_read(&server, &token, "a").await, texts_read(&server, &token, "z").await),
+        (vec![REMOVED_TEXT.to_string()], vec!["kept".to_string()]),
+        "premise: both documents' chunks are read"
+    );
+    let res = server.delete("/v1/db/shop/coll/docs/docs/a", Some(&token)).await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+    let engine = &server.state.engine;
+    let shadow = engine.vector_collection("shop", "docs").unwrap().unwrap();
+    assert_eq!(
+        engine.get_vectors(&shadow, &kimmy_core::DocId::String("a".into())).unwrap().len(),
+        1,
+        "premise: the deleted document's chunk is still held"
+    );
+    assert_eq!(
+        (texts_read(&server, &token, "a").await, texts_read(&server, &token, "z").await),
+        (Vec::new(), vec!["kept".to_string()]),
+        "CLAIM: nothing of the deleted document is read, and the other document's chunk is"
+    );
+}
+
+/// A vector shadow whose parent does not stand is refused to a client's read by name, on every route that reaches a
+/// collection by name, and nothing is written. The shadow here is made on the engine, since no route makes one.
+#[tokio::test]
+async fn a_shadow_without_its_parent_is_refused_by_name_on_every_route() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    let name = kimmy_core::vector_meta::shadow_name("docs");
+    let engine = &server.state.engine;
+    let orphan = engine.create_system_collection("shop", &name).unwrap();
+    let source = kimmy_core::DocId::Int64(1);
+    let record = kimmy_core::VectorRecord {
+        source: source.clone(),
+        chunk: 0,
+        source_hlc: kimmy_core::Hlc::new(1, 0),
+        vector: vec![1.0, 0.0, 0.0],
+        text: REMOVED_TEXT.into(),
+        config: None,
+    };
+    engine.put_vectors(&orphan, &source, std::slice::from_ref(&record)).unwrap();
+    assert!(engine.get_collection("shop", "docs").is_err(), "premise: no parent");
+    let held = || engine.get_vectors(&orphan, &source).unwrap();
+    assert_eq!(held(), std::slice::from_ref(&record), "premise: the chunk is held");
+    let chunk_key = match kimmy_core::VectorRecord::id(&kimmy_core::ChunkSource::from(&source), 0) {
+        kimmy_core::DocId::String(key) => key,
+        other => panic!("premise: a chunk's key is a string: {other:?}"),
+    };
+    let res =
+        server.post("/v1/db/shop/collections", Some(&token), json!({ "name": "other" })).await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+    let res = server
+        .post("/v1/db/shop/coll/other/docs", Some(&token), json!({ "_id": 1, "want": chunk_key }))
+        .await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+
+    let by_id = chunk_key.replace('#', "%23");
+    let lookup = json!({ "pipeline": [{ "$lookup": {
+        "from": name, "localField": "want", "foreignField": "_id", "as": "got",
+    } }] });
+    let answers = [
+        (
+            "find",
+            server.post(&format!("/v1/db/shop/coll/{name}/find"), Some(&token), json!({})).await,
+        ),
+        (
+            "read by id",
+            server.get(&format!("/v1/db/shop/coll/{name}/docs/{by_id}"), Some(&token)).await,
+        ),
+        (
+            "$lookup from another collection",
+            server.post("/v1/db/shop/coll/other/aggregate", Some(&token), lookup).await,
+        ),
+        (
+            "find_and_modify",
+            server
+                .post(
+                    &format!("/v1/db/shop/coll/{name}/find_and_modify"),
+                    Some(&token),
+                    json!({ "filter": {}, "update": { "$set": { "text": "changed" } } }),
+                )
+                .await,
+        ),
+        (
+            "webhook registration",
+            server
+                .post(
+                    &format!("/v1/db/shop/coll/{name}/webhooks"),
+                    Some(&token),
+                    // An address reserved for documentation: nothing is looked up, and nothing is sent.
+                    json!({ "url": "https://203.0.113.1/hook" }),
+                )
+                .await,
+        ),
+    ];
+    let found: Vec<(&str, u16, bool)> = answers
+        .iter()
+        .map(|(route, res)| (*route, res.status, res.body.to_string().contains(REMOVED_TEXT)))
+        .collect();
+    let refused: Vec<(&str, u16, bool)> =
+        answers.iter().map(|(route, _)| (*route, 503, false)).collect();
+    assert_eq!(
+        (found, held()),
+        (refused, vec![record]),
+        "CLAIM: each route refuses with 503 and answers with no chunk, and nothing is written"
+    );
+}
+
+/// A PLANTED STATE: a drop record of the collection stands above a live document, with nothing swept. A vector made from
+/// that document is of a life the drop ended, and is not stored; the answer says what was stored.
+#[tokio::test]
+async fn the_vector_write_answers_with_what_it_stored() {
+    let server = Server::start().await;
+    let token = byo_collection(&server).await;
+    let res = server.post("/v1/db/shop/coll/docs/docs", Some(&token), json!({ "_id": "a" })).await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+    let engine = &server.state.engine;
+    let docs = engine.get_collection("shop", "docs").unwrap();
+    let id = kimmy_core::DocId::String("a".into());
+    let made_from = engine.document_stamp(&docs, &id).unwrap().expect("premise: the document").hlc;
+    let record = kimmy_core::Stamp::new(
+        made_from.successor(),
+        kimmy_core::NodeId::from_bytes([7; 16]),
+        Epoch::ZERO,
+    );
+    engine
+        .record_database_tombstone_for_test(
+            kimmy_core::CollectionId::derive("shop", "docs"),
+            record,
+        )
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    assert_eq!(engine.collection_dropped_at(docs.id).unwrap(), Some(record), "premise: the record");
+    assert!(engine.get(&docs, &id).unwrap().is_some(), "premise: the document is live");
+
+    let res = server
+        .put(
+            "/v1/db/shop/coll/docs/docs/a/vectors",
+            Some(&token),
+            json!([{ "chunk": 0, "vector": [1.0, 0.0, 0.0], "text": REMOVED_TEXT }]),
+        )
+        .await;
+    let shadow = engine.vector_collection("shop", "docs").unwrap().unwrap();
+    assert_eq!(
+        (res.status, res.body["stored"].as_u64(), engine.get_vectors(&shadow, &id).unwrap().len()),
+        (200, Some(0), 0),
+        "CLAIM: the write is no error, stores nothing, and answers that it stored nothing"
+    );
+}
