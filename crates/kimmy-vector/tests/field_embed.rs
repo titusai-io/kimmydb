@@ -1547,8 +1547,10 @@ async fn an_older_edit_of_the_text_that_arrives_last_is_embedded_by_its_entry() 
     claim_the_vector_is_of_the_stored_text(&p.a, &mut p.worker, mark).await;
 }
 
-/// The same edit, taken while no worker runs. **The lost position is made by hand:** a token of A's own that names an
-/// entry its log does not hold, which a new run answers by reading again from the start and scanning.
+/// The same edit, taken while no worker runs, and its entry collected before one runs again, so that only the scan
+/// can find the document. **The lost position is made by hand:** a token of A's own that names an entry its log does
+/// not hold, which a new run answers by scanning. **The retention pass is run by hand,** at a time past every entry's
+/// retention; it keeps the log's newest entry, so a write to another collection is made first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_older_edit_of_the_text_is_embedded_after_a_lost_position() {
     let (p, record) = an_older_edit_of_the_text_still_to_come().await;
@@ -1556,6 +1558,17 @@ async fn an_older_edit_of_the_text_is_embedded_after_a_lost_position() {
     let (provider, written) = worker.stop().await;
     pull(&a, &b, b_addr).await;
     the_older_edit_is_taken(&a, record);
+    later();
+    a.create_collection("shop", "elsewhere").unwrap();
+    let a_year_on = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap()
+        + Duration::from_secs(365 * 24 * 60 * 60);
+    a.collect_garbage_at(
+        u64::try_from(a_year_on.as_millis()).unwrap(),
+        kimmy_storage::RetentionPolicy::new(24 * 60 * 60, 24 * 60 * 60),
+    )
+    .unwrap();
+    assert_eq!(entries_of_document_1(&a), 0, "premise: no entry of the document is left");
+    assert!(a.vector_rescans().unwrap().is_empty(), "premise: and no mark is stored");
     let own = a.origin();
     let lost = Stamp::new(Hlc::new(1, 0), own.node, own.epoch);
     assert!(!a.has_oplog_entry(&lost).unwrap(), "premise: the log holds no such entry");
