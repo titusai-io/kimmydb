@@ -7896,6 +7896,26 @@ where
                 history: true,
             });
         }
+        // A page one of whose collections went while the page restored its
+        // definitions (ADR-257) applied nothing past that point and did not move
+        // the pull. The snapshot ends here for this round, planned as it was, and
+        // asks for the same page on a later one, which judges it from its top:
+        // asked again at once, it could meet the same change still being made.
+        // Not a purge wait: there may be nothing being purged.
+        if let Some(gone) = applied.overtaken {
+            info!(
+                %peer,
+                collection = %gone,
+                "a snapshot page's collection went while the page restored it; the snapshot \
+                 resumes from that page on a later round"
+            );
+            return Ok(SnapshotPulled {
+                outcome,
+                complete: false,
+                sender_dropped: false,
+                history: false,
+            });
+        }
         // A page that would create a collection whose earlier life this node
         // is still purging applied nothing and moved nothing (ADR-189). The
         // snapshot ends here for this round, planned as it was, and asks for
@@ -11050,6 +11070,171 @@ mod tests {
         assert_eq!(outcome.purge_pending, 0, "{outcome:?}");
         assert_eq!(outcome.applied, 1, "the page applies once the purge is done: {outcome:?}");
         assert!(engine.get_collection("shop", "orders").is_ok());
+    }
+
+    /// A peer for a scoped snapshot repair: vectors, then the one page for every ask of it, and
+    /// nothing diverging where a round that completed its pull asks. Answers
+    /// where each ask of the page began.
+    async fn one_page_peer(
+        mut stream: tokio::io::DuplexStream,
+        theirs: VersionVector,
+        page: SnapshotPage,
+    ) -> Vec<Option<kimmy_storage::SnapshotCursor>> {
+        assert!(matches!(read_frame(&mut stream).await.unwrap(), Message::AskVersions { .. }));
+        let answer = Message::Vectors {
+            servable: theirs.clone(),
+            witnessed: theirs,
+            facts: None,
+            facts_gen: None,
+            echo: None,
+            replay_from: None,
+            newest_epochs: Vec::new(),
+        };
+        write_frame(&mut stream, &answer).await.unwrap();
+        let mut asked = Vec::new();
+        loop {
+            let answer = match read_frame(&mut stream).await {
+                Ok(Message::AskSnapshot { after, .. }) => {
+                    asked.push(after);
+                    Message::Snapshot(Box::new(page.clone()))
+                }
+                Ok(Message::AskDivergence { .. }) => Message::Divergence {
+                    collections: Vec::new(),
+                    probe_count: None,
+                    incarnations: Vec::new(),
+                    digests: None,
+                    digest_busy: false,
+                    definitions: None,
+                },
+                _ => break,
+            };
+            if write_frame(&mut stream, &answer).await.is_err() {
+                break;
+            }
+        }
+        asked
+    }
+
+    /// A page whose collection went while the page restored it (ADR-257) ends
+    /// the pull for the round: the same page is not asked for again in that
+    /// round, the pull is not complete and has not moved, and nothing is counted
+    /// as a purge wait. A later round asks for the page again and completes.
+    #[tokio::test]
+    async fn a_snapshot_page_overtaken_ends_the_pull_for_the_round_and_a_later_round_takes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        let origin = node(3);
+        let theirs = vector(&[(origin, 9_000)]);
+        let their_node = node(9);
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let orders = CollectionId::derive("shop", "orders");
+        engine.absorb_witnessed(&theirs).unwrap();
+
+        let page = snapshot_page(origin, &[5_000], None, theirs.clone(), true);
+        let mut stalls = PeerStalls::new();
+        assert!(stalls.plan_repair(their_node, orders, Repair::Snapshot));
+        engine.overtake_the_next_page_restore_for_tests();
+
+        let (mut ours, peer_end) = tokio::io::duplex(MAX_FRAME);
+        let peer = tokio::spawn(one_page_peer(peer_end, theirs.clone(), page.clone()));
+        let outcome = sync_round(
+            &engine,
+            &mut ours,
+            addr,
+            their_node,
+            None,
+            &mut stalls,
+            ample(),
+            &RoundClock::default(),
+        )
+        .await
+        .unwrap();
+        drop(ours);
+        let asked = peer.await.unwrap();
+        assert_eq!(asked, vec![None], "CLAIM: the page is asked for once in the round");
+        let stands_at = stalls
+            .snapshots
+            .get(&their_node)
+            .map(|progress| (progress.pages(), progress.after().cloned(), progress.is_complete()));
+        assert_eq!(
+            (stalls.repairing(their_node), stands_at, outcome.purge_pending, outcome.applied),
+            (true, Some((0, None, false)), 0, 0),
+            "CLAIM: the pull is not complete and has not moved: (the repair is kept, the pull stands at its first page, \
+             purge waits, documents applied): {outcome:?}"
+        );
+
+        let (mut ours, peer_end) = tokio::io::duplex(MAX_FRAME);
+        let peer = tokio::spawn(one_page_peer(peer_end, theirs.clone(), page));
+        let outcome = sync_round(
+            &engine,
+            &mut ours,
+            addr,
+            their_node,
+            None,
+            &mut stalls,
+            ample(),
+            &RoundClock::default(),
+        )
+        .await
+        .unwrap();
+        drop(ours);
+        assert_eq!(
+            peer.await.unwrap(),
+            vec![None],
+            "CLAIM: a later round asks for the same page, once"
+        );
+        assert_eq!(
+            (stalls.repairing(their_node), outcome.applied),
+            (false, 1),
+            "CLAIM: a later round completes the pull: (the repair is kept, documents applied): {outcome:?}"
+        );
+        assert!(engine.get_collection("shop", "orders").is_ok());
+    }
+
+    /// A repair whose page is overtaken every round has not advanced: unlike a
+    /// wait on the drop purger, it counts towards `REPAIR_ATTEMPTS` and is
+    /// abandoned, so that a page which could never be taken does not hold the
+    /// peer's one repair for ever.
+    #[tokio::test]
+    async fn a_snapshot_repair_overtaken_every_round_is_abandoned_at_the_stall_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        let origin = node(3);
+        let theirs = vector(&[(origin, 9_000)]);
+        let their_node = node(9);
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let orders = CollectionId::derive("shop", "orders");
+        engine.absorb_witnessed(&theirs).unwrap();
+        let page = snapshot_page(origin, &[5_000], None, theirs.clone(), true);
+        let mut stalls = PeerStalls::new();
+        assert!(stalls.plan_repair(their_node, orders, Repair::Snapshot));
+
+        for round in 0..REPAIR_ATTEMPTS {
+            engine.overtake_the_next_page_restore_for_tests();
+            let (mut ours, peer_end) = tokio::io::duplex(MAX_FRAME);
+            let peer = tokio::spawn(one_page_peer(peer_end, theirs.clone(), page.clone()));
+            let outcome = sync_round(
+                &engine,
+                &mut ours,
+                addr,
+                their_node,
+                None,
+                &mut stalls,
+                ample(),
+                &RoundClock::default(),
+            )
+            .await
+            .unwrap();
+            drop(ours);
+            assert_eq!(peer.await.unwrap(), vec![None], "round {round}: asked for the page");
+            assert_eq!(outcome.applied, 0, "round {round}: {outcome:?}");
+            assert!(stalls.repairing(their_node), "round {round}: still planned");
+        }
+        assert_eq!(
+            (stalls.repair_due(their_node, false), stalls.repairing(their_node)),
+            (None, false),
+            "CLAIM: after the stall limit the repair is abandoned: (what is due, a repair is planned)"
+        );
     }
 
     /// ADR-152 on the repair path. A snapshot repair asks for the one

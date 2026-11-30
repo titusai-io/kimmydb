@@ -295,6 +295,9 @@ pub struct Engine {
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) snapshot_reader_hook_for_test:
         Mutex<Option<Arc<crate::snapshot::SnapshotReaderHook>>>,
+    /// Armed by a test, for one use: the next collection a snapshot page restores is answered as gone from under it.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) overtake_next_page_restore: std::sync::atomic::AtomicBool,
     /// Armed by a test, for one use: the next validator a replicated creation carries for a collection already held is refused.
     #[cfg(test)]
     pub(crate) refuse_the_next_adopted_validator: std::sync::atomic::AtomicBool,
@@ -1942,6 +1945,8 @@ impl Engine {
             snapshot_page_bytes_for_test: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
             snapshot_reader_hook_for_test: Mutex::new(None),
+            #[cfg(any(test, feature = "test-hooks"))]
+            overtake_next_page_restore: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             refuse_the_next_adopted_validator: std::sync::atomic::AtomicBool::new(false),
             coalescer: Mutex::new(None),
@@ -3025,6 +3030,20 @@ impl Engine {
             "the clock bound is held still"
         );
         self.clock_frozen_ms.store(ms.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Answer, once, as though the next collection a snapshot page restores went while its definitions were being
+    /// restored: the page then stops (`SnapshotApplied::overtaken`). The product's own way there is a drop that commits
+    /// inside the page, which another crate's test has no way to time. Test builds and `test-hooks` only.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn overtake_the_next_page_restore_for_tests(&self) {
+        // The name is in the message so that a binary that carries the hook says so in its strings: CI checks that the
+        // shipped server does not.
+        tracing::debug!(
+            hook = "overtake_the_next_page_restore_for_tests",
+            "the next collection a snapshot page restores is answered as gone"
+        );
+        self.overtake_next_page_restore.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// This engine's offset of the U1 clock: the test offset in a test build or under

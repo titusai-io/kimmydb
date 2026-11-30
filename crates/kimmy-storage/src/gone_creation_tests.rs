@@ -12,9 +12,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bson::doc;
+use kimmy_core::register_state::Put;
 use kimmy_core::{
-    CollectionId, DocId, Hlc, MergePolicy, NodeId, OpKind, OplogEntry, Stamp, ValidationAction,
-    ValidationLevel, ValidatorSpec,
+    CollectionId, DocId, Hlc, MergePolicy, NodeId, OpKind, OplogEntry, RegisterEvent, Stamp,
+    ValidationAction, ValidationLevel, ValidatorSpec,
 };
 
 use crate::meta::{CollectionMeta, IndexField};
@@ -982,6 +983,40 @@ fn a_page_stops_where_a_drop_takes_the_collection_under_a_vector_turn_off() {
     let ran = planted_during(Race::VectorRemoval, &w);
     let progress = SnapshotProgress::of_collection(orders_id());
     claim_the_page_stops_and_is_judged_again(&w, progress, &ran, "under a vector turn-off");
+}
+
+/// The validator step looks for its collection through the register, which can read a name as absent over a collection
+/// that stands. Nothing was dropped, and a page that stopped there would stop there every time it was asked for.
+#[test]
+fn a_page_goes_on_where_the_register_reads_a_standing_collections_name_as_absent() {
+    let (a, _da) = engine();
+    let (b, _db) = engine();
+    let standing = b.create_collection("shop", "orders").unwrap().created;
+    later();
+    a.create_collection_with_policy("shop", "orders", MergePolicy::Document, Some(spec())).unwrap();
+    let page_life = orders(&a).unwrap().created;
+    // Planted: a drop of the name in effect in B's register, older than A's life, with nothing buried for it.
+    let planted = Stamp::new(Hlc::new(standing.wall_ms + 1, 0), a.node_id(), a.epoch());
+    assert!(planted.hlc < page_life, "premise: the planted drop is older than A's life");
+    let txn = b.begin_write(crate::engine::WriterHolder::Ddl).unwrap();
+    let put = crate::register::put(&txn, "shop", "orders", planted, RegisterEvent::LogicalDrop);
+    assert_eq!(put.unwrap(), Put::Stored, "premise: the planted event is stored");
+    txn.commit().unwrap();
+    assert!(orders(&b).is_some(), "premise: the collection stands");
+    assert!(b.resolve("shop", "orders").is_err(), "premise: the name reads as absent");
+
+    let mut progress = SnapshotProgress::of_collection(orders_id());
+    let page = a.snapshot_page(None, progress.scope()).unwrap();
+    assert!(
+        page.collections.iter().any(|state| state.validator_changed.is_some()),
+        "premise: the page carries a change of the validator"
+    );
+    let done = b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+    assert_eq!(
+        (done.overtaken, progress.pages()),
+        (None, 1),
+        "CLAIM: the page goes on: (the collection it says it stopped for, pages taken)"
+    );
 }
 
 /// The drops the product itself makes inside a page.

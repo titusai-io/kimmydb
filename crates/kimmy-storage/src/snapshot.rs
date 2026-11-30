@@ -593,6 +593,15 @@ impl CarriedDelete {
     }
 }
 
+/// What restoring a collection a page defines came to, or one step of it.
+enum Restored {
+    /// Done, with this many definitions the node could not take and skipped.
+    Done(usize),
+    /// The collection went while its definitions were being restored. The page stops there
+    /// ([`SnapshotApplied::overtaken`]).
+    Gone,
+}
+
 /// What applying one snapshot page did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SnapshotApplied {
@@ -679,6 +688,12 @@ pub struct SnapshotApplied {
     /// `progress` did not move, and the drop purger has been asked to take
     /// the id next: the same page is asked for again in a later round.
     pub purge_pending: Option<CollectionId>,
+    /// A collection the page defines that went while the page was restoring its
+    /// definitions (ADR-257): a drop committed in between. The page applied
+    /// nothing past that point, `progress` did not move, and the same page is
+    /// asked for again in a later round, which judges it from its top. Not a
+    /// purge wait: there may be nothing to purge.
+    pub overtaken: Option<CollectionId>,
     /// A document of a `field` collection on the page whose clock is more than
     /// `max_clock_skew_secs` ahead of this member's physical clock (U1). The page was rolled back
     /// whole: nothing on it was applied, `progress` did not move, and no coverage was granted. It is
@@ -2350,7 +2365,20 @@ impl Engine {
                 }
             };
             match self.restore_collection(state, &page.versions, carried, seed_grant.as_ref()) {
-                Ok(refused) => {
+                // The one place a step's "gone" is judged, on a page. Gone on, the page would be credited with the
+                // definitions it could not put anywhere, and what the carried options row or a document then makes
+                // again holds none of them.
+                Ok(Restored::Gone) => {
+                    info!(
+                        db = %state.db,
+                        collection = %state.name,
+                        "a collection a snapshot page was restoring went while its definitions were; the page stops \
+                         here without moving on, and is judged from its top when it is asked for again"
+                    );
+                    let id = CollectionId::derive(&state.db, &state.name);
+                    return Ok(SnapshotApplied { overtaken: Some(id), ..Default::default() });
+                }
+                Ok(Restored::Done(refused)) => {
                     ddl_refused += refused;
                     if progress.scope.is_none() {
                         withheld.extend(self.definitions_a_refused_life_keeps(state)?);
@@ -2758,6 +2786,7 @@ impl Engine {
                 history: false,
                 sender_dropped: false,
                 purge_pending: None,
+                overtaken: None,
                 clock_refused: None,
                 restarts: 0,
             }),
@@ -4122,7 +4151,7 @@ impl Engine {
         versions: &VersionVector,
         carried: Option<Stamp>,
         granted: Option<&VersionVector>,
-    ) -> Result<usize> {
+    ) -> Result<Restored> {
         // A definition under a name the swap reserves with nothing to make it the swap's is not made (ADR-272): the page is its sender's
         // current state, and a stage carries its information and a recreation its stamp, so this is a member whose own check was bypassed.
         // Refused, counted and warned of, and the rest of the page goes on.
@@ -4132,7 +4161,7 @@ impl Engine {
             state.stage.is_some(),
             "a snapshot page's definition",
         ) {
-            return Ok(0);
+            return Ok(Restored::Done(0));
         }
         // The creation is SEEN, whatever becomes of it below (history under a drop, a swapped name, adopted by a collection standing, made):
         // its base options are kept for the name's id when they rise (unit N). The `Hlc` is the creation's policy stamp, as the policy is
@@ -4178,9 +4207,9 @@ impl Engine {
                     collection = %state.name,
                     "ignored a definition of a swapped name older than the drop of its database"
                 );
-                return Ok(0);
+                return Ok(Restored::Done(0));
             }
-            return self.restore_definitions_of_a_swapped_name(state, versions);
+            return self.restore_definitions_of_a_swapped_name(state, versions).map(Restored::Done);
         }
         // A vector shadow of a swapped name whose identity is gone (unit S): the swap discarded the parent's vector configuration, so the shadow
         // has no parent to serve, and made here it would stand beside a name whose configuration this very page discards. Before the flip the
@@ -4195,7 +4224,7 @@ impl Engine {
                 collection = %state.name,
                 "ignored a vector shadow of a swapped name"
             );
-            return Ok(0);
+            return Ok(Restored::Done(0));
         }
         // A definition of the page stamped above the floor of a collection that is gone here makes it again from its row (unit P): the
         // life the page's state names is history, and what stands is what the row says, taking the definitions above the floor. A name
@@ -4235,7 +4264,7 @@ impl Engine {
                     collection = %state.name,
                     "ignored a creation older than the drop that removed it"
                 );
-                return Ok(0);
+                return Ok(Restored::Done(0));
             }
             // And one older than the drop of its database (ADR-229), which
             // leaves the collection's own tombstone behind: the entries that
@@ -4250,7 +4279,7 @@ impl Engine {
                     collection = %state.name,
                     "ignored a definition older than the drop of its database"
                 );
-                return Ok(0);
+                return Ok(Restored::Done(0));
             }
             if self.parent_buried_since(&state.db, &state.name, state.created)? {
                 debug!(
@@ -4258,7 +4287,7 @@ impl Engine {
                     collection = %state.name,
                     "ignored a vector shadow whose collection was dropped here after it was created"
                 );
-                return Ok(0);
+                return Ok(Restored::Done(0));
             }
             // `state.created` and not this node's clock: it is the stamp the
             // create carries at its origin, which is what a replayed drop is
@@ -4312,7 +4341,7 @@ impl Engine {
                     crate::sync::race_hooks::absorbed(crate::sync::race_hooks::Race::Restore);
                     // A database's drop that landed since the check above.
                     self.record_database_refusal(&state.db, &state.name, state.created)?;
-                    return Ok(0);
+                    return Ok(Restored::Done(0));
                 }
                 // Checked outside the writer, so the name can be created in
                 // between, by a pull or a push applying its creation. Found
@@ -4402,14 +4431,18 @@ impl Engine {
         };
         #[cfg(test)]
         crate::sync::race_hooks::reach(crate::sync::race_hooks::Race::RestoreDefinitions);
+        #[cfg(any(test, feature = "test-hooks"))]
+        if self.overtake_next_page_restore.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Ok(Restored::Gone);
+        }
 
         let mut refused = 0usize;
         for index in indexes {
             // Gone since the check above: a concurrent local drop, as for the index
-            // creation below (`Ddl::Gone`), and not a failure of the page.
+            // creation below (`Ddl::Gone`), and not a failure of the page, which stops.
             let Some(existing) = Self::unless_gone(self.get_collection(&state.db, &state.name))?
             else {
-                break;
+                return Ok(Restored::Gone);
             };
             let created = self.create_index_inner(
                 &state.db,
@@ -4465,12 +4498,13 @@ impl Engine {
                     }
                 }
                 // The collection was created or found moments ago; gone now
-                // means a concurrent local drop, and the rest of its indexes
-                // have nowhere to go.
-                crate::sync::Ddl::Gone => break,
+                // means a concurrent local drop, and the page stops: gone on, a
+                // collection made again before the next step would take the rest
+                // of the page's definitions without its indexes.
+                crate::sync::Ddl::Gone => return Ok(Restored::Gone),
                 // An index creation creates no collection, so it cannot wait
                 // on the drop purger; were it ever to, the rest of the
-                // collection's indexes wait with it, as for `Gone`.
+                // collection's indexes would be left.
                 crate::sync::Ddl::PurgePending(_) => break,
                 crate::sync::Ddl::Refused(reason) => {
                     refused += 1;
@@ -4499,16 +4533,21 @@ impl Engine {
         #[cfg(test)]
         crate::sync::race_hooks::reach(crate::sync::race_hooks::Race::RestoreIndexed);
         if !vectors_of_the_life_before {
-            refused += self.restore_vector_state(state, versions)?;
+            match self.restore_vector_state(state, versions)? {
+                Restored::Done(skipped) => refused += skipped,
+                Restored::Gone => return Ok(Restored::Gone),
+            }
         }
         let validator_of_the_life_before = match state.validator_changed {
             Some(changed) => self.definition_of_an_ended_life(&standing, changed)?,
             None => false,
         };
-        if !validator_of_the_life_before {
-            self.restore_validator_state(state, versions)?;
+        if !validator_of_the_life_before
+            && let Restored::Gone = self.restore_validator_state(state, versions)?
+        {
+            return Ok(Restored::Gone);
         }
-        Ok(refused)
+        Ok(Restored::Done(refused))
     }
 
     /// Whether this member has swapped `name`: it has register events of it, in effect or ahead of their position, or holds a stage of it.
@@ -4654,13 +4693,18 @@ impl Engine {
         &self,
         state: &CollectionState,
         versions: &VersionVector,
-    ) -> Result<()> {
+    ) -> Result<Restored> {
         let Some(stamp) = state.validator_changed else {
-            return Ok(());
+            return Ok(Restored::Done(0));
         };
         // through the register's door: a name with no register event is `get_collection` exactly, and a swapped name finds the physical it answers from
         if Self::unless_gone(self.definition_target(&state.db, &state.name))?.is_none() {
-            return Ok(());
+            // Gone only where no collection stands under the name: the register can read a name as absent over one that
+            // does, with nothing dropped, and a page stopped for that would stop there every time it was asked for.
+            return Ok(match Self::unless_gone(self.get_collection(&state.db, &state.name))? {
+                None => Restored::Gone,
+                Some(_) => Restored::Done(0),
+            });
         }
         if stamp.hlc > versions.get(stamp.origin()) {
             warn!(
@@ -4671,7 +4715,7 @@ impl Engine {
                 "a snapshot page changed a validator at a stamp its sender's own coverage \
                  does not name; ignored"
             );
-            return Ok(());
+            return Ok(Restored::Done(0));
         }
         self.witness(&stamp);
         let applied = self.set_validator_inner(
@@ -4682,7 +4726,8 @@ impl Engine {
             &|standing| self.definition_of_an_ended_life(standing, stamp),
         );
         match crate::sync::settle(applied)? {
-            crate::sync::Ddl::Applied(_) | crate::sync::Ddl::Gone => Ok(()),
+            crate::sync::Ddl::Applied(_) => Ok(Restored::Done(0)),
+            crate::sync::Ddl::Gone => Ok(Restored::Gone),
             crate::sync::Ddl::PurgePending(_) => Err(crate::StorageError::CollectionPurging {
                 db: state.db.clone(),
                 name: state.name.clone(),
@@ -4695,7 +4740,7 @@ impl Engine {
                     reason = %reason,
                     "skipped a validator in a snapshot this node cannot apply"
                 );
-                Ok(())
+                Ok(Restored::Done(0))
             }
         }
     }
@@ -4716,13 +4761,13 @@ impl Engine {
         &self,
         state: &CollectionState,
         versions: &VersionVector,
-    ) -> Result<usize> {
+    ) -> Result<Restored> {
         if Self::unless_gone(self.get_collection(&state.db, &state.name))?.is_none() {
             // Dropped here since the definitions began: nothing to put it on.
-            return Ok(0);
+            return Ok(Restored::Gone);
         }
         let Some(stamp) = state.vector_changed else {
-            return Ok(0);
+            return Ok(Restored::Done(0));
         };
         if stamp.hlc > versions.get(stamp.origin()) {
             warn!(
@@ -4733,7 +4778,7 @@ impl Engine {
                 "a snapshot page changed a vector configuration at a stamp its sender's own \
                  coverage does not name; ignored"
             );
-            return Ok(0);
+            return Ok(Restored::Done(0));
         }
         // The clock observes a stamp the sender's coverage names whether or not it is
         // newer than ours: it is covered, so safe, and the judgement of which change
@@ -4744,10 +4789,12 @@ impl Engine {
         // state says, a configuration or a turn-off, as the entries route refuses a ConfigureVectors addressed to it. Skipped as a
         // refusal is, and the rest of the state (its indexes, its validator) goes on being applied. The one predicate of the local doors.
         if kimmy_core::Error::refuse_stage_name(&state.name).is_err() {
-            return self.skipped_vector_step(
-                state,
-                "the state is a hidden physical, which keeps no vector configuration",
-            );
+            return self
+                .skipped_vector_step(
+                    state,
+                    "the state is a hidden physical, which keeps no vector configuration",
+                )
+                .map(Restored::Done);
         }
         let history = |standing: &CollectionMeta| self.definition_of_an_ended_life(standing, stamp);
         let history: &dyn Fn(&CollectionMeta) -> Result<bool> = &history;
@@ -4788,11 +4835,15 @@ impl Engine {
     /// grants its coverage; the one configuration this node cannot hold differs from its
     /// peers', which is what `kimmy_sync_ddl_refused_total` counts, as for an index the
     /// page carried that this node cannot build. A collection gone since the page's
-    /// definitions began is a concurrent local drop and has nowhere to put it.
-    fn settled_vector_step<T>(&self, state: &CollectionState, applied: Result<T>) -> Result<usize> {
+    /// definitions began is a concurrent local drop: there is nowhere to put it, and the page stops.
+    fn settled_vector_step<T>(
+        &self,
+        state: &CollectionState,
+        applied: Result<T>,
+    ) -> Result<Restored> {
         match crate::sync::settle(applied)? {
-            crate::sync::Ddl::Applied(_) => Ok(0),
-            crate::sync::Ddl::Gone => Ok(0),
+            crate::sync::Ddl::Applied(_) => Ok(Restored::Done(0)),
+            crate::sync::Ddl::Gone => Ok(Restored::Gone),
             // Unreachable today: a configuration applied from a page creates no shadow (it
             // is its own collection on the page), so nothing in it waits on a purge. Were
             // that ever to change, the safe answer is to fail the page and retry it once
@@ -4804,7 +4855,9 @@ impl Engine {
                 name: state.name.clone(),
                 id: CollectionId::derive(&state.db, &state.name),
             }),
-            crate::sync::Ddl::Refused(reason) => self.skipped_vector_step(state, reason),
+            crate::sync::Ddl::Refused(reason) => {
+                self.skipped_vector_step(state, reason).map(Restored::Done)
+            }
         }
     }
 

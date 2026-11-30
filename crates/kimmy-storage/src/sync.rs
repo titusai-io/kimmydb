@@ -124,14 +124,18 @@ pub struct SyncOutcome {
     /// data, so neither moves the witnessed vector, and the window is
     /// re-served from where it stopped.
     pub deferred: usize,
-    /// Batches this round stopped short at a replicated creation whose name
-    /// this node cannot create yet: a drop of an earlier collection of that
-    /// name still has rows under the id it derives, and the drop purger is
-    /// removing them (ADR-189). At most one per batch, like
+    /// Batches this round stopped short at an entry that waits, with nothing
+    /// missing. Nearly always a replicated creation whose name this node
+    /// cannot create yet: a drop of an earlier collection of that name still
+    /// has rows under the id it derives, and the drop purger is removing them
+    /// (ADR-189); the purger is asked to take that id next, and a later window
+    /// takes the creation once it has. Also a replicated creation that was
+    /// overtaken while it was applied (ADR-257): the collection it was judged
+    /// by went, or changed, before the creation could be appended, and the
+    /// next delivery judges it again, whether or not anything is being purged.
+    /// Each has its own log line. At most one per batch, like
     /// [`Self::unknown_collection`], and like it the entry and everything
-    /// after it are left for the next window. Unlike it, nothing is missing:
-    /// no repair is planned, the purger is asked to take that id next, and
-    /// the next window is taken once it has.
+    /// after it are left for the next window. Unlike it, no repair is planned.
     pub purge_pending: usize,
     /// The entry a batch stopped at when [`Self::purge_pending`] is non-zero,
     /// so a replay resumes just before it rather than past the window.
@@ -1496,12 +1500,24 @@ impl Engine {
                 // nothing stamped after the creation, from any peer that holds
                 // it, until then (ADR-189). `outcome.unknown` stays unset, so
                 // no snapshot is planned for a collection that is not missing.
-                Step::PurgePending(name) => {
-                    info!(
-                        collection = %name,
-                        "a replicated creation waits for the drop purger to remove what an \
-                         earlier collection of that name held; this window ends before it"
-                    );
+                // A creation overtaken while it was applied ends the window the
+                // same way, until it is delivered again (ADR-257).
+                wait @ (Step::PurgePending(_) | Step::Overtaken(_)) => {
+                    if let Step::PurgePending(name) = &wait {
+                        info!(
+                            collection = %name,
+                            "a replicated creation waits for the drop purger to remove what an \
+                             earlier collection of that name held; this window ends before it"
+                        );
+                    }
+                    if let Step::Overtaken(name) = &wait {
+                        info!(
+                            collection = %name,
+                            "a replicated creation was overtaken while it was applied: its \
+                             collection went, or changed, before the creation could be appended; \
+                             this window ends before it, and it is judged again when it comes again"
+                        );
+                    }
                     outcome.purge_pending += 1;
                     outcome.purge_pending_at = Some(entry.stamp);
                     stopped_at = Some(entry.stamp);
@@ -1924,7 +1940,8 @@ impl Engine {
 /// Whether a definition change for a collection this node does not hold, under a
 /// drop's tombstone `dropped` (the later of the collection's and its database's,
 /// `Engine::drop_a_definition_is_judged_by`), belongs to a life of the name this node
-/// has not had yet: a `CreateIndex` or `ConfigureVectors` **stamped after the drop** (`Hlc`,
+/// has not had yet: a `CreateIndex`, `ConfigureVectors`, `ConfigureValidator` or
+/// `CreateCollection` **stamped after the drop** (`Hlc`,
 /// the creation rule's side of the tie, ADR-236). It is of a newer life whose
 /// creation sorts after it in this node's window, or of the life the drop reached
 /// elsewhere and that kept what was written after it (ADR-231, extended); taken as
@@ -1938,10 +1955,17 @@ impl Engine {
 /// holds the drop and no collection would answer the scoped page with the same
 /// tombstone for ever. A definition at or before the drop is of the life it ended,
 /// as everywhere else.
+///
+/// No route of the `CreateCollection` arm answers `UnknownCollection`: a creation whose collection goes while it is
+/// applied is `DdlOutcome::Overtaken`. The kind is named here so that, were one to, a creation stamped after a drop
+/// would still not be taken as history.
 pub(crate) fn defines_a_later_life(entry: &OplogEntry, dropped: Stamp) -> bool {
     matches!(
         entry.kind,
-        OpKind::CreateIndex | OpKind::ConfigureVectors | OpKind::ConfigureValidator
+        OpKind::CreateIndex
+            | OpKind::ConfigureVectors
+            | OpKind::ConfigureValidator
+            | OpKind::CreateCollection
     ) && entry.stamp.hlc > dropped.hlc
 }
 
@@ -2144,6 +2168,14 @@ enum RegisterMode {
     Park,
 }
 
+/// What a replicated creation that found its collection standing was judged by (ADR-257).
+struct JudgedStanding {
+    /// `db.name`, for the log line.
+    name: String,
+    /// The collection's row as the arm's last step left it, or `None` where it found none to judge.
+    row: Option<CollectionMeta>,
+}
+
 /// What a batch counts a schema change as, once [`Engine::apply_ddl`] has
 /// dealt with it.
 #[derive(Debug)]
@@ -2188,6 +2220,9 @@ enum DdlOutcome {
     /// The batch stops at it, and the next window takes it once the drop
     /// purger has removed them.
     PurgePending(String),
+    /// A creation whose collection went, or changed, while it was applied: `db.name`, for the log line. Nothing of the creation is
+    /// appended or witnessed, and the batch stops at it, so that the next delivery judges it from its top (ADR-257).
+    Overtaken(String),
     /// A binding of a stage whose creation this node does not hold (ADR-272): `db.physical`. The batch stops at it, as it does at
     /// a creation that cannot be made yet, and nothing is appended or witnessed; the stage's creation comes before the binding
     /// that names it on every route, so the next window, or the scoped page for the stage, ends the wait.
@@ -2311,6 +2346,8 @@ enum Step {
     /// Left, because it creates a collection whose drop is still being
     /// purged here (ADR-189); `db.name`.
     PurgePending(String),
+    /// Left, because it is a creation that was overtaken while it was applied (ADR-257); `db.name`. Counted as a purge wait is.
+    Overtaken(String),
     /// Taken, and held out of position (a register event parked by this apply, or given again while parked): not witnessed by the
     /// batch, so that it is served again in position.
     Held,
@@ -2571,6 +2608,7 @@ impl Engine {
                 // Deliberately uncounted: see `DdlOutcome::DeclinedReplay`.
                 DdlOutcome::DeclinedReplay => {}
                 DdlOutcome::PurgePending(name) => return Ok(Step::PurgePending(name)),
+                DdlOutcome::Overtaken(name) => return Ok(Step::Overtaken(name)),
                 DdlOutcome::Parked => {
                     outcome.ddl += 1;
                     return Ok(Step::Held);
@@ -2768,21 +2806,26 @@ impl Engine {
     }
 
     /// The validator a `CreateCollection` entry carries, for a collection this node
-    /// already held when it met the entry: applied as a `ConfigureValidator` at the
+    /// found standing when it met the entry: applied as a `ConfigureValidator` at the
     /// entry's stamp would be, so a validator already held at that stamp or a later one
-    /// stands (ADR-257). `None` when there is nothing to do, or it is done; otherwise
-    /// what the entry's outcome is.
+    /// stands (ADR-257). Done, or with nothing to do, it answers what the creation was
+    /// judged by, which its append is held to (`standing` where the entry carries no
+    /// validator, the setter's row where it does); otherwise what the entry's outcome
+    /// is. A collection gone from under the setter is not history: the creation may be
+    /// newer than the drop that took it, so it is overtaken and judged again.
     fn validator_of_a_creation(
         &self,
         target: &kimmy_core::CollectionCreate,
         entry: &OplogEntry,
-    ) -> Result<Option<DdlOutcome>> {
+        standing: Option<CollectionMeta>,
+    ) -> Result<std::result::Result<JudgedStanding, DdlOutcome>> {
+        let name = format!("{}.{}", target.db, target.name);
         let Some(spec) = &target.validator else {
-            return Ok(None);
+            return Ok(Ok(JudgedStanding { name, row: standing }));
         };
         #[cfg(test)]
         if self.refuse_the_next_adopted_validator.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            return Ok(Some(DdlOutcome::Refused));
+            return Ok(Err(DdlOutcome::Refused));
         }
         let applied = settle(self.set_validator_inner(
             &target.db,
@@ -2792,10 +2835,8 @@ impl Engine {
             &|standing| self.definition_of_an_ended_life(standing, entry.stamp),
         ))?;
         Ok(match applied {
-            Ddl::Applied(_) => None,
-            Ddl::Gone => {
-                Some(DdlOutcome::UnknownCollection(format!("{}.{}", target.db, target.name)))
-            }
+            Ddl::Applied(row) => Ok(JudgedStanding { name, row: Some(row) }),
+            Ddl::Gone => Err(DdlOutcome::Overtaken(name)),
             Ddl::Refused(reason) => {
                 warn!(
                     db = %target.db,
@@ -2804,10 +2845,38 @@ impl Engine {
                     "skipped a replicated validator this node cannot apply; the divergence is \
                      counted in kimmy_sync_ddl_refused_total"
                 );
-                Some(DdlOutcome::Refused)
+                Err(DdlOutcome::Refused)
             }
-            Ddl::PurgePending(name) => Some(DdlOutcome::PurgePending(name)),
+            Ddl::PurgePending(name) => Err(DdlOutcome::PurgePending(name)),
         })
+    }
+
+    /// Whether the entry of a creation judged by a collection found standing may still be appended, asked in the writer
+    /// that appends it: the row it was judged by is unchanged there, or a drop at or after the creation is recorded, which
+    /// makes it history whatever stands. An append is final, since the entry is witnessed with it and not offered again.
+    ///
+    /// Unchanged, and not only "a collection of the name stands": the name can be dropped and made again in between, and
+    /// what stands then was never judged. The collection's tombstone alone is read: every drop of a database buries each
+    /// collection under a tombstone of its own. Between the database's record and a collection's burial, a creation whose
+    /// row has changed is stopped and judged on a later delivery; one whose row is unchanged is appended, and the drop's
+    /// burial of that collection then keeps or ends the life by its own rule.
+    fn creation_may_still_be_appended(
+        txn: &redb::WriteTransaction,
+        entry: &OplogEntry,
+        judged: &JudgedStanding,
+    ) -> Result<bool> {
+        if let Some(row) = &judged.row
+            && Self::definition_is(txn, row)?
+        {
+            return Ok(true);
+        }
+        use redb::ReadableTable;
+        let dropped = txn.open_table(crate::tables::COLLECTIONS_DROPPED)?;
+        let Some(held) = dropped.get(entry.collection.0)? else {
+            return Ok(false);
+        };
+        let held = crate::codec::decode_oplog_key(held.value())?;
+        Ok(creation_is_history(entry.stamp.hlc, held.hlc))
     }
 
     /// Apply a replicated schema change.
@@ -2852,6 +2921,8 @@ impl Engine {
         let mut recorded_with_the_append: Vec<(CollectionId, Stamp)> = Vec::new();
         // What a register event does in the transaction of its own append.
         let mut register: Option<RegisterApply> = None;
+        // What a creation that found its collection standing was judged by: its append is held to it.
+        let mut judged: Option<JudgedStanding> = None;
         match entry.kind {
             OpKind::CreateCollection => {
                 let target: kimmy_core::CollectionCreate = bson::deserialize_from_slice(body)?;
@@ -2955,13 +3026,14 @@ impl Engine {
                     // Held already: by this entry applied before, or by another creation
                     // of the name. The validator it carries is then a change like a
                     // `ConfigureValidator`'s, last writer winning on the stamp.
-                    Ok(_) => {
+                    Ok(found) => {
                         // The policy, `R` and `K` of a name are fixed by the later creation, on every member, whichever arrives first, and
                         // the definition follows the options row (`follow_the_options_row`, called above, where the creation is seen): a
                         // creation of a name that carries another `R` than the one held is no inconsistency of its sender, since the row
                         // orders them, and a shadow's creation that carries one is judged through the forcing the row already applies.
-                        if let Some(outcome) = self.validator_of_a_creation(&target, entry)? {
-                            return Ok(outcome);
+                        match self.validator_of_a_creation(&target, entry, Some(found))? {
+                            Ok(by) => judged = Some(by),
+                            Err(outcome) => return Ok(outcome),
                         }
                     }
                     Err(crate::StorageError::Core(kimmy_core::Error::CollectionNotFound {
@@ -3050,10 +3122,13 @@ impl Engine {
                                     collection = %target.name,
                                     "a replicated collection was created by a concurrent apply"
                                 );
-                                if let Some(outcome) =
-                                    self.validator_of_a_creation(&target, entry)?
-                                {
-                                    return Ok(outcome);
+                                // What stands was not made from this creation: its definition follows the options row, as the
+                                // one this arm makes does, before the validator goes on it.
+                                let standing =
+                                    self.follow_the_options_row(&target.db, &target.name)?;
+                                match self.validator_of_a_creation(&target, entry, standing)? {
+                                    Ok(by) => judged = Some(by),
+                                    Err(outcome) => return Ok(outcome),
                                 }
                             }
                             Err(e) => return Err(e),
@@ -3136,6 +3211,7 @@ impl Engine {
                         &[],
                         position,
                         Some(&apply),
+                        None,
                     );
                 }
                 // A drop is the one arm that destroys state, so it is the one
@@ -3670,6 +3746,7 @@ impl Engine {
             &recorded_with_the_append,
             position,
             register.as_ref(),
+            judged.as_ref(),
         )
     }
 
@@ -3794,7 +3871,7 @@ impl Engine {
         entry: &OplogEntry,
         position: crate::engine::Position,
     ) -> Result<DdlOutcome> {
-        self.append_replicated_ddl_recording(entry, &[], position, None)
+        self.append_replicated_ddl_recording(entry, &[], position, None, None)
     }
 
     /// [`Self::append_replicated_ddl`], also writing `tombstones` (each only if
@@ -3808,6 +3885,7 @@ impl Engine {
         tombstones: &[(CollectionId, Stamp)],
         position: crate::engine::Position,
         register: Option<&RegisterApply>,
+        judged: Option<&JudgedStanding>,
     ) -> Result<DdlOutcome> {
         let mut owed = Vec::new();
         for (id, stamp) in tombstones {
@@ -3855,6 +3933,15 @@ impl Engine {
                 }
                 DdlOutcome::Held
             } else {
+                // Asked first, before anything this writer writes: what follows can change the row the creation was judged
+                // by, and a change made here would fail the test on every delivery. An entry already held was appended by
+                // another apply, and is not asked about.
+                if let Some(judged) = judged
+                    && !Self::creation_may_still_be_appended(&txn, entry, judged)?
+                {
+                    txn.abort()?;
+                    return Ok(DdlOutcome::Overtaken(judged.name.clone()));
+                }
                 if !owed.is_empty() {
                     use redb::ReadableTable;
                     let mut dropped = txn.open_table(crate::tables::COLLECTIONS_DROPPED)?;
