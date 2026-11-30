@@ -752,12 +752,17 @@ struct Unheard {
 /// `between` runs on the third member after the drop and before M's `note`: what it writes is stamped above the drop
 /// and below M's record of the document.
 fn a_document_of_a_dropped_life_written_since(between: impl FnOnce(&Engine)) -> Unheard {
+    a_dropped_life_whose_text_is(bson::Bson::String(OLD_TEXT.into()), between)
+}
+
+/// [`a_document_of_a_dropped_life_written_since`], the dropped life's `text` being `old`.
+fn a_dropped_life_whose_text_is(old: bson::Bson, between: impl FnOnce(&Engine)) -> Unheard {
     let (o, d_o) = engine();
     let (m, dm) = engine();
     let (p, dp) = engine();
     let first =
         o.create_collection_with_policy("shop", "orders", MergePolicy::Field, None).unwrap();
-    o.insert(&first, doc! { "_id": 1i64, "text": OLD_TEXT }).unwrap();
+    o.insert(&first, doc! { "_id": 1i64, "text": old }).unwrap();
     let before_the_drop = entries(&o);
     p.apply_batch(&before_the_drop).unwrap();
     later();
@@ -946,25 +951,44 @@ async fn a_held_entry_delivered_again_that_thins_the_document_brings_the_worker_
     claim_embedded_clean(m, "with the sweep still held").await;
 }
 
-/// SWT-19: the vector is held, made before the drop was heard. An entry stamped above the drop and below the record's
-/// stamp thins the document as it is applied, which leaves the record's version where it was, so the worker reads the
-/// vector as current. The sweep then finds nothing to thin, and the vector goes with the shadow's own sweep: that
-/// removal is what must bring the worker back.
+/// SWT-19: a vector made from the dropped life is held, and an entry stamped above the drop and below the record's
+/// stamp thins the document as it is applied, which leaves the record's version where it was. What the drop takes here
+/// gave the vector no text (a number in an embedded field), so the text stays as well, and the worker reads the vector as
+/// current. (Where the thinning moves the text, the vector is of another text and is made again for that.) The sweep
+/// then finds nothing to thin, and the vector goes with the shadow's own sweep: that removal is what must bring the
+/// worker back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_vector_removed_after_the_worker_read_it_as_current_brings_the_worker_back() {
-    let world = a_document_of_a_dropped_life_written_since(|p| {
+    let world = a_dropped_life_whose_text_is(bson::Bson::Int64(7), |p| {
         set(p, "tag", "from the third member");
     });
     let late: Vec<OplogEntry> = own_writes(&world.p);
     assert_eq!(late.len(), 1, "premise: one write of the third member's: {late:?}");
-    assert!(late[0].stamp.hlc > world.the_drop[0].stamp.hlc, "premise: above the drop");
+    let dropped = world.the_drop[0].stamp.hlc;
+    assert!(late[0].stamp.hlc > dropped, "premise: above the drop");
     let m = &world.m;
     let mut worker = Worker::start(m);
-    assert!(eventually(|| !chunks(m).is_empty()).await, "premise: the old text is embedded");
+    assert!(eventually(|| !chunks(m).is_empty()).await, "premise: the document is embedded");
     worker.has_caught_up(m).await;
     let (provider, written) = worker.stop().await;
-    hears_the_drop_with_its_sweep_held(&world);
-    assert!(chunks(m)[0].contains(OLD_TEXT), "premise: the vector of the old text is held");
+    hears_the_drop_walks_stopped(&world);
+    assert_eq!(
+        stored(m),
+        doc! { "_id": 1i64, "text": 7i64, "note": KEPT },
+        "premise: document 1 is not yet thinned"
+    );
+    let oldest_of_the_vector = || {
+        records_of(m, "orders", &one())
+            .into_iter()
+            .map(|record| record.source_oldest)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(chunks(m), [KEPT], "premise: the vector's text is the note alone");
+    assert!(
+        oldest_of_the_vector().iter().all(|oldest| oldest.is_some_and(|oldest| oldest <= dropped)),
+        "premise: and it is made from what the drop ended: {:?}",
+        oldest_of_the_vector()
+    );
     let mut worker = Worker::run(m, provider, written);
     worker.has_caught_up(m).await;
     let version = stored_stamp(m);
@@ -972,7 +996,7 @@ async fn a_vector_removed_after_the_worker_read_it_as_current_brings_the_worker_
     let mark = worker.provider.asked();
     m.apply_batch(&late).unwrap();
     assert_eq!(stored_stamp(m), version, "premise: the record's stamp stays");
-    assert_eq!(stored(m).get_str("text").ok(), None, "premise: and the document is thinned");
+    assert_eq!(stored(m).get("text"), None, "premise: and the document is thinned");
     worker.has_caught_up(m).await;
     settled(&worker.provider).await;
     assert_eq!(
@@ -981,7 +1005,24 @@ async fn a_vector_removed_after_the_worker_read_it_as_current_brings_the_worker_
         "premise: the worker read the vector as current, and nothing is marked"
     );
     m.reconcile_late_drops().unwrap();
-    claim_embedded_clean(m, "after the vector is removed").await;
+    // The vector held until now has the same text, so its text cannot say whether the worker came back. The claim waits
+    // on what only that brings: a new ask, and a vector made from what came after the drop.
+    let brought_back = || {
+        let held = records_of(m, "orders", &one())
+            .into_iter()
+            .map(|record| {
+                (record.text, record.source_oldest.is_some_and(|oldest| oldest > dropped))
+            })
+            .collect::<Vec<_>>();
+        (worker.provider.asked_since(mark), held)
+    };
+    let wanted = (vec![KEPT.to_string()], vec![(KEPT.to_string(), true)]);
+    assert!(
+        eventually(|| brought_back() == wanted).await,
+        "CLAIM, after the vector is removed: the worker is brought back, asks for the note again, and the vector held is \
+         made from what came after the drop: (asked, [(text, made after the drop)]) = {:?}",
+        brought_back()
+    );
 }
 
 // -- Text a drop removes while a batch waits for its provider -----------------------------------------------------
