@@ -429,8 +429,9 @@ struct Alive {
     _dirs: [tempfile::TempDir; 3],
 }
 
-/// A, B and C hold a `field` collection under `config`. B inserts document 1 and deletes it; later C inserts it. A holds
-/// neither yet.
+/// A, B and C hold a `field` collection under `config`. B inserts document 1 and deletes it; C takes both, and later
+/// inserts it again. A holds none of it yet. **C must have taken the delete:** under merge policy `field` a delete ends
+/// every life that has not seen it, however late that life began, so only an insert made having taken it is left alive.
 fn an_insert_later_than_a_delete(config: VectorConfig) -> Alive {
     let (a, da) = engine();
     let (b, db) = engine();
@@ -445,6 +446,8 @@ fn an_insert_later_than_a_delete(config: VectorConfig) -> Alive {
     let delete: Vec<OplogEntry> =
         own_writes(&b).into_iter().filter(|e| e.kind == OpKind::Delete).collect();
     assert_eq!(delete.len(), 1, "premise: one delete: {delete:?}");
+    c.apply_batch(&own_writes(&b)).unwrap();
+    assert_eq!(c.get(&orders_of(&c), &one()).unwrap(), None, "premise: C has taken the delete");
     later();
     c.insert(&orders_of(&c), doc! { "_id": 1i64, "text": "from C" }).unwrap();
     let insert = own_writes(&c);
