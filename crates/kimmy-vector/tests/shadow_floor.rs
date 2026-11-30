@@ -1203,8 +1203,9 @@ fn tickets_dropped_where_one_member_has_not_heard() -> GoneTickets {
     for key in ["plain-ticket", "order#12"] {
         x.insert(&tickets, doc! { "_id": key }).unwrap();
     }
+    // M NEVER HOLDS `tickets`, it takes the drop alone. A member that held it keeps its base options, and makes it
+    // again for a write stamped above the drop: that write is applied, and the answer for a gone collection is not asked.
     w.apply_batch(&entries(&x)).unwrap();
-    m.apply_batch(&entries(&x)).unwrap();
     later();
     assert!(x.drop_collection("shop", "tickets").unwrap(), "premise: the drop on X");
     let id = CollectionId::derive("shop", "tickets");
@@ -1260,6 +1261,10 @@ fn an_ordinary_collections_write_above_its_drop_record_passes_as_history() {
 fn a_delete_whose_key_reads_as_a_chunks_is_left_until_the_collection_arrives() {
     let world = tickets_dropped_where_one_member_has_not_heard();
     world.m.apply_batch(&world.after[..2]).unwrap();
+    assert!(
+        world.m.get_collection("shop", "tickets").is_err(),
+        "premise: M still holds no tickets"
+    );
     let entry = &world.after[2];
     let first = world.m.apply_batch(std::slice::from_ref(entry)).unwrap();
     let left = (first.unknown_collection, not_witnessed(&world.m, entry));
