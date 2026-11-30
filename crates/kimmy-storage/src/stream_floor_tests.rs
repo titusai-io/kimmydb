@@ -6,7 +6,8 @@
 //! drop takes the drop as its floor too, so once the record is collected nothing bounded a stream on any collection made
 //! again.
 //!
-//! The rows here are ST-1 to ST-6 and SWF-1 to SWF-4. SWM-5, a sweep still owed, is with the marker's tests.
+//! The rows here are ST-1 to ST-6 and SWF-1 to SWF-4, and a leg for a stream opened at the tail. SWM-5, a sweep still
+//! owed, is with the marker's tests.
 
 use bson::doc;
 use kimmy_core::{
@@ -105,6 +106,14 @@ fn insert_of(entries: &[OplogEntry], id: i64) -> OplogEntry {
         .iter()
         .find(|entry| entry.kind == OpKind::Insert && entry.doc_id == Some(DocId::Int64(id)))
         .expect("premise: the insert's entry")
+        .clone()
+}
+
+fn creation_of(entries: &[OplogEntry]) -> OplogEntry {
+    entries
+        .iter()
+        .find(|entry| entry.kind == OpKind::CreateCollection && entry.collection == orders_id())
+        .expect("premise: the creation's entry")
         .clone()
 }
 
@@ -608,8 +617,17 @@ async fn a_resume_that_is_accepted_replays_nothing_at_or_below_the_floor() {
     assert!(token.to_stamp().hlc > w.dropped.hlc, "premise: above B's floor");
     assert!(token.to_stamp().hlc.wall_ms > after_the_removal, "premise: stamped after B's removal");
     covers_what_is_held_as_state(&w.b, &token);
-    let old = insert_of(&w.before_the_drop, 1);
-    assert!(w.b.arrival_of(&old.stamp).unwrap().is_some(), "premise: B holds the old insert");
+    // Where the token's vector covered the ended life's entries, the stream would pass them over as delivered, and the
+    // floor under an accepted token would not be what is tested.
+    let covered = &token.issued.as_ref().expect("premise: an issued token").delivered;
+    for ended in [creation_of(&w.before_the_drop), insert_of(&w.before_the_drop, 1)] {
+        assert!(
+            ended.stamp.hlc > covered.get(ended.stamp.origin()),
+            "premise: the token does not cover the ended life's {:?}",
+            ended.kind
+        );
+        assert!(w.b.arrival_of(&ended.stamp).unwrap().is_some(), "premise: B holds it");
+    }
     later();
     insert(&w.b, 50);
 
@@ -619,6 +637,42 @@ async fn a_resume_that_is_accepted_replays_nothing_at_or_below_the_floor() {
         (at_or_below(&events, w.dropped.hlc), delivers(&events, 50)),
         (0, true),
         "CLAIM: nothing at or below the floor is sent, and the standing life's write is: {events:?}"
+    );
+}
+
+// The tail
+
+/// A stream opened at the tail is floored too. What is at or below the floor can still arrive after the open: a member
+/// that is relayed a creation of the earlier life logs it, whatever becomes of it (ADR-236).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_opened_at_the_tail_passes_over_what_arrives_at_or_below_the_floor() {
+    let w = world();
+    relay(&w);
+    transfer(&w.b, &w.c);
+    assert_eq!(floor_of_row(&w.b), Some(w.dropped.hlc), "premise: the sweep took the floor");
+    assert_eq!(record(&w.b), None, "premise: no drop record, so only the floor can pass it over");
+    let creation = creation_of(&w.before_the_drop);
+    assert!(creation.stamp.hlc <= w.dropped.hlc, "premise: at or below the floor");
+    assert!(w.b.arrival_of(&creation.stamp).unwrap().is_none(), "premise: B has not logged it");
+
+    let mut stream = tail(&w.b);
+    w.b.apply_batch(std::slice::from_ref(&creation)).unwrap();
+    assert!(
+        w.b.arrival_of(&creation.stamp).unwrap().is_some(),
+        "premise: B logged it, after the open"
+    );
+    assert_eq!(
+        (floor_of_row(&w.b), record(&w.b)),
+        (Some(w.dropped.hlc), None),
+        "premise: the floor and the record are as they were"
+    );
+    later();
+    insert(&w.b, 50);
+    let events = drain(&mut stream, &w.b).await;
+    assert_eq!(
+        (at_or_below(&events, w.dropped.hlc), delivers(&events, 50)),
+        (0, true),
+        "CLAIM: the creation at or below the floor is passed over, and the standing life's write is sent: {events:?}"
     );
 }
 
