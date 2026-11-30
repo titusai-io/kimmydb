@@ -1557,7 +1557,10 @@ fn the_look_for_a_current_chunk_ends_with_the_documents_own_run() {
     let standing = e.get_collection("shop", &shadow).unwrap();
     for id in 1..=DOCUMENTS {
         e.insert(&orders, doc! { "_id": id, "text": "t" }).unwrap();
-        assert_eq!(e.put_vectors(&standing, &DocId::Int64(id), &chunks_of(id, 1)).unwrap(), 1);
+        let mut chunk = chunks_of(id, 1);
+        chunk[0].source_hlc =
+            e.document_stamp(&orders, &DocId::Int64(id)).unwrap().expect("premise").hlc;
+        assert_eq!(e.put_vectors(&standing, &DocId::Int64(id), &chunk).unwrap(), 1);
     }
     for id in 2..=DOCUMENTS {
         assert_eq!(e.delete_vectors(&standing, &DocId::Int64(id)).unwrap(), 1, "premise: removed");
@@ -1571,8 +1574,9 @@ fn the_look_for_a_current_chunk_ends_with_the_documents_own_run() {
     e.mark_if_left_without_a_vector_in_txn(&txn, &parent, &DocId::Int64(1)).unwrap();
     txn.commit().unwrap();
 
-    // The chunk is of an earlier version, so the look goes to the end of the run and the document is marked.
-    assert!(e.vector_rescan(parent.id).unwrap().is_some(), "premise: no chunk is current");
+    // The chunk is of the stored version, so the set is current: it is read whole, to the end of its run, and nothing is
+    // marked.
+    assert_eq!(e.vector_rescan(parent.id).unwrap(), None, "premise: the set is current");
     assert_eq!(
         crate::vector_source::run_rows::count() - before,
         2,
@@ -1775,10 +1779,9 @@ fn vectors_held_of(e: &Engine, id: i64) -> usize {
 
 #[test]
 fn the_commit_that_thins_a_document_takes_its_vector_and_marks_it_to_be_made_again() {
-    let mut config = byo_config();
-    config.provider =
-        ProviderConfig::Ollama { model: "m".into(), endpoint: "http://127.0.0.1:1".into() };
-    let (b, _db) = stopped_after_the_commit_that_thins(config);
+    // Two embedded fields: a thinned document keeps its note, so it has text to be embedded again. A document left
+    // with none, and no chunk, needs no mark.
+    let (b, _db) = stopped_after_the_commit_that_thins(server_config());
     let parent = b.get_collection("shop", "orders").unwrap();
     let held = [1, 2, 3].map(|id| vectors_held_of(&b, id));
     assert_eq!(
