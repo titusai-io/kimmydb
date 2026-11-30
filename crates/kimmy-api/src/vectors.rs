@@ -3326,4 +3326,92 @@ mod tests {
             "CLAIM: the put marks the collection to be checked"
         );
     }
+
+    /// `app.docs`, embedded by the server, holding document 1 and a current vector of it that stands for the server's,
+    /// with no mark left. Returns the state, the collection and its vector collection.
+    fn a_document_with_the_servers_vector(
+        dir: &tempfile::TempDir,
+    ) -> (SharedState, kimmy_storage::CollectionMeta, kimmy_storage::CollectionMeta) {
+        let state = live_state(dir);
+        let engine = &state.engine;
+        let policy = kimmy_core::MergePolicy::Field;
+        engine.create_collection_with_policy("app", "docs", policy, None).unwrap();
+        let provider =
+            ProviderConfig::Ollama { model: "none".into(), endpoint: "http://127.0.0.1:9".into() };
+        let embedded = VectorConfig { provider, ..config() };
+        engine.configure_vectors("app", "docs", embedded.clone()).unwrap();
+        let docs = engine.get_collection("app", "docs").unwrap();
+        let one = DocId::Int64(1);
+        engine.insert(&docs, bson::doc! { "_id": 1i64, "text": "original text" }).unwrap();
+        let shadow = engine.vector_collection("app", "docs").unwrap().unwrap();
+        let held = engine.get(&docs, &one).unwrap().expect("premise: held");
+        let stamp = engine.document_stamp(&docs, &one).unwrap().expect("premise: held").hlc;
+        let of_the_server = VectorRecord {
+            source: one.clone(),
+            chunk: 0,
+            source_hlc: stamp,
+            source_oldest: Some(stamp),
+            vector: vec![1.0, 0.0],
+            text: "original text".into(),
+            config: Some(embedded.fingerprint()),
+            text_fp: Some(kimmy_storage::source_version(stamp, &held, &embedded).text),
+        };
+        assert_eq!(engine.put_vectors(&shadow, &one, &[of_the_server]).unwrap(), 1);
+        engine.clear_vector_rescan(docs.id).unwrap();
+        (state, docs, shadow)
+    }
+
+    /// A client's put of `chunks` for document 1 of `app.docs`, through the route.
+    async fn the_client_puts(state: &SharedState, chunks: Vec<ChunkInput>) -> Value {
+        let path = ("app".to_string(), "docs".to_string(), "1".to_string());
+        let auth = Auth(kimmy_auth::Principal::superuser("test"));
+        let Json(answer) =
+            put_document_vectors(State(state.clone()), auth, Path(path), JsonBody(chunks))
+                .await
+                .unwrap();
+        answer
+    }
+
+    /// The control of the test above: the document has not moved, so the client's set is current and the put leaves no
+    /// mark. A put that always marked would cost a scan of the collection each time.
+    #[tokio::test]
+    async fn a_clients_put_of_a_current_set_leaves_no_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, docs, shadow) = a_document_with_the_servers_vector(&dir);
+        let marks = state.engine.vector_rescan_sequence().unwrap();
+        let chunk = ChunkInput { chunk: 0, vector: vec![0.0, 1.0], text: "the client's".into() };
+        let answer = the_client_puts(&state, vec![chunk]).await;
+        assert_eq!(answer["stored"], 1, "premise: the client's set is stored: {answer}");
+        let held: Vec<String> = state
+            .engine
+            .get_vectors(&shadow, &DocId::Int64(1))
+            .unwrap()
+            .into_iter()
+            .map(|chunk| chunk.text)
+            .collect();
+        assert_eq!(held, ["the client's"], "premise: it replaces the server's");
+        assert_eq!(
+            state.engine.vector_rescan_sequence().unwrap(),
+            marks,
+            "CLAIM: no mark is stored"
+        );
+        assert_eq!(state.engine.vector_rescan(docs.id).unwrap(), None);
+    }
+
+    /// A put of no chunks takes the server's vector away, and in a collection the server embeds nothing but the mark
+    /// brings it back.
+    #[tokio::test]
+    async fn a_clients_put_of_no_chunks_marks_the_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, docs, shadow) = a_document_with_the_servers_vector(&dir);
+        let answer = the_client_puts(&state, Vec::new()).await;
+        assert_eq!(answer["stored"], 0, "premise: nothing is stored: {answer}");
+        let held = state.engine.get_vectors(&shadow, &DocId::Int64(1)).unwrap();
+        assert!(held.is_empty(), "premise: the server's vector is gone: {held:?}");
+        assert_eq!(
+            state.engine.vector_rescan(docs.id).unwrap().map(|(forced, _)| forced),
+            Some(false),
+            "CLAIM: the put marks the collection to be checked"
+        );
+    }
 }
