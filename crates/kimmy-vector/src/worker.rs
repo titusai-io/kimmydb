@@ -8726,4 +8726,21 @@ pub(crate) mod tests {
         assert_eq!(worker.process(&last_entry(&engine)).await.unwrap(), Outcome::Removed);
         assert_eq!(texts(&engine, &shadow, &ids[0].0), ["int seven"], "the Int64 keeps its own");
     }
+
+    /// A reload of the store's marks takes the ones this worker has not read, and no others (ADR-231): an entry that
+    /// wrote its own mark owes no scan when another collection's mark moves the counter the worker watches.
+    #[tokio::test]
+    async fn a_reload_takes_no_scan_for_a_mark_the_worker_wrote() {
+        let (engine, coll, mut worker, _dir) = setup().await;
+        let other = engine.create_collection("app", "other").unwrap();
+        engine.clear_vector_rescan(coll.id).unwrap();
+        worker.backoff.insert(coll.id.0, Backoff::new(tokio::time::Instant::now()));
+        worker.mark(coll.id.0, Unscanned::Check).await;
+        assert!(engine.vector_rescan(coll.id).unwrap().is_some(), "premise: its mark is stored");
+        engine.put_vector_rescan(other.id, false).unwrap();
+        worker.load_marks().await.unwrap();
+        let owed = |id: u64| worker.backoff.get(&id).and_then(|entry| entry.rescan);
+        assert_eq!(owed(other.id.0), Some(Unscanned::Check), "premise: the other's is taken");
+        assert_eq!(owed(coll.id.0), None, "CLAIM: the entry that holds its own mark owes no scan");
+    }
 }

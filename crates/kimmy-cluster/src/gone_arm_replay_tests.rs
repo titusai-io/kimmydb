@@ -232,12 +232,13 @@ fn first_row_not_witnessed(world: &Restored) -> bool {
 }
 
 /// Try the page: it must stall for a collection that is not here, the replay unfinished and the first row unwitnessed.
-fn claim_left(world: &Restored) {
+/// `the_try` names it in the claim, so that where a test makes two a failure says which.
+fn claim_left(world: &Restored, the_try: &str) {
     let page = replay(world);
     assert_eq!(
         (page, world.catch_up.replay_answered(world.x.node_id()), first_row_not_witnessed(world)),
         (ReplayPage::Stalled(ReplayStall::UnknownCollection), false, true),
-        "CLAIM: the page stalls, the replay is not finished and the row is not witnessed"
+        "CLAIM, {the_try}: the page stalls, the replay is not finished and the row is not witnessed"
     );
 }
 
@@ -268,7 +269,7 @@ fn two_rows_written_by_m(backup_at: BackupAt) -> Restored {
 #[test]
 fn a_replayed_vector_row_waits_for_its_shadow_and_is_then_applied() {
     let world = two_rows_written_by_m(BackupAt::AfterTheDrop);
-    claim_left(&world);
+    claim_left(&world, "the first try");
     claim_applied_after_the_pull(&world, &["M's one", "M's two"]);
 }
 
@@ -277,7 +278,7 @@ fn a_replayed_vector_row_waits_for_its_shadow_and_is_then_applied() {
 #[test]
 fn a_replayed_vector_row_waits_when_the_record_arrives_between_two_tries() {
     let world = two_rows_written_by_m(BackupAt::BeforeAnything);
-    claim_left(&world);
+    claim_left(&world, "the first try, no record held");
     let pulled = world.m.apply_batch(&own(&world.x)).unwrap();
     assert!(pulled.purge_pending > 0, "premise: the pull stops at the purge: {pulled:?}");
     assert!(
@@ -285,7 +286,7 @@ fn a_replayed_vector_row_waits_when_the_record_arrives_between_two_tries() {
         "premise: the record is held now"
     );
     assert!(shadow_of(&world.m).is_none(), "premise: and no shadow");
-    claim_left(&world);
+    claim_left(&world, "the second try, the record held");
     claim_applied_after_the_pull(&world, &["M's one", "M's two"]);
 }
 
@@ -326,7 +327,7 @@ fn a_replayed_delete_of_a_chunk_waits_and_then_removes_it() {
         1,
     );
     assert!(rows_held(&world.x).is_empty(), "premise: X took the delete");
-    claim_left(&world);
+    claim_left(&world, "the first try");
     claim_applied_after_the_pull(&world, &[]);
 }
 
@@ -341,6 +342,6 @@ fn a_replayed_shorter_rewrite_waits_and_leaves_no_old_chunk() {
         2,
     );
     assert_eq!(rows_held(&world.x), ["M's whole"], "premise: X took the shorter rewrite");
-    claim_left(&world);
+    claim_left(&world, "the first try");
     claim_applied_after_the_pull(&world, &["M's whole"]);
 }

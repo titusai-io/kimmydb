@@ -1145,4 +1145,66 @@ mod tests {
         assert_eq!(fused.len(), 2, "two documents, not one");
         assert_eq!(fused[0].id, y, "the one ranked by both halves leads");
     }
+
+    /// **Each of the four builders of a hit fills in what its chunk was made from, from the record whose text it
+    /// takes** (ADR-231): what drops a hit while a walk is owed judges that, so a builder that left it out would pass
+    /// the removed text, by its own route alone.
+    #[test]
+    fn every_builder_of_a_hit_says_what_its_chunk_was_made_from() {
+        /// Per document, what a builder's hit says.
+        type Said = Vec<(i64, Option<Hlc>)>;
+        let (engine, shadow, _dir) = setup(&[]);
+        let made_from = [kimmy_core::Hlc::new(111, 0), kimmy_core::Hlc::new(222, 0)];
+        for (source, vector, oldest) in
+            [(1, [1.0, 0.0], made_from[0]), (2, [0.9, 0.1], made_from[1])]
+        {
+            let record = VectorRecord {
+                source: DocId::Int64(source),
+                chunk: 0,
+                source_hlc: oldest,
+                source_oldest: Some(oldest),
+                vector: vector.to_vec(),
+                text: "shared words".into(),
+                config: None,
+            };
+            assert_eq!(engine.put_vectors(&shadow, &DocId::Int64(source), &[record]).unwrap(), 1);
+        }
+        let query = [1.0, 0.0];
+        let options = SearchOptions::default();
+        let sources = [DocId::Int64(1), DocId::Int64(2)];
+        let graph = crate::index::HnswIndex::build(&engine, &shadow, Metric::Cosine, 2).unwrap();
+        let by_builder = [
+            ("the exact scan", vector_search(&engine, &shadow, &query, &options, None).unwrap()),
+            (
+                "the keyed join",
+                vector_search_among_until(&engine, &shadow, &query, &options, &sources, None)
+                    .unwrap(),
+            ),
+            (
+                "the graph walk",
+                graph.search_until(&engine, &shadow, &query, &options, None, None).unwrap(),
+            ),
+            (
+                "the keyword walk",
+                keyword_search(&engine, &shadow, "shared words", &options, 1, None).unwrap(),
+            ),
+        ];
+        let found: Vec<(&str, Said)> = by_builder
+            .into_iter()
+            .map(|(builder, hits)| {
+                let mut said: Said =
+                    ids(&hits).into_iter().zip(hits.iter().map(|hit| hit.source_oldest)).collect();
+                said.sort_unstable();
+                (builder, said)
+            })
+            .collect();
+        let each = vec![(1, Some(made_from[0])), (2, Some(made_from[1]))];
+        assert_eq!(
+            found,
+            ["the exact scan", "the keyed join", "the graph walk", "the keyword walk"]
+                .map(|builder| (builder, each.clone()))
+                .to_vec(),
+            "CLAIM: every builder's hits say what their chunks were made from"
+        );
+    }
 }

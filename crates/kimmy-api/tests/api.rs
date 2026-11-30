@@ -24199,3 +24199,526 @@ async fn the_vector_write_answers_with_what_it_stored() {
         "CLAIM: the write is no error, stores nothing, and answers that it stored nothing"
     );
 }
+
+// -- A walk still owed: what a client is told while it is, and after it (ADR-231) -----------------------------
+//
+// Written with the fix; each is shown red by planted bugs over it. Every refusal is followed by what ends it and the
+// same request again, so a request refused for any other reason is seen.
+
+fn docs_shadow() -> String {
+    kimmy_core::vector_meta::shadow_name("docs")
+}
+
+fn a_moment_later() {
+    std::thread::sleep(std::time::Duration::from_millis(5));
+}
+
+/// A chunk of document `source`, of three dimensions, made from data as old as `from`.
+fn chunk_made_from(source: i64, from: kimmy_core::Hlc, text: &str) -> kimmy_core::VectorRecord {
+    kimmy_core::VectorRecord {
+        source: kimmy_core::DocId::Int64(source),
+        chunk: 0,
+        source_hlc: from,
+        source_oldest: Some(from),
+        vector: vec![1.0, 0.0, 0.0],
+        text: text.into(),
+        config: None,
+    }
+}
+
+/// The texts stored for documents 1 and 2 in the vector collection of `shop.docs`, read on the engine, past the API.
+fn stored_chunks(server: &Server) -> Vec<String> {
+    let engine = &server.state.engine;
+    let shadow = engine.get_collection("shop", &docs_shadow()).expect("a vector collection");
+    [1, 2]
+        .into_iter()
+        .flat_map(|id| engine.get_vectors(&shadow, &kimmy_core::DocId::Int64(id)).unwrap())
+        .map(|chunk| chunk.text)
+        .collect()
+}
+
+fn the_walk_is_owed(server: &Server) -> bool {
+    let engine = &server.state.engine;
+    engine.get_collection("shop", &docs_shadow()).unwrap().source_walk_owed.is_some()
+}
+
+/// This member holds the vector collection of `shop.docs` with no collection of its own, in it a chunk made from text
+/// that another member's drop of `shop.docs` removed, and has then heard that drop.
+///
+/// A PLANTED ARRIVAL: the vector collection is made on the engine. In the product it arrives ahead of its collection
+/// (ADR-178). The chunk is stored before the drop is heard: afterwards this member would refuse it.
+async fn a_held_vector_collection_whose_drop_was_heard() -> (Server, String) {
+    let server = Server::start().await;
+    let token = server.root().await;
+    let engine = &server.state.engine;
+    let one = kimmy_core::DocId::Int64(1);
+
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = Engine::open(&other_dir.path().join("kimmy.redb")).unwrap();
+    let first = other.create_collection("shop", "docs").unwrap();
+    other.insert(&first, bson::doc! { "_id": 1i64, "text": REMOVED_TEXT }).unwrap();
+    let removed_from =
+        other.document_stamp(&first, &one).unwrap().expect("premise: it is there").hlc;
+    a_moment_later();
+    assert!(other.drop_collection("shop", "docs").unwrap(), "premise: the other member's drop");
+    let the_drop: Vec<kimmy_core::OplogEntry> = other
+        .entries_for_peer(kimmy_core::Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+        .unwrap()
+        .entries
+        .into_iter()
+        .filter(|entry| entry.kind == kimmy_core::OpKind::DropCollection)
+        .collect();
+    assert_eq!(the_drop.len(), 1, "premise: one entry for the drop");
+    a_moment_later();
+
+    let held = engine.create_system_collection("shop", &docs_shadow()).unwrap();
+    let removed = chunk_made_from(1, removed_from, REMOVED_TEXT);
+    assert_eq!(
+        engine.put_vectors(&held, &one, std::slice::from_ref(&removed)).unwrap(),
+        1,
+        "premise: the chunk is stored, the drop not yet heard"
+    );
+    a_moment_later();
+    engine.apply_batch(&the_drop).unwrap();
+    assert!(engine.get_collection("shop", "docs").is_err(), "premise: no collection");
+    assert_eq!(stored_chunks(&server), [REMOVED_TEXT], "premise: the chunk is held");
+    assert!(!the_walk_is_owed(&server), "premise: and nothing yet says a walk is owed");
+
+    // A collection of the client's own, for the stages that read another collection from it.
+    let res =
+        server.post("/v1/db/shop/collections", Some(&token), json!({ "name": "other" })).await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+    let res = server
+        .post("/v1/db/shop/coll/other/docs", Some(&token), json!({ "_id": 1, "want": "1#0" }))
+        .await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+    (server, token)
+}
+
+/// `shop.docs`, already on the engine, takes vectors the client writes, documents 1 and 2, and a chunk of document 2
+/// made after the drop.
+async fn fill_the_new_life(server: &Server, token: &str) {
+    let res = server
+        .post(
+            "/v1/db/shop/coll/docs/vector",
+            Some(token),
+            json!({ "fields": ["text"], "provider": { "kind": "byo" }, "dim": 3 }),
+        )
+        .await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+    for id in [1, 2] {
+        let res = server
+            .post("/v1/db/shop/coll/docs/docs", Some(token), json!({ "_id": id, "text": "new" }))
+            .await;
+        assert_eq!(res.status, 200, "{:?}", res.body);
+    }
+    let engine = &server.state.engine;
+    let docs = engine.get_collection("shop", "docs").unwrap();
+    let two = kimmy_core::DocId::Int64(2);
+    let from = engine.document_stamp(&docs, &two).unwrap().expect("premise: document 2").hlc;
+    let shadow = engine.get_collection("shop", &docs_shadow()).unwrap();
+    let kept = chunk_made_from(2, from, "kept note");
+    assert_eq!(engine.put_vectors(&shadow, &two, std::slice::from_ref(&kept)).unwrap(), 1);
+}
+
+/// [`a_held_vector_collection_whose_drop_was_heard`], and then `shop.docs` made over it with the node's walks stopped:
+/// it stands, and what the held vector collection owes is recorded and not run. The client's requests are served.
+async fn a_walk_still_owed() -> (Server, String) {
+    let (server, token) = a_held_vector_collection_whose_drop_was_heard().await;
+    server.state.engine.stop_walks();
+    let made = server.state.engine.create_collection("shop", "docs");
+    assert!(
+        matches!(made, Err(kimmy_storage::StorageError::Stopping(_))),
+        "premise: what is owed is stopped before it begins: {made:?}"
+    );
+    fill_the_new_life(&server, &token).await;
+    assert!(the_walk_is_owed(&server), "premise: the walk is owed");
+    assert_eq!(
+        stored_chunks(&server),
+        [REMOVED_TEXT, "kept note"],
+        "premise: the removed text is still stored, beside a chunk made after the drop"
+    );
+    (server, token)
+}
+
+/// Run what is owed, as a start does.
+fn run_what_is_owed(server: &Server) {
+    server.state.engine.lift_stops_for_test();
+    server.state.engine.reconcile_late_drops().unwrap();
+    assert!(!the_walk_is_owed(server), "premise: nothing is owed now");
+    assert_eq!(stored_chunks(server), ["kept note"], "premise: and the removed text is gone");
+}
+
+/// One way a client reaches a collection by its name, and the status it gets once nothing is owed, which says the
+/// request got past the door.
+struct Way {
+    route: &'static str,
+    path: String,
+    /// `None` for a `GET`.
+    body: Option<Value>,
+    after: u16,
+}
+
+fn by_get(route: &'static str, path: String, after: u16) -> Way {
+    Way { route, path, body: None, after }
+}
+
+fn by_post(route: &'static str, path: String, body: Value) -> Way {
+    Way { route, path, body: Some(body), after: 200 }
+}
+
+fn document_reads() -> Vec<Way> {
+    let at = format!("/v1/db/shop/coll/{}", docs_shadow());
+    vec![
+        by_get("the listing", format!("{at}/docs"), 200),
+        by_post("find", format!("{at}/find"), json!({})),
+        by_post("count", format!("{at}/count"), json!({})),
+        // The removed chunk's own key: once the walk has run there is no such document.
+        by_get("a read by id", format!("{at}/docs/1%230"), 404),
+    ]
+}
+
+/// A `$unionWith` of the name is not among them: that stage refuses a vector collection's name before it reaches the
+/// door, so a leg of it would hold nothing of the door.
+fn pipelines() -> Vec<Way> {
+    let name = docs_shadow();
+    let own = format!("/v1/db/shop/coll/{name}/aggregate");
+    let other = "/v1/db/shop/coll/other/aggregate".to_string();
+    let lookup = json!({ "$lookup": {
+        "from": name, "localField": "want", "foreignField": "_id", "as": "got",
+    } });
+    let graph = json!({ "$graphLookup": {
+        "from": name, "startWith": "$want", "connectFromField": "none", "connectToField": "_id", "as": "got",
+    } });
+    vec![
+        by_post("an aggregation of it", own.clone(), json!({ "pipeline": [{ "$match": {} }] })),
+        by_post("its explain", own, json!({ "pipeline": [{ "$match": {} }], "explain": true })),
+        by_post("$lookup from another", other.clone(), json!({ "pipeline": [lookup] })),
+        by_post("$graphLookup from another", other.clone(), json!({ "pipeline": [graph] })),
+        by_post(
+            "$lookup inside $facet",
+            other,
+            json!({ "pipeline": [{ "$facet": { "a": [lookup] } }] }),
+        ),
+    ]
+}
+
+/// No validator is set on the vector collection: the leg holds the refusal, not a row it would have listed.
+fn derived_views() -> Vec<Way> {
+    let at = format!("/v1/db/shop/coll/{}", docs_shadow());
+    vec![
+        by_get("the schema with examples", format!("{at}/describe?examples=true"), 200),
+        by_get("unique violations", format!("{at}/violations"), 200),
+        by_get("validator violations", format!("{at}/validator/violations"), 200),
+    ]
+}
+
+/// The delete is last, and of what the insert before it made.
+fn writes_by_name() -> Vec<Way> {
+    let at = format!("/v1/db/shop/coll/{}", docs_shadow());
+    let change = json!({ "filter": {}, "update": { "$set": { "mark": "changed" } } });
+    vec![
+        by_post("find_and_modify", format!("{at}/find_and_modify"), change.clone()),
+        by_post("update", format!("{at}/update"), change),
+        by_post("insert", format!("{at}/docs"), json!({ "_id": "added" })),
+        by_post("delete", format!("{at}/delete"), json!({ "filter": { "_id": "added" } })),
+    ]
+}
+
+fn webhook_registration() -> Way {
+    by_post(
+        "a webhook's registration",
+        format!("/v1/db/shop/coll/{}/webhooks", docs_shadow()),
+        json!({ "url": "https://example.com/hook" }),
+    )
+}
+
+async fn send(server: &Server, token: &str, way: &Way) -> Res {
+    match &way.body {
+        Some(body) => server.post(&way.path, Some(token), body.clone()).await,
+        None => server.get(&way.path, Some(token)).await,
+    }
+}
+
+/// CLAIM: each is refused with the retryable error, nothing of the removed chunk is answered, and nothing stored in
+/// the vector collection changes.
+async fn claim_each_waits(server: &Server, token: &str, ways: &[Way]) {
+    let before = stored_chunks(server);
+    let mut found = Vec::new();
+    for way in ways {
+        let res = send(server, token, way).await;
+        let error = res.body["error"].as_str().unwrap_or("").to_string();
+        found.push((way.route, res.status, error, res.body.to_string().contains(REMOVED_TEXT)));
+    }
+    let refused: Vec<_> =
+        ways.iter().map(|way| (way.route, 503, "vectors_settling".to_string(), false)).collect();
+    assert_eq!(
+        (found, stored_chunks(server)),
+        (refused, before),
+        "CLAIM: each is refused, retryable, with nothing of the removed text, and nothing is written"
+    );
+}
+
+/// CLAIM: the same requests are answered, with nothing of the removed text.
+async fn claim_each_answered(server: &Server, token: &str, ways: &[Way]) {
+    let mut found = Vec::new();
+    for way in ways {
+        let res = send(server, token, way).await;
+        found.push((way.route, res.status, res.body.to_string().contains(REMOVED_TEXT)));
+    }
+    let answered: Vec<_> = ways.iter().map(|way| (way.route, way.after, false)).collect();
+    assert_eq!(found, answered, "CLAIM: once nothing is owed the same request is answered");
+}
+
+async fn waits_for_the_walk_then_is_answered(ways: Vec<Way>) {
+    let (server, token) = a_walk_still_owed().await;
+    claim_each_waits(&server, &token, &ways).await;
+    run_what_is_owed(&server);
+    claim_each_answered(&server, &token, &ways).await;
+}
+
+/// The status a WebSocket handshake is answered with.
+async fn watch_status(base: &str, path: &str, token: &str) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let host = base.strip_prefix("http://").expect("http url");
+    let mut stream = tokio::net::TcpStream::connect(host).await.expect("connect");
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\n\
+         Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Authorization: Bearer {token}\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.expect("write");
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        match stream.read(&mut byte).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => head.push(byte[0]),
+        }
+    }
+    let head = String::from_utf8_lossy(&head).into_owned();
+    head.split_whitespace().nth(1).and_then(|status| status.parse().ok()).expect("a status line")
+}
+
+fn watch_of_the_shadow_from_the_start() -> String {
+    format!("/v1/db/shop/coll/{}/watch?from_start=true", docs_shadow())
+}
+
+/// A search leaves out what the walk will remove, by every request that ranks: a plain one, one with a filter, and a
+/// hybrid one with the dense half weighted to nothing, so that its hits are the keyword half's. Each answers the chunk
+/// made after the drop from the same call.
+#[tokio::test]
+async fn a_search_leaves_out_what_an_owed_walk_will_remove() {
+    let (server, token) = a_walk_still_owed().await;
+    let requests = [
+        ("vector_search", json!({ "vector": [1.0, 0.0, 0.0], "k": 10 })),
+        (
+            "vector_search",
+            json!({ "vector": [1.0, 0.0, 0.0], "k": 10, "filter": { "_id": { "$in": [1, 2] } } }),
+        ),
+        (
+            "hybrid_search",
+            json!({ "query": "old content kept note", "vector": [1.0, 0.0, 0.0], "k": 10,
+                    "weights": { "dense": 0.0, "lexical": 1.0 } }),
+        ),
+    ];
+    let mut found = Vec::new();
+    for (route, body) in &requests {
+        let res = server
+            .post(&format!("/v1/db/shop/coll/docs/{route}"), Some(&token), body.clone())
+            .await;
+        let texts: Vec<String> = res.body["matches"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|hit| hit["text"].as_str().expect("a hit's text").to_string())
+            .collect();
+        found.push((res.status, texts));
+    }
+    assert_eq!(
+        found,
+        vec![(200, vec!["kept note".to_string()]); 3],
+        "CLAIM: no search answers the chunk the walk will remove, and each answers the other"
+    );
+}
+
+/// A vector made from no cell a floor takes says it has no oldest one, and no walk removes it: while a walk is owed
+/// it is answered as any other, by a search and by the vectors read.
+#[tokio::test]
+async fn a_vector_made_from_no_counted_cell_is_answered_while_a_walk_is_owed() {
+    let (server, token) = a_walk_still_owed().await;
+    let res = server.post("/v1/db/shop/coll/docs/docs", Some(&token), json!({ "_id": 3 })).await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+    let engine = &server.state.engine;
+    let docs = engine.get_collection("shop", "docs").unwrap();
+    let three = kimmy_core::DocId::Int64(3);
+    let from = engine.document_stamp(&docs, &three).unwrap().expect("premise: document 3").hlc;
+    let shadow = engine.get_collection("shop", &docs_shadow()).unwrap();
+    let mut of_none = chunk_made_from(3, from, "of no cell");
+    of_none.source_oldest = None;
+    assert_eq!(engine.put_vectors(&shadow, &three, std::slice::from_ref(&of_none)).unwrap(), 1);
+    assert!(the_walk_is_owed(&server), "premise: the walk is owed still");
+    let res = server
+        .post(
+            "/v1/db/shop/coll/docs/vector_search",
+            Some(&token),
+            json!({ "vector": [1.0, 0.0, 0.0], "k": 10 }),
+        )
+        .await;
+    let mut hits: Vec<String> = res.body["matches"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|hit| hit["text"].as_str().expect("a hit's text").to_string())
+        .collect();
+    hits.sort();
+    assert_eq!(
+        (res.status, hits, texts_read(&server, &token, "3").await),
+        (
+            200,
+            vec!["kept note".to_string(), "of no cell".to_string()],
+            vec!["of no cell".to_string()]
+        ),
+        "CLAIM: the search and the vectors read answer it, and neither answers the removed text"
+    );
+}
+
+#[tokio::test]
+async fn the_vectors_read_leaves_out_what_an_owed_walk_will_remove() {
+    let (server, token) = a_walk_still_owed().await;
+    assert_eq!(
+        (texts_read(&server, &token, "1").await, texts_read(&server, &token, "2").await),
+        (Vec::<String>::new(), vec!["kept note".to_string()]),
+        "CLAIM: the removed text is not read, and a chunk made after the drop is"
+    );
+}
+
+#[tokio::test]
+async fn document_reads_of_a_vector_collection_wait_for_an_owed_walk() {
+    waits_for_the_walk_then_is_answered(document_reads()).await;
+}
+
+#[tokio::test]
+async fn pipelines_that_read_a_vector_collection_wait_for_an_owed_walk() {
+    waits_for_the_walk_then_is_answered(pipelines()).await;
+}
+
+#[tokio::test]
+async fn derived_views_of_a_vector_collection_wait_for_an_owed_walk() {
+    waits_for_the_walk_then_is_answered(derived_views()).await;
+}
+
+#[tokio::test]
+async fn writes_to_a_vector_collection_by_name_wait_for_an_owed_walk() {
+    waits_for_the_walk_then_is_answered(writes_by_name()).await;
+}
+
+#[tokio::test]
+async fn subscriptions_to_a_vector_collection_wait_for_an_owed_walk() {
+    let (server, token) = a_walk_still_owed().await;
+    let ways = [webhook_registration()];
+    claim_each_waits(&server, &token, &ways).await;
+    let path = watch_of_the_shadow_from_the_start();
+    assert_eq!(
+        watch_status(&server.base, &path, &token).await,
+        503,
+        "CLAIM: a change stream of the vector collection is not opened"
+    );
+    run_what_is_owed(&server);
+    claim_each_answered(&server, &token, &ways).await;
+    assert_eq!(watch_status(&server.base, &path, &token).await, 101, "CLAIM: and then it is");
+}
+
+/// A cursor is a key and nothing else: one taken where the vector collection reads, sent to a member that owes the
+/// walk. Carried by hand.
+#[tokio::test]
+async fn a_next_page_of_a_vector_collection_waits_for_an_owed_walk() {
+    let there = Server::start().await;
+    let there_token = byo_collection(&there).await;
+    for id in [0, 1] {
+        let res = there
+            .post("/v1/db/shop/coll/docs/docs", Some(&there_token), json!({ "_id": id }))
+            .await;
+        assert_eq!(res.status, 200, "{:?}", res.body);
+        let res = there
+            .put(
+                &format!("/v1/db/shop/coll/docs/docs/{id}/vectors"),
+                Some(&there_token),
+                json!([{ "chunk": 0, "vector": [1.0, 0.0, 0.0], "text": "there" }]),
+            )
+            .await;
+        assert_eq!(res.status, 200, "{:?}", res.body);
+    }
+    let find = format!("/v1/db/shop/coll/{}/find", docs_shadow());
+    let first = there.post(&find, Some(&there_token), json!({ "limit": 1 })).await;
+    assert_eq!(first.status, 200, "premise: the first page there: {:?}", first.body);
+    assert_eq!(first.body["documents"][0]["_id"], "0#0", "premise: it ends before the key `1#0`");
+    let cursor = first.body["nextCursor"].as_str().expect("premise: a cursor").to_string();
+
+    let ways = [by_post("the next page", find, json!({ "limit": 10, "cursor": cursor }))];
+    let (server, token) = a_walk_still_owed().await;
+    claim_each_waits(&server, &token, &ways).await;
+    run_what_is_owed(&server);
+    claim_each_answered(&server, &token, &ways).await;
+}
+
+/// The wait is the vector collection's alone: the collection's own reads go on while the walk is owed, a vector
+/// collection that owes nothing and has its collection is read, and the wait ends with the walk.
+#[tokio::test]
+async fn only_the_vector_collection_that_owes_the_walk_waits_and_only_until_it_has_run() {
+    let (server, token) = a_walk_still_owed().await;
+    let own = [
+        by_post("the collection's find", "/v1/db/shop/coll/docs/find".into(), json!({})),
+        by_post("the collection's count", "/v1/db/shop/coll/docs/count".into(), json!({})),
+        by_get("the collection's read by id", "/v1/db/shop/coll/docs/docs/1".into(), 200),
+    ];
+    claim_each_answered(&server, &token, &own).await;
+    run_what_is_owed(&server);
+    let find = format!("/v1/db/shop/coll/{}/find", docs_shadow());
+    let res = server.post(&find, Some(&token), json!({})).await;
+    assert_eq!(
+        (res.status, res.body["documents"].as_array().map(Vec::len)),
+        (200, Some(1)),
+        "CLAIM: after the walk the vector collection is read: {:?}",
+        res.body
+    );
+
+    let healthy = Server::start().await;
+    let token = two_documents_with_vectors(&healthy).await;
+    let res = healthy.post(&find, Some(&token), json!({})).await;
+    assert_eq!(
+        (res.status, res.body["documents"].as_array().map(Vec::len)),
+        (200, Some(2)),
+        "CLAIM: one that owes nothing and has its collection is read: {:?}",
+        res.body
+    );
+}
+
+/// With no collection standing nothing says a walk is owed, and no drop's text may be read there either: every route
+/// by name waits for the collection, and is answered once it is made and what that owes has run.
+#[tokio::test]
+async fn a_vector_collection_without_its_collection_waits_on_every_route() {
+    let (server, token) = a_held_vector_collection_whose_drop_was_heard().await;
+    let ways: Vec<Way> = document_reads()
+        .into_iter()
+        .chain(pipelines())
+        .chain(derived_views())
+        .chain(writes_by_name())
+        .chain([webhook_registration()])
+        .collect();
+    claim_each_waits(&server, &token, &ways).await;
+    let path = watch_of_the_shadow_from_the_start();
+    assert_eq!(
+        watch_status(&server.base, &path, &token).await,
+        503,
+        "CLAIM: and no change stream of it is opened"
+    );
+    server.state.engine.create_collection("shop", "docs").unwrap();
+    fill_the_new_life(&server, &token).await;
+    assert!(!the_walk_is_owed(&server), "premise: the walk ran with the creation");
+    assert_eq!(stored_chunks(&server), ["kept note"], "premise: the removed text is gone");
+    claim_each_answered(&server, &token, &ways).await;
+    assert_eq!(watch_status(&server.base, &path, &token).await, 101, "CLAIM: and then it is");
+}

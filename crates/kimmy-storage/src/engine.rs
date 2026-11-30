@@ -803,6 +803,29 @@ tokio::task_local! {
     static WRITE_WAIT_DEADLINE: std::time::Instant;
 }
 
+/// Test-only: run something when this thread is about to wait for the writer, after everything it does ahead of
+/// that wait. For a test that holds the writer and must know another thread has got that far.
+#[cfg(test)]
+pub(crate) mod writer_seam {
+    use std::cell::RefCell;
+
+    type Ahead = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static AHEAD: RefCell<Option<Ahead>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn run_before_the_next_wait(f: impl FnOnce() + 'static) {
+        AHEAD.with(|c| *c.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub(super) fn reached() {
+        if let Some(f) = AHEAD.with(|c| c.borrow_mut().take()) {
+            f();
+        }
+    }
+}
+
 /// Run `f` with every write it opens bounded to waiting for the writer until `budget` from
 /// now (ADR-151).
 ///
@@ -2455,8 +2478,8 @@ impl Engine {
     /// Lift both stops, and the stops armed to come after so many rows: for a
     /// test that stops the same engine's walks again at another row. No
     /// engine that serves is ever un-stopped.
-    #[cfg(test)]
-    pub(crate) fn lift_stops_for_test(&self) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn lift_stops_for_test(&self) {
         use std::sync::atomic::Ordering;
         self.walks_stopping.store(false, Ordering::SeqCst);
         self.stopping.store(false, Ordering::SeqCst);
@@ -5099,6 +5122,8 @@ impl Engine {
             Continuing::No => write_wait_budget(),
             Continuing::Yes => None,
         };
+        #[cfg(test)]
+        writer_seam::reached();
         let waited_from = std::time::Instant::now();
         // Waiting for the writer is the other blocking step. The queue is
         // this engine's gate (ADR-151), which a caller can wait at for a

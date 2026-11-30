@@ -405,6 +405,8 @@ impl Engine {
             return Ok(false);
         };
         let shadow = serde_json::from_slice::<CollectionMeta>(row.value())?;
+        #[cfg(test)]
+        door_seam::between_the_reads();
         Ok(shadow.source_walk_owed.is_some() || collections.get((db, base))?.is_none())
     }
 
@@ -474,5 +476,220 @@ pub(crate) mod run_rows {
 
     pub(crate) fn count() -> usize {
         COUNT.with(Cell::get)
+    }
+}
+
+/// Test-only: run something between [`Engine::vector_shadow_is_unsettled`]'s read of the shadow's row and what it asks
+/// of the parent. Its answer is of one moment, which only a change made there can show.
+#[cfg(test)]
+pub(crate) mod door_seam {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn run_between_the_next_reads(hook: impl FnOnce() + 'static) {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(crate) fn between_the_reads() {
+        if let Some(hook) = HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! What `source_oldest` counts (ADR-231). The states are built with the merge state's own writer, each write at
+    //! a time of the test's choosing: [`OLD`] is at or below [`BOUND`], [`NEW`] above it.
+
+    use kimmy_core::merge_state::{JoinOptions, MStamp, Path, Value, Writer, WriterId, join};
+
+    use super::*;
+
+    const FIRST: u64 = 500;
+    const OLD: u64 = 1_000;
+    const BOUND: u64 = 2_000;
+    const NEW: u64 = 3_000;
+
+    fn options() -> JoinOptions {
+        JoinOptions::new(1_000_000, i64::MAX).unwrap()
+    }
+
+    fn writer(name: u8) -> Writer {
+        let id = WriterId { node: NodeId::from_bytes([name; 16]), epoch: Epoch::ZERO };
+        Writer::new(id, options())
+    }
+
+    /// The stamps of one write at the time `ms`, as many as it asks for.
+    fn at(writer: &Writer, ms: u64) -> impl FnMut() -> MStamp + use<> {
+        let (id, mut count) = (writer.id, 0);
+        move || {
+            count += 1;
+            MStamp { hlc: Hlc::new(ms, count), writer: id }
+        }
+    }
+
+    fn path(dotted: &str) -> Path {
+        Path::new(dotted.split('.')).unwrap()
+    }
+
+    fn text(value: &str) -> Value {
+        Value::String(value.into())
+    }
+
+    fn inserted(writer: &mut Writer, ms: u64, fields: &[(&str, Value)]) {
+        let fields: Vec<(Path, Value)> =
+            fields.iter().map(|(name, value)| (path(name), value.clone())).collect();
+        let mut stamp = at(writer, ms);
+        writer.insert_stamped(&fields, &mut stamp).unwrap().expect("premise: the insert");
+    }
+
+    fn set(writer: &mut Writer, ms: u64, field: &str, value: &str) {
+        let mut stamp = at(writer, ms);
+        writer.write_set_stamped(&path(field), text(value), &mut stamp).unwrap().expect("premise");
+    }
+
+    /// Whether what is counted under `paths` is at or below the bound; `None` where nothing is counted.
+    fn below_the_bound(state: &MergeState, paths: &[&str]) -> Option<bool> {
+        let paths: Vec<String> = paths.iter().map(ToString::to_string).collect();
+        oldest_counted_cell(state, &paths).map(|oldest| oldest <= Hlc::new(BOUND, 0))
+    }
+
+    /// The cells of `state` at or below the bound, by path, `_id` apart.
+    fn old_cells(state: &MergeState) -> Vec<String> {
+        let bound = Hlc::new(BOUND, 0);
+        let registers = state
+            .regs
+            .iter()
+            .filter(|(_, register)| register.stamp.hlc <= bound)
+            .map(|((_, path), _)| path.segments().join("."));
+        let slots = state
+            .slots
+            .iter()
+            .filter(|(_, slot)| slot.stamp.hlc <= bound)
+            .map(|((_, path, _, _), _)| format!("slot {}", path.segments().join(".")));
+        registers.chain(slots).filter(|path| path != "_id").collect()
+    }
+
+    /// A cell above a field's path can supply its text: an array is one register, and a path is read through it.
+    #[test]
+    fn a_cell_above_a_fields_path_is_counted() {
+        let mut w = writer(1);
+        let held = Value::Array(vec![Value::Document(vec![("b".into(), text("old"))])]);
+        inserted(&mut w, OLD, &[("_id", Value::Int64(1)), ("a", held)]);
+        set(&mut w, NEW, "tag", "new");
+        assert_eq!(old_cells(&w.state), ["a"], "premise: the one old cell is at `a`");
+        assert_eq!(below_the_bound(&w.state, &["a.b"]), Some(true), "CLAIM");
+    }
+
+    /// A cell at the path itself is counted.
+    #[test]
+    fn a_cell_at_a_fields_path_is_counted() {
+        let mut w = writer(1);
+        inserted(&mut w, OLD, &[("_id", Value::Int64(1)), ("text", text("old"))]);
+        set(&mut w, NEW, "tag", "new");
+        assert_eq!(old_cells(&w.state), ["text"], "premise");
+        assert_eq!(below_the_bound(&w.state, &["text"]), Some(true), "CLAIM");
+    }
+
+    /// A cell below a field's path makes the field a map. It is counted although a newer string hides it: the writer of
+    /// the string never saw it, so unset nothing. Where in doubt this counts.
+    #[test]
+    fn a_cell_below_a_fields_path_is_counted_though_it_is_hidden() {
+        let mut older = writer(1);
+        inserted(&mut older, FIRST, &[("_id", Value::Int64(1))]);
+        let mut newer = Writer::from_state(writer(2).id, older.state.clone(), options());
+        set(&mut older, OLD, "a.x", "old");
+        set(&mut newer, NEW, "a", "new");
+        let (state, _) = join(&older.state, &newer.state, &options());
+        assert!(old_cells(&state).contains(&"a.x".to_string()), "premise: the child is held");
+        assert_eq!(below_the_bound(&state, &["a"]), Some(true), "CLAIM");
+    }
+
+    /// With no counted cell there is no oldest one, and a row that says so is history under no bound.
+    #[test]
+    fn a_state_with_no_counted_cell_has_no_oldest_and_is_never_history() {
+        let mut server = writer(1);
+        inserted(&mut server, OLD, &[("_id", Value::Int64(1)), ("tag", text("old"))]);
+        let mut clients = writer(1);
+        inserted(&mut clients, OLD, &[("_id", Value::Int64(1))]);
+        let found = (
+            oldest_counted_cell(&server.state, &["a".to_string()]),
+            oldest_counted_cell(&clients.state, &[]),
+        );
+        assert_eq!(found, (None, None), "CLAIM: nothing is counted");
+        let latest = Some(Hlc::new(u64::MAX >> 16, 0));
+        assert!(!source_is_history(None, latest), "CLAIM: and none is below no bound");
+    }
+
+    /// A field the configuration does not read is not counted for a server-made vector. A client's vector can be made
+    /// of any field, so every cell is counted for it, `_id` apart.
+    #[test]
+    fn only_what_a_configuration_reads_is_counted_and_every_cell_for_a_clients() {
+        let mut w = writer(1);
+        inserted(&mut w, OLD, &[("_id", Value::Int64(1)), ("c", text("old"))]);
+        set(&mut w, NEW, "a", "new");
+        assert_eq!(old_cells(&w.state), ["c"], "premise");
+        assert_eq!(
+            (below_the_bound(&w.state, &["a"]), below_the_bound(&w.state, &[])),
+            (Some(false), Some(true)),
+            "CLAIM: of `a`, nothing old; of every field, the old one"
+        );
+    }
+
+    /// `_id` is never taken by a floor, so it is never what makes a vector old.
+    #[test]
+    fn the_id_is_not_counted() {
+        let mut w = writer(1);
+        inserted(&mut w, FIRST, &[("_id", Value::Int64(1))]);
+        set(&mut w, NEW, "a", "new");
+        assert_eq!(below_the_bound(&w.state, &[]), Some(false), "CLAIM");
+    }
+
+    /// A counter's slot is a cell as a register is.
+    #[test]
+    fn a_counter_slot_is_counted() {
+        let mut w = writer(1);
+        inserted(&mut w, FIRST, &[("_id", Value::Int64(1))]);
+        let mut stamp = at(&w, OLD);
+        w.write_inc_stamped(&path("n"), 1, &mut stamp).unwrap().expect("premise: the increment");
+        set(&mut w, NEW, "text", "new");
+        assert_eq!(old_cells(&w.state), ["slot n"], "premise: the one old cell is a slot");
+        assert_eq!(
+            (below_the_bound(&w.state, &["text", "n"]), below_the_bound(&w.state, &[])),
+            (Some(true), Some(true)),
+            "CLAIM"
+        );
+    }
+
+    /// No delete is counted: no stored state holds a dead life with a cell, so a floor that takes a delete out brings
+    /// no text back. Read from a stored record, under both merge policies; under `document` the count is the version.
+    #[test]
+    fn a_delete_is_not_counted_and_a_documents_count_is_its_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        let field =
+            engine.create_collection_with_policy("shop", "f", MergePolicy::Field, None).unwrap();
+        let id = DocId::Int64(1);
+        engine.insert(&field, bson::doc! { "_id": 1_i64, "a": "old" }).unwrap();
+        engine.delete(&field, &id).unwrap();
+        let deleted = engine.read_source(&field, &id, &[]).unwrap().expect("premise").stamp.hlc;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        engine.insert(&field, bson::doc! { "_id": 1_i64, "a": "new" }).unwrap();
+        for paths in [vec!["a".to_string()], Vec::new()] {
+            let read = engine.read_source(&field, &id, &paths).unwrap().expect("premise");
+            assert!(
+                read.oldest.is_some_and(|oldest| oldest > deleted),
+                "CLAIM: what is counted is above the delete: {read:?} {deleted:?}"
+            );
+        }
+        let plain = engine.create_collection("shop", "d").unwrap();
+        engine.insert(&plain, bson::doc! { "_id": 1_i64, "a": "old" }).unwrap();
+        engine.replace(&plain, &id, bson::doc! { "a": "old", "b": "new" }, false).unwrap();
+        let read = engine.read_source(&plain, &id, &["a".to_string()]).unwrap().expect("premise");
+        assert_eq!(read.oldest, Some(read.stamp.hlc), "CLAIM: under `document`, the version");
     }
 }

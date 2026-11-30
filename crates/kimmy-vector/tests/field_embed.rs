@@ -11,7 +11,11 @@
 //! worker, so the document it changed kept its old vectors.
 //!
 //! The rows here are SWT-11, SWT-12, SWT-13's two arrival orders, SWT-14's two legs and SWT-24's legs (a), (a2), (b)
-//! and (e).
+//! and (e); and, for a document the worker is not to send until it is clean and must be brought back to, SWT-16,
+//! SWT-19, SWT-20's second, third and fourth legs, SWT-22's first two, SWT-8's two worker rows (a mark written behind
+//! a running scan, and one written between the worker's look and a batch it holds), and a batch held for its provider
+//! across a drop. And SWT-15 and SWT-17, what a delete takes of a document's vectors, and SWT-8's forced mark held
+//! over to a new run.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -25,7 +29,9 @@ use kimmy_core::{
 use kimmy_storage::{CollectionMeta, Engine, WalkScope};
 use kimmy_vector::search::{SearchOptions, vector_search};
 use kimmy_vector::worker::CONSUMER;
-use kimmy_vector::{EmbeddingProvider, EmbeddingWorker, Result};
+use kimmy_vector::{
+    BatchSettings, EmbeddingProvider, EmbeddingWorker, Result, VectorError, WorkerCounters,
+};
 use tokio::net::TcpListener;
 
 const SECRET: &str = "a-shared-cluster-secret";
@@ -38,7 +44,17 @@ const WITNESS: &str = "witness";
 #[derive(Default)]
 struct Recorder {
     inputs: Mutex<Vec<String>>,
+    /// While set, every call fails in a way a later one may not.
+    failing: std::sync::atomic::AtomicBool,
+    /// While set, a call that carries more than one text is refused for good.
+    refuses_batches: std::sync::atomic::AtomicBool,
+    /// While set, a call that carries a text holding the key is refused for good: the input is at fault.
+    refuses: Mutex<Option<&'static str>>,
+    /// Run during the first call that is given a text holding the key; where it answers `true`, that call fails.
+    during: Mutex<Option<(&'static str, During)>>,
 }
+
+type During = Box<dyn FnOnce() -> bool + Send>;
 
 impl Recorder {
     fn asked(&self) -> usize {
@@ -56,6 +72,35 @@ impl Recorder {
 impl EmbeddingProvider for Recorder {
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         self.inputs.lock().unwrap().extend(texts.iter().cloned());
+        let during = {
+            let mut during = self.during.lock().unwrap();
+            match &*during {
+                Some((key, _)) if texts.iter().any(|text| text.contains(key)) => during.take(),
+                _ => None,
+            }
+        };
+        let fails_this_call = during.is_some_and(|(_, during)| during());
+        if fails_this_call || self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(VectorError::ProviderRejected {
+                provider: "recorder",
+                status: 503,
+                detail: "down".into(),
+            });
+        }
+        let at_fault = self
+            .refuses
+            .lock()
+            .unwrap()
+            .is_some_and(|key| texts.iter().any(|text| text.contains(key)));
+        let one_at_a_time =
+            texts.len() > 1 && self.refuses_batches.load(std::sync::atomic::Ordering::SeqCst);
+        if at_fault || one_at_a_time {
+            return Err(VectorError::ProviderRejected {
+                provider: "recorder",
+                status: 400,
+                detail: "one at a time".into(),
+            });
+        }
         Ok(texts.iter().map(|_| vec![1.0, 0.0, 0.0, 0.0]).collect())
     }
 
@@ -189,6 +234,7 @@ async fn pull(to: &Arc<Engine>, from: &Arc<Engine>, addr: std::net::SocketAddr) 
 /// handled.
 struct Worker {
     provider: Arc<Recorder>,
+    counters: Arc<WorkerCounters>,
     written: i64,
     task: tokio::task::JoinHandle<()>,
 }
@@ -209,15 +255,26 @@ impl Worker {
 
     /// A new run on the same member, which resumes from what the last one saved.
     fn run(on: &Arc<Engine>, provider: Arc<Recorder>, written: i64) -> Self {
+        Self::run_in_batches(on, provider, written, BatchSettings::default())
+    }
+
+    fn run_in_batches(
+        on: &Arc<Engine>,
+        provider: Arc<Recorder>,
+        written: i64,
+        batches: BatchSettings,
+    ) -> Self {
         let mut worker = EmbeddingWorker::new(Arc::clone(on));
+        worker.set_batching(batches);
         for name in ["orders", "guard"] {
             worker.set_provider(CollectionId::derive("shop", name).0, provider.clone());
         }
+        let counters = worker.counters();
         let task = tokio::spawn(async move {
             let ended = worker.run().await;
             println!("the worker ended: {ended:?}");
         });
-        Self { provider, written, task }
+        Self { provider, counters, written, task }
     }
 
     /// Stop the run, and hand back what a new one needs.
@@ -657,4 +714,739 @@ async fn a_covered_write_of_a_document_collection_is_embedded_too() {
         IssuedBy::ThisMember,
     )
     .await;
+}
+
+// -- A document the worker does not send until it is clean, and is brought back to ---------------------------------
+//
+// The member's walks are stopped only while no worker runs, since a worker's stream is a background walk.
+
+const KEPT: &str = "kept";
+
+/// M made `shop.orders`, a `field` collection with vectors the server makes of `text` and `note`, after another
+/// member's drop of the name, and holds document 1 of the dropped life with a `note` written on M after the drop. A
+/// third member holds that life too. M has not heard the drop.
+struct Unheard {
+    m: Arc<Engine>,
+    p: Arc<Engine>,
+    the_drop: Vec<OplogEntry>,
+    _dirs: [tempfile::TempDir; 3],
+}
+
+/// `between` runs on the third member after the drop and before M's `note`: what it writes is stamped above the drop
+/// and below M's record of the document.
+fn a_document_of_a_dropped_life_written_since(between: impl FnOnce(&Engine)) -> Unheard {
+    let (o, d_o) = engine();
+    let (m, dm) = engine();
+    let (p, dp) = engine();
+    let first =
+        o.create_collection_with_policy("shop", "orders", MergePolicy::Field, None).unwrap();
+    o.insert(&first, doc! { "_id": 1i64, "text": OLD_TEXT }).unwrap();
+    let before_the_drop = entries(&o);
+    p.apply_batch(&before_the_drop).unwrap();
+    later();
+    assert!(o.drop_collection("shop", "orders").unwrap(), "premise: the drop");
+    let the_drop: Vec<OplogEntry> = entries(&o)
+        .into_iter()
+        .filter(|e| e.kind == OpKind::DropCollection && e.collection == orders_id())
+        .collect();
+    assert_eq!(the_drop.len(), 1, "premise: one entry for the drop");
+    later();
+    between(&p);
+    later();
+    m.create_collection_with_policy("shop", "orders", MergePolicy::Field, None).unwrap();
+    m.configure_vectors("shop", "orders", made_by_the_server(&["text", "note"])).unwrap();
+    m.apply_batch(&before_the_drop).unwrap();
+    later();
+    set(&m, "note", KEPT);
+    Unheard { m, p, the_drop, _dirs: [d_o, dm, dp] }
+}
+
+/// M hears the drop with its walks stopped: the drop is recorded, which bounds the collection, and the sweep stops
+/// before it begins. No worker may be running.
+fn hears_the_drop_with_its_sweep_held(world: &Unheard) {
+    hears_the_drop_walks_stopped(world);
+    assert_eq!(
+        stored(&world.m),
+        doc! { "_id": 1i64, "text": OLD_TEXT, "note": KEPT },
+        "premise: document 1 is not yet thinned"
+    );
+}
+
+fn hears_the_drop_walks_stopped(world: &Unheard) {
+    world.m.stop_walks();
+    let heard = world.m.apply_batch(&world.the_drop);
+    assert!(matches!(heard, Err(kimmy_storage::StorageError::Stopping(_))), "premise: {heard:?}");
+    world.m.lift_stops_for_test();
+}
+
+fn orders_mark(e: &Engine) -> Option<(bool, u64)> {
+    e.vector_rescan(orders_id()).unwrap()
+}
+
+fn not_sent(worker: &Worker) -> u64 {
+    worker.counters.removed_text_not_sent.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Whether `done` comes true within thirty seconds. For a claim whose failure is that it never does.
+async fn eventually(mut done: impl FnMut() -> bool) -> bool {
+    let started = Instant::now();
+    while !done() {
+        if started.elapsed() > Duration::from_secs(30) {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    true
+}
+
+/// CLAIM, first: nothing of document 1 was sent, and what was not sent is counted.
+fn claim_not_sent(m: &Engine, worker: &Worker) {
+    assert_eq!(chunks(m), Vec::<String>::new(), "CLAIM: no vector of document 1 is stored");
+    assert!(not_sent(worker) >= 1, "CLAIM: what was not sent is counted");
+}
+
+/// The sweep that was held, run on the live member as a start runs it.
+fn the_held_sweep_runs(m: &Engine) {
+    m.reconcile_late_drops().unwrap();
+    assert_eq!(stored(m), doc! { "_id": 1i64, "note": KEPT }, "premise: document 1 is thinned");
+}
+
+/// CLAIM: the worker, brought back to document 1, embeds what is stored of it.
+async fn claim_embedded_clean(m: &Engine, how: &str) {
+    claim_embedded_as(m, KEPT, how).await;
+}
+
+async fn claim_embedded_as(m: &Engine, text: &str, how: &str) {
+    assert!(
+        eventually(|| chunks(m) == [text]).await,
+        "CLAIM, {how}: document 1 is embedded as it is now stored: {:?}",
+        chunks(m)
+    );
+}
+
+/// SWT-16 (a): the document's own entry brings it to the worker. Nothing of it is sent while it holds removed text;
+/// the sweep that then thins it leaves the mark that brings the worker back, with no restart and no entry for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removed_text_is_not_sent_for_a_documents_own_entry_and_the_sweep_brings_the_worker_back() {
+    let world = a_document_of_a_dropped_life_written_since(|_| {});
+    hears_the_drop_with_its_sweep_held(&world);
+    let mut worker = Worker::start(&world.m);
+    worker.has_caught_up(&world.m).await;
+    settled(&worker.provider).await;
+    assert_eq!(worker.provider.asked_since(0), Vec::<String>::new(), "CLAIM: nothing is sent");
+    claim_not_sent(&world.m, &worker);
+    assert_eq!(orders_mark(&world.m), None, "premise: no mark is stored for the collection");
+    the_held_sweep_runs(&world.m);
+    claim_embedded_clean(&world.m, "after the sweep").await;
+}
+
+/// SWT-16 (b): a scan brings the document to the worker, not its entry: the worker's saved position is past every
+/// entry, and the collection is marked as a held batch marks it. Another document, made after the drop, shows that the
+/// scan ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removed_text_is_not_sent_by_a_scan_either() {
+    let world = a_document_of_a_dropped_life_written_since(|_| {});
+    hears_the_drop_with_its_sweep_held(&world);
+    let m = &world.m;
+    later();
+    m.insert(&orders_of(m), doc! { "_id": 2i64, "text": "made after the drop" }).unwrap();
+    let newest = entries(m).pop().expect("premise: an entry");
+    assert_eq!(newest.doc_id, Some(DocId::Int64(2)), "premise: the newest is document 2's");
+    m.put_consumer_position(CONSUMER, ResumeToken::new(newest.stamp.hlc, newest.stamp.origin()))
+        .unwrap();
+    m.put_vector_rescan(orders_id(), false).unwrap();
+    let mut worker = Worker::start(m);
+    assert!(
+        eventually(|| !records_of(m, "orders", &DocId::Int64(2)).is_empty()).await,
+        "premise: the scan embeds document 2"
+    );
+    assert!(eventually(|| orders_mark(m).is_none()).await, "premise: the scan ends");
+    worker.has_caught_up(m).await;
+    settled(&worker.provider).await;
+    assert_eq!(
+        worker.provider.asked_since(0),
+        ["made after the drop"],
+        "CLAIM: the scan sends document 2 and nothing of document 1"
+    );
+    claim_not_sent(m, &worker);
+    the_held_sweep_runs(m);
+    claim_embedded_clean(m, "after the sweep").await;
+}
+
+/// SWT-20, the second leg: a snapshot page thins the document, with no entry, before the sweep reaches it, and the
+/// sweep then finds nothing of it to thin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_back_document_a_page_cleans_is_embedded() {
+    let world = a_document_of_a_dropped_life_written_since(|_| {});
+    // A fourth member holds M's life as it stands before M hears the drop, and sends the page.
+    let (q, _dq) = engine();
+    q.apply_batch(&entries(&world.m)).unwrap();
+    assert_eq!(stored(&q), stored(&world.m), "premise: the sender holds the same document");
+    hears_the_drop_with_its_sweep_held(&world);
+    let m = &world.m;
+    let mut worker = Worker::start(m);
+    worker.has_caught_up(m).await;
+    settled(&worker.provider).await;
+    claim_not_sent(m, &worker);
+    assert_eq!(orders_mark(m), None, "premise: no mark is stored for the collection");
+    let of_document_1 = |e: &Engine| {
+        entries(e).iter().filter(|x| x.collection == orders_id() && x.doc_id == Some(one())).count()
+    };
+    let before = of_document_1(m);
+    let mut progress = kimmy_storage::SnapshotProgress::of_collection(orders_id());
+    while !progress.is_complete() {
+        let page = q.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+        m.apply_snapshot_page(q.node_id(), &mut progress, &page).unwrap();
+    }
+    assert_eq!(stored(m), doc! { "_id": 1i64, "note": KEPT }, "premise: the page thins it");
+    assert_eq!(of_document_1(m), before, "premise: and appends no entry of it");
+    the_held_sweep_runs(m);
+    claim_embedded_clean(m, "after the page and the sweep").await;
+}
+
+/// SWT-22, the first leg: an entry this member already holds is delivered again, after the bound has risen and before
+/// the sweep reaches the document. The apply thins the stored document and gives the entry no new place in the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_entry_delivered_again_that_thins_the_document_brings_the_worker_back() {
+    let world = a_document_of_a_dropped_life_written_since(|_| {});
+    let note = entries(&world.m)
+        .into_iter()
+        .rfind(|e| e.stamp.node == world.m.node_id() && e.doc_id == Some(one()))
+        .expect("premise: M's own write of the note");
+    hears_the_drop_with_its_sweep_held(&world);
+    let m = &world.m;
+    let mut worker = Worker::start(m);
+    worker.has_caught_up(m).await;
+    settled(&worker.provider).await;
+    claim_not_sent(m, &worker);
+    assert_eq!(orders_mark(m), None, "premise: no mark is stored for the collection");
+    let arrivals = || m.read_arrival_from(0, 100_000).unwrap().len();
+    let held = arrivals();
+    m.apply_batch(std::slice::from_ref(&note)).unwrap();
+    assert_eq!(stored(m), doc! { "_id": 1i64, "note": KEPT }, "premise: the apply thins it");
+    // The witnesses' writes are arrivals too: the count is read before the next one.
+    assert_eq!(arrivals(), held, "premise: and the log takes nothing in");
+    claim_embedded_clean(m, "with the sweep still held").await;
+}
+
+/// SWT-19: the vector is held, made before the drop was heard. An entry stamped above the drop and below the record's
+/// stamp thins the document as it is applied, which leaves the record's version where it was, so the worker reads the
+/// vector as current. The sweep then finds nothing to thin, and the vector goes with the shadow's own sweep: that
+/// removal is what must bring the worker back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vector_removed_after_the_worker_read_it_as_current_brings_the_worker_back() {
+    let world = a_document_of_a_dropped_life_written_since(|p| {
+        set(p, "tag", "from the third member");
+    });
+    let late: Vec<OplogEntry> = own_writes(&world.p);
+    assert_eq!(late.len(), 1, "premise: one write of the third member's: {late:?}");
+    assert!(late[0].stamp.hlc > world.the_drop[0].stamp.hlc, "premise: above the drop");
+    let m = &world.m;
+    let mut worker = Worker::start(m);
+    assert!(eventually(|| !chunks(m).is_empty()).await, "premise: the old text is embedded");
+    worker.has_caught_up(m).await;
+    let (provider, written) = worker.stop().await;
+    hears_the_drop_with_its_sweep_held(&world);
+    assert!(chunks(m)[0].contains(OLD_TEXT), "premise: the vector of the old text is held");
+    let mut worker = Worker::run(m, provider, written);
+    worker.has_caught_up(m).await;
+    let version = stored_stamp(m);
+    assert!(late[0].stamp.hlc < version, "premise: below the record's stamp");
+    let mark = worker.provider.asked();
+    m.apply_batch(&late).unwrap();
+    assert_eq!(stored_stamp(m), version, "premise: the record's stamp stays");
+    assert_eq!(stored(m).get_str("text").ok(), None, "premise: and the document is thinned");
+    worker.has_caught_up(m).await;
+    settled(&worker.provider).await;
+    assert_eq!(
+        (worker.provider.asked_since(mark), orders_mark(m), chunks(m).len()),
+        (Vec::new(), None, 1),
+        "premise: the worker read the vector as current, and nothing is marked"
+    );
+    m.reconcile_late_drops().unwrap();
+    claim_embedded_clean(m, "after the vector is removed").await;
+}
+
+// -- Text a drop removes while a batch waits for its provider -----------------------------------------------------
+
+/// A batch whose call failed is held and sent again, for as long as the provider fails. A drop that bounds its text
+/// arrives meanwhile and is swept. What is held is asked again at the send, and none of the removed text goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_batch_does_not_send_text_a_drop_removed_while_it_waited() {
+    let world = a_document_of_a_dropped_life_written_since(|_| {});
+    let m = &world.m;
+    m.create_collection("shop", "guard").unwrap();
+    m.configure_vectors("shop", "guard", made_by_the_server(&["text"])).unwrap();
+    let provider = Arc::new(Recorder::default());
+    provider.failing.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _worker = Worker::run(m, Arc::clone(&provider), 0);
+    until("premise: the call carrying the old text is made, and fails", || {
+        provider.asked_since(0).iter().any(|text| text.contains(OLD_TEXT))
+    })
+    .await;
+    m.apply_batch(&world.the_drop).unwrap();
+    assert_eq!(
+        stored(m),
+        doc! { "_id": 1i64, "note": KEPT },
+        "premise: the drop is swept while the batch is held"
+    );
+    assert_eq!(chunks(m), Vec::<String>::new(), "premise: nothing is stored");
+    let mark = provider.asked();
+    provider.failing.store(false, std::sync::atomic::Ordering::SeqCst);
+    until("premise: the collection is embedded once the provider answers", || chunks(m) == [KEPT])
+        .await;
+    settled(&provider).await;
+    let sent = provider.asked_since(mark);
+    assert!(
+        !sent.iter().any(|text| text.contains(OLD_TEXT)),
+        "CLAIM: once the drop is swept the provider is never sent the removed text: {sent:?}"
+    );
+}
+
+/// A page of `orders` from `from`, applied whole.
+fn takes_a_page_of_orders(m: &Engine, from: &Engine) {
+    let mut progress = kimmy_storage::SnapshotProgress::of_collection(orders_id());
+    while !progress.is_complete() {
+        let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+        m.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+    }
+}
+
+/// How many entries of document 1 the log holds.
+fn entries_of_document_1(e: &Engine) -> usize {
+    entries(e).iter().filter(|x| x.collection == orders_id() && x.doc_id == Some(one())).count()
+}
+
+/// SWT-20, the fourth leg: the page that thins the document also brings a record of a write that lost, which this
+/// member tells by an entry of its own naming the document. That entry brings the worker to nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_loss_entry_naming_a_cleaned_document_does_not_stand_for_the_mark() {
+    let world = a_document_of_a_dropped_life_written_since(|_| {});
+    let (q, _dq) = engine();
+    let (r, _dr) = engine();
+    for other in [&q, &r] {
+        other.apply_batch(&entries(&world.m)).unwrap();
+    }
+    later();
+    set(&q, "tag", "q");
+    later();
+    set(&r, "tag", "r");
+    q.apply_batch(&own_writes(&r)).unwrap();
+    hears_the_drop_with_its_sweep_held(&world);
+    let m = &world.m;
+    let mut worker = Worker::start(m);
+    worker.has_caught_up(m).await;
+    settled(&worker.provider).await;
+    claim_not_sent(m, &worker);
+    assert_eq!(orders_mark(m), None, "premise: no mark is stored for the collection");
+    let held = m.read_arrival_from(0, 100_000).unwrap().len();
+    takes_a_page_of_orders(m, &q);
+    let of_document_1: Vec<(OpKind, bool)> = m.read_arrival_from(0, 100_000).unwrap()[held..]
+        .iter()
+        .filter(|x| x.collection == orders_id() && x.doc_id == Some(one()))
+        .map(|x| (x.kind, x.stamp.node == m.node_id()))
+        .collect();
+    assert!(
+        !of_document_1.is_empty()
+            && of_document_1.iter().all(|new| *new == (OpKind::LossRecord, true)),
+        "premise: what the page adds to the log under document 1 is M's own loss entries: {of_document_1:?}"
+    );
+    assert_eq!(stored(m).get_str("text").ok(), None, "premise: the page thins it");
+    claim_embedded_clean(m, "after the page, with the sweep still held").await;
+}
+
+// -- A string over a child of a dropped life ---------------------------------------------------------------------
+
+const A_STRING: &str = "a string of the new life";
+
+/// M made `shop.orders`, a `field` collection with vectors of `a`, after another member's drop of the name. It holds
+/// document 1 with a child `a.x` written before the drop and, over it, a string at `a` written since by a member that
+/// holds the document and never saw the child, so unset nothing. M has not heard the drop. Returns the string's write
+/// too.
+fn a_string_over_a_child_of_a_dropped_life() -> (Unheard, OplogEntry) {
+    let (o, d_o) = engine();
+    let (m, dm) = engine();
+    let (w, dw) = engine();
+    let first =
+        o.create_collection_with_policy("shop", "orders", MergePolicy::Field, None).unwrap();
+    o.insert(&first, doc! { "_id": 1i64 }).unwrap();
+    // W takes the document before it has an `a`, and nothing of the child written next.
+    w.apply_batch(&entries(&o)).unwrap();
+    later();
+    o.replace(&first, &one(), doc! { "a": { "x": OLD_TEXT } }, false).unwrap();
+    let before_the_drop = entries(&o);
+    later();
+    assert!(o.drop_collection("shop", "orders").unwrap(), "premise: the drop");
+    let the_drop: Vec<OplogEntry> = entries(&o)
+        .into_iter()
+        .filter(|e| e.kind == OpKind::DropCollection && e.collection == orders_id())
+        .collect();
+    assert_eq!(the_drop.len(), 1, "premise: one entry for the drop");
+    later();
+    m.create_collection_with_policy("shop", "orders", MergePolicy::Field, None).unwrap();
+    m.configure_vectors("shop", "orders", made_by_the_server(&["a"])).unwrap();
+    m.apply_batch(&before_the_drop).unwrap();
+    later();
+    assert_eq!(stored(&w), doc! { "_id": 1i64 }, "premise: W holds the document with no `a`");
+    set(&w, "a", A_STRING);
+    let string = own_writes(&w);
+    assert_eq!(string.len(), 1, "premise: one write of the string's writer: {string:?}");
+    m.apply_batch(&string).unwrap();
+    assert_eq!(stored(&m), doc! { "_id": 1i64, "a": A_STRING }, "premise: the string shows");
+    assert!(
+        oldest_of_a(&m).is_some_and(|oldest| oldest <= the_drop[0].stamp.hlc),
+        "premise: and under it the state still holds a cell from before the drop"
+    );
+    let string = string[0].clone();
+    (Unheard { m, p: w, the_drop, _dirs: [d_o, dm, dw] }, string)
+}
+
+/// The oldest cell of what a vector of `a` would be made from, as stored.
+fn oldest_of_a(m: &Engine) -> Option<Hlc> {
+    m.read_source(&orders_of(m), &one(), &["a".to_string()]).unwrap().expect("premise").oldest
+}
+
+/// M hears the drop with the sweep held, and a worker holds document 1 back for the hidden cell alone.
+async fn held_back_for_the_hidden_child(world: &Unheard) -> Worker {
+    hears_the_drop_walks_stopped(world);
+    let (m, dropped) = (&world.m, world.the_drop[0].stamp.hlc);
+    assert_eq!(stored(m), doc! { "_id": 1i64, "a": A_STRING }, "premise: the string shows");
+    assert!(
+        oldest_of_a(m).is_some_and(|oldest| oldest <= dropped),
+        "premise: the state holds a cell under `a` from before the drop"
+    );
+    let mut worker = Worker::start(m);
+    worker.has_caught_up(m).await;
+    settled(&worker.provider).await;
+    assert_eq!(worker.provider.asked_since(0), Vec::<String>::new(), "premise: nothing is sent");
+    claim_not_sent(m, &worker);
+    assert_eq!(orders_mark(m), None, "premise: no mark is stored for the collection");
+    worker
+}
+
+/// The hidden cell is gone, and nothing a reader sees has moved.
+fn only_the_state_moved(world: &Unheard) {
+    let m = &world.m;
+    assert_eq!(
+        stored(m),
+        doc! { "_id": 1i64, "a": A_STRING },
+        "premise: the document is unchanged"
+    );
+    assert!(
+        oldest_of_a(m).is_some_and(|oldest| oldest > world.the_drop[0].stamp.hlc),
+        "premise: and nothing under `a` is from before the drop"
+    );
+}
+
+/// SWT-20, the third leg: the page thins only what is hidden.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_that_cleans_only_the_hidden_state_brings_the_worker_back() {
+    let (world, _) = a_string_over_a_child_of_a_dropped_life();
+    let (q, _dq) = engine();
+    q.apply_batch(&entries(&world.m)).unwrap();
+    let worker = held_back_for_the_hidden_child(&world).await;
+    let m = &world.m;
+    let before = entries_of_document_1(m);
+    takes_a_page_of_orders(m, &q);
+    assert_eq!(entries_of_document_1(m), before, "premise: the page appends no entry of it");
+    only_the_state_moved(&world);
+    claim_embedded_as(m, A_STRING, "after the page, with the sweep still held").await;
+    drop(worker);
+}
+
+/// SWT-22, the second leg: the string's own write, held, is delivered again. The apply thins only what is hidden.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_entry_that_cleans_only_the_hidden_state_brings_the_worker_back() {
+    let (world, string) = a_string_over_a_child_of_a_dropped_life();
+    let worker = held_back_for_the_hidden_child(&world).await;
+    let m = &world.m;
+    let arrivals = || m.read_arrival_from(0, 100_000).unwrap().len();
+    let held = arrivals();
+    m.apply_batch(std::slice::from_ref(&string)).unwrap();
+    assert_eq!(arrivals(), held, "premise: the log takes nothing in");
+    only_the_state_moved(&world);
+    claim_embedded_as(m, A_STRING, "with the sweep still held").await;
+    drop(worker);
+}
+
+// -- A mark and the scan it asks for -------------------------------------------------------------------------------
+
+/// M's `shop.orders`, whose vectors the server makes of `text`, holds `documents` written before the worker's saved
+/// position, so that only a scan finds them. `shop.guard` is there for the worker's witnesses.
+fn documents_only_a_scan_finds(documents: &[&str]) -> (Arc<Engine>, tempfile::TempDir) {
+    let (m, dm) = engine();
+    for name in ["guard", "orders"] {
+        m.create_collection("shop", name).unwrap();
+        m.configure_vectors("shop", name, made_by_the_server(&["text"])).unwrap();
+    }
+    for (id, text) in documents.iter().enumerate() {
+        m.insert(&orders_of(&m), doc! { "_id": id as i64 + 1, "text": *text }).unwrap();
+    }
+    let newest = entries(&m).pop().expect("premise: an entry");
+    m.put_consumer_position(CONSUMER, ResumeToken::new(newest.stamp.hlc, newest.stamp.origin()))
+        .unwrap();
+    (m, dm)
+}
+
+fn vectors_of(m: &Engine, id: i64) -> usize {
+    records_of(m, "orders", &DocId::Int64(id)).len()
+}
+
+/// SWT-8 (a): while a scan runs, the store marks the collection again for a document the scan has passed. The scan
+/// ends by forgetting the mark it ran for, and that one stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mark_written_behind_a_running_scan_is_scanned_for_again() {
+    let (m, _dm) = documents_only_a_scan_finds(&["first", "second"]);
+    m.put_vector_rescan(orders_id(), false).unwrap();
+    let provider = Arc::new(Recorder::default());
+    let behind = Arc::clone(&m);
+    let written = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = Arc::clone(&written);
+    *provider.during.lock().unwrap() = Some((
+        "second",
+        Box::new(move || {
+            let shadow = behind
+                .get_collection("shop", &kimmy_core::vector_meta::shadow_name("orders"))
+                .unwrap();
+            let removed = behind.delete_vectors(&shadow, &DocId::Int64(1)).unwrap();
+            behind.put_vector_rescan(orders_id(), false).unwrap();
+            seen.store(removed == 1, std::sync::atomic::Ordering::SeqCst);
+            false
+        }),
+    ));
+    let one_at_a_time = BatchSettings { max_chunks: 1, ..BatchSettings::default() };
+    let mut worker = Worker::run_in_batches(&m, provider, 0, one_at_a_time);
+    until("premise: the scan embeds the second document", || vectors_of(&m, 2) == 1).await;
+    assert!(
+        written.load(std::sync::atomic::Ordering::SeqCst),
+        "premise: the first had its vector, which went during the second's call, and the mark was written then"
+    );
+    worker.has_caught_up(&m).await;
+    assert!(
+        eventually(|| vectors_of(&m, 1) == 1).await,
+        "CLAIM: the collection is scanned again, and the first document has its vector"
+    );
+}
+
+/// SWT-8 (c): the store marks the collection after the worker last looked, and the batch then at the provider fails and
+/// is held. The mark the worker writes for the held batch replaces the store's, which it had not read: the scan the
+/// store asked for is still run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mark_the_worker_replaces_unread_is_still_scanned_for() {
+    let (m, _dm) = documents_only_a_scan_finds(&["only a scan finds this one"]);
+    let provider = Arc::new(Recorder::default());
+    let store = Arc::clone(&m);
+    *provider.during.lock().unwrap() = Some((
+        "written while the worker runs",
+        Box::new(move || {
+            store.put_vector_rescan(orders_id(), false).unwrap();
+            true
+        }),
+    ));
+    let mut worker = Worker::run(&m, Arc::clone(&provider), 0);
+    worker.has_caught_up(&m).await;
+    assert_eq!((vectors_of(&m, 1), orders_mark(&m)), (0, None), "premise: no scan is owed");
+    m.insert(&orders_of(&m), doc! { "_id": 2i64, "text": "written while the worker runs" })
+        .unwrap();
+    until("premise: the held batch goes through when it is sent again", || vectors_of(&m, 2) == 1)
+        .await;
+    assert!(
+        provider.during.lock().unwrap().is_none(),
+        "premise: the mark was written during the call that failed"
+    );
+    worker.has_caught_up(&m).await;
+    assert!(
+        eventually(|| vectors_of(&m, 1) == 1).await,
+        "CLAIM: the collection is scanned, and the document only a scan finds has its vector"
+    );
+}
+
+/// A batch the provider refuses for good is taken apart and its documents sent one by one. A drop that bounds one of
+/// them arrives after the batch was refused: that document is asked again before it is sent alone, and is not sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_taken_apart_does_not_send_text_a_drop_removed_meanwhile() {
+    let world = a_document_of_a_dropped_life_written_since(|_| {});
+    let m = &world.m;
+    later();
+    m.insert(&orders_of(m), doc! { "_id": 0i64, "text": "made after the drop" }).unwrap();
+    m.create_collection("shop", "guard").unwrap();
+    m.configure_vectors("shop", "guard", made_by_the_server(&["text"])).unwrap();
+    // Past every entry of `orders`: one scan reads both documents, in one batch.
+    let newest = entries(m).pop().expect("premise: an entry");
+    m.put_consumer_position(CONSUMER, ResumeToken::new(newest.stamp.hlc, newest.stamp.origin()))
+        .unwrap();
+    m.put_vector_rescan(orders_id(), false).unwrap();
+    let provider = Arc::new(Recorder::default());
+    provider.refuses_batches.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (hearing, the_drop) = (Arc::clone(m), world.the_drop.clone());
+    *provider.during.lock().unwrap() = Some((
+        "made after the drop",
+        Box::new(move || {
+            hearing.apply_batch(&the_drop).unwrap();
+            false
+        }),
+    ));
+    let _worker = Worker::run(m, Arc::clone(&provider), 0);
+    until("premise: the other document is embedded alone", || {
+        !records_of(m, "orders", &DocId::Int64(0)).is_empty()
+    })
+    .await;
+    settled(&provider).await;
+    let batch: Vec<String> = provider.asked_since(0).into_iter().take(2).collect();
+    assert!(
+        batch[0] == "made after the drop" && batch[1].contains(OLD_TEXT),
+        "premise: the first call is the batch of both, the document with the old text second: {batch:?}"
+    );
+    assert!(provider.during.lock().unwrap().is_none(), "premise: the drop arrived during it");
+    assert_eq!(stored(m), doc! { "_id": 1i64, "note": KEPT }, "premise: and is swept");
+    let after_the_batch = provider.asked_since(2);
+    assert!(
+        !after_the_batch.iter().any(|text| text.contains(OLD_TEXT)),
+        "CLAIM: the document is never sent alone with the removed text: {after_the_batch:?}"
+    );
+}
+
+/// SWT-8 (b), the worker's half: a mark that asks for a forced scan is forced still when a new run of the worker takes
+/// it, though the store marked the collection for a check after it. What a force changes is how a vector with no
+/// configuration fingerprint is read where none is recorded for the collection: a check takes it as current by its
+/// version, a forced scan asks the provider for the document again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forced_mark_is_scanned_by_force_by_a_new_run() {
+    let (m, _dm) = documents_only_a_scan_finds(&[ORIGINAL]);
+    // A vector stored by hand: of the stored version, with no fingerprint.
+    the_client_puts_a_vector(&m);
+    assert_eq!(
+        records_of(&m, "orders", &one()).iter().map(|r| r.config).collect::<Vec<_>>(),
+        [None],
+        "premise: the vector has no fingerprint"
+    );
+    assert_eq!(m.vector_fingerprint(orders_id()).unwrap(), None, "premise: and none is recorded");
+    m.put_vector_rescan(orders_id(), true).unwrap();
+    m.put_vector_rescan(orders_id(), false).unwrap();
+    assert_eq!(orders_mark(&m).map(|(force, _)| force), Some(true), "premise: still forced");
+    let provider = Arc::new(Recorder::default());
+    let mut worker = Worker::run(&m, Arc::clone(&provider), 0);
+    assert!(
+        eventually(|| provider.asked_since(0) == [ORIGINAL]).await,
+        "CLAIM: the provider is asked for the document again: {:?}",
+        provider.asked_since(0)
+    );
+    worker.has_caught_up(&m).await;
+}
+
+// -- What a delete takes of a document's vectors ------------------------------------------------------------------
+
+/// A client's vector of document 1 as it is stored: with no configuration fingerprint.
+fn the_client_puts_a_vector(m: &Engine) {
+    let shadow = m
+        .get_collection("shop", &kimmy_core::vector_meta::shadow_name("orders"))
+        .expect("premise: a shadow");
+    let record = VectorRecord {
+        source: one(),
+        chunk: 0,
+        source_hlc: stored_stamp(m),
+        source_oldest: None,
+        vector: vec![1.0, 0.0, 0.0, 0.0],
+        text: "the client's".to_string(),
+        config: None,
+    };
+    assert_eq!(m.put_vectors(&shadow, &one(), &[record]).unwrap(), 1, "premise: stored");
+}
+
+/// The worker is held back while document 1 is deleted and its `_id` inserted again. It reads the delete with a live
+/// record under it.
+async fn deleted_and_inserted_again(m: &Arc<Engine>, mut worker: Worker, refused: bool) -> Worker {
+    worker.has_caught_up(m).await;
+    let (provider, written) = worker.stop().await;
+    m.delete(&orders_of(m), &one()).unwrap();
+    later();
+    m.insert(&orders_of(m), doc! { "_id": 1i64, "text": NEW }).unwrap();
+    if refused {
+        *provider.refuses.lock().unwrap() = Some(NEW);
+    }
+    Worker::run(m, provider, written)
+}
+
+/// SWT-15: the provider refuses the new document, so nothing is made that would replace the deleted one's vector.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_read_after_a_new_insert_still_takes_the_deleted_documents_vector() {
+    let (m, _dm) = engine();
+    m.create_collection("shop", "orders").unwrap();
+    m.configure_vectors("shop", "orders", made_by_the_server(&["text"])).unwrap();
+    let worker = Worker::start(&m);
+    m.insert(&orders_of(&m), doc! { "_id": 1i64, "text": ORIGINAL }).unwrap();
+    until("premise: the first document is embedded", || chunks(&m) == [ORIGINAL]).await;
+    let mark = worker.provider.asked();
+    let mut worker = deleted_and_inserted_again(&m, worker, true).await;
+    worker.has_caught_up(&m).await;
+    settled(&worker.provider).await;
+    assert!(
+        worker.provider.asked_since(mark).iter().any(|text| text == NEW),
+        "premise: the provider is asked with the new document, and refuses it"
+    );
+    assert_eq!(chunks(&m), Vec::<String>::new(), "CLAIM: nothing of the deleted document is held");
+}
+
+/// SWT-15 for a client's vectors: the client has put none for the new document.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_read_after_a_new_insert_still_takes_a_clients_vector_of_the_deleted_one() {
+    let (m, _dm) = engine();
+    m.create_collection("shop", "orders").unwrap();
+    m.configure_vectors("shop", "orders", supplied_by_the_client(&["text"])).unwrap();
+    m.insert(&orders_of(&m), doc! { "_id": 1i64, "text": ORIGINAL }).unwrap();
+    the_client_puts_a_vector(&m);
+    let worker = Worker::start(&m);
+    let mut worker = deleted_and_inserted_again(&m, worker, false).await;
+    worker.has_caught_up(&m).await;
+    assert_eq!(chunks(&m), Vec::<String>::new(), "CLAIM: nothing of the deleted document is held");
+}
+
+/// SWT-17: under merge policy `field` an edit from a member that had not heard a delete, stamped above it, shows until
+/// the delete arrives, and is vectored meanwhile. The delete then removes the document, and every vector of it goes,
+/// the one made from the newer edit with the rest.
+async fn a_delete_that_removes_the_document(config: VectorConfig) {
+    let by_the_client = !config.provider.embeds_server_side();
+    let (a, _da) = engine();
+    let (b, _db) = engine();
+    let (c, _dc) = engine();
+    a.create_collection_with_policy("shop", "orders", MergePolicy::Field, None).unwrap();
+    a.configure_vectors("shop", "orders", config).unwrap();
+    a.insert(&orders_of(&a), doc! { "_id": 1i64, "text": ORIGINAL }).unwrap();
+    for other in [&b, &c] {
+        other.apply_batch(&entries(&a)).unwrap();
+    }
+    later();
+    b.delete(&orders_of(&b), &one()).unwrap();
+    later();
+    set(&c, "text", NEW);
+    let (deletion, edit) = (own_writes(&b), own_writes(&c));
+    assert_eq!((deletion.len(), edit.len()), (1, 1), "premise: one write each");
+    assert!(edit[0].stamp.hlc > deletion[0].stamp.hlc, "premise: the edit is above the delete");
+    let mut worker = Worker::start(&a);
+    worker.has_caught_up(&a).await;
+    a.apply_batch(&edit).unwrap();
+    if by_the_client {
+        the_client_puts_a_vector(&a);
+    } else {
+        until("premise: the edit is embedded", || chunks(&a) == [NEW]).await;
+    }
+    let made_from: Vec<Hlc> =
+        records_of(&a, "orders", &one()).into_iter().map(|chunk| chunk.source_hlc).collect();
+    assert_eq!(made_from, [edit[0].stamp.hlc], "premise: its vector is of the edit's version");
+    a.apply_batch(&deletion).unwrap();
+    assert_eq!(a.get(&orders_of(&a), &one()).unwrap(), None, "premise: the document is gone");
+    worker.has_caught_up(&a).await;
+    assert_eq!(chunks(&a), Vec::<String>::new(), "CLAIM: no vector of the document is held");
+}
+
+/// The leg a build that removes only the older vectors fails on: nothing else takes a client's vector.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_that_removes_a_document_takes_every_vector_of_it_a_clients() {
+    a_delete_that_removes_the_document(supplied_by_the_client(&["text"])).await;
+}
+
+/// A guard of the outcome where the server makes the vectors: the worker's own look at the record removes them too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_that_removes_a_document_leaves_no_vector_the_server_made() {
+    a_delete_that_removes_the_document(made_by_the_server(&["text"])).await;
 }

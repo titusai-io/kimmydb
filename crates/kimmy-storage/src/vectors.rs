@@ -1586,6 +1586,121 @@ mod tests {
         assert_eq!(engine.vector_fingerprint(a).unwrap(), None, "no other key reads it");
     }
 
+    /// The store writes marks too, in the commits that leave a document without its vector. Its mark asks for a check,
+    /// and a collection already marked for a forced scan keeps that, across a restart (ADR-231).
+    #[test]
+    fn a_forced_mark_stays_forced_when_the_store_marks_a_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kimmy.redb");
+        let collection = CollectionId(7);
+        {
+            let engine = Engine::open(&path).unwrap();
+            engine.put_vector_rescan(collection, true).unwrap();
+            let txn = engine.begin_write(crate::engine::WriterHolder::Embedding).unwrap();
+            super::mark_for_rescan_in_txn(&txn, collection, false).unwrap();
+            txn.commit().unwrap();
+        }
+        let engine = Engine::open(&path).unwrap();
+        let forced = engine.vector_rescan(collection).unwrap().map(|(force, _)| force);
+        assert_eq!(forced, Some(true), "CLAIM: the scan owed is still the forced one");
+    }
+
+    /// A scan forgets the mark it ran for by its number, so a number is never used again: not after the mark is
+    /// cleared, and not after a restart (ADR-231).
+    #[test]
+    fn a_mark_written_after_a_clear_and_a_restart_has_another_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kimmy.redb");
+        let collection = CollectionId(7);
+        let first = {
+            let engine = Engine::open(&path).unwrap();
+            let first = engine.put_vector_rescan(collection, false).unwrap().sequence;
+            engine.clear_vector_rescan_at(collection, first).unwrap();
+            assert_eq!(engine.vector_rescan(collection).unwrap(), None, "premise: cleared");
+            first
+        };
+        let engine = Engine::open(&path).unwrap();
+        let second = engine.put_vector_rescan(collection, false).unwrap().sequence;
+        assert_ne!(first, second, "CLAIM: the second mark has another number");
+    }
+
+    /// What a delete takes of a document's vectors depends on whether the document stands, and that is read under the
+    /// writer that removes (ADR-231). Here the removal is started while a writer is held that then inserts the `_id`
+    /// again and stores a vector for it. Read ahead of the writer, the record is still the delete's, and the new
+    /// document's vector would be taken with the old one's.
+    #[test]
+    fn a_delete_reads_its_document_under_the_writer_that_removes() {
+        let (engine, _dir) = engine();
+        let config = VectorConfig {
+            fields: vec!["text".into()],
+            provider: ProviderConfig::Byo {},
+            dim: 4,
+            metric: Default::default(),
+            document_prefix: None,
+            query_prefix: None,
+            chunk: Default::default(),
+        };
+        engine.configure_vectors("app", "docs", config).unwrap();
+        let docs = engine.get_collection("app", "docs").unwrap();
+        let shadow = engine.get_collection("app", &vector_meta::shadow_name("docs")).unwrap();
+        let id = engine.insert(&docs, bson::doc! { "_id": 1_i64 }).unwrap();
+        let chunk = |source_hlc| VectorRecord {
+            source: id.clone(),
+            chunk: 0,
+            source_hlc,
+            source_oldest: None,
+            vector: vec![1.0, 0.0, 0.0, 0.0],
+            text: "t".into(),
+            config: None,
+        };
+        let first = engine.document_stamp(&docs, &id).unwrap().expect("premise").hlc;
+        engine.put_vectors(&shadow, &id, &[chunk(first)]).unwrap();
+        engine.delete(&docs, &id).unwrap();
+        let delete = engine
+            .entries_for_peer(kimmy_core::Hlc::ZERO, 1_000, crate::WalkScope::Background)
+            .unwrap()
+            .entries
+            .into_iter()
+            .rfind(|entry| entry.kind == OpKind::Delete)
+            .expect("premise: the delete's entry")
+            .stamp
+            .hlc;
+        // The new document's version is above the delete, by more than the test takes.
+        let again = kimmy_core::Hlc::new(delete.wall_ms + 60_000, 0);
+        let write = VectorWrite::encode(&id, &ChunkSource::from(&id), &[chunk(again)]).unwrap();
+
+        let (ahead_of_the_writer, waiting) = std::sync::mpsc::channel();
+        std::thread::scope(|threads| {
+            let remover = engine
+                .write_batch(crate::engine::WriterHolder::Embedding, |scope| {
+                    scope.insert(&docs, bson::doc! { "_id": 1_i64 })?;
+                    let (engine, docs, shadow, id) = (&engine, &docs, &shadow, &id);
+                    let remover = threads.spawn(move || {
+                        crate::engine::writer_seam::run_before_the_next_wait(move || {
+                            ahead_of_the_writer.send(()).unwrap();
+                        });
+                        engine.delete_vectors_a_delete_ends(docs, shadow, id, delete)
+                    });
+                    // Whatever the removal does ahead of the writer is done: it is about to wait for the one this
+                    // scope holds, and can write nothing until the scope commits.
+                    waiting
+                        .recv_timeout(std::time::Duration::from_secs(30))
+                        .expect("premise: the removal gets as far as the writer");
+                    assert_eq!(scope.put_vectors(shadow, write)?, 1, "premise: stored");
+                    Ok(remover)
+                })
+                .unwrap();
+            remover.join().unwrap().unwrap();
+        });
+        let held: Vec<_> = engine
+            .get_vectors(&shadow, &id)
+            .unwrap()
+            .into_iter()
+            .map(|record| record.source_hlc)
+            .collect();
+        assert_eq!(held, [again], "CLAIM: the new document's vector is held");
+    }
+
     #[test]
     fn a_recorded_fingerprint_reads_back() {
         // The idempotency mechanism for reindexing: a completed backfill

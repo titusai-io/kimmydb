@@ -1579,3 +1579,1574 @@ fn the_look_for_a_current_chunk_ends_with_the_documents_own_run() {
          removed chunks after it"
     );
 }
+
+// -- The door's two facts are of one moment ---------------------------------------------------------------------
+
+/// This member holds the vector collection of `shop.orders` with no collection of its own, a chunk of the dropped
+/// life's in it, and has then heard that life's drop.
+///
+/// A PLANTED ARRIVAL: the vector collection is made on the engine; in the product it arrives ahead of its collection
+/// (ADR-178).
+fn a_held_vector_collection_whose_drop_was_heard() -> (Arc<Engine>, tempfile::TempDir) {
+    let shadow = shadow_name("orders");
+    let (a, _da) = engine();
+    let (m, dm) = engine();
+    let first = a.create_collection("shop", "orders").unwrap();
+    a.insert(&first, doc! { "_id": 1 }).unwrap();
+    later();
+    a.drop_collection("shop", "orders").unwrap();
+    let the_drop = everything(&a)
+        .into_iter()
+        .find(|e| e.kind == OpKind::DropCollection && e.collection == orders_id())
+        .expect("premise: the drop's entry");
+    later();
+    let held = m.create_system_collection("shop", &shadow).unwrap();
+    assert_eq!(m.put_vectors(&held, &DocId::Int64(1), &chunks_of(1, 1)).unwrap(), 1, "premise");
+    later();
+    m.apply_batch(std::slice::from_ref(&the_drop)).unwrap();
+    assert!(m.get_collection("shop", "orders").is_err(), "premise: no collection");
+    assert_eq!(records(&m, &shadow), 1, "premise: the chunk is held");
+    (Arc::new(m), dm)
+}
+
+/// Make `shop.orders` over the held vector collection with the walks stopped: the walk is left owed.
+fn make_the_collection_with_the_walk_held(m: &Engine) {
+    m.stop_walks();
+    let made = m.create_collection("shop", "orders");
+    assert!(matches!(made, Err(crate::StorageError::Stopping(_))), "premise: held: {made:?}");
+}
+
+fn walk_owed(m: &Engine) -> bool {
+    m.get_collection("shop", &shadow_name("orders")).unwrap().source_walk_owed.is_some()
+}
+
+/// The walk is owed at the door's first read. Before its second the collection is dropped, which takes the vector
+/// collection's row and the mark with it, and a vector collection of the name stands alone. Read apart, the collection
+/// first, it finds the collection standing and then a row with no mark, and admits a state no one moment had.
+#[test]
+fn a_collection_dropped_between_the_doors_reads_does_not_open_the_door() {
+    let shadow = shadow_name("orders");
+    let (m, _dm) = a_held_vector_collection_whose_drop_was_heard();
+    make_the_collection_with_the_walk_held(&m);
+    assert!(walk_owed(&m), "premise: the walk is owed, the collection standing");
+    let fired = Rc::new(Cell::new(false));
+    let (seen, seam) = (Rc::clone(&fired), Arc::clone(&m));
+    crate::vector_source::door_seam::run_between_the_next_reads(move || {
+        seam.lift_stops_for_test();
+        seam.drop_collection("shop", "orders").unwrap();
+        seam.finish_purges_now().unwrap();
+        seam.create_system_collection("shop", &shadow_name("orders")).unwrap();
+        seen.set(true);
+    });
+    let unsettled = m.vector_shadow_is_unsettled("shop", &shadow).unwrap();
+    assert!(fired.get(), "premise: the seam fired");
+    assert!(m.get_collection("shop", "orders").is_err(), "premise: no collection now");
+    assert!(!walk_owed(&m), "premise: and a vector collection with no mark stands");
+    assert!(unsettled, "CLAIM: the door does not open");
+}
+
+/// No collection stands at the door's first read, and the row has no mark because there is none. Before its second the
+/// collection is made, its commit writing the mark. Read apart, the row first, it finds no mark and then a collection,
+/// over a chunk the walk has not reached.
+#[test]
+fn a_collection_made_between_the_doors_reads_does_not_open_the_door() {
+    let shadow = shadow_name("orders");
+    let (m, _dm) = a_held_vector_collection_whose_drop_was_heard();
+    assert!(!walk_owed(&m), "premise: nothing says a walk is owed");
+    let fired = Rc::new(Cell::new(false));
+    let (seen, seam) = (Rc::clone(&fired), Arc::clone(&m));
+    crate::vector_source::door_seam::run_between_the_next_reads(move || {
+        make_the_collection_with_the_walk_held(&seam);
+        seen.set(true);
+    });
+    let unsettled = m.vector_shadow_is_unsettled("shop", &shadow).unwrap();
+    assert!(fired.get(), "premise: the seam fired");
+    assert!(m.get_collection("shop", "orders").is_ok(), "premise: the collection stands now");
+    assert!(walk_owed(&m), "premise: and the walk is owed");
+    assert_eq!(records(&m, &shadow), 1, "premise: the chunk is still held");
+    assert!(unsettled, "CLAIM: the door does not open");
+}
+
+// -- The commit that thins a document takes the vector held of it (item 10) ---------------------------------------
+
+/// The last of the documents A writes: more than one commit of a sweep.
+const LAST_THINNED: i64 = SWEEP_CHUNK as i64 + 17;
+/// A document id outside the world: A writes documents 1 to [`LAST_THINNED`].
+const STRAY: i64 = LAST_THINNED + 1;
+
+/// B made `shop.orders`, a `field` collection with vectors under `config`, after A's drop of the name, has taken A's
+/// documents and has not heard the drop. Documents 1 and 3 have a field written on B after the drop, so B's sweep thins
+/// them and keeps them; document 2 it removes. B holds a vector of documents 1 and 2 and of the last document, each made
+/// from the text A wrote, and one of document 3 made from B's own field. B's sweep is then stopped right after its first
+/// commit, which is the one that thins documents 1 and 3 and removes document 2. **It also holds a vector made from the
+/// text A wrote under a document it does not hold,** which no commit of its parent's sweep takes.
+///
+/// Returns B, with the premises at the stop asserted: **the pass over the vectors has not run,** which the last
+/// document's vector shows, being of a document that commit did not touch.
+fn stopped_after_the_commit_that_thins(config: VectorConfig) -> (Arc<Engine>, tempfile::TempDir) {
+    let shadow = shadow_name("orders");
+    let (a, _da) = engine();
+    let (b, db) = engine();
+    let first = a
+        .create_collection_with_policy("shop", "orders", kimmy_core::MergePolicy::Field, None)
+        .unwrap();
+    for id in 1..=LAST_THINNED {
+        a.insert(&first, doc! { "_id": id, "text": "old" }).unwrap();
+    }
+    let before_the_drop = everything(&a);
+    later();
+    a.drop_collection("shop", "orders").unwrap();
+    a.finish_purges_now().unwrap();
+    let dropped = a.collection_dropped_at(orders_id()).unwrap().expect("premise: the record");
+    let the_drop = everything(&a)
+        .into_iter()
+        .find(|e| e.kind == OpKind::DropCollection && e.collection == orders_id())
+        .expect("premise: the drop's entry");
+    later();
+    b.create_collection_with_policy("shop", "orders", kimmy_core::MergePolicy::Field, None)
+        .unwrap();
+    b.configure_vectors("shop", "orders", config).unwrap();
+    b.apply_batch(&before_the_drop).unwrap();
+    let parent = b.get_collection("shop", "orders").unwrap();
+    later();
+    for id in [1, 3] {
+        b.replace(&parent, &DocId::Int64(id), doc! { "text": "old", "note": "kept" }, false)
+            .unwrap();
+    }
+    let standing = b.get_collection("shop", &shadow).unwrap();
+    for (id, field) in [(1, "text"), (2, "text"), (LAST_THINNED, "text"), (3, "note")] {
+        let read = b
+            .read_source(&parent, &DocId::Int64(id), &[field.to_string()])
+            .unwrap()
+            .expect("premise: the document");
+        assert_eq!(
+            read.oldest.map(|oldest| oldest <= dropped.hlc),
+            Some(field == "text"),
+            "premise: its text is from before the drop, and B's field after it: {read:?}"
+        );
+        let mut chunk = chunks_of(id, 1);
+        chunk[0].source_hlc = read.stamp.hlc;
+        chunk[0].source_oldest = read.oldest;
+        assert_eq!(b.put_vectors(&standing, &DocId::Int64(id), &chunk).unwrap(), 1, "premise");
+    }
+    assert_eq!(
+        b.get(&parent, &DocId::Int64(STRAY)).unwrap(),
+        None,
+        "premise: B holds no such document"
+    );
+    let mut strays = chunks_of(STRAY, 1);
+    strays[0].source_oldest = Some(dropped.hlc);
+    assert_eq!(
+        b.put_vectors(&standing, &DocId::Int64(STRAY), &strays).unwrap(),
+        1,
+        "premise: B holds a vector of a document it does not have"
+    );
+    assert!(crate::late_drop::owes_a_sweep(&parent, dropped.hlc), "premise: B owes the sweep");
+    b.clear_vector_rescan(parent.id).unwrap();
+    assert_eq!(b.vector_rescan(parent.id).unwrap(), None, "premise: no mark");
+
+    let b = Arc::new(b);
+    let stopper = Arc::clone(&b);
+    crate::late_drop::hooks::run_after_the_next_chunk(move || stopper.stop_walks());
+    let outcome = b.apply_batch(std::slice::from_ref(&the_drop));
+    assert!(matches!(outcome, Err(crate::StorageError::Stopping(_))), "premise: the stop");
+
+    let parent = b.get_collection("shop", "orders").unwrap();
+    assert_eq!(
+        b.get(&parent, &DocId::Int64(1)).unwrap(),
+        Some(doc! { "_id": 1_i64, "note": "kept" }),
+        "premise: document 1 is thinned and kept"
+    );
+    assert_eq!(b.get(&parent, &DocId::Int64(2)).unwrap(), None, "premise: document 2 is removed");
+    assert_eq!(
+        b.get(&parent, &DocId::Int64(3)).unwrap(),
+        Some(doc! { "_id": 3_i64, "note": "kept" }),
+        "premise: document 3 is thinned and kept"
+    );
+    assert_eq!(vectors_held_of(&b, LAST_THINNED), 1, "premise: the pass has not run");
+    (b, db)
+}
+
+fn vectors_held_of(e: &Engine, id: i64) -> usize {
+    let shadow = e.get_collection("shop", &shadow_name("orders")).unwrap();
+    e.get_vectors(&shadow, &DocId::Int64(id)).unwrap().len()
+}
+
+#[test]
+fn the_commit_that_thins_a_document_takes_its_vector_and_marks_it_to_be_made_again() {
+    let mut config = byo_config();
+    config.provider =
+        ProviderConfig::Ollama { model: "m".into(), endpoint: "http://127.0.0.1:1".into() };
+    let (b, _db) = stopped_after_the_commit_that_thins(config);
+    let parent = b.get_collection("shop", "orders").unwrap();
+    let held = [1, 2, 3].map(|id| vectors_held_of(&b, id));
+    assert_eq!(
+        (held, b.vector_rescan(parent.id).unwrap().is_some()),
+        ([0, 0, 1], true),
+        "CLAIM: no vector of removed text is held, of the thinned document or the removed one, the vector made from \
+         what came after the drop stays, and the collection is marked to be scanned"
+    );
+}
+
+#[test]
+fn the_commit_that_thins_a_document_takes_a_clients_vector_and_counts_it() {
+    let (b, _db) = stopped_after_the_commit_that_thins(byo_config());
+    let held = [1, 2, 3].map(|id| vectors_held_of(&b, id));
+    assert_eq!(
+        (held, b.client_vectors_removed()),
+        ([0, 0, 1], 1),
+        "CLAIM: no vector of removed text is held and the one made from what came after the drop stays, and one \
+         document is counted: the one kept that lost its vector, not the removed one nor the one that keeps its own"
+    );
+}
+
+// -- A pass that did not finish is finished by running the drop again ---------------------------------------------
+
+/// The records are swept and the floor taken, and the run is then stopped, ahead of the pass over the vectors. The
+/// collection still records what it owes, and while it does it stays out of comparisons and repairs. Running the drop
+/// again finishes it, with no restart.
+#[test]
+fn running_the_drop_again_finishes_a_pass_that_was_stopped() {
+    let (b, _db) = stopped_after_the_commit_that_thins(byo_config());
+    b.lift_stops_for_test();
+    let dropped = b.collection_dropped_at(orders_id()).unwrap().expect("premise: the record");
+    let stopped_once_swept = || match floor_of_row(&b, "orders") {
+        Some(floor) if floor >= dropped.hlc => {
+            Err(crate::StorageError::Stopping(crate::StopReason::Shutdown))
+        }
+        _ => Ok(()),
+    };
+    let first = b.sweep_late_drop_until("shop", "orders", dropped, &stopped_once_swept);
+    assert!(matches!(first, Err(crate::StorageError::Stopping(_))), "premise: {first:?}");
+    let owes = || b.get_collection("shop", "orders").unwrap().sweep_owed.is_some();
+    assert!(
+        floor_of_row(&b, "orders").is_some_and(|floor| floor >= dropped.hlc) && owes(),
+        "premise: the records are swept and the pass is owed"
+    );
+    assert_eq!(vectors_held_of(&b, STRAY), 1, "premise: and the stray vector is still held");
+    b.sweep_late_drop("shop", "orders", dropped).unwrap();
+    let vectors = shadow_name("orders");
+    let shadow = b.get_collection("shop", &vectors).unwrap();
+    assert_eq!(
+        (
+            vectors_held_of(&b, STRAY),
+            owes(),
+            shadow.sweep_owed.is_some(),
+            floor_of_row(&b, &vectors).is_some_and(|floor| floor >= dropped.hlc),
+        ),
+        (0, false, false, true),
+        "CLAIM: the stray vector is gone, neither the collection nor its vector collection owes anything, and the \
+         vector collection has the floor"
+    );
+}
+
+// -- Who asks whether a vector was made from what a drop ended ----------------------------------------------------
+
+/// Every product line of this crate that asks it, by file.
+fn calls_of_the_source_test() -> Vec<(String, String)> {
+    let asks = [
+        "source_is_history(",
+        "refuses_chunk_of_history",
+        "chunk_has_no_live_parent(",
+        "chunks_made_from_history(",
+    ];
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let path = entry.unwrap().path();
+        let file = path.file_name().unwrap().to_str().unwrap().to_string();
+        if !file.ends_with(".rs") || file.ends_with("_tests.rs") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).unwrap();
+        let product = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+        for line in product.lines().map(str::trim) {
+            if !line.starts_with("//")
+                && !line.contains("fn ")
+                && asks.iter().any(|ask| line.contains(ask))
+            {
+                found.push((file.clone(), line.to_string()));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// A vector row is judged by what it was made from on every route that brings or keeps one. A route that stops asking,
+/// and a new one that asks, are both seen here.
+#[test]
+fn a_vectors_source_is_judged_only_where_the_list_says() {
+    let allowed: &[(&str, &str)] = &[
+        // The local write of a chunk set, and the test it asks.
+        ("docs.rs", "Ok(crate::vector_source::source_is_history(oldest, bound))"),
+        ("vectors.rs", "if self.chunks_made_from_history(shadow, oldest)? {"),
+        // A replicated entry into a standing vector collection.
+        ("sync.rs", "&& self.refuses_chunk_of_history(&collection, body)?"),
+        // A page's row, and a converge page's.
+        ("snapshot.rs", "&& self.refuses_chunk_of_history_in(&txn, shadow, body)?"),
+        ("snapshot.rs", "&& self.refuses_chunk_of_history_in(&txn, shadow, body)?"),
+        // The vector collection's own sweep: whether a row stamped after the drop has a live parent, and the test it
+        // asks.
+        ("late_drop.rs", "crate::vectors::chunk_has_no_live_parent("),
+        ("vectors.rs", "if crate::vector_source::source_is_history(record.source_oldest, ended) {"),
+        // The parent's sweep, over the vectors held of what it removes or thins.
+        ("late_drop.rs", "if source_is_history(chunk.source_oldest, Some(dropped.hlc)) {"),
+        // The helper for a row with a body, over what is committed and as a writer sees it.
+        (
+            "vector_source.rs",
+            "Ok(source_is_history(record.source_oldest, bound_in(collections, dropped, &shadow.db, base)?))",
+        ),
+        (
+            "vector_source.rs",
+            "let history = chunk_source_is_history(&collections, &dropped, shadow, body)?;",
+        ),
+        ("vector_source.rs", "chunk_source_is_history(&collections, &dropped, shadow, body)?"),
+        // What the embedding worker asks before it sends text.
+        (
+            "vector_source.rs",
+            "Ok(source_is_history(oldest, bound_in(&collections, &dropped, &shadow.db, base)?))",
+        ),
+    ];
+    let mut allowed: Vec<(String, String)> =
+        allowed.iter().map(|(file, line)| (file.to_string(), line.to_string())).collect();
+    allowed.sort();
+    assert_eq!(calls_of_the_source_test(), allowed, "CLAIM: who asks is who the list says");
+}
+
+// -- A write that takes a place in the log asks for no scan -------------------------------------------------------
+
+/// A vector configuration the server makes vectors under.
+fn server_config() -> VectorConfig {
+    let mut config = byo_config();
+    config.fields = vec!["text".into(), "note".into()];
+    config.provider =
+        ProviderConfig::Ollama { model: "m".into(), endpoint: "http://127.0.0.1:1".into() };
+    config
+}
+
+/// What `e`'s log has taken in, in the order it did.
+fn arrivals(e: &Engine) -> usize {
+    e.read_arrival_from(0, 100_000).unwrap().len()
+}
+
+fn document_1(e: &Engine) -> Option<bson::Document> {
+    e.get(&e.get_collection("shop", "orders").unwrap(), &DocId::Int64(1)).unwrap()
+}
+
+/// An entry the member did not hold, which thins a live document as it is applied, takes a place in the log, and that
+/// brings the worker to the document: no mark is written for it.
+#[test]
+fn a_new_entry_that_thins_a_document_writes_no_mark() {
+    let (a, _da) = engine();
+    let (b, _db) = engine();
+    let (w, _dw) = engine();
+    let policy = kimmy_core::MergePolicy::Field;
+    let first = a.create_collection_with_policy("shop", "orders", policy, None).unwrap();
+    a.insert(&first, doc! { "_id": 1_i64, "text": "old" }).unwrap();
+    let before_the_drop = everything(&a);
+    w.apply_batch(&before_the_drop).unwrap();
+    later();
+    a.drop_collection("shop", "orders").unwrap();
+    let the_drop = everything(&a)
+        .into_iter()
+        .find(|e| e.kind == OpKind::DropCollection && e.collection == orders_id())
+        .expect("premise: the drop's entry");
+    later();
+    b.create_collection_with_policy("shop", "orders", policy, None).unwrap();
+    b.configure_vectors("shop", "orders", server_config()).unwrap();
+    b.apply_batch(&before_the_drop).unwrap();
+    let parent = b.get_collection("shop", "orders").unwrap();
+    later();
+    b.replace(&parent, &DocId::Int64(1), doc! { "text": "old", "note": "kept" }, false).unwrap();
+    later();
+    let theirs = w.get_collection("shop", "orders").unwrap();
+    w.replace(&theirs, &DocId::Int64(1), doc! { "text": "old", "tag": "late" }, false).unwrap();
+    let late: Vec<OplogEntry> =
+        everything(&w).into_iter().filter(|e| e.stamp.node == w.node_id()).collect();
+    assert_eq!(late.len(), 1, "premise: one write of the third member's: {late:?}");
+    b.stop_walks();
+    let heard = b.apply_batch(std::slice::from_ref(&the_drop));
+    assert!(matches!(heard, Err(crate::StorageError::Stopping(_))), "premise: {heard:?}");
+    b.lift_stops_for_test();
+    b.clear_vector_rescan(parent.id).unwrap();
+    let held = arrivals(&b);
+    b.apply_batch(&late).unwrap();
+    assert_eq!(
+        document_1(&b),
+        Some(doc! { "_id": 1_i64, "note": "kept", "tag": "late" }),
+        "premise: the apply thins the document and changes what shows"
+    );
+    assert!(arrivals(&b) > held, "premise: the log takes the entry in");
+    assert_eq!(b.vector_rescan(parent.id).unwrap(), None, "CLAIM: no mark is written");
+}
+
+/// The same for an entry that changes nothing of what shows: it is still new to this member, and takes its place.
+#[test]
+fn a_new_entry_that_does_not_move_the_document_writes_no_mark() {
+    let (a, _da) = engine();
+    let (b, _db) = engine();
+    let policy = kimmy_core::MergePolicy::Field;
+    let theirs = a.create_collection_with_policy("shop", "orders", policy, None).unwrap();
+    a.configure_vectors("shop", "orders", server_config()).unwrap();
+    a.insert(&theirs, doc! { "_id": 1_i64, "note": "base" }).unwrap();
+    b.apply_batch(&everything(&a)).unwrap();
+    let parent = b.get_collection("shop", "orders").unwrap();
+    later();
+    a.replace(&theirs, &DocId::Int64(1), doc! { "note": "older" }, false).unwrap();
+    let older = everything(&a).pop().expect("premise: an entry");
+    later();
+    b.replace(&parent, &DocId::Int64(1), doc! { "note": "newer" }, false).unwrap();
+    b.clear_vector_rescan(parent.id).unwrap();
+    let shown = document_1(&b);
+    let held = arrivals(&b);
+    b.apply_batch(std::slice::from_ref(&older)).unwrap();
+    assert_eq!(document_1(&b), shown, "premise: what shows is unchanged");
+    assert!(
+        b.read_arrival_from(held as u64, 100).unwrap().iter().any(|e| e.stamp == older.stamp),
+        "premise: the log takes the entry in"
+    );
+    assert_eq!(b.vector_rescan(parent.id).unwrap(), None, "CLAIM: no mark is written");
+}
+
+// -- The pass over a vector collection that owes no sweep ----------------------------------------------------------
+
+/// The document whose vector only the pass can take. Its chunks sort after those under [`FILLER_VECTORS`].
+const THINNED_AHEAD: i64 = 5_000;
+/// A document id no member holds, whose chunks fill more than one commit of the pass and sort first.
+const FILLER_VECTORS: i64 = 1;
+
+/// M holds `shop.orders`, a `field` collection with vectors under `config`, written to after another member's drop of
+/// the name, which M has not heard. Its vector collection is one that was made again after that drop: A turned vectors
+/// off with their vectors dropped, and on again, and made a vector of document [`THINNED_AHEAD`], whose text is from
+/// before the drop and which has a field written since. So M's vector collection owes the drop nothing.
+///
+/// M's sweep for the drop is then stopped after its first commit, ahead of that document, an entry M holds thins it,
+/// leaving its version as it was, and the stops are lifted. **The sweep run on finds nothing to thin there,** so
+/// nothing but the pass can take the vector.
+struct ThinnedAhead {
+    m: Arc<Engine>,
+    dir: tempfile::TempDir,
+    dropped: Stamp,
+}
+
+fn a_document_thinned_ahead_of_the_sweep(config: VectorConfig) -> ThinnedAhead {
+    let vectors = shadow_name("orders");
+    let policy = kimmy_core::MergePolicy::Field;
+    let (o, _do) = engine();
+    let (a, _da) = engine();
+    let (m, dm) = engine();
+    let first = o.create_collection_with_policy("shop", "orders", policy, None).unwrap();
+    o.configure_vectors("shop", "orders", config.clone()).unwrap();
+    // Enough documents ahead of the one looked at for more than one commit of the sweep.
+    for id in 2..=SWEEP_CHUNK as i64 + 2 {
+        o.insert(&first, doc! { "_id": id, "text": "old" }).unwrap();
+    }
+    o.insert(&first, doc! { "_id": THINNED_AHEAD, "text": "old" }).unwrap();
+    let before_the_drop = everything(&o);
+    a.apply_batch(&before_the_drop).unwrap();
+    later();
+    o.drop_collection("shop", "orders").unwrap();
+    o.finish_purges_now().unwrap();
+    let dropped = o.collection_dropped_at(orders_id()).unwrap().expect("premise: the record");
+    let the_drop = everything(&o)
+        .into_iter()
+        .find(|e| e.kind == OpKind::DropCollection && e.collection == orders_id())
+        .expect("premise: the drop's entry");
+    later();
+    let on_a = a.get_collection("shop", "orders").unwrap();
+    let id = DocId::Int64(THINNED_AHEAD);
+    a.replace(&on_a, &id, doc! { "text": "old", "note": "kept" }, false).unwrap();
+    let the_note = everything(&a).pop().expect("premise: an entry");
+    assert_eq!(the_note.doc_id.as_ref(), Some(&id), "premise: A's write of the note");
+    later();
+    assert!(a.disable_vectors("shop", "orders", true).unwrap(), "premise: off, and dropped");
+    a.finish_purges_now().unwrap();
+    later();
+    a.configure_vectors("shop", "orders", config).unwrap();
+    let new_vectors = a.get_collection("shop", &vectors).unwrap();
+    let on_a = a.get_collection("shop", "orders").unwrap();
+    let read = a.read_source(&on_a, &id, &["text".to_string()]).unwrap().expect("premise");
+    assert!(read.oldest.is_some_and(|oldest| oldest <= dropped.hlc), "premise: {read:?}");
+    let mut chunk = chunks_of(THINNED_AHEAD, 1);
+    chunk[0].source_hlc = read.stamp.hlc;
+    chunk[0].source_oldest = read.oldest;
+    assert_eq!(a.put_vectors(&new_vectors, &id, &chunk).unwrap(), 1, "premise");
+    let mut fillers = chunks_of(FILLER_VECTORS, SHADOW_ROWS);
+    for filler in &mut fillers {
+        filler.source_oldest = None;
+    }
+    let fill = DocId::Int64(FILLER_VECTORS);
+    assert_eq!(a.put_vectors(&new_vectors, &fill, &fillers).unwrap(), SHADOW_ROWS, "premise");
+
+    m.apply_batch(&before_the_drop).unwrap();
+    // A's vector collection is made again over the one it dropped: M's removal of the old one runs between two pulls.
+    let mine = everything(&a);
+    m.apply_batch(&mine).unwrap();
+    m.finish_purges_now().unwrap();
+    m.apply_batch(&mine).unwrap();
+    let held = m.get_collection("shop", &vectors).unwrap();
+    assert_eq!(m.get_vectors(&held, &id).unwrap().len(), 1, "premise: M takes A's vector");
+
+    let m = Arc::new(m);
+    let stopper = Arc::clone(&m);
+    crate::late_drop::hooks::run_after_the_next_chunk(move || stopper.stop_walks());
+    let outcome = m.apply_batch(std::slice::from_ref(&the_drop));
+    assert!(matches!(outcome, Err(crate::StorageError::Stopping(_))), "premise: the stop");
+    m.lift_stops_for_test();
+    let held = m.get_collection("shop", &vectors).unwrap();
+    assert!(
+        held.sweep_owed.is_none()
+            && held.incarnation_floor.is_some_and(|floor| floor >= dropped.hlc),
+        "premise: the vector collection has a floor at or above the drop and owes nothing: {held:?}"
+    );
+    let parent = m.get_collection("shop", "orders").unwrap();
+    assert_eq!(
+        m.get(&parent, &id).unwrap(),
+        Some(doc! { "_id": THINNED_AHEAD, "text": "old", "note": "kept" }),
+        "premise: the stopped sweep has not reached the document"
+    );
+    let version = m.document_stamp(&parent, &id).unwrap();
+    m.clear_vector_rescan(parent.id).unwrap();
+    m.apply_batch(std::slice::from_ref(&the_note)).unwrap();
+    assert_eq!(
+        (m.get(&parent, &id).unwrap(), m.document_stamp(&parent, &id).unwrap()),
+        (Some(doc! { "_id": THINNED_AHEAD, "note": "kept" }), version),
+        "premise: the entry given again thins the document and leaves its version"
+    );
+    assert_eq!(m.get_vectors(&held, &id).unwrap().len(), 1, "premise: its vector is still held");
+    assert_eq!(m.vector_rescan(parent.id).unwrap(), None, "premise: and it reads as current");
+    ThinnedAhead { m, dir: dm, dropped }
+}
+
+fn vectors_of_the_thinned(e: &Engine) -> usize {
+    vectors_held_of(e, THINNED_AHEAD)
+}
+
+fn owes_something(e: &Engine) -> (bool, bool, bool) {
+    let parent = e.get_collection("shop", "orders").unwrap();
+    let vectors = e.get_collection("shop", &shadow_name("orders")).unwrap();
+    (parent.sweep_owed.is_some(), vectors.sweep_owed.is_some(), vectors.source_walk_owed.is_some())
+}
+
+/// A vector made from removed text is taken by the pass over the vector collection, whether or not that collection
+/// owes a sweep, and the removal marks the collection to be scanned.
+#[test]
+fn a_vector_collection_that_owes_nothing_is_still_walked_by_its_collections_sweep() {
+    let world = a_document_thinned_ahead_of_the_sweep(server_config());
+    let m = &world.m;
+    m.sweep_late_drop("shop", "orders", world.dropped).unwrap();
+    let parent = m.get_collection("shop", "orders").unwrap();
+    assert_eq!(
+        (vectors_of_the_thinned(m), m.vector_rescan(parent.id).unwrap().is_some()),
+        (0, true),
+        "CLAIM: no vector of the removed text is held, and the collection is marked to be scanned"
+    );
+    assert_eq!(
+        vectors_held_of(m, FILLER_VECTORS),
+        SHADOW_ROWS,
+        "CLAIM: and what has no oldest cell is not old: those vectors stay"
+    );
+}
+
+#[test]
+fn a_clients_vector_the_pass_takes_is_counted() {
+    let world = a_document_thinned_ahead_of_the_sweep(byo_config());
+    let m = &world.m;
+    let counted = m.client_vectors_removed();
+    m.sweep_late_drop("shop", "orders", world.dropped).unwrap();
+    assert_eq!(
+        (vectors_of_the_thinned(m), m.client_vectors_removed() - counted),
+        (0, 1),
+        "CLAIM: no vector of the removed text is held, and the removal is counted"
+    );
+}
+
+/// Run the sweep with `stop`, whatever it comes to, then close the store, open it again and let a start's one
+/// reconcile run.
+fn stopped_somewhere_then_started_again(
+    world: ThinnedAhead,
+    stop: impl Fn(&Engine) -> bool,
+) -> (Engine, tempfile::TempDir) {
+    let ThinnedAhead { m, dir, dropped } = world;
+    {
+        let ask = || match stop(&m) {
+            true => Err(crate::StorageError::Stopping(crate::StopReason::Shutdown)),
+            false => Ok(()),
+        };
+        let _ = m.sweep_late_drop_until("shop", "orders", dropped, &ask);
+    }
+    drop(Arc::into_inner(m).expect("premise: the one handle to the store"));
+    let again = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+    again.reconcile_late_drops().unwrap();
+    (again, dir)
+}
+
+/// Stopped after the pass's first commit's worth of rows, and started again.
+#[test]
+fn a_stop_inside_the_pass_leaves_it_to_a_start() {
+    let world = a_document_thinned_ahead_of_the_sweep(server_config());
+    let dropped = world.dropped.hlc;
+    // Asked once at the top of each commit's worth of rows: the second time the records are swept is the pass's
+    // second.
+    let after_swept = std::cell::Cell::new(0);
+    let (m, _dir) = stopped_somewhere_then_started_again(world, |m| {
+        if floor_of_row(m, "orders").is_some_and(|floor| floor >= dropped) {
+            after_swept.set(after_swept.get() + 1);
+        }
+        after_swept.get() >= 2
+    });
+    assert_eq!(
+        (vectors_of_the_thinned(&m), owes_something(&m)),
+        (0, (false, false, false)),
+        "CLAIM: no vector of the removed text is held, and nothing is left owed"
+    );
+}
+
+/// Stopped at anything asked after the collection's record of what it owes is cleared, and started again.
+#[test]
+fn a_stop_after_the_record_is_cleared_leaves_nothing_of_the_pass_undone() {
+    let world = a_document_thinned_ahead_of_the_sweep(server_config());
+    let (m, _dir) = stopped_somewhere_then_started_again(world, |m| {
+        m.get_collection("shop", "orders").unwrap().sweep_owed.is_none()
+    });
+    assert_eq!(
+        (vectors_of_the_thinned(&m), owes_something(&m)),
+        (0, (false, false, false)),
+        "CLAIM: no vector of the removed text is held, and nothing is left owed"
+    );
+}
+
+// -- A vector made from removed text, from a member that has not heard of the drop --------------------------------
+
+/// W holds document 1 of the dropped life, and after the drop, which it has not heard, writes `after` to it and stores
+/// a vector of it made from the fields the configuration names. M's life of the name began after the drop, which M has
+/// not heard either.
+struct FromAMemberBehind {
+    m: Engine,
+    w: Engine,
+    /// What the dropper's members held before the drop.
+    before: Vec<OplogEntry>,
+    the_drop: OplogEntry,
+    /// W's write after the drop, and its vector's write.
+    the_write: OplogEntry,
+    the_vector: Vec<OplogEntry>,
+    _dirs: [tempfile::TempDir; 3],
+}
+
+fn from_a_member_behind(old: bson::Document, after: (&str, &str)) -> FromAMemberBehind {
+    let policy = kimmy_core::MergePolicy::Field;
+    let vectors = shadow_name("orders");
+    let (o, d_o) = engine();
+    let (m, dm) = engine();
+    let (w, dw) = engine();
+    let first = o.create_collection_with_policy("shop", "orders", policy, None).unwrap();
+    o.configure_vectors("shop", "orders", server_config()).unwrap();
+    o.insert(&first, old).unwrap();
+    let before = everything(&o);
+    w.apply_batch(&before).unwrap();
+    later();
+    o.drop_collection("shop", "orders").unwrap();
+    o.finish_purges_now().unwrap();
+    let the_drop = everything(&o)
+        .into_iter()
+        .find(|e| e.kind == OpKind::DropCollection && e.collection == orders_id())
+        .expect("premise: the drop's entry");
+    later();
+    m.create_collection_with_policy("shop", "orders", policy, None).unwrap();
+    m.configure_vectors("shop", "orders", server_config()).unwrap();
+    later();
+    let on_w = w.get_collection("shop", "orders").unwrap();
+    let mut held = w.get(&on_w, &DocId::Int64(1)).unwrap().expect("premise: document 1");
+    held.insert(after.0, after.1);
+    w.replace(&on_w, &DocId::Int64(1), held, false).unwrap();
+    let the_write = everything(&w).pop().expect("premise: an entry");
+    assert_eq!(the_write.stamp.node, w.node_id(), "premise: W's own write");
+    assert!(the_write.stamp.hlc > the_drop.stamp.hlc, "premise: stamped above the drop");
+    let read = w
+        .read_source(&on_w, &DocId::Int64(1), &server_config().fields)
+        .unwrap()
+        .expect("premise: the document");
+    let mut chunk = chunks_of(1, 1);
+    chunk[0].source_hlc = read.stamp.hlc;
+    chunk[0].source_oldest = read.oldest;
+    let shadow = w.get_collection("shop", &vectors).unwrap();
+    assert_eq!(w.put_vectors(&shadow, &DocId::Int64(1), &chunk).unwrap(), 1, "premise");
+    let shadow_id = CollectionId::derive("shop", &vectors);
+    let the_vector: Vec<OplogEntry> = everything(&w)
+        .into_iter()
+        .filter(|e| {
+            e.stamp.node == w.node_id() && e.collection == shadow_id && e.kind.is_document()
+        })
+        .collect();
+    assert_eq!(the_vector.len(), 1, "premise: one entry for the vector: {the_vector:?}");
+    FromAMemberBehind { m, w, before, the_drop, the_write, the_vector, _dirs: [d_o, dm, dw] }
+}
+
+/// Old text, written to after the drop under another field: what W's vector is made from reaches back past the drop.
+fn made_from_the_old_text() -> FromAMemberBehind {
+    from_a_member_behind(doc! { "_id": 1_i64, "text": "old" }, ("tag", "after"))
+}
+
+/// M takes all W has, its vector too, and then hears the drop.
+fn takes_it_all_and_then_hears_the_drop(world: &FromAMemberBehind) {
+    let FromAMemberBehind { m, before, the_write, the_vector, the_drop, .. } = world;
+    m.apply_batch(before).unwrap();
+    m.apply_batch(std::slice::from_ref(the_write)).unwrap();
+    m.apply_batch(the_vector).unwrap();
+    assert_eq!(vectors_held_of(m, 1), 1, "premise: M takes the vector, having heard of no drop");
+    m.apply_batch(std::slice::from_ref(the_drop)).unwrap();
+}
+
+/// What the member behind offers again is refused: the vector's key holds the sweep's tombstone, which is stamped below
+/// the vector's own write, so nothing but what the vector was made from keeps it out.
+#[test]
+fn the_same_vector_offered_again_after_the_sweep_is_refused() {
+    let world = made_from_the_old_text();
+    takes_it_all_and_then_hears_the_drop(&world);
+    let m = &world.m;
+    let parent = m.get_collection("shop", "orders").unwrap();
+    assert_eq!(
+        (document_1(m), m.document_stamp(&parent, &DocId::Int64(1)).unwrap().map(|at| at.hlc)),
+        (Some(doc! { "_id": 1_i64, "tag": "after" }), Some(world.the_write.stamp.hlc)),
+        "premise: the sweep thins the document and leaves its version, which the vector was made at"
+    );
+    assert_eq!(vectors_held_of(m, 1), 0, "premise: and takes the vector");
+    assert!(world.the_vector[0].stamp.hlc > world.the_drop.stamp.hlc, "premise");
+    m.apply_batch(&world.the_vector).unwrap();
+    assert_eq!(vectors_held_of(m, 1), 0, "CLAIM: it is not taken back");
+}
+
+/// The same by a snapshot page of the vector collection.
+#[test]
+fn the_same_vector_offered_again_by_a_page_is_refused() {
+    let world = made_from_the_old_text();
+    takes_it_all_and_then_hears_the_drop(&world);
+    let m = &world.m;
+    assert_eq!(vectors_held_of(m, 1), 0, "premise: the sweep takes the vector");
+    let shadow_id = CollectionId::derive("shop", &shadow_name("orders"));
+    let mut progress = SnapshotProgress::of_collection(shadow_id);
+    let (mut carried, mut superseded) = (0, 0);
+    while !progress.is_complete() {
+        let page = world.w.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+        carried += page.documents.len();
+        superseded +=
+            m.apply_snapshot_page(world.w.node_id(), &mut progress, &page).unwrap().superseded;
+    }
+    assert!(carried >= 1, "premise: the page carries W's vector");
+    assert!(superseded >= 1, "premise: and M counts a row of it superseded");
+    assert_eq!(vectors_held_of(m, 1), 0, "CLAIM: it is not taken back");
+}
+
+/// The bound first: M has heard the drop before any of the old document arrives, so the document is thinned as it is
+/// applied and no sweep rewrites it. W's vector, made from the document as W holds it, is refused.
+#[test]
+fn a_vector_of_an_unthinned_document_is_refused_where_it_was_thinned_as_it_was_applied() {
+    let world = made_from_the_old_text();
+    let m = &world.m;
+    m.apply_batch(std::slice::from_ref(&world.the_drop)).unwrap();
+    m.apply_batch(&world.before).unwrap();
+    m.apply_batch(std::slice::from_ref(&world.the_write)).unwrap();
+    assert_eq!(
+        document_1(m),
+        Some(doc! { "_id": 1_i64, "tag": "after" }),
+        "premise: the document is applied thinned"
+    );
+    m.apply_batch(&world.the_vector).unwrap();
+    assert_eq!(vectors_held_of(m, 1), 0, "CLAIM: the vector is refused");
+}
+
+/// A vector made from the thinned document, at the same version as the refused one, is taken.
+#[test]
+fn a_vector_made_from_the_thinned_document_at_the_same_version_is_stored() {
+    let world = made_from_the_old_text();
+    takes_it_all_and_then_hears_the_drop(&world);
+    let m = &world.m;
+    let parent = m.get_collection("shop", "orders").unwrap();
+    let read = m
+        .read_source(&parent, &DocId::Int64(1), &["tag".to_string()])
+        .unwrap()
+        .expect("premise: the document");
+    assert_eq!(read.stamp.hlc, world.the_write.stamp.hlc, "premise: the same version");
+    let mut chunk = chunks_of(1, 1);
+    chunk[0].source_hlc = read.stamp.hlc;
+    chunk[0].source_oldest = read.oldest;
+    let shadow = m.get_collection("shop", &shadow_name("orders")).unwrap();
+    let stored = m.put_vectors(&shadow, &DocId::Int64(1), &chunk).unwrap();
+    // What an exact search reads its candidates from.
+    let mut served = Vec::new();
+    m.for_each_vector(&shadow, WalkScope::Request, |_, record| {
+        served.push(record.source_hlc);
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(
+        (stored, vectors_held_of(m, 1), served),
+        (1, 1, vec![read.stamp.hlc]),
+        "CLAIM: it is stored, and a search reads it"
+    );
+}
+
+/// The sweep takes a field the vector was never made from: the vector stays, and is taken again when offered again.
+#[test]
+fn a_thinning_of_a_field_a_vector_never_read_leaves_the_vector() {
+    let world = from_a_member_behind(
+        doc! { "_id": 1_i64, "other": "old" },
+        ("text", "written after the drop"),
+    );
+    takes_it_all_and_then_hears_the_drop(&world);
+    let m = &world.m;
+    assert_eq!(
+        document_1(m),
+        Some(doc! { "_id": 1_i64, "text": "written after the drop" }),
+        "premise: the sweep thins the document"
+    );
+    let after_the_sweep = vectors_held_of(m, 1);
+    m.apply_batch(&world.the_vector).unwrap();
+    assert_eq!((after_the_sweep, vectors_held_of(m, 1)), (1, 1), "CLAIM: the vector stays");
+}
+
+// -- A collection made over a held vector collection that owes the drop nothing ------------------------------------
+
+/// M holds the vector collection of `shop.orders` with no collection of its own: one made again after another member's
+/// drop of the name, by a member that had not heard it, with a vector in it made from the text from before the drop,
+/// and before that vector many that no floor takes. M has then heard that drop.
+///
+/// A PLANTED ARRIVAL: M is handed A's writes to the vector collection alone, as when a vector collection arrives ahead
+/// of its collection (ADR-178).
+struct HeldAhead {
+    m: Engine,
+    dir: tempfile::TempDir,
+}
+
+fn a_held_vector_collection_that_owes_the_drop_nothing() -> HeldAhead {
+    let vectors = shadow_name("orders");
+    let shadow_id = CollectionId::derive("shop", &vectors);
+    let policy = kimmy_core::MergePolicy::Field;
+    let (o, _do) = engine();
+    let (a, _da) = engine();
+    let (m, dm) = engine();
+    let first = o.create_collection_with_policy("shop", "orders", policy, None).unwrap();
+    o.configure_vectors("shop", "orders", server_config()).unwrap();
+    o.insert(&first, doc! { "_id": THINNED_AHEAD, "text": "old" }).unwrap();
+    a.apply_batch(&everything(&o)).unwrap();
+    later();
+    o.drop_collection("shop", "orders").unwrap();
+    o.finish_purges_now().unwrap();
+    let dropped = o.collection_dropped_at(orders_id()).unwrap().expect("premise: the record");
+    let the_drop = everything(&o)
+        .into_iter()
+        .find(|e| e.kind == OpKind::DropCollection && e.collection == orders_id())
+        .expect("premise: the drop's entry");
+    later();
+    assert!(a.disable_vectors("shop", "orders", true).unwrap(), "premise: off, and dropped");
+    a.finish_purges_now().unwrap();
+    later();
+    a.configure_vectors("shop", "orders", server_config()).unwrap();
+    let new_vectors = a.get_collection("shop", &vectors).unwrap();
+    let on_a = a.get_collection("shop", "orders").unwrap();
+    let id = DocId::Int64(THINNED_AHEAD);
+    let read = a.read_source(&on_a, &id, &["text".to_string()]).unwrap().expect("premise");
+    assert!(read.oldest.is_some_and(|oldest| oldest <= dropped.hlc), "premise: {read:?}");
+    let mut chunk = chunks_of(THINNED_AHEAD, 1);
+    chunk[0].source_hlc = read.stamp.hlc;
+    chunk[0].source_oldest = read.oldest;
+    assert_eq!(a.put_vectors(&new_vectors, &id, &chunk).unwrap(), 1, "premise");
+    let mut fillers = chunks_of(FILLER_VECTORS, SHADOW_ROWS);
+    for filler in &mut fillers {
+        filler.source_oldest = None;
+    }
+    let fill = DocId::Int64(FILLER_VECTORS);
+    assert_eq!(a.put_vectors(&new_vectors, &fill, &fillers).unwrap(), SHADOW_ROWS, "premise");
+
+    let of_the_vectors: Vec<OplogEntry> = everything(&a)
+        .into_iter()
+        .filter(|e| e.stamp.node == a.node_id() && e.collection == shadow_id)
+        .collect();
+    m.apply_batch(&of_the_vectors).unwrap();
+    m.apply_batch(std::slice::from_ref(&the_drop)).unwrap();
+    assert!(m.get_collection("shop", "orders").is_err(), "premise: M has no collection");
+    let held = m.get_collection("shop", &vectors).unwrap();
+    assert!(
+        held.sweep_owed.is_none()
+            && held.source_walk_owed.is_none()
+            && held.incarnation_floor.is_some_and(|floor| floor >= dropped.hlc),
+        "premise: it has a floor at or above the drop and owes nothing: {held:?}"
+    );
+    assert_eq!(
+        (vectors_held_of(&m, THINNED_AHEAD), vectors_held_of(&m, FILLER_VECTORS)),
+        (1, SHADOW_ROWS),
+        "premise: M holds the vector of the old text, and the others"
+    );
+    HeldAhead { m, dir: dm }
+}
+
+fn make_orders(m: &Engine) -> crate::Result<crate::CollectionMeta> {
+    m.create_collection_with_policy("shop", "orders", kimmy_core::MergePolicy::Field, None)
+}
+
+/// The claim of every leg: the vector of removed text is gone, nothing is left owed, and the rest stays.
+fn claim_the_walk_has_run(m: &Engine) {
+    assert_eq!(
+        (vectors_held_of(m, THINNED_AHEAD), vectors_held_of(m, FILLER_VECTORS), owes_something(m)),
+        (0, SHADOW_ROWS, (false, false, false)),
+        "CLAIM: no vector of the removed text is held, the others stay, and nothing is left owed"
+    );
+}
+
+/// No sweep of any collection takes it: the new collection owes none, and the vector collection owes none. Making the
+/// collection walks the vector collection.
+#[test]
+fn a_collection_made_over_a_held_vector_collection_walks_it() {
+    let world = a_held_vector_collection_that_owes_the_drop_nothing();
+    make_orders(&world.m).unwrap();
+    claim_the_walk_has_run(&world.m);
+}
+
+fn started_again(m: Engine, dir: tempfile::TempDir) -> (Engine, tempfile::TempDir) {
+    drop(m);
+    let again = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+    again.reconcile_late_drops().unwrap();
+    (again, dir)
+}
+
+/// Stopped between the commit that makes the collection and the walk, and started again.
+#[test]
+fn a_stop_ahead_of_the_walk_leaves_it_to_a_start() {
+    let HeldAhead { m, dir } = a_held_vector_collection_that_owes_the_drop_nothing();
+    m.stop_walks();
+    let made = make_orders(&m);
+    assert!(matches!(made, Err(crate::StorageError::Stopping(_))), "premise: the stop: {made:?}");
+    let (m, _dir) = started_again(m, dir);
+    claim_the_walk_has_run(&m);
+}
+
+/// Stopped after the walk's first commit's worth of rows, none of which it takes, and started again.
+#[test]
+fn a_stop_part_way_through_the_walk_leaves_the_rest_to_a_start() {
+    let HeldAhead { m, dir } = a_held_vector_collection_that_owes_the_drop_nothing();
+    m.stop_walks();
+    let made = make_orders(&m);
+    assert!(matches!(made, Err(crate::StorageError::Stopping(_))), "premise: the stop: {made:?}");
+    m.lift_stops_for_test();
+    let vectors = shadow_name("orders");
+    let owed = m
+        .get_collection("shop", &vectors)
+        .unwrap()
+        .source_walk_owed
+        .expect("premise: the walk is owed");
+    let asked = Cell::new(0);
+    let ask = || {
+        asked.set(asked.get() + 1);
+        match asked.get() {
+            1 => Ok(()),
+            _ => Err(crate::StorageError::Stopping(crate::StopReason::Shutdown)),
+        }
+    };
+    let walked = m.walk_the_shadows_sources("shop", &vectors, owed, &ask);
+    assert!(walked.is_err(), "premise: stopped after one commit's worth: {walked:?}");
+    let (m, _dir) = started_again(m, dir);
+    claim_the_walk_has_run(&m);
+}
+
+/// The walk owed is of the latest bound asked for: asking for an earlier one afterwards does not lower it. No order
+/// of events in the product is known to ask in that order, so this holds the one function that writes it.
+#[test]
+fn a_walk_owed_to_a_later_bound_is_not_lowered_to_an_earlier_one() {
+    let (e, _d) = engine();
+    let orders = e.create_collection("shop", "orders").unwrap();
+    e.create_system_collection("shop", &shadow_name("orders")).unwrap();
+    let created = orders.created;
+    let stamp =
+        |ahead: u64| Stamp::new(Hlc::new(created.wall_ms + ahead, 0), another_node(), Epoch::ZERO);
+    let (earlier, later) = (stamp(1_000), stamp(2_000));
+    edit_row(&e, &shadow_name("orders"), |row| {
+        row.insert("source_walk_owed".into(), serde_json::to_value(later).unwrap());
+    });
+    let mut asking = orders;
+    asking.incarnation_floor = Some(earlier.hlc);
+    let txn = e.begin_write(crate::WriterHolder::Ddl).unwrap();
+    e.owe_a_held_shadow_in_txn(&txn, &asking).unwrap();
+    txn.commit().unwrap();
+    let held = e.get_collection("shop", &shadow_name("orders")).unwrap().source_walk_owed;
+    assert_eq!(held, Some(later), "CLAIM: the later bound stays");
+}
+
+/// What a member owes of a walk is its own: it is in no page of the vector collection, a member that takes the page
+/// owes none, and it is no part of the collection's definitions.
+#[test]
+fn a_walk_owed_travels_in_no_page_and_no_digest() {
+    let vectors = shadow_name("orders");
+    let (a, _da) = engine();
+    let (b, _db) = engine();
+    a.create_collection("shop", "orders").unwrap();
+    a.configure_vectors("shop", "orders", byo_config()).unwrap();
+    let before = a.get_collection("shop", &vectors).unwrap();
+    let bare = a.snapshot_page(None, None).unwrap();
+    let owed = Stamp::new(before.created, another_node(), Epoch::ZERO);
+    edit_row(&a, &vectors, |row| {
+        row.insert("source_walk_owed".into(), serde_json::to_value(owed).unwrap());
+    });
+    let owing = a.get_collection("shop", &vectors).unwrap();
+    assert_eq!(owing.source_walk_owed, Some(owed), "premise: the sender owes it");
+    let page = a.snapshot_page(None, None).unwrap();
+    let said = |page: &SnapshotPage| -> Vec<Vec<u8>> {
+        page.collections.iter().map(|state| bson::serialize_to_vec(state).unwrap()).collect()
+    };
+    assert_eq!(said(&page), said(&bare), "CLAIM: the page says of the collections what it said");
+    assert_eq!(
+        crate::definition_digest::definition_digest(&owing),
+        crate::definition_digest::definition_digest(&before),
+        "CLAIM: and the definitions' digest is the same"
+    );
+    b.apply_snapshot_page(a.node_id(), &mut SnapshotProgress::whole_database(), &page).unwrap();
+    let taken = b.get_collection("shop", &vectors).unwrap();
+    assert_eq!(taken.source_walk_owed, None, "CLAIM: and the receiver owes nothing");
+}
+
+// -- A held row of a live document, made from what the bound ended ------------------------------------------------
+
+/// M holds a vector of document 1 made from the dropped life's text, taken before M heard of the drop, and a document 1
+/// of its own, written since the drop, which no sweep rewrites. M then hears the drop, and its sweep is stopped once the
+/// vector collection's own sweep is done, **ahead of the pass over it:** so what takes the vector is the vector
+/// collection's sweep, which finds a live document of that id.
+#[test]
+fn a_vector_collections_own_sweep_takes_a_row_of_a_live_document_made_from_removed_text() {
+    let vectors = shadow_name("orders");
+    let world = made_from_the_old_text();
+    let (m, the_drop) = (&world.m, &world.the_drop);
+    let on_m = m.get_collection("shop", "orders").unwrap();
+    m.insert(&on_m, doc! { "_id": 1_i64, "text": "written after the drop" }).unwrap();
+    m.apply_batch(&world.the_vector).unwrap();
+    assert_eq!(vectors_held_of(m, 1), 1, "premise: M takes the vector, having heard of no drop");
+    m.stop_walks();
+    let heard = m.apply_batch(std::slice::from_ref(the_drop));
+    assert!(matches!(heard, Err(crate::StorageError::Stopping(_))), "premise: {heard:?}");
+    m.lift_stops_for_test();
+    let dropped = m.collection_dropped_at(orders_id()).unwrap().expect("premise: the record");
+    let swept = || match floor_of_row(m, &vectors) {
+        Some(floor) if floor >= dropped.hlc => {
+            Err(crate::StorageError::Stopping(crate::StopReason::Shutdown))
+        }
+        _ => Ok(()),
+    };
+    let stopped = m.sweep_late_drop_until("shop", "orders", dropped, &swept);
+    assert!(matches!(stopped, Err(crate::StorageError::Stopping(_))), "premise: {stopped:?}");
+    let parent = m.get_collection("shop", "orders").unwrap();
+    assert_eq!(
+        (document_1(m), parent.sweep_owed.is_some()),
+        (Some(doc! { "_id": 1_i64, "text": "written after the drop" }), true),
+        "premise: the document stands, and the pass is still owed"
+    );
+    assert_eq!(vectors_held_of(m, 1), 0, "CLAIM: the vector collection's own sweep took the row");
+}
+
+// -- Every writer of a drop record names the vector collection too (ADR-231) --------------------------------------
+
+/// W holds `shop.orders` as `from` has it, makes it take vectors, which `from` never hears of, and stores one of
+/// document 1. Returns W and the write of that vector.
+fn a_member_whose_vectors_nobody_else_heard_of(
+    from: &Engine,
+) -> (Engine, tempfile::TempDir, Vec<OplogEntry>) {
+    let vectors = shadow_name("orders");
+    let shadow_id = CollectionId::derive("shop", &vectors);
+    let (w, dw) = engine();
+    w.apply_batch(&everything(from)).unwrap();
+    w.configure_vectors("shop", "orders", server_config()).unwrap();
+    let orders = w.get_collection("shop", "orders").unwrap();
+    let one = DocId::Int64(1);
+    let read =
+        w.read_source(&orders, &one, &["text".to_string()]).unwrap().expect("premise: document 1");
+    let mut chunk = chunks_of(1, 1);
+    chunk[0].source_hlc = read.stamp.hlc;
+    chunk[0].source_oldest = read.oldest;
+    let shadow = w.get_collection("shop", &vectors).unwrap();
+    assert_eq!(w.put_vectors(&shadow, &one, &chunk).unwrap(), 1, "premise: stored");
+    let row: Vec<OplogEntry> = everything(&w)
+        .into_iter()
+        .filter(|e| {
+            e.stamp.node == w.node_id() && e.collection == shadow_id && e.kind.is_document()
+        })
+        .collect();
+    assert_eq!(row.len(), 1, "premise: one write of the vector: {row:?}");
+    (w, dw, row)
+}
+
+/// `shop.orders` with one document, on the member that will drop it.
+fn orders_with_a_document() -> (Engine, tempfile::TempDir) {
+    let (a, da) = engine();
+    let orders = a.create_collection("shop", "orders").unwrap();
+    a.insert(&orders, doc! { "_id": 1_i64, "text": "old" }).unwrap();
+    (a, da)
+}
+
+/// The drop of `shop.orders` as `a` recorded it, once `a` has dropped it.
+fn drops_orders(a: &Engine) -> Stamp {
+    later();
+    a.drop_collection("shop", "orders").unwrap();
+    a.finish_purges_now().unwrap();
+    a.collection_dropped_at(orders_id()).unwrap().expect("premise: the record")
+}
+
+/// What a member tells its listeners it has buried.
+type Burials = tokio::sync::broadcast::Receiver<Arc<crate::database_tombstone::Buried>>;
+
+/// Every id a burial named since `notices` began to listen.
+fn ids_buried(notices: &mut Burials) -> Vec<CollectionId> {
+    let mut ids = Vec::new();
+    while let Ok(notice) = notices.try_recv() {
+        ids.extend(notice.collections.iter().flat_map(|buried| buried.ids.clone()));
+    }
+    ids
+}
+
+/// The claim of each of these rows: the member recorded the drop under the vector collection's id, which it holds no
+/// collection under; **what is recorded is not what is buried,** so no burial names that id; and a vector of the
+/// dropped life offered afterwards is history, so the batch goes on.
+fn claim_the_dropped_lifes_vector_is_history(
+    x: &Engine,
+    notices: &mut Burials,
+    buries: bool,
+    dropped: Stamp,
+    row: &[OplogEntry],
+) {
+    let vectors = shadow_name("orders");
+    assert!(x.get_collection("shop", &vectors).is_err(), "premise: no vector collection here");
+    let recorded = x.collection_dropped_at(CollectionId::derive("shop", &vectors)).unwrap();
+    let named = ids_buried(notices);
+    if buries {
+        assert!(named.contains(&orders_id()), "premise: the burial of the collection is told");
+    }
+    assert!(
+        !named.contains(&CollectionId::derive("shop", &vectors)),
+        "CLAIM: no burial names the vector collection this member never held"
+    );
+    let outcome = x.apply_batch(row).unwrap();
+    assert_eq!(
+        (recorded, outcome.unknown_collection, outcome.superseded),
+        (Some(dropped), 0, 1),
+        "CLAIM: the drop is recorded under the vector collection's id, and the vector is history"
+    );
+}
+
+/// A whole page of `from`'s, **as a sender of the release before sends it:** its list of drops names the collection
+/// and not the vector collection it never held. So what the receiver records under that id is its own doing.
+fn takes_a_page_that_names_the_collection_alone(x: &Engine, from: &Engine) {
+    let vectors = CollectionId::derive("shop", &shadow_name("orders"));
+    let mut progress = SnapshotProgress::whole_database();
+    while !progress.is_complete() {
+        let mut page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+        page.dropped_collections.retain(|(id, _)| *id != vectors);
+        assert!(
+            page.dropped_collections.iter().any(|(id, _)| *id == orders_id()),
+            "premise: the page carries the collection's drop"
+        );
+        x.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+    }
+}
+
+/// The member that drops the whole database records it for a vector collection it never held.
+#[test]
+fn a_databases_drop_is_recorded_under_the_unheld_vector_collections_id() {
+    let (x, _dx) = orders_with_a_document();
+    let (_w, _dw, row) = a_member_whose_vectors_nobody_else_heard_of(&x);
+    let vectors = CollectionId::derive("shop", &shadow_name("orders"));
+    {
+        use redb::ReadableDatabase;
+        let txn = x.db().begin_read().unwrap();
+        let held = crate::register::base_options_of(&txn, vectors).unwrap();
+        assert!(held.is_none(), "premise: no options of the vector collection here");
+    }
+    later();
+    let mut notices = x.subscribe_buried();
+    assert!(x.drop_database("shop").unwrap());
+    let dropped = x.collection_dropped_at(orders_id()).unwrap().expect("premise: the record");
+    claim_the_dropped_lifes_vector_is_history(&x, &mut notices, true, dropped, &row);
+}
+
+/// A page's drop of a collection that holds a write made since, which is kept.
+#[test]
+fn a_pages_drop_that_keeps_a_later_write_is_recorded_under_the_vector_collections_id() {
+    let (a, _da) = orders_with_a_document();
+    let (x, _dx) = engine();
+    x.apply_batch(&everything(&a)).unwrap();
+    let (_w, _dw, row) = a_member_whose_vectors_nobody_else_heard_of(&a);
+    let dropped = drops_orders(&a);
+    later();
+    let orders = x.get_collection("shop", "orders").unwrap();
+    x.insert(&orders, doc! { "_id": 2_i64 }).unwrap();
+    let mut notices = x.subscribe_buried();
+    takes_a_page_that_names_the_collection_alone(&x, &a);
+    let orders = x.get_collection("shop", "orders").expect("premise: the collection is kept");
+    assert!(x.get(&orders, &DocId::Int64(2)).unwrap().is_some(), "premise: with the later write");
+    claim_the_dropped_lifes_vector_is_history(&x, &mut notices, false, dropped, &row);
+}
+
+/// A page's drop of the life before the one standing.
+#[test]
+fn a_pages_drop_of_an_earlier_life_is_recorded_under_the_vector_collections_id() {
+    let (a, _da) = orders_with_a_document();
+    let (_w, _dw, row) = a_member_whose_vectors_nobody_else_heard_of(&a);
+    let dropped = drops_orders(&a);
+    later();
+    let (x, _dx) = engine();
+    x.create_collection("shop", "orders").unwrap();
+    let mut notices = x.subscribe_buried();
+    takes_a_page_that_names_the_collection_alone(&x, &a);
+    assert!(x.get_collection("shop", "orders").is_ok(), "premise: the newer life stands");
+    claim_the_dropped_lifes_vector_is_history(&x, &mut notices, false, dropped, &row);
+}
+
+/// A page's drop that removes the collection held.
+#[test]
+fn a_pages_drop_that_removes_the_collection_is_recorded_under_the_vector_collections_id() {
+    let (a, _da) = orders_with_a_document();
+    let (x, _dx) = engine();
+    x.apply_batch(&everything(&a)).unwrap();
+    let (_w, _dw, row) = a_member_whose_vectors_nobody_else_heard_of(&a);
+    let dropped = drops_orders(&a);
+    let mut notices = x.subscribe_buried();
+    takes_a_page_that_names_the_collection_alone(&x, &a);
+    assert!(x.get_collection("shop", "orders").is_err(), "premise: the collection is gone");
+    claim_the_dropped_lifes_vector_is_history(&x, &mut notices, true, dropped, &row);
+}
+
+/// A page of one collection the receiver does not hold, whose sender dropped it: the page names it by the options the
+/// sender keeps while it holds the drop's record.
+#[test]
+fn a_drop_on_a_page_of_an_unheld_collection_is_recorded_under_the_vector_collections_id() {
+    let (a, _da) = orders_with_a_document();
+    let (_w, _dw, row) = a_member_whose_vectors_nobody_else_heard_of(&a);
+    let dropped = drops_orders(&a);
+    let (x, _dx) = engine();
+    let mut notices = x.subscribe_buried();
+    let mut progress = SnapshotProgress::of_collection(orders_id());
+    while !progress.is_complete() {
+        let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+        x.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+    }
+    assert!(x.get_collection("shop", "orders").is_err(), "premise: nothing is held");
+    assert_eq!(
+        x.collection_dropped_at(orders_id()).unwrap(),
+        Some(dropped),
+        "premise: the collection's drop is recorded"
+    );
+    claim_the_dropped_lifes_vector_is_history(&x, &mut notices, false, dropped, &row);
+}
+
+// -- A vector collection takes its collection's bound by every route (ADR-231) -----------------------------------
+
+/// Retention can take a record under an id with no rows and keep the collection's, which still has some. Taken here by
+/// hand, the one record alone.
+fn the_vector_collections_record_is_gone(e: &Engine) {
+    let vectors = CollectionId::derive("shop", &shadow_name("orders"));
+    let txn = e.begin_write(crate::WriterHolder::Retention).unwrap();
+    {
+        let mut dropped = txn.open_table(tables::COLLECTIONS_DROPPED).unwrap();
+        assert!(dropped.remove(vectors.0).unwrap().is_some(), "premise: it was held");
+    }
+    txn.commit().unwrap();
+    assert_eq!(e.collection_dropped_at(vectors).unwrap(), None, "premise: nothing under it");
+    assert!(e.collection_dropped_at(orders_id()).unwrap().is_some(), "premise: the other stays");
+}
+
+/// M takes S's page of the vector collection of `shop.orders`. Returns the floor the page says it has.
+fn takes_the_vector_collection_by_a_page(m: &Engine, s: &Engine) -> Option<Hlc> {
+    let vectors = CollectionId::derive("shop", &shadow_name("orders"));
+    let mut progress = SnapshotProgress::of_collection(vectors);
+    let mut said = None;
+    while !progress.is_complete() {
+        let page = s.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+        for state in &page.collections {
+            said = state.incarnation_floor;
+        }
+        m.apply_snapshot_page(s.node_id(), &mut progress, &page).unwrap();
+    }
+    said
+}
+
+/// By a page whose word of the vector collection carries no floor, and by one that carries a lower one: the floor is
+/// the collection's bound, the greater kept.
+fn a_vector_collection_from_a_page_takes_the_bound(the_sender_heard_an_older_drop: bool) {
+    let (s, _ds) = engine();
+    let older = the_sender_heard_an_older_drop.then(|| {
+        let (o, _do) = orders_with_a_document();
+        let dropped = drops_orders(&o);
+        s.apply_batch(&everything(&o)).unwrap();
+        dropped
+    });
+    later();
+    let (a, _da) = orders_with_a_document();
+    let dropped = drops_orders(&a);
+    later();
+    s.create_collection("shop", "orders").unwrap();
+    s.configure_vectors("shop", "orders", server_config()).unwrap();
+    let (m, _dm) = engine();
+    m.create_collection("shop", "orders").unwrap();
+    m.apply_batch(&everything(&a)).unwrap();
+    assert!(m.collection_dropped_at(orders_id()).unwrap().is_some(), "premise: M has the bound");
+    // With a record under the vector collection's own id, the row takes that whatever is asked of its collection.
+    the_vector_collections_record_is_gone(&m);
+    let said = takes_the_vector_collection_by_a_page(&m, &s);
+    assert_eq!(said, older.map(|drop| drop.hlc), "premise: what the page says of its floor");
+    assert_eq!(
+        floor_of_row(&m, &shadow_name("orders")),
+        Some(dropped.hlc),
+        "CLAIM: the vector collection's floor is its collection's bound"
+    );
+}
+
+#[test]
+fn a_vector_collection_from_a_page_with_no_floor_takes_its_collections_bound() {
+    a_vector_collection_from_a_page_takes_the_bound(false);
+}
+
+#[test]
+fn a_vector_collection_from_a_page_with_a_lower_floor_takes_its_collections_bound() {
+    a_vector_collection_from_a_page_takes_the_bound(true);
+}
+
+/// A collection standing with a drop record above its row's floor and no sweep recorded: the record is the bound.
+#[test]
+fn a_vector_collection_made_beneath_a_drop_record_takes_its_time() {
+    let (a, _da) = orders_with_a_document();
+    let (m, _dm) = engine();
+    let the_drop = {
+        drops_orders(&a);
+        everything(&a)
+            .into_iter()
+            .find(|e| e.kind == OpKind::DropCollection && e.collection == orders_id())
+            .expect("premise: the drop's entry")
+    };
+    later();
+    m.create_collection("shop", "orders").unwrap();
+    m.stop_walks();
+    let heard = m.apply_batch(std::slice::from_ref(&the_drop));
+    assert!(matches!(heard, Err(crate::StorageError::Stopping(_))), "premise: {heard:?}");
+    m.lift_stops_for_test();
+    let parent = m.get_collection("shop", "orders").unwrap();
+    assert_eq!(
+        (parent.floor_in_force(), parent.sweep_owed),
+        (None, None),
+        "premise: the row has no floor and records no sweep"
+    );
+    the_vector_collections_record_is_gone(&m);
+    m.configure_vectors("shop", "orders", server_config()).unwrap();
+    assert_eq!(
+        floor_of_row(&m, &shadow_name("orders")),
+        Some(the_drop.stamp.hlc),
+        "CLAIM: the vector collection's floor is the record's time"
+    );
+}
+
+/// The collection's drop is recorded and no collection stands: a vector collection that arrives takes the record's
+/// time, and refuses a vector older than it.
+#[test]
+fn a_vector_collection_with_only_a_record_of_its_collection_takes_its_time() {
+    let (a, _da) = orders_with_a_document();
+    let (_w, _dw, row) = a_member_whose_vectors_nobody_else_heard_of(&a);
+    let dropped = drops_orders(&a);
+    later();
+    let (s, _ds) = engine();
+    s.create_collection("shop", "orders").unwrap();
+    s.configure_vectors("shop", "orders", server_config()).unwrap();
+    let (m, _dm) = engine();
+    m.apply_batch(&everything(&a)).unwrap();
+    assert!(m.get_collection("shop", "orders").is_err(), "premise: no collection");
+    the_vector_collections_record_is_gone(&m);
+    let said = takes_the_vector_collection_by_a_page(&m, &s);
+    assert_eq!(said, None, "premise: the page says no floor");
+    let floor = floor_of_row(&m, &shadow_name("orders"));
+    m.apply_batch(&row).unwrap();
+    assert_eq!(
+        (floor, vectors_held_of(&m, 1)),
+        (Some(dropped.hlc), 0),
+        "CLAIM: the vector collection takes the record's time, and the older vector is refused"
+    );
+}
+
+// -- The collection after its vector collection (ADR-231) --------------------------------------------------------
+
+/// What O writes of the vector collection of `shop.orders`: its creation and the vector of document 1.
+fn of_the_vectors_alone(o: &Engine) -> Vec<OplogEntry> {
+    let vectors = CollectionId::derive("shop", &shadow_name("orders"));
+    everything(o)
+        .into_iter()
+        .filter(|e| e.stamp.node == o.node_id() && e.collection == vectors)
+        .collect()
+}
+
+/// A document id nobody holds, whose vector no drop takes.
+const KEPT_VECTOR: i64 = 999;
+
+/// O holds `shop.orders` with vectors and one vector. Where `an_earlier_life` is given, the name had a life before
+/// this one, whose drop is returned first.
+struct LaterDropped {
+    o: Engine,
+    earlier: Option<OplogEntry>,
+    dropped: Stamp,
+    the_drop: OplogEntry,
+    /// The vector collection as it stood before the drop.
+    vectors: Vec<OplogEntry>,
+    _dirs: tempfile::TempDir,
+}
+
+fn a_dropped_collection_with_a_vector(an_earlier_life: bool) -> LaterDropped {
+    let (o, dir) = engine();
+    let drop_entry = |o: &Engine| {
+        everything(o)
+            .into_iter()
+            .rfind(|e| e.kind == OpKind::DropCollection && e.collection == orders_id())
+            .expect("premise: the drop's entry")
+    };
+    let earlier = an_earlier_life.then(|| {
+        o.create_collection("shop", "orders").unwrap();
+        drops_orders(&o);
+        let entry = drop_entry(&o);
+        later();
+        entry
+    });
+    let orders = o.create_collection("shop", "orders").unwrap();
+    o.configure_vectors("shop", "orders", server_config()).unwrap();
+    o.insert(&orders, doc! { "_id": 1_i64, "text": "old" }).unwrap();
+    let one = DocId::Int64(1);
+    let read =
+        o.read_source(&orders, &one, &["text".to_string()]).unwrap().expect("premise: doc 1");
+    let mut chunk = chunks_of(1, 1);
+    chunk[0].source_hlc = read.stamp.hlc;
+    chunk[0].source_oldest = read.oldest;
+    let shadow = o.get_collection("shop", &shadow_name("orders")).unwrap();
+    assert_eq!(o.put_vectors(&shadow, &one, &chunk).unwrap(), 1, "premise");
+    let mut vectors = of_the_vectors_alone(&o);
+    // What the life before this one had of a vector collection is none.
+    vectors.retain(|e| earlier.as_ref().is_none_or(|drop| e.stamp.hlc > drop.stamp.hlc));
+    let (w, _dw) = engine();
+    w.apply_batch(&everything(&o)).unwrap();
+    let dropped = drops_orders(&o);
+    let the_drop = drop_entry(&o);
+    // **And something no drop takes.** A member that has not heard the drop stores, after it, a vector with no oldest
+    // cell under a document nobody holds, made of a version above the drop. Without it the vector collection would be
+    // left empty by its sweep with no vectors configured on its collection, and rightly buried.
+    later();
+    let held_on_w = w.get_collection("shop", &shadow_name("orders")).unwrap();
+    let mut stays = chunks_of(KEPT_VECTOR, 1);
+    stays[0].source_hlc = Hlc::new(dropped.hlc.wall_ms + 60_000, 0);
+    stays[0].source_oldest = None;
+    assert_eq!(w.put_vectors(&held_on_w, &DocId::Int64(KEPT_VECTOR), &stays).unwrap(), 1);
+    let after_the_drop: Vec<OplogEntry> = of_the_vectors_alone(&w)
+        .into_iter()
+        .filter(|e| e.kind.is_document() && e.stamp.hlc > dropped.hlc)
+        .collect();
+    assert_eq!(after_the_drop.len(), 1, "premise: one write of W's after the drop");
+    vectors.extend(after_the_drop);
+    LaterDropped { o, earlier, dropped, the_drop, vectors, _dirs: dir }
+}
+
+/// M is handed the vector collection alone, as when it arrives ahead of its collection (A PLANTED ARRIVAL, ADR-178),
+/// and holds it with its vector and no collection.
+fn holds_the_vector_collection_ahead(m: &Engine, vectors: &[OplogEntry]) {
+    m.apply_batch(vectors).unwrap();
+    assert!(m.get_collection("shop", "orders").is_err(), "premise: no collection");
+    assert_eq!(
+        (vectors_held_of(m, 1), vectors_held_of(m, KEPT_VECTOR)),
+        (1, 1),
+        "premise: both vectors are held"
+    );
+}
+
+fn claim_the_old_vector_is_gone(m: &Engine, bound: Hlc) {
+    let vectors = shadow_name("orders");
+    assert_eq!(
+        (
+            vectors_held_of(m, 1),
+            vectors_held_of(m, KEPT_VECTOR),
+            floor_of_row(m, &vectors).is_some_and(|floor| floor >= bound),
+            owes_something(m),
+        ),
+        (0, 1, true, (false, false, false)),
+        "CLAIM: nothing of the dropped life is held, what no drop takes stays, the vector collection has the floor, \
+         and nothing is left owed"
+    );
+}
+
+/// The collection arrives by this member's own creation, over the record of its drop, with nothing under the vector
+/// collection's id. The held one began before the drop.
+#[test]
+fn a_collection_made_here_over_an_old_vector_collection_sweeps_it() {
+    let world = a_dropped_collection_with_a_vector(false);
+    let (m, _dm) = engine();
+    holds_the_vector_collection_ahead(&m, &world.vectors);
+    m.apply_batch(std::slice::from_ref(&world.the_drop)).unwrap();
+    assert_eq!(vectors_held_of(&m, 1), 1, "premise: the drop leaves the held one");
+    the_vector_collections_record_is_gone(&m);
+    make_orders(&m).unwrap();
+    claim_the_old_vector_is_gone(&m, world.dropped.hlc);
+}
+
+/// Stopped between the commit that makes the collection and the sweep: that commit has marked the vector collection,
+/// and a start finishes it.
+#[test]
+fn the_commit_that_makes_a_collection_marks_the_old_vector_collection_it_holds() {
+    let world = a_dropped_collection_with_a_vector(false);
+    let (m, dm) = engine();
+    holds_the_vector_collection_ahead(&m, &world.vectors);
+    m.apply_batch(std::slice::from_ref(&world.the_drop)).unwrap();
+    m.stop_walks();
+    let made = make_orders(&m);
+    assert!(matches!(made, Err(crate::StorageError::Stopping(_))), "premise: the stop: {made:?}");
+    let held = m.get_collection("shop", &shadow_name("orders")).unwrap();
+    assert!(
+        held.sweep_owed.is_some() && held.created > world.dropped.hlc,
+        "CLAIM, at the stop: the vector collection is marked, and re-dated above the drop: {held:?}"
+    );
+    let (m, _dm) = started_again(m, dm);
+    claim_the_old_vector_is_gone(&m, world.dropped.hlc);
+}
+
+/// The collection arrives by a page that carries its floor, on a member that has not heard the drop.
+fn takes_the_collection_by_a_page_with_the_floor(m: &Engine, world: &LaterDropped) {
+    let (s, _ds) = engine();
+    s.apply_batch(&everything(&world.o)).unwrap();
+    later();
+    make_orders(&s).unwrap();
+    let mut progress = SnapshotProgress::of_collection(orders_id());
+    let mut floor = None;
+    while !progress.is_complete() {
+        let mut page = s.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+        for state in &page.collections {
+            floor = floor.max(state.incarnation_floor);
+        }
+        // The drop reaches M by the collection's floor alone.
+        page.dropped = None;
+        m.apply_snapshot_page(s.node_id(), &mut progress, &page).unwrap();
+    }
+    assert!(floor.is_some_and(|floor| floor >= world.dropped.hlc), "premise: {floor:?}");
+    assert!(m.get_collection("shop", "orders").is_ok(), "premise: the collection stands");
+}
+
+#[test]
+fn a_collection_from_a_page_with_a_floor_sweeps_the_old_vector_collection() {
+    let world = a_dropped_collection_with_a_vector(false);
+    let (m, _dm) = engine();
+    holds_the_vector_collection_ahead(&m, &world.vectors);
+    takes_the_collection_by_a_page_with_the_floor(&m, &world);
+    claim_the_old_vector_is_gone(&m, world.dropped.hlc);
+}
+
+/// The member holds a record of an older drop of the name, beneath the floor the collection arrives with: what is
+/// swept is by the floor.
+#[test]
+fn the_floor_a_collection_arrives_with_is_swept_to_and_not_an_older_record() {
+    let world = a_dropped_collection_with_a_vector(true);
+    let (m, _dm) = engine();
+    let earlier = world.earlier.clone().expect("premise: an earlier life");
+    m.apply_batch(std::slice::from_ref(&earlier)).unwrap();
+    holds_the_vector_collection_ahead(&m, &world.vectors);
+    assert_eq!(
+        m.collection_dropped_at(orders_id()).unwrap(),
+        Some(earlier.stamp),
+        "premise: M's record is the older drop's"
+    );
+    takes_the_collection_by_a_page_with_the_floor(&m, &world);
+    claim_the_old_vector_is_gone(&m, world.dropped.hlc);
+}

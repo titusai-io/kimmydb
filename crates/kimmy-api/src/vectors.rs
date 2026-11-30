@@ -741,6 +741,8 @@ pub async fn get_document_vectors(
         return Err(ApiError::not_found("vector collection is missing"));
     };
     let records = state.engine.get_vectors(&shadow, &doc_id)?;
+    #[cfg(test)]
+    tests::the_chunks_are_read();
     // A document that is gone has no chunks to serve, whatever the worker has not removed yet.
     let live = state.engine.document_stamp(&source, &doc_id)?.is_some();
 
@@ -3013,6 +3015,169 @@ mod tests {
         assert_ne!(ids[0], ids[1], "the subtype is in the rendered id");
         assert!(
             ids.contains(&&crate::json::bson_to_json(&binary(bson::spec::BinarySubtype::Uuid)))
+        );
+    }
+
+    // -- A walk that runs in the middle of one request (ADR-231) --------------------------------------------------
+
+    thread_local! {
+        /// Run once between the read of a document's chunks and what is made of them.
+        static AFTER_THE_CHUNKS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn the_chunks_are_read() {
+        if let Some(hook) = AFTER_THE_CHUNKS.with(|hook| hook.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    const REMOVED: &str = "OLD CONTENT, DELETED BY THE CLIENT";
+
+    /// A chunk of document `source` under [`config`], made from data as old as `from`.
+    fn made_from(source: i64, from: kimmy_core::Hlc, text: &str) -> VectorRecord {
+        VectorRecord {
+            source: DocId::Int64(source),
+            chunk: 0,
+            source_hlc: from,
+            source_oldest: Some(from),
+            vector: vec![1.0, 0.0],
+            text: text.into(),
+            config: None,
+        }
+    }
+
+    fn a_moment_later() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    /// Insert `{_id: id}` into `source` and store one chunk of it, made from that version.
+    fn insert_with_a_chunk(
+        state: &SharedState,
+        source: &kimmy_storage::CollectionMeta,
+        shadow: &kimmy_storage::CollectionMeta,
+        id: i64,
+        text: &str,
+    ) {
+        state.engine.insert(source, bson::doc! { "_id": id, "text": text }).unwrap();
+        let key = DocId::Int64(id);
+        let from = state.engine.document_stamp(source, &key).unwrap().expect("premise: held").hlc;
+        let record = made_from(id, from, text);
+        assert_eq!(state.engine.put_vectors(shadow, &key, &[record]).unwrap(), 1);
+    }
+
+    /// `app.docs` made, with the node's walks stopped, over a vector collection held before it, which holds a chunk of
+    /// document 1 made from text that another member's drop of `app.docs` removed: the walk over the chunks' sources is
+    /// owed. Documents 1 and 2 are of the new life, and document 2 has a chunk of its own. Returns the collection and
+    /// its vector collection as they stand so.
+    ///
+    /// A PLANTED ARRIVAL: the vector collection is made on the engine with no collection; in the product it arrives
+    /// ahead of its collection (ADR-178).
+    fn a_walk_still_owed(
+        state: &SharedState,
+    ) -> (kimmy_storage::CollectionMeta, kimmy_storage::CollectionMeta) {
+        let engine = &state.engine;
+        let other_dir = tempfile::tempdir().unwrap();
+        let other = kimmy_storage::Engine::open(&other_dir.path().join("kimmy.redb")).unwrap();
+        let first = other.create_collection("app", "docs").unwrap();
+        other.insert(&first, bson::doc! { "_id": 1i64, "text": REMOVED }).unwrap();
+        let one = DocId::Int64(1);
+        let removed_from = other.document_stamp(&first, &one).unwrap().expect("premise: held").hlc;
+        a_moment_later();
+        assert!(other.drop_collection("app", "docs").unwrap(), "premise: the drop");
+        let the_drop: Vec<kimmy_core::OplogEntry> = other
+            .entries_for_peer(kimmy_core::Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+            .unwrap()
+            .entries
+            .into_iter()
+            .filter(|entry| entry.kind == kimmy_core::OpKind::DropCollection)
+            .collect();
+        a_moment_later();
+        let name = kimmy_core::vector_meta::shadow_name("docs");
+        let held = engine.create_system_collection("app", &name).unwrap();
+        let removed = made_from(1, removed_from, REMOVED);
+        assert_eq!(engine.put_vectors(&held, &one, &[removed]).unwrap(), 1, "premise: held");
+        a_moment_later();
+        engine.apply_batch(&the_drop).unwrap();
+        engine.stop_walks();
+        let made = engine.create_collection("app", "docs");
+        assert!(
+            matches!(made, Err(kimmy_storage::StorageError::Stopping(_))),
+            "premise: what is owed is stopped before it begins: {made:?}"
+        );
+        engine.configure_vectors("app", "docs", config()).unwrap();
+        let source = engine.get_collection("app", "docs").unwrap();
+        let shadow = engine.get_collection("app", &name).unwrap();
+        engine.insert(&source, bson::doc! { "_id": 1i64, "text": "new" }).unwrap();
+        insert_with_a_chunk(state, &source, &shadow, 2, "kept");
+        assert!(shadow.source_walk_owed.is_some(), "premise: the walk is owed");
+        (source, shadow)
+    }
+
+    /// Run what is owed, then store a chunk of document 1 as it is now, **under the key the removed one had.**
+    fn the_walk_runs_and_document_1_is_embedded_again(state: &SharedState) {
+        let engine = &state.engine;
+        engine.lift_stops_for_test();
+        engine.reconcile_late_drops().unwrap();
+        let name = kimmy_core::vector_meta::shadow_name("docs");
+        let shadow = engine.get_collection("app", &name).unwrap();
+        assert!(shadow.source_walk_owed.is_none(), "premise: nothing is owed now");
+        let source = engine.get_collection("app", "docs").unwrap();
+        let one = DocId::Int64(1);
+        let from = engine.document_stamp(&source, &one).unwrap().expect("premise: held").hlc;
+        assert_eq!(engine.put_vectors(&shadow, &one, &[made_from(1, from, "again")]).unwrap(), 1);
+        let stored: Vec<String> =
+            engine.get_vectors(&shadow, &one).unwrap().into_iter().map(|r| r.text).collect();
+        assert_eq!(stored, ["again"], "premise: the chunk under that key is the new one");
+    }
+
+    /// A hit is judged on the record its text was taken from, by the row read before anything was ranked. Between the
+    /// ranking and the filter the walk finishes and a new chunk is stored under the same key: the row read again would
+    /// carry no mark, and the record read again would pass, with the removed text already in hand.
+    #[test]
+    fn a_hit_is_judged_on_the_record_its_text_came_from_whatever_is_stored_by_then() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = live_state(&dir);
+        let (source, shadow) = a_walk_still_owed(&state);
+        let options = SearchOptions { k: 10, metric: Metric::Cosine, per_document: 1 };
+        let hits = ran(knn(&state, &shadow, &config(), &[1.0, 0.0], &options, None)).unwrap();
+        let mut ranked: Vec<&str> = hits.iter().map(|hit| hit.text.as_str()).collect();
+        ranked.sort_unstable();
+        assert_eq!(ranked, [REMOVED, "kept"], "premise: both chunks are ranked");
+
+        the_walk_runs_and_document_1_is_embedded_again(&state);
+
+        let answered: Vec<String> = only_live(&state, &source, &shadow, hits)
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.text)
+            .collect();
+        assert_eq!(answered, ["kept"], "CLAIM: the removed text is not answered");
+    }
+
+    /// The same for the read of one document's vectors: the walk finishes, and a new chunk is stored under the same
+    /// key, between the read of the chunks and what is made of them.
+    #[tokio::test]
+    async fn the_vectors_read_judges_the_records_it_read_by_the_row_it_read_before_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = live_state(&dir);
+        a_walk_still_owed(&state);
+        let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (seen, seam_state) = (std::rc::Rc::clone(&fired), state.clone());
+        AFTER_THE_CHUNKS.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                the_walk_runs_and_document_1_is_embedded_again(&seam_state);
+                seen.set(true);
+            }));
+        });
+        let path = ("app".to_string(), "docs".to_string(), "1".to_string());
+        let auth = Auth(kimmy_auth::Principal::superuser("test"));
+        let Json(answer) =
+            get_document_vectors(State(state.clone()), auth, Path(path)).await.unwrap();
+        assert!(fired.get(), "premise: the walk ran after the chunks were read");
+        assert!(
+            !answer.to_string().contains(REMOVED),
+            "CLAIM: the removed text is not in the answer: {answer}"
         );
     }
 }

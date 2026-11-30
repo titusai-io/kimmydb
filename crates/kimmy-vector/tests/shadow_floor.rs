@@ -493,6 +493,8 @@ fn a_vector_made_in_the_drops_own_time_is_history_and_one_made_above_it_is_taken
 // SWS-1: the dropped life's own shadow, on a member that made the name again before it heard of the drop.
 
 struct MadeAgainUnheard {
+    /// The member that dropped the old life.
+    a: Engine,
     /// Its own life of `orders`, made after the drop, with the old `_id` 1 in it. It has not heard of the drop.
     b: Engine,
     drop_entry: Vec<OplogEntry>,
@@ -532,7 +534,7 @@ fn made_again_before_the_drop_was_heard() -> MadeAgainUnheard {
     assert_eq!(drop_entry.len(), 1, "premise: one entry for the drop");
     let dropped = drop_entry[0].stamp;
     assert!(late[0].stamp.hlc < dropped.hlc, "premise: the third member's row is below the drop");
-    MadeAgainUnheard { b, drop_entry, dropped, before, late, _dirs: [da, db, dw] }
+    MadeAgainUnheard { a, b, drop_entry, dropped, before, late, _dirs: [da, db, dw] }
 }
 
 /// The dropped life's history arrives on B and makes its shadow, which began at or before the drop.
@@ -627,6 +629,83 @@ fn the_drop_takes_the_old_rows_from_a_shadow_the_newer_life_reuses_and_leaves_it
         (Vec::new(), vec!["new one".to_string()], vec!["new five".to_string()]),
         "CLAIM: the old life's row goes and the newer life's vectors stay"
     );
+}
+
+// SWS-5, a drop of a vector collection on a whole page.
+
+/// A whole page of `from`'s applied to `into`, with the vector collection's drop listed ahead of its collection's
+/// where the page lists both.
+fn takes_a_whole_page_with_the_shadows_drop_first(into: &Engine, from: &Engine) {
+    let mut progress = SnapshotProgress::whole_database();
+    let mut waited = 0;
+    while !progress.is_complete() {
+        let mut page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+        page.dropped_collections.sort_by_key(|(id, _)| *id != shadow_id());
+        assert_eq!(
+            page.dropped_collections.first().map(|(id, _)| *id),
+            Some(shadow_id()),
+            "premise: the vector collection's drop comes first"
+        );
+        let outcome = into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+        if outcome.purge_pending.is_some() {
+            waited += 1;
+            assert!(waited < 3, "premise: the purge finishes");
+            into.finish_purges_now().unwrap();
+        }
+    }
+}
+
+/// The vector collection's drop is met first, on a member whose newer life reuses it. The collection decides: its
+/// drop ends the old life, so the old rows go and the newer life's vectors stay.
+#[test]
+fn a_pages_drop_of_a_vector_collection_listed_first_leaves_the_newer_lifes_vectors() {
+    let world = made_again_before_the_drop_was_heard();
+    takes_the_old_life(&world);
+    later();
+    let mut own_config = config();
+    own_config.fields = vec!["text".into(), "title".into()];
+    world.b.configure_vectors("shop", "orders", own_config).unwrap();
+    let orders = world.b.get_collection("shop", "orders").unwrap();
+    world.b.insert(&orders, doc! { "_id": 5i64, "text": "new five" }).unwrap();
+    put(&world.b, 1, [0.0, 1.0, 0.0, 0.0], "new one");
+    put(&world.b, 5, [0.0, 0.0, 1.0, 0.0], "new five");
+    assert_eq!(old_rows(&world.b), [2], "premise: one old row is held beside the new ones");
+
+    takes_a_whole_page_with_the_shadows_drop_first(&world.b, &world.a);
+    let shadow = shadow_of(&world.b);
+    let text_of = |id: i64| -> Vec<String> {
+        shadow.as_ref().map_or_else(Vec::new, |shadow| {
+            let held = world.b.get_vectors(shadow, &DocId::Int64(id)).unwrap();
+            held.into_iter().map(|r| r.text).collect()
+        })
+    };
+    assert_eq!(
+        (old_rows(&world.b), text_of(1), text_of(5)),
+        (Vec::new(), vec!["new one".to_string()], vec!["new five".to_string()]),
+        "CLAIM: the old life's row goes and the newer life's vectors stay"
+    );
+}
+
+/// A client turned vectors off and dropped them, within the collection's life: the page's drop of the vector
+/// collection is met while this member's collection still has its configuration, and removes it all the same.
+#[test]
+fn a_pages_drop_of_the_vector_collection_alone_removes_it_though_the_collection_is_configured() {
+    let (a, _da) = engine();
+    let (b, _db) = engine();
+    a.create_collection("shop", "orders").unwrap();
+    a.configure_vectors("shop", "orders", config()).unwrap();
+    b.apply_batch(&entries(&a)).unwrap();
+    later();
+    assert!(a.disable_vectors("shop", "orders", true).unwrap(), "premise: off, and dropped");
+    a.finish_purges_now().unwrap();
+    assert!(
+        b.get_collection("shop", "orders").unwrap().vector.is_some(),
+        "premise: B's collection is configured as the page arrives"
+    );
+    assert!(shadow_of(&b).is_some(), "premise: B holds the vector collection");
+
+    takes_a_whole_page_with_the_shadows_drop_first(&b, &a);
+    assert!(shadow_of(&b).is_none(), "CLAIM: the vector collection is gone");
 }
 
 // SWN-2, the routes that bring a shadow from another member.
