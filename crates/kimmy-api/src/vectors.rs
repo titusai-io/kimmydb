@@ -736,6 +736,8 @@ pub async fn put_document_vectors(
     // wrote it at and will not call it fresh again (`IndexCache::try_snapshot`).
     // What was stored, as the write says it: a set made from what a drop of the
     // collection has ended is not stored, and is no error.
+    #[cfg(test)]
+    tests::the_puts_document_is_read();
     let stored = state.engine.put_vectors(&shadow, &doc_id, &records)?;
 
     Ok(Json(json!({ "stored": stored, "_id": id })))
@@ -3200,6 +3202,128 @@ mod tests {
         assert!(
             !answer.to_string().contains(REMOVED),
             "CLAIM: the removed text is not in the answer: {answer}"
+        );
+    }
+
+    // -- A client's put and the text it was made against ---------------------------------------------------------
+
+    thread_local! {
+        /// Run once between the read of the document a client's put is made against and the write of its set.
+        static AFTER_THE_PUTS_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn the_puts_document_is_read() {
+        if let Some(hook) = AFTER_THE_PUTS_READ.with(|hook| hook.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    /// **A client's put reads the document and writes later.** Between the two, an older edit of the embedded text
+    /// arrives: under merge policy `field` the text changes and the stamp stays, and the server's vector of the new text
+    /// is stored. The client's set then lands over it, made against the replaced text at the stored stamp. No entry
+    /// wakes the embedding worker for a vector's row, and nothing else looks, so the put leaves the mark itself.
+    ///
+    /// The worker's part is played by hand: it stores a current vector, and no mark is left from before the put.
+    #[tokio::test]
+    async fn a_clients_put_that_lands_after_the_text_moved_marks_the_collection() {
+        const ORIGINAL: &str = "original text";
+        const NEW: &str = "NEW TEXT, which replaced the original";
+        let dir = tempfile::tempdir().unwrap();
+        let state = live_state(&dir);
+        let engine = std::sync::Arc::clone(&state.engine);
+        let policy = kimmy_core::MergePolicy::Field;
+        engine.create_collection_with_policy("app", "docs", policy, None).unwrap();
+        let provider =
+            ProviderConfig::Ollama { model: "none".into(), endpoint: "http://127.0.0.1:9".into() };
+        let embedded = VectorConfig { provider, ..config() };
+        engine.configure_vectors("app", "docs", embedded.clone()).unwrap();
+        let docs = engine.get_collection("app", "docs").unwrap();
+        let one = DocId::Int64(1);
+        engine.insert(&docs, bson::doc! { "_id": 1i64, "text": ORIGINAL, "tag": "x" }).unwrap();
+        let log = |engine: &kimmy_storage::Engine| -> Vec<kimmy_core::OplogEntry> {
+            engine
+                .entries_for_peer(
+                    kimmy_core::Hlc::ZERO,
+                    10_000,
+                    kimmy_storage::WalkScope::Background,
+                )
+                .unwrap()
+                .entries
+        };
+        let other_dir = tempfile::tempdir().unwrap();
+        let other = kimmy_storage::Engine::open(&other_dir.path().join("kimmy.redb")).unwrap();
+        other.apply_batch(&log(&engine)).unwrap();
+        a_moment_later();
+        let theirs = other.get_collection("app", "docs").unwrap();
+        let edited = bson::doc! { "_id": 1i64, "text": NEW, "tag": "x" };
+        other.replace(&theirs, &one, edited, false).unwrap();
+        let older: Vec<kimmy_core::OplogEntry> = log(&other)
+            .into_iter()
+            .filter(|entry| entry.stamp.node == other.node_id() && entry.kind.is_document())
+            .collect();
+        assert_eq!(older.len(), 1, "premise: one write of the other member's: {older:?}");
+        a_moment_later();
+        let later = bson::doc! { "_id": 1i64, "text": ORIGINAL, "tag": "y" };
+        engine.replace(&docs, &one, later, false).unwrap();
+        let record = engine.document_stamp(&docs, &one).unwrap().expect("premise: held").hlc;
+        let shadow = engine.vector_collection("app", "docs").unwrap().unwrap();
+
+        let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (seen, within) = (std::rc::Rc::clone(&fired), std::sync::Arc::clone(&engine));
+        let (of, held_in, its) = (docs.clone(), shadow.clone(), embedded.clone());
+        AFTER_THE_PUTS_READ.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                within.apply_batch(&older).unwrap();
+                let one = DocId::Int64(1);
+                let held = within.get(&of, &one).unwrap().expect("premise: held");
+                let stamp = within.document_stamp(&of, &one).unwrap().expect("premise: held").hlc;
+                assert_eq!(
+                    (held.get_str("text").ok(), stamp),
+                    (Some(NEW), record),
+                    "premise: the older edit changes the text, and the stamp stays"
+                );
+                let version = kimmy_storage::source_version(stamp, &held, &its);
+                let of_the_server = VectorRecord {
+                    source: one.clone(),
+                    chunk: 0,
+                    source_hlc: stamp,
+                    source_oldest: Some(stamp),
+                    vector: vec![1.0, 0.0],
+                    text: NEW.into(),
+                    config: Some(its.fingerprint()),
+                    text_fp: Some(version.text),
+                };
+                assert_eq!(within.put_vectors(&held_in, &one, &[of_the_server]).unwrap(), 1);
+                within.clear_vector_rescan(of.id).unwrap();
+                seen.set(true);
+            }));
+        });
+        let path = ("app".to_string(), "docs".to_string(), "1".to_string());
+        let auth = Auth(kimmy_auth::Principal::superuser("test"));
+        let body =
+            vec![ChunkInput { chunk: 0, vector: vec![0.0, 1.0], text: "the client's".into() }];
+        let Json(answer) =
+            put_document_vectors(State(state.clone()), auth, Path(path), JsonBody(body))
+                .await
+                .unwrap();
+        assert!(fired.get(), "premise: the edit arrived after the put's read");
+        assert_eq!(answer["stored"], 1, "premise: the client's set is stored: {answer}");
+        let stored: Vec<(String, Option<[u8; 16]>)> = engine
+            .get_vectors(&shadow, &one)
+            .unwrap()
+            .into_iter()
+            .map(|chunk| (chunk.text, chunk.text_fp))
+            .collect();
+        assert_eq!(
+            stored,
+            [("the client's".to_string(), Some(kimmy_storage::text_fingerprint(ORIGINAL)))],
+            "premise: it is made against the replaced text, and replaces the server's"
+        );
+        assert_eq!(
+            engine.vector_rescan(docs.id).unwrap().map(|(forced, _)| forced),
+            Some(false),
+            "CLAIM: the put marks the collection to be checked"
         );
     }
 }

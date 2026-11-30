@@ -2151,8 +2151,13 @@ async fn a_member_that_does_not_own_is_asked_nothing_for_a_stale_set_it_takes() 
     let mut worker = Worker::run_not_owning_orders(&b, Arc::new(Recorder::default()), 0);
     worker.has_caught_up(&b).await;
     let mark = worker.provider.asked();
+    let marks = b.vector_rescan_sequence().unwrap();
     b.apply_batch(&vector_rows_after(&a, 0)).unwrap();
     assert_eq!(current_chunks(&b), 0, "premise: the set B takes is stale there");
+    assert!(
+        b.vector_rescan_sequence().unwrap() > marks,
+        "premise: a mark is stored for the rows B takes"
+    );
     until("premise: B has no mark left", || b.vector_rescans().unwrap().is_empty()).await;
     worker.has_caught_up(&b).await;
     settled(&worker.provider).await;
