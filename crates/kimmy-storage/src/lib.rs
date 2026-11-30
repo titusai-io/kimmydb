@@ -308,6 +308,8 @@ mod cut_origin_tests;
 #[cfg(test)]
 mod gone_creation_tests;
 #[cfg(test)]
+mod stream_floor_tests;
+#[cfg(test)]
 mod sweep_marker_tests;
 
 #[cfg(test)]

@@ -2072,11 +2072,39 @@ mod tests {
         assert!(stream.next(&engine).await.is_none(), "the stream is over");
     }
 
+    /// Take the floor off a standing row: the row of a life made before the member held any drop of the name.
+    fn forget_the_floor(engine: &Engine, db: &str, name: &str) {
+        assert!(
+            engine.get_collection(db, name).unwrap().incarnation_floor.is_some(),
+            "premise: the creation after the drop took a floor"
+        );
+        let txn = engine.begin_write(crate::WriterHolder::Ddl).unwrap();
+        {
+            let mut collections = txn.open_table(crate::tables::COLLECTIONS).unwrap();
+            let mut row: serde_json::Value = serde_json::from_slice(
+                collections.get((db, name)).unwrap().expect("premise: the row").value(),
+            )
+            .unwrap();
+            row.as_object_mut().unwrap().remove("incarnation_floor");
+            let bytes = serde_json::to_vec(&row).unwrap();
+            collections.insert((db, name), bytes.as_slice()).unwrap();
+        }
+        txn.commit().unwrap();
+        assert_eq!(
+            engine.get_collection(db, name).unwrap().incarnation_floor,
+            None,
+            "premise: no floor"
+        );
+    }
+
     /// A member relays a drop it ignored (ADR-236), and a stream on the life that stands
     /// passes over it; the pass is bounded by what the stream has delivered. A stream
-    /// that has delivered a change of the life the drop ended still ends at the drop:
-    /// with the tombstone gone (aged out), nothing floors a `from_start` stream, which
-    /// replays the earlier life and its drop before the life that stands.
+    /// that has delivered a change of the life the drop ended still ends at the drop.
+    /// The world: a life made before the member held any drop of the name, so it has no
+    /// floor, and no tombstone is held; nothing floors a `from_start` stream, which
+    /// replays the earlier life and its drop before the life that stands. (A life made
+    /// after the member held the drop takes it as its floor, which bounds the stream:
+    /// `stream_floor_tests`.)
     #[tokio::test]
     async fn a_stream_that_delivered_the_earlier_lifes_history_still_ends_at_its_drop() {
         let (engine, coll, _dir) = setup();
@@ -2089,6 +2117,7 @@ mod tests {
         txn.open_table(crate::tables::COLLECTIONS_DROPPED).unwrap().remove(coll.id.0).unwrap();
         txn.commit().unwrap();
         assert!(engine.collection_dropped_at(coll.id).unwrap().is_none(), "premise: aged out");
+        forget_the_floor(&engine, "app", "docs");
 
         let mut stream = engine
             .watch(
@@ -2112,6 +2141,8 @@ mod tests {
 
     /// And a stream resumed from a token of the earlier life, whose next entry is that
     /// life's drop, ends there: the token is history of the life the drop ended.
+    /// The world is the one above: no floor and no tombstone. Where either stands, the
+    /// token is refused at the open.
     #[tokio::test]
     async fn a_stream_resumed_from_the_earlier_lifes_last_change_still_ends_at_its_drop() {
         let (engine, coll, _dir) = setup();
@@ -2131,6 +2162,7 @@ mod tests {
         let txn = engine.begin_write(crate::WriterHolder::Ddl).unwrap();
         txn.open_table(crate::tables::COLLECTIONS_DROPPED).unwrap().remove(coll.id.0).unwrap();
         txn.commit().unwrap();
+        forget_the_floor(&engine, "app", "docs");
 
         let mut stream = engine
             .watch(
@@ -3742,14 +3774,21 @@ mod tests {
         let coll = engine.create_collection("app", "docs").unwrap();
         engine.insert(&coll, doc! { "_id": "n1" }).unwrap();
 
+        assert_eq!(
+            engine.get_collection("app", "docs").unwrap().incarnation_floor,
+            Some(dropped_at.hlc),
+            "premise: the creation took the drop as its floor"
+        );
         // The issuing member had sent everything of this member's through the
-        // drop.
+        // drop. Its token is stamped one tick above the drop: the floor refuses
+        // one at the drop's own `Hlc`.
         let mut delivered = VersionVector::new();
         delivered.insert(dropped_at.origin(), dropped_at.hlc);
+        let issuer = Origin::new(NodeId::generate(), Epoch::ZERO);
         let token = ResumeToken::issued(
-            dropped_at,
-            Origin::new(NodeId::generate(), Epoch::ZERO),
-            delivered,
+            Stamp::new(dropped_at.hlc.successor(), dropped_at.node, dropped_at.epoch),
+            issuer,
+            delivered.clone(),
         );
 
         let mut stream = engine
@@ -3762,6 +3801,23 @@ mod tests {
             ids(&changes_until(&engine, &mut stream, &["n1"]).await),
             vec!["n1"],
             "nothing from the dropped incarnation"
+        );
+
+        // A vector that covers the drop does not resume a token stamped at it.
+        let at_the_drop = engine.watch(
+            WatchScope::Collection(coll.id),
+            WatchOptions {
+                resume_after: Some(ResumeToken::issued(dropped_at, issuer, delivered)),
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(
+                at_the_drop,
+                Err(crate::StorageError::Core(kimmy_core::Error::ResumeTokenExpired))
+            ),
+            "CLAIM: a token at the drop's stamp is refused: {:?}",
+            at_the_drop.as_ref().err()
         );
     }
 

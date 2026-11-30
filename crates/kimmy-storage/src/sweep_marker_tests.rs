@@ -814,6 +814,73 @@ fn a_stop_after_the_first_definition_is_removed_leaves_the_sweep_owed() {
     );
 }
 
+/// What a stream says until it has been quiet for 700 ms or ends: how many entries of `shop.orders` stamped at or below
+/// `bound` it sent, and whether it sent document `standing`.
+async fn replayed(
+    stream: &mut crate::watch::ChangeStream,
+    e: &Engine,
+    bound: Hlc,
+    standing: i64,
+) -> (usize, bool) {
+    let (mut old, mut delivered) = (0, false);
+    while let Ok(Some(event)) =
+        tokio::time::timeout(std::time::Duration::from_millis(700), stream.next(e)).await
+    {
+        let crate::watch::ChangeEvent::Change { entry, .. } = event else { break };
+        old += usize::from(entry.collection == orders_id() && entry.stamp.hlc <= bound);
+        delivered |= entry.doc_id == Some(DocId::Int64(standing));
+    }
+    (old, delivered)
+}
+
+/// A stream is bounded by what a sweep still owes, as by the floor the sweep will write (ADR-173, ADR-231).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_is_bounded_by_a_sweep_still_owed() {
+    use crate::watch::{ChangeEvent, WatchOptions, WatchScope};
+
+    let world = a_life_that_owes_a_long_sweep(false);
+    let from_the_start = WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO) };
+    // The member's own token for a record of the ended life, taken before it hears of the drop.
+    let mut before =
+        world.b.watch(WatchScope::Collection(orders_id()), from_the_start.clone()).unwrap();
+    let token = loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), before.next(&world.b))
+            .await
+            .expect("premise: the stream answers")
+            .expect("premise: an event");
+        let ChangeEvent::Change { entry, token } = event else { panic!("premise: {event:?}") };
+        if entry.kind == OpKind::Insert {
+            break token;
+        }
+    };
+    drop(before);
+    stop_the_page_after_a_chunk(&world, |_| {});
+    let dropped = world.dropped;
+    let b = reopen(world.b, &world.dir);
+    assert_eq!(floor_of_row(&b, "orders"), None, "premise: no floor");
+    assert!(marker_of(&b, "orders").is_some(), "premise: the sweep is owed");
+    assert_eq!(b.collection_dropped_at(orders_id()).unwrap(), None, "premise: no drop record");
+    assert!(token.to_stamp().hlc <= dropped.hlc, "premise: the token is of the ended life");
+    assert!(b.arrival_of(&token.to_stamp()).unwrap().is_some(), "premise: its entry is held");
+    later();
+    let meta = b.get_collection("shop", "orders").unwrap();
+    b.insert(&meta, doc! { "_id": 200_000_i64 }).unwrap();
+
+    let resumed = b.watch(
+        WatchScope::Collection(orders_id()),
+        WatchOptions { resume_after: Some(token), start_at: None },
+    );
+    let refused =
+        matches!(resumed, Err(crate::StorageError::Core(kimmy_core::Error::ResumeTokenExpired)));
+    let mut replay = b.watch(WatchScope::Collection(orders_id()), from_the_start).unwrap();
+    let (old, standing) = replayed(&mut replay, &b, dropped.hlc, 200_000).await;
+    assert_eq!(
+        (refused, old, standing),
+        (true, 0, true),
+        "CLAIM: a token at or below what is owed is refused, and a replay starts above it"
+    );
+}
+
 #[test]
 fn what_a_member_owes_does_not_travel_on_its_pages() {
     let world = a_life_that_owes_a_long_sweep(false);
