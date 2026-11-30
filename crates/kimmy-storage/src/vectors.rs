@@ -994,6 +994,26 @@ impl crate::Engine {
         self.write_batch(WriterHolder::Embedding, |scope| scope.delete_vectors(shadow, source))
     }
 
+    /// A client's put of the vectors of `source`, a document of `parent`: [`Self::put_vectors`], and the mark's own
+    /// question in the same transaction. The records say what text they were made against, from a read made before
+    /// this write; where the document's text or version has moved since, nothing else looks at the set (no entry wakes
+    /// the embedding worker for a vector's row), so the mark that brings the document back is written here. A set that
+    /// is current writes none, and neither does a `byo` collection.
+    pub fn put_vectors_of_a_client(
+        &self,
+        parent: &CollectionMeta,
+        shadow: &CollectionMeta,
+        source: &DocId,
+        records: &[VectorRecord],
+    ) -> Result<usize> {
+        let write = VectorWrite::encode(source, &ChunkSource::from(source), records)?;
+        self.write_batch(WriterHolder::Embedding, |scope| {
+            let stored = scope.put_vectors(shadow, write)?;
+            scope.mark_if_left_without_a_vector(parent, source)?;
+            Ok(stored)
+        })
+    }
+
     /// A client's delete of the vectors of `source`, a document of `parent`. Where the server makes the vectors it
     /// makes them again: nothing arrives to wake the embedding worker, so the mark that brings the document back is
     /// written here, **in the removal's own transaction,** since a stop between two would lose it. It is asked whether

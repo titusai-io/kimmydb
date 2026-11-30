@@ -35,7 +35,7 @@ breaking changes and says so here; a `0.x.PATCH` bump never does.
 
 ### Changed
 
-- **Deleting a document's vectors in a collection the server embeds is followed by the server's own.** `DELETE .../docs/{id}/vectors`, served by a member that holds all of the document's chunks, removes them and the embedding worker makes them again from the stored text: the vectors there are the server's. A client that deleted vectors to leave a document out of search can no longer do so in such a collection. In a `byo` collection they stay deleted, as before. See [vectors](docs/vectors.md).
+- **Deleting a document's vectors in a collection the server embeds is followed by the server's own.** `DELETE .../docs/{id}/vectors`, served by a member that holds all of the document's chunks, removes them and the embedding worker makes them again from the stored text: the vectors there are the server's. A `PUT` of no chunks does the same. A client that deleted vectors to leave a document out of search can no longer do so in such a collection. In a `byo` collection they stay deleted, as before. See [vectors](docs/vectors.md).
 
 - **Writing a document's vectors answers with what was stored.** `PUT .../docs/{id}/vectors` answers `stored: 0` and stores nothing, with status `200`, where the document still holds data that a drop of the collection removed and this member has not yet swept. Reading one document's vectors (`GET`) answers none for a deleted document.
 

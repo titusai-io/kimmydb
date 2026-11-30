@@ -738,7 +738,7 @@ pub async fn put_document_vectors(
     // collection has ended is not stored, and is no error.
     #[cfg(test)]
     tests::the_puts_document_is_read();
-    let stored = state.engine.put_vectors(&shadow, &doc_id, &records)?;
+    let stored = state.engine.put_vectors_of_a_client(&meta, &shadow, &doc_id, &records)?;
 
     Ok(Json(json!({ "stored": stored, "_id": id })))
 }

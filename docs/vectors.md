@@ -369,11 +369,12 @@ changes.
 
 In a collection the server embeds, the vectors are the server's: a `DELETE`
 served by a member that holds all of a document's chunks is followed by the
-server's own vectors of the stored text. In a `byo` collection they stay
-deleted. A `DELETE` and a `PUT` made on two members at once are concurrent
-writes, and the newest stamp wins: a `DELETE` served by a member that has not
-yet received a newer `PUT`, and whose clock is behind, loses to it, and the
-newer set stands.
+server's own vectors of the stored text. So is a `PUT` of no chunks, and a
+`PUT` whose document's text had moved by the time it was stored. In a `byo`
+collection deleted vectors stay deleted. A `DELETE` and a `PUT` made on two
+members at once are concurrent writes, and the newest stamp wins: a `DELETE`
+served by a member that has not yet received a newer `PUT`, and whose clock is
+behind, loses to it, and the newer set stands.
 
 Requires `write` on the collection — this is derived data about a document you
 can already write, not an administrative act. The document must exist (there is
