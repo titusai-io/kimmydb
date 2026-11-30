@@ -507,6 +507,13 @@ collection's drop ([ADR-231](decisions.md), addendum).
   client writes them again. Each such document is logged at `INFO` with its
   database, collection and `_id`, and counted
   (`kimmy_vector_client_vectors_removed_total`).
+- **One kind of client vector is not caught.** Under merge policy `field`, a
+  `byo` vector of a document that holds only its `_id` records no data it was
+  made from. When a late drop removes that document, the vector can stay,
+  whether the member held it then or it arrives afterwards from a member that
+  had not heard of the drop, and **a new document written under that `_id` is
+  served with it.** Write the new document's vectors, or delete them, to be rid
+  of it ([ADR-231](decisions.md), addendum; by reading, not reproduced).
 - **A member that makes a collection over vectors it already held,** or raises
   the floor that collection is made with over them, checks them before they can
   be read. Until it has, a search leaves out what the check will

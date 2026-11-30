@@ -28024,7 +28024,18 @@ A vector collection can stand without its collection for any length of time and 
 change by that name is not, and dropping it is the way out. The operation log and backups hold the removed text until
 retention, a backup taken in the meantime among them. A webhook subscription made on a shadow before a refusal applied, a request already running when the bound or
 the mark appears, and a change stream on a shadow, which reads the log, are not stopped. A search answer can be
-shorter than `k`. **Until a restart:** a sweep that fails where nothing brings its route again (a repair abandoned at
+shorter than `k`. **A client's vector of a document that holds only its `_id`, under merge policy `field`, can outlive
+that document's removal by a late drop, and be served with a new document under the `_id`.** No cell of such a document
+is counted, so its vector's `source_oldest` is none and rule 5 never takes it: the sweep's hook, the walk and the doors
+all pass it. By reading, not built, three ways. (1) It is held when the sweep removes the document and the vector
+collection owes a sweep of its own: that sweep runs after the collection's, and where the `_id` is inserted again in
+between, it reads the row as a live document's and keeps it (the row is one stamped above the drop; an older one goes by
+its stamp). (2) It is held when the sweep removes the document and the vector collection owes nothing. (3) It arrives
+after the document is removed: a client of a member that has not heard of the drop writes a vector for the old document,
+and that member sends it on; where the vector collection owes nothing, no door refuses it and no sweep comes for it.
+Such a vector stays until the client writes that document's vectors again, deletes them, or deletes the document, or a
+later sweep of the collection takes it. While no document stands under the `_id`, a search and the vectors read leave it
+out. **Until a restart:** a sweep that fails where nothing brings its route again (a repair abandoned at
 its stall limit) leaves old text stored and shown by ordinary reads; the embedding worker does not send it, and counts
 that. By reading, not built: the drop path that finds the name buried and made again ahead of the writer records the
 drop and runs no sweep. And under merge policy `field`, a vector stamped above a delete can hold text the delete
