@@ -4245,6 +4245,10 @@ pub(crate) mod race_hooks {
         /// A snapshot restore judged the page's life current, and has not yet
         /// restored its definitions.
         RestoreDefinitions,
+        /// Not a race point of its own: a snapshot restore has done a collection's index definitions and has not yet read
+        /// the collection again for its vector step. The point at which a purge's end can make a collection dropped during
+        /// the indexes again, so that the later steps find the name standing.
+        RestoreIndexed,
         /// Not a race point: a vector configuration judged history.
         VectorHistory,
         /// A vector configuration holds the writer and has not committed:

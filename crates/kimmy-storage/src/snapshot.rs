@@ -4496,6 +4496,8 @@ impl Engine {
             }
         }
 
+        #[cfg(test)]
+        crate::sync::race_hooks::reach(crate::sync::race_hooks::Race::RestoreIndexed);
         if !vectors_of_the_life_before {
             refused += self.restore_vector_state(state, versions)?;
         }
