@@ -4470,6 +4470,9 @@ pub(crate) mod race_hooks {
         /// A replicated creation has committed its options row, in a transaction of its own, and has done nothing more: not a race, a point at
         /// which a test stops the delivery (a failed write from here is a stop between the row's commit and the definition's adoption of it).
         OptionsRowCommitted,
+        /// Retention has walked the log for the expired collection tombstones it asked about, and has not yet taken the writer to
+        /// remove them (ADR-275, B1): a window can commit a write of one of those collections in between.
+        TombstoneRemoval,
     }
 
     type Hook = Box<dyn FnOnce()>;

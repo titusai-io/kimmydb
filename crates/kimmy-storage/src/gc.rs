@@ -541,6 +541,8 @@ impl Engine {
     /// thing a peer is trying to replay?"
     fn collect_dropped_collections(&self, cutoff: Hlc) -> Result<usize> {
         let expired = self.scan_dropped_collections(cutoff)?;
+        #[cfg(test)]
+        crate::sync::race_hooks::reach(crate::sync::race_hooks::Race::TombstoneRemoval);
         self.remove_dropped_collections(&expired, cutoff)
     }
 
