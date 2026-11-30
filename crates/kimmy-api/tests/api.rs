@@ -24159,9 +24159,8 @@ async fn a_shadow_without_its_parent_is_refused_by_name_on_every_route() {
 }
 
 /// A PLANTED STATE: a drop record of the collection stands above a live document, with nothing swept. A vector made from
-/// that document is of a life the drop ended, and is not stored; the answer says what was stored. **The document has a
-/// field:** under merge policy `field`, which this collection has, a document of its `_id` alone holds no cell a drop
-/// takes, and a vector of it is no history under any bound.
+/// that document is of a life the drop ended, and is not stored; the answer says what was stored. The document has a
+/// field, so that the vector is made from a cell the recorded drop takes.
 #[tokio::test]
 async fn the_vector_write_answers_with_what_it_stored() {
     let server = Server::start().await;
@@ -24736,4 +24735,251 @@ async fn a_vector_collection_without_its_collection_waits_on_every_route() {
     assert_eq!(stored_chunks(&server), ["kept note"], "premise: the removed text is gone");
     claim_each_answered(&server, &token, &ways).await;
     assert_eq!(watch_status(&server.base, &path, &token).await, 101, "CLAIM: and then it is");
+}
+
+// -- A vector in a collection the server embeds is of the text the document stores -------------------------------
+
+const FIRST_TEXT: &str = "original text";
+const LATER_TEXT: &str = "NEW TEXT, which replaced the original";
+const THE_CLIENTS: &str = "the client's vector";
+
+/// A provider with no network that keeps every text it is asked to embed.
+#[derive(Default)]
+struct Embeds {
+    inputs: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl kimmy_vector::EmbeddingProvider for Embeds {
+    async fn embed(&self, texts: &[String]) -> kimmy_vector::Result<Vec<Vec<f32>>> {
+        self.inputs.lock().unwrap().extend(texts.iter().cloned());
+        Ok(texts.iter().map(|_| vec![1.0, 0.0, 0.0]).collect())
+    }
+
+    fn dim(&self) -> usize {
+        3
+    }
+
+    fn name(&self) -> &'static str {
+        "embeds"
+    }
+}
+
+fn embedded_by_the_server() -> kimmy_core::VectorConfig {
+    kimmy_core::VectorConfig {
+        fields: vec!["text".into()],
+        provider: kimmy_core::ProviderConfig::Ollama {
+            model: "embeds".into(),
+            endpoint: "http://127.0.0.1:9".into(),
+        },
+        dim: 3,
+        metric: Default::default(),
+        document_prefix: None,
+        query_prefix: None,
+        chunk: Default::default(),
+    }
+}
+
+/// A server with `shop.docs`, a `field` collection it embeds, holding document 1, and its embedding worker running.
+/// A second collection `guard` shows how far the worker has read.
+struct Embedding {
+    server: Server,
+    token: String,
+    provider: Arc<Embeds>,
+    witnesses: i64,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Embedding {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
+}
+
+fn docs_of(engine: &Engine) -> kimmy_storage::CollectionMeta {
+    engine.get_collection("shop", "docs").unwrap()
+}
+
+/// The texts of document 1's stored chunks in `shop.<collection>`.
+fn vector_texts(engine: &Engine, collection: &str, id: i64) -> Vec<String> {
+    let name = kimmy_core::vector_meta::shadow_name(collection);
+    let Ok(shadow) = engine.get_collection("shop", &name) else { return Vec::new() };
+    let id = kimmy_core::DocId::Int64(id);
+    engine.get_vectors(&shadow, &id).unwrap().into_iter().map(|chunk| chunk.text).collect()
+}
+
+fn document_one(engine: &Engine) -> (Option<String>, kimmy_core::Hlc) {
+    let docs = docs_of(engine);
+    let id = kimmy_core::DocId::Int64(1);
+    let held = engine.get(&docs, &id).unwrap().expect("premise: document 1");
+    let stamp = engine.document_stamp(&docs, &id).unwrap().expect("premise: document 1").hlc;
+    (held.get_str("text").ok().map(String::from), stamp)
+}
+
+/// A write of document 1 whole, with one field changed.
+fn sets_a_field(engine: &Engine, field: &str, value: &str) {
+    let docs = docs_of(engine);
+    let id = kimmy_core::DocId::Int64(1);
+    let mut held = engine.get(&docs, &id).unwrap().expect("premise: document 1");
+    held.insert(field, value);
+    engine.replace(&docs, &id, held, false).unwrap();
+}
+
+fn log_of(engine: &Engine) -> Vec<kimmy_core::OplogEntry> {
+    engine
+        .entries_for_peer(kimmy_core::Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+        .unwrap()
+        .entries
+}
+
+async fn within_thirty_seconds(what: &str, mut done: impl FnMut() -> bool) {
+    let started = std::time::Instant::now();
+    while !done() {
+        assert!(started.elapsed() < std::time::Duration::from_secs(30), "{what}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+impl Embedding {
+    async fn start() -> Self {
+        let server = Server::start().await;
+        let token = server.root().await;
+        let engine = Arc::clone(&server.state.engine);
+        let policy = kimmy_core::MergePolicy::Field;
+        engine.create_collection_with_policy("shop", "docs", policy, None).unwrap();
+        engine.create_collection("shop", "guard").unwrap();
+        let provider = Arc::new(Embeds::default());
+        let mut worker = kimmy_vector::EmbeddingWorker::new(Arc::clone(&engine));
+        for name in ["docs", "guard"] {
+            engine.configure_vectors("shop", name, embedded_by_the_server()).unwrap();
+            let id = kimmy_core::CollectionId::derive("shop", name);
+            worker.set_provider(id.0, provider.clone());
+        }
+        engine
+            .insert(&docs_of(&engine), bson::doc! { "_id": 1i64, "text": FIRST_TEXT, "tag": "x" })
+            .unwrap();
+        let worker = tokio::spawn(async move {
+            let ended = worker.run().await;
+            println!("the worker ended: {ended:?}");
+        });
+        let mut started = Self { server, token, provider, witnesses: 0, worker };
+        started.comes_to_rest().await;
+        assert_eq!(
+            vector_texts(&engine, "docs", 1),
+            [FIRST_TEXT],
+            "premise: the worker embedded the document"
+        );
+        started
+    }
+
+    /// Two writes in turn, each seen embedded, so that whatever was handed to the worker before has been handled;
+    /// then two seconds in which the provider is asked nothing.
+    async fn comes_to_rest(&mut self) {
+        let engine = Arc::clone(&self.server.state.engine);
+        for _ in 0..2 {
+            self.witnesses += 1;
+            let id = self.witnesses;
+            let guard = engine.get_collection("shop", "guard").unwrap();
+            engine
+                .insert(&guard, bson::doc! { "_id": id, "text": format!("witness {id}") })
+                .unwrap();
+            within_thirty_seconds("premise: the worker embeds the witness", || {
+                !vector_texts(&engine, "guard", id).is_empty()
+            })
+            .await;
+        }
+        let (mut asked, mut since) = (usize::MAX, std::time::Instant::now());
+        let started = std::time::Instant::now();
+        while since.elapsed() < std::time::Duration::from_secs(2) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(40), "premise: it rests");
+            let now = self.provider.inputs.lock().unwrap().len();
+            if now != asked {
+                (asked, since) = (now, std::time::Instant::now());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// The client's own vector of document 1, put through the route.
+    async fn the_client_puts_its_vector(&self) {
+        let res = self
+            .server
+            .put(
+                "/v1/db/shop/coll/docs/docs/1/vectors",
+                Some(&self.token),
+                json!([{ "chunk": 0, "vector": [0.0, 1.0, 0.0], "text": THE_CLIENTS }]),
+            )
+            .await;
+        assert_eq!(res.status, 200, "premise: the client's vector is taken: {:?}", res.body);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clients_vector_is_replaced_when_an_older_edit_changes_the_text() {
+    let mut on = Embedding::start().await;
+    let engine = Arc::clone(&on.server.state.engine);
+    let dir = tempfile::tempdir().unwrap();
+    let other = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+    other.apply_batch(&log_of(&engine)).unwrap();
+    a_moment_later();
+    // The other member's edit of the text, the older of the two.
+    sets_a_field(&other, "text", LATER_TEXT);
+    let theirs: Vec<kimmy_core::OplogEntry> = log_of(&other)
+        .into_iter()
+        .filter(|entry| entry.stamp.node == other.node_id() && entry.kind.is_document())
+        .collect();
+    assert_eq!(theirs.len(), 1, "premise: one write of the other member's: {theirs:?}");
+    a_moment_later();
+    sets_a_field(&engine, "tag", "y");
+    let (_, record) = document_one(&engine);
+    on.comes_to_rest().await;
+    on.the_client_puts_its_vector().await;
+    on.comes_to_rest().await;
+    assert_eq!(vector_texts(&engine, "docs", 1), [THE_CLIENTS], "premise: the client's vector");
+
+    engine.apply_batch(&theirs).unwrap();
+    assert_eq!(
+        document_one(&engine),
+        (Some(LATER_TEXT.to_string()), record),
+        "premise: the older edit changes the text, and the stamp stays"
+    );
+    on.comes_to_rest().await;
+    assert_eq!(
+        vector_texts(&engine, "docs", 1),
+        [LATER_TEXT],
+        "CLAIM: the client's vector is replaced by the server's, of the stored text"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clients_delete_through_the_owner_ends_with_the_servers_vector_on_both_members() {
+    let mut on = Embedding::start().await;
+    let engine = Arc::clone(&on.server.state.engine);
+    on.the_client_puts_its_vector().await;
+    on.comes_to_rest().await;
+    let dir = tempfile::tempdir().unwrap();
+    let other = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+    other.apply_batch(&log_of(&engine)).unwrap();
+    let held = document_one(&engine);
+    assert_eq!(
+        (vector_texts(&engine, "docs", 1), vector_texts(&other, "docs", 1)),
+        (vec![THE_CLIENTS.to_string()], vec![THE_CLIENTS.to_string()]),
+        "premise: both members hold the client's vector"
+    );
+
+    let res = on.server.delete("/v1/db/shop/coll/docs/docs/1/vectors", Some(&on.token)).await;
+    assert_eq!(
+        (res.status, res.body["deleted"].as_u64()),
+        (200, Some(1)),
+        "premise: {:?}",
+        res.body
+    );
+    on.comes_to_rest().await;
+    other.apply_batch(&log_of(&engine)).unwrap();
+    assert_eq!(document_one(&engine), held, "premise: the document does not change");
+    assert_eq!(
+        (vector_texts(&engine, "docs", 1), vector_texts(&other, "docs", 1)),
+        (vec![FIRST_TEXT.to_string()], vec![FIRST_TEXT.to_string()]),
+        "CLAIM: the owner, and after the exchange both members, hold the server's vector of the stored text"
+    );
 }

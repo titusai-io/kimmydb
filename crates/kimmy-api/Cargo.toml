@@ -87,4 +87,6 @@ kimmy-vector = { workspace = true, features = ["test-hooks"] }
 tempfile.workspace = true
 serde_norway.workspace = true
 jsonschema.workspace = true
+# For the provider with no network that the embedding worker's tests give it.
+async-trait.workspace = true
 tokio = { workspace = true, features = ["full", "test-util"] }

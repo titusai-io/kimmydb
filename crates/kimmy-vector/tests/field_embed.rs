@@ -1450,3 +1450,449 @@ async fn a_delete_that_removes_a_document_takes_every_vector_of_it_a_clients() {
 async fn a_delete_that_removes_a_document_leaves_no_vector_the_server_made() {
     a_delete_that_removes_the_document(made_by_the_server(&["text"])).await;
 }
+
+// -- An edit that moves no stamp still has the vector made again -------------------------------------------------
+//
+// Under merge policy `field` a record's stamp is the newest write merged into it. An older edit of the embedded text
+// that arrives after a newer edit of another field changes the text and leaves the stamp, so the stamp alone cannot
+// say that a vector is out of date.
+
+fn shadow_id() -> CollectionId {
+    CollectionId::derive("shop", &kimmy_core::vector_meta::shadow_name("orders"))
+}
+
+/// What a member wrote itself to the vector collection of `orders`.
+fn own_vector_writes(e: &Engine) -> Vec<OplogEntry> {
+    entries(e)
+        .into_iter()
+        .filter(|entry| entry.collection == shadow_id() && entry.stamp.node == e.node_id())
+        .collect()
+}
+
+/// The text a written row of a vector collection holds. `None` for a removal.
+fn text_written(entry: &OplogEntry) -> Option<String> {
+    let row: Document = bson::deserialize_from_slice(entry.body.as_ref()?).expect("premise: a row");
+    Some(row.get_str("text").expect("premise: a row of a vector collection").to_string())
+}
+
+/// A pull of one collection's pages, applied whole, and the collection of every document and removal they carried.
+fn takes_pages(
+    into: &Engine,
+    from: &Engine,
+    mut progress: kimmy_storage::SnapshotProgress,
+) -> Vec<CollectionId> {
+    let mut carried = Vec::new();
+    while !progress.is_complete() {
+        let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+        carried.extend(page.documents.iter().map(|row| row.collection));
+        carried.extend(page.deleted_documents.iter().map(|row| row.collection));
+        into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+    }
+    carried
+}
+
+/// A page of `orders` alone: none of its vectors.
+fn takes_a_page_of_orders_alone(m: &Engine, from: &Engine) {
+    let of_orders = kimmy_storage::SnapshotProgress::of_collection(orders_id());
+    let carried = takes_pages(m, from, of_orders);
+    assert!(
+        !carried.is_empty() && carried.iter().all(|collection| *collection == orders_id()),
+        "premise: the page carries rows of `orders` and no vector: {carried:?}"
+    );
+}
+
+/// A holds a later edit of another field and a vector made at that record's stamp, of the older text. B's edit of the
+/// text, the older of the two, is still to come to A.
+async fn an_older_edit_of_the_text_still_to_come() -> (Pair, Hlc) {
+    let mut p = pair(doc! { "_id": 1i64, "text": ORIGINAL, "tag": "x" }).await;
+    set(&p.b, "text", NEW);
+    later();
+    set(&p.a, "tag", "y");
+    let record = stored_stamp(&p.a);
+    until("premise: A's worker embeds the document at its new stamp", || {
+        let held = records_of(&p.a, "orders", &one());
+        held.len() == 1 && held[0].text == ORIGINAL && held[0].source_hlc == record
+    })
+    .await;
+    p.worker.has_caught_up(&p.a).await;
+    settled(&p.worker.provider).await;
+    assert!(p.a.vector_rescans().unwrap().is_empty(), "premise: no mark is stored");
+    (p, record)
+}
+
+fn the_older_edit_is_taken(a: &Engine, record: Hlc) {
+    assert_eq!(
+        (stored_text(a).as_deref(), stored(a).get_str("tag").ok(), stored_stamp(a)),
+        (Some(NEW), Some("y"), record),
+        "premise: A holds both edits, under the later one's stamp"
+    );
+}
+
+async fn claim_the_vector_is_of_the_stored_text(a: &Engine, worker: &mut Worker, mark: usize) {
+    worker.has_caught_up(a).await;
+    settled(&worker.provider).await;
+    assert_eq!(
+        (worker.provider.asked_since(mark).contains(&NEW.to_string()), chunks(a)),
+        (true, vec![NEW.to_string()]),
+        "CLAIM: the provider is given the stored text, and the document's vector is of it"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_edit_of_the_text_that_arrives_last_is_embedded_by_its_entry() {
+    let (mut p, record) = an_older_edit_of_the_text_still_to_come().await;
+    let mark = p.worker.provider.asked();
+    pull(&p.a, &p.b, p.b_addr).await;
+    the_older_edit_is_taken(&p.a, record);
+    claim_the_vector_is_of_the_stored_text(&p.a, &mut p.worker, mark).await;
+}
+
+/// The same edit, taken while no worker runs. **The lost position is made by hand:** a token of A's own that names an
+/// entry its log does not hold, which a new run answers by reading again from the start and scanning.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_edit_of_the_text_is_embedded_after_a_lost_position() {
+    let (p, record) = an_older_edit_of_the_text_still_to_come().await;
+    let Pair { a, b, b_addr, worker, _dirs, .. } = p;
+    let (provider, written) = worker.stop().await;
+    pull(&a, &b, b_addr).await;
+    the_older_edit_is_taken(&a, record);
+    let own = a.origin();
+    let lost = Stamp::new(Hlc::new(1, 0), own.node, own.epoch);
+    assert!(!a.has_oplog_entry(&lost).unwrap(), "premise: the log holds no such entry");
+    a.put_consumer_position(CONSUMER, ResumeToken::issued(lost, own, VersionVector::new()))
+        .unwrap();
+    let mark = provider.asked();
+    let mut worker = Worker::run(&a, provider, written);
+    claim_the_vector_is_of_the_stored_text(&a, &mut worker, mark).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_edit_of_the_text_taken_by_a_page_is_embedded() {
+    let (mut p, record) = an_older_edit_of_the_text_still_to_come().await;
+    let of_the_document = entries_of_document_1(&p.a);
+    let mark = p.worker.provider.asked();
+    takes_a_page_of_orders_alone(&p.a, &p.b);
+    the_older_edit_is_taken(&p.a, record);
+    assert_eq!(entries_of_document_1(&p.a), of_the_document, "premise: and no entry of it");
+    claim_the_vector_is_of_the_stored_text(&p.a, &mut p.worker, mark).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn text_replaced_by_an_older_edit_during_the_provider_call_is_not_stored() {
+    let mut p = pair(doc! { "_id": 1i64, "text": ORIGINAL, "tag": "x" }).await;
+    set(&p.b, "text", NEW);
+    let edit = own_writes(&p.b);
+    assert_eq!(edit.len(), 1, "premise: one write of B's own: {edit:?}");
+    later();
+    // The vector rows A held when it took the edit, set by the call it took it in.
+    let held_at_the_edit: Arc<Mutex<Option<Vec<Stamp>>>> = Arc::default();
+    let (a, seen) = (Arc::clone(&p.a), Arc::clone(&held_at_the_edit));
+    *p.worker.provider.during.lock().unwrap() = Some((
+        ORIGINAL,
+        Box::new(move || {
+            a.apply_batch(&edit).unwrap();
+            *seen.lock().unwrap() =
+                Some(own_vector_writes(&a).iter().map(|entry| entry.stamp).collect());
+            false
+        }),
+    ));
+    let mark = p.worker.provider.asked();
+    set(&p.a, "tag", "y");
+    let record = stored_stamp(&p.a);
+    until("premise: A takes the edit during a call", || held_at_the_edit.lock().unwrap().is_some())
+        .await;
+    the_older_edit_is_taken(&p.a, record);
+    p.worker.has_caught_up(&p.a).await;
+    settled(&p.worker.provider).await;
+    assert_eq!(
+        p.worker.provider.asked_since(mark).first().map(String::as_str),
+        Some(ORIGINAL),
+        "premise: the call in flight carried the old text"
+    );
+    let before = held_at_the_edit.lock().unwrap().clone().unwrap();
+    let stored_after: Vec<String> = own_vector_writes(&p.a)
+        .iter()
+        .filter(|entry| !before.contains(&entry.stamp))
+        .filter_map(text_written)
+        .collect();
+    assert!(
+        !stored_after.contains(&ORIGINAL.to_string()),
+        "CLAIM: no vector of the replaced text is stored after the edit: {stored_after:?}"
+    );
+    assert_eq!(chunks(&p.a), [NEW], "CLAIM: and the document's vector is of the stored text");
+}
+
+// -- A vector that comes from another member ----------------------------------------------------------------------
+
+/// How another member's vector rows reach the owner.
+#[derive(Clone, Copy, Debug)]
+enum Route {
+    Entry,
+    Page,
+    Converge,
+}
+
+fn hands_over(o: &Engine, l: &Engine, route: Route, rows: &[OplogEntry]) {
+    match route {
+        Route::Entry => {
+            o.apply_batch(rows).unwrap();
+        }
+        Route::Page => {
+            let pages = kimmy_storage::SnapshotProgress::of_collection(shadow_id());
+            takes_pages(o, l, pages);
+        }
+        Route::Converge => {
+            let pages = kimmy_storage::SnapshotProgress::of_collection_converging(
+                shadow_id(),
+                VersionVector::new(),
+            );
+            takes_pages(o, l, pages);
+        }
+    }
+}
+
+/// O, which owns, L, which lags, and W, which writes. W's edits of the text are older than O's edit of another field.
+struct Three {
+    o: Arc<Engine>,
+    l: Arc<Engine>,
+    w: Arc<Engine>,
+    _dirs: [tempfile::TempDir; 3],
+}
+
+fn three_that_hold(document: Document) -> Three {
+    let (o, d_o) = engine();
+    let (l, d_l) = engine();
+    let (w, d_w) = engine();
+    o.create_collection_with_policy("shop", "orders", MergePolicy::Field, None).unwrap();
+    o.configure_vectors("shop", "orders", made_by_the_server(&["text"])).unwrap();
+    o.insert(&orders_of(&o), document).unwrap();
+    l.apply_batch(&entries(&o)).unwrap();
+    w.apply_batch(&entries(&o)).unwrap();
+    later();
+    Three { o, l, w, _dirs: [d_o, d_l, d_w] }
+}
+
+/// O edits another field, L takes that edit, and O takes what W wrote before it. -> O's stamp, which L stores too.
+fn o_edits_another_field_and_takes_ws_writes(three: &Three, ws: &[OplogEntry]) -> Hlc {
+    later();
+    set(&three.o, "tag", "y");
+    let record = stored_stamp(&three.o);
+    let edit: Vec<OplogEntry> =
+        own_writes(&three.o).into_iter().filter(|entry| entry.stamp.hlc == record).collect();
+    assert_eq!(edit.len(), 1, "premise: O's one edit: {edit:?}");
+    three.l.apply_batch(&edit).unwrap();
+    three.o.apply_batch(ws).unwrap();
+    assert_eq!(
+        (stored_text(&three.o).as_deref(), stored_stamp(&three.o), stored_stamp(&three.l)),
+        (Some(NEW), record, record),
+        "premise: O holds both edits, and L stores the same stamp"
+    );
+    record
+}
+
+/// O's worker, started once O holds both edits, with its vector of the text O stores.
+async fn o_embeds(o: &Arc<Engine>) -> Worker {
+    let mut worker = Worker::start(o);
+    until("premise: O's worker embeds the stored text", || chunks(o) == [NEW]).await;
+    worker.has_caught_up(o).await;
+    settled(&worker.provider).await;
+    worker
+}
+
+/// O's vector is of the text it stores; L's rows reach it; O's document and its stamp do not move.
+async fn claim_os_vector_ends_of_its_text(
+    three: &Three,
+    mut worker: Worker,
+    route: Route,
+    ls: &[OplogEntry],
+) {
+    let o = &three.o;
+    until("premise: O has no mark left", || o.vector_rescans().unwrap().is_empty()).await;
+    let held = (stored(o), stored_stamp(o));
+    let theirs = ls.last().expect("premise: a row of L's").stamp;
+    assert!(
+        own_vector_writes(o).iter().all(|entry| entry.stamp < theirs),
+        "premise: L's row is newer than every vector row O wrote"
+    );
+    hands_over(o, &three.l, route, ls);
+    assert!(o.has_oplog_entry(&theirs).unwrap(), "premise: O takes L's row ({route:?})");
+    assert_eq!((stored(o), stored_stamp(o)), held, "premise: O's document does not move");
+    worker.has_caught_up(o).await;
+    settled(&worker.provider).await;
+    assert_eq!(chunks(o), [NEW], "CLAIM: O's vector ends of the text O stores ({route:?})");
+}
+
+/// L's worker embeds the text L stores, which lacks W's edit, at O's stamp. Its vector is then handed to O.
+async fn a_lagging_members_vector_reaches_the_owner(route: Route) {
+    let three = three_that_hold(doc! { "_id": 1i64, "text": ORIGINAL, "tag": "x" });
+    set(&three.w, "text", NEW);
+    let record = o_edits_another_field_and_takes_ws_writes(&three, &own_writes(&three.w));
+    assert_eq!(stored_text(&three.l).as_deref(), Some(ORIGINAL), "premise: L lacks W's edit");
+    let worker = o_embeds(&three.o).await;
+    later();
+    let mut ls_worker = Worker::start(&three.l);
+    until("premise: L's worker embeds the text L stores", || {
+        let held = records_of(&three.l, "orders", &one());
+        held.len() == 1 && held[0].text == ORIGINAL && held[0].source_hlc == record
+    })
+    .await;
+    ls_worker.has_caught_up(&three.l).await;
+    ls_worker.stop().await;
+    let rows = own_vector_writes(&three.l);
+    claim_os_vector_ends_of_its_text(&three, worker, route, &rows).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vector_of_an_older_text_that_arrives_by_its_entry_is_made_again() {
+    a_lagging_members_vector_reaches_the_owner(Route::Entry).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vector_of_an_older_text_that_arrives_by_a_page_is_made_again() {
+    a_lagging_members_vector_reaches_the_owner(Route::Page).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vector_of_an_older_text_that_arrives_by_a_converging_page_is_made_again() {
+    a_lagging_members_vector_reaches_the_owner(Route::Converge).await;
+}
+
+/// L holds an earlier vector and, of W's two edits, the first alone, which empties the text. L's worker removes its
+/// vector, and the removal is then handed to O, which stores the text W wrote second.
+async fn a_lagging_members_removal_reaches_the_owner(route: Route) {
+    let three = three_that_hold(doc! { "_id": 1i64, "text": ORIGINAL, "tag": "x" });
+    let mut ls_worker = Worker::start(&three.l);
+    until("premise: L's worker embeds the document", || chunks(&three.l) == [ORIGINAL]).await;
+    ls_worker.has_caught_up(&three.l).await;
+    let (provider, written) = ls_worker.stop().await;
+    later();
+    set(&three.w, "text", "");
+    let emptied = own_writes(&three.w);
+    assert_eq!(emptied.len(), 1, "premise: W's first edit: {emptied:?}");
+    later();
+    set(&three.w, "text", NEW);
+    o_edits_another_field_and_takes_ws_writes(&three, &own_writes(&three.w));
+    three.l.apply_batch(&emptied).unwrap();
+    assert_eq!(stored_text(&three.l).as_deref(), Some(""), "premise: L stores no text");
+    let worker = o_embeds(&three.o).await;
+    later();
+    let ls_worker = Worker::run(&three.l, provider, written);
+    until("premise: L's worker removes its vector", || chunks(&three.l).is_empty()).await;
+    ls_worker.stop().await;
+    let removals: Vec<OplogEntry> = own_vector_writes(&three.l)
+        .into_iter()
+        .filter(|entry| entry.kind == OpKind::Delete)
+        .collect();
+    assert_eq!(removals.len(), 1, "premise: one removal of L's: {removals:?}");
+    claim_os_vector_ends_of_its_text(&three, worker, route, &removals).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_by_a_lagging_member_that_arrives_by_its_entry_is_made_good() {
+    a_lagging_members_removal_reaches_the_owner(Route::Entry).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_by_a_lagging_member_that_arrives_by_a_page_is_made_good() {
+    a_lagging_members_removal_reaches_the_owner(Route::Page).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_by_a_lagging_member_that_arrives_by_a_converging_page_is_made_good() {
+    a_lagging_members_removal_reaches_the_owner(Route::Converge).await;
+}
+
+// -- A set with a chunk of each of two texts ----------------------------------------------------------------------
+
+/// A set of two chunks, **MADE BY HAND**: chunk 0 of the text the document stores and chunk 1 of the one it is about
+/// to store, both at the record's stamp.
+fn stores_a_mixed_set(a: &Engine) {
+    let shadow = a
+        .get_collection("shop", &kimmy_core::vector_meta::shadow_name("orders"))
+        .expect("premise: a shadow");
+    let record = stored_stamp(a);
+    let config = orders_of(a).vector.expect("premise: configured").fingerprint();
+    let chunk = |chunk: u32, text: &str| VectorRecord {
+        source: one(),
+        chunk,
+        source_hlc: record,
+        source_oldest: Some(record),
+        vector: vec![1.0, 0.0, 0.0, 0.0],
+        text: text.into(),
+        config: Some(config),
+    };
+    a.put_vectors(&shadow, &one(), &[chunk(0, ORIGINAL), chunk(1, NEW)]).unwrap();
+    assert_eq!(chunks(a), [ORIGINAL, NEW], "premise: the mixed set is stored");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_set_with_one_chunk_of_the_new_text_is_made_again_after_a_page() {
+    let (mut p, record) = an_older_edit_of_the_text_still_to_come().await;
+    stores_a_mixed_set(&p.a);
+    takes_a_page_of_orders_alone(&p.a, &p.b);
+    the_older_edit_is_taken(&p.a, record);
+    p.worker.has_caught_up(&p.a).await;
+    settled(&p.worker.provider).await;
+    assert_eq!(chunks(&p.a), [NEW], "CLAIM: every chunk ends of the stored text");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_set_that_turns_mixed_during_the_provider_call_is_made_again() {
+    let mut p = pair(doc! { "_id": 1i64, "text": ORIGINAL, "tag": "x" }).await;
+    set(&p.b, "text", NEW);
+    later();
+    let done: Arc<Mutex<bool>> = Arc::default();
+    let (a, b, seen) = (Arc::clone(&p.a), Arc::clone(&p.b), Arc::clone(&done));
+    *p.worker.provider.during.lock().unwrap() = Some((
+        ORIGINAL,
+        Box::new(move || {
+            stores_a_mixed_set(&a);
+            takes_a_page_of_orders_alone(&a, &b);
+            *seen.lock().unwrap() = true;
+            false
+        }),
+    ));
+    let mark = p.worker.provider.asked();
+    set(&p.a, "tag", "y");
+    let record = stored_stamp(&p.a);
+    until("premise: the set turns mixed and A takes the page during a call", || {
+        *done.lock().unwrap()
+    })
+    .await;
+    the_older_edit_is_taken(&p.a, record);
+    p.worker.has_caught_up(&p.a).await;
+    settled(&p.worker.provider).await;
+    assert_eq!(
+        p.worker.provider.asked_since(mark).first().map(String::as_str),
+        Some(ORIGINAL),
+        "premise: the call in flight carried the old text"
+    );
+    assert_eq!(chunks(&p.a), [NEW], "CLAIM: every chunk ends of the stored text");
+}
+
+// -- A document left with no text -----------------------------------------------------------------------------------
+
+/// The mark is read by its sequence, with no worker running, so a mark made and cleared would be seen.
+#[test]
+fn a_page_that_leaves_a_document_with_no_text_and_no_vector_stores_no_mark() {
+    let (a, _da) = engine();
+    let (b, _db) = engine();
+    a.create_collection_with_policy("shop", "orders", MergePolicy::Field, None).unwrap();
+    a.configure_vectors("shop", "orders", made_by_the_server(&["text"])).unwrap();
+    a.insert(&orders_of(&a), doc! { "_id": 1i64, "text": ORIGINAL, "tag": "x" }).unwrap();
+    b.apply_batch(&entries(&a)).unwrap();
+    later();
+    set(&b, "text", "");
+    later();
+    set(&a, "tag", "y");
+    let record = stored_stamp(&a);
+    assert!(chunks(&a).is_empty(), "premise: no vector of the document is held");
+    let marks = a.vector_rescan_sequence().unwrap();
+    takes_a_page_of_orders_alone(&a, &b);
+    assert_eq!(
+        (stored_text(&a).as_deref(), stored_stamp(&a)),
+        (Some(""), record),
+        "premise: the page empties the text, and the stamp stays"
+    );
+    assert_eq!(a.vector_rescan_sequence().unwrap(), marks, "CLAIM: no mark is stored");
+}
