@@ -14,15 +14,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use bson::doc;
 use kimmy_core::register_state::Put;
 use kimmy_core::{
-    CollectionId, DocId, Hlc, MergePolicy, NodeId, OpKind, OplogEntry, RegisterEvent, Stamp,
-    ValidationAction, ValidationLevel, ValidatorSpec,
+    CollectionCreate, CollectionId, DocId, Hlc, MergePolicy, NodeId, OpKind, OplogEntry,
+    RegisterEvent, Stamp, ValidationAction, ValidationLevel, ValidatorSpec, VersionVector,
 };
 
 use crate::meta::{CollectionMeta, IndexField};
 use crate::sync::race_hooks::{self, Race};
 use crate::sync::{SyncOutcome, defines_a_later_life};
 use crate::validator::Validated;
-use crate::{Engine, SnapshotProgress, StorageError, WalkScope};
+use crate::{Engine, PeerWindow, SnapshotProgress, StorageError, WalkScope};
 
 fn engine() -> (Arc<Engine>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
@@ -684,6 +684,84 @@ fn a_drop_at_a_creations_time_ahead_of_its_append_lets_it_be_appended_at_once() 
     assert!(ran.load(Ordering::SeqCst), "premise: the drop ran ahead of the append");
     assert_eq!(dropped_at(&w.b), w.creation.stamp.hlc, "premise: the drop ties with the creation");
     claim_history_in_this_apply(&w, &taken, "a drop at the creation's time, ahead of the append");
+}
+
+/// One entry delivered in a window, as a pull brings it: in position, so that a register event it carries takes effect.
+fn in_a_window(b: &Engine, entry: &OplogEntry) -> crate::error::Result<SyncOutcome> {
+    let mut theirs = VersionVector::default();
+    theirs.observe(entry.stamp);
+    let mine = b.witnessed_vector().unwrap();
+    let mut outcome = SyncOutcome::default();
+    b.apply_peer_window_into(
+        &theirs,
+        Some(&mine),
+        std::slice::from_ref(entry),
+        PeerWindow {
+            scanned_to: entry.stamp.hlc,
+            exhausted: true,
+            passed_through: None,
+            asked_partial: false,
+        },
+        &mut outcome,
+    )?;
+    Ok(outcome)
+}
+
+/// The transaction that appends a creation also puts the register's event in effect and settles the name, and that can
+/// rewrite the very row the creation was judged by: here a recreation of the name takes the index of the collection it
+/// replaces. The row is tested before any of it. Tested after, it would be found changed by what the same transaction
+/// had just done, and the creation would stop on every delivery.
+#[test]
+fn a_recreation_whose_own_append_rewrites_its_row_is_taken_when_its_creation_comes_again() {
+    let (a, _da) = engine();
+    let (b, _db) = engine();
+    b.create_collection("shop", "orders").unwrap();
+    let on_item = IndexField { path: "item".into(), descending: false };
+    b.create_index("shop", "orders", vec![on_item], false, Some("by_item".into())).unwrap();
+    // The creation of a recreation of the name, as the member that recreates it mints it.
+    let stamp =
+        Stamp::new(Hlc::new(crate::engine::physical_now_ms() + 3_000, 0), a.node_id(), a.epoch());
+    let physical = kimmy_core::recreation_name("orders", &stamp);
+    let creation = crate::engine::ddl_entry(
+        stamp,
+        OpKind::CreateCollection,
+        CollectionId::derive("shop", &physical),
+        &CollectionCreate {
+            db: "shop".into(),
+            name: physical.clone(),
+            merge_policy: MergePolicy::Document,
+            validator: Some(spec()),
+            join_retention_ms: None,
+            loss_limits: None,
+            stage: None,
+        },
+    )
+    .unwrap();
+
+    // The first delivery makes the physical, in a transaction of its own, and the append's transaction then fails after
+    // the settle (injected): the physical stands, and nothing of the entry is taken.
+    race_hooks::fail_after_the_next_settle();
+    let first = in_a_window(&b, &creation);
+    assert!(first.is_err(), "premise: the first append fails after the settle: {first:?}");
+    let made = b.get_collection("shop", &physical).expect("premise: the physical stands");
+    assert!(
+        made.indexes.is_empty() && !appended(&b, &creation) && !covers(&b, &creation),
+        "premise: the append's transaction left nothing"
+    );
+
+    // The creation comes again and finds its collection standing.
+    let again = in_a_window(&b, &creation).unwrap();
+    assert_eq!(
+        (again.stopped(), appended(&b, &creation)),
+        (false, true),
+        "CLAIM: the creation that comes again is taken: (it stopped, B has appended it); the apply: {again:?}"
+    );
+    let answers = b.resolve("shop", "orders").unwrap();
+    assert_eq!(
+        (answers.physical == physical, answers.meta.indexes.len()),
+        (true, 1),
+        "CLAIM: the name answers from the recreation, which took the index"
+    );
 }
 
 // ---- the snapshot page ----
