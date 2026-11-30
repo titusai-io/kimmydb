@@ -8,6 +8,8 @@
 use bson::doc;
 use kimmy_core::{CollectionId, DocId, Hlc, MergePolicy, OpKind, OplogEntry, VersionVector};
 
+use redb::ReadableDatabase;
+
 use crate::{Engine, PeerWindow, SnapshotProgress, SyncOutcome, WalkScope};
 
 const DB: &str = "app";
@@ -368,11 +370,16 @@ fn w1e_a_member_with_no_row_judges_a_write_at_or_below_the_databases_drop_histor
     );
 }
 
-/// w1f, the APPEND side of History (P-plan.md section 8, step 3: the coder's argument that no sender can serve a write it judged history): a member that holds the collection's own drop takes a write BELOW it. The write is judged history, the window is not stopped, and the write is NOT in
-/// the member's served oplog (the drop it took is, which shows the oplog read works). EXPECTED: green at 30f3fc04 if the coder's read ("a plain collection's entry judged history is not appended") is right; it changes at NO P commit (P7 remakes only for a fact ABOVE the floors),
-/// and must stay green through P7 and P8. If it is RED at the first run, that is a FINDING for P (a sender CAN serve a write it judged history, and section 8's third shape is reachable), not a test bug. Mutant (P7/P8): a fact judged history is appended.
+/// w1f, the APPEND side of History (P-plan.md section 8, step 3): a member that holds the collection's own drop takes a write BELOW it. The write is judged history and the window is not stopped. Since K1 (ADR-275) the
+/// member's log KEEPS the write, marked as never applied, and serves it onward with the drop that judged it (which shows the oplog read works); no consumer is handed it.
+/// The row once asked for no sender to serve a write it judged history, and said a failure here was a FINDING for unit P. The finding is hardproblems' B1 (unitK1/HP-K1-fix1-findings-AB.md, c0a6bf18): K1 serves
+/// such a write, and w1f's world, a receiver stopped for want of the fact that judged it, is UNREACHABLE. A write kept as history at or below a tombstone or a floor has its fact stamped above it, and the fact
+/// outlives it (tombstone retention is at least oplog retention plus the skew), so one fetch finds it (w1e). The exception is a write that is the newest entry of the whole log, which retention never
+/// collects, so it can outlive its fact (A4, accepted in P); B1's rule closes that case as well. The one world where the fact is below the write (a write above the collection's own tombstone, the
+/// name not makeable again) is closed by B1's rule, its own red and fix after K1's fix 1: retention keeps a collection's tombstone while the log holds an entry of that collection. That rule replaces
+/// the premise of P section 8, step 3.
 #[test]
-fn w1f_a_write_judged_history_is_not_served_onward_and_does_not_stop_the_window() {
+fn w1f_a_write_judged_history_is_kept_marked_served_onward_and_does_not_stop_the_window() {
     let (a, _da, w1, w2) = author_with_two_writes();
     std::thread::sleep(std::time::Duration::from_millis(5));
     assert!(a.drop_collection(DB, "orders").unwrap());
@@ -405,10 +412,22 @@ fn w1f_a_write_judged_history_is_not_served_onward_and_does_not_stop_the_window(
         served.iter().any(|e| e.stamp == drop.stamp),
         "premise: the member serves the drop it took"
     );
+    let delivered =
+        m.entries_for_delivery(Hlc::ZERO, 10_000, WalkScope::Background).unwrap().entries;
     for (name, w) in [("W1", &w1), ("W2", &w2)] {
         assert!(
-            !served.iter().any(|e| e.stamp == w.stamp),
-            "w1f: the member serves {name}, a write it judged history: it holds an entry no other member can need"
+            served.iter().any(|e| e.stamp == w.stamp),
+            "w1f: the member serves {name}, a write it judged history, for a peer to judge"
+        );
+        let txn = m.db().begin_read().unwrap();
+        let marks = txn.open_table(crate::tables::OPLOG_UNAPPLIED).unwrap();
+        assert!(
+            marks.get(crate::codec::oplog_key(&w.stamp).as_slice()).unwrap().is_some(),
+            "w1f: {name} is kept marked as never applied"
+        );
+        assert!(
+            !delivered.iter().any(|e| e.stamp == w.stamp),
+            "w1f: and no consumer is handed {name}"
         );
     }
 }

@@ -152,7 +152,7 @@ mod own_release_tests;
 mod parked_stop_tests;
 
 #[cfg(test)]
-mod rule_s_tests;
+mod staging_row_tests;
 
 #[cfg(test)]
 mod ldrop_tests;
@@ -418,6 +418,8 @@ mod gate_rows_tests;
 mod keep_by_page_tests;
 #[cfg(test)]
 mod keep_by_row_tests;
+#[cfg(test)]
+mod log_keeps_tests;
 #[cfg(test)]
 mod loss_apply_tests;
 #[cfg(test)]

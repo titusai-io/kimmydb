@@ -94,6 +94,7 @@ erDiagram
 | `oplog_witnessed` | origin (34 bytes) | newest `Hlc` **processed** from that node, appended or not (ADR-054) |
 | `oplog_collected` | origin (34 bytes) | highest `Hlc` retention has removed for that origin |
 | `oplog_held` | oplog key | `()` — the entry was appended as **state**, not history (ADR-160) |
+| `oplog_unapplied` | oplog key | `()` — the log keeps the entry and this member **never applied it** (ADR-275) |
 | `live_counts` | collection id | The collection's live document count, moved by every document write |
 | `live_counts_through` | `&str` | Where the counts are current through, so a start can tell when it may not trust them |
 | `live_digests` | collection id | The collection's live-document digest |

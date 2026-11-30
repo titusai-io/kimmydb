@@ -266,10 +266,10 @@ fn only_this_module_opens_the_register_tables() {
     );
 }
 
-/// The one trigger of a staging write, and its one `Hold` test (decision 4, rule S; decision 9): a snapshot document is state and not
-/// history, so a staging write that arrives under `Hold` is never owed, for a stage this member holds and one it does not.
+/// What the log keeps of a write this member takes and does not apply, a staging write among them (what rule S kept, now kept of every
+/// such write), and its one `Hold` test: a snapshot document is state and not history, so nothing is kept of one under `Hold`.
 #[test]
-fn a_staging_write_is_never_owed_under_hold_and_is_owed_in_a_window() {
+fn a_write_taken_and_not_applied_is_never_kept_under_hold_and_is_kept_in_a_window() {
     use crate::engine::Position;
     let (author, _da) = engine();
     author
@@ -284,20 +284,24 @@ fn a_staging_write_is_never_owed_under_hold_and_is_owed_in_a_window() {
     m.apply_batch(&[creation]).unwrap();
     let txn = m.begin_write(WriterHolder::Replication).unwrap();
     assert!(
-        !m.staging_write_is_owed(&txn, &row, Position::Hold, None).unwrap(),
-        "under Hold a staging write is never owed: a snapshot document is state, with no entry to serve"
+        !crate::engine::keep_unapplied(&txn, &row, Position::Hold).unwrap().appended,
+        "under Hold nothing is kept: a snapshot document is state, with no entry to serve"
     );
     assert!(
-        m.staging_write_is_owed(&txn, &row, Position::pushed(m.origin()), None).unwrap(),
-        "in a window the author's write, below any binding and not in the oplog, is owed"
+        crate::engine::keep_unapplied(&txn, &row, Position::pushed(m.origin())).unwrap().appended,
+        "in a window the author's staging write, not in the oplog, is kept"
+    );
+    assert!(
+        !crate::engine::keep_unapplied(&txn, &row, Position::pushed(m.origin())).unwrap().appended,
+        "once"
     );
     let other = kimmy_core::OplogEntry {
         stamp: Stamp::new(row.stamp.hlc, NodeId::from_bytes([3; 16]), row.stamp.epoch),
         ..row.clone()
     };
     assert!(
-        !m.staging_write_is_owed(&txn, &other, Position::pushed(m.origin()), None).unwrap(),
-        "a write of another origin is not a staging write"
+        crate::engine::keep_unapplied(&txn, &other, Position::pushed(m.origin())).unwrap().appended,
+        "and so is a write of another origin"
     );
     txn.abort().unwrap();
 }

@@ -11,6 +11,8 @@ use kimmy_core::{
     CollectionBind, CollectionId, Hlc, MergePolicy, OpKind, OplogEntry, Stamp, VersionVector,
 };
 
+use redb::ReadableDatabase;
+
 use crate::{Engine, PeerWindow, SyncOutcome, WalkScope, physical_now_ms};
 
 const DB: &str = "app";
@@ -214,6 +216,22 @@ fn held_entries_at(e: &Engine, stamp: &Stamp) -> usize {
     everything(e).iter().filter(|x| x.stamp == *stamp).count()
 }
 
+/// Whether the log holds the entry stamped `stamp` marked as never applied here (ADR-275). Read from the table.
+fn marked(e: &Engine, stamp: &Stamp) -> bool {
+    let txn = e.db().begin_read().unwrap();
+    let table = txn.open_table(crate::tables::OPLOG_UNAPPLIED).unwrap();
+    table.get(crate::codec::oplog_key(stamp).as_slice()).unwrap().is_some()
+}
+
+/// Whether a consumer of this member's changes (a stream, webhook delivery, the embedding worker) is handed the entry.
+fn delivered(e: &Engine, stamp: &Stamp) -> bool {
+    e.entries_for_delivery(Hlc::ZERO, 10_000, WalkScope::Background)
+        .unwrap()
+        .entries
+        .iter()
+        .any(|x| x.stamp == *stamp)
+}
+
 #[test]
 fn a_staging_write_to_a_doomed_stage_is_served_onward_and_stores_nothing() {
     let w = world();
@@ -246,8 +264,12 @@ fn the_same_staging_write_arriving_again_leaves_one_entry_in_the_oplog() {
     );
 }
 
+/// Rule S is gone (ADR-275 supersedes ADR-272's decisions 4 and 9): a write this member takes and does not apply is kept, whatever its
+/// writer, its stage or its binding. So this row NO LONGER TELLS the stage's author's row from another origin's: the distinction is gone
+/// under K1. Another origin's write into the doomed stage is history here and, as the author's row is, kept and served onward, marked as
+/// never applied, storing nothing and handed to no consumer.
 #[test]
-fn a_write_of_another_origin_to_a_doomed_stage_is_history_and_is_not_relayed() {
+fn a_write_of_another_origin_to_a_doomed_stage_is_kept_marked_and_stores_nothing() {
     let w = world();
     let (m, _d) = member_that_doomed_s1(&w);
     // another member wrote into a collection of S1's id (it made its own stage of that name): not the stage's author
@@ -262,9 +284,16 @@ fn a_write_of_another_origin_to_a_doomed_stage_is_history_and_is_not_relayed() {
     window(&m, std::slice::from_ref(&theirs));
     assert_eq!(
         held_entries_at(&m, &theirs.stamp),
-        0,
-        "only the stage's author's rows are staging rows (the trigger is the creation's origin, as for rule S)"
+        1,
+        "it is kept and served to a peer, as the author's row is: no rule tells their origins apart"
     );
+    assert!(marked(&m, &theirs.stamp), "marked as never applied here");
+    assert_eq!(
+        m.rows_under(CollectionId::derive(DB, S1)).unwrap(),
+        0,
+        "and nothing is stored under S1"
+    );
+    assert!(!delivered(&m, &theirs.stamp), "and no consumer is handed it");
 }
 
 #[test]
@@ -290,8 +319,12 @@ fn row_at(w: &World, row: &OplogEntry, wall_ms: u64, id: i32) -> OplogEntry {
     other
 }
 
+/// Rule S is gone (ADR-275): a write below the stage's binding (a staging row) and one above it (a late write of that binding) now have
+/// one outcome on a member that buried the stage: both are kept and served onward, marked as never applied, and neither is stored. So this
+/// row NO LONGER TELLS a write below the binding from one above it. The binding's effect as an event is held by
+/// `a_valid_binding_of_a_doomed_stage_that_arrives_later_takes_effect_and_is_never_visible`.
 #[test]
-fn the_relay_honours_the_binding_a_write_below_it_is_a_staging_row_and_one_above_it_is_history() {
+fn a_write_below_or_above_a_doomed_stages_binding_is_kept_marked_and_stores_nothing() {
     let w = world();
     let row = staged_row(&w);
     let binding_wall = row.stamp.hlc.wall_ms + 5;
@@ -301,15 +334,21 @@ fn the_relay_honours_the_binding_a_write_below_it_is_a_staging_row_and_one_above
     window(&m, std::slice::from_ref(&late_binding)); // a valid binding of a doomed stage takes effect as an event
     window(&m, std::slice::from_ref(&row));
     window(&m, std::slice::from_ref(&above));
+    for (name, write) in [("below", &row), ("above", &above)] {
+        assert_eq!(
+            held_entries_at(&m, &write.stamp),
+            1,
+            "the write {name} the stage's binding is kept and served to a peer"
+        );
+        assert!(
+            marked(&m, &write.stamp),
+            "the write {name} the binding is marked as never applied"
+        );
+    }
     assert_eq!(
-        held_entries_at(&m, &row.stamp),
-        1,
-        "a write below the stage's binding is a staging row: relayed"
-    );
-    assert_eq!(
-        held_entries_at(&m, &above.stamp),
+        m.rows_under(CollectionId::derive(DB, S1)).unwrap(),
         0,
-        "a write above the stage's binding is a late write of that binding, not a staging row: history here, as before"
+        "and neither is stored under S1"
     );
 }
 

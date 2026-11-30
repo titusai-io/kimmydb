@@ -314,6 +314,8 @@ impl Engine {
             // the same transaction as the arrival index: a mark on an entry
             // that is gone is a row nothing will ever remove. ADR-160.
             let mut held = txn.open_table(tables::OPLOG_HELD)?;
+            // And the mark of an entry never applied here, the same.
+            let mut unapplied = txn.open_table(tables::OPLOG_UNAPPLIED)?;
             let mut violations = txn.open_table(tables::UNIQUE_VIOLATIONS)?;
             let mut missing = txn.open_table(tables::MISSING_THROUGH)?;
             // Removing entries appends nothing, so the live counts' mark is
@@ -373,6 +375,7 @@ impl Engine {
                     arrival.remove(seq.value())?;
                 }
                 held.remove(key.as_slice())?;
+                unapplied.remove(key.as_slice())?;
             }
             crate::live_count::carry_mark(
                 &txn,

@@ -300,8 +300,14 @@ impl crate::Engine {
             let mut found: Vec<(Vec<u8>, kimmy_core::OplogEntry)> = Vec::new();
             {
                 let oplog = txn.open_table(tables::OPLOG)?;
+                let unapplied = txn.open_table(tables::OPLOG_UNAPPLIED)?;
                 for row in oplog.range(crate::codec::oplog_key(&from).as_slice()..)? {
                     let (key, value) = row?;
+                    // A record this member judged history, or ignored, and keeps for its
+                    // peers: nothing of it is waiting to be reported.
+                    if unapplied.get(key.value())?.is_some() {
+                        continue;
+                    }
                     let Ok((kind, collection)) =
                         crate::codec::decode_oplog_kind_and_collection(value.value())
                     else {

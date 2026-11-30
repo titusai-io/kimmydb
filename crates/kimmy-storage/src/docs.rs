@@ -1664,45 +1664,6 @@ impl Engine {
         Ok(true)
     }
 
-    /// Whether `entry`, a write that no held version lets win here, is a staging write this member must still be able to serve
-    /// (ADR-272, decision 4, rule S; widened in decision 9 to a stage this member holds no collection of): a write of the origin of
-    /// the stage's creation, stamped below the stage's earliest known binding or with none known, that is not in the oplog yet. Read
-    /// from the stage's creation row in the register, not from a collection, so it holds the same for a stage that is alive and one
-    /// that is not. Nothing wider: an ordinary write of another origin to a physical that was a stage, or one above the binding (a
-    /// late write), is witnessed away as ever. Never for a snapshot document (`Hold`): that is state, not history
-    /// ([`crate::register::StageRow::staging_logical`] holds the one test).
-    ///
-    /// `held` is the collection when this member holds one: a restore carries the collection's own meta, which names the stage, and not the
-    /// register's creation row (`REGISTER_STAGES` is not carried), so a held stage whose row is missing is still read from its collection
-    /// (review of items 6 and 6b, F3).
-    pub(crate) fn staging_write_is_owed(
-        &self,
-        txn: &WriteTxn<'_>,
-        entry: &OplogEntry,
-        position: Position,
-        held: Option<&CollectionMeta>,
-    ) -> Result<bool> {
-        let row = match crate::register::stage_row_named(txn, entry.collection)? {
-            Some(row) => row,
-            None => match held.and_then(|coll| {
-                coll.stage.map(|meta| crate::register::StageRow {
-                    meta,
-                    db: coll.db.clone(),
-                    physical: coll.name.clone(),
-                })
-            }) {
-                Some(row) => row,
-                None => return Ok(false),
-            },
-        };
-        let Some(logical) = row.staging_logical(entry, position) else { return Ok(false) };
-        let bound = crate::register::binding_stamp_of(txn, &row.db, logical, &row.physical)?;
-        if !bound.is_none_or(|binding| entry.stamp < binding) {
-            return Ok(false);
-        }
-        crate::engine::entry_is_owed_to_the_oplog(txn, &entry.stamp)
-    }
-
     /// The body of [`Self::apply_remote`], inside a transaction the caller
     /// owns.
     ///
@@ -1816,15 +1777,9 @@ impl Engine {
                     && entry.body.is_none()
                     && existing.as_ref().is_some_and(|c| !c.is_live() && c.stamp == entry.stamp);
                 drop(docs);
-                // Rule S (ADR-272, decision 4): a staged row of the creator's, superseded here, is still appended.
-                if !owed && self.staging_write_is_owed(txn, entry, position, Some(coll))? {
-                    // No document, index or count write: the document stands, the entry joins this member's oplog so that it
-                    // can serve it onward, and nothing is published.
-                    let released = crate::engine::append_oplog_at(txn, entry, position)?;
-                    self.witness(&entry.stamp);
-                    return Ok(RemoteApplied::Written { released });
-                }
-                if owed && crate::engine::entry_is_owed_to_the_oplog(txn, &entry.stamp)? {
+                // The tombstone here is this delete applied, so the question is an applied write's: an entry the log
+                // holds as never applied is owed too, and moves.
+                if owed && crate::engine::applied_entry_is_owed(txn, &entry.stamp)? {
                     // No document, index or count write: the tombstone stands.
                     // The entry joins this member's oplog.
                     let released = crate::engine::append_oplog_at(txn, entry, position)?;
@@ -1836,19 +1791,25 @@ impl Engine {
                         released,
                     });
                 }
-                // Superseded, but in a window contiguous from this node's
-                // position: an entry this node holds as state (ADR-160) has
-                // now arrived as history, so its mark goes and the vectors
-                // cover it (ADR-169). Nothing is appended and nothing
-                // published; the entry already has both.
-                let released = match position {
-                    Position::InWindow(window) => {
-                        crate::engine::release_held_in_position(txn, &entry.stamp, &window)?
-                    }
-                    Position::Raise | Position::Hold => false,
+                // Superseded. No document, index or count write, and nothing published. One that lost to a newer
+                // stamp is kept by the log all the same, marked as never applied, because this member's vectors come
+                // to cover it. An entry the log already holds keeps what it is; one it holds as state (ADR-160) has
+                // now arrived as history in a window contiguous from this node's position, so its held mark goes and
+                // the vectors cover it (ADR-169).
+                //
+                // At the standing record's own stamp nothing is kept as lost: it is the same write again, or one
+                // that contradicts what stands, which must not be served onward. The one the log is owed there is
+                // the delete above.
+                let again = existing.as_ref().is_some_and(|c| c.stamp == entry.stamp);
+                let kept = if again {
+                    let released =
+                        crate::engine::release_as_it_arrives(txn, &entry.stamp, position)?;
+                    crate::engine::Kept { appended: false, released }
+                } else {
+                    crate::engine::keep_unapplied(txn, entry, position)?
                 };
                 self.witness(&entry.stamp);
-                return Ok(RemoteApplied::Superseded { released });
+                return Ok(RemoteApplied::not_applied(kept));
             }
 
             // The previous image is needed to remove the index entries it
@@ -2072,8 +2033,9 @@ impl Engine {
                 collection = %coll.id.0,
                 "a loss record for a collection that is not a field collection is ignored"
             );
+            let kept = crate::engine::keep_unapplied(txn, entry, position)?;
             self.witness(&entry.stamp);
-            return Ok(RemoteApplied::Superseded { released: false });
+            return Ok(RemoteApplied::not_applied(kept));
         }
         if position == Position::Hold {
             return Err(StorageError::Corrupt(
@@ -2425,7 +2387,7 @@ impl Engine {
         if previous == next {
             // Whether the entry takes a new place in this member's log here, asked before it can be appended.
             let new_arrival = position != Position::Hold
-                && crate::engine::entry_is_owed_to_the_oplog(txn, &entry.stamp)?;
+                && crate::engine::applied_entry_is_owed(txn, &entry.stamp)?;
             // The merged state moved and the document did not: the row is written (above), so the outcome
             // says so, and a page that commits only on a write commits it.
             let kept = self.field_entry_kept(txn, entry, position, true)?;
@@ -2451,10 +2413,11 @@ impl Engine {
         index::mark_multikey(txn, &coll.db, &coll.name, &newly_multikey)?;
         // An entry the log already holds keeps its place, which a reader may have passed.
         let new_arrival = position != Position::Hold
-            && txn
+            && (txn
                 .open_table(tables::OPLOG)?
                 .get(codec::oplog_key(&entry.stamp).as_slice())?
-                .is_none();
+                .is_none()
+                || crate::engine::is_marked_unapplied(txn, &entry.stamp)?);
         // A snapshot document is state, not history: no entry, no held mark.
         let released = if position == Position::Hold {
             false
@@ -2489,7 +2452,7 @@ impl Engine {
     ) -> Result<RemoteApplied> {
         let (released, appended) = if position == Position::Hold {
             (false, false)
-        } else if crate::engine::entry_is_owed_to_the_oplog(txn, &entry.stamp)? {
+        } else if crate::engine::applied_entry_is_owed(txn, &entry.stamp)? {
             (crate::engine::append_oplog_at(txn, entry, position)?, true)
         } else {
             let released = match position {
@@ -2675,17 +2638,30 @@ pub(crate) enum RemoteApplied {
         /// a held mark there (ADR-169), for the caller to count on commit.
         released: bool,
     },
-    /// The entry lost, or named no document. The transaction is exactly as
-    /// it was, save for a held mark released on arrival in a window
+    /// The entry lost, or named no document, and the log did not take it: it
+    /// held it already, or it is not one the log keeps. The transaction is
+    /// exactly as it was, save for a held mark released on arrival in a window
     /// (ADR-169), which `released` reports for the caller to count on commit.
     Superseded { released: bool },
-    /// A `field` entry moved no document, and **something was written into the transaction all the same**: the
+    /// No document moved, and **something was written into the transaction all the same**: the log took an entry
+    /// that was not applied, marked so ([`crate::engine::keep_unapplied`]); or, for a `field` entry, the
     /// state stored for its document moved (a version vector component, a dead life, a counter slot, a loss
     /// record), or the entry was appended because it is owed (always keep), or a held mark was released.
     /// Nothing is to be published and there is no `Pending`. A caller that commits only when something was
     /// written must commit it, or the write is rolled back with the transaction. `released` is as for
     /// [`Self::Superseded`].
     Written { released: bool },
+}
+
+impl RemoteApplied {
+    /// What became of an entry taken and not applied.
+    fn not_applied(kept: crate::engine::Kept) -> Self {
+        if kept.appended {
+            Self::Written { released: kept.released }
+        } else {
+            Self::Superseded { released: kept.released }
+        }
+    }
 }
 
 /// A group's identity for deduplication: its ids, order-free.

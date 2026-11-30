@@ -961,7 +961,7 @@ mod tests {
     const AUDITED_FILES: [&str; 3] =
         ["faults.rs", "key_walk_tests.rs", "violations_table_tests.rs"];
     const AUDITED_FNS: [(&str, &str); 17] = [
-        ("engine.rs", "append_oplog_at"),
+        ("engine.rs", "append_row"),
         ("engine.rs", "decide_violations_ready"),
         ("violations_table.rs", "record_violations_backfill"),
         ("violations_table.rs", "advance_violations_through"),
@@ -1208,7 +1208,7 @@ mod tests {
     Ok(())
 }
 
-fn append_oplog_at(txn: &WriteTxn) {
+fn append_row(txn: &WriteTxn) {
     txn.open_table(tables::OPLOG_HELD).unwrap().insert(k, ()).unwrap();
 }
 
@@ -1248,7 +1248,7 @@ mod tests {
         let found = offenders_in(dir.path());
         let in_ = |f: &str| found.iter().any(|o| o.contains(&format!(" in {f}:")));
         assert!(in_("sneak"), "a mutable binding: {found:?}");
-        assert!(in_("append_oplog_at"), "an audited name, but not in engine.rs: {found:?}");
+        assert!(in_("append_row"), "an audited name, but not in engine.rs: {found:?}");
         assert!(in_("after_the_release"), "a pub(super) fn (g1): {found:?}");
         assert!(
             in_("wrapped"),

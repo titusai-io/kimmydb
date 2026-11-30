@@ -2131,9 +2131,11 @@ impl CatchUp {
         // its own origins than this member holds of it). Origin by origin: a peer
         // that lost an old epoch's tail and has written further under a new one
         // has still lost data, whatever its node's highest position. How far it
-        // holds an origin is what it has witnessed of it: a write that lost on
-        // arrival there (superseded) is witnessed and never appended, so its
-        // servable position can stay below for good. The witnessed vector is at or
+        // holds an origin is what it has witnessed of it: an entry of its own
+        // origin that came back to it and that it took without keeping (a schema
+        // change it judged history, or an entry that names no document; ADR-275
+        // keeps only one that names a document) is witnessed and never appended,
+        // so its servable position can stay below for good. The witnessed vector is at or
         // above the servable one by construction (ADR-054, the `Vectors` answer in
         // transport.rs), so the larger of the two is the witnessed one from a
         // current peer; taking it guards a peer that sent the servable one alone.

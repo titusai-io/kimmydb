@@ -421,8 +421,7 @@ pub(crate) fn post_row_for_tests(
 
 /// What the register keeps of a stage's creation: the creation's stamp and deadline ([`StageMeta`]) and the names of the stage's
 /// collection. The names are part of the row so that a stage the register knows and this member holds no collection for can still be
-/// addressed by them: a staging write for it is judged by its creation's origin and its bindings (decision 4, rule S), and the logical
-/// name it belongs to follows from the physical.
+/// addressed by them, and the logical name it belongs to follows from the physical.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StageRow {
     pub meta: StageMeta,
@@ -474,7 +473,8 @@ pub(crate) fn stage_row_named(
     named_in(&txn.open_table(tables::REGISTER_STAGES)?, physical)
 }
 
-/// [`stage_row_named`] in a read transaction: the judgement made before the writer is taken.
+/// [`stage_row_named`] in a read transaction, for a test that reads what the register keeps of a stage.
+#[cfg(test)]
 pub(crate) fn stage_row_named_read(
     txn: &redb::ReadTransaction,
     physical: CollectionId,
@@ -500,27 +500,6 @@ fn named_in(
         db: text(&rest[2..2 + db_len])?,
         physical: text(&rest[2 + db_len..])?,
     }))
-}
-
-impl StageRow {
-    /// The logical name of the stage if `entry` is a staging write at `position` (ADR-272, decision 4, rule S; and decision 9, burial
-    /// by a later event): a write of the origin of the stage's creation, the job that stages the rows, and never a snapshot document,
-    /// which is state and not history. **The one place the rule's trigger and its `Hold` test are written**: rule S for a stage this
-    /// member holds and the staging write for a stage it holds no collection of both ask it, over the same row. The binding the write
-    /// must stay below, and whether the entry is owed, are asked of the transaction by the caller.
-    pub(crate) fn staging_logical(
-        &self,
-        entry: &kimmy_core::OplogEntry,
-        position: crate::engine::Position,
-    ) -> Option<&str> {
-        if position == crate::engine::Position::Hold {
-            return None;
-        }
-        if entry.stamp.origin() != self.meta.created.origin() {
-            return None;
-        }
-        kimmy_core::swap::logical_of_stage(&self.physical)
-    }
 }
 
 /// [`stage_row`] over any readable table (a write or a read transaction's).
@@ -994,32 +973,6 @@ pub(crate) fn check_released_took_effect(
     } else {
         Err(corrupt("a released register event is still only information"))
     }
-}
-
-/// The stamp of the earliest binding of `physical` this member knows, in effect or ahead of its position: the stamp rule S
-/// compares a staged row against (ADR-272, decision 6). `None` while the stage has no binding here.
-pub(crate) fn binding_stamp_of(
-    txn: &redb::WriteTransaction,
-    db: &str,
-    logical: &str,
-    physical: &str,
-) -> Result<Option<Stamp>> {
-    let known = |timeline: Timeline| {
-        timeline
-            .events()
-            .iter()
-            .filter(
-                |(_, event)| matches!(event, RegisterEvent::Bind { physical: p } if p == physical),
-            )
-            .map(|(stamp, _)| *stamp)
-            .min()
-    };
-    let in_effect = known(timeline(txn, db, logical)?);
-    let ahead = known(parked(txn, db, logical)?);
-    Ok(match (in_effect, ahead) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    })
 }
 
 /// Why a member serving `served` refuses writes to `logical` (decision 7): an event in effect supersedes it or, failing

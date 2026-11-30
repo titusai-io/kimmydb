@@ -28,6 +28,10 @@
 //! hand-written in both directions, so a table added to it makes every backup
 //! this build writes unrestorable by an older one.
 //!
+//! With the log goes `OPLOG_UNAPPLIED`, the marks of the entries it keeps that
+//! the source never applied: a restored member that lost them would hand every
+//! one to its change streams.
+//!
 //! Index entries are derivable
 //! from documents, so omitting them would make backups smaller — and would make
 //! a restore's correctness depend on replaying index maintenance exactly, which
@@ -96,6 +100,8 @@ const T_REGISTER_POST: u8 = 16;
 // register has a row for, and the options a creation fixed for every collection.
 const T_REGISTER_NAMES: u8 = 17;
 const T_COLLECTION_BASE_OPTIONS: u8 = 18;
+// The entries of the log the source never applied: without it, a restored member would hand its consumers every one.
+const T_OPLOG_UNAPPLIED: u8 = 19;
 
 /// What a backup or restore moved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -235,6 +241,14 @@ impl Engine {
                 let (k, v) = entry?;
                 bytes +=
                     write_record(out, T_OPLOG_ARRIVAL_SEQ, k.value(), &v.value().to_be_bytes())?;
+                records += 1;
+            }
+        }
+
+        if let Some(t) = open_walk_table_if_exists(&txn, tables::OPLOG_UNAPPLIED, walk)? {
+            for entry in t.iter()? {
+                let (k, _) = entry?;
+                bytes += write_record(out, T_OPLOG_UNAPPLIED, k.value(), &[])?;
                 records += 1;
             }
         }
@@ -472,6 +486,7 @@ fn restore_to_temp(
             let mut versions = txn.open_table(tables::OPLOG_VERSIONS)?;
             let mut indexes_dropped = txn.open_table(tables::INDEXES_DROPPED)?;
             let mut missing = txn.open_table(tables::MISSING_THROUGH)?;
+            let mut unapplied = txn.open_table(tables::OPLOG_UNAPPLIED)?;
             crate::register::open_tables(&txn)?;
 
             loop {
@@ -562,6 +577,9 @@ fn restore_to_temp(
                     T_COLLECTIONS_DROPPED => {
                         let (id, _) = split_u64(&key)?;
                         dropped.insert(id, value.as_slice())?;
+                    }
+                    T_OPLOG_UNAPPLIED => {
+                        unapplied.insert(key.as_slice(), ())?;
                     }
                     T_OPLOG_VERSIONS => {
                         versions.insert(key.as_slice(), value.as_slice())?;
@@ -781,6 +799,7 @@ mod tests {
         "REGISTER_POST",
         "REGISTER_NAMES",
         "COLLECTION_BASE_OPTIONS",
+        "OPLOG_UNAPPLIED",
     ];
 
     /// The tables it does not, and why. Each is node-local or derived; the doc
@@ -893,6 +912,21 @@ mod tests {
         assert_eq!(read, carried, "backup_to reads a different set than CARRIED");
 
         let (engine, _dir) = populated();
+        // And an entry it keeps and never applied, so the marks have a row: an older write of a document it holds.
+        let orders = engine.get_collection("shop", "orders").unwrap();
+        let mut older = engine
+            .entries_for_peer(kimmy_core::Hlc::ZERO, 1_000, crate::WalkScope::Request)
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|e| e.kind == kimmy_core::OpKind::Insert && e.collection == orders.id)
+            .unwrap();
+        older.stamp = kimmy_core::Stamp::new(
+            kimmy_core::Hlc::new(1, 0),
+            kimmy_core::NodeId::from_bytes([7; 16]),
+            older.stamp.epoch,
+        );
+        assert!(!engine.apply_remote(&orders, &older).unwrap(), "premise: it lost");
         let mut out = Vec::new();
         engine.backup_to(&mut out, crate::WalkScope::Request).unwrap();
         let mut rest = &out[8 + 1 + 16 + 8..];

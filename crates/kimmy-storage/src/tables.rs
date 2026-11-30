@@ -211,8 +211,9 @@ pub const OPLOG_VERSIONS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("
 ///
 /// [`OPLOG_VERSIONS`] answers "what can I serve a peer"; this answers "what
 /// have I already seen". They differ for everything a node handles correctly
-/// without writing an oplog entry: replicated DDL (deliberately not logged), a
-/// document that loses last-writer-wins, and entries skipped by design.
+/// without writing an oplog entry: replicated DDL (deliberately not logged) and
+/// entries skipped by design. A document write that loses last-writer-wins is
+/// logged, marked as never applied ([`OPLOG_UNAPPLIED`]).
 ///
 /// Treating the first as though it were the second is what made every cluster
 /// re-request the same entries on every sync round forever, and pinned
@@ -280,6 +281,36 @@ pub const OPLOG_WITNESSED: TableDefinition<&[u8], &[u8]> = TableDefinition::new(
 /// the vectors over them; which is why a backup never carries
 /// [`VECTOR_VERIFIED`] either.
 pub const OPLOG_HELD: TableDefinition<&[u8], ()> = TableDefinition::new("oplog_held");
+
+/// `oplog key -> ()`, for every entry this member's log keeps and **never
+/// applied here**: a replicated document write or loss record that lost to what
+/// stands, that was history (its collection or database dropped, or its source
+/// removed), or that a collection of this merge policy ignores.
+///
+/// **Why it is kept at all.** A member raises its vectors over what a window
+/// carried, applied or not, and from then on no peer sends it again. A member
+/// that did not log such a write still served later writes of the same writer,
+/// so the member that took them was raised over a write nobody would send it.
+/// The log therefore keeps every write its vectors come to cover.
+///
+/// A marked entry changed no document, index or count. It has an arrival
+/// position like any other, and a window served to a peer carries it, for the
+/// peer to judge by what it holds. **No reader that hands entries to a consumer
+/// hands it:** a change stream, the embedding worker and webhook delivery pass
+/// it over, and the pending loss table is not rebuilt from it. A rewind reads
+/// one at or below its target, of a standing `document` collection, as part of
+/// what the cluster held there (a vector row the entry door refuses excepted),
+/// and takes the mark off one it puts back; one above the target undoes nothing,
+/// and is removed.
+///
+/// A key the log already holds keeps what it is: an entry applied here and then
+/// superseded is never marked. A marked entry that is later applied loses the
+/// mark and takes a new arrival position, in the transaction that applies it, so
+/// that every reader by arrival is handed it. The mark goes with its entry:
+/// retention and a rewind remove both. Not [`OPLOG_HELD`], which marks state
+/// above the vector; a marked entry is covered by the vector. A backup carries
+/// this table.
+pub const OPLOG_UNAPPLIED: TableDefinition<&[u8], ()> = TableDefinition::new("oplog_unapplied");
 
 /// `collection id (8) || stamp key (44) -> ()`: one row per retained
 /// `UniqueViolation` oplog entry, so `/violations` reads its own records and not

@@ -7,6 +7,7 @@ use kimmy_core::merge_state::{
     LossAt, LossKey, LossKind, LossValue, MStamp, MergeState, Path, Value, WriterId,
 };
 use kimmy_core::{DocId, Hlc, MergePolicy, OpKind, OplogEntry, Stamp};
+use redb::ReadableDatabase;
 
 use crate::{CollectionMeta, Engine, WalkScope, codec};
 
@@ -148,12 +149,23 @@ fn a_loss_record_for_a_collection_that_is_not_a_field_collection_is_ignored() {
 
     b.apply_batch(std::slice::from_ref(&entry)).unwrap();
 
-    assert!(!holds(&b, &entry), "a document collection has no merge state to hold a record for");
+    // A document collection has no merge state to hold the record, and nothing is made of it. The member covers it, so
+    // its log keeps it, for a peer to judge (ADR-275), and no consumer is handed it.
+    assert!(holds(&b, &entry), "the ignored record is kept in the log");
+    let delivered = b
+        .entries_for_delivery(kimmy_core::Hlc::ZERO, 10_000, crate::WalkScope::Background)
+        .unwrap();
+    assert!(!delivered.entries.iter().any(|e| e.stamp == entry.stamp), "and handed to no consumer");
     assert_eq!(
         b.get(&b.get_collection("shop", "orders").unwrap(), &DocId::Int64(1)).unwrap(),
         None,
         "and the body is not mistaken for a document"
     );
+    let txn = b.db().begin_read().unwrap();
+    let parked = redb::ReadableTable::iter(&txn.open_table(crate::tables::LOSS_PENDING).unwrap())
+        .unwrap()
+        .count();
+    assert_eq!(parked, 0, "and nothing is parked for a later write to fold");
 }
 
 #[test]

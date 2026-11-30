@@ -3186,23 +3186,68 @@ fn row_a_refetch_after_a_rewind_does_not_resurrect_a_deleted_document() {
     );
 }
 
+/// The stamp `orders/1` is held at on member `m`, as the model prints it.
+fn held_one(cluster: &Cluster, m: u8) -> String {
+    let (observed, _) = cluster.observe(m as usize).expect("observe");
+    let coll = observed.collections.get(NAMES[ORDERS as usize]).expect("orders is held");
+    let (stamp, _) = coll.documents.get(&1).expect("orders/1 is held");
+    cluster.stamp(*stamp)
+}
+
+/// The schedule of the two rows below, up to the rewind: C's t150 write of `orders/1` loses on
+/// B to B's own t300 write, and C's t180 write of `orders/2` is appended.
+const JUDGED_BELOW_A_KEPT_ENTRY: &str = "A.create(orders)@100; A.write(orders/1)@110; B<-A entries; C<-A entries; \
+     C.write(orders/1)@150; C.write(orders/2)@180; B.write(orders/1)@300; B<-C entries; \
+     A<-C entries";
+
 /// A rewind that restores a document, where the member also keeps a later entry of the origin
-/// whose write it judged: C's t150 write of `orders/1` loses on B to B's own t300 write, and
-/// C's t180 write of `orders/2` is appended. The rewind puts `orders/1` back to A's t110 entry,
-/// but B's coverage of C cannot come below the t180 entry it keeps (invariant I), so no pull
-/// sends C's t150 write again: the entries and repaired routes end with B holding `1@t110.1A`
-/// against `1@t150.1C` on A and C. The cut digest finds the difference, and the document repair
-/// (a `Converge` pull of the collection, as the transport runs one for a confirmed digest
+/// whose write it judged. B's log keeps C's t150 write, marked as never applied (ADR-275), and
+/// B took no whole pull and ran no retention, so the rewind's fold reads it: at the target the
+/// cluster held `1@t150.1C`, and B puts that back. The members then agree with no document
+/// repair: the residual the row below pins does not arise.
+#[test]
+fn a_restored_document_below_a_kept_entry_of_the_judged_origin_restores_the_kept_write() {
+    let ops = parse(&format!("{JUDGED_BELOW_A_KEPT_ENTRY}; B.rewind@200"));
+    let mut cluster = Cluster::new(base());
+    cluster.run(&ops).expect("the schedule runs");
+    assert_eq!(held_one(&cluster, B), "t150.1C", "CLAIM: B restores C's kept write");
+    let settled = settle(&mut cluster, Route::Repaired);
+    assert!(settled.failures.is_empty(), "CLAIM: nothing is left behind: {:?}", settled.failures);
+    assert_eq!(
+        [held_one(&cluster, A), held_one(&cluster, B), held_one(&cluster, C)],
+        ["t150.1C", "t150.1C", "t150.1C"],
+        "CLAIM: every member holds C's write"
+    );
+}
+
+/// The same, where B's log no longer holds C's t150 write (taken out by hand, as retention
+/// takes an entry, before the rewind; the vectors are left as they were, so B still covers
+/// it). The rewind puts `orders/1` back to A's t110 entry, but B's coverage of C cannot come
+/// below the t180 entry it keeps (invariant I), so no pull sends C's t150 write again: the
+/// entries and repaired routes end with B holding `1@t110.1A` against `1@t150.1C` on A and C
+/// (ADR-243's limit). The cut digest finds the difference, and the document repair (a
+/// `Converge` pull of the collection, as the transport runs one for a confirmed digest
 /// finding, ADR-237) takes C's row: one pull writes it, and a second writes nothing.
 #[test]
 fn a_restored_document_below_a_kept_entry_of_the_judged_origin_is_healed_by_the_document_repair() {
-    let ops = parse(
-        "A.create(orders)@100; A.write(orders/1)@110; B<-A entries; C<-A entries; \
-         C.write(orders/1)@150; C.write(orders/2)@180; B.write(orders/1)@300; B<-C entries; \
-         A<-C entries; B.rewind@200",
-    );
     let mut cluster = Cluster::new(base());
-    cluster.run(&ops).expect("the schedule runs");
+    cluster.run(&parse(JUDGED_BELOW_A_KEPT_ENTRY)).expect("the schedule runs");
+    let judged = {
+        let c = cluster.e(C as usize);
+        let coll = c.get_collection(DB, NAMES[ORDERS as usize]).unwrap();
+        crate::docs::record_stamp(c, &coll, &DocId::Int64(1)).unwrap().expect("C holds its write")
+    };
+    assert_eq!(cluster.stamp(judged), "t150.1C", "premise: C's write");
+    assert!(
+        cluster.e(B as usize).has_oplog_entry(&judged).unwrap(),
+        "premise: B's log keeps C's write"
+    );
+    cluster.e(B as usize).collect_oplog_entry_for_test(&judged);
+    assert!(
+        !cluster.e(B as usize).has_oplog_entry(&judged).unwrap(),
+        "premise: and no longer holds it"
+    );
+    cluster.run(&parse("B.rewind@200")).expect("the rewind runs");
     let settled = settle(&mut cluster, Route::Repaired);
     assert!(
         settled.failures.iter().any(|f| f.category == Category::Docs),
@@ -3210,14 +3255,11 @@ fn a_restored_document_below_a_kept_entry_of_the_judged_origin_is_healed_by_the_
         settled.failures
     );
     let orders = CollectionId::derive(DB, NAMES[ORDERS as usize]);
-    let held = |cluster: &Cluster, m: u8| {
-        let (observed, _) = cluster.observe(m as usize).expect("observe");
-        let coll = observed.collections.get(NAMES[ORDERS as usize]).expect("orders is held");
-        let (stamp, _) = coll.documents.get(&1).expect("orders/1 is held");
-        cluster.stamp(*stamp)
-    };
-    assert_eq!(held(&cluster, B), "t110.1A", "premise: B holds the restored entry");
-    assert_eq!((held(&cluster, A), held(&cluster, C)), ("t150.1C".into(), "t150.1C".into()));
+    assert_eq!(held_one(&cluster, B), "t110.1A", "premise: B holds the restored entry");
+    assert_eq!(
+        (held_one(&cluster, A), held_one(&cluster, C)),
+        ("t150.1C".into(), "t150.1C".into())
+    );
     let budget = crate::ScanBudget::default();
     let (requester, answerer) = (cluster.e(B as usize), cluster.e(C as usize));
     let plan =
@@ -3248,7 +3290,7 @@ fn a_restored_document_below_a_kept_entry_of_the_judged_origin_is_healed_by_the_
         applied
     };
     assert_eq!(pull(&cluster), 1, "the repair writes C's row");
-    assert_eq!(held(&cluster, B), "t150.1C");
+    assert_eq!(held_one(&cluster, B), "t150.1C");
     assert_eq!(pull(&cluster), 0, "a second repair writes nothing: no loop");
 }
 
@@ -3447,25 +3489,71 @@ fn row_a_removal_beside_a_late_restored_entry_keeps_the_members_collected_drop()
     );
 }
 
-/// A removal beside a restored entry below the horizon floors at that entry, not at the horizon
-/// (ADR-246). C's t120 insert of `orders/5` reaches B late, below B's horizon t170; A's t150
-/// insert of the same document reaches B only after B's own t1800 write of it, loses there and
-/// is witnessed only. The rewind puts `orders/5` back to C's t120 entry and removes `orders/9`:
-/// floored at t120, B asks A again for its t150 write and takes it, by pure entries; floored at
-/// the horizon, B would keep claiming it.
+/// The schedule of the two rows below, up to the rewind.
+const BESIDE_A_RESTORED_ENTRY_BELOW_THE_HORIZON: &str = "A.create(orders)@100; B<-A entries; \
+     C<-A entries; C.write(orders/5)@120; A.write(orders/5)@150; B.write(orders/1)@170; \
+     B.write(orders/2)@190; B.retention@1730; B<-C entries; B.write(orders/5)@1800; B<-A entries; \
+     B.write(orders/9)@1801";
+
+/// The stamp document `doc` of `orders` is held at on member `m`, as the model prints it.
+fn held_at(cluster: &Cluster, m: u8, doc: i64) -> String {
+    let (observed, _) = cluster.observe(m as usize).expect("observe");
+    let coll = observed.collections.get(NAMES[ORDERS as usize]).expect("orders is held");
+    let (stamp, _) = coll.documents.get(&doc).expect("the document is held");
+    cluster.stamp(*stamp)
+}
+
+/// A removal beside a restored entry below the horizon. C's t120 insert of `orders/5` reaches B
+/// late, below B's horizon t170; A's t150 insert of the same document reaches B only after B's own
+/// t1800 write of it, loses there and is kept, marked (ADR-275). A's t150 is below the horizon, but
+/// the fold holds C's t120, a live entry, below it, so it reads it: the rewind restores A's t150
+/// itself (1 reverted, 1 removed: `orders/9`), and every route, pure entries included, ends as A and
+/// C hold it. ADR-246's ground, the floor at a restored entry below the horizon, is held by the row
+/// below, where A's t150 is no longer in B's log.
 #[test]
 fn row_a_removal_beside_a_restored_entry_below_the_horizon_floors_at_that_entry() {
-    let ops = parse(
-        "A.create(orders)@100; B<-A entries; C<-A entries; C.write(orders/5)@120; \
-         A.write(orders/5)@150; B.write(orders/1)@170; B.write(orders/2)@190; B.retention@1730; \
-         B<-C entries; B.write(orders/5)@1800; B<-A entries; B.write(orders/9)@1801; \
-         B.rewind@1757",
-    );
+    let ops = parse(&format!("{BESIDE_A_RESTORED_ENTRY_BELOW_THE_HORIZON}; B.rewind@1757"));
     row_strict(
         "a removal beside a restored entry below the horizon",
         &ops,
         &[(ORDERS, Some(&[1, 2, 5]))],
     );
+}
+
+/// The row above, with A's t150 entry taken out of B's log by hand before the rewind, as retention
+/// takes an entry (the vectors are left as they were, so B still covers it): ADR-246's ground. The
+/// rewind puts `orders/5` back to C's t120 entry and removes `orders/9`. The Entries leg holds the
+/// floor: floored at t120, below the horizon, B asks A again for its t150 write and takes it by pure
+/// entries; floored at the horizon, B would go on claiming it and never be sent it. The Pages leg pins
+/// convergence only: the model's Pages route is an unconditional whole-database transfer, which
+/// brings A's write whatever the floor.
+#[test]
+fn row_a_removal_beside_a_restored_entry_below_the_horizon_floors_at_it_when_the_judged_write_is_gone()
+ {
+    for route in [Route::Entries, Route::Pages] {
+        let mut cluster = Cluster::new(base());
+        cluster.run(&parse(BESIDE_A_RESTORED_ENTRY_BELOW_THE_HORIZON)).expect("the schedule runs");
+        let judged = {
+            let a = cluster.e(A as usize);
+            let coll = a.get_collection(DB, NAMES[ORDERS as usize]).unwrap();
+            crate::docs::record_stamp(a, &coll, &DocId::Int64(5))
+                .unwrap()
+                .expect("A holds its write")
+        };
+        assert_eq!(cluster.stamp(judged), "t150.1A", "premise: A's write");
+        assert!(
+            cluster.e(B as usize).has_oplog_entry(&judged).unwrap(),
+            "premise: B's log keeps A's write"
+        );
+        cluster.e(B as usize).collect_oplog_entry_for_test(&judged);
+        cluster.run(&parse("B.rewind@1757")).expect("the rewind runs");
+        assert_eq!(held_at(&cluster, B, 5), "t120.1C", "premise: the rewind restores C's t120");
+        let settled = settle(&mut cluster, route);
+        let failures: Vec<&Failure> =
+            settled.failures.iter().filter(|f| f.category != Category::DocsAfterAgeOut).collect();
+        assert!(failures.is_empty(), "CLAIM ({route:?}): B converges: {failures:?}");
+        assert_eq!(held_at(&cluster, B, 5), "t150.1A", "CLAIM ({route:?}): B takes A's t150 again");
+    }
 }
 
 /// A removal asks again for nothing at or below the oplog horizon (ADR-246). C's t110 insert of

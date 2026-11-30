@@ -4359,20 +4359,31 @@ async fn a_count_divergence_on_a_frozen_peer_is_found_and_the_frozen_member_repo
 /// loops on a cluster with nothing to do. The gate that decides whether a
 /// peer is "behind" compared the peer's *servable* vector against this
 /// node's *witnessed* vector. A peer that processed this node's latest entry
-/// from some origin without appending it — here, the loser of a concurrent
-/// write to one document (ADR-054) — has a servable position on that origin
-/// below this node's witnessed position, for ever: under the old gate it
-/// read as behind indefinitely, and under ADR-145 as behind-and-still, so
-/// the count half deferred against it for `FROZEN_CONTACTS` contacts before
-/// comparing — a steady `deferred` trickle on an idle cluster, and the right
-/// count for the wrong reason. Gated on what the peer has *processed*, a
-/// converged idle cluster defers nothing: `deferred` stays at 0 and
-/// `compared` rises on both members.
+/// from some origin without ever appending it has a servable position on
+/// that origin below this node's witnessed position, for ever: under the old
+/// gate it read as behind indefinitely, and under ADR-145 as
+/// behind-and-still, so the count half deferred against it for
+/// `FROZEN_CONTACTS` contacts before comparing — a steady `deferred` trickle
+/// on an idle cluster, and the right count for the wrong reason. Gated on
+/// what the peer has *processed*, a converged idle cluster defers nothing:
+/// `deferred` stays at 0 and `compared` rises on both members.
+///
+/// **The entry processed and never appended is a `UniqueViolation`.** Two
+/// members write different documents with one key under a unique index;
+/// each, merging the other's write, mints its own violation entry (ADR-029),
+/// advertises its stamp, and never sends it (`entries_for_peer` withholds it
+/// from a pull and a push alike). The other member witnesses that stamp
+/// through the window's coverage and can never serve it, so on **both**
+/// members the servable vector stays below the witnessed one on the other's
+/// origin. This test used the loser of a concurrent write to one document
+/// (ADR-054) for that gap; since ADR-275 a member logs such a loser, marked
+/// as not applied, so it raises the servable vector as well and leaves no
+/// gap. A member's own observation is not one ADR-275 keeps.
 ///
 /// The collection and the index are created on one member and replicated
 /// to the other; a replicated schema change is appended under its
 /// originating stamp, so on its own it leaves no gap between the two
-/// vectors. The discarded write is what does.
+/// vectors. The withheld violations are what do.
 #[tokio::test]
 async fn a_converged_idle_cluster_defers_no_count_probe() {
     use kimmy_cluster::{ReplicationConfig, RoundReport, SeedSource, replicate};
@@ -4381,23 +4392,33 @@ async fn a_converged_idle_cluster_defers_no_count_probe() {
     let b = node().await;
 
     let orders = a.engine.create_collection("shop", "orders").unwrap();
-    a.engine.create_index("shop", "orders", vec![field("email")], false, None).unwrap();
+    a.engine.create_index("shop", "orders", vec![field("email")], true, None).unwrap();
     sync(&a, &b).await;
 
-    // A concurrent write to one document: the older one loses on the other
-    // member, which processes it without appending it (ADR-054).
-    a.engine.insert(&orders, doc! { "_id": 1, "email": "first" }).unwrap();
-    tokio::time::sleep(Duration::from_millis(2)).await;
+    // Two documents sharing one unique key, one written on each member. Each
+    // member's merge of the other's write is a collision it records under its
+    // own origin and never ships (ADR-029).
+    a.engine.insert(&orders, doc! { "_id": 1, "email": "clash" }).unwrap();
     let orders_b = b.engine.get_collection("shop", "orders").unwrap();
-    b.engine.insert(&orders_b, doc! { "_id": 1, "email": "second" }).unwrap();
+    b.engine.insert(&orders_b, doc! { "_id": 2, "email": "clash" }).unwrap();
 
     sync(&a, &b).await;
     sync(&a, &b).await; // converged, and nothing else is ever written
-    assert!(
-        a.engine.version_vector().unwrap() != b.engine.version_vector().unwrap()
-            || b.engine.witnessed_vector().unwrap() != b.engine.version_vector().unwrap(),
-        "the discarded write must leave one member's servable vector below its witnessed one"
-    );
+    for (name, member) in [("a", &a), ("b", &b)] {
+        let orders = member.engine.get_collection("shop", "orders").unwrap();
+        assert_eq!(
+            member.engine.count(&orders, kimmy_storage::WalkScope::Request).unwrap(),
+            2,
+            "{name}: a collision is reported, not refused, so both documents stand"
+        );
+        assert_eq!(member.engine.unique_violations(), 1, "{name}: its own merge recorded one");
+        assert_ne!(
+            member.engine.witnessed_vector().unwrap(),
+            member.engine.version_vector().unwrap(),
+            "{name}: the other member's withheld violation must leave this member's servable \
+             vector below its witnessed one"
+        );
+    }
 
     let start = |from: &Node, to: &Node| {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<RoundReport>();

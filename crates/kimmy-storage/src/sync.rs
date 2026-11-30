@@ -863,6 +863,40 @@ impl Engine {
         self.entries_for_peer_holding(from, limit, None, scope)
     }
 
+    /// The window at or after `from` that a **consumer** of this member's changes
+    /// is handed from, in stamp order: webhook delivery, which keeps its
+    /// position by stamp. [`Self::entries_for_peer`] without the entries this
+    /// member's log keeps and never applied (`tables::OPLOG_UNAPPLIED`). A peer
+    /// is served those, to judge for itself; a consumer is told of what happened
+    /// here, and nothing happened.
+    ///
+    /// One passed over moves the window's end and does not count towards
+    /// `limit`, as any entry the walk skips.
+    pub fn entries_for_delivery(
+        &self,
+        from: Hlc,
+        limit: usize,
+        scope: WalkScope,
+    ) -> Result<OplogWindow> {
+        let txn = self.db().begin_read()?;
+        let unapplied = txn.open_table(crate::tables::OPLOG_UNAPPLIED)?;
+        // The walk's skip answers yes or no; a lookup that fails is the walk's error.
+        let failed = std::cell::RefCell::new(None);
+        let skip = |stamp: &Stamp| match unapplied.get(crate::codec::oplog_key(stamp).as_slice()) {
+            Ok(marked) => marked.is_some(),
+            Err(e) => {
+                failed.borrow_mut().get_or_insert(e);
+                false
+            }
+        };
+        let keep = |entry: &OplogEntry| !entry.kind.is_local_observation();
+        let window = self.read_oplog_linear_in(&txn, from, limit, scope, skip, keep, None)?;
+        match failed.into_inner() {
+            Some(e) => Err(e.into()),
+            None => Ok(window),
+        }
+    }
+
     /// [`Self::entries_for_peer`] for a peer that said what it has processed:
     /// every entry at or below `held` for its own origin is passed over, unread
     /// and uncounted (ADR-171).
@@ -1755,28 +1789,6 @@ impl Engine {
         Ok(found)
     }
 
-    /// Whether `entry`, judged history for a collection this member does not hold, may be a staging write of a stage: the register
-    /// holds the stage's creation, the entry is of that creation's origin and is not a snapshot document. A read of the creation row,
-    /// made once per stage in a batch, so that an entry that is plainly history costs no writer (decision 9, rule S widened).
-    fn may_be_a_staging_write(
-        &self,
-        memo: &mut Memo,
-        entry: &OplogEntry,
-        position: crate::engine::Position,
-    ) -> Result<bool> {
-        if !entry.kind.is_document() {
-            return Ok(false);
-        }
-        let row = match memo.stages.entry(entry.collection) {
-            std::collections::hash_map::Entry::Occupied(known) => known.get().clone(),
-            std::collections::hash_map::Entry::Vacant(vacant) => {
-                let found = self.stage_row_of(entry.collection)?.map(Arc::new);
-                vacant.insert(found).clone()
-            }
-        };
-        Ok(row.is_some_and(|row| row.staging_logical(entry, position).is_some()))
-    }
-
     /// When the collection was dropped, as this batch last saw it.
     pub(crate) fn memo_dropped_at(
         &self,
@@ -2074,7 +2086,6 @@ pub(crate) struct Memo {
     databases: HashMap<String, Option<Stamp>>,
     /// What is known of the collections that are not held here, read once each (unit P's remake).
     pub(crate) gone: HashMap<CollectionId, crate::remake::GonePlan>,
-    stages: HashMap<CollectionId, Option<Arc<crate::register::StageRow>>>,
 }
 
 impl Memo {
@@ -2361,10 +2372,8 @@ enum Judged {
     /// which the carried `Step` distinguishes.
     Decided(Step),
     /// History: superseded by a drop, or gone with its collection (decision 8's answer for an entry that lost to a register event is
-    /// given here, where an entry judged history is kept or not). `staging` is whether the entry may be a staging write of a stage
-    /// this member holds no collection of (decision 9; rule S widened): the stage's creation row names the entry's origin, and the
-    /// entry is not a snapshot document. The transaction decides it.
-    History { staging: bool },
+    /// given where this one ends, [`Engine::history_answer`]).
+    History,
     /// To be applied, into this definition.
     Apply(Arc<CollectionMeta>),
     /// A Q7 loss record above the floor of a gone `field` collection (unit P): appended and parked with this retention, and no collection
@@ -2379,15 +2388,12 @@ impl Engine {
         &self,
         memo: &mut Memo,
         entry: &OplogEntry,
-        position: crate::engine::Position,
         outcome: &mut SyncOutcome,
     ) -> Result<Judged> {
         let collection = self.memo_collection(memo, entry.collection)?;
         if self.is_history(memo, collection.as_deref(), entry.collection, entry.stamp)? {
             outcome.superseded += 1;
-            let staging =
-                collection.is_none() && self.may_be_a_staging_write(memo, entry, position)?;
-            return Ok(Judged::History { staging });
+            return Ok(Judged::History);
         }
 
         let Some(collection) = collection else {
@@ -2407,7 +2413,7 @@ impl Engine {
                     }
                     crate::remake::GoneLoss::History => {
                         outcome.superseded += 1;
-                        return Ok(Judged::History { staging: false });
+                        return Ok(Judged::History);
                     }
                     crate::remake::GoneLoss::Old => {}
                 }
@@ -2426,7 +2432,7 @@ impl Engine {
             let chunk = crate::vector_source::is_a_chunk_entry(entry);
             if chunk && self.answered_by_a_page(entry) {
                 outcome.superseded += 1;
-                return Ok(Judged::History { staging: false });
+                return Ok(Judged::History);
             }
             // Gone here, and a tombstone says so: history, whichever way the
             // stamps fall (ADR-148). [`Self::is_history`] turns away a write
@@ -2438,8 +2444,7 @@ impl Engine {
             // case and must not stop the batch.
             if !chunk && self.memo_dropped_at(memo, entry.collection)?.is_some() {
                 outcome.superseded += 1;
-                let staging = self.may_be_a_staging_write(memo, entry, position)?;
-                return Ok(Judged::History { staging });
+                return Ok(Judged::History);
             }
             // No tombstone of its own, and the database's drop covers the write, for a member that holds the name's row (unit P: both
             // floors): history at once, with no fetch. Without the row a member cannot say the name was never swapped, and stops.
@@ -2449,8 +2454,7 @@ impl Engine {
                     .is_history_by_the_database(entry.stamp.hlc)
             {
                 outcome.superseded += 1;
-                let staging = self.may_be_a_staging_write(memo, entry, position)?;
-                return Ok(Judged::History { staging });
+                return Ok(Judged::History);
             }
             return Ok(Judged::Decided(Step::Unknown(None)));
         };
@@ -2460,7 +2464,7 @@ impl Engine {
             && self.refuses_chunk_of_history(&collection, body)?
         {
             outcome.superseded += 1;
-            return Ok(Judged::History { staging: false });
+            return Ok(Judged::History);
         }
         Ok(Judged::Apply(collection))
     }
@@ -2719,13 +2723,11 @@ impl Engine {
                 return Ok(Step::PurgePending(name));
             }
         }
-        let collection = match self.judge_document(memo, entry, position, outcome)? {
+        let collection = match self.judge_document(memo, entry, outcome)? {
             Judged::Decided(step) => return Ok(step),
-            Judged::History { staging } => {
-                return self.history_answer(run, entry, position, staging);
-            }
+            Judged::History => return self.history_answer(run, memo, entry, position),
             Judged::ParkLoss { retention_ms } => {
-                return self.park_a_loss_record(run, entry, position, retention_ms, outcome);
+                return self.park_a_loss_record(run, memo, entry, position, retention_ms, outcome);
             }
             Judged::Apply(collection) => collection,
         };
@@ -2752,21 +2754,28 @@ impl Engine {
             race_hooks::reach(race_hooks::Race::DocumentRun);
             self.run_txn(run)?;
             *memo = Memo::default();
-            match self.judge_document(memo, entry, position, outcome)? {
+            match self.judge_document(memo, entry, outcome)? {
                 Judged::Decided(step) => {
                     #[cfg(test)]
                     race_hooks::absorbed(race_hooks::Race::DocumentRun);
                     return Ok(step);
                 }
-                Judged::History { staging } => {
+                Judged::History => {
                     #[cfg(test)]
                     race_hooks::absorbed(race_hooks::Race::DocumentRun);
-                    return self.history_answer(run, entry, position, staging);
+                    return self.history_answer(run, memo, entry, position);
                 }
                 Judged::ParkLoss { retention_ms } => {
                     #[cfg(test)]
                     race_hooks::absorbed(race_hooks::Race::DocumentRun);
-                    return self.park_a_loss_record(run, entry, position, retention_ms, outcome);
+                    return self.park_a_loss_record(
+                        run,
+                        memo,
+                        entry,
+                        position,
+                        retention_ms,
+                        outcome,
+                    );
                 }
                 Judged::Apply(current) => {
                     #[cfg(test)]
@@ -2810,15 +2819,24 @@ impl Engine {
         Ok(Step::Taken)
     }
 
-    /// A loss record above the floor of a gone `field` collection, appended and parked in the run's transaction (unit P).
+    /// A loss record above the floor of a gone `field` collection, appended and parked in the run's transaction (unit P). When this
+    /// opens that transaction the batch's memo is forgotten, as wherever a run's transaction opens ([`Memo`]): what is judged after
+    /// this is judged under the writer.
     fn park_a_loss_record<'e>(
         &'e self,
         run: &mut Run<'e>,
+        memo: &mut Memo,
         entry: &OplogEntry,
         position: crate::engine::Position,
         retention_ms: u64,
         outcome: &mut SyncOutcome,
     ) -> Result<Step> {
+        if run.txn.is_none() {
+            #[cfg(test)]
+            race_hooks::reach(race_hooks::Race::ParkRun);
+            self.run_txn(run)?;
+            *memo = Memo::default();
+        }
         let txn = self.run_txn(run)?;
         match self.park_a_loss_record_of_a_gone_collection(txn, entry, position, retention_ms)? {
             // nothing is applied to any document: counted as the loss records a document row takes are (`Written` is a superseded entry)
@@ -2832,30 +2850,37 @@ impl Engine {
         Ok(Step::Taken)
     }
 
-    /// What becomes of a document entry judged history (ADR-272). It is taken: witnessed, and not applied to any document. **Decision 8's
-    /// evaluation of an entry that lost to a register event belongs here**, at the one place a history answer ends, so that no route
-    /// to `Taken` can skip it. And a staging write of a stage this member holds no collection of is also appended in position and
-    /// served onward (decision 9, burial by a later event; rule S widened), so that a member behind this one still learns of a write
-    /// this one witnessed: the test is rule S's own over the stage's creation row ([`Self::staging_write_is_owed`]), and an entry
-    /// already in the oplog under a held mark has the mark released, as a superseded entry in a contiguous window does (ADR-169).
+    /// What becomes of a document entry or a loss record judged history (ADR-272). It is taken: witnessed, and not applied to any
+    /// document. **Decision 8's evaluation of an entry that lost to a register event belongs here**, at the one place a history answer
+    /// ends, so that no route to `Taken` can skip it. **And here the log keeps it, marked as never applied**
+    /// ([`crate::engine::keep_unapplied`]): this member's vectors come to cover it, so a member behind this one must be able to take it
+    /// from here and judge it by what it holds itself. An entry the log already holds under a held mark has the mark released, as a
+    /// superseded entry in a contiguous window does (ADR-169).
+    ///
+    /// **The writer is taken only when there is something to write**, so history the log already holds still takes none. When this
+    /// takes it, the batch's memo is forgotten, as wherever a run's transaction opens ([`Memo`]): what is judged after this is judged
+    /// under the writer. The answer itself needs no second judgement, because what makes an entry history only moves forward.
     fn history_answer<'e>(
         &'e self,
         run: &mut Run<'e>,
+        memo: &mut Memo,
         entry: &OplogEntry,
         position: crate::engine::Position,
-        staging: bool,
     ) -> Result<Step> {
-        if staging {
-            let txn = self.run_txn(run)?;
-            if self.staging_write_is_owed(txn, entry, position, None)? {
-                let released = crate::engine::append_oplog_at(txn, entry, position)?;
-                run.released += u64::from(released);
-                self.witness(&entry.stamp);
-            } else if let crate::engine::Position::InWindow(window) = position
-                && crate::engine::release_held_in_position(txn, &entry.stamp, &window)?
-            {
-                run.released += 1;
+        if run.txn.is_none() {
+            if !crate::engine::keeping_would_write(&self.db().begin_read()?, entry, position)? {
+                return Ok(Step::Taken);
             }
+            #[cfg(test)]
+            race_hooks::reach(race_hooks::Race::HistoryRun);
+            self.run_txn(run)?;
+            *memo = Memo::default();
+        }
+        let txn = self.run_txn(run)?;
+        let kept = crate::engine::keep_unapplied(txn, entry, position)?;
+        run.released += u64::from(kept.released);
+        if kept.appended {
+            self.witness(&entry.stamp);
         }
         Ok(Step::Taken)
     }
@@ -4409,6 +4434,12 @@ pub(crate) mod race_hooks {
         /// A replicated document judged not history, before its run's write
         /// transaction is open.
         DocumentRun,
+        /// A replicated loss record judged to be parked, before its run's
+        /// write transaction is open.
+        ParkRun,
+        /// A replicated entry judged history that there is something to keep
+        /// of, before its run's write transaction is open.
+        HistoryRun,
         /// A replicated schema change found its entry not held here, and has
         /// not yet taken the writer to append it.
         DdlAppend,
@@ -5707,9 +5738,11 @@ mod tests {
     #[test]
     fn a_discarded_entry_still_counts_as_witnessed() {
         // The bug ADR-054 fixes, at its smallest. A losing write is processed
-        // correctly and appends nothing, so the *servable* vector cannot move.
-        // The *witnessed* vector must, or the node re-requests that entry on
-        // every sync round for the rest of its life.
+        // correctly and changes nothing, and the *witnessed* vector must move
+        // over it, or the node re-requests that entry on every sync round for
+        // the rest of its life. The log keeps it, marked as never applied
+        // (ADR-275), so the *servable* vector moves with it: it can be served,
+        // and no consumer is handed it.
         let (a, _da) = engine();
         let (b, _db) = engine();
         let coll_a = a.create_collection("db", "c").unwrap();
@@ -5729,14 +5762,21 @@ mod tests {
         let servable = b.version_vector().unwrap();
         let witnessed = b.witnessed_vector().unwrap();
 
-        // Replicated DDL *is* appended (`apply_ddl` records the originating
-        // entry deliberately), so the servable vector moves for that. What it
-        // cannot cover is the discarded document, which is strictly newer.
+        let discarded = losing
+            .iter()
+            .find(|entry| entry.kind == kimmy_core::OpKind::Insert)
+            .expect("premise: the losing insert");
+        assert_eq!(
+            (servable.get(a_origin), witnessed.get(a_origin)),
+            (discarded.stamp.hlc, discarded.stamp.hlc),
+            "the discarded insert is seen, and can be served"
+        );
+        assert!(b.has_oplog_entry(&discarded.stamp).unwrap(), "because the log keeps it");
+        let delivered =
+            b.entries_for_delivery(Hlc::ZERO, 100, crate::WalkScope::Background).unwrap();
         assert!(
-            witnessed.get(a_origin) > servable.get(a_origin),
-            "the discarded insert is seen but not servable: servable={:?} witnessed={:?}",
-            servable.get(a_origin),
-            witnessed.get(a_origin)
+            !delivered.entries.iter().any(|entry| entry.stamp == discarded.stamp),
+            "and no consumer is handed it"
         );
         assert!(
             witnessed.get(a_origin) > Hlc::ZERO,
@@ -5755,6 +5795,39 @@ mod tests {
             ),
             0,
             "and the gauge must read caught-up, because it is"
+        );
+    }
+
+    #[test]
+    fn a_withheld_violation_still_counts_as_witnessed() {
+        // ADR-054's ground, which the test above no longer stands on: since
+        // ADR-275 the loser is logged, so the servable vector moves with it.
+        // An entry taken and never appended still exists: the peer's own
+        // `UniqueViolation`, which it advertises and never ships (ADR-029).
+        // The window's coverage takes its stamp, so the witnessed vector moves
+        // over it, the servable one cannot, and it is not asked for again.
+        let (a, _da) = engine();
+        let (b, _db) = engine();
+        peer_with_a_violation_in_its_first_window(&a, 0);
+        let minted = a.version_vector().unwrap().get(a.origin());
+        let shipped = a
+            .entries_for_peer(Hlc::ZERO, usize::MAX, crate::WalkScope::Background)
+            .unwrap()
+            .entries;
+        assert!(
+            shipped.iter().all(|e| e.stamp.hlc < minted),
+            "premise: A's newest stamp is its violation, which it never ships"
+        );
+
+        round(&b, &a, BATCH);
+
+        let witnessed = b.witnessed_vector().unwrap();
+        assert_eq!(witnessed.get(a.origin()), minted, "B has seen the violation's stamp");
+        assert!(b.version_vector().unwrap().get(a.origin()) < minted, "and cannot serve it");
+        assert_eq!(
+            witnessed.behind(&a.version_vector().unwrap()),
+            None,
+            "so B does not ask A for it again"
         );
     }
 

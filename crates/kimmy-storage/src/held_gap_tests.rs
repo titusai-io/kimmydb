@@ -1,7 +1,7 @@
 //! What the InWindow release does when the window omits an EARLIER entry of the origin that this member still
-//! holds as state (ADR-148, ADR-160, ADR-169, ADR-172). The release is safe because a sender omits an entry from
-//! a window only when it witnessed that entry as superseded; these tests pin what the receiver then does with
-//! its held mark.
+//! holds as state (ADR-148, ADR-160, ADR-169, ADR-172). A sender serves every write it covers and still holds, a
+//! superseded one among them (ADR-275); these tests pin what the receiver does with its held mark where the sender
+//! covers an entry and does not hold it, as one retention has taken. The tests take it out of the sender's log by hand.
 
 use bson::doc;
 use kimmy_core::Hlc;
@@ -18,8 +18,8 @@ fn later() {
 }
 
 /// The honest shape: `a` inserts d1 (the earlier entry), replaces d1, then inserts d2. The sender `b` took the
-/// replace first, so the insert of d1 arrived superseded and was witnessed away; its window carries the replace
-/// and the insert of d2, not the earlier insert. The receiver `c` holds the earlier insert and the insert of d2
+/// replace first, so the insert of d1 arrived superseded, and its log has since lost that entry; its window carries
+/// the replace and the insert of d2, not the earlier insert. The receiver `c` holds the earlier insert and the insert of d2
 /// as state (snapshot-style, under `Hold`).
 #[test]
 fn a_window_that_omits_a_superseded_earlier_entry_leaves_its_held_mark_and_the_documents_converge()
@@ -54,9 +54,11 @@ fn a_window_that_omits_a_superseded_earlier_entry_leaves_its_held_mark_and_the_d
     b.apply_batch(std::slice::from_ref(&replace)).unwrap();
     b.apply_batch(std::slice::from_ref(&earlier)).unwrap();
     b.apply_batch(std::slice::from_ref(&last)).unwrap();
+    // The sender covers the superseded write and no longer holds it: taken out by hand, as retention takes an entry.
+    b.collect_oplog_entry_for_test(&earlier.stamp);
     assert!(
         b.oplog_entry(&earlier.stamp).unwrap().is_none(),
-        "premise: the sender witnessed it away"
+        "premise: the sender covers it and does not hold it"
     );
     assert!(b.oplog_entry(&replace.stamp).unwrap().is_some());
 
@@ -212,9 +214,11 @@ fn a_delete_that_superseded_the_held_entry_drops_its_mark_too() {
     b.apply_batch(std::slice::from_ref(&delete)).unwrap();
     b.apply_batch(std::slice::from_ref(&earlier)).unwrap();
     b.apply_batch(std::slice::from_ref(&last)).unwrap();
+    // The sender covers the superseded write and no longer holds it: taken out by hand, as retention takes an entry.
+    b.collect_oplog_entry_for_test(&earlier.stamp);
     assert!(
         b.oplog_entry(&earlier.stamp).unwrap().is_none(),
-        "premise: the sender witnessed it away"
+        "premise: the sender covers it and does not hold it"
     );
 
     c.apply_held_for_test(&coll_c, &earlier).unwrap();

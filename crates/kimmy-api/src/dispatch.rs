@@ -1095,7 +1095,8 @@ pub async fn dispatch_once_owned(
                 continue;
             }
 
-            let window = match state.engine.entries_for_peer(
+            // What this node applied, and nothing its log keeps only for a peer.
+            let window = match state.engine.entries_for_delivery(
                 from,
                 BATCH * 4,
                 kimmy_storage::WalkScope::Background,
@@ -1679,6 +1680,111 @@ pub(crate) mod tests {
         }
         assert!(landed.load(std::sync::atomic::Ordering::SeqCst), "the seam ran");
         assert_eq!(delivered, 1, "the entry that landed after the scan is delivered, once");
+    }
+
+    /// **A write the log keeps and this member never applied is delivered to
+    /// nobody, and does not hold the position back.** It comes last in the
+    /// window here, so a pass that left it out of what it sends and still
+    /// counted it among what it has to send would stop short of it.
+    ///
+    /// Hand-built, for the lost write to come last: the row of the newer write
+    /// it lost to is taken out of the log, as retention takes an entry.
+    #[tokio::test]
+    async fn a_write_never_applied_is_not_delivered_and_the_position_passes_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::tests::a_state(&dir);
+        let watched = state.engine.create_collection("shop", "orders").unwrap();
+
+        // A receiver that accepts every delivery.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let Ok(n) = stream.read(&mut buf).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&raw).into_owned();
+                        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                            let len: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse().ok())
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= len {
+                                break;
+                            }
+                        }
+                    }
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+        subscribe(
+            &state,
+            "wh_a",
+            bson::doc! {
+                "url": format!("http://{addr}/hook"), "secret": "s", "database": "shop",
+                "collection": "orders", "operations": ["insert"],
+            },
+        );
+
+        let (q, x) = (node(0x11), node(0x22));
+        let base = kimmy_storage::physical_now_ms() - 600_000;
+        let entry = |origin: NodeId, ms: u64, n: i64| kimmy_core::OplogEntry {
+            stamp: Stamp::new(Hlc::new(base + ms, 0), origin, Epoch::ZERO),
+            kind: OpKind::Insert,
+            collection: watched.id,
+            doc_id: Some(DocId::Int64(n)),
+            body: Some(bson::serialize_to_vec(&bson::doc! { "_id": n }).unwrap()),
+            meta: None,
+        };
+        let (wanted_one, newer, lost) = (entry(q, 100, 2), entry(q, 300, 1), entry(x, 200, 1));
+        assert!(state.engine.apply_remote(&watched, &wanted_one).unwrap(), "premise: applied");
+        assert!(state.engine.apply_remote(&watched, &newer).unwrap(), "premise: applied");
+        assert!(!state.engine.apply_remote(&watched, &lost).unwrap(), "premise: it lost");
+        state.engine.collect_oplog_entry_for_test(&newer.stamp);
+
+        let policy = EgressPolicy::new(crate::egress::WEBHOOKS, vec!["127.0.0.1".into()]);
+        let client = client(&policy).unwrap();
+        let (me, live) = (NodeId::generate(), BTreeSet::new());
+        let mut backoff = Backoff::default();
+
+        let outcome =
+            dispatch_once(&state, &client, &policy, me, &live, &mut backoff, Limits::default())
+                .await;
+
+        assert_eq!(outcome.delivered, 1, "CLAIM: the applied write alone is delivered");
+        let progress = state.engine.get_collection(WEBHOOKS_DB, PROGRESS_COLLECTION).unwrap();
+        let record = state
+            .engine
+            .get(&progress, &DocId::String(format!("wh_a:{}", state.engine.node_id())))
+            .unwrap()
+            .expect("premise: the pass recorded its position");
+        let x_origin = kimmy_core::Origin::new(x, Epoch::ZERO).to_string();
+        let reached = match record.get_document("delivered").unwrap().get(&x_origin) {
+            Some(bson::Bson::Binary(binary)) => {
+                Some(Hlc::from_bytes(binary.bytes.as_slice().try_into().unwrap()))
+            }
+            _ => None,
+        };
+        assert!(
+            reached.is_some_and(|reached| reached >= lost.stamp.hlc),
+            "CLAIM: the position reaches past the write that was not delivered: {record}"
+        );
     }
 
     /// An origin is raised to the lower of its position and the window's end, and an

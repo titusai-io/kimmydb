@@ -254,6 +254,12 @@ So a `Lagged` receiver is just a wake-up that arrived late — the data is on di
 either way. Tested by writing 2,500 events with nobody reading, then draining
 and asserting all 2,500 arrive in order.
 
+**A stream is handed what happened on this member.** The log also keeps writes
+this member took and never applied (a write that lost, or one of a collection
+since dropped), so that a peer can be served them
+([Oplog](oplog.md), [ADR-275](decisions.md#adr-275--a-members-log-keeps-every-write-its-vectors-come-to-cover-marked-where-it-was-not-applied)).
+No stream is handed one, however it starts, and no webhook is sent one.
+
 Recovery is bounded by a **resume floor** — the position the stream started at —
 so a stream that deliberately skipped history cannot resurrect it by lagging.
 

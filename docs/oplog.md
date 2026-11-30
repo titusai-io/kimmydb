@@ -528,8 +528,33 @@ this section exists to stop.
 
 Witnessed is always at or above servable, because an append raises both. They
 differ for what a node handles without writing an entry: a replicated schema
-change (not logged), a document that loses last-writer-wins, an entry skipped by
-design.
+change (not logged), an entry skipped by design.
+
+**The log keeps every write the vectors come to cover.** A document write or
+loss record that a window or a push brings and this member does not apply is
+logged all the same, and marked **not applied** (`oplog_unapplied`): one that
+lost last-writer-wins, one of a life a drop ended or of a collection that is gone,
+a vector chunk made from removed text, a loss record the collection's merge
+policy ignores. It changes no document, index or count. It has an arrival
+position and raises the vectors as any entry does, and **a peer is served it**,
+to judge by what the peer holds. Without it a member that pulled a later write of
+the same writer from here was raised over a write nobody would send it
+([ADR-275](decisions.md#adr-275--a-members-log-keeps-every-write-its-vectors-come-to-cover-marked-where-it-was-not-applied)).
+**No consumer is handed it:** a change stream, the embedding worker and webhook
+delivery pass it over, and the pending loss records are not rebuilt from it. **A
+rewind reads it** where it is at or below the target and its `document`
+collection stands: it is part of what the cluster held then, and the write it
+lost to here may be one the rewind takes back, while this member goes on covering
+it. At or below every origin's state-held stamp or the oplog horizon, where the
+write that superseded it may be in no log here, it reads it only over a live
+anchor, the latest entry it holds of the document at or before it (a delete is
+none); otherwise it passes it over and the document's answer is the log's
+alone. A vector chunk made from removed text is not put back this way. A marked
+entry above the target is removed, and counted in nothing. An entry applied here
+and superseded later is not
+marked. A marked entry that is applied later loses the mark and takes a new
+arrival position, so that every reader by arrival is handed it. A snapshot
+page's rows and refusals are state, and are not kept this way.
 
 **Granted coverage is why servable is not the oplog.** A snapshot grants
 servable a position whose entries the oplog does not hold, so the vector can

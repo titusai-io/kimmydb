@@ -848,6 +848,11 @@ impl Engine {
     ///
     /// It reads no position at or past `until`, which is past `from`. A read that stops there has not reached the
     /// tail, and answers the position before it as the last it passed.
+    ///
+    /// This is the one read by arrival that hands entries to a consumer, so it passes over an entry the log keeps and
+    /// this member never applied (`tables::OPLOG_UNAPPLIED`): the last position moves past it, and it does not count
+    /// towards `limit`, so a run of them longer than a batch neither ends the read short of the tail with nothing to
+    /// hand nor reads as the tail.
     fn read_arrival_batch_until(
         &self,
         from: u64,
@@ -862,6 +867,8 @@ impl Engine {
             let arrival =
                 open_walk_table(&txn, tables::OPLOG_ARRIVAL, self.walk(WalkScope::Background))?;
             let oplog = open_walk_table(&txn, tables::OPLOG, self.walk(WalkScope::Background))?;
+            let unapplied =
+                open_walk_table(&txn, tables::OPLOG_UNAPPLIED, self.walk(WalkScope::Background))?;
             for row in arrival.range(from..)? {
                 let (seq, key) = row?;
                 if let Some(until) = until
@@ -872,6 +879,9 @@ impl Engine {
                     break;
                 }
                 last = Some(seq.value());
+                if unapplied.get(key.value())?.is_some() {
+                    continue;
+                }
                 let Some(raw) = oplog.get(key.value())? else {
                     warn!("arrival index points at a missing oplog entry");
                     continue;

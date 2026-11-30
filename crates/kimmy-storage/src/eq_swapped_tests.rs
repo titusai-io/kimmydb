@@ -43,6 +43,13 @@ fn register_of(e: &Engine) -> (Vec<Stamp>, Vec<Stamp>) {
     (stamps(in_effect.events()), stamps(parked.events()))
 }
 
+/// Whether `e`'s log holds the entry stamped `stamp` marked as never applied there (ADR-275). Read from the table.
+fn marked(e: &Engine, stamp: &Stamp) -> bool {
+    let txn = e.db().begin_read().unwrap();
+    let table = txn.open_table(crate::tables::OPLOG_UNAPPLIED).unwrap();
+    table.get(crate::codec::oplog_key(stamp).as_slice()).unwrap().is_some()
+}
+
 /// The one entry of `appended` of the kind `kind`.
 fn the_one(appended: Vec<OplogEntry>, kind: OpKind) -> OplogEntry {
     let mut of_the_kind: Vec<OplogEntry> =
@@ -635,36 +642,60 @@ fn rows_missing(name: &str, want: &Expected, views: &[View]) -> Vec<String> {
 }
 
 impl World {
-    /// The end of a world with a write into the bound-out identity that its author made without having heard of the binding.
+    /// The end of a world with a write into the bound-out identity that its author made without having heard of the binding,
+    /// and `early`, a member that joined from the stage's creator BEFORE the creator took that write.
     ///
-    /// **A PIN of today's behaviour: the member that joins from the stage's creator stops at that write for good.** The creator
-    /// had bound the name when it took the write, so it holds it as history, witnessed and not appended; its snapshot grants
-    /// what it can serve, which does not name the write; a whole page leaves out the tombstones of the ids the register owns,
-    /// so the joiner holds neither the identity nor a tombstone of it; the history test asks tombstones and not the register;
-    /// and the collection's own pull carries the identity's tombstone, which the joiner declines because the register owns the
-    /// id. The members, and the member that joins from A, agree in every column.
+    /// **(i) The member that joins from the creator after it took the write is not stopped.** The creator holds the write as
+    /// history and its log keeps it, marked (ADR-275), so what it can serve names the write and its snapshot's grant covers
+    /// it: that joiner never pulls it, and it agrees with the members in every column, level included. The member that joins
+    /// from A does too.
     ///
-    /// **It goes with the change that gives every member the identity's burial mark from the facts, held or not, and has the
-    /// history test read it.** A collection's own pull that says the name is swapped, with that answer read where an entry
+    /// **(ii) A PIN of today's behaviour: `early` stops at the write for good.** Its sender's grant did not reach the write;
+    /// a whole page leaves out the tombstones of the ids the register owns, so it holds neither the identity nor a tombstone
+    /// of it; the history test asks tombstones and not the register; and the collection's own pull carries the identity's
+    /// tombstone, which it declines because the register owns the id. Every member that took the write keeps it, so it is
+    /// behind every one of them.
+    ///
+    /// **The pin goes with the change that gives every member the identity's burial mark from the facts, held or not, and has
+    /// the history test read it.** A collection's own pull that says the name is swapped, with that answer read where an entry
     /// finds no collection, would end it as well, and is not what this pin waits for.
     ///
-    /// `late` is the write, and `behind` the members the joiner stays behind: exactly those that appended it. The checks
-    /// quiescence makes of what is left over are made here, since the joiner's catch-up fails before them.
-    fn end_with_the_creators_joiner_stopped(&mut self, late: &OplogEntry, behind: &[usize]) {
+    /// `late` is the write, and `behind` the members `early` stays behind: exactly those that hold it. The checks quiescence
+    /// makes of what is left over are made here for `early`, since its catch-up fails before them.
+    fn end_with_the_creators_joiner_stopped(
+        &mut self,
+        early: &Joiner,
+        late: &OplogEntry,
+        behind: &[usize],
+    ) {
         assert!(self.cluster.quiesce(Route::Entries).unwrap(), "premise: the members quiesce");
         self.assert_level();
+        let creator = self.cluster.e(CREATOR);
+        assert!(
+            creator.has_oplog_entry(&late.stamp).unwrap() && marked(creator, &late.stamp),
+            "premise: the creator has taken the write and keeps it, marked"
+        );
+        for m in 0..3 {
+            assert_eq!(
+                self.cluster.e(m).has_oplog_entry(&late.stamp).unwrap(),
+                behind.contains(&m),
+                "premise: {} holds the write exactly where `behind` says",
+                member_letter(m)
+            );
+        }
         let from_a = self.joined(HOLDER);
         self.agrees(&from_a, "joined from A");
         let from_b = self.joined(CREATOR);
+        self.agrees(&from_b, "CLAIM (i): joined from B after it took the write");
         let stopped = UnknownCollection {
             id: CollectionId::derive(DB, "orders"),
             name: None,
             stamp: late.stamp,
         };
         assert_eq!(
-            from_b.catch_up(&self.cluster, Route::Entries),
+            early.catch_up(&self.cluster, Route::Entries),
             Err(format!("stuck at an entry of an unknown collection: {stopped:?}")),
-            "PIN: the joiner from the creator stops at the late write"
+            "PIN (ii): the joiner from the creator, joined before it took the write, stops at it"
         );
         // of every column, and of every physical's two rows, that join reads as the others do, but for how far it stands
         for name in NAMES {
@@ -672,17 +703,20 @@ impl World {
             let mut views: Vec<View> = (0..3)
                 .map(|m| view(Reader::Member(&self.cluster, m), name, &want).unwrap())
                 .collect();
-            views.push(view(Reader::Joiner(&self.cluster, &from_b), name, &want).unwrap());
+            views.push(view(Reader::Joiner(&self.cluster, early), name, &want).unwrap());
             let found: Vec<(char, Column)> = compare(&want, &views)
                 .iter()
                 .map(|d| (member_letter(d.member), d.column))
                 .collect();
             assert_eq!(found, vec![('J', Column::Level)], "{name}");
             let behind_of: Vec<usize> = views[3].level.behind.iter().map(|(m, _)| *m).collect();
-            assert_eq!(behind_of, behind, "{name}: the joiner is behind those that hold the write");
+            assert_eq!(
+                behind_of, behind,
+                "PIN (ii), {name}: it is behind those that hold the write"
+            );
             assert_eq!(rows_missing(name, &want, &views), Vec::<String>::new());
         }
-        let members = [self.cluster.e(0), self.cluster.e(1), self.cluster.e(2), &from_b.engine];
+        let members = [self.cluster.e(0), self.cluster.e(1), self.cluster.e(2), &early.engine];
         assert_eq!(self.ledger.unknown_to_it(&members).unwrap(), Vec::<String>::new());
         let expected: Vec<(&str, Expected)> =
             NAMES.into_iter().map(|name| (name, self.ledger.expected(name))).collect();
@@ -1185,12 +1219,15 @@ fn a_member_takes_a_re_creation_before_the_drop_its_author_had_taken() {
 }
 
 /// B makes a stage and binds it. A, having heard of neither, writes into `orders`, stamped between the two or above the
-/// binding, and then takes both. C takes the three from A in the three orders that keep B's own. Six runs, each ending in the
-/// pin of [`World::end_with_the_creators_joiner_stopped`]: where C takes the write last it judges it late and appends
-/// nothing, and the joiner is behind A alone.
+/// binding, and then takes both. C takes the three from A in the three orders that keep B's own. A member then joins from B,
+/// before B has taken the write. Six runs, each ending in [`World::end_with_the_creators_joiner_stopped`]: the member that
+/// joins from B once B has taken the write agrees in every column (i), and the one that joined before stops at the write, the
+/// pin (ii). Where C takes the write last it judges it history and keeps it, marked (ADR-275), so every member holds the
+/// write and the early joiner is behind all three.
 ///
-/// **Its control, for a STAGE's id,** stops nobody: A writes into the stage B's drop has not yet reached, B takes the write as
-/// history, and the member that joins from B, which has to judge the write itself, takes it. A join's last page lists the
+/// **Its control, for a STAGE's id,** stops nobody: A writes into the stage B's drop has not yet reached, and B takes the write
+/// as history and keeps it, marked (ADR-275), so B's grant covers it and the member that joins from B inherits B's judgement
+/// of it instead of judging it itself, and agrees. A join's last page lists the
 /// stages its sender does not hold alive, and the joiner records its own tombstone of each that its own tests bury. Nothing
 /// of the kind lists an ended recreation, and none is built here.
 #[test]
@@ -1230,25 +1267,30 @@ fn a_stage_and_binding_with_no_drop_agree_in_every_order_and_by_a_join() {
             origins.insert(write_at, a);
             let mut taken = Vec::new();
             for origin in origins {
-                // taken after the binding, the write is late: witnessed, and not appended
-                let late: Vec<Stamp> =
-                    if origin == a && write_at == 2 { vec![write.stamp] } else { Vec::new() };
-                taken.extend(world.free(THIRD, HOLDER, origin, 1, &late));
+                // taken after the binding, the write is history, and the log keeps it, marked: none is missing
+                taken.extend(world.free(THIRD, HOLDER, origin, 1, &[]));
             }
             let mut wanted = vec![stage.stamp, bind.stamp];
             wanted.insert(write_at, write.stamp);
             assert_eq!(taken, wanted, "premise: one entry a step, in the run's order");
+            assert_eq!(
+                marked(world.cluster.e(THIRD), &write.stamp),
+                write_at == 2,
+                "premise: C keeps the write marked exactly where it took it after the binding"
+            );
             receipts.insert((write_above, write_at));
             assert!(
-                !world.cluster.e(CREATOR).has_oplog_entry(&write.stamp).unwrap(),
-                "premise: before the end B has not appended the write"
+                world.position(CREATOR, a) < write.stamp.hlc
+                    && !world.cluster.e(CREATOR).has_oplog_entry(&write.stamp).unwrap(),
+                "premise: before the end B has not taken the write"
             );
-            let appended: &[usize] = if write_at == 2 { &[0] } else { &[0, 2] };
-            world.end_with_the_creators_joiner_stopped(&write, appended);
+            // joined from B now, before B takes the write; not counted: the row's arrivals are those of its end
+            let early = Joiner::join(world.cluster.base, world.cluster.e(CREATOR)).unwrap();
+            world.end_with_the_creators_joiner_stopped(&early, &write, &[0, 1, 2]);
             assert!(
                 world.position(CREATOR, a) >= write.stamp.hlc
-                    && !world.cluster.e(CREATOR).has_oplog_entry(&write.stamp).unwrap(),
-                "premise: and quiet, it has taken it and holds it as history"
+                    && marked(world.cluster.e(CREATOR), &write.stamp),
+                "premise: and quiet, it has taken it, and keeps it as history, marked"
             );
             world.assert_tally(LATE_WRITE_EVERY_RUN);
         }
@@ -1278,15 +1320,15 @@ fn a_stage_and_binding_with_no_drop_agree_in_every_order_and_by_a_join() {
     assert!(world.cluster.quiesce(Route::Entries).unwrap(), "premise: the members quiesce");
     assert!(
         world.position(CREATOR, late.origin()) >= late.hlc
-            && !world.cluster.e(CREATOR).has_oplog_entry(&late).unwrap(),
-        "premise: B has taken the write and holds it as history"
+            && world.cluster.e(CREATOR).has_oplog_entry(&late).unwrap()
+            && marked(world.cluster.e(CREATOR), &late),
+        "premise: B has taken the write and keeps it as history, marked"
     );
-    // a joiner of its own, not counted: the premise that the one from B has to judge the write itself
+    // a joiner of its own, not counted: B's grant covers the write it keeps, so the joiner inherits B's judgement of it
     let judge = Joiner::join(world.cluster.base, world.cluster.e(CREATOR)).unwrap();
     let position = |joiner: &Joiner| joiner.engine.witnessed_vector().unwrap().get(late.origin());
-    assert!(position(&judge) < late.hlc, "premise: B's grant does not reach the write");
+    assert!(position(&judge) >= late.hlc, "premise: B's grant reaches the write it keeps");
     world.agrees(&judge, "the control's joiner from B");
-    assert!(position(&judge) >= late.hlc, "premise: and the joiner took it by an entry");
     world.end();
     world.assert_tally(LATE_WRITE_INTO_A_STAGE);
 }

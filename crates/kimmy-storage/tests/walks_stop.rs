@@ -474,6 +474,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "test code counting the parked rows of a store of a few rows it wrote itself",
     ),
     (
+        "loss_entry_tests::a_loss_record_for_a_collection_that_is_not_a_field_collection_is_ignored",
+        "test code counting the parked rows of a store of a few rows it wrote itself",
+    ),
+    (
         "purge::Engine::owed_purges",
         "the dropped registry, and one row per drop: whether rows are left",
     ),
@@ -558,6 +562,8 @@ const DELEGATES: &[(&str, &str)] = &[
     ("sync::Engine::entries_for_peer_within", "Engine::entries_for_peer_counting"),
     ("sync::Engine::entries_for_peer_refit", "Engine::entries_for_peer_counting"),
     ("sync::Engine::entries_for_peer_counting", "Engine::read_oplog_linear_in"),
+    // The window webhook delivery is handed from.
+    ("sync::Engine::entries_for_delivery", "Engine::read_oplog_linear_in"),
     // The oplog read from a position, in each of its forms.
     ("watch::Engine::read_oplog_from", "Engine::read_oplog_from_where"),
     ("watch::Engine::read_oplog_from_where", "Engine::read_oplog_from_skipping"),

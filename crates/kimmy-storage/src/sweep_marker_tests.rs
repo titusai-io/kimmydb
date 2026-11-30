@@ -1885,6 +1885,8 @@ fn a_vectors_source_is_judged_only_where_the_list_says() {
         // The local write of a chunk set, and the test it asks.
         ("docs.rs", "Ok(crate::vector_source::source_is_history(oldest, bound))"),
         ("vectors.rs", "if self.chunks_made_from_history(shadow, oldest)? {"),
+        // A rewind's fold, over a vector row never applied here: one made from removed text is not put back.
+        ("rewind.rs", "&& crate::vector_source::chunk_source_is_history("),
         // A replicated entry into a standing vector collection.
         ("sync.rs", "&& self.refuses_chunk_of_history(&collection, body)?"),
         // A page's row, and a converge page's.
@@ -3407,4 +3409,55 @@ fn a_vector_row_refused_as_made_from_removed_text_is_kept_in_the_log() {
         "premise: the refusing member's vector covers the row"
     );
     assert!(heard.has_oplog_entry(&sent.stamp).unwrap(), "CLAIM: the refused row is in its log");
+}
+
+/// A refused vector row is kept marked, so no consumer is handed it; and a rewind, whose fold reads other marked entries,
+/// does not put this one back. It is made from removed text.
+#[test]
+fn a_refused_vector_row_is_marked_and_a_rewind_does_not_put_it_back() {
+    let old = documents_of_their_id_alone_of_a_dropped_life(&[1]);
+    let (heard, _heard_dir) = a_new_life_holding_them(&old);
+    let (behind, _behind_dir) = a_new_life_holding_them(&old);
+    heard.apply_batch(std::slice::from_ref(&old.the_drop)).unwrap();
+    assert_eq!(a_clients_vector(&behind, 1).0, 1, "premise: stored where the drop was not heard");
+    let vectors = CollectionId::derive("shop", &shadow_name("orders"));
+    let sent = everything(&behind)
+        .into_iter()
+        .rfind(|e| e.stamp.node == behind.node_id() && e.collection == vectors)
+        .expect("premise: the vector's entry");
+    heard.apply_batch(std::slice::from_ref(&sent)).unwrap();
+    assert_eq!(vectors_held_of(&heard, 1), 0, "premise: refused where the drop was heard");
+
+    let delivered = heard.entries_for_delivery(Hlc::ZERO, 10_000, WalkScope::Background).unwrap();
+    assert!(
+        !delivered.entries.iter().any(|e| e.stamp == sent.stamp),
+        "CLAIM: no consumer is handed the refused row"
+    );
+
+    // A document 1 of the standing life, and then a vector of it, which the rewind takes back.
+    later();
+    let parent = heard.get_collection("shop", "orders").unwrap();
+    heard.insert(&parent, doc! { "_id": 1_i64, "tag": "new" }).unwrap();
+    let target = everything(&heard)
+        .into_iter()
+        .rfind(|e| e.stamp.node == heard.node_id() && e.collection == parent.id)
+        .expect("premise: the insert")
+        .stamp
+        .hlc;
+    assert!(sent.stamp.hlc < target, "premise: the refused row is below the target");
+    later();
+    assert_eq!(a_clients_vector(&heard, 1).0, 1, "premise: a vector of the standing document");
+    let written = everything(&heard)
+        .into_iter()
+        .rfind(|e| e.stamp.node == heard.node_id() && e.collection == vectors)
+        .expect("premise: its entry");
+    assert_eq!(written.kind, OpKind::Insert, "premise: the chunk was not there before");
+
+    heard.rewind_to(target).unwrap();
+
+    assert_eq!(
+        vectors_held_of(&heard, 1),
+        0,
+        "CLAIM: the rewind does not put the refused row back"
+    );
 }

@@ -9657,9 +9657,11 @@ mod tests {
     }
 
     #[test]
-    fn a_delete_older_than_the_tombstone_is_superseded_and_not_appended() {
-        // Only the same write arriving again is owed an entry. An older delete from
-        // another origin meets a newer tombstone and is history, as for any entry.
+    fn a_delete_older_than_the_tombstone_is_superseded_and_kept() {
+        // An older delete from another origin meets a newer tombstone and loses, as any
+        // entry would. The tombstone stands; the log keeps the loser, marked, and no
+        // consumer is handed it (ADR-275). At the tombstone's OWN stamp only the delete
+        // itself is appended: the tests above.
         let (_a, _da, b, _db, cb, entries) = a_member_holding_a_bare_tombstone();
         let tombstone = entries.iter().find(|e| e.kind == OpKind::Delete).unwrap().stamp;
         let older =
@@ -9667,7 +9669,15 @@ mod tests {
 
         b.apply_batch(&[forged_at(older, OpKind::Delete, &cb, None)]).unwrap();
 
-        assert_eq!(entries_at(&b, older), 0);
+        assert_eq!(entries_at(&b, older), 1);
+        assert_eq!(
+            crate::docs::record_stamp(&b, &cb, &DocId::Int64(2)).unwrap(),
+            Some(tombstone),
+            "the tombstone stands"
+        );
+        let delivered =
+            b.entries_for_delivery(Hlc::ZERO, 10_000, crate::WalkScope::Background).unwrap();
+        assert!(!delivered.entries.iter().any(|e| e.stamp == older), "handed to no consumer");
     }
 
     #[test]
@@ -9723,8 +9733,9 @@ mod tests {
         b.apply_batch(&entries).unwrap();
         assert_eq!(
             crate::engine::owed_reads::count(),
-            before + 1,
-            "a re-delivery reads once: the one equal-stamp delete, and no insert does"
+            before + 2,
+            "a re-delivery reads twice: the equal-stamp delete, and the one insert older than the tombstone, which \
+             asks whether the log holds it before it is kept as lost. The insert at its record's own stamp does not"
         );
     }
 

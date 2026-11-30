@@ -921,9 +921,10 @@ fn the_write_is_already_beaten(w: &World) {
     window(&w.m, std::slice::from_ref(&newer));
 }
 
-/// An entry that appends nothing would still raise the witnessed vector, which covers the event as well as an appended one does.
+/// A write that loses raises the witnessed vector as an applied one does, and is kept in the log: either would cover the
+/// event. Behind a parked event it is left, neither witnessed nor kept.
 #[test]
-fn a_write_that_would_append_nothing_does_not_raise_witnessed_past_a_parked_event() {
+fn a_beaten_write_does_not_raise_witnessed_past_a_parked_event() {
     let control = world(Parks::Binding);
     the_write_is_already_beaten(&control);
     assert!(
@@ -932,8 +933,8 @@ fn a_write_that_would_append_nothing_does_not_raise_witnessed_past_a_parked_even
     );
     control.m.apply_batch(std::slice::from_ref(&control.write)).unwrap();
     assert!(
-        !control.m.has_oplog_entry(&control.write.stamp).unwrap(),
-        "premise: with nothing parked it appends nothing"
+        control.m.has_oplog_entry(&control.write.stamp).unwrap(),
+        "premise: with nothing parked it is kept in the log"
     );
     assert_eq!(
         vectors(&control.m, &control.write).1,
@@ -946,6 +947,10 @@ fn a_write_that_would_append_nothing_does_not_raise_witnessed_past_a_parked_even
     w.m.apply_batch(std::slice::from_ref(&w.event)).unwrap();
     let outcome = w.m.apply_batch(std::slice::from_ref(&w.write)).unwrap();
     assert_eq!(vectors(&w.m, &w.event).1, w.below(), "witnessed stays below: {outcome:?}");
+    assert!(
+        !w.m.has_oplog_entry(&w.write.stamp).unwrap(),
+        "and the write is not kept: {outcome:?}"
+    );
     assert_eq!(outcome.stopped_at(), Some(w.write.stamp), "{outcome:?}");
     assert!(no_parked_row_at_or_below_a_vector(&w.m) > 0, "nothing was checked");
 }

@@ -64,7 +64,7 @@ impl Engine {
         txn.commit().expect("the commit");
     }
 
-    /// Remove one entry's oplog row and its arrival rows, as retention's
+    /// Remove one entry's oplog row, its mark if it was never applied and its arrival rows, as retention's
     /// collection of it would, and leave the vectors as they are: covered,
     /// and no longer there to serve (the first exception to ADR-148's
     /// invariant, which ADR-194's tests model).
@@ -74,6 +74,8 @@ impl Engine {
         {
             let mut oplog = txn.open_table(tables::OPLOG).expect("the oplog");
             oplog.remove(key.as_slice()).expect("the removal");
+            let mut unapplied = txn.open_table(tables::OPLOG_UNAPPLIED).expect("the marks");
+            unapplied.remove(key.as_slice()).expect("the removal");
             let mut by_stamp = txn.open_table(tables::OPLOG_ARRIVAL_SEQ).expect("the index");
             let seq = by_stamp.remove(key.as_slice()).expect("the removal").map(|seq| seq.value());
             if let Some(seq) = seq {

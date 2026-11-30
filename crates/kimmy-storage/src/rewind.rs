@@ -203,10 +203,52 @@ impl Engine {
                 }
             }
             let oplog = txn.open_table(tables::OPLOG)?;
+            let unapplied = txn.open_table(tables::OPLOG_UNAPPLIED)?;
+            let stored = txn.open_table(tables::COLLECTIONS)?;
+            // At or below this, a write that covers a marked entry may be in no
+            // log here: under a whole-database snapshot's grant (the state-held
+            // stamp of any origin, ADR-224), or collected (the horizon).
+            let held_through = Engine::state_held_in(&txn)?
+                .iter()
+                .map(|(_, hlc)| hlc)
+                .max()
+                .unwrap_or(Hlc::ZERO)
+                .max(horizon);
             for entry in oplog.iter()? {
                 let (key, value) = entry?;
+                let never_applied = unapplied.get(key.value())?.is_some();
                 let entry = codec::decode_oplog_entry(key.value(), value.value())?;
                 let after = entry.stamp.hlc > until;
+                // **An entry this member never applied.** Above the target it
+                // undoes nothing and counts for nothing, and is removed with the
+                // rest, below. **At or below it, the fold of a standing `document`
+                // collection reads it:** it is part of what the cluster held at the
+                // target. The write it lost to here can be one this rewind takes
+                // back, and the vectors go on covering the entry, which is kept, so
+                // no peer would send it again. **At or below `held_through` it is
+                // read only over a live anchor** (`needs_anchor`, below): a write that
+                // superseded it (a delete under a grant, or one retention took) may
+                // be in no log here, and read with nothing live under it, it could
+                // put back a deleted document. The judgement below, of a life a
+                // drop ended, holds for it as for any other.
+                let mut needs_anchor = false;
+                if never_applied {
+                    let Some(meta) = collections.get(&entry.collection.0) else { continue };
+                    if after || meta.merge_policy != MergePolicy::Document {
+                        continue;
+                    }
+                    // But not a vector row the entry door refuses, as made from
+                    // removed text: that would put back a false vector. (What
+                    // else a rewind owes those rows is not settled here.)
+                    if let Some(body) = &entry.body
+                        && crate::vector_source::chunk_source_is_history(
+                            &stored, &dropped, meta, body,
+                        )?
+                    {
+                        continue;
+                    }
+                    needs_anchor = entry.stamp.hlc <= held_through;
+                }
                 if after {
                     discardable += 1;
                 }
@@ -260,6 +302,23 @@ impl Engine {
                     continue;
                 };
                 let slot = histories.entry((entry.collection.0, key)).or_default();
+                // The anchor: the LATEST entry the fold holds of the document at or
+                // before this one, and it must be live (a snapshot page's held row
+                // is). Over it the cluster's history of the document is in this log
+                // above the anchor (unless the anchor is itself a resurrection: a
+                // delete whose tombstone was collected too, or a document an earlier
+                // rewind removed), or the answer is the one the rewind gave before
+                // it read marked entries (the anchor restored, the judged write asked
+                // for again). With no anchor, or a delete as the latest, it is passed
+                // over: the document's answer is the log's alone.
+                if needs_anchor
+                    && !slot
+                        .latest_at_or_before
+                        .as_ref()
+                        .is_some_and(|held| held.kind != OpKind::Delete)
+                {
+                    continue;
+                }
                 if entry.kind == OpKind::LossRecord {
                     if after && slot.loss_after.is_none() {
                         slot.loss_after = Some(entry);
@@ -449,6 +508,11 @@ impl Engine {
                         Some(floor) => floor.min(entry.stamp.hlc),
                         None => entry.stamp.hlc,
                     });
+                    // The document holds it from here on, so it is no longer an
+                    // entry this member never applied. It stays where it lies,
+                    // as any entry a rewind puts back does.
+                    txn.open_table(tables::OPLOG_UNAPPLIED)?
+                        .remove(codec::oplog_key(&entry.stamp).as_slice())?;
                 }
 
                 let after = match &restore_to {
@@ -555,6 +619,8 @@ impl Engine {
             // one alongside the entry it names -- so it would be a permanent
             // orphan, and the one growth path nothing else bounds. ADR-160.
             let mut held = txn.open_table(tables::OPLOG_HELD)?;
+            // And the mark of one never applied, with its entry.
+            let mut unapplied = txn.open_table(tables::OPLOG_UNAPPLIED)?;
             // The arrival index goes with the entry too, as retention removes
             // it. Left behind, the index no longer covered the oplog, and the
             // next start rebuilt it in stamp order — moving every entry this
@@ -590,11 +656,17 @@ impl Engine {
                     }
                 }
                 held.remove(key.as_slice())?;
+                let never_applied = unapplied.remove(key.as_slice())?.is_some();
                 if let Some(seq) = by_stamp.remove(key.as_slice())? {
                     arrival.remove(seq.value())?;
                 }
-                discarded.observe(codec::decode_oplog_key(&key)?);
-                outcome.oplog_discarded += 1;
+                // Removed with the rest, but nothing this member ever held or
+                // handed to anyone: neither reported as discarded nor named by
+                // the record a token is judged by.
+                if !never_applied {
+                    discarded.observe(codec::decode_oplog_key(&key)?);
+                    outcome.oplog_discarded += 1;
+                }
             }
             // Re-announce the trimmed reports whose filing still stands: the
             // document is stored, and its index still files it unkeyed, and the
@@ -730,11 +802,16 @@ impl Engine {
         let mut held: HashMap<DocKey, Vec<(Stamp, Held)>> = HashMap::new();
         if !wanted.is_empty() {
             let oplog = txn.open_table(tables::OPLOG)?;
+            let unapplied = txn.open_table(tables::OPLOG_UNAPPLIED)?;
             for row in oplog.iter()? {
                 let (key, value) = row?;
                 let entry = codec::decode_oplog_entry(key.value(), value.value())?;
                 if entry.stamp.hlc > until {
                     break;
+                }
+                // One never applied here is no part of the fold, as in the plan above.
+                if unapplied.get(key.value())?.is_some() {
+                    continue;
                 }
                 if !is_read_by_the_fold(entry.kind) {
                     continue;
@@ -1451,11 +1528,12 @@ mod tests {
 
     #[test]
     fn a_rewind_that_discards_nothing_changes_neither_vector() {
-        // Two kinds of coverage the oplog does not name: a completed snapshot's
-        // grant (the sender's own write was overwritten by another origin, so the
-        // page carries no entry of the sender's), and an entry processed without
-        // an append (a write that loses last-writer-wins, ADR-054). Rebuilt from
-        // the oplog, the rewind lost both.
+        // Coverage the oplog does not name: a completed snapshot's grant (the
+        // sender's own write was overwritten by another origin, so the page
+        // carries no entry of the sender's). Rebuilt from the oplog, the rewind
+        // lost it. Beside it a write that lost last-writer-wins, which the log
+        // keeps, marked (ADR-275): it is covered too, and nothing here is above
+        // the target.
         let base = base();
         let ((a, _da), (b, _db), (c, _dc)) = (engine(), engine(), engine());
         at(&a, base, 10);
@@ -1480,11 +1558,18 @@ mod tests {
         c.insert(&c.get_collection("shop", "orders").unwrap(), doc! { "_id": 5 }).unwrap();
         at(&b, base, 200);
         b.insert(&b.get_collection("shop", "orders").unwrap(), doc! { "_id": 5 }).unwrap();
+        let theirs = c.get_collection("shop", "orders").unwrap();
+        let lost = crate::docs::record_stamp(&c, &theirs, &DocId::Int64(5)).unwrap().unwrap();
         pull(&b, &c);
         let (servable, witnessed) = (b.version_vector().unwrap(), b.witnessed_vector().unwrap());
-        assert!(
-            witnessed.get(c.origin()) > servable.get(c.origin()),
-            "the fixture must witness c's losing write without appending it"
+        assert_eq!(
+            (
+                b.has_oplog_entry(&lost).unwrap(),
+                servable.get(c.origin()),
+                witnessed.get(c.origin())
+            ),
+            (true, lost.hlc, lost.hlc),
+            "the fixture must hold c's losing write in b's log, and cover it"
         );
 
         let outcome = b.rewind_to(Hlc::new(base + 1000, 0)).unwrap();
@@ -1587,12 +1672,16 @@ mod tests {
 
     #[test]
     fn a_rewind_that_removes_a_document_asks_again_for_a_write_it_judged() {
-        // C's t150 insert of document 1 reaches B after B's own t300 insert of it,
-        // loses last-writer-wins and is witnessed without an append. B's oplog holds
-        // no entry of the document at or below t200, so the rewind removes it: with no
-        // tombstone, which would outrank C's write, and with each vector bounded by
-        // what it keeps and collected, so B asks C again by entries and takes the
-        // write (ADR-246). Nothing of C's origin, nor of A's, was discarded.
+        // C's t150 insert of document 1 reaches B after B's own t300 insert of it
+        // and loses last-writer-wins. B's log keeps it, marked (ADR-275), and then
+        // loses it as retention takes an entry, by hand and with no horizon: the
+        // world this test pins is a member that covers a write it does not hold.
+        // B's oplog holds no entry of the document at or below t200, so the rewind
+        // removes it: with no tombstone, which would outrank C's write, and with
+        // each vector bounded by what it keeps and collected, so B asks C again by
+        // entries and takes the write (ADR-246). Nothing of C's origin, nor of A's,
+        // was discarded. (Where B still holds the marked entry, the rewind puts it
+        // back: log_keeps' rewind row and the fold's bound rows below.)
         let base = base();
         let ((a, _da), (b, _db), (c, _dc)) = (engine(), engine(), engine());
         at(&a, base, 100);
@@ -1618,6 +1707,8 @@ mod tests {
             "b",
             "premise: C's write lost on B"
         );
+        assert!(marked(&b, &judged), "premise: B keeps C's write, marked");
+        b.collect_oplog_entry_for_test(&judged);
         let created = a.version_vector().unwrap().get(a.origin());
 
         let outcome = b.rewind_to(Hlc::new(base + 200, 0)).unwrap();
@@ -1697,9 +1788,11 @@ mod tests {
     fn a_rewind_that_restores_one_document_and_removes_another_is_bounded_by_the_removal() {
         // C inserts document 2 at t105, below A's t110 insert of document 1. B
         // updates document 1 at t300 and inserts document 2 at t310 before C's
-        // insert reaches it, which then loses. The rewind to t200 puts document 1
-        // back to t110 and removes document 2: bounded by the restored entry alone,
-        // B's coverage of C would stay at t105 and C's write would never come again.
+        // insert reaches it, which then loses: B keeps it, marked (ADR-275), and
+        // loses it as retention takes an entry, by hand and with no horizon, as in
+        // the test above. The rewind to t200 puts document 1 back to t110 and
+        // removes document 2: bounded by the restored entry alone, B's coverage of C
+        // would stay at t105 and C's write would never come again.
         let base = base();
         let ((a, _da), (b, _db), (c, _dc)) = (engine(), engine(), engine());
         at(&a, base, 100);
@@ -1722,6 +1815,8 @@ mod tests {
         b.insert(&mine, doc! { "_id": 2, "v": "b" }).unwrap();
         pull(&b, &c);
         assert!(b.witnessed_vector().unwrap().get(c.origin()) >= judged.hlc, "premise");
+        assert!(marked(&b, &judged), "premise: B keeps C's write, marked");
+        b.collect_oplog_entry_for_test(&judged);
 
         let outcome = b.rewind_to(Hlc::new(base + 200, 0)).unwrap();
         assert_eq!((outcome.reverted, outcome.removed, outcome.oplog_discarded), (1, 1, 2));
@@ -1808,11 +1903,13 @@ mod tests {
     #[test]
     fn a_rewind_that_restores_a_document_bounds_the_vectors_by_it_and_by_what_it_keeps() {
         // B holds A's t110 write of document 1. C's t150 write of it reaches B
-        // after B's own t300 write, loses last-writer-wins and is witnessed without
-        // an append; C's t180 write of document 2 is appended. The rewind to t200
-        // puts document 1 back to t110, so each vector comes down to at most
-        // t110 (B's own origin, which keeps nothing) or to the newest entry it
-        // keeps of the origin (C's t180), never below it (invariant I).
+        // after B's own t300 write and loses last-writer-wins: B keeps it, marked
+        // (ADR-275). C's t180 write of document 2 is appended. The rewind to t200
+        // puts document 1 back to C's t150, what the cluster held at the target (no
+        // grant and nothing collected here, so the fold reads it), so each vector
+        // comes down to at most t150 (B's own origin, which keeps nothing) or to
+        // the newest entry it keeps of the origin (C's t180, A's t110), never below
+        // it (invariant I).
         let base = base();
         let ((a, _da), (b, _db), (c, _dc)) = (engine(), engine(), engine());
         at(&a, base, 100);
@@ -1830,15 +1927,22 @@ mod tests {
         at(&b, base, 300);
         b.replace(&mine, &DocId::Int64(1), doc! { "_id": 1, "v": "b" }, false).unwrap();
         pull(&b, &c);
-        let restored = crate::docs::record_stamp(&a, &orders, &DocId::Int64(1)).unwrap().unwrap();
+        let a_kept = crate::docs::record_stamp(&a, &orders, &DocId::Int64(1)).unwrap().unwrap();
+        let restored = crate::docs::record_stamp(&c, &theirs, &DocId::Int64(1)).unwrap().unwrap();
         let kept = crate::docs::record_stamp(&c, &theirs, &DocId::Int64(2)).unwrap().unwrap();
         assert!(
             b.witnessed_vector().unwrap().get(c.origin()) >= kept.hlc,
             "the fixture must witness C's losing write below C's kept one"
         );
+        assert!(marked(&b, &restored), "premise: B keeps C's losing write, marked");
 
         let outcome = b.rewind_to(Hlc::new(base + 200, 0)).unwrap();
         assert_eq!((outcome.reverted, outcome.oplog_discarded), (1, 1));
+        assert_eq!(
+            b.get(&mine, &DocId::Int64(1)).unwrap().unwrap().get_str("v").unwrap(),
+            "c",
+            "document 1 is put back to C's t150 write"
+        );
         for (vector, name) in [
             (b.version_vector().unwrap(), "servable"),
             (b.witnessed_vector().unwrap(), "witnessed"),
@@ -1851,7 +1955,7 @@ mod tests {
             assert_eq!(vector.get(c.origin()), kept.hlc, "{name}: never below an entry it keeps");
             assert_eq!(
                 vector.get(a.origin()),
-                restored.hlc,
+                a_kept.hlc,
                 "{name}: A's coverage is its kept entry"
             );
         }
@@ -2114,5 +2218,447 @@ mod tests {
         let outcome = engine.rewind_to(now).unwrap();
         assert_eq!(outcome, RewindOutcome::default());
         assert!(engine.get(&coll, &DocId::Int64(1)).unwrap().is_some());
+    }
+
+    // -- The fold's bound (ADR-275; K1 finding A) --------------------------------------------------------------------
+    //
+    // The fold reads a marked entry of a standing `document` collection only if its time is above every origin's
+    // state-held stamp (what a whole-database snapshot granted with no entries, ADR-224) and above the oplog horizon.
+    // At or below either, a write that covers it may be in no log here, so it is passed over and the document's
+    // answer is the one the log alone gives.
+
+    /// Whether the log holds the entry stamped `stamp` marked as never applied. Read from the table.
+    fn marked(e: &Engine, stamp: &Stamp) -> bool {
+        let txn = e.db().begin_read().unwrap();
+        let table = txn.open_table(tables::OPLOG_UNAPPLIED).unwrap();
+        table.get(codec::oplog_key(stamp).as_slice()).unwrap().is_some()
+    }
+
+    /// The `v` of document `id` of `orders` on `e`, or `None` where it is not live.
+    fn v_of(e: &Engine, id: i64) -> Option<String> {
+        let orders = e.get_collection("shop", "orders").unwrap();
+        e.get(&orders, &DocId::Int64(id)).unwrap().map(|d| d.get_str("v").unwrap().to_string())
+    }
+
+    fn stamp_of(e: &Engine, id: i64) -> Stamp {
+        let orders = e.get_collection("shop", "orders").unwrap();
+        crate::docs::record_stamp(e, &orders, &DocId::Int64(id))
+            .unwrap()
+            .expect("premise: a record")
+    }
+
+    /// A-1. M joins from P, whose page carries X's delete (t250) over nothing: M holds X's tombstone and no entry of
+    /// X. A's older insert (t150), never sent to P, reaches M by a window, loses to the tombstone and is kept marked.
+    /// X is inserted again (t400). At t300 X was deleted.
+    #[test]
+    fn a_marked_insert_under_a_joins_tombstone_is_not_put_back() {
+        let base = base();
+        let ((p, _dp), (a, _da), (m, _dm)) = (engine(), engine(), engine());
+        at(&p, base, 100);
+        let orders = p.create_collection("shop", "orders").unwrap();
+        pull(&a, &p);
+        at(&a, base, 150);
+        a.insert(&a.get_collection("shop", "orders").unwrap(), doc! { "_id": 1, "v": "a" })
+            .unwrap();
+        let l = stamp_of(&a, 1);
+        at(&p, base, 200);
+        p.insert(&orders, doc! { "_id": 1, "v": "p" }).unwrap();
+        at(&p, base, 250);
+        assert!(p.delete(&orders, &DocId::Int64(1)).unwrap(), "premise: P deletes X");
+        let deleted = stamp_of(&p, 1);
+        whole(&m, &p);
+        assert_eq!(v_of(&m, 1), None, "premise: the join leaves X deleted");
+        assert_eq!(stamp_of(&m, 1), deleted, "premise: as a tombstone");
+        assert!(
+            m.state_held().unwrap().get(p.origin()) >= deleted.hlc,
+            "premise: the grant holds P's delete as state"
+        );
+        pull(&m, &a);
+        assert!(m.has_oplog_entry(&l).unwrap() && marked(&m, &l), "premise: L is kept, marked");
+        assert_eq!(v_of(&m, 1), None, "premise: L lost to the tombstone");
+        at(&m, base, 400);
+        m.insert(&m.get_collection("shop", "orders").unwrap(), doc! { "_id": 1, "v": "again" })
+            .unwrap();
+
+        m.rewind_to(Hlc::new(base + 300, 0)).unwrap();
+
+        assert_eq!(v_of(&m, 1), None, "CLAIM: X is removed: it was deleted at the target");
+        assert!(
+            m.has_oplog_entry(&l).unwrap() && marked(&m, &l),
+            "CLAIM: L is still in the log, marked: it was not put back"
+        );
+    }
+
+    /// A-2. P holds X live at t300, over B's delete of it (t250) and B's insert (t200). M joins from P: X arrives as
+    /// a page's row (a `Replace` entry, held) and the grant covers the delete, which is in no log here. A's older
+    /// insert of X (t150), never sent to P, reaches M by a window and is kept marked. C made the collection (t100) and
+    /// wrote document 5 (t120), so one origin's state-held stamp is below L. At t270 X had been deleted, and nothing
+    /// here holds that.
+    #[test]
+    fn a_marked_insert_below_a_pages_row_is_refused_not_put_back() {
+        let base = base();
+        let ((c, _dc), (p, _dp), (a, _da), (b, _db), (m, _dm)) =
+            (engine(), engine(), engine(), engine(), engine());
+        at(&c, base, 100);
+        let on_c = c.create_collection("shop", "orders").unwrap();
+        at(&c, base, 120);
+        c.insert(&on_c, doc! { "_id": 5, "v": "c" }).unwrap();
+        for member in [&p, &a, &b] {
+            pull(member, &c);
+        }
+        at(&a, base, 150);
+        a.insert(&a.get_collection("shop", "orders").unwrap(), doc! { "_id": 1, "v": "a" })
+            .unwrap();
+        let l = stamp_of(&a, 1);
+        let on_b = b.get_collection("shop", "orders").unwrap();
+        at(&b, base, 200);
+        b.insert(&on_b, doc! { "_id": 1, "v": "b" }).unwrap();
+        at(&b, base, 250);
+        assert!(b.delete(&on_b, &DocId::Int64(1)).unwrap(), "premise: B deletes X");
+        pull(&p, &b);
+        at(&p, base, 300);
+        p.insert(&p.get_collection("shop", "orders").unwrap(), doc! { "_id": 1, "v": "p" })
+            .unwrap();
+        whole(&m, &p);
+        pull(&m, &a);
+        assert_eq!(v_of(&m, 1).as_deref(), Some("p"), "premise: M holds P's row");
+        assert!(marked(&m, &l), "premise: L lost and is kept, marked");
+        let held = m.state_held().unwrap();
+        assert!(
+            held.iter().any(|(_, h)| h < l.hlc) && held.iter().any(|(_, h)| h >= l.hlc),
+            "premise: one origin's state-held stamp is below L and another's at or above it: {held:?}"
+        );
+        let entries = m.oplog_entries().unwrap();
+
+        let refused = m.rewind_to(Hlc::new(base + 270, 0));
+
+        let err = match refused {
+            Err(err) => err.to_string(),
+            Ok(outcome) => panic!("CLAIM: the rewind is refused, naming X: it ran: {outcome:?}"),
+        };
+        assert!(err.contains("Int64(1)"), "CLAIM: the refusal names X: {err}");
+        assert_eq!(v_of(&m, 1).as_deref(), Some("p"), "CLAIM: X is not modified");
+        assert!(marked(&m, &l), "CLAIM: and L is not");
+        assert_eq!(m.oplog_entries().unwrap(), entries, "CLAIM: and no entry is discarded");
+    }
+
+    /// A-3, a control. M joins from P, which holds X (t110): the grant's state-held stamp is t110. A's later write of
+    /// X (t200) loses on M to B's (t300) and is kept marked: it is above everything the grant covered, so the fold
+    /// reads it, as where no pull was taken. Q, which never heard P, wrote document 2 at t105, below the grant's
+    /// stamp; M applied it, and its entry is still what document 2 was at the target.
+    #[test]
+    fn a_marked_entry_above_everything_a_join_granted_is_put_back() {
+        let base = base();
+        let ((p, _dp), (q, _dq), (a, _da), (b, _db), (m, _dm)) =
+            (engine(), engine(), engine(), engine(), engine());
+        at(&p, base, 100);
+        p.create_collection("shop", "orders").unwrap();
+        pull(&q, &p);
+        at(&q, base, 105);
+        let on_q = q.get_collection("shop", "orders").unwrap();
+        q.insert(&on_q, doc! { "_id": 2, "v": "y1" }).unwrap();
+        let y1 = stamp_of(&q, 2);
+        at(&p, base, 110);
+        p.insert(&p.get_collection("shop", "orders").unwrap(), doc! { "_id": 1, "v": "base" })
+            .unwrap();
+        pull(&a, &p);
+        pull(&b, &p);
+        whole(&m, &p);
+        pull(&m, &q);
+        at(&a, base, 200);
+        let on_a = a.get_collection("shop", "orders").unwrap();
+        a.replace(&on_a, &DocId::Int64(1), doc! { "_id": 1, "v": "u" }, false).unwrap();
+        let u = stamp_of(&a, 1);
+        at(&b, base, 300);
+        let on_b = b.get_collection("shop", "orders").unwrap();
+        b.replace(&on_b, &DocId::Int64(1), doc! { "_id": 1, "v": "v" }, false).unwrap();
+        at(&q, base, 310);
+        q.replace(&on_q, &DocId::Int64(2), doc! { "_id": 2, "v": "y2" }, false).unwrap();
+        pull(&m, &b);
+        pull(&m, &a);
+        pull(&m, &q);
+        assert!(marked(&m, &u), "premise: u lost to v and is kept, marked");
+        assert_eq!(v_of(&m, 2).as_deref(), Some("y2"), "premise: M applied Q's writes");
+        let held = m.state_held().unwrap();
+        assert!(held.iter().all(|(_, h)| h < u.hlc), "premise: u is above the grant: {held:?}");
+        assert!(held.iter().any(|(_, h)| h >= y1.hlc), "premise: y1 is under it: {held:?}");
+        assert!(!marked(&m, &y1), "premise: and applied");
+
+        let outcome = m.rewind_to(Hlc::new(base + 250, 0));
+
+        assert!(outcome.is_ok(), "CLAIM: the rewind goes ahead: {outcome:?}");
+        assert_eq!(v_of(&m, 1).as_deref(), Some("u"), "CLAIM: the fold reads u and puts it back");
+        assert_eq!(
+            v_of(&m, 2).as_deref(),
+            Some("y1"),
+            "CLAIM: an applied entry under the grant is still read and put back"
+        );
+    }
+
+    /// The stamps of `e`'s entries of document `id` below `below` that the fold would hold as live: applied (not
+    /// marked) and not deletes, a snapshot page's held rows included. Read from the oplog table, as the fold reads it.
+    fn live_entries_below(e: &Engine, id: i64, below: &Stamp) -> Vec<Stamp> {
+        let txn = e.db().begin_read().unwrap();
+        let oplog = txn.open_table(tables::OPLOG).unwrap();
+        let mut out = Vec::new();
+        for row in oplog.iter().unwrap() {
+            let (key, value) = row.unwrap();
+            let entry = codec::decode_oplog_entry(key.value(), value.value()).unwrap();
+            if entry.doc_id == Some(DocId::Int64(id))
+                && entry.stamp < *below
+                && entry.kind != OpKind::Delete
+                && !marked(e, &entry.stamp)
+            {
+                out.push(entry.stamp);
+            }
+        }
+        out
+    }
+
+    /// A-4. Hand-built: an insert of X forged at exactly the state-held time M's join recorded for P (P's write of
+    /// document 3, t120), loses on M to B's insert of X (t300) and is kept marked. Nothing live of X is below it here. At
+    /// that time a write that covers it may be in no log here, so the fold passes it over: X did not exist at the target.
+    #[test]
+    fn a_marked_entry_stamped_at_a_state_held_time_is_passed_over() {
+        let base = base();
+        let ((p, _dp), (a, _da), (b, _db), (m, _dm)) = (engine(), engine(), engine(), engine());
+        at(&p, base, 100);
+        let orders = p.create_collection("shop", "orders").unwrap();
+        at(&p, base, 120);
+        p.insert(&orders, doc! { "_id": 3, "v": "other" }).unwrap();
+        pull(&b, &p);
+        whole(&m, &p);
+        let held = m.state_held().unwrap().get(p.origin());
+        assert_eq!(
+            held,
+            stamp_of(&p, 3).hlc,
+            "premise: the join holds P's writes to t120 as state"
+        );
+        at(&b, base, 300);
+        let on_b = b.get_collection("shop", "orders").unwrap();
+        b.insert(&on_b, doc! { "_id": 1, "v": "b" }).unwrap();
+        pull(&m, &b);
+        let forged = OplogEntry {
+            stamp: Stamp::new(held, a.node_id(), a.epoch()),
+            kind: OpKind::Insert,
+            collection: m.get_collection("shop", "orders").unwrap().id,
+            doc_id: Some(DocId::Int64(1)),
+            body: Some(bson::serialize_to_vec(&doc! { "_id": 1, "v": "forged" }).unwrap()),
+            meta: None,
+        };
+        m.apply_batch(std::slice::from_ref(&forged)).unwrap();
+        assert!(marked(&m, &forged.stamp), "premise: the forged entry lost and is kept, marked");
+        assert_eq!(
+            live_entries_below(&m, 1, &forged.stamp),
+            Vec::<Stamp>::new(),
+            "premise: nothing live of X below it"
+        );
+        assert_eq!(v_of(&m, 1).as_deref(), Some("b"), "premise: X is B's insert, after the target");
+
+        m.rewind_to(Hlc::new(base + 250, 0)).unwrap();
+
+        assert_eq!(
+            v_of(&m, 1),
+            None,
+            "CLAIM: an entry at a state-held time is passed over: X is removed"
+        );
+        assert!(marked(&m, &forged.stamp), "CLAIM: and stays marked");
+    }
+
+    /// A-5. B wrote X (t110), deleted it (t200), and wrote document 2 (t250); M took them, and a real retention pass
+    /// collected every entry of B's but the newest, which raises the horizon to t200. A's insert of X (t150), sent
+    /// late, is of an origin nothing was collected of, so the log is owed it: it loses to the tombstone and is kept
+    /// marked, below the horizon. X is inserted again (t400). At t300 X was deleted.
+    #[test]
+    fn a_marked_entry_at_or_below_the_horizon_is_passed_over() {
+        let base = base();
+        let ((b, _db), (a, _da), (m, _dm)) = (engine(), engine(), engine());
+        at(&b, base, 100);
+        let orders = b.create_collection("shop", "orders").unwrap();
+        pull(&m, &b);
+        pull(&a, &b);
+        at(&b, base, 110);
+        b.insert(&orders, doc! { "_id": 1, "v": "b" }).unwrap();
+        at(&a, base, 150);
+        a.insert(&a.get_collection("shop", "orders").unwrap(), doc! { "_id": 1, "v": "a" })
+            .unwrap();
+        let l = stamp_of(&a, 1);
+        at(&b, base, 200);
+        assert!(b.delete(&orders, &DocId::Int64(1)).unwrap(), "premise: B deletes X");
+        at(&b, base, 250);
+        b.insert(&orders, doc! { "_id": 2, "v": "z" }).unwrap();
+        pull(&m, &b);
+        m.collect_garbage_at(base + 1230, crate::RetentionPolicy::new(1, 24 * 60 * 60)).unwrap();
+        pull(&m, &a);
+        assert!(m.has_oplog_entry(&l).unwrap(), "premise: L is in the log");
+        assert!(marked(&m, &l), "premise: L is marked");
+        assert!(
+            l.hlc <= m.oplog_collected_through().unwrap(),
+            "premise: L is at or below the horizon"
+        );
+        assert_eq!(v_of(&m, 1), None, "premise: L lost to the tombstone");
+        at(&m, base, 400);
+        m.insert(&m.get_collection("shop", "orders").unwrap(), doc! { "_id": 1, "v": "again" })
+            .unwrap();
+
+        m.rewind_to(Hlc::new(base + 300, 0)).unwrap();
+
+        assert_eq!(v_of(&m, 1), None, "CLAIM: X is removed: it was deleted at the target");
+        assert!(
+            m.has_oplog_entry(&l).unwrap() && marked(&m, &l),
+            "CLAIM: L is still in the log, marked: it was not put back"
+        );
+    }
+
+    /// A-5b. Hand-built at the edge of A-5: B wrote documents 2 (t200) and 3 (t250); M took them, and a real retention
+    /// pass collected all but the newest, so the horizon is document 2's stamp. B inserts X (t300), and M takes it. An
+    /// insert of X forged at EXACTLY the horizon, of an origin nothing was collected of, is owed: it loses and is kept
+    /// marked. At t280 X did not exist.
+    #[test]
+    fn a_marked_entry_stamped_at_the_horizon_is_passed_over() {
+        let base = base();
+        let ((b, _db), (a, _da), (m, _dm)) = (engine(), engine(), engine());
+        at(&b, base, 100);
+        let orders = b.create_collection("shop", "orders").unwrap();
+        at(&b, base, 200);
+        b.insert(&orders, doc! { "_id": 2, "v": "y" }).unwrap();
+        at(&b, base, 250);
+        b.insert(&orders, doc! { "_id": 3, "v": "z" }).unwrap();
+        pull(&m, &b);
+        m.collect_garbage_at(base + 1230, crate::RetentionPolicy::new(1, 24 * 60 * 60)).unwrap();
+        let horizon = m.oplog_collected_through().unwrap();
+        assert_eq!(horizon, stamp_of(&b, 2).hlc, "premise: the horizon is document 2's stamp");
+        at(&b, base, 300);
+        b.insert(&orders, doc! { "_id": 1, "v": "b" }).unwrap();
+        pull(&m, &b);
+        let forged = OplogEntry {
+            stamp: Stamp::new(horizon, a.node_id(), a.epoch()),
+            kind: OpKind::Insert,
+            collection: m.get_collection("shop", "orders").unwrap().id,
+            doc_id: Some(DocId::Int64(1)),
+            body: Some(bson::serialize_to_vec(&doc! { "_id": 1, "v": "forged" }).unwrap()),
+            meta: None,
+        };
+        m.apply_batch(std::slice::from_ref(&forged)).unwrap();
+        assert!(
+            m.has_oplog_entry(&forged.stamp).unwrap(),
+            "premise: the forged entry is in the log"
+        );
+        assert!(marked(&m, &forged.stamp), "premise: it lost to B's insert and is marked");
+        assert_eq!(
+            live_entries_below(&m, 1, &forged.stamp),
+            Vec::<Stamp>::new(),
+            "premise: nothing live of X below it"
+        );
+        assert_eq!(v_of(&m, 1).as_deref(), Some("b"), "premise: X is B's insert");
+
+        m.rewind_to(Hlc::new(base + 280, 0)).unwrap();
+
+        assert_eq!(
+            v_of(&m, 1),
+            None,
+            "CLAIM: an entry at the horizon is passed over: X is removed"
+        );
+        assert!(marked(&m, &forged.stamp), "CLAIM: and it stays marked");
+    }
+
+    /// A-6. M joins from P, which holds X (t110) and document 3 (t130): X is a page's row, and the grant's state-held
+    /// stamp is t130. A, which took only P's creation, wrote X at t120: above the row, below the stamp, and not under the
+    /// grant. B's later write of X (t300) reaches M first, so A's loses and is kept marked. The fold already holds X's
+    /// row, a live entry below A's, so it reads A's: at the target X was A's write.
+    #[test]
+    fn a_marked_entry_under_the_grant_above_a_live_page_row_is_read() {
+        let base = base();
+        let ((p, _dp), (a, _da), (b, _db), (m, _dm)) = (engine(), engine(), engine(), engine());
+        at(&p, base, 100);
+        let orders = p.create_collection("shop", "orders").unwrap();
+        pull(&a, &p);
+        at(&p, base, 110);
+        p.insert(&orders, doc! { "_id": 1, "v": "base" }).unwrap();
+        let row = stamp_of(&p, 1);
+        at(&p, base, 130);
+        p.insert(&orders, doc! { "_id": 3, "v": "other" }).unwrap();
+        at(&a, base, 120);
+        a.insert(&a.get_collection("shop", "orders").unwrap(), doc! { "_id": 1, "v": "a" })
+            .unwrap();
+        let theirs = stamp_of(&a, 1);
+        pull(&b, &p);
+        whole(&m, &p);
+        at(&b, base, 300);
+        let on_b = b.get_collection("shop", "orders").unwrap();
+        b.replace(&on_b, &DocId::Int64(1), doc! { "_id": 1, "v": "v" }, false).unwrap();
+        pull(&m, &b);
+        pull(&m, &a);
+        assert!(marked(&m, &theirs), "premise: A's write lost to B's and is kept, marked");
+        let held = m.state_held().unwrap().iter().map(|(_, h)| h).max().unwrap();
+        assert!(
+            row.hlc < theirs.hlc && theirs.hlc <= held,
+            "premise: A's write is above X's row and under the grant's stamp: {held:?}"
+        );
+        assert_eq!(
+            live_entries_below(&m, 1, &theirs),
+            vec![row],
+            "premise: the one live entry of X below it is the page's row"
+        );
+
+        m.rewind_to(Hlc::new(base + 250, 0)).unwrap();
+
+        assert_eq!(
+            v_of(&m, 1).as_deref(),
+            Some("a"),
+            "CLAIM: with a live entry below it, the marked entry is read"
+        );
+    }
+
+    /// A-7 and A-7b. M joins from P (state-held stamp t130). Q, which took only P's creation, inserted X (t105) and
+    /// deleted it (t108); M applied both. A, likewise, inserted X at t120, under the grant's stamp. Q's later insert of X
+    /// (t300) reaches M first, so A's loses and is kept marked. The anchor is the LATEST entry the fold holds of X at or
+    /// before A's, and it must be live: here that is Q's DELETE, so A's insert is passed over and X ends deleted at the
+    /// target. A delete is no anchor (A-7), and a live entry taken earlier does not stay one after a delete (A-7b).
+    #[test]
+    fn a_marked_insert_above_an_insert_then_a_delete_is_passed_over() {
+        let base = base();
+        let ((p, _dp), (q, _dq), (a, _da), (m, _dm)) = (engine(), engine(), engine(), engine());
+        at(&p, base, 100);
+        let orders = p.create_collection("shop", "orders").unwrap();
+        pull(&q, &p);
+        pull(&a, &p);
+        at(&p, base, 130);
+        p.insert(&orders, doc! { "_id": 3, "v": "other" }).unwrap();
+        whole(&m, &p);
+        let on_q = q.get_collection("shop", "orders").unwrap();
+        at(&q, base, 105);
+        q.insert(&on_q, doc! { "_id": 1, "v": "q1" }).unwrap();
+        let inserted = stamp_of(&q, 1);
+        at(&q, base, 108);
+        assert!(q.delete(&on_q, &DocId::Int64(1)).unwrap(), "premise: Q deletes X");
+        let deleted = stamp_of(&q, 1);
+        pull(&m, &q);
+        assert_eq!(stamp_of(&m, 1), deleted, "premise: M applied Q's insert and delete");
+        at(&a, base, 120);
+        a.insert(&a.get_collection("shop", "orders").unwrap(), doc! { "_id": 1, "v": "a" })
+            .unwrap();
+        let theirs = stamp_of(&a, 1);
+        at(&q, base, 300);
+        q.insert(&on_q, doc! { "_id": 1, "v": "q2" }).unwrap();
+        pull(&m, &q);
+        pull(&m, &a);
+        assert!(
+            marked(&m, &theirs),
+            "premise: A's insert lost to Q's later one and is kept, marked"
+        );
+        let held = m.state_held().unwrap().iter().map(|(_, h)| h).max().unwrap();
+        assert!(theirs.hlc <= held, "premise: A's insert is under the grant's stamp: {held:?}");
+        assert_eq!(
+            live_entries_below(&m, 1, &theirs),
+            vec![inserted],
+            "premise: below A's insert, Q's insert is live and its delete follows it"
+        );
+
+        m.rewind_to(Hlc::new(base + 200, 0)).unwrap();
+
+        assert_eq!(v_of(&m, 1), None, "CLAIM: a delete below is no anchor: X ends deleted");
+        assert_eq!(stamp_of(&m, 1), deleted, "CLAIM: as Q's delete left it");
+        assert!(marked(&m, &theirs), "CLAIM: and A's insert stays marked");
     }
 }
