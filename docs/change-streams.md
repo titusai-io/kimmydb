@@ -283,7 +283,7 @@ the oplog is keyed by id, so the dead incarnation's entries are still there and
 still match.
 
 Two consequences, both fixed rather than documented (and a third, further down,
-for a member that no longer holds the drop's tombstone):
+for a member that does not hold the drop's tombstone):
 
 - **`from_start` means the start of *this* collection.** It used to replay the
   previous incarnation's history and then invalidate immediately: a healthy
