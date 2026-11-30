@@ -312,6 +312,7 @@ impl Engine {
                 // it, however far the cut is past the drop: the same rule as the
                 // cut digest's, so the two halves never disagree about it.
                 || dropped.is_some_and(|at| crate::late_drop::owes_a_sweep(meta, at.hlc))
+                || meta.sweep_owed.is_some()
             {
                 Some(DefinitionDefer::Incarnation)
             } else if drop_defers(
@@ -336,7 +337,7 @@ impl Engine {
             };
             facets.insert(
                 meta.id,
-                Facet { digest, list, deferred, above, floor: meta.incarnation_floor },
+                Facet { digest, list, deferred, above, floor: meta.floor_in_force() },
             );
         }
         Ok(facets)

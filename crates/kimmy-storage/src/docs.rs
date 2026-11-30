@@ -2229,7 +2229,7 @@ impl Engine {
         dropped: &impl redb::ReadableTable<u64, &'static [u8]>,
         coll: &CollectionMeta,
     ) -> Result<Option<kimmy_core::Hlc>> {
-        let mut floor = coll.incarnation_floor;
+        let mut floor = coll.floor_in_force();
         for id in [coll.id, kimmy_core::database_drop_id(&coll.db)] {
             if let Some(raw) = dropped.get(id.0)? {
                 let at = codec::decode_oplog_key(raw.value())?.hlc;

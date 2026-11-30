@@ -1837,7 +1837,7 @@ impl Engine {
         {
             return Ok(true);
         }
-        if let Some(floor) = collection.and_then(|c| c.incarnation_floor)
+        if let Some(floor) = collection.and_then(CollectionMeta::floor_in_force)
             && stamp.hlc <= floor
         {
             return Ok(true);
@@ -1864,7 +1864,7 @@ impl Engine {
 /// can be later than the other member's changes to the same life, which have
 /// no floor between them to be history behind.
 pub(crate) fn below_floor(standing: &CollectionMeta, stamp: Stamp) -> bool {
-    standing.incarnation_floor.is_some_and(|floor| stamp.hlc <= floor)
+    standing.floor_in_force().is_some_and(|floor| stamp.hlc <= floor)
 }
 
 impl Engine {
@@ -2002,7 +2002,7 @@ pub(crate) fn creation_is_history(created: Hlc, dropped: Hlc) -> bool {
 ///   clause a life re-dated above a drop is turned away by (ADR-231).
 pub(crate) fn aims_at_a_previous_incarnation(current: &CollectionMeta, dropped: Hlc) -> bool {
     let predates_create = !creation_is_history(current.created, dropped);
-    let at_or_before_floor = current.incarnation_floor.is_some_and(|floor| dropped <= floor);
+    let at_or_before_floor = current.floor_in_force().is_some_and(|floor| dropped <= floor);
     predates_create || at_or_before_floor
 }
 
@@ -2021,7 +2021,7 @@ pub(crate) fn page_floor_reaches_the_standing_life(
     let Some(floor) = floor else {
         return false;
     };
-    standing.incarnation_floor.is_none_or(|own| own < floor) && floor >= standing.created
+    standing.floor_in_force().is_none_or(|own| own < floor) && floor >= standing.created
 }
 
 /// Collection metadata as resolved during one batch.

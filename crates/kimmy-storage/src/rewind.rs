@@ -182,7 +182,7 @@ impl Engine {
         // at the target (ADR-248).
         let floors_after = collections
             .values()
-            .any(|meta| meta.incarnation_floor.is_some_and(|floor| floor > until));
+            .any(|meta| meta.floor_in_force().is_some_and(|floor| floor > until));
         if floors_after {
             schema_changes.push(OpKind::DropCollection);
         }

@@ -79,7 +79,7 @@ impl Engine {
             }
         };
         let definition_floor =
-            [meta.incarnation_floor, meta.definition_floor, dropped].into_iter().flatten().max();
+            [meta.floor_in_force(), meta.definition_floor, dropped].into_iter().flatten().max();
         Ok(Held {
             db: meta.db,
             id: Some(meta.id),

@@ -707,6 +707,9 @@ impl Engine {
                 // the stragglers are not yet gone. Its digest is not one a peer
                 // that has swept can equal.
                 || dropped.is_some_and(|at| crate::late_drop::owes_a_sweep(meta, at.hlc))
+                // And one whose sweep is recorded on its row, with no drop record to say so (a page's floor), or
+                // under way.
+                || meta.sweep_owed.is_some()
             {
                 Some(Defer::Incarnation)
             } else if drop_defers(

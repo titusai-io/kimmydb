@@ -3094,6 +3094,9 @@ impl Engine {
         txn: &crate::engine::WriteTxn<'_>,
         collection: &CollectionMeta,
     ) -> Result<bool> {
+        if collection.sweep_owed.is_some() {
+            return Ok(true);
+        }
         let dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
         for id in [collection.id, kimmy_core::database_drop_id(&collection.db)] {
             if let Some(raw) = dropped.get(id.0)? {
@@ -4364,7 +4367,7 @@ impl Engine {
         // took this page took the sender's coverage of the definition with it and
         // never held it.
         let earlier = |standing: &CollectionMeta| {
-            standing.incarnation_floor.is_some_and(|floor| state.created <= floor)
+            standing.floor_in_force().is_some_and(|floor| state.created <= floor)
         };
         // By the rule the entries route uses (`definition_of_an_ended_life`: the floor,
         // and the collection's and the database's tombstones, which close the window

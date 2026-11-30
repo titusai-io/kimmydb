@@ -64,6 +64,48 @@ pub(crate) mod hooks {
         /// Ask the open to stop (as a SIGTERM at a start does) once this many
         /// chunks have committed on this thread.
         static STOP_THE_OPEN_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+        /// Run once before the writer in which a sweep on this thread next records what it owes.
+        static BEFORE_THE_MARKER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+        /// Run once after that commit. An error ends the sweep there, as a death of the process would.
+        static AFTER_THE_MARKER: Seam = const { std::cell::RefCell::new(None) };
+        /// Run once after the next commit by which a sweep removes a definition.
+        static AFTER_A_DEFINITION: Seam = const { std::cell::RefCell::new(None) };
+    }
+
+    type Seam = std::cell::RefCell<Option<Box<dyn FnOnce() -> crate::error::Result<()>>>>;
+
+    pub(crate) fn run_before_the_next_marker(f: impl FnOnce() + 'static) {
+        BEFORE_THE_MARKER.with(|c| *c.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub(super) fn before_the_marker_commit() {
+        let hook = BEFORE_THE_MARKER.with(|c| c.borrow_mut().take());
+        if let Some(f) = hook {
+            f();
+        }
+    }
+
+    pub(crate) fn run_after_the_next_marker_commit(
+        f: impl FnOnce() -> crate::error::Result<()> + 'static,
+    ) {
+        AFTER_THE_MARKER.with(|c| *c.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub(super) fn after_the_marker_commit() -> crate::error::Result<()> {
+        let hook = AFTER_THE_MARKER.with(|c| c.borrow_mut().take());
+        hook.map_or(Ok(()), |f| f())
+    }
+
+    pub(crate) fn run_after_the_next_definition_commit(
+        f: impl FnOnce() -> crate::error::Result<()> + 'static,
+    ) {
+        AFTER_A_DEFINITION.with(|c| *c.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub(super) fn after_a_definition_commit() -> crate::error::Result<()> {
+        let hook = AFTER_A_DEFINITION.with(|c| c.borrow_mut().take());
+        hook.map_or(Ok(()), |f| f())
     }
 
     pub(crate) fn stop_the_open_after_chunks(chunks: usize) {
@@ -225,6 +267,10 @@ impl Engine {
         stop: StopCheck<'_>,
         kept_by_the_page: bool,
     ) -> Result<SweepEnd> {
+        // What the row already owes is run with what is asked, at the greater of the two.
+        let dropped = Self::unless_gone(self.get_collection(db, name))?
+            .and_then(|standing| standing.sweep_owed)
+            .map_or(dropped, |owed| dropped.max(owed));
         // A shadow is decided by its parent: the parent is swept first, and
         // buries the shadow with itself if it is left with nothing. Whatever
         // order a start, a replay or a drop's own path reaches them in.
@@ -335,6 +381,12 @@ impl Engine {
                         };
                     }
                     standing.incarnation_floor = Some(dropped.hlc);
+                    // What this floor covers is no longer owed. Compared by `Hlc`, which is what a sweep removes by:
+                    // a stamp of this time from another node is covered too. A later one, recorded between two
+                    // chunks by another apply, stays.
+                    if standing.sweep_owed.is_some_and(|owed| owed.hlc <= dropped.hlc) {
+                        standing.sweep_owed = None;
+                    }
                     Engine::put_collection_meta(&txn, &standing)?;
                 }
             }
@@ -352,6 +404,16 @@ impl Engine {
                 break;
             }
             after = chunk.last;
+        }
+        // The shadow this sweep marked is swept before it returns.
+        if !kimmy_core::vector_meta::is_shadow(name) {
+            let shadow = kimmy_core::vector_meta::shadow_name(name);
+            if let Some(owed) = Self::unless_gone(self.get_collection(db, &shadow))?
+                .and_then(|standing| standing.sweep_owed)
+            {
+                removed +=
+                    self.sweep_until_with(db, &shadow, owed, stop, kept_by_the_page)?.removed;
+            }
         }
         if skipped > 0 {
             warn!(
@@ -393,18 +455,17 @@ impl Engine {
         // while the sweep runs is above the floor, and one minted before is a straggler
         // the chunks still ahead remove.
         self.witness_hlc(dropped.hlc);
+        #[cfg(test)]
+        hooks::before_the_marker_commit();
         // What to sweep is read once the clock has passed the drop, under the writer: a
         // definition minted below the drop before the witness holds the writer until it
-        // commits, and a read before it missed it.
-        let standing = {
-            let txn = self.begin_write(WriterHolder::Drop)?;
-            let standing = read_collection(&txn, db, name)?;
-            txn.abort()?;
-            match standing {
-                Some(standing) if owes_a_sweep(&standing, dropped.hlc) => standing,
-                _ => return Ok(()),
-            }
+        // commits, and a read before it missed it. The same commit records that the
+        // sweep is owed, ahead of anything it removes.
+        let Some(standing) = self.record_what_is_owed(db, name, dropped)? else {
+            return Ok(());
         };
+        #[cfg(test)]
+        hooks::after_the_marker_commit()?;
         for index in &standing.indexes {
             // A definition in the drop's own `Hlc` is the drop's, from whichever node
             // (ADR-236): the keep and the burial read it so (`hlc > dropped` is
@@ -414,6 +475,8 @@ impl Engine {
             // `DropIndex` older than the index, and this member alone keeps it.
             if let Some(created) = index.created.filter(|created| created.hlc <= dropped.hlc) {
                 self.drop_index_inner(db, name, &index.name, Some(dropped.max(created)))?;
+                #[cfg(test)]
+                hooks::after_a_definition_commit()?;
             }
         }
         // As for an index, a change in the drop's own `Hlc` is the drop's, whatever its node
@@ -432,6 +495,8 @@ impl Engine {
                 crate::vectors::Configured::Swept(dropped.max(changed)),
                 &|_| Ok(false),
             )?;
+            #[cfg(test)]
+            hooks::after_a_definition_commit()?;
         }
         // And a validator of the life before, removed at its own stamp where that sorts
         // above the drop's, judged strictly like the configuration above (ADR-257).
@@ -446,8 +511,56 @@ impl Engine {
                 crate::validator::Validated::Swept(dropped.max(changed)),
                 &|_| Ok(false),
             )?;
+            #[cfg(test)]
+            hooks::after_a_definition_commit()?;
         }
         Ok(())
+    }
+
+    /// Record on the row of `db.name`, in a commit of its own, that it owes the sweep up to `dropped`
+    /// ([`CollectionMeta::sweep_owed`], which only rises), and on its shadow's row in the same commit what the shadow
+    /// owes of it. Returns the row as it then stands, or `None` where it owes nothing.
+    fn record_what_is_owed(
+        &self,
+        db: &str,
+        name: &str,
+        dropped: Stamp,
+    ) -> Result<Option<CollectionMeta>> {
+        let txn = self.begin_write(WriterHolder::Drop)?;
+        let Some(mut standing) =
+            read_collection(&txn, db, name)?.filter(|standing| owes_a_sweep(standing, dropped.hlc))
+        else {
+            txn.abort()?;
+            return Ok(None);
+        };
+        let owed = standing.sweep_owed.map_or(dropped, |owed| owed.max(dropped));
+        let mut changed = false;
+        if standing.sweep_owed != Some(owed) {
+            standing.sweep_owed = Some(owed);
+            Engine::put_collection_meta(&txn, &standing)?;
+            changed = true;
+        }
+        // The shadow's rows are the collection's vectors. It is marked where it owes the sweep itself, in every commit
+        // that records or raises its parent's, so that a start finds it if the parent's sweep ends and its own has not.
+        if !kimmy_core::vector_meta::is_shadow(name)
+            && let Some(mut shadow) =
+                read_collection(&txn, db, &kimmy_core::vector_meta::shadow_name(name))?.filter(
+                    |shadow| {
+                        owes_a_sweep(shadow, owed.hlc)
+                            && shadow.sweep_owed.is_none_or(|own| own < owed)
+                    },
+                )
+        {
+            shadow.sweep_owed = Some(owed);
+            Engine::put_collection_meta(&txn, &shadow)?;
+            changed = true;
+        }
+        if changed {
+            txn.commit()?;
+        } else {
+            txn.abort()?;
+        }
+        Ok(Some(standing))
     }
 
     /// One record of a `field` collection stamped after the drop `dropped`: what the drop leaves of it. The
@@ -977,12 +1090,14 @@ impl Engine {
         Ok(())
     }
 
-    /// At a start: sweep every collection that owes one for a tombstone this
-    /// member holds, so a store that was left with stragglers (a drop applied
-    /// before the sweep existed, or a stop in the middle of one) is healed
-    /// before it serves. The floor each sweep sets is the marker that it was
-    /// done, so a store with nothing owed pays one pass over the collection
-    /// list. A stop ends it between two chunks and the next start continues.
+    /// At a start: sweep every collection that owes one, for a tombstone this
+    /// member holds or for what its row records
+    /// ([`CollectionMeta::sweep_owed`]), at the greater of the two, so a store
+    /// that was left with stragglers (a drop applied before the sweep existed,
+    /// or a stop in the middle of one) is healed before it serves. The floor
+    /// each sweep sets says it was done, so a store with nothing owed pays one
+    /// pass over the collection list. A stop ends it between two chunks and the
+    /// next start continues.
     pub fn reconcile_late_drops(&self) -> Result<usize> {
         use crate::open_progress::{OpenPhase, open_stop_requested, set_open_phase};
 
@@ -992,7 +1107,7 @@ impl Engine {
             .all_collections()?
             .into_iter()
             .filter_map(|standing| {
-                let dropped = *tombstones.get(&standing.id)?;
+                let dropped = tombstones.get(&standing.id).copied().max(standing.sweep_owed)?;
                 owes_a_sweep(&standing, dropped.hlc).then_some((standing, dropped))
             })
             .collect();

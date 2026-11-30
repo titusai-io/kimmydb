@@ -4876,7 +4876,7 @@ impl Engine {
                     continue;
                 };
                 high = high.max(meta.created);
-                high = high.max(meta.incarnation_floor.unwrap_or(Hlc::ZERO));
+                high = high.max(meta.floor_in_force().unwrap_or(Hlc::ZERO));
                 high = high.max(meta.vector_changed.map_or(Hlc::ZERO, |stamp| stamp.hlc));
                 high = high.max(meta.validator_changed.map_or(Hlc::ZERO, |stamp| stamp.hlc));
                 for index in &meta.indexes {

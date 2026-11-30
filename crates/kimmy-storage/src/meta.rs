@@ -109,6 +109,12 @@ pub struct CollectionMeta {
     /// never documents: a stage's rows are the job's output and may be stamped below it. `None` for a physical that replaced nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub definition_floor: Option<Hlc>,
+    /// A sweep this row still owes, up to this stamp (ADR-231). The sweep records it in a commit of its own before it
+    /// removes anything, it only rises, and the last chunk of a sweep whose floor covers its time clears it. A stop,
+    /// or another apply between two chunks, finds it here. Until then its time is read as a floor
+    /// ([`Self::floor_in_force`]). It never travels: a page's state carries `incarnation_floor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sweep_owed: Option<kimmy_core::Stamp>,
     /// Set when a replicated drop met writes stamped after it and the life was
     /// **re-dated** instead of buried: `created` was moved to just after the
     /// drop (ADR-231, extended). Holds that `created` and, once the sweep is
@@ -146,6 +152,13 @@ pub struct Redated {
 }
 
 impl CollectionMeta {
+    /// The floor **in force**: the later of `incarnation_floor` and the time of a sweep still owed. What refuses by a
+    /// floor, or asks whether a drop has been taken, reads this one. Whether this row *owes* a sweep is asked of
+    /// `incarnation_floor` alone, and so is what a page says of the life.
+    pub fn floor_in_force(&self) -> Option<Hlc> {
+        self.incarnation_floor.max(self.sweep_owed.map(|owed| owed.hlc))
+    }
+
     /// Whether this life was re-dated by a drop that met writes stamped after
     /// it, and has not been re-created since.
     pub fn is_redated(&self) -> bool {
@@ -196,6 +209,7 @@ impl CollectionMeta {
             validator_changed: None,
             incarnation_floor,
             definition_floor: None,
+            sweep_owed: None,
             redated: None,
         }
     }

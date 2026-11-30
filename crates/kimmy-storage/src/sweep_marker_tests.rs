@@ -159,7 +159,9 @@ fn clear_marker(e: &Engine, name: &str) {
 fn claim_shadows_settled(e: &Engine) {
     let all = e.all_collections().unwrap();
     for shadow in &all {
-        let Some(base) = kimmy_core::vector_meta::base_name(&shadow.name) else { continue };
+        let Some(base) = kimmy_core::vector_meta::base_name(&shadow.name) else {
+            continue;
+        };
         let parent = all.iter().find(|c| c.db == shadow.db && c.name == base);
         let record = e
             .collection_dropped_at(CollectionId::derive(&shadow.db, base))
@@ -200,6 +202,11 @@ const SECOND_UNHEARD: i64 = -2;
 /// With `carried`, C's page carries A's drop record, and the sweep it starts is stamped with it. Without, C has
 /// forgotten the record, and the sweep is stamped with the drop's time and the zero node.
 fn a_life_that_owes_a_long_sweep(carried: bool) -> Owing {
+    a_life_that_owes_a_long_sweep_with(carried, &[])
+}
+
+/// [`a_life_that_owes_a_long_sweep`], the life before also bringing the indexes named, which B takes.
+fn a_life_that_owes_a_long_sweep_with(carried: bool, indexes: &[&str]) -> Owing {
     let n = (SWEEP_CHUNK * 2 + 17) as i64;
     let (a, da) = engine();
     let (b, db) = engine();
@@ -207,6 +214,10 @@ fn a_life_that_owes_a_long_sweep(carried: bool) -> Owing {
     let first = a.create_collection("shop", "orders").unwrap();
     for i in 0..n {
         a.insert(&first, doc! { "_id": i }).unwrap();
+    }
+    for name in indexes {
+        let field = vec![IndexField::ascending(*name)];
+        a.create_index("shop", "orders", field, false, Some((*name).into())).unwrap();
     }
     let before_the_drop = everything(&a);
     later();
@@ -684,6 +695,11 @@ fn a_lower_sweep_run_after_a_stopped_higher_one_finishes_both() {
     assert_eq!(floor_of_row(&b, "orders"), None, "premise: no floor yet");
     assert_eq!(records(&b, "orders"), 17 + BETWEEN as u64 + 1, "premise: one chunk went");
     b.sweep_late_drop_until("shop", "orders", s1, &|| Ok(())).unwrap();
+    assert_eq!(
+        (records(&b, "orders"), floor_of_row(&b, "orders"), marker_of(&b, "orders")),
+        (1, Some(s2.hlc), None),
+        "CLAIM: the lower call runs at what is owed, and finishes the higher sweep before it returns"
+    );
     b.close().expect("premise: a clean close");
     let b = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
     b.reconcile_late_drops().unwrap();
@@ -711,6 +727,8 @@ fn a_lower_sweep_leaves_a_higher_marker_standing() {
         Some(s2),
         "CLAIM: the higher sweep is still owed once the lower one has finished"
     );
+    // With the lower drop's record held, which this life's floor already covers.
+    b.record_collection_drop(orders_id(), s1).unwrap();
     let b = reopen(b, &dir);
     b.reconcile_late_drops().unwrap();
     assert_eq!(
@@ -718,6 +736,302 @@ fn a_lower_sweep_leaves_a_higher_marker_standing() {
         (1, Some(s2.hlc), None),
         "CLAIM: the next start finishes it"
     );
+}
+
+// -- At the sweep's own commits ------------------------------------------------------------------------------
+
+fn stopped() -> crate::StorageError {
+    crate::StorageError::Stopping(crate::StopReason::Shutdown)
+}
+
+/// Apply C's page to B, where something set ahead of it ends the sweep.
+fn the_page_is_stopped(world: &Owing) {
+    let mut progress = SnapshotProgress::whole_database();
+    let outcome = world.b.apply_snapshot_page(world.c.node_id(), &mut progress, &world.page);
+    assert!(matches!(outcome, Err(crate::StorageError::Stopping(_))), "premise: the stop");
+}
+
+#[test]
+fn a_sweep_records_what_it_owes_before_it_removes_anything() {
+    let world = a_life_that_owes_a_long_sweep(true);
+    crate::late_drop::hooks::run_after_the_next_marker_commit(|| Err(stopped()));
+    the_page_is_stopped(&world);
+    assert_eq!(
+        (records(&world.b, "orders"), floor_of_row(&world.b, "orders")),
+        ((SWEEP_CHUNK * 2 + 17) as u64, None),
+        "premise: nothing is removed yet"
+    );
+    assert_eq!(
+        marker_of(&world.b, "orders"),
+        Some(world.dropped),
+        "CLAIM: the row says what is owed before the sweep removes anything"
+    );
+    let b = reopen(world.b, &world.dir);
+    b.reconcile_late_drops().unwrap();
+    assert_eq!(
+        (records(&b, "orders"), floor_of_row(&b, "orders"), marker_of(&b, "orders")),
+        (0, Some(world.dropped.hlc), None),
+        "CLAIM: the next start runs the sweep"
+    );
+}
+
+#[test]
+fn a_stop_after_the_first_definition_is_removed_leaves_the_sweep_owed() {
+    let world = a_life_that_owes_a_long_sweep_with(true, &["old_a", "old_b"]);
+    let held = |b: &Engine| {
+        let meta = b.get_collection("shop", "orders").unwrap();
+        ["old_a", "old_b"].iter().filter(|name| meta.index(name).is_some()).count()
+    };
+    assert_eq!(held(&world.b), 2, "premise: B took both");
+    crate::late_drop::hooks::run_after_the_next_definition_commit(|| Err(stopped()));
+    the_page_is_stopped(&world);
+    assert_eq!(
+        (held(&world.b), records(&world.b, "orders"), floor_of_row(&world.b, "orders")),
+        (1, (SWEEP_CHUNK * 2 + 17) as u64, None),
+        "premise: one definition is gone, and nothing else"
+    );
+    assert_eq!(
+        marker_of(&world.b, "orders"),
+        Some(world.dropped),
+        "CLAIM: the row says what is owed before a definition is removed"
+    );
+    let b = reopen(world.b, &world.dir);
+    b.reconcile_late_drops().unwrap();
+    assert_eq!(
+        (held(&b), records(&b, "orders"), floor_of_row(&b, "orders"), marker_of(&b, "orders")),
+        (0, 0, Some(world.dropped.hlc), None),
+        "CLAIM: the next start finishes the sweep, definitions and records"
+    );
+}
+
+#[test]
+fn what_a_member_owes_does_not_travel_on_its_pages() {
+    let world = a_life_that_owes_a_long_sweep(false);
+    stop_the_page_after_a_chunk(&world, |_| {});
+    let b = reopen(world.b, &world.dir);
+    assert!(marker_of(&b, "orders").is_some(), "CLAIM: the stopped sweep left what it owes");
+    let page = b.snapshot_page(None, None).unwrap();
+    let state = page
+        .collections
+        .iter()
+        .find(|state| state.db == "shop" && state.name == "orders")
+        .expect("premise: the page carries the collection");
+    assert_eq!(
+        state.incarnation_floor,
+        floor_of_row(&b, "orders"),
+        "CLAIM: the page names the row's own floor, and none here"
+    );
+    assert!(
+        page.dropped.is_none() && page.dropped_collections.iter().all(|(id, _)| *id != orders_id()),
+        "CLAIM: and no drop of the collection"
+    );
+    let (d, _dd) = engine();
+    transfer(&d, &b);
+    assert_eq!(
+        (floor_of_row(&d, "orders"), marker_of(&d, "orders")),
+        (None, None),
+        "CLAIM: a member that takes the page holds neither a floor nor a sweep owed"
+    );
+}
+
+#[test]
+fn a_shadow_that_owes_nothing_is_not_marked_with_its_parent() {
+    let world = a_life_with_vectors_that_owes_a_sweep();
+    let shadow = shadow_name("orders");
+    edit_row(&world.b, &shadow, |row| {
+        row.insert("incarnation_floor".into(), serde_json::to_value(world.dropped.hlc).unwrap());
+    });
+    let standing = world.b.get_collection("shop", &shadow).unwrap();
+    assert!(
+        !crate::late_drop::owes_a_sweep(&standing, world.dropped.hlc),
+        "premise: its own floor covers the drop"
+    );
+    crate::late_drop::hooks::run_after_the_next_marker_commit(|| Err(stopped()));
+    let mut progress = SnapshotProgress::whole_database();
+    let outcome = world.b.apply_snapshot_page(world.c.node_id(), &mut progress, &world.page);
+    assert!(matches!(outcome, Err(crate::StorageError::Stopping(_))), "premise: the stop");
+    assert_eq!(
+        marker_of(&world.b, "orders"),
+        Some(world.dropped),
+        "CLAIM: the collection's row says what is owed"
+    );
+    assert_eq!(marker_of(&world.b, &shadow), None, "CLAIM: the shadow's says nothing");
+}
+
+#[test]
+fn a_shadow_that_comes_to_owe_when_the_marker_is_raised_is_marked_in_that_commit() {
+    let (b, _dir, s1, s2) = records_under_two_stamps();
+    let b = Arc::new(b);
+    let hooked = Arc::clone(&b);
+    let seen = Rc::new(Cell::new(None));
+    let record = Rc::clone(&seen);
+    // Between two chunks of the sweep at S1: vectors are configured, and a second apply brings S2 and is stopped
+    // right after its own commit.
+    crate::late_drop::hooks::run_after_the_next_chunk(move || {
+        let shadow = shadow_name("orders");
+        hooked.configure_vectors("shop", "orders", byo_config()).unwrap();
+        let made = hooked.get_collection("shop", &shadow).unwrap();
+        assert!(crate::late_drop::owes_a_sweep(&made, s2.hlc), "premise: the shadow owes at S2");
+        assert_eq!(marker_of(&hooked, &shadow), None, "premise: and is not marked");
+        crate::late_drop::hooks::run_after_the_next_marker_commit(|| Err(stopped()));
+        let raised = hooked.sweep_late_drop("shop", "orders", s2);
+        assert!(matches!(raised, Err(crate::StorageError::Stopping(_))), "premise: the stop");
+        record.set(Some((marker_of(&hooked, "orders"), marker_of(&hooked, &shadow))));
+    });
+    b.sweep_late_drop_until("shop", "orders", s1, &|| Ok(())).unwrap();
+    let (parent, shadow) = seen.get().expect("premise: the second apply ran");
+    assert_eq!(parent, Some(s2), "CLAIM: the second apply raises what the collection owes");
+    assert_eq!(shadow, Some(s2), "CLAIM: and marks the shadow in the same commit");
+}
+
+#[test]
+fn a_sweep_covers_what_was_recorded_under_another_stamp_of_its_time() {
+    let world = a_life_that_owes_a_long_sweep(false);
+    let real = world.dropped;
+    assert!(
+        Stamp::new(real.hlc, no_origin(), Epoch::ZERO) < real,
+        "premise: the drop's own stamp sorts above the one built from its time"
+    );
+    let hooked = Arc::clone(&world.b);
+    let seen = Rc::new(Cell::new(None));
+    let record = Rc::clone(&seen);
+    // Between two chunks of the page's sweep, under the built stamp: a second apply brings the drop's own stamp and
+    // is stopped right after its commit. The page's sweep then runs to its end.
+    crate::late_drop::hooks::run_after_the_next_chunk(move || {
+        crate::late_drop::hooks::run_after_the_next_marker_commit(|| Err(stopped()));
+        let raised = hooked.sweep_late_drop("shop", "orders", real);
+        assert!(matches!(raised, Err(crate::StorageError::Stopping(_))), "premise: the stop");
+        record.set(Some(marker_of(&hooked, "orders")));
+    });
+    let mut progress = SnapshotProgress::whole_database();
+    world.b.apply_snapshot_page(world.c.node_id(), &mut progress, &world.page).unwrap();
+    assert_eq!(
+        seen.get(),
+        Some(Some(real)),
+        "CLAIM: the second apply raises what is owed to the drop's own stamp"
+    );
+    assert_eq!(
+        (floor_of_row(&world.b, "orders"), marker_of(&world.b, "orders")),
+        (Some(real.hlc), None),
+        "CLAIM: the sweep that finishes leaves nothing owed at its time"
+    );
+    level(&world.b, &world.c);
+    for (x, y, who) in
+        [(world.b.as_ref(), &world.c, "B asks C"), (&world.c, world.b.as_ref(), "C asks B")]
+    {
+        let got = digest_of(x, y);
+        assert!(
+            matches!(got, Some(DigestOutcome::Compared { .. })),
+            "CLAIM: the digest compares it, {who}: {got:?}"
+        );
+        let got = definitions_of(x, y);
+        assert!(
+            matches!(got, Some(DefinitionOutcome::Compared { .. })),
+            "CLAIM: the definition digest compares it, {who}: {got:?}"
+        );
+    }
+}
+
+#[test]
+fn what_is_recorded_as_owed_is_never_lowered() {
+    let (b, _dir, s1, s2) = records_under_two_stamps();
+    let b = Arc::new(b);
+    let hooked = Arc::clone(&b);
+    // Another apply records S2 after the sweep at S1 has begun and before it records its own.
+    crate::late_drop::hooks::run_before_the_next_marker(move || {
+        plant_marker(&hooked, "orders", s2)
+    });
+    b.sweep_late_drop_until("shop", "orders", s1, &|| Ok(())).unwrap();
+    // Either is safe: the sweep keeps to S1 and S2 stays owed, or it takes S2 up under its writer and finishes it.
+    let got = (floor_of_row(&b, "orders"), marker_of(&b, "orders"), records(&b, "orders"));
+    let kept_to_its_own = (Some(s1.hlc), Some(s2), BETWEEN as u64 + 1);
+    let took_up_the_higher = (Some(s2.hlc), None, 1);
+    assert!(
+        got == kept_to_its_own || got == took_up_the_higher,
+        "CLAIM: what was recorded above the sweep is neither lowered nor lost: {got:?}"
+    );
+}
+
+#[test]
+fn a_lower_sweep_stopped_midway_leaves_the_higher_stamp_recorded() {
+    let (b, _dir, s1, s2) = records_under_two_stamps();
+    plant_marker(&b, "orders", s2);
+    let removed_to = |b: &Engine| {
+        let row = b.digest_row(orders_id()).unwrap().expect("premise: a kept row");
+        row.bare_max.get(&s2.origin()).copied()
+    };
+    assert_eq!(removed_to(&b), None, "premise: nothing is removed under either stamp");
+    let asked = Cell::new(0);
+    let stop_before_the_second_chunk = || {
+        asked.set(asked.get() + 1);
+        match asked.get() {
+            1 => Ok(()),
+            _ => Err(stopped()),
+        }
+    };
+    let outcome = b.sweep_late_drop_until("shop", "orders", s1, &stop_before_the_second_chunk);
+    assert!(matches!(outcome, Err(crate::StorageError::Stopping(_))), "premise: the stop");
+    assert_eq!(
+        (records(&b, "orders"), floor_of_row(&b, "orders")),
+        (17 + BETWEEN as u64 + 1, None),
+        "premise: one chunk went"
+    );
+    assert_eq!(
+        removed_to(&b),
+        Some(s2.hlc),
+        "CLAIM: the lower call removes under what is recorded"
+    );
+    assert_eq!(marker_of(&b, "orders"), Some(s2), "CLAIM: and the record is not lowered");
+}
+
+#[test]
+fn a_start_takes_a_marked_row_at_a_higher_drop_it_holds() {
+    let (b, dir, s1, s2) = records_under_two_stamps();
+    plant_marker(&b, "orders", s1);
+    b.record_collection_drop(orders_id(), s2).unwrap();
+    b.close().expect("premise: a clean close");
+    let b = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+    b.reconcile_late_drops().unwrap();
+    assert_eq!(
+        (records(&b, "orders"), floor_of_row(&b, "orders"), marker_of(&b, "orders")),
+        (1, Some(s2.hlc), None),
+        "CLAIM: one reconcile takes a marked row at the higher of what it records and the drop held"
+    );
+}
+
+#[test]
+fn what_a_shadow_is_recorded_as_owing_is_never_lowered() {
+    let (b, _dir, s1, s2) = records_under_two_stamps();
+    let shadow = shadow_name("orders");
+    b.configure_vectors("shop", "orders", byo_config()).unwrap();
+    let made = b.get_collection("shop", &shadow).unwrap();
+    assert!(crate::late_drop::owes_a_sweep(&made, s2.hlc), "premise: the shadow owes at S2");
+    let b = Arc::new(b);
+    let hooked = Arc::clone(&b);
+    let named = shadow.clone();
+    crate::late_drop::hooks::run_before_the_next_marker(move || plant_marker(&hooked, &named, s2));
+    b.sweep_late_drop_until("shop", "orders", s1, &|| Ok(())).unwrap();
+    assert_eq!(
+        (floor_of_row(&b, &shadow), marker_of(&b, &shadow)),
+        (Some(s2.hlc), None),
+        "CLAIM: the shadow is swept at what it owed, not at the lower stamp of the sweep that marked its parent"
+    );
+}
+
+#[test]
+fn nothing_is_recorded_on_a_row_that_owes_nothing_by_the_time_of_the_writer() {
+    let (b, _dir, s1, _s2) = records_under_two_stamps();
+    let b = Arc::new(b);
+    let hooked = Arc::clone(&b);
+    // Another sweep finishes S1 after this one has asked and before it takes the writer.
+    crate::late_drop::hooks::run_before_the_next_marker(move || {
+        edit_row(&hooked, "orders", |row| {
+            row.insert("incarnation_floor".into(), serde_json::to_value(s1.hlc).unwrap());
+        });
+    });
+    b.sweep_late_drop_until("shop", "orders", s1, &|| Ok(())).unwrap();
+    assert_eq!(floor_of_row(&b, "orders"), Some(s1.hlc), "premise: the floor covers the stamp");
+    assert_eq!(marker_of(&b, "orders"), None, "CLAIM: nothing is recorded as owed");
 }
 
 // -- The readers of the floor --------------------------------------------------------------------------------
