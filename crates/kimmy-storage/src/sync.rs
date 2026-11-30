@@ -4380,6 +4380,24 @@ pub mod count_hooks {
 /// creation or burial of the same name lands in production, and a record of
 /// whether the losing side then took the branch that absorbs it. `cfg(test)`:
 /// reachable from no other crate and absent from every other build.
+/// Retention has walked the log for the expired collection tombstones it asked about and has not yet taken the writer to
+/// remove them (ADR-275, B1): a race point for tests, nothing in a build that ships. Here rather than at the call, so that
+/// `gc.rs` holds no test item above its tests.
+pub(crate) fn at_the_tombstone_removal() {
+    #[cfg(test)]
+    race_hooks::reach(race_hooks::Race::TombstoneRemoval);
+}
+
+/// Retention kept a tombstone because a write of its collection arrived during its walk: the race absorbed, for tests.
+pub(crate) fn the_tombstone_removal_kept(kept: bool) {
+    #[cfg(test)]
+    if kept {
+        race_hooks::absorbed(race_hooks::Race::TombstoneRemoval);
+    }
+    #[cfg(not(test))]
+    let _ = kept;
+}
+
 #[cfg(test)]
 pub(crate) mod race_hooks {
     use std::cell::{Cell, RefCell};
@@ -8902,6 +8920,10 @@ mod tests {
         a.drop_collection("shop", "orders").unwrap();
         let id = kimmy_core::CollectionId::derive("shop", "orders");
         assert!(a.collection_dropped_at(id).unwrap().is_some());
+        assert!(
+            a.collect_the_oplog_of_for_test(id) > 0,
+            "premise: the log held entries of it; taken out as retention takes them, so B1 (ADR-275) keeps no tombstone for them"
+        );
 
         let outcome = a
             .collect_garbage_at(

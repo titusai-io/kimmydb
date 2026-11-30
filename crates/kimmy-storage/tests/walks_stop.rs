@@ -49,6 +49,9 @@ const STOP_AWARE_WALKS: &[&str] = &[
     // Retention's scans, which serve no client.
     "gc::Engine::collect_oplog",
     "gc::Engine::collect_tombstones_within",
+    // Whether the log holds an entry of a collection whose tombstone has
+    // expired (ADR-275, B1): the oplog's headers, in a pass that serves no client.
+    "gc::Engine::newest_entries_in",
     // The read ahead of a drop purge chunk, which serves no client: the stop is
     // its error, so the chunk never reaches the writer during the drain.
     "engine::Engine::warm_purge_chunk",
@@ -235,6 +238,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "faults::Engine::corrupt_oplog_for_test",
         "test support, built only with test-hooks: damages the store on purpose",
     ),
+    (
+        "faults::Engine::collect_the_oplog_of_for_test",
+        "test support, built only with test-hooks: the oplog of a test's own small store, read for one collection's keys",
+    ),
     ("divergence::next_probe", "an in-memory set's range, not a table"),
     (
         "engine::Engine::metadata_high_water",
@@ -363,6 +370,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "the collection registry: one row per collection, however many documents",
     ),
     ("gc::Engine::scan_dropped_collections", "the dropped-collection registry: one row per drop"),
+    (
+        "gc::Engine::collections_arrived_after",
+        "under retention's writer, the oplog's arrivals after the tail its walk of the log read: the writes that landed during that walk, and no more (ADR-275, B1)",
+    ),
     ("gc::Engine::scan_dropped_indexes", "the dropped-index registry: one row per drop"),
     (
         "gc::Engine::trim_violation_rows",

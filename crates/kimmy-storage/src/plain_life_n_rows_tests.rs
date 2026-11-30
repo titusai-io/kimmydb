@@ -385,6 +385,10 @@ fn row4_a_row_older_than_the_retention_is_kept_while_either_tombstone_exists_and
     );
 
     // 2: a cutoff between the two tombstones
+    assert!(
+        m.collect_the_oplog_of_for_test(id_of("orders")) > 0,
+        "premise: the log held entries of it; taken out as retention takes them, so B1 (ADR-275) keeps no tombstone for them"
+    );
     pass(own_drop.stamp.hlc.wall_ms + 1_000 + 5_000);
     assert_eq!(
         m.collection_dropped_at(id_of("orders")).unwrap(),
@@ -449,6 +453,10 @@ fn w3_a_stages_names_and_options_rows_are_kept_while_a_tombstone_covers_it_and_c
     assert!(has_names_row(&m, STAGE), "the names row is kept while the tombstone stands");
     assert!(options_of(&m, STAGE).is_some(), "and the options row");
 
+    assert!(
+        m.collect_the_oplog_of_for_test(id_of(STAGE)) > 0,
+        "premise: the log held entries of it; taken out as retention takes them, so B1 (ADR-275) keeps no tombstone for them"
+    );
     m.collect_garbage_at(drop.stamp.hlc.wall_ms + 1_000 + 5_000, policy)
         .expect("the second pass runs");
     assert_eq!(
@@ -505,6 +513,10 @@ fn an_options_row_is_kept_while_its_collection_stands_and_while_its_own_tombston
         "premise: the pass collected nothing"
     );
     assert!(options_of(&m, "orders").is_some(), "kept while its own tombstone stands");
+    assert!(
+        m.collect_the_oplog_of_for_test(id_of("orders")) > 0,
+        "premise: the log held entries of it; taken out as retention takes them, so B1 (ADR-275) keeps no tombstone for them"
+    );
     m.collect_garbage_at(own_drop.stamp.hlc.wall_ms + 1_000 + 5_000, policy)
         .expect("the pass runs");
     assert_eq!(m.collection_dropped_at(id_of("orders")).unwrap(), None, "premise: collected");
@@ -652,6 +664,10 @@ fn w1c_a_gone_collection_with_no_tombstone_of_its_own_carries_its_row_and_names_
     window(&m, std::slice::from_ref(&own_drop));
     window(&m, std::slice::from_ref(&database_drop));
     m.finish_purges_now().expect("the purges finish");
+    assert!(
+        m.collect_the_oplog_of_for_test(id) > 0,
+        "premise: the log held entries of it; taken out as retention takes them, so B1 (ADR-275) keeps no tombstone for them"
+    );
     // the collector, with a cutoff between the two drops: the collection's own tombstone goes, the database's stays
     m.collect_garbage_at(
         own_drop.stamp.hlc.wall_ms + 1_000 + 5_000,

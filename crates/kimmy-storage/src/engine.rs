@@ -283,6 +283,10 @@ pub struct Engine {
     /// cleared when the pull completes or is forgotten (`forget_snapshot_progress`). The collector of the options rows leaves every row alone while
     /// one is registered. In memory only: a pull a restart interrupts begins again at page one.
     pub(crate) pulls_in_flight: Mutex<std::collections::HashSet<(NodeId, Option<CollectionId>)>>,
+    /// Retention's memo of the collection tombstones it kept because the log held an entry of the collection (ADR-275, B1): by
+    /// collection id, the newest such entry it saw. A kept tombstone is not looked for in the log again while that entry is at or
+    /// above the oplog's cutoff, which the pass has not collected. In memory only: a start walks the log again at its first pass.
+    pub(crate) kept_tombstones: Mutex<std::collections::HashMap<u64, Hlc>>,
     /// Whole-database joins this member restarted since start (`kimmy_snapshot_join_restarts_total`).
     pub(crate) snapshot_join_restarts: std::sync::atomic::AtomicU64,
     /// Stages a join's last page listed as not alive that this member left standing or held none of, and did not restart for
@@ -2055,6 +2059,7 @@ impl Engine {
             register_resolve_fallbacks: std::sync::atomic::AtomicU64::new(0),
             snapshot_restarted: Mutex::new(std::collections::HashMap::new()),
             pulls_in_flight: Mutex::new(std::collections::HashSet::new()),
+            kept_tombstones: Mutex::new(std::collections::HashMap::new()),
             snapshot_join_restarts: std::sync::atomic::AtomicU64::new(0),
             snapshot_listed_stages_left: std::sync::atomic::AtomicU64::new(0),
             register_life_burials: Default::default(),
@@ -11395,6 +11400,14 @@ mod tests {
         );
 
         engine.finish_purges_now().unwrap();
+        // The log still holds the collection's entries (the drop's own among them, the log's newest, which retention
+        // never takes), and a tombstone is kept while it does (ADR-275, B1): taken out as retention takes them, so the
+        // rows alone are what this row is about.
+        assert!(
+            engine.collect_the_oplog_of_for_test(coll.id) > 0,
+            "premise: the log held entries of it; taken out as retention takes them, so B1 (ADR-275) keeps no tombstone for them"
+        );
+        engine.collect_the_oplog_of_for_test(shadow.id);
         engine.collect_garbage_at(later, policy).unwrap();
         for id in [coll.id, shadow.id] {
             assert!(

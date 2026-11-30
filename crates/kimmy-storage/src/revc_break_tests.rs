@@ -652,6 +652,10 @@ fn revc_an_old_life_after_its_drop_tombstone_was_collected_is_not_written_back()
     assert!(r.drop_collection("shop", "orders").unwrap());
     r.finish_purges_now().unwrap();
     later();
+    assert!(
+        r.collect_the_oplog_of_for_test(orders()) > 0,
+        "premise: the log held entries of it; taken out as retention takes them, so B1 (ADR-275) keeps no tombstone for them"
+    );
     let outcome = collect_at(&r, now());
     assert!(outcome.tombstones_removed >= 1, "premise: the drop's tombstone collected");
     assert!(r.collection_dropped_at(orders()).unwrap().is_none(), "premise");
@@ -682,6 +686,10 @@ fn revc_an_old_life_after_its_database_tombstone_was_collected_is_not_written_ba
     assert!(r.drop_database("shop").unwrap());
     r.finish_purges_now().unwrap();
     later();
+    assert!(
+        r.collect_the_oplog_of_for_test(orders()) > 0,
+        "premise: the log held entries of it; taken out as retention takes them, so B1 (ADR-275) keeps no tombstone for them"
+    );
     assert!(collect_at(&r, now()).tombstones_removed >= 1, "premise");
     later();
     r.create_collection("shop", "orders").unwrap();
@@ -1094,6 +1102,10 @@ fn revc_an_index_of_a_life_this_member_ended_is_not_built_after_the_tombstone_is
         assert!(r.drop_collection("shop", "orders").unwrap());
         r.finish_purges_now().unwrap();
         later();
+        assert!(
+            r.collect_the_oplog_of_for_test(orders()) > 0,
+            "premise: the log held entries of it; taken out as retention takes them, so B1 (ADR-275) keeps no tombstone for them"
+        );
         assert!(collect_at(&r, now()).tombstones_removed >= 1);
         later();
         r.create_collection("shop", "orders").unwrap();

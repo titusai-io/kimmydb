@@ -312,6 +312,10 @@ fn w1e_a_member_holding_the_row_judges_a_write_at_or_below_the_databases_drop_hi
     window(&m, std::slice::from_ref(&own_drop));
     window(&m, std::slice::from_ref(&database_drop));
     m.finish_purges_now().expect("the purges finish");
+    assert!(
+        m.collect_the_oplog_of_for_test(id_of("orders")) > 0,
+        "premise: the log held entries of it; taken out as retention takes them, so B1 (ADR-275) keeps no tombstone for them"
+    );
     m.collect_garbage_at(
         own_drop.stamp.hlc.wall_ms + 1_000 + 5_000,
         crate::RetentionPolicy::new(31_536_000, 1),

@@ -116,7 +116,8 @@ impl Engine {
         // it as rows left behind (ADR-189). The pass asks the purger to look,
         // and keeps any tombstone with rows still under it, below.
         self.ask_for_owed_check();
-        let oplog_removed = self.collect_oplog(cutoff(now_ms, policy.oplog_secs))?;
+        let oplog_cutoff = cutoff(now_ms, policy.oplog_secs);
+        let oplog_removed = self.collect_oplog(oplog_cutoff)?;
         if oplog_removed > 0 {
             self.trim_violation_rows()?;
         }
@@ -124,7 +125,7 @@ impl Engine {
         let outcome = GcOutcome {
             oplog_removed,
             tombstones_removed: self.collect_tombstones(tombstone_cutoff)?
-                + self.collect_dropped_collections(tombstone_cutoff)?
+                + self.collect_dropped_collections(tombstone_cutoff, oplog_cutoff)?
                 + self.collect_dropped_indexes(tombstone_cutoff)?,
         };
         // After the tombstones: an options row nothing holds any more (unit P, P12) goes with the last tombstone that covered it
@@ -539,11 +540,104 @@ impl Engine {
     /// Counted alongside document tombstones because they answer the same
     /// question over the same window: "was this deleted more recently than the
     /// thing a peer is trying to replay?"
-    fn collect_dropped_collections(&self, cutoff: Hlc) -> Result<usize> {
-        let expired = self.scan_dropped_collections(cutoff)?;
-        #[cfg(test)]
-        crate::sync::race_hooks::reach(crate::sync::race_hooks::Race::TombstoneRemoval);
-        self.remove_dropped_collections(&expired, cutoff)
+    ///
+    /// **A tombstone is kept while the log holds an entry addressed to its
+    /// collection** (ADR-275, B1), whatever its age: the log keeps a write it
+    /// judged history, and a member that is handed that write and holds neither
+    /// the collection nor its tombstone must be able to fetch the fact that judged
+    /// it. `oplog_cutoff` is this pass's oplog cutoff, which bounds the memo.
+    fn collect_dropped_collections(&self, cutoff: Hlc, oplog_cutoff: Hlc) -> Result<usize> {
+        let mut expired = self.scan_dropped_collections(cutoff)?;
+        let walked = self.keep_tombstones_the_log_holds(&mut expired, oplog_cutoff)?;
+        crate::sync::at_the_tombstone_removal();
+        self.remove_dropped_collections_after(&expired, cutoff, walked)
+    }
+
+    /// Take out of `expired` every tombstone whose collection has an entry in
+    /// the log. The log is walked only when a tombstone is expired, and not for
+    /// one this process kept while the newest entry of its collection it saw is
+    /// at or above `oplog_cutoff` (`Engine::kept_tombstones`): retention has not
+    /// collected that entry, so it is still there. One walk serves every
+    /// tombstone that needs one. An entry whose header does not decode might
+    /// name any collection, so a walk that meets one keeps every tombstone it
+    /// was asked about, and remembers none.
+    ///
+    /// -> the arrival tail the walk's transaction saw, when it walked: a write
+    /// of an asked collection that arrives after it is looked for again under
+    /// the writer ([`Self::remove_dropped_collections_after`]).
+    fn keep_tombstones_the_log_holds(
+        &self,
+        expired: &mut Vec<(u64, Vec<u8>)>,
+        oplog_cutoff: Hlc,
+    ) -> Result<Option<Option<u64>>> {
+        if expired.is_empty() {
+            return Ok(None);
+        }
+        let mut asked = std::collections::HashSet::new();
+        {
+            let memo = self.kept_tombstones.lock();
+            expired.retain(|(id, _)| match memo.get(id) {
+                Some(newest) if *newest >= oplog_cutoff => false,
+                _ => {
+                    asked.insert(*id);
+                    true
+                }
+            });
+        }
+        if asked.is_empty() {
+            return Ok(None);
+        }
+        let txn = self.db().begin_read()?;
+        let tail = txn.open_table(tables::OPLOG_ARRIVAL)?.last()?.map(|(seq, _)| seq.value());
+        let Some(newest) = self.newest_entries_in(&txn, &asked)? else {
+            expired.retain(|(id, _)| !asked.contains(id));
+            return Ok(None);
+        };
+        drop(txn);
+        let mut memo = self.kept_tombstones.lock();
+        for id in &asked {
+            match newest.get(id) {
+                Some(hlc) => memo.insert(*id, *hlc),
+                None => memo.remove(id),
+            };
+        }
+        drop(memo);
+        expired.retain(|(id, _)| !newest.contains_key(id));
+        Ok(Some(tail))
+    }
+
+    /// The newest entry the log holds of each collection in `ids`, by its id,
+    /// in a read transaction the caller holds; `None` when an entry's header
+    /// does not decode. One walk of the log, reading each entry's header only,
+    /// that serves no client and ends at the stop. A database's drop names the
+    /// database's id, which is no collection, and is passed over: B1 keeps a
+    /// collection's tombstone, and a database's drop outlives what it judged.
+    pub(crate) fn newest_entries_in(
+        &self,
+        txn: &redb::ReadTransaction,
+        ids: &std::collections::HashSet<u64>,
+    ) -> Result<Option<std::collections::HashMap<u64, Hlc>>> {
+        let oplog = open_walk_table(txn, tables::OPLOG, self.walk(WalkScope::Background))?;
+        let mut newest = std::collections::HashMap::new();
+        for row in oplog.iter()? {
+            let (key, value) = row?;
+            // not a row: an entry this walk cannot read could name any collection.
+            let (Ok((kind, collection)), Ok(stamp)) = (
+                codec::decode_oplog_kind_and_collection(value.value()),
+                codec::decode_oplog_key(key.value()),
+            ) else {
+                warn!("an undecodable oplog entry keeps every expired collection tombstone");
+                return Ok(None);
+            };
+            if ids.contains(&collection.0) && !is_a_database_drop(kind, key.value(), value.value())
+            {
+                let at = newest.entry(collection.0).or_insert(stamp.hlc);
+                if stamp.hlc > *at {
+                    *at = stamp.hlc;
+                }
+            }
+        }
+        Ok(Some(newest))
     }
 
     /// The collection tombstones older than `cutoff`, each with the stamp bytes
@@ -589,11 +683,42 @@ impl Engine {
         expired: &[(u64, Vec<u8>)],
         cutoff: Hlc,
     ) -> Result<usize> {
+        self.remove_dropped_collections_after(expired, cutoff, None)
+    }
+
+    /// [`Self::remove_dropped_collections`], for tombstones a walk of the log
+    /// found no entry of (`walked`: the arrival tail that walk saw). A write of
+    /// one of their collections can have arrived since, judged history against
+    /// the tombstone still standing (ADR-275, B1): under the writer, the
+    /// arrivals after that tail are read, and the tombstone of a collection
+    /// one of them names is kept for the next pass. Only those arrivals, so a
+    /// member taking writes of other collections still collects. A header that
+    /// does not decode keeps every one, as in the walk.
+    fn remove_dropped_collections_after(
+        &self,
+        expired: &[(u64, Vec<u8>)],
+        cutoff: Hlc,
+        walked: Option<Option<u64>>,
+    ) -> Result<usize> {
         if expired.is_empty() {
             return Ok(0);
         }
 
+        let asked = expired.len();
         let txn = self.begin_write(WriterHolder::Retention)?;
+        let arrived = match walked {
+            Some(tail) => Some(Self::collections_arrived_after(&txn, tail)?),
+            None => None,
+        };
+        let expired: Vec<&(u64, Vec<u8>)> = expired
+            .iter()
+            .filter(|(id, _)| match &arrived {
+                None => true,
+                Some(Some(ids)) => !ids.contains(id),
+                Some(None) => false,
+            })
+            .collect();
+        crate::sync::the_tombstone_removal_kept(arrived.is_some() && expired.len() < asked);
         let mut removed = 0usize;
         {
             let mut dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
@@ -609,6 +734,31 @@ impl Engine {
         crate::tombstone_horizon::raise_tombstone_horizon_in_txn(&txn, cutoff)?;
         txn.commit()?;
         Ok(removed)
+    }
+
+    /// The collections the oplog's arrivals after `tail` name, read under the
+    /// writer; `None` when a header does not decode. Bounded by what arrived
+    /// since a walk of the log read `tail`: the writes of a retention pass's
+    /// walk.
+    fn collections_arrived_after(
+        txn: &redb::WriteTransaction,
+        tail: Option<u64>,
+    ) -> Result<Option<std::collections::HashSet<u64>>> {
+        let arrival = txn.open_table(tables::OPLOG_ARRIVAL)?;
+        let oplog = txn.open_table(tables::OPLOG)?;
+        let mut named = std::collections::HashSet::new();
+        for row in arrival.range(tail.map_or(0, |seq| seq + 1)..)? {
+            let (_, key) = row?;
+            let Some(value) = oplog.get(key.value())? else { continue };
+            let Ok((kind, collection)) = codec::decode_oplog_kind_and_collection(value.value())
+            else {
+                return Ok(None);
+            };
+            if !is_a_database_drop(kind, key.value(), value.value()) {
+                named.insert(collection.0);
+            }
+        }
+        Ok(Some(named))
     }
 
     /// Drop index tombstones older than `cutoff`.
@@ -695,6 +845,17 @@ pub(crate) type IndexTombstone = ((u64, u32), Vec<u8>);
 /// Saturating, so a retention window longer than the clock's age keeps
 /// everything instead of wrapping into a cutoff in the far future — which would
 /// collect the entire database.
+/// Whether the entry stored under `key` is a database's drop: a `DropCollection` filed under the reserved name (ADR-229).
+/// Its body is read only for a drop, which is rare.
+fn is_a_database_drop(kind: OpKind, key: &[u8], value: &[u8]) -> bool {
+    kind == OpKind::DropCollection
+        && codec::decode_oplog_entry(key, value)
+            .ok()
+            .and_then(|entry| entry.body)
+            .and_then(|body| bson::deserialize_from_slice::<kimmy_core::CollectionRef>(&body).ok())
+            .is_some_and(|target| target.name == kimmy_core::DATABASE_DROP_NAME)
+}
+
 fn cutoff(now_ms: u64, retention_secs: u64) -> Hlc {
     let age_ms = retention_secs.saturating_mul(1000);
     Hlc::new(now_ms.saturating_sub(age_ms), 0)
@@ -732,7 +893,10 @@ mod tests {
 
     /// A collection tombstone is how an owed purge is found, by the start and
     /// by the retention pass (ADR-158's addendum), so it is not collected
-    /// while rows remain under it, however old it is.
+    /// while rows remain under it, however old it is. (It is kept as well
+    /// while the log holds an entry of its collection, ADR-275's B1, so this
+    /// world collects the log first, behind a newer entry of another
+    /// collection: the rows are what it is about.)
     #[test]
     fn a_collection_tombstone_is_kept_while_its_drop_still_owes_rows() {
         let (engine, _dir) = engine();
@@ -749,14 +913,31 @@ mod tests {
             &kimmy_core::vector_meta::shadow_name("orders"),
         );
         assert!(engine.collection_dropped_at(shadow).unwrap().is_some(), "premise: the second");
+        let other = engine.create_collection("shop", "other").unwrap();
+        engine.insert(&other, doc! { "_id": 0i64 }).unwrap();
+        engine.collect_oplog(cutoff).unwrap();
+        let ids = [coll.id.0, shadow.0].into_iter().collect();
+        assert_eq!(
+            engine.newest_entries_of(&ids).unwrap(),
+            Some(std::collections::HashMap::new()),
+            "premise: the log holds no entry of either"
+        );
 
         // No rows are owed under that one, so it alone is collected.
-        assert_eq!(engine.collect_dropped_collections(cutoff).unwrap(), 1, "rows still owed");
+        assert_eq!(
+            engine.collect_dropped_collections(cutoff, cutoff).unwrap(),
+            1,
+            "rows still owed"
+        );
         assert!(engine.collection_dropped_at(shadow).unwrap().is_none());
         assert!(engine.collection_dropped_at(coll.id).unwrap().is_some());
 
         engine.purge_dropped_collection(coll.id).unwrap();
-        assert_eq!(engine.collect_dropped_collections(cutoff).unwrap(), 1, "nothing owed now");
+        assert_eq!(
+            engine.collect_dropped_collections(cutoff, cutoff).unwrap(),
+            1,
+            "nothing owed now"
+        );
         assert!(engine.collection_dropped_at(coll.id).unwrap().is_none());
     }
 

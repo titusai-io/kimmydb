@@ -8,6 +8,8 @@
 //! does not decode is not a document, and moving the live count for it would
 //! be the drift that guard exists to stop.
 
+use redb::ReadableDatabase;
+
 use crate::engine::{Engine, WriterHolder};
 use crate::meta::CollectionMeta;
 use crate::tables;
@@ -62,6 +64,52 @@ impl Engine {
             }
         }
         txn.commit().expect("the commit");
+    }
+
+    /// Overwrite the value of the oplog entry stamped `stamp` with bytes that do not decode, as a damaged store holds it.
+    pub fn corrupt_oplog_entry_for_test(&self, stamp: &kimmy_core::Stamp) {
+        let txn = self.begin_write(WriterHolder::Ddl).expect("the writer");
+        {
+            let mut oplog = txn.open_table(tables::OPLOG).expect("the table");
+            oplog
+                .insert(crate::codec::oplog_key(stamp).as_slice(), b"not an entry".as_slice())
+                .expect("the insert");
+        }
+        txn.commit().expect("the commit");
+    }
+
+    /// Remove every oplog entry addressed to collection `id`, each as retention's collection of one would
+    /// ([`Self::collect_oplog_entry_for_test`]), and leave the vectors and the horizons as they are: the log holds
+    /// nothing of the collection, and nothing else of the store moves. -> how many entries it removed.
+    pub fn collect_the_oplog_of_for_test(&self, id: kimmy_core::CollectionId) -> usize {
+        let stamps: Vec<kimmy_core::Stamp> = {
+            let txn = self.db().begin_read().expect("the reader");
+            let oplog = txn.open_table(tables::OPLOG).expect("the table");
+            redb::ReadableTable::iter(&oplog)
+                .expect("the oplog")
+                .filter_map(|row| {
+                    let (key, value) = row.expect("a row");
+                    let (_, collection) =
+                        crate::codec::decode_oplog_kind_and_collection(value.value()).ok()?;
+                    (collection == id)
+                        .then(|| crate::codec::decode_oplog_key(key.value()).expect("a key"))
+                })
+                .collect()
+        };
+        for stamp in &stamps {
+            self.collect_oplog_entry_for_test(stamp);
+        }
+        stamps.len()
+    }
+
+    /// The newest entry the log holds of each collection in `ids`, by its id ([`Self::newest_entries_in`] in a
+    /// read transaction of its own).
+    pub fn newest_entries_of(
+        &self,
+        ids: &std::collections::HashSet<u64>,
+    ) -> crate::error::Result<Option<std::collections::HashMap<u64, kimmy_core::Hlc>>> {
+        let txn = self.db().begin_read()?;
+        self.newest_entries_in(&txn, ids)
     }
 
     /// Remove one entry's oplog row, its mark if it was never applied and its arrival rows, as retention's

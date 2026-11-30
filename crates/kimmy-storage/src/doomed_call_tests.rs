@@ -837,6 +837,23 @@ fn a_tombstone_whose_own_drop_is_the_logs_newest_entry_is_kept_with_its_options_
     assert!(options_row_held(&m, PLAIN), "CLAIM: and its options row follows it");
 }
 
+/// Row 7. Row 1's pass: retention remembers the tombstone it kept, with the newest entry of its collection it saw (the late
+/// write). Kills "the memo is never set" (white-box, through the crate's field).
+#[test]
+fn a_kept_tombstone_is_remembered_with_the_newest_entry_of_its_collection() {
+    let world = a_member_with_a_late_write(true, true);
+    let (m, late) = (&world.m, world.late.as_ref().unwrap());
+
+    m.collect_garbage_at(world.t0 + 26_000, crate::RetentionPolicy::new(1, 1)).unwrap();
+
+    assert_eq!(buried_at(m, S1), Some(world.w.bind_s2.stamp), "premise: the tombstone is kept");
+    assert_eq!(
+        m.kept_tombstones.lock().get(&CollectionId::derive(DB, S1).0).copied(),
+        Some(late.stamp.hlc),
+        "CLAIM: retention remembers it, with the late write's stamp"
+    );
+}
+
 /// Row 8. Row 1's world, with the late write's entry unreadable in m's log (its value overwritten by hand, as a damaged store holds
 /// it). An entry retention cannot read might name any collection, so it keeps every expired collection tombstone it asked about.
 /// Kills "an undecodable entry is passed over".
@@ -844,14 +861,7 @@ fn a_tombstone_whose_own_drop_is_the_logs_newest_entry_is_kept_with_its_options_
 fn an_unreadable_entry_keeps_an_expired_collection_tombstone() {
     let world = a_member_with_a_late_write(true, true);
     let (m, late) = (&world.m, world.late.as_ref().unwrap());
-    let txn = m.db().begin_write().unwrap();
-    {
-        let mut oplog = txn.open_table(crate::tables::OPLOG).unwrap();
-        oplog
-            .insert(crate::codec::oplog_key(&late.stamp).as_slice(), b"not an entry".as_slice())
-            .unwrap();
-    }
-    txn.commit().unwrap();
+    m.corrupt_oplog_entry_for_test(&late.stamp);
 
     m.collect_garbage_at(world.t0 + 26_000, crate::RetentionPolicy::new(1, 1)).unwrap();
 
@@ -934,18 +944,13 @@ fn an_unreadable_arrival_between_the_walk_and_the_removal_keeps_the_tombstone() 
     let m = Arc::new(m);
     let late = a_late_write_into_s1(t0 + 30_000);
     let key = crate::codec::oplog_key(&late.stamp);
-    let (competitor, entry, damaged) = (Arc::clone(&m), late.clone(), key);
+    let (competitor, entry) = (Arc::clone(&m), late.clone());
 
     race_hooks::race(
         Race::TombstoneRemoval,
         move || {
             window(&competitor, std::slice::from_ref(&entry));
-            let txn = competitor.db().begin_write().unwrap();
-            {
-                let mut oplog = txn.open_table(crate::tables::OPLOG).unwrap();
-                oplog.insert(damaged.as_slice(), b"not an entry".as_slice()).unwrap();
-            }
-            txn.commit().unwrap();
+            competitor.corrupt_oplog_entry_for_test(&entry.stamp);
         },
         || m.collect_garbage_at(t0 + 26_000, crate::RetentionPolicy::new(1, 1)).unwrap(),
     );

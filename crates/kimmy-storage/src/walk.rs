@@ -756,6 +756,10 @@ mod tests {
             ("collect_garbage", |e, _| {
                 e.collect_garbage(crate::RetentionPolicy::new(0, 0)).map(drop)
             }),
+            // covers: gc::Engine::newest_entries_in
+            ("newest_entries_of", |e, c| {
+                e.newest_entries_of(&[c.id.0].into_iter().collect()).map(drop)
+            }),
             // covers: index::Engine::index_keyed_entries_after
             ("index_keyed_entries_after", |e, c| {
                 let index = c.index("by_n").unwrap();
