@@ -727,6 +727,16 @@ fn a_lower_sweep_leaves_a_higher_marker_standing() {
         Some(s2),
         "CLAIM: the higher sweep is still owed once the lower one has finished"
     );
+    // A record between the floor and what is owed is of the ended life.
+    let between =
+        Stamp::new(Hlc::new(s1.hlc.wall_ms + 3, 0), NodeId::from_bytes([9; 16]), Epoch::ZERO);
+    assert!(s1.hlc < between.hlc && between.hlc <= s2.hlc, "premise: between the two stamps");
+    assert!(
+        b.version_vector().unwrap().get(between.origin()) < between.hlc,
+        "premise: this member does not cover it"
+    );
+    b.apply_batch(&[remote_insert(between, 700_000)]).unwrap();
+    assert!(!has(&b, 700_000), "CLAIM: a record between the floor and what is owed is refused");
     // With the lower drop's record held, which this life's floor already covers.
     b.record_collection_drop(orders_id(), s1).unwrap();
     let b = reopen(b, &dir);
@@ -1120,6 +1130,44 @@ fn field_state_and_the_join_take_a_sweep_still_owed_as_the_floor() {
     txn.abort().unwrap();
     assert_eq!(floor, Some(owed.hlc), "CLAIM: field state is judged by what is owed");
     assert_eq!(passed_on, Some(owed.hlc), "CLAIM: the join passes on what is owed as the floor");
+}
+
+#[test]
+fn a_page_restores_no_unstamped_index_of_a_life_at_or_below_what_is_owed() {
+    let (a, _da) = engine();
+    a.create_collection("shop", "orders").unwrap();
+    a.create_index("shop", "orders", vec![IndexField::ascending("k")], false, Some("old_k".into()))
+        .unwrap();
+    let mut page = a.snapshot_page(None, None).unwrap();
+    assert!(page.next.is_none(), "premise: one page");
+    // No member of this version writes an index with no stamp: the page is made to carry one.
+    page.collections[0].indexes[0].created = None;
+    later();
+    let receiver = || {
+        let (b, db) = engine();
+        b.create_collection("shop", "orders").unwrap();
+        (b, db)
+    };
+    let restored = |b: &Engine| {
+        let mut progress = SnapshotProgress::whole_database();
+        b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+        b.get_collection("shop", "orders").unwrap().index("old_k").is_some()
+    };
+    let (control, _dc) = receiver();
+    assert!(restored(&control), "premise: with nothing owed the page restores it");
+    let (b, _db) = receiver();
+    let created = b.get_collection("shop", "orders").unwrap().created;
+    let owed = Stamp::new(Hlc::new(created.wall_ms - 1, 0), another_node(), Epoch::ZERO);
+    assert!(
+        page.collections[0].created <= owed.hlc && owed.hlc < created,
+        "premise: what is owed is above the page's life and below the one that stands"
+    );
+    plant_marker(&b, "orders", owed);
+    assert_eq!(floor_of_row(&b, "orders"), None, "premise: no floor");
+    assert!(
+        !restored(&b),
+        "CLAIM: an unstamped index of a life at or below what is owed is not restored"
+    );
 }
 
 /// Every product line of this crate that names the row's own floor, by file.
