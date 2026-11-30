@@ -17367,6 +17367,41 @@ vector token inside a hole are refused; the same tokens resume on a member whose
 get the delete; a token above every hole stamp still resumes on a member that holds one. Mutations,
 each red: the bare-path hole check removed, its comparison reversed, the vector path not consulting it; the held-token check removed; the held branch refusing every token; each `>` made `>=` (collected and hole).
 
+**Addendum, 2026-11-30: a collection stream is bounded by the life's floor in force, and a vector that covers a drop
+no longer resumes a token at or before it.**
+
+**The fault.** A collection stream asked the drop record alone where its collection's life began. A snapshot page that
+names a drop only by a life's floor makes the standing life sweep what it holds of the ended one
+([ADR-231](#adr-231--a-drop-that-reaches-a-newer-life-sets-its-floor-at-the-drop-and-removes-what-that-life-took-in-of-the-one-before)),
+and records no drop. So a token from before the removal resumed, the member's own or another's, and `from_start` or
+`start_at` replayed what had been removed. An ordinary creation after a drop takes the drop as its floor too, so once
+the record was collected nothing bounded a stream on any collection made again.
+
+**The rule, on opening a collection stream.** There are two bounds and each refuses: the drop record, as above, and the
+standing life's **floor in force**, the greater of its floor and what a sweep still owes.
+- A resume token stamped at or below the floor, by `Hlc`, a tie being the drop's, is `410`, whoever issued it. A floor
+  has no origin, so no vector can be asked whether its client was told. A client that did see the drop elsewhere gets a
+  `410` too many; it is never resumed in silence. One more case of it: a life a drop re-dated keeps a creation entry at
+  or below its floor, and a token naming that entry is refused.
+- Every stream passes over every entry of the collection stamped at or below the floor, with a token or without. It is
+  a field of the stream's own beside the drop's stamp, because a floor is an `Hlc`: a stamp built with a made-up node
+  would lose the tie to every real node.
+- Both are decided after the clamp, from one read of the standing row, so no arm of the clamp returns past them. No
+  healthy token is refused: an entry of the collection at or below the floor is the ended life's by the floor's
+  meaning, and every token a client holds takes its stamp from an event a stream delivered.
+
+**Withdrawn, by name: "Such a token is from the live incarnation when its entry is stamped after the drop or `D` covers
+the drop."** Another member's token resumes past a drop record only where it is stamped after the drop. A collection
+stream that is sent the drop ends there, or passes it over having delivered nothing at or before it. So a token at or
+before the drop whose vector covers it is the earlier life's, or got that coverage from state a snapshot gave, where its
+client may hold a record that is gone. Keeping the arm wherever a held record explains the floor would bring the silent
+resume back once the drop's entry reached a member that had first learned of the drop by a floor. A covering client at
+the drop's own stamp now reads the collection again, which is the documented way out.
+
+**What this does not close:** a stream already open when a sweep removes records; a client that listed the documents; and
+a token stamped above the floor held by a client of a removed record. A database or cluster stream is not bounded by a
+collection's floor.
+
 ## ADR-174 — A collection keeps its live document count, and the divergence check reads it
 
 > **Extends [ADR-133](#adr-133--a-periodic-cross-member-check-makes-a-divergence-no-counter-can-express-visible-without-repairing-it)**,
@@ -28292,7 +28327,9 @@ stamps (its YS1), and F17 from a storm test of the count half (a loop that repla
    `ChangeStream::passes_drops_below` is the `created` of the life the stream opened on, lowered to the token it
    resumed from and to every change it delivers, so a stream that has delivered a change at or before the drop (the
    earlier life's, replayed with no tombstone to floor it) still ends there, and a drop in the life's own `Hlc` ends
-   it (item 2). A `Cluster` stream delivers both relayed entries as it delivers any: a `dropCollection` for a
+   it (item 2). (Since [ADR-173](#adr-173--a-resume-token-carries-its-issuing-members-delivered-vector-and-resumes-on-any-member)'s
+   addendum of 2026-11-30, a life with a floor in force is bounded by it as well, so a replay of the earlier life now
+   takes a life with no floor: one made before its member held any drop of the name.) A `Cluster` stream delivers both relayed entries as it delivers any: a `dropCollection` for a
    collection that stands on that member, and a `createCollection` for one a drop refused there, its collection's or
    its database's. A `Database` stream delivers the drop (the collection stands in the database), and the refused
    creation only where the member holds a collection of that name (a collection the member does not hold matches no

@@ -282,7 +282,8 @@ collection dropped and recreated under the same name **reuses its id** — and
 the oplog is keyed by id, so the dead incarnation's entries are still there and
 still match.
 
-Two consequences, both fixed rather than documented:
+Two consequences, both fixed rather than documented (and a third, further down,
+for a member that no longer holds the drop's tombstone):
 
 - **`from_start` means the start of *this* collection.** It used to replay the
   previous incarnation's history and then invalidate immediately: a healthy
@@ -308,6 +309,31 @@ write on everywhere else. Through 0.29.0 both kinds of open were refused with
 
 Found by driving a real node and asking what actually happened, after a written
 claim about it turned out to describe something else entirely.
+
+**The collection's floor bounds a stream too** (from 0.62.0,
+[ADR-173](decisions.md#adr-173--a-resume-token-carries-its-issuing-members-delivered-vector-and-resumes-on-any-member),
+addendum). A collection made again after a drop keeps the time of that drop as its
+floor, and so does one a snapshot page tells of a drop its member never received.
+Nothing stamped at or below the floor is part of the collection, and the member
+may hold no tombstone to say so. So, on a collection stream:
+
+- **A resume token stamped at or below the floor is `410 resume_token_expired`**,
+  whether this member or another issued it. The test is the time alone: a tie is
+  the drop's. A client that had in fact seen the drop on another member can be
+  refused once, and reads the collection again.
+- **No stream replays anything stamped at or below it:** not `from_start`, not
+  `start_at`, not a resume the member accepts.
+- While a member is still removing what a drop ended, the time it is removing up
+  to counts as the floor.
+
+**Another member's token resumes past a drop tombstone only where it is stamped
+after the drop.** Before 0.62.0 it also resumed where its record of what had been
+delivered covered the drop.
+
+This holds for **every collection made again after a drop**, whether or not the
+tombstone is still held. It does **not** reach a stream that is already open when
+a member removes records, a client that listed the documents and has no token, or
+a token stamped above the floor that is held by a client of a removed record.
 
 ### A drop that arrives by replication ends streams too
 
@@ -352,10 +378,11 @@ a drop, where it would otherwise end with `Invalidate{CollectionDropped}` on a
 collection that still holds its documents. The test is the stream's own: the drop is
 stamped below the `created` of the life the stream opened on, and below the token it
 resumed from and every change it has delivered. A stream that has delivered a change
-at or before the drop (a `from_start` stream replaying the earlier life, with no
-tombstone left to floor it) holds history of the life the drop ended, and still ends
-there, and so does a stream at a drop in its life's own millisecond, which the drop
-wins.
+at or before the drop holds history of the life the drop ended, and still ends
+there (a `from_start` stream replaying the earlier life, which needs a life with no
+floor of its own and no tombstone to floor it: one made before its member held any
+drop of the name), and so does a stream at a drop in its life's own millisecond,
+which the drop wins.
 
 Wider scopes on the relaying member show the relayed entries as they show any entry.
 A `Cluster` stream delivers a `dropCollection` for a collection that still stands

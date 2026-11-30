@@ -167,7 +167,8 @@ impl Engine {
         let resolved =
             crate::engine::blocking(|| self.resolve_start(&scope, &options, &mut walked));
         report_resolve(self, began.elapsed(), &scope, &walked, resolved.is_ok());
-        let Resolved { opened, start, incarnation_floor, passes_drops_below } = resolved?;
+        let Resolved { opened, start, incarnation_floor, floor_in_force, passes_drops_below } =
+            resolved?;
 
         Ok(ChangeStream {
             rx,
@@ -183,6 +184,7 @@ impl Engine {
             skip: opened.skip,
             foreign_resume: opened.foreign,
             incarnation_floor,
+            floor_in_force,
             passes_drops_below,
             db_of_collection: HashMap::new(),
             finished: false,
@@ -252,16 +254,34 @@ impl Engine {
             WatchScope::Collection(id) => self.clamp_to_incarnation(*id, start, options, walked)?,
             _ => (start, None),
         };
-        // The life the stream follows, for the drops of earlier ones a member relays
-        // (`ChangeStream::passes_drops_below`).
-        let passes_drops_below = match scope {
-            WatchScope::Collection(id) => self.collection_by_id(*id)?.map(|live| {
-                let resumed = options.resume_after.as_ref().map(|token| token.to_stamp().hlc);
-                resumed.map_or(live.created, |at| at.min(live.created))
-            }),
+        // The standing row of the collection, read once and after the clamp, so that no
+        // arm of the clamp can return past what it bounds. An absent collection has no
+        // row and no floor.
+        let standing = match scope {
+            WatchScope::Collection(id) => self.collection_by_id(*id)?,
             _ => None,
         };
-        Ok(Resolved { opened, start, incarnation_floor, passes_drops_below })
+        // **The second bound: the standing life's floor in force** (ADR-173, addendum),
+        // the greater of its floor and what a sweep still owes (ADR-231). A snapshot
+        // page can name a drop by a life's floor alone, and an ordinary creation takes
+        // a drop as its floor, which outlives the drop record: in both, records at or
+        // below the floor are gone with no record to ask. A floor has no origin, so no
+        // vector says whether a token's client was told: a token at or below it, by
+        // `Hlc`, a tie the drop's, is refused, this member's or another's.
+        let floor_in_force = standing.as_ref().and_then(|live| live.floor_in_force());
+        if let Some(floor) = floor_in_force
+            && let Some(token) = &options.resume_after
+            && token.to_stamp().hlc <= floor
+        {
+            return Err(expired());
+        }
+        // The life the stream follows, for the drops of earlier ones a member relays
+        // (`ChangeStream::passes_drops_below`).
+        let passes_drops_below = standing.map(|live| {
+            let resumed = options.resume_after.as_ref().map(|token| token.to_stamp().hlc);
+            resumed.map_or(live.created, |at| at.min(live.created))
+        });
+        Ok(Resolved { opened, start, incarnation_floor, floor_in_force, passes_drops_below })
     }
 
     /// Move a start position forward past a drop of this collection.
@@ -299,14 +319,17 @@ impl Engine {
         // it. So the incarnation is bounded by the drop's stamp, as it is for a
         // drop this member never held, and the stream is floored at that stamp
         // instead of at a position (ADR-173). The token is from this
-        // incarnation when its entry is stamped after the drop or its vector
-        // covers the drop.
+        // incarnation when its entry is stamped after the drop, and only then.
+        // That its vector covers the drop is not enough: a collection stream
+        // that is sent the drop ends there, or passes it over having delivered
+        // nothing at or before it, so a token at or before the drop whose vector
+        // covers it is the earlier life's, or got that coverage from state a
+        // snapshot gave, where its client may hold a record that is gone.
         if let Some(token) = &options.resume_after
             && let Some(issued) = &token.issued
             && issued.by != self.origin()
         {
-            let after_the_drop = token.to_stamp() > dropped_at
-                || issued.delivered.get(dropped_at.origin()) >= dropped_at.hlc;
+            let after_the_drop = token.to_stamp() > dropped_at;
             return match after_the_drop {
                 true => Ok((start, Some((id, dropped_at)))),
                 false => Err(expired()),
@@ -1198,6 +1221,8 @@ struct Resolved {
     start: u64,
     /// See `ChangeStream::incarnation_floor`.
     incarnation_floor: Option<(CollectionId, Stamp)>,
+    /// See `ChangeStream::floor_in_force`.
+    floor_in_force: Option<Hlc>,
     /// See `ChangeStream::passes_drops_below`.
     passes_drops_below: Option<Hlc>,
 }
@@ -1467,6 +1492,13 @@ pub struct ChangeStream {
     /// before it belong to the previous one, and so does a creation in the
     /// drop's own `Hlc`.
     incarnation_floor: Option<(CollectionId, Stamp)>,
+    /// For a collection stream on a life with a floor in force: every entry of the
+    /// collection stamped at or below it, by `Hlc`, is passed over, with a token or
+    /// without. Beside `incarnation_floor` and not in it: that one is a drop's whole
+    /// stamp, and a floor has no node to build one from (a made-up node would lose the
+    /// tie to every real one). Read at the open: a floor taken while the stream is open
+    /// does not reach it.
+    floor_in_force: Option<Hlc>,
     /// For a collection stream opened on a life that stands: a drop of the collection
     /// stamped below this is of a life before the one the stream follows, and is passed
     /// over (ADR-236). A member that ignores a drop because its own life is newer appends
@@ -1671,6 +1703,13 @@ impl ChangeStream {
             && (entry.stamp <= floor
                 || (entry.kind == OpKind::CreateCollection && entry.stamp.hlc <= floor.hlc))
         {
+            return None;
+        }
+
+        // At or below the standing life's floor: of the life before it, whatever the
+        // entry's node. Set for a collection stream alone, and `in_scope` has already
+        // dropped every other collection's entry.
+        if self.floor_in_force.is_some_and(|floor| entry.stamp.hlc <= floor) {
             return None;
         }
 
