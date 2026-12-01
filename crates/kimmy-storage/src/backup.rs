@@ -938,6 +938,27 @@ mod tests {
             older.stamp.epoch,
         );
         assert!(!engine.apply_remote(&orders, &older).unwrap(), "premise: it lost");
+        // And an observation of its own (unit ST, pair 4d-1), so [MINE 33]'s figure has a row: a peer's insert under a
+        // unique value this member already holds, which it takes and reports.
+        let peer_dir = tempfile::tempdir().unwrap();
+        let peer = Engine::open(&peer_dir.path().join("kimmy.redb")).unwrap();
+        peer.create_collection("shop", "orders").unwrap();
+        peer.create_index("shop", "orders", vec![field("sku")], true, None).unwrap();
+        let theirs = peer.get_collection("shop", "orders").unwrap();
+        peer.insert(&theirs, doc! { "_id": 100i64, "sku": "SKU-1" }).unwrap();
+        let clash = peer
+            .entries_for_peer(kimmy_core::Hlc::ZERO, 1_000, crate::WalkScope::Request)
+            .unwrap()
+            .entries
+            .into_iter()
+            .rfind(|e| e.kind == kimmy_core::OpKind::Insert)
+            .unwrap();
+        engine.apply_remote(&orders, &clash).unwrap();
+        assert!(
+            engine.figure_vector().unwrap().get(engine.origin())
+                < engine.version_vector().unwrap().get(engine.origin()),
+            "premise: an observation of its own left the figure below the version vector"
+        );
         let mut out = Vec::new();
         engine.backup_to(&mut out, crate::WalkScope::Request).unwrap();
         let mut rest = &out[8 + 1 + 16 + 8..];
@@ -950,18 +971,25 @@ mod tests {
         }
         // The register's five tags (its four tables and the names table) are written only for a member that holds register rows, which
         // this engine does not: the register tests (`backup_register_tests`) read each of them from the backup of a swapped name. The
-        // base options are different: every creation writes one, so a populated engine's backup carries that tag.
+        // base options are different: every creation writes one, so a populated engine's backup carries that tag; and the figure's
+        // (unit ST, pair 4d-1), which the observation above gives a row.
         let register_tags = T_REGISTER..=T_REGISTER_NAMES;
-        // The figure's tag (unit ST, pair 4d-1) likewise: a row stands only while one of the member's own observations
-        // stands above its last real entry, which this engine has none of. `st_figure_tests` (NR-37 (b), NR-38 (b)) read
-        // it back from a restored backup.
-        let expected: Vec<u8> = (1..=CARRIED.len() as u8)
-            .filter(|tag| !register_tags.contains(tag) && *tag != T_OPLOG_FIGURE)
-            .collect();
+        let expected: Vec<u8> =
+            (1..=CARRIED.len() as u8).filter(|tag| !register_tags.contains(tag)).collect();
         assert_eq!(
             tags.into_iter().collect::<Vec<u8>>(),
             expected,
             "a populated engine's backup carries one tag per carried table but the register's"
+        );
+        // And the restore reads the figure's rows back: the restored member's figure is the source's.
+        let restored_dir = tempfile::tempdir().unwrap();
+        let path = restored_dir.path().join("kimmy.redb");
+        restore(&path, &mut out.as_slice()).unwrap();
+        let restored = Engine::open(&path).unwrap();
+        assert_eq!(
+            restored.figure_vector().unwrap(),
+            engine.figure_vector().unwrap(),
+            "the restore reads the figure the backup carried"
         );
     }
 
