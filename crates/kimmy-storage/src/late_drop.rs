@@ -1668,7 +1668,10 @@ fn what_a_shadow_owes(
 /// The arrival position the next entry appended to this node's log will take.
 pub(crate) fn next_arrival_in(txn: &redb::WriteTransaction) -> Result<u64> {
     let arrival = txn.open_table(tables::OPLOG_ARRIVAL)?;
-    Ok(arrival.last()?.map_or(0, |(seq, _)| seq.value() + 1))
+    crate::arrival_high_water::next_position(
+        arrival.last()?.map(|(seq, _)| seq.value()),
+        &txn.open_table(tables::META)?,
+    )
 }
 
 /// What a replicated collection drop did to the collection.

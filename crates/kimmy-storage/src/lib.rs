@@ -11,6 +11,7 @@
 // check before the open (ADR-190, and `disallowed-methods` in clippy.toml).
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
+mod arrival_high_water;
 pub mod backup;
 pub mod check;
 pub mod class_step;
@@ -448,3 +449,6 @@ mod shadow_forcing_tests;
 mod survivor_rows_tests;
 #[cfg(test)]
 mod tombstone_id_tests;
+
+#[cfg(test)]
+mod arrival_position_tests;

@@ -129,6 +129,7 @@ impl Engine {
             if let Some(seq) = seq {
                 let mut arrival = txn.open_table(tables::OPLOG_ARRIVAL).expect("the index");
                 arrival.remove(seq).expect("the removal");
+                crate::arrival_high_water::raise(&txn, seq).expect("the high-water");
             }
         }
         txn.commit().expect("the commit");

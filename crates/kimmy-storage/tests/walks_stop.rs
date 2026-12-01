@@ -521,6 +521,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "containment::Engine::load_newest_epochs",
         "the newest epochs: one row per node id this member has verified in a handshake, read once, in the read transaction at the end of an open, before the member serves (ADR-274)",
     ),
+    (
+        "arrival_position_tests::arrival_rows",
+        "test code reading the arrival index of a store of a few rows it wrote itself",
+    ),
 ];
 
 /// The API guard's walks that are writes: bounded by `close_writes`, which

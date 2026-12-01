@@ -448,6 +448,12 @@ pub const META_STATE_HELD_END: &str = "state_held;";
 /// that origin was collected. [`OPLOG_COLLECTED`] is the same fact per origin.
 pub const META_OPLOG_COLLECTED_THROUGH: &str = "oplog_collected_through";
 
+/// `META`: the highest arrival position ever removed from `OPLOG_ARRIVAL` (fault 18), as eight big-endian bytes. Raised
+/// in the transaction of every removal (retention, a rewind, the repair of the index at open) and never lowered; the
+/// next position is past it and past the index's last row (`crate::arrival_high_water::next_position`), so no position
+/// a token may name is given to another entry. Absent until a first removal.
+pub const META_ARRIVAL_HIGH_WATER: &str = "arrival_high_water";
+
 /// `META`: the highest tombstone cutoff a retention pass has applied, the stamp below
 /// which this member may have collected a tombstone (`crate::tombstone_horizon`). Raised
 /// in the transaction of every pass that removes a tombstone, and only there; reset to the

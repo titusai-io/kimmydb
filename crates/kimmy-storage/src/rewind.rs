@@ -637,6 +637,10 @@ impl Engine {
             // The reports the trim removes: a document the rewind leaves alone
             // can stand unkeyed with its only report above the target.
             let mut trimmed_reports = Vec::new();
+            // The highest arrival position removed: a rewind never lowers the
+            // high-water, so a token naming a discarded entry's position never
+            // comes to name another (fault 18).
+            let mut highest_position: Option<u64> = None;
             for key in doomed {
                 if let Some(old) = oplog.remove(key.as_slice())? {
                     let header = codec::decode_oplog_kind_and_collection(old.value());
@@ -658,7 +662,9 @@ impl Engine {
                 held.remove(key.as_slice())?;
                 let never_applied = unapplied.remove(key.as_slice())?.is_some();
                 if let Some(seq) = by_stamp.remove(key.as_slice())? {
-                    arrival.remove(seq.value())?;
+                    let seq = seq.value();
+                    arrival.remove(seq)?;
+                    highest_position = highest_position.max(Some(seq));
                 }
                 // Removed with the rest, but nothing this member ever held or
                 // handed to anyone: neither reported as discarded nor named by
@@ -667,6 +673,9 @@ impl Engine {
                     discarded.observe(codec::decode_oplog_key(&key)?);
                     outcome.oplog_discarded += 1;
                 }
+            }
+            if let Some(position) = highest_position {
+                crate::arrival_high_water::raise(&txn, position)?;
             }
             // Re-announce the trimmed reports whose filing still stands: the
             // document is stored, and its index still files it unkeyed, and the

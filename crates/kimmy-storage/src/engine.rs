@@ -3524,8 +3524,13 @@ impl Engine {
             let mut arrival = txn.open_table(tables::OPLOG_ARRIVAL)?;
             let mut by_stamp = txn.open_table(tables::OPLOG_ARRIVAL_SEQ)?;
 
-            // Past the highest position either half has ever named.
-            let mut next = arrival.last()?.map_or(0, |(seq, _)| seq.value() + 1);
+            // Past the highest position either half has ever named, and past
+            // every position ever removed (fault 18): the rows alone cannot
+            // say what a removal of the last ones gave out.
+            let mut next = crate::arrival_high_water::next_position(
+                arrival.last()?.map(|(seq, _)| seq.value()),
+                &txn.open_table(tables::META)?,
+            )?;
             for row in by_stamp.iter()? {
                 let (key, seq) = row?;
                 // A stray key for an entry the oplog no longer holds names no
@@ -3558,6 +3563,10 @@ impl Engine {
                 }
             }
             let dropped = strays.len() as u64;
+            // A stray was given out like any position: it is not given again.
+            if let Some(&highest) = strays.iter().max() {
+                crate::arrival_high_water::raise(&txn, highest)?;
+            }
             // Removed first, so a position a stray held is free for the stamp
             // half to hand back.
             for seq in strays {
@@ -8388,10 +8397,13 @@ fn append_row(
     let mut arrival = txn.open_table(tables::OPLOG_ARRIVAL)?;
     let mut by_stamp = txn.open_table(tables::OPLOG_ARRIVAL_SEQ)?;
 
-    // The counter lives in the index rather than in `meta` so that it cannot
-    // drift from the thing it counts: rebuilding the index also rebuilds the
-    // counter, and there is no third place for them to disagree.
-    let next = arrival.last()?.map_or(0, |(seq, _)| seq.value() + 1);
+    // Past the index's last row and past every position ever removed: a
+    // removal of the last rows does not hand their positions out again, to an
+    // entry a reader already past them would never be sent (fault 18).
+    let next = crate::arrival_high_water::next_position(
+        arrival.last()?.map(|(seq, _)| seq.value()),
+        &txn.open_table(tables::META)?,
+    )?;
     arrival.insert(next, key.as_slice())?;
     // The old row of an entry that moved goes after the new position is taken,
     // so that it cannot be handed out again when it was the last one.

@@ -325,6 +325,9 @@ impl Engine {
             let mark_before = crate::live_count::mark_of(&arrival, &oplog)?;
 
             let mut highest = None;
+            // The highest arrival position removed, which is never given out
+            // again (fault 18).
+            let mut highest_position: Option<u64> = None;
             // The same high-water mark per origin: the coarse horizon says a
             // peer below it may lack something collected, this says at which
             // origins it actually does (ADR-097).
@@ -373,10 +376,15 @@ impl Engine {
                     per_origin.observe(stamp);
                 }
                 if let Some(seq) = by_stamp.remove(key.as_slice())? {
-                    arrival.remove(seq.value())?;
+                    let seq = seq.value();
+                    arrival.remove(seq)?;
+                    highest_position = highest_position.max(Some(seq));
                 }
                 held.remove(key.as_slice())?;
                 unapplied.remove(key.as_slice())?;
+            }
+            if let Some(position) = highest_position {
+                crate::arrival_high_water::raise(&txn, position)?;
             }
             crate::live_count::carry_mark(
                 &txn,

@@ -502,7 +502,11 @@ impl Engine {
                 return Ok(seq.value());
             }
         }
-        Ok(arrival.last()?.map_or(from, |(seq, _)| from.max(seq.value() + 1)))
+        let next = crate::arrival_high_water::next_position_in(
+            &txn,
+            arrival.last()?.map(|(seq, _)| seq.value()),
+        )?;
+        Ok(from.max(next))
     }
 
     /// Where a stream resumed after `token` starts, and what it may take as
@@ -622,7 +626,10 @@ impl Engine {
         let txn = self.db().begin_read()?;
         let start = {
             let arrival = txn.open_table(tables::OPLOG_ARRIVAL)?;
-            arrival.last()?.map_or(0, |(seq, _)| seq.value() + 1)
+            crate::arrival_high_water::next_position(
+                arrival.last()?.map(|(seq, _)| seq.value()),
+                &txn.open_table(tables::META)?,
+            )?
         };
         let delivered = Engine::read_versions_in(&txn, tables::OPLOG_WITNESSED)?;
         Ok(Opened { start, delivered, skip: None, foreign: false, boundary: None })
@@ -680,7 +687,10 @@ impl Engine {
         };
         match found {
             Some(seq) => Ok(seq),
-            None => Ok(arrival.last()?.map_or(0, |(seq, _)| seq.value() + 1)),
+            None => crate::arrival_high_water::next_position_in(
+                &txn,
+                arrival.last()?.map(|(seq, _)| seq.value()),
+            ),
         }
     }
 
@@ -762,7 +772,10 @@ impl Engine {
     fn next_arrival_seq(&self) -> Result<u64> {
         let txn = self.db().begin_read()?;
         let arrival = txn.open_table(tables::OPLOG_ARRIVAL)?;
-        Ok(arrival.last()?.map_or(0, |(seq, _)| seq.value() + 1))
+        crate::arrival_high_water::next_position(
+            arrival.last()?.map(|(seq, _)| seq.value()),
+            &txn.open_table(tables::META)?,
+        )
     }
 
     /// The time of the entry `rows` arrival positions before the newest one, or
@@ -4659,7 +4672,14 @@ mod tests {
                     return seq.value();
                 }
             }
-            arrival.last().unwrap().map_or(0, |(seq, _)| seq.value() + 1)
+            // Past every position ever given (fault 18), as the product's own fallback.
+            next_in(&txn, arrival.last().unwrap().map(|(seq, _)| seq.value()))
+        }
+
+        /// The position the next appended entry takes, read in `txn`.
+        fn next_in(txn: &redb::ReadTransaction, last: Option<u64>) -> u64 {
+            crate::arrival_high_water::next_position(last, &txn.open_table(tables::META).unwrap())
+                .unwrap()
         }
 
         /// The race, as a resume runs it, and what it examined.
@@ -4693,7 +4713,9 @@ mod tests {
                     }
                 }
             };
-            found.unwrap_or_else(|| arrival.last().unwrap().map_or(0, |(seq, _)| seq.value() + 1))
+            found.unwrap_or_else(|| {
+                next_in(&txn, arrival.last().unwrap().map(|(seq, _)| seq.value()))
+            })
         }
 
         /// Invariant I, read straight off the tables: every entry is at or

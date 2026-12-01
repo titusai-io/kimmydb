@@ -450,6 +450,65 @@ async fn a_marked_entry_that_held_the_last_position_does_not_get_it_back() {
     an_applied_entry_that_was_marked_moves(true).await;
 }
 
+/// Fault 18 (plan row RA-7), a marked entry's leg: `u`, marked, holds the last arrival row; retention removes it and
+/// keeps `v`; the member writes. A marked entry's position was given like any other (the record of part (2) leaves
+/// marked entries out; the high-water does not).
+#[test]
+fn after_a_marked_entry_at_the_end_is_removed_a_write_takes_a_position_never_given() {
+    let world = lost(false);
+    let s = &world.s;
+    assert!(
+        marked(s, &world.u.stamp) && is_the_last_arrival(s, &world.u.stamp),
+        "premise: u, marked, holds the last arrival row"
+    );
+    let highest = position(s, &world.u.stamp);
+    assert!(world.u.stamp.hlc.wall_ms < world.v.stamp.hlc.wall_ms, "premise: u is older by its ms");
+    s.collect_garbage_at(world.v.stamp.hlc.wall_ms + 1_000, RetentionPolicy::new(1, u64::MAX))
+        .unwrap();
+    assert!(!s.has_oplog_entry(&world.u.stamp).unwrap(), "premise: retention removed u");
+    assert!(s.has_oplog_entry(&world.v.stamp).unwrap(), "premise: and kept v");
+
+    s.insert(&orders(s), doc! { "_id": 3i64 }).unwrap();
+
+    let next = own_latest(s);
+    assert!(
+        position(s, &next.stamp) > highest,
+        "CLAIM: the write's position is above every one ever given ({highest})"
+    );
+}
+
+/// Fault 18 (plan row RA-7, the move's leg): KL-6 (b)'s world. `u`, held marked at the last position, is applied and
+/// moves to a new last position; retention then removes it and keeps `v`; the member restarts and writes. The position
+/// the write takes is above every one ever given, `u`'s new one included. Read from the index's tables.
+#[test]
+fn after_a_moved_entry_is_removed_a_restarted_member_gives_no_position_again() {
+    let world = lost(false);
+    let s = &world.s;
+    assert!(is_the_last_arrival(s, &world.u.stamp), "premise: u holds the last arrival row");
+    forget_the_record(s);
+    window(s, std::slice::from_ref(&world.u));
+    assert!(
+        !marked(s, &world.u.stamp) && is_the_last_arrival(s, &world.u.stamp),
+        "premise: u is applied and moved to the end"
+    );
+    let highest = position(s, &world.u.stamp);
+    assert!(world.u.stamp.hlc.wall_ms < world.v.stamp.hlc.wall_ms, "premise: u is older by its ms");
+    s.collect_garbage_at(world.v.stamp.hlc.wall_ms + 1_000, RetentionPolicy::new(1, u64::MAX))
+        .unwrap();
+    assert!(!s.has_oplog_entry(&world.u.stamp).unwrap(), "premise: retention removed u");
+    assert!(s.has_oplog_entry(&world.v.stamp).unwrap(), "premise: and kept v");
+    let s = reopen(world.s, &world.ds);
+
+    s.insert(&orders(&s), doc! { "_id": 3i64 }).unwrap();
+
+    let next = own_latest(&s);
+    assert!(is_the_last_arrival(&s, &next.stamp), "premise: the write holds the last arrival row");
+    assert!(
+        position(&s, &next.stamp) > highest,
+        "CLAIM: the write's position is above every one ever given ({highest})"
+    );
+}
+
 /// Hand-built: a delete held marked, and then a tombstone standing at its stamp with no event of it, as a snapshot
 /// page's bare tombstone stands. The delete delivered again is the one the log is owed.
 #[tokio::test]
