@@ -839,6 +839,9 @@ impl Engine {
     }
 
     /// Read up to `limit` entries in arrival order, starting at `from`.
+    ///
+    /// It reads every row present and judges no removal: a hole retention left is read over in silence (fault 18). For
+    /// tests and tools, not for a stream, which reads through [`Self::read_arrival_batch_until`].
     pub fn read_arrival_from(&self, from: u64, limit: usize) -> Result<Vec<OplogEntry>> {
         let txn = self.db().begin_read()?;
         let arrival = txn.open_table(tables::OPLOG_ARRIVAL)?;

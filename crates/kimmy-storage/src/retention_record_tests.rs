@@ -416,3 +416,40 @@ async fn a_removal_ahead_of_a_stream_from_the_start_made_after_it_opened_is_told
         "CLAIM: r (1) is sent, or the stream ends, before 3: {seen:?}"
     );
 }
+
+// -- The record keeps the highest removed since every pass ---------------------------------------------------------
+
+/// Two passes after a stream's own: the first removes `r`, AHEAD of the stream; the second, later, removes less, all
+/// of it behind the stream. The record must still say, for the stream's pass, that a position at or ahead of it went:
+/// a record that kept only the latest pass's position, or dropped a row for a later one that removed less, would let
+/// the stream read past `r`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_later_pass_that_removed_less_does_not_hide_an_earlier_removal_ahead() {
+    let w = world().await;
+    let mut stream = w.a.watch(WatchScope::Cluster, WatchOptions::default()).unwrap();
+    let two = writes(&w.a, 2);
+    later();
+    let three = writes(&w.a, 3);
+    assert_eq!(next_id(&w.a, &mut stream).await.0, Some(2), "premise: 2 is handed");
+    assert_eq!(next_id(&w.a, &mut stream).await.0, Some(3), "premise: then 3");
+    r_arrives_after(&w, &three);
+    later();
+    writes(&w.a, 4);
+    let ahead = w.a.arrival_of(&w.r.stamp).unwrap().expect("premise: r has a position");
+    let behind = w.a.arrival_of(&two.stamp).unwrap().expect("premise: 2 has a position");
+    assert!(behind < ahead, "premise: 2 lies behind the stream, r ahead of it");
+
+    retention_up_to(&w.a, &two);
+    assert!(!w.a.has_oplog_entry(&w.r.stamp).unwrap(), "premise: the first pass removed r");
+    retention_up_to(&w.a, &three);
+    assert!(
+        !w.a.has_oplog_entry(&two.stamp).unwrap(),
+        "premise: the second removed 2, behind the stream"
+    );
+
+    let seen = until(&w.a, &mut stream, 4).await;
+    assert!(
+        r_or_an_end_before(&seen, 4),
+        "CLAIM: r (1) is sent, or the stream ends, before 4: {seen:?}"
+    );
+}

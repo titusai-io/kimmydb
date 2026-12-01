@@ -177,6 +177,10 @@ pub struct Backoff {
     /// too late would cover an entry the scan never saw.
     #[cfg(test)]
     after_scan: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Test seam: called before a subscription's window is read (fault 18, plan 4.2), where a retention pass that
+    /// committed after a horizon read first would go unseen.
+    #[cfg(test)]
+    before_scan: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Backoff {
@@ -184,6 +188,13 @@ impl Backoff {
     #[cfg(test)]
     pub(crate) fn with_after_scan_hook(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
         self.after_scan = Some(Arc::new(hook));
+        self
+    }
+
+    /// Call `hook` before each window scan (tests only).
+    #[cfg(test)]
+    pub(crate) fn with_before_scan_hook(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.before_scan = Some(Arc::new(hook));
         self
     }
 
@@ -1078,23 +1089,10 @@ pub async fn dispatch_once_owned(
                 continue;
             }
 
-            // The events this subscription still needs may have been collected.
-            // `from` is where it must resume; if that is behind the retention
-            // horizon, the range no longer exists anywhere.
-            if let Ok(horizon) = state.engine.oplog_collected_through()
-                && horizon > Hlc::ZERO
-                && from < horizon
-            {
-                invalidate(
-                    state,
-                    &job.id,
-                    "delivery fell behind storage.oplog_retention_secs; the events it had not \
-                     delivered have been collected",
-                );
-                outcome.invalidated += 1;
-                continue;
+            #[cfg(test)]
+            if let Some(hook) = &backoff.before_scan {
+                hook();
             }
-
             // What this node applied, and nothing its log keeps only for a peer.
             let window = match state.engine.entries_for_delivery(
                 from,
@@ -1116,6 +1114,28 @@ pub async fn dispatch_once_owned(
                     continue;
                 }
             };
+            // The events this subscription still needs may have been collected.
+            // `from` is where it must resume; if that is behind the retention
+            // horizon, the range no longer exists anywhere.
+            //
+            // **Read after the window, never before it** (fault 18, plan 4.2). A pass
+            // that committed between a horizon read first and the window took what the
+            // window then never saw, and the position passed it in silence. Read after,
+            // a pass made before the window is in the horizon, and one made after it
+            // took nothing the window did not already hold.
+            if let Ok(horizon) = state.engine.oplog_collected_through()
+                && horizon > Hlc::ZERO
+                && from < horizon
+            {
+                invalidate(
+                    state,
+                    &job.id,
+                    "delivery fell behind storage.oplog_retention_secs; the events it had not \
+                     delivered have been collected",
+                );
+                outcome.invalidated += 1;
+                continue;
+            }
             #[cfg(test)]
             if let Some(hook) = &backoff.after_scan {
                 hook();
@@ -1680,6 +1700,114 @@ pub(crate) mod tests {
         }
         assert!(landed.load(std::sync::atomic::Ordering::SeqCst), "the seam ran");
         assert_eq!(delivered, 1, "the entry that landed after the scan is delivered, once");
+    }
+
+    /// A receiver that answers every delivery 200, for the life of the test.
+    async fn a_receiver_that_accepts_everything() -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let Ok(n) = stream.read(&mut buf).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&raw).into_owned();
+                        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                            let len: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse().ok())
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= len {
+                                break;
+                            }
+                        }
+                    }
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+        addr
+    }
+
+    /// Fault 18 (plan 4.2, row RA-5): **the retention horizon is read with the window, not before it.** A retention
+    /// pass commits after this pass has read the horizon and before it reads the window (the seam
+    /// `Backoff::with_before_scan_hook`), and removes an insert the subscription wants and was never sent, keeping a
+    /// newer one. The subscription is stopped, or the removed insert is delivered: its position never passes it with
+    /// neither. ("Stopped" is today's stop, which WH re-pins; this row holds neither arm over the other.)
+    #[tokio::test]
+    async fn a_removal_between_the_horizon_and_the_window_is_not_passed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::tests::a_state(&dir);
+        let watched = state.engine.create_collection("shop", "orders").unwrap();
+        let addr = a_receiver_that_accepts_everything().await;
+        subscribe(
+            &state,
+            "wh_a",
+            bson::doc! {
+                "url": format!("http://{addr}/hook"), "secret": "s", "database": "shop",
+                "collection": "orders", "operations": ["insert"],
+            },
+        );
+        let newest = |engine: &kimmy_storage::Engine| {
+            engine
+                .read_oplog_from(Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+                .unwrap()
+                .into_iter()
+                .rfind(|e| e.kind == OpKind::Insert && e.collection == watched.id)
+                .expect("premise: the insert's entry")
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        state.engine.insert(&watched, bson::doc! { "_id": 1i64 }).unwrap();
+        let first = newest(state.engine.as_ref());
+        std::thread::sleep(Duration::from_millis(20));
+        state.engine.insert(&watched, bson::doc! { "_id": 2i64 }).unwrap();
+        let second = newest(state.engine.as_ref());
+        assert!(first.stamp.hlc.wall_ms < second.stamp.hlc.wall_ms, "premise: the first is older");
+        let seamed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (engine, kept, flag) = (Arc::clone(&state.engine), second.clone(), Arc::clone(&seamed));
+        let mut backoff = Backoff::default().with_before_scan_hook(move || {
+            if !flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                engine
+                    .collect_garbage_at(
+                        kept.stamp.hlc.wall_ms + 1_000,
+                        kimmy_storage::RetentionPolicy::new(1, u64::MAX),
+                    )
+                    .unwrap();
+            }
+        });
+        let policy = EgressPolicy::new(crate::egress::WEBHOOKS, vec!["127.0.0.1".into()]);
+        let client = client(&policy).unwrap();
+        let (me, live) = (NodeId::generate(), BTreeSet::new());
+
+        let outcome =
+            dispatch_once(&state, &client, &policy, me, &live, &mut backoff, Limits::default())
+                .await;
+
+        assert!(seamed.load(std::sync::atomic::Ordering::SeqCst), "premise: the seam ran");
+        assert!(
+            !state.engine.has_oplog_entry(&first.stamp).unwrap()
+                && state.engine.has_oplog_entry(&second.stamp).unwrap(),
+            "premise: the pass removed the first insert and kept the second"
+        );
+        assert!(
+            outcome.invalidated == 1 || outcome.delivered == 2,
+            "CLAIM: the subscription is stopped, or the removed insert is delivered: {outcome:?}"
+        );
     }
 
     /// **A write the log keeps and this member never applied is delivered to

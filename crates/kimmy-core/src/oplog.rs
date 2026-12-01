@@ -628,23 +628,14 @@ mod tests {
         assert!(ResumeToken::decode_client(&URL_SAFE_NO_PAD.encode(&v2)).is_err());
     }
 
-    /// Version 3, the layout before a token carried its batch's retention pass (fault 18): refused whole, as malformed,
-    /// by both reads, one version at a time as before. Built from the layout rather than through `encode`.
+    /// Version 3, the version before a token carried its batch's retention pass (fault 18): refused whole, as
+    /// malformed, by both reads, one version at a time as before. The token is a token of the present layout with its
+    /// version byte set to 3, so it is refused for its version alone, not for its length.
     #[test]
-    fn a_token_of_the_layout_before_the_pass_number_is_refused() {
-        let stamp = Stamp::new(
-            Hlc::new(1_700_000_000_000, 42),
-            NodeId::from_bytes([9; 16]),
-            Epoch::from_u64(4),
-        );
-        // version 3: version, stamp, by, count, then (origin, hlc) per origin
-        let mut v3 = vec![3u8];
-        v3.extend_from_slice(&stamp.to_key_bytes());
-        v3.extend_from_slice(&origin(5, 2).to_bytes());
-        v3.extend_from_slice(&1u16.to_be_bytes());
-        v3.extend_from_slice(&origin(3, 1).to_bytes());
-        v3.extend_from_slice(&Hlc::new(1_700_000_000_500, 1).to_bytes());
-        let v3 = URL_SAFE_NO_PAD.encode(&v3);
+    fn a_token_of_the_version_before_the_pass_number_is_refused() {
+        let mut raw = URL_SAFE_NO_PAD.decode(issued_token().encode()).unwrap();
+        raw[0] = 3;
+        let v3 = URL_SAFE_NO_PAD.encode(&raw);
 
         assert!(ResumeToken::decode(&v3).is_err(), "CLAIM: a member's own read refuses it");
         assert!(
