@@ -492,6 +492,13 @@ Silently restarting from the beginning would hide the fact that events were
 missed. A token *newer* than everything on disk is fine — nothing has happened
 since — and is accepted.
 
+**A quiet stream's own last event can expire its token.** A token carries the stream's
+delivered vector from before the batch its event came in, so it does not cover that
+event. A client that resumes after its last event is older than
+`oplog_retention_secs` (24 hours by default) is told the token expired, on the member
+that issued it and on any other, even when nothing was written since. Resume within
+the retention period, or start a new stream. 0.61.0 does the same.
+
 The check happens **before** the WebSocket upgrade, so the client gets a real
 HTTP status rather than an unexplained socket close after a successful
 handshake. Authorization happens before the upgrade for the same reason.
@@ -563,6 +570,21 @@ resume is checked against the record the member stores for that `_id`. Where a d
 if it is that document's latest; older writes, deletes among them, are passed over. Where none stands, every delete is
 sent and nothing else is. A write that arrives after the resume, and every write of a stream opened with no token, is
 sent as before. A client can be sent two deletes of one document.
+
+**A member skips, and hands on, only what it holds** ([ADR-281](decisions.md#adr-281--a-resume-skips-and-hands-on-only-what-the-member-holds)).
+A token's delivered vector says what the client has, and a member may not hold all of it yet. So at a resume from an
+issued token (a single-stamp token carries no vector), the vector the stream skips by, and the one its own tokens
+carry, is the token's lowered to what this member has processed, origin by origin. A write the token covers and this
+member lacks is sent when it arrives here, as any arrival is, and a drop of the collection among such arrivals ends
+the stream. A client can be sent again what the last member held and this one did not. The embedding worker's stream
+is not lowered.
+
+A token such a stream hands on understates what its client has, until the member takes what it lacked: its vector
+rises only by what this member has processed. A third member whose retention has collected an origin past that
+lowered vector, or that holds a snapshot's span above it, refuses the token with `410 resume_token_expired`, where the
+client's earlier token would have been served. The client reads afresh and opens a new stream; nothing is lost.
+Serving it from the client's own vector instead could pass over the very entries the member lacked, which the third
+member has collected.
 
 **A token issued before a rewind or a restore is another member's token once the member is
 reopened.** The issuer in a token is an origin, a node and its epoch. A plain restart keeps

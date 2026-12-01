@@ -524,7 +524,19 @@ impl Engine {
             // Resuming is exclusive of the token itself, so a client never sees
             // the last event it already acknowledged twice.
             (Some(token), _) => {
-                self.resume_point(token, walked, present, one_read.as_ref().map(|(at, _)| *at))?
+                // **V1** (unit ST, plan 3.5.8), on a SHOWN stream: the vector it skips by and hands on is the token's,
+                // lowered to the witnessed vector of the one read. The WAKE-UP reader takes no V1 ([MINE 29]).
+                let lowered_to = match options.reader {
+                    Reader::Shown => one_read.as_ref().map(|(_, witnessed)| witnessed),
+                    Reader::WakeUp => None,
+                };
+                self.resume_point(
+                    token,
+                    walked,
+                    present,
+                    one_read.as_ref().map(|(at, _)| *at),
+                    lowered_to,
+                )?
             }
             // Nothing delivered yet, so nothing is claimed: a token issued
             // before this stream first reaches the tail says so.
@@ -878,13 +890,25 @@ impl Engine {
     /// and is judged on every removal.
     ///
     /// `boundary` is the next arrival position the one read found, for an issued token (unit ST, [MINE 17]).
+    ///
+    /// **V1** (unit ST, plan 3.5.8): with `lowered_to`, the witnessed vector of the one read, the stream's delivered
+    /// vector, the vector it skips by and the one its search for the start reads are the token's delivered vector
+    /// lowered to it, origin by origin: a member skips, and hands on, only what it holds. What the token covers and this
+    /// member lacks is above the stream's vector when it arrives, and is judged as any arrival is, of every kind. An
+    /// origin the member has nothing of has no component. Its refusals still read the token's own vector: they are about
+    /// what the client was sent.
     fn resume_point(
         &self,
         token: &ResumeToken,
         walked: &mut Walked,
         present: u64,
         boundary: Option<u64>,
+        lowered_to: Option<&VersionVector>,
     ) -> Result<Opened> {
+        let held_by_this_member = |delivered: &VersionVector| match lowered_to {
+            Some(witnessed) => delivered.meet(witnessed),
+            None => delivered.clone(),
+        };
         let stamp = token.to_stamp();
         let held = self.arrival_of(&stamp)?;
         walked.kind = match (&token.issued, held) {
@@ -900,8 +924,8 @@ impl Engine {
             Some(issued) if issued.by == self.origin() => match held {
                 Some(seq) => Ok(Opened {
                     start: seq + 1,
-                    delivered: issued.delivered.clone(),
-                    skip: Some(issued.delivered.clone()),
+                    delivered: held_by_this_member(&issued.delivered),
+                    skip: Some(held_by_this_member(&issued.delivered)),
                     foreign: false,
                     boundary: Some(seq + 1),
                     pass: issued.pass,
@@ -946,10 +970,11 @@ impl Engine {
                 // an entry the token covers, appended between the boundary's read and the search's, lies at or after
                 // the boundary; the search would pass it, and the stream would never read it. Read from the boundary,
                 // `accept` judges it (S3 for a `field` document entry, pair C's boundary for the WAKE-UP reader).
+                let vector = held_by_this_member(&issued.delivered);
                 Ok(Opened {
-                    start: self.first_arrival_beyond(&issued.delivered, walked)?.min(boundary),
-                    delivered: issued.delivered.clone(),
-                    skip: Some(issued.delivered.clone()),
+                    start: self.first_arrival_beyond(&vector, walked)?.min(boundary),
+                    delivered: vector.clone(),
+                    skip: Some(vector),
                     foreign: true,
                     boundary: Some(boundary),
                     pass: present,
@@ -4449,6 +4474,51 @@ mod tests {
         changes_until(&b, &mut on_b, &["a2"]).await;
     }
 
+    /// The same claim where B HOLDS a2 at the resume, below the resume's boundary, so that only the token's vector
+    /// decides whether a2 is sent: the lowering to B's witnessed vector (unit ST, V1) uncovers nothing B holds. a1, the
+    /// token's own event, may be sent again by a member other than the issuer.
+    #[tokio::test]
+    async fn a_token_claims_nothing_its_stream_had_read_but_not_yet_handed_over_where_the_member_holds_it()
+     {
+        let (a, coll_a, _da) = setup();
+        let (b, coll_b, _db) = setup();
+        let mut on_a = a.watch(WatchScope::Collection(coll_a.id), WatchOptions::default()).unwrap();
+        a.insert(&coll_a, doc! { "_id": "a1" }).unwrap();
+        a.insert(&coll_a, doc! { "_id": "a2" }).unwrap();
+        let (first, token) = next_change(&a, &mut on_a).await;
+        let (second, _) = next_change(&a, &mut on_a).await;
+        assert_eq!(ids(&[first.clone(), second.clone()]), vec!["a1", "a2"]);
+        drop(on_a);
+
+        assert!(b.apply_remote(&coll_b, &first).unwrap());
+        assert!(b.apply_remote(&coll_b, &second).unwrap());
+        assert!(
+            token.issued.as_ref().is_some_and(
+                |issued| issued.delivered.get(second.stamp.origin()) < second.stamp.hlc
+            ),
+            "CLAIM: the token does not claim a2: it claims nothing its stream read but did not hand over"
+        );
+        let mut on_b = b
+            .watch(
+                WatchScope::Collection(coll_b.id),
+                WatchOptions { resume_after: Some(token), ..Default::default() },
+            )
+            .unwrap();
+        let mut sent = Vec::new();
+        while let Ok(Some(ChangeEvent::Change { entry, .. })) =
+            tokio::time::timeout(std::time::Duration::from_millis(700), on_b.next(&b)).await
+        {
+            if entry.kind.is_document() {
+                sent.push(entry);
+            }
+        }
+        assert!(
+            ids(&sent).contains(&"a2".to_string()),
+            "CLAIM: a2, which the token does not claim, is sent: {:?}",
+            ids(&sent)
+        );
+    }
+
     #[tokio::test]
     async fn a_token_from_another_member_is_refused_where_this_member_collected_past_it() {
         let collect = |engine: &Engine| {
@@ -4471,7 +4541,9 @@ mod tests {
         let (a1, _) = next_change(&a, &mut on_a).await;
         // B takes a1, which the client was shown: a SHOWN resume is served only where that is held (unit ST, N1). B's
         // retention then collects a1 too, so the token is taken past a1's batch, from an index of A's (an event with no
-        // document, which adds nothing to H): its vector covers a1, and only what the client lacks can refuse it.
+        // document, which adds nothing to H): its vector covers a1, and only what the client lacks can refuse it. The
+        // index's token is engine-level (the API renders no DDL event, so no client is handed one); its vector is the one
+        // a document event's token in a later batch would carry.
         assert!(b.apply_remote(&coll_b, &a1).unwrap());
         a.create_index("app", "docs", vec![crate::meta::IndexField::ascending("n")], false, None)
             .unwrap();
