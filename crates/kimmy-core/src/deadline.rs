@@ -777,33 +777,52 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(30));
     }
 
+    /// This thread's CPU time, in ns (`CLOCK_THREAD_CPUTIME_ID`): the time the
+    /// thread ran, which a moment it is not scheduled, or a CPU it shares with
+    /// other work, does not add to.
+    fn thread_cpu_ns() -> u128 {
+        let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `now` is a valid, writable `timespec` for the call's duration,
+        // and the clock id is a constant the platform defines.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+        assert_eq!(rc, 0, "clock_gettime(CLOCK_THREAD_CPUTIME_ID)");
+        u128::try_from(now.tv_sec).unwrap() * 1_000_000_000 + u128::try_from(now.tv_nsec).unwrap()
+    }
+
     /// The cost of a check, measured and bounded generously (the unit tests run
     /// unoptimised; ADR-266 records the optimised figures).
+    ///
+    /// Each figure is the thread's CPU time, the least of several rounds: wall-clock
+    /// time counted a stall of the process, and time it shared a loaded CPU, as
+    /// call time (a shared tick read 677 ns against its 500 ns bound on a busy host).
+    /// CPU time drops both, and a regression in the calls themselves still shows in
+    /// full. **The blind spot:** a cost that grows with the calls made would hide
+    /// behind the least round; none of `Ticker`, `tick` or `check` keeps such state.
+    /// The bounds are unchanged.
     #[test]
     fn the_cost_of_a_tick_and_of_a_check_is_small() {
-        const N: u32 = 2_000_000;
+        const ROUNDS: u32 = 5;
+        const N: u32 = 400_000;
+        /// The least per-call CPU time, in ns, of `ROUNDS` rounds of `calls` calls of `f`.
+        fn least(calls: u32, mut f: impl FnMut()) -> f64 {
+            (0..ROUNDS)
+                .map(|_| {
+                    let started = thread_cpu_ns();
+                    for _ in 0..calls {
+                        f();
+                    }
+                    (thread_cpu_ns() - started) as f64 / f64::from(calls)
+                })
+                .fold(f64::INFINITY, f64::min)
+        }
         let _guard = Deadline::scope(Some(Duration::from_secs(3600)));
-        let started = Instant::now();
         let mut ticker = Ticker::new();
-        for _ in 0..N {
-            ticker.tick().unwrap();
-        }
-        let per_tick = started.elapsed().as_nanos() as f64 / f64::from(N);
-
-        let started = Instant::now();
-        for _ in 0..N / 10 {
-            check().unwrap();
-        }
-        let per_check = started.elapsed().as_nanos() as f64 / f64::from(N / 10);
-
-        let started = Instant::now();
-        for _ in 0..N {
-            tick().unwrap();
-        }
-        let per_shared = started.elapsed().as_nanos() as f64 / f64::from(N);
+        let per_tick = least(N, || ticker.tick().unwrap());
+        let per_check = least(N / 10, || check().unwrap());
+        let per_shared = least(N, || tick().unwrap());
         eprintln!(
-            "deadline cost: Ticker::tick {per_tick:.1} ns, check {per_check:.1} ns, \
-             shared tick {per_shared:.1} ns (per call, this build profile)"
+            "deadline cost: Ticker::tick {per_tick:.1} CPU ns, check {per_check:.1} CPU ns, \
+             shared tick {per_shared:.1} CPU ns (per call, this build profile)"
         );
         assert!(per_tick < 500.0, "a tick costs {per_tick} ns");
         assert!(per_shared < 500.0, "a shared tick costs {per_shared} ns");

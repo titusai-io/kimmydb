@@ -20,6 +20,7 @@ regex-automata = "0.4"
 regex-syntax = "0.8"
 
 [dev-dependencies]
+libc.workspace = true
 proptest.workspace = true
 num-bigint.workspace = true
 dec.workspace = true
