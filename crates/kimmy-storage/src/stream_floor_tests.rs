@@ -488,12 +488,28 @@ async fn a_token_in_the_floors_own_time_is_refused_and_one_tick_above_it_opens()
     };
     let above = resume(&w.b, &token(w.dropped.hlc.successor()));
     let tied = resume(&w.b, &token(w.dropped.hlc));
+    // The old form: one tick above the floor with no chain fields, judged by its own stamp, which is at or below the
+    // mark (unit ST, R2): the mark refuses it, whatever the floor says.
+    let chainless = resume(
+        &w.b,
+        &ResumeToken::issued(
+            Stamp::new(w.dropped.hlc.successor(), another_node(), Epoch::ZERO),
+            elsewhere(),
+            VersionVector::new(),
+        ),
+    );
+    assert!(
+        marked.is_some_and(|marked| w.dropped.hlc.successor() <= marked),
+        "premise: one tick above the floor is at or below the mark"
+    );
     assert_eq!(
-        (above.is_ok(), expired(&tied)),
-        (true, true),
-        "CLAIM: one tick above the floor opens, and the floor's own time is refused: {:?}, {:?}",
+        (above.is_ok(), expired(&tied), expired(&chainless)),
+        (true, true, true),
+        "CLAIM: one tick above the floor opens, the floor's own time is refused, and the chain-less token one tick \
+         above it is refused by the mark: {:?}, {:?}, {:?}",
         above.as_ref().err(),
-        tied.as_ref().err()
+        tied.as_ref().err(),
+        chainless.as_ref().err()
     );
 }
 

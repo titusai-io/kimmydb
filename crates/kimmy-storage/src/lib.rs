@@ -464,4 +464,6 @@ mod retention_record_tests;
 #[cfg(test)]
 mod st_mark_tests;
 #[cfg(test)]
+mod st_r3_tests;
+#[cfg(test)]
 mod st_s2_tests;

@@ -51,6 +51,9 @@ by `_id`, not by operation name** (an `insert` can name a document the consumer 
 collection's event is the write's image, as before. A resume replays the same entries, each carrying what the member
 holds at the replay.
 
+**A read that fails closes the stream** with nothing of the entry sent and no `invalidate`, as a failed replay of the
+log does: the connection ends, and a client reconnects with its last token.
+
 **An entry of a life that has ended is sent bare:** its own operation name and `documentKey`, with no `fullDocument`,
 whatever the policy, and never as `delete`. That is an entry of a collection dropped here (or with no collection here at
 all), or one at or below its collection's floor. The events of a dropped collection's backlog, read before the drop's

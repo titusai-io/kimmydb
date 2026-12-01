@@ -2251,6 +2251,10 @@ impl ChangeStream {
 
     /// S3: whether `entry`, at arrival position `position`, is a `field` document entry at or after this SHOWN stream's
     /// boundary, which the vector does not pass over. The policy is the standing row's; with no row, nothing is spared.
+    ///
+    /// **It judges by the row's policy at the read, not the policy of the life the entry was written in.** That is safe
+    /// across a change of policy: an entry of an ended life is sent bare by S2-H whatever this answers, and of a
+    /// standing life the event is made from what the member holds now, by the policy it holds now.
     fn spares_a_field_document(
         &mut self,
         engine: &Engine,
