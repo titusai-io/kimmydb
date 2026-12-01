@@ -462,6 +462,8 @@ mod arrival_position_tests;
 mod retention_record_tests;
 
 #[cfg(test)]
+mod st_figure_tests;
+#[cfg(test)]
 mod st_mark_tests;
 #[cfg(test)]
 mod st_n1_tests;

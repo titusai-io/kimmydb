@@ -1,6 +1,8 @@
 //! Records no write path can produce, for the tests of readers that must
-//! survive them (ADR-187): a document record that does not decode, and a
-//! collection whose metadata does not. Under `cfg(test)` and the `test-hooks`
+//! survive them (ADR-187): a document record that does not decode, a
+//! collection whose metadata does not, and a well-formed record written as it
+//! is (unit ST, NR-6 (ii): a `field` tombstone whose merge state names no
+//! writer, [MINE 22]). Under `cfg(test)` and the `test-hooks`
 //! feature, which only another crate's dev-dependency enables, so absent from
 //! every build that ships.
 //!
@@ -21,6 +23,28 @@ impl Engine {
         {
             let mut docs = txn.open_table(tables::DOCS).expect("the documents table");
             docs.insert((coll.id.0, key), b"not a document record".as_slice()).expect("the insert");
+        }
+        txn.commit().expect("the commit");
+    }
+
+    /// Store `record` as the record of `id` in `coll`, as it is: a record no write path produces (unit ST, NR-6 (ii): a
+    /// `field` tombstone whose merge state names no writer, [MINE 22]). It replaces a tombstone with a tombstone, so the
+    /// live count has nothing to move.
+    pub fn store_doc_record_for_test(
+        &self,
+        coll: &CollectionMeta,
+        id: &kimmy_core::DocId,
+        record: &kimmy_core::DocRecord,
+    ) {
+        let key = crate::docs::doc_key(id).expect("an encodable id");
+        let txn = self.begin_write(WriterHolder::Write).expect("the writer");
+        {
+            let mut docs = txn.open_table(tables::DOCS).expect("the documents table");
+            docs.insert(
+                (coll.id.0, key.as_slice()),
+                crate::codec::encode_doc_record(record).as_slice(),
+            )
+            .expect("the insert");
         }
         txn.commit().expect("the commit");
     }
