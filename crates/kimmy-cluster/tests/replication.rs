@@ -9144,10 +9144,20 @@ async fn a_marker_survives_ticks_that_reach_nobody_and_the_operators_clear_is_re
     use kimmy_cluster::{CatchUpReason, ReplicationConfig, SeedSource, replicate};
 
     let b = node().await;
-    let dead = {
-        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        taken.local_addr().unwrap()
-    };
+    // The peer's address is held for the test's life, bound and never listening: a dial of it is refused, and no other
+    // test can take the port while this one runs. A port bound and then freed can be taken by a concurrent test, and
+    // the "dead" peer then answers.
+    let held = tokio::net::TcpSocket::new_v4().unwrap();
+    held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let dead = held.local_addr().unwrap();
+    assert!(
+        std::net::TcpStream::connect(dead).is_err(),
+        "premise: a dial of the peer's address is refused"
+    );
+    assert!(
+        std::net::TcpListener::bind(dead).is_err(),
+        "premise: no other socket can take the port"
+    );
     let marker_dir = tempfile::tempdir().unwrap();
     let catch_up = CatchUp::open(marker_dir.path(), Duration::from_secs(600));
     catch_up.mark(CatchUpReason::SeededEmpty).unwrap();
@@ -9169,6 +9179,7 @@ async fn a_marker_survives_ticks_that_reach_nobody_and_the_operators_clear_is_re
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     looping.abort();
+    drop(held);
 }
 
 /// A node that dials an address of its own (a seed naming it by an address it does
