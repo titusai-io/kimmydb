@@ -305,6 +305,18 @@ async fn run_until(
     listed: &[&Node],
     how: Run,
     watch: &Watch,
+    enough: impl FnMut(&Members, &[Tick]) -> bool,
+) -> Vec<Tick> {
+    run_until_within(member, listed, how, watch, WITHIN, enough).await
+}
+
+/// [`run_until`], with `within` in place of [`WITHIN`].
+async fn run_until_within(
+    member: &Node,
+    listed: &[&Node],
+    how: Run,
+    watch: &Watch,
+    within: Duration,
     mut enough: impl FnMut(&Members, &[Tick]) -> bool,
 ) -> Vec<Tick> {
     let members = Members::default();
@@ -324,7 +336,7 @@ async fn run_until(
     config.members = (!how.no_list).then(|| members.clone());
     config.catch_up = how.catch_up;
     let looping = tokio::spawn(replicate(Arc::clone(&member.engine), config));
-    let deadline = Instant::now() + WITHIN;
+    let deadline = Instant::now() + within;
     let ended = loop {
         let mut seen = ticks(&watch.seen());
         // The last tick recorded may still be running: it is not looked at.
@@ -387,6 +399,99 @@ fn documents_of_the_pull(member: &Node) -> usize {
         .get_collection("shop0", "orders")
         .and_then(|c| member.engine.count(&c, kimmy_storage::WalkScope::Request))
         .map_or(0, |n| n as usize)
+}
+
+// -- The back-off, measured from the loop's own instants -------------------------------------------------------------
+
+/// A hang guard for the rows that stop on what they measure: NOT a bound on how long the loop may take. A row stopped by
+/// it has hung, and says so at its premise.
+const HANG_GUARD: Duration = Duration::from_secs(600);
+/// The loop's back-off saturates at this many failures in a row (`health::backoff`'s shift), so a row stops there too.
+const FAILURE_CAP: usize = 16;
+
+/// The back-off the loop's health gives a peer after `k` failures in a row: the interval times two to the k-1, the
+/// shift saturating at 16, capped (`health::backoff`, mirrored).
+fn back_off(k: usize) -> Duration {
+    let factor =
+        1u32.checked_shl((k.min(FAILURE_CAP) as u32).saturating_sub(1)).unwrap_or(u32::MAX);
+    SHORT.saturating_mul(factor).min(crate::health::MAX_BACKOFF)
+}
+
+/// Each failed round with `peer`, in order: its tick, when it ended, and how many failures in a row it makes. A round
+/// that did not fail starts the count again, as the loop's health forgets a peer that answered.
+fn failures_in_a_row(ticks: &[Tick], peer: &Node) -> Vec<(usize, Instant, usize)> {
+    let mut in_a_row = 0;
+    let mut failures = Vec::new();
+    for (at, tick) in ticks.iter().enumerate() {
+        for round in tick.rounds_with(peer) {
+            if round.ended == Ended::Failed {
+                in_a_row += 1;
+                failures.push((at, round.at, in_a_row));
+            } else {
+                in_a_row = 0;
+            }
+        }
+    }
+    failures
+}
+
+/// **Owed:** the first tick at which the loop provably held `peer` back, measured from its own instants and not from
+/// how many ticks have passed. After the k-th failure in a row, ended at f in tick i, the pull's next turn is tick
+/// i + `turn_every`. If that tick is one `counts` and its first round began before f + [`back_off`] (k), the peer was not
+/// ready when the tick chose its contacts: the choice is made at or before its first round begins, and the failure is
+/// recorded after the round ends, so its next attempt is at or after f + the back-off. The back-off doubles at every
+/// failure while a tick's length does not, so this is reached under any load short of one tick longer than the cap.
+fn owed(
+    ticks: &[Tick],
+    peer: &Node,
+    turn_every: usize,
+    counts: impl Fn(&Tick) -> bool,
+) -> Option<usize> {
+    failures_in_a_row(ticks, peer).into_iter().find_map(|(i, f, k)| {
+        let j = i + turn_every;
+        let next = ticks.get(j).filter(|tick| counts(tick))?;
+        let start = next.rounds.iter().map(|r| r.began).min()?;
+        (start < f + back_off(k)).then_some(j)
+    })
+}
+
+/// The ticks of the full carry a row waits through, with nothing new of the pull's peer, before it says the loop has
+/// stopped asking for it.
+const QUIET_TICKS: usize = 40;
+
+/// **Quiet:** [`QUIET_TICKS`] ticks of the full carry have ended since `peer` last failed (or since the first full carry,
+/// where the rows stop its peer, if it never has), with no new failure of it and no turn of it recorded missed. While
+/// the loop works, a peer that stopped answering fails at its next dial or has its turn recorded missed, at any pace, so
+/// this does not come about. A loop that has stopped asking for the peer without saying so ends here, and the claims say
+/// what it left out.
+fn quiet(ticks: &[Tick], peer: &Node, drains: &BTreeSet<SocketAddr>) -> bool {
+    let Some(first) = the_first_full_carry(ticks, drains) else { return false };
+    let since = failures_in_a_row(ticks, peer).last().map_or(first, |(at, _, _)| at + 1).max(first);
+    let after = &ticks[since.min(ticks.len())..];
+    !after.iter().any(|tick| tick.missed.contains(&peer.id()))
+        && after.iter().filter(|tick| tick.carried == *drains).count() >= QUIET_TICKS
+}
+
+/// What a row stopped on what it measures says of the back-off: each failure with its tick, its count and the back-off it
+/// earned, and when each tick's first round began, from the first.
+fn the_back_off_told(ticks: &[Tick], peer: &Node) -> String {
+    let failures: Vec<String> = failures_in_a_row(ticks, peer)
+        .iter()
+        .map(|(at, _, k)| format!("tick {at}: failure {k}, back-off {:?}", back_off(*k)))
+        .collect();
+    let origin = ticks.iter().flat_map(|t| t.rounds.iter().map(|r| r.began)).min();
+    let starts: Vec<String> = ticks
+        .iter()
+        .map(|t| match (origin, t.rounds.iter().map(|r| r.began).min()) {
+            (Some(origin), Some(start)) => format!("{:?}", start.duration_since(origin)),
+            _ => "-".into(),
+        })
+        .collect();
+    format!(
+        "failures [{}]; ticks' first rounds began at [{}]",
+        failures.join(", "),
+        starts.join(" ")
+    )
 }
 
 /// Run world `shape` until `count` ticks of its full carry have ended.
@@ -605,37 +710,54 @@ async fn the_held_pulls_added_round_earns_the_loops_back_off() {
         (failing + 1..ticks.len())
             .find(|&at| ticks[at].carried == drains && ticks[at].rounds_with(holder).is_empty())
     };
+    // The one held pull's turn is every tick; a tick that owes a pass-over is one of the full carry.
+    let owed = |ticks: &[Tick]| owed(ticks, holder, 1, |tick| tick.carried == drains);
+    // The loop stopped asking for the peer without saying so ([`quiet`]), which the claims below say.
+    let quiet = |ticks: &[Tick]| quiet(ticks, holder, &drains);
+    // Stopped on what the claims need, measured: the failed dials, and a tick that owed a pass-over (or had one), not a
+    // count of ticks or a time. The run's limit is a hang guard.
+    let reached = |ticks: &[Tick]| {
+        let n = failed(ticks).len();
+        (n >= FAILURES && (passed_over(ticks).is_some() || owed(ticks).is_some()))
+            || n >= FAILURE_CAP
+            || quiet(ticks)
+    };
     let mut stopped = false;
-    let ticks =
-        run_until(&world.member, &world.everyone(), AT_THE_SHORT_INTERVAL, &watch, |_, ticks| {
+    let ticks = run_until_within(
+        &world.member,
+        &world.everyone(),
+        AT_THE_SHORT_INTERVAL,
+        &watch,
+        HANG_GUARD,
+        |_, ticks| {
             if !stopped && the_first_full_carry(ticks, &drains).is_some() {
                 holder.serving.abort();
                 stopped = true;
             }
-            (failed(ticks).len() >= FAILURES && passed_over(ticks).is_some())
-                || has_from_the_full_carry(ticks, &drains, 40)
-        })
-        .await;
-    let said = told(&world, &ticks);
+            reached(ticks)
+        },
+    )
+    .await;
+    let said = format!("{} {}", the_back_off_told(&ticks, holder), told(&world, &ticks));
     let first = a_carry_that_stays(&world, &ticks, READ);
     the_pulls_have_begun(&world, &ticks, first);
     let at = failed(&ticks);
-    // The two claims below ask for the failed dials and a tick with none, which the loop's pace spreads over about a
-    // dozen ticks. A run whose time ran out short of them says that. A loop that leaves them out has ticks to spare.
-    const FLOOR: usize = 20;
     assert!(
-        (at.len() >= FAILURES && passed_over(&ticks).is_some()) || ticks.len() - first >= FLOOR,
-        "premise: not enough ticks for the failed dials and one passed over: {} from the full carry, of {FLOOR}. {said}",
-        ticks.len() - first
+        reached(&ticks),
+        "premise: the back-off outlasted the time to the pull's next turn after the failed dials, or the loop went \
+         quiet on the peer: the run hung. {said}"
     );
     assert!(
         at.len() >= FAILURES,
         "the pull's peer is dialled under the full carry, and fails: {} failure(s). {said}",
         at.len()
     );
+    let passed = passed_over(&ticks);
     assert!(
-        passed_over(&ticks).is_some(),
-        "its failures space its dials: a tick of the full carry passes with no dial of it ({} failure(s)). {said}",
+        passed.is_some_and(|passed| owed(&ticks).is_none_or(|owed| passed <= owed)),
+        "its failures space its dials: a tick of the full carry passes with no dial of it, by the tick that owed one \
+         ({passed:?}, owed {:?}; {} failure(s)). {said}",
+        owed(&ticks),
         at.len()
     );
     for k in 1..FAILURES {
@@ -1091,34 +1213,58 @@ async fn a_turn_that_gets_no_contact_is_recorded_and_passes_on() {
     let watch = Watch::of(world.member.id(), Some(1));
     let drains = world.drain_addresses();
     let missed = |ticks: &[Tick]| ticks.iter().position(|t| t.missed.contains(&failing.id()));
+    // Two held pulls take turns, so the failing pull's next turn is two ticks on.
+    let owed = |ticks: &[Tick]| owed(ticks, failing, 2, |_| true);
+    let failures = |ticks: &[Tick]| failures_in_a_row(ticks, failing).len();
+    // The loop stopped asking for the pull's peer without saying so ([`quiet`]), which the claims below say.
+    let quiet = |ticks: &[Tick]| quiet(ticks, failing, &drains);
+    // A turn is missed only once the pull's back-off outlasts the time to its next turn, which takes more failures, and so
+    // more ticks, the slower the ticks are. So the run stops on that condition, measured from the loop's own instants
+    // (`owed`), not on a count of ticks or a time. The run's limit is a hang guard.
+    let reached = |ticks: &[Tick]| {
+        missed(ticks).is_some()
+            || owed(ticks).is_some()
+            || failures(ticks) >= FAILURE_CAP
+            || quiet(ticks)
+    };
     let mut stopped = false;
-    let ticks =
-        run_until(&world.member, &world.everyone(), AT_THE_SHORT_INTERVAL, &watch, |_, ticks| {
+    let ticks = run_until_within(
+        &world.member,
+        &world.everyone(),
+        AT_THE_SHORT_INTERVAL,
+        &watch,
+        HANG_GUARD,
+        |_, ticks| {
             if !stopped && the_first_full_carry(ticks, &drains).is_some() {
                 failing.serving.abort();
                 stopped = true;
             }
-            missed(ticks).is_some() || has_from_the_full_carry(ticks, &drains, 40)
-        })
-        .await;
-    let said = told(&world, &ticks);
+            reached(ticks)
+        },
+    )
+    .await;
+    let said = format!("{} {}", the_back_off_told(&ticks, failing), told(&world, &ticks));
     let first = a_carry_that_stays(&world, &ticks, READ);
     the_pulls_have_begun(&world, &ticks, first);
-    // A turn is missed only once the pull's back-off outlasts the one tick between its turns. That takes more failures,
-    // and so more ticks, the slower the ticks are. A run whose time ran out short of them says that.
-    const FLOOR: usize = 24;
     assert!(
-        missed(&ticks).is_some() || ticks.len() - first >= FLOOR,
-        "premise: not enough ticks for a back-off to outlast one: {} from the full carry, of {FLOOR}. {said}",
-        ticks.len() - first
+        missed(&ticks).is_some() || owed(&ticks).is_some() || quiet(&ticks),
+        "premise: the back-off outlasted the time to the pull's next turn, or the loop went quiet on its peer: the run \
+         hung, or saturated its back-off with no turn owed. {said}"
     );
-    let at =
-        missed(&ticks).unwrap_or_else(|| panic!("a turn that got no contact is recorded. {said}"));
+    let at = missed(&ticks)
+        .filter(|missed| owed(&ticks).is_none_or(|owed| *missed <= owed))
+        .unwrap_or_else(|| {
+            panic!(
+                "a turn that got no contact is recorded, by the tick that owed one ({:?}, owed {:?}). {said}",
+                missed(&ticks),
+                owed(&ticks)
+            )
+        });
     assert!(
         ticks[first..at]
             .iter()
             .any(|t| t.rounds_with(failing).iter().any(|r| r.ended == Ended::Failed)),
-        "premise: the back-off was earned by the pull's own failed round. {said}"
+        "the back-off was earned by the pull's own failed round. {said}"
     );
     assert!(ticks[at].rounds_with(failing).is_empty(), "it gets no contact in that tick. {said}");
     assert!(ticks[at].asked_a_page_of(other), "the turn passes to the other. {said}");
