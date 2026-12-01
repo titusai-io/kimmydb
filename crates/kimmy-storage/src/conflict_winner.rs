@@ -23,6 +23,17 @@ pub struct ConflictWinner {
     pub value: Option<Value>,
 }
 
+/// What a `conflictResolved` event reports (unit ST, pair 4d-2): read with the event, in its one read, on a stream whose events
+/// are shown, and carried by it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConflictReport {
+    /// The winner now at the place the record is about: `None` where no record or no cell stands.
+    Winner(Option<ConflictWinner>),
+    /// **A report of an ended life** ([MINE 26]): the entry is history, or its lost write's stamp is history by the same
+    /// predicate, or its collection has no row. No value of any life is sent: the winner and the loser are left out.
+    EndedLife,
+}
+
 impl Engine {
     /// The winner of the loss record about `at` of document `id` of `collection`, as the stored state has it now: `None` when the
     /// collection or the document is not held, the document is deleted, or no cell stands at the path.
@@ -33,15 +44,29 @@ impl Engine {
         at: &LossAt,
     ) -> Result<Option<ConflictWinner>> {
         let Some(coll) = self.collection_by_id(collection)? else { return Ok(None) };
-        let key = crate::docs::doc_key(id)?;
         let txn = self.db().begin_read()?;
+        Ok(self.conflict_winner_in(&txn, &coll, id, at)?.0)
+    }
+
+    /// [`Self::conflict_winner`] for the collection's row `coll`, in a read the caller holds; and the vector of the record the
+    /// winner is read from (its merge state's), where a record with a state stands.
+    pub(crate) fn conflict_winner_in(
+        &self,
+        txn: &redb::ReadTransaction,
+        coll: &crate::CollectionMeta,
+        id: &DocId,
+        at: &LossAt,
+    ) -> Result<(Option<ConflictWinner>, Option<kimmy_core::VersionVector>)> {
+        let key = crate::docs::doc_key(id)?;
         let docs = txn.open_table(tables::DOCS)?;
-        let Some(raw) = docs.get((coll.id.0, key.as_slice()))? else { return Ok(None) };
+        let Some(raw) = docs.get((coll.id.0, key.as_slice()))? else { return Ok((None, None)) };
         let record = codec::decode_doc_record_with_meta(raw.value())?;
-        let Some(meta) = record.meta.as_deref() else { return Ok(None) };
+        let Some(meta) = record.meta.as_deref() else { return Ok((None, None)) };
         let state = crate::field_write::load(Some(meta))?;
-        let options = self.field_writer(&coll)?.options();
-        Ok(match at {
+        let vector: kimmy_core::VersionVector =
+            state.vv.iter().map(|(writer, hlc)| (*writer, *hlc)).collect();
+        let options = self.field_writer(coll)?.options();
+        let winner = match at {
             LossAt::Document => {
                 state.standing_life(&options).map(|stamp| ConflictWinner { stamp, value: None })
             }
@@ -53,6 +78,52 @@ impl Engine {
                     .unwrap_or_else(|| cell.value.clone());
                 ConflictWinner { stamp: cell.stamp, value: Some(value) }
             }),
-        })
+        };
+        Ok((winner, Some(vector)))
+    }
+
+    /// What a `conflictResolved` event of `entry`, a loss entry, reports now ([`ConflictReport`]), in a read of its own: what
+    /// a caller with no stream renders. A stream reads it with the event, in the event's one read (`watch.rs`, `told_report`).
+    /// The caller passes a loss entry: its kind is not checked here. `None` for one with no document, or a body that does not
+    /// decode as a loss record.
+    pub fn conflict_report(
+        &self,
+        entry: &kimmy_core::OplogEntry,
+    ) -> Result<Option<ConflictReport>> {
+        let txn = self.db().begin_read()?;
+        let row =
+            crate::watch::row_by_id_in(&txn.open_table(tables::COLLECTIONS)?, entry.collection)?;
+        Ok(self.conflict_report_in(&txn, row.as_ref(), entry)?.map(|(report, _)| report))
+    }
+
+    /// [`Self::conflict_report`] for the collection's row (`None`: no row), in a read the caller holds; and the term the
+    /// report adds to H (unit ST, H-R): the record's vector; with no record, or a state that names no writer ([MINE 22]),
+    /// the no-record term ([MINE 33]'s figure); nothing for an ended life.
+    pub(crate) fn conflict_report_in(
+        &self,
+        txn: &redb::ReadTransaction,
+        row: Option<&crate::CollectionMeta>,
+        entry: &kimmy_core::OplogEntry,
+    ) -> Result<Option<(ConflictReport, Option<kimmy_core::VersionVector>)>> {
+        let (Some(id), Some(body)) = (&entry.doc_id, entry.body.as_deref()) else {
+            return Ok(None);
+        };
+        let Ok((key, _)) = kimmy_core::merge_state::MergeState::decode_loss_record(body) else {
+            return Ok(None);
+        };
+        let Some(row) = row else { return Ok(Some((ConflictReport::EndedLife, None))) };
+        // [MINE 26]: the predicate of history is S2-H's, the life's floor in force: the entry's own stamp, or its lost
+        // write's, at or below it.
+        let floor = Engine::floor_in(&txn.open_table(tables::COLLECTIONS_DROPPED)?, row)?;
+        let history = |hlc: kimmy_core::Hlc| floor.is_some_and(|floor| hlc <= floor);
+        if history(entry.stamp.hlc) || history(key.stamp.hlc) {
+            return Ok(Some((ConflictReport::EndedLife, None)));
+        }
+        let (winner, vector) = self.conflict_winner_in(txn, row, id, &key.at)?;
+        let term = match vector {
+            Some(vector) if !vector.is_empty() => vector,
+            _ => Engine::figure_vector_in(txn)?,
+        };
+        Ok(Some((ConflictReport::Winner(winner), Some(term))))
     }
 }

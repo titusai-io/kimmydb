@@ -184,6 +184,9 @@ pub enum ChangeEvent {
         /// entry was handed over, on a SHOWN stream; the entry's own image on the WAKE-UP reader's. `None` for an entry
         /// that is no document's.
         shown: Option<Shown>,
+        /// What a `conflictResolved` event reports (unit ST, pair 4d-2): read with the event, in its one read, on a SHOWN
+        /// stream, for a loss entry of this member's own. `None` for any other entry, and on the WAKE-UP reader.
+        report: Option<crate::conflict_winner::ConflictReport>,
     },
     /// This stream is over; the client must decide what to do rather than wait.
     /// Delivered rather than silently dropping events, or silently delivering
@@ -243,6 +246,16 @@ impl Shown {
     fn bare(entry: &OplogEntry) -> Option<Shown> {
         Some(Shown { operation: operation_of(entry.kind)?, document: None })
     }
+}
+
+/// What [`Engine::told_report`] found for a loss entry (unit ST, pair 4d-2).
+enum ToldReport {
+    /// The report, and the term it adds to H (`None`: none).
+    Reported(crate::conflict_winner::ConflictReport, Option<VersionVector>),
+    /// A loss entry this member cannot tell (no document, or a body that does not decode): sent with no report.
+    Unreadable,
+    /// The life's mark differs from the one the chain kept: the stream ends, here.
+    Ended(InvalidateReason),
 }
 
 /// What S2's one read gives a document entry on a SHOWN stream (unit ST, plan 3.2).
@@ -2334,9 +2347,35 @@ impl ChangeStream {
 
         // **What the event shows** (unit ST, S2): on a SHOWN stream, a document entry's event is made from one read of
         // what this member holds, now; the WAKE-UP reader is handed the entry's own image.
-        let (shown, oldest, term) = match (self.reader, entry.kind.is_document()) {
-            (_, false) => (None, None, None),
-            (Reader::WakeUp, true) => (Shown::of_entry(&entry), None, None),
+        let (shown, oldest, term, report) = match (self.reader, entry.kind.is_document()) {
+            // **A `conflictResolved` is a shown image** (unit ST, pair 4d-2): its winner is read here, in the event's one
+            // read, with the mark it is judged by and the term it adds to H.
+            (Reader::Shown, false) if entry.kind.is_loss_record() => {
+                let named = self.named.get(&entry.collection).cloned();
+                let kept = self.chain.as_ref().map(|chain| chain.mark);
+                match engine.told_report(&entry, named.as_ref(), kept.as_ref()) {
+                    Ok((told, found)) => {
+                        if let Some(found) = found {
+                            self.named.insert(entry.collection, found);
+                        }
+                        match told {
+                            ToldReport::Reported(report, term) => (None, None, term, Some(report)),
+                            ToldReport::Unreadable => (None, None, None, None),
+                            ToldReport::Ended(reason) => {
+                                self.finished = true;
+                                return Some(ChangeEvent::Invalidate { reason });
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        debug!(error = %e, "the read of a report for its event failed; ending stream");
+                        self.finished = true;
+                        return None;
+                    }
+                }
+            }
+            (_, false) => (None, None, None, None),
+            (Reader::WakeUp, true) => (Shown::of_entry(&entry), None, None, None),
             (Reader::Shown, true) => {
                 let named = self.named.get(&entry.collection).cloned();
                 let kept = self.chain.as_ref().map(|chain| chain.mark);
@@ -2347,7 +2386,7 @@ impl ChangeStream {
                             self.named.insert(entry.collection, found);
                         }
                         match told {
-                            Told::Shown(shown, oldest, term) => (shown, oldest, term),
+                            Told::Shown(shown, oldest, term) => (shown, oldest, term, None),
                             Told::PassedOver => return None,
                             Told::Ended(reason) => {
                                 self.finished = true;
@@ -2392,7 +2431,7 @@ impl ChangeStream {
                 self.chain.as_ref().and_then(|chain| chain.lowest),
             )
             .in_h(self.h.clone());
-        Some(ChangeEvent::Change { entry, token, shown })
+        Some(ChangeEvent::Change { entry, token, shown, report })
     }
 
     /// S3: whether `entry`, at arrival position `position`, is a `field` document entry at or after this SHOWN stream's
@@ -2464,7 +2503,7 @@ impl ChangeStream {
 
 /// The row of the collection `id` in `rows`, by a walk of the catalogue: one row per collection, read once per
 /// collection a stream meets that it has not yet named (its name, derived with the id, does not change).
-fn row_by_id_in(
+pub(crate) fn row_by_id_in(
     rows: &redb::ReadOnlyTable<(&'static str, &'static str), &'static [u8]>,
     id: CollectionId,
 ) -> Result<Option<CollectionMeta>> {
@@ -2479,6 +2518,40 @@ fn row_by_id_in(
 }
 
 impl Engine {
+    /// **What a `conflictResolved` event reports** (unit ST, pair 4d-2, with [MINE 26] and [MINE 10]), read in one read
+    /// transaction with the collection's row: a mark that differs from the one the chain kept ends the stream before the
+    /// report is sent; a report of an ended life (its entry or its lost write history, or no row) leaves its winner and
+    /// loser out and adds nothing to H; any other is the winner as the record holds it now, with the record's vector
+    /// (or, with no record, the no-record term) for H. `named`, and the name the answer gives, are as for [`Self::told`].
+    fn told_report(
+        &self,
+        entry: &OplogEntry,
+        named: Option<&(String, String)>,
+        kept: Option<&CollectionMark>,
+    ) -> Result<(ToldReport, Option<(String, String)>)> {
+        let txn = self.db().begin_read()?;
+        let row = {
+            let rows = txn.open_table(tables::COLLECTIONS)?;
+            match named {
+                Some((db, name)) => match rows.get((db.as_str(), name.as_str()))? {
+                    Some(raw) => Some(serde_json::from_slice::<CollectionMeta>(raw.value())?),
+                    None => None,
+                },
+                None => row_by_id_in(&rows, entry.collection)?,
+            }
+        };
+        let found = row.as_ref().map(|row| (row.db.clone(), row.name.clone()));
+        if let (Some(row), Some(kept)) = (&row, kept)
+            && let Some(reason) = row.mark.risen_over(kept)
+        {
+            return Ok((ToldReport::Ended(reason), found));
+        }
+        Ok(match self.conflict_report_in(&txn, row.as_ref(), entry)? {
+            Some((report, term)) => (ToldReport::Reported(report, term), found),
+            None => (ToldReport::Unreadable, found),
+        })
+    }
+
     /// **S2's one read** (unit ST, plan 3.1 and 3.2): what a SHOWN stream sends for the document entry `entry`, from
     /// one read transaction of the collection's row (its mark and floor), the drop records the history test reads,
     /// and the stored record. In this order:

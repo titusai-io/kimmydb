@@ -25418,7 +25418,8 @@ const NEW_LIFE_TEXT: &str = "nr23-the-new-lifes-value";
 /// takes M0's report, relayed, so M reports the loss itself, stamped after D by its clock, over a lost write at or below
 /// D; then D (and M finishes its purge); and, where `remade`, Q's new life of the name, with X holding [`NEW_LIFE_TEXT`]
 /// at `x`. A `shop` DATABASE stream (a CLUSTER stream, where the collection is gone) replayed from the start reads M's
-/// report ahead of D's entry, with that row (or none) standing, and the report is rendered as a change stream sends it (`kimmy_api::conflict_event::render`). Premises: the
+/// report ahead of D's entry, with that row (or none) standing, and the report is rendered as the change stream's route sends it: the report the event
+/// carries, through `kimmy_api::conflict_event::render_reported` (an event that carries none is sent nothing). Premises: the
 /// report is stamped above D (its entry is not history) and the lost write at or below it (it is); where `remade`, the
 /// new life's row stands. That the report is told and renders is the rows' CLAIM. Answers the rendered report, the lost
 /// write's stamp as an event writes it, the H of the token before the report's and of the report's, and every message
@@ -25534,9 +25535,9 @@ async fn a_report_of_an_ended_life(
         .position(|e| matches!(e, ChangeEvent::Change { entry, .. } if entry.stamp == report.stamp))
         .unwrap_or_else(|| panic!("CLAIM: a report of an ended life is still told: {events:?}"));
     let rendered = match &events[at] {
-        ChangeEvent::Change { entry, token, .. } => {
-            kimmy_api::conflict_event::render(m, entry, token)
-        }
+        ChangeEvent::Change { entry, token, report, .. } => report
+            .as_ref()
+            .and_then(|report| kimmy_api::conflict_event::render_reported(entry, token, report)),
         ChangeEvent::Invalidate { .. } => None,
     }
     .expect("CLAIM: the report of an ended life renders");
@@ -25545,8 +25546,12 @@ async fn a_report_of_an_ended_life(
     let messages: String = events
         .iter()
         .map(|event| match event {
-            ChangeEvent::Change { entry, token, .. } if entry.kind.is_loss_record() => {
-                kimmy_api::conflict_event::render(m, entry, token)
+            ChangeEvent::Change { entry, token, report, .. } if entry.kind.is_loss_record() => {
+                report
+                    .as_ref()
+                    .and_then(|report| {
+                        kimmy_api::conflict_event::render_reported(entry, token, report)
+                    })
                     .map_or_else(String::new, |v| v.to_string())
             }
             other => format!("{:?}", other.shown()),

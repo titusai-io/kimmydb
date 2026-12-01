@@ -148,6 +148,17 @@ write that lost and what stands there now:
   first delivery; a deleted document has `"winner": null`; and a record can name a write that is alive (a record kept beside a live
   register: [Deviations](deviations.md)), so `winner.stamp` can equal `loser.stamp`. The event is not withdrawn then. Read the document
   for the state of record.
+- **The winner is read with the event, and its token waits for what it shows**
+  ([ADR-283](decisions.md#adr-283--a-conflictresolved-is-a-shown-image-and-a-report-of-an-ended-life-shows-no-life)). The stream reads
+  the winner in the same read as the event, and the event's `resumeToken` carries, in `H`, the vector of the record the winner was read
+  from (with no record, the member's figure, as a `delete` with no record standing does). A resume elsewhere waits until that member
+  holds it, so a winner made of several writes (a sub-document, a counter's total) is never followed by an older one. A mark that rose
+  under the stream ends it before the event is sent.
+- **A report of an ended life shows no life.** Where the report's own entry, or the write that lost, is history of a life that has
+  ended (the collection was dropped, and perhaps made again), or the collection is gone, no value of any life is sent:
+  `"winner": { "valueOmitted": true, "omittedReason": "historyEntry" }` (not `null`, which means deleted) and
+  `"loser": { "stamp": "…", "valueOmitted": true, "omittedReason": "historyEntry" }`. The rest of the event stays, and its token's `H`
+  is unchanged.
 - **It is per member and at least once.** A member reports a loss **when the loss reaches it**: it makes the event for each loss
   record that enters its own state, by any route (a write it applies, a snapshot or Converge page, a loss record sent to it), within the
   retention time of the lost write by its own clock, and for no other. Over the **union of the members' streams** every loss that

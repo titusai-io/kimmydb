@@ -347,7 +347,7 @@ mod log_capture;
 pub use live_walk::stop_open_after_rows_for_test;
 
 pub use clock_bound::{ClockBound, ClockRefusal, ClockStop, DEFAULT_MAX_CLOCK_SKEW_MS};
-pub use conflict_winner::ConflictWinner;
+pub use conflict_winner::{ConflictReport, ConflictWinner};
 pub use database_tombstone::{Buried, BuriedCollection, Swept};
 pub use definition_digest::{DefinitionKey, DefinitionKind};
 pub use definition_probe::{

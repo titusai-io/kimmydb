@@ -32496,3 +32496,18 @@ mutants on the apply, the hold and the burial (each of the model's mutants has a
 - **N1's test is unchanged:** the witnessed vector at or above H.
 
 **Costs.** A row's write rides the raise that makes it, in the same transaction. Reading the term costs the version vector and the figure's rows, at most one per own origin. A rewind and a stale open read the kind of the rows they walk. **A limit, said:** retention keeps no kind, so after a rewind the figure can rest on an observation retention removed. That is too high: a wait, never an older document. **Too low is the one fault the figure must not have** (it would serve a member that lacks a write the client was shown). The roads that can lower it (a rewind) take it from the real entries kept, what retention removed and every grant's top. A road that can raise a held own origin without a row is a window, a grant or a release, and each moves the row.
+
+## ADR-283 — A conflictResolved is a shown image, and a report of an ended life shows no life
+
+**Status:** accepted, for 0.62.0, with [ADR-279](#adr-279--a-resume-elsewhere-waits-until-the-member-holds-what-its-client-was-shown) and [ADR-282](#adr-282--where-no-record-stands-h-takes-the-members-figure-which-stands-on-no-observation) (unit ST, `conflictResolved` and [MINE 26]).
+
+**The case.** A `conflictResolved` event shows a winner, read from the stored document when the api rendered the event, after the stream had handed it over, and outside the stream's own read. H took nothing from it. A winner can be a whole sub-document or a counter's total, which writes of other origins than the winning register's stamp shaped. A member that held the register's stamp and lacked one of those writes served the token at once, and the client went back to an older value. And a report could be about a write of a life that had ended: a member that had not heard a drop reported, after it by its clock, a loss of a write of the dropped life. The event then showed that life's lost value, and a winner read from whatever stood at the name now: another life's document, or `null`, which reads as "deleted".
+
+**Decision.**
+- **The stream reads what the report shows with the event**, in its one read with the collection's row, and the event carries it (`ChangeEvent::Change.report`). The api prints that; a caller with no stream reads the same through `Engine::conflict_report`.
+- **H joins the vector of the record the winner is read from**, not the winner's stamp. With no record, or a state that names no writer, it joins the no-record term (ADR-282's figure).
+- **A mark that differs from the one the chain kept ends the stream before the report is sent**, as a document event's read does.
+- **A report is of an ENDED LIFE where its entry is history, or the stamp of the write that lost is, by the life's floor in force (S2-H's predicate), or where its collection has no row.** Then `winner` is `{"valueOmitted": true, "omittedReason": "historyEntry"}`, with no stamp (no winner was read), and `loser` is `{"stamp": …, "valueOmitted": true, "omittedReason": "historyEntry"}`, its value and `truncated` left out. Nothing is added to H.
+- **openapi.yaml** gains both omitted forms.
+
+**Costs.** A report's event reads the document's record and the collection's row in the stream's read (the read the api made before, moved). A client loses the value of a lost write of an ended life, which no member's document holds any more. The webhook's render reads the winner as before; it takes the same rules in unit WH.

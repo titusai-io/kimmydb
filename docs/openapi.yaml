@@ -5103,22 +5103,35 @@ components:
               enum: [clash, deleteWon, insertLost, retiredWriter, typeClash, arrayClash]
               description: "`retiredWriter` is reserved."
             loser:
-              type: object
-              required: [stamp, value, truncated]
-              properties:
-                stamp: { type: string }
-                value:
-                  description: The lost value as the record kept it (a counter's total, or the paths of a whole document's field order).
-                truncated:
-                  type: boolean
-                  description: The value was cut to the collection's cut.
+              description: |
+                The lost write. In a report of an ended life (its entry or the lost write is
+                history of a life that has ended, or the collection is gone) its value is left
+                out: `valueOmitted`, with `omittedReason: historyEntry`.
+              oneOf:
+                - type: object
+                  required: [stamp, value, truncated]
+                  properties:
+                    stamp: { type: string }
+                    value:
+                      description: The lost value as the record kept it (a counter's total, or the paths of a whole document's field order).
+                    truncated:
+                      type: boolean
+                      description: The value was cut to the collection's cut.
+                - type: object
+                  required: [stamp, valueOmitted, omittedReason]
+                  properties:
+                    stamp: { type: string }
+                    valueOmitted: { const: true }
+                    omittedReason: { const: historyEntry }
             winner:
               description: |
                 The winner at delivery: the cell now at the path, read from the stored
-                document when the event is sent, so a replayed event can show another
+                document with the event, in the stream's own read, so a replayed event can show another
                 winner, and a record kept beside a live register can show the loser
                 itself. `null` when the document or the cell is gone. For a record about
-                the whole document, the stamp of the standing life and `value: null`.
+                the whole document, the stamp of the standing life and `value: null`. In a
+                report of an ended life, left out with no stamp (no winner is read):
+                `valueOmitted`, `omittedReason: historyEntry`; never `null` there.
               oneOf:
                 - type: "null"
                 - type: object
@@ -5126,6 +5139,11 @@ components:
                   properties:
                     stamp: { type: string }
                     value: {}
+                - type: object
+                  required: [valueOmitted, omittedReason]
+                  properties:
+                    valueOmitted: { const: true }
+                    omittedReason: { const: historyEntry }
         - type: object
           title: invalidate
           description: |

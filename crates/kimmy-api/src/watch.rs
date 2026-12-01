@@ -141,11 +141,15 @@ async fn pump(
             }
             event = stream.next(&state.engine) => {
                 let Some(event) = event else { break };
-                // A loss entry of this member's own is an event of its own kind, whose winner is read now; `render` has no engine.
+                // A loss entry of this member's own is an event of its own kind: the stream read what it reports with it
+                // (unit ST, pair 4d-2), and the render prints that.
                 let rendered = match &event {
-                    ChangeEvent::Change { entry, token, .. } if entry.kind.is_loss_record() => {
-                        crate::conflict_event::render(&state.engine, entry, token)
+                    ChangeEvent::Change { entry, token, report: Some(report), .. }
+                        if entry.kind.is_loss_record() =>
+                    {
+                        crate::conflict_event::render_reported(entry, token, report)
                     }
+                    ChangeEvent::Change { entry, .. } if entry.kind.is_loss_record() => None,
                     _ => render(&event, full_document),
                 };
                 let payload = match rendered {
@@ -297,7 +301,11 @@ mod tests {
 
     fn rendered(entry: OplogEntry) -> Value {
         let token = ResumeToken::from_stamp(entry.stamp);
-        render(&ChangeEvent::Change { entry: Arc::new(entry), token, shown: None }, false).unwrap()
+        render(
+            &ChangeEvent::Change { entry: Arc::new(entry), token, shown: None, report: None },
+            false,
+        )
+        .unwrap()
     }
 
     fn entry(kind: OpKind, id: DocId, body: Option<Vec<u8>>) -> OplogEntry {
@@ -375,7 +383,8 @@ mod tests {
                     &ChangeEvent::Change {
                         entry: Arc::new(swap),
                         token: token.clone(),
-                        shown: None
+                        shown: None,
+                        report: None
                     },
                     true
                 )
@@ -393,8 +402,11 @@ mod tests {
             ResumeToken::from_stamp(Stamp::new(Hlc::new(5, 0), NodeId::generate(), Epoch::ZERO));
         let loss = entry(OpKind::LossRecord, DocId::Int64(1), Some(vec![1, 2, 3]));
         assert!(
-            render(&ChangeEvent::Change { entry: Arc::new(loss), token, shown: None }, true)
-                .is_none(),
+            render(
+                &ChangeEvent::Change { entry: Arc::new(loss), token, shown: None, report: None },
+                true
+            )
+            .is_none(),
             "a loss record is not rendered as a document change"
         );
     }

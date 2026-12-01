@@ -20,7 +20,7 @@
 use kimmy_core::merge_state::bridge::value_to_bson;
 use kimmy_core::merge_state::{LossAt, LossKey, LossValue, MStamp, Num, Value as MValue};
 use kimmy_core::{CollectionId, DocId, OplogEntry, ResumeToken};
-use kimmy_storage::{ConflictWinner, Engine};
+use kimmy_storage::{ConflictReport, ConflictWinner, Engine};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -134,20 +134,50 @@ fn winner_json(winner: Option<ConflictWinner>) -> Value {
 }
 
 /// The event for `entry`, a loss entry, or `None` when it is not one this member can tell: its body or its document is missing or does
-/// not decode. The winner is read now.
+/// not decode. What it reports is read now, in a read of its own (`Engine::conflict_report`): for a caller with no stream. A change
+/// stream's event carries its report, read with the event ([`render_reported`]). A storage error in that read is answered `None`
+/// too: the event is not sent, rather than sent with a `null` winner, which means deleted.
 pub fn render(engine: &Engine, entry: &OplogEntry, token: &ResumeToken) -> Option<Value> {
-    if !is_renderable(entry) {
-        return None;
-    }
-    let id = entry.doc_id.as_ref()?;
-    let (key, _) =
-        kimmy_core::merge_state::MergeState::decode_loss_record(entry.body.as_deref()?).ok()?;
-    let winner = kimmy_storage::blocking(|| engine.conflict_winner(entry.collection, id, &key.at))
-        .ok()
-        .flatten();
-    let mut event = body(entry, winner, false)?;
+    let report = kimmy_storage::blocking(|| engine.conflict_report(entry)).ok().flatten()?;
+    render_reported(entry, token, &report)
+}
+
+/// The event for `entry`, a loss entry, with what its change stream read with it (unit ST, pair 4d-2): the winner, or, for a
+/// report of an ended life, the winner and the loser left out ([`body_reported`]).
+pub fn render_reported(
+    entry: &OplogEntry,
+    token: &ResumeToken,
+    report: &ConflictReport,
+) -> Option<Value> {
+    let mut event = body_reported(entry, report)?;
     event["resumeToken"] = json!(token.encode());
     Some(event)
+}
+
+/// What a report of an ended life sends of a value (unit ST, [MINE 26]): nothing, and why.
+const HISTORY_ENTRY: &str = "historyEntry";
+
+/// [`body`] for what a change stream read: a winner, or, for a report of an ENDED LIFE ([MINE 26]), no value of any life:
+/// `winner` is `{"valueOmitted": true, "omittedReason": "historyEntry"}` (no stamp: no winner was read; not `null`, which
+/// means deleted), and `loser` is `{"stamp": …, "valueOmitted": true, "omittedReason": "historyEntry"}`, its value and
+/// `truncated` (which describes the value) left out.
+pub fn body_reported(entry: &OplogEntry, report: &ConflictReport) -> Option<Value> {
+    match report {
+        ConflictReport::Winner(winner) => body(entry, winner.clone(), false),
+        ConflictReport::EndedLife => {
+            let mut event = body(entry, None, false)?;
+            let (key, _) =
+                kimmy_core::merge_state::MergeState::decode_loss_record(entry.body.as_deref()?)
+                    .ok()?;
+            event["winner"] = json!({ "valueOmitted": true, "omittedReason": HISTORY_ENTRY });
+            event["loser"] = json!({
+                "stamp": stamp_text(&key.stamp),
+                "valueOmitted": true,
+                "omittedReason": HISTORY_ENTRY,
+            });
+            Some(event)
+        }
+    }
 }
 
 /// What a loss entry tells, without a resume token: the fields a change stream and a webhook share. `winner` is what the caller read at its
