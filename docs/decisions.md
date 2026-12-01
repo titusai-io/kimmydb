@@ -32390,3 +32390,20 @@ mutants on the apply, the hold and the burial (each of the model's mutants has a
 **Why not an entry.** A sweep's removal is the drop's, which has its entry already, and an entry minted for a page's state would be served onward as history, which it is not. The stream needs to know that it must re-read, not what changed.
 
 **Cost.** One row read with every batch of a collection stream. An open of a collection stream waits for one commit of a sweep's chunk or of a marking apply; no other write waits for it.
+
+## ADR-277 — A field event is what the member holds, and an ended life's entry is sent bare
+
+**Status:** accepted, for 0.62.0, with [ADR-276](#adr-276--a-collection-stream-is-told-a-change-it-was-never-handed) (unit ST, S2 and S3).
+
+**The case.** A change stream rendered each event from the entry: its kind, and the document the writer sent. On a `field` collection the member merges what two writers sent, so after two writes of one document at once a stream could hand a consumer the writer's copy (or a delete) that no member holds, and a consumer that kept a copy from the events ended wrong, a deleted document among them (measured on 0.61.0 in five cases). An entry of a collection dropped and made again carried its old body ahead of the drop's `invalidate`, under an id derived from the name, so the new life's consumer could take it for its own. And a resume's vector passed over an entry the member took after the client's stream had covered it elsewhere, so the client stayed behind a change it was never shown.
+
+**Decision.**
+- **S2. A `field` collection's document event is made from ONE read of the member's stored document, at hand-over, whatever `fullDocument` asks.** The document stands: the entry's operation, with the document (a `Delete` entry sent as `replace`). It does not: `delete`. `documentKey`, the token and `clusterTime` stay the entry's. A `document` collection's event of a standing life is the entry's image, and no document is read for it.
+- **S2-H. The same read first asks whether the entry is history here, by the test the apply refuses an arriving entry by** (at or below the id's or its database's drop record, or the row's floor in force). An entry that is, or whose collection has no row, is sent under its own name with no document, for either policy: never `delete`, never a document of another life.
+- **The read also returns the collection's mark (ADR-276).** A mark risen over the one a collection stream kept ends the stream, and nothing is sent for the entry. A read that fails, or a record that does not decode, sends nothing of the entry's body: the stream ends.
+- **S3. A resumed stream's vector passes over no `field` document entry at or after its boundary:** the stream's own start for a token this member issued (so none is passed over), and for another member's the next arrival position, read first at the resume. A `document` collection's entry is passed over as before.
+- **The start of a resume on another member is the lesser of the search's answer and the boundary,** so an entry the token covers that is appended between the two reads is read and judged.
+- **Who reads, by the open: SHOWN (the default, every scope a client could be given) or WAKE-UP (the embedding worker alone).** S2 and S3 serve every SHOWN stream, of any scope; the WAKE-UP reader is handed the entries' own images and keeps the cluster boundary that passes no document entry of any policy over at or after it, whatever its scope (that boundary was keyed on the cluster scope before).
+- **The API's stream prints what the event shows,** never the entry.
+
+**Costs.** One point read of the row and one of the document for each `field` document event, on each SHOWN stream; the history test (the row and the drop records) for each `document` one. An event is not the write's image: a consumer applies events by `_id`. A chain resumed across members can repeat a write another member already told, carrying this member's document. **A deviation from MongoDB:** an insert of an ended life carries no `fullDocument`.

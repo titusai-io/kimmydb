@@ -1013,7 +1013,8 @@ async fn a_stream_is_bounded_by_a_sweep_still_owed() {
     use crate::watch::{ChangeEvent, WatchOptions, WatchScope};
 
     let world = a_life_that_owes_a_long_sweep(false);
-    let from_the_start = WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO) };
+    let from_the_start =
+        WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO), ..Default::default() };
     // The member's own token for a record of the ended life, taken before it hears of the drop.
     let mut before =
         world.b.watch(WatchScope::Collection(orders_id()), from_the_start.clone()).unwrap();
@@ -1022,7 +1023,7 @@ async fn a_stream_is_bounded_by_a_sweep_still_owed() {
             .await
             .expect("premise: the stream answers")
             .expect("premise: an event");
-        let ChangeEvent::Change { entry, token } = event else { panic!("premise: {event:?}") };
+        let ChangeEvent::Change { entry, token, .. } = event else { panic!("premise: {event:?}") };
         if entry.kind == OpKind::Insert {
             break token;
         }
@@ -1042,7 +1043,7 @@ async fn a_stream_is_bounded_by_a_sweep_still_owed() {
 
     let resumed = b.watch(
         WatchScope::Collection(orders_id()),
-        WatchOptions { resume_after: Some(token), start_at: None },
+        WatchOptions { resume_after: Some(token), start_at: None, ..Default::default() },
     );
     let refused =
         matches!(resumed, Err(crate::StorageError::Core(kimmy_core::Error::ResumeTokenExpired)));

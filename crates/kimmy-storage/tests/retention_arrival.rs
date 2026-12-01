@@ -101,7 +101,7 @@ async fn next_id(a: &Engine, stream: &mut ChangeStream) -> (Option<i64>, Option<
             .expect("premise: the stream goes on");
         match event {
             ChangeEvent::Invalidate { .. } => return (None, None),
-            ChangeEvent::Change { entry, token } => {
+            ChangeEvent::Change { entry, token, .. } => {
                 if entry.kind.is_document() {
                     let id = entry.doc_id.as_ref().expect("premise: an id").to_bson().as_i64();
                     return (Some(id.expect("premise: an integer id")), Some(token));
@@ -184,7 +184,7 @@ async fn the_own_resume(collect: bool, restart: bool) {
     let w = if restart { restarted(w) } else { w };
     let resumed = w.a.watch(
         WatchScope::Collection(w.coll.id),
-        WatchOptions { resume_after: Some(token), start_at: None },
+        WatchOptions { resume_after: Some(token), start_at: None, ..Default::default() },
     );
     // A refusal is one of the answers the claim allows.
     if let Ok(mut stream) = resumed {
@@ -252,7 +252,7 @@ async fn a_token_of_a_batch_read_before_a_removal_does_not_pass_it_over() {
     assert!(issued.delivered.get(w.r.stamp.origin()) < w.r.stamp.hlc, "premise: it lacks r");
     let resumed = w.a.watch(
         WatchScope::Collection(w.coll.id),
-        WatchOptions { resume_after: Some(token), start_at: None },
+        WatchOptions { resume_after: Some(token), start_at: None, ..Default::default() },
     );
     if let Ok(mut stream) = resumed {
         later();

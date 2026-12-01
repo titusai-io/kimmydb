@@ -88,7 +88,10 @@ fn from_start(e: &Engine) -> ChangeStream {
 }
 
 fn resumed(e: &Engine, token: ResumeToken) -> crate::Result<ChangeStream> {
-    e.watch(WatchScope::Cluster, WatchOptions { resume_after: Some(token), start_at: None })
+    e.watch(
+        WatchScope::Cluster,
+        WatchOptions { resume_after: Some(token), start_at: None, ..Default::default() },
+    )
 }
 
 /// The token of the last thing `e`'s own stream from the start hands out: `e`'s token for everything it holds.
@@ -203,7 +206,7 @@ async fn next_id(e: &Engine, stream: &mut ChangeStream) -> (Option<i64>, Option<
             .expect("premise: the stream goes on");
         match event {
             ChangeEvent::Invalidate { .. } => return (None, None),
-            ChangeEvent::Change { entry, token } => {
+            ChangeEvent::Change { entry, token, .. } => {
                 if entry.kind.is_document() {
                     let id = entry.doc_id.as_ref().expect("premise: an id").to_bson().as_i64();
                     return (Some(id.expect("premise: an integer id")), Some(token));

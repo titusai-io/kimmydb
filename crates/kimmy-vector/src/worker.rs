@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use kimmy_core::{ChunkConfig, ChunkSource, Hlc, OpKind, Unstamped, VectorConfig, VectorRecord};
 use kimmy_storage::class_step;
 use kimmy_storage::{
-    ChangeEvent, CollectionMeta, Engine, SourceRead, VectorWrite, WatchOptions, WatchScope,
+    ChangeEvent, CollectionMeta, Engine, Reader, SourceRead, VectorWrite, WatchOptions, WatchScope,
     WriterHolder, extract_text, source_version, text_fingerprint,
 };
 use tracing::{debug, error, info, warn};
@@ -997,6 +997,9 @@ impl EmbeddingWorker {
                 resume_after: resume.clone(),
                 // No recorded position means everything so far is unembedded.
                 start_at: resume.is_none().then_some(Hlc::ZERO),
+                // The one reader that is shown no document (unit ST, plan 3.5.7): it acts on each entry, and keeps
+                // pair C's boundary.
+                reader: Reader::WakeUp,
             };
             let mut stream = match self.engine.watch(WatchScope::Cluster, options) {
                 Ok(stream) => stream,
@@ -1137,7 +1140,7 @@ impl EmbeddingWorker {
             };
 
             let (entry, token) = match event {
-                ChangeEvent::Change { entry, token } => (entry, token),
+                ChangeEvent::Change { entry, token, .. } => (entry, token),
                 ChangeEvent::Invalidate { reason } => {
                     // What was gathered is real work from a stream that was
                     // good when it delivered it; cheaper to finish than to
@@ -4131,7 +4134,11 @@ pub(crate) mod tests {
             .unwrap();
         let refused = engine.watch(
             WatchScope::Cluster,
-            WatchOptions { resume_after: Some(stale.clone()), start_at: None },
+            WatchOptions {
+                resume_after: Some(stale.clone()),
+                start_at: None,
+                ..Default::default()
+            },
         );
         assert!(
             matches!(&refused, Err(e) if is_lost_position(e)),

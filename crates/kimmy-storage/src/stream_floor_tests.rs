@@ -221,7 +221,7 @@ async fn token_of(stream: &mut ChangeStream, engine: &Engine, id: i64) -> Resume
         .await
         .into_iter()
         .find_map(|event| match event {
-            ChangeEvent::Change { entry, token }
+            ChangeEvent::Change { entry, token, .. }
                 if entry.kind == OpKind::Insert && entry.doc_id == Some(DocId::Int64(id)) =>
             {
                 Some(token)
@@ -238,14 +238,14 @@ fn tail(e: &Engine) -> ChangeStream {
 fn resume(e: &Engine, token: &ResumeToken) -> crate::Result<ChangeStream> {
     e.watch(
         WatchScope::Collection(orders_id()),
-        WatchOptions { resume_after: Some(token.clone()), start_at: None },
+        WatchOptions { resume_after: Some(token.clone()), start_at: None, ..Default::default() },
     )
 }
 
 fn replay_from(e: &Engine, at: Hlc) -> ChangeStream {
     e.watch(
         WatchScope::Collection(orders_id()),
-        WatchOptions { resume_after: None, start_at: Some(at) },
+        WatchOptions { resume_after: None, start_at: Some(at), ..Default::default() },
     )
     .expect("premise: an open with no token succeeds")
 }

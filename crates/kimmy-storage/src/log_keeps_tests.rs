@@ -547,7 +547,10 @@ async fn a_removal_of_marked_entries_alone_ends_and_refuses_no_reader() {
     );
     assert_eq!(stamps(&after), [three.stamp], "CLAIM: and is handed 3");
     let mut resumed = s
-        .watch(WatchScope::Cluster, WatchOptions { resume_after: Some(token), start_at: None })
+        .watch(
+            WatchScope::Cluster,
+            WatchOptions { resume_after: Some(token), start_at: None, ..Default::default() },
+        )
         .expect("CLAIM: a resume from the token it gave before the pass is accepted");
     let again = drain(s, &mut resumed).await;
     assert!(
@@ -765,7 +768,7 @@ async fn a_run_of_lost_writes_longer_than_a_batch_does_not_hold_a_stream() {
         .await
         .into_iter()
         .find_map(|event| match event {
-            ChangeEvent::Change { entry, token } if entry.stamp == v.stamp => Some(token),
+            ChangeEvent::Change { entry, token, .. } if entry.stamp == v.stamp => Some(token),
             _ => None,
         })
         .expect("premise: v's token");

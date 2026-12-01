@@ -1188,7 +1188,8 @@ async fn a_token_issued_before_the_sentinel_arrives_still_resumes_on_a_survivor(
     let (c, _dc) = engine();
     let late = c.create_collection("shop", "late").unwrap();
     c.insert(&late, doc! { "_id": 1 }).unwrap();
-    let from_start = WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO) };
+    let from_start =
+        WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO), ..Default::default() };
     let mut stream = c.watch(WatchScope::Collection(late.id), from_start).unwrap();
     let first = next_document(&mut stream, &c).await;
     assert_eq!(first.doc_id, Some(kimmy_core::DocId::Int64(1)));
@@ -1198,7 +1199,7 @@ async fn a_token_issued_before_the_sentinel_arrives_still_resumes_on_a_survivor(
     assert!(holds(&c, "shop", "late"), "premise: the collection stands");
     assert!(c.collection_dropped_at(late.id).unwrap().is_some(), "premise: it holds the tombstone");
 
-    let options = WatchOptions { resume_after: Some(token), start_at: None };
+    let options = WatchOptions { resume_after: Some(token), start_at: None, ..Default::default() };
     let mut resumed = c
         .watch(WatchScope::Collection(late.id), options)
         .expect("a token for the survivor's own entries was refused");
@@ -1218,7 +1219,8 @@ async fn a_tokenless_stream_on_a_survivor_keeps_the_entries_that_arrived_before_
     let late = c.create_collection("shop", "late").unwrap();
     c.insert(&late, doc! { "_id": 1 }).unwrap();
     pull(&c, &a);
-    let from_start = WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO) };
+    let from_start =
+        WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO), ..Default::default() };
     let mut stream = c.watch(WatchScope::Collection(late.id), from_start).unwrap();
     let first = next_document(&mut stream, &c).await;
     assert_eq!(
@@ -1262,7 +1264,8 @@ async fn a_document_applied_while_a_replicated_creation_is_recorded_is_not_skipp
     assert!(holds(&c, "shop", "late"), "premise: the collection survives the sentinel");
     assert!(c.collection_dropped_at(late.id).unwrap().is_some(), "premise: it holds the tombstone");
 
-    let from_start = WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO) };
+    let from_start =
+        WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO), ..Default::default() };
     let mut stream = c.watch(WatchScope::Collection(late.id), from_start).unwrap();
     let first = next_document(&mut stream, &c).await;
     assert_eq!(
@@ -1279,7 +1282,8 @@ async fn a_token_from_the_previous_life_of_a_recreated_collection_still_expires(
     let (e, _d) = engine();
     let first = e.create_collection("shop", "x").unwrap();
     e.insert(&first, doc! { "_id": "old" }).unwrap();
-    let from_start = WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO) };
+    let from_start =
+        WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO), ..Default::default() };
     let mut stream = e.watch(WatchScope::Collection(first.id), from_start).unwrap();
     let _ = next_document(&mut stream, &e).await;
     let token = stream.resume_token().unwrap();
@@ -1291,13 +1295,14 @@ async fn a_token_from_the_previous_life_of_a_recreated_collection_still_expires(
 
     let refused = e.watch(
         WatchScope::Collection(second.id),
-        WatchOptions { resume_after: Some(token), start_at: None },
+        WatchOptions { resume_after: Some(token), start_at: None, ..Default::default() },
     );
     assert!(
         matches!(refused, Err(crate::StorageError::Core(kimmy_core::Error::ResumeTokenExpired))),
         "a token of the life before resumed on the new one"
     );
-    let from_start = WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO) };
+    let from_start =
+        WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO), ..Default::default() };
     let mut fresh = e.watch(WatchScope::Collection(second.id), from_start).unwrap();
     let only = next_document(&mut fresh, &e).await;
     assert_eq!(
@@ -1392,7 +1397,8 @@ fn the_stamp_based_start_of_a_stream_on_a_survivor_costs_one_pass_over_the_older
     later();
     let late = c.create_collection("shop", "late").unwrap();
     c.insert(&late, doc! { "_id": 1 }).unwrap();
-    let from_start = WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO) };
+    let from_start =
+        WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO), ..Default::default() };
     let began = std::time::Instant::now();
     let _stream = c.watch(WatchScope::Collection(late.id), from_start).unwrap();
     eprintln!(
@@ -1411,7 +1417,8 @@ async fn a_stream_of_a_dropped_collection_starts_after_its_drop() {
     let x = e.create_collection("shop", "x").unwrap();
     e.insert(&x, doc! { "_id": "old" }).unwrap();
     assert!(e.drop_collection("shop", "x").unwrap());
-    let from_start = WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO) };
+    let from_start =
+        WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO), ..Default::default() };
     let mut stream = e.watch(WatchScope::Collection(x.id), from_start).unwrap();
     let heard = tokio::time::timeout(Duration::from_millis(300), stream.next(&e)).await;
     assert!(
@@ -1466,7 +1473,8 @@ async fn a_creation_stamped_at_the_drops_hlc_is_placed_by_the_tombstones_stamp()
     txn.commit().unwrap();
     let live = e.get_collection("shop", "x").unwrap();
     assert_eq!(live.created, Hlc::new(5_000, 0), "premise: the creation is at the tombstone's Hlc");
-    let from_start = WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO) };
+    let from_start =
+        WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO), ..Default::default() };
     let mut stream = e.watch(WatchScope::Collection(x), from_start).unwrap();
     let only = next_document(&mut stream, &e).await;
     assert_eq!(
@@ -1689,7 +1697,8 @@ async fn a_stream_of_a_survivor_passes_over_entries_of_the_life_before_that_arri
     pull(&y, &a);
     assert!(y.collection_dropped_at(yl.id).unwrap().is_some(), "premise: y holds the tombstone");
 
-    let from_start = WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO) };
+    let from_start =
+        WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO), ..Default::default() };
     let mut stream = y.watch(WatchScope::Collection(yl.id), from_start).unwrap();
     let mut seen = Vec::new();
     while let Ok(Some(ChangeEvent::Change { entry, .. })) =
@@ -1823,7 +1832,8 @@ async fn a_dropped_collections_stream_skips_an_old_entry_stamped_after_its_drop(
     assert!(e.drop_collection_inner("shop", "x", Some(sentinel.stamp)).unwrap());
     assert!(e.get_collection("shop", "x").is_err(), "premise: x is gone");
     assert!(e.collection_dropped_at(x).unwrap().is_some(), "premise: x holds a tombstone");
-    let from_start = WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO) };
+    let from_start =
+        WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO), ..Default::default() };
     let mut stream = e.watch(WatchScope::Collection(x), from_start).unwrap();
     let heard = tokio::time::timeout(Duration::from_millis(300), stream.next(&e)).await;
     assert!(

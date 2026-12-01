@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use kimmy_core::{
-    CollectionId, Hlc, OpKind, OplogEntry, Origin, ResumeToken, Stamp, VersionVector,
+    CollectionId, Hlc, MergePolicy, OpKind, OplogEntry, Origin, ResumeToken, Stamp, VersionVector,
 };
 use redb::{ReadableDatabase, ReadableTable};
 use tokio::sync::broadcast;
@@ -31,6 +31,7 @@ use tracing::{debug, info, warn};
 use crate::codec;
 use crate::engine::Engine;
 use crate::error::{Result, StorageError};
+use crate::meta::{CollectionMark, CollectionMeta};
 use crate::tables;
 use crate::walk::{Rows, WalkScope, WalkTable, open_walk_table};
 
@@ -54,13 +55,27 @@ pub struct WatchOptions {
     pub resume_after: Option<ResumeToken>,
     /// Start at this logical time, inclusive. Ignored if `resume_after` is set.
     pub start_at: Option<Hlc>,
+    /// Who reads the stream (unit ST, plan 3.5.7).
+    pub reader: Reader,
+}
+
+/// Who reads a stream: the open says (unit ST, plan 3.5.7, [MINE 23]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reader {
+    /// A stream whose events can be shown to a client, of any scope: each `field` document event is made from what the
+    /// member holds (S2), and a resume's vector passes over no `field` document entry at or after its boundary (S3).
+    #[default]
+    Shown,
+    /// The embedding worker, which acts on each ENTRY and is shown no document: no S2 read, and pair C's boundary (no
+    /// document entry of any policy passed over by the vector at or after it), whatever the scope.
+    WakeUp,
 }
 
 impl WatchOptions {
     /// The options of the one reader whose events are never shown to a client, the embedding worker (unit ST, plan
     /// 3.5.7: WAKE-UP; every other open is SHOWN), resuming after `resume_after` when one is given.
     pub fn wake_up(resume_after: Option<ResumeToken>) -> Self {
-        WatchOptions { resume_after, start_at: None }
+        WatchOptions { resume_after, start_at: None, reader: Reader::WakeUp }
     }
 }
 
@@ -86,8 +101,8 @@ struct Opened {
 
 /// What one replay read of a change stream found ([`Engine::read_arrival_batch_until`]).
 struct ReplayRead {
-    /// The entries to hand out, in arrival order.
-    entries: Vec<OplogEntry>,
+    /// The entries to hand out, in arrival order, each with its arrival position.
+    entries: Vec<(u64, OplogEntry)>,
     /// This member's witnessed vector, where the read reached the tail.
     witnessed: Option<VersionVector>,
     /// The last arrival position the read passed.
@@ -155,6 +170,10 @@ pub enum ChangeEvent {
     Change {
         entry: Arc<OplogEntry>,
         token: ResumeToken,
+        /// What a document event shows a client (unit ST, S2): made from the member's stored document, read when the
+        /// entry was handed over, on a SHOWN stream; the entry's own image on the WAKE-UP reader's. `None` for an entry
+        /// that is no document's.
+        shown: Option<Shown>,
     },
     /// This stream is over; the client must decide what to do rather than wait.
     /// Delivered rather than silently dropping events, or silently delivering
@@ -165,9 +184,7 @@ pub enum ChangeEvent {
     /// The collection being dropped is an *end*: there is nothing further to
     /// watch. Falling behind the live channel is neither — that channel is
     /// only a wake-up, so a slow consumer re-reads from disk.
-    Invalidate {
-        reason: InvalidateReason,
-    },
+    Invalidate { reason: InvalidateReason },
 }
 
 /// What a document event shows a client (unit ST, plan 3.1): the name of its operation and the document, where one is
@@ -183,18 +200,48 @@ pub struct Shown {
 impl ChangeEvent {
     /// What this event shows a client, for a document event; `None` for any other.
     pub fn shown(&self) -> Option<Shown> {
-        let ChangeEvent::Change { entry, .. } = self else {
-            return None;
-        };
-        let operation = match entry.kind {
-            OpKind::Insert => "insert",
-            OpKind::Update => "update",
-            OpKind::Replace => "replace",
-            OpKind::Delete => "delete",
-            _ => return None,
-        };
-        Some(Shown { operation, document: entry.document().ok().flatten() })
+        match self {
+            ChangeEvent::Change { shown, .. } => shown.clone(),
+            ChangeEvent::Invalidate { .. } => None,
+        }
     }
+}
+
+/// The name a document entry's own operation is shown by; `None` for an entry that is no document's.
+fn operation_of(kind: OpKind) -> Option<&'static str> {
+    match kind {
+        OpKind::Insert => Some("insert"),
+        OpKind::Update => Some("update"),
+        OpKind::Replace => Some("replace"),
+        OpKind::Delete => Some("delete"),
+        _ => None,
+    }
+}
+
+impl Shown {
+    /// The entry's own image: its operation and the document it carries (the WAKE-UP reader's, and a standing
+    /// `document` life's under S2).
+    fn of_entry(entry: &OplogEntry) -> Option<Shown> {
+        Some(Shown {
+            operation: operation_of(entry.kind)?,
+            document: entry.document().ok().flatten(),
+        })
+    }
+
+    /// The entry's own operation and no document (S2-H: an entry of a life that has ended, or of a collection with no
+    /// row).
+    fn bare(entry: &OplogEntry) -> Option<Shown> {
+        Some(Shown { operation: operation_of(entry.kind)?, document: None })
+    }
+}
+
+/// What S2's one read gives a document entry on a SHOWN stream (unit ST, plan 3.2).
+enum Told {
+    /// The event shows this.
+    Shown(Option<Shown>),
+    /// The collection's mark rose over the one the stream kept: the stream ends, and nothing is sent for the entry
+    /// ([MINE 10]).
+    Ended(InvalidateReason),
 }
 
 /// Test seams (unit ST, S2): how many reads of a stored document, on this thread, made an event (FS-9); and a hook run
@@ -311,18 +358,21 @@ impl Engine {
             chain,
         } = resolved?;
 
-        // Of the cluster scope alone, whose one reader in the product is the embedding worker, which reads the stored
-        // document an entry names. A stream of a collection renders the entry's own body, which for an entry passed
-        // over here can be an old one.
-        let spares_documents_from = match scope {
-            WatchScope::Cluster => opened.boundary,
-            _ => None,
+        // **Pair C's boundary is the WAKE-UP reader's, whatever its scope** (unit ST, plan 3.5.7): the embedding worker
+        // reads the stored document an entry names, so no document entry of any policy is passed over by the vector at
+        // or after it. A SHOWN stream of any scope takes S3 instead, by the entry's collection's policy.
+        let (spares_documents_from, spares_field_documents_from) = match options.reader {
+            Reader::WakeUp => (opened.boundary, None),
+            Reader::Shown => (None, opened.boundary),
         };
 
         Ok(ChangeStream {
             rx,
             buried,
             spares_documents_from,
+            spares_field_documents_from,
+            reader: options.reader,
+            named: HashMap::new(),
             batch_spares_documents: false,
             scope,
             next_replay_from: Some(start),
@@ -795,8 +845,12 @@ impl Engine {
                     return Err(expired());
                 }
                 crate::sync::at_the_resume_start();
+                // **[MINE 25] The start is the lesser of the search's answer and the boundary** (unit ST, plan 3.5.5):
+                // an entry the token covers, appended between the boundary's read and the search's, lies at or after
+                // the boundary; the search would pass it, and the stream would never read it. Read from the boundary,
+                // `accept` judges it (S3 for a `field` document entry, pair C's boundary for the WAKE-UP reader).
                 Ok(Opened {
-                    start: self.first_arrival_beyond(&issued.delivered, walked)?,
+                    start: self.first_arrival_beyond(&issued.delivered, walked)?.min(boundary),
                     delivered: issued.delivered.clone(),
                     skip: Some(issued.delivered.clone()),
                     foreign: true,
@@ -1051,7 +1105,7 @@ impl Engine {
         let read = self
             .read_arrival_batch_until(from, None, limit, u64::MAX, None)?
             .expect("no pass comes after the last one");
-        Ok((read.entries, read.witnessed, read.last))
+        Ok((read.entries.into_iter().map(|(_, entry)| entry).collect(), read.witnessed, read.last))
     }
 
     /// [`Self::read_arrival_from`], and — when the read reached the end of the
@@ -1124,7 +1178,7 @@ impl Engine {
                     warn!("arrival index points at a missing oplog entry");
                     continue;
                 };
-                out.push(codec::decode_oplog_entry(key.value(), raw.value())?);
+                out.push((seq.value(), codec::decode_oplog_entry(key.value(), raw.value())?));
                 if out.len() >= limit {
                     reached_tail = arrival.range(seq.value() + 1..)?.next().transpose()?.is_none();
                     break;
@@ -1763,7 +1817,8 @@ pub struct ChangeStream {
     /// The earliest position this stream may ever rewind to. A stream that
     /// deliberately started late must not be rewound into history it skipped.
     resume_floor: u64,
-    replay: std::vec::IntoIter<OplogEntry>,
+    /// The batch being handed out, each entry with its arrival position.
+    replay: std::vec::IntoIter<(u64, OplogEntry)>,
     /// The last stamp handed to the caller, which is what a resume token names.
     last_delivered: Option<Stamp>,
     /// The retention pass this stream is judged after (fault 18): a pass after it that removed a position at or
@@ -1800,6 +1855,16 @@ pub struct ChangeStream {
     spares_documents_from: Option<u64>,
     /// Whether the batch being handed over was read from that position on.
     batch_spares_documents: bool,
+    /// **S3** (unit ST, plan 3.3), on a SHOWN stream resumed from a token: the arrival position from which the vector
+    /// passes over no `field` document entry. For a token this member issued it is the stream's own start, so none is
+    /// passed over; for another member's, the next position as it was read first at the resume.
+    spares_field_documents_from: Option<u64>,
+    /// Who reads the stream: a SHOWN stream's document events are made by S2's read; the WAKE-UP reader's are the
+    /// entries' own.
+    reader: Reader,
+    /// The database and name of each collection an event was made for: derived with the id, so they do not change,
+    /// and S2's read is then a point read of the row.
+    named: HashMap<CollectionId, (String, String)>,
     /// For a collection stream resumed from another member's token, the drop
     /// its incarnation began after: entries of the collection stamped at or
     /// before it belong to the previous one, and so does a creation in the
@@ -1864,11 +1929,15 @@ impl ChangeStream {
 
         loop {
             // Phase 1: drain the batch already read.
-            if let Some(entry) = self.replay.next() {
+            if let Some((position, entry)) = self.replay.next() {
                 #[cfg(test)]
                 shown_seam::before_the_read();
-                if let Some(event) = self.accept(engine, Arc::new(entry)) {
+                if let Some(event) = self.accept(engine, position, Arc::new(entry)) {
                     return Some(event);
+                }
+                // S2's read failed: nothing of the entry is sent, and the stream ends.
+                if self.finished {
+                    return None;
                 }
                 continue;
             }
@@ -2043,7 +2112,12 @@ impl ChangeStream {
     ///
     /// Only scope filtering: arrival positions are consumed strictly in order
     /// and never revisited, so there is no overlap to de-duplicate.
-    fn accept(&mut self, engine: &Engine, entry: Arc<OplogEntry>) -> Option<ChangeEvent> {
+    fn accept(
+        &mut self,
+        engine: &Engine,
+        position: u64,
+        entry: Arc<OplogEntry>,
+    ) -> Option<ChangeEvent> {
         if !self.in_scope(engine, &entry) {
             return None;
         }
@@ -2088,12 +2162,17 @@ impl ChangeStream {
         // Nor is an own loss entry when the token is another member's: that vector counts what the issuer's stream sent, and the
         // issuer sends only ITS OWN loss entries, so it can cover this member's stamps without the client ever having been told
         // this member's records. A token this member issued itself (`issued.by == origin`) skips them as it skips any entry.
-        if let Some(skip) = &self.skip
-            && !(self.batch_spares_documents && entry.kind.is_document())
-            && !entry.kind.is_local_observation()
-            && !(self.foreign_resume && entry.kind.is_loss_record())
-            && entry.stamp.hlc <= skip.get(entry.stamp.origin())
-        {
+        //
+        // **S3** (unit ST, plan 3.3): on a SHOWN stream, a `field` document entry at or after the resume's boundary is
+        // not passed over by the vector either. Its event is what this member holds, so sending it can only bring the
+        // client to the member's document; passing it over would leave the client behind a change it never saw here.
+        let covered = self.skip.as_ref().is_some_and(|skip| {
+            !(self.batch_spares_documents && entry.kind.is_document())
+                && !entry.kind.is_local_observation()
+                && !(self.foreign_resume && entry.kind.is_loss_record())
+                && entry.stamp.hlc <= skip.get(entry.stamp.origin())
+        });
+        if covered && !self.spares_a_field_document(engine, position, &entry) {
             return None;
         }
 
@@ -2116,6 +2195,36 @@ impl ChangeStream {
             return Some(ChangeEvent::Invalidate { reason: InvalidateReason::CollectionDropped });
         }
 
+        // **What the event shows** (unit ST, S2): on a SHOWN stream, a document entry's event is made from one read of
+        // what this member holds, now; the WAKE-UP reader is handed the entry's own image.
+        let shown = match (self.reader, entry.kind.is_document()) {
+            (_, false) => None,
+            (Reader::WakeUp, true) => Shown::of_entry(&entry),
+            (Reader::Shown, true) => {
+                let named = self.named.get(&entry.collection).cloned();
+                let kept = self.chain.as_ref().map(|chain| chain.mark);
+                match engine.told(&entry, named.as_ref(), kept.as_ref()) {
+                    Ok((told, found)) => {
+                        if let Some(found) = found {
+                            self.named.insert(entry.collection, found);
+                        }
+                        match told {
+                            Told::Shown(shown) => shown,
+                            Told::Ended(reason) => {
+                                self.finished = true;
+                                return Some(ChangeEvent::Invalidate { reason });
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        debug!(error = %e, "the read of a document for its event failed; ending stream");
+                        self.finished = true;
+                        return None;
+                    }
+                }
+            }
+        };
+
         // A creation is not history the client holds: a member relays a creation of an
         // earlier life past the one that stands, as it relays its drop.
         if let Some(below) = &mut self.passes_drops_below
@@ -2137,7 +2246,32 @@ impl ChangeStream {
                 self.chain.as_ref().map(|chain| chain.opened),
                 self.chain.as_ref().and_then(|chain| chain.lowest),
             );
-        Some(ChangeEvent::Change { entry, token })
+        Some(ChangeEvent::Change { entry, token, shown })
+    }
+
+    /// S3: whether `entry`, at arrival position `position`, is a `field` document entry at or after this SHOWN stream's
+    /// boundary, which the vector does not pass over. The policy is the standing row's; with no row, nothing is spared.
+    fn spares_a_field_document(
+        &mut self,
+        engine: &Engine,
+        position: u64,
+        entry: &OplogEntry,
+    ) -> bool {
+        if self.reader != Reader::Shown
+            || !entry.kind.is_document()
+            || self.spares_field_documents_from.is_none_or(|boundary| position < boundary)
+        {
+            return false;
+        }
+        let row = match self.named.get(&entry.collection) {
+            Some((db, name)) => engine.get_collection(db, name).ok(),
+            None => engine.collection_by_id(entry.collection).ok().flatten(),
+        };
+        let Some(row) = row else {
+            return false;
+        };
+        self.named.insert(entry.collection, (row.db.clone(), row.name.clone()));
+        row.merge_policy == MergePolicy::Field
     }
 
     fn in_scope(&mut self, engine: &Engine, entry: &OplogEntry) -> bool {
@@ -2177,7 +2311,91 @@ impl ChangeStream {
     }
 }
 
+/// The row of the collection `id` in `rows`, by a walk of the catalogue: one row per collection, read once per
+/// collection a stream meets that it has not yet named (its name, derived with the id, does not change).
+fn row_by_id_in(
+    rows: &redb::ReadOnlyTable<(&'static str, &'static str), &'static [u8]>,
+    id: CollectionId,
+) -> Result<Option<CollectionMeta>> {
+    for row in rows.iter()? {
+        let (_, value) = row?;
+        let meta: CollectionMeta = serde_json::from_slice(value.value())?;
+        if meta.id == id {
+            return Ok(Some(meta));
+        }
+    }
+    Ok(None)
+}
+
 impl Engine {
+    /// **S2's one read** (unit ST, plan 3.1 and 3.2): what a SHOWN stream sends for the document entry `entry`, from
+    /// one read transaction of the collection's row (its mark and floor), the drop records the history test reads,
+    /// and the stored record. In this order:
+    /// - a mark risen over `kept` (a collection stream's) ends the stream, nothing sent for the entry ([MINE 10]);
+    /// - an entry with no row, or one that is history here (at or below the id's or its database's drop record, or the
+    ///   row's floor in force), is sent BARE: its own operation, no document (S2-H);
+    /// - a `document` collection's entry of a standing life is its own image, and no document is read;
+    /// - a `field` collection's entry is the member's document where it stands (a `Delete` entry then shown as
+    ///   `replace`), and `delete` where it does not.
+    ///
+    /// `named` is the collection's database and name where the stream knows them; the answer names them where they
+    /// were found. A record that does not decode is an error: the stream ends, with nothing of the entry's body sent.
+    fn told(
+        &self,
+        entry: &OplogEntry,
+        named: Option<&(String, String)>,
+        kept: Option<&CollectionMark>,
+    ) -> Result<(Told, Option<(String, String)>)> {
+        let txn = self.db().begin_read()?;
+        let row = {
+            let rows = txn.open_table(tables::COLLECTIONS)?;
+            match named {
+                Some((db, name)) => match rows.get((db.as_str(), name.as_str()))? {
+                    Some(raw) => Some(serde_json::from_slice::<CollectionMeta>(raw.value())?),
+                    None => None,
+                },
+                None => row_by_id_in(&rows, entry.collection)?,
+            }
+        };
+        let Some(row) = row else {
+            return Ok((Told::Shown(Shown::bare(entry)), None));
+        };
+        let found = Some((row.db.clone(), row.name.clone()));
+        if let Some(kept) = kept
+            && let Some(reason) = row.mark.risen_over(kept)
+        {
+            return Ok((Told::Ended(reason), found));
+        }
+        let floor = Engine::floor_in(&txn.open_table(tables::COLLECTIONS_DROPPED)?, &row)?;
+        if floor.is_some_and(|floor| entry.stamp.hlc <= floor) {
+            return Ok((Told::Shown(Shown::bare(entry)), found));
+        }
+        if row.merge_policy != MergePolicy::Field {
+            return Ok((Told::Shown(Shown::of_entry(entry)), found));
+        }
+        let Some(id) = &entry.doc_id else {
+            return Ok((Told::Shown(Shown::bare(entry)), found));
+        };
+        #[cfg(test)]
+        shown_seam::DOCUMENT_READS.with(|reads| reads.set(reads.get() + 1));
+        let key = crate::docs::doc_key(id)?;
+        let stored = match txn.open_table(tables::DOCS)?.get((row.id.0, key.as_slice()))? {
+            Some(raw) => codec::decode_doc_record(raw.value())?.document()?,
+            None => None,
+        };
+        let Some(operation) = operation_of(entry.kind) else {
+            return Ok((Told::Shown(None), found));
+        };
+        let shown = match stored {
+            Some(document) => Shown {
+                operation: if entry.kind == OpKind::Delete { "replace" } else { operation },
+                document: Some(document),
+            },
+            None => Shown { operation: "delete", document: None },
+        };
+        Ok((Told::Shown(Some(shown)), found))
+    }
+
     /// Which database owns a collection id.
     pub(crate) fn database_of_collection(&self, id: CollectionId) -> Result<Option<String>> {
         let txn = self.db().begin_read()?;
@@ -3325,7 +3543,7 @@ mod tests {
                     .await
                     .expect("timed out waiting for a change")
                     .expect("stream ended early");
-            if let ChangeEvent::Change { entry, token } = event
+            if let ChangeEvent::Change { entry, token, .. } = event
                 && entry.kind.is_document()
             {
                 return (entry, token);
@@ -4588,7 +4806,8 @@ mod tests {
     /// what the resolve read to find it.
     fn open_from_start(engine: &Engine, id: CollectionId) -> (Resolved, Walked) {
         let mut walked = Walked::default();
-        let options = WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO) };
+        let options =
+            WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO), ..Default::default() };
         let resolved =
             engine.resolve_start(&WatchScope::Collection(id), &options, &mut walked).unwrap();
         (resolved, walked)
@@ -4688,7 +4907,8 @@ mod tests {
         assert_eq!(resolved.start, first);
         assert_eq!(resolved.incarnation_floor, Some((id, dropped)));
 
-        let from_start = WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO) };
+        let from_start =
+            WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO), ..Default::default() };
         let mut stream = engine.watch(WatchScope::Collection(id), from_start).unwrap();
         let heard =
             tokio::time::timeout(std::time::Duration::from_millis(500), stream.next(&engine))
@@ -4714,7 +4934,8 @@ mod tests {
         let first = kept.redated_first_arrival(kept.created).expect("recorded");
         let (resolved, _walked) = open_from_start(&engine, id);
         assert_eq!(resolved.start, first);
-        let from_start = WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO) };
+        let from_start =
+            WatchOptions { resume_after: None, start_at: Some(Hlc::ZERO), ..Default::default() };
         let mut stream = engine.watch(WatchScope::Collection(id), from_start).unwrap();
         let heard =
             tokio::time::timeout(std::time::Duration::from_millis(500), stream.next(&engine))

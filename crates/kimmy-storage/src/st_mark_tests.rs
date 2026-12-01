@@ -79,7 +79,7 @@ fn changed(
 fn open(e: &Engine, token: Option<ResumeToken>) -> crate::Result<ChangeStream> {
     e.watch(
         WatchScope::Collection(orders_id()),
-        WatchOptions { resume_after: token, start_at: None },
+        WatchOptions { resume_after: token, start_at: None, ..Default::default() },
     )
 }
 
@@ -735,8 +735,10 @@ async fn the_wider_scopes_go_on_across_a_changing_sweep() {
     }
     drop(wide);
     for (scope, token) in scopes.iter().zip(tokens) {
-        let resumed =
-            w.b.watch(scope.clone(), WatchOptions { resume_after: Some(token), start_at: None });
+        let resumed = w.b.watch(
+            scope.clone(),
+            WatchOptions { resume_after: Some(token), start_at: None, ..Default::default() },
+        );
         assert!(
             resumed.is_ok(),
             "CLAIM: the {scope:?} token resumes: {:?}",
@@ -781,7 +783,7 @@ async fn a_replay_after_a_changing_sweep(elsewhere: bool) {
     let token = events
         .iter()
         .find_map(|event| match event {
-            ChangeEvent::Change { entry, token } if entry.stamp == three.stamp => {
+            ChangeEvent::Change { entry, token, .. } if entry.stamp == three.stamp => {
                 Some(token.clone())
             }
             _ => None,
@@ -796,7 +798,7 @@ async fn a_replay_after_a_changing_sweep(elsewhere: bool) {
 
     let resumed = on.watch(
         WatchScope::Collection(orders_id()),
-        WatchOptions { resume_after: Some(token), start_at: None },
+        WatchOptions { resume_after: Some(token), start_at: None, ..Default::default() },
     );
 
     let mut resumed = resumed.expect("CLAIM: the replay's token is accepted");

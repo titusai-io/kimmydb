@@ -52,6 +52,7 @@ pub async fn watch_collection(
             None => None,
         },
         start_at: q.from_start.then_some(Hlc::ZERO),
+        ..Default::default()
     };
 
     // Opening the stream here rather than inside the upgrade callback means an
@@ -129,7 +130,7 @@ async fn pump(
                 let Some(event) = event else { break };
                 // A loss entry of this member's own is an event of its own kind, whose winner is read now; `render` has no engine.
                 let rendered = match &event {
-                    ChangeEvent::Change { entry, token } if entry.kind.is_loss_record() => {
+                    ChangeEvent::Change { entry, token, .. } if entry.kind.is_loss_record() => {
                         crate::conflict_event::render(&state.engine, entry, token)
                     }
                     _ => render(&event, full_document),
@@ -174,7 +175,7 @@ async fn close_going_away(socket: &mut WebSocket, reason: &'static str) {
 /// Render an event as the JSON a client sees.
 fn render(event: &ChangeEvent, full_document: bool) -> Option<Value> {
     match event {
-        ChangeEvent::Change { entry, token } => {
+        ChangeEvent::Change { entry, token, .. } => {
             // Schema changes carry no document and would appear as malformed
             // document events. They are omitted rather than rendered, which is
             // what collection create/drop already did before schema changes
@@ -216,8 +217,12 @@ fn render(event: &ChangeEvent, full_document: bool) -> Option<Value> {
                         .collect::<Vec<_>>(),
                 }));
             }
+            // **What the event shows is the stream's** (unit ST, S2): for a `field` document entry, made from what the
+            // member holds when the entry was handed over; for an entry of a life that ended, its own name and no
+            // document. Never built here from the entry.
+            let shown = event.shown();
             let mut payload = json!({
-                "operationType": operation_name(entry.kind),
+                "operationType": shown.as_ref().map_or_else(|| operation_name(entry.kind), |shown| shown.operation),
                 "resumeToken": token.encode(),
                 "clusterTime": entry.stamp.hlc.to_string(),
             });
@@ -226,7 +231,7 @@ fn render(event: &ChangeEvent, full_document: bool) -> Option<Value> {
                     "_id": crate::json::bson_to_json(&id.to_bson())
                 });
             }
-            if full_document && let Ok(Some(doc)) = entry.document() {
+            if full_document && let Some(doc) = shown.and_then(|shown| shown.document) {
                 payload["fullDocument"] = document_to_json(&doc);
             }
             Some(payload)
@@ -279,7 +284,7 @@ mod tests {
 
     fn rendered(entry: OplogEntry) -> Value {
         let token = ResumeToken::from_stamp(entry.stamp);
-        render(&ChangeEvent::Change { entry: Arc::new(entry), token }, false).unwrap()
+        render(&ChangeEvent::Change { entry: Arc::new(entry), token, shown: None }, false).unwrap()
     }
 
     fn entry(kind: OpKind, id: DocId, body: Option<Vec<u8>>) -> OplogEntry {
@@ -353,8 +358,15 @@ mod tests {
         for kind in [OpKind::BindCollection, OpKind::AbandonStage, OpKind::OutLossRecord] {
             let swap = entry(kind, DocId::Int64(1), Some(vec![1, 2, 3]));
             assert!(
-                render(&ChangeEvent::Change { entry: Arc::new(swap), token: token.clone() }, true)
-                    .is_none(),
+                render(
+                    &ChangeEvent::Change {
+                        entry: Arc::new(swap),
+                        token: token.clone(),
+                        shown: None
+                    },
+                    true
+                )
+                .is_none(),
                 "{kind:?} is rendered as no event"
             );
         }
@@ -368,7 +380,8 @@ mod tests {
             ResumeToken::from_stamp(Stamp::new(Hlc::new(5, 0), NodeId::generate(), Epoch::ZERO));
         let loss = entry(OpKind::LossRecord, DocId::Int64(1), Some(vec![1, 2, 3]));
         assert!(
-            render(&ChangeEvent::Change { entry: Arc::new(loss), token }, true).is_none(),
+            render(&ChangeEvent::Change { entry: Arc::new(loss), token, shown: None }, true)
+                .is_none(),
             "a loss record is not rendered as a document change"
         );
     }

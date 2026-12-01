@@ -41,6 +41,23 @@ Each event is one JSON text frame:
 `unkeyedDocument`, `conflictResolved`, or `invalidate`. Requires the `watch` action on the collection — which is
 **not** implied by `read`. See [Security](security.md).
 
+**On a `field` collection an event is what the member holds, not the write**
+([ADR-277](decisions.md#adr-277--a-field-event-is-what-the-member-holds-and-an-ended-lifes-entry-is-sent-bare)). The
+member reads its stored document as it hands the event over: where the document stands, the event carries it (a delete
+that left it standing is sent as `replace`, with the document); where it does not, the event is `delete`. So a consumer
+that keeps a copy from the events ends holding what the member holds, after two members wrote the document at once.
+An event is not that write's image, and `clusterTime` is the write's while the document can be newer: **apply events
+by `_id`, not by operation name** (an `insert` can name a document the consumer already holds). A `document`
+collection's event is the write's image, as before. A resume replays the same entries, each carrying what the member
+holds at the replay.
+
+**An entry of a life that has ended is sent bare:** its own operation name and `documentKey`, with no `fullDocument`,
+whatever the policy, and never as `delete`. That is an entry of a collection dropped here (or with no collection here at
+all), or one at or below its collection's floor. The events of a dropped collection's backlog, read before the drop's
+`invalidate`, are of this kind, and so is the backlog of a name made again: no event carries the new life's document.
+**A deviation from MongoDB:** MongoDB always includes `fullDocument` on an `insert`; an insert of an ended life carries
+none here.
+
 **An event is a change.** An update, replace or `find_and_modify` that leaves
 a document byte for byte as it was writes nothing and produces no event — the
 same request reports `modified: 0` — and a `multi` update produces one event
@@ -439,7 +456,9 @@ floor, and shows a relayed creation as any entry of its collection.
 | `Cluster` | ✅ Implemented | Every change on the node; no route yet |
 
 Database and cluster scopes work at the storage layer and are covered by tests;
-they simply have no endpoint yet.
+they simply have no endpoint yet. **Every scope a client could be given is SHOWN:** its `field` events are what the
+member holds, as above. The one reader that is not is the embedding worker's (WAKE-UP), which acts on each entry and is
+shown no document.
 
 ---
 
@@ -503,6 +522,15 @@ A token therefore carries two things ([ADR-173](decisions.md)):
 |---|---|---|
 | The member that issued the token | Just after the token's entry | **Exact**: every event the stream had not sent, once each |
 | Any other member | At its first entry above the vector | **At-least-once**: every event the stream had not sent, and possibly some it had |
+
+**A resume never passes over a `field` document write that arrives after it.** The vector says what the client
+has, and a member can hold under it an entry it took later than the client's stream (a repair, or a write that reached
+this member after another). On a `field` collection such an entry, at or after the point the resume began (the token's
+own entry on its issuer; the member's tail at the resume elsewhere), is sent, carrying what the member holds: applied by
+`_id` it can only bring the client to the member's document. A `document` collection's is passed over by the vector as
+before ([ADR-277](decisions.md#adr-277--a-field-event-is-what-the-member-holds-and-an-ended-lifes-entry-is-sent-bare)).
+A resume on another member starts no later than its tail at the resume, so an entry the token covers that arrived while
+the resume was being opened is read, and judged so.
 
 **A token issued before a rewind or a restore is another member's token once the member is
 reopened.** The issuer in a token is an origin, a node and its epoch. A plain restart keeps

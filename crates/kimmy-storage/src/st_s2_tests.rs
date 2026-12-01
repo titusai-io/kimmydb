@@ -66,7 +66,7 @@ fn set(e: &Engine, id: &DocId, field: &str, value: &str) -> OplogEntry {
 fn open(e: &Engine, token: Option<ResumeToken>) -> crate::Result<ChangeStream> {
     e.watch(
         WatchScope::Collection(orders_id()),
-        WatchOptions { resume_after: token, start_at: None },
+        WatchOptions { resume_after: token, start_at: None, ..Default::default() },
     )
 }
 
@@ -383,7 +383,10 @@ async fn the_claimed_entry_is_sent(scope: WatchScope, e_before_the_resume: bool)
         );
     }
     let mut resumed = m
-        .watch(scope, WatchOptions { resume_after: Some(token), start_at: None })
+        .watch(
+            scope,
+            WatchOptions { resume_after: Some(token), start_at: None, ..Default::default() },
+        )
         .expect("premise: the own token resumes");
     if !e_before_the_resume {
         m.apply_batch(std::slice::from_ref(&e)).unwrap();
@@ -648,7 +651,10 @@ async fn a_database_streams_field_events_carry_what_the_member_holds() {
 async fn a_shown_cluster_stream_passes_over_a_covered_document_entry() {
     let (_m1, m2, e, token, _dirs) = a_foreign_token_covering_e(MergePolicy::Document).await;
     let mut resumed = m2
-        .watch(WatchScope::Cluster, WatchOptions { resume_after: Some(token), start_at: None })
+        .watch(
+            WatchScope::Cluster,
+            WatchOptions { resume_after: Some(token), start_at: None, ..Default::default() },
+        )
         .expect("premise: M2 serves the foreign resume");
 
     m2.apply_batch(std::slice::from_ref(&e)).unwrap();
