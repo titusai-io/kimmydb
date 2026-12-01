@@ -25406,3 +25406,204 @@ async fn a_not_yet_answer_says_whether_the_member_list_has_the_member_it_waits_f
         "CLAIM: `behind` names the member, with `member` true where listed, false where not, absent with no list"
     );
 }
+
+// -- Unit ST, NR-23 (pair 4d-2, [MINE 26]): a report of an ended life ----------------------------------------------------
+
+/// The marked texts of NR-23 (d): the lost write's value and the new life's document at that path.
+const LOST_TEXT: &str = "nr23-the-lost-value";
+const NEW_LIFE_TEXT: &str = "nr23-the-new-lifes-value";
+
+/// NR-23's world, `field`, as the review's: the member (the server's engine, M) has written X's field `x` (its winner).
+/// P's older write of `x` lost to it on M0, which reported it. Q drops the collection (D), which M has not heard. Then M
+/// takes M0's report, relayed, so M reports the loss itself, stamped after D by its clock, over a lost write at or below
+/// D; then D (and M finishes its purge); and, where `remade`, Q's new life of the name, with X holding [`NEW_LIFE_TEXT`]
+/// at `x`. A `shop` DATABASE stream (a CLUSTER stream, where the collection is gone) replayed from the start reads M's
+/// report ahead of D's entry, with that row (or none) standing, and the report is rendered as a change stream sends it (`kimmy_api::conflict_event::render`). Premises: the
+/// report is stamped above D (its entry is not history) and the lost write at or below it (it is); where `remade`, the
+/// new life's row stands. That the report is told and renders is the rows' CLAIM. Answers the rendered report, the lost
+/// write's stamp as an event writes it, the H of the token before the report's and of the report's, and every message
+/// the stream gives, as text.
+async fn a_report_of_an_ended_life(
+    remade: bool,
+) -> (Value, String, Option<kimmy_core::VersionVector>, Option<kimmy_core::VersionVector>, String) {
+    use kimmy_core::{DocId, MergePolicy, OpKind, OplogEntry};
+    use kimmy_storage::{ChangeEvent, Engine, WalkScope, WatchOptions, WatchScope};
+
+    let server = Server::start().await;
+    let token = server.root().await;
+    let res = server
+        .post("/v1/db/shop/collections", Some(&token), json!({"name": "c", "mergePolicy": "field"}))
+        .await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+    let m = &server.state.engine;
+    let coll = m.get_collection("shop", "c").unwrap();
+    let everything = |e: &Engine| -> Vec<OplogEntry> {
+        e.entries_for_peer(kimmy_core::Hlc::ZERO, 10_000, WalkScope::Background).unwrap().entries
+    };
+    let own = |e: &Engine| -> Vec<OplogEntry> {
+        everything(e).into_iter().filter(|x| x.stamp.node == e.node_id()).collect()
+    };
+    let x = DocId::Int64(1);
+    m.insert(&coll, bson::doc! { "_id": 1, "x": "first" }).unwrap();
+    let dirs: Vec<tempfile::TempDir> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (p, m0, q) = (
+        Engine::open(&dirs[0].path().join("p.redb")).unwrap(),
+        Engine::open(&dirs[1].path().join("m0.redb")).unwrap(),
+        Engine::open(&dirs[2].path().join("q.redb")).unwrap(),
+    );
+    for other in [&p, &m0, &q] {
+        other.apply_batch(&everything(m)).unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    p.replace(
+        &p.get_collection("shop", "c").unwrap(),
+        &x,
+        bson::doc! { "_id": 1, "x": LOST_TEXT },
+        false,
+    )
+    .unwrap();
+    let lost = own(&p).pop().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    m.replace(&coll, &x, bson::doc! { "_id": 1, "x": "won" }, false).unwrap();
+    let won = own(m).pop().unwrap();
+    m0.apply_batch(&[won.clone(), lost.clone()]).unwrap();
+    let relayed: Vec<OplogEntry> =
+        own(&m0).into_iter().filter(|e| e.kind.is_loss_record()).collect();
+    assert!(!relayed.is_empty(), "premise: M0 reported the loss");
+    q.apply_batch(std::slice::from_ref(&won)).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert!(q.drop_collection("shop", "c").unwrap(), "premise: Q drops the collection");
+    q.finish_purges_now().unwrap();
+    let dropped: Vec<OplogEntry> = everything(&q)
+        .into_iter()
+        .filter(|e| e.kind == OpKind::DropCollection && e.collection == coll.id)
+        .collect();
+    assert_eq!(dropped.len(), 1, "premise: D's entry");
+    let d = dropped[0].stamp;
+    assert!(lost.stamp.hlc <= d.hlc, "premise: the lost write is at or below D");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    m.apply_batch(&relayed).unwrap();
+    m.apply_batch(&dropped).unwrap();
+    m.finish_purges_now().unwrap();
+    if remade {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        q.create_collection_with_policy("shop", "c", MergePolicy::Field, None).unwrap();
+        q.insert(
+            &q.get_collection("shop", "c").unwrap(),
+            bson::doc! { "_id": 1, "x": NEW_LIFE_TEXT },
+        )
+        .unwrap();
+        let new_life: Vec<OplogEntry> = own(&q)
+            .into_iter()
+            .filter(|e| e.collection == coll.id && e.stamp.hlc > d.hlc)
+            .collect();
+        m.apply_batch(&new_life).unwrap();
+        assert!(
+            m.get_collection("shop", "c").is_ok_and(|c| c.created > d.hlc),
+            "premise: the new life's row stands"
+        );
+    }
+    let report = own(m)
+        .into_iter()
+        .find(|e| e.kind.is_loss_record())
+        .expect("premise: M reported the loss itself");
+    assert!(
+        report.stamp.hlc > d.hlc,
+        "premise: M's report is stamped above D (its entry is not history)"
+    );
+    let mut stream = m
+        .watch(
+            // A database stream maps an entry to its database by the collection's row, which a gone collection lacks;
+            // there a cluster stream reads the report.
+            if remade { WatchScope::Database("shop".into()) } else { WatchScope::Cluster },
+            WatchOptions { start_at: Some(kimmy_core::Hlc::ZERO), ..Default::default() },
+        )
+        .expect("premise: the stream opens from the start");
+    let mut events = Vec::new();
+    while let Ok(Some(event)) =
+        tokio::time::timeout(std::time::Duration::from_millis(1500), stream.next(m)).await
+    {
+        events.push(event);
+    }
+    let h = |event: &ChangeEvent| match event {
+        ChangeEvent::Change { token, .. } => token.issued.as_ref().and_then(|i| i.h.clone()),
+        ChangeEvent::Invalidate { .. } => None,
+    };
+    let at = events
+        .iter()
+        .position(|e| matches!(e, ChangeEvent::Change { entry, .. } if entry.stamp == report.stamp))
+        .unwrap_or_else(|| panic!("CLAIM: a report of an ended life is still told: {events:?}"));
+    let rendered = match &events[at] {
+        ChangeEvent::Change { entry, token, .. } => {
+            kimmy_api::conflict_event::render(m, entry, token)
+        }
+        ChangeEvent::Invalidate { .. } => None,
+    }
+    .expect("CLAIM: the report of an ended life renders");
+    let before = if at == 0 { None } else { h(&events[at - 1]) };
+    // Every message the stream gives, as text: a loss entry's as it renders, any other's what it shows.
+    let messages: String = events
+        .iter()
+        .map(|event| match event {
+            ChangeEvent::Change { entry, token, .. } if entry.kind.is_loss_record() => {
+                kimmy_api::conflict_event::render(m, entry, token)
+                    .map_or_else(String::new, |v| v.to_string())
+            }
+            other => format!("{:?}", other.shown()),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    // As the event writes a stamp: `hlc-node-epoch`, the epoch in hex.
+    let lost_stamp =
+        format!("{}-{}-{}", lost.stamp.hlc, lost.stamp.node, lost.stamp.epoch.to_hex());
+    (rendered, lost_stamp, before, h(&events[at]), messages)
+}
+
+/// NR-23 (a): the name made again. CLAIM: `winner` is `{valueOmitted, omittedReason: historyEntry}`: no stamp or value
+/// of any life, not `null`; and H is unmoved by the report (the report's token's H is the one before it).
+#[tokio::test]
+async fn a_report_of_an_ended_life_leaves_its_winner_out_when_the_name_is_made_again() {
+    let (report, _, before, after, _) = a_report_of_an_ended_life(true).await;
+
+    assert_eq!(
+        report["winner"],
+        json!({ "valueOmitted": true, "omittedReason": "historyEntry" }),
+        "CLAIM: the winner is left out, as history: {report}"
+    );
+    assert_eq!(after, before, "CLAIM: H is unmoved by the report");
+}
+
+/// NR-23 (b): the collection gone (D, and no new life). CLAIM: the same `winner`.
+#[tokio::test]
+async fn a_report_of_an_ended_life_leaves_its_winner_out_when_the_collection_is_gone() {
+    let (report, _, _, _, _) = a_report_of_an_ended_life(false).await;
+
+    assert_eq!(
+        report["winner"],
+        json!({ "valueOmitted": true, "omittedReason": "historyEntry" }),
+        "CLAIM: the winner is left out, as history, not null: {report}"
+    );
+}
+
+/// NR-23 (d): the name made again. CLAIM: `loser` is `{stamp, valueOmitted: true, omittedReason: "historyEntry"}`, with
+/// no `truncated`; neither the lost value nor the new life's document at that path is in the report; and the lost value
+/// is in no message at all (the new life's own insert lawfully shows its document).
+#[tokio::test]
+async fn a_report_of_an_ended_life_leaves_its_loser_out_and_no_life_is_shown() {
+    let (report, lost_stamp, _, _, messages) = a_report_of_an_ended_life(true).await;
+
+    assert_eq!(
+        report["loser"],
+        json!({ "stamp": lost_stamp, "valueOmitted": true, "omittedReason": "historyEntry" }),
+        "CLAIM: the loser's value is left out, as history: {report}"
+    );
+    let all = report.to_string();
+    assert!(
+        !all.contains(LOST_TEXT) && !all.contains(NEW_LIFE_TEXT),
+        "CLAIM: neither life's value is in the report: {all}"
+    );
+    assert!(
+        !messages.contains(LOST_TEXT),
+        "CLAIM: the lost value is in no message at all: {messages}"
+    );
+}
