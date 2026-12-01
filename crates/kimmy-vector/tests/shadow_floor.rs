@@ -1223,7 +1223,9 @@ fn a_row_left_for_a_shadow_that_never_comes_is_history_after_a_page_from_a_membe
 }
 
 /// The same stop where the member holds no record at all under the shadow's id. The page's sender holds none either, its
-/// retention having removed it, so the page carries no drop.
+/// retention having removed it, so the page carries no drop. A drop record is kept while the log holds an entry of its
+/// collection (ADR-275), and retention keeps the log's newest entry: the sender writes into another collection last,
+/// and one pass takes every older entry, and then the records.
 #[test]
 fn a_row_left_with_no_record_is_history_after_a_page_from_a_member_without_the_shadow() {
     let world = dropped_by_its_entry();
@@ -1237,9 +1239,17 @@ fn a_row_left_with_no_record_is_history_after_a_page_from_a_member_without_the_s
     let left = (first.unknown_collection, not_witnessed(&n, &late[0]));
     world.w.apply_batch(&world.drop_entry).unwrap();
     world.w.finish_purges_now().unwrap();
-    // Every drop record past its age, and no oplog entry.
+    later();
+    let elsewhere = world.w.create_collection("shop", "elsewhere").unwrap();
+    world.w.insert(&elsewhere, doc! { "_id": 1 }).unwrap();
+    // Every entry but the newest, and every drop record, past its age.
     let an_hour_on = kimmy_storage::physical_now_ms() + 3_600_000;
-    world.w.collect_garbage_at(an_hour_on, RetentionPolicy::new(u64::MAX, 1)).unwrap();
+    world.w.collect_garbage_at(an_hour_on, RetentionPolicy::new(1, 1)).unwrap();
+    let held = world.w.read_oplog_from(Hlc::ZERO, 10_000, WalkScope::Background).unwrap();
+    assert!(
+        held.iter().all(|e| e.collection != shadow_id() && e.collection != orders_id()),
+        "premise: W's log holds no entry of the shadow or of its parent: {held:?}"
+    );
     assert_eq!(record_under_the_shadow(&world.w), None, "premise: W's record is gone");
     assert!(shadow_of(&world.w).is_none(), "premise: W holds no shadow");
     assert!(!not_witnessed(&world.w, &late[0]), "premise: W's position names the row");
