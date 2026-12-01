@@ -1700,7 +1700,10 @@ impl Engine {
     /// keeps, does not hold redb's single writer for the duration.
     fn run_txn<'r, 'e>(&'e self, run: &'r mut Run<'e>) -> Result<&'r WriteTxn<'e>> {
         if run.txn.is_none() {
-            run.txn = Some(self.begin_write(WriterHolder::Replication)?);
+            let txn = self.begin_write(WriterHolder::Replication)?;
+            // Before any entry of the run raises it: what an entry's apply asks of the vector "before" (unit ST, NR-27).
+            txn.snapshot_witnessed()?;
+            run.txn = Some(txn);
         }
         Ok(run.txn.as_ref().expect("opened just above"))
     }

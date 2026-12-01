@@ -380,7 +380,7 @@ async fn a_client_shown_the_delete_resumes_over_its_bare_tombstone_and_waits() {
 /// insert and not the delete. A client's tail stream on M2 is shown the insert, and then a later write of M2's own, so the
 /// client's token covers the insert and not the delete: its delivered vector at M0 is exactly ONE TICK below the delete.
 async fn a_client_one_tick_below_the_delete() -> Unfinished {
-    for _ in 0..50 {
+    for attempt in 1..=50 {
         let (m, dirs) = engines(3);
         let (m0, m1, m2) = (&m[0], &m[1], &m[2]);
         m0.create_collection_with_policy("shop", "orders", MergePolicy::Document, None).unwrap();
@@ -400,14 +400,17 @@ async fn a_client_one_tick_below_the_delete() -> Unfinished {
         let mut mine = own(m0);
         let delete = mine.pop().unwrap();
         let insert = mine.pop().unwrap();
+        assert!(
+            insert.kind == OpKind::Insert && delete.kind == OpKind::Delete,
+            "premise: M0's last two entries are the insert and the delete"
+        );
         if delete.stamp.origin() != insert.stamp.origin()
             || delete.stamp.hlc != insert.stamp.hlc.successor()
         {
             continue;
         }
-        assert!(
-            insert.kind == OpKind::Insert && delete.kind == OpKind::Delete,
-            "premise: M0's last two entries are the insert and the delete"
+        eprintln!(
+            "NR-26 (e): the insert and the delete took consecutive ticks at try {attempt} of 50"
         );
         let mut stream = open(m2, None).expect("premise: the client's tail stream opens on M2");
         m2.apply_batch(std::slice::from_ref(&insert)).unwrap();

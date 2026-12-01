@@ -51,6 +51,13 @@ by `_id`, not by operation name** (an `insert` can name a document the consumer 
 collection's event is the write's image, as before. A resume replays the same entries, each carrying what the member
 holds at the replay.
 
+**To keep a copy of a collection, open the stream first and read the collection second, on the same member.**
+Opened first, the stream hears every change after the read ([The splice](#the-splice)). On the same member, the read
+holds nothing the stream will not hear of. A member can take state it holds without an entry (part of a snapshot, a
+delete it never held the document for), and a stream already open on it is not told of that state, since its client
+could not have read what the member did not hold. A read from another member can hold what this member has not taken,
+or lack what it holds, and the stream tells only of what reaches this member ([ADR-284](decisions.md#adr-284--a-bare-tombstone-is-a-held-span-and-a-repair-that-gives-back-a-write-the-member-claimed-ends-its-streams)).
+
 **A read that fails closes the stream** with nothing of the entry sent and no `invalidate`, as a failed replay of the
 log does: the connection ends, and a client reconnects with its last token.
 
@@ -413,8 +420,11 @@ drop's entry arrived at.
 
 A member can change what a read of a collection returns with no entry a stream
 is handed: a sweep removes or rewrites a live document under a drop it learned
-late, a snapshot page applies state, and an entry the member already held
-arrives again and changes a document. Each such commit raises a **mark** on the
+late, a snapshot page applies state, an entry the member already held
+arrives again and changes a document, and a repair gives back a `document`
+write the member's own witnessed vector already claimed (a token this member
+issued covers it, so a stream resumed from that token would pass it over,
+[ADR-284](decisions.md#adr-284--a-bare-tombstone-is-a-held-span-and-a-repair-that-gives-back-a-write-the-member-claimed-ends-its-streams)). Each such commit raises a **mark** on the
 collection, minted by the member in that commit: `swept` for a sweep, `applied`
 for the rest. A stream of the collection reads the mark with every batch, in the
 same read as the batch, and ends before it hands anything of that batch where a
@@ -498,6 +508,15 @@ retention has collected, and one naming an entry a rewind discarded:
 { "error": "resume_token_expired",
   "message": "change stream resume token is no longer available; the oplog has advanced past it" }
 ```
+
+**A snapshot that stops between pages can leave a delete held as state.** A member
+that took part of another member's snapshot holds such a delete with no entry of it,
+so it cannot send it. A token that does not cover the delete is refused there with
+`410`; a token that does is served, or waits for what the member lacks
+([ADR-284](decisions.md#adr-284--a-bare-tombstone-is-a-held-span-and-a-repair-that-gives-back-a-write-the-member-claimed-ends-its-streams)). **A client whose last event is that delete itself may be refused
+`410` by such a member:** its token carries the vector from before its event, so it
+does not cover the delete. Read the collection again and open a new stream; nothing
+wrong is shown.
 
 Silently restarting from the beginning would hide the fact that events were
 missed. A token *newer* than everything on disk is fine — nothing has happened
@@ -616,10 +635,13 @@ its repeats reach back to there. Everything at or below the vector is passed
 over for the life of the resumed stream, including writes that reach the member
 later.
 
-**The one case it cannot see.** A divergence repair appends entries the member's
+**A repair ends the collection's streams.** A divergence repair appends entries the member's
 witnessed vector already claimed ([ADR-148](decisions.md), and since 0.50.0 the
 document repair of a cut-digest finding, [ADR-237](decisions.md)), and a token
-issued after that claim passes over them wherever it resumes. A repair follows a
+issued after that claim passes over them wherever it resumes. So where such an entry
+changes a `document` collection's document, the commit raises the collection's mark:
+its streams on that member end `Invalidate{StateApplied}`, and a resume there of a
+chain opened before it is refused (`410`) ([ADR-284](decisions.md#adr-284--a-bare-tombstone-is-a-held-span-and-a-repair-that-gives-back-a-write-the-member-claimed-ends-its-streams)). Read the collection again. A repair follows a
 divergence the check has already reported (`kimmy_sync_divergent_collections`).
 A row a repair writes is published as a `replace`, whether it is a newer version
 of a document the member held or a young lost insert (a snapshot page builds

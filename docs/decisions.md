@@ -32511,3 +32511,49 @@ mutants on the apply, the hold and the burial (each of the model's mutants has a
 - **openapi.yaml** gains both omitted forms.
 
 **Costs.** A report's event reads the document's record and the collection's row in the stream's read (the read the api made before, moved). A client loses the value of a lost write of an ended life, which no member's document holds any more. The webhook's render reads the winner as before; it takes the same rules in unit WH.
+
+## ADR-284 — A bare tombstone is a held span, and a repair that gives back a write the member claimed ends its streams
+
+**Status:** accepted, for 0.62.0, with [ADR-224](#adr-224--a-member-does-not-serve-a-window-across-history-it-holds-only-as-a-snapshots-state) and [ADR-276](#adr-276--a-collection-stream-is-told-a-change-it-was-never-handed) (unit ST, rows NR-26, NR-27 and NR-11).
+
+**The case.**
+- **A snapshot that stops between pages leaves a bare tombstone.** The member holds a delete as state, with no entry of
+  it. A resume whose token does not cover that delete was served there: it passed over a delete the client was never
+  sent, and the client kept the document.
+- **A divergence repair appends an entry the member's own witnessed vector already claimed.** A token this member
+  issued covers the entry, and a stream resumed from it skips the entry wherever it lands. Its new arrival told such a
+  stream nothing, and the client kept the older version it had been sent.
+
+**Decision.**
+- **A bare tombstone records a held span at the delete's stamp** (`record_state_held_at_in_txn`, in the page's
+  transaction), as a snapshot's grant does for what it holds as state. A resume whose delivered vector does not cover
+  the span is refused, `410`, by the check every held span already has. No mark is raised: a stream already open on the
+  member goes on, and so does one opened after the page.
+- **An apply that moves a `document` record raises the collection's `applied` mark** where the member's witnessed
+  vector, as it stood when the transaction began, already covered the entry. That is the case whether or not the entry
+  takes a new arrival. Streams of the collection end `Invalidate{StateApplied}` in that commit, and a resume of a chain
+  opened before it is refused (`410`) on this member. A run of entries reads that vector once, when its transaction
+  opens; a single entry reads it before its append raises it.
+- **What raises no mark:** a member that lags and takes, after a resume, an entry a client's token covers, since its
+  own vector did not claim the entry; and an owed delete taken after its bare tombstone, which moves nothing.
+- **An entry the log kept as not applied ([ADR-275](#adr-275--a-members-log-keeps-every-write-its-vectors-come-to-cover-marked-where-it-was-not-applied)), which later applies, raises the mark too.**
+  Keeping it raised the witnessed vector, so a token this member issued since covers it, and a stream resumed from that
+  token would pass over its new arrival: the same harm as a repaired write. A kept entry applies later only when it
+  arrives again and now wins. That needs the record that beat it to be gone or lowered: a repair or converge page
+  that writes an older state, a rewind that takes the winner away, or tombstone retention collecting the bare
+  tombstone that beat it while the log keeps the entry (retention never removes a log's newest entry, so a member
+  idle past tombstone retention whose tail is such a kept entry keeps it; a peer's re-send then applies it: the
+  documented resurrection cost of collecting tombstones). Nothing else in ordinary running does it. No row pins it.
+- **A member's own token, after a restore or a rewind, is another origin's.** A restore waits for what the token was
+  shown. A rewind that discarded its stamp refuses it. Both were already so; the rows pin them.
+
+**Costs.**
+- **A client whose last event is the delete itself may be refused `410`** by a member that holds a bare tombstone of an
+  unfinished snapshot. An event's token carries the vector from before that event, so it does not cover the delete.
+  Counting the token's own stamp would be unsound: the span is a per-origin maximum and can hold earlier writes of that
+  origin the client was never sent. A `410` costs a re-read and never shows wrong data. The same class as the refusal of
+  a quiet stream's own last event.
+- **A stream already open when the page lands is not told.** A client keeping a copy of a collection opens its stream
+  first and reads the collection second, on the same member: the read then holds nothing the stream will not hear of.
+- **A repair ends every stream of the collection on the member** where only one document's version came back. The
+  clients read again.

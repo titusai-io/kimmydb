@@ -1186,6 +1186,10 @@ pub(crate) struct WriteTxn<'a> {
     /// naming the changed document (unit ST, R2: a page's state, a change delivered again): [`Self::commit`] raises
     /// their mark's `applied` last, just before the inner commit, under the mark's lock (`crate::collection_mark`).
     state_applied: parking_lot::Mutex<std::collections::BTreeSet<(String, String)>>,
+    /// This member's witnessed vector as it stood before this transaction raised it (unit ST, NR-27): read once, by
+    /// [`Self::snapshot_witnessed`] where a run of entries opens the transaction, or else at its first use
+    /// ([`Self::witnessed_before`]), which a single entry's apply asks before it raises anything.
+    witnessed_before: parking_lot::Mutex<Option<kimmy_core::VersionVector>>,
     /// What this transaction owes the live-count tables, gathered as it writes
     /// and written once by [`Self::commit`] before the inner commit (ADR-174).
     ///
@@ -1217,6 +1221,35 @@ impl WriteTxn<'_> {
     /// document (unit ST, R2): its mark's `applied` is raised at the commit.
     pub(crate) fn note_state_applied(&self, db: &str, collection: &str) {
         self.state_applied.lock().insert((db.to_string(), collection.to_string()));
+    }
+
+    /// Read this member's witnessed vector now, before anything in this transaction raises it, as
+    /// [`Self::witnessed_before`]'s answer. Called where a run of entries opens its transaction: an entry of the run
+    /// raises the vector, and a later entry of the run asks what it stood at before the run.
+    pub(crate) fn snapshot_witnessed(&self) -> Result<()> {
+        let mut held = self.witnessed_before.lock();
+        if held.is_none() {
+            *held = Some(self.read_witnessed()?);
+        }
+        Ok(())
+    }
+
+    /// This member's witnessed vector as it stood before this transaction raised it (unit ST, NR-27): the snapshot a
+    /// run took when it opened the transaction, or, for a transaction that took none, the vector read at this first
+    /// ask, which a single entry's apply makes before its append raises anything.
+    pub(crate) fn witnessed_before(&self) -> Result<kimmy_core::VersionVector> {
+        self.snapshot_witnessed()?;
+        Ok(self.witnessed_before.lock().clone().expect("read just above"))
+    }
+
+    fn read_witnessed(&self) -> Result<kimmy_core::VersionVector> {
+        let table = self.open_table(tables::OPLOG_WITNESSED)?;
+        let mut out = kimmy_core::VersionVector::new();
+        for row in table.iter()? {
+            let (node, hlc) = row?;
+            out.insert(decode_origin(node.value())?, decode_hlc(hlc.value())?);
+        }
+        Ok(out)
     }
 
     /// Whether this transaction owes no `applied` mark, so its commit takes no mark's lock. A caller that holds the
@@ -5440,6 +5473,7 @@ impl Engine {
             holder,
             replicated_vector_rows: Default::default(),
             state_applied: Default::default(),
+            witnessed_before: Default::default(),
             live_counts: Default::default(),
             loss_minted: Default::default(),
             burials: Default::default(),

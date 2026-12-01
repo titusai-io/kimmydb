@@ -1893,7 +1893,12 @@ impl Engine {
             .get(codec::oplog_key(&entry.stamp).as_slice())?
             .is_none()
             || crate::engine::is_marked_unapplied(txn, &entry.stamp)?;
-        if moved && !new_arrival {
+        // **And where this member's own witnessed vector covered the entry before this transaction raised it** (unit
+        // ST, plan 1.2, NR-27): a token this member issued covers the entry too, and a stream resumed from it skips the
+        // entry wherever it arrives, so its new arrival tells that stream nothing. The vector as it stood BEFORE: the
+        // append below raises it to the entry's own stamp.
+        let covered = moved && txn.witnessed_before()?.get(entry.stamp.origin()) >= entry.stamp.hlc;
+        if moved && (!new_arrival || covered) {
             txn.note_state_applied(&coll.db, &coll.name);
         }
         let released = crate::engine::append_oplog_at(txn, entry, position)?;

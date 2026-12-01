@@ -3517,7 +3517,10 @@ impl Engine {
     /// Reached only for a tombstone the sender's coverage names (ADR-163), that is not
     /// history here, and whose key is **absent or held as a tombstone at an older
     /// stamp**; a live document keeps its delete through the replicated path, and a
-    /// newer record keeps its own. **Writes the record and nothing else**: no oplog
+    /// newer record keeps its own. **Writes the record and the delete's held span**
+    /// (`record_state_held_at_in_txn` at its stamp: the delete is held as state, so a
+    /// resume whose token does not cover it is refused; no mark is raised) **and
+    /// nothing else**: no oplog
     /// entry (there is no `_id` to mint one from, and the entry that does come is
     /// appended by the equal-stamp rule in `apply_remote_in_txn`), no index
     /// maintenance (nothing was held to unindex), no count decrement (`put_record`
@@ -3543,6 +3546,9 @@ impl Engine {
             &codec::encode_doc_record(&record),
         )?;
         drop(docs);
+        // The delete is held as state and not as an entry: a span at its stamp, so a resume whose token does not cover it
+        // is refused rather than served over it (unit ST, NR-26). No mark: a stream already open goes on.
+        Engine::record_state_held_at_in_txn(txn, tombstone.stamp.origin(), tombstone.stamp.hlc)?;
         // The clock, as `apply_remote_in_txn` does for any entry it meets.
         self.witness(&tombstone.stamp);
         Ok(())

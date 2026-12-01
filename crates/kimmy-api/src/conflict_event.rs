@@ -20,7 +20,7 @@
 use kimmy_core::merge_state::bridge::value_to_bson;
 use kimmy_core::merge_state::{LossAt, LossKey, LossValue, MStamp, Num, Value as MValue};
 use kimmy_core::{CollectionId, DocId, OplogEntry, ResumeToken};
-use kimmy_storage::{ConflictReport, ConflictWinner, Engine};
+use kimmy_storage::{ConflictReport, ConflictWinner};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -133,15 +133,6 @@ fn winner_json(winner: Option<ConflictWinner>) -> Value {
     }
 }
 
-/// The event for `entry`, a loss entry, or `None` when it is not one this member can tell: its body or its document is missing or does
-/// not decode. What it reports is read now, in a read of its own (`Engine::conflict_report`): for a caller with no stream. A change
-/// stream's event carries its report, read with the event ([`render_reported`]). A storage error in that read is answered `None`
-/// too: the event is not sent, rather than sent with a `null` winner, which means deleted.
-pub fn render(engine: &Engine, entry: &OplogEntry, token: &ResumeToken) -> Option<Value> {
-    let report = kimmy_storage::blocking(|| engine.conflict_report(entry)).ok().flatten()?;
-    render_reported(entry, token, &report)
-}
-
 /// The event for `entry`, a loss entry, with what its change stream read with it (unit ST, pair 4d-2): the winner, or, for a
 /// report of an ended life, the winner and the loser left out ([`body_reported`]).
 pub fn render_reported(
@@ -229,6 +220,15 @@ mod tests {
     use kimmy_core::{Epoch, Hlc, MergePolicy, NodeId, OpKind, Stamp};
 
     use super::*;
+    use kimmy_storage::Engine;
+
+    /// The event for `entry`, a loss entry, with its report read now, in a read of its own (`Engine::conflict_report`), or
+    /// `None` when it is not one this member can tell. The route renders what its stream read with the event
+    /// ([`render_reported`]); these tests have no stream.
+    fn render(engine: &Engine, entry: &OplogEntry, token: &ResumeToken) -> Option<Value> {
+        let report = kimmy_storage::blocking(|| engine.conflict_report(entry)).ok().flatten()?;
+        render_reported(entry, token, &report)
+    }
 
     fn writer() -> WriterId {
         WriterId { node: NodeId::from_bytes([0x11; 16]), epoch: Epoch([0x22; 18]) }

@@ -336,6 +336,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
     ),
     ("engine::Engine::read_versions_in", "a version vector: one row per origin"),
     (
+        "engine::WriteTxn::read_witnessed",
+        "the witnessed version vector, once per transaction: one row per origin",
+    ),
+    (
         "engine::Engine::figure_rows_in",
         "[MINE 33]'s figure rows: at most one per origin of this member's own, and only while an observation stands above its last real entry",
     ),
