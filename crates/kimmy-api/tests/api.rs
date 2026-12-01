@@ -25176,3 +25176,83 @@ async fn a_vector_of_a_document_of_its_id_alone_is_judged_by_its_life_through_th
         "CLAIM: the same request for a later life's document stores its vector, refusing nothing"
     );
 }
+
+/// Unit ST, FS-2 and FS-15 (ST plan, draft 13b, 4.3): a `field` collection. The member deletes X; another member, not
+/// having taken that, changes X; the member takes the change, and X stays gone. Answers the DOCUMENT events of the
+/// member's stream (opened before the writes) that name X: the join reports the change's loss to the delete as a
+/// `conflictResolved` of X too, which is not a document event and is left out.
+async fn a_delete_then_an_update_elsewhere_through_the_route(full_document: bool) -> Vec<Value> {
+    use kimmy_storage::{Engine, WalkScope};
+
+    let server = Server::start().await;
+    let token = server.root().await;
+    let res = server
+        .post("/v1/db/shop/collections", Some(&token), json!({"name": "c", "mergePolicy": "field"}))
+        .await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+    let engine = &server.state.engine;
+    let coll = engine.get_collection("shop", "c").unwrap();
+    let everything = |e: &Engine| {
+        e.entries_for_peer(kimmy_core::Hlc::ZERO, 10_000, WalkScope::Background).unwrap().entries
+    };
+    let x = kimmy_core::DocId::Int64(1);
+    engine.insert(&coll, bson::doc! { "_id": 1, "tag": "x" }).unwrap();
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = Engine::open(&other_dir.path().join("other.redb")).unwrap();
+    other.apply_batch(&everything(engine)).unwrap();
+    let other_coll = other.get_collection("shop", "c").unwrap();
+    let path = match full_document {
+        true => "/v1/db/shop/coll/c/watch?full_document=true",
+        false => "/v1/db/shop/coll/c/watch",
+    };
+    let mut socket = open_watch(&server.base, path, &token).await;
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert!(engine.delete(&coll, &x).unwrap(), "premise: the member deletes X");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    other.replace(&other_coll, &x, bson::doc! { "_id": 1, "tag": "y" }, false).unwrap();
+
+    engine.apply_batch(&everything(&other)).unwrap();
+
+    assert_eq!(engine.get(&coll, &x).unwrap(), None, "premise: X stays gone on the member");
+    let mut frames = Vec::new();
+    while let Ok(frame) =
+        tokio::time::timeout(std::time::Duration::from_millis(1500), read_text_frame(&mut socket))
+            .await
+    {
+        let event: Value = serde_json::from_str(&frame).expect("a JSON event");
+        let document_event = ["insert", "update", "replace", "delete"]
+            .iter()
+            .any(|operation| event["operationType"] == *operation);
+        if document_event && event["documentKey"]["_id"] == 1 {
+            frames.push(event);
+        }
+    }
+    assert_eq!(frames.len(), 2, "premise: two document events name X: {frames:#?}");
+    frames
+}
+
+/// FS-15: through the API's stream, the wire's `operationType` AND `fullDocument` are the member's: X is gone, so
+/// both events are `delete`, and neither carries a document.
+#[tokio::test]
+async fn a_field_streams_wire_events_are_what_the_member_holds() {
+    let frames = a_delete_then_an_update_elsewhere_through_the_route(true).await;
+    let shown: Vec<(&Value, bool)> =
+        frames.iter().map(|f| (&f["operationType"], f.get("fullDocument").is_some())).collect();
+    assert_eq!(
+        shown,
+        vec![(&json!("delete"), false), (&json!("delete"), false)],
+        "CLAIM: each event is `delete`, with no document: {frames:#?}"
+    );
+}
+
+/// FS-2: no document asked for. A consumer that tracks which `_id`s exist by the events' names: its last event for X
+/// is `delete`.
+#[tokio::test]
+async fn a_field_streams_last_event_names_the_delete_with_no_document_asked() {
+    let frames = a_delete_then_an_update_elsewhere_through_the_route(false).await;
+    assert_eq!(
+        frames.last().map(|f| &f["operationType"]),
+        Some(&json!("delete")),
+        "CLAIM: the last event for X is `delete`: {frames:#?}"
+    );
+}

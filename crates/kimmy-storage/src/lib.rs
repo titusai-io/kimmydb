@@ -415,7 +415,7 @@ pub use vector_source::{
 };
 pub use vectors::{RescanPut, VectorWrite, VectorsOff};
 pub use watch::{
-    ChangeEvent, ChangeStream, ExamineBudget, InvalidateReason, OplogWindow, WatchOptions,
+    ChangeEvent, ChangeStream, ExamineBudget, InvalidateReason, OplogWindow, Shown, WatchOptions,
     WatchScope, set_test_serve_walk_budget, set_test_serve_walk_linear,
 };
 #[cfg(test)]
@@ -463,3 +463,5 @@ mod retention_record_tests;
 
 #[cfg(test)]
 mod st_mark_tests;
+#[cfg(test)]
+mod st_s2_tests;

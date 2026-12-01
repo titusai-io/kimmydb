@@ -56,6 +56,14 @@ pub struct WatchOptions {
     pub start_at: Option<Hlc>,
 }
 
+impl WatchOptions {
+    /// The options of the one reader whose events are never shown to a client, the embedding worker (unit ST, plan
+    /// 3.5.7: WAKE-UP; every other open is SHOWN), resuming after `resume_after` when one is given.
+    pub fn wake_up(resume_after: Option<ResumeToken>) -> Self {
+        WatchOptions { resume_after, start_at: None }
+    }
+}
+
 /// Where a stream opens, and what it starts out able to claim.
 struct Opened {
     /// The arrival position of the first entry the stream reads.
@@ -160,6 +168,56 @@ pub enum ChangeEvent {
     Invalidate {
         reason: InvalidateReason,
     },
+}
+
+/// What a document event shows a client (unit ST, plan 3.1): the name of its operation and the document, where one is
+/// sent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shown {
+    /// `insert`, `update`, `replace` or `delete`.
+    pub operation: &'static str,
+    /// The document the event carries, if any.
+    pub document: Option<bson::Document>,
+}
+
+impl ChangeEvent {
+    /// What this event shows a client, for a document event; `None` for any other.
+    pub fn shown(&self) -> Option<Shown> {
+        let ChangeEvent::Change { entry, .. } = self else {
+            return None;
+        };
+        let operation = match entry.kind {
+            OpKind::Insert => "insert",
+            OpKind::Update => "update",
+            OpKind::Replace => "replace",
+            OpKind::Delete => "delete",
+            _ => return None,
+        };
+        Some(Shown { operation, document: entry.document().ok().flatten() })
+    }
+}
+
+/// Test seams (unit ST, S2): how many reads of a stored document, on this thread, made an event (FS-9); and a hook run
+/// once, the next time a stream on this thread has read a batch and is about to make the event of an entry of it, ahead
+/// of any read of that entry's document (ST-31).
+#[cfg(test)]
+pub(crate) mod shown_seam {
+    use std::cell::RefCell;
+
+    thread_local! {
+        pub(crate) static DOCUMENT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static BEFORE_THE_READ: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn run_before_the_next_document_read(f: impl FnOnce() + 'static) {
+        BEFORE_THE_READ.with(|c| *c.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub(super) fn before_the_read() {
+        if let Some(f) = BEFORE_THE_READ.with(|c| c.borrow_mut().take()) {
+            f();
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1807,6 +1865,8 @@ impl ChangeStream {
         loop {
             // Phase 1: drain the batch already read.
             if let Some(entry) = self.replay.next() {
+                #[cfg(test)]
+                shown_seam::before_the_read();
                 if let Some(event) = self.accept(engine, Arc::new(entry)) {
                     return Some(event);
                 }
