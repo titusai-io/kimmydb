@@ -237,8 +237,9 @@ impl Shown {
 
 /// What S2's one read gives a document entry on a SHOWN stream (unit ST, plan 3.2).
 enum Told {
-    /// The event shows this.
-    Shown(Option<Shown>),
+    /// The event shows this; and, for a `field` document shown, the oldest counted cell of the state it was made from
+    /// (unit ST, R3, [MINE 11]).
+    Shown(Option<Shown>, Option<Hlc>),
     /// The collection's mark rose over the one the stream kept: the stream ends, and nothing is sent for the entry
     /// ([MINE 10]).
     Ended(InvalidateReason),
@@ -449,11 +450,14 @@ impl Engine {
                             }
                             None => self.next_stamp().hlc,
                         };
-                        let lowest = options
-                            .resume_after
-                            .as_ref()
-                            .and_then(|token| token.issued.as_ref())
-                            .and_then(|issued| issued.lowest);
+                        // **R3 (unit ST, plan 2):** the lowest stamp the chain delivered. A collection stream's token
+                        // carries it (`opened` says it is one); a token with none, a database's or a cluster's
+                        // ([MINE 4]), takes its own stamp as the lowest.
+                        let lowest =
+                            options.resume_after.as_ref().and_then(|token| match &token.issued {
+                                Some(issued) if issued.opened.is_some() => issued.lowest,
+                                _ => Some(token.hlc),
+                            });
                         Some(Chain {
                             row: (row.db, row.name),
                             opened,
@@ -536,11 +540,21 @@ impl Engine {
         {
             return Err(expired());
         }
+        // **R3 (unit ST, plan 2): a token whose chain delivered something at or below the floor in force is refused**,
+        // this member's or another's, by `Hlc`, a tie the floor's: what it delivered may be what that floor took away.
+        let lowest = chain.as_ref().and_then(|chain| chain.lowest);
+        if let Some(floor) = floor_in_force
+            && lowest.is_some_and(|lowest| lowest <= floor)
+        {
+            return Err(expired());
+        }
         // The life the stream follows, for the drops of earlier ones a member relays
-        // (`ChangeStream::passes_drops_below`).
+        // (`ChangeStream::passes_drops_below`). A resumed chain's `lowest` lowers it too: a drop that arrives later by
+        // its entry ends a stream whose chain delivered what that drop ended.
         let passes_drops_below = standing.map(|live| {
             let resumed = options.resume_after.as_ref().map(|token| token.to_stamp().hlc);
-            resumed.map_or(live.created, |at| at.min(live.created))
+            let below = resumed.map_or(live.created, |at| at.min(live.created));
+            lowest.map_or(below, |lowest| lowest.min(below))
         });
         crate::sync::at_the_end_of_the_open();
         Ok(Resolved { opened, start, incarnation_floor, floor_in_force, passes_drops_below, chain })
@@ -2197,9 +2211,9 @@ impl ChangeStream {
 
         // **What the event shows** (unit ST, S2): on a SHOWN stream, a document entry's event is made from one read of
         // what this member holds, now; the WAKE-UP reader is handed the entry's own image.
-        let shown = match (self.reader, entry.kind.is_document()) {
-            (_, false) => None,
-            (Reader::WakeUp, true) => Shown::of_entry(&entry),
+        let (shown, oldest) = match (self.reader, entry.kind.is_document()) {
+            (_, false) => (None, None),
+            (Reader::WakeUp, true) => (Shown::of_entry(&entry), None),
             (Reader::Shown, true) => {
                 let named = self.named.get(&entry.collection).cloned();
                 let kept = self.chain.as_ref().map(|chain| chain.mark);
@@ -2209,7 +2223,7 @@ impl ChangeStream {
                             self.named.insert(entry.collection, found);
                         }
                         match told {
-                            Told::Shown(shown) => shown,
+                            Told::Shown(shown, oldest) => (shown, oldest),
                             Told::Ended(reason) => {
                                 self.finished = true;
                                 return Some(ChangeEvent::Invalidate { reason });
@@ -2232,11 +2246,13 @@ impl ChangeStream {
         {
             *below = (*below).min(entry.stamp.hlc);
         }
+        // The chain's `lowest`: the entry's stamp, or the oldest counted cell of what its event showed where that is lower
+        // (unit ST, R3, [MINE 11]); a creation apart.
         if let Some(chain) = &mut self.chain
             && entry.kind != OpKind::CreateCollection
         {
-            chain.lowest =
-                Some(chain.lowest.map_or(entry.stamp.hlc, |low| low.min(entry.stamp.hlc)));
+            let at = oldest.map_or(entry.stamp.hlc, |cell| cell.min(entry.stamp.hlc));
+            chain.lowest = Some(chain.lowest.map_or(at, |low| low.min(at)));
         }
         self.last_delivered = Some(entry.stamp);
         self.last_delivered_pass = self.batch_pass;
@@ -2362,7 +2378,7 @@ impl Engine {
             }
         };
         let Some(row) = row else {
-            return Ok((Told::Shown(Shown::bare(entry)), None));
+            return Ok((Told::Shown(Shown::bare(entry), None), None));
         };
         let found = Some((row.db.clone(), row.name.clone()));
         if let Some(kept) = kept
@@ -2372,23 +2388,39 @@ impl Engine {
         }
         let floor = Engine::floor_in(&txn.open_table(tables::COLLECTIONS_DROPPED)?, &row)?;
         if floor.is_some_and(|floor| entry.stamp.hlc <= floor) {
-            return Ok((Told::Shown(Shown::bare(entry)), found));
+            return Ok((Told::Shown(Shown::bare(entry), None), found));
         }
         if row.merge_policy != MergePolicy::Field {
-            return Ok((Told::Shown(Shown::of_entry(entry)), found));
+            return Ok((Told::Shown(Shown::of_entry(entry), None), found));
         }
         let Some(id) = &entry.doc_id else {
-            return Ok((Told::Shown(Shown::bare(entry)), found));
+            return Ok((Told::Shown(Shown::bare(entry), None), found));
         };
         #[cfg(test)]
         shown_seam::DOCUMENT_READS.with(|reads| reads.set(reads.get() + 1));
         let key = crate::docs::doc_key(id)?;
-        let stored = match txn.open_table(tables::DOCS)?.get((row.id.0, key.as_slice()))? {
-            Some(raw) => codec::decode_doc_record(raw.value())?.document()?,
-            None => None,
-        };
+        // The document, and the oldest counted cell of the state it is made from (unit ST, R3, [MINE 11]): an event can
+        // carry cells older than its entry, and the chain's `lowest` takes them. Counted as the embedding worker reads a
+        // field (`vector_source::oldest_counted_cell`, whose contract names that read): a change to one is a change to
+        // the other.
+        let (stored, oldest) =
+            match txn.open_table(tables::DOCS)?.get((row.id.0, key.as_slice()))? {
+                Some(raw) => {
+                    let record = codec::decode_doc_record_with_meta(raw.value())?;
+                    let document = record.document()?;
+                    let oldest = match (&document, record.meta.as_deref()) {
+                        (Some(_), Some(meta)) => crate::vector_source::oldest_counted_cell(
+                            &crate::field_write::load(Some(meta))?,
+                            &[],
+                        ),
+                        _ => None,
+                    };
+                    (document, oldest)
+                }
+                None => (None, None),
+            };
         let Some(operation) = operation_of(entry.kind) else {
-            return Ok((Told::Shown(None), found));
+            return Ok((Told::Shown(None, None), found));
         };
         let shown = match stored {
             Some(document) => Shown {
@@ -2397,7 +2429,7 @@ impl Engine {
             },
             None => Shown { operation: "delete", document: None },
         };
-        Ok((Told::Shown(Some(shown)), found))
+        Ok((Told::Shown(Some(shown), oldest), found))
     }
 
     /// Which database owns a collection id.

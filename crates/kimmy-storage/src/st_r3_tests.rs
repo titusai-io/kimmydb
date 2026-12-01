@@ -530,3 +530,64 @@ async fn a_thinned_survivors_event_does_not_refuse_its_token() {
 
     assert!(resumed.is_ok(), "CLAIM: the resume on B is accepted: {:?}", resumed.as_ref().err());
 }
+
+// -- The chain's `opened` is not its `lowest` (the review's guard) --------------------------------------------------
+
+/// A guard: A's tail chain is opened BEFORE X's drop D, and A, which never hears D, delivers only a write above D. B
+/// made its life over D's record (its floor there from its creation, no mark), as in ST-37's [MINE 4] leg. Premises:
+/// the chain's `opened` is at or below D, its `lowest` above D, B's mark empty. The resume on B is accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chain_opened_before_the_drop_that_delivered_only_later_writes_is_accepted() {
+    let (x, _dx) = engine();
+    let (a, _da) = engine();
+    let (b, _db) = engine();
+    let life = x.create_collection("shop", "orders").unwrap();
+    x.insert(&life, doc! { "_id": 1i64, "f1": "old" }).unwrap();
+    a.apply_batch(&everything(&x)).unwrap();
+    let mut stream = open(&a, None).expect("premise: A's tail opens");
+    later();
+    assert!(x.drop_collection("shop", "orders").unwrap(), "premise: X drops the life");
+    x.finish_purges_now().unwrap();
+    let dropped = x.collection_dropped_at(orders_id()).unwrap().expect("premise: the record");
+    let the_drop: Vec<OplogEntry> = everything(&x)
+        .into_iter()
+        .filter(|e| e.kind == OpKind::DropCollection && e.collection == orders_id())
+        .collect();
+    b.apply_batch(&the_drop).unwrap();
+    later();
+    b.create_collection("shop", "orders").unwrap();
+    let row = orders(&b);
+    assert_eq!(
+        row.floor_in_force(),
+        Some(dropped.hlc),
+        "premise: B's floor is at D from its creation"
+    );
+    assert!(row.mark.is_empty(), "premise: B's mark is empty");
+    later();
+    a.insert(&orders(&a), doc! { "_id": 2i64, "f": "later" }).unwrap();
+    let events = drain(&mut stream, &a).await;
+    assert!(
+        !events.is_empty()
+            && events.iter().all(|e| match e {
+                ChangeEvent::Change { entry, .. } => entry.stamp.hlc > dropped.hlc,
+                ChangeEvent::Invalidate { .. } => false,
+            }),
+        "premise: the chain delivered only writes above D: {events:?}"
+    );
+    let token = last_token(&events);
+    assert!(
+        opened_of(&token).is_some_and(|opened| opened <= dropped.hlc),
+        "premise: the chain was opened at or below D"
+    );
+    assert!(
+        token.issued.as_ref().and_then(|i| i.lowest).is_some_and(|lowest| lowest > dropped.hlc),
+        "premise: its `lowest` is above D"
+    );
+    let later_write: Vec<OplogEntry> =
+        everything(&a).into_iter().filter(|e| e.stamp == token.to_stamp()).collect();
+    b.apply_batch(&later_write).unwrap();
+
+    let resumed = open(&b, Some(token));
+
+    assert!(resumed.is_ok(), "CLAIM: the resume on B is accepted: {:?}", resumed.as_ref().err());
+}

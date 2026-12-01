@@ -32407,3 +32407,19 @@ mutants on the apply, the hold and the burial (each of the model's mutants has a
 - **The API's stream prints what the event shows,** never the entry.
 
 **Costs.** One point read of the row and one of the document for each `field` document event, on each SHOWN stream; the history test (the row and the drop records) for each `document` one. An event is not the write's image: a consumer applies events by `_id`. A chain resumed across members can repeat a write another member already told, carrying this member's document. **A deviation from MongoDB:** an insert of an ended life carries no `fullDocument`.
+
+## ADR-278 — A collection stream's token remembers the oldest thing its chain delivered
+
+**Status:** accepted, for 0.62.0, with [ADR-276](#adr-276--a-collection-stream-is-told-a-change-it-was-never-handed) (unit ST, R3).
+
+**The case.** A client reads an old record on a member that has not heard a drop, and reconnects to a member that has taken the drop and swept the record. The second member's mark (ADR-276) was raised before the client's chain was opened, so it refuses nothing, and the token's own stamp is a later write's, above the floor: the resume was accepted, and the client kept a record the second member no longer has, with no event to say so.
+
+**Decision.**
+- **The token carries `lowest`:** the lowest stamp its chain delivered for the collection, creations apart. Under `field` an event can carry cells older than its entry (a member that has not heard a drop makes its event from its own document, which still holds the ended life's fields), so `lowest` takes the oldest counted cell of the state each event was made from (registers and counter slots, `_id` apart), read in the event's one read.
+- **A resume whose `lowest` is at or below the floor in force is refused**, this member's token or another's, by `Hlc`, a tie the floor's.
+- **A resumed chain keeps it**, across every resume; **a database or cluster token** (which carries none) used on a collection stream counts its own stamp.
+- **It lowers the stream's drop test**, so a drop that reaches the member after the resume, by its entry, ends a stream whose chain delivered what that drop ended.
+
+**The client that asked for no document.** `lowest` takes the oldest cell of what each `field` event was made from whether or not the client asked for `fullDocument`, which reaches only the render. A client that was shown no document, only `documentKey`, is then refused over an old cell it never saw: a safe over-refusal, taken on purpose, as one rule.
+
+**Costs.** None on a chain that stayed above every floor. A chain that read an old record, or an event that showed an old cell, is refused where that record is swept: one `410` where the client may hold removed data. Each `field` document event decodes the record's merge state once, in its read, to count its oldest cell (`oldest_counted_cell`, counted as the embedding worker reads a field); a merge state that does not decode now ends the stream, as a record that does not decode does.

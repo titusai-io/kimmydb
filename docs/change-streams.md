@@ -535,6 +535,13 @@ before ([ADR-277](decisions.md#adr-277--a-field-event-is-what-the-member-holds-a
 A resume on another member starts no later than its tail at the resume, so an entry the token covers that arrived while
 the resume was being opened is read, and judged so.
 
+**A token remembers the oldest thing its chain delivered** ([ADR-278](decisions.md#adr-278--a-collection-streams-token-remembers-the-oldest-thing-its-chain-delivered)).
+A collection stream's token carries `lowest`: the lowest stamp its chain (the streams resumed one from another) delivered
+for the collection, creations apart, and under `field` the oldest cell of what each event showed. A resume whose
+`lowest` is at or below the floor in force of the member it is offered to is refused (`410`): what it delivered may be
+what that floor took away, with no event. A database or cluster token, used on a collection stream, counts its own
+stamp as its `lowest`. A drop that reaches the member after the resume by its entry ends such a stream too.
+
 **A token issued before a rewind or a restore is another member's token once the member is
 reopened.** The issuer in a token is an origin, a node and its epoch. A plain restart keeps
 the epoch, so the token still resumes exactly. A rewind clears the epoch and a restore does not
