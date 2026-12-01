@@ -547,10 +547,10 @@ delivery pass it over, and the pending loss records are not rebuilt from it. **A
 rewind reads it** where it is at or below the target and its `document`
 collection stands: it is part of what the cluster held then, and the write it
 lost to here may be one the rewind takes back, while this member goes on covering
-it. At or below every origin's state-held stamp or the oplog horizon, where the
-write that superseded it may be in no log here, it reads it only over a live
-anchor, the latest entry it holds of the document at or before it (a delete is
-none); otherwise it passes it over and the document's answer is the log's
+it. At or below the highest state-held stamp of any origin, or at or below the
+oplog horizon, where the write that superseded it may be in no log here, it
+reads it only over a live anchor, the latest entry it holds of the document at
+or before it (a delete is none); otherwise it passes it over and the document's answer is the log's
 alone. A vector chunk made from removed text is not put back this way. A marked
 entry above the target is removed, and counted in nothing. An entry applied here
 and superseded later is not

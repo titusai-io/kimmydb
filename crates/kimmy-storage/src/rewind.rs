@@ -206,8 +206,8 @@ impl Engine {
             let unapplied = txn.open_table(tables::OPLOG_UNAPPLIED)?;
             let stored = txn.open_table(tables::COLLECTIONS)?;
             // At or below this, a write that covers a marked entry may be in no
-            // log here: under a whole-database snapshot's grant (the state-held
-            // stamp of any origin, ADR-224), or collected (the horizon).
+            // log here: under a whole-database snapshot's grant (the highest
+            // state-held stamp of any origin, ADR-224), or collected (the horizon).
             let held_through = Engine::state_held_in(&txn)?
                 .iter()
                 .map(|(_, hlc)| hlc)

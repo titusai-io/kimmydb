@@ -3918,8 +3918,9 @@ impl Engine {
     /// judged against a write the rewind discarded: one a snapshot's grant covers
     /// while the page carried the later write. (A write that lost last-writer-wins
     /// in a window or a push is appended, marked, and counts as `kept` below, so
-    /// the rewind's fold reads it where it can: above every origin's state-held
-    /// stamp and above the horizon, or at or below them over a live anchor,
+    /// the rewind's fold reads it where it can: above the highest state-held
+    /// stamp of any origin and above the horizon, or at or below either over a
+    /// live anchor,
     /// ADR-275. Where the fold passes it over, the document ends absent or the
     /// rewind is refused: ADR-246's shape.) The document now holds an older entry,
     /// or nothing, and the coverage
