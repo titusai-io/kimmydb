@@ -234,7 +234,13 @@ pub struct Uncovered {
 /// collection it asks the peer to answer.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DigestAsk {
+    /// The cut both sides judge "above" by. At an origin this side holds RAISED (unit DV, D1-b: a stalled origin,
+    /// compared whole) it is the greatest stamp there can be; elsewhere it is the plain figure.
     pub cut: VersionVector,
+    /// (unit DV, D1-b) The PLAIN cut, `min` of the two witnessed vectors, never raised: what the answer's two sets of
+    /// origins are judged against (DV-3), so that a raise holds while D1-a holds.
+    #[serde(default)]
+    pub plain: VersionVector,
     #[serde(deserialize_with = "lenient_uncovered")]
     pub uncovered: Vec<Uncovered>,
     /// The busy collection this contact's rotation names: the peer answers
@@ -270,6 +276,14 @@ pub struct DigestEntry {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct DigestReply {
     pub entries: Vec<DigestEntry>,
+    /// (unit DV, [MINE DV-3]) Each origin at which the ANSWERING member holds a record or a bare tombstone above the
+    /// ask's plain figure, with the highest such stamp: from its kept rows' `maxw` and `bare_max`, no walk.
+    #[serde(default)]
+    pub above: VersionVector,
+    /// (unit DV, D1-a (3)) Each origin at which the answering member's VERSION vector is above the ask's plain figure,
+    /// with its figure there.
+    #[serde(default)]
+    pub version_above: VersionVector,
     /// Entries that did not decode and were dropped: read, never written, so that the caller can count them.
     #[serde(skip)]
     pub malformed: u32,
@@ -285,13 +299,17 @@ impl<'de> Deserialize<'de> for DigestReply {
         #[derive(Deserialize)]
         struct Raw {
             entries: Vec<bson::Bson>,
+            #[serde(default)]
+            above: VersionVector,
+            #[serde(default)]
+            version_above: VersionVector,
         }
         let raw = Raw::deserialize(deserializer)?;
         let total = raw.entries.len();
         let entries: Vec<DigestEntry> =
             raw.entries.into_iter().filter_map(|e| bson::deserialize_from_bson(e).ok()).collect();
         let malformed = (total - entries.len()) as u32;
-        Ok(Self { entries, malformed })
+        Ok(Self { entries, malformed, above: raw.above, version_above: raw.version_above })
     }
 }
 
@@ -329,8 +347,30 @@ pub struct DigestRound {
     pub malformed: usize,
     /// The cut the collections were compared at: `min(W_A, W_B)`. Empty for a round that
     /// compared nothing. A document repair counts progress only for rows at or below the
-    /// cut of the finding that planned it (repair design section 4, R3).
+    /// cut of the finding that planned it (repair design section 4, R3). (unit DV) The PLAIN cut, never raised, so that a
+    /// repair a raised comparison plans counts as before.
     pub cut: VersionVector,
+    /// (unit DV) What D1-a is judged by for this peer, where the peer answered: the plain cut, and the two sets of origins
+    /// above it on each side ([MINE DV-3]).
+    pub marks: Option<DigestMarks>,
+}
+
+/// (unit DV, D1-b) The figure a raised origin's cut carries: later than any clock, and still a stamp the wire can carry
+/// (`Hlc::MAX` holds a `wall_ms` above `i64::MAX`, which BSON refuses, so an ask raised to it would never be sent).
+pub const RAISED_CUT: Hlc = Hlc::new(i64::MAX as u64, u16::MAX);
+
+/// (unit DV, D1-a) One answered comparison's evidence for the stall of each origin, against the plain cut.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DigestMarks {
+    /// The plain cut, `min` of the two witnessed vectors.
+    pub plain: VersionVector,
+    /// Origins at which the PEER holds a record or a bare tombstone above the plain figure (its answer's set).
+    pub peer_above: VersionVector,
+    /// Origins at which the peer's VERSION vector is above the plain figure.
+    pub peer_version_above: VersionVector,
+    /// The same two sets on this side.
+    pub mine_above: VersionVector,
+    pub mine_version_above: VersionVector,
 }
 
 impl DigestRound {
@@ -343,6 +383,7 @@ impl DigestRound {
             held: 0,
             malformed: 0,
             cut: VersionVector::default(),
+            marks: None,
         }
     }
 }
@@ -379,8 +420,13 @@ struct Facet {
 /// The requester's side, kept between the plan and the comparison.
 #[derive(Clone, Debug)]
 pub struct DigestPlan {
-    /// The cut: `min(W_A, W_B)`, fixed by the request.
+    /// The cut: `min(W_A, W_B)`, fixed by the request, with each RAISED origin at the greatest stamp (unit DV, D1-b).
     pub cut: VersionVector,
+    /// (unit DV) The plain cut, never raised.
+    pub plain: VersionVector,
+    /// (unit DV) Whether any origin of the cut is raised: a comparison with a raised origin also defers where this
+    /// side's own kept row of the collection changed between the plan and the comparison ([MINE DV-4]).
+    pub raised: bool,
     /// What to send.
     pub ask: DigestAsk,
     facets: BTreeMap<CollectionId, Facet>,
@@ -455,10 +501,14 @@ impl Engine {
     ///
     /// A read of the rows, and, only if some collection is busy, one scan of
     /// the oplog: run under [`crate::blocking`].
+    /// `raise` names the origins the caller holds STALLED against this peer (unit DV, D1-a, judged by the transport's
+    /// per-peer state): each is raised to [`RAISED_CUT`] in the cut, so that nothing at it is "above the cut" for this
+    /// comparison, on either side (D1-b). The plain cut goes with the ask.
     pub fn digest_plan(
         &self,
         peer_witnessed: &VersionVector,
         busy: Option<CollectionId>,
+        raise: &BTreeSet<Origin>,
         budget: ScanBudget,
     ) -> Result<DigestPlan> {
         #[cfg(any(test, feature = "test-hooks"))]
@@ -466,7 +516,12 @@ impl Engine {
         let mut spend = Spend::new(budget);
         let txn = self.db().begin_read()?;
         let witnessed = Self::read_versions_in(&txn, tables::OPLOG_WITNESSED)?;
-        let cut = witnessed.meet(peer_witnessed);
+        let plain = witnessed.meet(peer_witnessed);
+        let mut cut = plain.clone();
+        for origin in raise {
+            cut.insert(*origin, RAISED_CUT);
+        }
+        let raised = !raise.is_empty();
         let mut facets = self.assess(&txn, &cut, ScanFor::All, &mut spend)?;
 
         let mut uncovered = Vec::new();
@@ -486,7 +541,13 @@ impl Engine {
                 keys: facet.uncovered.iter().cloned().map(ByteBuf::from).collect(),
             });
         }
-        Ok(DigestPlan { cut: cut.clone(), ask: DigestAsk { cut, uncovered, busy }, facets })
+        Ok(DigestPlan {
+            cut: cut.clone(),
+            plain: plain.clone(),
+            raised,
+            ask: DigestAsk { cut, plain, uncovered, busy },
+            facets,
+        })
     }
 
     /// The peer's answer to a request: a digest for every collection quiet
@@ -554,7 +615,9 @@ impl Engine {
             }
             entries.push(entry);
         }
-        Ok(Some(DigestReply { entries, malformed: 0 }))
+        // The two sets of origins the requester judges D1-a by (unit DV, [MINE DV-3]), against the ask's plain figure.
+        let (above, version_above) = Self::digest_marks_in(&txn, &ask.plain)?;
+        Ok(Some(DigestReply { entries, malformed: 0, above, version_above }))
     }
 
     /// The requester's `T2`: every predicate again, the uncovered set again
@@ -592,9 +655,14 @@ impl Engine {
             }
             // Every predicate again, and the uncovered set again: something
             // that landed between the plan and now defers the collection.
+            // (unit DV, [MINE DV-4]) At a RAISED origin a write is no longer uncovered, so the test above cannot see one
+            // that landed between the plan and now: with a raised origin, a change of this side's own kept row moves the
+            // collection too.
             let moved = then.created != fresh.created
                 || then.quiet != fresh.quiet
-                || !fresh.uncovered.is_subset(&then.uncovered);
+                || !fresh.uncovered.is_subset(&then.uncovered)
+                || (plan.raised
+                    && (then.row.digest != fresh.row.digest || then.row.maxw != fresh.row.maxw));
             if moved {
                 out.push(defer(Defer::Moved));
                 continue;
@@ -638,6 +706,39 @@ impl Engine {
             });
         }
         Ok(out)
+    }
+
+    /// (unit DV, D1-a (2) and (3); [MINE DV-3]) The two sets of origins judged against `plain`: each origin at which
+    /// this member holds a record or a bare tombstone above it (from every kept row's `maxw` and `bare_max`: no walk of
+    /// the documents), with the highest such stamp; and each origin at which its VERSION vector is above it, with its
+    /// figure there.
+    pub fn digest_marks(&self, plain: &VersionVector) -> Result<(VersionVector, VersionVector)> {
+        let txn = self.db().begin_read()?;
+        Self::digest_marks_in(&txn, plain)
+    }
+
+    fn digest_marks_in(
+        txn: &redb::ReadTransaction,
+        plain: &VersionVector,
+    ) -> Result<(VersionVector, VersionVector)> {
+        let mut above = VersionVector::new();
+        let rows = txn.open_table(tables::LIVE_DIGESTS)?;
+        for row in rows.iter()? {
+            let (_, raw) = row?;
+            let row = live_digest::DigestRow::decode(raw.value())?;
+            for (origin, hlc) in row.maxw.iter().chain(row.bare_max.iter()) {
+                if *hlc > plain.get(*origin) && *hlc > above.get(*origin) {
+                    above.insert(*origin, *hlc);
+                }
+            }
+        }
+        let mut version_above = VersionVector::new();
+        for (origin, hlc) in Self::read_versions_in(txn, tables::OPLOG_VERSIONS)?.iter() {
+            if hlc > plain.get(origin) {
+                version_above.insert(origin, hlc);
+            }
+        }
+        Ok((above, version_above))
     }
 
     /// `row.digest` with the live records of `keys` taken out, by point reads
@@ -1070,7 +1171,14 @@ mod tests {
     /// A requester `a` probing `b`, all the way through.
     fn exchange(a: &Engine, b: &Engine, busy: Option<CollectionId>) -> Vec<DigestVerdict> {
         let budget = ScanBudget::default();
-        let plan = a.digest_plan(&b.witnessed_vector().unwrap(), busy, budget).unwrap();
+        let plan = a
+            .digest_plan(
+                &b.witnessed_vector().unwrap(),
+                busy,
+                &std::collections::BTreeSet::new(),
+                budget,
+            )
+            .unwrap();
         let reply = b.digest_answer(&plan.ask, budget).unwrap().expect("answered");
         a.digest_compare(&plan, &reply, budget).unwrap()
     }
@@ -1191,7 +1299,14 @@ mod tests {
         let (a, b, orders, _items, _dirs) = converged();
         a.insert(&orders, doc! { "_id": 100i64 }).unwrap();
         let budget = ScanBudget::default();
-        let plan = a.digest_plan(&b.witnessed_vector().unwrap(), None, budget).unwrap();
+        let plan = a
+            .digest_plan(
+                &b.witnessed_vector().unwrap(),
+                None,
+                &std::collections::BTreeSet::new(),
+                budget,
+            )
+            .unwrap();
         // A peer that ignored the request's uncovered keys.
         let mut bare = plan.ask.clone();
         bare.uncovered.clear();
@@ -1208,7 +1323,14 @@ mod tests {
     fn a_write_between_the_plan_and_the_comparison_defers_the_collection() {
         let (a, b, orders, items, _dirs) = converged();
         let budget = ScanBudget::default();
-        let plan = a.digest_plan(&b.witnessed_vector().unwrap(), None, budget).unwrap();
+        let plan = a
+            .digest_plan(
+                &b.witnessed_vector().unwrap(),
+                None,
+                &std::collections::BTreeSet::new(),
+                budget,
+            )
+            .unwrap();
         let reply = b.digest_answer(&plan.ask, budget).unwrap().unwrap();
         // After the plan: a new key in a quiet collection.
         a.insert(&orders, doc! { "_id": 200i64 }).unwrap();
@@ -1226,7 +1348,14 @@ mod tests {
         let (a, b, orders, _items, _dirs) = converged();
         a.insert(&orders, doc! { "_id": 100i64 }).unwrap();
         let budget = ScanBudget::default();
-        let plan = a.digest_plan(&b.witnessed_vector().unwrap(), None, budget).unwrap();
+        let plan = a
+            .digest_plan(
+                &b.witnessed_vector().unwrap(),
+                None,
+                &std::collections::BTreeSet::new(),
+                budget,
+            )
+            .unwrap();
         let reply = b.digest_answer(&plan.ask, budget).unwrap().unwrap();
         a.insert(&orders, doc! { "_id": 101i64 }).unwrap();
         let verdicts = a.digest_compare(&plan, &reply, budget).unwrap();
@@ -1302,7 +1431,14 @@ mod tests {
         // entry.
         let tight =
             ScanBudget { wall: Duration::from_secs(60), bytes: 8 * 1024, ..ScanBudget::default() };
-        let plan = a.digest_plan(&b.witnessed_vector().unwrap(), None, tight).unwrap();
+        let plan = a
+            .digest_plan(
+                &b.witnessed_vector().unwrap(),
+                None,
+                &std::collections::BTreeSet::new(),
+                tight,
+            )
+            .unwrap();
         let reply = b.digest_answer(&plan.ask, tight).unwrap().unwrap();
         let verdicts = a.digest_compare(&plan, &reply, tight).unwrap();
         assert_eq!(
@@ -1312,7 +1448,14 @@ mod tests {
         );
         // And with nothing to spend the same scan defers.
         let none = ScanBudget { wall: Duration::from_secs(60), bytes: 0, ..ScanBudget::default() };
-        let plan = a.digest_plan(&b.witnessed_vector().unwrap(), None, none).unwrap();
+        let plan = a
+            .digest_plan(
+                &b.witnessed_vector().unwrap(),
+                None,
+                &std::collections::BTreeSet::new(),
+                none,
+            )
+            .unwrap();
         assert!(
             plan.deferred().any(|(id, d)| id == orders.id && d == Defer::Budget),
             "{:?}",
@@ -1323,8 +1466,14 @@ mod tests {
     #[test]
     fn only_one_probe_is_answered_at_a_time() {
         let (a, b, _orders, _items, _dirs) = converged();
-        let plan =
-            a.digest_plan(&b.witnessed_vector().unwrap(), None, ScanBudget::default()).unwrap();
+        let plan = a
+            .digest_plan(
+                &b.witnessed_vector().unwrap(),
+                None,
+                &std::collections::BTreeSet::new(),
+                ScanBudget::default(),
+            )
+            .unwrap();
         let held = Flag::take(&b.digest_probe_busy).expect("free");
         assert!(b.digest_answer(&plan.ask, ScanBudget::default()).unwrap().is_none());
         drop(held);
@@ -1786,6 +1935,7 @@ mod tests {
     #[test]
     fn a_digest_message_round_trips_through_bson() {
         let ask = DigestAsk {
+            plain: VersionVector::default(),
             cut: [(
                 kimmy_core::Origin::new(NodeId::generate(), kimmy_core::Epoch::ZERO),
                 Hlc::new(5, 1),
@@ -1802,6 +1952,8 @@ mod tests {
             bson::deserialize_from_slice(&bson::serialize_to_vec(&ask).unwrap()).unwrap();
         assert_eq!(back, ask);
         let reply = DigestReply {
+            above: VersionVector::default(),
+            version_above: VersionVector::default(),
             malformed: 0,
             entries: vec![DigestEntry {
                 collection: CollectionId(9),
@@ -1941,8 +2093,14 @@ mod tests {
         a.insert(&orders, doc! { "_id": 101i64 }).unwrap();
         std::thread::sleep(Duration::from_millis(5));
         a.collect_garbage(crate::RetentionPolicy::new(0, 3_600)).unwrap();
-        let plan =
-            a.digest_plan(&b.witnessed_vector().unwrap(), None, ScanBudget::default()).unwrap();
+        let plan = a
+            .digest_plan(
+                &b.witnessed_vector().unwrap(),
+                None,
+                &std::collections::BTreeSet::new(),
+                ScanBudget::default(),
+            )
+            .unwrap();
         assert!(
             plan.deferred().any(|(id, d)| id == orders.id && d == Defer::Horizon),
             "{:?}",
@@ -1960,7 +2118,14 @@ mod tests {
         }
         // Enough for the scan of the tail, not for sixty pages of point reads.
         let budget = ScanBudget { bytes: 100 * 1024, ..ScanBudget::default() };
-        let plan = a.digest_plan(&b.witnessed_vector().unwrap(), None, budget).unwrap();
+        let plan = a
+            .digest_plan(
+                &b.witnessed_vector().unwrap(),
+                None,
+                &std::collections::BTreeSet::new(),
+                budget,
+            )
+            .unwrap();
         assert!(
             plan.deferred().next().is_none(),
             "the scan itself fits: {:?}",
@@ -1990,7 +2155,14 @@ mod tests {
     fn a_database_tombstone_between_the_plan_and_the_comparison_defers_the_collection() {
         let (a, b, orders, _items, _dirs) = converged();
         let budget = ScanBudget::default();
-        let plan = a.digest_plan(&b.witnessed_vector().unwrap(), None, budget).unwrap();
+        let plan = a
+            .digest_plan(
+                &b.witnessed_vector().unwrap(),
+                None,
+                &std::collections::BTreeSet::new(),
+                budget,
+            )
+            .unwrap();
         let reply = b.digest_answer(&plan.ask, budget).unwrap().unwrap();
         a.record_database_tombstone_for_test(
             kimmy_core::database_drop_id("shop"),
@@ -2013,7 +2185,14 @@ mod tests {
         let (a, b, orders, _items, _dirs) = converged();
         a.insert(&orders, doc! { "_id": 100i64, "v": 1 }).unwrap();
         let budget = ScanBudget::default();
-        let plan = a.digest_plan(&b.witnessed_vector().unwrap(), None, budget).unwrap();
+        let plan = a
+            .digest_plan(
+                &b.witnessed_vector().unwrap(),
+                None,
+                &std::collections::BTreeSet::new(),
+                budget,
+            )
+            .unwrap();
         let reply = b.digest_answer(&plan.ask, budget).unwrap().unwrap();
         a.replace(&orders, &DocId::Int64(100), doc! { "_id": 100i64, "v": 2 }, false).unwrap();
         let verdicts = a.digest_compare(&plan, &reply, budget).unwrap();
@@ -2029,7 +2208,14 @@ mod tests {
         }
         // The request's cap.
         let small_ask = ScanBudget { ask_keys: 4, ..ScanBudget::default() };
-        let plan = a.digest_plan(&b.witnessed_vector().unwrap(), None, small_ask).unwrap();
+        let plan = a
+            .digest_plan(
+                &b.witnessed_vector().unwrap(),
+                None,
+                &std::collections::BTreeSet::new(),
+                small_ask,
+            )
+            .unwrap();
         assert!(
             plan.deferred().any(|(id, d)| id == orders.id && d == Defer::UncoveredCap),
             "{:?}",
@@ -2037,8 +2223,14 @@ mod tests {
         );
         assert!(plan.ask.uncovered.is_empty(), "nothing over the cap is sent");
         // The answer's cap on the keys it subtracts, and on its own.
-        let plan =
-            a.digest_plan(&b.witnessed_vector().unwrap(), None, ScanBudget::default()).unwrap();
+        let plan = a
+            .digest_plan(
+                &b.witnessed_vector().unwrap(),
+                None,
+                &std::collections::BTreeSet::new(),
+                ScanBudget::default(),
+            )
+            .unwrap();
         let small_answer = ScanBudget { answer_keys: 4, ..ScanBudget::default() };
         let reply = b.digest_answer(&plan.ask, small_answer).unwrap().unwrap();
         let entry = reply.entries.iter().find(|e| e.collection == orders.id).unwrap();
@@ -2049,7 +2241,12 @@ mod tests {
             d.insert(&notes, doc! { "_id": 200 + i }).unwrap();
         }
         let plan = c
-            .digest_plan(&d.witnessed_vector().unwrap(), Some(notes.id), ScanBudget::default())
+            .digest_plan(
+                &d.witnessed_vector().unwrap(),
+                Some(notes.id),
+                &std::collections::BTreeSet::new(),
+                ScanBudget::default(),
+            )
             .unwrap();
         let reply = d.digest_answer(&plan.ask, small_answer).unwrap().unwrap();
         let entry = reply.entries.iter().find(|e| e.collection == notes.id).unwrap();
@@ -2061,9 +2258,23 @@ mod tests {
         let (a, b, _orders, _items, _dirs) = converged();
         a.fail_digest_probe_in_for_test(1);
         assert!(
-            a.digest_plan(&b.witnessed_vector().unwrap(), None, ScanBudget::default()).is_err()
+            a.digest_plan(
+                &b.witnessed_vector().unwrap(),
+                None,
+                &std::collections::BTreeSet::new(),
+                ScanBudget::default()
+            )
+            .is_err()
         );
-        assert!(a.digest_plan(&b.witnessed_vector().unwrap(), None, ScanBudget::default()).is_ok());
+        assert!(
+            a.digest_plan(
+                &b.witnessed_vector().unwrap(),
+                None,
+                &std::collections::BTreeSet::new(),
+                ScanBudget::default()
+            )
+            .is_ok()
+        );
     }
 
     /// A `field` collection on `a`, with document 1 written in two steps (`a`, then `b`) so that the

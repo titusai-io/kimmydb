@@ -771,8 +771,13 @@ mod tests {
             ("digest_plan", |e, _| {
                 // A peer that has witnessed nothing: every collection is busy
                 // at the empty cut, so the scan reads the oplog.
-                e.digest_plan(&Default::default(), None, crate::digest_probe::ScanBudget::default())
-                    .map(drop)
+                e.digest_plan(
+                    &Default::default(),
+                    None,
+                    &std::collections::BTreeSet::new(),
+                    crate::digest_probe::ScanBudget::default(),
+                )
+                .map(drop)
             }),
             // covers: digest_probe::Engine::walk_headers
             ("verify_digest_row", |e, c| {

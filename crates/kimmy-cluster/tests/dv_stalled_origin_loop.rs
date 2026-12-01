@@ -1,8 +1,12 @@
 //! Unit DV (DV plan, draft 5a): fault 20, a write that outlives its maker only as a snapshot page's state, comes to every
 //! member through the divergence check, which compares a STALLED origin whole (D1). The rows the RUNNING LOOP drives:
-//! DV-1 (the delete, equal counts), DV-2 (the update; (b) the lost insert, equal counts), DV-8 (repair off). Each sets
-//! the stall time short (`ReplicationConfig::digest_stall`, read by nothing at the red) and runs B's loop against A, the
-//! maker gone, past it. The world is the tester's probe's (80074eac), its helpers as in `dv_count_route_guard.rs`.
+//! DV-1 (the delete, equal counts), DV-2 (the update; (b) the lost insert, equal counts), DV-3, DV-5, DV-7 (a), DV-8
+//! (repair off). Each sets the stall time short (`ReplicationConfig::digest_stall`, read by nothing at the red, live at
+//! the cure) and runs B's loop against A, the maker gone, past it. The world is the tester's probe's (80074eac), its
+//! helpers as in `dv_count_route_guard.rs`. At the cure every stall-dependent row is sized by CONTACTS (the manager's
+//! no-timing condition): the stall's passing is counted from the asks in the recorder ([`AskClock`]), and a wall-clock
+//! bound is only a hang guard that decides no CLAIM. The hand-driven rows (DV-4, DV-6, DV-7 (b), DV-9, DV-10) are said
+//! to be.
 //! Claims are written as what should hold; a failure at a "premise:" line says nothing about the product.
 
 use std::sync::Arc;
@@ -201,28 +205,98 @@ fn lose_the_maker(w: Member) {
     drop(w);
 }
 
-/// The stall time the rows give: short, so that each row's bounded run is well past it (and far inside 10 minutes).
+/// The stall time the rows give: short, so that each row's run is well past it (and far inside 10 minutes).
 const STALL: Duration = Duration::from_secs(1);
+
+/// (the manager's no-timing condition, at the cure) How many contacts a row runs PAST THE STALL, counted by the asks in
+/// the recorder: the stall has elapsed once the recorder holds at least [`kimmy_cluster::transport::STALL_PROBES`] asks
+/// and the newest came at least the stall time after the first. Under the cure the raise comes at the first or second
+/// such contact; a build that never raises is judged after these many, however fast or slow the machine runs.
+const PAST_THE_STALL: usize = 12;
+
+/// The same bound in ROUNDS (B's contacts with A), from the round at which the recorder first showed the stall elapsed:
+/// a build whose raised asks never go out (a send that fails records no ask) is judged after these many contacts.
+const ROUNDS_PAST_THE_STALL: usize = 60;
+
+/// How many hand-driven contacts a row makes past the stall (as [`PAST_THE_STALL`] counts them): a raise comes at the
+/// first, and a finding takes two mismatches after it.
+const PAST_THE_STALL_BY_HAND: usize = 4;
+
+/// A wall-clock bound kept ONLY as a hang guard: a run that reaches it panics as one, and decides no CLAIM.
+const HANG_GUARD: Duration = Duration::from_secs(300);
+
+/// When each recorded ask was seen, from the first: the stall's passing, counted through the recorder.
+#[derive(Debug, Default)]
+struct AskClock {
+    first: Option<std::time::Instant>,
+    /// Per ask, the time since the first ask it was seen at.
+    at: Vec<Duration>,
+}
+
+impl AskClock {
+    /// `asks` more asks taken from the recorder, now.
+    fn saw(&mut self, asks: usize) {
+        let now = std::time::Instant::now();
+        let first = *self.first.get_or_insert(now);
+        self.at.extend(std::iter::repeat_n(now - first, asks));
+    }
+    /// How many asks came after the stall had elapsed (the third ask or later, the stall time after the first).
+    fn past_the_stall(&self, stall: Duration) -> usize {
+        let probes = kimmy_cluster::transport::STALL_PROBES as usize;
+        self.at.iter().enumerate().filter(|(i, at)| *i + 1 > probes && **at >= stall).count()
+    }
+    /// Whether the recorder shows the stall elapsed: at least three asks, the newest the stall time after the first.
+    fn stall_elapsed(&self, stall: Duration) -> bool {
+        self.past_the_stall(stall) > 0
+    }
+}
 
 /// What B's loop reported, summed over its run.
 #[derive(Debug, Default)]
 struct Seen {
+    /// The stall time the loop's config held, read back from it before the loop took it.
+    stall: Duration,
     rounds: usize,
     digest_divergent: usize,
     planned: Vec<(kimmy_core::NodeId, CollectionId, kimmy_cluster::Repair)>,
     /// Each digest ask B sent, in order (the round report's record).
     asks: Vec<kimmy_storage::DigestAsk>,
+    clock: AskClock,
+    /// The round at which the recorder first showed the stall elapsed.
+    stall_round: Option<usize>,
 }
 
-/// Run B's replication loop against A alone (the stall `STALL`, the document repair `repair`) until `done` or `limit`.
+impl Seen {
+    /// The PREMISES every stall-dependent row asserts of its loop: the short setting is the one in the loop's config,
+    /// and the recorder shows the stall elapsed.
+    fn assert_past_the_stall(&self) {
+        assert_eq!(self.stall, STALL, "premise: the short setting is the one in the loop's config");
+        assert!(
+            self.clock.stall_elapsed(STALL),
+            "premise: the recorder shows the stall time elapsed over at least three asks: {:?}",
+            self.clock
+        );
+    }
+}
+
+/// How long a loop runs: [`PAST_THE_STALL`] asks or [`ROUNDS_PAST_THE_STALL`] rounds past the stall, whichever comes
+/// first; a number of asks in all; or (a run with no stall in it) a number of rounds.
+#[derive(Clone, Copy, Debug)]
+enum Run {
+    PastTheStall,
+    Asks(usize),
+    Rounds(usize),
+}
+
+/// Run B's replication loop against A alone (the stall `STALL`, the document repair `repair`) until `done` or `run`.
 async fn run_b(
     b: &Member,
     a: &Member,
     repair: bool,
-    limit: Duration,
-    done: impl Fn() -> bool,
+    run: Run,
+    done: impl Fn(&Seen) -> bool,
 ) -> Seen {
-    run_b_stalled(b, a, repair, STALL, limit, done).await
+    run_b_stalled(b, a, repair, STALL, run, done).await
 }
 
 /// `run_b` with the stall time `stall`.
@@ -231,8 +305,8 @@ async fn run_b_stalled(
     a: &Member,
     repair: bool,
     stall: Duration,
-    limit: Duration,
-    done: impl Fn() -> bool,
+    run: Run,
+    done: impl Fn(&Seen) -> bool,
 ) -> Seen {
     use kimmy_cluster::{ReplicationConfig, RoundReport, SeedSource, replicate};
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RoundReport>();
@@ -240,26 +314,37 @@ async fn run_b_stalled(
         ReplicationConfig::new(vec![SeedSource::Static(vec![a.addr])], SECRET.into(), b.addr);
     config.sync_interval = Duration::from_millis(100);
     config.discovery_interval = Duration::from_millis(100);
+    config.record_rounds_for_tests = true;
     config.divergence_repair = repair;
     config.digest_stall = stall;
     config.on_round = Some(Arc::new(move |report| {
         let _ = tx.send(report);
     }));
+    let mut seen = Seen { stall: config.digest_stall, ..Seen::default() };
     let looping = tokio::spawn(replicate(Arc::clone(&b.engine), config));
-    let deadline = tokio::time::Instant::now() + limit;
-    let mut seen = Seen::default();
-    while tokio::time::Instant::now() < deadline {
-        match tokio::time::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(report)) => {
-                seen.rounds += 1;
-                seen.digest_divergent =
-                    seen.digest_divergent.max(report.digest_divergent_collections);
-                seen.planned.extend(report.repairs_planned);
-                seen.asks.extend(report.digest_asks.into_iter().map(|(_, ask)| ask));
-            }
-            _ => break,
+    let guard = tokio::time::Instant::now() + HANG_GUARD;
+    loop {
+        let Ok(Some(report)) = tokio::time::timeout_at(guard, rx.recv()).await else {
+            looping.abort();
+            panic!("hang guard (decides no CLAIM): the run outlasted {HANG_GUARD:?}: {seen:?}");
+        };
+        seen.rounds += 1;
+        seen.digest_divergent = seen.digest_divergent.max(report.digest_divergent_collections);
+        seen.planned.extend(report.repairs_planned);
+        seen.clock.saw(report.digest_asks.len());
+        seen.asks.extend(report.digest_asks.into_iter().map(|(_, ask)| ask));
+        if seen.stall_round.is_none() && seen.clock.stall_elapsed(stall) {
+            seen.stall_round = Some(seen.rounds);
         }
-        if done() {
+        let ran = match run {
+            Run::PastTheStall => {
+                seen.clock.past_the_stall(stall) >= PAST_THE_STALL
+                    || seen.stall_round.is_some_and(|at| seen.rounds - at >= ROUNDS_PAST_THE_STALL)
+            }
+            Run::Asks(n) => seen.asks.len() >= n,
+            Run::Rounds(n) => seen.rounds >= n,
+        };
+        if done(&seen) || ran {
             break;
         }
     }
@@ -347,7 +432,8 @@ async fn dv1_a_delete_only_a_page_carried_comes_to_the_member_that_lacks_it() {
         "premise: before the stall time B's probe of A answers deferred BareTombstone: {before:?}"
     );
 
-    run_b(&b, &a, true, Duration::from_secs(40), || value(&b.engine, GONE).is_none()).await;
+    let seen = run_b(&b, &a, true, Run::PastTheStall, |_| value(&b.engine, GONE).is_none()).await;
+    seen.assert_past_the_stall();
 
     assert_eq!(value(&b.engine, GONE), None, "CLAIM: B holds no such document");
     assert!(
@@ -368,10 +454,11 @@ async fn dv2_an_update_only_a_page_carried_comes_to_the_member_that_lacks_it() {
         "premise: before the stall time B's probe of A answers compared equal=true: {before:?}"
     );
 
-    run_b(&b, &a, true, Duration::from_secs(40), || {
+    let seen = run_b(&b, &a, true, Run::PastTheStall, |_| {
         value(&b.engine, CHANGED).as_deref() == Some("new")
     })
     .await;
+    seen.assert_past_the_stall();
 
     assert_eq!(value(&b.engine, CHANGED).as_deref(), Some("new"), "CLAIM: B holds A's document");
 }
@@ -415,7 +502,8 @@ async fn dv2b_a_lost_insert_only_a_page_carried_comes_to_the_member_that_lacks_i
         insert.hlc
     );
 
-    run_b(&b, &a, true, Duration::from_secs(40), || value(&b.engine, NEW).is_some()).await;
+    let seen = run_b(&b, &a, true, Run::PastTheStall, |_| value(&b.engine, NEW).is_some()).await;
+    seen.assert_past_the_stall();
 
     assert_eq!(value(&b.engine, NEW).as_deref(), Some("new"), "CLAIM: B holds the document");
 }
@@ -432,7 +520,8 @@ async fn dv8_with_repair_off_the_finding_is_confirmed_and_nothing_is_changed() {
         "premise: B holds the older document"
     );
 
-    let seen = run_b(&b, &a, false, Duration::from_secs(20), || false).await;
+    let seen = run_b(&b, &a, false, Run::PastTheStall, |seen| seen.digest_divergent >= 1).await;
+    seen.assert_past_the_stall();
 
     assert!(seen.digest_divergent >= 1, "CLAIM: the finding is confirmed and counted: {seen:?}");
     assert_eq!(
@@ -472,6 +561,38 @@ async fn probe_with(
     })
 }
 
+/// One hand-driven contact (`probe_with`), its asks taken from the recorder onto `clock`.
+async fn probe_counted(
+    b: &Member,
+    a: &Member,
+    id: CollectionId,
+    stalls: &mut kimmy_cluster::PeerStalls,
+    clock: &mut AskClock,
+) -> Option<kimmy_storage::DigestOutcome> {
+    let said = probe_with(b, a, id, stalls).await;
+    let (asks, _) = stalls.take_recorded();
+    clock.saw(asks.len());
+    said
+}
+
+/// Hand-driven contacts until the recorder shows the stall elapsed and `past` asks after it (the manager's no-timing
+/// condition). The short sleep between them paces the contacts and decides nothing; [`HANG_GUARD`] bounds the whole.
+async fn probe_past_the_stall(
+    b: &Member,
+    a: &Member,
+    id: CollectionId,
+    stalls: &mut kimmy_cluster::PeerStalls,
+    clock: &mut AskClock,
+    past: usize,
+) {
+    let guard = std::time::Instant::now() + HANG_GUARD;
+    while clock.past_the_stall(STALL) < past {
+        assert!(std::time::Instant::now() < guard, "hang guard (decides no CLAIM): {clock:?}");
+        probe_counted(b, a, id, stalls, clock).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// DV-3, the lacker learns of it: DV-2's world with ONLY B probing (premise: B holds no record above the cut at the
 /// maker's origin). B's loop, the document repair on. CLAIMS (read from the asks): a probe after the stall time is
 /// RAISED at the maker's origin; THE SECOND PROBE AFTER IT IS STILL RAISED; then B holds A's document.
@@ -486,10 +607,17 @@ async fn dv3_the_member_that_lacks_the_write_raises_the_cut_from_the_answer() {
         "premise: B holds no record above the cut at o"
     );
 
-    let seen = run_b(&b, &a, true, Duration::from_secs(40), || {
+    // Until B holds A's document with two asks recorded after the first raised one, or PAST_THE_STALL asks past it.
+    let seen = run_b(&b, &a, true, Run::PastTheStall, |seen| {
         value(&b.engine, CHANGED).as_deref() == Some("new")
+            && seen
+                .asks
+                .iter()
+                .position(|ask| raised(ask, o, plain))
+                .is_some_and(|first| seen.asks.len() > first + 2)
     })
     .await;
+    seen.assert_past_the_stall();
 
     let first = seen.asks.iter().position(|ask| raised(ask, o, plain)).unwrap_or_else(|| {
         panic!("CLAIM: a probe after the stall time is raised at o: {} asks", seen.asks.len())
@@ -514,9 +642,7 @@ async fn dv5_nothing_is_raised_before_the_stall_time() {
     let o = write.origin();
     let plain = plain_at(&a.engine, &b.engine, o);
 
-    let seen =
-        run_b_stalled(&b, &a, true, Duration::from_secs(600), Duration::from_secs(6), || false)
-            .await;
+    let seen = run_b_stalled(&b, &a, true, Duration::from_secs(600), Run::Asks(8), |_| false).await;
 
     assert!(seen.asks.len() >= 3, "premise: three or more probes: {}", seen.asks.len());
     assert!(seen.asks.iter().all(|ask| !raised(ask, o, plain)), "CLAIM: no probe is raised at o");
@@ -535,7 +661,8 @@ async fn dv6_a_stalled_origin_is_compared_again_after_the_repair() {
     let World { w, a, b, id, write } = world(Form::Delete).await;
     lose_the_maker(w);
     a_takes_bs_window(&a, &b, write.origin()).await;
-    run_b(&b, &a, false, Duration::from_secs(40), || {
+    // The COUNT half's repair: no stall in it, so its run is sized by rounds.
+    run_b(&b, &a, false, Run::Rounds(400), |_| {
         value(&b.engine, GONE).is_none() && b.engine.has_oplog_entry(&write).unwrap()
     })
     .await;
@@ -543,14 +670,10 @@ async fn dv6_a_stalled_origin_is_compared_again_after_the_repair() {
         value(&b.engine, GONE).is_none() && b.engine.has_oplog_entry(&write).unwrap(),
         "premise: the count half mended B (no document, the delete's entry)"
     );
-    let mut stalls = kimmy_cluster::PeerStalls::new();
-    stalls.set_digest_stall(STALL);
-    let started = std::time::Instant::now();
-    while started.elapsed() < STALL * 3 {
-        probe_with(&b, &a, id, &mut stalls).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    let after = probe_with(&b, &a, id, &mut stalls).await;
+    let mut stalls = recording_stalls();
+    let mut clock = AskClock::default();
+    probe_past_the_stall(&b, &a, id, &mut stalls, &mut clock, PAST_THE_STALL_BY_HAND).await;
+    let after = probe_counted(&b, &a, id, &mut stalls, &mut clock).await;
     assert!(
         matches!(after, Some(kimmy_storage::DigestOutcome::Compared { equal: true, .. })),
         "CLAIM: compared equal=true, not deferred: {after:?}"
@@ -570,9 +693,15 @@ async fn dv6_a_stalled_origin_is_compared_again_after_the_repair() {
         &DocId::Int64(LOST),
         &kimmy_core::DocRecord::tombstone(Stamp::new(Hlc::new(1, 0), wrote.node, wrote.epoch)),
     );
+    // The record alone moves nothing the probe reads: the kept digest row still holds the document's term. Take it out,
+    // so that the row agrees with A's records, as a member that lost the document would hold it.
+    let key = kimmy_core::keyenc::encode(&DocId::Int64(LOST).to_bson()).unwrap();
+    a.engine
+        .corrupt_digest_row_for_test(id, kimmy_storage::live_digest::term(&key, &wrote))
+        .unwrap();
     assert!(value(&a.engine, LOST).is_none(), "premise: A lost it by hand");
-    let first = probe_with(&b, &a, id, &mut stalls).await;
-    let second = probe_with(&b, &a, id, &mut stalls).await;
+    let first = probe_counted(&b, &a, id, &mut stalls, &mut clock).await;
+    let second = probe_counted(&b, &a, id, &mut stalls, &mut clock).await;
     assert!(
         matches!(first, Some(kimmy_storage::DigestOutcome::Compared { equal: false, .. }))
             && matches!(second, Some(kimmy_storage::DigestOutcome::Compared { equal: false, .. })),
@@ -599,9 +728,8 @@ async fn dv7a_a_quiet_origin_is_not_raised() {
         "premise: no side holds a record above the cut at o"
     );
 
-    let seen = run_b(&b, &a, true, STALL * 5, || false).await;
-
-    assert!(!seen.asks.is_empty(), "premise: B probed");
+    let seen = run_b(&b, &a, true, Run::PastTheStall, |_| false).await;
+    seen.assert_past_the_stall();
     assert!(
         seen.asks.iter().all(|ask| !raised(ask, o, plain)),
         "CLAIM: every ask's cut is the plain one at o"
@@ -635,6 +763,7 @@ fn own_entries_above(of: &Engine, above: Hlc) -> Vec<kimmy_core::OplogEntry> {
 #[derive(Debug, Default)]
 struct Probes {
     seen: Vec<(Hlc, Vec<Hlc>, Option<kimmy_storage::DigestOutcome>)>,
+    clock: AskClock,
 }
 
 impl Probes {
@@ -649,6 +778,7 @@ impl Probes {
         let plain = plain_at(&a.engine, &b.engine, o);
         let said = probe_with(b, a, id, stalls).await;
         let (asks, _) = stalls.take_recorded();
+        self.clock.saw(asks.len());
         self.seen.push((plain, asks.iter().map(|(_, ask)| ask.cut.get(o)).collect(), said));
     }
     /// Every ask made at the plain cut at o (never raised above it).
@@ -703,10 +833,9 @@ async fn dv4_a_cut_that_moves_is_not_stalled() {
     }
     let mut stalls = recording_stalls();
     let mut probes = Probes::default();
-    let started = std::time::Instant::now();
     let mut last = start;
     for entry in &ahead {
-        if started.elapsed() > STALL * 3 {
+        if probes.clock.past_the_stall(STALL) >= PAST_THE_STALL_BY_HAND {
             break;
         }
         window_of_one(&a.engine, entry);
@@ -721,10 +850,14 @@ async fn dv4_a_cut_that_moves_is_not_stalled() {
         );
         assert!(top > plain, "premise: A holds records above it");
         probes.probe(&b, &a, id, o, &mut stalls).await;
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    assert!(started.elapsed() > STALL, "premise: the run is longer than the stall time");
+    assert!(
+        probes.clock.past_the_stall(STALL) >= PAST_THE_STALL_BY_HAND,
+        "premise: the maker's writes outlast the stall by {PAST_THE_STALL_BY_HAND} contacts (the recorder): {:?}",
+        probes.clock
+    );
     assert!(probes.all_plain(), "CLAIM: every probe is made at the plain cut: {probes:?}");
     assert!(probes.no_finding(), "CLAIM: no finding: {probes:?}");
 }
@@ -746,12 +879,8 @@ async fn dv7b_a_quiet_origin_that_wakes_is_not_stalled_at_once() {
     let o = w.engine.origin();
     let quiet = plain_at(&a.engine, &b.engine, o);
     let mut stalls = recording_stalls();
-    let started = std::time::Instant::now();
-    while started.elapsed() < STALL * 2 {
-        probe_with(&b, &a, id, &mut stalls).await;
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    stalls.take_recorded();
+    let mut clock = AskClock::default();
+    probe_past_the_stall(&b, &a, id, &mut stalls, &mut clock, PAST_THE_STALL_BY_HAND).await;
     later();
     w.engine.insert(&on_w, doc! { "_id": 50, "v": "woke" }).unwrap();
     let mut progress = SnapshotProgress::of_collection(id);
@@ -786,4 +915,160 @@ async fn dv7b_a_quiet_origin_that_wakes_is_not_stalled_at_once() {
     );
     assert!(probes.all_plain(), "CLAIM: the asks' cut plain: {probes:?}");
     assert!(probes.no_finding(), "CLAIM: no finding: {probes:?}");
+}
+
+/// DV-4 (i'), a catch-up whose figure stands still: THE MIRROR (the manager's ruling at the cure; leg (i) as first worded
+/// cannot be made of real contacts, since a contact pulls and a moving member's probe is held back by ADR-168's gate).
+/// The maker writes an UPDATE that only B takes, as an ENTRY by a window of one; A, whose loop is not running, does not;
+/// the maker is lost; the counts are equal. B's hand-driven probes of A, past the stall by contacts. PREMISES at each
+/// probe, first (from the members): the plain figure at o unmoved; B's version figure at o above it; B holds a record
+/// above it. CLAIMS: every ask is made at the plain cut at o, and no finding. (A guard: cure-only.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dv4i_a_catch_up_whose_figure_stands_still_is_not_stalled() {
+    let (w, a, b) = (member().await, member().await, member().await);
+    w.engine.create_collection_with_policy("shop", "orders", MergePolicy::Document, None).unwrap();
+    let on_w = orders(&w.engine);
+    let id = on_w.id;
+    w.engine.insert(&on_w, doc! { "_id": STILL, "v": "still" }).unwrap();
+    w.engine.insert(&on_w, doc! { "_id": CHANGED, "v": "old" }).unwrap();
+    pull(&a, &w).await;
+    pull(&b, &w).await;
+    let o = w.engine.origin();
+    let start = plain_at(&a.engine, &b.engine, o);
+    later();
+    w.engine
+        .replace(&on_w, &DocId::Int64(CHANGED), doc! { "_id": CHANGED, "v": "new" }, false)
+        .unwrap();
+    let update = own_entries_above(&w.engine, start).pop().expect("premise: the maker logs it");
+    lose_the_maker(w);
+    window_of_one(&b.engine, &update);
+    assert_eq!(count_of(&a.engine), count_of(&b.engine), "premise: the counts are equal");
+
+    let mut stalls = recording_stalls();
+    let mut probes = Probes::default();
+    let guard = std::time::Instant::now() + HANG_GUARD;
+    while probes.clock.past_the_stall(STALL) < PAST_THE_STALL_BY_HAND {
+        assert!(std::time::Instant::now() < guard, "hang guard (decides no CLAIM): {probes:?}");
+        let plain = plain_at(&a.engine, &b.engine, o);
+        assert_eq!(plain, start, "premise: the plain figure at o unmoved");
+        assert!(
+            b.engine.version_vector().unwrap().get(o) > plain,
+            "premise: B's version figure at o above it"
+        );
+        assert!(
+            update.stamp.hlc > plain && value(&b.engine, CHANGED).as_deref() == Some("new"),
+            "premise: B holds a record above it"
+        );
+        probes.probe(&b, &a, id, o, &mut stalls).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    assert!(probes.all_plain(), "CLAIM: every ask is made at the plain cut at o: {probes:?}");
+    assert!(probes.no_finding(), "CLAIM: no finding: {probes:?}");
+}
+
+/// DV-9, a write during a raised comparison (cure-only: its world IS the raise). DV-6's world, equal once the count half
+/// has mended B; before it is lost, the maker writes one more document of the collection, which neither member takes, and
+/// its page of the collection is kept. The storage split by hand, the raise passed INTO `digest_plan` at the maker's
+/// origin: B's plan; the page lands on B; A's answer; B's comparison. PREMISES: the record the page hands B is at the
+/// raised origin; B's kept row's digest changed. CLAIM: the collection is DEFERRED `Moved`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dv9_a_write_during_a_raised_comparison_defers_the_collection() {
+    const LATE: i64 = 40;
+    let World { w, a, b, id, write } = world(Form::Delete).await;
+    let o = write.origin();
+    later();
+    w.engine.insert(&orders(&w.engine), doc! { "_id": LATE, "v": "M's" }).unwrap();
+    let late = stamp_of(&w.engine, OpKind::Insert, LATE);
+    let page = w.engine.snapshot_page(None, Some(id)).unwrap();
+    let maker = w.engine.node_id();
+    lose_the_maker(w);
+    a_takes_bs_window(&a, &b, o).await;
+    run_b(&b, &a, false, Run::Rounds(400), |_| {
+        value(&b.engine, GONE).is_none() && b.engine.has_oplog_entry(&write).unwrap()
+    })
+    .await;
+    assert!(
+        value(&b.engine, GONE).is_none() && b.engine.has_oplog_entry(&write).unwrap(),
+        "premise: the count half mended B (no document, the delete's entry)"
+    );
+
+    let budget = kimmy_storage::ScanBudget::default();
+    let raise = std::collections::BTreeSet::from([o]);
+    let plan =
+        b.engine.digest_plan(&a.engine.witnessed_vector().unwrap(), None, &raise, budget).unwrap();
+    let before = b.engine.digest_row(id).unwrap().unwrap_or_default().digest;
+    b.engine
+        .apply_snapshot_page(maker, &mut SnapshotProgress::of_collection(id), &page)
+        .expect("premise: the page lands on B");
+    assert!(
+        late.origin() == o && value(&b.engine, LATE).is_some(),
+        "premise: the record the page hands B is at the raised origin"
+    );
+    assert_ne!(
+        b.engine.digest_row(id).unwrap().unwrap_or_default().digest,
+        before,
+        "premise: B's kept row's digest changed"
+    );
+    let reply = a.engine.digest_answer(&plan.ask, budget).unwrap().expect("premise: A answers");
+    let verdicts = b.engine.digest_compare(&plan, &reply, budget).unwrap();
+
+    let said = verdicts.iter().find(|v| v.collection == id).map(|v| v.outcome);
+    assert_eq!(
+        said,
+        Some(kimmy_storage::DigestOutcome::Deferred(kimmy_storage::Defer::Moved)),
+        "CLAIM: the collection is deferred Moved"
+    );
+}
+
+/// DV-10, a raise ends (cure-only: its world IS the raise). DV-2's world; before it is lost, the maker writes once more,
+/// an entry at o neither member takes, kept. B's hand-driven probes of A, past the stall by contacts, until one is raised
+/// at o (premise, read from the ask: DV-3's CLAIM). Then A takes the kept entry by a window of one (the maker heard
+/// again, hand-driven; premise: A's version figure at o is above the plain figure). CLAIM: the SECOND probe after the
+/// window, the one after the first whose answer says so, is made at the plain cut at o.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dv10_a_raise_ends_when_a_version_figure_rises_above_the_cut() {
+    let World { w, a, b, id, write } = world(Form::Update).await;
+    let o = write.origin();
+    later();
+    w.engine
+        .replace(
+            &orders(&w.engine),
+            &DocId::Int64(CHANGED),
+            doc! { "_id": CHANGED, "v": "newer" },
+            false,
+        )
+        .unwrap();
+    let heard = own_entries_above(&w.engine, write.hlc).pop().expect("premise: the maker logs it");
+    lose_the_maker(w);
+
+    let mut stalls = recording_stalls();
+    let mut probes = Probes::default();
+    let guard = std::time::Instant::now() + HANG_GUARD;
+    loop {
+        assert!(std::time::Instant::now() < guard, "hang guard (decides no CLAIM): {probes:?}");
+        probes.probe(&b, &a, id, o, &mut stalls).await;
+        if probes.seen.last().is_some_and(|(plain, cuts, _)| cuts.iter().any(|cut| cut > plain)) {
+            break;
+        }
+        assert!(
+            probes.clock.past_the_stall(STALL) < PAST_THE_STALL,
+            "premise: a probe past the stall is raised at o: {probes:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    window_of_one(&a.engine, &heard);
+    assert!(
+        a.engine.version_vector().unwrap().get(o) > plain_at(&a.engine, &b.engine, o),
+        "premise: A's version figure at o is above the plain figure"
+    );
+    let mut after = Probes::default();
+    after.probe(&b, &a, id, o, &mut stalls).await;
+    after.probe(&b, &a, id, o, &mut stalls).await;
+
+    let (plain, cuts, _) = &after.seen[1];
+    assert!(
+        !cuts.is_empty() && cuts.iter().all(|cut| cut <= plain),
+        "CLAIM: the second probe after the window is made at the plain cut at o: {after:?}"
+    );
 }

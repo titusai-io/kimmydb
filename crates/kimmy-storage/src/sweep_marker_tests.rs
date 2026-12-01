@@ -428,7 +428,14 @@ fn a_finished_sweep_leaves_a_floor_and_nothing_else() {
 
 fn digest_of(x: &Engine, y: &Engine) -> Option<DigestOutcome> {
     let budget = ScanBudget::default();
-    let plan = x.digest_plan(&y.witnessed_vector().unwrap(), None, budget).unwrap();
+    let plan = x
+        .digest_plan(
+            &y.witnessed_vector().unwrap(),
+            None,
+            &std::collections::BTreeSet::new(),
+            budget,
+        )
+        .unwrap();
     let reply = y.digest_answer(&plan.ask, budget).unwrap().expect("premise: answered");
     let verdicts = x.digest_compare(&plan, &reply, budget).unwrap();
     verdicts.iter().find(|v| v.collection == orders_id()).map(|v| v.outcome)

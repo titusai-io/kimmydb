@@ -3152,6 +3152,7 @@ async fn spawn_cluster(
         kimmy_cluster::ReplicationConfig {
             // Internal (unit DV): not a setting of kimmyd's config file.
             digest_stall: kimmy_cluster::DEFAULT_DIGEST_STALL,
+            record_rounds_for_tests: false,
             seeds: config.cluster.seeds.clone(),
             secret,
             local,

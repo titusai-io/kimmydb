@@ -27765,6 +27765,86 @@ takes the drop's own entry, or a snapshot that is not a repair's. Until then the
 operator's steps for a digest finding apply ([operations.md](operations.md#the-cut-digest)). All of this is read from
 the code, not run.
 
+**Addendum, 0.62.0 (unit DV): an origin that stands still with a record above it is compared whole.**
+A write can reach a member only as a snapshot page's state: the page carries the record and the member's vectors do
+not rise over it. If its maker is lost before any member takes the write as an entry, nothing can ever carry it in a
+window, so its stamp stays above every cut for good, and this digest, which sets aside what lies above the cut, never
+saw the difference: a delete deferred the collection (`bare_tombstone`), and an update was compared without the record
+and found equal. 0.61.0 has it. Where the two members' counts differ, the count half already mends the delete in
+0.62.0 (its replay is refused below the bare tombstone's span, [ADR-284](#adr-284--a-bare-tombstone-is-a-held-span-and-a-repair-that-gives-back-a-write-the-member-claimed-ends-its-streams);
+the collection's snapshot follows, and its carried delete is taken whatever the sender's coverage, ADR-163's
+addendum). With equal counts, and for an update, nothing did.
+
+**D1-a, a stalled origin.** For a pair of members, an origin is STALLED where, on every answered probe of the pair
+over at least the stall time and at least three probes, (1) the plain figure for it, `min` of the two witnessed
+vectors, has not moved; (2) one side or the other holds a record, a bare tombstone among them, above it; and (3)
+neither side's version vector is above it. Any one failing starts the count again. The stall time is 10 minutes, an
+internal limit (`ReplicationConfig::digest_stall`) that no operator setting exposes; it must be longer than a window
+takes to bring a write, and a longer one only delays the repair of a loss that is already for good. The figure, its
+time and the count live per (peer, origin) in the loop's per-peer state, in memory: a restart starts again. The stall
+is judged on the cut, not on a record's age: a member that is catching up holds records above its cut for as long as
+that takes, and its cut moves. **Why (3):** an entry above the cut is one its holder can still put in a window, so the
+other member is behind and will be brought up; without it a catch-up whose cut stands still would look stalled.
+
+**D1-b, compared whole.** From then the requester's cut carries, at that origin, `RAISED_CUT`: `wall_ms` at
+`i64::MAX`, later than any clock, the greatest stamp a BSON frame can carry (`Hlc::MAX` cannot cross the wire, and an
+ask raised to it would never be sent). Nothing at the origin is then above the cut for this comparison, on either
+side, and both still leave out the same keys. **The ask also carries the plain cut, and both sides judge (2) and (3)
+against it,** never against the raised one: judged against the raised cut nothing is above it, the raise would end
+after one probe, and two mismatches in a row would never come. The raise holds while D1-a holds. **A write that lands
+between the plan and the comparison** must still defer the collection (`moved`), and the test of what moved (the
+quiet flag, the uncovered set) cannot see one at an origin no longer above the cut, so for a comparison with a raised
+origin the requester also defers where its own kept row for the collection (its digest or `maxw`) changed between
+the plan and the comparison. The answering side reads its digest in one transaction, as before; a write there between
+the plan and the answer can give one false mismatch, and a finding takes two in a row.
+
+**The answer says it.** The member that lacks the write holds nothing above the cut and cannot see the stall by
+itself. The answer to a digest ask carries two sets of origins, judged against the plain cut the ask gives: those at
+which the answering member holds a record or a bare tombstone above it (from its kept rows' `maxw` and `bare_max`: no
+walk), and those at which its version vector is above it, the second naming also origins at which it holds nothing
+above. The requester joins the first with its own for (2), and either side's second fails (3). Without the first only
+the holder would ever raise the cut, and its pull changes nothing. A wire change, within 0.62.0's protocol 4.
+
+**D1-c, what follows is as before.** A difference is a mismatch, two in a row confirm a finding, and the finding
+plans the document repair (`Converge`), which applies a newer document and, under ADR-163's addendum, a carried delete
+over a live one. A pull writes nothing where the peer's state is older, so the member that lacks the write is the one
+it changes. The collection is compared again afterwards while the origin stays stalled: equal once converged. **No
+vector moves.** Nothing here claims coverage; only what one comparison leaves out changes.
+
+**What it does not do.**
+- **It is not cover.** No vector rises over the write: a resume's wait still names the lost member, and a held span
+  still refuses a resume from another member's token, for good.
+- **A document the lacking member never had is written only if young** (both members' tombstone horizons present and
+  the stamp above the later). A horizon starts at the open's own time on a new or restored store and after a build
+  change, so after a restore or an upgrade the repair leaves it `left` however young it is, the finding stays, and the
+  repair's loop guard stops planning it.
+- **With `cluster.divergence_repair` off** the finding, its `WARN` and its gauge are all there is.
+- **Where the other member of the pair lags too** for the stall time (it has not taken the writes a snapshot gave the
+  first), (1) to (3) can all hold and the origin is raised: by reading, agreement early and one finding.
+- **The drop guards read the same raised cut.** At a raised origin a drop stamped above the plain figure no longer
+  defers by the first clause of `drop_defers`; the second (the standing life not newer than the drop) stands. What a
+  comparison and the repair after it do across two lives there is not walked.
+- **Definitions are not covered:** the definition digest compares at the plain cut.
+- **More pulls where a cut stands still for another reason** (a member stopped at an entry it cannot take, a clock
+  bound that holds a window) where (3) does not stop it: the comparison then shows real differences, and a pull can
+  bring documents the window has not. By reading that is agreement early, not harm; what a pull does under each such
+  stop is not walked.
+
+**How the halves of (3) are held.** Through real contacts the requester's half is reached whenever the requester
+holds an entry the answerer lacks and the answerer stands still; a row drives that through hand contacts. The
+answerer's half is reached by one race (traced by reading): with the origin stalled, an entry of it reaches the
+answering member during the requester's contact, after that member's `Vectors` and before the ask, and an entry
+deferred above its advertised vector keeps the window exhausted, so the ask goes. Only the answerer's half keeps that
+ask plain; without it the cost is one raised ask and one unequal comparison, with no finding and no repair. No contact
+can time the race, so a test of the transport's own feeds the stall decision that state. A member part-way through a
+snapshot asks no digest until the contact that completes the snapshot, where its cut moves, so that case of (3) has
+no row.
+
+**Tests.** The rows run a member's own replication loop, or its contacts by hand, with the stall time short, and are
+sized by contacts: the stall's passing is counted from the asks the loop sends, read from a record of them that is
+filled only where a test sets `ReplicationConfig::record_rounds_for_tests` (kimmyd never does), and a wall-clock bound
+is only a hang guard.
+
 ---
 
 ## ADR-231 — A drop that reaches a newer life sets its floor at the drop and removes what that life took in of the one before

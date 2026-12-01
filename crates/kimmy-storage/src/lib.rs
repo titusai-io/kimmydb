@@ -356,9 +356,9 @@ pub use definition_probe::{
 };
 pub use definition_repair::{DEFINITION_RESULTS, DefinitionRestore};
 pub use digest_probe::{
-    ANSWER_KEY_BYTES, ASK_KEY_BYTES, Defer, DigestAnswered, DigestAsk, DigestEntry, DigestOutcome,
-    DigestPlan, DigestReply, DigestRound, DigestVerdict, SCAN_BYTES, SCAN_WALL, ScanBudget,
-    SelfCheck, Uncovered,
+    ANSWER_KEY_BYTES, ASK_KEY_BYTES, Defer, DigestAnswered, DigestAsk, DigestEntry, DigestMarks,
+    DigestOutcome, DigestPlan, DigestReply, DigestRound, DigestVerdict, RAISED_CUT, SCAN_BYTES,
+    SCAN_WALL, ScanBudget, SelfCheck, Uncovered,
 };
 pub use divergence::{
     DivergenceTracker, Findings as DivergenceFindings, LocalState as DivergenceLocalState,

@@ -1903,6 +1903,7 @@ mod tests {
             buffer
         };
         let ask = kimmy_storage::DigestAsk {
+            plain: kimmy_core::VersionVector::default(),
             cut: [(
                 kimmy_core::Origin::new(NodeId::generate(), kimmy_core::Epoch::ZERO),
                 Hlc::new(5, 1),
@@ -1982,6 +1983,8 @@ mod tests {
 
         // An answer with digests round-trips.
         let reply = kimmy_storage::DigestReply {
+            above: kimmy_core::VersionVector::default(),
+            version_above: kimmy_core::VersionVector::default(),
             malformed: 0,
             entries: vec![kimmy_storage::DigestEntry {
                 collection: CollectionId(u64::MAX),
@@ -2018,6 +2021,7 @@ mod tests {
     #[test]
     fn a_digest_request_with_a_malformed_cut_reads_as_none_and_is_flagged() {
         let ask = kimmy_storage::DigestAsk {
+            plain: kimmy_core::VersionVector::default(),
             cut: [(
                 kimmy_core::Origin::new(NodeId::generate(), kimmy_core::Epoch::ZERO),
                 Hlc::new(5, 1),

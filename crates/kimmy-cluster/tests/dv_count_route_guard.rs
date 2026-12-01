@@ -234,6 +234,7 @@ async fn an_unequal_count_delete_is_mended_by_the_count_half_through_its_replay_
         ReplicationConfig::new(vec![SeedSource::Static(vec![a.addr])], SECRET.into(), b.addr);
     config.sync_interval = Duration::from_millis(100);
     config.discovery_interval = Duration::from_millis(100);
+    config.record_rounds_for_tests = true;
     config.divergence_repair = false;
     config.on_round = Some(Arc::new(move |report| {
         let _ = tx.send(report);

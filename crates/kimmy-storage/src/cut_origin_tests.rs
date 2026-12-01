@@ -104,7 +104,14 @@ fn digest_of(
     id: CollectionId,
     budget: ScanBudget,
 ) -> Option<DigestOutcome> {
-    let plan = x.digest_plan(&y.witnessed_vector().unwrap(), None, budget).unwrap();
+    let plan = x
+        .digest_plan(
+            &y.witnessed_vector().unwrap(),
+            None,
+            &std::collections::BTreeSet::new(),
+            budget,
+        )
+        .unwrap();
     let reply = y.digest_answer(&plan.ask, budget).unwrap().expect("premise: answered");
     let verdicts = x.digest_compare(&plan, &reply, budget).unwrap();
     verdicts.iter().find(|v| v.collection == id).map(|v| v.outcome)
@@ -393,7 +400,14 @@ fn a_bare_tombstone_under_a_real_origin_still_defers_until_the_cut_covers_it() {
     assert!(cut.get(other) < at, "premise: the cut does not cover the tombstone");
     let busy = |x: &Engine, y: &Engine| {
         let budget = ScanBudget::default();
-        let plan = x.digest_plan(&y.witnessed_vector().unwrap(), Some(orders.id), budget).unwrap();
+        let plan = x
+            .digest_plan(
+                &y.witnessed_vector().unwrap(),
+                Some(orders.id),
+                &std::collections::BTreeSet::new(),
+                budget,
+            )
+            .unwrap();
         let reply = y.digest_answer(&plan.ask, budget).unwrap().expect("premise: answered");
         let verdicts = x.digest_compare(&plan, &reply, budget).unwrap();
         verdicts.iter().find(|v| v.collection == orders.id).map(|v| v.outcome)

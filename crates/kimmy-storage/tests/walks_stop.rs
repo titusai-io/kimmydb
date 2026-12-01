@@ -336,6 +336,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
     ),
     ("engine::Engine::read_versions_in", "a version vector: one row per origin"),
     (
+        "digest_probe::Engine::digest_marks_in",
+        "the kept digest rows, one row per collection this member holds, bounded by its catalogue (as the probe's own read of the collections table in the same transaction), and the version vector, one row per origin: a digest answer's two sets of origins, and the requester's own (unit DV, ADR-230's 0.62.0 addendum)",
+    ),
+    (
         "engine::WriteTxn::read_witnessed",
         "the witnessed version vector, once per transaction: one row per origin",
     ),

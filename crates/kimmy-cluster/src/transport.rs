@@ -3774,6 +3774,7 @@ where
             busy,
             capable: stalls.digest_capable.contains(&their_node),
             detail: stalls.definition_detail(&their_node),
+            raise: stalls.raised(their_node),
         });
         if clock.quiet_too_long() {
             // After a replay whose apply was long: no request on a connection the
@@ -4442,6 +4443,7 @@ where
             busy,
             capable: stalls.digest_capable.contains(&their_node),
             detail: stalls.definition_detail(&their_node),
+            raise: stalls.raised(their_node),
         });
         let (findings, digest, definitions, asked) =
             ask_divergence(engine, stream, gate.probe, context).await?;
@@ -4748,6 +4750,18 @@ const OWN_FAULT_WARN_EVERY: Duration = Duration::from_secs(600);
 /// would not ask for, keyed by the collection the repair is on behalf of.
 /// Kept here for the same reason as the stall memo — it is read and written
 /// inside the round, against the peer the round is with.
+/// (unit DV, [MINE DV-2]) An origin is stalled only after at least this many answered probes, as well as the stall time.
+pub const STALL_PROBES: u32 = 3;
+
+/// (unit DV, D1-a) One (peer, origin)'s stall: the plain figure it has stood at, since when, over how many answered
+/// probes in a row D1-a (1) to (3) held.
+#[derive(Debug, Clone, Copy)]
+struct StallTrack {
+    plain: Hlc,
+    since: std::time::Instant,
+    probes: u32,
+}
+
 #[derive(Debug, Default)]
 pub struct PeerStalls {
     /// Whether this loop records, for its round report, each digest ask it sends and each repair it plans (unit DV):
@@ -4759,8 +4773,12 @@ pub struct PeerStalls {
     /// The repairs this loop planned since the last report: peer, collection, kind (`recording` only).
     pub(crate) recorded_plans: Vec<(NodeId, CollectionId, Repair)>,
     /// (unit DV) The stall time ([`crate::ReplicationConfig::digest_stall`]), carried here from the loop's config or set
-    /// by a row that drives its contacts by hand; `None` is the default. **Read by nothing in this build.**
+    /// by a row that drives its contacts by hand; `None` is the default.
     digest_stall: Option<std::time::Duration>,
+    /// (unit DV, D1-a, [MINE DV-1] and [MINE DV-6]) Per (peer, origin): the plain figure the origin has held, the first
+    /// answered probe at which D1-a (1) to (3) all held, and how many answered probes in a row they have held at. In
+    /// memory only: a restart starts the count again.
+    stall_tracks: HashMap<(NodeId, kimmy_core::Origin), StallTrack>,
     /// The time a held pull's record is stamped with, where a test holds it.
     #[cfg(test)]
     hold_clock: Option<std::time::Instant>,
@@ -5605,12 +5623,60 @@ impl PeerStalls {
         Self::default()
     }
 
-    /// (unit DV) Set the stall time this loop's comparisons will judge by. Inert in this build.
+    /// (unit DV, D1-a) Judge each origin's stall against `peer` from one answered probe's `marks`. An origin is STALLED
+    /// where, on every answered probe over at least the stall time and at least [`STALL_PROBES`] of them, (1) the plain
+    /// figure has not moved, (2) one side or the other holds a record or a bare tombstone above it, and (3) neither
+    /// side's version vector is above it. Any one failing starts the count again.
+    fn note_stalls(&mut self, peer: NodeId, marks: &kimmy_storage::DigestMarks) {
+        let now = std::time::Instant::now();
+        let origins: std::collections::BTreeSet<kimmy_core::Origin> = marks
+            .plain
+            .iter()
+            .map(|(o, _)| o)
+            .chain(marks.peer_above.iter().map(|(o, _)| o))
+            .chain(marks.mine_above.iter().map(|(o, _)| o))
+            .collect();
+        // An origin this probe names nothing of has no stall left against the peer.
+        self.stall_tracks.retain(|(p, o), _| *p != peer || origins.contains(o));
+        for origin in origins {
+            let plain = marks.plain.get(origin);
+            let held_above =
+                marks.peer_above.get(origin) > plain || marks.mine_above.get(origin) > plain;
+            let version_above = marks.peer_version_above.get(origin) > plain
+                || marks.mine_version_above.get(origin) > plain;
+            let key = (peer, origin);
+            if !held_above || version_above {
+                self.stall_tracks.remove(&key);
+                continue;
+            }
+            match self.stall_tracks.get_mut(&key) {
+                Some(track) if track.plain == plain => track.probes += 1,
+                _ => {
+                    self.stall_tracks.insert(key, StallTrack { plain, since: now, probes: 1 });
+                }
+            }
+        }
+    }
+
+    /// (unit DV, D1-a and D1-b) The origins this side holds STALLED against `peer`: raised in the next ask's cut.
+    pub(crate) fn raised(&self, peer: NodeId) -> std::collections::BTreeSet<kimmy_core::Origin> {
+        let stall = self.digest_stall();
+        self.stall_tracks
+            .iter()
+            .filter(|((p, _), track)| {
+                *p == peer && track.probes >= STALL_PROBES && track.since.elapsed() >= stall
+            })
+            .map(|((_, origin), _)| *origin)
+            .collect()
+    }
+
+    /// (unit DV) Set the stall time this loop's comparisons will judge by.
     pub fn set_digest_stall(&mut self, stall: std::time::Duration) {
         self.digest_stall = Some(stall);
     }
 
-    /// (unit DV) The stall time this loop holds: the one set, or the default ([`crate::DEFAULT_DIGEST_STALL`]).
+    /// (unit DV) The stall time this loop holds: the one set, or the default ([`crate::DEFAULT_DIGEST_STALL`]): what
+    /// `raised` judges by.
     pub fn digest_stall(&self) -> std::time::Duration {
         self.digest_stall.unwrap_or(crate::DEFAULT_DIGEST_STALL)
     }
@@ -5671,6 +5737,9 @@ impl PeerStalls {
     /// does this node pay for its own scan before asking (B3).
     fn note_digest(&mut self, peer: NodeId, round: Option<&kimmy_storage::DigestRound>) {
         use kimmy_storage::DigestAnswered::{Answered, Busy, Failed, Probed, Unanswered};
+        if let Some(marks) = round.and_then(|r| r.marks.as_ref()) {
+            self.note_stalls(peer, marks);
+        }
         match round.map(|r| r.answered) {
             Some(Answered | Busy | Probed) => {
                 self.digest_capable.insert(peer);
@@ -7491,7 +7560,7 @@ where
             let planned = degrade_digest(
                 "plan",
                 kimmy_storage::blocking(|| {
-                    engine.digest_plan(ctx.theirs_witnessed, ctx.busy, budget)
+                    engine.digest_plan(ctx.theirs_witnessed, ctx.busy, &ctx.raise, budget)
                 }),
             )?;
             failed = planned.is_none();
@@ -7503,11 +7572,15 @@ where
         _ if failed => None,
         (Some(plan), _) => Some(plan.ask.clone()),
         (None, Some(ctx)) => match degrade_digest("plan", engine.witnessed_vector())? {
-            Some(mine) => Some(kimmy_storage::DigestAsk {
-                cut: mine.meet(ctx.theirs_witnessed),
-                uncovered: Vec::new(),
-                busy: ctx.busy,
-            }),
+            Some(mine) => {
+                let cut = mine.meet(ctx.theirs_witnessed);
+                Some(kimmy_storage::DigestAsk {
+                    plain: cut.clone(),
+                    cut,
+                    uncovered: Vec::new(),
+                    busy: ctx.busy,
+                })
+            }
             None => {
                 failed = true;
                 None
@@ -7584,14 +7657,31 @@ where
                         "comparison",
                         kimmy_storage::blocking(|| engine.digest_compare(&plan, &reply, budget)),
                     )? {
-                        Some(verdicts) => DigestRound {
-                            answered: DigestAnswered::Answered,
-                            verdicts,
-                            plan_deferred: plan.deferred().collect(),
-                            held,
-                            malformed: reply.malformed as usize,
-                            cut: plan.cut.clone(),
-                        },
+                        Some(verdicts) => {
+                            // (unit DV, D1-a) This side's two sets, against the same plain cut the peer judged by; a fault reading them
+                            // costs this probe's evidence and nothing else.
+                            let mine = degrade_digest(
+                                "marks",
+                                kimmy_storage::blocking(|| engine.digest_marks(&plan.plain)),
+                            )?;
+                            DigestRound {
+                                answered: DigestAnswered::Answered,
+                                verdicts,
+                                plan_deferred: plan.deferred().collect(),
+                                held,
+                                malformed: reply.malformed as usize,
+                                cut: plan.plain.clone(),
+                                marks: mine.map(|(mine_above, mine_version_above)| {
+                                    kimmy_storage::DigestMarks {
+                                        plain: plan.plain.clone(),
+                                        peer_above: reply.above.clone(),
+                                        peer_version_above: reply.version_above.clone(),
+                                        mine_above,
+                                        mine_version_above,
+                                    }
+                                }),
+                            }
+                        }
                         None => {
                             let mut round = DigestRound::new(DigestAnswered::Failed);
                             round.held = held;
@@ -7704,6 +7794,8 @@ struct DigestContext<'a> {
     /// The collections whose per-index detail the definition probe asks for:
     /// those whose definition digest differed at the last contact with this peer.
     detail: Vec<CollectionId>,
+    /// (unit DV, D1-b) The origins this side holds STALLED against the peer: raised in the cut of this contact's ask.
+    raise: std::collections::BTreeSet<kimmy_core::Origin>,
 }
 
 /// What one round's snapshot pull came to (ADR-152).
@@ -8593,6 +8685,9 @@ mod containment_tests;
 
 #[cfg(test)]
 mod guard_answer_tests;
+
+#[cfg(test)]
+mod stall_decision_tests;
 
 #[cfg(test)]
 mod tests {
@@ -15053,6 +15148,7 @@ mod tests {
         // One key of the requester's, which the answer subtracts by a point read:
         // the read looks for the stop.
         let ask = kimmy_storage::DigestAsk {
+            plain: kimmy_core::VersionVector::default(),
             cut: engine.witnessed_vector().unwrap(),
             uncovered: vec![kimmy_storage::Uncovered {
                 collection: orders.id,
@@ -15125,6 +15221,7 @@ mod tests {
         let other_dir = tempfile::tempdir().unwrap();
         let other = Engine::open(&other_dir.path().join("kimmy.redb")).unwrap();
         let good = kimmy_storage::DigestAsk {
+            plain: kimmy_core::VersionVector::default(),
             cut: engine.witnessed_vector().unwrap(),
             uncovered: Vec::new(),
             busy: None,

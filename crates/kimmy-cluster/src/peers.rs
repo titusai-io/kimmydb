@@ -57,11 +57,11 @@ pub type PeerStalenessHook = Arc<dyn Fn(NodeId, Option<u64>) + Send + Sync>;
 /// contact too, since a failure ends one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RoundReport {
-    /// (unit DV) Each digest ask this loop sent in the tick, with the peer it went to. Filled ONLY when a round
-    /// observer (`ReplicationConfig::on_round`) is set: a record, which changes nothing sent and no time of sending.
+    /// (unit DV) Each digest ask this loop sent in the tick, with the peer it went to. Filled ONLY when
+    /// `ReplicationConfig::record_rounds_for_tests` is set: a record, which changes nothing sent and no time of sending.
     pub digest_asks: Vec<(NodeId, kimmy_storage::DigestAsk)>,
-    /// (unit DV) Each repair this loop planned in the tick: peer, collection, kind. Filled ONLY when a round observer is
-    /// set, as `digest_asks`.
+    /// (unit DV) Each repair this loop planned in the tick: peer, collection, kind. Filled ONLY when
+    /// `record_rounds_for_tests` is set, as `digest_asks`.
     pub repairs_planned: Vec<(NodeId, kimmy_core::CollectionId, crate::transport::Repair)>,
     /// Rounds in this tick that failed, whatever the cause: a peer that could
     /// not be reached, a handshake that was refused, a batch that could not
@@ -594,9 +594,12 @@ pub struct ReplicationConfig {
     /// reached, because "every round failed" is precisely the report.
     pub on_round: Option<RoundHook>,
     /// (unit DV) How long an origin must stand stalled before the cut digest compares it whole (D1-a; [MINE DV-2]:
-    /// 10 minutes). Internal, not an operator setting. **Read by nothing in this build:** the setting the red's rows give,
-    /// which DV's cure makes live.
+    /// 10 minutes, and at least `STALL_PROBES` answered probes). Internal, not an operator setting: the rows set it
+    /// short. Carried into the loop's `PeerStalls`, which judges each (peer, origin) against it.
     pub digest_stall: Duration,
+    /// (unit DV) Fill the round report's `digest_asks` and `repairs_planned` (a record for tests: each ask and planned
+    /// repair cloned). Off by default; kimmyd never sets it.
+    pub record_rounds_for_tests: bool,
     /// Where each peer's last advertised vector is kept, for the replication
     /// lag gauge to be computed from when it is read (ADR-175's addendum).
     pub lag_vectors: Option<std::sync::Arc<LagVectors>>,
@@ -716,6 +719,7 @@ impl ReplicationConfig {
             on_peer_staleness: None,
             on_round: None,
             digest_stall: DEFAULT_DIGEST_STALL,
+            record_rounds_for_tests: false,
             lag_vectors: None,
             catch_up: None,
             expected_members: None,
@@ -855,8 +859,9 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
     // peer's vector exists.
     let mut stalls = PeerStalls::new();
     stalls.set_catch_up(config.catch_up.clone());
-    // The round report's records (unit DV) are kept only where someone observes the rounds.
-    stalls.recording = config.on_round.is_some();
+    // The round report's records (unit DV) are kept only where a test asks for them: kimmyd always sets `on_round` (its
+    // metrics), so its presence cannot be the test.
+    stalls.recording = config.record_rounds_for_tests;
     stalls.set_digest_stall(config.digest_stall);
     #[cfg(test)]
     stalls.watched_as(engine.node_id());
@@ -2023,7 +2028,7 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                 // to hear about, and it is the one `on_lag` says nothing for.
                 if let Some(on_round) = &config.on_round {
                     report.backing_off = health.backing_off(Instant::now());
-                    // Filled only here, where a round observer is set (`stalls.recording` is that same test).
+                    // Filled only where `record_rounds_for_tests` is set (`stalls.recording`); otherwise both are empty.
                     (report.digest_asks, report.repairs_planned) = stalls.take_recorded();
                     on_round(report.clone());
                 }

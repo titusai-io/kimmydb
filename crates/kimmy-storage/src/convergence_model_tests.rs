@@ -1006,7 +1006,7 @@ impl Cluster {
             let busy = Some(CollectionId::derive(DB, name));
             let witnessed = answerer.witnessed_vector().map_err(|e| err("witnessed_vector", e))?;
             let plan = requester
-                .digest_plan(&witnessed, busy, budget)
+                .digest_plan(&witnessed, busy, &std::collections::BTreeSet::new(), budget)
                 .map_err(|e| err("digest_plan", e))?;
             let Some(reply) =
                 answerer.digest_answer(&plan.ask, budget).map_err(|e| err("digest_answer", e))?
@@ -3262,8 +3262,14 @@ fn a_restored_document_below_a_kept_entry_of_the_judged_origin_is_healed_by_the_
     );
     let budget = crate::ScanBudget::default();
     let (requester, answerer) = (cluster.e(B as usize), cluster.e(C as usize));
-    let plan =
-        requester.digest_plan(&answerer.witnessed_vector().unwrap(), None, budget).expect("a plan");
+    let plan = requester
+        .digest_plan(
+            &answerer.witnessed_vector().unwrap(),
+            None,
+            &std::collections::BTreeSet::new(),
+            budget,
+        )
+        .expect("a plan");
     let reply = answerer.digest_answer(&plan.ask, budget).unwrap().expect("an answer");
     let verdicts = requester.digest_compare(&plan, &reply, budget).unwrap();
     assert!(
