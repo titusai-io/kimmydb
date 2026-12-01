@@ -525,6 +525,18 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "arrival_position_tests::arrival_rows",
         "test code reading the arrival index of a store of a few rows it wrote itself",
     ),
+    (
+        "retention_record_tests::positions",
+        "test code reading the arrival index of a store of a few rows it wrote itself",
+    ),
+    (
+        "retention_record::removed_since",
+        "the first row of the retention record only, in META, read in a change stream's batch transaction (fault 18)",
+    ),
+    (
+        "retention_record::record",
+        "the latest rows of the retention record, in META, read back from the end while the new pass's position equals or exceeds them; every row it reads but the last is removed, so the record stays a short falling chain (fault 18)",
+    ),
 ];
 
 /// The API guard's walks that are writes: bounded by `close_writes`, which

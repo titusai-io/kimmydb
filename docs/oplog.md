@@ -175,15 +175,17 @@ entry, the member that issued it, and that member's delivered vector
 entry carry the epoch ([ADR-273](decisions.md#adr-273--an-origin-is-a-node-and-an-epoch-and-a-stamp-carries-both)):
 
 ```
-base64url( 0x03 ‖ hlc(10) ‖ node(16) ‖ epoch(18) ‖ issued-by(node(16) ‖ epoch(18))
-           ‖ origins(u16) ‖ (node(16) ‖ epoch(18) ‖ hlc(10))* )
-    →   284 characters on a three-member cluster (213 bytes; 164 characters before 0.61.0)
+base64url( 0x04 ‖ hlc(10) ‖ node(16) ‖ epoch(18) ‖ issued-by(node(16) ‖ epoch(18))
+           ‖ pass(u64) ‖ origins(u16) ‖ (node(16) ‖ epoch(18) ‖ hlc(10))* )
+    →   295 characters on a three-member cluster (221 bytes; 284 characters in 0.61.0)
 ```
 
 The single-stamp form, `hlc ‖ node ‖ epoch` (44 bytes, 59 characters), is a
-background consumer's stored position and is never issued to a client. A token
+background consumer's stored position and is never issued to a client. `pass` is the issuing member's retention pass, read with the batch the entry came
+from: a resume on that member is ended where a later pass removed an event at or
+ahead of it ([ADR-275](decisions.md#adr-275--a-members-log-keeps-every-write-its-vectors-come-to-cover-marked-where-it-was-not-applied)). A token
 in any earlier layout (the pre-0.30.0 26-byte single-stamp form, 35 characters,
-or an issued token of version 2) is refused as malformed, as any other string
+or an issued token of version 2 or 3) is refused as malformed, as any other string
 that is not an issued token is, and the refusal says what was sent (its length
 and first byte) and what is accepted.
 

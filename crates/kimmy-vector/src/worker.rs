@@ -4176,6 +4176,70 @@ pub(crate) mod tests {
         );
     }
 
+    /// Fault 18 (plan RA-8 (b)): a hole retention made above the oldest entry still held, before the worker starts: a
+    /// late, older write of another member, removed while a newer write is kept. A worker with no stored position reads
+    /// from the start over it and goes on: it records a position, which it never would if every stream it opened were
+    /// ended (it would drop the position, open from the start, rescan, and be ended again).
+    #[tokio::test]
+    async fn a_worker_with_no_position_goes_on_over_a_hole_made_before_it_started() {
+        let (engine, coll, mut worker, _dir) = setup().await;
+        let all = |e: &Engine| {
+            e.entries_for_peer(Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+                .unwrap()
+                .entries
+        };
+        let b_dir = tempfile::tempdir().unwrap();
+        let b = Engine::open(&b_dir.path().join("kimmy.redb")).unwrap();
+        b.apply_batch(&all(&engine)).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        b.insert(&b.get_collection("app", "docs").unwrap(), doc! { "_id": "r", "title": "late" })
+            .unwrap();
+        let r = all(&b).into_iter().rfind(|e| e.stamp.node == b.node_id()).expect("premise: r");
+        std::thread::sleep(Duration::from_millis(20));
+        engine.insert(&coll, doc! { "_id": "mine", "title": "mine" }).unwrap();
+        let mine = last_entry(&engine);
+        assert!(r.stamp.hlc.wall_ms < mine.stamp.hlc.wall_ms, "premise: r is the older");
+        engine.apply_batch(std::slice::from_ref(&r)).unwrap();
+        let arrived = engine.read_arrival_from(0, 10_000).unwrap();
+        assert_eq!(arrived.last().map(|e| e.stamp), Some(r.stamp), "premise: r arrives last");
+        std::thread::sleep(Duration::from_millis(20));
+        engine.insert(&coll, doc! { "_id": "three", "title": "three" }).unwrap();
+        let three = last_entry(&engine);
+        engine
+            .collect_garbage_at(
+                mine.stamp.hlc.wall_ms + 1_000,
+                kimmy_storage::RetentionPolicy::new(1, u64::MAX),
+            )
+            .unwrap();
+        assert!(
+            !engine.has_oplog_entry(&r.stamp).unwrap()
+                && engine.has_oplog_entry(&mine.stamp).unwrap(),
+            "premise: retention removed r and kept mine"
+        );
+        let held: Vec<_> =
+            engine.read_arrival_from(0, 10_000).unwrap().into_iter().map(|e| e.stamp).collect();
+        assert_eq!(held.first(), Some(&mine.stamp), "premise: mine is the oldest entry held");
+        assert!(held.contains(&three.stamp), "premise: and three, which arrived after r, is held");
+        assert!(
+            engine.consumer_position(CONSUMER).unwrap().is_none(),
+            "premise: no stored position"
+        );
+
+        let handle = tokio::spawn(async move { worker.run().await });
+
+        let mut recorded = false;
+        for _ in 0..1_000 {
+            if engine.consumer_position(CONSUMER).unwrap().is_some() {
+                recorded = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(recorded, "CLAIM: the worker goes on over the hole, and records a position");
+        assert!(!handle.is_finished(), "CLAIM: and keeps running");
+        handle.abort();
+    }
+
     #[tokio::test]
     async fn the_position_is_recorded_and_resumed() {
         let (engine, _coll, _worker, _dir) = setup().await;

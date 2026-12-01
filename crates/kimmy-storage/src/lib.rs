@@ -64,6 +64,7 @@ pub mod purge;
 pub mod refusal_hint;
 mod register;
 mod remake;
+mod retention_record;
 pub mod rewind;
 pub mod snapshot;
 mod store_lock;
@@ -452,3 +453,6 @@ mod tombstone_id_tests;
 
 #[cfg(test)]
 mod arrival_position_tests;
+
+#[cfg(test)]
+mod retention_record_tests;

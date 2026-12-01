@@ -454,6 +454,18 @@ pub const META_OPLOG_COLLECTED_THROUGH: &str = "oplog_collected_through";
 /// a token may name is given to another entry. Absent until a first removal.
 pub const META_ARRIVAL_HIGH_WATER: &str = "arrival_high_water";
 
+/// `META`: the number of the last retention pass that removed an entry a reader by arrival could have been handed
+/// (fault 18, `crate::retention_record`), as eight big-endian bytes. Absent before the first.
+pub const META_RETENTION_PASS: &str = "retention_pass";
+
+/// `META`: one row per retention pass that removed such an entry, keyed by this prefix and the pass's number (twenty
+/// digits), holding the highest arrival position it removed as eight big-endian bytes. A row a later pass equals or
+/// exceeds is dropped (`crate::retention_record::record`).
+pub const META_RETENTION_REMOVED_PREFIX: &str = "retention_removed:";
+
+/// The end of [`META_RETENTION_REMOVED_PREFIX`]'s range: `;` follows `:`.
+pub const META_RETENTION_REMOVED_END: &str = "retention_removed;";
+
 /// `META`: the highest tombstone cutoff a retention pass has applied, the stamp below
 /// which this member may have collected a tombstone (`crate::tombstone_horizon`). Raised
 /// in the transaction of every pass that removes a tombstone, and only there; reset to the

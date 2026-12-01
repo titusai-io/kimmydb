@@ -509,6 +509,54 @@ fn after_a_moved_entry_is_removed_a_restarted_member_gives_no_position_again() {
     );
 }
 
+/// Fault 18, part 2 (ruled): a retention pass whose removals at or ahead of a reader are of marked entries alone tells
+/// no reader, as no reader was ever handed a marked entry. A cluster stream (the embedding worker reads one) open at the
+/// tail before `u` arrived is not ended, and a resume from a token it gave before the pass is accepted: the worker has
+/// nothing to rescan. Kills "the record includes marked entries".
+#[tokio::test]
+async fn a_removal_of_marked_entries_alone_ends_and_refuses_no_reader() {
+    let world = before_the_older_write_arrives(false);
+    let s = &world.s;
+    let mut live = s.watch(WatchScope::Cluster, WatchOptions::default()).unwrap();
+    pause();
+    s.insert(&orders(s), doc! { "_id": 2i64 }).unwrap();
+    let token = match drain(s, &mut live).await.last() {
+        Some(ChangeEvent::Change { token, .. }) => token.clone(),
+        other => panic!("premise: the live stream is handed 2: {other:?}"),
+    };
+    window(s, std::slice::from_ref(&world.u));
+    assert!(
+        marked(s, &world.u.stamp) && is_the_last_arrival(s, &world.u.stamp),
+        "premise: u, marked, holds the last arrival row"
+    );
+    assert!(world.u.stamp.hlc.wall_ms < world.v.stamp.hlc.wall_ms, "premise: u is older by its ms");
+    s.collect_garbage_at(world.v.stamp.hlc.wall_ms + 1_000, RetentionPolicy::new(1, u64::MAX))
+        .unwrap();
+    assert!(
+        !s.has_oplog_entry(&world.u.stamp).unwrap() && s.has_oplog_entry(&world.v.stamp).unwrap(),
+        "premise: retention removed u, and kept v"
+    );
+    pause();
+    s.insert(&orders(s), doc! { "_id": 3i64 }).unwrap();
+    let three = own_latest(s);
+
+    let after = drain(s, &mut live).await;
+    assert!(
+        after.iter().all(|event| !matches!(event, ChangeEvent::Invalidate { .. })),
+        "CLAIM: the live stream is not ended: {after:?}"
+    );
+    assert_eq!(stamps(&after), [three.stamp], "CLAIM: and is handed 3");
+    let mut resumed = s
+        .watch(WatchScope::Cluster, WatchOptions { resume_after: Some(token), start_at: None })
+        .expect("CLAIM: a resume from the token it gave before the pass is accepted");
+    let again = drain(s, &mut resumed).await;
+    assert!(
+        again.iter().all(|event| !matches!(event, ChangeEvent::Invalidate { .. })),
+        "CLAIM: the resumed stream is not ended: {again:?}"
+    );
+    assert_eq!(stamps(&again), [three.stamp], "CLAIM: and is handed 3");
+}
+
 /// Hand-built: a delete held marked, and then a tombstone standing at its stamp with no event of it, as a snapshot
 /// page's bare tombstone stands. The delete delivered again is the one the log is owed.
 #[tokio::test]

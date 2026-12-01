@@ -123,13 +123,17 @@ impl Engine {
             let mut oplog = txn.open_table(tables::OPLOG).expect("the oplog");
             oplog.remove(key.as_slice()).expect("the removal");
             let mut unapplied = txn.open_table(tables::OPLOG_UNAPPLIED).expect("the marks");
-            unapplied.remove(key.as_slice()).expect("the removal");
+            let marked = unapplied.remove(key.as_slice()).expect("the removal").is_some();
             let mut by_stamp = txn.open_table(tables::OPLOG_ARRIVAL_SEQ).expect("the index");
             let seq = by_stamp.remove(key.as_slice()).expect("the removal").map(|seq| seq.value());
             if let Some(seq) = seq {
                 let mut arrival = txn.open_table(tables::OPLOG_ARRIVAL).expect("the index");
                 arrival.remove(seq).expect("the removal");
                 crate::arrival_high_water::raise(&txn, seq).expect("the high-water");
+                // Told to the readers as retention's own removal is, a marked entry's excepted (fault 18).
+                if !marked {
+                    crate::retention_record::record(&txn, seq).expect("the record");
+                }
             }
         }
         txn.commit().expect("the commit");

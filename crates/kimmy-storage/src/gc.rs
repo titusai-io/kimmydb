@@ -328,6 +328,9 @@ impl Engine {
             // The highest arrival position removed, which is never given out
             // again (fault 18).
             let mut highest_position: Option<u64> = None;
+            // And the highest of an entry a reader could have been handed, which the readers are told of (fault 18):
+            // a marked entry was handed to none (ADR-275).
+            let mut highest_told: Option<u64> = None;
             // The same high-water mark per origin: the coarse horizon says a
             // peer below it may lack something collected, this says at which
             // origins it actually does (ADR-097).
@@ -375,16 +378,22 @@ impl Engine {
                     highest = Some(highest.map_or(stamp.hlc, |h: Hlc| h.max(stamp.hlc)));
                     per_origin.observe(stamp);
                 }
-                if let Some(seq) = by_stamp.remove(key.as_slice())? {
-                    let seq = seq.value();
+                let seq = by_stamp.remove(key.as_slice())?.map(|seq| seq.value());
+                if let Some(seq) = seq {
                     arrival.remove(seq)?;
                     highest_position = highest_position.max(Some(seq));
                 }
                 held.remove(key.as_slice())?;
-                unapplied.remove(key.as_slice())?;
+                let marked = unapplied.remove(key.as_slice())?.is_some();
+                if !marked {
+                    highest_told = highest_told.max(seq);
+                }
             }
             if let Some(position) = highest_position {
                 crate::arrival_high_water::raise(&txn, position)?;
+            }
+            if let Some(position) = highest_told {
+                crate::retention_record::record(&txn, position)?;
             }
             crate::live_count::carry_mark(
                 &txn,

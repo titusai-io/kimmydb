@@ -264,9 +264,11 @@ Recovery is bounded by a **resume floor** — the position the stream started at
 so a stream that deliberately skipped history cannot resurrect it by lagging.
 
 > **`Invalidate` is reachable two ways, and they mean different things.**
-> Retention collecting the range the stream was about to read is a **gap**:
-> events existed and cannot be read, so the stream emits `ConsumerLagged`
-> rather than skipping it silently. The collection being dropped is an **end**:
+> Retention removing an event at or ahead of where the stream reads, in a pass
+> after the stream began (or after the batch its resume token came from), is a
+> **gap**: events existed and cannot be read, so the stream emits
+> `ConsumerLagged` rather than skipping it silently. What retention removed
+> before a stream began, it reads over (ADR-275). The collection being dropped is an **end**:
 > there is nothing left to watch, and the stream emits `CollectionDropped`.
 >
 > The second was added after a client author found the alternative: a dropped

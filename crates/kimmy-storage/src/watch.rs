@@ -71,6 +71,21 @@ struct Opened {
     /// The arrival position from which `skip` passes over no document entry on a stream of the whole cluster
     /// (`ChangeStream::spares_documents_from`).
     boundary: Option<u64>,
+    /// The retention pass the stream is judged after (fault 18, `crate::retention_record`): a resume from this
+    /// member's own token goes on under the token's; every other open takes the member's present pass.
+    pass: u64,
+}
+
+/// What one replay read of a change stream found ([`Engine::read_arrival_batch_until`]).
+struct ReplayRead {
+    /// The entries to hand out, in arrival order.
+    entries: Vec<OplogEntry>,
+    /// This member's witnessed vector, where the read reached the tail.
+    witnessed: Option<VersionVector>,
+    /// The last arrival position the read passed.
+    last: Option<u64>,
+    /// The present retention pass, read in the read's transaction.
+    pass: u64,
 }
 
 fn expired() -> StorageError {
@@ -191,6 +206,9 @@ impl Engine {
             resume_floor: start,
             replay: Vec::new().into_iter(),
             last_delivered: None,
+            chain_pass: opened.pass,
+            batch_pass: opened.pass,
+            last_delivered_pass: opened.pass,
             issuer: self.origin(),
             delivered: opened.delivered,
             pending: None,
@@ -223,6 +241,10 @@ impl Engine {
             }
         }
 
+        // The member's present retention pass, read before every refusal of the open (fault 18, K1-A): a removal a
+        // refusal by stamp did not see is made after it, and judged; one made before it, the stream may read over.
+        let present = crate::retention_record::present_pass_of(self.db())?;
+
         // Streams follow *arrival* order, not stamp order. A replicated entry
         // keeps its origin stamp and so lands behind the local tail; following
         // stamp order would mean a subscriber already past that point never
@@ -230,7 +252,7 @@ impl Engine {
         let opened = match (&options.resume_after, options.start_at) {
             // Resuming is exclusive of the token itself, so a client never sees
             // the last event it already acknowledged twice.
-            (Some(token), _) => self.resume_point(token, walked)?,
+            (Some(token), _) => self.resume_point(token, walked, present)?,
             // Nothing delivered yet, so nothing is claimed: a token issued
             // before this stream first reaches the tail says so.
             (None, Some(at)) => {
@@ -241,12 +263,13 @@ impl Engine {
                     skip: None,
                     foreign: false,
                     boundary: None,
+                    pass: present,
                 }
             }
             // No resume point: start live, skipping all history.
             (None, None) => {
                 walked.kind = "tail";
-                self.tail_open()?
+                self.tail_open(present)?
             }
         };
         let start = opened.start;
@@ -532,7 +555,17 @@ impl Engine {
     /// rewound away, and an entry a peer sent back since is held at a new place in
     /// this member's arrival order, after entries the client was never sent
     /// (ADR-173, ADR-246).
-    fn resume_point(&self, token: &ResumeToken, walked: &mut Walked) -> Result<Opened> {
+    ///
+    /// `present` is the member's retention pass, read before this: the pass every open but a resume from this member's
+    /// own token is judged after. That one goes on under the token's own (fault 18, K1-A): a removal made before its
+    /// chain began is one it may read over, at every later resume too. A single-stamp token held here carries none,
+    /// and is judged on every removal.
+    fn resume_point(
+        &self,
+        token: &ResumeToken,
+        walked: &mut Walked,
+        present: u64,
+    ) -> Result<Opened> {
         let stamp = token.to_stamp();
         let held = self.arrival_of(&stamp)?;
         walked.kind = match (&token.issued, held) {
@@ -552,6 +585,7 @@ impl Engine {
                     skip: Some(issued.delivered.clone()),
                     foreign: false,
                     boundary: Some(seq + 1),
+                    pass: issued.pass,
                 }),
                 // This member held every entry its streams delivered, until
                 // retention collected it. Whatever came between is gone.
@@ -585,15 +619,18 @@ impl Engine {
                 {
                     return Err(expired());
                 }
+                crate::sync::at_the_resume_start();
                 Ok(Opened {
                     start: self.first_arrival_beyond(&issued.delivered, walked)?,
                     delivered: issued.delivered.clone(),
                     skip: Some(issued.delivered.clone()),
                     foreign: true,
                     boundary: Some(boundary),
+                    pass: present,
                 })
             }
             None => {
+                let pass = if held.is_some() { 0 } else { present };
                 let start = match held {
                     // Held here, but a token naming an entry a member holds says nothing
                     // about the events above it that this member lacks: retention may have
@@ -611,6 +648,7 @@ impl Engine {
                     skip: None,
                     foreign: false,
                     boundary: None,
+                    pass,
                 })
             }
         }
@@ -622,7 +660,7 @@ impl Engine {
     /// Everything the vector covers has either been appended below that
     /// position or was superseded without being appended, so a stream that
     /// starts there can claim it from its first token.
-    fn tail_open(&self) -> Result<Opened> {
+    fn tail_open(&self, present: u64) -> Result<Opened> {
         let txn = self.db().begin_read()?;
         let start = {
             let arrival = txn.open_table(tables::OPLOG_ARRIVAL)?;
@@ -632,7 +670,7 @@ impl Engine {
             )?
         };
         let delivered = Engine::read_versions_in(&txn, tables::OPLOG_WITNESSED)?;
-        Ok(Opened { start, delivered, skip: None, foreign: false, boundary: None })
+        Ok(Opened { start, delivered, skip: None, foreign: false, boundary: None, pass: present })
     }
 
     /// The first arrival position holding an entry above `delivered` for its
@@ -800,16 +838,6 @@ impl Engine {
         }
     }
 
-    /// The oldest arrival position still retained.
-    ///
-    /// A stream whose next position is below this has had its replay range
-    /// collected underneath it.
-    fn oldest_arrival_seq(&self) -> Result<Option<u64>> {
-        let txn = self.db().begin_read()?;
-        let arrival = txn.open_table(tables::OPLOG_ARRIVAL)?;
-        Ok(arrival.first()?.map(|(seq, _)| seq.value()))
-    }
-
     /// Read up to `limit` entries in arrival order, starting at `from`.
     pub fn read_arrival_from(&self, from: u64, limit: usize) -> Result<Vec<OplogEntry>> {
         let txn = self.db().begin_read()?;
@@ -835,14 +863,17 @@ impl Engine {
         Ok(out)
     }
 
-    /// [`Self::read_arrival_batch_until`] with nowhere to stop short.
+    /// [`Self::read_arrival_batch_until`] with nowhere to stop short, for a reader no removal ends.
     #[cfg(test)]
     fn read_arrival_batch(
         &self,
         from: u64,
         limit: usize,
     ) -> Result<(Vec<OplogEntry>, Option<VersionVector>, Option<u64>)> {
-        self.read_arrival_batch_until(from, None, limit)
+        let read = self
+            .read_arrival_batch_until(from, None, limit, u64::MAX)?
+            .expect("no pass comes after the last one");
+        Ok((read.entries, read.witnessed, read.last))
     }
 
     /// [`Self::read_arrival_from`], and — when the read reached the end of the
@@ -866,13 +897,23 @@ impl Engine {
     /// this member never applied (`tables::OPLOG_UNAPPLIED`): the last position moves past it, and it does not count
     /// towards `limit`, so a run of them longer than a batch neither ends the read short of the tail with nothing to
     /// hand nor reads as the tail.
+    ///
+    /// **`None`: a retention pass after `since`, the reader's own, removed a position at or ahead of `from`** (fault
+    /// 18, `crate::retention_record`). Asked in this read's transaction, before its rows: the reader is ended there,
+    /// never handed the rows around the gap. Otherwise the read answers the present pass, read in the same
+    /// transaction, which every token of its entries carries.
     fn read_arrival_batch_until(
         &self,
         from: u64,
         until: Option<u64>,
         limit: usize,
-    ) -> Result<(Vec<OplogEntry>, Option<VersionVector>, Option<u64>)> {
+        since: u64,
+    ) -> Result<Option<ReplayRead>> {
         let txn = self.db().begin_read()?;
+        if crate::retention_record::lagged_in(&txn, since, from)? {
+            return Ok(None);
+        }
+        let pass = crate::retention_record::present_pass_in(&txn)?;
         let mut out = Vec::new();
         let mut last = None;
         let mut reached_tail = true;
@@ -910,7 +951,7 @@ impl Engine {
             true => Some(Engine::read_versions_in(&txn, tables::OPLOG_WITNESSED)?),
             false => None,
         };
-        Ok((out, witnessed, last))
+        Ok(Some(ReplayRead { entries: out, witnessed, last, pass }))
     }
 
     /// Reject a resume token whose position has already been collected.
@@ -1537,6 +1578,14 @@ pub struct ChangeStream {
     replay: std::vec::IntoIter<OplogEntry>,
     /// The last stamp handed to the caller, which is what a resume token names.
     last_delivered: Option<Stamp>,
+    /// The retention pass this stream is judged after (fault 18): a pass after it that removed a position at or
+    /// ahead of the next one it reads ends it (`ConsumerLagged`).
+    chain_pass: u64,
+    /// The present pass read in the transaction of the batch now being handed out: the pass every token of its
+    /// entries carries, and never one read later (a pass between the read and the token was judged by nobody).
+    batch_pass: u64,
+    /// `batch_pass` as it was when `last_delivered` was handed out, for [`Self::resume_token`].
+    last_delivered_pass: u64,
     /// This member, which issues every token the stream hands out.
     issuer: Origin,
     /// Per origin, a stamp at or below which this stream has taken every entry
@@ -1640,25 +1689,12 @@ impl ChangeStream {
             // One batch is wholly below the boundary, or wholly from it on.
             let until = self.spares_documents_from.filter(|boundary| from < *boundary);
 
-            // Phase 2: has retention collected the range we were about to read?
-            // Detecting it here is what turns a silent gap into an event the
-            // client can act on.
-            match engine.oldest_arrival_seq() {
-                Ok(Some(oldest)) if from < oldest => {
-                    self.finished = true;
-                    return Some(ChangeEvent::Invalidate {
-                        reason: InvalidateReason::ConsumerLagged,
-                    });
-                }
-                Err(e) => {
-                    debug!(error = %e, "could not check the retained range; ending stream");
-                    self.finished = true;
-                    return None;
-                }
-                _ => {}
-            }
-
-            // Phase 3: read whatever has arrived since we last looked.
+            // Phase 2: read whatever has arrived since we last looked.
+            //
+            // The read first asks whether retention removed, in a pass after this stream's, a position at or ahead of
+            // `from`: in its own transaction, so no pass can commit between that answer and the rows it reads (fault
+            // 18). Such a stream is ended (`ConsumerLagged`) rather than read on past a gap. A removal behind it, or
+            // one made before its pass, is none of its business: what it was owed there it was handed.
             //
             // One call can read batch after batch without awaiting: a stream
             // resumed from another member's token passes over every entry its
@@ -1667,6 +1703,7 @@ impl ChangeStream {
             // against the task's budget, so that a caller racing this against
             // its client in a `select!` sees the client go between batches.
             tokio::task::consume_budget().await;
+            let since = self.chain_pass;
             let read = crate::engine::blocking(|| {
                 #[cfg(any(test, feature = "test-hooks"))]
                 {
@@ -1675,10 +1712,17 @@ impl ChangeStream {
                         hook();
                     }
                 }
-                engine.read_arrival_batch_until(from, until, REPLAY_BATCH)
+                engine.read_arrival_batch_until(from, until, REPLAY_BATCH, since)
             });
             match read {
-                Ok((batch, witnessed, last)) => {
+                Ok(None) => {
+                    self.finished = true;
+                    return Some(ChangeEvent::Invalidate {
+                        reason: InvalidateReason::ConsumerLagged,
+                    });
+                }
+                Ok(Some(ReplayRead { entries: batch, witnessed, last, pass })) => {
+                    self.batch_pass = pass;
                     // Past the last position the read reached, not past as
                     // many positions as it returned entries: a hole left by a
                     // rewind or by retention would otherwise put the next read
@@ -1710,7 +1754,7 @@ impl ChangeStream {
                 }
             }
 
-            // Phase 4: nothing new on disk. Wait to be told to look again.
+            // Phase 3: nothing new on disk. Wait to be told to look again.
             self.next_replay_from.get_or_insert(from);
             let woken = match &mut self.buried {
                 Some((_, buried)) => tokio::select! {
@@ -1847,7 +1891,9 @@ impl ChangeStream {
             *below = (*below).min(entry.stamp.hlc);
         }
         self.last_delivered = Some(entry.stamp);
-        let token = ResumeToken::issued(entry.stamp, self.issuer, self.delivered.clone());
+        self.last_delivered_pass = self.batch_pass;
+        let token = ResumeToken::issued(entry.stamp, self.issuer, self.delivered.clone())
+            .in_pass(self.batch_pass);
         Some(ChangeEvent::Change { entry, token })
     }
 
@@ -1877,8 +1923,10 @@ impl ChangeStream {
 
     /// The token to resume from, reflecting everything delivered so far.
     pub fn resume_token(&self) -> Option<ResumeToken> {
-        self.last_delivered
-            .map(|stamp| ResumeToken::issued(stamp, self.issuer, self.delivered.clone()))
+        self.last_delivered.map(|stamp| {
+            ResumeToken::issued(stamp, self.issuer, self.delivered.clone())
+                .in_pass(self.last_delivered_pass)
+        })
     }
 }
 

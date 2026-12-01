@@ -4388,6 +4388,13 @@ pub(crate) fn at_the_tombstone_removal() {
     race_hooks::reach(race_hooks::Race::TombstoneRemoval);
 }
 
+/// A resume from another member's token has passed its refusals by stamp and has not yet searched for where it starts
+/// (fault 18, plan 4.1): a retention pass can commit in between. A race point for tests, nothing in a build that ships.
+pub(crate) fn at_the_resume_start() {
+    #[cfg(test)]
+    race_hooks::reach(race_hooks::Race::ResumeStart);
+}
+
 /// Retention kept a tombstone because a write of its collection arrived during its walk: the race absorbed, for tests.
 pub(crate) fn the_tombstone_removal_kept(kept: bool) {
     #[cfg(test)]
@@ -4491,6 +4498,9 @@ pub(crate) mod race_hooks {
         /// Retention has walked the log for the expired collection tombstones it asked about, and has not yet taken the writer to
         /// remove them (ADR-275, B1): a window can commit a write of one of those collections in between.
         TombstoneRemoval,
+        /// A resume from another member's token has passed its refusals by stamp and has not yet searched for where it
+        /// starts (fault 18): a retention pass can commit in between.
+        ResumeStart,
     }
 
     type Hook = Box<dyn FnOnce()>;

@@ -218,6 +218,11 @@ pub struct Issued {
     /// taken every entry that member holds — delivered it, or passed over it
     /// as out of scope — when the token was issued (ADR-173).
     pub delivered: VersionVector,
+    /// The issuing member's retention pass, read in the transaction of the batch the token's entry came from (fault 18,
+    /// ADR-275). A resume from the member's own token is judged on the passes after it alone: a removal made before it
+    /// is one the stream that issued it was allowed to read over. Never a number read later: a pass between the batch's
+    /// read and the token's making was judged by nobody. 0 judges a resume on every removal.
+    pub pass: u64,
 }
 
 /// A single-stamp token: the stamp's key form, `hlc ‖ node ‖ epoch`.
@@ -225,10 +230,11 @@ const SINGLE_STAMP_LEN: usize = Stamp::KEY_LEN;
 
 /// The first byte of an issued token. A single-stamp token has no version
 /// byte, and is told apart by its length, which no issued token can have.
-const ISSUED_VERSION: u8 = 3;
+/// Version 4 carries the retention pass (fault 18); one version is read at a time.
+const ISSUED_VERSION: u8 = 4;
 
-/// `version ‖ hlc ‖ node ‖ epoch ‖ issued-by (node ‖ epoch) ‖ origin count (u16, big-endian)`.
-const ISSUED_HEADER_LEN: usize = 1 + Stamp::KEY_LEN + Origin::LEN + 2;
+/// `version ‖ hlc ‖ node ‖ epoch ‖ issued-by (node ‖ epoch) ‖ pass (u64, big-endian) ‖ origin count (u16, big-endian)`.
+const ISSUED_HEADER_LEN: usize = 1 + Stamp::KEY_LEN + Origin::LEN + 8 + 2;
 
 /// One origin of the delivered vector: `node ‖ epoch ‖ hlc`.
 const ORIGIN_LEN: usize = Origin::LEN + HLC_ENCODED_LEN;
@@ -249,9 +255,22 @@ impl ResumeToken {
         Self::new(stamp.hlc, stamp.origin())
     }
 
-    /// The token a member's stream issues for the entry stamped `stamp`.
+    /// The token a member's stream issues for the entry stamped `stamp`, with no retention pass (0): a resume from it on
+    /// its issuer is judged on every removal. A stream sets the pass of its batch with [`Self::in_pass`].
     pub fn issued(stamp: Stamp, by: Origin, delivered: VersionVector) -> Self {
-        Self { hlc: stamp.hlc, origin: stamp.origin(), issued: Some(Issued { by, delivered }) }
+        Self {
+            hlc: stamp.hlc,
+            origin: stamp.origin(),
+            issued: Some(Issued { by, delivered, pass: 0 }),
+        }
+    }
+
+    /// This token with its issuer's retention pass `pass`. A token with no issuer is returned as it is.
+    pub fn in_pass(mut self, pass: u64) -> Self {
+        if let Some(issued) = &mut self.issued {
+            issued.pass = pass;
+        }
+        self
     }
 
     pub fn to_stamp(&self) -> Stamp {
@@ -276,6 +295,7 @@ impl ResumeToken {
         buf.push(ISSUED_VERSION);
         buf.extend_from_slice(&self.to_stamp().to_key_bytes());
         buf.extend_from_slice(&issued.by.to_bytes());
+        buf.extend_from_slice(&issued.pass.to_be_bytes());
         // `origins` fits: MAX_TOKEN_ORIGINS is below u16::MAX.
         buf.extend_from_slice(&(origins as u16).to_be_bytes());
         // A vector iterates in origin order, which is what `decode` requires.
@@ -312,6 +332,10 @@ impl ResumeToken {
         let hlc = hlc_at(&raw, 1);
         let origin = origin_at(&raw, 1 + HLC_ENCODED_LEN);
         let by = origin_at(&raw, 1 + Stamp::KEY_LEN);
+        let pass_at = 1 + Stamp::KEY_LEN + Origin::LEN;
+        let mut pass = [0u8; 8];
+        pass.copy_from_slice(&raw[pass_at..pass_at + 8]);
+        let pass = u64::from_be_bytes(pass);
         let count_at = ISSUED_HEADER_LEN - 2;
         let origins = u16::from_be_bytes([raw[count_at], raw[count_at + 1]]) as usize;
         if origins > MAX_TOKEN_ORIGINS || raw.len() != ISSUED_HEADER_LEN + origins * ORIGIN_LEN {
@@ -330,7 +354,7 @@ impl ResumeToken {
             previous = Some(origin);
             delivered.insert(origin, hlc_at(&raw, at + Origin::LEN));
         }
-        Ok(Self { hlc, origin, issued: Some(Issued { by, delivered }) })
+        Ok(Self { hlc, origin, issued: Some(Issued { by, delivered, pass }) })
     }
 }
 
@@ -494,6 +518,7 @@ mod tests {
             origin(5, 2),
             delivered,
         )
+        .in_pass(7)
     }
 
     #[test]
@@ -501,7 +526,9 @@ mod tests {
         let t = issued_token();
         let back = ResumeToken::decode(&t.encode()).unwrap();
         assert_eq!(back, t);
-        assert_eq!(back.issued.unwrap().delivered.len(), 2);
+        let issued = back.issued.unwrap();
+        assert_eq!(issued.delivered.len(), 2);
+        assert_eq!(issued.pass, 7, "the retention pass survives the round trip");
     }
 
     /// The single-stamp form: `hlc ‖ node ‖ epoch`, 44 bytes, no
@@ -540,8 +567,8 @@ mod tests {
     fn malformed_issued_tokens_are_rejected() {
         let raw = URL_SAFE_NO_PAD.decode(issued_token().encode()).unwrap();
 
-        // the version before the epoch existed, and one nobody issues
-        for version in [2, 4] {
+        // the version before the epoch existed, the one before the pass, and one nobody issues
+        for version in [2, 3, 5] {
             let mut wrong_version = raw.clone();
             wrong_version[0] = version;
             assert!(ResumeToken::decode(&URL_SAFE_NO_PAD.encode(wrong_version)).is_err());
@@ -601,6 +628,31 @@ mod tests {
         assert!(ResumeToken::decode_client(&URL_SAFE_NO_PAD.encode(&v2)).is_err());
     }
 
+    /// Version 3, the layout before a token carried its batch's retention pass (fault 18): refused whole, as malformed,
+    /// by both reads, one version at a time as before. Built from the layout rather than through `encode`.
+    #[test]
+    fn a_token_of_the_layout_before_the_pass_number_is_refused() {
+        let stamp = Stamp::new(
+            Hlc::new(1_700_000_000_000, 42),
+            NodeId::from_bytes([9; 16]),
+            Epoch::from_u64(4),
+        );
+        // version 3: version, stamp, by, count, then (origin, hlc) per origin
+        let mut v3 = vec![3u8];
+        v3.extend_from_slice(&stamp.to_key_bytes());
+        v3.extend_from_slice(&origin(5, 2).to_bytes());
+        v3.extend_from_slice(&1u16.to_be_bytes());
+        v3.extend_from_slice(&origin(3, 1).to_bytes());
+        v3.extend_from_slice(&Hlc::new(1_700_000_000_500, 1).to_bytes());
+        let v3 = URL_SAFE_NO_PAD.encode(&v3);
+
+        assert!(ResumeToken::decode(&v3).is_err(), "CLAIM: a member's own read refuses it");
+        assert!(
+            matches!(ResumeToken::decode_client(&v3), Err(Error::MalformedResumeToken)),
+            "CLAIM: and a client's, as malformed"
+        );
+    }
+
     /// The token names the issuer and each delivered origin by node and epoch: two epochs of one
     /// node are two entries, and the epoch of the entry's own origin survives the round trip.
     #[test]
@@ -629,7 +681,7 @@ mod tests {
         let raw = |t: &ResumeToken| URL_SAFE_NO_PAD.decode(t.encode()).unwrap().len();
         assert_eq!(raw(&token()), 44);
         assert_eq!(token().encode().len(), 59);
-        // 3 origins: 1 + 44 + 34 + 2 + 3 * 44
+        // 3 origins: 1 + 44 + 34 + 8 + 2 + 3 * 44
         let mut delivered = VersionVector::new();
         for n in 1..=3u8 {
             delivered.insert(origin(n, 1), Hlc::new(1, 0));
@@ -639,7 +691,7 @@ mod tests {
             origin(5, 2),
             delivered,
         );
-        assert_eq!(raw(&t), 1 + 44 + 34 + 2 + 3 * 44);
-        assert_eq!(raw(&t), 213);
+        assert_eq!(raw(&t), 1 + 44 + 34 + 8 + 2 + 3 * 44);
+        assert_eq!(raw(&t), 221);
     }
 }
