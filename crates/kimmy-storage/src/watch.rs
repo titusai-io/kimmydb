@@ -159,6 +159,14 @@ pub(crate) mod wait_seam {
     }
 }
 
+/// Test seam (unit ST, N1; pair 4a): the members a "not yet" answer names, where `error` is one, and `None` for any
+/// other. Named before the answer exists.
+#[cfg(test)]
+pub(crate) fn not_yet_of(error: &StorageError) -> Option<Vec<kimmy_core::NodeId>> {
+    let _ = error;
+    None
+}
+
 fn expired() -> StorageError {
     StorageError::Core(kimmy_core::Error::ResumeTokenExpired)
 }

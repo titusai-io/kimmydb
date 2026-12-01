@@ -25256,3 +25256,111 @@ async fn a_field_streams_last_event_names_the_delete_with_no_document_asked() {
         "CLAIM: the last event for X is `delete`: {frames:#?}"
     );
 }
+/// The full answer to a watch request that may be refused before its upgrade: the response head, and the JSON body
+/// where one is sent (`Value::Null` on an upgrade).
+async fn watch_answer(base: &str, path: &str, token: &str) -> (String, Value) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let host = base.strip_prefix("http://").expect("http url");
+    let mut stream = tokio::net::TcpStream::connect(host).await.expect("connect");
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\n\
+         Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Authorization: Bearer {token}\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.expect("write");
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        match stream.read(&mut byte).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => head.push(byte[0]),
+        }
+    }
+    let head = String::from_utf8_lossy(&head).into_owned();
+    if head.starts_with("HTTP/1.1 101") {
+        return (head, Value::Null);
+    }
+    let length: usize = head
+        .lines()
+        .find_map(|line| {
+            line.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().to_string())
+        })
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let mut body = vec![0u8; length];
+    stream.read_exact(&mut body).await.expect("the body");
+    (head, serde_json::from_slice(&body).unwrap_or(Value::Null))
+}
+
+/// Unit ST, NR-12 (pair 4a): the answer's form through the route. A client shown, on another member, a write of X this
+/// member lacks resumes here: `503`, code `resume_not_yet`, retry `wait`, a `Retry-After`, and the member it waits for
+/// named.
+#[tokio::test]
+async fn a_resume_on_a_member_behind_what_it_was_shown_is_answered_not_yet() {
+    use kimmy_storage::{ChangeEvent, Engine, WalkScope, WatchOptions, WatchScope};
+
+    let server = Server::start().await;
+    let token = server.root().await;
+    let res = server
+        .post("/v1/db/shop/collections", Some(&token), json!({"name": "c", "mergePolicy": "field"}))
+        .await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+    let engine = &server.state.engine;
+    let coll = engine.get_collection("shop", "c").unwrap();
+    let everything = |e: &Engine| {
+        e.entries_for_peer(kimmy_core::Hlc::ZERO, 10_000, WalkScope::Background).unwrap().entries
+    };
+    let x = kimmy_core::DocId::Int64(1);
+    engine.insert(&coll, bson::doc! { "_id": 1, "tag": "x" }).unwrap();
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = Engine::open(&other_dir.path().join("other.redb")).unwrap();
+    other.apply_batch(&everything(engine)).unwrap();
+    let other_coll = other.get_collection("shop", "c").unwrap();
+    let mut stream =
+        other.watch(WatchScope::Collection(other_coll.id), WatchOptions::default()).unwrap();
+    other.replace(&other_coll, &x, bson::doc! { "_id": 1, "tag": "u" }, false).unwrap();
+    let mut shown = Vec::new();
+    // Two batches: u, then v (a new document), so v's token is taken past the tail of u's batch.
+    for next in [Some(bson::doc! { "_id": 2, "tag": "v" }), None] {
+        while let Ok(Some(event)) =
+            tokio::time::timeout(std::time::Duration::from_millis(700), stream.next(&other)).await
+        {
+            if let ChangeEvent::Change { token, .. } = event {
+                shown.push(token);
+            }
+        }
+        if let Some(v) = next {
+            other.insert(&other_coll, v).unwrap();
+        }
+    }
+    assert_eq!(shown.len(), 2, "premise: the other member showed u and then v");
+    let resume = shown.pop().unwrap().encode();
+    assert_eq!(
+        engine.get(&coll, &x).unwrap().map(|d| d.get_str("tag").ok().map(str::to_string)),
+        Some(Some("x".to_string())),
+        "premise: this member lacks u"
+    );
+
+    let (head, body) = watch_answer(
+        &server.base,
+        &format!("/v1/db/shop/coll/c/watch?resume_after={resume}"),
+        &token,
+    )
+    .await;
+
+    let status: u16 = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let named = body.to_string().contains(&other.node_id().to_string());
+    assert_eq!(
+        (
+            status,
+            body["error"].clone(),
+            body["retry"].clone(),
+            head.to_ascii_lowercase().contains("retry-after:"),
+            named
+        ),
+        (503, json!("resume_not_yet"), json!("wait"), true, true),
+        "CLAIM: 503 resume_not_yet, retry wait, a Retry-After, and the member waited for named: {head} {body}"
+    );
+}

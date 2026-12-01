@@ -470,6 +470,11 @@ async fn a_token_whose_event_showed_an_old_cell_is_refused_where_it_was_swept() 
         shown.1
     );
     let token = last_token(&events);
+    // Under N1 (pair 4a), B holds what the client was shown: it takes A's write, so only a refusal can answer.
+    let a_write: Vec<OplogEntry> =
+        everything(&w.a).into_iter().filter(|e| e.stamp == token.to_stamp()).collect();
+    assert_eq!(a_write.len(), 1, "premise: A's write is found");
+    w.b.apply_batch(&a_write).unwrap();
     only_r3_can_refuse(&token, &w.b);
 
     let resumed = open(&w.b, Some(token));
