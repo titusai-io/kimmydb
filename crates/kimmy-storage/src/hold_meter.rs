@@ -1893,35 +1893,52 @@ mod tests {
         // so a non-zero count here proves nothing about `len`. Against the
         // same bulk without the sleeps, because an unoptimised build spends
         // real time off the CPU in a large bulk with nothing contending.
+        //
+        // Two claims, and only one is tried again. The sleeps landing in
+        // `read` and `write` cannot be moved by load: a sleep never
+        // undershoots. The bound on what they add to `off_cpu` is a claim
+        // about time NOT put there, and a loaded parallel run can add more
+        // than it to a hold of several seconds by scheduler delay alone (one
+        // did: 1.41 s of `off_cpu` over its base, with all 2 s of the sleeps
+        // in `read` and `write`). So that bound is tried again from a fresh
+        // base (`eventually_attributed`). A meter that leaves the sleeps out
+        // of the calls puts them in `off_cpu`, and breaks every attempt.
         let (engine, _dir) = fresh();
         let coll = engine.create_collection("shop", "orders").unwrap();
         let bulk = || {
             let docs = (0..200).map(|i| doc! { "n": i, "body": "x".repeat(4_000) }).collect();
             engine.insert_many(&coll, docs).unwrap();
         };
-        let base = during(&engine, WriterHolder::Bulk, bulk);
-        test_hooks::reset();
         // Long against what a busy machine adds to `off_cpu` by itself: a
         // bulk here has read 50 ms more of it than the same bulk before it,
         // with nothing wrong, and the bound below is half of this.
         let asleep = Duration::from_secs(1);
-        test_hooks::SLEEP_IN_FILE_SIZE.with(|s| s.set(asleep));
-        let row = during(&engine, WriterHolder::Bulk, bulk);
-        let calls = test_hooks::FILE_SIZE_CALLS.with(|c| c.get());
-        test_hooks::reset();
-        assert!(calls > 0, "the bulk grew the file inside its hold: {row:?}");
-        let slept = asleep * calls as u32;
-        let io = row.get(Component::Read) + row.get(Component::Write);
-        assert!(
-            io >= slept,
-            "{calls} file-size calls asleep {slept:?}, in the calls {io:?}: {row:?}"
-        );
-        let added_off = row.get(Component::OffCpu).saturating_sub(base.get(Component::OffCpu));
-        assert!(
-            added_off < slept / 2,
-            "{slept:?} asleep in file-size calls added {added_off:?} of off_cpu: {row:?} vs {base:?}"
-        );
-        assert_adds_up(&row);
+        eventually_attributed(|| {
+            test_hooks::reset();
+            let base = during(&engine, WriterHolder::Bulk, bulk);
+            test_hooks::reset();
+            test_hooks::SLEEP_IN_FILE_SIZE.with(|s| s.set(asleep));
+            let row = during(&engine, WriterHolder::Bulk, bulk);
+            let calls = test_hooks::FILE_SIZE_CALLS.with(|c| c.get());
+            test_hooks::reset();
+            if calls == 0 {
+                return Err(format!("premise: the bulk grew the file inside its hold: {row:?}"));
+            }
+            let slept = asleep * calls as u32;
+            let io = row.get(Component::Read) + row.get(Component::Write);
+            assert!(
+                io >= slept,
+                "{calls} file-size calls asleep {slept:?}, in the calls {io:?}: {row:?}"
+            );
+            let added_off = row.get(Component::OffCpu).saturating_sub(base.get(Component::OffCpu));
+            if added_off >= slept / 2 {
+                return Err(format!(
+                    "{slept:?} asleep in file-size calls added {added_off:?} of off_cpu: {row:?} vs {base:?}"
+                ));
+            }
+            assert_adds_up(&row);
+            Ok(row)
+        });
     }
 
     /// Closing the backend lets the store go even while another descriptor
