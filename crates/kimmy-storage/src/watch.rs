@@ -88,6 +88,36 @@ struct ReplayRead {
     pass: u64,
 }
 
+/// Test seam (unit ST, row ST-35): how many times, on this thread, a stream's read of the burial notices found it had
+/// lagged them.
+#[cfg(test)]
+pub(crate) mod lag_seam {
+    thread_local! {
+        pub(crate) static BURIED_LAGGED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+}
+
+/// Test seam (unit ST, the wake's row): run once when a stream on this thread next enters its wait, nothing new on disk,
+/// before it waits. A row that changes the store from there knows the stream is blocked, and only a wake can end it.
+#[cfg(test)]
+pub(crate) mod wait_seam {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static ENTERING: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn run_when_a_stream_next_waits(f: impl FnOnce() + 'static) {
+        ENTERING.with(|c| *c.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub(super) fn entering() {
+        if let Some(f) = ENTERING.with(|c| c.borrow_mut().take()) {
+            f();
+        }
+    }
+}
+
 fn expired() -> StorageError {
     StorageError::Core(kimmy_core::Error::ResumeTokenExpired)
 }
@@ -318,6 +348,7 @@ impl Engine {
             let resumed = options.resume_after.as_ref().map(|token| token.to_stamp().hlc);
             resumed.map_or(live.created, |at| at.min(live.created))
         });
+        crate::sync::at_the_end_of_the_open();
         Ok(Resolved { opened, start, incarnation_floor, floor_in_force, passes_drops_below })
     }
 
@@ -1759,6 +1790,8 @@ impl ChangeStream {
 
             // Phase 3: nothing new on disk. Wait to be told to look again.
             self.next_replay_from.get_or_insert(from);
+            #[cfg(test)]
+            wait_seam::entering();
             let woken = match &mut self.buried {
                 Some((_, buried)) => tokio::select! {
                     woken = self.rx.recv() => Woken::Entry(woken),
@@ -1790,6 +1823,8 @@ impl ChangeStream {
                 // Missed notices: which collections they named is unknown, so
                 // the collection is looked for instead of trusted.
                 Woken::Buried(Err(broadcast::error::RecvError::Lagged(_))) => {
+                    #[cfg(test)]
+                    lag_seam::BURIED_LAGGED.with(|lagged| lagged.set(lagged.get() + 1));
                     let id = self.buried.as_ref().map(|(id, _)| *id);
                     let gone = match id {
                         Some(id) => crate::engine::blocking(|| engine.collection_by_id(id))

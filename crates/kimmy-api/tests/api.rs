@@ -24486,7 +24486,10 @@ async fn claim_each_answered(server: &Server, token: &str, ways: &[Way]) {
         found.push((way.route, res.status, res.body.to_string().contains(REMOVED_TEXT)));
     }
     let answered: Vec<_> = ways.iter().map(|way| (way.route, way.after, false)).collect();
-    assert_eq!(found, answered, "CLAIM: once nothing is owed the same request is answered");
+    assert_eq!(
+        found, answered,
+        "CLAIM: each request is answered, with nothing of the removed text"
+    );
 }
 
 async fn waits_for_the_walk_then_is_answered(ways: Vec<Way>) {
@@ -25084,4 +25087,92 @@ async fn a_clients_delete_of_its_own_vectors_stays_whichever_member_serves_it() 
         );
         assert!(from.vector_rescans().unwrap().is_empty(), "CLAIM: and the delete leaves no mark");
     }
+}
+
+/// SWV-7. A PLANTED STATE, as [`the_vector_write_answers_with_what_it_stored`]'s: a drop record of the collection stands
+/// just above a live document of its `_id` alone, with nothing swept. The route's read asks for no path, so a client's
+/// vector of that document carries the stamp of its life, which the drop ended: it is not stored, and the answer says
+/// so. A document of its `_id` alone written above the record is of a later life, and its vector is stored.
+#[tokio::test]
+async fn a_vector_of_a_document_of_its_id_alone_is_judged_by_its_life_through_the_route() {
+    let server = Server::start().await;
+    let token = byo_collection(&server).await;
+    let res = server.post("/v1/db/shop/coll/docs/docs", Some(&token), json!({ "_id": "a" })).await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+    let engine = &server.state.engine;
+    let docs = engine.get_collection("shop", "docs").unwrap();
+    assert_eq!(docs.merge_policy, kimmy_core::MergePolicy::Field, "premise: a `field` collection");
+    let a = kimmy_core::DocId::String("a".into());
+    let made_from = engine.document_stamp(&docs, &a).unwrap().expect("premise: the document").hlc;
+    let record = kimmy_core::Stamp::new(
+        made_from.successor(),
+        kimmy_core::NodeId::from_bytes([7; 16]),
+        Epoch::ZERO,
+    );
+    engine
+        .record_database_tombstone_for_test(
+            kimmy_core::CollectionId::derive("shop", "docs"),
+            record,
+        )
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    assert_eq!(engine.collection_dropped_at(docs.id).unwrap(), Some(record), "premise: the record");
+    assert_eq!(
+        engine.get(&docs, &a).unwrap(),
+        Some(bson::doc! { "_id": "a" }),
+        "premise: the document is live, and of its `_id` alone"
+    );
+    let read = engine.read_source(&docs, &a, &[]).unwrap().expect("premise: the document");
+    assert!(
+        read.oldest.is_some_and(|oldest| oldest <= record.hlc),
+        "premise: a read of no path gives the life's stamp, at or below the record: {read:?}"
+    );
+    let refused = engine.vector_source_refusals();
+
+    let res = server
+        .put(
+            "/v1/db/shop/coll/docs/docs/a/vectors",
+            Some(&token),
+            json!([{ "chunk": 0, "vector": [1.0, 0.0, 0.0], "text": REMOVED_TEXT }]),
+        )
+        .await;
+    let shadow = engine.vector_collection("shop", "docs").unwrap().unwrap();
+    assert_eq!(
+        (
+            res.status,
+            res.body["stored"].as_u64(),
+            engine.get_vectors(&shadow, &a).unwrap().len(),
+            engine.vector_source_refusals() - refused,
+        ),
+        (200, Some(0), 0, 1),
+        "CLAIM: the write is no error, stores nothing, answers that it stored nothing, and the chunk is counted refused"
+    );
+
+    // The guard: a document of its `_id` alone written above the record.
+    let res = server.post("/v1/db/shop/coll/docs/docs", Some(&token), json!({ "_id": "b" })).await;
+    assert_eq!(res.status, 200, "premise: a write above the record is taken: {:?}", res.body);
+    let b = kimmy_core::DocId::String("b".into());
+    let above = engine.read_source(&docs, &b, &[]).unwrap().expect("premise: the document");
+    assert!(
+        above.oldest.is_some_and(|oldest| oldest > record.hlc),
+        "premise: its life began above the record: {above:?}"
+    );
+    let refused = engine.vector_source_refusals();
+    let res = server
+        .put(
+            "/v1/db/shop/coll/docs/docs/b/vectors",
+            Some(&token),
+            json!([{ "chunk": 0, "vector": [1.0, 0.0, 0.0], "text": "written above the record" }]),
+        )
+        .await;
+    assert_eq!(
+        (
+            res.status,
+            res.body["stored"].as_u64(),
+            engine.get_vectors(&shadow, &b).unwrap().len(),
+            engine.vector_source_refusals() - refused,
+        ),
+        (200, Some(1), 1, 0),
+        "CLAIM: the same request for a later life's document stores its vector, refusing nothing"
+    );
 }

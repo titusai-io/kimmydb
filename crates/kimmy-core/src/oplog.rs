@@ -644,6 +644,21 @@ mod tests {
         );
     }
 
+    /// ST-17's version leg: a token of version 4, the version before ST's fields, is refused whole, as malformed, by both
+    /// reads. A token of the present layout with its version byte set to 4.
+    #[test]
+    fn a_token_of_the_version_before_sts_fields_is_refused() {
+        let mut raw = URL_SAFE_NO_PAD.decode(issued_token().encode()).unwrap();
+        raw[0] = 4;
+        let v4 = URL_SAFE_NO_PAD.encode(&raw);
+
+        assert!(ResumeToken::decode(&v4).is_err(), "CLAIM: a member's own read refuses it");
+        assert!(
+            matches!(ResumeToken::decode_client(&v4), Err(Error::MalformedResumeToken)),
+            "CLAIM: and a client's, as malformed"
+        );
+    }
+
     /// The token names the issuer and each delivered origin by node and epoch: two epochs of one
     /// node are two entries, and the epoch of the entry's own origin survives the round trip.
     #[test]

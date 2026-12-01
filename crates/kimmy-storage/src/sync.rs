@@ -4395,6 +4395,13 @@ pub(crate) fn at_the_resume_start() {
     race_hooks::reach(race_hooks::Race::ResumeStart);
 }
 
+/// An open has made every check of where its stream starts and has not yet returned it (unit ST, row ST-19): a race
+/// point for tests, nothing in a build that ships.
+pub(crate) fn at_the_end_of_the_open() {
+    #[cfg(test)]
+    race_hooks::reach(race_hooks::Race::OpenEnd);
+}
+
 /// Retention kept a tombstone because a write of its collection arrived during its walk: the race absorbed, for tests.
 pub(crate) fn the_tombstone_removal_kept(kept: bool) {
     #[cfg(test)]
@@ -4501,6 +4508,9 @@ pub(crate) mod race_hooks {
         /// A resume from another member's token has passed its refusals by stamp and has not yet searched for where it
         /// starts (fault 18): a retention pass can commit in between.
         ResumeStart,
+        /// An open has made every check of where its stream starts and has not yet returned the stream (unit ST): a
+        /// sweep's chunk or a page can commit in between.
+        OpenEnd,
     }
 
     type Hook = Box<dyn FnOnce()>;

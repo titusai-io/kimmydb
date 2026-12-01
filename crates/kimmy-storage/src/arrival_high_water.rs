@@ -35,6 +35,10 @@ pub(crate) fn next_position(
 
 /// [`next_position`], reading `META` in the read transaction `txn` itself: for a stop-aware walk, which opens every table
 /// of its own with `open_walk_table` and so asks for the position through this.
+///
+/// **One `META` key, no walk.** It must never iterate a table: the walks that call it are held stop-aware by
+/// `tests/walks_stop.rs`, and a walk read through here would escape that guard. (It is not listed in the guard's
+/// `BOUNDED_READS`, which holds only functions that iterate.)
 pub(crate) fn next_position_in(txn: &redb::ReadTransaction, last: Option<u64>) -> Result<u64> {
     next_position(last, &txn.open_table(tables::META)?)
 }

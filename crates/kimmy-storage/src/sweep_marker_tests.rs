@@ -3461,3 +3461,395 @@ fn a_refused_vector_row_is_marked_and_a_rewind_does_not_put_it_back() {
         "CLAIM: the rewind does not put the refused row back"
     );
 }
+
+// -- R1's own row: a client's vector of a document of its `_id` alone, at the commit that buries it (SWV-8) ---------
+
+/// B made `shop.orders`, a `field` collection with a `byo` vector configuration, after A's drop of the name, has taken
+/// A's documents and has not heard the drop: document 1 of its `_id` alone, the others with a field, more than one
+/// commit of a sweep. B holds a client's vector of document 1 and one of the last document, each made as the route
+/// makes it (a read that asks for no path). B's sweep is stopped right after its first commit, which buries document 1.
+/// **The vector's `source_oldest` is not a premise:** the claim at the stop is where a fill left NONE is seen.
+#[test]
+fn the_commit_that_buries_a_document_of_its_id_alone_takes_a_clients_vector_of_it() {
+    let policy = kimmy_core::MergePolicy::Field;
+    let (a, _da) = engine();
+    let (b, _db) = engine();
+    let first = a.create_collection_with_policy("shop", "orders", policy, None).unwrap();
+    a.insert(&first, doc! { "_id": 1_i64 }).unwrap();
+    for id in 2..=LAST_THINNED {
+        a.insert(&first, doc! { "_id": id, "text": "old" }).unwrap();
+    }
+    let before_the_drop = everything(&a);
+    later();
+    a.drop_collection("shop", "orders").unwrap();
+    a.finish_purges_now().unwrap();
+    let dropped = a.collection_dropped_at(orders_id()).unwrap().expect("premise: the record");
+    let the_drop = everything(&a)
+        .into_iter()
+        .find(|e| e.kind == OpKind::DropCollection && e.collection == orders_id())
+        .expect("premise: the drop's entry");
+    later();
+    b.create_collection_with_policy("shop", "orders", policy, None).unwrap();
+    b.configure_vectors("shop", "orders", byo_config()).unwrap();
+    b.apply_batch(&before_the_drop).unwrap();
+    let parent = b.get_collection("shop", "orders").unwrap();
+    assert_eq!(
+        b.get(&parent, &DocId::Int64(1)).unwrap(),
+        Some(doc! { "_id": 1_i64 }),
+        "premise: document 1 is of its `_id` alone"
+    );
+    let standing = b.get_collection("shop", &shadow_name("orders")).unwrap();
+    for id in [1, LAST_THINNED] {
+        let source = DocId::Int64(id);
+        let read = b.read_source(&parent, &source, &[]).unwrap().expect("premise: the document");
+        let mut chunk = chunks_of(id, 1);
+        chunk[0].source_hlc = read.stamp.hlc;
+        chunk[0].source_oldest = read.oldest;
+        assert_eq!(
+            b.put_vectors(&standing, &source, &chunk).unwrap(),
+            1,
+            "premise: a client's vector of document {id}, stored, no drop heard"
+        );
+    }
+    assert!(crate::late_drop::owes_a_sweep(&parent, dropped.hlc), "premise: B owes the sweep");
+
+    let b = Arc::new(b);
+    let stopper = Arc::clone(&b);
+    crate::late_drop::hooks::run_after_the_next_chunk(move || stopper.stop_walks());
+    let outcome = b.apply_batch(std::slice::from_ref(&the_drop));
+    assert!(
+        matches!(outcome, Err(crate::StorageError::Stopping(_))),
+        "premise: the stop: {outcome:?}"
+    );
+
+    let parent = b.get_collection("shop", "orders").unwrap();
+    assert_eq!(b.get(&parent, &DocId::Int64(1)).unwrap(), None, "premise: document 1 is buried");
+    assert!(
+        b.get(&parent, &DocId::Int64(LAST_THINNED)).unwrap().is_some(),
+        "premise: the last document is not reached"
+    );
+    assert_eq!(vectors_held_of(&b, LAST_THINNED), 1, "premise: the pass has not run");
+    assert_eq!(
+        vectors_held_of(&b, 1),
+        0,
+        "CLAIM: at the stop no chunk of the buried document of its `_id` alone is held"
+    );
+    b.insert(&parent, doc! { "_id": 1_i64 }).unwrap();
+    assert_eq!(
+        vectors_held_of(&b, 1),
+        0,
+        "CLAIM: and a new document under its `_id`, written there, has none"
+    );
+}
+
+// -- The doors judge a row by the bound the marker is in (ADR-231) --------------------------------------------------
+
+/// B made `shop.orders` above a drop it holds no record of, and took document 1 of the life before; it holds a
+/// client's chunk of document 1 made from it. The sweep is then recorded as owed on the collection and on its vector
+/// collection, **A PLANTED STATE:** the marker alone, no record and no floor, as a page that names the drop by a floor
+/// leaves it, so the bound in force is the marker's time and comes from nothing else. W, a copy of B taken before the
+/// marker, writes the chunk again: stamped above the marker and above B's, made from the same document, at or below
+/// the marker. Each door offers W's chunk to B.
+struct UnderAMarker {
+    b: Engine,
+    w: Engine,
+    owed: Stamp,
+    /// W's write of the chunk, as an entry.
+    offered: OplogEntry,
+    _dirs: [tempfile::TempDir; 3],
+}
+
+/// The texts of the chunks `e` holds of document `id` of `shop.orders`.
+fn chunk_texts_of(e: &Engine, id: i64) -> Vec<String> {
+    let shadow = e.get_collection("shop", &shadow_name("orders")).unwrap();
+    e.get_vectors(&shadow, &DocId::Int64(id)).unwrap().into_iter().map(|c| c.text).collect()
+}
+
+fn a_chunk_above_a_marker_with_no_record() -> UnderAMarker {
+    let shadow = shadow_name("orders");
+    let (a, da) = engine();
+    let (b, db) = engine();
+    let (w, dw) = engine();
+    let first = a.create_collection("shop", "orders").unwrap();
+    a.insert(&first, doc! { "_id": 1_i64, "text": "old" }).unwrap();
+    let before = everything(&a);
+    later();
+    let owed = Stamp::new(Hlc::new(crate::physical_now_ms(), 0), no_origin(), Epoch::ZERO);
+    later();
+    b.create_collection("shop", "orders").unwrap();
+    b.configure_vectors("shop", "orders", byo_config()).unwrap();
+    b.apply_batch(&before).unwrap();
+    let parent = b.get_collection("shop", "orders").unwrap();
+    let read = b.read_source(&parent, &DocId::Int64(1), &[]).unwrap().expect("premise: document 1");
+    assert!(
+        read.oldest.is_some_and(|oldest| oldest <= owed.hlc),
+        "premise: a vector of document 1 is made from what is at or below the marker: {read:?}"
+    );
+    let chunk = |text: &str| {
+        let mut chunk = chunks_of(1, 1);
+        chunk[0].source_hlc = read.stamp.hlc;
+        chunk[0].source_oldest = read.oldest;
+        chunk[0].text = text.into();
+        chunk
+    };
+    let standing = b.get_collection("shop", &shadow).unwrap();
+    assert_eq!(b.put_vectors(&standing, &DocId::Int64(1), &chunk("held")).unwrap(), 1, "premise");
+    let held_at = everything(&b)
+        .into_iter()
+        .rfind(|e| e.stamp.node == b.node_id() && e.collection == shadow_of_orders())
+        .expect("premise: B's chunk's entry")
+        .stamp;
+    transfer(&w, &b);
+
+    for name in ["orders", shadow.as_str()] {
+        let row = b.get_collection("shop", name).unwrap();
+        assert!(crate::late_drop::owes_a_sweep(&row, owed.hlc), "premise: {name} owes the sweep");
+        plant_marker(&b, name, owed);
+        assert_eq!(floor_of_row(&b, name), None, "premise: no floor on {name}");
+        assert_eq!(
+            b.collection_dropped_at(CollectionId::derive("shop", name)).unwrap(),
+            None,
+            "premise: no record of {name}"
+        );
+    }
+    assert_eq!(
+        b.collection_dropped_at(kimmy_core::database_drop_id("shop")).unwrap(),
+        None,
+        "premise: nor of the database"
+    );
+
+    later();
+    let on_w = w.get_collection("shop", &shadow).unwrap();
+    assert_eq!(w.put_vectors(&on_w, &DocId::Int64(1), &chunk("offered")).unwrap(), 1, "premise");
+    let written: Vec<OplogEntry> = everything(&w)
+        .into_iter()
+        .filter(|e| {
+            e.stamp.node == w.node_id()
+                && e.collection == shadow_of_orders()
+                && e.kind.is_document()
+        })
+        .collect();
+    let [offered] = written.as_slice() else {
+        panic!("premise: one entry for W's chunk: {written:?}");
+    };
+    assert!(
+        offered.stamp.hlc > owed.hlc && offered.stamp > held_at,
+        "premise: stamped above the marker and above the chunk B holds"
+    );
+    assert_eq!(chunk_texts_of(&b, 1), ["held"], "premise: B holds its own chunk");
+    UnderAMarker { b, w, owed, offered: offered.clone(), _dirs: [da, db, dw] }
+}
+
+/// The claim at each door, `counted` being B's count of refusals before the offer.
+fn claim_refused_by(world: &UnderAMarker, counted: u64, door: &str) {
+    assert_eq!(marker_of(&world.b, "orders"), Some(world.owed), "premise: the marker stands");
+    assert_eq!(
+        (chunk_texts_of(&world.b, 1), world.b.vector_source_refusals() > counted),
+        (vec!["held".to_string()], true),
+        "CLAIM: by {door}, a chunk above the marker made from at or below it is refused and counted"
+    );
+}
+
+/// W's pages of the vector collection under `progress`, applied to B; how many rows they carried.
+fn offered_by_pages(world: &UnderAMarker, mut progress: SnapshotProgress) -> usize {
+    let mut carried = 0;
+    while !progress.is_complete() {
+        let page = world.w.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+        carried += page.documents.len();
+        world.b.apply_snapshot_page(world.w.node_id(), &mut progress, &page).unwrap();
+    }
+    carried
+}
+
+#[test]
+fn a_chunk_from_below_a_marker_with_no_record_is_refused_by_an_entry() {
+    let world = a_chunk_above_a_marker_with_no_record();
+    let counted = world.b.vector_source_refusals();
+    world.b.apply_batch(std::slice::from_ref(&world.offered)).unwrap();
+    claim_refused_by(&world, counted, "an entry");
+}
+
+#[test]
+fn a_chunk_from_below_a_marker_with_no_record_is_refused_by_a_snapshot_page() {
+    let world = a_chunk_above_a_marker_with_no_record();
+    let counted = world.b.vector_source_refusals();
+    let carried = offered_by_pages(&world, SnapshotProgress::of_collection(shadow_of_orders()));
+    assert!(carried >= 1, "premise: a page carries W's chunk");
+    claim_refused_by(&world, counted, "a snapshot page");
+}
+
+#[test]
+fn a_chunk_from_below_a_marker_with_no_record_is_refused_by_a_converge_page() {
+    let world = a_chunk_above_a_marker_with_no_record();
+    let progress = SnapshotProgress::of_collection_converging(
+        shadow_of_orders(),
+        kimmy_core::VersionVector::new(),
+    );
+    assert_eq!(progress.policy(), SnapshotPolicy::Converge, "premise: a converge pull");
+    let counted = world.b.vector_source_refusals();
+    let carried = offered_by_pages(&world, progress);
+    assert!(carried >= 1, "premise: a page carries W's chunk");
+    claim_refused_by(&world, counted, "a converge page");
+}
+
+// -- A stream of a vector collection is told when a sweep takes its chunks (unit ST, R2) ------------------------------
+
+/// ST (the tester's SHOULD on ST-29, ruled): a client can watch a vector collection by its name (kimmy-api exec.rs's
+/// `collection`, "the one place every client's read, write and subscription by name passes"). B made `shop.orders`, a
+/// `field` collection with a `byo` vector configuration, after A's drop of the name, took A's document 1 and holds a
+/// client's vector of it. A stream of the vector collection is open and idle when the drop reaches B: the sweep buries
+/// document 1 and, in the same commit, takes its chunk, a bare tombstone with no entry. **The stream of the vector
+/// collection ends.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_of_a_vector_collection_ends_when_a_sweep_takes_its_chunks() {
+    let policy = kimmy_core::MergePolicy::Field;
+    let (a, _da) = engine();
+    let (b, _db) = engine();
+    let first = a.create_collection_with_policy("shop", "orders", policy, None).unwrap();
+    a.insert(&first, doc! { "_id": 1_i64, "text": "old" }).unwrap();
+    let before_the_drop = everything(&a);
+    later();
+    a.drop_collection("shop", "orders").unwrap();
+    a.finish_purges_now().unwrap();
+    let the_drop = everything(&a)
+        .into_iter()
+        .find(|e| e.kind == OpKind::DropCollection && e.collection == orders_id())
+        .expect("premise: the drop's entry");
+    later();
+    b.create_collection_with_policy("shop", "orders", policy, None).unwrap();
+    b.configure_vectors("shop", "orders", byo_config()).unwrap();
+    b.apply_batch(&before_the_drop).unwrap();
+    let parent = b.get_collection("shop", "orders").unwrap();
+    let standing = b.get_collection("shop", &shadow_name("orders")).unwrap();
+    let read = b.read_source(&parent, &DocId::Int64(1), &[]).unwrap().expect("premise: document 1");
+    let mut chunk = chunks_of(1, 1);
+    chunk[0].source_hlc = read.stamp.hlc;
+    chunk[0].source_oldest = read.oldest;
+    assert_eq!(b.put_vectors(&standing, &DocId::Int64(1), &chunk).unwrap(), 1, "premise: a vector");
+    let mut stream = b
+        .watch(crate::WatchScope::Collection(shadow_of_orders()), crate::WatchOptions::default())
+        .expect("premise: the vector collection's stream opens");
+    let idle = tokio::time::timeout(std::time::Duration::from_millis(500), stream.next(&b)).await;
+    assert!(idle.is_err(), "premise: the stream is idle: {idle:?}");
+
+    b.apply_batch(std::slice::from_ref(&the_drop)).unwrap();
+
+    assert_eq!(b.get(&parent, &DocId::Int64(1)).unwrap(), None, "premise: document 1 is buried");
+    assert_eq!(vectors_held_of(&b, 1), 0, "premise: and its chunk is taken");
+    assert!(
+        b.get_collection("shop", &shadow_name("orders")).is_ok(),
+        "premise: the vector collection stands (no burial's notice)"
+    );
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next(&b)).await;
+    assert!(
+        matches!(&ended, Ok(Some(crate::ChangeEvent::Invalidate { reason })) if reason.as_str() == "CollectionDropped"),
+        "CLAIM: the stream of the vector collection ends: {ended:?}"
+    );
+}
+
+/// Whether any standing collection, a vector collection included, owes a sweep by the test a start's reconcile makes:
+/// the names of those that do.
+fn owing_a_sweep(m: &Engine) -> Vec<String> {
+    let records_held: std::collections::HashMap<CollectionId, Stamp> =
+        m.collections_dropped().unwrap().into_iter().collect();
+    m.all_collections()
+        .unwrap()
+        .into_iter()
+        .filter(|standing| {
+            records_held
+                .get(&standing.id)
+                .copied()
+                .max(standing.sweep_owed)
+                .is_some_and(|dropped| crate::late_drop::owes_a_sweep(standing, dropped.hlc))
+        })
+        .map(|standing| standing.name)
+        .collect()
+}
+
+/// The world of the two rows below: `a_held_vector_collection_that_owes_the_drop_nothing`'s M, which then makes the
+/// collection with the walk held (it owes the walk; neither collection owes a sweep, the new one's floor being the
+/// drop's). Answers M, the stops lifted.
+fn the_walk_alone_is_owed() -> (Arc<Engine>, tempfile::TempDir) {
+    let HeldAhead { m, dir } = a_held_vector_collection_that_owes_the_drop_nothing();
+    m.stop_walks();
+    let made = make_orders(&m);
+    assert!(matches!(made, Err(crate::StorageError::Stopping(_))), "premise: held: {made:?}");
+    assert!(walk_owed(&m), "premise: the walk is owed, the collection standing");
+    m.lift_stops_for_test();
+    // No collection, the vector collection included, owes a sweep: the start takes no chunk of a sweep of its own
+    // (whose commit marks by the chunk's path), and runs the owed walks alone.
+    assert_eq!(owing_a_sweep(&m), Vec::<String>::new(), "premise: no collection owes a sweep");
+    (Arc::new(m), dir)
+}
+
+/// The SOURCE walk alone takes a chunk a client can read on the vector collection, with no chunk of any sweep before
+/// it. M holds the vector collection of `shop.orders` with a floor at the drop and a vector made from the text from
+/// before it; it makes the collection with the walk held. A stream of the vector collection is open and idle. The
+/// start's reconcile runs the owed walk, which takes that vector, a bare tombstone with no entry. **The stream of the
+/// vector collection ends.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_of_a_vector_collection_ends_when_the_source_walk_alone_takes_a_chunk() {
+    let (m, _dm) = the_walk_alone_is_owed();
+    let mut stream = m
+        .watch(crate::WatchScope::Collection(shadow_of_orders()), crate::WatchOptions::default())
+        .expect("premise: the vector collection's stream opens");
+    let idle = tokio::time::timeout(std::time::Duration::from_millis(500), stream.next(&m)).await;
+    assert!(idle.is_err(), "premise: the stream is idle: {idle:?}");
+
+    m.reconcile_late_drops().unwrap();
+
+    assert_eq!(
+        (vectors_held_of(&m, THINNED_AHEAD), vectors_held_of(&m, FILLER_VECTORS), walk_owed(&m)),
+        (0, SHADOW_ROWS, false),
+        "premise: the walk took the vector of the old text alone, and owes nothing"
+    );
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next(&m)).await;
+    assert!(
+        matches!(&ended, Ok(Some(crate::ChangeEvent::Invalidate { reason })) if reason.as_str() == "CollectionDropped"),
+        "CLAIM: the stream of the vector collection ends: {ended:?}"
+    );
+}
+
+/// The wake: a stream of the vector collection is WAITING (blocked in its wait, as the seam says) when the start's
+/// reconcile runs the owed source walk (the world above), which takes the vector with no entry and appends nothing, so
+/// nothing on disk wakes it. **The mark's wake ends it**, well inside the five seconds it is given.
+#[test]
+fn a_waiting_stream_of_a_vector_collection_is_woken_by_the_walks_mark() {
+    let (m, _dm) = the_walk_alone_is_owed();
+    let (waiting_tx, waiting_rx) = std::sync::mpsc::channel::<()>();
+    let watcher = Arc::clone(&m);
+    let waiting = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut stream = watcher
+            .watch(
+                crate::WatchScope::Collection(shadow_of_orders()),
+                crate::WatchOptions::default(),
+            )
+            .expect("premise: the vector collection's stream opens");
+        crate::watch::wait_seam::run_when_a_stream_next_waits(move || waiting_tx.send(()).unwrap());
+        // The timeout is made inside the runtime, which its timer needs.
+        let next = rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), stream.next(&watcher)).await
+        });
+        match next {
+            Err(_) => "nothing within five seconds".to_string(),
+            Ok(None) => "closed".to_string(),
+            Ok(Some(crate::ChangeEvent::Invalidate { reason })) => reason.as_str().to_string(),
+            Ok(Some(crate::ChangeEvent::Change { .. })) => "a change".to_string(),
+        }
+    });
+    waiting_rx.recv().expect("premise: the stream is waiting");
+
+    m.reconcile_late_drops().unwrap();
+
+    assert_eq!(
+        (vectors_held_of(&m, THINNED_AHEAD), walk_owed(&m)),
+        (0, false),
+        "premise: the walk took the vector of the old text"
+    );
+    assert_eq!(
+        waiting.join().unwrap(),
+        "CollectionDropped",
+        "CLAIM: the waiting stream is woken by the mark, and ends"
+    );
+}
