@@ -32438,3 +32438,20 @@ mutants on the apply, the hold and the burial (each of the model's mutants has a
 - **A refusal is answered before the wait:** each is a fact that waiting does not undo for this client.
 
 **Costs.** Each shown `document` delete reads its record's header (one point read), and each event with no record standing reads the witnessed vector, in the event's one read. A shown `field` tombstone's merge state is now decoded for its vector, and one that does not decode ends the stream, as a record that does not decode does (ADR-278). A resume on a member that is behind waits for replication; if the member the client was on showed a write no other member holds and is down, every other member waits for it, and the client may start again from a fresh read. **A stand-in, said:** the no-record term is the witnessed vector, which can stand on an observation another member never serves on; the wait it brings is to be ended by a figure that counts no observation, which comes next.
+
+## ADR-280 — A resume is judged against the document the member stores
+
+**Status:** accepted, for 0.62.0, with [ADR-279](#adr-279--a-resume-elsewhere-waits-until-the-member-holds-what-its-client-was-shown) (unit ST, N1-D).
+
+**The case** (fault 13). Two members write one `document` collection's document without having heard each other. A member that took the older write first logs both, older then newer. A client shown the newer write on another member resumes on this one: the older write lies above the token's vector, is sent, and the client ends with an overwritten document, for good. N1 does not reach it: the member holds everything the client was shown, and the older entry still lies ahead of the stream in its own arrival order.
+
+**Decision.**
+- **At every resume, the member's own token too, a SHOWN stream judges each `document` entry that lies below the resume's boundary** (the next arrival position, read in the resume's one read, ADR-279) by the record the member stores for its `_id`, read in the event's one read with the mark:
+  - **a document stands:** the entry is sent only if its stamp is not below the record's (the apply's own order); every older entry is passed over, a delete among them;
+  - **none stands** (a tombstone, or no record): every delete is sent, and anything else is passed over.
+- **At or above the boundary nothing changes**, and a stream opened with no token passes nothing over: every entry there arrived after the resume, from a member that already held what the client was shown.
+- **Every scope.** The embedding worker, which acts on each entry, is not judged.
+
+**Why the deletes.** A delete shows no document and leaves the client where the member is. Under a tombstone a delete OLDER than the stored one is sent too: it can be the only delete this member has (a newer one taken bare, by a page), and passing it over would leave the client holding the document. The stored tombstone's stamp is in H (ADR-279), so a member that holds the older delete and not the newer one waits.
+
+**Costs.** One point read of the record for each `document` entry a resumed stream hands out from below its boundary. The resume's one read (ADR-279) now runs at every resume, a single-stamp token's included: one read transaction more for such a resume, ahead of its refusals, which still answer first. A client can be sent two deletes of one document.

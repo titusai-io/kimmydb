@@ -253,6 +253,10 @@ enum Told {
     /// The collection's mark rose over the one the stream kept: the stream ends, and nothing is sent for the entry
     /// ([MINE 10]).
     Ended(InvalidateReason),
+    /// **N1-D** (unit ST, plan 3.5.4): a `document` entry below the resume's boundary that the stored record says the
+    /// client must not be sent (an older write under a standing document, or anything but a delete where none stands).
+    /// Nothing is sent for it.
+    PassedOver,
 }
 
 /// Test seams (unit ST, S2): how many reads of a stored document, on this thread, made an event (FS-9); and a hook run
@@ -367,6 +371,7 @@ impl Engine {
             floor_in_force,
             passes_drops_below,
             chain,
+            one_read_at,
         } = resolved?;
 
         // **Pair C's boundary is the WAKE-UP reader's, whatever its scope** (unit ST, plan 3.5.7): the embedding worker
@@ -417,6 +422,12 @@ impl Engine {
             chain,
             marked,
             h,
+            // N1-D's boundary, on a SHOWN resume (unit ST, plan 3.5.4): the one read's position, the member's own token
+            // too. An open with no token passes nothing over.
+            judged_below: match options.reader {
+                Reader::Shown => one_read_at,
+                Reader::WakeUp => None,
+            },
         })
     }
 
@@ -439,14 +450,14 @@ impl Engine {
             }
         }
 
-        // **[MINE 17] The one read (unit ST, plan 3.5.5)**, for a resume from an issued token: this member's next
+        // **[MINE 17] The one read (unit ST, plan 3.5.5)**, for every resume: this member's next
         // arrival position and its witnessed vector, in one read transaction, before anything else of the resume is
         // read. N1's test is made on this witnessed vector, and the resume's boundary is this position: every entry at
         // or above it was appended by a member that already held what the test found. Every read a refusal rests on is
         // made after it.
         let one_read = match &options.resume_after {
-            Some(token) if token.issued.is_some() => Some(self.position_and_witnessed()?),
-            _ => None,
+            Some(_) => Some(self.position_and_witnessed()?),
+            None => None,
         };
 
         // The member's present retention pass, read before every refusal of the open (fault 18, K1-A): a removal a
@@ -614,7 +625,16 @@ impl Engine {
             lowest.map_or(below, |lowest| lowest.min(below))
         });
         crate::sync::at_the_end_of_the_open();
-        Ok(Resolved { opened, start, incarnation_floor, floor_in_force, passes_drops_below, chain })
+        let one_read_at = one_read.as_ref().map(|(at, _)| *at);
+        Ok(Resolved {
+            opened,
+            start,
+            incarnation_floor,
+            floor_in_force,
+            passes_drops_below,
+            chain,
+            one_read_at,
+        })
     }
 
     /// Move a start position forward past a drop of this collection.
@@ -1658,6 +1678,8 @@ struct Resolved {
     passes_drops_below: Option<Hlc>,
     /// See `ChangeStream::chain`.
     chain: Option<Chain>,
+    /// The next arrival position the resume's one read found ([MINE 17]), for every resume.
+    one_read_at: Option<u64>,
 }
 
 /// What a stream's resolve of where it starts did, for [`report_resolve`].
@@ -1980,6 +2002,9 @@ pub struct ChangeStream {
     /// shown, joined at each event by H-R. Every token carries it. `None` on the WAKE-UP reader's, whose tokens carry
     /// none.
     h: Option<VersionVector>,
+    /// **N1-D** (unit ST, plan 3.5.4), on a SHOWN stream resumed from any token, a single stamp's too: the arrival
+    /// position its one read found. A `document` entry below it is judged by the record this member stores for its `_id`.
+    judged_below: Option<u64>,
 }
 
 impl ChangeStream {
@@ -2290,13 +2315,15 @@ impl ChangeStream {
             (Reader::Shown, true) => {
                 let named = self.named.get(&entry.collection).cloned();
                 let kept = self.chain.as_ref().map(|chain| chain.mark);
-                match engine.told(&entry, named.as_ref(), kept.as_ref()) {
+                let judged = self.judged_below.is_some_and(|boundary| position < boundary);
+                match engine.told(&entry, named.as_ref(), kept.as_ref(), judged) {
                     Ok((told, found)) => {
                         if let Some(found) = found {
                             self.named.insert(entry.collection, found);
                         }
                         match told {
                             Told::Shown(shown, oldest, term) => (shown, oldest, term),
+                            Told::PassedOver => return None,
                             Told::Ended(reason) => {
                                 self.finished = true;
                                 return Some(ChangeEvent::Invalidate { reason });
@@ -2444,6 +2471,7 @@ impl Engine {
         entry: &OplogEntry,
         named: Option<&(String, String)>,
         kept: Option<&CollectionMark>,
+        judged: bool,
     ) -> Result<(Told, Option<(String, String)>)> {
         let txn = self.db().begin_read()?;
         let row = {
@@ -2480,18 +2508,35 @@ impl Engine {
             // tombstone's stamp where one stands, and the term with no record where none does (plan 3.5.2, draft 12).
             let mut term = VersionVector::new();
             term.observe(entry.stamp);
-            if entry.kind == OpKind::Delete
+            let is_delete = entry.kind == OpKind::Delete;
+            if (judged || is_delete)
                 && let Some(id) = &entry.doc_id
             {
                 let key = crate::docs::doc_key(id)?;
-                match txn.open_table(tables::DOCS)?.get((row.id.0, key.as_slice()))? {
-                    Some(raw) => {
-                        let (stamp, live) = codec::doc_record_header(raw.value())?;
-                        if !live {
-                            term.observe(stamp);
-                        }
+                let record = match txn.open_table(tables::DOCS)?.get((row.id.0, key.as_slice()))? {
+                    Some(raw) => Some(codec::doc_record_header(raw.value())?),
+                    None => None,
+                };
+                // **N1-D** (unit ST, plan 3.5.4), below the resume's boundary: does a document stand? Where one does,
+                // the entry is sent only if its stamp is not below the record's (the apply's own order, the full
+                // stamp), and every older entry is passed over, a delete among them. Where none does (a tombstone, or
+                // no record), every delete is sent and anything else is passed over. In the transaction that read the
+                // mark above, so a sweep's removal ends the stream rather than reading as no record.
+                if judged {
+                    let sent = match record {
+                        Some((stamp, true)) => entry.stamp >= stamp,
+                        Some((_, false)) | None => is_delete,
+                    };
+                    if !sent {
+                        return Ok((Told::PassedOver, found));
                     }
-                    None => term.merge(&no_record()?),
+                }
+                if is_delete {
+                    match record {
+                        Some((stamp, false)) => term.observe(stamp),
+                        Some((_, true)) => {}
+                        None => term.merge(&no_record()?),
+                    }
                 }
             }
             return Ok((Told::Shown(Shown::of_entry(entry), None, Some(term)), found));

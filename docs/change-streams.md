@@ -556,6 +556,14 @@ never waits. A token with no `H` (the embedding worker's) is judged by its deliv
 was on showed it a write no other member holds and is down, every other member waits for it:** the client can wait, or
 start again from a fresh read.
 
+**A resume is never sent a `document` write the member has since overwritten** ([ADR-280](decisions.md#adr-280--a-resume-is-judged-against-the-document-the-member-stores)).
+Every member orders the same writes by arrival, and a member can log an older write of a document before a newer one.
+So at every resume, on its own token or another member's, a `document` collection's write that arrived before the
+resume is checked against the record the member stores for that `_id`. Where a document stands, the write is sent only
+if it is that document's latest; older writes, deletes among them, are passed over. Where none stands, every delete is
+sent and nothing else is. A write that arrives after the resume, and every write of a stream opened with no token, is
+sent as before. A client can be sent two deletes of one document.
+
 **A token issued before a rewind or a restore is another member's token once the member is
 reopened.** The issuer in a token is an origin, a node and its epoch. A plain restart keeps
 the epoch, so the token still resumes exactly. A rewind clears the epoch and a restore does not
