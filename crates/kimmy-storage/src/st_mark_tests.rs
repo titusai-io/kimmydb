@@ -955,6 +955,19 @@ async fn a_sweep_during_the_open_ends_the_stream_before_it_emits() {
 
 // -- Between the sweep's chunks (ST-13, ST-24) ------------------------------------------------------------------------
 
+/// `e`'s clock put 30 s ahead of the wall (inside the clock bound), so that every time it mints from here, until the
+/// wall catches up, has that one wall time and differs from the last only in its logical count. Two marks with nothing
+/// between them then differ only if each is minted: a time read from the wall, or the clock's last wall time, gives both
+/// the same.
+fn the_clock_ahead_of_the_wall(e: &Engine) {
+    let ahead = Hlc::new(crate::physical_now_ms() + 30_000, 0);
+    e.advance_clock_past(&Stamp::new(ahead, e.node_id(), e.origin().epoch));
+    assert!(
+        e.clock_last().wall_ms > crate::physical_now_ms(),
+        "premise: the clock is ahead of the wall"
+    );
+}
+
 /// Life 1 with `n` documents (ids 1000 and up) on `b`'s newer life, and the drop's entry.
 fn a_newer_life_with_many(n: i64) -> NewerLife {
     let (a, da) = engine();
@@ -1077,6 +1090,7 @@ fn every_changing_chunk_of_a_sweep_marks() {
 fn a_stream_opened_between_two_chunks_with_nothing_between_ends_at_the_second() {
     let rt = runtime();
     let w = a_newer_life_with_many(1_500);
+    the_clock_ahead_of_the_wall(&w.b);
     let b = std::sync::Arc::new(w.b);
     let mut between: Option<ChangeStream> = None;
 
@@ -1779,6 +1793,7 @@ fn stored_row(e: &Engine) -> crate::meta::CollectionMeta {
 #[test]
 fn two_changing_chunks_with_nothing_between_raise_two_marks() {
     let w = a_newer_life_with_many(1_500);
+    the_clock_ahead_of_the_wall(&w.b);
     let b = std::sync::Arc::new(w.b);
     assert!(stored_row(&b).mark.is_empty(), "premise: no mark before the sweep");
     let mut first = None;
