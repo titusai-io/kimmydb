@@ -15251,7 +15251,10 @@ route (a whole page, a repair's, a `Converge`'s, `document` and `field`). It is 
 this member's clock bound, which stops the page as a far-future document does: nothing written, no coverage granted, the
 snapshot not moved, the same page applied once due. `record_bare_tombstone` takes that bound on the tombstone's own
 stamp; a delete over a live document has the apply's own. **A collection's drop on a page keeps this ADR's gate**, and
-so does a definition's state. **Costs:** a sender holding one such delete beyond a receiver's bound cannot be taken a
+so does a definition's state. **Costs:** **the trust given up (the C1 cure review's SHOULD):** a page can now delete
+any document by key at a stamp up to the receiver's clock bound, not only within the sender's coverage. Drops and
+definitions keep the gate because their reach is a whole collection; a document's delete reaches one document, and its
+stamp is bounded as any replicated write's is. A sender holding one such delete beyond a receiver's bound cannot be taken a
 snapshot from until it is due, as with a far-future document; a bare delete no vector covers holds its span (ADR-284)
 until a vector covers it. **It closes a cost [ADR-237](#adr-237--the-divergence-check-repairs-what-it-finds-documents-by-value-over-rows-held-one-plain-index-by-name-and-a-loop-guard-that-judges-every-repair) stated:** a delete learned by repair is now relayed by that member's next repair. Held by the `st_c1_tests` rows; this ADR's own tests of a drop's denial stand.
 ---
@@ -16844,6 +16847,12 @@ phase.
   with no marks.
 
 ## ADR-173 — A resume token carries its issuing member's delivered vector, and resumes on any member
+
+> **Amended by unit ST (0.62.0): [ADR-277](#adr-277--a-field-event-is-what-the-member-holds-and-an-ended-lifes-entry-is-sent-bare), [ADR-279](#adr-279--a-resume-elsewhere-waits-until-the-member-holds-what-its-client-was-shown), [ADR-280](#adr-280--a-resume-is-judged-against-the-document-the-member-stores) and [ADR-281](#adr-281--a-resume-skips-and-hands-on-only-what-the-member-holds).**
+> "A resume on the issuing member is exact, once each" no longer holds for either policy: a `field` event carries what
+> the member holds at the replay, and a `document` collection's resume is not sent a change of a document the member
+> already holds a newer version of. A resume on another member can wait (`503 resume_not_yet`) until the member holds
+> what its client was shown, and the vector it skips by, and hands on, is the token's lowered to what the member holds.
 
 > **Amended by [ADR-243](#adr-243--a-rewind-lowers-each-vector-to-its-target-and-further-only-below-a-document-it-restores).** A rewind no longer
 > replaces the vectors with the maximum over the entries it keeps (`reset_version_vector_to_oplog`): it lowers each
@@ -32571,3 +32580,13 @@ mutants on the apply, the hold and the burial (each of the model's mutants has a
   first and reads the collection second, on the same member: the read then holds nothing the stream will not hear of.
 - **A repair ends every stream of the collection on the member** where only one document's version came back. The
   clients read again.
+- **(The 4d-3 cure review's SHOULD) A bare tombstone's span is a permanent per-origin maximum.** `META_STATE_HELD` only
+  rises, and ADR-224 reads it too. In a COMPLETE snapshot, a document deleted while the pages were read lands above the
+  grant, and its span outlives the delete's entry. So the member refuses (`410`) a foreign token whose delivered figure
+  at that origin lies between the grant and the delete, and sends a peer that lags in that range to a snapshot. That is
+  ordinary running for a member that joins under live deletes. It is sound, and of the same class as the holes a `field`
+  page's state leaves.
+- **(NIT B) The mark on a covered apply is `document`-only, and the `field` arm loses nothing by it.** A `field` entry the
+  member's own vector covered is joined into the stored state, and a stream resumed from a covering token is sent the
+  `field` document at or after the resume's start by S3 (ADR-277), whatever the vector says; a `field` page's state
+  already raises the mark (ADR-276).

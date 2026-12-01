@@ -3267,9 +3267,10 @@ impl Engine {
         remade: &mut Vec<(String, String)>,
     ) -> Result<usize> {
         // Under `Converge` (`converge` carries the count of rows left) a tombstone
-        // is applied only over a live document it out-stamps: where this node holds
-        // nothing, or only a tombstone, nothing is written, and the bare tombstone
-        // of ADR-228 is never recorded.
+        // is applied over a live document it out-stamps, and carried over an older
+        // tombstone (the branch below, review C m2); where this node holds nothing,
+        // nothing is written, and the bare tombstone of ADR-228 is never recorded
+        // over nothing.
         let mut converge = converge;
         let mut recorded = 0usize;
         // No gate by the sender's coverage (unit ST, C1; fault 14). A record above a sender's coverage can have replaced
@@ -3355,7 +3356,8 @@ impl Engine {
             let Some(document) = current.document()? else {
                 // A tombstone here, at an older stamp: the newer delete is the one to
                 // carry (ADR-228). `Converge` carries it too (repair review C m2): the
-                // stamp is the sender's, named by its own coverage, and the replaced
+                // stamp is the sender's, bounded by this member's clock (C1: no longer
+                // gated by the sender's coverage, ADR-163's addendum), and the replaced
                 // tombstone is a delete of the same document, so nothing is brought back
                 // and no row is written; without it a live row stamped between the two
                 // deletes, taken later from a third member, would show until a later repair.

@@ -560,7 +560,7 @@ A token therefore carries two things ([ADR-173](decisions.md)):
 
 | Resumed on | Starts | Guarantee |
 |---|---|---|
-| The member that issued the token | Just after the token's entry | **Exact**: every event the stream had not sent, once each |
+| The member that issued the token | Just after the token's entry | **Every change the stream had not sent, once**, but a `field` event carries what the member holds at the replay ([ADR-277](decisions.md#adr-277--a-field-event-is-what-the-member-holds-and-an-ended-lifes-entry-is-sent-bare)), and a `document` write of a document the member holds a newer version of is passed over ([ADR-280](decisions.md#adr-280--a-resume-is-judged-against-the-document-the-member-stores)) |
 | Any other member | At its first entry above the vector | **At-least-once**: every event the stream had not sent, and possibly some it had |
 
 **A resume never passes over a `field` document write that arrives after it.** The vector says what the client
@@ -643,9 +643,12 @@ changes a `document` collection's document, the commit raises the collection's m
 its streams on that member end `Invalidate{StateApplied}`, and a resume there of a
 chain opened before it is refused (`410`) ([ADR-284](decisions.md#adr-284--a-bare-tombstone-is-a-held-span-and-a-repair-that-gives-back-a-write-the-member-claimed-ends-its-streams)). Read the collection again. A repair follows a
 divergence the check has already reported (`kimmy_sync_divergent_collections`).
-A row a repair writes is published as a `replace`, whether it is a newer version
-of a document the member held or a young lost insert (a snapshot page builds
-every document as a replace).
+In a `document` collection, a row a repair writes that this member's vector did
+not already cover is published as a `replace`, whether it is a newer version of a
+document the member held or a young lost insert (a snapshot page builds every
+document as a replace); one its vector covered ends the streams instead (above). In
+a `field` collection a repair's rows are state a page applies, which ends the
+collection's streams (`StateApplied`) rather than being published.
 
 **How long a resume takes to answer.** On the member that issued the token,
 finding the start is one lookup. On any other member, two searches race and the

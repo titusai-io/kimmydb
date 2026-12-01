@@ -477,6 +477,28 @@ Where these differ from the reference (MongoDB 6.0), they differ on purpose:
 
 ---
 
+## 🟡 A change stream's event is what the member holds, an ended life's event carries no document, and a find and a stream are not one snapshot
+
+**Raised 2026-12-01, with unit ST (change streams; ADR-277, ADR-279, ADR-280).**
+
+- **A `field` collection's event is what the member holds, not the write.** The reference's `fullDocument:
+  "updateLookup"` reads the document as it is when the event is sent, and sends the operation the write was. Here a
+  `field` event carries the member's stored document, and where none stands the event is `delete`, whatever the write
+  was: a write that a concurrent one merged away cannot be shown as the write. A consumer applies events by `_id`, not
+  by operation name ([Change streams](change-streams.md#using-them)).
+- **An event of an ended life carries no document**, whatever the collection's merge policy: an entry of a collection
+  dropped here, or one at or below its floor, is sent bare, with its own operation name and `documentKey`. The
+  reference's `insert` always carries `fullDocument`; an `insert` of an ended life here does not.
+- **A find and a stream are not one snapshot.** The reference lets a client bind the two by starting the stream at the
+  find's operation time (`startAtOperationTime`). The watch route here takes `resume_after`, `from_start` and
+  `full_document` alone, so a stream's guarantee (never an older document after a newer one, ADR-279) covers what the
+  STREAM showed, not what a find read: a list from one member followed by a resume on another that is behind it can be
+  followed by an older document. A client opens the stream first and reads the collection second, on the same member.
+
+**To close:** none planned. A start at an operation time would need the find to carry the member's vectors.
+
+---
+
 ## 🟡 A map marker is not reported beside its own children, and an implicit map is never reported as a loser
 
 **Raised 2026-11-19, with the loss records of the field-level merge (Q7 Step 4).** The merge state keeps a marker for every map (an explicit `a: {…}`, or the implicit one a write to `a.y` makes where `a` is absent).
