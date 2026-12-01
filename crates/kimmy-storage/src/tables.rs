@@ -224,6 +224,18 @@ pub const OPLOG_VERSIONS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("
 /// entry raises both.
 pub const OPLOG_WITNESSED: TableDefinition<&[u8], &[u8]> = TableDefinition::new("oplog_witnessed");
 
+/// **[MINE 33]'s figure, where it differs from [`OPLOG_VERSIONS`]** (unit ST, pair 4d-1; ADR-282): origin (`node ||
+/// epoch`, 34 bytes) -> the version vector at that origin as it would stand had this member appended no observation
+/// (`OpKind::is_local_observation`). Only this member appends observations, so a row is only ever of one of its own
+/// origins, its past epochs included. An origin with no row has the figure of the version vector.
+///
+/// A row is written where an observation's append raises the version vector over the figure, moved by every other
+/// raise of that origin (dropped where the raise passes it), lowered by a rewind, carried by a backup and read by a
+/// restore, and worked out by the open's rebuild with the kind of each raising row read. What a shown event with no
+/// record standing adds to H, and what a snapshot page advertises, is the version vector with these rows in place
+/// (`Engine::figure_vector_in`): no H, and no member's grant, stands on an observation, which no window carries.
+pub const OPLOG_FIGURE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("oplog_figure");
+
 /// `oplog key -> ()`, for every entry this node appended as state rather than
 /// as history: a snapshot document (ADR-152's `Position::Hold`).
 ///

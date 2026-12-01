@@ -553,7 +553,9 @@ stamp as its `lowest`. A drop that reaches the member after the resume by its en
 A stream's event shows the member's document as it is now, which can hold writes another member has not taken yet. So
 every token of a stream whose events are shown carries a vector, `H`, at or above every write that shaped a document
 its client was shown: for a `field` document the vector of the stored state it was made from, for a `document` event
-its own stamp (and on a delete the stored tombstone's), and where no record stands the member's witnessed vector. A
+its own stamp (and on a delete the stored tombstone's), and where no record stands the member's version vector, with
+its own origins at the figure: the vector as it would stand had the member appended no observation
+([ADR-282](decisions.md#adr-282--where-no-record-stands-h-takes-the-members-figure-which-stands-on-no-observation)). A
 member serves a resume from ANOTHER member's token only once what it has processed covers `H`; until then it answers
 `503 resume_not_yet`, retry `wait`, with `Retry-After` and `behind`: for each member whose writes it lacks, its node
 id (`node`) and whether this member's cluster list has it (`member`; left out where the node is not clustered).

@@ -1430,7 +1430,10 @@ impl Engine {
         // never claims a document the snapshot does not carry. Read after
         // the documents, as it was, it could name an entry for a document
         // written behind the cursor in between.
-        let versions = self.version_vector()?;
+        //
+        // **A2** (unit ST, pair 4d-1; ADR-282): the vector advertised is the figure, so a joiner's grant stands on no
+        // observation of this member's, which no window carries and which a joiner could never hand on.
+        let versions = self.figure_vector()?;
 
         // Definitions ride the first page, so the receiver can create the
         // collections before any document needs one. For a scoped snapshot

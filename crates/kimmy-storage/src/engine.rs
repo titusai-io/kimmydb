@@ -1853,6 +1853,7 @@ impl Engine {
             let _ = txn.open_table(tables::OPLOG_ARRIVAL_SEQ)?;
             let _ = txn.open_table(tables::OPLOG_VERSIONS)?;
             let _ = txn.open_table(tables::OPLOG_WITNESSED)?;
+            let _ = txn.open_table(tables::OPLOG_FIGURE)?;
             let _ = txn.open_table(tables::COLLECTIONS_DROPPED)?;
             let _ = txn.open_table(tables::INDEXES_DROPPED)?;
             let _ = txn.open_table(tables::OPLOG_COLLECTED)?;
@@ -3799,11 +3800,52 @@ impl Engine {
         witnessed.merge(&stored);
 
         let raised = stored != before || witnessed != witnessed_before;
+        // **[MINE 33] (unit ST, pair 4d-1):** the figure takes the raise as the version vector does, from every row it
+        // was raised over, an observation's excepted: the KIND of each such row is read, and of no other.
+        let raised_at: Vec<kimmy_core::Origin> = stored
+            .iter()
+            .filter(|(origin, hlc)| *hlc > before.get(*origin))
+            .map(|(origin, _)| origin)
+            .collect();
+        let mut real = kimmy_core::VersionVector::new();
+        let figure_rows = {
+            let txn = db.begin_read()?;
+            if !raised_at.is_empty() {
+                let oplog = txn.open_table(tables::OPLOG)?;
+                let held = txn.open_table(tables::OPLOG_HELD)?;
+                for row in oplog.iter()? {
+                    let (key, value) = row?;
+                    let stamp = codec::decode_oplog_key(key.value())?;
+                    if !raised_at.contains(&stamp.origin())
+                        || stamp.hlc <= before.get(stamp.origin())
+                        || held.get(key.value())?.is_some()
+                    {
+                        continue;
+                    }
+                    let (kind, _) = codec::decode_oplog_kind_and_collection(value.value())?;
+                    if !kind.is_local_observation() {
+                        real.observe(stamp);
+                    }
+                }
+            }
+            Self::figure_rows_in(&txn)?
+        };
         // The raise and the record in one transaction: the record says I
         // holds, and it does only once the raise has landed.
         let schema = Self::current_schema(db)?;
         let txn = db.begin_write()?;
         if raised {
+            let mut figure = txn.open_table(tables::OPLOG_FIGURE)?;
+            for origin in &raised_at {
+                let was = figure_rows.get(origin).copied().unwrap_or(before.get(*origin));
+                let now = was.max(real.get(*origin));
+                if now < stored.get(*origin) {
+                    figure.insert(origin.to_bytes().as_slice(), now.to_bytes().as_slice())?;
+                } else {
+                    figure.remove(origin.to_bytes().as_slice())?;
+                }
+            }
+            drop(figure);
             let mut versions = txn.open_table(tables::OPLOG_VERSIONS)?;
             for (origin, hlc) in stored.iter() {
                 versions.insert(origin.to_bytes().as_slice(), hlc.to_bytes().as_slice())?;
@@ -4004,6 +4046,18 @@ impl Engine {
         let started = std::time::Instant::now();
         let mut walk = crate::verified::VerifiedWalk::default();
         let mut kept = kimmy_core::VersionVector::new();
+        // [MINE 33] (unit ST, pair 4d-1): what the rewind keeps, observations apart, so that the figure is lowered as the
+        // version vector would be had this member appended none. The KIND is read for this member's own rows alone: no
+        // other member's observation is ever in this log.
+        let mut kept_real = kimmy_core::VersionVector::new();
+        let mut kept_observed = kimmy_core::VersionVector::new();
+        let own: Option<NodeId> = {
+            let meta = txn.open_table(tables::META)?;
+            let stored = meta.get(tables::META_NODE_ID)?;
+            stored
+                .and_then(|bytes| <[u8; 16]>::try_from(bytes.value()).ok())
+                .map(NodeId::from_bytes)
+        };
         {
             // What the record says the last walk read: the oplog the rewind left.
             // The entries held as state are not counted as kept: the vector does
@@ -4018,7 +4072,17 @@ impl Engine {
                 if any_held && held.get(key.value())?.is_some() {
                     continue;
                 }
-                kept.observe(codec::decode_oplog_key(key.value())?);
+                let stamp = codec::decode_oplog_key(key.value())?;
+                kept.observe(stamp);
+                if Some(stamp.node) == own
+                    && codec::decode_oplog_kind_and_collection(value.value())?
+                        .0
+                        .is_local_observation()
+                {
+                    kept_observed.observe(stamp);
+                } else {
+                    kept_real.observe(stamp);
+                }
             }
         }
         // Per origin, the newest entry retention removed: the bound is never below it.
@@ -4028,6 +4092,63 @@ impl Engine {
             for row in table.iter()? {
                 let (node, hlc) = row?;
                 collected.insert(decode_origin(node.value())?, decode_hlc(hlc.value())?);
+            }
+        }
+        // **The figure** ([MINE 33]), lowered from what it was by the rewind's own rule, with what the rewind keeps of real
+        // entries; and where it would still rest on an observation the rewind kept (above every real entry kept, every
+        // one retention removed, and every grant's top), it comes down to the highest of those. Worked out from the
+        // vectors as they stood, before either is lowered below.
+        {
+            let held_by_grant = {
+                let meta = txn.open_table(tables::META)?;
+                let mut out = kimmy_core::VersionVector::new();
+                for row in
+                    meta.range(tables::META_STATE_HELD_PREFIX..tables::META_STATE_HELD_END)?
+                {
+                    let (key, value) = row?;
+                    if let Some(origin) = key
+                        .value()
+                        .strip_prefix(tables::META_STATE_HELD_PREFIX)
+                        .and_then(|origin| origin.parse::<Origin>().ok())
+                    {
+                        out.insert(origin, decode_hlc(value.value())?);
+                    }
+                }
+                out
+            };
+            let versions: Vec<(Origin, Hlc)> = {
+                let table = txn.open_table(tables::OPLOG_VERSIONS)?;
+                let mut out = Vec::new();
+                for row in table.iter()? {
+                    let (node, hlc) = row?;
+                    out.push((decode_origin(node.value())?, decode_hlc(hlc.value())?));
+                }
+                out
+            };
+            let mut figure = txn.open_table(tables::OPLOG_FIGURE)?;
+            for (origin, before) in versions {
+                let key = origin.to_bytes();
+                let was = match figure.get(key.as_slice())? {
+                    Some(at) => decode_hlc(at.value())?.min(before),
+                    None => before,
+                };
+                let real =
+                    kept_real.get(origin).max(collected.get(origin)).max(held_by_grant.get(origin));
+                let mut version = before.min(until);
+                let mut at = was.min(until);
+                if let Some(floor) = floor {
+                    version = version.min(floor.max(kept.get(origin)).max(collected.get(origin)));
+                    at = at.min(floor.max(kept_real.get(origin)).max(collected.get(origin)));
+                }
+                let observed = kept_observed.get(origin);
+                if observed > real && observed <= at {
+                    at = real;
+                }
+                if at < version {
+                    figure.insert(key.as_slice(), at.to_bytes().as_slice())?;
+                } else {
+                    figure.remove(key.as_slice())?;
+                }
             }
         }
         let mut lowered = 0usize;
@@ -4084,6 +4205,46 @@ impl Engine {
             out.insert(decode_origin(node.value())?, decode_hlc(hlc.value())?);
         }
         Ok(out)
+    }
+
+    /// **[MINE 33]'s figure** (unit ST, pair 4d-1; ADR-282): the version vector with each of this member's origins at
+    /// the figure, where [`tables::OPLOG_FIGURE`] holds one, so that it stands on no observation. What a shown event
+    /// with no record standing adds to H (A1), and what a snapshot page advertises (A2).
+    pub(crate) fn figure_vector_in(
+        txn: &redb::ReadTransaction,
+    ) -> Result<kimmy_core::VersionVector> {
+        let versions = Self::read_versions_in(txn, tables::OPLOG_VERSIONS)?;
+        let rows = Self::figure_rows_in(txn)?;
+        Ok(versions
+            .iter()
+            .filter_map(|(origin, hlc)| {
+                let at = rows.get(&origin).copied().unwrap_or(hlc).min(hlc);
+                (at > Hlc::ZERO).then_some((origin, at))
+            })
+            .collect())
+    }
+
+    /// [`Self::figure_vector_in`] in a read of its own.
+    pub fn figure_vector(&self) -> Result<kimmy_core::VersionVector> {
+        let txn = self.db.begin_read()?;
+        Self::figure_vector_in(&txn)
+    }
+
+    /// The rows of [`tables::OPLOG_FIGURE`]: none where the table is not there yet.
+    fn figure_rows_in(
+        txn: &redb::ReadTransaction,
+    ) -> Result<std::collections::BTreeMap<Origin, Hlc>> {
+        let table = match txn.open_table(tables::OPLOG_FIGURE) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Default::default()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut rows = std::collections::BTreeMap::new();
+        for row in table.iter()? {
+            let (origin, hlc) = row?;
+            rows.insert(decode_origin(origin.value())?, decode_hlc(hlc.value())?);
+        }
+        Ok(rows)
     }
 
     /// When this collection was dropped, if a tombstone still records it.
@@ -4400,6 +4561,8 @@ impl Engine {
             // is a hole in what this node can serve (ADR-224): recorded before
             // the raise, in the same transaction, from the vector as it stood.
             raised |= Self::record_state_held_in_txn(txn, &stamp)?;
+            // A grant is of entries a peer served or advertised, never of an observation (A2).
+            note_figure(txn, &stamp, false)?;
             raised |= raise_version(txn, tables::OPLOG_VERSIONS, &stamp)?;
             raised |= raise_version(txn, tables::OPLOG_WITNESSED, &stamp)?;
         }
@@ -8036,6 +8199,41 @@ fn decode_origin(bytes: &[u8]) -> Result<Origin> {
 /// Shared by both vectors, so they cannot drift in how they compare — and so a
 /// vector can only ever move forward, which is the invariant that keeps a
 /// rebuild from granting coverage the oplog never held.
+/// **[MINE 33]** (unit ST, pair 4d-1; ADR-282): keep [`tables::OPLOG_FIGURE`] beside a raise of the version vector at
+/// `stamp`, called just before it. An observation's raise over a figure with no row leaves a row where the version vector
+/// stood; any other raise of an origin that has a row moves the row up to it, or drops the row where it passes the
+/// version vector (the figure is the vector again). A row is only ever of this member's own origins: only it appends
+/// observations.
+pub(crate) fn note_figure(
+    txn: &redb::WriteTransaction,
+    stamp: &Stamp,
+    observation: bool,
+) -> Result<()> {
+    let key = stamp.origin().to_bytes();
+    let version = match txn.open_table(tables::OPLOG_VERSIONS)?.get(key.as_slice())? {
+        Some(at) => decode_hlc(at.value())?,
+        None => Hlc::ZERO,
+    };
+    let mut figure = txn.open_table(tables::OPLOG_FIGURE)?;
+    let row = match figure.get(key.as_slice())? {
+        Some(at) => Some(decode_hlc(at.value())?),
+        None => None,
+    };
+    match row {
+        None if observation && stamp.hlc > version => {
+            figure.insert(key.as_slice(), version.to_bytes().as_slice())?;
+        }
+        Some(_) if !observation && stamp.hlc > version => {
+            figure.remove(key.as_slice())?;
+        }
+        Some(row) if !observation && stamp.hlc > row => {
+            figure.insert(key.as_slice(), stamp.hlc.to_bytes().as_slice())?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub(crate) fn raise_version(
     txn: &redb::WriteTransaction,
     table: redb::TableDefinition<&'static [u8], &'static [u8]>,
@@ -8426,6 +8624,7 @@ fn append_row(
     // a snapshot document, whose coverage is granted once at the end — see
     // [`Position::Hold`].
     if matches!(position, Position::Raise | Position::InWindow(_)) {
+        note_figure(txn, &entry.stamp, entry.kind.is_local_observation())?;
         raise_version(txn, tables::OPLOG_VERSIONS, &entry.stamp)?;
         raise_version(txn, tables::OPLOG_WITNESSED, &entry.stamp)?;
         // An entry appended in POSITION is not state, so any mark on its key
@@ -8593,6 +8792,8 @@ pub(crate) fn release_held_in_position(
     if txn.open_table(tables::OPLOG)?.get(key.as_slice())?.is_none() {
         return Ok(false);
     }
+    // A held entry came as state from a peer, which never serves an observation.
+    note_figure(txn, stamp, false)?;
     raise_version(txn, tables::OPLOG_VERSIONS, stamp)?;
     raise_version(txn, tables::OPLOG_WITNESSED, stamp)?;
     Ok(true)

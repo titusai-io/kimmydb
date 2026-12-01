@@ -2523,11 +2523,11 @@ impl Engine {
         if floor.is_some_and(|floor| entry.stamp.hlc <= floor) {
             return Ok((Told::Shown(Shown::bare(entry), None, None), found));
         }
-        // **The term where no record stands (H-R): the member's witnessed vector, read in this transaction.** A STAND-IN
-        // (unit ST, pair 4a): pair 4d replaces it with [MINE 33]'s figure, the version vector at each of this member's
-        // origins as it would stand had it appended no observation (plan 3.5.2). Until then it is too high only where
-        // the vector stands on an observation: a wait, never an older document.
-        let no_record = || Engine::read_versions_in(&txn, tables::OPLOG_WITNESSED);
+        // **The term where no record stands (H-R, A1; unit ST, pair 4d-1): the member's version vector, with each of its
+        // own origins (its past epochs included) at [MINE 33]'s figure, read in this transaction.** The figure is the
+        // version vector as it would stand had the member appended no observation, so H stands on no entry that no
+        // window carries, and a member that holds every write the shown member can hand on serves the resume.
+        let no_record = || Engine::figure_vector_in(&txn);
         if row.merge_policy != MergePolicy::Field {
             // A `document` event is the entry's own image: H takes its stamp. A delete takes, as well, the stored
             // tombstone's stamp where one stands, and the term with no record where none does (plan 3.5.2, draft 12).

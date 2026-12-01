@@ -17,7 +17,7 @@
 //! Eleven tables, the ones a restored node cannot rebuild for itself, including
 //! secondary index entries: `META`, `DATABASES`, `COLLECTIONS`, `DOCS`,
 //! `INDEX_ENTRIES`, `OPLOG`, `OPLOG_ARRIVAL`, `OPLOG_ARRIVAL_SEQ`,
-//! `COLLECTIONS_DROPPED`, `OPLOG_VERSIONS` and `INDEXES_DROPPED`. The other ten
+//! `COLLECTIONS_DROPPED`, `OPLOG_VERSIONS`, `OPLOG_FIGURE` and `INDEXES_DROPPED`. The other ten
 //! are node-local or derived and are left out: the live counts and digests and
 //! the marks they are current through, `UNIQUE_VIOLATIONS`, `VECTOR_VERIFIED`
 //! and `SNAPSHOT_PROGRESS`, which the first open rebuilds or a restore must not
@@ -102,6 +102,11 @@ const T_REGISTER_NAMES: u8 = 17;
 const T_COLLECTION_BASE_OPTIONS: u8 = 18;
 // The entries of the log the source never applied: without it, a restored member would hand its consumers every one.
 const T_OPLOG_UNAPPLIED: u8 = 19;
+// [MINE 33]'s figure (unit ST, pair 4d-1; ADR-282): what a shown event with no record standing adds to H, kept where it
+// differs from the version vector. It cannot be worked out again from the log, whose entries retention removes while
+// the vector keeps their stamps, so a restored member reads it here. It changes the backup's format; 0.62.0 is a wipe
+// release, so no older backup is read.
+const T_OPLOG_FIGURE: u8 = 20;
 
 /// What a backup or restore moved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -211,6 +216,7 @@ impl Engine {
             .to_be_bytes()
             .to_vec());
         simple!(T_OPLOG_VERSIONS, tables::OPLOG_VERSIONS, <[u8]>::to_vec);
+        simple!(T_OPLOG_FIGURE, tables::OPLOG_FIGURE, <[u8]>::to_vec);
         // An index tombstone travels for the reason a collection's does: a
         // restore that forgot it would rebuild the index on the next replay
         // of its creation (ADR-123).
@@ -484,6 +490,7 @@ fn restore_to_temp(
             let mut arrival_seq = txn.open_table(tables::OPLOG_ARRIVAL_SEQ)?;
             let mut dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
             let mut versions = txn.open_table(tables::OPLOG_VERSIONS)?;
+            let mut figure = txn.open_table(tables::OPLOG_FIGURE)?;
             let mut indexes_dropped = txn.open_table(tables::INDEXES_DROPPED)?;
             let mut missing = txn.open_table(tables::MISSING_THROUGH)?;
             let mut unapplied = txn.open_table(tables::OPLOG_UNAPPLIED)?;
@@ -583,6 +590,9 @@ fn restore_to_temp(
                     }
                     T_OPLOG_VERSIONS => {
                         versions.insert(key.as_slice(), value.as_slice())?;
+                    }
+                    T_OPLOG_FIGURE => {
+                        figure.insert(key.as_slice(), value.as_slice())?;
                     }
                     T_INDEXES_DROPPED => {
                         let (coll, rest) = split_u64(&key)?;
@@ -800,6 +810,7 @@ mod tests {
         "REGISTER_NAMES",
         "COLLECTION_BASE_OPTIONS",
         "OPLOG_UNAPPLIED",
+        "OPLOG_FIGURE",
     ];
 
     /// The tables it does not, and why. Each is node-local or derived; the doc
@@ -941,8 +952,12 @@ mod tests {
         // this engine does not: the register tests (`backup_register_tests`) read each of them from the backup of a swapped name. The
         // base options are different: every creation writes one, so a populated engine's backup carries that tag.
         let register_tags = T_REGISTER..=T_REGISTER_NAMES;
-        let expected: Vec<u8> =
-            (1..=CARRIED.len() as u8).filter(|tag| !register_tags.contains(tag)).collect();
+        // The figure's tag (unit ST, pair 4d-1) likewise: a row stands only while one of the member's own observations
+        // stands above its last real entry, which this engine has none of. `st_figure_tests` (NR-37 (b), NR-38 (b)) read
+        // it back from a restored backup.
+        let expected: Vec<u8> = (1..=CARRIED.len() as u8)
+            .filter(|tag| !register_tags.contains(tag) && *tag != T_OPLOG_FIGURE)
+            .collect();
         assert_eq!(
             tags.into_iter().collect::<Vec<u8>>(),
             expected,
