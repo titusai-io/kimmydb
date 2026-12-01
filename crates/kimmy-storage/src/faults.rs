@@ -49,6 +49,22 @@ impl Engine {
         txn.commit().expect("the commit");
     }
 
+    /// Raise this member's WITNESSED vector at `stamp`'s origin to `stamp`, with nothing applied, logged or served: **a
+    /// vector claim no write path produces** (unit ST, NR-27 (i)). Under K1 no healthy member's witnessed vector claims a
+    /// write it lacks; this plants that divergence, for a repair to heal. Only the witnessed vector moves: it stands at or
+    /// above the served one already, so invariant I (ADR-173) holds, and no document, count or arrival changes.
+    pub fn claim_witnessed_for_test(&self, stamp: &kimmy_core::Stamp) {
+        let txn = self.begin_write(WriterHolder::Replication).expect("the writer");
+        crate::engine::raise_origin_version(
+            &txn,
+            tables::OPLOG_WITNESSED,
+            stamp.origin(),
+            stamp.hlc,
+        )
+        .expect("the raise");
+        txn.commit().expect("the commit");
+    }
+
     /// Overwrite a collection's metadata with bytes that do not decode, so
     /// every read of the collection fails rather than finding it absent.
     pub fn corrupt_collection_meta_for_test(&self, db: &str, name: &str) {
