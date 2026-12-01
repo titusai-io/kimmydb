@@ -606,11 +606,11 @@ async fn a_chain_opened_before_the_drop_that_delivered_only_later_writes_is_acce
     let token = last_token(&events);
     assert!(
         opened_of(&token).is_some_and(|opened| opened <= dropped.hlc),
-        "premise: the chain was opened at or below D"
+        "CLAIM: the token carries the chain's `opened`, at or below D"
     );
     assert!(
         token.issued.as_ref().and_then(|i| i.lowest).is_some_and(|lowest| lowest > dropped.hlc),
-        "premise: its `lowest` is above D"
+        "CLAIM: the token carries the chain's `lowest`, above D: the first thing it delivered, not its opening"
     );
     let later_write: Vec<OplogEntry> =
         everything(&a).into_iter().filter(|e| e.stamp == token.to_stamp()).collect();
