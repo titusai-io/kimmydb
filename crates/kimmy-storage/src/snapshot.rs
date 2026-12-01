@@ -2169,7 +2169,7 @@ impl Engine {
                     reason = %stop.reason,
                     stamp = ?stop.stamp,
                     due_in_ms = stop.due_in_ms,
-                    "refused a snapshot page: a document, a drop or a creation on it is stamped more than \
+                    "refused a snapshot page: a document, a delete, a drop or a creation on it is stamped more than \
                      max_clock_skew_secs ahead of this member's clock; the page was rolled back whole, the \
                      snapshot did not move, and it is asked for again and applies once it is due"
                 );
@@ -2648,7 +2648,6 @@ impl Engine {
             let recorded = match self.apply_carried_document_deletes(
                 &txn,
                 &mut memo,
-                &page.versions,
                 &deletes,
                 &mut pending,
                 &mut superseded,
@@ -3021,7 +3020,6 @@ impl Engine {
             let replaced = self.apply_carried_document_deletes(
                 &txn,
                 &mut memo,
-                &page.versions,
                 deletes,
                 &mut pending,
                 &mut superseded,
@@ -3262,7 +3260,6 @@ impl Engine {
         &self,
         txn: &crate::engine::WriteTxn<'_>,
         memo: &mut Memo,
-        versions: &VersionVector,
         deletes: &[CarriedDelete],
         pending: &mut Vec<Pending>,
         superseded: &mut usize,
@@ -3275,17 +3272,12 @@ impl Engine {
         // of ADR-228 is never recorded.
         let mut converge = converge;
         let mut recorded = 0usize;
+        // No gate by the sender's coverage (unit ST, C1; fault 14). A record above a sender's coverage can have replaced
+        // one within it (a delete taken bare over an older one, ADR-228), so whoever takes the coverage takes the
+        // sender's whole state for it: a delete the coverage does not name is applied as any other. It is refused only
+        // past this member's clock bound, which stops the page (`record_bare_tombstone`, and the apply's own bound over a
+        // live document). A collection's drop on a page keeps ADR-163's gate.
         for tombstone in deletes {
-            if tombstone.stamp.hlc > versions.get(tombstone.stamp.origin()) {
-                warn!(
-                    collection = %tombstone.collection,
-                    stamp = ?tombstone.stamp,
-                    covered_to = ?versions.get(tombstone.stamp.origin()),
-                    "a snapshot page deleted a document with a stamp its sender's own coverage \
-                     does not name; ignored"
-                );
-                continue;
-            }
             let mut collection = self.memo_collection(memo, tombstone.collection)?;
             // A delete stamped above the floor of a collection that is gone here makes it again from its row (unit P), as a document
             // does: not under `Converge`, which repairs what stands. One whose drop's rows are not purged yet fails the page with the
@@ -3514,9 +3506,10 @@ impl Engine {
     /// page names (ADR-228), so that it carries the delete onward and the entry that
     /// comes for it is not mistaken for a write it has applied.
     ///
-    /// Reached only for a tombstone the sender's coverage names (ADR-163), that is not
-    /// history here, and whose key is **absent or held as a tombstone at an older
-    /// stamp**; a live document keeps its delete through the replicated path, and a
+    /// Reached for a tombstone that is not history here, whether or not the sender's
+    /// coverage names it (unit ST, C1), and whose key is **absent or held as a tombstone
+    /// at an older stamp**; **its stamp is bounded first:** past this member's clock bound
+    /// it is refused (`ClockRefused`), which stops the page as a far-future document does; a live document keeps its delete through the replicated path, and a
     /// newer record keeps its own. **Writes the record and the delete's held span**
     /// (`record_state_held_at_in_txn` at its stamp: the delete is held as state, so a
     /// resume whose token does not cover it is refused; no mark is raised) **and
@@ -3533,9 +3526,9 @@ impl Engine {
         collection: &CollectionMeta,
         tombstone: &CarriedDelete,
     ) -> Result<()> {
-        // No clock-bound check here, on purpose: this is reached only for a tombstone that the sender's coverage names
-        // (`apply_carried_document_deletes`), and the page's coverage was clamped to the bound on arrival, so its stamp is
-        // within the bound already. A check here would be unreachable.
+        // The bound, on the tombstone's own stamp: the sender's coverage no longer stands ahead of this (C1), so a delete
+        // past the bound reaches here, and is the page's stop, as on the live route (`apply_remote_in_txn`).
+        self.refuse_if_past_the_bound(&tombstone.stamp, None)?;
         let record = kimmy_core::DocRecord::tombstone(tombstone.stamp);
         let mut docs = txn.open_table(tables::DOCS)?;
         crate::live_count::put_bare_tombstone(
@@ -8401,10 +8394,13 @@ mod tests {
     }
 
     #[test]
-    fn a_carried_delete_its_senders_coverage_does_not_name_is_ignored() {
-        // ADR-163's gate, for documents. The key and the stamp both come off
-        // the wire, so without it an arbitrary pair deletes an arbitrary
-        // document.
+    fn a_carried_delete_past_the_clock_bound_stops_the_page() {
+        // Re-pinned by unit ST, C1 (ADR-163's addendum): a document's carried
+        // delete is no longer gated by the sender's coverage, so a stamp off the
+        // wire is held by the clock bound instead. A delete stamped at the end of
+        // time stops the page, as a far-future document does: nothing is applied
+        // and the document stands. It was
+        // `a_carried_delete_its_senders_coverage_does_not_name_is_ignored`.
         let (a, _da) = engine();
         let (b, _db) = engine();
         let ca = a.create_collection("shop", "orders").unwrap();
@@ -8419,10 +8415,16 @@ mod tests {
             meta: None,
             id: None,
         }];
-        b.apply_snapshot_page(a.node_id(), &mut SnapshotProgress::whole_database(), &page).unwrap();
+        let mut progress = SnapshotProgress::whole_database();
+        let applied = b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
 
+        assert!(
+            applied.clock_refused.is_some(),
+            "the delete past the bound stops the page: {applied:?}"
+        );
+        assert!(!progress.is_complete(), "the snapshot does not move");
         let cb = b.get_collection("shop", "orders").unwrap();
-        assert!(b.get(&cb, &DocId::Int64(1)).unwrap().is_some(), "an uncovered delete is ignored");
+        assert!(b.get(&cb, &DocId::Int64(1)).unwrap().is_some(), "the document stands");
     }
 
     #[test]
@@ -9786,8 +9788,10 @@ mod tests {
         assert!(c.get(&cc, &DocId::Int64(2)).unwrap().is_none(), "by page");
     }
 
+    /// Turned over by unit ST, C1 (fault 14; ADR-163's addendum): a document's carried delete is taken whether or not the
+    /// sender's coverage names its stamp. It was "is not recorded".
     #[test]
-    fn a_carried_delete_the_senders_coverage_does_not_name_is_not_recorded() {
+    fn a_carried_delete_the_senders_coverage_does_not_name_is_recorded() {
         let (a, _da) = engine();
         let ca = a.create_collection("shop", "orders").unwrap();
         a.insert(&ca, doc! { "_id": 2 }).unwrap();
@@ -9800,7 +9804,10 @@ mod tests {
         b.apply_snapshot_page(a.node_id(), &mut SnapshotProgress::whole_database(), &page).unwrap();
 
         let cb = b.get_collection("shop", "orders").unwrap();
-        assert!(!holds_tombstone(&b, &cb, &DocId::Int64(2)));
+        assert!(
+            holds_tombstone(&b, &cb, &DocId::Int64(2)),
+            "the uncovered carried delete is recorded"
+        );
     }
 
     #[test]

@@ -1237,6 +1237,13 @@ impl WriteTxn<'_> {
     /// This member's witnessed vector as it stood before this transaction raised it (unit ST, NR-27): the snapshot a
     /// run took when it opened the transaction, or, for a transaction that took none, the vector read at this first
     /// ask, which a single entry's apply makes before its append raises anything.
+    ///
+    /// **Why the lazy first ask is right** (the 4d-3 cure review's NIT A): every production transaction that applies
+    /// more than one replicated entry is either a sync run, which snapshots at its open (`sync.rs`, `run_txn`), or a
+    /// snapshot page, whose documents apply at `Position::Hold`, which raises no vector, and whose grant is absorbed
+    /// after its documents and deletes. So in a transaction with no snapshot, nothing has raised the witnessed vector
+    /// before the first ask. A new route that applies several entries in one transaction, with a position that raises
+    /// the vector, must call [`Self::snapshot_witnessed`] when it opens.
     pub(crate) fn witnessed_before(&self) -> Result<kimmy_core::VersionVector> {
         self.snapshot_witnessed()?;
         Ok(self.witnessed_before.lock().clone().expect("read just above"))

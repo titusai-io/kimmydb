@@ -65,18 +65,13 @@ fn a_far_future_state_by_snapshot_is_refused_and_the_page_rolls_back() {
     assert!(progress.is_complete());
 }
 
-/// A carried delete past the bound is not taken, and comes by entries once it is due.
-///
-/// It is no longer a stop of the page with the state's reason (`Vv`), as a far-future page document is: the carried
-/// delete is judged by the sender's coverage before the bound (`apply_carried_document_deletes`), and the page's
-/// coverage is clamped to the bound on arrival (the frame check), so a delete past the bound is above the coverage
-/// and is ignored, with a warning. U1's refusal of it by the state's version vector is therefore not reachable
-/// through a page; it stays covered for an entry (`clock_bound_entry_tests`) and for a page document
-/// (`a_far_future_state_by_snapshot_is_refused_and_the_page_rolls_back`). The outcome is as safe as the stop was:
-/// nothing is applied or recorded, and the coverage the page grants stops below the delete, so the delete is served
-/// again by entries, where it is refused until due.
+/// A carried delete of a `field` document past the bound STOPS THE PAGE, as a far-future page document does (unit ST,
+/// C1; ADR-163's addendum): the carried delete is no longer judged by the sender's coverage first, so its own bound is
+/// asked (`apply_carried_field_tombstone`, U1), and the page is rolled back whole: nothing recorded, the snapshot not
+/// moved; once due, the same page applies it. It was "is not taken, and comes by entries once it is due", when the gate
+/// passed the delete over against the page's clamped coverage, so the bound was never asked here.
 #[test]
-fn a_far_future_carried_delete_of_a_field_document_is_not_taken_and_comes_once_due() {
+fn a_far_future_carried_delete_of_a_field_document_stops_the_page_and_applies_once_due() {
     let (a, _da) = engine();
     let ca = a.create_collection_with_policy("shop", "orders", MergePolicy::Field, None).unwrap();
     let x = a.insert(&ca, doc! { "_id": 1 }).unwrap();
@@ -84,29 +79,28 @@ fn a_far_future_carried_delete_of_a_field_document_is_not_taken_and_comes_once_d
     a.delete(&ca, &x).unwrap();
     let page = with_honest_definitions(a.snapshot_page(None, None).unwrap());
     assert!(!page.deleted_documents.is_empty(), "premise: the page carries the delete");
-    let deleted_at = a.version_vector().unwrap().get(a.origin());
 
     let (b, _db) = engine();
     b.set_clock_offset_for_tests(-(SKEW_MS + 10_000));
     let mut progress = SnapshotProgress::whole_database();
     let applied = b
         .apply_snapshot_page(a.node_id(), &mut progress, &page)
-        .expect("the page is answered, with the delete left");
+        .expect("the page is answered, with the stop");
 
-    assert!(applied.clock_refused.is_none(), "not a stop of the page: {applied:?}");
-    let cb = b.get_collection("shop", "orders").unwrap();
-    assert_eq!(
-        crate::docs::record_stamp(&b, &cb, &DocId::Int64(1)).unwrap(),
-        None,
-        "nothing was recorded for the document"
-    );
-    assert!(
-        b.witnessed_vector().unwrap().get(a.origin()) < deleted_at,
-        "the coverage stops at the clamp, below the delete, so the entry comes again"
-    );
+    assert!(applied.clock_refused.is_some(), "a stop of the page: {applied:?}");
+    assert!(!progress.is_complete(), "the snapshot did not move");
+    if let Ok(cb) = b.get_collection("shop", "orders") {
+        assert_eq!(
+            crate::docs::record_stamp(&b, &cb, &DocId::Int64(1)).unwrap(),
+            None,
+            "nothing was recorded for the document"
+        );
+    }
 
     b.set_clock_offset_for_tests(0);
-    b.apply_snapshot_page(a.node_id(), &mut SnapshotProgress::whole_database(), &page).unwrap();
+    let applied = b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+    assert!(applied.clock_refused.is_none() && progress.is_complete(), "{applied:?}");
+    let cb = b.get_collection("shop", "orders").unwrap();
     assert!(
         crate::docs::record_stamp(&b, &cb, &DocId::Int64(1)).unwrap().is_some(),
         "once due, the same page applies the delete"

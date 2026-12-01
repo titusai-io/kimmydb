@@ -518,17 +518,15 @@ fn revc_a_third_members_collected_delete_is_the_documented_pairwise_window() {
     assert_eq!(done.created, 1, "the documented window did not open: {done:?}");
 }
 
-/// Minor m1 (convergence), ruled: **the ADR-163 coverage gate stays**, and the heal is through
-/// the original deleter. C deletes `x`; A and B lose the entry (witnessed, not applied). B's
-/// repair from C applies the tombstone over B's live row. A's repair from B then ignores B's
-/// tombstone, because B's own coverage (`versions`) never named a row a repair applied under
-/// `Hold`: relaying it would grant a member coverage of history it did not itself receive.
-/// A's own repair from C, which does cover the stamp, applies it. The finding between A and B
-/// stands until then and clears; nothing is resurrected. The cost, documented in ADR-237: with
-/// the origin gone, a member that lost the delete is not healed by a member that learned it
-/// by repair.
+/// Minor m1 (convergence), **re-pinned by unit ST, C1 (fault 14; ADR-163's addendum): a document's carried delete is
+/// no longer gated by the sender's coverage, so a repaired delete IS relayed.** C deletes `x`; A and B lose the entry
+/// (witnessed, not applied). B's repair from C applies the tombstone over B's live row. A's repair from B now applies
+/// B's tombstone too, though B's own coverage never named it: whoever takes a sender's coverage takes its whole state
+/// for it. A later repair from C, the original deleter, finds nothing left to apply; nothing is resurrected. This
+/// closes ADR-237's stated cost (a member that lost the delete is now healed by one that learned it by repair).
+/// It was `revc_minor_a_repaired_delete_is_not_relayed_but_heals_through_the_original_deleter`.
 #[test]
-fn revc_minor_a_repaired_delete_is_not_relayed_but_heals_through_the_original_deleter() {
+fn revc_minor_a_repaired_delete_is_relayed() {
     let (a, _da) = engine();
     let (b, _db) = engine();
     let (c, _dc) = engine();
@@ -548,13 +546,12 @@ fn revc_minor_a_repaired_delete_is_not_relayed_but_heals_through_the_original_de
     let from_c = converge(&b, &c);
     assert_eq!(from_c.applied, 1, "premise: B took the delete from C");
     assert!(!live(&b, 7));
-    // The gate: B's coverage of C names nothing, so A takes no tombstone of C's stamp from B.
+    // No gate (C1): B's coverage of C names nothing, and A takes B's tombstone of C's stamp all the same.
     converge(&a, &b);
-    assert!(live(&a, 7), "the coverage gate (ADR-163) was bypassed by a relayed repair");
-    // The heal: A's repair from the original deleter.
+    assert!(!live(&a, 7), "the repaired delete was not relayed from B to A");
+    // The original deleter has nothing left to give A.
     let from_c = converge(&a, &c);
-    assert_eq!(from_c.applied, 1, "A took the delete from C: {from_c:?}");
-    assert!(!live(&a, 7), "the repair from the original deleter did not heal A");
+    assert_eq!(from_c.applied, 0, "A had already taken the delete from B: {from_c:?}");
     for (name, e) in [("a", &a), ("b", &b), ("c", &c)] {
         assert!(!live(e, 7), "RESURRECTED on {name}");
     }
@@ -1194,7 +1191,6 @@ struct Seen {
     left: usize,
     violations: Vec<String>,
     tombstone_stamp_gaps: usize,
-    unvouched_deletes: usize,
     gc_removed: usize,
     restarts: usize,
     foreign: usize,
@@ -1392,34 +1388,21 @@ fn random_history(seed: u64, steps: usize) -> Seen {
                             ));
                         }
                     } else if let Some((r_stamp, r_live)) = mine {
+                        // Unit ST, C1 (ADR-163's addendum): a newer delete is taken whether or not the
+                        // sender's coverage names it, so none is set aside as "unvouched" any more.
+                        let covered =
+                            members[s].e().version_vector().unwrap().get(s_stamp.origin());
                         if *r_live && r_stamp < s_stamp {
-                            let covered =
-                                members[s].e().version_vector().unwrap().get(s_stamp.origin());
-                            if s_stamp.hlc > covered {
-                                // The sender's own coverage does not name its tombstone (it
-                                // holds it from a repair, under `Hold`): ignored by design
-                                // (ADR-163), counted apart.
-                                seen.unvouched_deletes += 1;
-                            } else {
-                                seen.violations.push(format!(
-                                    "seed {seed}: a newer sender delete not applied on {m}: {k:?} r={r_stamp:?} s={s_stamp:?} covered={covered:?}"
-                                ));
-                            }
+                            seen.violations.push(format!(
+                                "seed {seed}: a newer sender delete not applied on {m}: {k:?} r={r_stamp:?} s={s_stamp:?} covered={covered:?}"
+                            ));
                         }
                         if !*r_live && r_stamp < s_stamp {
-                            // A held older tombstone is replaced by a newer vouched one
-                            // (review C m2); one the sender's coverage does not name is
-                            // ignored by design, counted apart.
-                            let covered =
-                                members[s].e().version_vector().unwrap().get(s_stamp.origin());
-                            if s_stamp.hlc > covered {
-                                seen.unvouched_deletes += 1;
-                            } else {
-                                seen.tombstone_stamp_gaps += 1;
-                                seen.violations.push(format!(
-                                    "seed {seed}: a newer vouched tombstone did not replace the older on {m}: {k:?} r={r_stamp:?} s={s_stamp:?}"
-                                ));
-                            }
+                            // A held older tombstone is replaced by the newer one (review C m2).
+                            seen.tombstone_stamp_gaps += 1;
+                            seen.violations.push(format!(
+                                "seed {seed}: a newer tombstone did not replace the older on {m}: {k:?} r={r_stamp:?} s={s_stamp:?}"
+                            ));
                         }
                     }
                 }
@@ -1449,11 +1432,10 @@ fn random_histories_never_let_a_repair_create_a_ghost(default_seeds: u64) {
         total.foreign += seen.foreign;
         total.restores += seen.restores;
         total.tombstone_stamp_gaps += seen.tombstone_stamp_gaps;
-        total.unvouched_deletes += seen.unvouched_deletes;
         total.violations.extend(seen.violations);
     }
     println!(
-        "REVC ORACLE seeds={seeds} steps={steps} converges={} created={} applied={} left={} gc_removed={} restarts={} foreign={} restores={} tombstone_stamp_gaps={} unvouched_deletes={} violations={}",
+        "REVC ORACLE seeds={seeds} steps={steps} converges={} created={} applied={} left={} gc_removed={} restarts={} foreign={} restores={} tombstone_stamp_gaps={} violations={}",
         total.converges,
         total.created,
         total.applied,
@@ -1463,7 +1445,6 @@ fn random_histories_never_let_a_repair_create_a_ghost(default_seeds: u64) {
         total.foreign,
         total.restores,
         total.tombstone_stamp_gaps,
-        total.unvouched_deletes,
         total.violations.len()
     );
     for v in total.violations.iter().take(20) {

@@ -15240,6 +15240,20 @@ That argument was reasoned first and the reasoning was checked against a probe
 before it was written down — the mid-pull relay was found by building it, not
 by reading for it.
 
+
+**Addendum (0.62.0, unit ST, C1; fault 14): a DOCUMENT's carried delete is no longer gated by the sender's coverage.**
+A record above a sender's coverage can have replaced one within it: a member that took a newer delete bare over an
+older one ([ADR-228](#adr-228--a-delete-a-snapshot-names-for-a-document-this-member-never-held-is-recorded-as-a-tombstone-and-an-equal-stamp-delete-appends-the-entry-the-tombstone-lacks)), above its own vector, served a whole snapshot whose page carried the newer delete,
+which the gate ignored, and whose grant covered the older one. The receiver then claimed the older delete while it held
+the document live, for good (fault 14, measured on 0.61.0). Whoever takes a sender's coverage takes its whole state for
+it, so a page's carried document delete is applied whether or not the sender's coverage names its stamp, on every
+route (a whole page, a repair's, a `Converge`'s, `document` and `field`). It is refused only where its stamp is beyond
+this member's clock bound, which stops the page as a far-future document does: nothing written, no coverage granted, the
+snapshot not moved, the same page applied once due. `record_bare_tombstone` takes that bound on the tombstone's own
+stamp; a delete over a live document has the apply's own. **A collection's drop on a page keeps this ADR's gate**, and
+so does a definition's state. **Costs:** a sender holding one such delete beyond a receiver's bound cannot be taken a
+snapshot from until it is due, as with a far-future document; a bare delete no vector covers holds its span (ADR-284)
+until a vector covers it. **It closes a cost [ADR-237](#adr-237--the-divergence-check-repairs-what-it-finds-documents-by-value-over-rows-held-one-plain-index-by-name-and-a-loop-guard-that-judges-every-repair) stated:** a delete learned by repair is now relayed by that member's next repair. Held by the `st_c1_tests` rows; this ADR's own tests of a drop's denial stand.
 ---
 
 ## ADR-164 — A carried tombstone list is one read and one write, not one of each per tombstone
@@ -28844,7 +28858,7 @@ close the cases it can prove safe, leave the rest to the operator in words, and 
    is never recorded (ADR-228's reason stands). **A delete learned by repair is not relayed by that member's next
    repair**: its coverage of the origin does not name the stamp (ADR-163 is kept, since relaying would grant coverage of
    history the member did not receive), so a member that lost the delete is healed by a repair from the original
-   deleter, and with the origin gone the finding between the two stands for the operator. Nothing is resurrected either way. The cursor of a Converge pull is in memory only, keyed by scope and policy.
+   deleter, and with the origin gone the finding between the two stands for the operator. Nothing is resurrected either way. **(0.62.0, unit ST, C1: superseded.** A document's carried delete is no longer gated by the sender's coverage ([ADR-163](#adr-163--a-peer-may-only-deny-what-its-own-coverage-names)'s addendum), so a delete learned by repair IS relayed by that member's next repair, and the finding heals without the original deleter.**)** The cursor of a Converge pull is in memory only, keyed by scope and policy.
 2. **Planned from the digest finding, not the count finding.** `confirmed_against` (the count half) never sees a digest
    or definition finding and `retain_repaired` never clears one (tests and mutation rows pin it); the digest and the
    definition series have `digest_confirmed_against`, `definition_confirmed_against`, `retain_digest` and

@@ -8,8 +8,8 @@
 //! - C1-4: the delete's own entry still lands, once;
 //! - C1-5: the same in a `field` collection; C1-6: under `Converge`.
 //!
-//! C1-7, that a collection's drop keeps ADR-163's gate, is snapshot.rs's own
-//! `a_drop_the_senders_coverage_does_not_name_is_ignored`.
+//! C1-7, that a collection's drop keeps ADR-163's gate, is ADR-163's own snapshot.rs row
+//! `a_whole_database_page_ignores_a_denial_its_senders_coverage_does_not_name`.
 //!
 //! Claims are written as what should hold; a failure at a "premise:" line says nothing about the product.
 
@@ -274,7 +274,8 @@ fn an_uncovered_delete_past_the_clock_bound_over_a_live_document_stops_the_page(
 // -- C1-3, C1-4 ----------------------------------------------------------------------------------------------------------------
 
 /// C1-3: a receiver that holds NOTHING takes A's whole snapshot, whose page carries w above A's coverage: the uncovered
-/// route. CLAIMS: it stores w as a tombstone, and holds a span as state at w's stamp.
+/// route. CLAIMS: it stores w as a tombstone, and holds a span as state at w's stamp. (`>=` asks only that the span
+/// reaches w; NR-26 (d) and (e) in `st_repair_tests` pin it AT the stamp.)
 #[test]
 fn an_uncovered_delete_over_nothing_is_recorded_and_held_as_a_span() {
     let x = world(MergePolicy::Document);
@@ -332,7 +333,11 @@ fn a_converge_pages_uncovered_delete_over_a_live_document_is_applied() {
     let mut progress = SnapshotProgress::of_collection_converging(id, VersionVector::new());
     while !progress.is_complete() {
         let page = x.a.snapshot_page(progress.after().cloned(), Some(id)).unwrap();
-        x.m2.apply_snapshot_page(x.a.node_id(), &mut progress, &page).unwrap();
+        let applied = x.m2.apply_snapshot_page(x.a.node_id(), &mut progress, &page).unwrap();
+        assert!(
+            applied.clock_refused.is_none(),
+            "premise: no page is stopped by the clock: {applied:?}"
+        );
     }
 
     assert!(!live(&x.m2), "CLAIM: the uncovered delete is applied: M2 does not hold the document");

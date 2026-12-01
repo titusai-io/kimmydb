@@ -188,8 +188,10 @@ fn a_tombstone_for_an_id_with_no_row_writes_nothing_and_records_no_bare_tombston
     assert_eq!(done.left_tombstone, 1, "the tombstone was not counted");
 }
 
+/// Turned over by unit ST, C1 (fault 14; ADR-163's addendum): under `Converge` too, a tombstone the sender's coverage
+/// does not name is applied over a live document it out-stamps. It was "is ignored".
 #[test]
-fn a_tombstone_the_senders_coverage_does_not_name_is_ignored() {
+fn a_tombstone_the_senders_coverage_does_not_name_is_applied() {
     let (a, b, _d) = pair();
     a.insert(&coll(&a), doc! { "_id": 1, "v": 1 }).unwrap();
     pull(&b, &a);
@@ -200,9 +202,8 @@ fn a_tombstone_the_senders_coverage_does_not_name_is_ignored() {
     let mut progress =
         SnapshotProgress::of_collection_converging(orders(), kimmy_core::VersionVector::new());
     let done = b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
-    assert_eq!(value(&b, 1), Some(1), "an unvouched delete was applied");
-    assert_eq!(done.applied, 0);
-    assert_eq!(done.left, 0, "an ignored tombstone is neither applied nor left");
+    assert_eq!(value(&b, 1), None, "the uncovered delete was not applied: {done:?}");
+    assert_eq!(done.left, 0, "an applied tombstone is not left");
 }
 
 #[test]
