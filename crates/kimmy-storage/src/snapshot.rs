@@ -826,9 +826,10 @@ pub struct SnapshotPage {
     ///
     /// Tombstones share the page with documents — they count toward
     /// [`SNAPSHOT_PAGE`] and can end a page — so the cursor stays one walk in
-    /// key order. A receiver honours one only where `versions` covers its stamp
-    /// (ADR-163), and only against a live document it out-stamps: see
-    /// `Engine::apply_carried_document_deletes`.
+    /// key order. A receiver applies one whether or not `versions` covers its stamp
+    /// (unit ST, C1: ADR-163's gate is kept for a collection's drop, not for a
+    /// document's delete), refused only past its clock bound, and over a live
+    /// document only where it out-stamps it: see `Engine::apply_carried_document_deletes`.
     pub deleted_documents: Vec<SnapshotTombstone>,
     /// The indexes the sender has dropped, by collection and derived index id with
     /// the stamp of the drop, so a page conveys an index's **absence** as well as

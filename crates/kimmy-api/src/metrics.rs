@@ -3358,6 +3358,8 @@ mod tests {
         // field added to the report must break this and be given a distinct
         // value here, not default silently into the golden below.
         m.record_sync_round(&kimmy_cluster::RoundReport {
+            digest_asks: Vec::new(),
+            repairs_planned: Vec::new(),
             failed: 20,
             backing_off: 99,
             ddl_applied: 83,
@@ -3406,6 +3408,8 @@ mod tests {
             pulls: pulls_observed([3, 40, 700], 1_024, Some(1_500), 115, [101, 102, 103, 104]),
         });
         m.record_sync_round(&kimmy_cluster::RoundReport {
+            digest_asks: Vec::new(),
+            repairs_planned: Vec::new(),
             failed: 3,
             backing_off: 24,
             ddl_applied: 6,
@@ -5911,6 +5915,8 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             "the series exists before anything is refused"
         );
         m.record_sync_round(&kimmy_cluster::RoundReport {
+            digest_asks: Vec::new(),
+            repairs_planned: Vec::new(),
             entries_skipped_clock_refused: 3,
             ..Default::default()
         });
@@ -6070,6 +6076,8 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
         let m = Metrics::default();
         let now = Instant::now() + Duration::from_secs(100);
         m.record_sync_round(&kimmy_cluster::RoundReport {
+            digest_asks: Vec::new(),
+            repairs_planned: Vec::new(),
             failed: 1,
             backing_off: 1,
             ddl_applied: 0,
@@ -6111,6 +6119,8 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             pulls: kimmy_cluster::PullReport::default(),
         });
         m.record_sync_round(&kimmy_cluster::RoundReport {
+            digest_asks: Vec::new(),
+            repairs_planned: Vec::new(),
             failed: 2,
             backing_off: 0,
             ddl_applied: 7,
@@ -6219,6 +6229,8 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
         // A tick in which every round failed: it reports, and nothing in it
         // completed or checked.
         m.record_sync_round(&kimmy_cluster::RoundReport {
+            digest_asks: Vec::new(),
+            repairs_planned: Vec::new(),
             failed: 1,
             divergence_skips: 1,
             ..Default::default()
@@ -6244,6 +6256,8 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
         let later = m.started + Duration::from_secs(90);
         let ages = |m: &Metrics| m.snapshot_with_at(&StorageReadings::default(), later);
         m.record_sync_round(&kimmy_cluster::RoundReport {
+            digest_asks: Vec::new(),
+            repairs_planned: Vec::new(),
             last_completed_round: Some(later - Duration::from_secs(4)),
             ..Default::default()
         });
@@ -6275,6 +6289,8 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
         let m = Metrics::default();
         let at = m.started + Duration::from_secs(10);
         m.record_sync_round(&kimmy_cluster::RoundReport {
+            digest_asks: Vec::new(),
+            repairs_planned: Vec::new(),
             last_completed_round: Some(at),
             ..Default::default()
         });
@@ -6343,6 +6359,8 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
         let m = Metrics::default();
         let checked = Instant::now();
         let tick = |at: Option<Instant>| kimmy_cluster::RoundReport {
+            digest_asks: Vec::new(),
+            repairs_planned: Vec::new(),
             failed: 0,
             backing_off: 0,
             ddl_applied: 0,

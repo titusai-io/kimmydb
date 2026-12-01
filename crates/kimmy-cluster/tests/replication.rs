@@ -10770,7 +10770,7 @@ async fn a_drop_and_a_concurrent_create_converge_through_the_loop_and_the_repair
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut gauge = [usize::MAX; 2];
     let mut checks = [0usize; 2];
-    let mut last = [None; 2];
+    let mut last: [Option<kimmy_cluster::RoundReport>; 2] = std::array::from_fn(|_| None);
     let mut repaired = [0usize; 2];
     let members = [("a", &a), ("b", &b)];
     loop {
@@ -10875,7 +10875,7 @@ async fn a_write_after_a_drop_brings_the_collection_back_on_every_member_and_the
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let mut gauge = [usize::MAX; 2];
-    let mut last = [None; 2];
+    let mut last: [Option<kimmy_cluster::RoundReport>; 2] = std::array::from_fn(|_| None);
     let mut repaired = [0usize; 2];
     let members = [("a", &a), ("d", &d)];
     loop {
@@ -11009,7 +11009,7 @@ async fn three_members_after_a_drop(first: Option<char>) {
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let mut gauge = [usize::MAX; 3];
-    let mut last = [None; 3];
+    let mut last: [Option<kimmy_cluster::RoundReport>; 3] = std::array::from_fn(|_| None);
     let mut repaired = [0usize; 3];
     let members = [("a", &a), ("b", &b), ("d", &d)];
     loop {

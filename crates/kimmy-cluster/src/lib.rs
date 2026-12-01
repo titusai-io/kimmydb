@@ -87,9 +87,9 @@ pub use facts::{
 pub use health::{DEFAULT_FANOUT, MAX_BACKOFF, PeerHealth, WARN_INTERVAL};
 pub use membership::{Member, Members, PeerView, SeedFeed, ViewBlock};
 pub use peers::{
-    ContactEnd, DEFAULT_DISCOVERY_INTERVAL, DEFAULT_SYNC_INTERVAL, ENTRY_WAIT_BUCKETS_US,
-    Histogram, LagVectors, MAX_PULLS_PER_CONTACT, PULL_BUCKETS_US, PullReport, ReplicationConfig,
-    RoundHook, RoundReport, SELF_RECHECK, replicate,
+    ContactEnd, DEFAULT_DIGEST_STALL, DEFAULT_DISCOVERY_INTERVAL, DEFAULT_SYNC_INTERVAL,
+    ENTRY_WAIT_BUCKETS_US, Histogram, LagVectors, MAX_PULLS_PER_CONTACT, PULL_BUCKETS_US,
+    PullReport, ReplicationConfig, RoundHook, RoundReport, SELF_RECHECK, replicate,
 };
 pub use transport::{
     AcceptErrorHook, AcceptListener, DefinitionJudgement, DigestRepairOutcome, FROZEN_CONTACTS,

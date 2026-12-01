@@ -3787,9 +3787,10 @@ where
                 ..SyncOutcome::default()
             });
         }
-        let (findings, digest, definitions) =
+        let (findings, digest, definitions, asked) =
             ask_divergence(engine, stream, gate.probe, context).await?;
         clock.heard_now();
+        stalls.record_ask(their_node, asked.as_ref());
         stalls.note_digest(their_node, digest.as_ref());
         return Ok(SyncOutcome {
             peer: Some(their_node),
@@ -4442,8 +4443,9 @@ where
             capable: stalls.digest_capable.contains(&their_node),
             detail: stalls.definition_detail(&their_node),
         });
-        let (findings, digest, definitions) =
+        let (findings, digest, definitions, asked) =
             ask_divergence(engine, stream, gate.probe, context).await?;
+        stalls.record_ask(their_node, asked.as_ref());
         stalls.note_digest(their_node, digest.as_ref());
         outcome.divergent = Some(findings.existence);
         outcome.count_probe = findings.count;
@@ -4748,6 +4750,17 @@ const OWN_FAULT_WARN_EVERY: Duration = Duration::from_secs(600);
 /// inside the round, against the peer the round is with.
 #[derive(Debug, Default)]
 pub struct PeerStalls {
+    /// Whether this loop records, for its round report, each digest ask it sends and each repair it plans (unit DV):
+    /// set only where a round observer is wired up (`ReplicationConfig::on_round`), so that a loop no one observes
+    /// keeps nothing. Recording changes nothing sent, and no time of sending.
+    pub(crate) recording: bool,
+    /// The digest asks this loop sent since the last report, with the peer each went to (`recording` only).
+    pub(crate) recorded_asks: Vec<(NodeId, kimmy_storage::DigestAsk)>,
+    /// The repairs this loop planned since the last report: peer, collection, kind (`recording` only).
+    pub(crate) recorded_plans: Vec<(NodeId, CollectionId, Repair)>,
+    /// (unit DV) The stall time ([`crate::ReplicationConfig::digest_stall`]), carried here from the loop's config or set
+    /// by a row that drives its contacts by hand; `None` is the default. **Read by nothing in this build.**
+    digest_stall: Option<std::time::Duration>,
     /// The time a held pull's record is stamped with, where a test holds it.
     #[cfg(test)]
     hold_clock: Option<std::time::Instant>,
@@ -5592,6 +5605,30 @@ impl PeerStalls {
         Self::default()
     }
 
+    /// (unit DV) Set the stall time this loop's comparisons will judge by. Inert in this build.
+    pub fn set_digest_stall(&mut self, stall: std::time::Duration) {
+        self.digest_stall = Some(stall);
+    }
+
+    /// (unit DV) The stall time this loop holds: the one set, or the default ([`crate::DEFAULT_DIGEST_STALL`]).
+    pub fn digest_stall(&self) -> std::time::Duration {
+        self.digest_stall.unwrap_or(crate::DEFAULT_DIGEST_STALL)
+    }
+
+    /// (unit DV) Keep, from now, a record of each digest ask sent and each repair planned (`take_recorded`). Record only:
+    /// nothing sent, and no time of sending, changes.
+    pub fn record(&mut self, on: bool) {
+        self.recording = on;
+    }
+
+    /// (unit DV) The asks sent and the repairs planned since the last take, emptied.
+    #[allow(clippy::type_complexity)]
+    pub fn take_recorded(
+        &mut self,
+    ) -> (Vec<(NodeId, kimmy_storage::DigestAsk)>, Vec<(NodeId, CollectionId, Repair)>) {
+        (std::mem::take(&mut self.recorded_asks), std::mem::take(&mut self.recorded_plans))
+    }
+
     /// Note the epoch `node` proved at the handshake of the contact the next round runs on.
     pub(crate) fn note_peer_epoch(&mut self, node: NodeId, epoch: kimmy_core::Epoch) {
         self.peer_epochs.insert(node, epoch);
@@ -6295,7 +6332,21 @@ impl PeerStalls {
             repairs.done.remove(&(collection, kind));
         }
         repairs.queued.insert((collection, kind), repair);
+        // Record only (unit DV): filled only where a round observer is set; nothing planned changes.
+        if self.recording {
+            self.recorded_plans.push((peer, collection, repair));
+        }
         true
+    }
+
+    /// Record `ask`, the digest ask this loop just sent to `peer`, for the round report (unit DV): only where a round
+    /// observer is set (`recording`). Nothing sent changes, and no time of sending.
+    pub(crate) fn record_ask(&mut self, peer: NodeId, ask: Option<&kimmy_storage::DigestAsk>) {
+        if self.recording
+            && let Some(ask) = ask
+        {
+            self.recorded_asks.push((peer, ask.clone()));
+        }
     }
 
     /// Whether a count repair of `collection` is queued, active or cooling against `peer`.
@@ -7402,6 +7453,8 @@ async fn ask_divergence<S>(
         kimmy_storage::DivergenceFindings,
         Option<kimmy_storage::DigestRound>,
         Option<kimmy_storage::DefinitionRound>,
+        // The digest ask sent, for the round report's record (unit DV); `None` where none was sent.
+        Option<kimmy_storage::DigestAsk>,
     ),
     ProtocolError,
 >
@@ -7463,6 +7516,9 @@ where
         (None, None) => None,
     };
 
+    // What this contact asks, kept for the round report's record (unit DV); a clone, so nothing sent changes.
+    let asked = ask.clone();
+
     // The definition digest (B3 half 2), asked of every peer on every checked
     // contact: it costs a few bytes and no scan, so there is no capability to
     // learn. A peer that predates it ignores the field and is counted
@@ -7488,7 +7544,7 @@ where
         stream,
         &Message::AskDivergence {
             probe: probe.as_ref().map(|p| p.id),
-            digest: ask,
+            digest: ask.clone(),
             definitions: definition_ask.clone(),
         },
     )
@@ -7598,7 +7654,7 @@ where
         probe_count,
         incarnations: peer_incarnations.into_iter().collect(),
     };
-    Ok((kimmy_storage::compare_divergence(&mine, &peer), round, definition_round))
+    Ok((kimmy_storage::compare_divergence(&mine, &peer), round, definition_round, asked))
 }
 
 /// A storage error of the digest's own: a stop is fatal to the contact, as
