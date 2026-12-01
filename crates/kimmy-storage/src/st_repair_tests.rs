@@ -206,6 +206,9 @@ struct Unfinished {
     delete: Stamp,
     token: ResumeToken,
     shown_delete: ResumeToken,
+    /// How many worlds were made to build this one: 1, but for (e)'s, which is made again until two writes take
+    /// consecutive ticks.
+    tries: u32,
 }
 
 impl Unfinished {
@@ -258,7 +261,7 @@ async fn a_document_shown_on_m0_then_deleted() -> Unfinished {
     drop(stream);
     assert!(covers(&shown_delete, &delete.stamp), "premise: the later token covers the delete");
     assert!(!live(m1) && !claims(m1, &insert.stamp), "premise: M1 holds nothing of document 1");
-    Unfinished { m, _dirs: dirs, insert, delete: delete.stamp, token, shown_delete }
+    Unfinished { m, _dirs: dirs, insert, delete: delete.stamp, token, shown_delete, tries: 1 }
 }
 
 /// M1 takes ONE page of M0's whole snapshot (handed over here, said to be: a snapshot that stopped between two pages),
@@ -409,9 +412,6 @@ async fn a_client_one_tick_below_the_delete() -> Unfinished {
         {
             continue;
         }
-        eprintln!(
-            "NR-26 (e): the insert and the delete took consecutive ticks at try {attempt} of 50"
-        );
         let mut stream = open(m2, None).expect("premise: the client's tail stream opens on M2");
         m2.apply_batch(std::slice::from_ref(&insert)).unwrap();
         let shown = drain(&mut stream, m2).await;
@@ -437,6 +437,7 @@ async fn a_client_one_tick_below_the_delete() -> Unfinished {
             delete: delete.stamp,
             shown_delete: token.clone(),
             token,
+            tries: attempt,
         };
     }
     panic!(
@@ -455,8 +456,10 @@ async fn a_resume_one_tick_below_a_bare_tombstone_is_refused() {
 
     assert!(
         expired(&resumed),
-        "CLAIM: the resume one tick below the bare tombstone is refused, 410: {}",
-        describe(&resumed)
+        "CLAIM: the resume one tick below the bare tombstone is refused, 410: {} (the world took consecutive ticks at \
+         try {} of 50)",
+        describe(&resumed),
+        w.tries
     );
 }
 
