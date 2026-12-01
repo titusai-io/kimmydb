@@ -40,6 +40,10 @@ pub const SWAP_IN_PROGRESS_RETRY_AFTER_SECS: u64 = 2;
 /// vectors it held before it made their collection, or while that collection has not arrived, which nothing bounds.
 pub const VECTORS_SETTLING_RETRY_AFTER_SECS: u64 = 2;
 
+/// `Retry-After` on a `503 resume_not_yet` (unit ST, N1): a hint. The refusal lasts until replication brings this member
+/// the writes the client was shown, which nothing bounds where their writer is down.
+pub const RESUME_NOT_YET_RETRY_AFTER_SECS: u64 = 2;
+
 /// The `Retry-After` an aggregation refused by the node's memory pool carries, in seconds.
 pub const AGGREGATE_POOL_RETRY_AFTER_SECS: u64 = 1;
 
@@ -85,6 +89,10 @@ pub enum ErrorCode {
     /// Searching a collection whose vectors were never ingested.
     NoVectors,
     ResumeTokenExpired,
+    /// A change stream's resume this member cannot serve yet: it lacks writes that shaped a document the client was
+    /// shown on another member (unit ST, N1). `503`, nothing sent; the same token is served once it holds them. The
+    /// body's `behind` names the members it waits for.
+    ResumeNotYet,
     RateLimited,
     Internal,
     Misconfigured,
@@ -232,7 +240,7 @@ impl fmt::Display for LogLevel {
 
 impl ErrorCode {
     /// Every variant, for the tests that hold the specification to this set.
-    pub const ALL: [ErrorCode; 35] = [
+    pub const ALL: [ErrorCode; 36] = [
         Self::BadRequest,
         Self::PayloadTooLarge,
         Self::DocumentTooLarge,
@@ -248,6 +256,7 @@ impl ErrorCode {
         Self::UniqueViolation,
         Self::NoVectors,
         Self::ResumeTokenExpired,
+        Self::ResumeNotYet,
         Self::RateLimited,
         Self::Internal,
         Self::Misconfigured,
@@ -288,6 +297,7 @@ impl ErrorCode {
             Self::UniqueViolation => "unique_violation",
             Self::NoVectors => "no_vectors",
             Self::ResumeTokenExpired => "resume_token_expired",
+            Self::ResumeNotYet => "resume_not_yet",
             Self::RateLimited => "rate_limited",
             Self::Internal => "internal",
             Self::Misconfigured => "misconfigured",
@@ -372,6 +382,10 @@ impl ErrorCode {
             // The check ends by itself on this member, and a vector collection that arrived ahead of its own is usually
             // followed by it in a sync round. Wait; where its collection never arrives, dropping it is the way out.
             Self::VectorsSettling => Retry::Wait,
+            // Replication brings this member what the client was shown, and the same token is then served. Another
+            // member that holds it serves it now, but which one is not known here: the body names whom this one waits
+            // for. Wait.
+            Self::ResumeNotYet => Retry::Wait,
             // This member's own clock, or a peer's view of it, is what is wrong, and another member's is not: the
             // change is worth sending there.
             Self::ClockAhead => Retry::Elsewhere,
@@ -459,7 +473,9 @@ impl ErrorCode {
             // Expected while a member holds a swap's binding it cannot yet make visible; the refusal explains itself.
             | Self::SwapInProgress
             // Expected, and explained by the response itself.
-            | Self::VectorsSettling => None,
+            | Self::VectorsSettling
+            // Expected while a client moves between members; the body names whom the member waits for.
+            | Self::ResumeNotYet => None,
 
             // Reserved and unbuilt, by default. The reference says this will
             // be refused, the caller asked for it anyway, and there is no
@@ -603,8 +619,9 @@ pub struct ApiError {
     /// refresh a token the provider will mint identically.
     pub challenge_description: Option<String>,
     /// Fields the envelope carries beside `error`, `message` and `retry`,
-    /// for the one code whose answer is more than a code: `partially_applied`,
-    /// which says what landed (`applied`) and why the rest did not (`cause`).
+    /// for the codes whose answer is more than a code: `partially_applied`,
+    /// which says what landed (`applied`) and why the rest did not (`cause`),
+    /// and `resume_not_yet`, which names the members it waits for (`behind`).
     ///
     /// Siblings at the top level, never a nested object: `error` stays a
     /// string, which is what every client already parses (ADR-057, ADR-192).
@@ -680,6 +697,31 @@ impl ApiError {
         Self {
             retry_after_secs: Some(SWAP_IN_PROGRESS_RETRY_AFTER_SECS),
             ..Self::new(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::SwapInProgress, message)
+        }
+    }
+
+    /// A change stream's resume this member cannot serve yet (unit ST, N1): it lacks writes the client was shown on another
+    /// member, from the members `behind` names. The body carries `behind`, one `{node, member}` per node: `member` says
+    /// whether this member's list has it, as `listed` answers, and is left out where there is no list to ask ([MINE 18]).
+    /// Refused before the upgrade.
+    pub fn resume_not_yet(
+        behind: &[kimmy_core::NodeId],
+        listed: impl Fn(kimmy_core::NodeId) -> Option<bool>,
+        message: String,
+    ) -> Self {
+        let named: Vec<serde_json::Value> = behind
+            .iter()
+            .map(|node| match listed(*node) {
+                Some(member) => json!({ "node": node.to_string(), "member": member }),
+                None => json!({ "node": node.to_string() }),
+            })
+            .collect();
+        let mut extra = serde_json::Map::new();
+        extra.insert("behind".to_string(), json!(named));
+        Self {
+            retry_after_secs: Some(RESUME_NOT_YET_RETRY_AFTER_SECS),
+            extra: Some(Box::new(extra)),
+            ..Self::new(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::ResumeNotYet, message)
         }
     }
 
@@ -1214,6 +1256,9 @@ impl From<CoreError> for ApiError {
             CoreError::ResumeTokenExpired => {
                 ApiError::new(StatusCode::GONE, ErrorCode::ResumeTokenExpired, e.to_string())
             }
+            CoreError::ResumeNotYet { behind } => {
+                ApiError::resume_not_yet(behind, |_| None, e.to_string())
+            }
             // Work that saw the request's deadline pass itself (ADR-266), where the
             // timeout layer would have: the same answer, naming the configured number.
             //
@@ -1521,7 +1566,7 @@ mod tests {
         // Each level is a claim about what an alert on it would mean, and
         // ADR-136 argues them one at a time; this is that argument's fixture.
         use ErrorCode::*;
-        let expected: [(ErrorCode, Option<LogLevel>); 35] = [
+        let expected: [(ErrorCode, Option<LogLevel>); 36] = [
             // The caller's, every one, and answered in full by the response.
             (BadRequest, None),
             (PayloadTooLarge, None),
@@ -1543,6 +1588,7 @@ mod tests {
             (CollectionPurging, None),
             (SwapInProgress, None),
             (VectorsSettling, None),
+            (ResumeNotYet, None),
             (StageCollection, None),
             (ClockAhead, Some(LogLevel::Warn)),
             // Refused on purpose, with no operator action to take. The
@@ -1969,6 +2015,32 @@ mod tests {
         let e: ApiError = CoreError::ResumeTokenExpired.into();
         assert_eq!(e.status, StatusCode::GONE);
         assert_eq!(e.code, ErrorCode::ResumeTokenExpired);
+    }
+
+    /// The core error's own conversion (unit ST, N1). No route reaches it today: the watch route maps "not yet" itself,
+    /// to name membership, and no other caller opens a SHOWN stream. It stays for the exhaustive match, and answers the
+    /// same form with no membership to name.
+    #[test]
+    fn a_not_yet_from_the_core_is_a_503_naming_whom_it_waits_for() {
+        let node = kimmy_core::NodeId::from_bytes([7; 16]);
+        let e: ApiError = CoreError::ResumeNotYet { behind: vec![node] }.into();
+        assert_eq!(
+            (
+                e.status,
+                e.code,
+                e.retry(),
+                e.retry_after_secs,
+                e.extra.as_ref().and_then(|extra| extra.get("behind").cloned())
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::ResumeNotYet,
+                Retry::Wait,
+                Some(RESUME_NOT_YET_RETRY_AFTER_SECS),
+                Some(json!([{ "node": node.to_string() }]))
+            ),
+            "CLAIM: 503 resume_not_yet, retry wait, a Retry-After, and the member named, with no membership"
+        );
     }
 
     #[test]

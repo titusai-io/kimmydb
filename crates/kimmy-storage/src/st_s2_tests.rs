@@ -486,7 +486,8 @@ async fn the_second_reconnect_on_the_member_that_lacked_e1_is_sent_it() {
 // -- S3: another member's token (FS-14, NR-21) -----------------------------------------------------------------------
 
 /// M1 and M2 hold X (`field`). A client on M1 opens at the tail after M1 wrote e (so its token covers e) and is handed a
-/// later write of another document, which M2 takes; M2 lacks e, and its witnessed vector is planted to claim it.
+/// later write of another document, then the write of 3, both of which M2 takes; M2 lacks e, and its witnessed vector is
+/// planted to claim it. The token is taken past the tail of 3's batch from an event that shows no document.
 async fn a_foreign_token_covering_e(
     policy: MergePolicy,
 ) -> (Engine, Engine, OplogEntry, ResumeToken, [tempfile::TempDir; 2]) {
@@ -512,17 +513,32 @@ async fn a_foreign_token_covering_e(
     // not cover 2. A later write's token does, once the stream has read to the tail.
     later();
     m1.insert(&orders, doc! { "_id": 3i64 }).unwrap();
+    let three = own_writes(&m1).pop().unwrap();
+    let third = drain(&mut on_m1, &m1).await;
+    assert_eq!(handed(&third), vec![three.stamp], "premise: M1 handed the write of 3");
+    // An event with no document, past the tail of 3's batch: an index of `orders` for the collection stream, another
+    // collection's creation for the cluster stream. Its token covers 2 and 3, and adds nothing to H (unit ST, N1), so M2
+    // serves once it holds 2 and 3.
+    later();
+    if policy == MergePolicy::Field {
+        let tag = crate::meta::IndexField { path: "tag".into(), descending: false };
+        m1.create_index("shop", "orders", vec![tag], false, None).unwrap();
+    } else {
+        m1.create_collection("shop", "other").unwrap();
+    }
     let past = drain(&mut on_m1, &m1).await;
-    assert_eq!(handed(&past).len(), 1, "premise: M1 handed the write of 3");
+    assert!(
+        !past.is_empty() && handed(&past).is_empty(),
+        "premise: M1 handed the event with no document alone: {past:?}"
+    );
     let token = last_token(&past);
     assert!(
         token.issued.as_ref().is_some_and(|i| {
-            i.delivered.get(e.stamp.origin()) >= e.stamp.hlc
-                && i.delivered.get(shown.stamp.origin()) >= shown.stamp.hlc
+            [&e, &shown, &three].iter().all(|w| i.delivered.get(w.stamp.origin()) >= w.stamp.hlc)
         }),
-        "premise: the token covers e and the write of 2"
+        "premise: the token covers e, the write of 2 and the write of 3"
     );
-    m2.apply_batch(std::slice::from_ref(&shown)).unwrap();
+    m2.apply_batch(&[shown, three]).unwrap();
     claim_without_holding(&m2, &e);
     (m1, m2, e, token, dirs)
 }

@@ -411,8 +411,12 @@ async fn a_relayed_creation_does_not_lower_lowest() {
 // -- ST-12: the drop arrives later --------------------------------------------------------------------------------
 
 /// ST-12: A's chain delivered R and then a later write; its token is resumed on C, which made its own life after D, has
-/// not heard D, and never held R. Then D's entry reaches C: the open stream ends `CollectionDropped`. Premise: D changes
-/// nothing on C (no mark).
+/// not heard D, and never held R's document. Then D's entry reaches C: the open stream ends `CollectionDropped`.
+/// Premise: D changes nothing on C (no mark).
+///
+/// Under N1 (pair 4a) C serves only once it holds what the client was shown, R among it. It does so with no document of
+/// R: C writes its own document 1 after D, then takes R, which loses to it and is kept marked, unapplied (K1), which
+/// raises C's witnessed vector. C takes A's later write too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_drop_that_arrives_after_a_resume_ends_a_stream_whose_chain_delivered_the_old_life() {
     let w = swept_on_b_not_heard_on_a(MergePolicy::Document);
@@ -420,6 +424,22 @@ async fn a_drop_that_arrives_after_a_resume_ends_a_stream_whose_chain_delivered_
     c.create_collection("shop", "orders").unwrap();
     assert!(orders(&c).created > w.dropped.hlc, "premise: C's life began after D");
     let token = a_chain_on_a_that_delivered(&w).await;
+    let own = doc! { "_id": 1i64, "own": "c" };
+    c.insert(&orders(&c), own.clone()).unwrap();
+    later();
+    c.apply_batch(std::slice::from_ref(&w.r)).unwrap();
+    let later_write: Vec<OplogEntry> =
+        everything(&w.a).into_iter().filter(|e| e.stamp == token.to_stamp()).collect();
+    c.apply_batch(&later_write).unwrap();
+    assert_eq!(
+        c.get(&orders(&c), &DocId::Int64(1)).unwrap(),
+        Some(own.clone()),
+        "premise: C's document 1 is its own; R lost to it"
+    );
+    assert!(
+        c.witnessed_vector().unwrap().get(w.r.stamp.origin()) >= w.r.stamp.hlc,
+        "premise: C's witnessed vector claims R"
+    );
     let mut resumed = open(&c, Some(token)).expect("premise: C serves the resume");
     let before = drain(&mut resumed, &c).await;
     assert_eq!(ended_by(&before), None, "premise: the stream stands before D: {before:?}");
@@ -427,7 +447,11 @@ async fn a_drop_that_arrives_after_a_resume_ends_a_stream_whose_chain_delivered_
     c.apply_batch(std::slice::from_ref(&w.the_drop)).unwrap();
 
     assert!(orders(&c).mark.is_empty(), "premise: D changed nothing on C (no mark)");
-    assert!(c.get(&orders(&c), &DocId::Int64(1)).unwrap().is_none(), "premise: C never held R");
+    assert_eq!(
+        c.get(&orders(&c), &DocId::Int64(1)).unwrap(),
+        Some(own),
+        "premise: C never held R's document"
+    );
     let events = drain(&mut resumed, &c).await;
     assert_eq!(
         ended_by(&events),

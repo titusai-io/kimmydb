@@ -374,6 +374,48 @@ async fn a_resume_waits_for_cells_the_shown_member_took_by_a_page() {
     );
 }
 
+/// The issuer's own token (pair 4a, ruled with the cure): NR-5's world on two members. M0's write u reaches M1 by a
+/// scoped page only, so M1's witnessed vector does not cover u (premise), and M1 shows its client its own later write of
+/// X, whose document carries u's cells. The client resumes on M1 with M1's own token: served at once, with no "not
+/// yet". M1 holds everything it showed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_issuer_serves_its_own_token_at_once_after_taking_cells_by_a_page() {
+    let (m, _dirs) = members(MergePolicy::Field, 2);
+    let (m0, m1) = (&m[0], &m[1]);
+    let u = set(m0, &x(), "f", "u");
+    let mut progress = SnapshotProgress::of_collection(orders_id());
+    while !progress.is_complete() {
+        let page = m0.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+        m1.apply_snapshot_page(m0.node_id(), &mut progress, &page).unwrap();
+    }
+    assert!(
+        m1.witnessed_vector().unwrap().get(m0.origin()) < u.stamp.hlc,
+        "premise: M1's witnessed vector does not cover u"
+    );
+    let mut stream = open(m1, coll(), None).expect("premise: the tail opens");
+    set(m1, &x(), "g", "g");
+    let events = drain(&mut stream, m1).await;
+    assert!(
+        events
+            .iter()
+            .filter_map(ChangeEvent::shown)
+            .any(|s| s.document.is_some_and(|d| d.get_str("f").ok() == Some("u"))),
+        "premise: the client was shown u's cell: {events:?}"
+    );
+    let token = last_token(&events);
+    assert!(token.issued.as_ref().is_some_and(|i| i.by == m1.origin()), "premise: M1's own token");
+    drop(stream);
+
+    let resumed = open(m1, coll(), Some(token));
+
+    assert_eq!(
+        (not_yet(&resumed), resumed.is_ok()),
+        (None, true),
+        "CLAIM: served at once: {:?}",
+        resumed.as_ref().err()
+    );
+}
+
 // -- NR-6 (i): a delete with no record standing -------------------------------------------------------------------
 
 /// NR-6 (i): `field`. M1 deletes X under a tail stream, and its tombstone is then collected, so when the stream makes

@@ -886,6 +886,7 @@ fn data_can_raise(e: &kimmy_core::Error) -> bool {
         | E::DeadlineExceeded
         | E::UnsupportedOperator { .. }
         | E::ResumeTokenExpired
+        | E::ResumeNotYet { .. }
         | E::MalformedResumeToken
         | E::MalformedCursor
         | E::MalformedStamp

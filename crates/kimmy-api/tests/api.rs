@@ -25294,11 +25294,10 @@ async fn watch_answer(base: &str, path: &str, token: &str) -> (String, Value) {
     (head, serde_json::from_slice(&body).unwrap_or(Value::Null))
 }
 
-/// Unit ST, NR-12 (pair 4a): the answer's form through the route. A client shown, on another member, a write of X this
-/// member lacks resumes here: `503`, code `resume_not_yet`, retry `wait`, a `Retry-After`, and the member it waits for
-/// named.
-#[tokio::test]
-async fn a_resume_on_a_member_behind_what_it_was_shown_is_answered_not_yet() {
+/// Unit ST, pair 4a: a client shown, on another member, a write of X this member lacks resumes here. `listed` says what
+/// this member's cluster list holds: `None`, no list (not clustered); `Some(true)`, a list with the other member in it;
+/// `Some(false)`, a list without it. Answers the response head, its body, and the other member's node id.
+async fn a_resume_here_behind_another_member(listed: Option<bool>) -> (String, Value, String) {
     use kimmy_storage::{ChangeEvent, Engine, WalkScope, WatchOptions, WatchScope};
 
     let server = Server::start().await;
@@ -25317,6 +25316,13 @@ async fn a_resume_on_a_member_behind_what_it_was_shown_is_answered_not_yet() {
     let other_dir = tempfile::tempdir().unwrap();
     let other = Engine::open(&other_dir.path().join("other.redb")).unwrap();
     other.apply_batch(&everything(engine)).unwrap();
+    if let Some(with_other) = listed {
+        let members = kimmy_cluster::Members::default();
+        if with_other {
+            members.insert_for_test("127.0.0.1:7011".parse().unwrap(), other.node_id());
+        }
+        server.state.set_members(members);
+    }
     let other_coll = other.get_collection("shop", "c").unwrap();
     let mut stream =
         other.watch(WatchScope::Collection(other_coll.id), WatchOptions::default()).unwrap();
@@ -25349,9 +25355,17 @@ async fn a_resume_on_a_member_behind_what_it_was_shown_is_answered_not_yet() {
         &token,
     )
     .await;
+    (head, body, other.node_id().to_string())
+}
+
+/// Unit ST, NR-12 (pair 4a): the answer's form through the route: `503`, code `resume_not_yet`, retry `wait`, a
+/// `Retry-After`, and the member it waits for named.
+#[tokio::test]
+async fn a_resume_on_a_member_behind_what_it_was_shown_is_answered_not_yet() {
+    let (head, body, other) = a_resume_here_behind_another_member(None).await;
 
     let status: u16 = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-    let named = body.to_string().contains(&other.node_id().to_string());
+    let named = body.to_string().contains(&other);
     assert_eq!(
         (
             status,
@@ -25362,5 +25376,33 @@ async fn a_resume_on_a_member_behind_what_it_was_shown_is_answered_not_yet() {
         ),
         (503, json!("resume_not_yet"), json!("wait"), true, true),
         "CLAIM: 503 resume_not_yet, retry wait, a Retry-After, and the member waited for named: {head} {body}"
+    );
+}
+
+/// Unit ST, [MINE 18] (pair 4a): "not yet" says, for the member it waits for, whether this member's cluster list has it:
+/// `true` where the list holds it, `false` where the list does not (a member that is down), and nothing where there is
+/// no list.
+#[tokio::test]
+async fn a_not_yet_answer_says_whether_the_member_list_has_the_member_it_waits_for() {
+    let mut answered = Vec::new();
+    for listed in [Some(true), Some(false), None] {
+        let (_, body, other) = a_resume_here_behind_another_member(listed).await;
+        answered.push((body["behind"].clone(), other));
+    }
+
+    let expected: Vec<(Value, String)> = [Some(true), Some(false), None]
+        .into_iter()
+        .zip(&answered)
+        .map(|(listed, (_, other))| {
+            let entry = match listed {
+                Some(member) => json!({ "node": other, "member": member }),
+                None => json!({ "node": other }),
+            };
+            (json!([entry]), other.clone())
+        })
+        .collect();
+    assert_eq!(
+        answered, expected,
+        "CLAIM: `behind` names the member, with `member` true where listed, false where not, absent with no list"
     );
 }

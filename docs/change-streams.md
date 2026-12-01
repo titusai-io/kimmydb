@@ -542,6 +542,20 @@ for the collection, creations apart, and under `field` the oldest cell of what e
 what that floor took away, with no event. A database or cluster token, used on a collection stream, counts its own
 stamp as its `lowest`. A drop that reaches the member after the resume by its entry ends such a stream too.
 
+**A resume waits for what its client was shown** ([ADR-279](decisions.md#adr-279--a-resume-elsewhere-waits-until-the-member-holds-what-its-client-was-shown)).
+A stream's event shows the member's document as it is now, which can hold writes another member has not taken yet. So
+every token of a stream whose events are shown carries a vector, `H`, at or above every write that shaped a document
+its client was shown: for a `field` document the vector of the stored state it was made from, for a `document` event
+its own stamp (and on a delete the stored tombstone's), and where no record stands the member's witnessed vector. A
+member serves a resume from ANOTHER member's token only once what it has processed covers `H`; until then it answers
+`503 resume_not_yet`, retry `wait`, with `Retry-After` and `behind`: for each member whose writes it lacks, its node
+id (`node`) and whether this member's cluster list has it (`member`; left out where the node is not clustered).
+Retry the same token: it is served once replication brings those writes. Nothing is lost, so it is never a `410`; a
+`410` that applies is answered first. The member that issued the token holds everything it showed, and its own token
+never waits. A token with no `H` (the embedding worker's) is judged by its delivered vector. **If the member the client
+was on showed it a write no other member holds and is down, every other member waits for it:** the client can wait, or
+start again from a fresh read.
+
 **A token issued before a rewind or a restore is another member's token once the member is
 reopened.** The issuer in a token is an origin, a node and its epoch. A plain restart keeps
 the epoch, so the token still resumes exactly. A rewind clears the epoch and a restore does not

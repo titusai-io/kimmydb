@@ -109,14 +109,14 @@ async fn the_last_token_of(e: &Engine) -> ResumeToken {
 /// A token of `e`'s own stream from the start that covers everything `e` holds: one made AFTER the stream has handed over
 /// the batch that reached the tail. A stream merges what a batch's read covers into its tokens only once that batch is
 /// handed over (`ChangeStream::next`), so every token of the first batch carries the vector from before it, empty for a
-/// stream from the start. So the stream is read to the tail, `e` writes into another collection, and the token of that
-/// write is taken.
+/// stream from the start. So the stream is read to the tail, `e` makes another collection, and the token of its creation
+/// is taken: no document, so it asks a member it is resumed on to hold nothing more than what the stream showed (unit
+/// ST, N1).
 async fn a_token_past_the_tail_of(e: &Engine) -> ResumeToken {
     let mut stream = from_start(e);
     while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(500), stream.next(e)).await {
     }
-    let other = e.create_collection(DB, "other").unwrap();
-    e.insert(&other, doc! { "_id": 1i64 }).unwrap();
+    e.create_collection(DB, "other").unwrap();
     let mut token = None;
     while let Ok(Some(ChangeEvent::Change { token: at, .. })) =
         tokio::time::timeout(Duration::from_millis(500), stream.next(e)).await

@@ -3514,6 +3514,21 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
+        "503":
+          description: |
+            `resume_not_yet` (ADR-279): the token was issued by another member,
+            whose stream showed the client writes this member does not hold yet.
+            Nothing is sent. `behind` names the members it waits for, and
+            `Retry-After` is a hint: retry the same token, here or on a member
+            that holds them. Never a `410`: nothing is lost. A refusal (`410`)
+            is answered first where one applies.
+          headers:
+            Retry-After:
+              schema: { type: integer }
+              description: Seconds to wait before retrying the same token.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
 
   /v1/admin/backup:
     get:
@@ -3763,6 +3778,20 @@ components:
             `dropped` (the collections whose drop committed, which can be
             empty: the database's tombstone is the first commit, ADR-229) and
             `in_doubt`.
+        behind:
+          type: array
+          items:
+            type: object
+            required: [node]
+            properties:
+              node: { type: string }
+              member: { type: boolean }
+          description: |
+            `resume_not_yet` only (ADR-279): one entry per member whose writes
+            this member lacks, which the client was shown. `node` is its node
+            id; `member` says whether this member's cluster list has it (a
+            member that is down is not listed), and is left out on a node that
+            is not clustered.
         cause:
           type: object
           description: |
@@ -3802,6 +3831,7 @@ components:
         | `unique_violation` | 409 | no | A unique index would be broken |
         | `no_vectors` | 409 | no | Searching a collection whose vectors were never ingested — distinguished from an empty result, which is indistinguishable from "nothing matched" |
         | `resume_token_expired` | 410 | no | The resume point cannot be continued from — collected by retention, or belonging to a previous incarnation of a collection that was dropped and recreated. Resubscribe |
+        | `resume_not_yet` | 503 | wait | A change stream's resume on a member that does not yet hold every write that shaped a document the client was shown on another member. Nothing is sent; `behind` names the members it waits for, and `Retry-After` is a hint. The same token is served once the member holds them |
         | `rate_limited` | 429 | wait | Over a limit — failed logins by address or username, or an authenticated principal's request budget when `server.rate_limit.per_principal` is set. Carries `Retry-After` |
         | `not_implemented` | 501 | no | A reserved capability that does not exist |
         | `provider_error` | 502 | wait | An upstream embedding provider failed. Every node calls the same provider, so waiting helps and moving does not |
@@ -3838,6 +3868,7 @@ components:
         - unique_violation
         - no_vectors
         - resume_token_expired
+        - resume_not_yet
         - rate_limited
         - internal
         - misconfigured

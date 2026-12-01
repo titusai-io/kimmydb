@@ -651,6 +651,18 @@ async fn a_resume_that_is_accepted_replays_nothing_at_or_below_the_floor() {
         );
         assert!(w.b.arrival_of(&ended.stamp).unwrap().is_some(), "premise: B holds it");
     }
+    // Under N1 (unit ST, pair 4a) B serves only once it holds what the client was shown: it takes C's insert of 4, the
+    // token's own entry, above the floor.
+    let four: Vec<OplogEntry> =
+        everything(&w.c).into_iter().filter(|e| e.stamp == token.to_stamp()).collect();
+    assert_eq!(four.len(), 1, "premise: C's insert of 4");
+    w.b.apply_batch(&four).unwrap();
+    let shown =
+        token.issued.as_ref().and_then(|i| i.h.clone()).expect("premise: the token carries H");
+    assert!(
+        w.b.witnessed_vector().unwrap().covers(&shown),
+        "premise: B holds what the client was shown"
+    );
     later();
     insert(&w.b, 50);
 

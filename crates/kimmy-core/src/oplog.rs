@@ -230,7 +230,10 @@ pub struct Issued {
     /// For a collection stream's token (unit ST, R3): the lowest stamp its chain delivered for the collection,
     /// creations apart. Carried, and not yet read.
     pub lowest: Option<Hlc>,
-    /// The vector a shown stream's token names (unit ST, N1). Carried, and not yet read or written.
+    /// **H** (unit ST, N1): on a SHOWN stream's token, a vector at or above every write that shaped a document its client
+    /// was shown. A member serves a resume from another member's token only once its witnessed vector holds it, and
+    /// answers "not yet" until then. `None` on the WAKE-UP reader's token; empty on a SHOWN chain that showed nothing,
+    /// which asks for nothing. A token with none is judged by its delivered vector.
     pub h: Option<VersionVector>,
 }
 
@@ -285,6 +288,14 @@ impl ResumeToken {
         if let Some(issued) = &mut self.issued {
             issued.opened = opened;
             issued.lowest = lowest;
+        }
+        self
+    }
+
+    /// This token with its stream's H (unit ST, N1). A token with no issuer is returned as it is.
+    pub fn in_h(mut self, h: Option<VersionVector>) -> Self {
+        if let Some(issued) = &mut self.issued {
+            issued.h = h;
         }
         self
     }

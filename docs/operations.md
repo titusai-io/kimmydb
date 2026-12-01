@@ -757,11 +757,12 @@ log of nothing but the failures — half a record, and one this server has never
 kept. They are `bad_request`, `payload_too_large`, `document_too_large`,
 `answer_too_large`, `id_too_large`, `validation_failed`, `unsupported_media_type`,
 `unauthorized`, `forbidden`, `not_found`, `conflict`, `duplicate_key`,
-`unique_violation`, `stage_collection`, `no_vectors`, `resume_token_expired`, `rate_limited`,
+`unique_violation`, `stage_collection`, `no_vectors`, `resume_token_expired`, `resume_not_yet`, `rate_limited`,
 `stale`, `collection_purging`, `swap_in_progress` and `vectors_settling`. Count them with `kimmy_responses_total{class="4xx"}`,
-except three that are `503`s: `collection_purging`, which the drop purger's own log lines already
+except four that are `503`s: `collection_purging`, which the drop purger's own log lines already
 account for; `vectors_settling`, which a member answers for a vector collection that cannot yet be read
-by its name; and `swap_in_progress`, which a member answers while it holds a swap's
+by its name; `resume_not_yet`, which a member answers to a change stream resumed from another member's token while it
+lacks writes that client was shown (the body's `behind` names whom it waits for); and `swap_in_progress`, which a member answers while it holds a swap's
 binding it cannot yet make visible (`kimmy_register_waiting_for_stage` and its
 sync logs say why). `swap_in_progress` is also counted by code, in
 `kimmy_api_refused_total{code}`, which counts one refusal that is logged beside them; read the authorization decisions among them in

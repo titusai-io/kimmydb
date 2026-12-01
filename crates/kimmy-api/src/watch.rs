@@ -58,7 +58,20 @@ pub async fn watch_collection(
     // Opening the stream here rather than inside the upgrade callback means an
     // expired resume token is reported as a 410 rather than as an immediate,
     // unexplained socket close.
-    let stream = state.engine.watch(WatchScope::Collection(meta.id), options)?;
+    let stream = state.engine.watch(WatchScope::Collection(meta.id), options).map_err(|e| {
+        // "Not yet" names the members it waits for, and whether this member's list has each ([MINE 18]): a client is
+        // told whom it waits for, and an operator can see that one is down. The member itself counts as listed.
+        if let kimmy_storage::StorageError::Core(kimmy_core::Error::ResumeNotYet { behind }) = &e {
+            let me = state.engine.node_id();
+            let listed = state.members().map(|members| members.node_ids());
+            return ApiError::resume_not_yet(
+                behind,
+                |node| listed.as_ref().map(|peers| node == me || peers.contains(&node)),
+                e.to_string(),
+            );
+        }
+        ApiError::from(e)
+    })?;
 
     // The pump's task is not waited for at the stop: after its storage step,
     // `ChangeStream::next`'s read, it receives and sends and never polls a

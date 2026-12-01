@@ -158,6 +158,15 @@ pub enum Error {
     #[error("change stream resume token is no longer available; the oplog has advanced past it")]
     ResumeTokenExpired,
 
+    /// A change stream's resume this member cannot serve yet: it does not hold every write that shaped a document the
+    /// client was shown on another member (unit ST, N1). `behind` names the members whose writes it lacks. It holds
+    /// them once replication brings them, and the same token is then served: a retry, never a new start.
+    #[error(
+        "this member does not yet hold every write the client was shown; it waits for member(s) {}; retry",
+        .behind.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+    )]
+    ResumeNotYet { behind: Vec<crate::NodeId> },
+
     #[error("malformed resume token")]
     MalformedResumeToken,
 
@@ -242,6 +251,7 @@ impl Error {
             | Error::MemoryBusy { .. }
             | Error::IdTooLarge { .. }
             | Error::ResumeTokenExpired
+            | Error::ResumeNotYet { .. }
             | Error::MalformedResumeToken
             | Error::MalformedCursor
             | Error::MalformedStamp => false,
@@ -306,6 +316,7 @@ impl Error {
             | Error::DeadlineExceeded
             | Error::UnsupportedOperator { .. }
             | Error::ResumeTokenExpired
+            | Error::ResumeNotYet { .. }
             | Error::MalformedResumeToken
             | Error::MalformedCursor
             | Error::MalformedStamp

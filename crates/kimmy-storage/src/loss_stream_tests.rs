@@ -113,7 +113,16 @@ async fn an_own_loss_entry_is_told_after_a_token_another_member_issued_whatever_
     let own: Vec<_> = own_loss_entries(&a).iter().map(|e| e.stamp).collect();
     assert!(!own.is_empty(), "premise");
     let first = everything(&a).into_iter().find(|e| e.kind.is_document()).unwrap();
-    let foreign = ResumeToken::issued(first.stamp, b.origin(), delivered_everything_of(&a));
+    // The foreign vector covers every entry of `a`'s own origin that `a` holds, its own loss entries among them, and
+    // nothing of `b`'s, so the resume reads on from `b`'s first entry. It claims nothing `a` does not hold: a resume
+    // elsewhere is served only once the member holds what the token's vector claims (unit ST, N1).
+    let mut all_of_its_own = VersionVector::new();
+    all_of_its_own.insert(a.origin(), a.witnessed_vector().unwrap().get(a.origin()));
+    assert!(
+        own.iter().all(|stamp| all_of_its_own.get(stamp.origin()) >= stamp.hlc),
+        "premise: the foreign vector covers the own loss entries"
+    );
+    let foreign = ResumeToken::issued(first.stamp, b.origin(), all_of_its_own);
 
     let told = told_after(&a, &ca, foreign).await;
 

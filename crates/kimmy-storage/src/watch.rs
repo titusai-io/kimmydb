@@ -160,11 +160,13 @@ pub(crate) mod wait_seam {
 }
 
 /// Test seam (unit ST, N1; pair 4a): the members a "not yet" answer names, where `error` is one, and `None` for any
-/// other. Named before the answer exists.
+/// other.
 #[cfg(test)]
 pub(crate) fn not_yet_of(error: &StorageError) -> Option<Vec<kimmy_core::NodeId>> {
-    let _ = error;
-    None
+    match error {
+        StorageError::Core(kimmy_core::Error::ResumeNotYet { behind }) => Some(behind.clone()),
+        _ => None,
+    }
 }
 
 fn expired() -> StorageError {
@@ -245,9 +247,9 @@ impl Shown {
 
 /// What S2's one read gives a document entry on a SHOWN stream (unit ST, plan 3.2).
 enum Told {
-    /// The event shows this; and, for a `field` document shown, the oldest counted cell of the state it was made from
-    /// (unit ST, R3, [MINE 11]).
-    Shown(Option<Shown>, Option<Hlc>),
+    /// The event shows this; for a `field` document shown, the oldest counted cell of the state it was made from (unit
+    /// ST, R3, [MINE 11]); and the term the event adds to the stream's H (unit ST, N1, H-R), `None` where it adds none.
+    Shown(Option<Shown>, Option<Hlc>, Option<VersionVector>),
     /// The collection's mark rose over the one the stream kept: the stream ends, and nothing is sent for the entry
     /// ([MINE 10]).
     Ended(InvalidateReason),
@@ -374,6 +376,17 @@ impl Engine {
             Reader::WakeUp => (opened.boundary, None),
             Reader::Shown => (None, opened.boundary),
         };
+        // **H (unit ST, N1)**, on a SHOWN stream alone. A new chain starts empty; a resumed one from its token's H, or,
+        // for a token that carries none, from its delivered vector ([MINE 21]: it errs toward waiting).
+        let h = match options.reader {
+            Reader::WakeUp => None,
+            Reader::Shown => {
+                Some(match options.resume_after.as_ref().and_then(|token| token.issued.as_ref()) {
+                    Some(issued) => issued.h.clone().unwrap_or_else(|| issued.delivered.clone()),
+                    None => VersionVector::new(),
+                })
+            }
+        };
 
         Ok(ChangeStream {
             rx,
@@ -403,6 +416,7 @@ impl Engine {
             finished: false,
             chain,
             marked,
+            h,
         })
     }
 
@@ -424,6 +438,16 @@ impl Engine {
                 hook();
             }
         }
+
+        // **[MINE 17] The one read (unit ST, plan 3.5.5)**, for a resume from an issued token: this member's next
+        // arrival position and its witnessed vector, in one read transaction, before anything else of the resume is
+        // read. N1's test is made on this witnessed vector, and the resume's boundary is this position: every entry at
+        // or above it was appended by a member that already held what the test found. Every read a refusal rests on is
+        // made after it.
+        let one_read = match &options.resume_after {
+            Some(token) if token.issued.is_some() => Some(self.position_and_witnessed()?),
+            _ => None,
+        };
 
         // The member's present retention pass, read before every refusal of the open (fault 18, K1-A): a removal a
         // refusal by stamp did not see is made after it, and judged; one made before it, the stream may read over.
@@ -488,7 +512,9 @@ impl Engine {
         let opened = match (&options.resume_after, options.start_at) {
             // Resuming is exclusive of the token itself, so a client never sees
             // the last event it already acknowledged twice.
-            (Some(token), _) => self.resume_point(token, walked, present)?,
+            (Some(token), _) => {
+                self.resume_point(token, walked, present, one_read.as_ref().map(|(at, _)| *at))?
+            }
             // Nothing delivered yet, so nothing is claimed: a token issued
             // before this stream first reaches the tail says so.
             (None, Some(at)) => {
@@ -555,6 +581,29 @@ impl Engine {
             && lowest.is_some_and(|lowest| lowest <= floor)
         {
             return Err(expired());
+        }
+        // **N1 (unit ST, plan 3.5.1 and 3.5.3): a SHOWN resume is served only once this member holds the token's H**,
+        // tested on the witnessed vector of the one read, and answered after every refusal above ([MINE 16]): "not
+        // yet", naming the members it is behind at ([MINE 18]). A token with no H is judged by its delivered vector
+        // ([MINE 21]). The member that issued the token holds everything it showed, so its own token never waits. It
+        // stays after the start's search: the clamp, the floor in force and R3 are read after that search and can refuse.
+        if options.reader == Reader::Shown
+            && let Some(token) = &options.resume_after
+            && let Some(issued) = &token.issued
+            && issued.by != self.origin()
+            && let Some((_, witnessed)) = &one_read
+        {
+            let h = issued.h.as_ref().unwrap_or(&issued.delivered);
+            let behind: std::collections::BTreeSet<kimmy_core::NodeId> = h
+                .iter()
+                .filter(|(origin, hlc)| witnessed.get(*origin) < *hlc)
+                .map(|(origin, _)| origin.node)
+                .collect();
+            if !behind.is_empty() {
+                return Err(StorageError::Core(kimmy_core::Error::ResumeNotYet {
+                    behind: behind.into_iter().collect(),
+                }));
+            }
         }
         // The life the stream follows, for the drops of earlier ones a member relays
         // (`ChangeStream::passes_drops_below`). A resumed chain's `lowest` lowers it too: a drop that arrives later by
@@ -807,11 +856,14 @@ impl Engine {
     /// own token is judged after. That one goes on under the token's own (fault 18, K1-A): a removal made before its
     /// chain began is one it may read over, at every later resume too. A single-stamp token held here carries none,
     /// and is judged on every removal.
+    ///
+    /// `boundary` is the next arrival position the one read found, for an issued token (unit ST, [MINE 17]).
     fn resume_point(
         &self,
         token: &ResumeToken,
         walked: &mut Walked,
         present: u64,
+        boundary: Option<u64>,
     ) -> Result<Opened> {
         let stamp = token.to_stamp();
         let held = self.arrival_of(&stamp)?;
@@ -839,9 +891,12 @@ impl Engine {
                 None => Err(expired()),
             },
             Some(issued) => {
-                // Read before anything else of this resume: what arrives from here on is not what the issuer's
-                // vector can be taken to have covered here.
-                let boundary = self.next_arrival_seq()?;
+                // The one read's (unit ST, [MINE 17]), read before anything else of this resume: what arrives from
+                // here on is not what the issuer's vector can be taken to have covered here.
+                let boundary = match boundary {
+                    Some(boundary) => boundary,
+                    None => self.next_arrival_seq()?,
+                };
                 // An origin collected past what the client has: entries above
                 // the token's vector may be gone from here, and nothing can
                 // say whether the client was sent them.
@@ -912,6 +967,13 @@ impl Engine {
     /// position or was superseded without being appended, so a stream that
     /// starts there can claim it from its first token.
     fn tail_open(&self, present: u64) -> Result<Opened> {
+        let (start, delivered) = self.position_and_witnessed()?;
+        Ok(Opened { start, delivered, skip: None, foreign: false, boundary: None, pass: present })
+    }
+
+    /// The next arrival position and this member's witnessed vector, read in one transaction: a tail's start and what
+    /// it claims, and a resume's one read (unit ST, [MINE 17]).
+    fn position_and_witnessed(&self) -> Result<(u64, VersionVector)> {
         let txn = self.db().begin_read()?;
         let start = {
             let arrival = txn.open_table(tables::OPLOG_ARRIVAL)?;
@@ -920,8 +982,7 @@ impl Engine {
                 &txn.open_table(tables::META)?,
             )?
         };
-        let delivered = Engine::read_versions_in(&txn, tables::OPLOG_WITNESSED)?;
-        Ok(Opened { start, delivered, skip: None, foreign: false, boundary: None, pass: present })
+        Ok((start, Engine::read_versions_in(&txn, tables::OPLOG_WITNESSED)?))
     }
 
     /// The first arrival position holding an entry above `delivered` for its
@@ -1915,6 +1976,10 @@ pub struct ChangeStream {
     chain: Option<Chain>,
     /// For a collection stream: the signal that a mark rose, which wakes it to read again (unit ST, plan 1.5).
     marked: Option<broadcast::Receiver<()>>,
+    /// **H** (unit ST, N1), on a SHOWN stream: a vector at or above every write that shaped a document its client was
+    /// shown, joined at each event by H-R. Every token carries it. `None` on the WAKE-UP reader's, whose tokens carry
+    /// none.
+    h: Option<VersionVector>,
 }
 
 impl ChangeStream {
@@ -2219,9 +2284,9 @@ impl ChangeStream {
 
         // **What the event shows** (unit ST, S2): on a SHOWN stream, a document entry's event is made from one read of
         // what this member holds, now; the WAKE-UP reader is handed the entry's own image.
-        let (shown, oldest) = match (self.reader, entry.kind.is_document()) {
-            (_, false) => (None, None),
-            (Reader::WakeUp, true) => (Shown::of_entry(&entry), None),
+        let (shown, oldest, term) = match (self.reader, entry.kind.is_document()) {
+            (_, false) => (None, None, None),
+            (Reader::WakeUp, true) => (Shown::of_entry(&entry), None, None),
             (Reader::Shown, true) => {
                 let named = self.named.get(&entry.collection).cloned();
                 let kept = self.chain.as_ref().map(|chain| chain.mark);
@@ -2231,7 +2296,7 @@ impl ChangeStream {
                             self.named.insert(entry.collection, found);
                         }
                         match told {
-                            Told::Shown(shown, oldest) => (shown, oldest),
+                            Told::Shown(shown, oldest, term) => (shown, oldest, term),
                             Told::Ended(reason) => {
                                 self.finished = true;
                                 return Some(ChangeEvent::Invalidate { reason });
@@ -2262,6 +2327,10 @@ impl ChangeStream {
             let at = oldest.map_or(entry.stamp.hlc, |cell| cell.min(entry.stamp.hlc));
             chain.lowest = Some(chain.lowest.map_or(at, |low| low.min(at)));
         }
+        // H takes the event's term before its token is made (unit ST, N1).
+        if let (Some(h), Some(term)) = (&mut self.h, &term) {
+            h.merge(term);
+        }
         self.last_delivered = Some(entry.stamp);
         self.last_delivered_pass = self.batch_pass;
         let token = ResumeToken::issued(entry.stamp, self.issuer, self.delivered.clone())
@@ -2269,7 +2338,8 @@ impl ChangeStream {
             .in_chain(
                 self.chain.as_ref().map(|chain| chain.opened),
                 self.chain.as_ref().and_then(|chain| chain.lowest),
-            );
+            )
+            .in_h(self.h.clone());
         Some(ChangeEvent::Change { entry, token, shown })
     }
 
@@ -2335,6 +2405,7 @@ impl ChangeStream {
                     self.chain.as_ref().map(|chain| chain.opened),
                     self.chain.as_ref().and_then(|chain| chain.lowest),
                 )
+                .in_h(self.h.clone())
         })
     }
 }
@@ -2386,7 +2457,7 @@ impl Engine {
             }
         };
         let Some(row) = row else {
-            return Ok((Told::Shown(Shown::bare(entry), None), None));
+            return Ok((Told::Shown(Shown::bare(entry), None, None), None));
         };
         let found = Some((row.db.clone(), row.name.clone()));
         if let Some(kept) = kept
@@ -2394,41 +2465,75 @@ impl Engine {
         {
             return Ok((Told::Ended(reason), found));
         }
+        // An event sent bare shows no document: it adds nothing to H (unit ST, plan 3.5.2).
         let floor = Engine::floor_in(&txn.open_table(tables::COLLECTIONS_DROPPED)?, &row)?;
         if floor.is_some_and(|floor| entry.stamp.hlc <= floor) {
-            return Ok((Told::Shown(Shown::bare(entry), None), found));
+            return Ok((Told::Shown(Shown::bare(entry), None, None), found));
         }
+        // **The term where no record stands (H-R): the member's witnessed vector, read in this transaction.** A STAND-IN
+        // (unit ST, pair 4a): pair 4d replaces it with [MINE 33]'s figure, the version vector at each of this member's
+        // origins as it would stand had it appended no observation (plan 3.5.2). Until then it is too high only where
+        // the vector stands on an observation: a wait, never an older document.
+        let no_record = || Engine::read_versions_in(&txn, tables::OPLOG_WITNESSED);
         if row.merge_policy != MergePolicy::Field {
-            return Ok((Told::Shown(Shown::of_entry(entry), None), found));
+            // A `document` event is the entry's own image: H takes its stamp. A delete takes, as well, the stored
+            // tombstone's stamp where one stands, and the term with no record where none does (plan 3.5.2, draft 12).
+            let mut term = VersionVector::new();
+            term.observe(entry.stamp);
+            if entry.kind == OpKind::Delete
+                && let Some(id) = &entry.doc_id
+            {
+                let key = crate::docs::doc_key(id)?;
+                match txn.open_table(tables::DOCS)?.get((row.id.0, key.as_slice()))? {
+                    Some(raw) => {
+                        let (stamp, live) = codec::doc_record_header(raw.value())?;
+                        if !live {
+                            term.observe(stamp);
+                        }
+                    }
+                    None => term.merge(&no_record()?),
+                }
+            }
+            return Ok((Told::Shown(Shown::of_entry(entry), None, Some(term)), found));
         }
         let Some(id) = &entry.doc_id else {
-            return Ok((Told::Shown(Shown::bare(entry), None), found));
+            return Ok((Told::Shown(Shown::bare(entry), None, None), found));
         };
         #[cfg(test)]
         shown_seam::DOCUMENT_READS.with(|reads| reads.set(reads.get() + 1));
         let key = crate::docs::doc_key(id)?;
-        // The document, and the oldest counted cell of the state it is made from (unit ST, R3, [MINE 11]): an event can
+        // The document; the oldest counted cell of the state it is made from (unit ST, R3, [MINE 11]): an event can
         // carry cells older than its entry, and the chain's `lowest` takes them. Counted as the embedding worker reads a
         // field (`vector_source::oldest_counted_cell`, whose contract names that read): a change to one is a change to
-        // the other.
-        let (stored, oldest) =
-            match txn.open_table(tables::DOCS)?.get((row.id.0, key.as_slice()))? {
-                Some(raw) => {
-                    let record = codec::decode_doc_record_with_meta(raw.value())?;
-                    let document = record.document()?;
-                    let oldest = match (&document, record.meta.as_deref()) {
-                        (Some(_), Some(meta)) => crate::vector_source::oldest_counted_cell(
-                            &crate::field_write::load(Some(meta))?,
-                            &[],
-                        ),
-                        _ => None,
-                    };
-                    (document, oldest)
-                }
-                None => (None, None),
-            };
+        // the other. And H's term (H-R): the vector of the state the document is made from, the record's own; with no
+        // record, or a record whose state names no writer ([MINE 22]), the term with no record.
+        let (stored, oldest, term) = match txn
+            .open_table(tables::DOCS)?
+            .get((row.id.0, key.as_slice()))?
+        {
+            Some(raw) => {
+                let record = codec::decode_doc_record_with_meta(raw.value())?;
+                let document = record.document()?;
+                let state = match record.meta.as_deref() {
+                    Some(meta) => Some(crate::field_write::load(Some(meta))?),
+                    None => None,
+                };
+                let oldest = match (&document, &state) {
+                    (Some(_), Some(state)) => crate::vector_source::oldest_counted_cell(state, &[]),
+                    _ => None,
+                };
+                let term = match &state {
+                    Some(state) if !state.vv.is_empty() => {
+                        state.vv.iter().map(|(writer, hlc)| (*writer, *hlc)).collect()
+                    }
+                    _ => no_record()?,
+                };
+                (document, oldest, term)
+            }
+            None => (None, None, no_record()?),
+        };
         let Some(operation) = operation_of(entry.kind) else {
-            return Ok((Told::Shown(None, None), found));
+            return Ok((Told::Shown(None, None, None), found));
         };
         let shown = match stored {
             Some(document) => Shown {
@@ -2437,7 +2542,7 @@ impl Engine {
             },
             None => Shown { operation: "delete", document: None },
         };
-        Ok((Told::Shown(Some(shown), oldest), found))
+        Ok((Told::Shown(Some(shown), oldest, Some(term)), found))
     }
 
     /// Which database owns a collection id.
@@ -3746,7 +3851,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_token_for_a_write_the_resuming_member_has_not_yet_received_resumes_without_a_gap() {
+    async fn a_token_for_a_write_the_resuming_member_has_not_yet_received_waits_and_then_resumes_without_a_gap()
+     {
         let (a, coll_a, _da) = setup();
         let (b, coll_b, _db) = setup();
         b.insert(&coll_b, doc! { "_id": "b0" }).unwrap();
@@ -3758,10 +3864,26 @@ mod tests {
         let (second, token) = next_change(&a, &mut on_a).await;
 
         // The client fails over to B before replication has carried A's writes
-        // there, and B has taken a write of its own that never reached A.
+        // there, and B has taken a write of its own that never reached A. B does
+        // not hold what the client was shown, so it answers "not yet", naming A
+        // (unit ST, N1).
         std::thread::sleep(std::time::Duration::from_millis(5));
         b.insert(&coll_b, doc! { "_id": "b1" }).unwrap();
+        let waiting = b.watch(
+            WatchScope::Collection(coll_b.id),
+            WatchOptions { resume_after: Some(token.clone()), ..Default::default() },
+        );
+        assert_eq!(
+            waiting.err().as_ref().and_then(super::not_yet_of),
+            Some(vec![a.node_id()]),
+            "B waits for A's writes"
+        );
 
+        // Replication catches up, and the same token resumes. a1 was delivered
+        // before the token's own event and is not delivered again; a2 is the
+        // token's event, which a member other than the issuer may repeat.
+        assert!(b.apply_remote(&coll_b, &first).unwrap());
+        assert!(b.apply_remote(&coll_b, &second).unwrap());
         let mut on_b = b
             .watch(
                 WatchScope::Collection(coll_b.id),
@@ -3770,16 +3892,46 @@ mod tests {
             .expect("the token resumes on B");
         let delivered = changes_until(&b, &mut on_b, &["b0", "b1"]).await;
         assert_eq!(ids(&delivered), vec!["b0", "b1"], "neither of B's writes ever reached A");
-
-        // Replication catches up. a1 was delivered before the token's own event
-        // and is not delivered again; a2 is the token's event, which a member
-        // other than the issuer may repeat.
-        assert!(b.apply_remote(&coll_b, &first).unwrap());
-        assert!(b.apply_remote(&coll_b, &second).unwrap());
         b.insert(&coll_b, doc! { "_id": "b2" }).unwrap();
         let after = ids(&changes_until(&b, &mut on_b, &["b2"]).await);
         assert!(!after.contains(&"a1".to_string()), "a1 was delivered before the token: {after:?}");
         assert!(after.iter().all(|id| id == "a2" || id == "b2"), "{after:?}");
+    }
+
+    /// The same world on the WAKE-UP reader, which shows no client a document and does not wait (unit ST, N1): the
+    /// resume opens on B BEFORE A's writes reach it, and nothing that arrives later is missed. The worker is handed
+    /// every document entry at or after its resume's boundary (pair C), so a1, which the token covers, may come too.
+    #[tokio::test]
+    async fn a_wake_up_token_for_a_write_the_resuming_member_has_not_yet_received_resumes_without_a_gap()
+     {
+        let (a, coll_a, _da) = setup();
+        let (b, coll_b, _db) = setup();
+        b.insert(&coll_b, doc! { "_id": "b0" }).unwrap();
+
+        let mut on_a = a.watch(WatchScope::Collection(coll_a.id), WatchOptions::default()).unwrap();
+        a.insert(&coll_a, doc! { "_id": "a1" }).unwrap();
+        let (first, _) = next_change(&a, &mut on_a).await;
+        a.insert(&coll_a, doc! { "_id": "a2" }).unwrap();
+        let (second, token) = next_change(&a, &mut on_a).await;
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        b.insert(&coll_b, doc! { "_id": "b1" }).unwrap();
+
+        let mut on_b = b
+            .watch(WatchScope::Collection(coll_b.id), WatchOptions::wake_up(Some(token)))
+            .expect("the worker's token resumes on B at once");
+        let delivered = changes_until(&b, &mut on_b, &["b0", "b1"]).await;
+        assert_eq!(ids(&delivered), vec!["b0", "b1"], "neither of B's writes ever reached A");
+
+        assert!(b.apply_remote(&coll_b, &first).unwrap());
+        assert!(b.apply_remote(&coll_b, &second).unwrap());
+        b.insert(&coll_b, doc! { "_id": "b2" }).unwrap();
+        let after = ids(&changes_until(&b, &mut on_b, &["b2"]).await);
+        assert!(
+            after.contains(&"a2".to_string()) && after.contains(&"b2".to_string()),
+            "nothing that arrived after the resume is missed: {after:?}"
+        );
+        assert!(after.iter().all(|id| ["a1", "a2", "b2"].contains(&id.as_str())), "{after:?}");
     }
 
     #[tokio::test]
@@ -4239,13 +4391,15 @@ mod tests {
         assert_eq!(ids(&[first.clone(), second.clone()]), vec!["a1", "a2"]);
         drop(on_a);
 
+        // B takes a1 first: the client was shown it, and a SHOWN resume is served only where that is held (unit ST,
+        // N1). a2 still reaches B only after the resume.
+        assert!(b.apply_remote(&coll_b, &first).unwrap());
         let mut on_b = b
             .watch(
                 WatchScope::Collection(coll_b.id),
                 WatchOptions { resume_after: Some(token), ..Default::default() },
             )
             .unwrap();
-        assert!(b.apply_remote(&coll_b, &first).unwrap());
         assert!(b.apply_remote(&coll_b, &second).unwrap());
         changes_until(&b, &mut on_b, &["a2"]).await;
     }
@@ -4269,7 +4423,31 @@ mod tests {
         a.apply_remote(&coll_a, &b1).unwrap();
         let mut on_a = a.watch(WatchScope::Collection(coll_a.id), WatchOptions::default()).unwrap();
         a.insert(&coll_a, doc! { "_id": "a1" }).unwrap();
-        let (_, token) = next_change(&a, &mut on_a).await;
+        let (a1, _) = next_change(&a, &mut on_a).await;
+        // B takes a1, which the client was shown: a SHOWN resume is served only where that is held (unit ST, N1). B's
+        // retention then collects a1 too, so the token is taken past a1's batch, from an index of A's (an event with no
+        // document, which adds nothing to H): its vector covers a1, and only what the client lacks can refuse it.
+        assert!(b.apply_remote(&coll_b, &a1).unwrap());
+        a.create_index("app", "docs", vec![crate::meta::IndexField::ascending("n")], false, None)
+            .unwrap();
+        let token = loop {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(5), on_a.next(&a))
+                .await
+                .expect("timed out waiting for the index")
+                .expect("stream ended early");
+            if let ChangeEvent::Change { entry, token, .. } = event
+                && !entry.kind.is_document()
+            {
+                break token;
+            }
+        };
+        assert!(
+            token
+                .issued
+                .as_ref()
+                .is_some_and(|i| i.delivered.get(a1.stamp.origin()) >= a1.stamp.hlc),
+            "premise: the token's vector covers a1"
+        );
 
         // B collects exactly what the token claims of it: b1, and its
         // collection's creation below it. The client has all of that.
