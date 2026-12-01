@@ -471,3 +471,5 @@ mod st_n1d_tests;
 mod st_r3_tests;
 #[cfg(test)]
 mod st_s2_tests;
+#[cfg(test)]
+mod st_v1_tests;

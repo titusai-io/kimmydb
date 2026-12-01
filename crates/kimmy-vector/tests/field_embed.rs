@@ -2313,3 +2313,97 @@ async fn a_chunk_from_ahead_is_set_right_when_the_write_arrives_by_its_entry() {
 async fn a_chunk_from_ahead_is_set_right_when_the_write_arrives_by_a_page() {
     a_chunk_from_ahead_is_set_right_when_the_document_arrives(Route::Page).await;
 }
+
+// Unit ST, NR-18 (pair 4c; ST plan, draft 13e, 3.5.7 and 4.5): the WAKE-UP reader, the worker, is judged by neither N1
+// nor N1-D. Guards: what a stream shown to a client must not be sent, the worker must still be handed.
+
+/// A `byo` `document` collection on A with document 1 and the client's vector of it; the worker has handled both, and
+/// stopped. Answers A, the provider and witness count for a new run, and the chunk's source time.
+async fn a_client_vector_and_a_stopped_worker()
+-> (Arc<Engine>, Arc<Recorder>, i64, Hlc, tempfile::TempDir) {
+    let (a, da) = engine();
+    a.create_collection_with_policy("shop", "orders", MergePolicy::Document, None).unwrap();
+    a.configure_vectors("shop", "orders", supplied_by_the_client(&["text"])).unwrap();
+    let mut worker = Worker::start(&a);
+    a.insert(&orders_of(&a), doc! { "_id": 1i64, "text": ORIGINAL }).unwrap();
+    let source = stored_stamp(&a);
+    let shadow = a
+        .get_collection("shop", &kimmy_core::vector_meta::shadow_name("orders"))
+        .expect("premise: a shadow");
+    let record = VectorRecord {
+        source: one(),
+        chunk: 0,
+        source_hlc: source,
+        source_oldest: Some(source),
+        vector: vec![1.0, 0.0, 0.0, 0.0],
+        text: "the client's".into(),
+        config: None,
+        text_fp: None,
+    };
+    a.put_vectors(&shadow, &one(), &[record]).unwrap();
+    assert_eq!(chunks(&a), ["the client's"], "premise: the client's vector is stored");
+    worker.has_caught_up(&a).await;
+    let (provider, written) = worker.stop().await;
+    assert!(
+        a.consumer_position(CONSUMER).unwrap().is_some(),
+        "premise: the worker saved a position"
+    );
+    (a, provider, written, source, da)
+}
+
+/// NR-18: the worker's position saved; then document 1 is deleted and its `_id` inserted again, both ahead of the
+/// worker (premises: the delete lies below the next run's resume boundary; its stamp below the stored record's). The
+/// worker started from its saved position is handed the delete, and the old chunk goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resumed_worker_is_handed_a_delete_older_than_the_document_that_stands() {
+    let (a, provider, written, source, _da) = a_client_vector_and_a_stopped_worker().await;
+    assert!(a.delete(&orders_of(&a), &one()).unwrap(), "premise: document 1 deleted");
+    let deleted = own_writes(&a).into_iter().rfind(|e| e.kind == OpKind::Delete).unwrap().stamp;
+    later();
+    a.insert(&orders_of(&a), doc! { "_id": 1i64, "text": NEW }).unwrap();
+    assert!(deleted.hlc < stored_stamp(&a), "premise: the delete is older than the stored record");
+    // The next run's boundary is the arrival position its one read finds, above every entry held before it starts.
+    assert!(
+        a.read_arrival_from(0, 100_000).unwrap().iter().any(|entry| entry.stamp == deleted),
+        "premise: the delete lies below the next run's resume boundary"
+    );
+
+    let mut worker = Worker::run(&a, provider, written);
+    worker.has_caught_up(&a).await;
+    settled(&worker.provider).await;
+
+    assert!(
+        records_of(&a, "orders", &one()).iter().all(|chunk| chunk.source_hlc != source),
+        "CLAIM: the worker was handed the delete, and the old chunk is gone: {:?}",
+        chunks(&a)
+    );
+}
+
+/// NR-18's leg: a saved position another member issued, whose delivered vector names an origin this member's witnessed
+/// vector lacks (premise): a token with no H, which a stream shown to a client would judge by that vector. The worker
+/// is never answered "not yet": a new run resumes from it and goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resumed_worker_is_never_answered_not_yet() {
+    let (a, provider, written, _source, _da) = a_client_vector_and_a_stopped_worker().await;
+    let (w, _dw) = engine();
+    let saved = a.consumer_position(CONSUMER).unwrap().expect("premise: a saved position");
+    let mut delivered = saved.issued.clone().expect("premise: an issued token").delivered;
+    let lacked = Hlc::new(kimmy_storage::physical_now_ms(), 0);
+    delivered.insert(w.origin(), lacked);
+    let theirs = ResumeToken::issued(saved.to_stamp(), w.origin(), delivered);
+    assert!(theirs.issued.as_ref().is_some_and(|i| i.h.is_none()), "premise: a token with no H");
+    assert!(
+        a.witnessed_vector().unwrap().get(w.origin()) < lacked,
+        "premise: A's witnessed vector lacks an origin of the token's vector"
+    );
+    a.put_consumer_position(CONSUMER, theirs).unwrap();
+
+    let mut worker = Worker::run(&a, provider, written);
+    worker.written += 1;
+    let id = worker.written;
+    let guard = a.get_collection("shop", "guard").unwrap();
+    a.insert(&guard, doc! { "_id": id, "text": format!("{WITNESS} {id}") }).unwrap();
+    let resumed = eventually(|| !records_of(&a, "guard", &DocId::Int64(id)).is_empty()).await;
+
+    assert!(resumed, "CLAIM: the worker resumed from the position and embedded a later write");
+}
