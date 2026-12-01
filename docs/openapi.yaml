@@ -5101,15 +5101,20 @@ components:
             The stream is over. The server closes the socket after this frame.
 
             **A client must act on this rather than reconnect blindly.**
-            `CollectionDropped` means there is nothing left to watch;
+            `CollectionDropped` means there is nothing left to watch, or that
+            a sweep changed the collection under the stream;
             `ConsumerLagged` and `ResumeTokenExpired` mean events existed and
-            cannot be read, so whatever the client missed is a gap it has to
+            cannot be read, and `StateApplied` that the collection changed
+            with no event, so whatever the client missed is a gap it has to
             reconcile some other way.
 
             Resuming from a token taken *before* the invalidate is allowed and
             replays up to it — the token is a position in a log that still
             exists, so it invalidates again at the same place. An invalidate
-            ends a stream; it is not a permanent wall.
+            ends a stream; it is not a permanent wall. The exception is a
+            change the stream was never handed (a sweep, or `StateApplied`): a
+            token of that stream's chain is then refused as expired, and the
+            client reads the collection again.
           required: [operationType, reason]
           properties:
             operationType:
@@ -5119,9 +5124,10 @@ components:
               description: |
                 | Value | Meaning |
                 |---|---|
-                | `CollectionDropped` | The collection being watched was dropped. Only streams scoped to it end; a node that learns of the drop by replication ends its streams too |
+                | `CollectionDropped` | The collection being watched was dropped, or a sweep of a drop changed it under the stream. Only streams scoped to it end; a node that learns of the drop by replication ends its streams too |
                 | `ConsumerLagged` | Retention collected the range this stream was about to read |
                 | `ResumeTokenExpired` | The resume point has been collected from the oplog |
+                | `StateApplied` | A snapshot page, or a change delivered again, changed the collection with no event this stream was handed |
 
                 Treat an unrecognized value as "this stream is over", which is
                 what every value means. New ones are additive.

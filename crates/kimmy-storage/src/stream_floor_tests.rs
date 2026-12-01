@@ -463,7 +463,9 @@ async fn a_stream_from_the_start_replays_nothing_old_where_the_drop_arrived_as_a
 // ST-6
 
 /// A guard on the refusal's edge, with another member's token over a scoped page, where nothing but the floor can
-/// refuse it. The token one tick above the floor is the control.
+/// refuse it. The token one tick above the floor is the control. The page's floor removed document 1 here, which raised
+/// the collection's mark (unit ST, R2): a chain opened at or before it is refused for that. So each token's chain is
+/// opened after the mark, and only the floor is left to judge the token's own time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_token_in_the_floors_own_time_is_refused_and_one_tick_above_it_opens() {
     let w = world();
@@ -472,12 +474,17 @@ async fn a_token_in_the_floors_own_time_is_refused_and_one_tick_above_it_opens()
     take_page(&w.b, &w.c, false);
     first_branch(&w);
     assert!(w.b.state_held().unwrap().iter().next().is_none(), "premise: no span held as state");
+    let marked = w.b.get_collection("shop", "orders").unwrap().mark.latest();
+    let opened = marked
+        .expect("premise: the page's floor removed a document, and marked the life")
+        .successor();
     let token = |at: Hlc| {
         ResumeToken::issued(
             Stamp::new(at, another_node(), Epoch::ZERO),
             elsewhere(),
             VersionVector::new(),
         )
+        .in_chain(Some(opened), None)
     };
     let above = resume(&w.b, &token(w.dropped.hlc.successor()));
     let tied = resume(&w.b, &token(w.dropped.hlc));

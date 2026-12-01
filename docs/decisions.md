@@ -32371,3 +32371,22 @@ mutants on the apply, the hold and the burial (each of the model's mutants has a
 **Why not leave it unlogged and withhold the coverage.** A member that did not raise its vectors over a write it superseded would ask every peer for it on every round for ever ([ADR-054](#adr-054--two-vectors-what-a-node-can-serve-and-what-it-has-seen)).
 
 **Cost.** The log holds the writes that lost, until retention takes them. A window of writes that lost now commits, where it wrote only the witnessed vector. A history answer takes the writer where there is something to keep. Each superseded entry costs one read of the log by its key.
+
+## ADR-276 — A collection stream is told a change it was never handed
+
+**Status:** accepted, for 0.62.0, with [ADR-275](#adr-275--a-members-log-keeps-every-write-its-vectors-come-to-cover-marked-where-it-was-not-applied) (unit ST, R2).
+
+**The case.** A member can change what a read of a collection returns with no entry that a stream of it is handed. A sweep removes or rewrites a live document under a drop the member learned late, with no entry of its own. A snapshot page applies state, which is not history. An entry the member already held (as state, or once for a page's removals under one stamp) arrives again and changes a document, and keeps the arrival position a reader may have passed. A stream of the collection read on as if nothing had happened, and a token of it resumed past the change.
+
+**Decision.** **Each such commit raises a mark on the collection's row, and a collection stream ends where the mark rose after it opened.**
+
+- **The mark** is two times on the collection's catalogue row: `swept`, raised by a sweep's commit that removed a live document or rewrote one to another (a chunk of the collection, and the commit that takes the chunks a client can read on its vector collection), and `applied`, raised by a commit that applied a page's state, or an entry the member held, which changed what a read returns and took no new arrival position. Each is minted by the member in the commit that made the change, last before the commit, and only rises: a write of the row keeps the later of each time.
+- **One function writes it**, under a lock held from before the mint until the commit has returned. An open takes the same lock from before it reads the row until it has minted its chain's `opened`, so no stream is opened between a mark's mint and its commit. The lock is a leaf: a marking commit takes it with the writer held, an open takes it alone, and nothing but the clock is taken under it.
+- **A collection stream reads the mark with every batch**, in the transaction that reads the batch, an empty read too, and ends before it hands anything of that batch where a time is later than the one it kept: `CollectionDropped` for `swept`, which wins where both rose, and the new reason `StateApplied` for `applied`. Where the row is gone nothing is compared: the burial's notice ends the stream. The lagged arm also ends the stream where the row's `created` moved.
+- **A resume is refused (an expired token) where its chain was opened at or before either time**, on the member that judges it. The issued token is version 5: after the delivered vector, a byte naming which of `opened`, `lowest` and a vector follow. A collection stream's token carries `opened`, the clock of its member when the chain's first stream was opened; a database or cluster token carries none, and is judged by its own stamp. Version 4 is refused as malformed. `lowest` and the vector are carried, and not yet read.
+- **The clock resumes above the marks** at open, as it does above every other time the catalogue holds, so a chain opened after a restart is above the mark its member holds.
+- **The mark does not travel.** It is on no page, in no digest and in no definition digest: each member judges what it changed.
+
+**Why not an entry.** A sweep's removal is the drop's, which has its entry already, and an entry minted for a page's state would be served onward as history, which it is not. The stream needs to know that it must re-read, not what changed.
+
+**Cost.** One row read with every batch of a collection stream. An open of a collection stream waits for one commit of a sweep's chunk or of a marking apply; no other write waits for it.

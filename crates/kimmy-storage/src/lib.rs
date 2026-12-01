@@ -34,6 +34,8 @@ pub mod faults;
 pub mod format;
 pub mod gc;
 pub mod own_clock;
+// The mark: what changed a read of a collection with no event of its own (unit ST, R2).
+mod collection_mark;
 // The field path of a write (insert, replace, delete) over a record's merge state.
 #[cfg(test)]
 mod conflict_event_tests;
@@ -385,7 +387,9 @@ pub use index::{
 };
 pub use loss_pending::LossRefusal;
 pub use merge::{SinkCounts, SinkMode, SinkOutcome, WhenMatched};
-pub use meta::{CollectionMeta, DatabaseMeta, Enforcement, IndexField, IndexMeta, VectorConfig};
+pub use meta::{
+    CollectionMark, CollectionMeta, DatabaseMeta, Enforcement, IndexField, IndexMeta, VectorConfig,
+};
 pub use modify::{
     Candidates, MAX_CANDIDATES, MatchHold, ModifyManyOutcome, ModifyOutcome, ModifySpec,
 };

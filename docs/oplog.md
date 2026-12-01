@@ -175,17 +175,29 @@ entry, the member that issued it, and that member's delivered vector
 entry carry the epoch ([ADR-273](decisions.md#adr-273--an-origin-is-a-node-and-an-epoch-and-a-stamp-carries-both)):
 
 ```
-base64url( 0x04 ‖ hlc(10) ‖ node(16) ‖ epoch(18) ‖ issued-by(node(16) ‖ epoch(18))
-           ‖ pass(u64) ‖ origins(u16) ‖ (node(16) ‖ epoch(18) ‖ hlc(10))* )
-    →   295 characters on a three-member cluster (221 bytes; 284 characters in 0.61.0)
+base64url( 0x05 ‖ hlc(10) ‖ node(16) ‖ epoch(18) ‖ issued-by(node(16) ‖ epoch(18))
+           ‖ pass(u64) ‖ origins(u16) ‖ (node(16) ‖ epoch(18) ‖ hlc(10))*
+           ‖ fields(u8) ‖ [opened(10)] ‖ [lowest(10)] ‖ [origins(u16) ‖ (node(16) ‖ epoch(18) ‖ hlc(10))*] )
+    →   296 characters on a three-member cluster (222 bytes; 295 characters in version 4)
+        for a database or cluster stream; 323 characters (242 bytes) for a collection
+        stream that has delivered a change
 ```
 
 The single-stamp form, `hlc ‖ node ‖ epoch` (44 bytes, 59 characters), is a
 background consumer's stored position and is never issued to a client. `pass` is the issuing member's retention pass, read with the batch the entry came
 from: a resume on that member is ended where a later pass removed an event at or
-ahead of it ([ADR-275](decisions.md#adr-275--a-members-log-keeps-every-write-its-vectors-come-to-cover-marked-where-it-was-not-applied)). A token
+ahead of it ([ADR-275](decisions.md#adr-275--a-members-log-keeps-every-write-its-vectors-come-to-cover-marked-where-it-was-not-applied)).
+`fields` says which of the last three follow (bit 1 `opened`, bit 2 `lowest`,
+bit 4 the third, a vector). A collection stream's token carries `opened`, the
+issuing member's clock when the first stream of its chain was opened: a resume
+on any member is refused as expired where `opened` is at or before that
+member's mark of the collection, a change no stream was handed
+([ADR-276](decisions.md#adr-276--a-collection-stream-is-told-a-change-it-was-never-handed)).
+A database or cluster stream's token carries none, and is judged by its own
+stamp. `lowest` (the lowest stamp the chain delivered) and the vector are
+carried, and not yet read. A token
 in any earlier layout (the pre-0.30.0 26-byte single-stamp form, 35 characters,
-or an issued token of version 2 or 3) is refused as malformed, as any other string
+or an issued token of version 2, 3 or 4) is refused as malformed, as any other string
 that is not an issued token is, and the refusal says what was sent (its length
 and first byte) and what is accepted.
 

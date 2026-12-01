@@ -358,6 +358,10 @@ pub struct Engine {
     /// Burials of a swap's physicals by cause (`kimmy_out_buried_total{cause}`, [`OUT_BURIAL_CAUSES`]): added by the commit that
     /// finished them, never by the settle pass, which can still abort. Per member, since start, in no state and no digest.
     out_buried: [std::sync::atomic::AtomicU64; 4],
+    /// The mark's lock (unit ST, `crate::collection_mark`): a marking commit's mint-to-commit and an open's read-to-mint.
+    pub(crate) mark_lock: parking_lot::Mutex<()>,
+    /// Wakes every open stream to read again when a mark rises (unit ST, plan 1.5).
+    pub(crate) marked: broadcast::Sender<()>,
     /// Loss records of a swap minted on this member (`kimmy_out_loss_records_total{kind}`, [`OUT_LOSS_KINDS`]). Nothing mints one yet
     /// (Q6.7), so both stay 0.
     out_loss_records: [std::sync::atomic::AtomicU64; 2],
@@ -1178,6 +1182,10 @@ pub(crate) struct WriteTxn<'a> {
     /// (database, collection, `_id`), each once: [`Self::commit`] judges each one's set after the last row, and leaves
     /// the mark where it is stale. Judged row by row, a set part-way in would mark at every row.
     replicated_vector_rows: parking_lot::Mutex<std::collections::BTreeSet<(String, String, DocId)>>,
+    /// The collections, as (database, name), in which this transaction changed what a read returns with no new arrival
+    /// naming the changed document (unit ST, R2: a page's state, a change delivered again): [`Self::commit`] raises
+    /// their mark's `applied` last, just before the inner commit, under the mark's lock (`crate::collection_mark`).
+    state_applied: parking_lot::Mutex<std::collections::BTreeSet<(String, String)>>,
     /// What this transaction owes the live-count tables, gathered as it writes
     /// and written once by [`Self::commit`] before the inner commit (ADR-174).
     ///
@@ -1205,6 +1213,18 @@ pub(crate) struct WriteTxn<'a> {
 }
 
 impl WriteTxn<'_> {
+    /// Note that this transaction changed what a read of `db.collection` returns with no new arrival naming the
+    /// document (unit ST, R2): its mark's `applied` is raised at the commit.
+    pub(crate) fn note_state_applied(&self, db: &str, collection: &str) {
+        self.state_applied.lock().insert((db.to_string(), collection.to_string()));
+    }
+
+    /// Whether this transaction owes no `applied` mark, so its commit takes no mark's lock. A caller that holds the
+    /// lock across its commit asks it: the lock is not re-entrant.
+    pub(crate) fn owes_no_applied_mark(&self) -> bool {
+        self.state_applied.lock().is_empty()
+    }
+
     /// Note that this transaction stored a row of the vector collection of `db.collection` that another member wrote,
     /// naming the document `source` ([`Self::replicated_vector_rows`]).
     pub(crate) fn note_a_replicated_vector_row(&self, db: &str, collection: &str, source: DocId) {
@@ -1261,6 +1281,24 @@ impl WriteTxn<'_> {
                 &self, db, collection, source,
             )?;
         }
+        // The mark of each collection whose read this transaction changed with no arrival of its own (unit ST, plan
+        // 1.3): last, before the inner commit, under the mark's lock, which is held until the commit has landed.
+        let owed: Vec<(String, String)> =
+            std::mem::take(&mut *self.state_applied.lock()).into_iter().collect();
+        let marking = match owed.is_empty() {
+            true => None,
+            false => {
+                let held = self.engine.lock_the_mark();
+                crate::collection_mark::raise(
+                    self.engine,
+                    &self,
+                    &held,
+                    &owed,
+                    crate::collection_mark::Raise::Applied,
+                )?;
+                Some(held)
+            }
+        };
         #[cfg(test)]
         crate::hold_meter::test_hooks::at_phase(crate::hold_meter::Phase::Work);
         self.commit_from = Some(std::time::Instant::now());
@@ -1303,6 +1341,11 @@ impl WriteTxn<'_> {
                 });
             }
             engine.commits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // The mark's commit has landed: its lock is let go, and the open streams are woken to read it.
+            if let Some(held) = marking {
+                drop(held);
+                engine.wake_for_a_mark();
+            }
             // The inner commit landed: the burials the register made are finished (published, handed to the purger)
             for (db, name, burial, cause) in std::mem::take(&mut *self.burials.lock()) {
                 let ids = engine.finish_burial(&db, &name, burial);
@@ -2052,6 +2095,8 @@ impl Engine {
             #[cfg(any(test, feature = "test-hooks"))]
             replay_read_hook: parking_lot::Mutex::new(None),
             held_marks_released: std::sync::atomic::AtomicU64::new(0),
+            mark_lock: parking_lot::Mutex::new(()),
+            marked: broadcast::channel(EVENT_BUFFER).0,
             register_carried_drops_deferred: std::sync::atomic::AtomicU64::new(0),
             snapshot_documents_skipped: Default::default(),
             snapshot_register_carry_bytes: std::sync::atomic::AtomicU64::new(0),
@@ -4959,8 +5004,8 @@ impl Engine {
     }
 
     /// The highest stamp the stored metadata carries: each collection's `created`,
-    /// incarnation floor, vector- and validator-change stamps and indexes' creation stamps, and the
-    /// collection and index drop tombstones.
+    /// incarnation floor, vector- and validator-change stamps, indexes' creation stamps and the times of its mark, and
+    /// the collection and index drop tombstones.
     ///
     /// A snapshot restores these with its sender's stamps and folds them into the
     /// clock as it goes, but they have no entry in this oplog, and the vectors that
@@ -4983,6 +5028,9 @@ impl Engine {
                 high = high.max(meta.floor_in_force().unwrap_or(Hlc::ZERO));
                 high = high.max(meta.vector_changed.map_or(Hlc::ZERO, |stamp| stamp.hlc));
                 high = high.max(meta.validator_changed.map_or(Hlc::ZERO, |stamp| stamp.hlc));
+                // The mark's times have no entry either, and a new chain's `opened` must be minted above them (unit ST,
+                // plan 1.4): a clock resumed below its own mark would refuse that chain's tokens.
+                high = high.max(meta.mark.latest().unwrap_or(Hlc::ZERO));
                 for index in &meta.indexes {
                     high = high.max(index.created.map_or(Hlc::ZERO, |stamp| stamp.hlc));
                 }
@@ -5228,6 +5276,7 @@ impl Engine {
             counted_at: None,
             holder,
             replicated_vector_rows: Default::default(),
+            state_applied: Default::default(),
             live_counts: Default::default(),
             loss_minted: Default::default(),
             burials: Default::default(),
@@ -7870,6 +7919,22 @@ impl Engine {
     ) -> Result<()> {
         let created = {
             let mut collections = txn.open_table(tables::COLLECTIONS)?;
+            // **The row's mark is never lowered by a write of the row (unit ST, plan 1.2):** a writer that read the row
+            // before a mark was raised, or built it from a copy, keeps the later of each time. A standing row that does
+            // not decode is written over, as before.
+            let standing: Option<CollectionMeta> = collections
+                .get((meta.db.as_str(), meta.name.as_str()))?
+                .and_then(|raw| serde_json::from_slice(raw.value()).ok());
+            let joined;
+            let meta = match standing {
+                Some(standing) if standing.mark.joined(&meta.mark) != meta.mark => {
+                    let mut kept = meta.clone();
+                    kept.mark = standing.mark.joined(&meta.mark);
+                    joined = kept;
+                    &joined
+                }
+                _ => meta,
+            };
             collections
                 .insert(
                     (meta.db.as_str(), meta.name.as_str()),

@@ -132,6 +132,59 @@ pub struct CollectionMeta {
     /// `created` leaves a value that no longer matches, and it is ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redated: Option<Redated>,
+    /// What changed a read of this collection with no event of its own (unit ST, R2; [`CollectionMark`]): the times a
+    /// collection stream keeps at its open and compares at every read, and a resume's chain is refused by. Member-local:
+    /// it never travels on a page, and no digest reads it.
+    #[serde(default, skip_serializing_if = "CollectionMark::is_empty")]
+    pub mark: CollectionMark,
+}
+
+/// The two times of a collection's mark (unit ST, R2), each minted by this member in the commit that made the change
+/// (`crate::collection_mark::raise`), and each only rising.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollectionMark {
+    /// A sweep removed a live document, or rewrote one to another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swept: Option<Hlc>,
+    /// State was applied with no arrival of its own that names the document: a snapshot page, or a change delivered
+    /// again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied: Option<Hlc>,
+}
+
+impl CollectionMark {
+    /// Neither time has been raised.
+    pub fn is_empty(&self) -> bool {
+        self.swept.is_none() && self.applied.is_none()
+    }
+
+    /// The reason a stream that kept `kept` ends where this mark has risen over it: the sweep's reason wins where both
+    /// rose. `None` where neither time is later than the one kept (plan 1.5).
+    pub fn risen_over(&self, kept: &CollectionMark) -> Option<crate::watch::InvalidateReason> {
+        let rose = |now: Option<Hlc>, then: Option<Hlc>| {
+            now.is_some_and(|now| then.is_none_or(|then| now > then))
+        };
+        if rose(self.swept, kept.swept) {
+            Some(crate::watch::InvalidateReason::CollectionDropped)
+        } else if rose(self.applied, kept.applied) {
+            Some(crate::watch::InvalidateReason::StateApplied)
+        } else {
+            None
+        }
+    }
+
+    /// The latest of the two times: a chain opened at or before it is refused (plan 1.6).
+    pub fn latest(&self) -> Option<Hlc> {
+        self.swept.max(self.applied)
+    }
+
+    /// Each time the later of the two marks': a mark is never lowered (plan 1.2).
+    pub fn joined(&self, other: &CollectionMark) -> CollectionMark {
+        CollectionMark {
+            swept: self.swept.max(other.swept),
+            applied: self.applied.max(other.applied),
+        }
+    }
 }
 
 /// See [`CollectionMeta::redated`].
@@ -220,6 +273,7 @@ impl CollectionMeta {
             sweep_owed: None,
             source_walk_owed: None,
             redated: None,
+            mark: CollectionMark::default(),
         }
     }
 

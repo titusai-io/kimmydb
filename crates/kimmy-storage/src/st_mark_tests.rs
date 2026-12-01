@@ -12,7 +12,7 @@
 
 use bson::doc;
 use kimmy_core::{CollectionId, DocId, Hlc, MergePolicy, OpKind, OplogEntry, ResumeToken, Stamp};
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 
 use crate::watch::{ChangeEvent, ChangeStream, WatchOptions, WatchScope};
 use crate::{Engine, SnapshotProgress, WalkScope};
@@ -1762,4 +1762,240 @@ fn every_writer_of_the_documents_table_says_how_a_stream_is_told() {
         "CLAIM: each writer told by the mark is in a file that calls `{THE_MARK}`, or notes it by `{THE_NOTE}` \
          where engine.rs's commit calls it: {unmarked:?}"
     );
+}
+
+// -- White-box rows that go with the cure (ST-24's marks, ST-25, ST-36, ST-41) --------------------------------------
+
+/// The row of `orders` as stored, read in a transaction of its own (never a cached copy).
+fn stored_row(e: &Engine) -> crate::meta::CollectionMeta {
+    let txn = e.db().begin_read().unwrap();
+    let rows = txn.open_table(crate::tables::COLLECTIONS).unwrap();
+    let raw = rows.get(("shop", "orders")).unwrap().expect("premise: the row");
+    serde_json::from_slice(raw.value()).unwrap()
+}
+
+/// ST-24, white-box: two changing chunks of one sweep with nothing arriving between them raise two times, the second
+/// above the first.
+#[test]
+fn two_changing_chunks_with_nothing_between_raise_two_marks() {
+    let w = a_newer_life_with_many(1_500);
+    let b = std::sync::Arc::new(w.b);
+    assert!(stored_row(&b).mark.is_empty(), "premise: no mark before the sweep");
+    let mut first = None;
+    let chunks = sweep_with_a_seam_after_each_chunk(&b, &w.drop_entry, |n| {
+        if n == 1 {
+            first = Some(stored_row(&b).mark);
+        }
+    });
+    assert_eq!(chunks, 2, "premise: two chunks");
+    let first = first.expect("premise: the seam ran").swept;
+    let second = stored_row(&b).mark.swept;
+    assert!(
+        first.is_some() && second.is_some_and(|second| Some(second) > first),
+        "CLAIM: the marks differ, the second above the first: {first:?}, {second:?}"
+    );
+}
+
+/// ST-25: a marking commit is held between its mint and its commit; an open of the collection's stream on another
+/// thread has not returned (it waits on the mark's lock, as its seam says); released, it returns, STAYS OPEN, is handed
+/// a later write, and its token resumes.
+#[test]
+fn an_open_waits_for_a_marking_commit_and_then_stays_open() {
+    use std::sync::mpsc;
+    #[derive(Debug, PartialEq)]
+    enum Heard {
+        Waiting,
+        Returned,
+    }
+    let rt = runtime();
+    let w = a_newer_life(MergePolicy::Document);
+    w.b.apply_batch(&w.before_the_drop).unwrap();
+    assert!(has(&w.b, 1), "premise: B took in document 1");
+    let b = std::sync::Arc::new(w.b);
+
+    let (minted_tx, minted_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (sweeper, entry) = (std::sync::Arc::clone(&b), w.drop_entry.clone());
+    let marking = std::thread::spawn(move || {
+        crate::collection_mark::seam::run_after_the_next_mint(move || {
+            minted_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        sweeper.apply_batch(std::slice::from_ref(&entry)).unwrap();
+    });
+    minted_rx.recv().expect("premise: the sweep minted a mark");
+
+    let (heard_tx, heard_rx) = mpsc::channel::<Heard>();
+    let opener = std::sync::Arc::clone(&b);
+    let opening = std::thread::spawn(move || {
+        let waiting = heard_tx.clone();
+        crate::collection_mark::seam::run_when_the_mark_is_busy(move || {
+            waiting.send(Heard::Waiting).unwrap();
+        });
+        let opened = open(&opener, None);
+        heard_tx.send(Heard::Returned).unwrap();
+        opened
+    });
+    let first = heard_rx.recv().unwrap();
+    assert_eq!(
+        first,
+        Heard::Waiting,
+        "CLAIM: with the marking commit held, the open has not returned: it waits on the lock"
+    );
+    release_tx.send(()).unwrap();
+    marking.join().unwrap();
+    assert_eq!(heard_rx.recv().unwrap(), Heard::Returned, "premise: released, the open returns");
+    let mut stream = opening.join().unwrap().expect("premise: the open succeeds");
+    assert!(!has(&b, 1), "premise: the sweep removed document 1");
+
+    b.insert(&b.get_collection("shop", "orders").unwrap(), doc! { "_id": 3 }).unwrap();
+    let events = rt.block_on(drain(&mut stream, &b));
+    assert_eq!(ended_by(&events), None, "CLAIM: the open that waited stays open: {events:?}");
+    assert_eq!(told(&events), [Some(DocId::Int64(3))], "CLAIM: and is handed the later write");
+    drop(stream);
+    let resumed = open(&b, Some(last_token(&events)));
+    assert!(resumed.is_ok(), "CLAIM: its token resumes: {:?}", resumed.as_ref().err());
+}
+
+/// ST-36: a restart where ONLY the mark is ahead of the clock (planted a minute ahead, inside the clock bound): a new
+/// chain's `opened` is above it, and its token resumes.
+#[test]
+fn a_new_chain_after_a_restart_opens_above_a_mark_ahead_of_the_clock() {
+    let rt = runtime();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kimmy.redb");
+    let ahead = Hlc::new(crate::physical_now_ms() + 60_000, 0);
+    {
+        let e = Engine::open(&path).unwrap();
+        let coll = e.create_collection("shop", "orders").unwrap();
+        e.insert(&coll, doc! { "_id": 1 }).unwrap();
+        let txn = e.begin_write(crate::WriterHolder::Ddl).unwrap();
+        {
+            let mut rows = txn.open_table(crate::tables::COLLECTIONS).unwrap();
+            let mut row: serde_json::Value = serde_json::from_slice(
+                rows.get(("shop", "orders")).unwrap().expect("premise: the row").value(),
+            )
+            .unwrap();
+            let planted = crate::meta::CollectionMark { swept: Some(ahead), applied: None };
+            row["mark"] = serde_json::to_value(planted).unwrap();
+            rows.insert(("shop", "orders"), serde_json::to_vec(&row).unwrap().as_slice()).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    let e = Engine::open(&path).unwrap();
+    assert_eq!(stored_row(&e).mark.swept, Some(ahead), "premise: the planted mark stands");
+    assert!(
+        everything(&e).iter().all(|entry| entry.stamp.hlc < ahead),
+        "premise: no entry is at or above the mark"
+    );
+    assert!(crate::physical_now_ms() < ahead.wall_ms, "premise: the wall clock is below the mark");
+
+    let mut stream = open(&e, None).expect("premise: the tail opens");
+    e.insert(&e.get_collection("shop", "orders").unwrap(), doc! { "_id": 2 }).unwrap();
+    let events = rt.block_on(drain(&mut stream, &e));
+    assert_eq!(told(&events), [Some(DocId::Int64(2))], "premise: the stream handed 2");
+    let token = last_token(&events);
+    let opened = token.issued.as_ref().and_then(|issued| issued.opened);
+    assert!(
+        opened.is_some_and(|opened| opened > ahead),
+        "CLAIM: the new chain's `opened` is above the mark: {opened:?} against {ahead:?}"
+    );
+    drop(stream);
+    let resumed = open(&e, Some(token));
+    assert!(resumed.is_ok(), "CLAIM: its token resumes: {:?}", resumed.as_ref().err());
+}
+
+/// ST-41: the mark does not travel. A member holding both of the mark's times serves a page of the collection: the
+/// page's state carries neither, and a receiver of it holds none; the collection's digest row and its definition
+/// digest are the same with the marks and without them.
+#[test]
+fn the_mark_does_not_travel() {
+    let (a, _da) = engine();
+    let (r, _dr) = engine();
+    let coll = a.create_collection("shop", "orders").unwrap();
+    a.insert(&coll, doc! { "_id": 1 }).unwrap();
+    let bare = stored_row(&a);
+    let digest_bare = a.digest_row(orders_id()).unwrap();
+    {
+        let txn = a.begin_write(crate::WriterHolder::Ddl).unwrap();
+        let held = a.lock_the_mark();
+        let named = [("shop".to_string(), "orders".to_string())];
+        for raise in [crate::collection_mark::Raise::Swept, crate::collection_mark::Raise::Applied]
+        {
+            crate::collection_mark::raise(&a, &txn, &held, &named, raise).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    let marked = stored_row(&a);
+    assert!(
+        marked.mark.swept.is_some() && marked.mark.applied.is_some(),
+        "premise: both times are set on the sender: {:?}",
+        marked.mark
+    );
+    let mut unmarked = marked.clone();
+    unmarked.mark = Default::default();
+    assert_eq!(unmarked, bare, "premise: the marks are all that changed");
+
+    let page = a.snapshot_page(None, Some(orders_id())).unwrap();
+    let state = page
+        .collections
+        .iter()
+        .find(|state| state.name == "orders")
+        .expect("premise: the page carries the state");
+    let carried = serde_json::to_value(state).unwrap();
+    assert!(
+        carried.get("mark").is_none()
+            && carried.get("swept").is_none()
+            && carried.get("applied").is_none(),
+        "CLAIM: the page's state carries neither time: {carried}"
+    );
+    transfer_under(&r, &a, SnapshotProgress::of_collection(orders_id()));
+    assert!(has(&r, 1), "premise: the receiver took the page");
+    assert!(
+        stored_row(&r).mark.is_empty(),
+        "CLAIM: the receiver holds no mark: {:?}",
+        stored_row(&r).mark
+    );
+    assert_eq!(
+        (crate::definition_digest::definition_digest(&marked), a.digest_row(orders_id()).unwrap(),),
+        (crate::definition_digest::definition_digest(&bare), digest_bare),
+        "CLAIM: the definition digest and the collection's digest are equal with the marks and without them"
+    );
+}
+
+/// The mark is never lowered by a write of the row (plan 1.2): a writer that read the row before a raise, and writes
+/// its copy back, keeps the later of each time. The copy holds an earlier `swept` and no `applied`; the row holds a
+/// later `swept` and an `applied`.
+#[test]
+fn a_write_of_a_stale_copy_of_the_row_lowers_no_mark_time() {
+    let (e, _d) = engine();
+    e.create_collection("shop", "orders").unwrap();
+    let named = [("shop".to_string(), "orders".to_string())];
+    let raise = |times: &[crate::collection_mark::Raise]| {
+        let txn = e.begin_write(crate::WriterHolder::Ddl).unwrap();
+        let held = e.lock_the_mark();
+        for raise in times {
+            crate::collection_mark::raise(&e, &txn, &held, &named, *raise).unwrap();
+        }
+        txn.commit().unwrap();
+    };
+    raise(&[crate::collection_mark::Raise::Swept]);
+    let stale = stored_row(&e);
+    later();
+    raise(&[crate::collection_mark::Raise::Swept, crate::collection_mark::Raise::Applied]);
+    let standing = stored_row(&e).mark;
+    assert!(
+        stale.mark.swept.is_some()
+            && standing.swept > stale.mark.swept
+            && stale.mark.applied.is_none()
+            && standing.applied.is_some(),
+        "premise: the copy's `swept` is earlier, and it holds no `applied`: {:?} against {standing:?}",
+        stale.mark
+    );
+
+    let txn = e.begin_write(crate::WriterHolder::Ddl).unwrap();
+    Engine::put_collection_meta(&txn, &stale).unwrap();
+    txn.commit().unwrap();
+
+    assert_eq!(stored_row(&e).mark, standing, "CLAIM: no time of the mark is lowered");
 }

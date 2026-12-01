@@ -86,6 +86,24 @@ struct ReplayRead {
     last: Option<u64>,
     /// The present retention pass, read in the read's transaction.
     pass: u64,
+    /// The watched collection's mark, read in the same transaction (unit ST, plan 1.5), for a collection stream; `None`
+    /// where the stream has none to compare, or the row is gone.
+    mark: Option<crate::meta::CollectionMark>,
+}
+
+/// A collection stream's chain (unit ST, R2): when it was opened, and the mark and `created` its open read.
+#[derive(Clone, Debug)]
+struct Chain {
+    /// The row the mark is read from: database and name.
+    row: (String, String),
+    /// The issuing member's clock when the first stream of this chain was opened; a resumed chain keeps its token's.
+    opened: Hlc,
+    /// The mark the open read; a later time ends the stream.
+    mark: crate::meta::CollectionMark,
+    /// The `created` the open read; a lagged stream ends where it moved (plan 1.7).
+    created: Hlc,
+    /// The lowest stamp this chain has delivered for the collection, creations apart: carried for R3.
+    lowest: Option<Hlc>,
 }
 
 /// Test seam (unit ST, row ST-35): how many times, on this thread, a stream's read of the burial notices found it had
@@ -122,6 +140,8 @@ fn expired() -> StorageError {
     StorageError::Core(kimmy_core::Error::ResumeTokenExpired)
 }
 /// One item from a change stream.
+// `Change` is nearly every item and `Invalidate` ends a stream once: boxing the token would allocate per event.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum ChangeEvent {
     Change {
@@ -164,6 +184,9 @@ pub enum InvalidateReason {
     ///
     /// [ADR-031]: ../../../docs/decisions.md
     CollectionDropped,
+    /// State this member applied with no event of its own changed what a read of the watched collection returns: a
+    /// snapshot page, or a change delivered again (unit ST, R2). The client reads again. A collection stream alone.
+    StateApplied,
 }
 
 impl InvalidateReason {
@@ -182,6 +205,7 @@ impl InvalidateReason {
             Self::ConsumerLagged => "ConsumerLagged",
             Self::ResumeTokenExpired => "ResumeTokenExpired",
             Self::CollectionDropped => "CollectionDropped",
+            Self::StateApplied => "StateApplied",
         }
     }
 }
@@ -203,6 +227,11 @@ impl Engine {
             WatchScope::Collection(id) => Some((*id, self.subscribe_buried())),
             _ => None,
         };
+        // And the signal that a mark rose (unit ST), before the resolve for the same reason.
+        let marked = match &scope {
+            WatchScope::Collection(_) => Some(self.marked.subscribe()),
+            _ => None,
+        };
 
         // Step 2: find where the stream starts. A resume on a member that did
         // not issue the token walks the arrival index, and with a large oplog
@@ -215,8 +244,14 @@ impl Engine {
         let resolved =
             crate::engine::blocking(|| self.resolve_start(&scope, &options, &mut walked));
         report_resolve(self, began.elapsed(), &scope, &walked, resolved.is_ok());
-        let Resolved { opened, start, incarnation_floor, floor_in_force, passes_drops_below } =
-            resolved?;
+        let Resolved {
+            opened,
+            start,
+            incarnation_floor,
+            floor_in_force,
+            passes_drops_below,
+            chain,
+        } = resolved?;
 
         // Of the cluster scope alone, whose one reader in the product is the embedding worker, which reads the stored
         // document an entry names. A stream of a collection renders the entry's own body, which for an entry passed
@@ -249,6 +284,8 @@ impl Engine {
             passes_drops_below,
             db_of_collection: HashMap::new(),
             finished: false,
+            chain,
+            marked,
         })
     }
 
@@ -274,6 +311,55 @@ impl Engine {
         // The member's present retention pass, read before every refusal of the open (fault 18, K1-A): a removal a
         // refusal by stamp did not see is made after it, and judged; one made before it, the stream may read over.
         let present = crate::retention_record::present_pass_of(self.db())?;
+
+        // **The mark (unit ST, plan 1.4 and 1.6), for a collection stream:** read inside its lock, so that no marking
+        // commit lands between this read and the mint of `opened`. A resume is refused where its chain was opened at or
+        // before either time, this member's token or another's; a token with no `opened` (a database or cluster
+        // token) is judged by its own stamp, and the stream it opens keeps that stamp as its `opened`. A new chain's
+        // `opened` is minted here: above the mark, because every time of it was minted by this clock, and a restart
+        // resumes the clock above the marks it holds (`Engine::metadata_high_water`). No row: nothing to compare.
+        let chain = match scope {
+            WatchScope::Collection(id) => {
+                let held = self.lock_the_mark();
+                // Its own read, inside the lock, and not the read the start is found by: a mark committed between the
+                // two is above the one kept here, so the stream ends at its first batch. It can end a stream that need
+                // not end; it never misses a mark.
+                let chain = match self.collection_by_id(*id)? {
+                    None => None,
+                    Some(row) => {
+                        let opened = match &options.resume_after {
+                            Some(token) => {
+                                let opened = token
+                                    .issued
+                                    .as_ref()
+                                    .and_then(|issued| issued.opened)
+                                    .unwrap_or(token.hlc);
+                                if row.mark.latest().is_some_and(|marked| opened <= marked) {
+                                    return Err(expired());
+                                }
+                                opened
+                            }
+                            None => self.next_stamp().hlc,
+                        };
+                        let lowest = options
+                            .resume_after
+                            .as_ref()
+                            .and_then(|token| token.issued.as_ref())
+                            .and_then(|issued| issued.lowest);
+                        Some(Chain {
+                            row: (row.db, row.name),
+                            opened,
+                            mark: row.mark,
+                            created: row.created,
+                            lowest,
+                        })
+                    }
+                };
+                drop(held);
+                chain
+            }
+            _ => None,
+        };
 
         // Streams follow *arrival* order, not stamp order. A replicated entry
         // keeps its origin stamp and so lands behind the local tail; following
@@ -349,7 +435,7 @@ impl Engine {
             resumed.map_or(live.created, |at| at.min(live.created))
         });
         crate::sync::at_the_end_of_the_open();
-        Ok(Resolved { opened, start, incarnation_floor, floor_in_force, passes_drops_below })
+        Ok(Resolved { opened, start, incarnation_floor, floor_in_force, passes_drops_below, chain })
     }
 
     /// Move a start position forward past a drop of this collection.
@@ -905,7 +991,7 @@ impl Engine {
         limit: usize,
     ) -> Result<(Vec<OplogEntry>, Option<VersionVector>, Option<u64>)> {
         let read = self
-            .read_arrival_batch_until(from, None, limit, u64::MAX)?
+            .read_arrival_batch_until(from, None, limit, u64::MAX, None)?
             .expect("no pass comes after the last one");
         Ok((read.entries, read.witnessed, read.last))
     }
@@ -942,12 +1028,18 @@ impl Engine {
         until: Option<u64>,
         limit: usize,
         since: u64,
+        mark_of: Option<(&str, &str)>,
     ) -> Result<Option<ReplayRead>> {
         let txn = self.db().begin_read()?;
         if crate::retention_record::lagged_in(&txn, since, from)? {
             return Ok(None);
         }
         let pass = crate::retention_record::present_pass_in(&txn)?;
+        // The watched collection's mark, in this read's transaction, an empty read's too (unit ST, plan 1.5).
+        let mark = match mark_of {
+            Some((db, name)) => crate::collection_mark::mark_in(&txn, db, name)?,
+            None => None,
+        };
         let mut out = Vec::new();
         let mut last = None;
         let mut reached_tail = true;
@@ -985,7 +1077,7 @@ impl Engine {
             true => Some(Engine::read_versions_in(&txn, tables::OPLOG_WITNESSED)?),
             false => None,
         };
-        Ok(Some(ReplayRead { entries: out, witnessed, last, pass }))
+        Ok(Some(ReplayRead { entries: out, witnessed, last, pass, mark }))
     }
 
     /// Reject a resume token whose position has already been collected.
@@ -1369,6 +1461,8 @@ struct Resolved {
     floor_in_force: Option<Hlc>,
     /// See `ChangeStream::passes_drops_below`.
     passes_drops_below: Option<Hlc>,
+    /// See `ChangeStream::chain`.
+    chain: Option<Chain>,
 }
 
 /// What a stream's resolve of where it starts did, for [`report_resolve`].
@@ -1589,6 +1683,8 @@ fn report_resolve(
 
 /// What ended a stream's wait.
 enum Woken {
+    /// A mark rose (unit ST): read again. `true` where the channel closed.
+    Marked(bool),
     Entry(std::result::Result<Arc<OplogEntry>, broadcast::error::RecvError>),
     Buried(
         std::result::Result<Arc<crate::database_tombstone::Buried>, broadcast::error::RecvError>,
@@ -1670,6 +1766,10 @@ pub struct ChangeStream {
     /// Cache for database-scoped filtering.
     db_of_collection: HashMap<CollectionId, String>,
     finished: bool,
+    /// A collection stream's chain: its `opened`, the mark and `created` its open read (unit ST, R2).
+    chain: Option<Chain>,
+    /// For a collection stream: the signal that a mark rose, which wakes it to read again (unit ST, plan 1.5).
+    marked: Option<broadcast::Receiver<()>>,
 }
 
 impl ChangeStream {
@@ -1738,6 +1838,7 @@ impl ChangeStream {
             // its client in a `select!` sees the client go between batches.
             tokio::task::consume_budget().await;
             let since = self.chain_pass;
+            let mark_of = self.chain.as_ref().map(|chain| chain.row.clone());
             let read = crate::engine::blocking(|| {
                 #[cfg(any(test, feature = "test-hooks"))]
                 {
@@ -1746,7 +1847,13 @@ impl ChangeStream {
                         hook();
                     }
                 }
-                engine.read_arrival_batch_until(from, until, REPLAY_BATCH, since)
+                engine.read_arrival_batch_until(
+                    from,
+                    until,
+                    REPLAY_BATCH,
+                    since,
+                    mark_of.as_ref().map(|(db, name)| (db.as_str(), name.as_str())),
+                )
             });
             match read {
                 Ok(None) => {
@@ -1755,7 +1862,15 @@ impl ChangeStream {
                         reason: InvalidateReason::ConsumerLagged,
                     });
                 }
-                Ok(Some(ReplayRead { entries: batch, witnessed, last, pass })) => {
+                Ok(Some(ReplayRead { entries: batch, witnessed, last, pass, mark })) => {
+                    // **A mark that rose ends the stream before anything of this batch is handed over** (unit ST,
+                    // plan 1.5): something changed what a read of the collection returns with no event of its own.
+                    if let (Some(chain), Some(now)) = (&self.chain, mark)
+                        && let Some(reason) = now.risen_over(&chain.mark)
+                    {
+                        self.finished = true;
+                        return Some(ChangeEvent::Invalidate { reason });
+                    }
                     self.batch_pass = pass;
                     // Past the last position the read reached, not past as
                     // many positions as it returned entries: a hole left by a
@@ -1792,14 +1907,28 @@ impl ChangeStream {
             self.next_replay_from.get_or_insert(from);
             #[cfg(test)]
             wait_seam::entering();
-            let woken = match &mut self.buried {
-                Some((_, buried)) => tokio::select! {
+            let closed = |marked: std::result::Result<(), broadcast::error::RecvError>| {
+                matches!(marked, Err(broadcast::error::RecvError::Closed))
+            };
+            let woken = match (&mut self.buried, &mut self.marked) {
+                (Some((_, buried)), Some(marked)) => tokio::select! {
+                    woken = self.rx.recv() => Woken::Entry(woken),
+                    notice = buried.recv() => Woken::Buried(notice),
+                    rose = marked.recv() => Woken::Marked(closed(rose)),
+                },
+                (Some((_, buried)), None) => tokio::select! {
                     woken = self.rx.recv() => Woken::Entry(woken),
                     notice = buried.recv() => Woken::Buried(notice),
                 },
-                None => Woken::Entry(self.rx.recv().await),
+                (None, _) => Woken::Entry(self.rx.recv().await),
             };
             match woken {
+                // A mark rose, or its signal lagged: read again, where the row is compared.
+                Woken::Marked(closed) => {
+                    if closed {
+                        self.marked = None;
+                    }
+                }
                 // The payload is deliberately ignored; see the note above.
                 Woken::Entry(Ok(_)) => {}
                 Woken::Entry(Err(broadcast::error::RecvError::Lagged(skipped))) => {
@@ -1826,9 +1955,15 @@ impl ChangeStream {
                     #[cfg(test)]
                     lag_seam::BURIED_LAGGED.with(|lagged| lagged.set(lagged.get() + 1));
                     let id = self.buried.as_ref().map(|(id, _)| *id);
+                    // **Absent, OR standing with another `created` than the open read** (unit ST, plan 1.7): every
+                    // write that moves a standing row's `created` sends a notice, so the stream missed one that
+                    // concerned it.
+                    let kept = self.chain.as_ref().map(|chain| chain.created);
                     let gone = match id {
                         Some(id) => crate::engine::blocking(|| engine.collection_by_id(id))
-                            .map(|found| found.is_none())
+                            .map(|found| {
+                                found.is_none_or(|row| kept.is_some_and(|kept| kept != row.created))
+                            })
                             .unwrap_or(false),
                         None => false,
                     };
@@ -1928,10 +2063,20 @@ impl ChangeStream {
         {
             *below = (*below).min(entry.stamp.hlc);
         }
+        if let Some(chain) = &mut self.chain
+            && entry.kind != OpKind::CreateCollection
+        {
+            chain.lowest =
+                Some(chain.lowest.map_or(entry.stamp.hlc, |low| low.min(entry.stamp.hlc)));
+        }
         self.last_delivered = Some(entry.stamp);
         self.last_delivered_pass = self.batch_pass;
         let token = ResumeToken::issued(entry.stamp, self.issuer, self.delivered.clone())
-            .in_pass(self.batch_pass);
+            .in_pass(self.batch_pass)
+            .in_chain(
+                self.chain.as_ref().map(|chain| chain.opened),
+                self.chain.as_ref().and_then(|chain| chain.lowest),
+            );
         Some(ChangeEvent::Change { entry, token })
     }
 
@@ -1964,6 +2109,10 @@ impl ChangeStream {
         self.last_delivered.map(|stamp| {
             ResumeToken::issued(stamp, self.issuer, self.delivered.clone())
                 .in_pass(self.last_delivered_pass)
+                .in_chain(
+                    self.chain.as_ref().map(|chain| chain.opened),
+                    self.chain.as_ref().and_then(|chain| chain.lowest),
+                )
         })
     }
 }
@@ -2108,15 +2257,16 @@ mod tests {
         assert_eq!(ConsumerLagged.as_str(), "ConsumerLagged");
         assert_eq!(ResumeTokenExpired.as_str(), "ResumeTokenExpired");
         assert_eq!(CollectionDropped.as_str(), "CollectionDropped");
+        assert_eq!(StateApplied.as_str(), "StateApplied");
 
         // Exhaustive by construction: a new variant does not compile until its
         // wire name is decided, and the names must stay distinguishable —
         // two reasons sharing a string is a client that cannot tell "nothing
         // left to watch" from "events existed and you missed them".
-        let all = [ConsumerLagged, ResumeTokenExpired, CollectionDropped];
+        let all = [ConsumerLagged, ResumeTokenExpired, CollectionDropped, StateApplied];
         for reason in all {
             match reason {
-                ConsumerLagged | ResumeTokenExpired | CollectionDropped => {}
+                ConsumerLagged | ResumeTokenExpired | CollectionDropped | StateApplied => {}
             }
         }
         let mut names: Vec<_> = all.iter().map(|r| r.as_str()).collect();

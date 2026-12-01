@@ -1338,9 +1338,9 @@ impl From<AuthError> for ApiError {
 
 /// The version byte of an issued resume token, and the least bytes one has (its header, no
 /// origins). A test in this file holds both to what `kimmy-core` encodes.
-const ISSUED_TOKEN_VERSION: u8 = 4;
+const ISSUED_TOKEN_VERSION: u8 = 5;
 const ISSUED_TOKEN_MIN_LEN: usize =
-    1 + kimmy_core::Stamp::KEY_LEN + kimmy_core::Origin::LEN + 8 + 2;
+    1 + kimmy_core::Stamp::KEY_LEN + kimmy_core::Origin::LEN + 8 + 2 + 1;
 
 /// Base64url characters (no padding) for `bytes` raw bytes.
 fn token_chars(bytes: usize) -> usize {
@@ -1452,7 +1452,7 @@ mod tests {
     }
 
     /// A resume token from before epochs (a 26-byte stamp, or an issued token of version 2) is
-    /// refused naming what was sent, and the form it expected: version 4, of at least 89 bytes.
+    /// refused naming what was sent, and the form it expected: version 5, of at least 90 bytes.
     #[test]
     fn a_resume_token_of_another_form_is_refused_naming_it() {
         use base64::Engine as _;
@@ -1462,7 +1462,7 @@ mod tests {
         let e = ApiError::malformed_resume_token(&url.encode(&v2));
         assert_eq!(e.status, StatusCode::BAD_REQUEST);
         for needle in
-            ["version 4", "at least 89 bytes", "first byte 0x02", "45 bytes", "cluster protocol 3"]
+            ["version 5", "at least 90 bytes", "first byte 0x02", "45 bytes", "cluster protocol 3"]
         {
             assert!(e.message.contains(needle), "{needle:?} not in {}", e.message);
         }

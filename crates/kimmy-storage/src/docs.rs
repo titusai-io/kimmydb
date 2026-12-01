@@ -1739,7 +1739,7 @@ impl Engine {
             None => DocRecord::tombstone(entry.stamp),
         };
 
-        let (violations, filings) = {
+        let (violations, filings, moved) = {
             let mut docs = txn.open_table(tables::DOCS)?;
             let existing = match docs.get((coll.id.0, key.as_slice()))? {
                 Some(raw) => Some(codec::decode_doc_record(raw.value())?),
@@ -1882,9 +1882,20 @@ impl Engine {
             {
                 crate::vectors::bump_vector_renames(txn, &[coll.id])?;
             }
-            (violations, filings)
+            (violations, filings, previous != next)
         };
 
+        // Told by its entry only where the append gives it a new arrival (unit ST, plan 1.3): a key the log already
+        // holds keeps its place, which a reader may have passed (a page's second removal under one stamp, an entry held
+        // as state), and its change is told by the mark. Every position appends here, `Hold` included.
+        let new_arrival = txn
+            .open_table(tables::OPLOG)?
+            .get(codec::oplog_key(&entry.stamp).as_slice())?
+            .is_none()
+            || crate::engine::is_marked_unapplied(txn, &entry.stamp)?;
+        if moved && !new_arrival {
+            txn.note_state_applied(&coll.db, &coll.name);
+        }
         let released = crate::engine::append_oplog_at(txn, entry, position)?;
 
         // Advance the local clock past what we just accepted, so a subsequent
@@ -2429,6 +2440,12 @@ impl Engine {
             self.append_own_loss_entries(txn, coll, &named, fresh)?;
         }
         let unkeyed = self.append_unkeyed(txn, unkeyed_details(coll.id, &id, &filings))?;
+        // **What a read returns changed, and no new arrival names the document** (a page's state, a carried delete, an
+        // entry this member held delivered again): no stream is handed it, so the collection's mark is raised at the
+        // commit (unit ST, plan 1.2).
+        if !new_arrival {
+            txn.note_state_applied(&coll.db, &coll.name);
+        }
         // As above: a document this write moved, with nothing new in the log to wake the embedding worker for it.
         if !new_arrival && next.is_some() {
             self.mark_if_left_without_a_vector_in_txn(txn, coll, &id)?;

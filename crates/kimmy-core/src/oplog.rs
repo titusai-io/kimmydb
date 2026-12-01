@@ -223,6 +223,15 @@ pub struct Issued {
     /// is one the stream that issued it was allowed to read over. Never a number read later: a pass between the batch's
     /// read and the token's making was judged by nobody. 0 judges a resume on every removal.
     pub pass: u64,
+    /// For a collection stream's token (unit ST, R2): the issuing member's clock when the FIRST stream of this chain
+    /// was opened. A resume is refused where it is at or before the member's mark. `None` on any other stream's token,
+    /// which is judged by its own stamp.
+    pub opened: Option<Hlc>,
+    /// For a collection stream's token (unit ST, R3): the lowest stamp its chain delivered for the collection,
+    /// creations apart. Carried, and not yet read.
+    pub lowest: Option<Hlc>,
+    /// The vector a shown stream's token names (unit ST, N1). Carried, and not yet read or written.
+    pub h: Option<VersionVector>,
 }
 
 /// A single-stamp token: the stamp's key form, `hlc ‖ node ‖ epoch`.
@@ -230,8 +239,14 @@ const SINGLE_STAMP_LEN: usize = Stamp::KEY_LEN;
 
 /// The first byte of an issued token. A single-stamp token has no version
 /// byte, and is told apart by its length, which no issued token can have.
-/// Version 4 carries the retention pass (fault 18); one version is read at a time.
-const ISSUED_VERSION: u8 = 4;
+/// Version 4 carried the retention pass (fault 18); version 5 adds, after the delivered vector, a flag byte and the
+/// unit ST fields it names. One version is read at a time.
+const ISSUED_VERSION: u8 = 5;
+
+/// The flag byte's bits: which of the unit ST fields follow, in this order.
+const HAS_OPENED: u8 = 1;
+const HAS_LOWEST: u8 = 2;
+const HAS_H: u8 = 4;
 
 /// `version ‖ hlc ‖ node ‖ epoch ‖ issued-by (node ‖ epoch) ‖ pass (u64, big-endian) ‖ origin count (u16, big-endian)`.
 const ISSUED_HEADER_LEN: usize = 1 + Stamp::KEY_LEN + Origin::LEN + 8 + 2;
@@ -261,8 +276,17 @@ impl ResumeToken {
         Self {
             hlc: stamp.hlc,
             origin: stamp.origin(),
-            issued: Some(Issued { by, delivered, pass: 0 }),
+            issued: Some(Issued { by, delivered, pass: 0, opened: None, lowest: None, h: None }),
         }
+    }
+
+    /// This token with its chain's `opened` and `lowest` (unit ST). A token with no issuer is returned as it is.
+    pub fn in_chain(mut self, opened: Option<Hlc>, lowest: Option<Hlc>) -> Self {
+        if let Some(issued) = &mut self.issued {
+            issued.opened = opened;
+            issued.lowest = lowest;
+        }
+        self
     }
 
     /// This token with its issuer's retention pass `pass`. A token with no issuer is returned as it is.
@@ -303,6 +327,22 @@ impl ResumeToken {
             buf.extend_from_slice(&origin.to_bytes());
             buf.extend_from_slice(&hlc.to_bytes());
         }
+        // Version 5's tail (unit ST): which fields follow, then each that does.
+        let flags = u8::from(issued.opened.is_some()) * HAS_OPENED
+            + u8::from(issued.lowest.is_some()) * HAS_LOWEST
+            + u8::from(issued.h.is_some()) * HAS_H;
+        buf.push(flags);
+        for hlc in [issued.opened, issued.lowest].into_iter().flatten() {
+            buf.extend_from_slice(&hlc.to_bytes());
+        }
+        if let Some(h) = &issued.h {
+            let named = h.len().min(MAX_TOKEN_ORIGINS);
+            buf.extend_from_slice(&(named as u16).to_be_bytes());
+            for (origin, hlc) in h.iter().take(named) {
+                buf.extend_from_slice(&origin.to_bytes());
+                buf.extend_from_slice(&hlc.to_bytes());
+            }
+        }
         URL_SAFE_NO_PAD.encode(buf)
     }
 
@@ -338,24 +378,68 @@ impl ResumeToken {
         let pass = u64::from_be_bytes(pass);
         let count_at = ISSUED_HEADER_LEN - 2;
         let origins = u16::from_be_bytes([raw[count_at], raw[count_at + 1]]) as usize;
-        if origins > MAX_TOKEN_ORIGINS || raw.len() != ISSUED_HEADER_LEN + origins * ORIGIN_LEN {
+        let tail = ISSUED_HEADER_LEN + origins * ORIGIN_LEN;
+        if origins > MAX_TOKEN_ORIGINS || raw.len() <= tail {
             return Err(Error::MalformedResumeToken);
         }
-        let mut delivered = VersionVector::new();
-        let mut previous: Option<Origin> = None;
-        for i in 0..origins {
-            let at = ISSUED_HEADER_LEN + i * ORIGIN_LEN;
-            let origin = origin_at(&raw, at);
-            // Strictly ascending, as `encode` writes them: a repeated origin
-            // would be a token that says two things about one member.
-            if previous.is_some_and(|p| p >= origin) {
+        let delivered = vector_at(&raw, ISSUED_HEADER_LEN, origins)?;
+        // Version 5's tail (unit ST): a flag byte, then the fields it names, and nothing after.
+        let flags = raw[tail];
+        if flags & !(HAS_OPENED | HAS_LOWEST | HAS_H) != 0 {
+            return Err(Error::MalformedResumeToken);
+        }
+        let mut at = tail + 1;
+        let mut take_hlc = |present: bool| -> Result<Option<Hlc>> {
+            if !present {
+                return Ok(None);
+            }
+            if raw.len() < at + HLC_ENCODED_LEN {
                 return Err(Error::MalformedResumeToken);
             }
-            previous = Some(origin);
-            delivered.insert(origin, hlc_at(&raw, at + Origin::LEN));
+            let hlc = hlc_at(&raw, at);
+            at += HLC_ENCODED_LEN;
+            Ok(Some(hlc))
+        };
+        let opened = take_hlc(flags & HAS_OPENED != 0)?;
+        let lowest = take_hlc(flags & HAS_LOWEST != 0)?;
+        let h = if flags & HAS_H != 0 {
+            if raw.len() < at + 2 {
+                return Err(Error::MalformedResumeToken);
+            }
+            let named = u16::from_be_bytes([raw[at], raw[at + 1]]) as usize;
+            at += 2;
+            if named > MAX_TOKEN_ORIGINS || raw.len() < at + named * ORIGIN_LEN {
+                return Err(Error::MalformedResumeToken);
+            }
+            let h = vector_at(&raw, at, named)?;
+            at += named * ORIGIN_LEN;
+            Some(h)
+        } else {
+            None
+        };
+        if raw.len() != at {
+            return Err(Error::MalformedResumeToken);
         }
-        Ok(Self { hlc, origin, issued: Some(Issued { by, delivered, pass }) })
+        let issued = Issued { by, delivered, pass, opened, lowest, h };
+        Ok(Self { hlc, origin, issued: Some(issued) })
     }
+}
+
+/// `count` origins of a vector from `at`, each `node ‖ epoch ‖ hlc`, strictly ascending as `encode` writes them: a
+/// repeated origin would be a token that says two things about one member. The caller checked the bytes are there.
+fn vector_at(raw: &[u8], at: usize, count: usize) -> Result<VersionVector> {
+    let mut vector = VersionVector::new();
+    let mut previous: Option<Origin> = None;
+    for i in 0..count {
+        let start = at + i * ORIGIN_LEN;
+        let origin = origin_at(raw, start);
+        if previous.is_some_and(|p| p >= origin) {
+            return Err(Error::MalformedResumeToken);
+        }
+        previous = Some(origin);
+        vector.insert(origin, hlc_at(raw, start + Origin::LEN));
+    }
+    Ok(vector)
 }
 
 fn hlc_at(raw: &[u8], at: usize) -> Hlc {
@@ -567,8 +651,8 @@ mod tests {
     fn malformed_issued_tokens_are_rejected() {
         let raw = URL_SAFE_NO_PAD.decode(issued_token().encode()).unwrap();
 
-        // the version before the epoch existed, the one before the pass, and one nobody issues
-        for version in [2, 3, 5] {
+        // the version before the epoch existed, the ones before the pass and unit ST's fields, and one nobody issues
+        for version in [2, 3, 4, 6] {
             let mut wrong_version = raw.clone();
             wrong_version[0] = version;
             assert!(ResumeToken::decode(&URL_SAFE_NO_PAD.encode(wrong_version)).is_err());
@@ -659,6 +743,33 @@ mod tests {
         );
     }
 
+    /// ST-17 (unit ST, R2; white-box, with the cure): version 5 round-trips `opened` and `lowest`, each alone, both and
+    /// neither, with K1's pass number beside them; a byte of the tail out of place is malformed.
+    #[test]
+    fn a_tokens_chain_fields_round_trip_beside_its_pass() {
+        let (opened, lowest) = (Hlc::new(1_700_000_000_100, 3), Hlc::new(1_700_000_000_050, 1));
+        for (o, l) in
+            [(None, None), (Some(opened), None), (None, Some(lowest)), (Some(opened), Some(lowest))]
+        {
+            let t = issued_token().in_chain(o, l);
+            let back = ResumeToken::decode_client(&t.encode()).unwrap();
+            assert_eq!(back, t, "CLAIM: the token round-trips ({o:?}, {l:?})");
+            let issued = back.issued.unwrap();
+            assert_eq!(
+                (issued.opened, issued.lowest, issued.pass),
+                (o, l, 7),
+                "CLAIM: each field comes back where it was, beside the pass"
+            );
+        }
+        let mut raw =
+            URL_SAFE_NO_PAD.decode(issued_token().in_chain(Some(opened), None).encode()).unwrap();
+        raw.push(0);
+        assert!(
+            ResumeToken::decode(&URL_SAFE_NO_PAD.encode(&raw)).is_err(),
+            "CLAIM: a byte after the fields the flag names is malformed"
+        );
+    }
+
     /// The token names the issuer and each delivered origin by node and epoch: two epochs of one
     /// node are two entries, and the epoch of the entry's own origin survives the round trip.
     #[test]
@@ -687,7 +798,7 @@ mod tests {
         let raw = |t: &ResumeToken| URL_SAFE_NO_PAD.decode(t.encode()).unwrap().len();
         assert_eq!(raw(&token()), 44);
         assert_eq!(token().encode().len(), 59);
-        // 3 origins: 1 + 44 + 34 + 8 + 2 + 3 * 44
+        // 3 origins: 1 + 44 + 34 + 8 + 2 + 3 * 44, and version 5's flag byte with no field after it
         let mut delivered = VersionVector::new();
         for n in 1..=3u8 {
             delivered.insert(origin(n, 1), Hlc::new(1, 0));
@@ -697,7 +808,7 @@ mod tests {
             origin(5, 2),
             delivered,
         );
-        assert_eq!(raw(&t), 1 + 44 + 34 + 8 + 2 + 3 * 44);
-        assert_eq!(raw(&t), 221);
+        assert_eq!(raw(&t), 1 + 44 + 34 + 8 + 2 + 3 * 44 + 1);
+        assert_eq!(raw(&t), 222);
     }
 }

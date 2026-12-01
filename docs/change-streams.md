@@ -263,13 +263,15 @@ No stream is handed one, however it starts, and no webhook is sent one.
 Recovery is bounded by a **resume floor** — the position the stream started at —
 so a stream that deliberately skipped history cannot resurrect it by lagging.
 
-> **`Invalidate` is reachable two ways, and they mean different things.**
+> **`Invalidate` is reachable three ways, and they mean different things.**
 > Retention removing an event at or ahead of where the stream reads, in a pass
 > after the stream began (or after the batch its resume token came from), is a
 > **gap**: events existed and cannot be read, so the stream emits
 > `ConsumerLagged` rather than skipping it silently. What retention removed
 > before a stream began, it reads over (ADR-275). The collection being dropped is an **end**:
-> there is nothing left to watch, and the stream emits `CollectionDropped`.
+> there is nothing left to watch, and the stream emits `CollectionDropped`. A
+> change the stream was never handed (below) is the third: `CollectionDropped`
+> for a sweep, `StateApplied` for state applied with no event.
 >
 > The second was added after a client author found the alternative: a dropped
 > collection used to leave its streams open and silent — no event, no close,
@@ -375,6 +377,28 @@ its streams and its resume tokens, including a token issued before the drop
 reached the member: the stream's incarnation is bounded by the drop's stamp,
 which every entry of the live collection is above, and not by the position the
 drop's entry arrived at.
+
+### A change a stream was never handed ends it
+
+A member can change what a read of a collection returns with no entry a stream
+is handed: a sweep removes or rewrites a live document under a drop it learned
+late, a snapshot page applies state, and an entry the member already held
+arrives again and changes a document. Each such commit raises a **mark** on the
+collection, minted by the member in that commit: `swept` for a sweep, `applied`
+for the rest. A stream of the collection reads the mark with every batch, in the
+same read as the batch, and ends before it hands anything of that batch where a
+time has risen since it opened: `Invalidate{CollectionDropped}` for a sweep,
+`Invalidate{StateApplied}` for the rest (the sweep's reason wins where both
+rose). An open waits for a marking commit in flight, so it is never opened above
+a time it did not see.
+
+A resume of a chain opened at or before either time is refused as an expired
+token (`410`), on whichever member it is offered: each member judges its own
+mark, by the `opened` the token carries ([Oplog](oplog.md)). Read the collection
+again and open a new stream. A database or cluster stream is not ended, and its
+token is judged by its own stamp. The mark is the member's own: it is on no
+snapshot page and in no digest
+([ADR-276](decisions.md#adr-276--a-collection-stream-is-told-a-change-it-was-never-handed)).
 
 ### A drop a member ignored and passed on does not end the collection's streams
 

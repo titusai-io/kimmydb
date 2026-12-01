@@ -165,6 +165,9 @@ struct Chunk {
     kept: bool,
     /// The vector shadow this commit removed held vectors from, with the documents it removed or thinned.
     shadow_thinned: Option<CollectionId>,
+    /// Whether this commit changed what a read of the collection returns: a live record removed (one whose body does
+    /// not decode counts), or a record rewritten to another document (unit ST: the mark, plan 1.3).
+    changed: bool,
 }
 
 /// A record the sweep removes: its key, the document it held (for the index entries that move), and for a
@@ -471,9 +474,33 @@ impl Engine {
                     Engine::put_collection_meta(&txn, &standing)?;
                 }
             }
+            // **The mark, in this chunk's own commit (unit ST, plan 1.2):** a chunk that changed what a read returns
+            // raises `swept` on the collection, and on the shadow whose held vectors it took. Last, just before the
+            // commit, under the mark's lock, which is held until the commit returns (plan 1.4). A collection this commit
+            // buries is gone, and its notice tells the streams.
+            let mut held = chunk.changed.then(|| self.lock_the_mark());
+            if let Some(held) = &held {
+                let mut marked = vec![(db.to_string(), name.to_string())];
+                if chunk.shadow_thinned.is_some() {
+                    marked.push((db.to_string(), kimmy_core::vector_meta::shadow_name(name)));
+                }
+                crate::collection_mark::raise(
+                    self,
+                    &txn,
+                    held,
+                    &marked,
+                    crate::collection_mark::Raise::Swept,
+                )?;
+            }
+            // The mark's lock is held across this commit, which would take it again for an `applied` mark it owed.
+            debug_assert!(txn.owes_no_applied_mark(), "a sweep's chunk noted an applied mark");
             txn.commit()?;
+            let marked = held.take().is_some();
             #[cfg(test)]
             hooks::after_a_chunk();
+            if marked {
+                self.wake_for_a_mark();
+            }
             if let Some(burial) = buried {
                 let ids = self.finish_burial(db, name, burial);
                 crate::database_tombstone::Notify::Each.buried(self, db, name, &ids);
@@ -752,6 +779,8 @@ impl Engine {
         let mut exhausted = true;
         let mut first_arrival: Option<u64> = None;
         let mut kept = false;
+        // Whether a record this chunk buries changed what a read returns (unit ST: the mark, plan 1.3).
+        let mut read_changed = false;
         // A shadow row is kept only while its parent record is live: a chunk the
         // embedding worker stamped after the drop for a parent that was swept
         // must not keep the shadow (and with it a parentless row) alive. The
@@ -818,6 +847,8 @@ impl Engine {
                         }
                         Thinned::History(buried) => {
                             bytes += held.take_in(&docs, shadow_id, buried.source(), dropped)?;
+                            // A thinned record goes as history: a read changed where it held a document.
+                            read_changed |= buried.document.is_some();
                             found.push(buried);
                             continue;
                         }
@@ -860,6 +891,8 @@ impl Engine {
                     let state = field.then(|| bare_state(meta.as_deref(), dropped.hlc));
                     let buried = Buried { key: key.value().1.to_vec(), document, state, id };
                     bytes += held.take_in(&docs, shadow_id, buried.source(), dropped)?;
+                    // Live by its header, whatever its body decodes to: a read changed.
+                    read_changed = true;
                     found.push(buried);
                 }
             }
@@ -936,7 +969,12 @@ impl Engine {
             Some(shadow) => self.remove_held_chunks_in_txn(txn, standing, shadow, held, dropped)?,
             None => None,
         };
+        // What a read returns changed: a record live by its header buried (one whose body does not decode counts), a
+        // thinned record buried that held a document, or a rewrite to another document.
+        let changed =
+            read_changed || rewrites.iter().any(|rewrite| rewrite.previous != rewrite.next);
         Ok(Chunk {
+            changed,
             removed: found.len(),
             killed,
             skipped,
@@ -1606,10 +1644,29 @@ impl Engine {
                 shadow.source_walk_owed = None;
                 Engine::put_collection_meta(&txn, &shadow)?;
             }
+            // **The mark (unit ST, plan 1.2):** a commit that takes chunks a read of the shadow returned raises the
+            // shadow's `swept`, last, under the mark's lock, held until the commit returns; a client may watch the
+            // shadow by its name.
+            let held = (!found.is_empty()).then(|| self.lock_the_mark());
+            if let Some(held) = &held {
+                crate::collection_mark::raise(
+                    self,
+                    &txn,
+                    held,
+                    &[(db.to_string(), name.to_string())],
+                    crate::collection_mark::Raise::Swept,
+                )?;
+            }
+            // The mark's lock is held across this commit, which would take it again for an `applied` mark it owed.
+            debug_assert!(txn.owes_no_applied_mark(), "the source walk noted an applied mark");
             if found.is_empty() && !clears {
                 txn.abort()?;
             } else {
                 txn.commit()?;
+            }
+            if let Some(held) = held {
+                drop(held);
+                self.wake_for_a_mark();
             }
             if !found.is_empty() {
                 removed += found.len();
