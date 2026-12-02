@@ -8,7 +8,8 @@
 //! it the test fails at once, naming what the page applied, and decides no CLAIM.
 //!
 //! The same holds of a walk of a sender's pages that applies nothing ([`walked`]: it relies on the sender's cursor
-//! moving), and of a pull a test repeats round by round until it covers what it wants ([`rounds`]).
+//! moving), and of what a test repeats round by round until it has what it wants ([`rounds`]): a pull until it
+//! covers the writer, a fixture built again until it fits.
 //!
 //! kimmy-storage's own integration tests do not see `test-hooks`, so `tests/restore_page_state.rs` carries a copy of
 //! [`counted`]: a change here is made there too.
@@ -39,15 +40,15 @@ pub fn walked<T: std::fmt::Debug>(pages: &mut usize, bound: usize, next: T) -> T
     next
 }
 
-/// Counts one round of a pull a test repeats by hand until it covers what it wants, and hands the round's outcome
-/// back unchanged; `bound` is sized as [`counted`]'s is. Past the bound: a premise failure, at the caller's line, with
-/// that outcome.
+/// Counts one round of what a test repeats by hand until it has what it wants (a pull until it covers the writer, a
+/// fixture built again until it fits), and hands the round's outcome back unchanged; `bound` is sized as [`counted`]'s
+/// is. Past the bound: a premise failure, at the caller's line, with that outcome.
 #[track_caller]
-pub fn rounds<T: std::fmt::Debug>(rounds: &mut usize, bound: usize, pulled: T) -> T {
+pub fn rounds<T: std::fmt::Debug>(rounds: &mut usize, bound: usize, outcome: T) -> T {
     *rounds += 1;
     assert!(
         *rounds <= bound,
-        "premise: a pull this test repeats by hand covers what it wants within {bound} rounds; round {rounds} pulled: {pulled:?}"
+        "premise: what this test repeats by hand has what it wants within {bound} rounds; round {rounds} gave: {outcome:?}"
     );
-    pulled
+    outcome
 }

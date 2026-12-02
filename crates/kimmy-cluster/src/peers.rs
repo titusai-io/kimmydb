@@ -1375,6 +1375,11 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                 // when everything else in the tick has finished, a truncated contact
                 // still draining included.
                 let mut set_aside: Vec<Contact> = Vec::new();
+                // A row may have a set-aside asked again whatever is left of the tick (`loop_seam`).
+                #[cfg(test)]
+                let set_aside_again = crate::loop_seam::set_aside_again(engine.node_id());
+                #[cfg(not(test))]
+                let set_aside_again = false;
                 // The peers this tick reached by a *successful* round, with what
                 // their vectors and blocks showed: what the catching-up marker is
                 // judged on (ADR-202).
@@ -1395,7 +1400,9 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                             // Asked again only with time left in the tick; one that
                             // would run past it waits for the next, where it is
                             // contacted first and a second refusal is a snapshot.
-                            Some(contact) if Instant::now() < deadline => contact,
+                            Some(contact) if set_aside_again || Instant::now() < deadline => {
+                                contact
+                            }
                             Some(contact) => {
                                 carry_deferred.insert(contact.peer);
                                 carry_deferred.extend(set_aside.drain(..).map(|c| c.peer));
@@ -1596,6 +1603,15 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                             // counted as a skip on a tick that goes on to
                             // check.
                             let fits = outcome.truncated && contact.fits_before(deadline);
+                            // A row may fix a draining contact's pulls in the tick (`loop_seam`); never the held
+                            // pull's.
+                            #[cfg(test)]
+                            let fits = match crate::loop_seam::drain_pulls(engine.node_id()) {
+                                Some(most) if !contact.pull => {
+                                    outcome.truncated && contact.pulls < most
+                                }
+                                _ => fits,
+                            };
                             let ended = match after_pull(outcome.truncated, fits, contact.pulls) {
                                 AfterPull::Again => {
                                     // The held pull's contact is taken with nothing else

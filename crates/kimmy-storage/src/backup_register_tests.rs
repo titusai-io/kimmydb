@@ -1439,7 +1439,6 @@ fn a_name_the_sender_stores_after_the_names_walk_is_named_by_the_last_page() {
     let mut pages = 0;
     let mut pages_applied = 0;
     while !progress.is_complete() {
-        assert!(pages < 100, "the pull does not end");
         let page = s.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
         // 20 = 4 x 5, the most measured: unitPGL/pgl-measure.txt:6
         crate::test_pull::counted(
@@ -1487,7 +1486,6 @@ fn a_recreation_stored_after_the_names_walk_is_named_by_the_last_page_with_its_p
     let mut pages = 0;
     let mut pages_applied = 0;
     while !progress.is_complete() {
-        assert!(pages < 100, "the pull does not end");
         let page = s.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
         // 16 = 4 x 4, the most measured: unitPGL/pgl-measure.txt:10
         crate::test_pull::counted(

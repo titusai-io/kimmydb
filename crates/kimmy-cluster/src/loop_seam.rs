@@ -62,6 +62,12 @@ struct Watched {
     seen: Vec<Seen>,
     /// A snapshot round of this member's whole pull asks for no more pages than this.
     pages_per_round: Option<usize>,
+    /// A draining contact that is not the held pull's makes this many pulls in every tick its pulls come back
+    /// truncated, in place of as many as fit in the tick (ADR-157), which is a question of speed.
+    drain_pulls: Option<usize>,
+    /// A refusal set aside (ADR-224) is asked again in its tick whatever is left of it, in place of only while time is
+    /// left, which is a question of speed.
+    set_aside_again: bool,
 }
 
 static WATCHED: LazyLock<Mutex<HashMap<NodeId, Watched>>> = LazyLock::new(Mutex::default);
@@ -78,8 +84,26 @@ pub(crate) struct Watch(NodeId);
 
 impl Watch {
     pub(crate) fn of(node: NodeId, pages_per_round: Option<usize>) -> Watch {
-        held(&WATCHED).insert(node, Watched { seen: Vec::new(), pages_per_round });
+        held(&WATCHED).insert(node, Watched { pages_per_round, ..Watched::default() });
         Watch(node)
+    }
+
+    /// Fix how many pulls a draining contact makes in a tick its pulls come back truncated: `Some(n)`, `n` pulls (the
+    /// held pull's contact excepted, and [`crate::peers::MAX_PULLS_PER_CONTACT`] still the most); `None`, as many as
+    /// fit in the tick (ADR-157). For a row whose premise is a tick in which a draining peer pulls more than once,
+    /// which by the time left in the tick is a question of speed.
+    pub(crate) fn set_drain_pulls(&self, pulls: Option<usize>) {
+        if let Some(watched) = held(&WATCHED).get_mut(&self.0) {
+            watched.drain_pulls = pulls;
+        }
+    }
+
+    /// Ask a refusal set aside (ADR-224) again in its tick whatever is left of the tick. For a row whose premise is a
+    /// second ask in the tick, which by the time left in the tick is a question of speed.
+    pub(crate) fn set_aside_again(&self) {
+        if let Some(watched) = held(&WATCHED).get_mut(&self.0) {
+            watched.set_aside_again = true;
+        }
     }
 
     pub(crate) fn set_pages_per_round(&self, most: Option<usize>) {
@@ -107,6 +131,17 @@ pub(crate) fn note(node: NodeId, seen: Seen) {
 
 pub(crate) fn pages_per_round(node: NodeId) -> Option<usize> {
     held(&WATCHED).get(&node).and_then(|w| w.pages_per_round)
+}
+
+/// How many pulls a draining contact of `node`'s loop makes in a tick, where a row has fixed it: see
+/// [`Watch::set_drain_pulls`].
+pub(crate) fn drain_pulls(node: NodeId) -> Option<usize> {
+    held(&WATCHED).get(&node).and_then(|w| w.drain_pulls)
+}
+
+/// Whether `node`'s loop asks a set-aside refusal again whatever is left of the tick: see [`Watch::set_aside_again`].
+pub(crate) fn set_aside_again(node: NodeId) -> bool {
+    held(&WATCHED).get(&node).is_some_and(|w| w.set_aside_again)
 }
 
 /// `server` answers `pages` more asks for a snapshot page, and every one after them with a fault, until dropped.

@@ -7384,7 +7384,11 @@ where
     let mut built = 0;
     loop {
         let fixture = an_origin_that_can_serve_m_and_a_member_with_a_hole().await;
-        kimmy_storage::test_pull::rounds(&mut built, 8, fixture.2.addr);
+        kimmy_storage::test_pull::rounds(
+            &mut built,
+            8,
+            ("the fixture built, its member with a hole at", fixture.2.addr),
+        );
         for _ in 0..TRIES {
             let above = make().await;
             if address_of(&above) > fixture.2.addr {

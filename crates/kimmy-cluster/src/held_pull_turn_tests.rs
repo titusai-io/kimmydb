@@ -31,10 +31,22 @@ const FANOUT: usize = 3;
 const SHORT: Duration = Duration::from_millis(20);
 /// Documents a held pull brings, at 512 a page: eight pages.
 const HOLE_DOCS: i64 = 4_000;
+/// The most documents a row's hole holds: the long pulls' three times [`HOLE_DOCS`].
+const HOLE_DOCS_MOST: i64 = 3 * HOLE_DOCS;
+/// The most rounds a holder's pull takes to its hole: one page a round at the least, of the largest hole's pages, four
+/// times over.
+const HOLE_ROUNDS: usize = 4 * (HOLE_DOCS_MOST as usize / kimmy_storage::SNAPSHOT_PAGE + 1);
 /// Pulls of 1,024 documents behind each draining peer.
 const BATCHES: usize = 32;
-/// How long a row waits for what it is about before it says the world did not come about.
-const WITHIN: Duration = Duration::from_secs(60);
+/// How long the loop may go with no new event before a row says it hung: four times the longest gap between two of its
+/// events measured, 65,024 ms, under sixteen busy spinners at nice 0 with the test at nice 19
+/// (unitPGL/HPT-diag-3-gaps-coder.txt:6; a gap the old 60 s stop cut at >= 51,408 ms, :20, was cut there, not measured;
+/// unloaded the longest is 2,523 ms, unitPGL/HPT-diag-4-1.txt:441). Above the longest the loop is made to go with no
+/// event, one round: its dial (`CONNECT_TIMEOUT`, 5 s, and `HANDSHAKE_TIMEOUT`, 10 s), its pages up to the round's limit,
+/// [`crate::transport::REQUEST_TIMEOUT`] less the 5 s page reserve, and the last page's request, `REQUEST_TIMEOUT` again:
+/// 70 s. **Only a hang guard:** what a row is decided by is the ticks its loop ran, which [`run_until`] counts.
+const STALL: Duration = Duration::from_millis(4 * 65_024);
+const _: () = assert!(STALL.as_secs() > 5 + 10 + 25 + crate::transport::REQUEST_TIMEOUT.as_secs());
 /// How many ticks of a full carry a row reads.
 const READ: usize = 4;
 
@@ -102,12 +114,41 @@ async fn pull(into: &Node, from: &Node) {
 
 /// `into` pulls from the peer at `from`, outside its loop, until a pull comes back with nothing left behind it.
 async fn pull_until_level(into: Arc<Engine>, from: SocketAddr) {
+    let mut rounds = 0;
     loop {
-        let outcome = crate::transport::sync_once(&into, from, SECRET, None).await.unwrap();
+        // 16 = 4 x 4, the most measured: unitPGL/hpt-measure-diag4-unloaded.txt:14 (2 under load,
+        // unitPGL/hpt-measure-diag3-loaded.txt)
+        let outcome = kimmy_storage::test_pull::rounds(
+            &mut rounds,
+            16,
+            crate::transport::sync_once(&into, from, SECRET, None).await.unwrap(),
+        );
         if !outcome.truncated {
             return;
         }
     }
+}
+
+/// A task a row spawns, aborted when the row ends, however it ends: a row that fails its premise panics before its end,
+/// and its task must not run on into another row's and panic there.
+struct Spawned(JoinHandle<()>);
+
+impl Drop for Spawned {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The pages of `holder`'s whole pull from `origin` that `holder` has recorded: the progress each page writes in its own
+/// transaction, none before the first page and none once the last is granted.
+fn pages_recorded(holder: &Node, origin: &Node) -> usize {
+    holder
+        .engine
+        .snapshots_to_resume()
+        .unwrap()
+        .into_iter()
+        .find(|(node, _)| *node == origin.id())
+        .map_or(0, |(_, progress)| progress.pages())
 }
 
 /// Make `holder` a peer that can serve `member` by pages alone: it joins an origin afresh, and so holds a hole, after the
@@ -121,8 +162,37 @@ async fn make_a_hole(member: &Node, holder: &Node, db: &str, docs: i64) -> Node 
     tokio::time::sleep(Duration::from_millis(30)).await;
     origin.engine.insert_many(&orders, (1..docs).map(|n| doc! { "_id": n }).collect()).unwrap();
     origin.engine.collect_garbage_at(first.wall_ms + 1, RetentionPolicy::new(0, u64::MAX)).unwrap();
-    pull(holder, &origin).await;
-    assert!(!holder.engine.state_held().unwrap().is_empty(), "premise: the holder has a hole");
+    // `holder` pulls the whole of `origin` until the pull is granted, which is on its last page: a pull that did not
+    // complete records no hole. A round ends on its budget of wall time only after a page, so under load it can end
+    // before the last one, and the pull goes on in the next round from where `stalls` holds it (a fresh `sync_once`
+    // each round would start it over). Each round moves it a page or more, so it is granted within the largest hole's
+    // pages, four times over ([`HOLE_ROUNDS`]); a round that moved it no page says so.
+    assert!(
+        docs <= HOLE_DOCS_MOST,
+        "premise: a hole of at most {HOLE_DOCS_MOST} documents, not {docs}"
+    );
+    let mut stalls = crate::transport::PeerStalls::new();
+    let mut rounds = 0;
+    while holder.engine.state_held().unwrap().is_empty() {
+        let before = pages_recorded(holder, &origin);
+        let pulled = crate::transport::sync_once_with(
+            &holder.engine,
+            origin.addr,
+            SECRET,
+            None,
+            &mut stalls,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!("premise: the holder's pull, round {}, completes its exchange: {e}", rounds + 1)
+        });
+        let pulled = kimmy_storage::test_pull::rounds(&mut rounds, HOLE_ROUNDS, pulled);
+        assert!(
+            !holder.engine.state_held().unwrap().is_empty()
+                || pages_recorded(holder, &origin) > before,
+            "premise: the holder's pull, round {rounds}, moved: no page this round ({before} recorded). {pulled:?}"
+        );
+    }
     origin.engine.insert(&orders, doc! { "_id": docs }).unwrap();
     assert!(
         !holder.engine.can_serve_peer_holding(&member.engine.version_vector().unwrap()).unwrap(),
@@ -298,27 +368,21 @@ struct Run {
 
 const AT_THE_SHORT_INTERVAL: Run = Run { interval: SHORT, catch_up: None, no_list: false };
 
-/// Run the member's loop over `listed`, watched, until `enough` says so of the ticks that have ended, or [`WITHIN`].
-/// `enough` may list another member while the loop runs. Answers the ticks that ended.
+/// Run the member's loop over `listed`, watched, until `enough` says so of the ticks that have ended, or `cap` of them
+/// have ended. A row is decided by what its loop did, counted in ticks, and not by how long they took: `cap` is the
+/// row's own, sized from the ticks it was measured to need unloaded, four times over, and a row stopped by it says at
+/// its premise what it lacked. The clock tells only a loop that has hung from one that is slow: no new event for
+/// [`STALL`] is a hang, and the row fails as one. `enough` may list another member while the loop runs. Answers the
+/// ticks that ended.
 async fn run_until(
-    member: &Node,
+    world: &World,
     listed: &[&Node],
     how: Run,
     watch: &Watch,
-    enough: impl FnMut(&Members, &[Tick]) -> bool,
-) -> Vec<Tick> {
-    run_until_within(member, listed, how, watch, WITHIN, enough).await
-}
-
-/// [`run_until`], with `within` in place of [`WITHIN`].
-async fn run_until_within(
-    member: &Node,
-    listed: &[&Node],
-    how: Run,
-    watch: &Watch,
-    within: Duration,
+    cap: usize,
     mut enough: impl FnMut(&Members, &[Tick]) -> bool,
 ) -> Vec<Tick> {
+    let member = &world.member;
     let members = Members::default();
     let mut seeds = Vec::new();
     for peer in listed {
@@ -336,13 +400,21 @@ async fn run_until_within(
     config.members = (!how.no_list).then(|| members.clone());
     config.catch_up = how.catch_up;
     let looping = tokio::spawn(replicate(Arc::clone(&member.engine), config));
-    let deadline = Instant::now() + within;
+    let (mut events, mut last_event) = (0, Instant::now());
     let ended = loop {
-        let mut seen = ticks(&watch.seen());
+        let raw = watch.seen();
+        if raw.len() > events {
+            (events, last_event) = (raw.len(), Instant::now());
+        }
+        let mut seen = ticks(&raw);
         // The last tick recorded may still be running: it is not looked at.
         seen.pop();
-        if enough(&members, &seen) || Instant::now() > deadline {
+        if enough(&members, &seen) || seen.len() >= cap {
             break seen;
+        }
+        if last_event.elapsed() > STALL {
+            looping.abort();
+            panic!("hang: no event from the loop for {STALL:?}. {}", told(world, &ticks(&raw)));
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     };
@@ -403,9 +475,6 @@ fn documents_of_the_pull(member: &Node) -> usize {
 
 // -- The back-off, measured from the loop's own instants -------------------------------------------------------------
 
-/// A hang guard for the rows that stop on what they measure: NOT a bound on how long the loop may take. A row stopped by
-/// it has hung, and says so at its premise.
-const HANG_GUARD: Duration = Duration::from_secs(600);
 /// The loop's back-off saturates at this many failures in a row (`health::backoff`'s shift), so a row stops there too.
 const FAILURE_CAP: usize = 16;
 
@@ -494,12 +563,12 @@ fn the_back_off_told(ticks: &[Tick], peer: &Node) -> String {
     )
 }
 
-/// Run world `shape` until `count` ticks of its full carry have ended.
-async fn a_full_carry_of(shape: Shape, how: Run, count: usize) -> (World, Vec<Tick>) {
+/// Run world `shape` until `count` ticks of its full carry have ended, or `cap` ticks.
+async fn a_full_carry_of(shape: Shape, how: Run, count: usize, cap: usize) -> (World, Vec<Tick>) {
     let world = World::new(shape).await;
     let watch = Watch::of(world.member.id(), Some(1));
     let drains = world.drain_addresses();
-    let ticks = run_until(&world.member, &world.everyone(), how, &watch, |_, ticks| {
+    let ticks = run_until(&world, &world.everyone(), how, &watch, cap, |_, ticks| {
         has_from_the_full_carry(ticks, &drains, count)
     })
     .await;
@@ -513,7 +582,9 @@ async fn a_full_carry_of(shape: Shape, how: Run, count: usize) -> (World, Vec<Ti
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_pull_is_given_a_round_in_every_tick_while_every_slot_is_carried() {
     let _alone = ONE_WORLD_AT_A_TIME.lock().await;
-    let (world, ticks) = a_full_carry_of(FIVE, AT_THE_SHORT_INTERVAL, 10).await;
+    // 52 = 4 x 13, the ticks measured: unitPGL/HPT-diag-4-1.txt:3
+    const CAP: usize = 52;
+    let (world, ticks) = a_full_carry_of(FIVE, AT_THE_SHORT_INTERVAL, 10, CAP).await;
     let first = a_carry_that_stays(&world, &ticks, READ);
     the_pulls_have_begun(&world, &ticks, first);
     let said = told(&world, &ticks);
@@ -528,8 +599,8 @@ async fn a_held_pull_is_given_a_round_in_every_tick_while_every_slot_is_carried(
         .map(|tick| tick.asked_a_page_of(&world.holders[0]))
         .collect();
     assert_eq!(with_a_page, vec![true; READ], "the pull's peer, tick by tick. {said}");
-    // The pull's eight pages come one a tick, so this many ticks from the full carry see the last of them. A run whose
-    // time ran out sooner says that, and not that the pull did not complete.
+    // The pull's eight pages come one a tick, so this many ticks from the full carry see the last of them. A run that
+    // reached its cap sooner says that, and not that the pull did not complete.
     let landed = documents_of_the_pull(&world.member);
     let needed = 8 - page_rounds_before(&ticks, first, &world.holders[0]);
     assert!(
@@ -571,11 +642,14 @@ async fn a_held_pull_whose_asked_pages_all_fault_is_judged_stalled_after_the_wai
         ticks.iter().position(|t| t.judged.as_ref().is_some_and(|(at, _)| *at > moved + WAIT))
     };
     let mut faults = None;
+    // 28 = 4 x 7, the ticks measured: unitPGL/HPT-diag-4-1.txt:66
+    const CAP: usize = 28;
     let ticks = run_until(
-        &world.member,
+        &world,
         &world.everyone(),
         Run { interval: SHORT, catch_up: Some(Arc::clone(&catch_up)), no_list: false },
         &watch,
+        CAP,
         |_, ticks| {
             if faults.is_none() && the_first_full_carry(ticks, &drains).is_some() {
                 faults = Some(PagesThenFaults::of(holder.id(), 0));
@@ -625,13 +699,21 @@ async fn a_held_pull_whose_asked_pages_all_fault_is_judged_stalled_after_the_wai
 }
 
 /// **Last.** In a tick in which a draining peer makes two pulls, the held pull's round comes after the last of them.
+///
+/// The row fixes a draining contact at two pulls a tick ([`Watch::set_drain_pulls`]). The loop makes another pull of a
+/// draining contact only while the slowest it has made still fits in what is left of the tick (ADR-157), so whether a
+/// tick has a second pull is a question of speed: under load no draining contact made one, and the row's premise failed
+/// (unitPGL/HPT-loaded-verify-1.log). The order the claim reads rests on no clock: the held pull's contact is taken
+/// only when no draining contact and no set-aside is left in the tick. This row and the set-aside's second ask are the
+/// only rows that set a count in place of the loop's time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_held_pulls_round_comes_after_every_draining_pull_of_the_tick() {
     let _alone = ONE_WORLD_AT_A_TIME.lock().await;
-    /// Ticks of a full carry within which one has a draining peer pulling twice.
-    const LOOKED: usize = 6;
+    /// Ticks of a full carry within which one has a draining peer pulling twice: with two pulls a tick, the first.
+    const LOOKED: usize = 1;
     let world = World::new(Shape { batches: 96, ..FIVE }).await;
     let watch = Watch::of(world.member.id(), Some(1));
+    watch.set_drain_pulls(Some(2));
     let drains = world.drain_addresses();
     // The ticks from the first full carry, the carry still full, in which a draining peer made two pulls.
     let with_two = |ticks: &[Tick]| -> Vec<usize> {
@@ -642,7 +724,10 @@ async fn the_held_pulls_round_comes_after_every_draining_pull_of_the_tick() {
             .collect()
     };
     let how = Run { interval: Duration::from_millis(1_500), catch_up: None, no_list: false };
-    let ticks = run_until(&world.member, &world.everyone(), how, &watch, |_, ticks| {
+    // 16 = 4 x 4, the ticks measured with two pulls a tick (the first full carry, tick 3, the two-pull tick):
+    // unitPGL/HPT-diag-5-unloaded-1.txt:11
+    const CAP: usize = 16;
+    let ticks = run_until(&world, &world.everyone(), how, &watch, CAP, |_, ticks| {
         !with_two(ticks).is_empty() || has_from_the_full_carry(ticks, &drains, LOOKED)
     })
     .await;
@@ -669,7 +754,9 @@ async fn the_held_pulls_round_comes_after_every_draining_pull_of_the_tick() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_held_pulls_round_displaces_no_draining_peer() {
     let _alone = ONE_WORLD_AT_A_TIME.lock().await;
-    let (world, ticks) = a_full_carry_of(FIVE, AT_THE_SHORT_INTERVAL, READ + 1).await;
+    // 32 = 4 x 8, the ticks measured: unitPGL/HPT-diag-4-1.txt:593
+    const CAP: usize = 32;
+    let (world, ticks) = a_full_carry_of(FIVE, AT_THE_SHORT_INTERVAL, READ + 1, CAP).await;
     let first = a_carry_that_stays(&world, &ticks, READ + 1);
     the_pulls_have_begun(&world, &ticks, first);
     let said = told(&world, &ticks);
@@ -715,7 +802,7 @@ async fn the_held_pulls_added_round_earns_the_loops_back_off() {
     // The loop stopped asking for the peer without saying so ([`quiet`]), which the claims below say.
     let quiet = |ticks: &[Tick]| quiet(ticks, holder, &drains);
     // Stopped on what the claims need, measured: the failed dials, and a tick that owed a pass-over (or had one), not a
-    // count of ticks or a time. The run's limit is a hang guard.
+    // count of ticks or a time. The run's cap is above every count of those it needs, and the clock only a hang guard.
     let reached = |ticks: &[Tick]| {
         let n = failed(ticks).len();
         (n >= FAILURES && (passed_over(ticks).is_some() || owed(ticks).is_some()))
@@ -723,21 +810,18 @@ async fn the_held_pulls_added_round_earns_the_loops_back_off() {
             || quiet(ticks)
     };
     let mut stopped = false;
-    let ticks = run_until_within(
-        &world.member,
-        &world.everyone(),
-        AT_THE_SHORT_INTERVAL,
-        &watch,
-        HANG_GUARD,
-        |_, ticks| {
+    // 60 = 4 x 15, the ticks measured: unitPGL/HPT-diag-4-1.txt:275 (above [`QUIET_TICKS`] from the first full carry,
+    // at tick 3 measured, four times over: 52)
+    const CAP: usize = 60;
+    let ticks =
+        run_until(&world, &world.everyone(), AT_THE_SHORT_INTERVAL, &watch, CAP, |_, ticks| {
             if !stopped && the_first_full_carry(ticks, &drains).is_some() {
                 holder.serving.abort();
                 stopped = true;
             }
             reached(ticks)
-        },
-    )
-    .await;
+        })
+        .await;
     let said = format!("{} {}", the_back_off_told(&ticks, holder), told(&world, &ticks));
     let first = a_carry_that_stays(&world, &ticks, READ);
     the_pulls_have_begun(&world, &ticks, first);
@@ -775,7 +859,9 @@ async fn the_held_pulls_added_round_earns_the_loops_back_off() {
 async fn two_held_pulls_take_turns_one_a_tick() {
     let _alone = ONE_WORLD_AT_A_TIME.lock().await;
     let shape = Shape { holders: 2, ..FIVE };
-    let (world, ticks) = a_full_carry_of(shape, AT_THE_SHORT_INTERVAL, READ).await;
+    // 32 = 4 x 8, the ticks measured: unitPGL/HPT-diag-4-1.txt:552
+    const CAP: usize = 32;
+    let (world, ticks) = a_full_carry_of(shape, AT_THE_SHORT_INTERVAL, READ, CAP).await;
     let first = a_carry_that_stays(&world, &ticks, READ);
     the_pulls_have_begun(&world, &ticks, first);
     let said = told(&world, &ticks);
@@ -816,15 +902,17 @@ async fn a_tick_that_ends_with_a_snapshot_set_aside_still_gives_the_held_pull_it
         })
     };
     let mut joined = false;
-    let ticks =
-        run_until(&world.member, &listed, AT_THE_SHORT_INTERVAL, &watch, |members, ticks| {
-            if !joined && the_first_full_carry(ticks, &drains).is_some() {
-                members.insert_for_test(late.addr, late.id());
-                joined = true;
-            }
-            broke(ticks).is_some() || has_from_the_full_carry(ticks, &drains, 20)
-        })
-        .await;
+    // 28 = 20, its own count from the full carry, + 4 x 2, the first full carry measured: unitPGL/HPT-diag-4-1.txt:372
+    // (4 x 6, the ticks measured, is less)
+    const CAP: usize = 28;
+    let ticks = run_until(&world, &listed, AT_THE_SHORT_INTERVAL, &watch, CAP, |members, ticks| {
+        if !joined && the_first_full_carry(ticks, &drains).is_some() {
+            members.insert_for_test(late.addr, late.id());
+            joined = true;
+        }
+        broke(ticks).is_some() || has_from_the_full_carry(ticks, &drains, 20)
+    })
+    .await;
     let said = told(&world, &ticks);
     let at = broke(&ticks).unwrap_or_else(|| {
         panic!("premise: a tick sets the late peer aside and runs out of time. {said}")
@@ -852,7 +940,9 @@ async fn with_a_slot_free_the_held_pulls_peer_has_one_round_in_every_tick_and_th
     let _alone = ONE_WORLD_AT_A_TIME.lock().await;
     const TICKS: usize = 5;
     let shape = Shape { drains: 2, level: 1, ..FIVE };
-    let (world, ticks) = a_full_carry_of(shape, AT_THE_SHORT_INTERVAL, TICKS).await;
+    // 28 = 4 x 7, the ticks measured: unitPGL/HPT-diag-4-1.txt:681
+    const CAP: usize = 28;
+    let (world, ticks) = a_full_carry_of(shape, AT_THE_SHORT_INTERVAL, TICKS, CAP).await;
     let first = a_carry_that_stays(&world, &ticks, TICKS);
     the_pulls_have_begun(&world, &ticks, first);
     let said = told(&world, &ticks);
@@ -898,8 +988,10 @@ async fn the_held_pulls_refused_window_is_not_set_aside() {
             .and_then(|first| (first..ticks.len()).find(|&at| ticks[at].asked_a_page_of(holder)))
     };
     let mut allowed = false;
+    // 32 = 4 x 8, the ticks measured: unitPGL/HPT-diag-4-1.txt:510
+    const CAP: usize = 32;
     let ticks =
-        run_until(&world.member, &world.everyone(), AT_THE_SHORT_INTERVAL, &watch, |_, ticks| {
+        run_until(&world, &world.everyone(), AT_THE_SHORT_INTERVAL, &watch, CAP, |_, ticks| {
             if !allowed && the_first_full_carry(ticks, &drains).is_some() {
                 watch.set_pages_per_round(Some(1));
                 allowed = true;
@@ -957,8 +1049,10 @@ async fn the_picked_contact_of_a_held_pull_is_not_set_aside_either() {
             t.rounds_with(holder).iter().any(|r| matches!(r.ended, Ended::Answered { .. }))
         })
     };
+    // 40 = 4 x 10, the ticks measured: unitPGL/HPT-diag-4-1.txt:635
+    const CAP: usize = 40;
     let ticks =
-        run_until(&world.member, &world.everyone(), AT_THE_SHORT_INTERVAL, &watch, |_, ticks| {
+        run_until(&world, &world.everyone(), AT_THE_SHORT_INTERVAL, &watch, CAP, |_, ticks| {
             begun(ticks).is_some_and(|at| ticks.len() > at + LOOKED)
         })
         .await;
@@ -1013,12 +1107,16 @@ async fn the_held_pulls_contact_is_not_carried() {
         pull_until_level(member, from).await;
         let _ = tx.send(()).await;
     });
+    let mut spawned = Vec::new();
+    // 52 = 40, its own count from the full carry, + 4 x 3, the first full carry measured: unitPGL/HPT-diag-4-1.txt:404
+    // (4 x 7, the ticks measured, is less)
+    const CAP: usize = 52;
     let ticks =
-        run_until(&world.member, &world.everyone(), AT_THE_SHORT_INTERVAL, &watch, |_, ticks| {
+        run_until(&world, &world.everyone(), AT_THE_SHORT_INTERVAL, &watch, CAP, |_, ticks| {
             if the_first_full_carry(ticks, &drains).is_some()
                 && let Some(feed) = feed.take()
             {
-                tokio::spawn(feed);
+                spawned.push(Spawned(tokio::spawn(feed)));
             }
             if level.try_recv().is_ok() {
                 level_after = Some(ticks.len());
@@ -1042,7 +1140,7 @@ async fn the_held_pulls_contact_is_not_carried() {
         "premise: the holder can serve the member by entries. {said}"
     );
     // The window comes at the next contact of the pull's peer once the member is level, and the claims read the tick
-    // after it. A run whose time ran out before three ticks past the one then running says that.
+    // after it. A run that reached its cap before three ticks past the one then running says that.
     assert!(
         window(&ticks).is_some() || ticks.len() > level_after + 3,
         "premise: not enough ticks since the member was level: {} ended after the one then running, of 3. {said}",
@@ -1094,11 +1192,14 @@ async fn the_held_pulls_contact_the_rotation_picked_is_not_carried_either() {
     // A slow interval, so that the member is made level with the origin while the pull is far from complete.
     let how = Run { interval: Duration::from_millis(1), catch_up: None, no_list: false };
     let mut feed = Some((Arc::clone(&world.member.engine), origin.addr));
-    let ticks = run_until(&world.member, &[holder], how, &watch, |_, ticks| {
+    let mut spawned = Vec::new();
+    // 28 = 4 x 7, the ticks measured: unitPGL/HPT-diag-4-1.txt:466
+    const CAP: usize = 28;
+    let ticks = run_until(&world, &[holder], how, &watch, CAP, |_, ticks| {
         if ticks.iter().any(|t| t.asked_a_page_of(holder))
             && let Some((member, from)) = feed.take()
         {
-            tokio::spawn(pull_until_level(member, from));
+            spawned.push(Spawned(tokio::spawn(pull_until_level(member, from))));
         }
         window(ticks).is_some_and(|at| ticks.len() > at + 1)
     })
@@ -1132,8 +1233,10 @@ async fn a_loaded_pull_is_given_a_round_in_the_first_tick_that_leaves_its_peer_o
     {
         // the first run: the holder alone is listed, and the pull lands one page
         let watch = Watch::of(world.member.id(), Some(1));
+        // 8: 4 x 1, the ticks measured, is less: unitPGL/HPT-diag-4-1.txt:353
+        const CAP: usize = 8;
         let before =
-            run_until(&world.member, &[holder], AT_THE_SHORT_INTERVAL, &watch, |_, ticks| {
+            run_until(&world, &[holder], AT_THE_SHORT_INTERVAL, &watch, CAP, |_, ticks| {
                 let begun = ticks.iter().any(|t| t.asked_a_page_of(holder));
                 if begun {
                     watch.set_pages_per_round(Some(0));
@@ -1149,8 +1252,10 @@ async fn a_loaded_pull_is_given_a_round_in_the_first_tick_that_leaves_its_peer_o
         "premise: an unfinished pull is recorded: {recorded:?}"
     );
     let watch = Watch::of(world.member.id(), Some(1));
+    // 8: 4 x 2, the ticks measured, is less: unitPGL/HPT-diag-4-1.txt:357
+    const CAP: usize = 8;
     let ticks =
-        run_until(&world.member, &world.everyone(), AT_THE_SHORT_INTERVAL, &watch, |_, ticks| {
+        run_until(&world, &world.everyone(), AT_THE_SHORT_INTERVAL, &watch, CAP, |_, ticks| {
             ticks.len() >= 2
         })
         .await;
@@ -1170,7 +1275,8 @@ async fn a_loaded_pull_is_given_a_round_in_the_first_tick_that_leaves_its_peer_o
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_member_with_no_member_list_gives_its_held_pull_a_round_in_every_tick() {
     let _alone = ONE_WORLD_AT_A_TIME.lock().await;
-    // Longer than the row can run: a peer once reached counts as reached to its end.
+    // Longer than any tick was measured to take (175.6 s under load, unitPGL/HPT-diag-3-full-record-coder.txt:62): a peer
+    // reached in the ticks before the one the row reads it at counts as reached then.
     const WAIT: Duration = Duration::from_secs(600);
     let world = World::new(FIVE).await;
     let holder = &world.holders[0];
@@ -1182,7 +1288,9 @@ async fn a_member_with_no_member_list_gives_its_held_pull_a_round_in_every_tick(
     // Read when the first full carry is seen: whether the judge's set holds the pull's peer.
     let mut reached = None;
     let how = Run { interval: SHORT, catch_up: Some(Arc::clone(&catch_up)), no_list: true };
-    let ticks = run_until(&world.member, &world.everyone(), how, &watch, |_, ticks| {
+    // 32 = 4 x 8, the ticks measured: unitPGL/HPT-diag-4-1.txt:111
+    const CAP: usize = 32;
+    let ticks = run_until(&world, &world.everyone(), how, &watch, CAP, |_, ticks| {
         if reached.is_none() && the_first_full_carry(ticks, &drains).is_some() {
             reached = Some(catch_up.reached_within(Instant::now()).contains(&holder.id()));
         }
@@ -1220,7 +1328,8 @@ async fn a_turn_that_gets_no_contact_is_recorded_and_passes_on() {
     let quiet = |ticks: &[Tick]| quiet(ticks, failing, &drains);
     // A turn is missed only once the pull's back-off outlasts the time to its next turn, which takes more failures, and so
     // more ticks, the slower the ticks are. So the run stops on that condition, measured from the loop's own instants
-    // (`owed`), not on a count of ticks or a time. The run's limit is a hang guard.
+    // (`owed`), not on a count of ticks or a time. The run's cap is above every count of those it needs, and the clock only
+    // a hang guard.
     let reached = |ticks: &[Tick]| {
         missed(ticks).is_some()
             || owed(ticks).is_some()
@@ -1228,21 +1337,18 @@ async fn a_turn_that_gets_no_contact_is_recorded_and_passes_on() {
             || quiet(ticks)
     };
     let mut stopped = false;
-    let ticks = run_until_within(
-        &world.member,
-        &world.everyone(),
-        AT_THE_SHORT_INTERVAL,
-        &watch,
-        HANG_GUARD,
-        |_, ticks| {
+    // 92 = 4 x 23, the ticks measured: unitPGL/HPT-diag-4-1.txt:158 (above [`QUIET_TICKS`] from the first full carry, at
+    // tick 4 measured, four times over: 56)
+    const CAP: usize = 92;
+    let ticks =
+        run_until(&world, &world.everyone(), AT_THE_SHORT_INTERVAL, &watch, CAP, |_, ticks| {
             if !stopped && the_first_full_carry(ticks, &drains).is_some() {
                 failing.serving.abort();
                 stopped = true;
             }
             reached(ticks)
-        },
-    )
-    .await;
+        })
+        .await;
     let said = format!("{} {}", the_back_off_told(&ticks, failing), told(&world, &ticks));
     let first = a_carry_that_stays(&world, &ticks, READ);
     the_pulls_have_begun(&world, &ticks, first);
@@ -1272,17 +1378,25 @@ async fn a_turn_that_gets_no_contact_is_recorded_and_passes_on() {
 
 /// A held pull in a cluster with no draining peer: the pull begins with the holder alone listed, then the others are
 /// listed. Answers the ticks up to the first in which `late`, refusing a window for the first time, has been asked.
-async fn a_second_refusal_beside_a_held_pull(level: usize) -> (World, Vec<Tick>) {
+/// `again`: the refusal set aside is asked again in its tick whatever is left of the tick ([`Watch::set_aside_again`]).
+async fn a_second_refusal_beside_a_held_pull(level: usize, again: bool) -> (World, Vec<Tick>) {
     let shape = Shape { holders: 2, drains: 0, level, holders_first: false, ..FIVE };
     let world = World::new(shape).await;
     // The second holder, whose pull has not begun, takes the LOWER address of the two, ahead of the held pull's.
     let (late, holder) = (&world.holders[0], &world.holders[1]);
     let watch = Watch::of(world.member.id(), Some(1));
+    if again {
+        watch.set_aside_again();
+    }
     let asked_late = |ticks: &[Tick]| ticks.iter().position(|t| !t.rounds_with(late).is_empty());
     let mut joined = false;
-    // A long interval: a refusal set aside is asked again in the same tick while time is left.
+    // A long interval: a refusal set aside is asked again in the same tick while time is left (with `again`, whatever is
+    // left).
     let how = Run { interval: Duration::from_secs(3), catch_up: None, no_list: false };
-    let ticks = run_until(&world.member, &[holder], how, &watch, |members, ticks| {
+    // 12 = 4 x 3, the ticks measured in both rows: unitPGL/HPT-diag-4-1.txt:441 and :453; with the second ask fixed, 3
+    // again: unitPGL/HPT-diag-5-unloaded-1.txt:1
+    const CAP: usize = 12;
+    let ticks = run_until(&world, &[holder], how, &watch, CAP, |members, ticks| {
         if !joined && ticks.iter().any(|t| t.asked_a_page_of(holder)) {
             for peer in std::iter::once(late).chain(&world.level) {
                 members.insert_for_test(peer.addr, peer.id());
@@ -1300,7 +1414,7 @@ async fn a_second_refusal_beside_a_held_pull(level: usize) -> (World, Vec<Tick>)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_held_pulls_contact_is_not_someone_else_to_ask_first() {
     let _alone = ONE_WORLD_AT_A_TIME.lock().await;
-    let (world, ticks) = a_second_refusal_beside_a_held_pull(0).await;
+    let (world, ticks) = a_second_refusal_beside_a_held_pull(0, false).await;
     let (late, holder) = (&world.holders[0], &world.holders[1]);
     let said = told(&world, &ticks);
     let at = ticks
@@ -1323,10 +1437,15 @@ async fn the_held_pulls_contact_is_not_someone_else_to_ask_first() {
 
 /// **After the set-asides.** A refusal set aside and asked again in the same tick is asked before the held pull's
 /// contact.
+///
+/// The row has the set-aside asked again whatever is left of its tick ([`Watch::set_aside_again`]). The loop asks it
+/// again only while time is left in the tick, so whether the second ask falls in the tick is a question of speed. The
+/// order the claim reads rests on no clock: the held pull's contact is taken only when no set-aside is left. This row and
+/// the draining peer's second pull are the only rows that set a count in place of the loop's time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_held_pulls_contact_comes_after_the_set_asides_second_ask() {
     let _alone = ONE_WORLD_AT_A_TIME.lock().await;
-    let (world, ticks) = a_second_refusal_beside_a_held_pull(1).await;
+    let (world, ticks) = a_second_refusal_beside_a_held_pull(1, true).await;
     let (late, holder) = (&world.holders[0], &world.holders[1]);
     let said = told(&world, &ticks);
     let at = ticks
@@ -1356,14 +1475,27 @@ async fn the_held_pulls_contact_comes_after_the_set_asides_second_ask() {
 async fn with_no_held_pull_a_full_carry_contacts_the_carried_peers_alone() {
     let _alone = ONE_WORLD_AT_A_TIME.lock().await;
     let shape = Shape { holders: 0, level: 1, ..FIVE };
-    let (world, ticks) = a_full_carry_of(shape, AT_THE_SHORT_INTERVAL, READ).await;
-    let first = a_carry_that_stays(&world, &ticks, READ);
+    // 20 = 4 x 5, the ticks measured: unitPGL/HPT-diag-4-1.txt:715
+    const CAP: usize = 20;
+    let (world, ticks) = a_full_carry_of(shape, AT_THE_SHORT_INTERVAL, READ, CAP).await;
     let said = told(&world, &ticks);
-    for (at, tick) in ticks.iter().enumerate().skip(first).take(READ) {
+    let drains = world.drain_addresses();
+    let first = the_first_full_carry(&ticks, &drains)
+        .unwrap_or_else(|| panic!("premise: a tick carrying every draining peer. {said}"));
+    // Claimed on the first full carry itself, and ahead of the premise that the carry stays: a tick that leaves a carried
+    // peer out does not carry it into the next, so that premise reads the carry this claim is about.
+    for (at, tick) in ticks
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(READ)
+        .take_while(|(_, tick)| tick.carried == drains)
+    {
         assert_eq!(
             tick.contacted(),
-            world.drain_addresses(),
-            "tick {at}: the carried alone. {said}"
+            tick.carried,
+            "tick {at}: the carried alone, and every one of them. {said}"
         );
     }
+    a_carry_that_stays(&world, &ticks, READ);
 }
