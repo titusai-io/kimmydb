@@ -27821,10 +27821,37 @@ vector moves.** Nothing here claims coverage; only what one comparison leaves ou
 - **With `cluster.divergence_repair` off** the finding, its `WARN` and its gauge are all there is.
 - **Where the other member of the pair lags too** for the stall time (it has not taken the writes a snapshot gave the
   first), (1) to (3) can all hold and the origin is raised: by reading, agreement early and one finding.
-- **The drop guards read the same raised cut.** At a raised origin a drop stamped above the plain figure no longer
-  defers by the first clause of `drop_defers`; the second (the standing life not newer than the drop) stands. What a
-  comparison and the repair after it do across two lives there is not walked.
-- **Definitions are not covered:** the definition digest compares at the plain cut.
+- **The drop guards read the same raised cut, and that is kept** (hardproblems' ruling, by reading). At a raised origin
+  the first clause of `drop_defers` no longer holds a drop above the plain figure, because that clause waits for a drop
+  on its way and D1-a has found it is not; the second (the standing life not newer than the drop) stands, as do an owed
+  sweep and `sweep_owed`, which are not keyed by the cut. What it reaches is one member holding a drop stamped at the
+  raised origin above the plain figure (from a whole-database pull of the lost maker that did not finish: each of its
+  pages records the maker's drops, and the coverage is granted with the last page only) and a life made after it, while
+  the other holds a life of the same id: two lives that differ for good, a true finding. A finished whole-database pull
+  does not reach this: its grant lifts the taker's version at the origin, so (3) fails, no raise forms, and the other
+  member is sent to that member's snapshot (ADR-224). A one-collection page of a standing life does not either: it
+  records the floor with no origin, which no cut holds above. **When:** a member takes such a page through the
+  transport, so it stays marked catching up, with repairs gated, until the dead sender's cursor is dropped after
+  `MEMBER_GRACE` (12 hours); the comparison and the mend below begin after that, not at the stall time. **The member
+  that holds the drop takes nothing at or below it from a repair page** (a `Converge` page applies no collection,
+  definition or dropped collection, and a row or carried delete at or below the drop record, the floor in force or the
+  database's drop is history); **the member that lacks it ends its standing life by ADR-235's route** where the sender's
+  coverage names the floor (the first page ends the pull as history and the collection's snapshot is planned, which
+  buries that life as the drop would, keeping what was written after it); where the coverage does not name the floor,
+  rows are judged one by one, nothing is buried and the finding stays until it can. **Without the lift the collection
+  would be compared across the same two lives once the tombstone is collected,** so the plain cut would buy delay, not
+  safety. **Not read, so not established:** the late-drop sweep's body (`restore_collection_drop_with`; ADR-235's text
+  and the call are taken); the count and existence halves beyond their call sites; whether a member's page names a floor
+  for a life made after a DATABASE drop (if not, the lacking member is not mended by burial, while the holder's side is
+  still held by the history test's database clause); the index build in `restore_definitions` past its first checks;
+  `CatchUp::evaluate` (the clear by dominance is taken from the module's doc); whether a member marked catching up still
+  sends digest asks (only the repair gate is read); the count half in this state; and what the lacking member does with
+  an insert from the holder into a life whose older one it holds.
+- **Definitions are compared at the same raised cut.** The definition ask takes the digest ask's cut, the raised one
+  (the two halves are judged at one cut, and an answering side that sees two different cuts answers without
+  definitions), so at a raised origin a definition stamped above the plain figure is compared too, and a difference
+  plans the definition repair. **That repair is narrow:** it applies the first page only, builds at most one plain
+  index, and leaves anything of an ended life, a dropped index, a unique or TTL index, and an index that is not young.
 - **More pulls where a cut stands still for another reason** (a member stopped at an entry it cannot take, a clock
   bound that holds a window) where (3) does not stop it: the comparison then shows real differences, and a pull can
   bring documents the window has not. By reading that is agreement early, not harm; what a pull does under each such
@@ -27843,7 +27870,13 @@ no row.
 **Tests.** The rows run a member's own replication loop, or its contacts by hand, with the stall time short, and are
 sized by contacts: the stall's passing is counted from the asks the loop sends, read from a record of them that is
 filled only where a test sets `ReplicationConfig::record_rounds_for_tests` (kimmyd never does), and a wall-clock bound
-is only a hang guard.
+is only a hang guard. A snapshot a test pulls page by page by hand is bounded by its count of pages, a premise: a page
+that applies and does not move fails, and never hangs. DV-12 holds a definition at the raised origin on one member alone
+and finds it compared, and unequal, at the first raised probe. DV-13 holds two lives at the raised origin, the drop and
+the later life taken from page 1 of a whole-database pull of the lost maker that did not finish: the comparison finds
+them, the member that holds the drop takes nothing at or below it, and the member that lacks it ends its `Converge` as
+history and plans the collection's snapshot, which, taken, buries its life. DV-13 takes that page by hand, so it models
+the state after `MEMBER_GRACE`.
 
 ---
 

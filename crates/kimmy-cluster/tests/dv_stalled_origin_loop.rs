@@ -166,11 +166,12 @@ async fn world(form: Form) -> World {
     let mut pages = 0;
     while !progress.is_complete() {
         let page = w.engine.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        a.engine
+        let applied = a
+            .engine
             .apply_snapshot_page(w.engine.node_id(), &mut progress, &page)
             .expect("premise: A takes the page");
         pages += 1;
-        assert!(pages < 8, "premise: the pull ends");
+        assert!(pages < 8, "premise: the pull ends: {applied:?}");
     }
 
     assert!(witnessed_of(&a.engine, &write) < write.hlc, "premise: A's vector does not cover it");
@@ -219,13 +220,24 @@ const PAST_THE_STALL: usize = 12;
 const ROUNDS_PAST_THE_STALL: usize = 60;
 
 /// How many hand-driven contacts a row makes past the stall (as [`PAST_THE_STALL`] counts them): a raise comes at the
-/// first, and a finding takes two mismatches after it.
-const PAST_THE_STALL_BY_HAND: usize = 4;
+/// first to third, and a finding takes two mismatches after it (8, the cure review's widening from 4).
+const PAST_THE_STALL_BY_HAND: usize = 8;
+
+/// DV-13's page budget for the maker's whole-database pages, so that page 1 carries document 2 and leaves document 4 to
+/// a page 2. Measured over this world: document 2 alone from 1680 to 1940 bytes, both from 1950, none below 1680 (the
+/// page's other parts). The middle; a premise asserts what page 1 carried.
+const PAGE_BYTES_DV13: usize = 1800;
 
 /// A wall-clock bound kept ONLY as a hang guard: a run that reaches it panics as one, and decides no CLAIM.
 const HANG_GUARD: Duration = Duration::from_secs(300);
 
 /// When each recorded ask was seen, from the first: the stall's passing, counted through the recorder.
+///
+/// **A LOWER BOUND, not the product's own clock** (the cure review's NIT 1): this runs from the FIRST RECORDED ASK, as the
+/// test saw its report, while a stall's own clock (`StallTrack::since`) starts at the first answered probe at which D1-a
+/// (1) to (3) held, which can come later (the first contacts are the count's, or ask before the answers say anything).
+/// So "the recorder shows the stall elapsed" does not mean the product's stall has: the contacts every row makes past it
+/// ([`PAST_THE_STALL`], [`ROUNDS_PAST_THE_STALL`], [`PAST_THE_STALL_BY_HAND`]) take up the difference.
 #[derive(Debug, Default)]
 struct AskClock {
     first: Option<std::time::Instant>,
@@ -264,6 +276,8 @@ struct Seen {
     clock: AskClock,
     /// The round at which the recorder first showed the stall elapsed.
     stall_round: Option<usize>,
+    /// The repair's rows that addressed a life this member has buried (`RowResult::Superseded`), summed over the run.
+    superseded: usize,
 }
 
 impl Seen {
@@ -331,6 +345,7 @@ async fn run_b_stalled(
         seen.rounds += 1;
         seen.digest_divergent = seen.digest_divergent.max(report.digest_divergent_collections);
         seen.planned.extend(report.repairs_planned);
+        seen.superseded += report.repair.digest_rows[kimmy_cluster::RowResult::Superseded.index()];
         seen.clock.saw(report.digest_asks.len());
         seen.asks.extend(report.digest_asks.into_iter().map(|(_, ask)| ask));
         if seen.stall_round.is_none() && seen.clock.stall_elapsed(stall) {
@@ -482,11 +497,15 @@ async fn dv2b_a_lost_insert_only_a_page_carried_comes_to_the_member_that_lacks_i
     w.engine.insert(&on_w, doc! { "_id": NEW, "v": "new" }).unwrap();
     let insert = stamp_of(&w.engine, OpKind::Insert, NEW);
     let mut progress = SnapshotProgress::of_collection(id);
+    let mut pages = 0;
     while !progress.is_complete() {
         let page = w.engine.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        a.engine
+        let applied = a
+            .engine
             .apply_snapshot_page(w.engine.node_id(), &mut progress, &page)
             .expect("premise: A takes the page");
+        pages += 1;
+        assert!(pages < 8, "premise: the pull ends: {applied:?}");
     }
     lose_the_maker(w);
     b.engine.insert(&orders(&b.engine), doc! { "_id": B_ONLY, "v": "on B only" }).unwrap();
@@ -650,15 +669,38 @@ async fn dv5_nothing_is_raised_before_the_stall_time() {
     assert!(seen.planned.is_empty(), "CLAIM: no repair planned: {:?}", seen.planned);
 }
 
-/// DV-6, compared again: DV-11's world (UNEQUAL counts; the d5 review's SHOULD), the maker lost and A taking B's window
-/// once (`a_takes_bs_window`, with its premises), after the COUNT half has mended B. PREMISE: B holds no document and
-/// the delete's entry. Then B's probes of A, kept in one `PeerStalls` with the short
-/// stall, past it. CLAIM: the collection is `compared equal=true`, not deferred. Then B writes a document of the
-/// collection, A takes it by a window and covers it (premise), and A loses it by hand. CLAIM: the next two probes of A
-/// find it (`compared equal=false`, twice).
+/// DV-6, compared again: DV-11's world (UNEQUAL counts; the d5 review's SHOULD). Before it is lost, the maker writes once
+/// more, an UPDATE of a document both members hold, and its page of the collection is kept; nobody takes it. The maker
+/// lost and A taking B's window once (`a_takes_bs_window`, with its premises), the COUNT half mends B. PREMISE: B holds
+/// no document and the delete's entry. Then B's probes of A, kept in one `PeerStalls` with the short stall, past it.
+/// CLAIM: the collection is `compared equal=true`, not deferred. Then the kept page lands on A ALONE (changed vs
+/// 995b5c80, the cure review's SHOULD 2: a real page-only record at the raised origin, fault 20's own shape; PREMISES: it
+/// is at the maker's origin, above the plain figure; A's version figure there is not; the counts are still equal).
+/// CLAIM: the next two probes of A find it (`compared equal=false`, twice).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dv6_a_stalled_origin_is_compared_again_after_the_repair() {
     let World { w, a, b, id, write } = world(Form::Delete).await;
+    later();
+    w.engine
+        .replace(
+            &orders(&w.engine),
+            &DocId::Int64(STILL),
+            doc! { "_id": STILL, "v": "late" },
+            false,
+        )
+        .unwrap();
+    let late = w
+        .engine
+        .entries_for_peer(Hlc::ZERO, 100_000, WalkScope::Background)
+        .unwrap()
+        .entries
+        .into_iter()
+        .filter(|x| x.doc_id == Some(DocId::Int64(STILL)))
+        .map(|x| x.stamp)
+        .max()
+        .expect("premise: the maker logs it");
+    let late_page = w.engine.snapshot_page(None, Some(id)).unwrap();
+    let maker = w.engine.node_id();
     lose_the_maker(w);
     a_takes_bs_window(&a, &b, write.origin()).await;
     // The COUNT half's repair: no stall in it, so its run is sized by rounds.
@@ -679,27 +721,23 @@ async fn dv6_a_stalled_origin_is_compared_again_after_the_repair() {
         "CLAIM: compared equal=true, not deferred: {after:?}"
     );
 
-    const LOST: i64 = 30;
-    b.engine.insert(&orders(&b.engine), doc! { "_id": LOST, "v": "B's" }).unwrap();
-    let wrote = stamp_of(&b.engine, OpKind::Insert, LOST);
-    pull(&a, &b).await;
-    assert!(
-        value(&a.engine, LOST).is_some()
-            && a.engine.witnessed_vector().unwrap().get(wrote.origin()) >= wrote.hlc,
-        "premise: A took B's write by a window and covers it"
-    );
-    a.engine.store_doc_record_for_test(
-        &orders(&a.engine),
-        &DocId::Int64(LOST),
-        &kimmy_core::DocRecord::tombstone(Stamp::new(Hlc::new(1, 0), wrote.node, wrote.epoch)),
-    );
-    // The record alone moves nothing the probe reads: the kept digest row still holds the document's term. Take it out,
-    // so that the row agrees with A's records, as a member that lost the document would hold it.
-    let key = kimmy_core::keyenc::encode(&DocId::Int64(LOST).to_bson()).unwrap();
     a.engine
-        .corrupt_digest_row_for_test(id, kimmy_storage::live_digest::term(&key, &wrote))
-        .unwrap();
-    assert!(value(&a.engine, LOST).is_none(), "premise: A lost it by hand");
+        .apply_snapshot_page(maker, &mut SnapshotProgress::of_collection(id), &late_page)
+        .expect("premise: the kept page lands on A");
+    let o = write.origin();
+    let plain = plain_at(&a.engine, &b.engine, o);
+    assert!(
+        late.origin() == o
+            && late.hlc > plain
+            && value(&a.engine, STILL).as_deref() == Some("late")
+            && value(&b.engine, STILL).as_deref() == Some("still"),
+        "premise: A alone holds the page's record, at the maker's origin, above the plain figure"
+    );
+    assert!(
+        a.engine.version_vector().unwrap().get(o) <= plain,
+        "premise: A's version figure at o is not above the plain figure"
+    );
+    assert_eq!(count_of(&a.engine), count_of(&b.engine), "premise: the counts are still equal");
     let first = probe_counted(&b, &a, id, &mut stalls, &mut clock).await;
     let second = probe_counted(&b, &a, id, &mut stalls, &mut clock).await;
     assert!(
@@ -825,11 +863,15 @@ async fn dv4_a_cut_that_moves_is_not_stalled() {
     let ahead = own_entries_above(&w.engine, start);
     let top = ahead.last().unwrap().stamp.hlc;
     let mut progress = SnapshotProgress::of_collection(id);
+    let mut pages = 0;
     while !progress.is_complete() {
         let page = w.engine.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        a.engine
+        let applied = a
+            .engine
             .apply_snapshot_page(w.engine.node_id(), &mut progress, &page)
             .expect("premise: A takes the page");
+        pages += 1;
+        assert!(pages < 8, "premise: the pull ends: {applied:?}");
     }
     let mut stalls = recording_stalls();
     let mut probes = Probes::default();
@@ -884,11 +926,15 @@ async fn dv7b_a_quiet_origin_that_wakes_is_not_stalled_at_once() {
     later();
     w.engine.insert(&on_w, doc! { "_id": 50, "v": "woke" }).unwrap();
     let mut progress = SnapshotProgress::of_collection(id);
+    let mut pages = 0;
     while !progress.is_complete() {
         let page = w.engine.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        a.engine
+        let applied = a
+            .engine
             .apply_snapshot_page(w.engine.node_id(), &mut progress, &page)
             .expect("premise: A takes the page");
+        pages += 1;
+        assert!(pages < 8, "premise: the pull ends: {applied:?}");
     }
     assert!(
         value(&a.engine, 50).is_some() && value(&b.engine, 50).is_none(),
@@ -1026,6 +1072,11 @@ async fn dv9_a_write_during_a_raised_comparison_defers_the_collection() {
 /// at o (premise, read from the ask: DV-3's CLAIM). Then A takes the kept entry by a window of one (the maker heard
 /// again, hand-driven; premise: A's version figure at o is above the plain figure). CLAIM: the SECOND probe after the
 /// window, the one after the first whose answer says so, is made at the plain cut at o.
+///
+/// **What ends the raise here** (the cure review's NIT 2): the first contact after the window also PULLS A's entry, so B's
+/// witnessed vector and with it the plain figure at o MOVE, and D1-a (1) ends the stall as surely as (3) does. The row
+/// pins that a raise is not latched once declared; that the answerer's version figure alone ends it, with the cut
+/// unmoved, is the in-crate row's (`transport::stall_decision_tests`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dv10_a_raise_ends_when_a_version_figure_rises_above_the_cut() {
     let World { w, a, b, id, write } = world(Form::Update).await;
@@ -1052,7 +1103,7 @@ async fn dv10_a_raise_ends_when_a_version_figure_rises_above_the_cut() {
             break;
         }
         assert!(
-            probes.clock.past_the_stall(STALL) < PAST_THE_STALL,
+            probes.clock.past_the_stall(STALL) < PAST_THE_STALL_BY_HAND,
             "premise: a probe past the stall is raised at o: {probes:?}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1070,5 +1121,296 @@ async fn dv10_a_raise_ends_when_a_version_figure_rises_above_the_cut() {
     assert!(
         !cuts.is_empty() && cuts.iter().all(|cut| cut <= plain),
         "CLAIM: the second probe after the window is made at the plain cut at o: {after:?}"
+    );
+}
+
+/// One hand-driven contact (`sync_once_with`, the probe of `id`, B's own `PeerStalls`): whether any ask it sent was raised
+/// at `o` above the plain figure read just before it, and what the definition digest said of the collection.
+async fn probe_definitions(
+    b: &Member,
+    a: &Member,
+    id: CollectionId,
+    o: kimmy_core::Origin,
+    stalls: &mut kimmy_cluster::PeerStalls,
+    clock: &mut AskClock,
+) -> (bool, Option<kimmy_storage::DefinitionOutcome>) {
+    let plain = plain_at(&a.engine, &b.engine, o);
+    let (mine_at, mine_count) = b.engine.count_probe_reading(id).unwrap();
+    let probe =
+        kimmy_cluster::transport::DivergenceProbe { id, mine_count, mine_at: Some(mine_at) };
+    let outcome =
+        kimmy_cluster::transport::sync_once_with(&b.engine, a.addr, SECRET, Some(probe), stalls)
+            .await
+            .expect("premise: a contact");
+    let (asks, _) = stalls.take_recorded();
+    clock.saw(asks.len());
+    let raised_here = asks.iter().any(|(_, ask)| raised(ask, o, plain));
+    let said = outcome.definitions.and_then(|round| {
+        round.verdicts.into_iter().find(|v| v.collection == id).map(|v| v.outcome)
+    });
+    (raised_here, said)
+}
+
+/// DV-12, a raised ask's definitions are answered (cure-only: its world IS the raise; hardproblems' ruling, point 5).
+/// DV-2's world; before it is lost, the maker makes an index of the collection, and a second page of the collection
+/// carries it to A alone: a definition stamped at the maker's origin above the plain figure, which B lacks. B's
+/// hand-driven probes of A, past the stall by contacts. PREMISE (at the first probe the definition digest answers): the
+/// collection's definitions are deferred `definition_above_cut`. CLAIM: at the first raised probe they are COMPARED, and
+/// unequal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dv12_a_raised_asks_definitions_are_answered() {
+    let World { w, a, b, id, write } = world(Form::Update).await;
+    let o = write.origin();
+    later();
+    w.engine
+        .create_index(
+            "shop",
+            "orders",
+            vec![kimmy_storage::IndexField::ascending("v")],
+            false,
+            Some("by_v".into()),
+        )
+        .unwrap();
+    let mut progress = SnapshotProgress::of_collection(id);
+    let mut pages = 0;
+    while !progress.is_complete() {
+        let page = w.engine.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+        let applied = a
+            .engine
+            .apply_snapshot_page(w.engine.node_id(), &mut progress, &page)
+            .expect("premise: A takes the second page");
+        pages += 1;
+        assert!(pages < 8, "premise: the pull ends: {applied:?}");
+    }
+    lose_the_maker(w);
+    let plain = plain_at(&a.engine, &b.engine, o);
+    assert!(
+        orders(&a.engine)
+            .index("by_v")
+            .is_some_and(|i| i.created.is_some_and(|c| c.origin() == o && c.hlc > plain))
+            && orders(&b.engine).index("by_v").is_none(),
+        "premise: A alone holds the index, made at the maker's origin above the plain figure"
+    );
+
+    let mut stalls = recording_stalls();
+    let mut clock = AskClock::default();
+    let guard = std::time::Instant::now() + HANG_GUARD;
+    let mut first_answer = None;
+    let at_the_raise = loop {
+        assert!(std::time::Instant::now() < guard, "hang guard (decides no CLAIM): {clock:?}");
+        let (raised_here, said) = probe_definitions(&b, &a, id, o, &mut stalls, &mut clock).await;
+        if first_answer.is_none() && said.is_some() {
+            first_answer = said.clone();
+            assert!(
+                matches!(
+                    first_answer,
+                    Some(kimmy_storage::DefinitionOutcome::Deferred(
+                        kimmy_storage::DefinitionDefer::DefinitionAboveCut
+                    ))
+                ),
+                "premise: before the raise the definitions are deferred above the cut: {first_answer:?}"
+            );
+        }
+        if raised_here {
+            break said;
+        }
+        assert!(
+            clock.past_the_stall(STALL) < PAST_THE_STALL_BY_HAND,
+            "premise: a probe past the stall is raised at o (DV-3's CLAIM): {clock:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+
+    assert!(
+        matches!(
+            at_the_raise,
+            Some(kimmy_storage::DefinitionOutcome::Compared { equal: false, .. })
+        ),
+        "CLAIM: at the first raised probe the definitions are compared, and unequal: {at_the_raise:?}"
+    );
+}
+
+/// DV-13, two lives at a raised origin (cure-only: its world IS the raise; hardproblems' ruling on the cure review's
+/// SHOULD 1, point 3, and its re-walk of point 1). The maker makes life 1 of the collection (document 1), which X and Y
+/// both take as entries; the maker then drops it and makes life 2 (documents 2 and 4). X takes PAGE 1 of a whole-database
+/// pull of the maker, which carries document 2 and is not the last, and the maker is lost: a pull that did not finish.
+/// Each page of a whole-database pull records the maker's drops at the maker's own stamp, and the coverage is granted
+/// with the last page only, so X holds the drop at the maker's origin and life 2, and its figures at o stand where they
+/// stood. (A FINISHED whole pull grants X's version figure at o, so (3) fails and no raise forms; a one-collection page
+/// of a standing life records the floor with no origin, which no cut holds above. Both measured.) X writes into another
+/// collection, and Y takes it by a window. PREMISES: page 1 carried document 2 and was not the last; X's version and
+/// witnessed figures at o equal Y's; X holds the drop, stamped at the maker's origin, above the plain figure, and life
+/// 2 with its floor at the drop; Y holds life 1 and no drop; neither version figure at o is above the plain figure; the
+/// counts are equal. Then X's loop against Y, and after it Y's loop against X, the document repair on; then Y takes X's
+/// snapshot of the collection, the repair Y planned, by hand. CLAIMS: X's comparison of the collection is unequal and NOT
+/// deferred; X's finding plans a `Converge` from Y; Y's page reaches X and its rows address the life X has buried
+/// (superseded), and change nothing on X at or below the drop (X still holds no document 1, and holds document 2); X's
+/// first page ends Y's `Converge` as history, with the collection's snapshot planned after it; that snapshot buries life
+/// 1 on Y (no document 1, document 2, the floor at the drop).
+///
+/// **Timing (hardproblems' re-walk, point 1).** In the product X takes page 1 through the transport, so it stays marked
+/// catching up, with repairs gated, until the dead sender's cursor is dropped after `MEMBER_GRACE` (12 hours). This row
+/// takes page 1 BY HAND, so X is never marked: it models the state after that grace. Not read by hardproblems, so not
+/// pinned here: `CatchUp::evaluate`; whether a member marked catching up still sends digest asks; the count half in this
+/// world; what Y does with an insert from X into a life whose older one it holds (X's write goes into another collection).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dv13_two_lives_at_a_raised_origin_are_compared_and_mended_by_burial() {
+    let (m, x, y) = (member().await, member().await, member().await);
+    let life1 = m
+        .engine
+        .create_collection_with_policy("shop", "orders", MergePolicy::Document, None)
+        .unwrap();
+    let id = life1.id;
+    m.engine.insert(&life1, doc! { "_id": 1, "v": "life 1" }).unwrap();
+    pull(&x, &m).await;
+    pull(&y, &m).await;
+    let o = m.engine.origin();
+    later();
+    assert!(m.engine.drop_collection("shop", "orders").unwrap(), "premise: the maker drops life 1");
+    m.engine.finish_purges_now().unwrap();
+    let dropped =
+        m.engine.collection_dropped_at(id).unwrap().expect("premise: the drop's tombstone");
+    later();
+    let life2 = m
+        .engine
+        .create_collection_with_policy("shop", "orders", MergePolicy::Document, None)
+        .unwrap();
+    m.engine.insert(&life2, doc! { "_id": 2, "v": "life 2" }).unwrap();
+    m.engine.insert(&life2, doc! { "_id": 4, "v": "life 2, on page 2" }).unwrap();
+    // A whole-database pull of the maker that does NOT finish (hardproblems' re-walk, point 1): every page records the
+    // maker's drops at its own stamp, and the coverage is granted with the last page only, so X takes page 1 and its
+    // version and witnessed figures at o stay where they stood. The page budget makes the pull more than one page.
+    m.engine.set_snapshot_page_bytes_for_test(Some(PAGE_BYTES_DV13));
+    let mut progress = SnapshotProgress::whole_database();
+    let mut asks = 0;
+    let first = loop {
+        let page = m.engine.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+        let applied = x
+            .engine
+            .apply_snapshot_page(m.engine.node_id(), &mut progress, &page)
+            .expect("premise: X takes page 1");
+        asks += 1;
+        assert!(asks < 8, "premise: page 1 applies: {applied:?}");
+        // Life 2 waits on X's purge of life 1 (ADR-189): the same page is asked for again once the purger has run, as
+        // the daemon's purge task does between asks.
+        if applied.purge_pending.is_some() {
+            x.engine.finish_purges_now().unwrap();
+            continue;
+        }
+        break page;
+    };
+    m.engine.set_snapshot_page_bytes_for_test(None);
+    assert!(
+        first.next.is_some()
+            && first.documents.iter().any(|d| d.collection == id && d.id == DocId::Int64(2))
+            && progress.pages() == 1
+            && !progress.is_complete(),
+        "premise: X took page 1 of the maker's pull, which carried document 2 and was not the last: {:?}",
+        first.next
+    );
+    lose_the_maker(m);
+    later();
+    // X's own write, in ANOTHER collection: orders holds one document on each side.
+    let notes = x.engine.create_collection("shop", "notes").unwrap();
+    x.engine.insert(&notes, doc! { "_id": 3, "v": "X's" }).unwrap();
+    pull(&y, &x).await;
+    let at_o =
+        |e: &Engine| (e.version_vector().unwrap().get(o), e.witnessed_vector().unwrap().get(o));
+    assert_eq!(
+        at_o(&x.engine),
+        at_o(&y.engine),
+        "premise: X's version and witnessed figures at o equal Y's"
+    );
+
+    let plain = plain_at(&x.engine, &y.engine, o);
+    assert!(
+        x.engine
+            .collection_dropped_at(id)
+            .unwrap()
+            .is_some_and(|at| at.origin() == o && at.hlc > plain)
+            && orders(&x.engine).floor_in_force() == Some(dropped.hlc),
+        "premise: X holds the drop at the maker's origin above the plain figure, and life 2 with its floor at the drop"
+    );
+    assert!(
+        value(&y.engine, 1).is_some()
+            && y.engine.collection_dropped_at(id).unwrap().is_none()
+            && value(&x.engine, 1).is_none(),
+        "premise: Y holds life 1 and no drop; X holds no document 1"
+    );
+    assert!(
+        x.engine.version_vector().unwrap().get(o) <= plain
+            && y.engine.version_vector().unwrap().get(o) <= plain,
+        "premise: neither side's version figure at o is above the plain figure"
+    );
+    assert_eq!(count_of(&x.engine), count_of(&y.engine), "premise: the counts are equal");
+
+    let on_x = run_b(&x, &y, true, Run::PastTheStall, |_| false).await;
+    on_x.assert_past_the_stall();
+    let converge_from_y = on_x
+        .planned
+        .iter()
+        .any(|(_, c, kind)| *c == id && matches!(kind, kimmy_cluster::Repair::Converge));
+    assert!(
+        on_x.digest_divergent >= 1,
+        "CLAIM: X's comparison is unequal and NOT deferred (a finding): {on_x:?}"
+    );
+    assert!(
+        converge_from_y,
+        "CLAIM: X's finding plans a Converge of the collection from Y: {:?}",
+        on_x.planned
+    );
+    assert!(
+        on_x.superseded >= 1,
+        "CLAIM: Y's page reached X, and its rows addressed the life X has buried (superseded): {on_x:?}"
+    );
+    assert!(
+        value(&x.engine, 1).is_none() && value(&x.engine, 2).is_some(),
+        "CLAIM: Y's page changes nothing on X at or below the drop"
+    );
+
+    let on_y = run_b(&y, &x, true, Run::PastTheStall, |seen| {
+        seen.planned
+            .iter()
+            .any(|(_, c, kind)| *c == id && matches!(kind, kimmy_cluster::Repair::Snapshot))
+    })
+    .await;
+    on_y.assert_past_the_stall();
+    let kinds: Vec<_> =
+        on_y.planned.iter().filter(|(_, c, _)| *c == id).map(|(_, _, kind)| *kind).collect();
+    let converge = kinds.iter().position(|k| matches!(k, kimmy_cluster::Repair::Converge));
+    let snapshot = kinds.iter().position(|k| matches!(k, kimmy_cluster::Repair::Snapshot));
+    assert!(
+        converge.is_some_and(|c| snapshot.is_some_and(|s| s > c)),
+        "CLAIM: X's first page ends Y's Converge as history, with the collection's snapshot planned after it: {kinds:?}"
+    );
+
+    // The mend: Y takes X's snapshot of the collection, the repair just planned, page by page. The row's members run no
+    // purger, so Y's purge runs where the page waits on it, as the daemon's purge task does between asks.
+    assert!(
+        value(&y.engine, 1).is_some() && y.engine.collection_dropped_at(id).unwrap().is_none(),
+        "premise: before the mend Y still holds life 1 and no drop (its loop planned the snapshot and took none of it)"
+    );
+    let mut progress = SnapshotProgress::of_collection(id);
+    let mut pages = 0;
+    while !progress.is_complete() {
+        let page = x.engine.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+        let applied = y
+            .engine
+            .apply_snapshot_page(x.engine.node_id(), &mut progress, &page)
+            .expect("premise: Y takes X's page of the collection");
+        if applied.purge_pending.is_some() {
+            y.engine.finish_purges_now().unwrap();
+        }
+        pages += 1;
+        assert!(pages < 8, "premise: the pull ends: {applied:?}");
+    }
+    assert!(
+        value(&y.engine, 1).is_none()
+            && value(&y.engine, 2).as_deref() == Some("life 2")
+            && orders(&y.engine).floor_in_force() == Some(dropped.hlc),
+        "CLAIM: Y's snapshot of the collection buries life 1: no document 1, document 2, the floor at the drop: {:?} {:?} {:?}",
+        value(&y.engine, 1),
+        value(&y.engine, 2),
+        orders(&y.engine).floor_in_force()
     );
 }
