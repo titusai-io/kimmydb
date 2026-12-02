@@ -44,9 +44,14 @@ fn pull_all(to: &Engine, from: &Engine) {
 
 fn scoped(to: &Engine, from: &Engine, id: CollectionId) {
     let mut progress = SnapshotProgress::of_collection(id);
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        to.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+        counted(
+            &mut pages_applied,
+            8,
+            to.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+        );
     }
 }
 
@@ -370,4 +375,16 @@ fn a_restore_judges_each_entry_against_its_own_origins_position() {
     assert!(holds(&d, "orders", 1), "the restored D lacks C's write below the held row");
     assert!(holds(&d, "orders", 900) && holds(&d, "items", 101));
     assert_eq!(d.held_marks().unwrap(), 0);
+}
+
+/// `kimmy_storage::test_pull::counted`, which this binary cannot reach (the crate's own `test-hooks` is off for its
+/// integration tests): one apply of a pull this test drives by hand, counted against `bound`, a PREMISE.
+#[track_caller]
+fn counted<T: std::fmt::Debug>(pages: &mut usize, bound: usize, applied: T) -> T {
+    *pages += 1;
+    assert!(
+        *pages <= bound,
+        "premise: a pull this test drives by hand ends within {bound} pages; page {pages} applied: {applied:?}"
+    );
+    applied
 }

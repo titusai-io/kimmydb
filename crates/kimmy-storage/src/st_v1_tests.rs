@@ -141,9 +141,14 @@ async fn token_past_the_tail(stream: &mut ChangeStream, e: &Engine, field: &str)
 
 fn whole_snapshot(into: &Engine, from: &Engine) {
     let mut progress = SnapshotProgress::whole_database();
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+        crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+        );
     }
 }
 

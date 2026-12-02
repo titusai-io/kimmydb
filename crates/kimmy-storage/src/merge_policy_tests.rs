@@ -129,9 +129,14 @@ fn a_snapshot_page_carries_the_policy_of_the_winning_creation() {
     let pull = |from: &Engine, into: &Engine| {
         let mut progress =
             SnapshotProgress::of_collection(kimmy_core::CollectionId::derive("app", "c"));
+        let mut pages_applied = 0;
         while !progress.is_complete() {
             let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-            into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+            crate::test_pull::counted(
+                &mut pages_applied,
+                8,
+                into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+            );
         }
     };
     for (first, second) in

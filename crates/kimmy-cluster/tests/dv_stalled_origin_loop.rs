@@ -1247,6 +1247,9 @@ async fn dv12_a_raised_asks_definitions_are_answered() {
 /// (superseded), and change nothing on X at or below the drop (X still holds no document 1, and holds document 2); X's
 /// first page ends Y's `Converge` as history, with the collection's snapshot planned after it; that snapshot buries life
 /// 1 on Y (no document 1, document 2, the floor at the drop).
+/// The mend is a pull BY HAND, so it pins that the collection's snapshot buries life 1, not that Y's loop runs the
+/// snapshot it planned; and its premise that Y still holds life 1 races if Y's loop began that snapshot before it was
+/// stopped.
 ///
 /// **Timing (hardproblems' re-walk, point 1).** In the product X takes page 1 through the transport, so it stays marked
 /// catching up, with repairs gated, until the dead sender's cursor is dropped after `MEMBER_GRACE` (12 hours). This row

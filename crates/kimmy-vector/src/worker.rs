@@ -3742,10 +3742,15 @@ pub(crate) mod tests {
         let restore = |id| {
             let mut progress = kimmy_storage::SnapshotProgress::of_collection(id);
             let mut missing = Vec::new();
+            let mut pages_applied = 0;
             while !progress.is_complete() {
                 let page =
                     origin.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-                let applied = engine.apply_snapshot_page(origin.node_id(), &mut progress, &page);
+                let applied = kimmy_storage::test_pull::counted(
+                    &mut pages_applied,
+                    8,
+                    engine.apply_snapshot_page(origin.node_id(), &mut progress, &page),
+                );
                 missing.extend(applied.unwrap().shadows_missing);
             }
             missing

@@ -1620,9 +1620,14 @@ fn a_database_drop_covers_a_never_held_vector_configured_collection_and_its_chun
     let late_vectors = kimmy_core::vector_meta::shadow_name("late");
     assert!(!holds(&b, "shop", &late_vectors), "premise: b holds no vector collection");
     let mut progress = SnapshotProgress::of_collection(shadow_id);
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = b.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        c.apply_snapshot_page(b.node_id(), &mut progress, &page).unwrap();
+        crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            c.apply_snapshot_page(b.node_id(), &mut progress, &page).unwrap(),
+        );
     }
     let outcome = c.apply_batch(&more).unwrap();
     assert_eq!(outcome.unknown_collection, 0, "{:?}", outcome.unknown);

@@ -1069,14 +1069,18 @@ fn pages_bringing(
     let mut progress =
         scope.map_or_else(SnapshotProgress::whole_database, SnapshotProgress::of_collection);
     let (mut applied_pages, mut waits) = (0, 0);
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = from
             .snapshot_page(progress.after().cloned(), progress.scope())
             .map_err(|e| err("snapshot_page", e))?;
         brought.page(&page);
-        let applied = to
-            .apply_snapshot_page(from.node_id(), &mut progress, &page)
-            .map_err(|e| err("apply_snapshot_page", e))?;
+        let applied = crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            to.apply_snapshot_page(from.node_id(), &mut progress, &page),
+        )
+        .map_err(|e| err("apply_snapshot_page", e))?;
         if let Some(stop) = &applied.clock_refused {
             return Err(format!("a page refused by the clock bound: {stop:?}"));
         }

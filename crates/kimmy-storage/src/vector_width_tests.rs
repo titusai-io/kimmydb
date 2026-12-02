@@ -41,9 +41,14 @@ fn pull(into: &Engine, from: &Engine) -> crate::SyncOutcome {
 
 fn transfer(into: &Engine, from: &Engine) {
     let mut progress = SnapshotProgress::whole_database();
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        let outcome = into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+        let outcome = crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+        );
         assert!(
             outcome.clock_refused.is_none(),
             "a page refused until due by the clock bound never completes: {outcome:?}"

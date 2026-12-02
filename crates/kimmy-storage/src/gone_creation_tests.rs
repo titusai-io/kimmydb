@@ -900,13 +900,18 @@ fn pull(
 ) -> Pull {
     let mut seen = Pull::default();
     let mut asked = 0;
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         asked += 1;
         assert!(asked <= 40, "CLAIM: the pull ends; so far {seen:?}");
         let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
         let before = position(progress);
         let ran_before = interrupted.load(Ordering::SeqCst);
-        let answer = b.apply_snapshot_page(a.node_id(), progress, &page);
+        let answer = crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            b.apply_snapshot_page(a.node_id(), progress, &page),
+        );
         let moved = position(progress) != before;
         let (waits, failed) = match &answer {
             Ok(done) => (done.purge_pending.is_some(), false),

@@ -107,9 +107,14 @@ fn old_rows(e: &Engine) -> Vec<i64> {
 fn pages(into: &Engine, from: &Engine, id: CollectionId) {
     let mut progress = SnapshotProgress::of_collection(id);
     let mut waited = 0;
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        let outcome = into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+        let outcome = kimmy_storage::test_pull::counted(
+            &mut pages_applied,
+            8,
+            into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+        );
         assert!(outcome.clock_refused.is_none(), "premise: no clock refusal: {outcome:?}");
         if outcome.purge_pending.is_some() {
             waited += 1;
@@ -639,6 +644,7 @@ fn the_drop_takes_the_old_rows_from_a_shadow_the_newer_life_reuses_and_leaves_it
 fn takes_a_whole_page_with_the_shadows_drop_first(into: &Engine, from: &Engine) {
     let mut progress = SnapshotProgress::whole_database();
     let mut waited = 0;
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let mut page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
         page.dropped_collections.sort_by_key(|(id, _)| *id != shadow_id());
@@ -647,7 +653,11 @@ fn takes_a_whole_page_with_the_shadows_drop_first(into: &Engine, from: &Engine) 
             Some(shadow_id()),
             "premise: the vector collection's drop comes first"
         );
-        let outcome = into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+        let outcome = kimmy_storage::test_pull::counted(
+            &mut pages_applied,
+            8,
+            into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+        );
         if outcome.purge_pending.is_some() {
             waited += 1;
             assert!(waited < 3, "premise: the purge finishes");

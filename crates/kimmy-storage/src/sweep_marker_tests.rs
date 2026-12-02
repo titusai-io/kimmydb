@@ -34,9 +34,15 @@ fn engine() -> (Engine, tempfile::TempDir) {
 
 fn transfer_under(into: &Engine, from: &Engine, mut progress: SnapshotProgress) {
     let mut waited = false;
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        let outcome = into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+        // 16 = 4 x 4, the most measured: unitPGL/pgl-measure.txt:5988
+        let outcome = crate::test_pull::counted(
+            &mut pages_applied,
+            16,
+            into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+        );
         assert!(
             outcome.clock_refused.is_none(),
             "premise: no page waits on the clock: {outcome:?}"
@@ -1344,9 +1350,14 @@ fn a_converge_page_writes_no_young_row_into_a_life_whose_sweep_is_owed() {
         SnapshotProgress::of_collection_converging(orders_id(), kimmy_core::VersionVector::new());
     assert_eq!(progress.policy(), SnapshotPolicy::Converge, "premise: a converge pull");
     let (mut created_rows, mut left, mut superseded) = (0, 0, 0);
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        let done = b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+        let done = crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap(),
+        );
         created_rows += done.created;
         left += done.left;
         superseded += done.superseded;
@@ -2341,11 +2352,16 @@ fn the_same_vector_offered_again_by_a_page_is_refused() {
     let shadow_id = CollectionId::derive("shop", &shadow_name("orders"));
     let mut progress = SnapshotProgress::of_collection(shadow_id);
     let (mut carried, mut superseded) = (0, 0);
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = world.w.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
         carried += page.documents.len();
-        superseded +=
-            m.apply_snapshot_page(world.w.node_id(), &mut progress, &page).unwrap().superseded;
+        superseded += crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            m.apply_snapshot_page(world.w.node_id(), &mut progress, &page).unwrap(),
+        )
+        .superseded;
     }
     assert!(carried >= 1, "premise: the page carries W's vector");
     assert_eq!(
@@ -2741,6 +2757,7 @@ fn claim_the_dropped_lifes_vector_is_history(
 fn takes_a_page_that_names_the_collection_alone(x: &Engine, from: &Engine) {
     let vectors = CollectionId::derive("shop", &shadow_name("orders"));
     let mut progress = SnapshotProgress::whole_database();
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let mut page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
         page.dropped_collections.retain(|(id, _)| *id != vectors);
@@ -2748,7 +2765,11 @@ fn takes_a_page_that_names_the_collection_alone(x: &Engine, from: &Engine) {
             page.dropped_collections.iter().any(|(id, _)| *id == orders_id()),
             "premise: the page carries the collection's drop"
         );
-        x.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+        crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            x.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+        );
     }
 }
 
@@ -2823,9 +2844,14 @@ fn a_drop_on_a_page_of_an_unheld_collection_is_recorded_under_the_vector_collect
     let dropped = drops_orders(&a);
     let (x, _dx) = engine();
     let mut progress = SnapshotProgress::of_collection(orders_id());
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        x.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+        crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            x.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap(),
+        );
     }
     assert!(x.get_collection("shop", "orders").is_err(), "premise: nothing is held");
     assert_eq!(
@@ -2857,12 +2883,17 @@ fn takes_the_vector_collection_by_a_page(m: &Engine, s: &Engine) -> Option<Hlc> 
     let vectors = CollectionId::derive("shop", &shadow_name("orders"));
     let mut progress = SnapshotProgress::of_collection(vectors);
     let mut said = None;
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = s.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
         for state in &page.collections {
             said = state.incarnation_floor;
         }
-        m.apply_snapshot_page(s.node_id(), &mut progress, &page).unwrap();
+        crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            m.apply_snapshot_page(s.node_id(), &mut progress, &page).unwrap(),
+        );
     }
     said
 }
@@ -3127,6 +3158,7 @@ fn takes_the_collection_by_a_page_with_the_floor(m: &Engine, world: &LaterDroppe
     make_orders(&s).unwrap();
     let mut progress = SnapshotProgress::of_collection(orders_id());
     let mut floor = None;
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let mut page = s.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
         for state in &page.collections {
@@ -3134,7 +3166,11 @@ fn takes_the_collection_by_a_page_with_the_floor(m: &Engine, world: &LaterDroppe
         }
         // The drop reaches M by the collection's floor alone.
         page.dropped = None;
-        m.apply_snapshot_page(s.node_id(), &mut progress, &page).unwrap();
+        crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            m.apply_snapshot_page(s.node_id(), &mut progress, &page).unwrap(),
+        );
     }
     assert!(floor.is_some_and(|floor| floor >= world.dropped.hlc), "premise: {floor:?}");
     assert!(m.get_collection("shop", "orders").is_ok(), "premise: the collection stands");
@@ -3661,10 +3697,15 @@ fn claim_refused_by(world: &UnderAMarker, counted: u64, door: &str) {
 /// W's pages of the vector collection under `progress`, applied to B; how many rows they carried.
 fn offered_by_pages(world: &UnderAMarker, mut progress: SnapshotProgress) -> usize {
     let mut carried = 0;
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = world.w.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
         carried += page.documents.len();
-        world.b.apply_snapshot_page(world.w.node_id(), &mut progress, &page).unwrap();
+        crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            world.b.apply_snapshot_page(world.w.node_id(), &mut progress, &page).unwrap(),
+        );
     }
     carried
 }

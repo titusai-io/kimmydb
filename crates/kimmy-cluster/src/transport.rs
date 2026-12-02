@@ -16448,9 +16448,11 @@ mod partial_windows_never_skip {
 
         // (c): the same sender, pulled whole by a requester placed the same.
         let mut whole = PeerStalls::new();
+        let mut whole_rounds = 0;
         loop {
             let (outcome, _) = pull(&unbudgeted, &sender, &mut whole, UNBUDGETED, || {}).await;
-            if outcome.map_err(|e| format!("an unbudgeted pull failed: {e}"))?.exhausted {
+            let outcome = outcome.map_err(|e| format!("an unbudgeted pull failed: {e}"))?;
+            if kimmy_storage::test_pull::rounds(&mut whole_rounds, 8, outcome).exhausted {
                 break;
             }
         }

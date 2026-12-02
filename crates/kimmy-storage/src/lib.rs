@@ -72,6 +72,9 @@ pub mod snapshot;
 mod store_lock;
 pub mod sync;
 pub mod tables;
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub mod test_pull;
 mod tombstone_horizon;
 pub mod validator;
 mod vector_source;

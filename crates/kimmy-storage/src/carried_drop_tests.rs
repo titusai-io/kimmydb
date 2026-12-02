@@ -2825,10 +2825,16 @@ fn the_senders_page_reader_hook_runs_before_each_page_with_the_cursor_asked_for(
     let (j, _dj) = engine();
     let mut progress = SnapshotProgress::whole_database();
     let mut asked = Vec::new();
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         asked.push(progress.after().map(ToString::to_string));
         let page = sender.snapshot_page(progress.after().cloned(), None).unwrap();
-        j.apply_snapshot_page(sender.node_id(), &mut progress, &page).unwrap();
+        // 28 = 4 x 7, the most measured: unitPGL/pgl-measure.txt:17
+        crate::test_pull::counted(
+            &mut pages_applied,
+            28,
+            j.apply_snapshot_page(sender.node_id(), &mut progress, &page).unwrap(),
+        );
         assert!(asked.len() < 20, "premise: the snapshot ends");
     }
     assert!(asked.len() >= 3, "premise: the snapshot has several pages");
@@ -2851,9 +2857,11 @@ fn a_stage_buried_by_an_event_above_the_grant_is_listed_and_the_carry_holds_the_
         "premise: the grant of page one covers the stage's creation"
     );
     let (mut cursor, mut last) = (first.next.clone(), None);
+    let mut pages_walked = 0;
     while let Some(after) = cursor {
         let page = w.sender.snapshot_page(Some(after), None).unwrap();
-        cursor = page.next.clone();
+        // 36 = 4 x 9, the most measured: unitPGL/pgl-measure-recut-storage.txt:10
+        cursor = crate::test_pull::walked(&mut pages_walked, 36, page.next.clone());
         last = Some(page);
     }
     let last = last.expect("premise: there is a page after the first");
@@ -2955,15 +2963,21 @@ fn the_progress_a_restart_leaves_is_the_progress_a_superseding_pull_starts_from(
     let (j, _dj) = engine();
     let peer = w.sender.node_id();
     let mut progress = SnapshotProgress::whole_database();
+    // Counted by the applies, not by `progress.pages()`: a page that does not move the progress does not move that either.
+    let mut pages_applied = 0;
     loop {
         let page = w.sender.snapshot_page(progress.after().cloned(), None).unwrap();
         let before = progress.clone();
-        let done = j.apply_snapshot_page(peer, &mut progress, &page).unwrap();
+        // 40 = 4 x 10, the most measured: unitPGL/pgl-measure-recut-storage.txt:28
+        let done = crate::test_pull::counted(
+            &mut pages_applied,
+            40,
+            j.apply_snapshot_page(peer, &mut progress, &page).unwrap(),
+        );
         if done.restarts > 0 {
             assert_ne!(before, SnapshotProgress::whole_database(), "premise: it was under way");
             break;
         }
-        assert!(progress.pages() < 50, "premise: the join restarts");
     }
     // the same fields as a fresh progress, which is what the puller replaces a superseded one with
     assert_eq!(

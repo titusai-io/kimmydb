@@ -82,9 +82,14 @@ fn a_snapshots_decimal_bound_definition_is_applied() {
     let (a, b, _d) = pair();
     bounded(&a, doc! { "balance": { "$gt": dec("0") } }).unwrap();
     let mut progress = SnapshotProgress::whole_database();
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+        crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap(),
+        );
     }
     assert!(names(&b).contains(&"positive".to_string()), "a snapshot's definition is built");
 }
@@ -114,9 +119,15 @@ fn a_converge_row_of_a_decimal_id_is_applied_over_a_held_row() {
     let mut progress =
         SnapshotProgress::of_collection_converging(orders(), kimmy_core::VersionVector::new());
     let mut applied = 0;
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        applied += b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap().applied;
+        applied += crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap(),
+        )
+        .applied;
     }
     assert_eq!(applied, 1, "the newer row was applied");
     assert_eq!(b.get(&coll(&b), &id).unwrap().unwrap().get_i32("v").unwrap(), 2);

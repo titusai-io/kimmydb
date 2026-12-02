@@ -35,18 +35,28 @@ fn round(into: &Engine, from: &Engine) -> SyncOutcome {
 /// The ADR-148 scoped page an `unknown` stop asks for.
 fn scoped(into: &Engine, from: &Engine, id: CollectionId) {
     let mut progress = SnapshotProgress::of_collection(id);
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+        crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+        );
     }
 }
 
 /// A whole-database snapshot, every page.
 fn whole(into: &Engine, from: &Engine) {
     let mut progress = SnapshotProgress::whole_database();
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        let outcome = into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+        let outcome = crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+        );
         assert!(
             outcome.clock_refused.is_none(),
             "a page refused until due by the clock bound never completes: {outcome:?}"

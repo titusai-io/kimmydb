@@ -1415,9 +1415,14 @@ mod tests {
     /// A whole-database snapshot of `from` into `into`, to its completion and grant.
     fn whole(into: &Engine, from: &Engine) {
         let mut progress = crate::SnapshotProgress::whole_database();
+        let mut pages_applied = 0;
         while !progress.is_complete() {
             let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-            let applied = into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+            let applied = crate::test_pull::counted(
+                &mut pages_applied,
+                8,
+                into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+            );
             assert!(
                 applied.clock_refused.is_none(),
                 "a page refused until due by the clock bound never completes: {applied:?}"

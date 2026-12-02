@@ -60,9 +60,14 @@ fn converge(into: &Engine, from: &Engine) -> SnapshotApplied {
         SnapshotProgress::of_collection_converging(orders(), kimmy_core::VersionVector::new());
     assert_eq!(progress.policy(), SnapshotPolicy::Converge);
     let mut total = SnapshotApplied::default();
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        let done = into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+        let done = crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+        );
         total.applied += done.applied;
         total.left += done.left;
         total.left_tombstone += done.left_tombstone;
@@ -83,10 +88,15 @@ fn converge_without_a_horizon(into: &Engine, from: &Engine) -> SnapshotApplied {
     let mut progress =
         SnapshotProgress::of_collection_converging(orders(), kimmy_core::VersionVector::new());
     let mut total = SnapshotApplied::default();
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let mut page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
         page.tombstone_horizon = None;
-        let done = into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+        let done = crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+        );
         total.applied += done.applied;
         total.left += done.left;
         total.left_tombstone += done.left_tombstone;
@@ -517,9 +527,14 @@ fn a_created_row_maintains_the_indexes_like_any_replicated_row() {
 fn converge_at(into: &Engine, from: &Engine, cut: kimmy_core::VersionVector) -> SnapshotApplied {
     let mut progress = SnapshotProgress::of_collection_converging(orders(), cut);
     let mut total = SnapshotApplied::default();
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        let done = into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+        let done = crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+        );
         total.applied += done.applied;
         total.created += done.created;
         total.applied_at_cut += done.applied_at_cut;

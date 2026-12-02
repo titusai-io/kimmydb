@@ -738,10 +738,15 @@ fn converge_once(
     let mut progress =
         SnapshotProgress::of_collection_converging(id, kimmy_core::VersionVector::new());
     let mut pages = 0;
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = page_from(from, from_old, progress.after().cloned(), progress.scope())?;
         out.sender_horizon = page.tombstone_horizon;
-        let applied = to.apply_snapshot_page(from.node_id(), &mut progress, &page)?;
+        let applied = crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            to.apply_snapshot_page(from.node_id(), &mut progress, &page)?,
+        );
         out.counted_created += applied.created;
         out.left += applied.left;
         pages += 1;
@@ -1583,6 +1588,7 @@ impl Cluster {
         let (src, dst) = (self.e(from), self.e(to));
         let mut waits = 0;
         let mut pages = 0;
+        let mut pages_applied = 0;
         while !progress.is_complete() {
             let mut page = src
                 .snapshot_page(progress.after().cloned(), progress.scope())
@@ -1590,9 +1596,12 @@ impl Cluster {
             if strip {
                 page.tombstone_horizon = None;
             }
-            let applied = dst
-                .apply_snapshot_page(src.node_id(), &mut progress, &page)
-                .map_err(|e| err("apply_snapshot_page", e))?;
+            let applied = crate::test_pull::counted(
+                &mut pages_applied,
+                8,
+                dst.apply_snapshot_page(src.node_id(), &mut progress, &page),
+            )
+            .map_err(|e| err("apply_snapshot_page", e))?;
             if applied.purge_pending.is_some() {
                 waits += 1;
                 if waits > 4 {

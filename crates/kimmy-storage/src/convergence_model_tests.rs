@@ -1024,15 +1024,19 @@ impl Cluster {
         let mut progress =
             scope.map_or_else(SnapshotProgress::whole_database, SnapshotProgress::of_collection);
         let mut waits = 0;
+        let mut pages_applied = 0;
         while !progress.is_complete() {
             let src = self.e(from);
             let dst = self.e(to);
             let page = src
                 .snapshot_page(progress.after().cloned(), progress.scope())
                 .map_err(|e| err("snapshot_page", e))?;
-            let applied = dst
-                .apply_snapshot_page(src.node_id(), &mut progress, &page)
-                .map_err(|e| err("apply_snapshot_page", e))?;
+            let applied = crate::test_pull::counted(
+                &mut pages_applied,
+                8,
+                dst.apply_snapshot_page(src.node_id(), &mut progress, &page),
+            )
+            .map_err(|e| err("apply_snapshot_page", e))?;
             if let Some(stop) = &applied.clock_refused {
                 // A stop is not progress: the same page is asked for again and refused again until it is due,
                 // so a schedule whose stamps are past the clock bound would loop here for ever.
@@ -3283,10 +3287,14 @@ fn a_restored_document_below_a_kept_entry_of_the_judged_origin_is_healed_by_the_
         let mut progress =
             SnapshotProgress::of_collection_converging(orders, kimmy_core::VersionVector::new());
         let mut applied = 0;
+        let mut pages_applied = 0;
         while !progress.is_complete() {
             let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-            let page_applied =
-                to.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+            let page_applied = crate::test_pull::counted(
+                &mut pages_applied,
+                8,
+                to.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+            );
             assert!(
                 page_applied.clock_refused.is_none(),
                 "a page refused until due by the clock bound never completes: {page_applied:?}"

@@ -71,18 +71,19 @@ impl Probe {
         let s = Engine::open(&s_dir.path().join("kimmy.redb")).unwrap();
         if fed == Fed::PagesThenAWindow {
             let mut progress = kimmy_storage::SnapshotProgress::whole_database();
-            let mut pages = 0;
+            let mut pages_applied = 0;
             while !progress.is_complete() {
                 let page =
                     holder.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-                let applied =
-                    s.apply_snapshot_page(holder.node_id(), &mut progress, &page).unwrap();
+                let applied = kimmy_storage::test_pull::counted(
+                    &mut pages_applied,
+                    8,
+                    s.apply_snapshot_page(holder.node_id(), &mut progress, &page).unwrap(),
+                );
                 assert_eq!(
                     applied.purge_pending, None,
                     "premise: S's join waits on nothing: {applied:?}"
                 );
-                pages += 1;
-                assert!(pages < 20, "premise: S's join ends");
             }
         }
 
@@ -1509,13 +1510,16 @@ async fn a_parked_event_of_another_member_is_released_by_any_peers_span() {
 /// `member` takes the whole state of `from` by pages, as a join does.
 fn takes_the_whole_state(member: &Engine, from: &Engine) {
     let mut progress = kimmy_storage::SnapshotProgress::whole_database();
-    let mut pages = 0;
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        let applied = member.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+        // 12 = 4 x 3, the most measured: unitPGL/pgl-measure.txt:6747
+        let applied = kimmy_storage::test_pull::counted(
+            &mut pages_applied,
+            12,
+            member.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+        );
         assert_eq!(applied.purge_pending, None, "premise: the join waits on nothing: {applied:?}");
-        pages += 1;
-        assert!(pages < 20, "premise: the join ends");
     }
 }
 

@@ -75,12 +75,16 @@ fn converge_with(
 ) -> SnapshotApplied {
     let mut progress = SnapshotProgress::of_collection_converging(orders(), cut);
     let mut total = SnapshotApplied::default();
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let mut page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
         tweak(&mut page);
-        let done = into
-            .apply_snapshot_page(from.node_id(), &mut progress, &page)
-            .expect("a page is applied, or its rows are left");
+        let done = crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            into.apply_snapshot_page(from.node_id(), &mut progress, &page)
+                .expect("a page is applied, or its rows are left"),
+        );
         total.applied += done.applied;
         total.left += done.left;
         total.created += done.created;

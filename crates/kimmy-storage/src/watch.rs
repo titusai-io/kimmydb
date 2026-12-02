@@ -3937,9 +3937,14 @@ mod tests {
         .unwrap();
         a.insert(&coll, doc! { "_id": "z" }).unwrap();
         let mut progress = crate::SnapshotProgress::whole_database();
+        let mut pages_applied = 0;
         while !progress.is_complete() {
             let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-            b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+            crate::test_pull::counted(
+                &mut pages_applied,
+                8,
+                b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap(),
+            );
         }
         (a, b, token, coll, da, dir)
     }
@@ -4264,9 +4269,14 @@ mod tests {
         .unwrap();
         let p = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
         let mut progress = crate::SnapshotProgress::whole_database();
+        let mut pages_applied = 0;
         while !progress.is_complete() {
             let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-            p.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+            crate::test_pull::counted(
+                &mut pages_applied,
+                8,
+                p.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap(),
+            );
         }
         assert!(!p.state_held().unwrap().is_empty(), "premise: p holds a hole");
         (p, ResumeToken::from_stamp(at_y), issued, at_y, da, dir)
@@ -4356,9 +4366,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
         let mut progress = crate::SnapshotProgress::whole_database();
+        let mut pages_applied = 0;
         while !progress.is_complete() {
             let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-            p.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+            crate::test_pull::counted(
+                &mut pages_applied,
+                8,
+                p.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap(),
+            );
         }
         assert!(p.arrival_of(&at_w).unwrap().is_some(), "premise: p holds the entry at w");
         assert!(!p.state_held().unwrap().is_empty(), "premise: and a hole above it");
@@ -4479,9 +4494,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
         let mut progress = crate::SnapshotProgress::whole_database();
+        let mut pages_applied = 0;
         while !progress.is_complete() {
             let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-            p.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+            crate::test_pull::counted(
+                &mut pages_applied,
+                8,
+                p.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap(),
+            );
         }
         assert_eq!(p.state_held().unwrap().get(a.origin()), top.hlc, "premise: top of the hole");
         assert!(p.arrival_of(&top).unwrap().is_none(), "premise: not held");

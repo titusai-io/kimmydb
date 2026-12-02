@@ -73,8 +73,17 @@ fn take(to: &Engine, from: &Engine, progress: &mut SnapshotProgress) -> Snapshot
 
 fn finish(to: &Engine, from: &Engine, progress: &mut SnapshotProgress) -> Vec<SnapshotPage> {
     let mut pages = Vec::new();
+    let mut pages_applied = 0;
     while !progress.is_complete() {
-        pages.push(take(to, from, progress));
+        // `take`'s two lines, with the apply counted (`crate::test_pull`).
+        let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+        // 172 = 4 x 43, the most measured: unitPGL/pgl-measure.txt:5826
+        crate::test_pull::counted(
+            &mut pages_applied,
+            172,
+            to.apply_snapshot_page(from.node_id(), progress, &page).unwrap(),
+        );
+        pages.push(page);
     }
     pages
 }
@@ -150,10 +159,11 @@ fn a_whole_database_walk_ignores_an_until_key() {
     cursor.until_key = Some(vec![0]);
     let mut documents = first.documents.len();
     let mut after = Some(cursor);
+    let mut pages_walked = 0;
     while let Some(cursor) = after {
         let page = from.snapshot_page(Some(cursor), None).unwrap();
         documents += page.documents.len();
-        after = page.next;
+        after = crate::test_pull::walked(&mut pages_walked, 8, page.next);
     }
     assert_eq!(documents as i64, 3 * page, "every row, whatever the cursor says");
 }

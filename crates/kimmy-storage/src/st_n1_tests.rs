@@ -329,9 +329,14 @@ async fn a_resume_waits_for_cells_the_shown_member_took_by_a_page() {
     let (m0, m1, m3) = (&m[0], &m[1], &m[2]);
     let u = set(m0, &x(), "f", "u");
     let mut progress = SnapshotProgress::of_collection(orders_id());
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = m0.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        m1.apply_snapshot_page(m0.node_id(), &mut progress, &page).unwrap();
+        crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            m1.apply_snapshot_page(m0.node_id(), &mut progress, &page).unwrap(),
+        );
     }
     assert_eq!(
         held(m1, &x()).and_then(|d| d.get_str("f").ok().map(str::to_string)),
@@ -384,9 +389,14 @@ async fn the_issuer_serves_its_own_token_at_once_after_taking_cells_by_a_page() 
     let (m0, m1) = (&m[0], &m[1]);
     let u = set(m0, &x(), "f", "u");
     let mut progress = SnapshotProgress::of_collection(orders_id());
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = m0.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        m1.apply_snapshot_page(m0.node_id(), &mut progress, &page).unwrap();
+        crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            m1.apply_snapshot_page(m0.node_id(), &mut progress, &page).unwrap(),
+        );
     }
     assert!(
         m1.witnessed_vector().unwrap().get(m0.origin()) < u.stamp.hlc,
@@ -631,9 +641,14 @@ async fn a_page_completed_ahead_of_the_one_read_refuses_the_resume() {
     let (receiver, sender) = (Arc::clone(&m2), Arc::clone(&m1));
     m2.during_next_watch_resolve(move || {
         let mut progress = SnapshotProgress::whole_database();
+        let mut pages_applied = 0;
         while !progress.is_complete() {
             let page = sender.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-            receiver.apply_snapshot_page(sender.node_id(), &mut progress, &page).unwrap();
+            crate::test_pull::counted(
+                &mut pages_applied,
+                8,
+                receiver.apply_snapshot_page(sender.node_id(), &mut progress, &page).unwrap(),
+            );
         }
     });
 

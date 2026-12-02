@@ -22,9 +22,14 @@ fn engine() -> (Engine, tempfile::TempDir) {
 
 fn transfer_under(into: &Engine, from: &Engine, mut progress: SnapshotProgress) {
     let mut waited = false;
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        let outcome = into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+        let outcome = crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+        );
         assert!(
             outcome.clock_refused.is_none(),
             "a page refused until due by the clock bound never completes: {outcome:?}"
@@ -1182,9 +1187,14 @@ fn a_relay_part_way_through_a_whole_database_pull_cannot_vouch_either() {
     o.finish_purges_now().unwrap();
     assert!(has(&o, 1), "a relay mid-pull vouched");
     // R completes: the grant names the floor, and R's next page buries.
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = s.snapshot_page(progress.after().cloned(), None).unwrap();
-        r.apply_snapshot_page(s.node_id(), &mut progress, &page).unwrap();
+        crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            r.apply_snapshot_page(s.node_id(), &mut progress, &page).unwrap(),
+        );
     }
     transfer(&o, &r);
     o.finish_purges_now().unwrap();

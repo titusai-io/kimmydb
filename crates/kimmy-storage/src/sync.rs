@@ -9826,9 +9826,14 @@ mod tests {
         a.insert(&other, doc! { "_id": "behind-it" }).unwrap();
         let scoped = |b: &Engine, a: &Engine, id| {
             let mut progress = crate::SnapshotProgress::of_collection(id);
+            let mut pages_applied = 0;
             while !progress.is_complete() {
                 let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-                b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+                crate::test_pull::counted(
+                    &mut pages_applied,
+                    8,
+                    b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap(),
+                );
             }
         };
 

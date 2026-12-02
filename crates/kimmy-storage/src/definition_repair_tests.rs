@@ -897,9 +897,14 @@ fn a_definition_a_scoped_restore_relogged_is_released_by_its_delivery_in_a_windo
     let stamp = a.get_collection("shop", "orders").unwrap().indexes[0].created.unwrap();
 
     let mut progress = SnapshotProgress::of_collection(orders());
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+        crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap(),
+        );
     }
     assert_eq!(names(&b), vec!["by_v".to_string()]);
     assert_eq!(b.held_len().unwrap(), 1, "premise: the restore left the entry marked");

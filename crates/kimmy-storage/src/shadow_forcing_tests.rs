@@ -144,6 +144,7 @@ fn is_the_forced_shadow(e: &Engine, why: &str) {
 /// check was bypassed would serve them. The same loop `merge_policy_tests.rs` pulls with.
 fn pull_the_shadow(from: &Engine, into: &Engine, forged: bool) -> crate::Result<()> {
     let mut progress = SnapshotProgress::of_collection(CollectionId::derive(DB, SHADOW));
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let mut page = from.snapshot_page(progress.after().cloned(), progress.scope())?;
         if forged {
@@ -153,7 +154,11 @@ fn pull_the_shadow(from: &Engine, into: &Engine, forged: bool) -> crate::Result<
                 state.loss_limits = Some(LossLimits::DEFAULT);
             }
         }
-        into.apply_snapshot_page(from.node_id(), &mut progress, &page)?;
+        crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            into.apply_snapshot_page(from.node_id(), &mut progress, &page)?,
+        );
     }
     Ok(())
 }
@@ -341,10 +346,15 @@ fn pf4g_a_plain_field_collections_honest_row_is_carried_and_held() {
     assert_ne!(honest.at, Hlc::ZERO, "premise: and its creation's own Hlc");
     let (m, _dm) = engine();
     let mut progress = SnapshotProgress::of_collection(CollectionId::derive(DB, "wide"));
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        m.apply_snapshot_page(from.node_id(), &mut progress, &page)
-            .expect("the honest page applies");
+        crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            m.apply_snapshot_page(from.node_id(), &mut progress, &page)
+                .expect("the honest page applies"),
+        );
     }
     assert_eq!(options_of(&m, "wide"), Some(honest), "the receiver holds the sender's row");
 }

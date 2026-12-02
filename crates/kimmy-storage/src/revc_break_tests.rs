@@ -101,9 +101,15 @@ fn converge_scope(into: &Engine, from: &Engine, scope: CollectionId) -> Snapshot
     let mut progress =
         SnapshotProgress::of_collection_converging(scope, kimmy_core::VersionVector::new());
     let mut total = SnapshotApplied::default();
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        let done = into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+        // 20 = 4 x 5, the most measured: unitPGL/pgl-measure.txt:4982
+        let done = crate::test_pull::counted(
+            &mut pages_applied,
+            20,
+            into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+        );
         assert!(done.shadows_missing.is_empty() && done.shadows_orphaned.is_empty());
         sum(&mut total, &done);
         if done.sender_dropped {
@@ -178,9 +184,15 @@ fn revc_a_retention_pass_between_two_converge_pages_resurrects_nothing() {
         SnapshotProgress::of_collection_converging(orders(), kimmy_core::VersionVector::new());
     let mut total = SnapshotApplied::default();
     let mut pages = 0;
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = s.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        let done = r.apply_snapshot_page(s.node_id(), &mut progress, &page).unwrap();
+        // 12 = 4 x 3, the most measured: unitPGL/pgl-measure.txt:5032
+        let done = crate::test_pull::counted(
+            &mut pages_applied,
+            12,
+            r.apply_snapshot_page(s.node_id(), &mut progress, &page).unwrap(),
+        );
         sum(&mut total, &done);
         pages += 1;
         if pages == 1 {
@@ -392,10 +404,15 @@ fn revc_a_whole_database_page_never_lowers_the_horizon_a_converge_reads() {
     let (c, _dc) = engine();
     c.create_collection("shop", "orders").unwrap();
     let mut progress = SnapshotProgress::whole_database();
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let mut page = c.snapshot_page(progress.after().cloned(), None).unwrap();
         page.tombstone_horizon = Some(Hlc::new(1, 0));
-        r.apply_snapshot_page(c.node_id(), &mut progress, &page).unwrap();
+        crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            r.apply_snapshot_page(c.node_id(), &mut progress, &page).unwrap(),
+        );
     }
     assert_eq!(r.tombstone_horizon().unwrap().unwrap(), high, "adoption lowered the horizon");
     let done = converge(&r, &s);
@@ -954,9 +971,14 @@ fn revc_a_converge_leaves_every_definition_byte_identical() {
     let mut progress =
         SnapshotProgress::of_collection_converging(orders(), kimmy_core::VersionVector::new());
     let mut done = r.apply_snapshot_page(s.node_id(), &mut progress, &page).unwrap();
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = s.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        done = r.apply_snapshot_page(s.node_id(), &mut progress, &page).unwrap();
+        done = crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            r.apply_snapshot_page(s.node_id(), &mut progress, &page).unwrap(),
+        );
     }
     let after = definitions(&r);
     assert_eq!(before.1, after.1, "collection or database tombstones changed");

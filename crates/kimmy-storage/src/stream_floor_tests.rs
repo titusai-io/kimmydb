@@ -25,9 +25,14 @@ fn engine() -> (Engine, tempfile::TempDir) {
 
 fn transfer_under(into: &Engine, from: &Engine, mut progress: SnapshotProgress) {
     let mut waited = false;
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        let outcome = into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+        let outcome = crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+        );
         assert!(
             outcome.clock_refused.is_none(),
             "premise: no page waits on the clock: {outcome:?}"

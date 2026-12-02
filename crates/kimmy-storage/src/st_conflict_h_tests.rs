@@ -278,9 +278,14 @@ async fn a_report_read_under_a_mark_that_differs_is_not_sent() {
     crate::watch::shown_seam::run_before_the_next_document_read(move || {
         seen.set(true);
         let mut progress = crate::SnapshotProgress::of_collection(orders_id());
+        let mut pages_applied = 0;
         while !progress.is_complete() {
             let page = sender.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-            receiver.apply_snapshot_page(sender.node_id(), &mut progress, &page).unwrap();
+            crate::test_pull::counted(
+                &mut pages_applied,
+                8,
+                receiver.apply_snapshot_page(sender.node_id(), &mut progress, &page).unwrap(),
+            );
         }
     });
 

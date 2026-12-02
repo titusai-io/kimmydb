@@ -578,9 +578,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let b = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
         let mut progress = crate::SnapshotProgress::whole_database();
+        let mut pages_applied = 0;
         while !progress.is_complete() {
             let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-            b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+            crate::test_pull::counted(
+                &mut pages_applied,
+                8,
+                b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap(),
+            );
         }
         assert_counts_exact(&b, "a snapshot");
 
@@ -590,9 +595,14 @@ mod tests {
         a.delete(&coll, &id("r1")).unwrap();
         a.insert(&coll, doc! { "_id": "z" }).unwrap();
         let snapshot = |into: &Engine, mut progress: crate::SnapshotProgress| {
+            let mut pages_applied = 0;
             while !progress.is_complete() {
                 let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-                into.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+                crate::test_pull::counted(
+                    &mut pages_applied,
+                    8,
+                    into.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap(),
+                );
             }
         };
         snapshot(&b, crate::SnapshotProgress::whole_database());

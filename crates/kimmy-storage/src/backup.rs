@@ -1326,9 +1326,14 @@ mod tests {
         b.insert(&items, doc! { "_id": 101i64 }).unwrap();
         // D takes `items` by a scoped page: its row is held as state.
         let mut progress = crate::snapshot::SnapshotProgress::of_collection(items.id);
+        let mut pages_applied = 0;
         while !progress.is_complete() {
             let page = b.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-            d.apply_snapshot_page(b.node_id(), &mut progress, &page).unwrap();
+            crate::test_pull::counted(
+                &mut pages_applied,
+                8,
+                d.apply_snapshot_page(b.node_id(), &mut progress, &page).unwrap(),
+            );
         }
         let held = held_keys(&d);
         assert_eq!(held.len(), 1, "the page's row");

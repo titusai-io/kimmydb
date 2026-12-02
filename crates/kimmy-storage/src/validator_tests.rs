@@ -366,11 +366,16 @@ fn a_snapshot_page_is_never_refused_either() {
 
 fn transfer(into: &Engine, from: &Engine) {
     let mut progress = crate::SnapshotProgress::whole_database();
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
         let page: crate::SnapshotPage =
             bson::deserialize_from_slice(&bson::serialize_to_vec(&page).unwrap()).unwrap();
-        let outcome = into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+        let outcome = crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+        );
         assert!(
             outcome.clock_refused.is_none(),
             "a page refused until due by the clock bound never completes: {outcome:?}"

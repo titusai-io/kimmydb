@@ -602,9 +602,14 @@ async fn an_owed_delete_taken_after_its_bare_tombstone_ends_no_stream() {
     assert!(m0.delete(&orders(m0), &one()).unwrap(), "premise: M0 deletes document 1");
     let delete = own(m0).pop().unwrap();
     let mut progress = SnapshotProgress::whole_database();
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = m0.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        m1.apply_snapshot_page(m0.node_id(), &mut progress, &page).unwrap();
+        crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            m1.apply_snapshot_page(m0.node_id(), &mut progress, &page).unwrap(),
+        );
     }
     assert!(
         !live(m1) && !m1.has_oplog_entry(&delete.stamp).unwrap() && claims(m1, &delete.stamp),

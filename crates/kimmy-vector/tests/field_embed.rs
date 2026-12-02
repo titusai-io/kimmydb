@@ -916,9 +916,14 @@ async fn a_held_back_document_a_page_cleans_is_embedded() {
     };
     let before = of_document_1(m);
     let mut progress = kimmy_storage::SnapshotProgress::of_collection(orders_id());
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = q.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        m.apply_snapshot_page(q.node_id(), &mut progress, &page).unwrap();
+        kimmy_storage::test_pull::counted(
+            &mut pages_applied,
+            8,
+            m.apply_snapshot_page(q.node_id(), &mut progress, &page).unwrap(),
+        );
     }
     assert_eq!(stored(m), doc! { "_id": 1i64, "note": KEPT }, "premise: the page thins it");
     assert_eq!(of_document_1(m), before, "premise: and appends no entry of it");
@@ -1064,9 +1069,14 @@ async fn a_held_batch_does_not_send_text_a_drop_removed_while_it_waited() {
 /// A page of `orders` from `from`, applied whole.
 fn takes_a_page_of_orders(m: &Engine, from: &Engine) {
     let mut progress = kimmy_storage::SnapshotProgress::of_collection(orders_id());
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        m.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+        kimmy_storage::test_pull::counted(
+            &mut pages_applied,
+            8,
+            m.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+        );
     }
 }
 
@@ -1541,11 +1551,16 @@ fn takes_pages(
     mut progress: kimmy_storage::SnapshotProgress,
 ) -> Vec<CollectionId> {
     let mut carried = Vec::new();
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
         carried.extend(page.documents.iter().map(|row| row.collection));
         carried.extend(page.deleted_documents.iter().map(|row| row.collection));
-        into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+        kimmy_storage::test_pull::counted(
+            &mut pages_applied,
+            8,
+            into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+        );
     }
     carried
 }

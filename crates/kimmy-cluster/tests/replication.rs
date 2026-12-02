@@ -2038,9 +2038,14 @@ async fn a_member_holding_a_repaired_entry_below_its_position()
         .apply_peer_batch(&a.engine.version_vector().unwrap(), &holed, history.scanned_to, true)
         .unwrap();
     let mut progress = kimmy_storage::SnapshotProgress::of_collection(ca.id);
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = a.engine.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        r.engine.apply_snapshot_page(a_id.node, &mut progress, &page).unwrap();
+        kimmy_storage::test_pull::counted(
+            &mut pages_applied,
+            8,
+            r.engine.apply_snapshot_page(a_id.node, &mut progress, &page).unwrap(),
+        );
     }
 
     let cr = r.engine.get_collection("shop", "orders").unwrap();
@@ -2109,9 +2114,15 @@ async fn holed_members(writes: usize, a_holes: &[usize], r_holes: &[usize]) -> (
         member.engine.apply_peer_batch(&theirs, &window, history.scanned_to, true).unwrap();
     }
     let mut progress = kimmy_storage::SnapshotProgress::of_collection(co.id);
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = o.engine.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        r.engine.apply_snapshot_page(o.engine.node_id(), &mut progress, &page).unwrap();
+        // 40 = 4 x 10, the most measured: unitPGL/pgl-measure-int6.txt:45
+        kimmy_storage::test_pull::counted(
+            &mut pages_applied,
+            40,
+            r.engine.apply_snapshot_page(o.engine.node_id(), &mut progress, &page).unwrap(),
+        );
     }
     let spans = r.engine.held_ranges_covered_by(&r.engine.witnessed_vector().unwrap()).unwrap();
     assert_eq!(spans.len(), 1, "R holds one origin's span: {spans:?}");
@@ -2242,9 +2253,15 @@ async fn a_mark_added_below_a_spans_resume_point_reopens_the_span_from_its_new_b
     }
     let repair = |collection: kimmy_core::CollectionId| {
         let mut progress = kimmy_storage::SnapshotProgress::of_collection(collection);
+        let mut pages_applied = 0;
         while !progress.is_complete() {
             let page = o.engine.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-            r.engine.apply_snapshot_page(o.engine.node_id(), &mut progress, &page).unwrap();
+            // 24 = 4 x 6, the most measured: unitPGL/pgl-measure-int6.txt:8
+            kimmy_storage::test_pull::counted(
+                &mut pages_applied,
+                24,
+                r.engine.apply_snapshot_page(o.engine.node_id(), &mut progress, &page).unwrap(),
+            );
         }
     };
     let lowest = |r: &Node| {
@@ -2322,9 +2339,15 @@ async fn a_window_ending_on_a_stamp_the_spans_origin_shares_resumes_at_that_stam
         .collect();
     r.engine.apply_peer_batch(&r_vector, &r_window, Hlc::new(h, 0), true).unwrap();
     let mut progress = kimmy_storage::SnapshotProgress::of_collection(ca.id);
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = a.engine.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        r.engine.apply_snapshot_page(a.engine.node_id(), &mut progress, &page).unwrap();
+        // 12 = 4 x 3, the most measured: unitPGL/pgl-measure-int6.txt:34
+        kimmy_storage::test_pull::counted(
+            &mut pages_applied,
+            12,
+            r.engine.apply_snapshot_page(a.engine.node_id(), &mut progress, &page).unwrap(),
+        );
     }
     let covered =
         |r: &Node| r.engine.held_ranges_covered_by(&r.engine.witnessed_vector().unwrap()).unwrap();
@@ -2393,9 +2416,15 @@ async fn a_span_whose_lowest_entry_the_peer_collected_does_not_stop_replication_
         .collect();
     r.engine.apply_peer_batch(&theirs, &holed, end.hlc, true).unwrap();
     let mut progress = kimmy_storage::SnapshotProgress::of_collection(ca.id);
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = a.engine.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        r.engine.apply_snapshot_page(a.engine.node_id(), &mut progress, &page).unwrap();
+        // 24 = 4 x 6, the most measured: unitPGL/pgl-measure-int6.txt:25
+        kimmy_storage::test_pull::counted(
+            &mut pages_applied,
+            24,
+            r.engine.apply_snapshot_page(a.engine.node_id(), &mut progress, &page).unwrap(),
+        );
     }
     assert_eq!(
         r.engine.held_ranges_covered_by(&r.engine.witnessed_vector().unwrap()).unwrap(),
@@ -7343,7 +7372,7 @@ async fn a_peer_set_aside_in_an_earlier_tick_is_snapshotted_at_its_next_refusal(
 /// systems and wrap at the top of the range, so a `p` near the top has nothing above it
 /// but a wrap away, and retrying only the other side would climb through thousands of
 /// listeners. When none of the tries lands above `p`, the whole fixture is built again, so
-/// `p` is fresh too.
+/// `p` is fresh too. The builds are counted as rounds: past the bound, a premise failure.
 async fn a_hole_fixture_and_a_listener_above_its_member_with_a_hole<T, Fut>(
     make: impl Fn() -> Fut,
     address_of: impl Fn(&T) -> std::net::SocketAddr,
@@ -7352,8 +7381,10 @@ where
     Fut: std::future::Future<Output = T>,
 {
     const TRIES: usize = 8;
+    let mut built = 0;
     loop {
         let fixture = an_origin_that_can_serve_m_and_a_member_with_a_hole().await;
+        kimmy_storage::test_pull::rounds(&mut built, 8, fixture.2.addr);
         for _ in 0..TRIES {
             let above = make().await;
             if address_of(&above) > fixture.2.addr {
@@ -9442,8 +9473,14 @@ async fn lost_tail(kept: u64, lost: u64, startup_write: bool) -> LostTail {
     sync_once(&behind.engine, writer.addr, SECRET, None).await.unwrap();
     writer.engine.insert_many(&meta, batch(kept, kept + lost)).unwrap();
     // The peer pulls every write, the lost ones included, window by window.
+    let mut rounds_pulled = 0;
     while !peer.engine.version_vector().unwrap().covers(&writer.engine.version_vector().unwrap()) {
-        sync_once(&peer.engine, writer.addr, SECRET, None).await.unwrap();
+        // 12 = 4 x 3, the most measured: unitPGL/pgl-measure-recut-cluster.txt:7
+        kimmy_storage::test_pull::rounds(
+            &mut rounds_pulled,
+            12,
+            sync_once(&peer.engine, writer.addr, SECRET, None).await.unwrap(),
+        );
     }
 
     let old = writer.engine.origin();
@@ -9823,8 +9860,13 @@ async fn a_floor_older_than_the_peers_oplog_still_reads_back_a_newer_loss() {
     writer.engine.insert_many(&meta, (0..2i64).map(|i| doc! { "_id": i }).collect()).unwrap();
     let old_floor = writer.engine.version_vector().unwrap().get(writer.engine.origin());
     writer.engine.insert_many(&meta, (2..4i64).map(|i| doc! { "_id": i }).collect()).unwrap();
+    let mut rounds_pulled = 0;
     while !peer.engine.version_vector().unwrap().covers(&writer.engine.version_vector().unwrap()) {
-        sync_once(&peer.engine, writer.addr, SECRET, None).await.unwrap();
+        kimmy_storage::test_pull::rounds(
+            &mut rounds_pulled,
+            8,
+            sync_once(&peer.engine, writer.addr, SECRET, None).await.unwrap(),
+        );
     }
     // Time passes, and the peer's retention collects what it holds so far.
     tokio::time::sleep(retention + Duration::from_millis(400)).await;
@@ -9859,8 +9901,13 @@ async fn a_floor_older_than_the_peers_oplog_still_reads_back_a_newer_loss() {
     // The loss: writes the backup does not hold, which the peer syncs.
     let written = std::time::Instant::now();
     writer.engine.insert_many(&meta, (4..7i64).map(|i| doc! { "_id": i }).collect()).unwrap();
+    let mut rounds_pulled = 0;
     while !peer.engine.version_vector().unwrap().covers(&writer.engine.version_vector().unwrap()) {
-        sync_once(&peer.engine, writer.addr, SECRET, None).await.unwrap();
+        kimmy_storage::test_pull::rounds(
+            &mut rounds_pulled,
+            8,
+            sync_once(&peer.engine, writer.addr, SECRET, None).await.unwrap(),
+        );
     }
     writer.serving.abort();
     for _ in 0..3 {

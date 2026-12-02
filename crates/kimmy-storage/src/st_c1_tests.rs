@@ -72,9 +72,14 @@ fn its_delete(e: &Engine) -> Stamp {
 /// `to` takes `from`'s whole snapshot, page by page.
 fn take_whole(to: &Engine, from: &Engine) {
     let mut progress = SnapshotProgress::whole_database();
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        let applied = to.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+        let applied = crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            to.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+        );
         assert!(
             applied.clock_refused.is_none(),
             "premise: no page is stopped by the clock: {applied:?}"
@@ -331,9 +336,14 @@ fn a_converge_pages_uncovered_delete_over_a_live_document_is_applied() {
     let x = world(MergePolicy::Document);
     let id = orders(&x.a).id;
     let mut progress = SnapshotProgress::of_collection_converging(id, VersionVector::new());
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = x.a.snapshot_page(progress.after().cloned(), Some(id)).unwrap();
-        let applied = x.m2.apply_snapshot_page(x.a.node_id(), &mut progress, &page).unwrap();
+        let applied = crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            x.m2.apply_snapshot_page(x.a.node_id(), &mut progress, &page).unwrap(),
+        );
         assert!(
             applied.clock_refused.is_none(),
             "premise: no page is stopped by the clock: {applied:?}"

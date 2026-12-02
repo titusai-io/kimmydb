@@ -385,9 +385,14 @@ async fn a_delete_shown_after_a_rewind_onto_an_observation_is_served_where_every
 
 fn whole_snapshot(into: &Engine, from: &Engine) {
     let mut progress = SnapshotProgress::whole_database();
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+        crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+        );
     }
 }
 
@@ -714,9 +719,14 @@ async fn a_write_a_restored_member_held_and_then_took_in_position_is_waited_for(
     let as_restored = figure;
     the_figure_stands_below_the_vector(&restored, old, &observation);
     let mut progress = SnapshotProgress::of_collection(orders_id());
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = mm.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        restored.apply_snapshot_page(mm.node_id(), &mut progress, &page).unwrap();
+        crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            restored.apply_snapshot_page(mm.node_id(), &mut progress, &page).unwrap(),
+        );
     }
     assert!(
         restored.version_vector().unwrap().get(old) < w.stamp.hlc,

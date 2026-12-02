@@ -173,9 +173,14 @@ fn two_members(policy: MergePolicy) -> (Engine, Engine, [tempfile::TempDir; 2]) 
 fn pages(into: &Engine, from: &Engine) {
     let mut progress = SnapshotProgress::whole_database();
     let mut waited = false;
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        let outcome = into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+        let outcome = crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+        );
         assert!(outcome.clock_refused.is_none(), "premise: no page refused by the clock bound");
         if outcome.purge_pending.is_some() {
             assert!(!waited, "premise: a purge that finishes");
@@ -741,9 +746,14 @@ async fn nothing_is_sent_for_an_entry_read_before_a_page_removed_its_document() 
     crate::watch::shown_seam::run_before_the_next_document_read(move || {
         seen.set(true);
         let mut progress = SnapshotProgress::of_collection(orders_id());
+        let mut pages_applied = 0;
         while !progress.is_complete() {
             let page = sender.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-            receiver.apply_snapshot_page(sender.node_id(), &mut progress, &page).unwrap();
+            crate::test_pull::counted(
+                &mut pages_applied,
+                8,
+                receiver.apply_snapshot_page(sender.node_id(), &mut progress, &page).unwrap(),
+            );
         }
     });
 

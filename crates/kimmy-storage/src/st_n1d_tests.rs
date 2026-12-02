@@ -411,9 +411,14 @@ async fn the_only_delete(page: bool) {
     } else {
         SnapshotProgress::of_collection_converging(orders_id(), kimmy_core::VersionVector::new())
     };
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let sent = b.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        m2.apply_snapshot_page(b.node_id(), &mut progress, &sent).unwrap();
+        crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            m2.apply_snapshot_page(b.node_id(), &mut progress, &sent).unwrap(),
+        );
     }
     assert_eq!(record_of(m2, 2), Some((w.stamp, false)), "premise: the record is w's tombstone");
     assert_eq!(
@@ -488,9 +493,14 @@ async fn a_delete_sent_under_a_newer_tombstone_waits_for_it_elsewhere() {
     let mut stream = open(m1, coll(), None).expect("premise: the tail opens on M1");
     m1.apply_batch(std::slice::from_ref(&d_old)).unwrap();
     let mut progress = SnapshotProgress::of_collection(orders_id());
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let sent = b.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        m1.apply_snapshot_page(b.node_id(), &mut progress, &sent).unwrap();
+        crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            m1.apply_snapshot_page(b.node_id(), &mut progress, &sent).unwrap(),
+        );
     }
     assert!(
         !m1.has_oplog_entry(&d_new.stamp).unwrap()

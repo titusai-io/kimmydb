@@ -3142,9 +3142,14 @@ mod tests {
         };
         let scoped = |into: &Engine, from: &Engine, id| {
             let mut progress = crate::SnapshotProgress::of_collection(id);
+            let mut pages_applied = 0;
             while !progress.is_complete() {
                 let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-                into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+                crate::test_pull::counted(
+                    &mut pages_applied,
+                    8,
+                    into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+                );
             }
         };
         at(&a, 100);

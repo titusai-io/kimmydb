@@ -74,9 +74,14 @@ fn a_member_holding_the_life_before_the_drop_is_never_without_the_collection_whi
 
     let mut progress = SnapshotProgress::of_collection(id());
     let mut pages = 0;
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = s.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        let applied = m.apply_snapshot_page(s.node_id(), &mut progress, &page).unwrap();
+        let applied = crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            m.apply_snapshot_page(s.node_id(), &mut progress, &page).unwrap(),
+        );
         assert_eq!(applied.purge_pending, None, "no purge is owed: {applied:?}");
         assert!(
             m.get_collection(DB, "orders").is_ok(),

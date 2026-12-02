@@ -5147,9 +5147,15 @@ mod tests {
     fn transfer_under(into: &Engine, from: &Engine, progress: &mut SnapshotProgress) -> usize {
         let mut applied = 0;
         let mut waited = false;
+        let mut pages_applied = 0;
         while !progress.is_complete() {
             let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-            let outcome = into.apply_snapshot_page(from.node_id(), progress, &page).unwrap();
+            // 12 = 4 x 3, the most measured: unitPGL/pgl-measure.txt:5731
+            let outcome = crate::test_pull::counted(
+                &mut pages_applied,
+                12,
+                into.apply_snapshot_page(from.node_id(), progress, &page).unwrap(),
+            );
             assert!(
                 outcome.clock_refused.is_none(),
                 "a page refused until due by the clock bound never completes: {outcome:?}"
@@ -5351,6 +5357,7 @@ mod tests {
         // check is what keeps it from being judged, not only from landing.
         let mut progress = SnapshotProgress::whole_database();
         let mut refused = 0;
+        let mut pages_applied = 0;
         while !progress.is_complete() {
             let mut page =
                 stale.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
@@ -5359,10 +5366,12 @@ mod tests {
                     index.enforcement = kimmy_core::Enforcement::Coordinated;
                 }
             }
-            refused += current
-                .apply_snapshot_page(stale.node_id(), &mut progress, &page)
-                .unwrap()
-                .ddl_refused;
+            refused += crate::test_pull::counted(
+                &mut pages_applied,
+                8,
+                current.apply_snapshot_page(stale.node_id(), &mut progress, &page).unwrap(),
+            )
+            .ddl_refused;
         }
         assert_eq!(refused, 0, "a dropped life's definition is neither restored nor refused");
         assert!(index_names(&current).is_empty(), "{:?}", index_names(&current));
@@ -5625,9 +5634,14 @@ mod tests {
     ) -> (Vec<CollectionId>, Vec<CollectionId>) {
         let (mut missing, mut orphaned) = (Vec::new(), Vec::new());
         let mut progress = SnapshotProgress::of_collection(id);
+        let mut pages_applied = 0;
         while !progress.is_complete() {
             let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-            let applied = into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+            let applied = crate::test_pull::counted(
+                &mut pages_applied,
+                8,
+                into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+            );
             missing.extend(applied.shadows_missing);
             orphaned.extend(applied.shadows_orphaned);
         }
@@ -7327,9 +7341,14 @@ mod tests {
         // above the grant, and beyond the cursor so the next page carries it.
         a.insert(&ca, doc! { "_id": 99_999 }).unwrap();
 
+        let mut pages_applied = 0;
         while !progress.is_complete() {
             let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-            b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+            crate::test_pull::counted(
+                &mut pages_applied,
+                8,
+                b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap(),
+            );
         }
 
         assert!(
@@ -7711,9 +7730,14 @@ mod tests {
         let small = a.create_collection("shop", "small").unwrap();
         a.insert(&small, doc! { "_id": 1 }).unwrap();
         let mut scoped = SnapshotProgress::of_collection(small.id);
+        let mut pages_applied = 0;
         while !scoped.is_complete() {
             let page = a.snapshot_page(scoped.after().cloned(), scoped.scope()).unwrap();
-            b.apply_snapshot_page(a.node_id(), &mut scoped, &page).unwrap();
+            crate::test_pull::counted(
+                &mut pages_applied,
+                8,
+                b.apply_snapshot_page(a.node_id(), &mut scoped, &page).unwrap(),
+            );
         }
 
         let recorded = b.snapshots_to_resume().unwrap();
@@ -7957,10 +7981,15 @@ mod tests {
         a.drop_collection("shop", "orders").unwrap();
 
         let mut progress = SnapshotProgress::whole_database();
+        let mut pages_applied = 0;
         while !progress.is_complete() {
             let mut page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
             page.dropped_collections.clear();
-            b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+            crate::test_pull::counted(
+                &mut pages_applied,
+                8,
+                b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap(),
+            );
         }
 
         assert!(
@@ -8455,11 +8484,17 @@ mod tests {
 
         let mut progress = SnapshotProgress::whole_database();
         let (mut live, mut deleted) = (Vec::new(), Vec::new());
+        let mut pages_applied = 0;
         while !progress.is_complete() {
             let page = a.snapshot_page(progress.after().cloned(), None).unwrap();
             live.extend(page.documents.iter().map(|d| d.id.clone()));
             deleted.extend(page.deleted_documents.iter().map(|t| t.key.clone()));
-            b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+            // 12 = 4 x 3, the most measured: unitPGL/pgl-measure.txt:5774
+            crate::test_pull::counted(
+                &mut pages_applied,
+                12,
+                b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap(),
+            );
         }
         let half = total as usize / 2;
         let live_unique = live.iter().collect::<std::collections::BTreeSet<_>>().len();
@@ -8812,9 +8847,14 @@ mod tests {
         let first = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
         b.apply_snapshot_page(a.node_id(), &mut progress, &first).unwrap();
         a.insert(&ca, doc! { "_id": 99_999 }).unwrap();
+        let mut pages_applied = 0;
         while !progress.is_complete() {
             let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-            b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+            crate::test_pull::counted(
+                &mut pages_applied,
+                8,
+                b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap(),
+            );
         }
         assert!(b.held_len().unwrap() > 0, "the fixture must hold a document above the grant");
 
@@ -8889,9 +8929,14 @@ mod tests {
         assert!(r.witnessed_vector().unwrap().get(a.origin()) >= s, "the hole: S is covered");
 
         let mut progress = SnapshotProgress::of_collection(ca.id);
+        let mut pages_applied = 0;
         while !progress.is_complete() {
             let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-            r.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+            crate::test_pull::counted(
+                &mut pages_applied,
+                8,
+                r.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap(),
+            );
         }
         assert!(r.get(&cr, &DocId::String("s".into())).unwrap().is_some(), "the repair brought S");
         assert_eq!(r.held_len().unwrap(), 1, "and holds it as state");
@@ -8973,9 +9018,15 @@ mod tests {
         assert_eq!(holed.len() + hole.len(), history.entries.len());
         r.apply_peer_batch(&a.version_vector().unwrap(), &holed, history.scanned_to, true).unwrap();
         let mut progress = SnapshotProgress::of_collection(ca.id);
+        let mut pages_applied = 0;
         while !progress.is_complete() {
             let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-            r.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+            // 36 = 4 x 9, the most measured: unitPGL/pgl-measure.txt:5682
+            crate::test_pull::counted(
+                &mut pages_applied,
+                36,
+                r.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap(),
+            );
         }
         assert_eq!(r.held_len().unwrap(), hole.len(), "the repair holds the ten as state");
 
@@ -11262,10 +11313,14 @@ mod relog {
     fn transfer(into: &Engine, from: &Engine) -> Result<()> {
         let mut progress = SnapshotProgress::whole_database();
         let mut waited = false;
+        let mut pages_applied = 0;
         while !progress.is_complete() {
             let page = from.snapshot_page(progress.after().cloned(), progress.scope())?;
-            let outcome =
-                into.apply_snapshot_page(from.node_id(), &mut progress, &over_the_wire(page))?;
+            let outcome = crate::test_pull::counted(
+                &mut pages_applied,
+                8,
+                into.apply_snapshot_page(from.node_id(), &mut progress, &over_the_wire(page))?,
+            );
             assert!(
                 outcome.clock_refused.is_none(),
                 "a page refused until due by the clock bound never completes: {outcome:?}"
@@ -11586,9 +11641,14 @@ mod relog {
         );
         assert_eq!(p.version_vector().unwrap().get(a.origin()), Hlc::ZERO, "and covers nothing");
 
+        let mut pages_applied = 0;
         while !progress.is_complete() {
             let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-            p.apply_snapshot_page(a.node_id(), &mut progress, &over_the_wire(page)).unwrap();
+            crate::test_pull::counted(
+                &mut pages_applied,
+                8,
+                p.apply_snapshot_page(a.node_id(), &mut progress, &over_the_wire(page)).unwrap(),
+            );
         }
         assert!(p.version_vector().unwrap().get(a.origin()) >= origin.stamp.hlc, "until granted");
         assert_eq!(p.held_len().unwrap(), 0, "and the grant releases its mark");
@@ -11684,6 +11744,7 @@ mod relog {
     /// an index definition.
     fn transfer_without_stamps(into: &Engine, from: &Engine) {
         let mut progress = SnapshotProgress::whole_database();
+        let mut pages_applied = 0;
         while !progress.is_complete() {
             let mut page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
             for state in &mut page.collections {
@@ -11691,7 +11752,11 @@ mod relog {
                     index.created = None;
                 }
             }
-            into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+            crate::test_pull::counted(
+                &mut pages_applied,
+                8,
+                into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+            );
         }
     }
 

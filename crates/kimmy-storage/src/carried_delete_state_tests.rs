@@ -73,10 +73,11 @@ fn the_state_a_tombstone_carries_counts_against_the_room_of_its_page() {
     // The cost of each tombstone as the page counts it, read off pages of the default room.
     let mut costs = Vec::new();
     let mut after = None;
+    let mut pages_walked = 0;
     loop {
         let page = a.snapshot_page(after.take(), Some(ca.id)).unwrap();
         costs.extend(page.deleted_documents.iter().map(tombstone_bytes_of));
-        after = page.next.clone();
+        after = crate::test_pull::walked(&mut pages_walked, 8, page.next.clone());
         if after.is_none() {
             break;
         }

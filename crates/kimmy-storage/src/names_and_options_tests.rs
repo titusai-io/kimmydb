@@ -574,10 +574,15 @@ fn a_sender_with_ghosts(n: usize) -> (Engine, tempfile::TempDir) {
 /// the one the next page is asked after.
 fn pulled(to: &Engine, from: &Engine, progress: &mut SnapshotProgress) -> Vec<crate::SnapshotPage> {
     let mut pages = Vec::new();
+    let mut pages_applied = 0;
     while !progress.is_complete() {
-        assert!(pages.len() < 100, "the pull does not end");
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        to.apply_snapshot_page(from.node_id(), progress, &page).expect("the page applies");
+        // 128 = 4 x 32, the most measured: unitPGL/pgl-measure.txt:4812
+        crate::test_pull::counted(
+            &mut pages_applied,
+            128,
+            to.apply_snapshot_page(from.node_id(), progress, &page).expect("the page applies"),
+        );
         pages.push(page);
     }
     pages
@@ -755,12 +760,18 @@ fn a_pull_from_another_sender_does_not_merge_the_rows_a_first_sender_staged() {
 /// staged and none is merged. (The page that ends the carry's walk merges the staging, before its first document: unit P.)
 fn stopped_in_the_carry(to: &Engine, from: &Engine) -> SnapshotProgress {
     let mut progress = SnapshotProgress::whole_database();
+    let mut pages_applied = 0;
     loop {
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
         if page.next.as_ref().is_none_or(|next| next.carry == Carry::Done) {
             break;
         }
-        to.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+        // 124 = 4 x 31, the most measured: unitPGL/pgl-measure-recut-storage.txt:272
+        crate::test_pull::counted(
+            &mut pages_applied,
+            124,
+            to.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+        );
     }
     assert!(progress.pages() >= 1, "premise: the carry took more than one page");
     assert!(
@@ -788,9 +799,15 @@ fn the_first_page_of_a_pull_empties_what_the_same_sender_left_staged() {
             c.set_snapshot_room_for_test(Some(a_small_room_that_holds_a_document(&c)));
         }
         let mut fresh = SnapshotProgress::whole_database();
+        let mut pages_applied = 0;
         while !fresh.is_complete() {
             let page = c.snapshot_page(fresh.after().cloned(), None).unwrap();
-            b.apply_snapshot_page(a.node_id(), &mut fresh, &page).unwrap();
+            // 52 = 4 x 13, the most measured: unitPGL/pgl-measure.txt:4967
+            crate::test_pull::counted(
+                &mut pages_applied,
+                52,
+                b.apply_snapshot_page(a.node_id(), &mut fresh, &page).unwrap(),
+            );
         }
         assert!(
             fresh.pages() > 1 || pages == "one page",
@@ -842,10 +859,16 @@ fn the_page_that_ends_the_carry_merges_what_the_pull_staged_before_the_first_doc
     let (b, _db) = engine();
     let mut progress = SnapshotProgress::whole_database();
     let mut staged_before_the_end = false;
+    let mut pages_applied = 0;
     loop {
         let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
         let ends = page.next.as_ref().is_some_and(|next| next.carry == Carry::Done);
-        b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+        // 124 = 4 x 31, the most measured: unitPGL/pgl-measure-recut-storage.txt:574
+        crate::test_pull::counted(
+            &mut pages_applied,
+            124,
+            b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap(),
+        );
         if ends {
             break;
         }
@@ -899,9 +922,15 @@ fn a_page_that_carries_rows_after_the_carry_has_ended_merges_them() {
     a.set_snapshot_room_for_test(Some(a_small_room_that_holds_a_document(&a)));
     let (b, _db) = engine();
     let mut progress = SnapshotProgress::whole_database();
+    let mut pages_applied = 0;
     while progress.after().is_none_or(|cursor| matches!(cursor.carry, Carry::At(_))) {
         let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+        // 124 = 4 x 31, the most measured: unitPGL/pgl-measure-recut-storage.txt:229
+        crate::test_pull::counted(
+            &mut pages_applied,
+            124,
+            b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap(),
+        );
     }
     assert!(!progress.is_complete(), "premise: the carry ended and the documents have not begun");
     let mut page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
@@ -1453,6 +1482,7 @@ fn a_carry_page_cut_by_the_budget_is_counted_within_its_room() {
     let (b, _db) = engine();
     let mut progress = SnapshotProgress::whole_database();
     let mut cut = 0;
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
         let in_the_carry = matches!(page.next.as_ref().map(|c| &c.carry), Some(Carry::At(_)));
@@ -1469,7 +1499,12 @@ fn a_carry_page_cut_by_the_budget_is_counted_within_its_room() {
                 page.carried.len()
             );
         }
-        b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+        // 60 = 4 x 15, the most measured: unitPGL/pgl-measure.txt:4746
+        crate::test_pull::counted(
+            &mut pages_applied,
+            60,
+            b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap(),
+        );
     }
     assert!(cut >= 3, "premise: the carry was cut by the budget on several pages: {cut}");
 }

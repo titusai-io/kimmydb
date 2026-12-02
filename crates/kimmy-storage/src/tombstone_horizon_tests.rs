@@ -340,10 +340,15 @@ fn the_sidecar_written_before_the_open_keeps_the_prior_build_until_the_reset_lan
 
 fn whole_database_pull(into: &Engine, from: &Engine, shape: impl Fn(&mut crate::SnapshotPage)) {
     let mut progress = crate::SnapshotProgress::whole_database();
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let mut page = from.snapshot_page(progress.after().cloned(), None).unwrap();
         shape(&mut page);
-        into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+        crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+        );
     }
 }
 
@@ -391,10 +396,15 @@ fn a_page_that_is_not_the_last_adopts_nothing() {
     b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
     assert_eq!(b.tombstone_horizon().unwrap(), Some(own), "adopted before the grant");
     // The last page adopts.
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let mut page = a.snapshot_page(progress.after().cloned(), None).unwrap();
         page.tombstone_horizon = Some(sender);
-        b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+        crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap(),
+        );
     }
     assert_eq!(b.tombstone_horizon().unwrap(), Some(sender));
 }
@@ -484,9 +494,14 @@ fn a_0_49_release_that_collected_between_two_starts_resets_the_horizon() {
         kimmy_core::CollectionId::derive("shop", "orders"),
         kimmy_core::VersionVector::new(),
     );
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+        crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap(),
+        );
     }
     assert!(!held_row(&b, 1), "a document this member deleted came back through the young rule");
 }
@@ -533,9 +548,15 @@ fn a_retention_raised_across_a_restart_admits_nothing_below_the_horizon() {
         kimmy_core::VersionVector::new(),
     );
     let mut created = 0;
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        created += b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap().created;
+        created += crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap(),
+        )
+        .created;
     }
     assert_eq!(created, 0);
     assert!(!held_row(&b, 1), "a document this member deleted came back");

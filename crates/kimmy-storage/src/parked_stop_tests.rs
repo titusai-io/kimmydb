@@ -367,9 +367,14 @@ fn pull(to: &Engine, from: &Engine) {
 fn take_a_snapshot(to: &Engine, source: &Engine) {
     let mut progress = SnapshotProgress::whole_database();
     let mut pages = 0;
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = source.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        let applied = to.apply_snapshot_page(source.node_id(), &mut progress, &page).unwrap();
+        let applied = crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            to.apply_snapshot_page(source.node_id(), &mut progress, &page).unwrap(),
+        );
         to.finish_purges_now().unwrap();
         pages += 1;
         assert!(pages < 64 && applied.clock_refused.is_none(), "a snapshot that does not end");

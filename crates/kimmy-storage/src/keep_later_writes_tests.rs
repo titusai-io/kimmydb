@@ -320,9 +320,16 @@ fn a_delete_made_after_the_drop_is_kept_and_a_scoped_repair_does_not_write_the_d
     // document live.
     assert_eq!(docs_of(&c, "orders", &[1]), vec![1], "premise: C has not heard the delete");
     let mut progress = SnapshotProgress::of_collection(id);
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = c.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        if a.apply_snapshot_page(c.node_id(), &mut progress, &page).unwrap().purge_pending.is_some()
+        if crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            a.apply_snapshot_page(c.node_id(), &mut progress, &page).unwrap(),
+        )
+        .purge_pending
+        .is_some()
         {
             a.finish_purges_now().unwrap();
         }
@@ -1296,9 +1303,14 @@ fn a_straggler_in_the_floor_s_own_hlc_is_refused_while_a_floor_burial_sweeps() {
     let before = hooks::survivors_paths();
     // A's scoped page: its life's floor ends D's life, with no tombstone on the page.
     let mut progress = SnapshotProgress::of_collection(id);
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        d.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+        crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            d.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap(),
+        );
     }
     assert_eq!(hooks::survivors_paths(), before + 1, "premise: the survivors path");
     let kept = d.get_collection("shop", "orders").expect("kept with the write after the drop");

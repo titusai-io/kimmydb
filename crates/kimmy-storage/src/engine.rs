@@ -12099,10 +12099,16 @@ mod clearing {
         a.insert_many(&t, docs).unwrap();
 
         let mut progress = crate::snapshot::SnapshotProgress::whole_database();
+        let mut pages_applied = 0;
         loop {
             let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
             if page.next.is_some() {
-                p.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+                // 32 = 4 x 8, the most measured: unitPGL/pgl-measure-recut-storage.txt:37
+                crate::test_pull::counted(
+                    &mut pages_applied,
+                    32,
+                    p.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap(),
+                );
                 continue;
             }
             let held = p.held_len().unwrap();

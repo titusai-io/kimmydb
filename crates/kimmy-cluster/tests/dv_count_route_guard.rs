@@ -160,14 +160,16 @@ async fn world(form: Form) -> World {
 
     // A takes W's snapshot of the one collection, page by page, by hand.
     let mut progress = SnapshotProgress::of_collection(id);
-    let mut pages = 0;
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = w.engine.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        a.engine
-            .apply_snapshot_page(w.engine.node_id(), &mut progress, &page)
-            .expect("premise: A takes the page");
-        pages += 1;
-        assert!(pages < 8, "premise: the pull ends");
+        kimmy_storage::test_pull::counted(
+            &mut pages_applied,
+            8,
+            a.engine
+                .apply_snapshot_page(w.engine.node_id(), &mut progress, &page)
+                .expect("premise: A takes the page"),
+        );
     }
 
     assert!(witnessed_of(&a.engine, &write) < write.hlc, "premise: A's vector does not cover it");

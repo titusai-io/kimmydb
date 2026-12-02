@@ -46,9 +46,14 @@ fn shared_document() -> (Engine, Engine, CollectionMeta, kimmy_core::DocId, [tem
 fn converge(into: &Engine, from: &Engine, coll: &CollectionMeta) {
     let mut progress =
         SnapshotProgress::of_collection_converging(coll.id, kimmy_core::VersionVector::new());
+    let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap();
+        crate::test_pull::counted(
+            &mut pages_applied,
+            8,
+            into.apply_snapshot_page(from.node_id(), &mut progress, &page).unwrap(),
+        );
     }
 }
 
