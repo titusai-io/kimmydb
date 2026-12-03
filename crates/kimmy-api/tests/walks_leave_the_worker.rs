@@ -95,12 +95,13 @@ const WALKS: [&str; 27] = [
 /// defined: a vector search with no graph to use scores every stored vector,
 /// as does one while its graph is built (`vector_search_until`, ADR-245), and
 /// a keyword search reads every chunk's text.
-const WALKING_FUNCTIONS: [&str; 7] = [
+const WALKING_FUNCTIONS: [&str; 8] = [
     "vector_search(",
     "vector_search_until(",
     "keyword_search(",
     "load_jobs(",
     "union_progress(",
+    "progress_records(",
     "read_belief(",
     "start_from_token(",
 ];
@@ -112,11 +113,12 @@ const BOUNDED: [(&str, usize, &str); 7] = [
     ("topology.rs", 1, "the node registry: one document per member"),
     (
         "dispatch.rs",
-        5,
-        "the bodies of `load_jobs`, `union_progress` and `read_belief`, and `start_from_token`'s \
-         calls of `read_belief` and `union_progress`, all held to `blocking` through \
-         `WALKING_FUNCTIONS`: `dispatch_once` calls `load_jobs`, `union_progress` and \
-         `start_from_token` inside its plan's wrap (unit WH, 1a: a keeping subscription's start)",
+        6,
+        "the bodies of `load_jobs`, `progress_records` and `read_belief`, `union_progress`'s call \
+         of `progress_records`, and `start_from_token`'s calls of `read_belief` and \
+         `progress_records`, all held to `blocking` through `WALKING_FUNCTIONS`: \
+         `dispatch_once` calls `load_jobs`, `progress_records` and `start_from_token` inside its \
+         plan's wrap (unit WH, 1a: a keeping subscription's start; 1c-1: V1-W's records)",
     ),
     (
         "index.rs",

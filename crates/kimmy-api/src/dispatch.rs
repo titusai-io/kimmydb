@@ -6,13 +6,15 @@
 //! delivered — "for events originating at node X, delivered through HLC H".
 //! Records live in `__kimmy.__webhook_progress` keyed `{subscription}:{node}`,
 //! so **a node only ever writes its own** and there is nothing for
-//! last-writer-wins to discard. Any node reads the union to learn what the
-//! cluster as a whole has already sent.
+//! last-writer-wins to discard. Any node reads the others' records to learn
+//! what the cluster has already sent.
 //!
 //! That is the piece that makes a death survivable. When the owner dies, the
-//! next owner reads the union and resumes from it rather than from the
-//! beginning — see [`crate::ownership`] for who that is and why deriving it is
-//! not leader election.
+//! next owner resumes from the records rather than from the beginning — see
+//! [`crate::ownership`] for who that is and why deriving it is not leader
+//! election. It takes another member's record only lowered to what it holds
+//! itself (V1-W, unit WH 1c-1), so a change the earlier owner sent and the next
+//! owner lacks is sent again once it arrives: a repeat, never a loss.
 //!
 //! # At-least-once, and why that is the honest guarantee
 //!
@@ -194,6 +196,15 @@ pub struct Backoff {
     /// `true` stops the member there, as a crash would: nothing of the delivery is recorded and the pass ends.
     #[cfg(test)]
     stop_after_accept: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Test seam (unit WH, 1c-1; WH-46 (c)): called just after a keeping subscription's one read (`resume_verdict`, in
+    /// `start_from_token`), as its pass goes on to plan, so a test can bring an entry that arrives above the vector that
+    /// read witnessed.
+    #[cfg(test)]
+    after_read: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Test seam (unit WH, 1c-1; WH-50 (d)): called just after a subscription's position is read before its window (the
+    /// version vector, where 1c-1 reads the cap), so a test can bring an entry that arrives above that read.
+    #[cfg(test)]
+    after_cap_read: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Backoff {
@@ -225,6 +236,23 @@ impl Backoff {
         stop: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Self {
         self.stop_after_accept = Some(Arc::new(stop));
+        self
+    }
+
+    /// Call `hook` just after each keeping subscription's one read, as its pass goes on to plan (tests only).
+    #[cfg(test)]
+    pub(crate) fn with_after_read_hook(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.after_read = Some(Arc::new(hook));
+        self
+    }
+
+    /// Call `hook` just after each subscription's position is read before its window (tests only).
+    #[cfg(test)]
+    pub(crate) fn with_after_cap_read_hook(
+        mut self,
+        hook: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        self.after_cap_read = Some(Arc::new(hook));
         self
     }
 
@@ -277,10 +305,10 @@ impl Backoff {
     }
 }
 
-/// Read the union of every node's progress for a subscription.
-///
-/// The union rather than this node's own record: after a failover the new owner
-/// must not resend what the previous owner already delivered.
+/// Read the union of every node's progress for a subscription: the maximum of
+/// every record. The dispatcher does not plan from it (unit WH 1c-1): it plans
+/// from V1-W's place ([`ProgressRecords::place`]), which takes another member's
+/// record only lowered to what this member holds.
 ///
 /// An error when the records could not all be read, the node's stop
 /// included: a union of the ones that were would be lower than the truth, and
@@ -293,34 +321,105 @@ impl Backoff {
 /// subscription, the record and the key, once per process for each
 /// (subscription, key); later hits log at `debug`. No metric counts it.
 ///
-/// A walk of every node's progress records: the dispatcher calls it inside the
-/// plan's `blocking` (ADR-199).
+/// A walk of every node's progress records ([`progress_records`]).
 pub fn union_progress(
     state: &SharedState,
     subscription: &str,
 ) -> kimmy_storage::Result<VersionVector> {
-    let mut union = VersionVector::new();
+    Ok(progress_records(state, subscription)?.union())
+}
+
+/// Every member's progress record of one subscription, as a pass plans from them (unit WH, pair 1c-1; plan draft 7n,
+/// 6.5 V1-W): this member's own, with the stamp of the stored document, apart from the others.
+#[derive(Debug, Default)]
+struct ProgressRecords {
+    /// This member's own record: its delivered vector, and the stamp of the stored document (`None`: it cannot be
+    /// read). `None`: this member has no record of its own for the subscription.
+    own: Option<(VersionVector, Option<Stamp>)>,
+    /// Every other member's record's delivered vector.
+    others: Vec<VersionVector>,
+}
+
+impl ProgressRecords {
+    /// The maximum of every record: what [`union_progress`] answers.
+    fn union(&self) -> VersionVector {
+        let mut union = self.own.as_ref().map(|(own, _)| own.clone()).unwrap_or_default();
+        for other in &self.others {
+            union.merge(other);
+        }
+        union
+    }
+
+    /// **V1-W's adopt test** (plan draft 7n, 6.5, as corrected; hardproblems §4.2): another member's record is adopted
+    /// only where this member has no record of its own, or that record covers the stamp of this member's own record,
+    /// at that stamp's origin. Two stamps are two members' clocks, so the test compares this member's own stamp with a
+    /// figure at this member's own origin. Where it cannot tell (a stamp that cannot be read), it does not adopt: the
+    /// cost is a repeat, never a loss.
+    fn adopts(&self, other: &VersionVector) -> bool {
+        match &self.own {
+            None => true,
+            Some((_, Some(stamp))) => other.get(stamp.origin()) >= stamp.hlc,
+            Some((_, None)) => false,
+        }
+    }
+
+    /// **V1-W:** where a pass with no token to plan from starts, under `cap`, the witnessed vector of its one read.
+    /// This member's own record, raised by each record [`Self::adopts`] takes, lowered origin by origin to the cap.
+    /// The own record is never lowered: every place this member writes is under a cap it read.
+    fn place(&self, cap: &VersionVector) -> VersionVector {
+        let mut place = self.own.as_ref().map(|(own, _)| own.clone()).unwrap_or_default();
+        for other in &self.others {
+            if self.adopts(other) {
+                place.merge(&other.meet(cap));
+            }
+        }
+        place
+    }
+}
+
+/// Read every member's progress record of `subscription` (a walk: the dispatcher calls it inside the plan's
+/// `blocking`, ADR-199), and the stamp of this member's own (one point read, `document_stamp`). An entry of a record
+/// that cannot be read counts as nothing delivered, as [`union_progress`] says.
+fn progress_records(
+    state: &SharedState,
+    subscription: &str,
+) -> kimmy_storage::Result<ProgressRecords> {
+    let mut records = ProgressRecords::default();
     let meta = match state.engine.get_collection(WEBHOOKS_DB, PROGRESS_COLLECTION) {
         Ok(meta) => meta,
         // Created on first use: no progress recorded anywhere yet.
         Err(kimmy_storage::StorageError::Core(kimmy_core::Error::CollectionNotFound {
             ..
         })) => {
-            return Ok(union);
+            return Ok(records);
         }
         Err(e) => return Err(e),
     };
+    let own_key = progress_record_id(state.engine.node_id(), subscription);
     let prefix = format!("{subscription}:");
+    let mut own = None;
     state.engine.for_each_doc(&meta, kimmy_storage::WalkScope::Background, |_id, document| {
         if let Ok(record) = document.get_str("_id")
             && record.starts_with(&prefix)
-            && let Ok(vector) = document.get_document("delivered")
         {
-            read_delivered(subscription, record, vector, &mut union);
+            let mut delivered = VersionVector::new();
+            if let Ok(vector) = document.get_document("delivered") {
+                read_delivered(subscription, record, vector, &mut delivered);
+            }
+            if record == own_key {
+                own = Some(delivered);
+            } else {
+                records.others.push(delivered);
+            }
         }
         Ok(true)
     })?;
-    Ok(union)
+    if let Some(own) = own {
+        let stamp =
+            state.engine.document_stamp(&meta, &kimmy_core::DocId::String(own_key.clone()))?;
+        records.own = Some((own, stamp));
+    }
+    Ok(records)
 }
 
 /// What is wrong with one entry of a progress record's `delivered` document.
@@ -505,9 +604,14 @@ fn progress_record_of(
             },
         );
     }
-    let id = format!("{subscription}:{node_id}");
+    let id = progress_record_id(node_id, subscription);
     let document = doc! { "_id": id.clone(), "delivered": delivered };
     (kimmy_core::DocId::String(id), document)
+}
+
+/// The id of the progress record `node` writes for `subscription`.
+fn progress_record_id(node_id: NodeId, subscription: &str) -> String {
+    format!("{subscription}:{node_id}")
 }
 
 /// Record what this node has delivered.
@@ -529,8 +633,8 @@ fn record_progress(
 // with `X-Kimmy-Token: <to>`; otherwise it applies nothing and answers `412` naming the token it holds, or `none`.
 //
 // For a keeping receiver the TOKEN decides what it is sent ([MINE W11]): the member plans from the token's delivered
-// vector, and the progress records keep only what each member heard the receiver hold ([MINE W15]). A subscription with
-// no token is delivered as before.
+// vector, lowered to what it holds (V1, unit WH 1c-1), and the progress records keep only what each member heard the
+// receiver hold ([MINE W15]). A subscription with no token is delivered as before.
 
 /// The header a keeping receiver answers with: the token it now holds, or [`HOLDS_NONE`].
 const TOKEN_HEADER: &str = "x-kimmy-token";
@@ -734,9 +838,13 @@ struct FromToken {
     belief: Belief,
     /// The token planned from, decoded; `None` for the first delivery.
     place: Option<ResumeToken>,
-    /// The vector planned from: the token's delivered vector; for the first delivery, the registration's seed (the
-    /// records' `delivered`, as before).
+    /// The token's delivered vector, as it stands; for the first delivery, V1-W's place under the cap (the records,
+    /// unit WH 1c-1). The pass plans from it lowered to the cap ([`Self::cap`]).
     delivered: VersionVector,
+    /// **The cap** (unit WH, pair 1c-1; plan draft 7n, 6.4 step 3): the witnessed vector of the pass's one read
+    /// (`resume_verdict`'s; for the first delivery, the read of it the records are lowered to). Nothing above it is
+    /// planned, and the pass's place is never raised above it.
+    cap: VersionVector,
     /// The token's H, which every event sent joins.
     h: VersionVector,
     /// The token's chain's `lowest`.
@@ -800,11 +908,16 @@ fn start_from_token(state: &SharedState, job: &Job) -> kimmy_storage::Result<Kee
     };
     let Some(token) = place else {
         end_wait(state, &job.id);
-        let delivered = union_progress(state, &job.id)?;
+        // The first delivery (Q9) starts as a tokenless pass does: V1-W's place, under the cap this read takes. With
+        // no record of its own, this member adopts another's, lowered; from its first accepted send the token rules.
+        let records = progress_records(state, &job.id)?;
+        let cap = state.engine.witnessed_vector()?;
+        let delivered = records.place(&cap);
         return Ok(KeepingStart::Plan(FromToken {
             belief,
             place: None,
             delivered,
+            cap,
             h: VersionVector::new(),
             lowest: None,
             boundary: recorded,
@@ -823,6 +936,7 @@ fn start_from_token(state: &SharedState, job: &Job) -> kimmy_storage::Result<Kee
         belief,
         place: Some(token),
         delivered: issued.delivered,
+        cap: verdict.witnessed,
         h: issued.h.unwrap_or_default(),
         lowest: issued.lowest,
         boundary: recorded,
@@ -907,7 +1021,7 @@ fn read_again(
     let first_event_id = first_event_id(&events);
     Planned {
         progress: delivered.clone(),
-        current: delivered.clone(),
+        cap: delivered.clone(),
         through: WindowEnd::Exhausted,
         delivery: Delivery {
             body,
@@ -1458,23 +1572,25 @@ fn window_end(window: &kimmy_storage::OplogWindow) -> WindowEnd {
     }
 }
 
-/// Raise `progress`, for every origin in `current`, to the lower of this node's
-/// position for it (as it stood before the window was scanned) and where the
-/// window ended, and never lower anything: the same rule as ADR-082's for a sync
-/// window, through the same function.
-fn carry_forward(progress: &mut VersionVector, current: &VersionVector, end: WindowEnd) {
-    progress.merge(&coverage_up_to(current, end));
+/// Raise `progress`, for every origin in `cap`, to the lower of the cap (the
+/// witnessed vector of the pass's one read, before the window was scanned) and
+/// where the window ended, and never lower anything: the same rule as ADR-082's
+/// for a sync window, through the same function. The cap is the vector `behind`
+/// was asked of: ONE VECTOR (unit WH 1c-1), so a place carried forward is never
+/// left behind at an origin the next pass would read again for nothing.
+fn carry_forward(progress: &mut VersionVector, cap: &VersionVector, end: WindowEnd) {
+    progress.merge(&coverage_up_to(cap, end));
 }
 
 /// A subscription with a batch ready to go out.
 struct Planned {
     job: Job,
-    /// The union progress as it stood, to be advanced once the batch lands.
+    /// The place planned from, to be advanced once the batch lands.
     progress: VersionVector,
-    /// This node's position as it stood **before the window was scanned**, and how
-    /// far the pass got through that window: once the batch lands, every origin is
-    /// raised to the lower of the two (see `covered_by`).
-    current: VersionVector,
+    /// The cap: the witnessed vector of the pass's one read, taken **before the window
+    /// was scanned**, and how far the pass got through that window: once the batch
+    /// lands, every origin is raised to the lower of the two (see `carry_forward`).
+    cap: VersionVector,
     through: WindowEnd,
     delivery: Delivery,
     /// Events in the batch — the count `DispatchOutcome` and the metrics report.
@@ -1488,10 +1604,10 @@ fn estimated_to(
     job: &Job,
     from: &FromToken,
     progress: &VersionVector,
-    current: &VersionVector,
+    cap: &VersionVector,
 ) -> usize {
     let mut delivered = progress.clone();
-    delivered.merge(current);
+    delivered.merge(cap);
     let mut h = from.h.clone();
     h.merge(&delivered);
     let stamp = stamp_for(state, from, &delivered);
@@ -1500,23 +1616,28 @@ fn estimated_to(
 }
 
 /// A keeping delivery: the events `assembled` chose, `from` what the receiver is believed to hold, `to` a token for
-/// where they lead. Its delivered vector is the place planned from with each event's stamp, carried forward as far as
-/// the window was gone through; its H joins each event's term; its chain's `lowest` takes theirs (starting again after
-/// a read-again).
+/// where they lead. Its delivered vector is the place planned from with each event's stamp, carried forward under the
+/// cap as far as the window was gone through; its H joins each event's term; its chain's `lowest` takes theirs
+/// (starting again after a read-again).
+///
+/// **`to` takes its cap ONLY from the plan's lowering (unit WH 1c-1, N-c).** The place planned from is the token's
+/// vector lowered to the cap, each event is at or below the cap, and the carry-forward is under it, so `to` is under
+/// the cap with no second cap of its own. In 1c-1 the lowering shows only through `to`: a second cap here, origin by
+/// origin, would hide a plan that was not lowered.
 fn keeping_delivery(
     state: &SharedState,
     job: &Job,
     from: &FromToken,
     assembled: Assembled,
     progress: &VersionVector,
-    current: &VersionVector,
+    cap: &VersionVector,
     through: WindowEnd,
 ) -> Delivery {
     let mut delivered = progress.clone();
     for stamp in &assembled.stamps {
         delivered.observe(*stamp);
     }
-    carry_forward(&mut delivered, current, through);
+    carry_forward(&mut delivered, cap, through);
     let mut h = from.h.clone();
     h.merge(&assembled.h);
     let kept = if from.lost() { None } else { from.lowest };
@@ -1719,16 +1840,11 @@ pub async fn dispatch_once_owned(
                 match start_from_token(state, &job) {
                     Ok(KeepingStart::Waits) => continue,
                     Ok(KeepingStart::Refused(refused, from)) => {
-                        let present = match state.engine.version_vector() {
-                            Ok(present) => present,
-                            Err(e) => {
-                                warn!(subscription = %job.id, error = %e, "could not read this node's version vector");
-                                read_failed = true;
-                                local_faults += 1;
-                                class_step::local_fault();
-                                continue;
-                            }
-                        };
+                        // The read-again's place is this member's present place under the cap: the cap itself, which
+                        // the next pass asks `behind` of (ONE VECTOR, unit WH 1c-1). Below it, at an origin where the
+                        // witnessed vector is above the version vector, the next pass would read what it holds only as
+                        // state again, and a window of entries none wanted would stall it.
+                        let present = from.cap.clone();
                         let reason = match refused {
                             // A span this member holds only as state: the state was applied with no event.
                             ResumeRefusal::HeldSpan => {
@@ -1742,7 +1858,13 @@ pub async fn dispatch_once_owned(
                         planned.push(read_again(state, job, &from, present, reason));
                         continue;
                     }
-                    Ok(KeepingStart::Plan(from)) => Some(from),
+                    Ok(KeepingStart::Plan(from)) => {
+                        #[cfg(test)]
+                        if let Some(hook) = &backoff.after_read {
+                            hook();
+                        }
+                        Some(from)
+                    }
                     Err(kimmy_storage::StorageError::Stopping(reason)) => {
                         debug!(%reason, "webhook dispatch ended: this node is shutting down");
                         return true;
@@ -1763,50 +1885,65 @@ pub async fn dispatch_once_owned(
                 None
             };
 
-            let progress = match keeping.as_ref().map(|from| from.delivered.clone()) {
-                Some(delivered) => Ok(delivered),
-                None => union_progress(state, &job.id),
-            };
-            let mut progress = match progress {
-                Ok(progress) => progress,
-                // The node is stopping: the pass ends quietly, planning nothing
-                // from a union it did not finish reading.
-                Err(kimmy_storage::StorageError::Stopping(reason)) => {
-                    debug!(%reason, "webhook dispatch ended: this node is shutting down");
-                    return true;
+            // **The cap** (unit WH, pair 1c-1; plan draft 7n, 6.4 step 3): the witnessed vector of the pass's one read.
+            // Nothing above it is planned, and ONE VECTOR answers both `behind` and the carry-forward (WH-53).
+            //
+            // A keeping subscription's cap is its one read's (`resume_verdict`'s). **V1:** it plans from the token's
+            // vector lowered, origin by origin, to the cap, its own token too, so a change the token covers and this
+            // member lacks is in a later window. The lowering is kept only in the `to` of an accepted send (which
+            // follows the plan): until one is accepted, the receiver holds the old token, nothing of this member's
+            // has reached it, and each pass lowers afresh (7n 6.4 step 3, as corrected). A first delivery's place is
+            // V1-W's, already under the cap.
+            //
+            // A tokenless subscription reads the cap here, BEFORE the window (as the version vector was read before,
+            // and for the same reason: an entry appended between this read and the scan is above it, so it stays
+            // uncovered and is delivered by a later pass), after its records, and plans from V1-W's place under it.
+            let (mut progress, cap) = match keeping.as_ref() {
+                Some(from) if from.place.is_some() => {
+                    (from.delivered.meet(&from.cap), from.cap.clone())
                 }
-                // Not measured, and not planned: a lower union than the truth
-                // could invalidate a subscription that is not behind.
-                Err(e) => {
-                    warn!(subscription = %job.id, error = %e, "could not read a subscription's progress");
-                    read_failed = true;
-                    local_faults += 1;
-                    class_step::local_fault();
-                    continue;
+                Some(from) => (from.delivered.clone(), from.cap.clone()),
+                None => {
+                    let records = match progress_records(state, &job.id) {
+                        Ok(records) => records,
+                        // The node is stopping: the pass ends quietly, planning nothing from records it did not
+                        // finish reading.
+                        Err(kimmy_storage::StorageError::Stopping(reason)) => {
+                            debug!(%reason, "webhook dispatch ended: this node is shutting down");
+                            return true;
+                        }
+                        // Not measured, and not planned: a lower place than the truth sends again what was sent.
+                        Err(e) => {
+                            warn!(subscription = %job.id, error = %e, "could not read a subscription's progress");
+                            read_failed = true;
+                            local_faults += 1;
+                            class_step::local_fault();
+                            continue;
+                        }
+                    };
+                    let cap = match state.engine.witnessed_vector() {
+                        Ok(cap) => cap,
+                        Err(e) => {
+                            warn!(subscription = %job.id, error = %e, "could not read this node's witnessed vector");
+                            read_failed = true;
+                            local_faults += 1;
+                            class_step::local_fault();
+                            continue;
+                        }
+                    };
+                    #[cfg(test)]
+                    if let Some(hook) = &backoff.after_cap_read {
+                        hook();
+                    }
+                    // **V1-W** (7n 6.5, as corrected): this member's own record, raised by another's lowered to the
+                    // cap only where it has none, or that record covers its own record's stamp.
+                    (records.place(&cap), cap)
                 }
             };
-            // `behind` answers "from where must I read", which is the same question
-            // anti-entropy asks of a peer. `None` means the subscription's progress
-            // already covers everything this node holds — it is caught up, and
-            // there is nothing to read, invalidate or deliver.
-            // Read **before** the window is scanned, and the position it names is a
-            // coverage claim (`OPLOG_VERSIONS`, invariant I): every entry of an origin
-            // at or below it is held or marked held, so raising progress to it, capped
-            // by how far the window went, can never step over an entry that arrives
-            // later. An entry appended between this read and the scan is above it, so
-            // it stays uncovered and is delivered by the next pass. Reading it after
-            // the scan would cover that entry without ever having looked at it.
-            let current = match state.engine.version_vector() {
-                Ok(current) => current,
-                Err(e) => {
-                    warn!(subscription = %job.id, error = %e, "could not read this node's version vector");
-                    read_failed = true;
-                    local_faults += 1;
-                    class_step::local_fault();
-                    continue;
-                }
-            };
-            let Some(from) = progress.behind(&current) else {
+            // `behind` answers "from where must I read", which is the same question anti-entropy asks of a peer.
+            // `None` means the place already covers everything this node held at the cap: it is caught up, and there
+            // is nothing to read, invalidate or deliver.
+            let Some(from) = progress.behind(&cap) else {
                 // Nothing new: a receiver that holds none still gets its read-again ([MINE W20]).
                 if let Some(keeping) = keeping.as_ref().filter(|k| k.lost()) {
                     let reason = kimmy_storage::InvalidateReason::StateApplied.as_str();
@@ -1884,18 +2021,16 @@ pub async fn dispatch_once_owned(
             // Every entry from `from` through there was looked at, wanted or not.
             let end = window_end(&window);
             let scanned = window.entries;
-            let undelivered_wanted = scanned
-                .iter()
-                .filter(|e| wanted(e, job.collection_id, &job.operations))
-                .filter(|e| progress.get(e.stamp.origin()) < e.stamp.hlc)
-                .count();
-            let batch: Vec<OplogEntry> = scanned
-                .iter()
-                .filter(|e| wanted(e, job.collection_id, &job.operations))
-                .filter(|e| progress.get(e.stamp.origin()) < e.stamp.hlc)
-                .take(BATCH)
-                .cloned()
-                .collect();
+            // ONE predicate for the backlog count and the batch (unit WH 1c-1): wanted, not covered, and stamped at
+            // or below the cap at its origin. An entry above the cap arrived after the one read: a later pass, whose
+            // cap holds it, sends it. (An entry another member's write superseded is skipped in storage, K1.)
+            let owed = |e: &&OplogEntry| {
+                wanted(e, job.collection_id, &job.operations)
+                    && progress.get(e.stamp.origin()) < e.stamp.hlc
+                    && e.stamp.hlc <= cap.get(e.stamp.origin())
+            };
+            let undelivered_wanted = scanned.iter().filter(owed).count();
+            let batch: Vec<OplogEntry> = scanned.iter().filter(owed).take(BATCH).cloned().collect();
 
             if batch.is_empty()
                 && let Some(keeping) = &keeping
@@ -1945,13 +2080,16 @@ pub async fn dispatch_once_owned(
                     && !(matches!(end, WindowEnd::Exhausted)
                         && backoff.wrote_within(&job.id, limits.progress_heartbeat));
                 if stale {
+                    // Only what was scanned at or below the cap: above it, an entry this pass does not plan.
                     for entry in &scanned {
-                        progress.observe(entry.stamp);
+                        if entry.stamp.hlc <= cap.get(entry.stamp.origin()) {
+                            progress.observe(entry.stamp);
+                        }
                     }
                     // And every origin the window did not mention: the whole window
                     // was looked at, so each is as far on as the window reached,
-                    // and not past what this node held when it was read.
-                    carry_forward(&mut progress, &current, end);
+                    // and not past the cap.
+                    carry_forward(&mut progress, &cap, end);
                     match record_progress(state, &job.id, &progress) {
                         Ok(()) => {
                             backoff.note_wrote(&job.id);
@@ -1978,8 +2116,7 @@ pub async fn dispatch_once_owned(
             }
 
             let frame = keeping.as_ref().map(|from| KeepingFrame {
-                reserve: from.belief.holds.len()
-                    + estimated_to(state, &job, from, &progress, &current),
+                reserve: from.belief.holds.len() + estimated_to(state, &job, from, &progress, &cap),
                 first: if from.lost() {
                     vec![invalidate_event(
                         &job,
@@ -2025,10 +2162,10 @@ pub async fn dispatch_once_owned(
             let delivery = match &keeping {
                 None => assembled.into_delivery(&job.id),
                 Some(from) => {
-                    keeping_delivery(state, &job, from, assembled, &progress, &current, through)
+                    keeping_delivery(state, &job, from, assembled, &progress, &cap, through)
                 }
             };
-            planned.push(Planned { job, progress, current, through, delivery, events });
+            planned.push(Planned { job, progress, cap, through, delivery, events });
         }
         // The owner checks ran: what this member owns, and a plan that read what it
         // needed is a local success.
@@ -2095,7 +2232,7 @@ pub async fn dispatch_once_owned(
                 // Every origin as far on as the window was gone through, so an origin
                 // with nothing wanted in it (this node's own, say) does not pin the
                 // next scan at its floor.
-                carry_forward(&mut plan.progress, &plan.current, plan.through);
+                carry_forward(&mut plan.progress, &plan.cap, plan.through);
                 #[cfg(test)]
                 if backoff.stop_after_accept.as_ref().is_some_and(|stop| stop()) {
                     return outcome;
@@ -3329,13 +3466,16 @@ pub(crate) mod tests {
     /// backlog nor progress (ADR-187): the subscription it could not read was
     /// not measured. It used to read a failed version vector as caught up, and
     /// skip a subscription whose oplog window it could not read, and then
-    /// report a healthy backlog either way.
+    /// report a healthy backlog either way. The position read is the cap's, the
+    /// witnessed vector, since unit WH 1c-1 (it was the version vector).
     #[tokio::test]
     async fn a_pass_whose_later_reads_fail_writes_no_backlog_and_no_progress() {
         for (arm, break_it) in [
             (
-                "the version vector",
-                kimmy_storage::Engine::corrupt_version_vector_for_test as fn(&_),
+                "the witnessed vector",
+                (|engine: &kimmy_storage::Engine| {
+                    engine.fail_next_for_test(kimmy_storage::FailPoint::WitnessedRead, 1)
+                }) as fn(&_),
             ),
             ("the oplog window", kimmy_storage::Engine::corrupt_oplog_for_test),
         ] {
@@ -4252,5 +4392,1522 @@ pub(crate) mod tests {
         );
 
         the_older_write_was_never_applied_and_the_next_is(&world.b, &world.receiver).await;
+    }
+
+    // --- Unit WH, pair 1c, step 1c-1 (WH plan 1c, revision 6, 20bcbbf0: the cap, V1 and V1-W) -----------------------------
+    //
+    // The cap is the witnessed vector of the pass's one read. V1: a keeping subscription plans from its token's vector
+    // lowered, origin by origin, to the cap, and `to` takes its cap only from that lowering. V1-W: a member raises its place
+    // by another member's record, lowered to the cap, only if it has no record of its own for the subscription, or that
+    // record covers the stamp of its own. ONE predicate for the backlog count and the batch. Every RED row fails at its
+    // named CLAIM on efbbf62b; every pin and guard passes there.
+
+    /// Document 5: e, the change of origin o that the member under test lacks.
+    const E: i64 = 5;
+    /// Document 3: u, a wanted change of another origin than e's that the member under test sends while it lacks e.
+    const U: i64 = 3;
+    /// Document 7 of the held worlds: e is its insert and f (or h) its later replace, both of origin o.
+    const HELD: i64 = 7;
+    /// Document 9: w, the witness: a wanted write made after the row's world, which must be the next body.
+    const W: i64 = 9;
+
+    fn a_moment() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    fn orders_id() -> kimmy_core::CollectionId {
+        kimmy_core::ids::CollectionId::derive("shop", "orders")
+    }
+
+    /// Every entry `state` has logged under its own origin.
+    fn own_logged(state: &SharedState) -> Vec<OplogEntry> {
+        let origin = state.engine.origin();
+        logged(state).into_iter().filter(|e| e.stamp.origin() == origin).collect()
+    }
+
+    /// The collections' creations `maker` logged.
+    fn creations(maker: &SharedState) -> Vec<OplogEntry> {
+        logged(maker).into_iter().filter(|e| e.kind == OpKind::CreateCollection).collect()
+    }
+
+    /// The newest entry `state` logged for document `id` of `shop.orders`.
+    fn newest_of(state: &SharedState, id: i64) -> OplogEntry {
+        logged(state)
+            .into_iter()
+            .rfind(|e| e.collection == orders_id() && e.doc_id == Some(DocId::Int64(id)))
+            .expect("premise: the write is logged")
+    }
+
+    /// `state`'s write of document `id` of `shop.orders`, with `v`: its entry.
+    fn write_of(state: &SharedState, id: i64, v: &str) -> OplogEntry {
+        let on = state.engine.get_collection("shop", "orders").unwrap();
+        state.engine.insert(&on, bson::doc! { "_id": id, "v": v }).unwrap();
+        newest_of(state, id)
+    }
+
+    /// Whether `state` holds document `id` of `shop.orders` as `v`.
+    fn holds_as(state: &SharedState, id: i64, v: &str) -> bool {
+        state
+            .engine
+            .get_collection("shop", "orders")
+            .ok()
+            .and_then(|meta| state.engine.get(&meta, &DocId::Int64(id)).unwrap())
+            .is_some_and(|d| d.get_str("v").is_ok_and(|held| held == v))
+    }
+
+    /// Whether `events` carry the event of `entry` (its `eventId`: the entry's stamp).
+    fn carries(events: &[serde_json::Value], entry: &OplogEntry) -> bool {
+        let id = event_id(entry);
+        events.iter().any(|e| e["eventId"] == id.as_str())
+    }
+
+    /// The subscription document of a webhook on `shop.orders` for `addr`; `keeping`: `receiverToken: true`.
+    fn hook_for(addr: std::net::SocketAddr, keeping: bool) -> bson::Document {
+        bson::doc! {
+            "url": format!("http://{addr}/hook"), "secret": "s", "database": "shop",
+            "collection": "orders", "operations": Vec::<String>::new(), "receiverToken": keeping,
+        }
+    }
+
+    /// Register `id` on `state` as the registry registers a subscription (webhooks.rs :242–245): with its SEED, this
+    /// member's version vector recorded as delivered, read under the writer and written in the same commit.
+    fn register_seeded(state: &SharedState, id: &str, record: bson::Document) {
+        let meta =
+            state.engine.create_system_collection(WEBHOOKS_DB, WEBHOOKS_COLLECTION).unwrap_or_else(
+                |_| state.engine.get_collection(WEBHOOKS_DB, WEBHOOKS_COLLECTION).unwrap(),
+            );
+        let progress = progress_collection(state).unwrap();
+        let mut document = bson::doc! { "_id": id };
+        document.extend(record);
+        state
+            .engine
+            .write_batch(kimmy_storage::WriterHolder::Write, |scope| {
+                let now = state.engine.version_vector()?;
+                let (seed_id, seed) = progress_record(state, id, &now);
+                scope.insert(&meta, document)?;
+                scope.replace(&progress, &seed_id, seed, true)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// Every member's progress record of `subscription`, as `state` holds them: each record's id and its `delivered`.
+    fn records_of(state: &SharedState, subscription: &str) -> Vec<(String, VersionVector)> {
+        let Ok(meta) = state.engine.get_collection(WEBHOOKS_DB, PROGRESS_COLLECTION) else {
+            return Vec::new();
+        };
+        let prefix = format!("{subscription}:");
+        let mut out = Vec::new();
+        state
+            .engine
+            .for_each_doc(&meta, kimmy_storage::WalkScope::Background, |_id, document| {
+                if let Ok(id) = document.get_str("_id")
+                    && id.starts_with(&prefix)
+                    && let Ok(delivered) = document.get_document("delivered")
+                {
+                    let mut vector = VersionVector::new();
+                    read_delivered(subscription, id, delivered, &mut vector);
+                    out.push((id.to_string(), vector));
+                }
+                Ok(true)
+            })
+            .unwrap();
+        out
+    }
+
+    /// `member`'s own progress record of `subscription`, as `state` holds it. `None`: there is none.
+    fn record_of(
+        state: &SharedState,
+        subscription: &str,
+        member: &SharedState,
+    ) -> Option<VersionVector> {
+        let id = format!("{subscription}:{}", member.engine.node_id());
+        records_of(state, subscription).into_iter().find(|(record, _)| *record == id).map(|r| r.1)
+    }
+
+    /// Whether `state` holds the registration of `subscription`.
+    fn holds_registration(state: &SharedState, subscription: &str) -> bool {
+        state.engine.get_collection(WEBHOOKS_DB, WEBHOOKS_COLLECTION).is_ok_and(|meta| {
+            state.engine.get(&meta, &DocId::String(subscription.to_string())).unwrap().is_some()
+        })
+    }
+
+    /// The stamp of `state`'s OWN progress record of `subscription`, as V1-W reads it: the stored document's, with
+    /// `document_stamp` (docs.rs :658) at the id `{subscription}:{node}`.
+    fn own_record_stamp(state: &SharedState, subscription: &str) -> Option<Stamp> {
+        let meta = state.engine.get_collection(WEBHOOKS_DB, PROGRESS_COLLECTION).ok()?;
+        let id = format!("{subscription}:{}", state.engine.node_id());
+        state.engine.document_stamp(&meta, &DocId::String(id)).unwrap()
+    }
+
+    /// The delivered vector of the token `receiver` holds, decoded. `None`: it holds none.
+    fn held_vector(receiver: &KeepingReceiver, subscription: &str) -> Option<VersionVector> {
+        receiver
+            .held()
+            .and_then(|t| decode_token(subscription, &t))
+            .and_then(|t| t.issued)
+            .map(|i| i.delivered)
+    }
+
+    /// One pass of `state` as `me`, with `backoff`, under `limits`.
+    async fn a_pass_under(
+        state: &SharedState,
+        me: NodeId,
+        backoff: &mut Backoff,
+        limits: Limits,
+    ) -> DispatchOutcome {
+        let policy = EgressPolicy::new(crate::egress::WEBHOOKS, vec!["127.0.0.1".into()]);
+        let client = client(&policy).unwrap();
+        dispatch_once(state, &client, &policy, me, &BTreeSet::new(), backoff, limits).await
+    }
+
+    /// Limits under which every pass of a subscription with nothing wanted RECORDS its position (the heartbeat at 0).
+    fn every_pass_records() -> Limits {
+        Limits { progress_heartbeat: Duration::ZERO, ..Limits::default() }
+    }
+
+    /// `to` takes collection `id` whole from `from` by a one-collection page (`SnapshotProgress::of_collection`): what
+    /// the pages carry is applied as STATE, under `Hold`, and a scoped snapshot grants nothing.
+    fn by_pages(to: &SharedState, from: &SharedState, id: kimmy_core::CollectionId) {
+        let mut progress = kimmy_storage::SnapshotProgress::of_collection(id);
+        let mut pages = 0;
+        while !progress.is_complete() {
+            let page =
+                from.engine.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+            // 8: a collection of a document or two
+            kimmy_storage::test_pull::counted(
+                &mut pages,
+                8,
+                to.engine
+                    .apply_snapshot_page(from.engine.node_id(), &mut progress, &page)
+                    .expect("premise: the page is taken"),
+            );
+        }
+    }
+
+    /// `into` pulls everything `from` holds, as a window served from the start, in position.
+    fn a_pull(into: &SharedState, from: &SharedState) {
+        let window = from
+            .engine
+            .entries_for_peer(Hlc::ZERO, 100_000, kimmy_storage::WalkScope::Background)
+            .unwrap();
+        into.engine
+            .apply_peer_batch(
+                &from.engine.witnessed_vector().unwrap(),
+                &window.entries,
+                window.scanned_to,
+                window.exhausted,
+            )
+            .unwrap();
+    }
+
+    /// A receiver with NO token: it answers every delivery 200 and keeps each body, in order.
+    #[derive(Default)]
+    struct TellingReceiver {
+        bodies: parking_lot::Mutex<Vec<serde_json::Value>>,
+    }
+
+    impl TellingReceiver {
+        fn bodies(&self) -> Vec<serde_json::Value> {
+            self.bodies.lock().clone()
+        }
+        /// The events of every body from the `at`-th on.
+        fn told_from(&self, at: usize) -> Vec<serde_json::Value> {
+            self.bodies()
+                .get(at..)
+                .unwrap_or_default()
+                .iter()
+                .flat_map(|b| b["events"].as_array().cloned().unwrap_or_default())
+                .collect()
+        }
+        /// The document ids of each body from the `at`-th on (a premise's message).
+        fn ids_from(&self, at: usize) -> Vec<Vec<serde_json::Value>> {
+            self.bodies()
+                .get(at..)
+                .unwrap_or_default()
+                .iter()
+                .map(|b| {
+                    b["events"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|e| e["documentKey"]["_id"].clone())
+                        .collect()
+                })
+                .collect()
+        }
+    }
+
+    /// Serve a [`TellingReceiver`] on a real socket, for the life of the test.
+    async fn a_telling_receiver() -> (std::net::SocketAddr, Arc<TellingReceiver>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let receiver = Arc::new(TellingReceiver::default());
+        let serving = Arc::clone(&receiver);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let receiver = Arc::clone(&serving);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    let body = loop {
+                        let Ok(n) = stream.read(&mut buf).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&raw).into_owned();
+                        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                            let len: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse().ok())
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= len {
+                                break body.to_string();
+                            }
+                        }
+                    };
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                    receiver.bodies.lock().push(parsed);
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+        (addr, receiver)
+    }
+
+    // -- WH-46 and WH-47 (a), (b): a keeping receiver, a takeover by a member that lacks a covered change -------------
+
+    /// The world WH-46 (a), (b) and (c) and WH-47 (a) and (b) share (7n's row WH-46, its route hand-driven; revision 6's
+    /// world fix). W makes `shop.orders` under `policy` and writes e (document 5), of origin o. A takes them, so A holds e
+    /// BEFORE the KEEPING subscription is registered there, and the registration's seed covers e. A writes document 1
+    /// and delivers it from nothing, so the receiver holds A's token: its delivered vector covers e (the seed), and its H
+    /// does not name e. B takes the collection's creation and A's own entries (the registration, the seed, document 1
+    /// and A's record), and not e. PREMISES: A's token covers e and its H does not name e; B's belief names A's token;
+    /// B's witnessed vector lacks e; B holds H, so N1 lets it serve.
+    struct Lacking {
+        _dirs: [tempfile::TempDir; 3],
+        /// The writer of e.
+        w: SharedState,
+        /// The member that delivered first, and holds e.
+        a: SharedState,
+        /// The member that takes over, lacking e.
+        b: SharedState,
+        receiver: Arc<KeepingReceiver>,
+        e: OplogEntry,
+        subscription: &'static str,
+    }
+
+    async fn a_takeover_lacking_e(
+        subscription: &'static str,
+        policy: kimmy_core::MergePolicy,
+    ) -> Lacking {
+        let dirs = [
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        ];
+        let (w, a, b) = (
+            crate::state::tests::a_state(&dirs[0]),
+            crate::state::tests::a_state(&dirs[1]),
+            crate::state::tests::a_state(&dirs[2]),
+        );
+        w.engine.create_collection_with_policy("shop", "orders", policy, None).unwrap();
+        let e = write_of(&w, E, "e");
+        a.engine.apply_batch(&logged(&w)).unwrap();
+        let (addr, receiver) = a_keeping_receiver().await;
+        register_seeded(&a, subscription, hook_for(addr, true));
+        a_moment();
+        write_of(&a, 1, "a");
+        a_keeping_pass(&a, node(0xAA), &mut Backoff::default()).await;
+        let a_token = receiver.held().unwrap_or_else(|| {
+            panic!(
+                "premise: A delivered and the receiver holds A's token: {:?}",
+                summary(&receiver.heard())
+            )
+        });
+        assert_eq!(
+            receiver.applied().iter().map(|e| e["documentKey"]["_id"].clone()).collect::<Vec<_>>(),
+            vec![serde_json::json!(1)],
+            "premise: the receiver applied document 1, from A"
+        );
+        let issued = decode_token(subscription, &a_token)
+            .and_then(|token| token.issued)
+            .expect("premise: A's token reads");
+        let h = issued.h.clone().expect("premise: A's token carries H");
+        assert!(
+            issued.delivered.get(e.stamp.origin()) >= e.stamp.hlc
+                && h.get(e.stamp.origin()) < e.stamp.hlc,
+            "premise: A's token covers e and its H does not name e: delivered {:?}, H {:?}, e {:?}",
+            issued.delivered,
+            h,
+            e.stamp
+        );
+
+        b.engine.apply_batch(&creations(&w)).unwrap();
+        b.engine.apply_batch(&own_logged(&a)).unwrap();
+        assert!(
+            holds_registration(&b, subscription) && record_of(&b, subscription, &a).is_some(),
+            "premise: B holds the registration and A's record"
+        );
+        assert_eq!(
+            place_of(&b, subscription).as_deref(),
+            Some(a_token.as_str()),
+            "premise: B's belief names A's token"
+        );
+        let witnessed = b.engine.witnessed_vector().unwrap();
+        assert!(
+            witnessed.get(e.stamp.origin()) < e.stamp.hlc && !holds_as(&b, E, "e"),
+            "premise: B's witnessed vector lacks e"
+        );
+        assert!(
+            h.iter().all(|(origin, hlc)| witnessed.get(origin) >= hlc),
+            "premise: B holds A's H, so N1 lets it serve"
+        );
+        Lacking { _dirs: dirs, w, a, b, receiver, e, subscription }
+    }
+
+    /// The world fix's step (revision 6, "The keeping rows' world fix"): B writes u (document 3), of B's origin, another
+    /// than e's, under its cap and the live write of its document (N2: a boundary does not pass it over). N1, a PREMISE,
+    /// asserted before u is sent: u's stamp is above the receiver's token and above every member's record, at u's origin.
+    /// Then B passes, with `backoff`. Answers u's entry and the requests of that pass.
+    async fn b_sends_u(
+        b: &SharedState,
+        receiver: &KeepingReceiver,
+        subscription: &str,
+        backoff: &mut Backoff,
+    ) -> (OplogEntry, Vec<Heard>) {
+        let u = write_of(b, U, "u");
+        let token = held_vector(receiver, subscription).unwrap_or_default();
+        let records = records_of(b, subscription);
+        assert!(
+            token.get(u.stamp.origin()) < u.stamp.hlc
+                && records.iter().all(|(_, record)| record.get(u.stamp.origin()) < u.stamp.hlc),
+            "premise (N1): u's stamp is above the receiver's token and every member's record at u's origin: token \
+             {token:?}, records {records:?}, u {:?}",
+            u.stamp
+        );
+        let at = receiver.heard().len();
+        a_keeping_pass(b, node(0xBB), backoff).await;
+        (u, receiver.heard()[at..].to_vec())
+    }
+
+    /// Whether the request that carried u was accepted, its answer heard.
+    fn u_accepted(pass: &[Heard], u: &OplogEntry) -> bool {
+        pass.iter().any(|h| h.status == 200 && h.answered && carries(&h.events(), u))
+    }
+
+    /// WH-46's FIRST CLAIM, in (a), (b), (c) and (s): u is accepted, and the receiver holds a token B issued (its
+    /// `issued.by` is B's origin).
+    fn the_first_claim(
+        b: &SharedState,
+        receiver: &KeepingReceiver,
+        subscription: &str,
+        u: &OplogEntry,
+        pass: &[Heard],
+    ) {
+        let by = receiver
+            .held()
+            .and_then(|t| decode_token(subscription, &t))
+            .and_then(|t| t.issued)
+            .map(|issued| issued.by);
+        assert!(
+            u_accepted(pass, u) && by == Some(b.engine.origin()),
+            "CLAIM: u is accepted, and the receiver holds a token B issued: {:?}",
+            summary(pass)
+        );
+    }
+
+    /// e reaches B, by a pull of every entry W logged. PREMISE, asserted as it arrives: e wins on B (B holds document 5
+    /// as e wrote it).
+    fn e_reaches(b: &SharedState, w: &SharedState) {
+        b.engine.apply_batch(&logged(w)).unwrap();
+        assert!(holds_as(b, E, "e"), "premise: e wins on B as it arrives");
+    }
+
+    /// WH-46's CLAIM: when e reaches B, IT IS DELIVERED: within B's next two passes, the receiver applies e.
+    async fn e_is_delivered(b: &SharedState, receiver: &KeepingReceiver, e: &OplogEntry) {
+        let at = receiver.heard().len();
+        for _ in 0..2 {
+            a_keeping_pass(b, node(0xBB), &mut Backoff::default()).await;
+        }
+        assert!(
+            carries(&receiver.applied(), e),
+            "CLAIM: when e reaches B, it is delivered: {:?}",
+            summary(&receiver.heard()[at..])
+        );
+    }
+
+    /// WH-46 (a), the `document` leg (7n :1228; revision 6). B takes over from A's token, which covers e, lacking e. B
+    /// delivers u, accepted, before e reaches it. On efbbf62b u was planned from the token's vector unlowered, so the
+    /// `to` the receiver holds covers e. PREMISES: [`a_takeover_lacking_e`]'s, N1 in [`b_sends_u`], and e wins on B as it
+    /// arrives. FIRST CLAIM: u is accepted, and the receiver holds a token B issued. CLAIM: when e reaches B, IT IS
+    /// DELIVERED.
+    #[tokio::test]
+    async fn a_takeover_lacking_a_change_its_token_covers_delivers_it_when_it_arrives_document() {
+        let world = a_takeover_lacking_e("wh_1c_46a", kimmy_core::MergePolicy::Document).await;
+        let (u, pass) =
+            b_sends_u(&world.b, &world.receiver, world.subscription, &mut Backoff::default()).await;
+        the_first_claim(&world.b, &world.receiver, world.subscription, &u, &pass);
+        e_reaches(&world.b, &world.w);
+        e_is_delivered(&world.b, &world.receiver, &world.e).await;
+    }
+
+    /// WH-46 (b), the `field` leg: (a)'s world and claims in a `field` collection.
+    #[tokio::test]
+    async fn a_takeover_lacking_a_change_its_token_covers_delivers_it_when_it_arrives_field() {
+        let world = a_takeover_lacking_e("wh_1c_46b", kimmy_core::MergePolicy::Field).await;
+        let (u, pass) =
+            b_sends_u(&world.b, &world.receiver, world.subscription, &mut Backoff::default()).await;
+        the_first_claim(&world.b, &world.receiver, world.subscription, &u, &pass);
+        e_reaches(&world.b, &world.w);
+        e_is_delivered(&world.b, &world.receiver, &world.e).await;
+    }
+
+    /// WH-46 (c), the one read (7n :1228; revision 6). (a)'s world; e arrives at the NEW seam just after B's one read
+    /// (`Backoff::with_after_read_hook`), on B's takeover pass, which is the pass that sends u (the SEAM pass). The cap is
+    /// the vector that read witnessed, which lacks e. PREMISES: (a)'s; the seam ran; e won on B as it arrived. FIRST
+    /// CLAIM: u is accepted, and the receiver holds a token B issued. CLAIM: e, which reached B in that pass, IS
+    /// DELIVERED. The planted bug (wh46c) takes the cap from a witnessed vector read after the one read.
+    #[tokio::test]
+    async fn a_change_that_arrives_just_after_the_one_read_of_a_takeover_is_delivered() {
+        let world = a_takeover_lacking_e("wh_1c_46c", kimmy_core::MergePolicy::Document).await;
+        let seamed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (engine, brought, once) =
+            (Arc::clone(&world.b.engine), vec![world.e.clone()], Arc::clone(&seamed));
+        let mut seam = Backoff::default().with_after_read_hook(move || {
+            if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                engine.apply_batch(&brought).unwrap();
+            }
+        });
+        let (u, pass) = b_sends_u(&world.b, &world.receiver, world.subscription, &mut seam).await;
+        assert!(
+            seamed.load(std::sync::atomic::Ordering::SeqCst),
+            "premise: the seam ran, on B's takeover pass"
+        );
+        assert!(holds_as(&world.b, E, "e"), "premise: e won on B as it arrived, at the seam");
+        the_first_claim(&world.b, &world.receiver, world.subscription, &u, &pass);
+        e_is_delivered(&world.b, &world.receiver, &world.e).await;
+    }
+
+    /// WH-46 (s), the seed of the first delivery (Q9; revision 6). W writes e; A takes it, and the KEEPING subscription is
+    /// registered on A after, so A's seed covers e. NO delivery is made before B's first. B takes the collection's
+    /// creation and A's own entries (the registration and A's seed), and not e. PREMISES: B's witnessed vector lacks e;
+    /// B's records include A's seed, which covers e; B has no own record; B's records name no belief or place; the
+    /// receiver holds no token; N1. B's FIRST
+    /// delivery is u, accepted, before e reaches B by a pull. FIRST CLAIM: u is accepted, and the receiver holds a token
+    /// B issued. CLAIM: when e reaches B, IT IS DELIVERED.
+    #[tokio::test]
+    async fn a_first_delivery_from_a_seed_that_covers_a_change_it_lacks_delivers_it_when_it_arrives()
+     {
+        let subscription = "wh_1c_46s";
+        let dirs = [
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        ];
+        let (w, a, b) = (
+            crate::state::tests::a_state(&dirs[0]),
+            crate::state::tests::a_state(&dirs[1]),
+            crate::state::tests::a_state(&dirs[2]),
+        );
+        w.engine.create_collection("shop", "orders").unwrap();
+        let e = write_of(&w, E, "e");
+        a.engine.apply_batch(&logged(&w)).unwrap();
+        let (addr, receiver) = a_keeping_receiver().await;
+        register_seeded(&a, subscription, hook_for(addr, true));
+        b.engine.apply_batch(&creations(&w)).unwrap();
+        b.engine.apply_batch(&own_logged(&a)).unwrap();
+
+        assert!(
+            b.engine.witnessed_vector().unwrap().get(e.stamp.origin()) < e.stamp.hlc,
+            "premise: B's witnessed vector lacks e"
+        );
+        assert!(
+            record_of(&b, subscription, &a)
+                .is_some_and(|seed| seed.get(e.stamp.origin()) >= e.stamp.hlc),
+            "premise: B's records include A's seed, which covers e: {:?}",
+            records_of(&b, subscription)
+        );
+        assert!(
+            holds_registration(&b, subscription) && record_of(&b, subscription, &a).is_some(),
+            "premise: B holds the registration and A's record"
+        );
+        assert!(record_of(&b, subscription, &b).is_none(), "premise: B has no own record");
+        assert!(
+            place_of(&b, subscription).is_none(),
+            "premise: B's records name no belief or place"
+        );
+        assert!(receiver.held().is_none(), "premise: the receiver holds no token");
+
+        let (u, pass) = b_sends_u(&b, &receiver, subscription, &mut Backoff::default()).await;
+        the_first_claim(&b, &receiver, subscription, &u, &pass);
+        e_reaches(&b, &w);
+        e_is_delivered(&b, &receiver, &e).await;
+    }
+
+    /// WH-46 (o), V1's lowering for the member's OWN token (revision 6; the manager's rule (b)). HAND-BUILT: no product
+    /// route builds an own token above the cap (7n 6.4, ST 3.5.8). B's progress record names, as belief and place, a token
+    /// ISSUED BY B whose delivered vector at o is above B's witnessed vector there, covering e, which B lacks; its H is
+    /// empty, at or below B's witnessed vector, so N1 does not wait; a keeping receiver holds it; no retention has run.
+    /// PREMISES (before u): the token decodes with `issued.by` B's origin; its delivered vector at o is above B's
+    /// witnessed vector and at or above e; B lacks e; H is at or below B's witnessed vector; the horizon is ZERO; N1; N2
+    /// (u is the live write of its document, and B's own token takes no boundary). FIRST CLAIM: u is accepted, and the
+    /// receiver holds u's `to` (not the hand-built token). CLAIM: when e reaches B, IT IS DELIVERED.
+    #[tokio::test]
+    async fn an_own_token_above_the_cap_is_lowered_so_a_change_it_covers_is_delivered_when_it_arrives()
+     {
+        let subscription = "wh_1c_46o";
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let (w, b) =
+            (crate::state::tests::a_state(&dirs[0]), crate::state::tests::a_state(&dirs[1]));
+        w.engine.create_collection("shop", "orders").unwrap();
+        let e = write_of(&w, E, "e");
+        b.engine.apply_batch(&creations(&w)).unwrap();
+        let (addr, receiver) = a_keeping_receiver().await;
+        subscribe(&b, subscription, hook_for(addr, true));
+
+        let mut delivered = b.engine.version_vector().unwrap();
+        delivered.observe(e.stamp);
+        let stamp = top_of(&delivered).expect("a vector with an origin has a top");
+        let built = encode_token(
+            subscription,
+            &ResumeToken::issued(stamp, b.engine.origin(), delivered.clone())
+                .in_chain(None, None)
+                .in_h(Some(VersionVector::new())),
+        );
+        let belief = Belief {
+            holds: built.clone(),
+            place: built.clone(),
+            heard_ms: kimmy_storage::physical_now_ms() as i64,
+        };
+        record_keeping(&b, subscription, &belief, &delivered, None).unwrap();
+        *receiver.held.lock() = Some(built.clone());
+
+        let issued = decode_token(subscription, &built)
+            .and_then(|t| t.issued)
+            .expect("premise: the hand-built token reads");
+        let witnessed = b.engine.witnessed_vector().unwrap();
+        assert_eq!(issued.by, b.engine.origin(), "premise: the token was issued by B");
+        assert!(
+            issued.delivered.get(e.stamp.origin()) > witnessed.get(e.stamp.origin())
+                && issued.delivered.get(e.stamp.origin()) >= e.stamp.hlc,
+            "premise: its delivered vector at o is above B's witnessed vector there, and at or above e"
+        );
+        assert!(!holds_as(&b, E, "e"), "premise: B lacks e");
+        assert!(
+            issued.h.as_ref().is_some_and(|h| h.iter().all(|(o, hlc)| witnessed.get(o) >= hlc)),
+            "premise: H is at or below B's witnessed vector"
+        );
+        assert_eq!(
+            b.engine.oplog_collected_through().unwrap(),
+            Hlc::ZERO,
+            "premise: the horizon is ZERO"
+        );
+        assert_eq!(
+            place_of(&b, subscription).as_deref(),
+            Some(built.as_str()),
+            "premise: B's record names the hand-built token"
+        );
+
+        let (u, pass) = b_sends_u(&b, &receiver, subscription, &mut Backoff::default()).await;
+        let u_to = pass
+            .iter()
+            .find(|h| carries(&h.events(), &u))
+            .and_then(Heard::sent_to)
+            .map(str::to_string);
+        assert!(
+            u_accepted(&pass, &u)
+                && u_to.is_some()
+                && receiver.held() == u_to
+                && receiver.held().as_deref() != Some(built.as_str()),
+            "CLAIM: u is accepted, and the receiver holds u's `to`: {:?}",
+            summary(&pass)
+        );
+        e_reaches(&b, &w);
+        e_is_delivered(&b, &receiver, &e).await;
+    }
+
+    /// WH-47 (a) and (b) (7n :1229): WH-46's world; B delivers u, accepted, and the receiver returns to A, which holds e,
+    /// before e reaches B. PREMISES: [`a_takeover_lacking_e`]'s; N1; u accepted, and the receiver holds a token B
+    /// issued; A takes B's own entries, and the token A plans from was issued by B; A holds e. CLAIM: A DELIVERS e
+    /// (within two passes).
+    async fn the_token_handed_on_lets_the_next_deliver_e(
+        subscription: &'static str,
+        policy: kimmy_core::MergePolicy,
+    ) {
+        let world = a_takeover_lacking_e(subscription, policy).await;
+        let (u, pass) =
+            b_sends_u(&world.b, &world.receiver, world.subscription, &mut Backoff::default()).await;
+        let held = world.receiver.held().unwrap_or_default();
+        assert!(
+            u_accepted(&pass, &u)
+                && decode_token(subscription, &held)
+                    .and_then(|t| t.issued)
+                    .is_some_and(|i| i.by == world.b.engine.origin()),
+            "premise: u is accepted, and the receiver holds a token B issued: {:?}",
+            summary(&pass)
+        );
+
+        world.a.engine.apply_batch(&own_logged(&world.b)).unwrap();
+        assert!(
+            place_of(&world.a, subscription)
+                .and_then(|t| decode_token(subscription, &t))
+                .and_then(|t| t.issued)
+                .is_some_and(|i| i.by == world.b.engine.origin()),
+            "premise: the token A plans from was issued by B"
+        );
+        assert!(holds_as(&world.a, E, "e"), "premise: A holds e");
+        let at = world.receiver.heard().len();
+        for _ in 0..2 {
+            a_keeping_pass(&world.a, node(0xAA), &mut Backoff::default()).await;
+        }
+        assert!(
+            carries(&world.receiver.applied(), &world.e),
+            "CLAIM: A delivers e: {:?}",
+            summary(&world.receiver.heard()[at..])
+        );
+    }
+
+    /// WH-47 (a), the `document` leg: [`the_token_handed_on_lets_the_next_deliver_e`].
+    #[tokio::test]
+    async fn the_token_a_member_lacking_a_change_hands_on_lets_the_next_deliver_it_document() {
+        the_token_handed_on_lets_the_next_deliver_e("wh_1c_47a", kimmy_core::MergePolicy::Document)
+            .await;
+    }
+
+    /// WH-47 (b), the `field` leg: [`the_token_handed_on_lets_the_next_deliver_e`].
+    #[tokio::test]
+    async fn the_token_a_member_lacking_a_change_hands_on_lets_the_next_deliver_it_field() {
+        the_token_handed_on_lets_the_next_deliver_e("wh_1c_47b", kimmy_core::MergePolicy::Field)
+            .await;
+    }
+
+    // -- WH-47 (d), WH-52 (a) and (b), WH-47 (f): an entry held above the cap ------------------------------------------
+
+    /// The held world WH-47 (d) and (f) and WH-52 (a) and (b) share (7n :1229, (d), S1; :1234). W makes `shop.orders`
+    /// and B takes its creation; the subscription is registered on B with its seed (`keeping` or not). W then writes w0
+    /// (document 10), e (document 7's insert, `v` "e") and f (document 7's replace, `v` "f"), all of origin o: w0 older
+    /// than e, e than f. B takes W's entries through w0 in position, and document 7 by a ONE-COLLECTION page of
+    /// `shop.orders`, so it holds f under `Hold` and never sees e. PREMISES: B's witnessed vector lacks e, and f stands
+    /// above it; B's log holds f; f is IN THE PASS's WINDOW: B's own record at o is below w0, so the subscription is
+    /// behind at o below f, with w0 wanted and under the cap.
+    struct HeldAbove {
+        _dirs: [tempfile::TempDir; 2],
+        w: SharedState,
+        b: SharedState,
+        e: OplogEntry,
+        f: OplogEntry,
+    }
+
+    fn a_change_held_above_the_cap(subscription: &str, hook: bson::Document) -> HeldAbove {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let (w, b) =
+            (crate::state::tests::a_state(&dirs[0]), crate::state::tests::a_state(&dirs[1]));
+        let on_w = w.engine.create_collection("shop", "orders").unwrap();
+        b.engine.apply_batch(&creations(&w)).unwrap();
+        register_seeded(&b, subscription, hook);
+        a_moment();
+        let w0 = write_of(&w, 10, "w0");
+        a_moment();
+        let e = write_of(&w, HELD, "e");
+        a_moment();
+        w.engine
+            .replace(&on_w, &DocId::Int64(HELD), bson::doc! { "_id": HELD, "v": "f" }, false)
+            .unwrap();
+        let f = newest_of(&w, HELD);
+        let through_w0: Vec<_> = logged(&w).into_iter().filter(|x| x.stamp <= w0.stamp).collect();
+        b.engine.apply_batch(&through_w0).unwrap();
+        by_pages(&b, &w, orders_id());
+
+        let witnessed = b.engine.witnessed_vector().unwrap();
+        let o = e.stamp.origin();
+        assert!(
+            witnessed.get(o) < e.stamp.hlc
+                && witnessed.get(o) < f.stamp.hlc
+                && holds_as(&b, HELD, "f"),
+            "premise: B holds document 7 as f wrote it, its witnessed vector lacks e, and f stands above it: \
+             witnessed {:?}, e {:?}, f {:?}",
+            witnessed.get(o),
+            e.stamp,
+            f.stamp
+        );
+        assert!(
+            b.engine.oplog_entry(&f.stamp).unwrap().is_some()
+                && b.engine.oplog_entry(&e.stamp).unwrap().is_none(),
+            "premise: B's log holds f (under `Hold`) and not e"
+        );
+        assert!(
+            record_of(&b, subscription, &b).is_some_and(|own| own.get(o) < w0.stamp.hlc)
+                && witnessed.get(o) >= w0.stamp.hlc,
+            "premise: f is in the pass's window: B's place at o is below w0, which is under the cap: {:?}",
+            records_of(&b, subscription)
+        );
+        HeldAbove { _dirs: dirs, w, b, e, f }
+    }
+
+    /// WH-47 (d), the `to` side, a healthy world with no race (7n :1229, draft 7b M1, 7c, 7d S1). [`a_change_held_above_the_cap`]
+    /// for a KEEPING receiver, whose first delivery is B's. B writes u (document 3, of B's origin, under its cap) and
+    /// passes. A holds e (W's entries through e: it is the live write of document 7 there) and takes B's own entries, so
+    /// the receiver moves to A. FIRST CLAIM: B does NOT send f. PREMISES after it: u is accepted, and the receiver holds a
+    /// token B issued; the token A plans from was issued by B; A holds e. CLAIM: A DELIVERS e.
+    #[tokio::test]
+    async fn a_change_held_above_the_cap_is_not_sent_and_the_token_handed_on_lets_the_next_deliver_the_one_below_it()
+     {
+        let subscription = "wh_1c_47d";
+        let (addr, receiver) = a_keeping_receiver().await;
+        let world = a_change_held_above_the_cap(subscription, hook_for(addr, true));
+        let dir_a = tempfile::tempdir().unwrap();
+        let a = crate::state::tests::a_state(&dir_a);
+        let through_e: Vec<_> =
+            logged(&world.w).into_iter().filter(|x| x.stamp <= world.e.stamp).collect();
+        a.engine.apply_batch(&through_e).unwrap();
+        let u = write_of(&world.b, U, "u");
+
+        a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        let pass = receiver.heard();
+        assert!(
+            !pass.iter().any(|h| carries(&h.events(), &world.f)),
+            "CLAIM: B does not send f: {:?}",
+            summary(&pass)
+        );
+        assert!(
+            u_accepted(&pass, &u)
+                && receiver
+                    .held()
+                    .and_then(|t| decode_token(subscription, &t))
+                    .and_then(|t| t.issued)
+                    .is_some_and(|i| i.by == world.b.engine.origin()),
+            "premise: u is accepted, and the receiver holds a token B issued: {:?}",
+            summary(&pass)
+        );
+
+        a.engine.apply_batch(&own_logged(&world.b)).unwrap();
+        assert!(
+            place_of(&a, subscription)
+                .and_then(|t| decode_token(subscription, &t))
+                .and_then(|t| t.issued)
+                .is_some_and(|i| i.by == world.b.engine.origin()),
+            "premise: the token A plans from was issued by B"
+        );
+        assert!(holds_as(&a, HELD, "e"), "premise: A holds e");
+        let at = receiver.heard().len();
+        for _ in 0..2 {
+            a_keeping_pass(&a, node(0xAA), &mut Backoff::default()).await;
+        }
+        assert!(
+            carries(&receiver.applied(), &world.e),
+            "CLAIM: A delivers e: {:?}",
+            summary(&receiver.heard()[at..])
+        );
+    }
+
+    /// WH-52 (a), nothing above the cap (7n :1234, ruled). [`a_change_held_above_the_cap`] for a keeping receiver; B
+    /// writes u and passes. FIRST CLAIM: the pass's bodies carry u and NOT f. Then a pull raises B's vector past f
+    /// (asserted), and B passes twice more. CLAIM: over that pass and the ones after it, EXACTLY ONE body carries f.
+    #[tokio::test]
+    async fn a_change_above_the_cap_is_sent_once_after_a_pull_covers_it() {
+        let subscription = "wh_1c_52a";
+        let (addr, receiver) = a_keeping_receiver().await;
+        let world = a_change_held_above_the_cap(subscription, hook_for(addr, true));
+        let u = write_of(&world.b, U, "u");
+
+        a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        let pass: Vec<serde_json::Value> =
+            receiver.heard().iter().flat_map(Heard::events).collect();
+        assert!(
+            carries(&pass, &u) && !carries(&pass, &world.f),
+            "CLAIM: the pass's bodies carry u and not f: {:?}",
+            summary(&receiver.heard())
+        );
+
+        a_pull(&world.b, &world.w);
+        assert!(
+            world.b.engine.witnessed_vector().unwrap().get(world.f.stamp.origin())
+                >= world.f.stamp.hlc,
+            "premise: the pull raises B's vector past f"
+        );
+        for _ in 0..2 {
+            a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        }
+        let carrying_f = receiver.heard().iter().filter(|h| carries(&h.events(), &world.f)).count();
+        assert_eq!(
+            carrying_f,
+            1,
+            "CLAIM: over that pass and the ones after it, exactly one body carries f: {:?}",
+            summary(&receiver.heard())
+        );
+    }
+
+    /// WH-52 (b), the count (7n :1234; a PIN on efbbf62b). [`a_change_held_above_the_cap`] for a keeping receiver; B
+    /// writes u, then takes v, an entry of a THIRD origin (Q's) in another collection, not wanted and under the cap, stamped
+    /// after u. PREMISES: v stands in the window after u; the window reaches the log's end. CLAIM: the pass's `to`
+    /// reaches v.
+    #[tokio::test]
+    async fn the_to_of_a_pass_with_a_change_above_the_cap_reaches_the_windows_end() {
+        let subscription = "wh_1c_52b";
+        let (addr, receiver) = a_keeping_receiver().await;
+        let world = a_change_held_above_the_cap(subscription, hook_for(addr, true));
+        let u = write_of(&world.b, U, "u");
+        a_moment();
+        let dir_q = tempfile::tempdir().unwrap();
+        let q = crate::state::tests::a_state(&dir_q);
+        let elsewhere = q.engine.create_collection("shop", "other").unwrap();
+        q.engine.insert(&elsewhere, bson::doc! { "_id": 1i64 }).unwrap();
+        let v = logged(&q).pop().expect("premise: Q's write is logged");
+        world.b.engine.apply_batch(&logged(&q)).unwrap();
+
+        assert!(
+            v.stamp > u.stamp
+                && v.collection != orders_id()
+                && world.b.engine.witnessed_vector().unwrap().get(v.stamp.origin()) >= v.stamp.hlc,
+            "premise: v, of a third origin, unwanted and under the cap, stands after u"
+        );
+        assert!(
+            world
+                .b
+                .engine
+                .entries_for_delivery(Hlc::ZERO, BATCH * 4, kimmy_storage::WalkScope::Background)
+                .unwrap()
+                .exhausted,
+            "premise: the window reaches the log's end"
+        );
+        a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        let to = receiver
+            .heard()
+            .last()
+            .and_then(Heard::sent_to)
+            .and_then(|t| decode_token(subscription, t))
+            .and_then(|t| t.issued)
+            .map(|i| i.delivered)
+            .unwrap_or_default();
+        assert!(
+            to.get(v.stamp.origin()) >= v.stamp.hlc,
+            "CLAIM: the pass's `to` reaches v: {to:?}, v {:?}",
+            v.stamp
+        );
+    }
+
+    /// WH-47 (f), REBUILT (F5; revision 6): [`a_change_held_above_the_cap`] for a TOKENLESS receiver (h is the held
+    /// replace, f's place), so the subscription is registered on B and A has no own record. A holds e (W's entries
+    /// through e). B passes; then A takes B's own entries (the registration, the seed and B's record). PREMISES: B's
+    /// witnessed vector lacks e, and h is above it; h is in B's window; A holds e; A has no own progress record (so it
+    /// adopts B's). CLAIM: when A plans, A DELIVERS e (within two passes).
+    #[tokio::test]
+    async fn a_record_is_not_raised_above_the_cap_so_the_next_member_tells_what_it_lacked() {
+        let subscription = "wh_1c_47f";
+        let (addr, receiver) = a_telling_receiver().await;
+        let world = a_change_held_above_the_cap(subscription, hook_for(addr, false));
+        let dir_a = tempfile::tempdir().unwrap();
+        let a = crate::state::tests::a_state(&dir_a);
+        let through_e: Vec<_> =
+            logged(&world.w).into_iter().filter(|x| x.stamp <= world.e.stamp).collect();
+        a.engine.apply_batch(&through_e).unwrap();
+
+        a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        a.engine.apply_batch(&own_logged(&world.b)).unwrap();
+        assert!(holds_as(&a, HELD, "e"), "premise: A holds e");
+        assert!(record_of(&a, subscription, &a).is_none(), "premise: A has no own progress record");
+        let at = receiver.bodies().len();
+        for _ in 0..2 {
+            a_keeping_pass(&a, node(0xAA), &mut Backoff::default()).await;
+        }
+        assert!(
+            carries(&receiver.told_from(at), &world.e),
+            "CLAIM: A delivers e: {:?}",
+            receiver.ids_from(at)
+        );
+    }
+
+    /// WH-47 (r), the read-again's `to` under the cap (revision 6; the manager's rule (a)): a PIN. 1b's takeover. The world
+    /// for o (the manager's ruling on red-1, route (i); `WH-1c-1-red-r-world-coder-1.md`): P makes a `field` collection,
+    /// `shop.notes`, with a unique index on `email`, so that P's LAST entry is an observation of its own (a
+    /// `UniqueViolation`, which no window carries), as WH-53's world makes N's; B pulls P's window, so B's witnessed vector
+    /// at o stands above its version vector. Then P makes a LATER write of document 1, and B takes `shop.notes` by a
+    /// one-collection page, which carries that row strictly newer than what B holds, so it holds a span of o as state
+    /// (`state_held`), above A's token (`WH-1c-1-red-r-world-coder-2.md`). B then makes more than `BATCH * 4` ordinary writes of its own to ANOTHER
+    /// collection (F7), before the takeover. B's takeover refuses A's token as `HeldSpan` and sends the read-again
+    /// (`StateApplied`), which the receiver applies; then B writes w (document 9) to the subscription's collection.
+    /// PREMISES: version(B)[o] < witnessed(B)[o], before and after P's later write and the page; state_held(B)[o] above
+    /// A's token at o; B's verdict on A's token is
+    /// `HeldSpan`; the unwanted entries are B's own, in another collection, each above version(B)[o], more than
+    /// `BATCH * 4`; (F7) at every origin other than o where the next pass is behind, the place is at or above the newest
+    /// unwanted entry; the horizon is ZERO. CLAIMS: (1) the receiver applies ONE read-again (`StateApplied`); (2) w is the
+    /// next body, within three passes after the accept.
+    #[tokio::test]
+    async fn a_read_again_after_a_held_span_does_not_stall_the_next_wanted_write() {
+        let world = a_takeover("wh_1c_47r", |_| {}).await;
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let (p, q) =
+            (crate::state::tests::a_state(&dirs[0]), crate::state::tests::a_state(&dirs[1]));
+        let notes = p
+            .engine
+            .create_collection_with_policy("shop", "notes", kimmy_core::MergePolicy::Field, None)
+            .unwrap();
+        let email = kimmy_storage::IndexField { path: "email".into(), descending: false };
+        p.engine.create_index("shop", "notes", vec![email], true, Some("by_email".into())).unwrap();
+        p.engine.insert(&notes, bson::doc! { "_id": 1i64, "email": "x@" }).unwrap();
+        q.engine.apply_batch(&logged(&p)).unwrap();
+        a_moment();
+        p.engine.insert(&notes, bson::doc! { "_id": 3i64, "email": "y@" }).unwrap();
+        a_moment();
+        let on_q = q.engine.get_collection("shop", "notes").unwrap();
+        q.engine.insert(&on_q, bson::doc! { "_id": 2i64, "email": "y@" }).unwrap();
+        p.engine
+            .apply_batch(
+                &own_logged(&q).into_iter().filter(|e| e.kind.is_document()).collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let o = p.engine.origin();
+        a_pull(&world.b, &p);
+        let version = world.b.engine.version_vector().unwrap().get(o);
+        let witnessed = world.b.engine.witnessed_vector().unwrap().get(o);
+        assert!(
+            version < witnessed,
+            "premise: version(B)[o] < witnessed(B)[o]: version {version:?}, witnessed {witnessed:?}"
+        );
+        a_moment();
+        p.engine
+            .replace(
+                &notes,
+                &DocId::Int64(1),
+                bson::doc! { "_id": 1i64, "email": "x@", "n": 2i64 },
+                false,
+            )
+            .unwrap();
+        by_pages(&world.b, &p, kimmy_core::ids::CollectionId::derive("shop", "notes"));
+        let (version, witnessed) = (
+            world.b.engine.version_vector().unwrap().get(o),
+            world.b.engine.witnessed_vector().unwrap().get(o),
+        );
+        assert!(
+            version < witnessed,
+            "premise: after P's later write and the page, still version(B)[o] < witnessed(B)[o]: version \
+             {version:?}, witnessed {witnessed:?}"
+        );
+
+        a_moment();
+        let elsewhere = world.b.engine.create_collection("shop", "other").unwrap();
+        for id in 0..(BATCH * 4 + 44) as i64 {
+            world.b.engine.insert(&elsewhere, bson::doc! { "_id": id }).unwrap();
+        }
+        let unwanted: Vec<_> = own_logged(&world.b)
+            .into_iter()
+            .filter(|x| x.collection == elsewhere.id && x.kind.is_document())
+            .collect();
+        let newest = unwanted.last().expect("premise: the unwanted writes are logged").stamp;
+        assert!(
+            unwanted.len() > BATCH * 4 && unwanted.iter().all(|x| x.stamp.hlc > version),
+            "premise: more than `BATCH * 4` unwanted entries, B's own, in another collection, each above version(B)[o]"
+        );
+        let token =
+            decode_token(world.subscription, &world.a_token).expect("premise: A's token reads");
+        let held = world.b.engine.state_held().unwrap().get(o);
+        let token_at_o = token.issued.as_ref().map_or(Hlc::ZERO, |i| i.delivered.get(o));
+        assert!(
+            held > token_at_o,
+            "premise: B holds a span of o as state above A's token: state_held[o] {held:?}, token[o] {token_at_o:?}"
+        );
+        let verdict = world.b.engine.resume_verdict(orders_id(), &token).unwrap();
+        assert_eq!(
+            verdict.refused,
+            Some(ResumeRefusal::HeldSpan),
+            "premise: B's verdict on A's token is `HeldSpan`"
+        );
+        assert_eq!(
+            world.b.engine.oplog_collected_through().unwrap(),
+            Hlc::ZERO,
+            "premise: the horizon is ZERO"
+        );
+
+        let at = world.receiver.heard().len();
+        a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        let read_agains = world
+            .receiver
+            .applied()
+            .iter()
+            .filter(|x| x["operationType"] == "invalidate" && x["reason"] == "StateApplied")
+            .count();
+        assert_eq!(
+            read_agains,
+            1,
+            "CLAIM: the receiver applies one read-again (`StateApplied`): {:?}",
+            summary(&world.receiver.heard()[at..])
+        );
+        let to = held_vector(&world.receiver, world.subscription).unwrap_or_default();
+        let present = world.b.engine.version_vector().unwrap();
+        let short: Vec<_> = present
+            .iter()
+            .filter(|(origin, hlc)| *origin != o && to.get(*origin) < *hlc)
+            .filter(|(origin, _)| to.get(*origin) < newest.hlc)
+            .collect();
+        assert!(
+            short.is_empty(),
+            "premise (F7): at every origin other than o where the next pass is behind, the place is at or above the \
+             newest unwanted entry: {short:?}"
+        );
+
+        let w = write_of(&world.b, W, "w");
+        let at = world.receiver.heard().len();
+        for _ in 0..3 {
+            a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+            if world.receiver.heard().len() > at {
+                break;
+            }
+        }
+        let next = world.receiver.heard().get(at).cloned();
+        assert!(
+            next.as_ref().is_some_and(|h| h.status == 200 && carries(&h.events(), &w)),
+            "CLAIM: w is the next body, within three passes after the accept: {:?}",
+            summary(&world.receiver.heard()[at..])
+        );
+    }
+
+    // -- WH-50: a receiver with no token, under V1-W's rule as ruled (F6; hardproblems §4.4) ---------------------------
+
+    /// The world WH-50 (a), (c) and (d) share, and (b)'s start. W makes `shop.orders` and A takes its creation; the
+    /// TOKENLESS subscription is registered on A with its seed. W writes e (document 5), of origin o; A takes it and
+    /// tells the receiver, so A's record covers e. B takes the collection's creation and A's own entries (the
+    /// registration and A's record), and not e. PREMISES: A told e; A's record covers e; B's witnessed vector lacks e.
+    struct Told {
+        _dirs: [tempfile::TempDir; 3],
+        w: SharedState,
+        a: SharedState,
+        b: SharedState,
+        receiver: Arc<TellingReceiver>,
+        e: OplogEntry,
+        subscription: &'static str,
+    }
+
+    async fn a_told_change_and_a_takeover_lacking_it(subscription: &'static str) -> Told {
+        let dirs = [
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        ];
+        let (w, a, b) = (
+            crate::state::tests::a_state(&dirs[0]),
+            crate::state::tests::a_state(&dirs[1]),
+            crate::state::tests::a_state(&dirs[2]),
+        );
+        w.engine.create_collection("shop", "orders").unwrap();
+        a.engine.apply_batch(&logged(&w)).unwrap();
+        let (addr, receiver) = a_telling_receiver().await;
+        register_seeded(&a, subscription, hook_for(addr, false));
+        a_moment();
+        let e = write_of(&w, E, "e");
+        a.engine.apply_batch(&logged(&w)).unwrap();
+        a_keeping_pass(&a, node(0xAA), &mut Backoff::default()).await;
+        assert!(
+            carries(&receiver.told_from(0), &e),
+            "premise: A told e: {:?}",
+            receiver.ids_from(0)
+        );
+        assert!(
+            record_of(&a, subscription, &a).is_some_and(|r| r.get(e.stamp.origin()) >= e.stamp.hlc),
+            "premise: A's record covers e"
+        );
+        b.engine.apply_batch(&creations(&w)).unwrap();
+        b.engine.apply_batch(&own_logged(&a)).unwrap();
+        assert!(
+            b.engine.witnessed_vector().unwrap().get(e.stamp.origin()) < e.stamp.hlc
+                && record_of(&b, subscription, &a)
+                    .is_some_and(|r| r.get(e.stamp.origin()) >= e.stamp.hlc),
+            "premise: B's witnessed vector lacks e, and A's record, as B holds it, covers e"
+        );
+        assert!(
+            holds_registration(&b, subscription) && record_of(&b, subscription, &a).is_some(),
+            "premise: B holds the registration and A's record"
+        );
+        Told { _dirs: dirs, w, a, b, receiver, e, subscription }
+    }
+
+    /// B writes u (document 3), a wanted change of B's origin, another than e's, under its cap. N1, a PREMISE, asserted
+    /// before u is sent: u's stamp is above every member's record at u's origin.
+    fn b_writes_u_uncovered(world: &Told) -> OplogEntry {
+        let u = write_of(&world.b, U, "u");
+        let records = records_of(&world.b, world.subscription);
+        assert!(
+            records.iter().all(|(_, record)| record.get(u.stamp.origin()) < u.stamp.hlc),
+            "premise (N1): u's stamp is above every member's record at u's origin: {records:?}"
+        );
+        u
+    }
+
+    /// The PREMISES of WH-50 (a), (c) and (d), read from storage after B's own write, and F8's CLAIM, read at the same
+    /// moment, ahead of the main claim. PREMISES: B's own record stands; A's record does NOT cover its stamp (A's record,
+    /// at the origin of the stamp of B's own record, is below that stamp). CLAIM (F8): B's own record is below e at o.
+    fn b_wrote_its_own_record_below_e(world: &Told) {
+        let own = record_of(&world.b, world.subscription, &world.b);
+        let stamp = own_record_stamp(&world.b, world.subscription);
+        assert!(own.is_some() && stamp.is_some(), "premise: B's own record stands");
+        let stamp = stamp.unwrap();
+        let a_record = record_of(&world.b, world.subscription, &world.a).unwrap_or_default();
+        assert!(
+            a_record.get(stamp.origin()) < stamp.hlc,
+            "premise: A's record does not cover the stamp of B's own record: A's {:?}, the stamp {stamp:?}",
+            a_record.get(stamp.origin())
+        );
+        let own = own.unwrap();
+        assert!(
+            own.get(world.e.stamp.origin()) < world.e.stamp.hlc,
+            "CLAIM (F8): B's own record is below e at e's origin: {:?}, e {:?}",
+            own.get(world.e.stamp.origin()),
+            world.e.stamp
+        );
+    }
+
+    /// WH-50's main CLAIM: e reaches B (a pull of W's log), and the receiver IS TOLD OF IT within B's next two passes.
+    async fn when_e_reaches_b_the_receiver_is_told(world: &Told, arrived: bool) {
+        if !arrived {
+            world.b.engine.apply_batch(&logged(&world.w)).unwrap();
+        }
+        let at = world.receiver.bodies().len();
+        for _ in 0..2 {
+            a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        }
+        assert!(
+            carries(&world.receiver.told_from(at), &world.e),
+            "CLAIM: when e reaches B, the receiver is told of it: {:?}",
+            world.receiver.ids_from(at)
+        );
+    }
+
+    /// WH-50 (a), by a telling (7n :1232; revision 6, F8). [`a_told_change_and_a_takeover_lacking_it`]; B tells u, so B's
+    /// own record is written; then e reaches B. CLAIMS, in order: (1) u is told by B; (2) (F8) B's own record is below e
+    /// at o, with its premises ([`b_wrote_its_own_record_below_e`]); (3) when e reaches B, THE RECEIVER IS TOLD OF IT.
+    #[tokio::test]
+    async fn a_tokenless_takeover_tells_a_change_it_lacked_after_telling_another() {
+        let world = a_told_change_and_a_takeover_lacking_it("wh_1c_50a").await;
+        let u = b_writes_u_uncovered(&world);
+        let at = world.receiver.bodies().len();
+        a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        assert!(
+            carries(&world.receiver.told_from(at), &u),
+            "CLAIM: u is told by B: {:?}",
+            world.receiver.ids_from(at)
+        );
+        b_wrote_its_own_record_below_e(&world);
+        when_e_reaches_b_the_receiver_is_told(&world, false).await;
+    }
+
+    /// WH-50 (c), by the heartbeat (7n :1232; revision 6, F8). As (a), but B tells nothing: an unwanted entry of B's own
+    /// (another collection) leaves B behind, and the progress heartbeat is set so that the pass RECORDS: B's own record
+    /// is written by the carry-forward. PREMISE: the pass told nothing. CLAIMS, in order: (1) (F8) B's own record is below
+    /// e at o, with its premises; (2) when e reaches B, the receiver is told of it.
+    #[tokio::test]
+    async fn a_tokenless_takeover_tells_a_change_it_lacked_after_a_heartbeat_record() {
+        let world = a_told_change_and_a_takeover_lacking_it("wh_1c_50c").await;
+        let elsewhere = world.b.engine.create_collection("shop", "other").unwrap();
+        world.b.engine.insert(&elsewhere, bson::doc! { "_id": 1i64 }).unwrap();
+        let at = world.receiver.bodies().len();
+        a_pass_under(&world.b, node(0xBB), &mut Backoff::default(), every_pass_records()).await;
+        assert_eq!(world.receiver.bodies().len(), at, "premise: B's pass told nothing");
+        b_wrote_its_own_record_below_e(&world);
+        when_e_reaches_b_the_receiver_is_told(&world, false).await;
+    }
+
+    /// WH-50 (d), the seam (7n :1232; revision 6, F8). (a)'s world; e arrives at the NEW seam just after the position is
+    /// read before the window (`Backoff::with_after_cap_read_hook`, where 1c-1 reads the cap), in the pass that tells
+    /// u and so writes B's own record (the SEAM pass). The premises and F8's claim are asserted AFTER the seam pass.
+    /// CLAIMS, in order: (1) u is told by B; (2) (F8) after the seam pass, B's own record is below e at o; (3) the
+    /// receiver is told of e. The planted bug (wh50d) takes the cap that lowers A's record from a later read.
+    #[tokio::test]
+    async fn a_change_that_arrives_after_the_cap_read_of_a_tokenless_takeover_is_told() {
+        let world = a_told_change_and_a_takeover_lacking_it("wh_1c_50d").await;
+        let u = b_writes_u_uncovered(&world);
+        let seamed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (engine, brought, once) =
+            (Arc::clone(&world.b.engine), vec![world.e.clone()], Arc::clone(&seamed));
+        let mut seam = Backoff::default().with_after_cap_read_hook(move || {
+            if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                engine.apply_batch(&brought).unwrap();
+            }
+        });
+        let at = world.receiver.bodies().len();
+        a_keeping_pass(&world.b, node(0xBB), &mut seam).await;
+        assert!(seamed.load(std::sync::atomic::Ordering::SeqCst), "premise: the seam ran");
+        assert!(holds_as(&world.b, E, "e"), "premise: e won on B as it arrived, at the seam");
+        assert!(
+            carries(&world.receiver.told_from(at), &u),
+            "CLAIM: u is told by B: {:?}",
+            world.receiver.ids_from(at)
+        );
+        b_wrote_its_own_record_below_e(&world);
+        when_e_reaches_b_the_receiver_is_told(&world, true).await;
+    }
+
+    /// WH-50 (b), the guard (7n :1232; revision 6): a change BOTH held and A told is not told again. Its world, stated: B
+    /// has no own record. A tells e (its record covers it); B takes A's own entries and W's whole log, so it holds e, and
+    /// writes w. PREMISES: B holds e; B has no own record. CLAIM: e is not told again: the witness, w is the next body.
+    #[tokio::test]
+    async fn a_tokenless_takeover_does_not_tell_again_a_change_both_held_and_the_other_told() {
+        let world = a_told_change_and_a_takeover_lacking_it("wh_1c_50b").await;
+        world.b.engine.apply_batch(&logged(&world.w)).unwrap();
+        assert!(holds_as(&world.b, E, "e"), "premise: B holds e");
+        assert!(
+            record_of(&world.b, world.subscription, &world.b).is_none(),
+            "premise: B has no own record"
+        );
+        let w = write_of(&world.b, W, "w");
+        let at = world.receiver.bodies().len();
+        for _ in 0..2 {
+            a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        }
+        let next = world.receiver.bodies().get(at).cloned().unwrap_or_default();
+        let next = next["events"].as_array().cloned().unwrap_or_default();
+        assert!(
+            !carries(&world.receiver.told_from(at), &world.e) && carries(&next, &w),
+            "CLAIM: e is not told again, and w is the next body: {:?}",
+            world.receiver.ids_from(at)
+        );
+    }
+
+    /// WH-50 (e), taking turns (a NEW guard; revision 6, N3 and N4). The TOKENLESS subscription is registered on B, so A
+    /// has no own record before its turn (N3). B tells document 1, so it has its own record, r_B. W writes c (document 2).
+    /// Delivery moves to A, which takes W's log and B's own entries, and tells c: A's record covers c and r_B's stamp.
+    /// Delivery moves back to B, which takes c and A's own entries, and B writes w. PREMISES: (N3) A had no own record
+    /// before its turn; B's own record stands and is below c at c's origin; A's record covers r_B's stamp at that stamp's
+    /// origin; A's record covers c; B holds c. CLAIM: c is NOT TOLD AGAIN: the witness, w is the next body from B.
+    #[tokio::test]
+    async fn members_that_take_turns_do_not_tell_again_what_the_other_told_and_covered() {
+        let subscription = "wh_1c_50e";
+        let dirs = [
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        ];
+        let (w, a, b) = (
+            crate::state::tests::a_state(&dirs[0]),
+            crate::state::tests::a_state(&dirs[1]),
+            crate::state::tests::a_state(&dirs[2]),
+        );
+        w.engine.create_collection("shop", "orders").unwrap();
+        b.engine.apply_batch(&logged(&w)).unwrap();
+        let (addr, receiver) = a_telling_receiver().await;
+        register_seeded(&b, subscription, hook_for(addr, false));
+        a_moment();
+        let one = write_of(&w, 1, "1");
+        b.engine.apply_batch(&logged(&w)).unwrap();
+        a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        assert!(carries(&receiver.told_from(0), &one), "premise: B told document 1");
+        let r_b = own_record_stamp(&b, subscription).expect("premise: B's own record stands");
+
+        a_moment();
+        let c = write_of(&w, 2, "c");
+        a.engine.apply_batch(&logged(&w)).unwrap();
+        a.engine.apply_batch(&own_logged(&b)).unwrap();
+        assert!(
+            record_of(&a, subscription, &a).is_none(),
+            "premise (N3): A has no own progress record before its turn"
+        );
+        let at = receiver.bodies().len();
+        a_keeping_pass(&a, node(0xAA), &mut Backoff::default()).await;
+        assert!(
+            carries(&receiver.told_from(at), &c),
+            "premise: A told c: {:?}",
+            receiver.ids_from(at)
+        );
+
+        b.engine.apply_batch(&logged(&w)).unwrap();
+        b.engine.apply_batch(&own_logged(&a)).unwrap();
+        let own = record_of(&b, subscription, &b).unwrap_or_default();
+        let a_record = record_of(&b, subscription, &a).unwrap_or_default();
+        assert!(
+            own_record_stamp(&b, subscription) == Some(r_b)
+                && own.get(c.stamp.origin()) < c.stamp.hlc,
+            "premise: B's own record, r_B, stands and is below c at c's origin"
+        );
+        assert!(
+            a_record.get(r_b.origin()) >= r_b.hlc,
+            "premise: A's record covers r_B's stamp at that stamp's origin: {:?}, r_B {r_b:?}",
+            a_record.get(r_b.origin())
+        );
+        assert!(a_record.get(c.stamp.origin()) >= c.stamp.hlc, "premise: A's record covers c");
+        assert!(holds_as(&b, 2, "c"), "premise: B holds c");
+
+        let witness = write_of(&b, W, "w");
+        let at = receiver.bodies().len();
+        for _ in 0..2 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+        let next = receiver.bodies().get(at).cloned().unwrap_or_default();
+        let next = next["events"].as_array().cloned().unwrap_or_default();
+        assert!(
+            !carries(&receiver.told_from(at), &c) && carries(&next, &witness),
+            "CLAIM: c is not told again: w is the next body from B: {:?}",
+            receiver.ids_from(at)
+        );
+    }
+
+    // -- WH-51, WH-53: pins -------------------------------------------------------------------------------------------
+
+    /// WH-51, a marked entry in the count (7n :1233; a PIN). The TOKENLESS subscription is registered on B with its seed,
+    /// and B writes x (document 1), wanted. Q writes m (document 7); P takes it and deletes document 7; B takes
+    /// `shop.orders` by a one-collection page of P's, so it holds document 7's tombstone, with no entry, and then takes m,
+    /// which loses to the tombstone and is kept MARKED as never applied (ADR-275). PREMISES: m is in B's log and not
+    /// applied; B's delivery window passes it over, and it is LAST in the window; nothing else wanted is left
+    /// undelivered (x is the one wanted entry). CLAIM: the position reaches the window's END in that pass: B's record
+    /// covers m at m's origin.
+    #[tokio::test]
+    async fn a_marked_last_entry_lets_the_position_reach_the_windows_end() {
+        let subscription = "wh_1c_51";
+        let dirs = [
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        ];
+        let (q, p, b) = (
+            crate::state::tests::a_state(&dirs[0]),
+            crate::state::tests::a_state(&dirs[1]),
+            crate::state::tests::a_state(&dirs[2]),
+        );
+        q.engine.create_collection("shop", "orders").unwrap();
+        p.engine.apply_batch(&logged(&q)).unwrap();
+        b.engine.apply_batch(&logged(&q)).unwrap();
+        let (addr, receiver) = a_telling_receiver().await;
+        register_seeded(&b, subscription, hook_for(addr, false));
+        a_moment();
+        let x = write_of(&b, 1, "x");
+        a_moment();
+        let m = write_of(&q, HELD, "m");
+        p.engine.apply_batch(&logged(&q)).unwrap();
+        a_moment();
+        let on_p = p.engine.get_collection("shop", "orders").unwrap();
+        assert!(
+            p.engine.delete(&on_p, &DocId::Int64(HELD)).unwrap(),
+            "premise: P deletes document 7"
+        );
+        by_pages(&b, &p, orders_id());
+        b.engine.apply_batch(std::slice::from_ref(&m)).unwrap();
+
+        let peer = logged(&b);
+        let delivery = b
+            .engine
+            .entries_for_delivery(Hlc::ZERO, 100_000, kimmy_storage::WalkScope::Background)
+            .unwrap()
+            .entries;
+        assert!(
+            peer.iter().any(|e| e.stamp == m.stamp) && !holds_as(&b, HELD, "m"),
+            "premise: m is in B's log, and not applied"
+        );
+        assert!(
+            !delivery.iter().any(|e| e.stamp == m.stamp)
+                && peer.last().map(|e| e.stamp) == Some(m.stamp),
+            "premise: B's delivery window passes m over, and m is last in the window: {:?}",
+            peer.iter().map(|e| (e.kind, e.stamp)).collect::<Vec<_>>()
+        );
+        let place = record_of(&b, subscription, &b).unwrap_or_default();
+        let left: Vec<_> = delivery
+            .iter()
+            .filter(|e| wanted(e, orders_id().0, &[]))
+            .filter(|e| place.get(e.stamp.origin()) < e.stamp.hlc)
+            .map(|e| e.stamp)
+            .collect();
+        assert_eq!(left, vec![x.stamp], "premise: nothing else wanted is left undelivered");
+
+        a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        assert!(carries(&receiver.told_from(0), &x), "premise: B told x");
+        let reached = record_of(&b, subscription, &b).unwrap_or_default().get(m.stamp.origin());
+        assert!(
+            reached >= m.stamp.hlc,
+            "CLAIM: the position reaches the window's end in that pass: {reached:?}, m {:?}",
+            m.stamp
+        );
+    }
+
+    /// WH-53, one vector (7n :1235; the tester's row; a PIN). N makes `shop.people` (`field`) with a unique index on
+    /// `email`; N's LAST entry is an observation (a `UniqueViolation` of its own, which no window carries), and O pulls N
+    /// to its end. The TOKENLESS subscription is registered on O after the pull; then O makes more than `BATCH * 4`
+    /// writes of its own to another collection, stamped after N's, and a wanted one past them. N writes nothing more; the
+    /// progress heartbeat is set so that every pass records its position. PREMISES: version(O)[N] < witnessed(O)[N];
+    /// the wanted entry is past the first `BATCH * 4` of the window. CLAIM: the wanted entry is delivered within three
+    /// passes.
+    #[tokio::test]
+    async fn a_position_behind_only_an_observation_does_not_stall_delivery() {
+        let subscription = "wh_1c_53";
+        let dirs = [
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        ];
+        let (n, p, owner) = (
+            crate::state::tests::a_state(&dirs[0]),
+            crate::state::tests::a_state(&dirs[1]),
+            crate::state::tests::a_state(&dirs[2]),
+        );
+        let people = n
+            .engine
+            .create_collection_with_policy("shop", "people", kimmy_core::MergePolicy::Field, None)
+            .unwrap();
+        let email = kimmy_storage::IndexField { path: "email".into(), descending: false };
+        n.engine
+            .create_index("shop", "people", vec![email], true, Some("by_email".into()))
+            .unwrap();
+        n.engine.insert(&people, bson::doc! { "_id": 1i64, "email": "x@" }).unwrap();
+        p.engine.apply_batch(&logged(&n)).unwrap();
+        a_moment();
+        n.engine.insert(&people, bson::doc! { "_id": 3i64, "email": "y@" }).unwrap();
+        a_moment();
+        let on_p = p.engine.get_collection("shop", "people").unwrap();
+        p.engine.insert(&on_p, bson::doc! { "_id": 2i64, "email": "y@" }).unwrap();
+        n.engine
+            .apply_batch(
+                &own_logged(&p).into_iter().filter(|e| e.kind.is_document()).collect::<Vec<_>>(),
+            )
+            .unwrap();
+        a_pull(&owner, &n);
+        let at_n = n.engine.origin();
+        assert!(
+            owner.engine.version_vector().unwrap().get(at_n)
+                < owner.engine.witnessed_vector().unwrap().get(at_n),
+            "premise: version(O)[N] < witnessed(O)[N]"
+        );
+
+        owner.engine.create_collection("shop", "orders").unwrap();
+        let (addr, receiver) = a_telling_receiver().await;
+        register_seeded(&owner, subscription, hook_for(addr, false));
+        a_moment();
+        let elsewhere = owner.engine.create_collection("shop", "other").unwrap();
+        for id in 0..(BATCH * 4 + 44) as i64 {
+            owner.engine.insert(&elsewhere, bson::doc! { "_id": id }).unwrap();
+        }
+        let wanted_one = write_of(&owner, 1, "wanted");
+        let place = record_of(&owner, subscription, &owner).unwrap_or_default();
+        let from = place
+            .behind(&owner.engine.version_vector().unwrap())
+            .expect("premise: the subscription is behind");
+        let first = owner
+            .engine
+            .entries_for_delivery(from, BATCH * 4, kimmy_storage::WalkScope::Background)
+            .unwrap();
+        assert!(
+            !first.entries.iter().any(|e| e.stamp == wanted_one.stamp),
+            "premise: the wanted entry is past the first `BATCH * 4` of the window"
+        );
+
+        let at = receiver.bodies().len();
+        for _ in 0..3 {
+            a_pass_under(&owner, node(0x0B), &mut Backoff::default(), every_pass_records()).await;
+            if carries(&receiver.told_from(at), &wanted_one) {
+                break;
+            }
+        }
+        assert!(
+            carries(&receiver.told_from(at), &wanted_one),
+            "CLAIM: the wanted entry is delivered within three passes: {:?}",
+            receiver.ids_from(at)
+        );
     }
 }

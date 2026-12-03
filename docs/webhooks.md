@@ -105,6 +105,21 @@ computes independently, so there is no leader, no election, and no coordination.
 progress, so nothing is lost and nothing is sent five times.
 [ADR-045](decisions.md) has the reasoning.
 
+**A takeover can send again what an earlier node sent.** The node that takes
+over plans from what it holds itself: it reads another node's progress, or
+the token a receiver holds, only lowered to what it has received. A change the
+earlier node sent and the new one has not yet received is therefore sent again
+once it arrives, rather than passed over. The same holds for a subscription's
+first delivery, which starts from the progress recorded when it was registered.
+That is a repeat, which `eventId` deduplicates, never a loss.
+
+**A receiver with no token can be told a change again after delivery moves.**
+If the new node has delivered or recorded progress since it took over, a change
+it lacked at that time is told when it arrives, even if the earlier node told
+it already. **A receiver that needs its copy to end right across a change of
+the delivering node keeps a token** (`receiverToken: true`): every delivery
+then names where the receiver stands, and the node plans from that.
+
 Progress is kept in the system collection `__webhook_progress`, one record per
 subscription and node (`_id` = `{subscription}:{node}`), whose `delivered` document is
 keyed by origin, `<node uuid>/<36 hex digits of the epoch>`, with the position as 10
