@@ -63,8 +63,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bson::{Document, doc};
-use kimmy_core::{Hlc, NodeId, OpKind, OplogEntry, Stamp, VersionVector};
+use kimmy_core::{Hlc, NodeId, OpKind, OplogEntry, ResumeToken, Stamp, VersionVector};
 use kimmy_storage::sync::{WindowEnd, coverage_up_to};
+use kimmy_storage::{ConflictReport, ResumeRefusal, ShownForDelivery};
 use serde_json::{Value, json};
 use tracing::{debug, info, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -160,6 +161,9 @@ pub struct DispatchOutcome {
     pub skipped_backoff: usize,
     /// Subscriptions stopped because the history they needed was collected.
     pub invalidated: usize,
+    /// Deliveries a keeping receiver refused with `412`, naming the token it holds (unit WH, N2): not a failure of the
+    /// endpoint, and no backoff. The member plans from what was named at its next pass.
+    pub refused: usize,
 }
 
 /// Per-subscription failure state, held across passes.
@@ -491,6 +495,376 @@ fn record_progress(
     state.engine.replace(&meta, &id, document, true).map(|_| ()).map_err(|e| e.to_string())
 }
 
+// --- N2: a receiver that keeps a token (unit WH, pair 1a; plan draft 7n, 6.1 to 6.4) ---------------------------------
+//
+// A webhook is a change stream whose client is the receiver. A subscription registered with `receiverToken: true` sends
+// every delivery FROM the token it believes the receiver holds and TO the token the delivery leads to, both in the
+// signed body. The receiver applies a delivery only where `from` is the token it holds, stores `to`, and answers 2xx
+// with `X-Kimmy-Token: <to>`; otherwise it applies nothing and answers `412` naming the token it holds, or `none`.
+//
+// For a keeping receiver the TOKEN decides what it is sent ([MINE W11]): the member plans from the token's delivered
+// vector, and the progress records keep only what each member heard the receiver hold ([MINE W15]). A subscription with
+// no token is delivered as before.
+
+/// The header a keeping receiver answers with: the token it now holds, or [`HOLDS_NONE`].
+const TOKEN_HEADER: &str = "x-kimmy-token";
+
+/// What a receiver that holds no token names ([MINE W25]): no issued token is that short.
+const HOLDS_NONE: &str = "none";
+
+/// The first byte of a keeping receiver's token, ahead of the subscription's digest.
+const TOKEN_TAG: u8 = b'W';
+
+/// The bytes of the subscription's digest a token carries ([MINE W11]: the token holds the subscription).
+const TOKEN_DIGEST_LEN: usize = 8;
+
+/// The reason a receiver is told to read again because this member cannot continue from its token (E3; the name a
+/// proposal, as the plan has it).
+const EVENTS_NOT_RETAINED: &str = "eventsNotRetained";
+
+fn subscription_digest(subscription: &str) -> [u8; TOKEN_DIGEST_LEN] {
+    use sha2::{Digest, Sha256};
+    let full = Sha256::digest(subscription.as_bytes());
+    let mut out = [0u8; TOKEN_DIGEST_LEN];
+    out.copy_from_slice(&full[..TOKEN_DIGEST_LEN]);
+    out
+}
+
+/// A keeping receiver's token on the wire ([MINE W11]): base64url over a tag, the subscription's digest and an issued
+/// resume token, which carries the issuing member, the delivered vector, H and the chain's `lowest`.
+fn encode_token(subscription: &str, token: &ResumeToken) -> String {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let inner = b64.decode(token.encode()).expect("a resume token's own encoding decodes");
+    let mut raw = Vec::with_capacity(1 + TOKEN_DIGEST_LEN + inner.len());
+    raw.push(TOKEN_TAG);
+    raw.extend_from_slice(&subscription_digest(subscription));
+    raw.extend_from_slice(&inner);
+    b64.encode(raw)
+}
+
+/// [`encode_token`]'s inverse. `None` for a token that does not decode, is not an issued token, or is another
+/// subscription's ([MINE W23]: a failed delivery, never a silent reset). Its sizes are bounded at decode as a stream
+/// token's are.
+fn decode_token(subscription: &str, text: &str) -> Option<ResumeToken> {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let raw = b64.decode(text).ok()?;
+    let (head, inner) = raw.split_at_checked(1 + TOKEN_DIGEST_LEN)?;
+    if head[0] != TOKEN_TAG || head[1..] != subscription_digest(subscription) {
+        return None;
+    }
+    ResumeToken::decode_client(&b64.encode(inner)).ok()
+}
+
+/// What a member believes a keeping receiver holds ([MINE W15]), as a progress record keeps it.
+#[derive(Clone, Debug, Default)]
+struct Belief {
+    /// The token the receiver is believed to hold, sent as `from`. Empty: it holds none.
+    holds: String,
+    /// The token the member plans from: the latest the receiver accepted or named. Empty: none yet.
+    place: String,
+    /// When the member that wrote the record heard it, on that member's clock.
+    heard_ms: i64,
+}
+
+/// Record what this member heard a keeping receiver hold, with the delivered vector of the token it plans from.
+fn record_keeping(
+    state: &SharedState,
+    subscription: &str,
+    belief: &Belief,
+    delivered: &VersionVector,
+) -> Result<(), String> {
+    let meta = progress_collection(state).map_err(|e| e.to_string())?;
+    let (id, mut document) = progress_record(state, subscription, delivered);
+    document.insert("holds", belief.holds.clone());
+    document.insert("place", belief.place.clone());
+    document.insert("heardMs", belief.heard_ms);
+    state.engine.replace(&meta, &id, document, true).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// The belief to plan from: of every member's record of `subscription`, the one heard latest ([MINE W15]). `None`
+/// where no record holds one: the first delivery, from nothing. A wrong choice costs one refused request, never a
+/// wrong send: N2 is the guard.
+fn read_belief(state: &SharedState, subscription: &str) -> kimmy_storage::Result<Option<Belief>> {
+    let meta = match state.engine.get_collection(WEBHOOKS_DB, PROGRESS_COLLECTION) {
+        Ok(meta) => meta,
+        Err(kimmy_storage::StorageError::Core(kimmy_core::Error::CollectionNotFound {
+            ..
+        })) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let prefix = format!("{subscription}:");
+    let mut latest: Option<Belief> = None;
+    state.engine.for_each_doc(&meta, kimmy_storage::WalkScope::Background, |_id, document| {
+        if document.get_str("_id").is_ok_and(|id| id.starts_with(&prefix))
+            && let (Ok(holds), Ok(place), Ok(heard_ms)) =
+                (document.get_str("holds"), document.get_str("place"), document.get_i64("heardMs"))
+            && latest.as_ref().is_none_or(|known| heard_ms > known.heard_ms)
+        {
+            latest = Some(Belief { holds: holds.to_string(), place: place.to_string(), heard_ms });
+        }
+        Ok(true)
+    })?;
+    Ok(latest)
+}
+
+/// What one keeping subscription waits for (N1's wait, [MINE W16]): the nodes whose writes this member lacks, and
+/// since when.
+#[derive(Clone, Debug)]
+pub struct Wait {
+    nodes: Vec<NodeId>,
+    since_ms: u64,
+}
+
+fn named(nodes: &[NodeId]) -> String {
+    nodes.iter().map(ToString::to_string).collect::<Vec<_>>().join(",")
+}
+
+/// N1's wait begins, or goes on: one `INFO` line as it begins, naming the subscription and the nodes.
+fn begin_wait(state: &SharedState, subscription: &str, nodes: Vec<NodeId>) {
+    let mut waits = state.webhook_waits.lock();
+    match waits.get_mut(subscription) {
+        Some(wait) => wait.nodes = nodes,
+        None => {
+            info!(
+                subscription,
+                waiting_on = %named(&nodes),
+                "a webhook waits: this member lacks writes its receiver was shown, and sends nothing until it holds them"
+            );
+            waits.insert(
+                subscription.to_string(),
+                Wait { nodes, since_ms: kimmy_storage::physical_now_ms() },
+            );
+        }
+    }
+}
+
+/// N1's wait ends, where it stood: one `INFO` line, naming the subscription and the nodes it waited for.
+fn end_wait(state: &SharedState, subscription: &str) {
+    let ended = state.webhook_waits.lock().remove(subscription);
+    if let Some(wait) = ended {
+        info!(
+            subscription,
+            waited_on = %named(&wait.nodes),
+            waited_ms = kimmy_storage::physical_now_ms().saturating_sub(wait.since_ms),
+            "a webhook's wait has ended: this member holds what its receiver was shown"
+        );
+    }
+}
+
+/// The subscription `id`'s `waitingOn` status ([MINE W16]): each node this member waits for, since when (its clock,
+/// ms), and whether the member list holds it. Empty where it waits for nothing.
+pub(crate) fn waiting_on(state: &SharedState, id: &Value) -> Value {
+    let Some(id) = id.as_str() else { return json!([]) };
+    let members = state.members().map(kimmy_cluster::Members::node_ids);
+    let waits = state.webhook_waits.lock();
+    let Some(wait) = waits.get(id) else { return json!([]) };
+    Value::Array(
+        wait.nodes
+            .iter()
+            .map(|node| {
+                json!({
+                    "node": node.to_string(),
+                    "since": wait.since_ms,
+                    "listed": members.as_ref().is_some_and(|m| m.contains(node)),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Where a keeping subscription's pass starts (6.4): the token it believes the receiver holds.
+struct FromToken {
+    /// What the records say the receiver holds; default (holds none, no place) where none says.
+    belief: Belief,
+    /// The token planned from, decoded; `None` for the first delivery.
+    place: Option<ResumeToken>,
+    /// The vector planned from: the token's delivered vector; for the first delivery, the registration's seed (the
+    /// records' `delivered`, as before).
+    delivered: VersionVector,
+    /// The token's H, which every event sent joins.
+    h: VersionVector,
+    /// The token's chain's `lowest`.
+    lowest: Option<Hlc>,
+}
+
+impl FromToken {
+    /// The receiver holds none, and this member knows a place: it is owed one read-again with `from` empty, ahead of
+    /// what is sent from the place ([MINE W20]).
+    fn lost(&self) -> bool {
+        self.belief.holds.is_empty() && self.place.is_some()
+    }
+}
+
+/// How a keeping subscription's pass begins.
+enum KeepingStart {
+    /// N1's wait: this member does not hold the token's H, and sends nothing (E4).
+    Waits,
+    /// The token is refused here: the receiver is told to read again.
+    Refused(ResumeRefusal, FromToken),
+    /// Plan from the token.
+    Plan(FromToken),
+}
+
+/// The start of a keeping subscription's pass: the belief, then [`kimmy_storage::Engine::resume_verdict`] on the token
+/// it names (the one read, the refusals, N1), with N1's wait answered first (E4).
+fn start_from_token(state: &SharedState, job: &Job) -> kimmy_storage::Result<KeepingStart> {
+    let belief = read_belief(state, &job.id)?.unwrap_or_default();
+    let place = match belief.place.as_str() {
+        "" => None,
+        text => match decode_token(&job.id, text) {
+            Some(token) => Some(token),
+            None => {
+                if first_report(&job.id, "place") {
+                    warn!(
+                        subscription = %job.id,
+                        "a webhook progress record names a token this member cannot read; it plans as from nothing, and \
+                         the receiver's answer corrects it"
+                    );
+                }
+                None
+            }
+        },
+    };
+    let Some(token) = place else {
+        end_wait(state, &job.id);
+        let delivered = union_progress(state, &job.id)?;
+        return Ok(KeepingStart::Plan(FromToken {
+            belief,
+            place: None,
+            delivered,
+            h: VersionVector::new(),
+            lowest: None,
+        }));
+    };
+    let verdict =
+        state.engine.resume_verdict(kimmy_core::CollectionId(job.collection_id), &token)?;
+    if !verdict.behind.is_empty() {
+        begin_wait(state, &job.id, verdict.behind);
+        return Ok(KeepingStart::Waits);
+    }
+    end_wait(state, &job.id);
+    let issued = token.issued.clone().expect("a decoded keeping token is an issued token");
+    let from = FromToken {
+        belief,
+        place: Some(token),
+        delivered: issued.delivered,
+        h: issued.h.unwrap_or_default(),
+        lowest: issued.lowest,
+    };
+    Ok(match verdict.refused {
+        Some(refused) => KeepingStart::Refused(refused, from),
+        None => KeepingStart::Plan(from),
+    })
+}
+
+/// A keeping token issued by this member, at `stamp`, for `delivered`, with H and the chain's `lowest`.
+fn keeping_token(
+    state: &SharedState,
+    job: &Job,
+    stamp: Stamp,
+    delivered: VersionVector,
+    h: VersionVector,
+    lowest: Option<Hlc>,
+) -> String {
+    let token = ResumeToken::issued(stamp, state.engine.origin(), delivered)
+        .in_chain(None, lowest)
+        .in_h(Some(h));
+    encode_token(&job.id, &token)
+}
+
+/// The highest stamp `vector` names: a read-again's token's own stamp, at the place it leads to.
+fn top_of(vector: &VersionVector) -> Option<Stamp> {
+    vector
+        .iter()
+        .max_by_key(|(_, hlc)| *hlc)
+        .map(|(origin, hlc)| Stamp::new(hlc, origin.node, origin.epoch))
+}
+
+/// The stamp a keeping token names where no event gives one: the top of what it covers, else the place's own.
+fn stamp_for(state: &SharedState, from: &FromToken, delivered: &VersionVector) -> Stamp {
+    top_of(delivered).or_else(|| from.place.as_ref().map(ResumeToken::to_stamp)).unwrap_or_else(
+        || {
+            let origin = state.engine.origin();
+            Stamp::new(Hlc::ZERO, origin.node, origin.epoch)
+        },
+    )
+}
+
+/// An `invalidate` event: the receiver reads again (`reason`). Its id and its time are pair 3's; the time here is
+/// this member's clock at the plan.
+fn invalidate_event(job: &Job, reason: &str) -> Value {
+    json!({
+        "operationType": "invalidate",
+        "reason": reason,
+        "clusterTime": Hlc::new(kimmy_storage::physical_now_ms(), 0).to_string(),
+        "database": job.database,
+        "collection": job.collection,
+    })
+}
+
+/// A keeping delivery's body: the envelope with `from` and `to`, all of it signed.
+fn keeping_envelope(subscription: &str, from: &str, to: &str, events: &[Value]) -> String {
+    json!({ "subscription": subscription, "from": from, "to": to, "events": events }).to_string()
+}
+
+/// A delivery that carries one `invalidate` alone, `from` what the receiver is believed to hold, `to` a token for
+/// `delivered`: the receiver reads again and goes on from there. H is kept (an `invalidate` adds nothing) and the
+/// chain's `lowest` starts again with the read.
+fn read_again(
+    state: &SharedState,
+    job: Job,
+    from: &FromToken,
+    delivered: VersionVector,
+    reason: &str,
+) -> Planned {
+    let stamp = stamp_for(state, from, &delivered);
+    let to = keeping_token(state, &job, stamp, delivered.clone(), from.h.clone(), None);
+    let events = vec![invalidate_event(&job, reason)];
+    let body = keeping_envelope(&job.id, &from.belief.holds, &to, &events);
+    let first_event_id = first_event_id(&events);
+    Planned {
+        progress: delivered.clone(),
+        current: delivered.clone(),
+        through: WindowEnd::Exhausted,
+        delivery: Delivery {
+            body,
+            stamps: Vec::new(),
+            first_event_id,
+            keeping: Some(KeepingSend {
+                to,
+                delivered,
+                belief: from.belief.clone(),
+                place_delivered: from.delivered.clone(),
+            }),
+        },
+        events: 0,
+        job,
+    }
+}
+
+/// What a keeping delivery carries beside its body, for the answer.
+struct KeepingSend {
+    /// The `to` token in the body: what a receiver that applies the delivery answers with.
+    to: String,
+    /// Its delivered vector, which this member's record keeps.
+    delivered: VersionVector,
+    /// The belief the delivery was planned from.
+    belief: Belief,
+    /// The delivered vector of the token planned from, which the record keeps when the receiver names `none`.
+    place_delivered: VersionVector,
+}
+
+/// How a delivery landed.
+#[derive(Debug)]
+enum Landed {
+    /// The endpoint accepted it; a keeping receiver answered with the `to` token.
+    Accepted,
+    /// A keeping receiver refused it, `412`, naming the token it holds (or [`HOLDS_NONE`]).
+    Named(String),
+}
+
 /// Stop a subscription whose history has been collected.
 ///
 /// Mirrors what a lagging change-stream consumer gets: the oplog no longer
@@ -618,45 +992,73 @@ fn envelope_overhead(subscription: &str) -> usize {
 /// 3. That lone event goes out even if it still does not fit, which can only
 ///    happen with an enormous `_id`. A subscription that refused to send it
 ///    would never advance past it.
+///
+/// Each event is read with S2's one read (unit WH, 1a: [`kimmy_storage::Engine::shown_for_delivery`]): a loss entry's
+/// `conflictResolved` reports what that read found, and for a keeping subscription (`keeping`) every event's term joins
+/// H and its oldest cell the chain's `lowest`. A read that fails is an error for a keeping subscription, whose token
+/// must not claim an event whose H it did not read; for a subscription with no token a loss entry is then told with no
+/// winner, as it was before.
 fn assemble(
     engine: &kimmy_storage::Engine,
     job: &Job,
     entries: &[OplogEntry],
     max_payload_bytes: usize,
-) -> Delivery {
+    keeping: Option<&KeepingFrame>,
+) -> kimmy_storage::Result<Assembled> {
     let subscription = job.id.as_str();
-    let mut events: Vec<Value> = Vec::new();
-    let mut stamps: Vec<Stamp> = Vec::new();
+    let mut out = Assembled {
+        events: keeping.map(|frame| frame.first.clone()).unwrap_or_default(),
+        stamps: Vec::new(),
+        h: VersionVector::new(),
+        lowest: None,
+    };
     // Accumulated rather than re-serialising the whole batch per candidate,
     // which would be quadratic in the batch size. Compact JSON adds exactly the
     // event's own text plus a comma once there is something to separate it
     // from.
-    let mut used = envelope_overhead(subscription);
+    let mut used = envelope_overhead(subscription)
+        + keeping.map_or(0, |frame| frame.reserve)
+        + out.events.iter().map(|e| e.to_string().len() + 1).sum::<usize>();
+    let ahead = out.events.len();
 
     for entry in entries.iter().take(BATCH) {
+        let shown = if keeping.is_some() {
+            engine.shown_for_delivery(entry)?
+        } else if entry.kind.is_loss_record() {
+            engine.shown_for_delivery(entry).unwrap_or_default()
+        } else {
+            ShownForDelivery::default()
+        };
         // A loss entry is told by the owner whatever its origin (V6M2), as the event of its record: the same
-        // `eventId` for every entry that carries it. Its winner is read here, at the delivery being planned.
-        let Some(candidate) = render_entry(engine, entry, &job.database, &job.collection, false)
+        // `eventId` for every entry that carries it. What it reports is read here, at the delivery being planned.
+        let Some(candidate) =
+            render_entry(entry, &job.database, &job.collection, shown.report.as_ref(), false)
         else {
             continue;
         };
-        let cost = candidate.to_string().len() + usize::from(!events.is_empty());
+        let cost = candidate.to_string().len() + usize::from(!out.events.is_empty());
         if used + cost <= max_payload_bytes {
             used += cost;
-            events.push(candidate);
-            stamps.push(entry.stamp);
+            out.events.push(candidate);
+            out.take(entry, &shown);
             continue;
         }
 
-        if events.is_empty() {
+        if out.events.len() == ahead {
             if entry.kind.is_loss_record() {
                 // Rule 2 for a lost write: the winner can be a whole subdocument or array (the loser's value is
                 // cut at the collection's cut), so the winner's value comes off, and says so, rather than the
                 // event being skipped. Its `eventId`, kind, path, loser and the winner's stamp stay.
-                let trimmed = render_entry(engine, entry, &job.database, &job.collection, true)
-                    .unwrap_or(candidate);
-                events.push(trimmed);
-                stamps.push(entry.stamp);
+                let trimmed = render_entry(
+                    entry,
+                    &job.database,
+                    &job.collection,
+                    shown.report.as_ref(),
+                    true,
+                )
+                .unwrap_or(candidate);
+                out.events.push(trimmed);
+                out.take(entry, &shown);
                 warn!(
                     subscription,
                     "webhook event exceeds the payload cap; delivering it without the winner's value"
@@ -669,8 +1071,8 @@ fn assemble(
             stripped["fullDocumentOmitted"] = json!(true);
             stripped["omittedReason"] =
                 json!("document exceeds webhooks.max_payload_bytes; fetch it from the collection");
-            events.push(stripped);
-            stamps.push(entry.stamp);
+            out.events.push(stripped);
+            out.take(entry, &shown);
             warn!(
                 subscription,
                 event = %event_id(entry),
@@ -681,29 +1083,75 @@ fn assemble(
         // ends here.
         break;
     }
-
-    let first_event_id = first_event_id(&events);
-    Delivery { body: envelope(subscription, &events), stamps, first_event_id }
+    Ok(out)
 }
 
-/// One entry as the event a receiver gets: a document change in the change-stream shape, or a loss entry as `conflictResolved`.
+/// What a keeping delivery's assembly adds (unit WH, N2).
+struct KeepingFrame {
+    /// The bytes reserved in the envelope for `from` and `to`. `to` is made once the batch is chosen, so its size is
+    /// estimated from the vectors it can carry; an estimate short of it lets the body pass the cap by the difference.
+    reserve: usize,
+    /// Events that go first: the read-again owed to a receiver that holds none ([MINE W20]).
+    first: Vec<Value>,
+}
+
+/// The events [`assemble`] chose, and what a keeping delivery's token takes from them.
+struct Assembled {
+    events: Vec<Value>,
+    stamps: Vec<Stamp>,
+    /// The terms the events add to H.
+    h: VersionVector,
+    /// The lowest stamp the events delivered, or oldest cell they showed; a creation apart.
+    lowest: Option<Hlc>,
+}
+
+impl Assembled {
+    /// `entry`'s event is in the batch.
+    fn take(&mut self, entry: &OplogEntry, shown: &ShownForDelivery) {
+        self.stamps.push(entry.stamp);
+        if let Some(term) = &shown.h_term {
+            self.h.merge(term);
+        }
+        if entry.kind != OpKind::CreateCollection {
+            let at = shown.oldest.map_or(entry.stamp.hlc, |cell| cell.min(entry.stamp.hlc));
+            self.lowest = Some(self.lowest.map_or(at, |low| low.min(at)));
+        }
+    }
+
+    /// The body for a subscription with no token, as before.
+    fn into_delivery(self, subscription: &str) -> Delivery {
+        let first_event_id = first_event_id(&self.events);
+        Delivery {
+            body: envelope(subscription, &self.events),
+            stamps: self.stamps,
+            first_event_id,
+            keeping: None,
+        }
+    }
+}
+
+/// One entry as the event a receiver gets: a document change in the change-stream shape, or a loss entry as
+/// `conflictResolved`, reporting what S2's one read found (`report`: none where it found nothing to tell).
 /// `None` for a loss entry that cannot be told (`wanted` keeps those out of a batch).
 fn render_entry(
-    engine: &kimmy_storage::Engine,
     entry: &OplogEntry,
     database: &str,
     collection: &str,
+    report: Option<&ConflictReport>,
     omit_winner_value: bool,
 ) -> Option<Value> {
     if !entry.kind.is_loss_record() {
         return Some(render(entry, database, collection));
     }
-    let id = entry.doc_id.as_ref()?;
-    let (key, _) =
-        kimmy_core::merge_state::MergeState::decode_loss_record(entry.body.as_deref()?).ok()?;
-    // The cell now at the path, read where the pass plans: inside the blocking hand-off that reads the oplog.
-    let winner = engine.conflict_winner(entry.collection, id, &key.at).ok().flatten();
-    let mut event = crate::conflict_event::body(entry, winner, omit_winner_value)?;
+    let mut event = match report {
+        Some(ConflictReport::EndedLife) => {
+            crate::conflict_event::body_reported(entry, &ConflictReport::EndedLife)?
+        }
+        Some(ConflictReport::Winner(winner)) => {
+            crate::conflict_event::body(entry, winner.clone(), omit_winner_value)?
+        }
+        None => crate::conflict_event::body(entry, None, omit_winner_value)?,
+    };
     event["database"] = json!(database);
     event["collection"] = json!(collection);
     Some(event)
@@ -715,6 +1163,8 @@ struct Delivery {
     stamps: Vec<Stamp>,
     /// The `eventId` of the first event in the batch: what `X-Kimmy-Event-Id` carries.
     first_event_id: String,
+    /// For a keeping receiver: the `to` token and what the answer is judged against.
+    keeping: Option<KeepingSend>,
 }
 
 /// A globally unique id for one change.
@@ -768,6 +1218,8 @@ struct Job {
     collection_id: u64,
     operations: Vec<String>,
     invalidated: bool,
+    /// `receiverToken: true`: the receiver keeps a token, and N2 holds (unit WH, 6.1).
+    keeps_token: bool,
 }
 
 /// The registry, or `None` when no subscription has ever been registered here
@@ -885,6 +1337,7 @@ fn load_jobs(state: &SharedState) -> kimmy_storage::Result<Vec<Job>> {
                 collection_id,
                 operations,
                 invalidated: document.get_str("state").is_ok_and(|s| s == "invalidated"),
+                keeps_token: document.get_bool("receiverToken").unwrap_or(false),
             });
             Ok(true)
         },
@@ -930,6 +1383,128 @@ struct Planned {
     delivery: Delivery,
     /// Events in the batch — the count `DispatchOutcome` and the metrics report.
     events: usize,
+}
+
+/// The `to` token's size, estimated before the batch is chosen: a token over every origin it can carry, for the
+/// payload cap's reserve, with the JSON of `from` and `to` around it.
+fn estimated_to(
+    state: &SharedState,
+    job: &Job,
+    from: &FromToken,
+    progress: &VersionVector,
+    current: &VersionVector,
+) -> usize {
+    let mut delivered = progress.clone();
+    delivered.merge(current);
+    let mut h = from.h.clone();
+    h.merge(&delivered);
+    let stamp = stamp_for(state, from, &delivered);
+    keeping_token(state, job, stamp, delivered, h, Some(Hlc::MAX)).len()
+        + r#","from":"","to":"""#.len()
+}
+
+/// A keeping delivery: the events `assembled` chose, `from` what the receiver is believed to hold, `to` a token for
+/// where they lead. Its delivered vector is the place planned from with each event's stamp, carried forward as far as
+/// the window was gone through; its H joins each event's term; its chain's `lowest` takes theirs (starting again after
+/// a read-again).
+fn keeping_delivery(
+    state: &SharedState,
+    job: &Job,
+    from: &FromToken,
+    assembled: Assembled,
+    progress: &VersionVector,
+    current: &VersionVector,
+    through: WindowEnd,
+) -> Delivery {
+    let mut delivered = progress.clone();
+    for stamp in &assembled.stamps {
+        delivered.observe(*stamp);
+    }
+    carry_forward(&mut delivered, current, through);
+    let mut h = from.h.clone();
+    h.merge(&assembled.h);
+    let kept = if from.lost() { None } else { from.lowest };
+    let lowest = match (kept, assembled.lowest) {
+        (Some(kept), Some(new)) => Some(kept.min(new)),
+        (kept, new) => kept.or(new),
+    };
+    let stamp = match assembled.stamps.last() {
+        Some(last) => *last,
+        None => stamp_for(state, from, &delivered),
+    };
+    let to = keeping_token(state, job, stamp, delivered.clone(), h, lowest);
+    let first_event_id = first_event_id(&assembled.events);
+    let body = keeping_envelope(&job.id, &from.belief.holds, &to, &assembled.events);
+    Delivery {
+        body,
+        stamps: assembled.stamps,
+        first_event_id,
+        keeping: Some(KeepingSend {
+            to,
+            delivered,
+            belief: from.belief.clone(),
+            place_delivered: from.delivered.clone(),
+        }),
+    }
+}
+
+/// A keeping receiver refused a delivery with `412`, naming `named` (6.2). Not a failure of the endpoint and no
+/// backoff: this member records what was named, heard now ([MINE W15]), and plans from it at its next pass. `none`
+/// keeps the place, and the next delivery opens with one read-again from an empty `from` ([MINE W20]). A token this
+/// member cannot read, or another subscription's, is a failed delivery, under backoff, logged once ([MINE W23]).
+fn heard_named(
+    state: &SharedState,
+    plan: &Planned,
+    named: String,
+    backoff: &mut Backoff,
+    outcome: &mut DispatchOutcome,
+    local_oks: &mut u64,
+    local_faults: &mut u64,
+) {
+    use kimmy_storage::class_step;
+    let keeping =
+        plan.delivery.keeping.as_ref().expect("only a keeping delivery is answered with a token");
+    let heard_ms = kimmy_storage::physical_now_ms() as i64;
+    let (belief, delivered) = if named == HOLDS_NONE {
+        let belief = Belief { holds: String::new(), place: keeping.belief.place.clone(), heard_ms };
+        (belief, keeping.place_delivered.clone())
+    } else {
+        match decode_token(&plan.job.id, &named) {
+            Some(token) => {
+                let delivered = token.issued.map(|issued| issued.delivered).unwrap_or_default();
+                (Belief { holds: named.clone(), place: named, heard_ms }, delivered)
+            }
+            None => {
+                class_step::remote_fault();
+                backoff.failed(&plan.job.id);
+                state.metrics.record_webhook_delivery(false, plan.events);
+                outcome.failed += 1;
+                if first_report(&plan.job.id, "named") {
+                    warn!(
+                        subscription = %plan.job.id,
+                        url = %plan.job.url,
+                        "a webhook receiver refused a delivery naming a token this member cannot read, or another \
+                         subscription's; a failed delivery"
+                    );
+                }
+                return;
+            }
+        }
+    };
+    match record_keeping(state, &plan.job.id, &belief, &delivered) {
+        Ok(()) => {
+            *local_oks += 1;
+            class_step::ok();
+        }
+        Err(e) => {
+            warn!(subscription = %plan.job.id, error = %e, "could not record webhook progress");
+            *local_faults += 1;
+            class_step::local_fault();
+        }
+    }
+    backoff.succeeded(&plan.job.id);
+    outcome.refused += 1;
+    debug!(subscription = %plan.job.id, holds_none = belief.holds.is_empty(), "a webhook receiver named the token it holds");
 }
 
 /// Run one dispatch pass over every subscription this node owns.
@@ -1017,13 +1592,17 @@ pub async fn dispatch_once_owned(
                 return true;
             }
         };
-        backoff.prune(&jobs.iter().map(|j| j.id.as_str()).collect());
+        let live: std::collections::HashSet<&str> = jobs.iter().map(|j| j.id.as_str()).collect();
+        backoff.prune(&live);
+        state.webhook_waits.lock().retain(|id, _| live.contains(id.as_str()));
         let mut owned_jobs = 0u64;
         for job in jobs {
             // A beat per subscription planned: a plan over a great many is long
             // and must not read as stuck.
             class_step::beat();
             if !owners.owns_subscription(&job.id) {
+                // A member that does not deliver the subscription waits for nothing on its behalf.
+                state.webhook_waits.lock().remove(&job.id);
                 outcome.skipped_not_owner += 1;
                 continue;
             }
@@ -1032,7 +1611,58 @@ pub async fn dispatch_once_owned(
             }
             owned_jobs += 1;
 
-            let mut progress = match union_progress(state, &job.id) {
+            // **A receiver that keeps a token (unit WH, N2, 6.4):** the pass starts from the token it is believed to
+            // hold, not from the records: ONE verdict on it (the one read, the refusals, N1), N1's wait answered first
+            // (E4), then a refusal, which tells the receiver to read again (E3) from this member's present place.
+            let keeping = if job.keeps_token {
+                match start_from_token(state, &job) {
+                    Ok(KeepingStart::Waits) => continue,
+                    Ok(KeepingStart::Refused(refused, from)) => {
+                        let present = match state.engine.version_vector() {
+                            Ok(present) => present,
+                            Err(e) => {
+                                warn!(subscription = %job.id, error = %e, "could not read this node's version vector");
+                                read_failed = true;
+                                local_faults += 1;
+                                class_step::local_fault();
+                                continue;
+                            }
+                        };
+                        let reason = match refused {
+                            // A span this member holds only as state: the state was applied with no event.
+                            ResumeRefusal::HeldSpan => {
+                                kimmy_storage::InvalidateReason::StateApplied.as_str()
+                            }
+                            ResumeRefusal::Rewound
+                            | ResumeRefusal::Collected
+                            | ResumeRefusal::BelowTheFloor => EVENTS_NOT_RETAINED,
+                        };
+                        debug!(subscription = %job.id, ?refused, reason, "a webhook's token is refused here; its receiver is told to read again");
+                        planned.push(read_again(state, job, &from, present, reason));
+                        continue;
+                    }
+                    Ok(KeepingStart::Plan(from)) => Some(from),
+                    Err(kimmy_storage::StorageError::Stopping(reason)) => {
+                        debug!(%reason, "webhook dispatch ended: this node is shutting down");
+                        return true;
+                    }
+                    Err(e) => {
+                        warn!(subscription = %job.id, error = %e, "could not read where a webhook's receiver stands");
+                        read_failed = true;
+                        local_faults += 1;
+                        class_step::local_fault();
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+
+            let progress = match keeping.as_ref().map(|from| from.delivered.clone()) {
+                Some(delivered) => Ok(delivered),
+                None => union_progress(state, &job.id),
+            };
+            let mut progress = match progress {
                 Ok(progress) => progress,
                 // The node is stopping: the pass ends quietly, planning nothing
                 // from a union it did not finish reading.
@@ -1072,6 +1702,11 @@ pub async fn dispatch_once_owned(
                 }
             };
             let Some(from) = progress.behind(&current) else {
+                // Nothing new: a receiver that holds none still gets its read-again ([MINE W20]).
+                if let Some(keeping) = keeping.as_ref().filter(|k| k.lost()) {
+                    let reason = kimmy_storage::InvalidateReason::StateApplied.as_str();
+                    planned.push(read_again(state, job, keeping, progress, reason));
+                }
                 continue;
             };
 
@@ -1157,6 +1792,18 @@ pub async fn dispatch_once_owned(
                 .cloned()
                 .collect();
 
+            if batch.is_empty()
+                && let Some(keeping) = &keeping
+            {
+                // A keeping receiver's place moves only with a delivery: no heartbeat writes it, so a quiet
+                // subscription reads this window again at its next pass (coverage and E2's empty delivery are 1c's).
+                // A receiver that holds none still gets its read-again ([MINE W20]).
+                if keeping.lost() {
+                    let reason = kimmy_storage::InvalidateReason::StateApplied.as_str();
+                    planned.push(read_again(state, job, keeping, progress, reason));
+                }
+                continue;
+            }
             if batch.is_empty() {
                 // Nothing here was this subscription's — every entry belonged to
                 // another collection or another operation. Progress still advances
@@ -1225,14 +1872,51 @@ pub async fn dispatch_once_owned(
                 backlog_ms = backlog_ms.max(now_ms.saturating_sub(oldest.stamp.hlc.wall_ms));
             }
 
-            let delivery = assemble(&state.engine, &job, &batch, limits.max_payload_bytes);
-            let events = delivery.stamps.len();
+            let frame = keeping.as_ref().map(|from| KeepingFrame {
+                reserve: from.belief.holds.len()
+                    + estimated_to(state, &job, from, &progress, &current),
+                first: if from.lost() {
+                    vec![invalidate_event(
+                        &job,
+                        kimmy_storage::InvalidateReason::StateApplied.as_str(),
+                    )]
+                } else {
+                    Vec::new()
+                },
+            });
+            let assembled = match assemble(
+                &state.engine,
+                &job,
+                &batch,
+                limits.max_payload_bytes,
+                frame.as_ref(),
+            ) {
+                Ok(assembled) => assembled,
+                Err(kimmy_storage::StorageError::Stopping(reason)) => {
+                    debug!(%reason, "webhook dispatch ended: this node is shutting down");
+                    return true;
+                }
+                Err(e) => {
+                    warn!(subscription = %job.id, error = %e, "could not read what a webhook's events show");
+                    read_failed = true;
+                    local_faults += 1;
+                    class_step::local_fault();
+                    continue;
+                }
+            };
+            let events = assembled.stamps.len();
             // Through the whole window when this batch takes every wanted entry in it;
             // otherwise (the batch cap, the payload cap) only through the last entry
             // it takes, since the wanted ones after that are still to come.
-            let through = match delivery.stamps.last() {
+            let through = match assembled.stamps.last() {
                 Some(last) if events < undelivered_wanted => WindowEnd::Through(*last),
                 _ => end,
+            };
+            let delivery = match &keeping {
+                None => assembled.into_delivery(&job.id),
+                Some(from) => {
+                    keeping_delivery(state, &job, from, assembled, &progress, &current, through)
+                }
             };
             planned.push(Planned { job, progress, current, through, delivery, events });
         }
@@ -1276,6 +1960,23 @@ pub async fn dispatch_once_owned(
 
     // --- Phase 3: apply, serially ------------------------------------------
     for (mut plan, result) in planned.into_iter().zip(results) {
+        let result = match result {
+            // A keeping receiver named the token it holds (6.2): recorded, and planned from at the next pass.
+            Ok(Landed::Named(named)) => {
+                heard_named(
+                    state,
+                    &plan,
+                    named,
+                    backoff,
+                    &mut outcome,
+                    &mut local_oks,
+                    &mut local_faults,
+                );
+                continue;
+            }
+            Ok(Landed::Accepted) => Ok(()),
+            Err(failure) => Err(failure),
+        };
         match result {
             Ok(()) => {
                 for stamp in &plan.delivery.stamps {
@@ -1286,8 +1987,20 @@ pub async fn dispatch_once_owned(
                 // next scan at its floor.
                 carry_forward(&mut plan.progress, &plan.current, plan.through);
                 // Recorded only after the endpoint accepted it. Recording first
-                // would turn a failed delivery into a silently skipped event.
-                match record_progress(state, &plan.job.id, &plan.progress) {
+                // would turn a failed delivery into a silently skipped event. A keeping receiver's record keeps the
+                // token it now holds, heard now (W15).
+                let recorded = match &plan.delivery.keeping {
+                    Some(keeping) => {
+                        let belief = Belief {
+                            holds: keeping.to.clone(),
+                            place: keeping.to.clone(),
+                            heard_ms: kimmy_storage::physical_now_ms() as i64,
+                        };
+                        record_keeping(state, &plan.job.id, &belief, &keeping.delivered)
+                    }
+                    None => record_progress(state, &plan.job.id, &plan.progress),
+                };
+                match recorded {
                     Ok(()) => {
                         // The position was just written: the heartbeat waits out its interval
                         // from here, not writing again on the first idle pass.
@@ -1383,7 +2096,7 @@ async fn deliver(
     policy: &EgressPolicy,
     job: &Job,
     delivery: &Delivery,
-) -> Result<(), Failure> {
+) -> Result<Landed, Failure> {
     deliver_within(client, policy, job, delivery, DELIVERY_TIMEOUT).await
 }
 
@@ -1396,7 +2109,7 @@ async fn deliver_within(
     job: &Job,
     delivery: &Delivery,
     timeout: Duration,
-) -> Result<(), Failure> {
+) -> Result<Landed, Failure> {
     // No URL and no subscription id on the span. A webhook URL is an operator's
     // endpoint and its path routinely carries a token; the subscription id is
     // already in the log line beside every outcome, where it is not being
@@ -1486,10 +2199,36 @@ async fn deliver_within(
         }
     };
 
-    if response.status().is_success() {
-        Ok(())
-    } else {
-        Err(format!("endpoint returned {}", response.status()).into())
+    let status = response.status();
+    let Some(keeping) = &delivery.keeping else {
+        return if status.is_success() {
+            Ok(Landed::Accepted)
+        } else {
+            Err(format!("endpoint returned {status}").into())
+        };
+    };
+    // A keeping receiver (6.2): it accepts with a 2xx that echoes `to`, and refuses with a `412` naming what it holds.
+    let named =
+        response.headers().get(TOKEN_HEADER).and_then(|v| v.to_str().ok()).map(str::to_string);
+    if status.is_success() {
+        // A 2xx without the echo is a failed delivery, retried: a receiver that ignores the rule must not move the
+        // place (WH-25).
+        return match named {
+            Some(echo) if echo == keeping.to => Ok(Landed::Accepted),
+            _ => {
+                Err(format!("endpoint returned {status} without echoing the delivery's token")
+                    .into())
+            }
+        };
+    }
+    match (status, named) {
+        (reqwest::StatusCode::PRECONDITION_FAILED, Some(named)) => Ok(Landed::Named(named)),
+        // A `412` that names no token (a proxy's own) is a failed delivery, under backoff, and never "holds none"
+        // ([MINE W25]).
+        (reqwest::StatusCode::PRECONDITION_FAILED, None) => {
+            Err("endpoint returned 412 naming no token".to_string().into())
+        }
+        (status, _) => Err(format!("endpoint returned {status}").into()),
     }
 }
 
@@ -2077,8 +2816,17 @@ pub(crate) mod tests {
             collection_id: 1,
             operations: Vec::new(),
             invalidated: false,
+            keeps_token: false,
         };
-        (job, Delivery { body: "{}".into(), stamps: Vec::new(), first_event_id: String::new() })
+        (
+            job,
+            Delivery {
+                body: "{}".into(),
+                stamps: Vec::new(),
+                first_event_id: String::new(),
+                keeping: None,
+            },
+        )
     }
 
     /// **A resolver that does not answer fails the delivery at its deadline,

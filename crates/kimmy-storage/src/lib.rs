@@ -418,8 +418,9 @@ pub use vector_source::{
 };
 pub use vectors::{RescanPut, VectorWrite, VectorsOff};
 pub use watch::{
-    ChangeEvent, ChangeStream, ExamineBudget, InvalidateReason, OplogWindow, Reader, Shown,
-    WatchOptions, WatchScope, set_test_serve_walk_budget, set_test_serve_walk_linear,
+    ChangeEvent, ChangeStream, ExamineBudget, InvalidateReason, OplogWindow, Reader, ResumeRefusal,
+    ResumeVerdict, Shown, ShownForDelivery, WatchOptions, WatchScope, set_test_serve_walk_budget,
+    set_test_serve_walk_linear,
 };
 #[cfg(test)]
 mod gate_rows_tests;

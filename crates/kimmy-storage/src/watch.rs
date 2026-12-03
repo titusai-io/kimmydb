@@ -343,6 +343,67 @@ impl InvalidateReason {
     }
 }
 
+/// Why a token cannot be resumed from on this member (unit WH, 1a): [`Engine::resume_verdict`]'s refusals, which a
+/// stream's resume answers as an expired token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeRefusal {
+    /// A rewind discarded the token's entry.
+    Rewound,
+    /// Retention collected an origin past the token's vector (capped at the witnessed vector).
+    Collected,
+    /// A span this member holds only as state stands above the token's vector (ADR-224).
+    HeldSpan,
+    /// The token's entry, or the lowest stamp its chain delivered, is at or below the collection's floor in force
+    /// (ADR-278).
+    BelowTheFloor,
+}
+
+/// [`Engine::resume_verdict`]'s answer.
+#[derive(Clone, Debug)]
+pub struct ResumeVerdict {
+    /// The one read's next arrival position.
+    pub position: u64,
+    /// The one read's witnessed vector: N1's test reads it, and nothing above it is planned.
+    pub witnessed: VersionVector,
+    /// The first refusal, in the stream's order; `None`: none.
+    pub refused: Option<ResumeRefusal>,
+    /// **N1:** the members at whose origins the witnessed vector is below the token's H (its delivered vector where it
+    /// carries none). Empty: this member holds H.
+    pub behind: Vec<kimmy_core::NodeId>,
+}
+
+/// [`Engine::shown_for_delivery`]'s answer for one entry.
+#[derive(Clone, Debug, Default)]
+pub struct ShownForDelivery {
+    /// The term the event adds to H: the shown record's vector (or the no-record term), a `document` event's stamp, a
+    /// report's record vector. `None`: it adds none (a bare event).
+    pub h_term: Option<VersionVector>,
+    /// For a `field` document shown: the oldest counted cell of the state it was made from, which the chain's `lowest`
+    /// takes where it is below the entry's stamp.
+    pub oldest: Option<Hlc>,
+    /// For a loss entry: what its `conflictResolved` reports. `None` for any other, or one that cannot be told.
+    pub report: Option<crate::conflict_winner::ConflictReport>,
+}
+
+/// ADR-278 and R3: a token is refused where its entry, or the lowest stamp its chain delivered, is at or below the
+/// collection's floor in force, by `Hlc`, a tie the floor's.
+fn below_the_floor(token: Hlc, lowest: Option<Hlc>, floor: Option<Hlc>) -> bool {
+    floor.is_some_and(|floor| token <= floor || lowest.is_some_and(|lowest| lowest <= floor))
+}
+
+/// N1's test (unit ST, plan 3.5.1): the members at whose origins `witnessed` is below the token's H, or its delivered
+/// vector where it carries none ([MINE 21]). Private: a caller reaches it only through a verdict that has made every
+/// refusal first.
+fn behind_h(issued: &kimmy_core::Issued, witnessed: &VersionVector) -> Vec<kimmy_core::NodeId> {
+    let h = issued.h.as_ref().unwrap_or(&issued.delivered);
+    let behind: std::collections::BTreeSet<kimmy_core::NodeId> = h
+        .iter()
+        .filter(|(origin, hlc)| witnessed.get(*origin) < *hlc)
+        .map(|(origin, _)| origin.node)
+        .collect();
+    behind.into_iter().collect()
+}
+
 impl Engine {
     /// Open a change stream.
     ///
@@ -604,17 +665,12 @@ impl Engine {
         // vector says whether a token's client was told: a token at or below it, by
         // `Hlc`, a tie the drop's, is refused, this member's or another's.
         let floor_in_force = standing.as_ref().and_then(|live| live.floor_in_force());
-        if let Some(floor) = floor_in_force
-            && let Some(token) = &options.resume_after
-            && token.to_stamp().hlc <= floor
-        {
-            return Err(expired());
-        }
         // **R3 (unit ST, plan 2): a token whose chain delivered something at or below the floor in force is refused**,
         // this member's or another's, by `Hlc`, a tie the floor's: what it delivered may be what that floor took away.
+        // Both in [`below_the_floor`], which a keeping webhook's verdict reads too (unit WH, 1a).
         let lowest = chain.as_ref().and_then(|chain| chain.lowest);
-        if let Some(floor) = floor_in_force
-            && lowest.is_some_and(|lowest| lowest <= floor)
+        if let Some(token) = &options.resume_after
+            && below_the_floor(token.to_stamp().hlc, lowest, floor_in_force)
         {
             return Err(expired());
         }
@@ -629,16 +685,9 @@ impl Engine {
             && issued.by != self.origin()
             && let Some((_, witnessed)) = &one_read
         {
-            let h = issued.h.as_ref().unwrap_or(&issued.delivered);
-            let behind: std::collections::BTreeSet<kimmy_core::NodeId> = h
-                .iter()
-                .filter(|(origin, hlc)| witnessed.get(*origin) < *hlc)
-                .map(|(origin, _)| origin.node)
-                .collect();
+            let behind = behind_h(issued, witnessed);
             if !behind.is_empty() {
-                return Err(StorageError::Core(kimmy_core::Error::ResumeNotYet {
-                    behind: behind.into_iter().collect(),
-                }));
+                return Err(StorageError::Core(kimmy_core::Error::ResumeNotYet { behind }));
             }
         }
         // The life the stream follows, for the drops of earlier ones a member relays
@@ -963,19 +1012,14 @@ impl Engine {
                 // earlier build collected from, which can put a quiet origin's
                 // entry above anything it ever wrote; nothing of it above what
                 // was witnessed can have been collected.
-                let collected = self.oplog_collected()?;
-                let witnessed = self.witnessed_vector()?;
-                if collected.iter().any(|(origin, hlc)| {
-                    hlc.min(witnessed.get(origin)) > issued.delivered.get(origin)
-                }) {
-                    return Err(expired());
-                }
+                //
                 // And a span this member holds only as the state a snapshot gave it
                 // (ADR-224): the events inside it, a delete of a document it never held
                 // among them, are not here to send, and nothing says the client was sent
                 // them. Only what the client's own vector covers is safe.
-                if self.state_held()?.iter().any(|(origin, hlc)| hlc > issued.delivered.get(origin))
-                {
+                //
+                // Both in [`Self::refuses_a_foreign_vector`], which a keeping webhook's verdict reads too (unit WH, 1a).
+                if self.refuses_a_foreign_vector(&issued.delivered)?.is_some() {
                     return Err(expired());
                 }
                 crate::sync::at_the_resume_start();
@@ -1030,8 +1074,9 @@ impl Engine {
     }
 
     /// The next arrival position and this member's witnessed vector, read in one transaction: a tail's start and what
-    /// it claims, and a resume's one read (unit ST, [MINE 17]).
-    fn position_and_witnessed(&self) -> Result<(u64, VersionVector)> {
+    /// it claims, and a resume's one read (unit ST, [MINE 17]). Public for a keeping webhook's pass (unit WH, 1a), and
+    /// still ONE read transaction returning both.
+    pub fn position_and_witnessed(&self) -> Result<(u64, VersionVector)> {
         let txn = self.db().begin_read()?;
         let start = {
             let arrival = txn.open_table(tables::OPLOG_ARRIVAL)?;
@@ -2686,6 +2731,97 @@ impl Engine {
             None => Shown { operation: "delete", document: None },
         };
         Ok((Told::Shown(Some(shown), oldest, Some(term)), found))
+    }
+
+    /// A token another member issued, refused by what this member's log no longer holds for it (ADR-173, ADR-224): an
+    /// origin retention collected past the token's vector (the record capped at the witnessed vector), or a span held
+    /// only as state above it. The stream's resume and a keeping webhook's verdict (unit WH, 1a) both read it.
+    fn refuses_a_foreign_vector(&self, delivered: &VersionVector) -> Result<Option<ResumeRefusal>> {
+        let collected = self.oplog_collected()?;
+        let witnessed = self.witnessed_vector()?;
+        if collected
+            .iter()
+            .any(|(origin, hlc)| hlc.min(witnessed.get(origin)) > delivered.get(origin))
+        {
+            return Ok(Some(ResumeRefusal::Collected));
+        }
+        if self.state_held()?.iter().any(|(origin, hlc)| hlc > delivered.get(origin)) {
+            return Ok(Some(ResumeRefusal::HeldSpan));
+        }
+        Ok(None)
+    }
+
+    /// **The verdict on a keeping webhook's token** (unit WH, pair 1a; plan draft 7n, section 10): ONE function, in the
+    /// stream's order. First the ONE read ([`Self::position_and_witnessed`]); then the refusals a stream's resume makes
+    /// (a rewind that discarded the token's entry; for another member's token, an origin collected past its vector, or
+    /// a span held only as state above it; then ADR-278's floor: the token's entry, or the lowest stamp its chain
+    /// delivered, at or below the collection's floor in force); then N1's test on the one read's witnessed vector.
+    ///
+    /// Every refusal is read after the one read (ADR-279), and the verdict says both what refuses and what N1 lacks: the
+    /// caller answers N1's wait first (E4), then a refusal. N1's test itself stays private: a caller cannot ask it
+    /// alone. Unlike a stream, a member tests its OWN token too: after a restore it may not hold the H of its own.
+    ///
+    /// The collection's mark (T) is not judged here yet: that is pair 3's.
+    pub fn resume_verdict(
+        &self,
+        collection: CollectionId,
+        token: &ResumeToken,
+    ) -> Result<ResumeVerdict> {
+        let (position, witnessed) = self.position_and_witnessed()?;
+        let refused = self.refusal_of(collection, token)?;
+        let behind = match &token.issued {
+            Some(issued) => behind_h(issued, &witnessed),
+            None => Vec::new(),
+        };
+        Ok(ResumeVerdict { position, witnessed, refused, behind })
+    }
+
+    /// [`Self::resume_verdict`]'s refusals, in order.
+    fn refusal_of(
+        &self,
+        collection: CollectionId,
+        token: &ResumeToken,
+    ) -> Result<Option<ResumeRefusal>> {
+        let stamp = token.to_stamp();
+        if self.rewinds()?.iter().any(|rewind| rewind.discarded(&stamp)) {
+            return Ok(Some(ResumeRefusal::Rewound));
+        }
+        if let Some(issued) = &token.issued
+            && issued.by != self.origin()
+            && let Some(refused) = self.refuses_a_foreign_vector(&issued.delivered)?
+        {
+            return Ok(Some(refused));
+        }
+        // A webhook's chain carries its `lowest` with no `opened`; a token with none takes its own stamp, as a stream's
+        // with no chain does.
+        let lowest = token.issued.as_ref().and_then(|issued| issued.lowest).or(Some(token.hlc));
+        let floor = self.collection_by_id(collection)?.and_then(|row| row.floor_in_force());
+        if below_the_floor(token.hlc, lowest, floor) {
+            return Ok(Some(ResumeRefusal::BelowTheFloor));
+        }
+        Ok(None)
+    }
+
+    /// **What a keeping webhook's event shows, from S2's one read** (unit WH, pair 1a): the read a SHOWN stream makes for
+    /// the same entry ([`Self::told`] for a document entry, [`Self::told_report`] for a loss entry), so that the
+    /// dispatcher and the stream take H, `lowest` and a `conflictResolved` report from the same function. Read where the
+    /// pass plans, one entry at a time, as the stream reads them. The mark is not judged here yet (pair 3).
+    pub fn shown_for_delivery(&self, entry: &OplogEntry) -> Result<ShownForDelivery> {
+        if entry.kind.is_loss_record() {
+            return Ok(match self.told_report(entry, None, None)?.0 {
+                ToldReport::Reported(report, term) => {
+                    ShownForDelivery { h_term: term, oldest: None, report: Some(report) }
+                }
+                ToldReport::Unreadable | ToldReport::Ended(_) => ShownForDelivery::default(),
+            });
+        }
+        if !entry.kind.is_document() {
+            return Ok(ShownForDelivery::default());
+        }
+        Ok(match self.told(entry, None, None, false)?.0 {
+            Told::Shown(_, oldest, term) => ShownForDelivery { h_term: term, oldest, report: None },
+            Told::Ended(_) | Told::PassedOver => ShownForDelivery::default(),
+        })
     }
 
     /// Which database owns a collection id.

@@ -114,6 +114,11 @@ pub struct AppState {
     /// than tombstone retention (ADR-085), for `/v1/topology`.
     pub(crate) stale_peers:
         parking_lot::Mutex<std::collections::BTreeMap<kimmy_core::NodeId, StalePeer>>,
+    /// What each keeping webhook subscription this member delivers is waiting for (unit WH, N1's wait, [MINE W16]):
+    /// the nodes it lacks writes of and since when, by subscription id. Read by the subscription's status in the API.
+    /// In memory: a wait is this member's, now, and a restart judges it again at its first pass.
+    pub(crate) webhook_waits:
+        parking_lot::Mutex<std::collections::BTreeMap<String, crate::dispatch::Wait>>,
     /// Where a local token may be minted from (ADR-100).
     ///
     /// A `OnceLock` like `federation`, and for the same reason: there is one

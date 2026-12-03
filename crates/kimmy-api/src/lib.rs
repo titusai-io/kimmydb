@@ -147,6 +147,7 @@ pub fn state_with_policies(
         catch_up: std::sync::OnceLock::new(),
         federation: std::sync::OnceLock::new(),
         stale_peers: Default::default(),
+        webhook_waits: Default::default(),
         local_login: std::sync::OnceLock::new(),
         expiry_off: std::sync::OnceLock::new(),
         aggregate_memory: std::sync::OnceLock::new(),

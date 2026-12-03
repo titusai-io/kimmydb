@@ -281,7 +281,11 @@ pub fn list(state: &SharedState, auth: &Auth, db: &str, coll: &str) -> Result<Va
             let matches = document.get_str("database").is_ok_and(|d| d == db)
                 && document.get_str("collection").is_ok_and(|c| c == coll);
             if matches {
-                out.push(Subscription::to_json(&document));
+                let mut listed = Subscription::to_json(&document);
+                // N1's wait (unit WH, [MINE W16]): the nodes this member waits for, since when, and whether the
+                // member list holds them. Empty where it waits for nothing.
+                listed["waitingOn"] = crate::dispatch::waiting_on(state, &listed["id"]);
+                out.push(listed);
             }
             Ok(true)
         })

@@ -30,7 +30,12 @@ const SECOND: [&str; 2] = [
 ];
 
 /// Every function that installs a global subscriber: its file under `crates/`, its name, and why a global is right there.
-const GLOBAL_INSTALLS: [(&str, &str, &str); 8] = [
+const GLOBAL_INSTALLS: [(&str, &str, &str); 9] = [
+    (
+        "kimmy-api/tests/webhook_n2.rs",
+        "logs",
+        "the one global of WH's N2 rows, which must hear the dispatcher's blocking threads; a row tells its lines apart by its subscription's id",
+    ),
     (
         "kimmy-storage/src/log_capture.rs",
         "install",
