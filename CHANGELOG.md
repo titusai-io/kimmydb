@@ -19,6 +19,7 @@ breaking changes and says so here; a `0.x.PATCH` bump never does.
 ### Changed
 
 - **The tz database built into the date operators is 2026f where it was 2026e** (`jiff` 1.0 and `jiff-tzdb` 1.0). Cuba keeps -04 through 2027-11-07 and does not fall back to -05 on 2026-11-01, so `America/Havana` and `Cuba` read -04 on a date between those days, where they read -05 from 2026-11-01; and Brazil's 1965 and 1966 DST endings moved by an hour (1965-03-31 at 24:00, and 1966-03-01 at 01:00, where they were at 00:00), so the 21 Brazilian names (`America/Sao_Paulo`, `Brazil/East`, `America/Manaus` and the rest) read the hours between the old and the new ending differently. Nothing else a date operator reads moved: a golden file of every name's offset at 21 instants, and of 16 zones' offsets at 55, was written on 2026e and differs only in those 23 names.
+- **The MCP endpoint answers `prompts/list` and `completion/complete` with JSON-RPC "method not found" (-32601), where it answered an empty list and an empty completion** (`rmcp` 3.11). The server advertises the `tools` and `resources` capabilities only, and `rmcp` 3.11 refuses by default a method whose capability is not advertised. A client that asks only for what `initialize` offered sees no change: `tools/list`, `tools/call`, `resources/list`, `resources/read` and `resources/templates/list` answer as before.
 
 ## 0.61.0 - 2026-11-21
 
