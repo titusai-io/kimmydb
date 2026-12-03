@@ -185,6 +185,15 @@ pub struct Backoff {
     /// committed after a horizon read first would go unseen.
     #[cfg(test)]
     before_scan: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Test seam (unit WH, 1b; WH-28): called as a keeping subscription's pass begins, before its one read
+    /// (`resume_verdict`), so a test can bring writes that arrive below the boundary that read takes and inside the
+    /// vector it witnesses.
+    #[cfg(test)]
+    before_read: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Test seam (unit WH, 1b; WH-27): called after an endpoint accepted a delivery and before the pass records it.
+    /// `true` stops the member there, as a crash would: nothing of the delivery is recorded and the pass ends.
+    #[cfg(test)]
+    stop_after_accept: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl Backoff {
@@ -199,6 +208,23 @@ impl Backoff {
     #[cfg(test)]
     pub(crate) fn with_before_scan_hook(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
         self.before_scan = Some(Arc::new(hook));
+        self
+    }
+
+    /// Call `hook` before each keeping subscription's one read (tests only).
+    #[cfg(test)]
+    pub(crate) fn with_before_read_hook(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.before_read = Some(Arc::new(hook));
+        self
+    }
+
+    /// Ask `stop` after each accepted delivery, before it is recorded; `true` stops the member there (tests only).
+    #[cfg(test)]
+    pub(crate) fn with_stop_after_accept(
+        mut self,
+        stop: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.stop_after_accept = Some(Arc::new(stop));
         self
     }
 
@@ -568,19 +594,47 @@ struct Belief {
     heard_ms: i64,
 }
 
-/// Record what this member heard a keeping receiver hold, with the delivered vector of the token it plans from.
+/// Record what this member heard a keeping receiver hold, with the delivered vector of the token it plans from, and
+/// the arrival boundary in force (N2-D, unit WH 1b; plan draft 7n, 6.4). **Every write of the record carries the
+/// boundary:** the record is replaced whole, so a write that left it out would lose it.
 fn record_keeping(
     state: &SharedState,
     subscription: &str,
     belief: &Belief,
     delivered: &VersionVector,
+    boundary: Option<u64>,
 ) -> Result<(), String> {
     let meta = progress_collection(state).map_err(|e| e.to_string())?;
     let (id, mut document) = progress_record(state, subscription, delivered);
     document.insert("holds", belief.holds.clone());
     document.insert("place", belief.place.clone());
     document.insert("heardMs", belief.heard_ms);
+    if let Some(boundary) = boundary {
+        document.insert(BOUNDARY_FIELD, i64::try_from(boundary).unwrap_or(i64::MAX));
+    }
     state.engine.replace(&meta, &id, document, true).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// The field of a keeping subscription's progress record that holds the arrival boundary (N2-D).
+const BOUNDARY_FIELD: &str = "boundary";
+
+/// The arrival boundary THIS member's own progress record holds for `subscription` (N2-D), `None` where it holds none.
+/// Only the member's own record: the boundary is a position in this member's arrival order, and another member's
+/// record names one in its own.
+fn read_boundary(state: &SharedState, subscription: &str) -> kimmy_storage::Result<Option<u64>> {
+    let meta = match state.engine.get_collection(WEBHOOKS_DB, PROGRESS_COLLECTION) {
+        Ok(meta) => meta,
+        Err(kimmy_storage::StorageError::Core(kimmy_core::Error::CollectionNotFound {
+            ..
+        })) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let (id, _) = progress_record(state, subscription, &VersionVector::new());
+    Ok(state
+        .engine
+        .get(&meta, &id)?
+        .and_then(|document| document.get_i64(BOUNDARY_FIELD).ok())
+        .and_then(|boundary| u64::try_from(boundary).ok()))
 }
 
 /// The belief to plan from: of every member's record of `subscription`, the one heard latest ([MINE W15]). `None`
@@ -687,6 +741,8 @@ struct FromToken {
     h: VersionVector,
     /// The token's chain's `lowest`.
     lowest: Option<Hlc>,
+    /// The arrival boundary in force for this pass (N2-D): entries that arrived below it are judged. `None`: none.
+    boundary: Option<u64>,
 }
 
 impl FromToken {
@@ -707,10 +763,25 @@ enum KeepingStart {
     Plan(FromToken),
 }
 
-/// The start of a keeping subscription's pass: the belief, then [`kimmy_storage::Engine::resume_verdict`] on the token
-/// it names (the one read, the refusals, N1), with N1's wait answered first (E4).
+/// The start of a keeping subscription's pass: the belief and the boundary this member's record holds, then
+/// [`kimmy_storage::Engine::resume_verdict`] on the token the belief names (the one read, the refusals, N1), with N1's
+/// wait answered first (E4).
+///
+/// **N2-D** (unit WH, pair 1b; plan draft 7n, 6.4): a pass that plans from a token another member issued takes the
+/// arrival boundary from the verdict's one read (`position`, [MINE 17]: no second read) and records it in this member's
+/// OWN progress record BEFORE it sends; the record write failing, nothing is sent. Every other pass judges by the
+/// boundary its record holds, read here: the boundary stays until the member next plans from another member's token. It
+/// is held in the record and not in memory, because a batch cut short leaves older entries for a later pass, which plans
+/// from this member's own token, perhaps after a restart. A member restarted while its belief still names another
+/// member's token (it stopped after the receiver accepted, before its record was written) takes a fresh boundary again,
+/// b2 at or above the b1 it took before: what arrived between the two is judged too, which is resume-safe, since every
+/// entry below b2 is one this member held before it sent from that token. A token "another member issued" is one of
+/// another ORIGIN (node and epoch), as `resume_verdict`'s refusals judge it: this node's own token from an earlier
+/// epoch (before a restore or a rewind minted the present one) is another member's, and the pass takes a fresh boundary
+/// rather than trust a record the restore or rewind may have taken back.
 fn start_from_token(state: &SharedState, job: &Job) -> kimmy_storage::Result<KeepingStart> {
     let belief = read_belief(state, &job.id)?.unwrap_or_default();
+    let recorded = read_boundary(state, &job.id)?;
     let place = match belief.place.as_str() {
         "" => None,
         text => match decode_token(&job.id, text) {
@@ -736,6 +807,7 @@ fn start_from_token(state: &SharedState, job: &Job) -> kimmy_storage::Result<Kee
             delivered,
             h: VersionVector::new(),
             lowest: None,
+            boundary: recorded,
         }));
     };
     let verdict =
@@ -746,16 +818,25 @@ fn start_from_token(state: &SharedState, job: &Job) -> kimmy_storage::Result<Kee
     }
     end_wait(state, &job.id);
     let issued = token.issued.clone().expect("a decoded keeping token is an issued token");
-    let from = FromToken {
+    let another_members = issued.by != state.engine.origin();
+    let mut from = FromToken {
         belief,
         place: Some(token),
         delivered: issued.delivered,
         h: issued.h.unwrap_or_default(),
         lowest: issued.lowest,
+        boundary: recorded,
     };
     Ok(match verdict.refused {
         Some(refused) => KeepingStart::Refused(refused, from),
-        None => KeepingStart::Plan(from),
+        None => {
+            if another_members {
+                from.boundary = Some(verdict.position);
+                record_keeping(state, &job.id, &from.belief, &from.delivered, from.boundary)
+                    .map_err(kimmy_storage::StorageError::Transaction)?;
+            }
+            KeepingStart::Plan(from)
+        }
     })
 }
 
@@ -837,6 +918,7 @@ fn read_again(
                 delivered,
                 belief: from.belief.clone(),
                 place_delivered: from.delivered.clone(),
+                boundary: from.boundary,
             }),
         },
         events: 0,
@@ -854,6 +936,8 @@ struct KeepingSend {
     belief: Belief,
     /// The delivered vector of the token planned from, which the record keeps when the receiver names `none`.
     place_delivered: VersionVector,
+    /// The arrival boundary in force for the pass (N2-D), which every record write after the answer carries.
+    boundary: Option<u64>,
 }
 
 /// How a delivery landed.
@@ -1011,6 +1095,7 @@ fn assemble(
         stamps: Vec::new(),
         h: VersionVector::new(),
         lowest: None,
+        passed_over: 0,
     };
     // Accumulated rather than re-serialising the whole batch per candidate,
     // which would be quadratic in the batch size. Compact JSON adds exactly the
@@ -1022,13 +1107,20 @@ fn assemble(
     let ahead = out.events.len();
 
     for entry in entries.iter().take(BATCH) {
-        let shown = if keeping.is_some() {
-            engine.shown_for_delivery(entry)?
+        let shown = if let Some(frame) = keeping {
+            engine.shown_for_delivery(entry, frame.boundary)?
         } else if entry.kind.is_loss_record() {
-            engine.shown_for_delivery(entry).unwrap_or_default()
+            engine.shown_for_delivery(entry, None).unwrap_or_default()
         } else {
             ShownForDelivery::default()
         };
+        // N2-D: passed over below the boundary. No event, and covered as an entry that is not wanted is: its stamp
+        // joins what the delivery covers, and nothing joins H or the chain's `lowest`.
+        if shown.passed_over {
+            out.stamps.push(entry.stamp);
+            out.passed_over += 1;
+            continue;
+        }
         // A loss entry is told by the owner whatever its origin (V6M2), as the event of its record: the same
         // `eventId` for every entry that carries it. What it reports is read here, at the delivery being planned.
         let Some(candidate) =
@@ -1093,6 +1185,8 @@ struct KeepingFrame {
     reserve: usize,
     /// Events that go first: the read-again owed to a receiver that holds none ([MINE W20]).
     first: Vec<Value>,
+    /// The arrival boundary in force (N2-D): an entry that arrived below it is judged by the record stored for it.
+    boundary: Option<u64>,
 }
 
 /// The events [`assemble`] chose, and what a keeping delivery's token takes from them.
@@ -1103,6 +1197,8 @@ struct Assembled {
     h: VersionVector,
     /// The lowest stamp the events delivered, or oldest cell they showed; a creation apart.
     lowest: Option<Hlc>,
+    /// How many of `stamps` were passed over below the boundary (N2-D), with no event.
+    passed_over: usize,
 }
 
 impl Assembled {
@@ -1444,6 +1540,7 @@ fn keeping_delivery(
             delivered,
             belief: from.belief.clone(),
             place_delivered: from.delivered.clone(),
+            boundary: from.boundary,
         }),
     }
 }
@@ -1491,7 +1588,7 @@ fn heard_named(
             }
         }
     };
-    match record_keeping(state, &plan.job.id, &belief, &delivered) {
+    match record_keeping(state, &plan.job.id, &belief, &delivered, keeping.boundary) {
         Ok(()) => {
             *local_oks += 1;
             class_step::ok();
@@ -1615,6 +1712,10 @@ pub async fn dispatch_once_owned(
             // hold, not from the records: ONE verdict on it (the one read, the refusals, N1), N1's wait answered first
             // (E4), then a refusal, which tells the receiver to read again (E3) from this member's present place.
             let keeping = if job.keeps_token {
+                #[cfg(test)]
+                if let Some(hook) = &backoff.before_read {
+                    hook();
+                }
                 match start_from_token(state, &job) {
                     Ok(KeepingStart::Waits) => continue,
                     Ok(KeepingStart::Refused(refused, from)) => {
@@ -1647,7 +1748,11 @@ pub async fn dispatch_once_owned(
                         return true;
                     }
                     Err(e) => {
-                        warn!(subscription = %job.id, error = %e, "could not read where a webhook's receiver stands");
+                        warn!(
+                            subscription = %job.id,
+                            error = %e,
+                            "could not read where a webhook's receiver stands, or record its arrival boundary"
+                        );
                         read_failed = true;
                         local_faults += 1;
                         class_step::local_fault();
@@ -1883,6 +1988,7 @@ pub async fn dispatch_once_owned(
                 } else {
                     Vec::new()
                 },
+                boundary: from.boundary,
             });
             let assembled = match assemble(
                 &state.engine,
@@ -1904,12 +2010,16 @@ pub async fn dispatch_once_owned(
                     continue;
                 }
             };
-            let events = assembled.stamps.len();
+            let taken = assembled.stamps.len();
+            // Sent: what was taken, less what was passed over below the boundary (N2-D).
+            let events = taken - assembled.passed_over;
+            // A batch passed over whole still sends its request, with no events: its `to` covers what was passed over,
+            // so the next pass does not take the same entries again.
             // Through the whole window when this batch takes every wanted entry in it;
             // otherwise (the batch cap, the payload cap) only through the last entry
             // it takes, since the wanted ones after that are still to come.
             let through = match assembled.stamps.last() {
-                Some(last) if events < undelivered_wanted => WindowEnd::Through(*last),
+                Some(last) if taken < undelivered_wanted => WindowEnd::Through(*last),
                 _ => end,
             };
             let delivery = match &keeping {
@@ -1986,6 +2096,10 @@ pub async fn dispatch_once_owned(
                 // with nothing wanted in it (this node's own, say) does not pin the
                 // next scan at its floor.
                 carry_forward(&mut plan.progress, &plan.current, plan.through);
+                #[cfg(test)]
+                if backoff.stop_after_accept.as_ref().is_some_and(|stop| stop()) {
+                    return outcome;
+                }
                 // Recorded only after the endpoint accepted it. Recording first
                 // would turn a failed delivery into a silently skipped event. A keeping receiver's record keeps the
                 // token it now holds, heard now (W15).
@@ -1996,7 +2110,13 @@ pub async fn dispatch_once_owned(
                             place: keeping.to.clone(),
                             heard_ms: kimmy_storage::physical_now_ms() as i64,
                         };
-                        record_keeping(state, &plan.job.id, &belief, &keeping.delivered)
+                        record_keeping(
+                            state,
+                            &plan.job.id,
+                            &belief,
+                            &keeping.delivered,
+                            keeping.boundary,
+                        )
                     }
                     None => record_progress(state, &plan.job.id, &plan.progress),
                 };
@@ -3597,5 +3717,540 @@ pub(crate) mod tests {
             !backoff.wrote_within("wh_removed", hour),
             "a removed one's write is forgotten too"
         );
+    }
+
+    // --- Unit WH, pair 1b (WH plan, draft 7n, 6.4: N2-D; 7.4: WH-27 and WH-28) ---------------------------------------
+    //
+    // A member that first plans from a token it did not issue records the arrival boundary in its own progress record
+    // before it sends; below that boundary N1-D's pass-over applies to a `document` collection's entries. Every row's
+    // writes of document 7 arrive at B before the pass that takes the boundary: below it BY CONSTRUCTION, never read off
+    // the record. PREMISE of every row (7n, 6.4; fault 18): arrival positions are never reused. No window here collects
+    // by retention.
+
+    /// Document 7: the one whose older write is the row's.
+    const X: i64 = 7;
+
+    /// One request a keeping receiver was sent, and how it answered.
+    #[derive(Clone, Debug)]
+    struct Heard {
+        body: serde_json::Value,
+        status: u16,
+        /// The token it answered with: the one it now holds, or the one it named.
+        token: String,
+        /// Whether the answer reached the sender: `false` where it was lost on the way back.
+        answered: bool,
+    }
+
+    impl Heard {
+        fn sent_from(&self) -> Option<&str> {
+            self.body["from"].as_str()
+        }
+        fn sent_to(&self) -> Option<&str> {
+            self.body["to"].as_str()
+        }
+        fn events(&self) -> Vec<serde_json::Value> {
+            self.body["events"].as_array().cloned().unwrap_or_default()
+        }
+    }
+
+    /// The requests of `heard`, as the documents each carried and how each was answered (a premise's message).
+    fn summary(heard: &[Heard]) -> Vec<(u16, bool, Vec<serde_json::Value>)> {
+        heard
+            .iter()
+            .map(|h| {
+                let ids = h.events().iter().map(|e| e["documentKey"]["_id"].clone()).collect();
+                (h.status, h.answered, ids)
+            })
+            .collect()
+    }
+
+    /// A receiver that keeps one token, as N2 says a keeping receiver does (WH plan, draft 7n, 6.1 and 6.2): it applies a
+    /// delivery only if its `from` is the token it holds, stores `to` and echoes it (`X-Kimmy-Token`); otherwise it
+    /// applies nothing and answers `412` naming the token it holds, or `none`. It keeps the events it applied, in order,
+    /// and every request as it judged it. `lose_next` loses the next answer on the way back, the request judged (WH-20's
+    /// lost answer).
+    #[derive(Default)]
+    struct KeepingReceiver {
+        held: parking_lot::Mutex<Option<String>>,
+        applied: parking_lot::Mutex<Vec<serde_json::Value>>,
+        heard: parking_lot::Mutex<Vec<Heard>>,
+        lose_next: std::sync::atomic::AtomicBool,
+    }
+
+    impl KeepingReceiver {
+        fn held(&self) -> Option<String> {
+            self.held.lock().clone()
+        }
+        fn heard(&self) -> Vec<Heard> {
+            self.heard.lock().clone()
+        }
+        fn applied(&self) -> Vec<serde_json::Value> {
+            self.applied.lock().clone()
+        }
+
+        fn judge(&self, body: &serde_json::Value) -> (u16, String) {
+            let mut held = self.held.lock();
+            let holding = held.clone().unwrap_or_default();
+            match (body["from"].as_str(), body["to"].as_str()) {
+                (Some(from), Some(to)) if from == holding => {
+                    if let Some(events) = body["events"].as_array() {
+                        self.applied.lock().extend(events.iter().cloned());
+                    }
+                    *held = Some(to.to_string());
+                    (200, to.to_string())
+                }
+                _ => (412, held.clone().unwrap_or_else(|| "none".to_string())),
+            }
+        }
+    }
+
+    /// Serve a [`KeepingReceiver`] on a real socket, for the life of the test.
+    async fn a_keeping_receiver() -> (std::net::SocketAddr, Arc<KeepingReceiver>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let receiver = Arc::new(KeepingReceiver::default());
+        let serving = Arc::clone(&receiver);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let receiver = Arc::clone(&serving);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    let body = loop {
+                        let Ok(n) = stream.read(&mut buf).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&raw).into_owned();
+                        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                            let len: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse().ok())
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= len {
+                                break body.to_string();
+                            }
+                        }
+                    };
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                    let (status, token) = receiver.judge(&parsed);
+                    let answered =
+                        !receiver.lose_next.swap(false, std::sync::atomic::Ordering::SeqCst);
+                    receiver.heard.lock().push(Heard {
+                        body: parsed,
+                        status,
+                        token: token.clone(),
+                        answered,
+                    });
+                    if !answered {
+                        return; // the connection closes with no answer
+                    }
+                    let response = format!(
+                        "HTTP/1.1 {status} X\r\nX-Kimmy-Token: {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (addr, receiver)
+    }
+
+    /// One dispatcher pass on `state`, as `me`, the only member it knows of (so it owns the subscription).
+    async fn a_keeping_pass(
+        state: &SharedState,
+        me: NodeId,
+        backoff: &mut Backoff,
+    ) -> DispatchOutcome {
+        let policy = EgressPolicy::new(crate::egress::WEBHOOKS, vec!["127.0.0.1".into()]);
+        let client = client(&policy).unwrap();
+        dispatch_once(state, &client, &policy, me, &BTreeSet::new(), backoff, Limits::default())
+            .await
+    }
+
+    /// `state` RESTARTED: a new `SharedState` over the same storage. Nothing the dispatcher held in memory survives (the
+    /// state, and the `Backoff`, which each pass after it starts afresh); what is stored stays. The engine handle is
+    /// shared rather than the file reopened, as api.rs's restart is.
+    fn restarted(state: SharedState) -> SharedState {
+        let engine = Arc::clone(&state.engine);
+        drop(state);
+        let tokens =
+            kimmy_auth::TokenIssuer::new("a-state-test-secret-a-state-test-secret", 3600).unwrap();
+        crate::state_with_egress(
+            engine,
+            tokens,
+            false,
+            crate::RateLimits::disabled(),
+            EgressPolicy::new(crate::egress::WEBHOOKS, Vec::new()),
+        )
+        .unwrap()
+    }
+
+    /// Every entry `state` has logged, as a peer is served it.
+    fn logged(state: &SharedState) -> Vec<OplogEntry> {
+        state
+            .engine
+            .entries_for_peer(Hlc::ZERO, 100_000, kimmy_storage::WalkScope::Background)
+            .unwrap()
+            .entries
+    }
+
+    /// The token B's next pass plans from: the place its records believe the receiver holds.
+    fn place_of(state: &SharedState, subscription: &str) -> Option<String> {
+        read_belief(state, subscription).unwrap().map(|belief| belief.place)
+    }
+
+    /// The takeover the rows share.
+    struct Takeover {
+        _dirs: [tempfile::TempDir; 3],
+        /// The writer: it made `shop.orders` and makes every write of it.
+        w: SharedState,
+        /// The member that takes over.
+        b: SharedState,
+        receiver: Arc<KeepingReceiver>,
+        /// The token the receiver held from A when B took over.
+        a_token: String,
+        subscription: &'static str,
+    }
+
+    /// The takeover WH-27 and WH-28 share. W makes `shop.orders` and writes document 1. A, where the subscription is
+    /// registered for a keeping receiver, takes them and delivers document 1, so the receiver holds A's token. Then
+    /// `then` writes on W what A never holds. B takes every entry W logged and A's own entries (the registration and
+    /// A's progress record), so its next pass plans from A's token: a token B did not issue. Premises: B's belief names
+    /// A's token, and B holds A's H, so N1 lets it serve.
+    async fn a_takeover(subscription: &'static str, then: impl FnOnce(&SharedState)) -> Takeover {
+        let dirs = [
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        ];
+        let (w, a, b) = (
+            crate::state::tests::a_state(&dirs[0]),
+            crate::state::tests::a_state(&dirs[1]),
+            crate::state::tests::a_state(&dirs[2]),
+        );
+        let on_w = w.engine.create_collection("shop", "orders").unwrap();
+        w.engine.insert(&on_w, bson::doc! { "_id": 1i64 }).unwrap();
+        let (addr, receiver) = a_keeping_receiver().await;
+        let hook = bson::doc! {
+            "url": format!("http://{addr}/hook"), "secret": "s", "database": "shop",
+            "collection": "orders", "operations": Vec::<String>::new(), "receiverToken": true,
+        };
+        subscribe(&a, subscription, hook);
+        a.engine.apply_batch(&logged(&w)).unwrap();
+        a_keeping_pass(&a, node(0xAA), &mut Backoff::default()).await;
+        let a_token = receiver.held().unwrap_or_else(|| {
+            panic!(
+                "premise: A delivered and the receiver holds A's token: {:?}",
+                summary(&receiver.heard())
+            )
+        });
+        assert_eq!(
+            receiver.applied().iter().map(|e| e["documentKey"]["_id"].clone()).collect::<Vec<_>>(),
+            vec![serde_json::json!(1)],
+            "premise: the receiver applied document 1, from A"
+        );
+
+        then(&w);
+        let a_origin = a.engine.origin();
+        let a_own: Vec<_> =
+            logged(&a).into_iter().filter(|e| e.stamp.origin() == a_origin).collect();
+        b.engine.apply_batch(&logged(&w)).unwrap();
+        b.engine.apply_batch(&a_own).unwrap();
+        assert_eq!(
+            place_of(&b, subscription).as_deref(),
+            Some(a_token.as_str()),
+            "premise: B's belief names A's token, so its next pass plans from a token it did not issue"
+        );
+        let issued = decode_token(subscription, &a_token)
+            .and_then(|token| token.issued)
+            .expect("premise: A's token reads");
+        let witnessed = b.engine.witnessed_vector().unwrap();
+        assert!(
+            issued
+                .h
+                .as_ref()
+                .unwrap_or(&issued.delivered)
+                .iter()
+                .all(|(origin, hlc)| witnessed.get(origin) >= hlc),
+            "premise: B holds A's H, so N1 lets it serve"
+        );
+        Takeover { _dirs: dirs, w, b, receiver, a_token, subscription }
+    }
+
+    /// WH-27's world. On W, after document 1: `ahead` wanted inserts (documents 100 on), then an OLDER and a NEWER write
+    /// of document 7 (an insert, `v` "older", then a replace, `v` "newer"): neither a delete, and none of them held by A.
+    /// The window is read in stamp order and a batch takes 64 (`BATCH`), so the inserts fill B's takeover pass and the
+    /// writes of document 7 are left by the cut for a later pass, which plans from B's own token. They arrived at B before
+    /// its takeover: below its boundary.
+    async fn a_takeover_cut_short(subscription: &'static str, ahead: i64) -> Takeover {
+        a_takeover(subscription, |w| {
+            let on_w = w.engine.get_collection("shop", "orders").unwrap();
+            for id in 100..100 + ahead {
+                w.engine.insert(&on_w, bson::doc! { "_id": id }).unwrap();
+            }
+            w.engine.insert(&on_w, bson::doc! { "_id": X, "v": "older" }).unwrap();
+            w.engine
+                .replace(&on_w, &DocId::Int64(X), bson::doc! { "_id": X, "v": "newer" }, false)
+                .unwrap();
+        })
+        .await
+    }
+
+    /// The premise of a pass cut short, on the wire: it sent one request, which the receiver accepted, carrying wanted
+    /// events and NONE of document 7 (the cut left it). Its `to`.
+    fn cut_and_accepted(pass: &[Heard]) -> String {
+        assert!(
+            pass.len() == 1 && pass[0].status == 200 && !pass[0].events().is_empty(),
+            "premise: the pass sent one request, with events, and the receiver accepted it: {:?}",
+            summary(pass)
+        );
+        assert!(
+            !pass[0].events().iter().any(|e| e["documentKey"]["_id"] == X),
+            "premise: no request of the pass carries document 7: the cut left it: {:?}",
+            summary(pass)
+        );
+        pass[0].sent_to().expect("premise: a keeping request carries `to`").to_string()
+    }
+
+    /// The `v` of each write of document 7 the receiver applied, in order.
+    fn applied_of_x(receiver: &KeepingReceiver) -> Vec<String> {
+        receiver
+            .applied()
+            .iter()
+            .filter(|e| e["documentKey"]["_id"] == X)
+            .map(|e| e["fullDocument"]["v"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    /// The CLAIMS of WH-27's legs and of WH-28, with the witness: after the passes that follow, B writes document 2 and
+    /// runs two more. The older write of document 7 was NEVER applied, and document 2 IS THE NEXT BODY APPLIED after B
+    /// wrote it ("not applied" alone is true of a member that sends nothing or waits).
+    async fn the_older_write_was_never_applied_and_the_next_is(
+        b: &SharedState,
+        receiver: &KeepingReceiver,
+    ) {
+        let on_b = b.engine.get_collection("shop", "orders").unwrap();
+        b.engine.insert(&on_b, bson::doc! { "_id": 2i64 }).unwrap();
+        let before = receiver.applied().len();
+        for _ in 0..2 {
+            a_keeping_pass(b, node(0xBB), &mut Backoff::default()).await;
+        }
+        assert!(
+            !applied_of_x(receiver).iter().any(|v| v == "older"),
+            "CLAIM: the older write of document 7, which arrived below the boundary, is never applied: {:?}",
+            applied_of_x(receiver)
+        );
+        assert_eq!(
+            receiver.applied().get(before).map(|e| e["documentKey"]["_id"].clone()),
+            Some(serde_json::json!(2)),
+            "CLAIM: the next body applied after B writes document 2 is document 2's (the witness): {:?}",
+            summary(&receiver.heard())
+        );
+    }
+
+    /// WH-27, leg (a) (WH plan, draft 7n, 7.4, the parenthetical: "after a whole pass, a record made after the send is
+    /// there and the restart reads it"). B takes over from A's token, its batch cut short (64 inserts ahead of document 7);
+    /// the receiver accepts and the pass records. B is RESTARTED. Its next pass plans from B's OWN token, so it takes no
+    /// boundary, and judges by the one its record holds: the older write of document 7, below it and older than the
+    /// newer write B stores, is passed over. PREMISES: the cut, on the wire; the pass was recorded (B's belief names its
+    /// own token). CLAIMS, WITH THE WITNESS: [`the_older_write_was_never_applied_and_the_next_is`].
+    #[tokio::test]
+    async fn a_takeover_cut_short_then_restarted_still_passes_the_older_write_over() {
+        let world = a_takeover_cut_short("wh_n2_27a", 64).await;
+        let at = world.receiver.heard().len();
+        a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        let to_1 = cut_and_accepted(&world.receiver.heard()[at..]);
+        assert_eq!(
+            place_of(&world.b, world.subscription).as_deref(),
+            Some(to_1.as_str()),
+            "premise: the whole pass was recorded: B's belief names its own token"
+        );
+
+        let b = restarted(world.b);
+        for _ in 0..2 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+
+        the_older_write_was_never_applied_and_the_next_is(&b, &world.receiver).await;
+    }
+
+    /// WH-27, leg (b) (WH plan, draft 7n, 7.4, draft 4 M4): the member is STOPPED after the receiver accepts and before
+    /// the pass records (the seam `Backoff::with_stop_after_accept`), then RESTARTED. B takes over from A's token, its
+    /// batch cut short; the receiver accepts (it holds B's `to`, to1) and B stops with nothing recorded. Restarted, B's
+    /// belief still names A's token: it plans from another member's token again, takes a fresh boundary and records it
+    /// before it sends; the receiver refuses the send `412`, naming to1, and B's belief write records to1. Its next pass
+    /// plans from to1, B's OWN token, and judges by the boundary its record holds: the older write of document 7 is
+    /// passed over. A refused send is not a delivery. PREMISES: the stop after the accept, and the cut, on the wire;
+    /// the delivery not recorded (B's belief still names A's token); the `412` naming to1, on the wire, and the belief written.
+    /// CLAIMS, WITH THE WITNESS: [`the_older_write_was_never_applied_and_the_next_is`].
+    #[tokio::test]
+    async fn a_takeover_stopped_before_its_record_then_restarted_still_passes_the_older_write_over()
+    {
+        let world = a_takeover_cut_short("wh_n2_27b", 64).await;
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let once = Arc::clone(&stopped);
+        let mut stopping = Backoff::default()
+            .with_stop_after_accept(move || !once.swap(true, std::sync::atomic::Ordering::SeqCst));
+        let at = world.receiver.heard().len();
+        a_keeping_pass(&world.b, node(0xBB), &mut stopping).await;
+        assert!(
+            stopped.load(std::sync::atomic::Ordering::SeqCst),
+            "premise: the member stopped after the receiver accepted"
+        );
+        let to_1 = cut_and_accepted(&world.receiver.heard()[at..]);
+        assert_eq!(
+            world.receiver.held().as_deref(),
+            Some(to_1.as_str()),
+            "premise: the receiver holds to1"
+        );
+        assert_eq!(
+            place_of(&world.b, world.subscription).as_deref(),
+            Some(world.a_token.as_str()),
+            "premise: the delivery was not recorded: B's belief still names A's token"
+        );
+
+        let b = restarted(world.b);
+        let at = world.receiver.heard().len();
+        a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        let refused = world.receiver.heard()[at..].to_vec();
+        assert!(
+            refused.len() == 1
+                && refused[0].sent_from() == Some(world.a_token.as_str())
+                && refused[0].status == 412
+                && refused[0].token == to_1,
+            "premise: restarted, B plans from A's token again, and the receiver refuses it `412`, naming to1: {:?}",
+            summary(&refused)
+        );
+        assert_eq!(
+            place_of(&b, world.subscription).as_deref(),
+            Some(to_1.as_str()),
+            "premise: the `412`'s belief write: B's belief names to1, its own token"
+        );
+        for _ in 0..2 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+
+        the_older_write_was_never_applied_and_the_next_is(&b, &world.receiver).await;
+    }
+
+    /// WH-27, the S4 leg (WH plan, draft 7n, 7.4, draft 4 S4: "a heartbeat, belief or coverage write between the cut
+    /// batch and the next pass"). The write is the BELIEF write (W15): in 1b a keeping subscription's record is written
+    /// only after an accepted delivery and on a `412`; the heartbeat and coverage write none until 1c. B takes over from
+    /// A's token with 128 inserts ahead of document 7, so two batches pass before it: pass 1, whole and recorded (to1);
+    /// pass 2, from to1, which the receiver applies (it holds to2) and whose answer is lost on the way back (WH-20); its
+    /// retry, the backoff made ready as WH-20's is, still from to1, refused `412` naming to2, B's own, and B's belief write
+    /// records to2. B is RESTARTED. Its next pass plans from to2, B's OWN token, and judges by the boundary its record
+    /// holds, which the belief write carried. PREMISES: each cut, on the wire (no request of pass 1 or pass 2 carries
+    /// document 7); pass 1 recorded; pass 2 applied and its answer lost; the retry's `412` naming to2, and the belief
+    /// written. CLAIMS, WITH THE WITNESS: [`the_older_write_was_never_applied_and_the_next_is`].
+    #[tokio::test]
+    async fn a_belief_written_between_the_cut_batch_and_a_restart_keeps_the_boundary() {
+        let world = a_takeover_cut_short("wh_n2_27c", 128).await;
+        let at = world.receiver.heard().len();
+        a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        let to_1 = cut_and_accepted(&world.receiver.heard()[at..]);
+        assert_eq!(
+            place_of(&world.b, world.subscription).as_deref(),
+            Some(to_1.as_str()),
+            "premise: pass 1 was recorded: B's belief names to1"
+        );
+
+        world.receiver.lose_next.store(true, std::sync::atomic::Ordering::SeqCst);
+        let at = world.receiver.heard().len();
+        a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        let lost = world.receiver.heard()[at..].to_vec();
+        assert!(
+            lost.len() == 1 && lost[0].sent_from() == Some(to_1.as_str()) && !lost[0].answered,
+            "premise: pass 2 planned from to1 and its answer was lost: {:?}",
+            summary(&lost)
+        );
+        let to_2 = cut_and_accepted(&lost);
+        assert_eq!(
+            world.receiver.held().as_deref(),
+            Some(to_2.as_str()),
+            "premise: the receiver holds to2"
+        );
+
+        let at = world.receiver.heard().len();
+        a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        let refused = world.receiver.heard()[at..].to_vec();
+        assert!(
+            refused.len() == 1
+                && refused[0].sent_from() == Some(to_1.as_str())
+                && refused[0].status == 412
+                && refused[0].token == to_2,
+            "premise: the retry, from to1, is refused `412`, naming to2: {:?}",
+            summary(&refused)
+        );
+        assert_eq!(
+            place_of(&world.b, world.subscription).as_deref(),
+            Some(to_2.as_str()),
+            "premise: the belief write: B's belief names to2, its own token"
+        );
+
+        let b = restarted(world.b);
+        for _ in 0..2 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+
+        the_older_write_was_never_applied_and_the_next_is(&b, &world.receiver).await;
+    }
+
+    /// WH-28 (WH plan, draft 7n, 7.4; [MINE 17]: the one read). A member that takes over from another member's token reads
+    /// the boundary (the next arrival position) and its witnessed vector in ONE read. Here an OLDER and then a NEWER
+    /// write of document 7 (an insert, `v` "older", then a replace, `v` "newer": neither a delete, and neither in A's H)
+    /// are brought to B at the seam BEFORE that read (`Backoff::with_before_read_hook`), on B's takeover pass alone: both
+    /// arrive below the boundary and inside the witnessed vector, and the newer stands live. The older is passed over;
+    /// the newer is sent. Read in two transactions, with the seam between them, both would stand above the boundary and
+    /// inside the vector, and nothing would be passed over. PREMISES: the seam ran; B served (its wait ended): a request
+    /// of B's was accepted with events, on the wire. CLAIMS, WITH THE WITNESS:
+    /// [`the_older_write_was_never_applied_and_the_next_is`]. The planted bug, the boundary read in an earlier
+    /// transaction, moves the seam to between the two reads.
+    #[tokio::test]
+    async fn the_writes_brought_before_the_one_read_of_a_takeover_send_nothing_older() {
+        let world = a_takeover("wh_n2_28", |_| {}).await;
+        let on_w = world.w.engine.get_collection("shop", "orders").unwrap();
+        world.w.engine.insert(&on_w, bson::doc! { "_id": X, "v": "older" }).unwrap();
+        world
+            .w
+            .engine
+            .replace(&on_w, &DocId::Int64(X), bson::doc! { "_id": X, "v": "newer" }, false)
+            .unwrap();
+        let pair: Vec<_> =
+            logged(&world.w).into_iter().filter(|e| e.doc_id == Some(DocId::Int64(X))).collect();
+        assert!(
+            pair.len() == 2 && pair.iter().all(|e| e.kind != OpKind::Delete),
+            "premise: an older and a newer write of document 7, neither a delete"
+        );
+
+        let seamed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (engine, brought, once) = (Arc::clone(&world.b.engine), pair, Arc::clone(&seamed));
+        let mut takeover = Backoff::default().with_before_read_hook(move || {
+            if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                engine.apply_batch(&brought).unwrap();
+            }
+        });
+        let at = world.receiver.heard().len();
+        a_keeping_pass(&world.b, node(0xBB), &mut takeover).await;
+        assert!(
+            seamed.load(std::sync::atomic::Ordering::SeqCst),
+            "premise: the seam ran, on B's takeover pass"
+        );
+        a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        let after = world.receiver.heard()[at..].to_vec();
+        assert!(
+            after.iter().any(|h| h.status == 200 && !h.events().is_empty()),
+            "premise: B served (its wait ended): a request of B's was accepted with events: {:?}",
+            summary(&after)
+        );
+
+        the_older_write_was_never_applied_and_the_next_is(&world.b, &world.receiver).await;
     }
 }

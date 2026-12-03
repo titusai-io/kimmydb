@@ -1739,3 +1739,499 @@ async fn a_takeover_after_a_report_with_no_record_waits_for_what_the_sender_coul
         "premise (the cure, read off the token): H takes A's figure vector, which covers D's delete: {h:?}"
     );
 }
+
+// -- Unit WH, pair 1b: WH-27g, WH-27d, WH-43 (WH plan, draft 7n, 6.4 N2-D and 7.4) -----------------------------------------
+//
+// A member that first plans from a token it did not issue records the arrival boundary in its own progress record before
+// it sends. For an entry of a `document` collection that arrived below it, the member reads the record it stores for that
+// `_id`: where a document stands, the entry is sent only if its stamp is not below the record's; where none stands (a
+// tombstone, or no record), every delete is sent and anything else is passed over. The writes of document 7 in each world
+// arrive at the member that takes over before its takeover pass: below its boundary BY CONSTRUCTION, never read off the
+// record. PREMISE of every row (7n, 6.4; fault 18): arrival positions are never reused. No retention pass here collects
+// an oplog entry: where a world collects a tombstone, the row asserts `oplog_removed == 0`.
+
+/// Document 7: the one each world writes and deletes.
+const X: i64 = 7;
+
+fn insert_x(state: &kimmy_api::SharedState) {
+    state.engine.insert(&orders(state), doc! { "_id": X, "v": "inserted" }).unwrap();
+}
+
+fn delete_x(state: &kimmy_api::SharedState) {
+    assert!(
+        state.engine.delete(&orders(state), &kimmy_core::DocId::Int64(X)).unwrap(),
+        "premise: the delete of document 7"
+    );
+}
+
+/// The last entry `of` logged under its own origin of `kind`, for document `id`.
+fn own_entry(of: &Engine, kind: kimmy_core::OpKind, id: i64) -> kimmy_core::OplogEntry {
+    own_entries(of)
+        .into_iter()
+        .rev()
+        .find(|e| e.kind == kind && e.doc_id == Some(kimmy_core::DocId::Int64(id)))
+        .expect("premise: the write is logged")
+}
+
+/// Whether `events` carries the event of `entry`.
+fn carries(events: &[Value], entry: &kimmy_core::OplogEntry) -> bool {
+    let id = dispatch::event_id(entry);
+    events.iter().any(|e| e["eventId"] == id.as_str())
+}
+
+/// WH-27g, a GUARD (WH plan, draft 7n, 7.4): one member that never lost delivery, and two updates of one document
+/// between two of its passes. A never plans from a token it did not issue, so it takes no boundary and passes nothing
+/// over. CLAIM: both updates arrive, in order. Green on the base, which passes nothing over; shown by its planted bug,
+/// the pass-over anywhere in the window.
+#[tokio::test]
+async fn two_updates_between_two_passes_of_a_member_that_never_lost_delivery_both_arrive() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = state_for(&dir);
+    let keeper = Arc::new(Keeper::default());
+    let addr = serve(Arc::clone(&keeper)).await;
+    register_keeping(&a, "wh_n2_27g", &format!("http://{addr}/hook"));
+    insert(&a, 1);
+    fresh_pass(&a, node(0xAA)).await;
+    assert_eq!(
+        keeper.applied_ids(),
+        vec!["1".to_string()],
+        "premise: the first pass delivered document 1"
+    );
+    let one = kimmy_core::DocId::Int64(1);
+    a.engine.replace(&orders(&a), &one, doc! { "_id": 1i64, "v": "first" }, false).unwrap();
+    later();
+    a.engine.replace(&orders(&a), &one, doc! { "_id": 1i64, "v": "second" }, false).unwrap();
+
+    fresh_pass(&a, node(0xAA)).await;
+
+    let updates: Vec<Value> = keeper
+        .applied
+        .lock()
+        .iter()
+        .filter(|e| e["documentKey"]["_id"] == 1 && e["operationType"] == "replace")
+        .map(|e| e["fullDocument"]["v"].clone())
+        .collect();
+    assert_eq!(
+        updates,
+        vec![Value::from("first"), Value::from("second")],
+        "CLAIM: both updates arrive, in order: {:?}",
+        keeper.seen().iter().map(ids_in).collect::<Vec<_>>()
+    );
+}
+
+/// The takeover WH-27d's legs share.
+struct Below {
+    _dirs: Vec<tempfile::TempDir>,
+    keeper: Arc<Keeper>,
+    /// The writer that made `shop.orders`.
+    p: kimmy_api::SharedState,
+    /// The member that takes over.
+    b: kimmy_api::SharedState,
+    /// The token the receiver held from A when B took over.
+    a_token: String,
+}
+
+/// WH-27d's takeover. P makes `shop.orders` and writes document 1. A, where the subscription is registered for a keeping
+/// receiver, takes them and delivers document 1, so the receiver holds A's token. Then P writes document 8, which stands
+/// live (the request that carries it shows B served, whatever document 7's entries are judged: the tester's R1), and
+/// `leg` writes document 7 on P and Q (Q a second writer); A never takes either. B takes everything P logged, then
+/// everything Q logged, and A's own entries (the registration and A's progress record), so its next pass plans from
+/// A's token, a token it did not issue; documents 8 and 7's writes arrived at B before that pass: below its boundary.
+async fn a_takeover_below_whose_boundary(
+    id: &str,
+    leg: impl FnOnce(&kimmy_api::SharedState, &kimmy_api::SharedState),
+) -> Below {
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (p, q, a, b) =
+        (state_for(&dirs[0]), state_for(&dirs[1]), state_for(&dirs[2]), state_for(&dirs[3]));
+    insert(&p, 1);
+    let keeper = Arc::new(Keeper::default());
+    let addr = serve(Arc::clone(&keeper)).await;
+    register_keeping(&a, id, &format!("http://{addr}/hook"));
+    replicate(&a, &p);
+    fresh_pass(&a, node(0xAA)).await;
+    assert_eq!(keeper.applied_ids(), vec!["1".to_string()], "premise: A delivered document 1");
+    let a_token = keeper.held().expect("premise: the receiver holds A's token");
+    insert(&p, 8);
+    leg(&p, &q);
+    replicate(&b, &p);
+    replicate(&b, &q);
+    b.engine.apply_batch(&own_entries(&a.engine)).unwrap();
+    Below { _dirs: dirs, keeper, p, b, a_token }
+}
+
+/// B's takeover in WH-27d, and the witness. B runs two passes. PREMISE: B took over from A's token and served (its first
+/// request is from A's token, and a request carrying document 8 was accepted), on the wire. Then B writes document 2 and runs two more. Returns
+/// what the receiver applied of document 7, and the next body it applied after B wrote document 2.
+async fn the_takeover_and_the_witness(below: &Below) -> (Vec<Value>, Option<Value>) {
+    let at = below.keeper.seen().len();
+    for _ in 0..2 {
+        fresh_pass(&below.b, node(0xBB)).await;
+    }
+    let from_b: Vec<Seen> = below.keeper.seen().into_iter().skip(at).collect();
+    assert!(
+        from_b.first().and_then(from_of) == Some(below.a_token.as_str())
+            && from_b
+                .iter()
+                .any(|seen| seen.status == 200 && ids_in(seen).contains(&"8".to_string())),
+        "premise: B took over from A's token and served: a request carrying document 8 was accepted: {:?}",
+        from_b.iter().map(|seen| (seen.status, ids_in(seen))).collect::<Vec<_>>()
+    );
+    insert(&below.b, 2);
+    let before = below.keeper.applied.lock().len();
+    for _ in 0..2 {
+        fresh_pass(&below.b, node(0xBB)).await;
+    }
+    let applied = below.keeper.applied.lock().clone();
+    let of_x = applied.iter().filter(|e| e["documentKey"]["_id"] == X).cloned().collect();
+    (of_x, applied.get(before).cloned())
+}
+
+/// WH-27d (i) (WH plan, draft 7n, 7.4): below the boundary, under a NEWER STORED TOMBSTONE. P inserts document 7; Q
+/// takes it; P deletes it (the older delete); then Q deletes it (the newer). B stores Q's tombstone, and P's insert and
+/// P's delete arrived below its boundary. CLAIMS, the guard half first: the older delete IS applied; then the red half:
+/// no entry of document 7 that is not a delete is applied; and, the witness, document 2 is the next body applied after
+/// B writes it.
+#[tokio::test]
+async fn below_the_boundary_under_a_newer_tombstone_the_older_delete_is_sent_and_the_insert_is_not()
+{
+    let below = a_takeover_below_whose_boundary("wh_n2_27d_i", |p, q| {
+        insert_x(p);
+        replicate(q, p);
+        delete_x(p);
+        later();
+        delete_x(q);
+    })
+    .await;
+    let older = own_entry(&below.p.engine, kimmy_core::OpKind::Delete, X);
+    let newer = stamp_of(&below.b.engine, kimmy_core::OpKind::Delete, X);
+    assert!(
+        older.stamp < newer && !holds(&below.b.engine, X),
+        "premise: B stores a tombstone of document 7 newer than P's delete"
+    );
+
+    let (of_x, next) = the_takeover_and_the_witness(&below).await;
+
+    assert!(
+        carries(&of_x, &older),
+        "CLAIM (the guard half): the older delete, under the newer tombstone, is applied: {of_x:?}"
+    );
+    assert!(
+        of_x.iter().all(|e| e["operationType"] == "delete"),
+        "CLAIM: no entry of document 7 that is not a delete is applied: {of_x:?}"
+    );
+    assert_eq!(
+        next.map(|e| e["documentKey"]["_id"].clone()),
+        Some(Value::from(2)),
+        "CLAIM: the next body applied after B writes document 2 is document 2's (the witness)"
+    );
+}
+
+/// WH-27d (ii) (WH plan, draft 7n, 7.4): below the boundary, where NO RECORD stands. P inserts document 7 and deletes
+/// it. B takes both, then, before its takeover pass, runs the retention pass WH-43 (ii) runs (the manager's ruling 3):
+/// tombstones kept for no time, the oplog for ever, at the delete's wall time plus a second. PREMISES: it removed one
+/// tombstone, the only one B holds, and no oplog entry (so no record of document 7 stands at B, and no arrival position
+/// was removed or reused). CLAIMS, the guard half first: the delete IS applied; then the red half: the insert is NOT
+/// applied; and, the witness, document 2 is the next body applied after B writes it.
+#[tokio::test]
+async fn below_the_boundary_where_no_record_stands_the_delete_is_sent_and_the_insert_is_not() {
+    let below = a_takeover_below_whose_boundary("wh_n2_27d_ii", |p, _| {
+        insert_x(p);
+        delete_x(p);
+    })
+    .await;
+    let delete = own_entry(&below.p.engine, kimmy_core::OpKind::Delete, X);
+    let collected = below
+        .b
+        .engine
+        .collect_garbage_at(
+            delete.stamp.hlc.wall_ms + 1_000,
+            kimmy_storage::RetentionPolicy::new(u64::MAX / 4, 0),
+        )
+        .unwrap();
+    assert!(
+        collected.oplog_removed == 0 && collected.tombstones_removed == 1,
+        "premise: B's retention pass removed its one tombstone and no oplog entry: {collected:?}"
+    );
+
+    let (of_x, next) = the_takeover_and_the_witness(&below).await;
+
+    assert!(
+        carries(&of_x, &delete),
+        "CLAIM (the guard half): the delete, where no record stands, is applied: {of_x:?}"
+    );
+    assert!(
+        !of_x.iter().any(|e| e["operationType"] == "insert"),
+        "CLAIM: the insert, where no record stands, is not applied: {of_x:?}"
+    );
+    assert_eq!(
+        next.map(|e| e["documentKey"]["_id"].clone()),
+        Some(Value::from(2)),
+        "CLAIM: the next body applied after B writes document 2 is document 2's (the witness)"
+    );
+}
+
+/// WH-27d (iii) (WH plan, draft 7n, 7.4; ST's NR-24 for a webhook): below the boundary, under a newer LIVE document. P
+/// inserts document 7; Q takes it; P deletes it (the older delete); then Q writes it again, newer. B takes P's writes
+/// first, then Q's: it logged the delete, then the newer write, and a live document 7 stands. CLAIM: the older delete is
+/// NOT applied; and, the witness, document 2 is the next body applied after B writes it.
+#[tokio::test]
+async fn below_the_boundary_under_a_newer_live_document_the_older_delete_is_not_sent() {
+    let below = a_takeover_below_whose_boundary("wh_n2_27d_iii", |p, q| {
+        insert_x(p);
+        replicate(q, p);
+        delete_x(p);
+        later();
+        q.engine
+            .replace(
+                &orders(q),
+                &kimmy_core::DocId::Int64(X),
+                doc! { "_id": X, "v": "newer" },
+                false,
+            )
+            .unwrap();
+    })
+    .await;
+    let older = own_entry(&below.p.engine, kimmy_core::OpKind::Delete, X);
+    assert!(holds(&below.b.engine, X), "premise: a newer live document 7 stands at B");
+
+    let (of_x, next) = the_takeover_and_the_witness(&below).await;
+
+    assert!(
+        !carries(&of_x, &older),
+        "CLAIM: the older delete, under a newer live document, is not applied: {of_x:?}"
+    );
+    assert_eq!(
+        next.map(|e| e["documentKey"]["_id"].clone()),
+        Some(Value::from(2)),
+        "CLAIM: the next body applied after B writes document 2 is document 2's (the witness)"
+    );
+}
+
+/// WH-43 (i), a GUARD (WH plan, draft 7n, 7.4; ST's NR-25 for a webhook; HP part 3, 3.2's world through a takeover).
+/// P delivers document 1 to a keeping receiver. Below its boundary A holds a tombstone t of document 7 that came with no
+/// entry, and sends a delete d OLDER than t, which the receiver accepts; B takes over right after, holding d and
+/// lacking t's writer T. How: P writes 64 inserts, then document 7, then deletes it (d); T, which took document 7,
+/// deletes it later (t). A takes everything P logged, so it takes over from P's token, and its batch is cut short with
+/// document 7's writes left for its next pass; then A takes t by a page (after the takeover: a span held only as state
+/// above P's token would refuse it); its next pass, from its own token, sends d. B takes P's entries and A's own, and
+/// writes document 2 of its own. BEFORE THE CLAIMS, a wire fact: no event the receiver was sent carries a stamp of T.
+/// CLAIMS: B WAITS: it sends nothing while it lacks t, and its status names T in `waitingOn`; once B holds t it serves,
+/// and the receiver is not shown document 7 again: the next body applied with a document is document 2's (the witness).
+/// AFTER THE CLAIMS, the guard: the H on A's last token covers t.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_sent_under_a_newer_tombstone_makes_the_taker_over_wait_for_its_writer() {
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (p, t, a, b) =
+        (state_for(&dirs[0]), state_for(&dirs[1]), state_for(&dirs[2]), state_for(&dirs[3]));
+    let keeper = Arc::new(Keeper::default());
+    let addr = serve(Arc::clone(&keeper)).await;
+    register_keeping(&p, "wh_n2_43i", &format!("http://{addr}/hook"));
+    insert(&p, 1);
+    fresh_pass(&p, node(0xAA)).await;
+    let p_token = keeper.held().expect("premise: P delivered document 1");
+    for id in 100..164 {
+        insert(&p, id);
+    }
+    insert_x(&p);
+    replicate(&t, &p);
+    delete_x(&p);
+    later();
+    delete_x(&t);
+    let (d, tomb) = (
+        own_entry(&p.engine, kimmy_core::OpKind::Delete, X),
+        own_entry(&t.engine, kimmy_core::OpKind::Delete, X),
+    );
+    assert!(d.stamp < tomb.stamp, "premise: P's delete d is older than T's, t");
+
+    replicate(&a, &p);
+    let at = keeper.seen().len();
+    fresh_pass(&a, node(0xA1)).await;
+    let first: Vec<Seen> = keeper.seen().into_iter().skip(at).collect();
+    assert!(
+        first.len() == 1
+            && from_of(&first[0]) == Some(p_token.as_str())
+            && first[0].status == 200
+            && !ids_in(&first[0]).contains(&X.to_string()),
+        "premise: A took over from P's token, the receiver accepted, and the cut left document 7: {:?}",
+        first.iter().map(|seen| (seen.status, ids_in(seen).len())).collect::<Vec<_>>()
+    );
+    by_pages(&a.engine, &t.engine, orders(&p).id);
+    let at = keeper.seen().len();
+    fresh_pass(&a, node(0xA1)).await;
+    let second: Vec<Seen> = keeper.seen().into_iter().skip(at).collect();
+    assert!(
+        second.iter().any(|seen| seen.status == 200 && carries(&events_of(seen), &d)),
+        "premise: A sent d, under t, and the receiver accepted it: {:?}",
+        second.iter().map(|seen| (seen.status, ids_in(seen))).collect::<Vec<_>>()
+    );
+    let a_last = keeper.held().unwrap_or_default();
+
+    replicate(&b, &p);
+    b.engine.apply_batch(&own_entries(&a.engine)).unwrap();
+    insert(&b, 2);
+    let witnessed = b.engine.witnessed_vector().unwrap();
+    assert!(
+        witnessed.get(d.stamp.origin()) >= d.stamp.hlc
+            && witnessed.get(tomb.stamp.origin()) < tomb.stamp.hlc,
+        "premise: B holds d and lacks t's writer"
+    );
+    let of_t = own_entries(&t.engine);
+    assert!(
+        !of_t.iter().any(|entry| keeper.seen().iter().any(|seen| carries(&events_of(seen), entry))),
+        "premise (a wire fact): no event the receiver was sent carries a stamp of T"
+    );
+    let t_node = t.engine.node_id().to_string();
+    let from_a = keeper.seen().len();
+
+    fresh_pass(&b, node(0xBB)).await;
+    fresh_pass(&b, node(0xBB)).await;
+
+    assert_eq!(
+        keeper.seen().len(),
+        from_a,
+        "CLAIM: B waits: it sends nothing while it lacks t: {:?}",
+        keeper.seen().iter().skip(from_a).map(ids_in).collect::<Vec<_>>()
+    );
+    let status = listed(&b, "wh_n2_43i");
+    let waiting = status["waitingOn"].as_array().cloned().unwrap_or_default();
+    assert!(
+        waiting.iter().any(|n| n["node"] == t_node.as_str()),
+        "CLAIM: the status names T, t's writer, in `waitingOn`: {status}"
+    );
+    b.engine.apply_batch(&own_entries(&t.engine)).unwrap();
+    let before = keeper.applied.lock().len();
+    fresh_pass(&b, node(0xBB)).await;
+    fresh_pass(&b, node(0xBB)).await;
+    let shown: Vec<Value> = keeper
+        .applied
+        .lock()
+        .iter()
+        .skip(before)
+        .filter(|e| e.get("fullDocument").is_some())
+        .cloned()
+        .collect();
+    assert_eq!(
+        shown.first().map(|e| e["documentKey"]["_id"].clone()),
+        Some(Value::from(2)),
+        "CLAIM: once B holds t it serves, and document 7 is not shown again: the next body applied is document 2's: \
+         {shown:?}"
+    );
+    let h = h_of(read_token(&a_last).as_ref());
+    assert!(
+        h.get(tomb.stamp.origin()) >= tomb.stamp.hlc,
+        "guard (after the claims): the H on A's last token covers t: {h:?}"
+    );
+}
+
+/// WH-43 (ii), a GUARD (WH plan, draft 7n, 7.4, drafts 7l and 7m; the trace in the coder's plan draft 2, confirmed): A
+/// sends a delete where it holds NO RECORD; B holds that delete and lacks a write that A's SERVABLE vector covers (the
+/// figure vector, `figure_vector_in`) and the delete's own stamp does not. Q makes `shop.orders` and document 7, then
+/// deletes it (d). E writes W in `shop.other`, which the subscription does not watch. A, where the subscription is
+/// registered, takes Q's creation, writes document 0 and delivers it; then takes Q's writes and E's, and runs one
+/// retention pass at d's wall time plus a second, tombstones kept for no time and the oplog for ever. PREMISES: it
+/// removed one tombstone, the only one A holds, and no oplog entry (so no record of document 7 stands at A, and no
+/// arrival position was removed or reused); A's servable vector covers W. A's next pass, from its own token, sends d.
+/// B takes Q's writes and A's own, and writes document 2 of its own; it lacks W. BEFORE THE CLAIMS, wire facts: no event
+/// the receiver was sent carries a stamp of E. CLAIMS: B WAITS: it sends nothing while it lacks W, and its status names
+/// E in `waitingOn`; once B holds W, document 2 is the next body applied (the witness). AFTER THE CLAIMS, the guard: the
+/// H on A's last token covers W.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_sent_where_no_record_stands_makes_the_taker_over_wait_for_what_the_sender_could_serve()
+ {
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (q, e, a, b) =
+        (state_for(&dirs[0]), state_for(&dirs[1]), state_for(&dirs[2]), state_for(&dirs[3]));
+    let keeper = Arc::new(Keeper::default());
+    let addr = serve(Arc::clone(&keeper)).await;
+    register_keeping(&a, "wh_n2_43ii", &format!("http://{addr}/hook"));
+    insert_x(&q);
+    a.engine.apply_batch(&creation(&q.engine)).unwrap();
+    insert(&a, 0);
+    fresh_pass(&a, node(0xAA)).await;
+    assert_eq!(keeper.applied_ids(), vec!["0".to_string()], "premise: A delivered document 0");
+    delete_x(&q);
+    let other = e.engine.create_collection("shop", "other").unwrap();
+    e.engine.insert(&other, doc! { "_id": 1i64 }).unwrap();
+    let (d, w) = (
+        own_entry(&q.engine, kimmy_core::OpKind::Delete, X),
+        own_entry(&e.engine, kimmy_core::OpKind::Insert, 1),
+    );
+    replicate(&a, &q);
+    replicate(&a, &e);
+    let collected = a
+        .engine
+        .collect_garbage_at(
+            d.stamp.hlc.wall_ms + 1_000,
+            kimmy_storage::RetentionPolicy::new(u64::MAX / 4, 0),
+        )
+        .unwrap();
+    assert!(
+        collected.oplog_removed == 0 && collected.tombstones_removed == 1,
+        "premise: A's retention pass removed its one tombstone and no oplog entry: {collected:?}"
+    );
+    assert!(
+        a.engine.version_vector().unwrap().get(w.stamp.origin()) >= w.stamp.hlc,
+        "premise: A's SERVABLE vector covers W"
+    );
+    let at = keeper.seen().len();
+    fresh_pass(&a, node(0xAA)).await;
+    assert!(
+        keeper
+            .seen()
+            .iter()
+            .skip(at)
+            .any(|seen| seen.status == 200 && carries(&events_of(seen), &d)),
+        "premise: A sent d, where it holds no record, and the receiver accepted it"
+    );
+    let a_last = keeper.held().unwrap_or_default();
+
+    b.engine.apply_batch(&creation(&q.engine)).unwrap();
+    b.engine.apply_batch(&own_entries(&q.engine)).unwrap();
+    b.engine.apply_batch(&own_entries(&a.engine)).unwrap();
+    insert(&b, 2);
+    let witnessed = b.engine.witnessed_vector().unwrap();
+    assert!(
+        witnessed.get(d.stamp.origin()) >= d.stamp.hlc
+            && witnessed.get(w.stamp.origin()) < w.stamp.hlc,
+        "premise: B holds d and lacks W"
+    );
+    let of_e = own_entries(&e.engine);
+    assert!(
+        !of_e.iter().any(|entry| keeper.seen().iter().any(|seen| carries(&events_of(seen), entry))),
+        "premise (a wire fact): no event the receiver was sent carries a stamp of E; W's collection is not watched"
+    );
+    let e_node = e.engine.node_id().to_string();
+    let from_a = keeper.seen().len();
+
+    fresh_pass(&b, node(0xBB)).await;
+    fresh_pass(&b, node(0xBB)).await;
+
+    assert_eq!(
+        keeper.seen().len(),
+        from_a,
+        "CLAIM: B waits: it sends nothing while it lacks W: {:?}",
+        keeper.seen().iter().skip(from_a).map(ids_in).collect::<Vec<_>>()
+    );
+    let status = listed(&b, "wh_n2_43ii");
+    let waiting = status["waitingOn"].as_array().cloned().unwrap_or_default();
+    assert!(
+        waiting.iter().any(|n| n["node"] == e_node.as_str()),
+        "CLAIM: the status names E, W's writer, in `waitingOn`: {status}"
+    );
+    b.engine.apply_batch(&everything(&e.engine)).unwrap();
+    let before = keeper.applied.lock().len();
+    fresh_pass(&b, node(0xBB)).await;
+    fresh_pass(&b, node(0xBB)).await;
+    assert_eq!(
+        keeper.applied.lock().get(before).map(|e| e["documentKey"]["_id"].clone()),
+        Some(Value::from(2)),
+        "CLAIM: once B holds W, document 2 is the next body applied (the witness): {:?}",
+        keeper.seen().iter().skip(from_a).map(ids_in).collect::<Vec<_>>()
+    );
+    let h = h_of(read_token(&a_last).as_ref());
+    assert!(
+        h.get(w.stamp.origin()) >= w.stamp.hlc,
+        "guard (after the claims): the H on A's last token covers W: {h:?}"
+    );
+}

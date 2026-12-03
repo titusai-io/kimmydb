@@ -383,6 +383,9 @@ pub struct ShownForDelivery {
     pub oldest: Option<Hlc>,
     /// For a loss entry: what its `conflictResolved` reports. `None` for any other, or one that cannot be told.
     pub report: Option<crate::conflict_winner::ConflictReport>,
+    /// **N2-D** (unit WH, pair 1b): the entry arrived below the boundary it was judged by, and the stored record says
+    /// the receiver must not be sent it. No event is sent for it, and it is covered as an entry that is not wanted is.
+    pub passed_over: bool,
 }
 
 /// ADR-278 and R3: a token is refused where its entry, or the lowest stamp its chain delivered, is at or below the
@@ -2806,21 +2809,44 @@ impl Engine {
     /// the same entry ([`Self::told`] for a document entry, [`Self::told_report`] for a loss entry), so that the
     /// dispatcher and the stream take H, `lowest` and a `conflictResolved` report from the same function. Read where the
     /// pass plans, one entry at a time, as the stream reads them. The mark is not judged here yet (pair 3).
-    pub fn shown_for_delivery(&self, entry: &OplogEntry) -> Result<ShownForDelivery> {
+    ///
+    /// **N2-D** (unit WH, pair 1b; plan draft 7n, 6.4): `judged_below` is the arrival boundary the member's progress
+    /// record holds, if any. An entry that arrived below it is judged as a SHOWN stream judges one below its resume's
+    /// boundary (N1-D, in [`Self::told`]): where the stored record says the receiver must not be sent it, the answer is
+    /// `passed_over`, and the dispatcher covers it without an event. A `field` collection's entry is never passed over.
+    pub fn shown_for_delivery(
+        &self,
+        entry: &OplogEntry,
+        judged_below: Option<u64>,
+    ) -> Result<ShownForDelivery> {
         if entry.kind.is_loss_record() {
             return Ok(match self.told_report(entry, None, None)?.0 {
-                ToldReport::Reported(report, term) => {
-                    ShownForDelivery { h_term: term, oldest: None, report: Some(report) }
-                }
+                ToldReport::Reported(report, term) => ShownForDelivery {
+                    h_term: term,
+                    oldest: None,
+                    report: Some(report),
+                    passed_over: false,
+                },
                 ToldReport::Unreadable | ToldReport::Ended(_) => ShownForDelivery::default(),
             });
         }
         if !entry.kind.is_document() {
             return Ok(ShownForDelivery::default());
         }
-        Ok(match self.told(entry, None, None, false)?.0 {
-            Told::Shown(_, oldest, term) => ShownForDelivery { h_term: term, oldest, report: None },
-            Told::Ended(_) | Told::PassedOver => ShownForDelivery::default(),
+        // Arrival positions are never reused (7n, 6.4's premise; fault 18), so the entry's position read here is the one
+        // it arrived at, whatever read comes after it.
+        let judged = match judged_below {
+            Some(boundary) => self.arrival_of(&entry.stamp)?.is_some_and(|at| at < boundary),
+            None => false,
+        };
+        Ok(match self.told(entry, None, None, judged)?.0 {
+            Told::Shown(_, oldest, term) => {
+                ShownForDelivery { h_term: term, oldest, report: None, passed_over: false }
+            }
+            Told::PassedOver => {
+                ShownForDelivery { passed_over: true, ..ShownForDelivery::default() }
+            }
+            Told::Ended(_) => ShownForDelivery::default(),
         })
     }
 
