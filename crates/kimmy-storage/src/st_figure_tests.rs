@@ -896,9 +896,9 @@ async fn a_resume_on_a_member_that_declined_the_last_ddl_it_witnessed_is_served(
 
 /// The world of NR-39 (f) and (g) (v3; the tester's SHOULD on v2): N makes w; M takes it; then, after w, N appends an
 /// OBSERVATION of its own (P inserts another document under w's `email`, and N takes it), its last entry; then an AGE
-/// retention pass, at a time between the two, takes w's entry and keeps the younger observation above it (premises: w's
-/// entry gone, the observation kept; N's version vector at its origin stands on the observation; M still holds w's
-/// entry). Answers w.
+/// retention pass, at a time between w and P's insert, takes w's entry and keeps P's insert and the younger observation
+/// above it (premises: w's entry gone, the observation and P's insert kept; N's version vector at its origin stands on
+/// the observation; M still holds w's entry). Answers w.
 fn w_under_a_kept_observation_past_retention(n: &Engine, mm: &Engine, p: &Engine) -> OplogEntry {
     let w = a_write(n, 6);
     mm.apply_batch(std::slice::from_ref(&w)).unwrap();
@@ -915,12 +915,20 @@ fn w_under_a_kept_observation_past_retention(n: &Engine, mm: &Engine, p: &Engine
             && observation.stamp.origin() == w.stamp.origin(),
         "premise: N's last entry is an observation of its own, after w: {observation:?}"
     );
-    let between = (w.stamp.hlc.wall_ms + observation.stamp.hlc.wall_ms) / 2;
+    // The cut is taken from w and P's insert, which is at least 60 ms after w, so it falls between them however late N
+    // takes P's insert. A cut taken from the observation falls above P's insert when N takes it more than 60 ms late,
+    // and retention then takes P's insert as well.
+    let inserted = theirs.first().expect("premise: P's insert");
+    let between = (w.stamp.hlc.wall_ms + inserted.stamp.hlc.wall_ms) / 2;
     n.collect_garbage_at(between, RetentionPolicy::new(0, u64::MAX)).unwrap();
     assert!(
         logged(n).iter().all(|e| e.stamp != w.stamp)
             && logged(n).iter().any(|e| e.stamp == observation.stamp),
         "premise: age retention took w's entry and kept the younger observation above it"
+    );
+    assert!(
+        theirs.iter().all(|t| logged(n).iter().any(|e| e.stamp == t.stamp)),
+        "premise: age retention kept P's insert, younger than the cut"
     );
     assert_eq!(
         n.version_vector().unwrap().get(w.stamp.origin()),
