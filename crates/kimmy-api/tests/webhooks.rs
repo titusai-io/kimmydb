@@ -29,6 +29,20 @@ struct Received {
     event_id: String,
 }
 
+/// Unit WH, 1c-2's guards: the bodies of `seen` that hold an `invalidate` event (a NEEDLESS `eventsNotRetained`, where
+/// nothing this subscription wanted was collected).
+fn invalidates_in(seen: &[Received]) -> Vec<String> {
+    seen.iter()
+        .filter(|r| {
+            serde_json::from_str::<serde_json::Value>(&r.body)
+                .ok()
+                .and_then(|b| b.get("events").and_then(|e| e.as_array()).cloned())
+                .is_some_and(|events| events.iter().any(|e| e["operationType"] == "invalidate"))
+        })
+        .map(|r| r.body.clone())
+        .collect()
+}
+
 /// A receiver that records what arrives and answers with `status`.
 ///
 /// Hand-rolled rather than a framework: it has to be able to answer 500 on
@@ -620,50 +634,6 @@ async fn a_failing_endpoint_backs_off_without_stalling_another() {
 }
 
 #[tokio::test]
-async fn a_subscription_that_falls_past_retention_is_invalidated_not_silently_gapped() {
-    // Resuming from whatever is left would skip every collected event, and the
-    // receiver could never tell. Mirrors the `410` a lagging change stream gets.
-    let dir = tempfile::tempdir().unwrap();
-    let state = state_for(&dir);
-    let (addr, _seen, hits) = receiver(500).await; // never succeeds, so it falls behind
-    let id = register(&state, &format!("http://{addr}/hook"), vec![]);
-
-    let coll = state.engine.create_collection("shop", "orders").unwrap();
-    for i in 0..12i64 {
-        state.engine.insert(&coll, doc! { "_id": i }).unwrap();
-    }
-    pass(&state).await; // fails; progress stays empty
-
-    // Collect the oplog out from under it.
-    let much_later = kimmy_storage::physical_now_ms() + 365 * 24 * 60 * 60 * 1000;
-    state
-        .engine
-        .collect_garbage_at(much_later, kimmy_storage::RetentionPolicy::new(0, 24 * 60 * 60))
-        .unwrap();
-
-    let before = hits.load(Ordering::Relaxed);
-    let outcome = pass(&state).await;
-    assert_eq!(outcome.invalidated, 1, "{outcome:?}");
-
-    // It is recorded on the subscription, so an operator sees it in a listing
-    // rather than only in a log.
-    let meta = state.engine.get_collection("__kimmy", "__webhooks").unwrap();
-    let stored = state
-        .engine
-        .get(&meta, &kimmy_core::DocId::String(id.clone()))
-        .unwrap()
-        .expect("the subscription");
-    assert_eq!(stored.get_str("state").unwrap(), "invalidated");
-    assert!(stored.get_str("invalidReason").unwrap().contains("retention"));
-
-    // ...and it stops trying.
-    let after = pass(&state).await;
-    assert_eq!(after.delivered, 0);
-    assert_eq!(after.invalidated, 0, "invalidating is not repeated every pass");
-    assert_eq!(hits.load(Ordering::Relaxed), before, "an invalidated hook must stop dialling");
-}
-
-#[tokio::test]
 async fn a_new_subscription_does_not_replay_history() {
     // Registering a webhook on a busy collection used to answer with up to a
     // whole retention window of events the caller never asked for. A new
@@ -713,7 +683,7 @@ async fn a_caught_up_subscription_survives_garbage_collection() {
     // was registered.
     let dir = tempfile::tempdir().unwrap();
     let state = state_for(&dir);
-    let (addr, _seen, hits) = receiver(200).await;
+    let (addr, seen, hits) = receiver(200).await;
     register(&state, &format!("http://{addr}/hook"), vec![]);
 
     let coll = state.engine.create_collection("shop", "orders").unwrap();
@@ -737,6 +707,12 @@ async fn a_caught_up_subscription_survives_garbage_collection() {
         .unwrap();
 
     let outcome = pass(&state).await;
+    // Unit WH, 1c-2: nothing it wanted was collected, so no member tells its receiver to read again.
+    assert!(
+        invalidates_in(&seen.lock()).is_empty(),
+        "CLAIM: no body sent holds an `invalidate`: {:?}",
+        invalidates_in(&seen.lock())
+    );
     assert_eq!(outcome.invalidated, 0, "a caught-up subscription must survive GC: {outcome:?}");
 
     // ...and it still works afterwards.
@@ -762,7 +738,7 @@ async fn a_webhook_on_a_quiet_collection_does_not_fall_past_retention() {
     // yours is work, and the position has to move over it.
     let dir = tempfile::tempdir().unwrap();
     let state = state_for(&dir);
-    let (addr, _seen, hits) = receiver(200).await;
+    let (addr, seen, hits) = receiver(200).await;
 
     let watched = state.engine.create_collection("shop", "orders").unwrap();
     let busy = state.engine.create_collection("shop", "clicks").unwrap();
@@ -778,6 +754,12 @@ async fn a_webhook_on_a_quiet_collection_does_not_fall_past_retention() {
 
     let mut backoff = dispatch::Backoff::default();
     let outcome = pass_under(&state, &mut backoff, beating()).await;
+    // Unit WH, 1c-2: nothing was collected, so no member tells its receiver to read again.
+    assert!(
+        invalidates_in(&seen.lock()).is_empty(),
+        "CLAIM: no body sent holds an `invalidate`: {:?}",
+        invalidates_in(&seen.lock())
+    );
     assert_eq!(outcome.delivered, 0, "none of that was its collection");
     assert_eq!(outcome.invalidated, 0, "{outcome:?}");
 
@@ -1148,7 +1130,7 @@ async fn progress_from_a_peer_that_is_ahead_does_not_invalidate_this_node() {
     // subscription that has missed nothing.
     let dir = tempfile::tempdir().unwrap();
     let state = state_for(&dir);
-    let (addr, _seen, _) = receiver(200).await;
+    let (addr, seen, _) = receiver(200).await;
     let id = register(&state, &format!("http://{addr}/hook"), vec![]);
 
     let coll = state.engine.create_collection("shop", "orders").unwrap();
@@ -1183,6 +1165,12 @@ async fn progress_from_a_peer_that_is_ahead_does_not_invalidate_this_node() {
         .unwrap();
 
     let outcome = pass(&state).await;
+    // Unit WH, 1c-2: caught up, it has missed nothing, so its receiver is not told to read again.
+    assert!(
+        invalidates_in(&seen.lock()).is_empty(),
+        "CLAIM: no body sent holds an `invalidate`: {:?}",
+        invalidates_in(&seen.lock())
+    );
     assert_eq!(
         outcome.invalidated, 0,
         "a subscription a peer has already carried forward has missed nothing: {outcome:?}"
@@ -1198,7 +1186,7 @@ async fn progress_from_a_peer_that_is_ahead_does_not_invalidate_this_node() {
 async fn a_stop_while_planning_invalidates_no_subscription() {
     let dir = tempfile::tempdir().unwrap();
     let state = state_for(&dir);
-    let (addr, _seen, _hits) = receiver(200).await;
+    let (addr, seen, _hits) = receiver(200).await;
     let url = format!("http://{addr}/hook");
     let first = register_as(&state, "wh_a_first", &url, vec![]);
     let second = register_as(&state, "wh_b_second", &url, vec![]);
@@ -1230,6 +1218,12 @@ async fn a_stop_while_planning_invalidates_no_subscription() {
     state.engine.stop_walks_after_rows(registry + progress + 1);
     let outcome = pass(&state).await;
     assert!(state.engine.walks_stopping(), "the stop came during the pass");
+    // Unit WH, 1c-2: a stop while planning tells no receiver to read again.
+    assert!(
+        invalidates_in(&seen.lock()).is_empty(),
+        "CLAIM: no body sent holds an `invalidate`: {:?}",
+        invalidates_in(&seen.lock())
+    );
     assert_eq!(outcome.invalidated, 0, "{outcome:?}");
     let registry = state.engine.get_collection("__kimmy", "__webhooks").unwrap();
     for id in [first, second] {

@@ -119,6 +119,11 @@ pub struct AppState {
     /// In memory: a wait is this member's, now, and a restart judges it again at its first pass.
     pub(crate) webhook_waits:
         parking_lot::Mutex<std::collections::BTreeMap<String, crate::dispatch::Wait>>,
+    /// Each webhook subscription this member delivers whose receiver it cannot reach now (unit WH 1c-2, Q6): since
+    /// when, the last answer, and what it owes, by subscription id. Written on a failed delivery, cleared when one lands
+    /// or is answered. Read by the subscription's status in the API (`unreachable`). In memory, as `webhook_waits` is.
+    pub(crate) webhook_unreachable:
+        parking_lot::Mutex<std::collections::BTreeMap<String, crate::dispatch::Unreachable>>,
     /// Where a local token may be minted from (ADR-100).
     ///
     /// A `OnceLock` like `federation`, and for the same reason: there is one

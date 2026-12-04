@@ -161,7 +161,9 @@ pub struct DispatchOutcome {
     pub skipped_not_owner: usize,
     /// Subscriptions passed over because they are still backing off.
     pub skipped_backoff: usize,
-    /// Subscriptions stopped because the history they needed was collected.
+    /// Subscriptions stopped because the history they needed was collected. Always 0 since unit WH 1c-2: no member
+    /// stops a subscription for retention (E1); its receiver is told to read again instead (E3), which this does not
+    /// count. Its readers go in 1d.
     pub invalidated: usize,
     /// Deliveries a keeping receiver refused with `412`, naming the token it holds (unit WH, N2): not a failure of the
     /// endpoint, and no backoff. The member plans from what was named at its next pass.
@@ -832,6 +834,57 @@ pub(crate) fn waiting_on(state: &SharedState, id: &Value) -> Value {
     )
 }
 
+/// A subscription whose receiver this member cannot reach now (unit WH 1c-2, Q6): it waits under backoff and stays
+/// active, and its status says why.
+#[derive(Clone, Debug)]
+pub struct Unreachable {
+    /// This member's clock (ms) at the first failed delivery of the run.
+    since_ms: u64,
+    /// The last answer: the failure as the delivery saw it (no answer, a status, a `412` naming no token).
+    last_answer: String,
+    /// What the delivery it could not make carries, as this member planned it: the change events in its envelope (the
+    /// plan's `events`; an `invalidate` is not one), never an estimate of the backlog; and the reason of the read-again
+    /// it owes, if it carries one, alone or ahead of its events.
+    events: usize,
+    read_again: Option<String>,
+}
+
+/// A delivery of `plan` failed with `answer`: the subscription's `unreachable` status begins, or goes on.
+fn note_unreachable(state: &SharedState, plan: &Planned, answer: &str) {
+    // A read-again leads its envelope, alone or ahead of the change events (`KeepingFrame`'s `first`); no change
+    // event is an `invalidate`.
+    let read_again = serde_json::from_str::<Value>(&plan.delivery.body)
+        .ok()
+        .and_then(|body| body["events"].as_array().cloned())
+        .and_then(|events| match events.first() {
+            Some(first) if first["operationType"] == "invalidate" => {
+                first["reason"].as_str().map(str::to_string)
+            }
+            _ => None,
+        });
+    let mut unreachable = state.webhook_unreachable.lock();
+    let since_ms = unreachable
+        .get(&plan.job.id)
+        .map_or_else(kimmy_storage::physical_now_ms, |known| known.since_ms);
+    unreachable.insert(
+        plan.job.id.clone(),
+        Unreachable { since_ms, last_answer: answer.to_string(), events: plan.events, read_again },
+    );
+}
+
+/// The subscription `id`'s `unreachable` status, `{ since, lastAnswer, owes }`, while its receiver cannot be reached;
+/// `None` where it can.
+pub(crate) fn unreachable_of(state: &SharedState, id: &Value) -> Option<Value> {
+    let id = id.as_str()?;
+    let unreachable = state.webhook_unreachable.lock();
+    let known = unreachable.get(id)?;
+    Some(json!({
+        "since": known.since_ms,
+        "lastAnswer": known.last_answer,
+        "owes": { "events": known.events, "readAgain": known.read_again },
+    }))
+}
+
 /// Where a keeping subscription's pass starts (6.4): the token it believes the receiver holds.
 struct FromToken {
     /// What the records say the receiver holds; default (holds none, no place) where none says.
@@ -1005,8 +1058,10 @@ fn keeping_envelope(subscription: &str, from: &str, to: &str, events: &[Value]) 
 }
 
 /// A delivery that carries one `invalidate` alone, `from` what the receiver is believed to hold, `to` a token for
-/// `delivered`: the receiver reads again and goes on from there. H is kept (an `invalidate` adds nothing) and the
-/// chain's `lowest` starts again with the read.
+/// `delivered`: the receiver reads again and goes on from there. The new token's H is the old one lowered, origin by
+/// origin, to the pass's cap (an `invalidate` adds nothing to it): H is unchanged wherever N1 passed; it is lowered
+/// only where a rewind discarded what it names, so the next pass does not refuse the token this member has just issued
+/// for the same discarded write. The chain's `lowest` starts again with the read.
 fn read_again(
     state: &SharedState,
     job: Job,
@@ -1015,7 +1070,7 @@ fn read_again(
     reason: &str,
 ) -> Planned {
     let stamp = stamp_for(state, from, &delivered);
-    let to = keeping_token(state, &job, stamp, delivered.clone(), from.h.clone(), None);
+    let to = keeping_token(state, &job, stamp, delivered.clone(), from.h.meet(&from.cap), None);
     let events = vec![invalidate_event(&job, reason)];
     let body = keeping_envelope(&job.id, &from.belief.holds, &to, &events);
     let first_event_id = first_event_id(&events);
@@ -1035,6 +1090,27 @@ fn read_again(
                 boundary: from.boundary,
             }),
         },
+        events: 0,
+        job,
+    }
+}
+
+/// E3's read-again for a receiver with NO token (unit WH, 1c-2): one delivery carrying one bare `invalidate`,
+/// `eventsNotRetained`, alone. Once it is accepted, the record moves from `progress` to the present place under the
+/// cap (`through` the whole window: every origin is raised to the cap), so what lies at or below it is covered by the
+/// receiver's read and not sent. No event is counted as delivered.
+fn bare_read_again(job: Job, progress: VersionVector, cap: VersionVector) -> Planned {
+    let events = vec![invalidate_event(&job, EVENTS_NOT_RETAINED)];
+    Planned {
+        delivery: Delivery {
+            body: envelope(&job.id, &events),
+            stamps: Vec::new(),
+            first_event_id: first_event_id(&events),
+            keeping: None,
+        },
+        progress,
+        cap,
+        through: WindowEnd::Exhausted,
         events: 0,
         job,
     }
@@ -1061,36 +1137,6 @@ enum Landed {
     Accepted,
     /// A keeping receiver refused it, `412`, naming the token it holds (or [`HOLDS_NONE`]).
     Named(String),
-}
-
-/// Stop a subscription whose history has been collected.
-///
-/// Mirrors what a lagging change-stream consumer gets: the oplog no longer
-/// describes the range it needs, so there is no honest way to continue. The
-/// alternative — resuming from whatever is left — would silently skip every
-/// event that was collected, which is a gap the receiver could never detect.
-///
-/// Recorded on the subscription so it is visible in a listing rather than only
-/// in a log nobody is reading.
-fn invalidate(state: &SharedState, subscription: &str, reason: &str) {
-    let Ok(meta) = state.engine.get_collection(WEBHOOKS_DB, WEBHOOKS_COLLECTION) else {
-        return;
-    };
-    let key = kimmy_core::DocId::String(subscription.to_string());
-    let Ok(Some(mut document)) = state.engine.get(&meta, &key) else {
-        return;
-    };
-    document.insert("state", "invalidated");
-    document.insert("invalidReason", reason.to_string());
-    let _ = state.engine.replace(&meta, &key, document, false);
-
-    warn!(
-        target: "kimmy::audit",
-        subscription,
-        reason,
-        decision = "invalidated",
-        "webhook stopped: the oplog no longer holds the events it needed"
-    );
 }
 
 /// Whether an entry belongs to a subscription.
@@ -1813,6 +1859,7 @@ pub async fn dispatch_once_owned(
         let live: std::collections::HashSet<&str> = jobs.iter().map(|j| j.id.as_str()).collect();
         backoff.prune(&live);
         state.webhook_waits.lock().retain(|id, _| live.contains(id.as_str()));
+        state.webhook_unreachable.lock().retain(|id, _| live.contains(id.as_str()));
         let mut owned_jobs = 0u64;
         for job in jobs {
             // A beat per subscription planned: a plan over a great many is long
@@ -1821,6 +1868,7 @@ pub async fn dispatch_once_owned(
             if !owners.owns_subscription(&job.id) {
                 // A member that does not deliver the subscription waits for nothing on its behalf.
                 state.webhook_waits.lock().remove(&job.id);
+                state.webhook_unreachable.lock().remove(&job.id);
                 outcome.skipped_not_owner += 1;
                 continue;
             }
@@ -1991,26 +2039,45 @@ pub async fn dispatch_once_owned(
                     continue;
                 }
             };
-            // The events this subscription still needs may have been collected.
-            // `from` is where it must resume; if that is behind the retention
-            // horizon, the range no longer exists anywhere.
+            // **E3's first test** (unit WH, 1c-2; plan draft 7n, 6.4 step 1, 6.6 E3, W30): the events this
+            // subscription still needs may have been collected. No member stops a subscription for that (E1): where,
+            // at some origin, what retention has removed there, capped at the cap, is above the place planned from,
+            // the receiver is told to read again, and delivery goes on from the present place under the cap.
             //
-            // **Read after the window, never before it** (fault 18, plan 4.2). A pass
-            // that committed between a horizon read first and the window took what the
-            // window then never saw, and the position passed it in silence. Read after,
-            // a pass made before the window is in the horizon, and one made after it
-            // took nothing the window did not already hold.
-            if let Ok(horizon) = state.engine.oplog_collected_through()
-                && horizon > Hlc::ZERO
-                && from < horizon
+            // - **Per origin, capped** (W30): an entry held above the cap (under `Hold`) that retention removed is not
+            //   owed by this pass, whose place there is lowered to the cap; and an origin nothing was removed from owes
+            //   nothing. The coarse horizon (one stamp against the lowest behind component) answered neither.
+            // - **Read after the window, never before it** (fault 18, plan 4.2). A retention pass that committed
+            //   between a record read first and the window took what the window then never saw, and the place passed
+            //   it in silence. Read after, a pass made before the window is in the record, and one made after it took
+            //   nothing the window did not already hold.
+            // - **One read-again, alone.** A keeping receiver is sent ONE conditional `invalidate`,
+            //   `eventsNotRetained`, from the token it is believed to hold, `to` the present place under the cap. A
+            //   receiver with no token is sent one bare `invalidate`, and once it accepts it the record moves to the
+            //   present place under the cap. What lies at or below that place is covered by the receiver's read, not
+            //   sent. It counts as no event delivered, and not as `invalidated`.
+            // - A store an earlier build collected has its record seeded once with the coarse horizon at every origin
+            //   it holds (`seed_collected_if_untracked`), which would cost one needless read-again here; 0.62.0 is a
+            //   wipe, so no such store reaches it.
+            let collected = match state.engine.oplog_collected() {
+                Ok(collected) => collected,
+                Err(e) => {
+                    warn!(subscription = %job.id, error = %e, "could not read what retention has collected");
+                    read_failed = true;
+                    local_faults += 1;
+                    class_step::local_fault();
+                    continue;
+                }
+            };
+            if collected
+                .iter()
+                .any(|(origin, removed)| removed.min(cap.get(origin)) > progress.get(origin))
             {
-                invalidate(
-                    state,
-                    &job.id,
-                    "delivery fell behind storage.oplog_retention_secs; the events it had not \
-                     delivered have been collected",
-                );
-                outcome.invalidated += 1;
+                debug!(subscription = %job.id, "a webhook's events were collected; its receiver is told to read again");
+                planned.push(match &keeping {
+                    Some(from) => read_again(state, job, from, cap, EVENTS_NOT_RETAINED),
+                    None => bare_read_again(job, progress, cap),
+                });
                 continue;
             }
             #[cfg(test)]
@@ -2210,6 +2277,8 @@ pub async fn dispatch_once_owned(
         let result = match result {
             // A keeping receiver named the token it holds (6.2): recorded, and planned from at the next pass.
             Ok(Landed::Named(named)) => {
+                // The receiver answered: it is reachable (Q6).
+                state.webhook_unreachable.lock().remove(&plan.job.id);
                 heard_named(
                     state,
                     &plan,
@@ -2221,7 +2290,10 @@ pub async fn dispatch_once_owned(
                 );
                 continue;
             }
-            Ok(Landed::Accepted) => Ok(()),
+            Ok(Landed::Accepted) => {
+                state.webhook_unreachable.lock().remove(&plan.job.id);
+                Ok(())
+            }
             Err(failure) => Err(failure),
         };
         match result {
@@ -2294,6 +2366,9 @@ pub async fn dispatch_once_owned(
                 // at the next pass without counting against the backoff.
                 if !failure.lookups_busy {
                     backoff.failed(&plan.job.id);
+                    // It waits under backoff, stays active, and says why (unit WH 1c-2, Q6). Its place is not moved:
+                    // nothing here records it.
+                    note_unreachable(state, &plan, &failure.message);
                 }
                 state.metrics.record_webhook_delivery(false, plan.events);
                 outcome.failed += 1;
@@ -2698,59 +2773,21 @@ pub(crate) mod tests {
         assert_eq!(delivered, 1, "the entry that landed after the scan is delivered, once");
     }
 
-    /// A receiver that answers every delivery 200, for the life of the test.
-    async fn a_receiver_that_accepts_everything() -> std::net::SocketAddr {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let mut raw = Vec::new();
-                    let mut buf = [0u8; 4096];
-                    loop {
-                        let Ok(n) = stream.read(&mut buf).await else { return };
-                        if n == 0 {
-                            return;
-                        }
-                        raw.extend_from_slice(&buf[..n]);
-                        let text = String::from_utf8_lossy(&raw).into_owned();
-                        if let Some((head, body)) = text.split_once("\r\n\r\n") {
-                            let len: usize = head
-                                .lines()
-                                .find_map(|l| {
-                                    l.to_lowercase()
-                                        .strip_prefix("content-length:")
-                                        .and_then(|v| v.trim().parse().ok())
-                                })
-                                .unwrap_or(0);
-                            if body.len() >= len {
-                                break;
-                            }
-                        }
-                    }
-                    let _ = stream
-                        .write_all(
-                            b"HTTP/1.1 200 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        )
-                        .await;
-                });
-            }
-        });
-        addr
-    }
-
     /// Fault 18 (plan 4.2, row RA-5): **the retention horizon is read with the window, not before it.** A retention
     /// pass commits after this pass has read the horizon and before it reads the window (the seam
     /// `Backoff::with_before_scan_hook`), and removes an insert the subscription wants and was never sent, keeping a
-    /// newer one. The subscription is stopped, or the removed insert is delivered: its position never passes it with
-    /// neither. ("Stopped" is today's stop, which WH re-pins; this row holds neither arm over the other.)
+    /// newer one. Its position never passes it in silence.
+    ///
+    /// Re-pinned by unit WH, 1c-2 (F4): no member stops a subscription for retention (E1); the receiver, which has no
+    /// token, is told to read again (E3). The receiver records each body. CLAIMS: (1) the FIRST body it gets after the
+    /// seam's removal is the bare `invalidate`, `eventsNotRetained`, with no insert body before it; (2) the subscription
+    /// is active (the registry's `state`); (3) a second `dispatch_once` sends no second `invalidate`.
     #[tokio::test]
     async fn a_removal_between_the_horizon_and_the_window_is_not_passed_over() {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::state::tests::a_state(&dir);
         let watched = state.engine.create_collection("shop", "orders").unwrap();
-        let addr = a_receiver_that_accepts_everything().await;
+        let (addr, receiver) = a_telling_receiver().await;
         subscribe(
             &state,
             "wh_a",
@@ -2800,10 +2837,54 @@ pub(crate) mod tests {
                 && state.engine.has_oplog_entry(&second.stamp).unwrap(),
             "premise: the pass removed the first insert and kept the second"
         );
+        let bodies = receiver.bodies();
+        let first_body =
+            bodies.first().map(|b| b["events"].as_array().cloned().unwrap_or_default());
         assert!(
-            outcome.invalidated == 1 || outcome.delivered == 2,
-            "CLAIM: the subscription is stopped, or the removed insert is delivered: {outcome:?}"
+            first_body
+                .as_ref()
+                .is_some_and(|events| events.len() == 1 && is_read_again(&events[0])),
+            "CLAIM: the first body after the removal is the bare `invalidate`, `eventsNotRetained`, with no insert \
+             body before it: {:?} ({outcome:?})",
+            receiver.ids_from(0)
         );
+        assert!(active(&state, "wh_a"), "CLAIM: the subscription is active");
+        dispatch_once(&state, &client, &policy, me, &live, &mut backoff, Limits::default()).await;
+        assert_eq!(
+            invalidate_bodies(&receiver),
+            1,
+            "CLAIM: a second pass sends no second `invalidate`: {:?}",
+            receiver.bodies()
+        );
+    }
+
+    /// `ReadAgain`: an `invalidate` whose reason is `eventsNotRetained` (E3).
+    fn is_read_again(event: &serde_json::Value) -> bool {
+        event["operationType"] == "invalidate" && event["reason"] == EVENTS_NOT_RETAINED
+    }
+
+    /// How many bodies `receiver` was sent that hold an `invalidate`.
+    fn invalidate_bodies(receiver: &TellingReceiver) -> usize {
+        receiver
+            .bodies()
+            .iter()
+            .filter(|b| {
+                b["events"]
+                    .as_array()
+                    .is_some_and(|e| e.iter().any(|e| e["operationType"] == "invalidate"))
+            })
+            .count()
+    }
+
+    /// Whether the registry holds `subscription` ACTIVE: present, and its `state` is not `invalidated` (unit WH, E1).
+    fn active(state: &SharedState, subscription: &str) -> bool {
+        state.engine.get_collection(WEBHOOKS_DB, WEBHOOKS_COLLECTION).is_ok_and(|meta| {
+            state
+                .engine
+                .get(&meta, &DocId::String(subscription.to_string()))
+                .unwrap()
+                .is_some_and(|d| d.get_str("state").ok() != Some("invalidated"))
+        })
     }
 
     /// **A write the log keeps and this member never applied is delivered to
@@ -5908,6 +5989,555 @@ pub(crate) mod tests {
             carries(&receiver.told_from(at), &wanted_one),
             "CLAIM: the wanted entry is delivered within three passes: {:?}",
             receiver.ids_from(at)
+        );
+    }
+
+    // -- Unit WH, pair 1c, step 1c-2: E1 and E3's first test (WH-33 (a), (b); WH-48) ----------------------------------
+
+    /// WH-33's seam (7n :1215, draft 5 S1): this member writes document 2 and then document 3, 2 the older. The next
+    /// pass's `before_scan` hook, which stands after the subscription's read and AHEAD OF THE WINDOW, runs a retention
+    /// pass by hand, once: it removes every entry older than 3 (2 among them, wanted and never sent) and keeps 3.
+    /// PREMISE here: before it nothing is collected, so the subscription is not behind retention.
+    fn a_removal_at_the_seam(
+        state: &SharedState,
+    ) -> (OplogEntry, OplogEntry, Backoff, Arc<std::sync::atomic::AtomicBool>) {
+        let two = write_of(state, 2, "two");
+        a_moment();
+        let three = write_of(state, 3, "three");
+        assert!(two.stamp.hlc.wall_ms < three.stamp.hlc.wall_ms, "premise: 2 is older than 3");
+        assert_eq!(
+            state.engine.oplog_collected_through().unwrap(),
+            Hlc::ZERO,
+            "premise: before the seam nothing is collected: the subscription is not behind retention"
+        );
+        let seamed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (engine, flag, at) =
+            (Arc::clone(&state.engine), Arc::clone(&seamed), three.stamp.hlc.wall_ms);
+        let backoff = Backoff::default().with_before_scan_hook(move || {
+            if !flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                engine
+                    .collect_garbage_at(
+                        at + 1_000,
+                        kimmy_storage::RetentionPolicy::new(1, u64::MAX),
+                    )
+                    .unwrap();
+            }
+        });
+        (two, three, backoff, seamed)
+    }
+
+    /// WH-33's premises after the seam's pass: the seam ran; it removed 2 and kept 3; retention's record names 2.
+    fn assert_the_seam_removed(
+        state: &SharedState,
+        seamed: &std::sync::atomic::AtomicBool,
+        two: &OplogEntry,
+        three: &OplogEntry,
+    ) {
+        assert!(seamed.load(std::sync::atomic::Ordering::SeqCst), "premise: the seam ran");
+        assert!(
+            !state.engine.has_oplog_entry(&two.stamp).unwrap()
+                && state.engine.has_oplog_entry(&three.stamp).unwrap(),
+            "premise: the seam removed 2 and kept 3"
+        );
+        assert!(
+            state.engine.oplog_collected().unwrap().get(two.stamp.origin()) >= two.stamp.hlc,
+            "premise: after it, retention's record names 2"
+        );
+    }
+
+    /// WH-33 (a), a KEEPING receiver (7n :1215; revision 6, 1c-2). The subscription delivers document 1, so the receiver
+    /// holds a token; then [`a_removal_at_the_seam`]. CLAIMS: the position does not pass 2 in silence: (1) the receiver
+    /// applies ONE `invalidate`, `eventsNotRetained`; (2) delivery goes on: document 4, written after, is applied.
+    #[tokio::test]
+    async fn a_removal_between_retentions_read_and_the_window_is_told_to_a_keeping_receiver() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::tests::a_state(&dir);
+        state.engine.create_collection("shop", "orders").unwrap();
+        let (addr, receiver) = a_keeping_receiver().await;
+        register_seeded(&state, "wh_1c_33a", hook_for(addr, true));
+        a_moment();
+        let one = write_of(&state, 1, "one");
+        a_keeping_pass(&state, node(0xAA), &mut Backoff::default()).await;
+        assert!(
+            carries(&receiver.applied(), &one) && receiver.held().is_some(),
+            "premise: 1 is delivered, and the receiver holds a token: {:?}",
+            summary(&receiver.heard())
+        );
+        a_moment();
+        let (two, three, mut backoff, seamed) = a_removal_at_the_seam(&state);
+
+        a_keeping_pass(&state, node(0xAA), &mut backoff).await;
+
+        assert_the_seam_removed(&state, &seamed, &two, &three);
+        let told = receiver.applied().iter().filter(|e| is_read_again(e)).count();
+        assert_eq!(
+            told,
+            1,
+            "CLAIM: the receiver applies ONE `invalidate`, `eventsNotRetained`: {:?}",
+            summary(&receiver.heard())
+        );
+        let four = write_of(&state, 4, "four");
+        for _ in 0..2 {
+            a_keeping_pass(&state, node(0xAA), &mut Backoff::default()).await;
+        }
+        assert!(
+            carries(&receiver.applied(), &four),
+            "CLAIM: delivery goes on: 4 is applied: {:?}",
+            summary(&receiver.heard())
+        );
+    }
+
+    /// WH-33 (b), a subscription with NO `receiverToken` (7n :1215, M2), at the same seam. CLAIMS: (1) the first body
+    /// after the seam is ONE bare `invalidate`, `eventsNotRetained`, alone; (2) delivery goes on: document 4, written
+    /// after, is sent.
+    #[tokio::test]
+    async fn a_removal_between_retentions_read_and_the_window_is_told_to_a_receiver_with_no_token()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::tests::a_state(&dir);
+        state.engine.create_collection("shop", "orders").unwrap();
+        let (addr, receiver) = a_telling_receiver().await;
+        register_seeded(&state, "wh_1c_33b", hook_for(addr, false));
+        a_moment();
+        let one = write_of(&state, 1, "one");
+        a_keeping_pass(&state, node(0xAA), &mut Backoff::default()).await;
+        assert!(
+            carries(&receiver.told_from(0), &one),
+            "premise: 1 is delivered: {:?}",
+            receiver.ids_from(0)
+        );
+        a_moment();
+        let (two, three, mut backoff, seamed) = a_removal_at_the_seam(&state);
+        let at = receiver.bodies().len();
+
+        a_keeping_pass(&state, node(0xAA), &mut backoff).await;
+
+        assert_the_seam_removed(&state, &seamed, &two, &three);
+        let first =
+            receiver.bodies().get(at).map(|b| b["events"].as_array().cloned().unwrap_or_default());
+        assert!(
+            first.as_ref().is_some_and(|events| events.len() == 1 && is_read_again(&events[0])),
+            "CLAIM: the first body after the seam is ONE bare `invalidate`, `eventsNotRetained`, alone: {:?}",
+            receiver.ids_from(at)
+        );
+        let four = write_of(&state, 4, "four");
+        for _ in 0..2 {
+            a_keeping_pass(&state, node(0xAA), &mut Backoff::default()).await;
+        }
+        assert!(
+            carries(&receiver.told_from(at), &four),
+            "CLAIM: delivery goes on: 4 is sent: {:?}",
+            receiver.ids_from(at)
+        );
+    }
+
+    /// WH-48, its first plant (7n :1230, W30, draft 7h; revision 6's premises (i) to (iii)): retention removes an entry
+    /// f that B holds under `Hold` ABOVE its witnessed vector, and the position B plans from is lowered below it.
+    ///
+    /// W makes `shop.orders`; B takes its creation, and the KEEPING subscription, for inserts, is registered on B with
+    /// its seed. W writes e (document 7's insert), w0 (document 10's insert) and f (document 7's replace, not wanted),
+    /// all of origin o. B takes W's entries through w0 in position, and document 7 by a one-collection page, so B's log
+    /// holds f under `Hold` above its witnessed vector. A takes all of W's entries and B's own (the registration and the
+    /// seed) and delivers e and w0 from nothing: the token covers f at o. A then writes document 11; B takes A's own
+    /// entries (its record, and 11). Retention on B removes every entry older than just above f.
+    ///
+    /// PREMISES: (i) f is the HIGHEST stamp retention removes, so `oplog_collected_through() == f`; (ii) the next wanted
+    /// entry's origin, A's, has `token[A] < f`; (iii) at every origin q other than o, `min(collected[q],
+    /// witnessed[q]) <= token[q]`; (7h) `token[o] >= f`. CLAIM: NO `eventsNotRetained` is sent, and 11 arrives.
+    #[tokio::test]
+    async fn retention_of_an_entry_held_above_the_cap_sends_no_read_again() {
+        let subscription = "wh_1c_48";
+        let dirs = [
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        ];
+        let (w, a, b) = (
+            crate::state::tests::a_state(&dirs[0]),
+            crate::state::tests::a_state(&dirs[1]),
+            crate::state::tests::a_state(&dirs[2]),
+        );
+        let (addr, receiver) = a_keeping_receiver().await;
+        let on_w = w.engine.create_collection("shop", "orders").unwrap();
+        b.engine.apply_batch(&creations(&w)).unwrap();
+        let mut hook = hook_for(addr, true);
+        hook.insert("operations", vec!["insert"]);
+        register_seeded(&b, subscription, hook);
+        a_moment();
+        let e = write_of(&w, HELD, "e");
+        a_moment();
+        let w0 = write_of(&w, 10, "w0");
+        a_moment();
+        w.engine
+            .replace(&on_w, &DocId::Int64(HELD), bson::doc! { "_id": HELD, "v": "f" }, false)
+            .unwrap();
+        let f = newest_of(&w, HELD);
+        let through_w0: Vec<_> = logged(&w).into_iter().filter(|x| x.stamp <= w0.stamp).collect();
+        b.engine.apply_batch(&through_w0).unwrap();
+        by_pages(&b, &w, orders_id());
+        let o = f.stamp.origin();
+        let witnessed = b.engine.witnessed_vector().unwrap();
+        assert!(
+            witnessed.get(o) >= w0.stamp.hlc
+                && witnessed.get(o) < f.stamp.hlc
+                && b.engine.oplog_entry(&f.stamp).unwrap().is_some()
+                && holds_as(&b, HELD, "f"),
+            "premise: B's log holds f under `Hold`, above its witnessed vector, which covers w0"
+        );
+
+        a.engine.apply_batch(&logged(&w)).unwrap();
+        a.engine.apply_batch(&own_logged(&b)).unwrap();
+        a_moment();
+        a_keeping_pass(&a, node(0xAA), &mut Backoff::default()).await;
+        assert!(
+            carries(&receiver.applied(), &e) && carries(&receiver.applied(), &w0),
+            "premise: A delivers e and w0: {:?}",
+            summary(&receiver.heard())
+        );
+        let token = receiver
+            .held()
+            .and_then(|t| decode_token(subscription, &t))
+            .and_then(|t| t.issued)
+            .expect("premise: the receiver holds A's token")
+            .delivered;
+        assert!(
+            token.get(o) >= f.stamp.hlc,
+            "premise (7h): the token's own component at o is at or above f"
+        );
+        a_moment();
+        let eleven = write_of(&a, 11, "eleven");
+        b.engine.apply_batch(&own_logged(&a)).unwrap();
+
+        b.engine
+            .collect_garbage_at(
+                f.stamp.hlc.wall_ms + 1 + 1_000,
+                kimmy_storage::RetentionPolicy::new(1, u64::MAX),
+            )
+            .unwrap();
+
+        assert_eq!(
+            b.engine.oplog_collected_through().unwrap(),
+            f.stamp.hlc,
+            "premise (i): retention removed f as the highest stamp it removed"
+        );
+        assert!(
+            !b.engine.has_oplog_entry(&f.stamp).unwrap()
+                && b.engine.has_oplog_entry(&eleven.stamp).unwrap(),
+            "premise (i): f is removed, and 11 is kept"
+        );
+        assert!(
+            token.get(eleven.stamp.origin()) < f.stamp.hlc,
+            "premise (ii): the next wanted entry's origin (A's) has token[A] < f"
+        );
+        let (collected, witnessed) =
+            (b.engine.oplog_collected().unwrap(), b.engine.witnessed_vector().unwrap());
+        for (q, at_q) in collected.iter() {
+            if q != o {
+                assert!(
+                    at_q.min(witnessed.get(q)) <= token.get(q),
+                    "premise (iii): at {q:?}, min(collected, witnessed) is at or below the token"
+                );
+            }
+        }
+        let at = receiver.heard().len();
+
+        for _ in 0..2 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+
+        let after = receiver.heard().get(at..).unwrap_or_default().to_vec();
+        assert!(
+            !after.iter().any(|h| h.events().iter().any(is_read_again))
+                && carries(&receiver.applied(), &eleven),
+            "CLAIM: no `eventsNotRetained` is sent, and the next wanted entry (11) arrives: {:?}",
+            summary(&after)
+        );
+    }
+
+    // ---- WH 1c-2, WH-35 (d) and (e): the read after a rewind (Chris's ruling of 2026-12-03, "after a rewind, read
+    // again"; hardproblems WH-1c-2-35c-hardproblems-1.md §5; delta 3 and 3a). HAND-BUILT tokens, as WH-46 (o)'s: a
+    // token whose own entry the rewind kept while its H names a write the rewind discarded (d), and a token whose H also
+    // names another node's write that no rewind discarded (e). "Discarded" is read from the engine (has_oplog_entry
+    // before and after the rewind, and the stamp against the target), since the rewind's record is storage's own.
+
+    /// Document 21: x, A's write above the rewind's target, which the rewind discards.
+    const REWOUND_X: i64 = 21;
+    /// Document 22: y, the peer's write below the target, which A holds and the rewind keeps ((d) only).
+    const KEPT_Y: i64 = 22;
+    /// Document 23: w, the peer's write that A lacks and no rewind of A discarded ((e) only).
+    const LACKED_W: i64 = 23;
+    /// Document 24: z, a write A makes after the reopen: the next body once delivery goes on.
+    const AFTER_Z: i64 = 24;
+
+    /// The world WH-35 (d) and (e) share, through the reopen: A, with the keeping subscription, and a peer of ANOTHER
+    /// node. Every collection is made before the target (a rewind refuses across a schema change). With `with_y`, the
+    /// peer writes y and A applies it, both before the target (so the rewind keeps it). Then A writes x above the
+    /// target; A is rewound to the target, closed and reopened from its file (a new epoch of A's node).
+    struct RewoundWorld {
+        _dirs: [tempfile::TempDir; 2],
+        /// A, reopened after the rewind.
+        a: SharedState,
+        peer: SharedState,
+        until: Hlc,
+        /// A's origin before the rewind: the issuer of the hand-built token.
+        a_old: kimmy_core::Origin,
+        /// A's witnessed vector just before the rewind.
+        before: VersionVector,
+        x: OplogEntry,
+        y: Option<OplogEntry>,
+        receiver: Arc<KeepingReceiver>,
+    }
+
+    async fn a_rewound_member(subscription: &str, with_y: bool) -> RewoundWorld {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let (a, peer) =
+            (crate::state::tests::a_state(&dirs[0]), crate::state::tests::a_state(&dirs[1]));
+        assert_ne!(
+            a.engine.origin().node,
+            peer.engine.origin().node,
+            "premise: the peer is another node"
+        );
+        a.engine.create_collection("shop", "orders").unwrap();
+        progress_collection(&a).unwrap();
+        let (addr, receiver) = a_keeping_receiver().await;
+        subscribe(&a, subscription, hook_for(addr, true));
+        peer.engine.apply_batch(&creations(&a)).unwrap();
+        let y = with_y.then(|| {
+            let y = write_of(&peer, KEPT_Y, "y");
+            a.engine.apply_batch(std::slice::from_ref(&y)).unwrap();
+            assert!(
+                a.engine.has_oplog_entry(&y.stamp).unwrap(),
+                "premise: A holds y before the rewind"
+            );
+            y
+        });
+        a_moment();
+        let until = Hlc::new(kimmy_storage::physical_now_ms(), 0);
+        a_moment();
+        let x = write_of(&a, REWOUND_X, "x");
+        let a_old = a.engine.origin();
+        assert!(x.stamp.hlc > until, "premise: x is above the rewind's target");
+        assert!(
+            a.engine.has_oplog_entry(&x.stamp).unwrap(),
+            "premise: A holds x before the rewind"
+        );
+        let before = a.engine.witnessed_vector().unwrap();
+
+        let engine = Arc::clone(&a.engine);
+        drop(a);
+        let engine = Arc::try_unwrap(engine)
+            .unwrap_or_else(|_| panic!("premise: nothing else holds the engine for the rewind"));
+        let rewound = engine.rewind_to(until).unwrap();
+        assert!(rewound.oplog_discarded >= 1, "premise: the rewind discarded x: {rewound:?}");
+        engine.close().map_err(|e| format!("{e:?}")).unwrap();
+        let a = crate::state::tests::a_state(&dirs[0]);
+        RewoundWorld { _dirs: dirs, a, peer, until, a_old, before, x, y, receiver }
+    }
+
+    /// Hand-build a token A issued before the rewind, stamped `stamp`, with delivered vector and H both `h`; record it
+    /// as A's belief and place (after the reopen, so no `412` round trip), and have the receiver hold it.
+    fn believe_hand_built(
+        world: &RewoundWorld,
+        subscription: &str,
+        stamp: Stamp,
+        h: &VersionVector,
+    ) -> String {
+        let built = encode_token(
+            subscription,
+            &ResumeToken::issued(stamp, world.a_old, h.clone())
+                .in_chain(None, None)
+                .in_h(Some(h.clone())),
+        );
+        let belief = Belief {
+            holds: built.clone(),
+            place: built.clone(),
+            heard_ms: kimmy_storage::physical_now_ms() as i64,
+        };
+        record_keeping(&world.a, subscription, &belief, h, None).unwrap();
+        *world.receiver.held.lock() = Some(built.clone());
+        built
+    }
+
+    /// The read-agains (`eventsNotRetained`) the receiver applied.
+    fn read_agains_applied(receiver: &KeepingReceiver) -> usize {
+        receiver.applied().iter().filter(|e| is_read_again(e)).count()
+    }
+
+    /// Whether `receiver` applied document `id` of `shop.orders` after the first read-again it applied.
+    fn applied_after_the_read_again(receiver: &KeepingReceiver, id: i64) -> bool {
+        let applied = receiver.applied();
+        let told = applied.iter().position(is_read_again).unwrap_or(applied.len());
+        applied.iter().skip(told + 1).any(|e| e["documentKey"]["_id"] == id)
+    }
+
+    /// Whether the receiver applied its read-again from `built`: a request from `built` carried it and was applied.
+    fn read_again_from(receiver: &KeepingReceiver, built: &str) -> bool {
+        receiver.heard().iter().any(|h| {
+            h.status == 200
+                && h.body["from"].as_str() == Some(built)
+                && h.events().iter().any(is_read_again)
+        })
+    }
+
+    /// WH-35 (d), the stamp survives (NEW, red revision 3; delta 3, 3a §1b). HAND-BUILT. [`a_rewound_member`] with y:
+    /// the token's stamp is y's (kept by the rewind), and its delivered vector and H are {A_old: x, peer: y} (H names
+    /// x, which the rewind discarded). PREMISES, from the engine, after the reopen: (d-p1) the stamp was kept; (d-p2)
+    /// the H component was discarded; (d-p3) A is below H at A_old; (d-p3b) A holds y, so the rewind's lack at A_old is
+    /// the ONLY lack; (d-p4) nothing is collected; (d-p5) the receiver holds the token and A's record names it.
+    /// CLAIMS: (d1) ONE read-again (`invalidate`, `eventsNotRetained`), from the token; (d2) then delivery goes on:
+    /// z is applied after it.
+    #[tokio::test]
+    async fn a_token_whose_h_names_a_write_a_rewind_discarded_is_told_to_read_again_then_delivery_goes_on()
+     {
+        let subscription = "wh_1c_35d";
+        let world = a_rewound_member(subscription, true).await;
+        let y = world.y.clone().expect("premise: the world has y");
+
+        let mut h = VersionVector::new();
+        h.observe(world.x.stamp);
+        h.observe(y.stamp);
+        let built = believe_hand_built(&world, subscription, y.stamp, &h);
+
+        let a = &world.a;
+        let witnessed = a.engine.witnessed_vector().unwrap();
+        assert!(
+            a.engine.has_oplog_entry(&y.stamp).unwrap() && y.stamp.hlc <= world.until,
+            "premise (d-p1): the token's stamp was kept: A holds y, at or below the target"
+        );
+        assert!(
+            !a.engine.has_oplog_entry(&world.x.stamp).unwrap() && world.x.stamp.hlc > world.until,
+            "premise (d-p2): the H component was discarded: A held x before the rewind and not after, above the target"
+        );
+        assert!(
+            witnessed.get(world.a_old) < world.x.stamp.hlc,
+            "premise (d-p3): A is below H at A_old: {witnessed:?}"
+        );
+        assert!(
+            witnessed.get(y.stamp.origin()) >= y.stamp.hlc,
+            "premise (d-p3b): A holds y, so the lack at A_old is the only lack: {witnessed:?}"
+        );
+        assert_eq!(
+            a.engine.oplog_collected_through().unwrap(),
+            Hlc::ZERO,
+            "premise (d-p4): nothing is collected"
+        );
+        assert!(
+            world.receiver.held().as_deref() == Some(built.as_str())
+                && place_of(a, subscription).as_deref() == Some(built.as_str()),
+            "premise (d-p5): the receiver holds the token, and A's record names it"
+        );
+
+        for _ in 0..3 {
+            a_keeping_pass(a, node(0xAA), &mut Backoff::default()).await;
+        }
+
+        assert!(
+            read_agains_applied(&world.receiver) == 1 && read_again_from(&world.receiver, &built),
+            "CLAIM (d1): ONE read-again (`invalidate`, `eventsNotRetained`), from the token: {:?}",
+            summary(&world.receiver.heard())
+        );
+        write_of(a, AFTER_Z, "z");
+        for _ in 0..2 {
+            a_keeping_pass(a, node(0xAA), &mut Backoff::default()).await;
+        }
+        assert!(
+            applied_after_the_read_again(&world.receiver, AFTER_Z),
+            "CLAIM (d2): then delivery goes on: z is applied after the read-again: {:?}",
+            summary(&world.receiver.heard())
+        );
+    }
+
+    /// WH-35 (e), the guard for E4 (NEW, red revision 3; delta 3). HAND-BUILT. [`a_rewound_member`] without y; after
+    /// the target the peer writes w, which A never takes. The token's stamp is x's (discarded, as T1's is in WH-35 (c)),
+    /// and its delivered vector and H are {A_old: x, peer: w}. PREMISES, from the engine: (e-p1) the stamp was
+    /// discarded; (e-p2) A held nothing of the peer's origin before the rewind, so no rewind of A discarded w; (e-p3) A
+    /// is below H at both origins, and lacks w; (e-p4) nothing is collected; (e-p5) the receiver holds the token and A's
+    /// record names it. The window of claim (1) starts when the belief names the token: here at the first pass (no
+    /// first send from `""`). CLAIMS: (e1a) nothing is sent; (e1b) `waitingOn` names the peer's node and NOT A's. Then A
+    /// applies w; PREMISE (e-p6) A holds w. CLAIMS: (e2) ONE read-again (`invalidate`, `eventsNotRetained`), from the
+    /// token; (e3) then delivery goes on: z is applied after it.
+    #[tokio::test]
+    async fn a_rewound_member_lacking_another_nodes_write_waits_for_it_then_tells_the_receiver_to_read_again()
+     {
+        let subscription = "wh_1c_35e";
+        let world = a_rewound_member(subscription, false).await;
+        let lacked = write_of(&world.peer, LACKED_W, "w");
+        let peer_origin = world.peer.engine.origin();
+
+        let mut h = VersionVector::new();
+        h.observe(world.x.stamp);
+        h.observe(lacked.stamp);
+        let built = believe_hand_built(&world, subscription, world.x.stamp, &h);
+
+        let a = &world.a;
+        let witnessed = a.engine.witnessed_vector().unwrap();
+        assert!(
+            !a.engine.has_oplog_entry(&world.x.stamp).unwrap() && world.x.stamp.hlc > world.until,
+            "premise (e-p1): the token's stamp was discarded: A held x before the rewind and not after, above the target"
+        );
+        assert_eq!(
+            world.before.get(peer_origin),
+            Hlc::ZERO,
+            "premise (e-p2): A held nothing of the peer's origin before the rewind, so no rewind of A discarded w"
+        );
+        assert!(
+            witnessed.get(world.a_old) < world.x.stamp.hlc
+                && witnessed.get(peer_origin) < lacked.stamp.hlc
+                && !a.engine.has_oplog_entry(&lacked.stamp).unwrap(),
+            "premise (e-p3): A is below H at A_old and at the peer's origin, and lacks w: {witnessed:?}"
+        );
+        assert_eq!(
+            a.engine.oplog_collected_through().unwrap(),
+            Hlc::ZERO,
+            "premise (e-p4): nothing is collected"
+        );
+        assert!(
+            world.receiver.held().as_deref() == Some(built.as_str())
+                && place_of(a, subscription).as_deref() == Some(built.as_str()),
+            "premise (e-p5): the receiver holds the token, and A's record names it"
+        );
+        let at = world.receiver.heard().len();
+
+        for _ in 0..3 {
+            a_keeping_pass(a, node(0xAA), &mut Backoff::default()).await;
+        }
+
+        let sent = world.receiver.heard().get(at..).unwrap_or_default().to_vec();
+        assert!(sent.is_empty(), "CLAIM (e1a): nothing is sent: {:?}", summary(&sent));
+        let waiting = waiting_on(a, &json!(subscription));
+        let nodes: Vec<&str> = waiting
+            .as_array()
+            .map(|w| w.iter().filter_map(|n| n["node"].as_str()).collect())
+            .unwrap_or_default();
+        let (peer_node, own_node) =
+            (peer_origin.node.to_string(), a.engine.origin().node.to_string());
+        assert!(
+            nodes.contains(&peer_node.as_str()) && !nodes.contains(&own_node.as_str()),
+            "CLAIM (e1b): waitingOn names the peer's node and NOT A's: {waiting}"
+        );
+
+        a.engine.apply_batch(std::slice::from_ref(&lacked)).unwrap();
+        assert!(
+            a.engine.has_oplog_entry(&lacked.stamp).unwrap()
+                && a.engine.witnessed_vector().unwrap().get(peer_origin) >= lacked.stamp.hlc,
+            "premise (e-p6): A holds w"
+        );
+        for _ in 0..3 {
+            a_keeping_pass(a, node(0xAA), &mut Backoff::default()).await;
+        }
+        assert!(
+            read_agains_applied(&world.receiver) == 1 && read_again_from(&world.receiver, &built),
+            "CLAIM (e2): ONE read-again (`invalidate`, `eventsNotRetained`), from the token: {:?}",
+            summary(&world.receiver.heard())
+        );
+        write_of(a, AFTER_Z, "z");
+        for _ in 0..2 {
+            a_keeping_pass(a, node(0xAA), &mut Backoff::default()).await;
+        }
+        assert!(
+            applied_after_the_read_again(&world.receiver, AFTER_Z),
+            "CLAIM (e3): then delivery goes on: z is applied after the read-again: {:?}",
+            summary(&world.receiver.heard())
         );
     }
 }

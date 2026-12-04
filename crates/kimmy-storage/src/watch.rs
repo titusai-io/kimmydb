@@ -365,10 +365,11 @@ pub struct ResumeVerdict {
     pub position: u64,
     /// The one read's witnessed vector: N1's test reads it, and nothing above it is planned.
     pub witnessed: VersionVector,
-    /// The first refusal, in the stream's order; `None`: none.
+    /// The first refusal, in the stream's order; `None`: none. `Rewound` too where the only H components this member
+    /// lacks are ones its own rewind discarded.
     pub refused: Option<ResumeRefusal>,
     /// **N1:** the members at whose origins the witnessed vector is below the token's H (its delivered vector where it
-    /// carries none). Empty: this member holds H.
+    /// carries none), leaving out what a rewind of this member discarded. Empty: nothing else is lacked.
     pub behind: Vec<kimmy_core::NodeId>,
 }
 
@@ -405,6 +406,40 @@ fn behind_h(issued: &kimmy_core::Issued, witnessed: &VersionVector) -> Vec<kimmy
         .map(|(origin, _)| origin.node)
         .collect();
     behind.into_iter().collect()
+}
+
+/// **N1's lacks, sorted by cause** (unit WH, 1c-2; the rule "after a rewind, read again"): each origin at which
+/// `witnessed` is below the token's H (its delivered vector where it carries none) is the REWIND'S where a recorded
+/// rewind of this member discarded the stamp `(o, H[o])` ([`crate::rewind::Rewound::discarded`]), and a MEMBER'S
+/// otherwise. A member cannot know that no member holds a write; it can know that it discarded it. The verdict waits
+/// for the members' lacks alone, and refuses a token whose only lacks are the rewind's. A stream's resume can ask the
+/// same sort.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Lacks {
+    /// The members whose writes this member lacks and no rewind of its own discarded: N1 waits for these alone.
+    pub members: Vec<kimmy_core::NodeId>,
+    /// Whether any lack is one a recorded rewind of this member discarded.
+    pub rewound: bool,
+}
+
+/// [`Lacks`] of `issued` against `witnessed`, given every rewind this member has taken.
+fn lacks_by_cause(
+    issued: &kimmy_core::Issued,
+    witnessed: &VersionVector,
+    rewinds: &[crate::rewind::Rewound],
+) -> Lacks {
+    let h = issued.h.as_ref().unwrap_or(&issued.delivered);
+    let mut members = std::collections::BTreeSet::new();
+    let mut rewound = false;
+    for (origin, hlc) in h.iter().filter(|(origin, hlc)| witnessed.get(*origin) < *hlc) {
+        let stamp = kimmy_core::Stamp::new(hlc, origin.node, origin.epoch);
+        if rewinds.iter().any(|rewind| rewind.discarded(&stamp)) {
+            rewound = true;
+        } else {
+            members.insert(origin.node);
+        }
+    }
+    Lacks { members: members.into_iter().collect(), rewound }
 }
 
 impl Engine {
@@ -2764,6 +2799,12 @@ impl Engine {
     /// caller answers N1's wait first (E4), then a refusal. N1's test itself stays private: a caller cannot ask it
     /// alone. Unlike a stream, a member tests its OWN token too: after a restore it may not hold the H of its own.
     ///
+    /// **After a rewind, read again** (unit WH, 1c-2): N1's lacks are sorted by cause ([`Lacks`]). A lack a recorded
+    /// rewind of this member discarded is not waited for: no member may ever send it back (a rewound database runs
+    /// alone or seeds a new cluster, ADR-044). So `behind` names only the members whose writes this member lacks and
+    /// did not discard; where it lacks nothing else and some lack is the rewind's, the token is refused `Rewound`, and
+    /// the receiver is told to read again. Where it lacks nothing, the refusals stand in their order.
+    ///
     /// The collection's mark (T) is not judged here yet: that is pair 3's.
     pub fn resume_verdict(
         &self,
@@ -2771,9 +2812,15 @@ impl Engine {
         token: &ResumeToken,
     ) -> Result<ResumeVerdict> {
         let (position, witnessed) = self.position_and_witnessed()?;
-        let refused = self.refusal_of(collection, token)?;
+        let mut refused = self.refusal_of(collection, token)?;
         let behind = match &token.issued {
-            Some(issued) => behind_h(issued, &witnessed),
+            Some(issued) => {
+                let lacks = lacks_by_cause(issued, &witnessed, &self.rewinds()?);
+                if lacks.members.is_empty() && lacks.rewound {
+                    refused = Some(ResumeRefusal::Rewound);
+                }
+                lacks.members
+            }
             None => Vec::new(),
         };
         Ok(ResumeVerdict { position, witnessed, refused, behind })

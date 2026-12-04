@@ -285,6 +285,11 @@ pub fn list(state: &SharedState, auth: &Auth, db: &str, coll: &str) -> Result<Va
                 // N1's wait (unit WH, [MINE W16]): the nodes this member waits for, since when, and whether the
                 // member list holds them. Empty where it waits for nothing.
                 listed["waitingOn"] = crate::dispatch::waiting_on(state, &listed["id"]);
+                // Unit WH 1c-2 (Q6): why a subscription whose receiver this member cannot reach now is waiting, present
+                // only while it is: since when, the last answer, and what it owes.
+                if let Some(unreachable) = crate::dispatch::unreachable_of(state, &listed["id"]) {
+                    listed["unreachable"] = unreachable;
+                }
                 out.push(listed);
             }
             Ok(true)

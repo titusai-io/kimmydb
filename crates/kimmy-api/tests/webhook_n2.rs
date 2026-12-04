@@ -37,6 +37,8 @@ enum Answer {
     /// As `Keep`, but judged only once a LATER request has been judged, and never answered: a request that timed out at
     /// the sender and is applied after its successor (WH-19).
     HoldUntilNext,
+    /// No answer at all, the request not judged: the receiver is down (WH-35 (b)).
+    Silent,
 }
 
 /// One request as the receiver saw it, and what it answered.
@@ -60,6 +62,9 @@ struct Keeper {
     /// How many requests `Keep` has judged, and a wake for a held one.
     judged: Mutex<usize>,
     judged_wake: tokio::sync::Notify,
+    /// A receiver with NO token (a tokenless subscription's): it answers every signed request `200`, applying its events,
+    /// and judges no `from` (WH-41).
+    accepts_all: Mutex<bool>,
 }
 
 impl Keeper {
@@ -152,6 +157,32 @@ async fn serve(keeper: Arc<Keeper>) -> std::net::SocketAddr {
                     dispatch::sign(HOOK_SECRET, timestamp, &body) == header("x-kimmy-signature");
                 let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                 let answer = keeper.script.lock().pop_front().unwrap_or(Answer::Keep);
+                if answer == Answer::Silent {
+                    keeper.seen.lock().push(Seen {
+                        body: parsed,
+                        signature_ok,
+                        status: 0,
+                        token: None,
+                    });
+                    return; // the connection closes with no answer, the request not judged
+                }
+                if *keeper.accepts_all.lock() && signature_ok {
+                    if let Some(events) = parsed.get("events").and_then(Value::as_array) {
+                        keeper.applied.lock().extend(events.iter().cloned());
+                    }
+                    keeper.seen.lock().push(Seen {
+                        body: parsed,
+                        signature_ok,
+                        status: 200,
+                        token: None,
+                    });
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    return;
+                }
                 if answer == Answer::HoldUntilNext {
                     let arrived = *keeper.judged.lock();
                     loop {
@@ -170,6 +201,7 @@ async fn serve(keeper: Arc<Keeper>) -> std::net::SocketAddr {
                     Answer::Keep | Answer::LostOnTheWay | Answer::HoldUntilNext => (401, None),
                     Answer::NoEcho => (200, None),
                     Answer::Bare412 => (412, None),
+                    Answer::Silent => (0, None), // answered above, with no answer
                 };
                 keeper.seen.lock().push(Seen {
                     body: parsed,
@@ -2233,5 +2265,824 @@ async fn a_delete_sent_where_no_record_stands_makes_the_taker_over_wait_for_what
     assert!(
         h.get(w.stamp.origin()) >= w.stamp.hlc,
         "guard (after the claims): the H on A's last token covers W: {h:?}"
+    );
+}
+
+// -- Unit WH, pair 1c, step 1c-2: E1 and E3's first test ---------------------------------------------------------------
+//
+// No member stops a subscription for retention (E1). Where, at some origin, retention's record capped at the cap is
+// above the position planned from, the member tells the receiver to read again (E3): a keeping receiver ONE conditional
+// `invalidate`, `eventsNotRetained`, from the token it holds; a receiver with no token one bare `invalidate`. Delivery
+// then goes on.
+
+/// A retention pass on `state`, by hand, now: it removes every entry older than now except the newest (gc.rs :221).
+fn retention_now(state: &kimmy_api::SharedState) {
+    later();
+    state
+        .engine
+        .collect_garbage_at(
+            kimmy_storage::physical_now_ms(),
+            kimmy_storage::RetentionPolicy::new(0, 86_400),
+        )
+        .unwrap();
+}
+
+/// Whether the registry holds subscription `id` ACTIVE: its `state` is not `invalidated` (E1).
+fn active(state: &kimmy_api::SharedState, id: &str) -> bool {
+    let meta = state.engine.get_collection("__kimmy", "__webhooks").expect("premise: the registry");
+    state
+        .engine
+        .get(&meta, &kimmy_core::DocId::String(id.to_string()))
+        .unwrap()
+        .is_some_and(|d| d.get_str("state").ok() != Some("invalidated"))
+}
+
+/// How many read-agains (`eventsNotRetained`) the receiver applied.
+fn read_agains_applied(keeper: &Keeper) -> usize {
+    keeper.applied.lock().iter().filter(|e| is_read_again(e)).count()
+}
+
+/// How many `invalidate` events of any reason the receiver applied.
+fn invalidates_applied(keeper: &Keeper) -> usize {
+    keeper.applied.lock().iter().filter(|e| e["operationType"] == "invalidate").count()
+}
+
+/// Whether `seen` carried ONE event, a read-again (`eventsNotRetained`), alone.
+fn a_read_again_alone(seen: &Seen) -> bool {
+    let events = events_of(seen);
+    events.len() == 1 && is_read_again(&events[0])
+}
+
+/// The delivered vector of `token`, decoded (empty: no token).
+fn delivered_of(token: &str) -> kimmy_core::VersionVector {
+    read_token(token).and_then(|t| t.issued).map(|i| i.delivered).unwrap_or_default()
+}
+
+/// The member that issued `token`.
+fn issuer_of(token: &str) -> Option<kimmy_core::Origin> {
+    read_token(token).and_then(|t| t.issued).map(|i| i.by)
+}
+
+/// Register a subscription with NO `receiverToken` under `id`, for the document operations.
+fn register_tokenless(state: &kimmy_api::SharedState, id: &str, url: &str) {
+    let meta = state
+        .engine
+        .create_system_collection("__kimmy", "__webhooks")
+        .unwrap_or_else(|_| state.engine.get_collection("__kimmy", "__webhooks").unwrap());
+    state
+        .engine
+        .insert(
+            &meta,
+            doc! {
+                "_id": id,
+                "database": "shop",
+                "collection": "orders",
+                "url": url.to_string(),
+                "operations": Vec::<String>::new(),
+                "secret": HOOK_SECRET,
+                "receiverToken": false,
+                "createdBy": "root",
+                "createdMs": 1i64,
+            },
+        )
+        .unwrap();
+}
+
+/// `of`'s entry of document `id`'s insert, alone.
+fn the_insert(of: &Engine, id: i64) -> Vec<kimmy_core::OplogEntry> {
+    let stamp = stamp_of(of, kimmy_core::OpKind::Insert, id);
+    everything(of).into_iter().filter(|e| e.stamp == stamp).collect()
+}
+
+/// The world WH-35 (a) and (b) share, an OWN token (7n :1217): A delivers document 1 to a keeping receiver, which then
+/// holds T1; A writes 2 and then 3; a retention pass removes every entry older than now but 3. The receiver's next
+/// answers are `then`. PREMISES: 2 is removed and 3 held, so A holds an entry above the place; retention's record at
+/// A's origin is above T1's, so A has collected past the token the receiver holds; A holds H (one member: everything
+/// it showed is its own).
+struct CollectedPast {
+    _dir: tempfile::TempDir,
+    state: kimmy_api::SharedState,
+    keeper: Arc<Keeper>,
+    t1: String,
+}
+
+async fn collected_past_its_own_token(id: &str, then: &[Answer]) -> CollectedPast {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    let keeper = Arc::new(Keeper::default());
+    let addr = serve(Arc::clone(&keeper)).await;
+    register_keeping(&state, id, &format!("http://{addr}/hook"));
+    insert(&state, 1);
+    fresh_pass(&state, node(0xAA)).await;
+    let t1 = keeper.held().expect("premise: 1 is delivered, and the receiver holds T1");
+    assert_eq!(keeper.applied_ids(), vec!["1".to_string()], "premise: 1 is applied");
+    later();
+    insert(&state, 2);
+    later();
+    insert(&state, 3);
+    let (two, three) = (
+        stamp_of(&state.engine, kimmy_core::OpKind::Insert, 2),
+        stamp_of(&state.engine, kimmy_core::OpKind::Insert, 3),
+    );
+    retention_now(&state);
+    assert!(
+        !state.engine.has_oplog_entry(&two).unwrap()
+            && state.engine.has_oplog_entry(&three).unwrap(),
+        "premise: retention removed 2 and kept 3"
+    );
+    let own = state.engine.origin();
+    assert_eq!(issuer_of(&t1), Some(own), "premise: T1 is A's own token");
+    assert!(
+        state.engine.oplog_collected().unwrap().get(own) > delivered_of(&t1).get(own),
+        "premise: retention's record at A is above T1's: A has collected past the token the receiver holds"
+    );
+    assert!(
+        state.engine.witnessed_vector().unwrap().covers(&h_of(read_token(&t1).as_ref())),
+        "premise: A holds T1's H"
+    );
+    keeper.script.lock().extend(then.iter().copied());
+    CollectedPast { _dir: dir, state, keeper, t1 }
+}
+
+/// WH-35 (a), OWN token (7n :1217): [`collected_past_its_own_token`]. CLAIMS: (1) the receiver applies ONE `invalidate`,
+/// `eventsNotRetained`; (2) then the next wanted write (document 4) is the next body, and it is applied; (3) the
+/// subscription is active.
+#[tokio::test]
+async fn a_member_collected_past_its_own_token_tells_the_receiver_to_read_again_and_goes_on() {
+    let id = "wh_n2_35a";
+    let world = collected_past_its_own_token(id, &[]).await;
+    let (state, keeper) = (&world.state, &world.keeper);
+
+    fresh_pass(state, node(0xAA)).await;
+    fresh_pass(state, node(0xAA)).await;
+
+    assert_eq!(
+        read_agains_applied(keeper),
+        1,
+        "CLAIM: the receiver applies ONE `invalidate`, `eventsNotRetained`: {:?}",
+        keeper.seen()
+    );
+    insert(state, 4);
+    fresh_pass(state, node(0xAA)).await;
+    fresh_pass(state, node(0xAA)).await;
+    let seen = keeper.seen();
+    let told =
+        seen.iter().position(|s| s.status == 200 && a_read_again_alone(s)).unwrap_or(seen.len());
+    let next = seen.get(told + 1);
+    assert!(
+        next.is_some_and(|s| ids_in(s).first().map(String::as_str) == Some("4") && s.status == 200),
+        "CLAIM: then the next wanted write (4) is the next body, and it is applied: {:?}",
+        seen.iter().map(|s| (s.status, ids_in(s))).collect::<Vec<_>>()
+    );
+    assert!(active(state, id), "CLAIM: the subscription is active");
+}
+
+/// WH-35 (b), the receiver UNREACHABLE (7n :1217): [`collected_past_its_own_token`], and the receiver's next two
+/// requests get no answer at all, and then a `412` with no `X-Kimmy-Token`. CLAIMS: (1) the subscription is active;
+/// (2) the member sent twice: no answer, then a `412` with no token; (3) its listing says why, in `unreachable`
+/// (`{ since, lastAnswer, owes }`, Q6); (3b) it owes what the delivery that failed carried: no change event, and E3's
+/// read-again (`{ events: 0, readAgain: "eventsNotRetained" }`); (4) when the receiver answers again, it is sent THAT
+/// `invalidate`: the first request it answers is the read-again, alone, from T1, and it is applied; (5) it applies ONE.
+#[tokio::test]
+async fn an_unreachable_receiver_leaves_the_subscription_active_and_is_sent_that_invalidate_when_it_answers()
+ {
+    let id = "wh_n2_35b";
+    let world = collected_past_its_own_token(id, &[Answer::Silent, Answer::Bare412]).await;
+    let (state, keeper) = (&world.state, &world.keeper);
+    let before = keeper.seen().len();
+
+    fresh_pass(state, node(0xAA)).await; // no answer
+    fresh_pass(state, node(0xAA)).await; // a 412 with no token
+
+    assert!(active(state, id), "CLAIM: the subscription is active");
+    let unanswered: Vec<Seen> = keeper.seen().into_iter().skip(before).collect();
+    assert!(
+        unanswered.len() == 2
+            && unanswered[0].status == 0
+            && unanswered[1].status == 412
+            && unanswered[1].token.is_none(),
+        "CLAIM: the member sent twice: no answer, then a 412 with no token: {unanswered:?}"
+    );
+    let status = listed(state, id);
+    let why = &status["unreachable"];
+    assert!(
+        why.is_object()
+            && why.get("since").is_some()
+            && why.get("lastAnswer").is_some()
+            && why.get("owes").is_some(),
+        "CLAIM: the listing says why, in `unreachable` ({{ since, lastAnswer, owes }}): {status}"
+    );
+    assert_eq!(
+        why["owes"],
+        serde_json::json!({ "events": 0, "readAgain": "eventsNotRetained" }),
+        "CLAIM: it owes what the delivery that failed carried: no change event, and E3's read-again: {status}"
+    );
+
+    fresh_pass(state, node(0xAA)).await;
+
+    let answered = keeper.seen().get(before + 2).cloned();
+    assert!(
+        answered.as_ref().is_some_and(|s| a_read_again_alone(s)
+            && from_of(s) == Some(world.t1.as_str())
+            && s.status == 200),
+        "CLAIM: when the receiver answers again it is sent THAT `invalidate`, from T1, and applies it: {answered:?}"
+    );
+    assert_eq!(read_agains_applied(keeper), 1, "CLAIM: it applies ONE: {:?}", keeper.seen());
+}
+
+/// WH-35 (f), a RED row (unit WH 1c-2; the tester's cure review, NOTE 2, as the manager ruled): a keeping receiver that
+/// holds NO token while change events are owed, UNREACHABLE. The member delivers document 1 (T1); the receiver forgets
+/// everything; the member's send of 2 from T1 is refused `412` naming `none`, so it believes the receiver holds none at
+/// T1's place (`lost()`). It writes 3, and its next request gets no answer. CLAIMS: (1) that request is ONE envelope:
+/// the `invalidate`, reason `StateApplied`, FIRST, then 2 and 3, `from` empty; (2) the listing owes what it carried:
+/// `{ events: 2, readAgain: "StateApplied" }`; (3) the subscription is active; then, once the receiver answers, (4) the
+/// listing has no `unreachable`; (5) delivery goes on: 2 and 3 are applied, and then 4.
+#[tokio::test]
+async fn an_unreachable_receiver_that_holds_no_token_is_owed_the_read_again_that_leads_its_events()
+{
+    let id = "wh_n2_35f";
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    let keeper = Arc::new(Keeper::default());
+    let addr = serve(Arc::clone(&keeper)).await;
+    register_keeping(&state, id, &format!("http://{addr}/hook"));
+    insert(&state, 1);
+    fresh_pass(&state, node(0xAA)).await;
+    assert!(
+        keeper.applied_ids() == vec!["1".to_string()] && keeper.held().is_some(),
+        "premise: 1 is applied, and the receiver holds T1: {:?}",
+        keeper.seen()
+    );
+    keeper.forget();
+    insert(&state, 2);
+    let at = keeper.seen().len();
+    fresh_pass(&state, node(0xAA)).await;
+    assert!(
+        keeper
+            .seen()
+            .get(at)
+            .is_some_and(|s| s.status == 412 && s.token.as_deref() == Some("none")),
+        "premise: the receiver answered `412` naming `none`: {:?}",
+        keeper.seen().get(at..)
+    );
+    insert(&state, 3);
+    keeper.script.lock().push_back(Answer::Silent);
+    let at = keeper.seen().len();
+
+    fresh_pass(&state, node(0xAA)).await; // no answer
+
+    let unanswered = keeper.seen().get(at).cloned();
+    assert!(
+        unanswered.as_ref().is_some_and(|s| {
+            let events = events_of(s);
+            s.status == 0
+                && from_of(s) == Some("")
+                && events.first().is_some_and(|e| {
+                    e["operationType"] == "invalidate" && e["reason"] == "StateApplied"
+                })
+                && ids_in(s)[1..] == ["2".to_string(), "3".to_string()]
+        }),
+        "CLAIM: the unanswered request is ONE envelope: the `invalidate`, `StateApplied`, first, then 2 and 3, from \
+         empty: {unanswered:?}"
+    );
+    let status = listed(&state, id);
+    assert_eq!(
+        status["unreachable"]["owes"],
+        serde_json::json!({ "events": 2, "readAgain": "StateApplied" }),
+        "CLAIM: it owes what the delivery that failed carried: 2 change events, and the read-again that leads them: \
+         {status}"
+    );
+    assert!(active(&state, id), "CLAIM: the subscription is active");
+
+    fresh_pass(&state, node(0xAA)).await; // answered
+
+    let status = listed(&state, id);
+    assert!(
+        status.get("unreachable").is_none(),
+        "CLAIM: once the receiver answers, the listing has no `unreachable`: {status}"
+    );
+    insert(&state, 4);
+    fresh_pass(&state, node(0xAA)).await;
+    let applied: Vec<String> =
+        keeper.applied_ids().into_iter().filter(|i| i.as_str() != "null").collect();
+    assert_eq!(
+        applied,
+        ["1", "2", "3", "4"].map(String::from).to_vec(),
+        "CLAIM: delivery goes on: 2 and 3 are applied, and then 4: {:?}",
+        keeper.seen()
+    );
+}
+
+/// WH-35 (c), a RED row (7n :1217 [W22]; Chris's ruling of 2026-12-03, "after a rewind, read again"): the entry of the
+/// token the receiver holds is discarded by a rewind. A delivers document 1 (T1); a rewind to a target below it discards
+/// it, and the member reopens (a new epoch). Every collection is made before the target: a rewind refuses across a
+/// schema change. A writes 2: its first send, from no belief, is refused `412` naming T1. PREMISES: nothing is collected
+/// (`oplog_collected_through() == Hlc::ZERO`); after the reopen, the member's witnessed vector at T1's origin is below
+/// T1's H there (the only lack is one the rewind made). CLAIMS: the receiver applies ONE `invalidate`,
+/// `eventsNotRetained`; then delivery goes on: document 3 is applied after it.
+#[tokio::test]
+async fn a_token_whose_entry_a_rewind_discarded_is_told_to_read_again_then_delivery_goes_on() {
+    let id = "wh_n2_35c";
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    let keeper = Arc::new(Keeper::default());
+    let addr = serve(Arc::clone(&keeper)).await;
+    orders(&state);
+    state.engine.create_system_collection("__kimmy", "__webhook_progress").unwrap();
+    register_keeping(&state, id, &format!("http://{addr}/hook"));
+    later();
+    let until = Hlc::new(kimmy_storage::physical_now_ms(), 0);
+    later();
+    insert(&state, 1);
+    fresh_pass(&state, node(0xAA)).await;
+    let t1 = keeper.held().expect("premise: 1 is delivered, and the receiver holds T1");
+    let one = stamp_of(&state.engine, kimmy_core::OpKind::Insert, 1);
+    assert!(one.hlc > until, "premise: 1 is above the rewind's target");
+
+    let engine = Arc::clone(&state.engine);
+    drop(state);
+    let engine = Arc::try_unwrap(engine)
+        .unwrap_or_else(|_| panic!("premise: nothing else holds the engine for the rewind"));
+    let rewound = engine.rewind_to(until).unwrap();
+    assert!(rewound.oplog_discarded >= 1, "premise: the rewind discarded T1's entry: {rewound:?}");
+    engine.close().map_err(|e| format!("{e:?}")).unwrap();
+    let state = state_for(&dir);
+    assert!(!holds(&state.engine, 1), "premise: the rewound member no longer holds 1");
+    assert_eq!(
+        state.engine.oplog_collected_through().unwrap(),
+        Hlc::ZERO,
+        "PREMISE: nothing is collected"
+    );
+    let old = issuer_of(&t1).expect("premise: T1 names the member that issued it");
+    let (h1, witnessed) =
+        (h_of(read_token(&t1).as_ref()), state.engine.witnessed_vector().unwrap());
+    assert!(
+        witnessed.get(old) < h1.get(old),
+        "PREMISE: at T1's origin the member's witnessed vector is below T1's H: {witnessed:?} against {h1:?}"
+    );
+    insert(&state, 2);
+    for _ in 0..3 {
+        fresh_pass(&state, node(0xAA)).await;
+    }
+
+    assert_eq!(
+        read_agains_applied(&keeper),
+        1,
+        "CLAIM: the receiver applies ONE `invalidate`, `eventsNotRetained`: {:?}",
+        keeper
+            .seen()
+            .iter()
+            .map(|s| (s.status, from_of(s) == Some(t1.as_str()), events_of(s)))
+            .collect::<Vec<_>>()
+    );
+    insert(&state, 3);
+    fresh_pass(&state, node(0xAA)).await;
+    fresh_pass(&state, node(0xAA)).await;
+    let applied = keeper.applied.lock().clone();
+    let told = applied.iter().position(is_read_again).unwrap_or(applied.len());
+    assert!(
+        applied.iter().skip(told + 1).any(|e| e["documentKey"]["_id"] == 3),
+        "CLAIM: then delivery goes on: 3 is applied after it: {:?}",
+        keeper.applied_ids()
+    );
+}
+
+/// WH-36, B's OWN stale token (7n :1218): B delivers document 1 (T_B1). A takes everything and delivers its document 2
+/// from B's token, so the receiver holds A's newer token. B is given A's `orders` entry (document 2) alone, none of A's
+/// progress records; B writes 3, and a retention pass removes everything on B but 3. PREMISES: every progress record
+/// B holds is its own, so its belief is T_B1; retention's record at B's origin is above T_B1's (B's records hold an old
+/// token below its collected range); at every origin, `min(collected, witnessed)` on B is at or below the receiver's
+/// token (a newer one above it). CLAIMS: (1) B's first request is refused `412`; (2) no `invalidate` is ever applied;
+/// (3) the next wanted entry, 3, arrives.
+#[tokio::test]
+async fn a_stale_own_belief_below_the_collected_range_is_refused_and_the_next_wanted_entry_arrives()
+{
+    let id = "wh_n2_36";
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b) = (state_for(&da), state_for(&db));
+    let keeper = Arc::new(Keeper::default());
+    let addr = serve(Arc::clone(&keeper)).await;
+    register_keeping(&b, id, &format!("http://{addr}/hook"));
+    insert(&b, 1);
+    fresh_pass(&b, node(0xBB)).await;
+    let t_b1 = keeper.held().expect("premise: B delivers 1, and the receiver holds T_B1");
+    replicate(&a, &b);
+    insert(&a, 2);
+    fresh_pass(&a, node(0xAA)).await;
+    let t_a2 = keeper.held().unwrap_or_default();
+    assert!(
+        t_a2 != t_b1 && keeper.applied_ids() == vec!["1".to_string(), "2".to_string()],
+        "premise: A delivers 2, and the receiver holds A's newer token: {:?}",
+        keeper.seen()
+    );
+    b.engine.apply_batch(&the_insert(&a.engine, 2)).unwrap();
+    later();
+    insert(&b, 3);
+    retention_now(&b);
+    assert_only_own_records(&b.engine, id);
+    let own = b.engine.origin();
+    let (collected, witnessed) =
+        (b.engine.oplog_collected().unwrap(), b.engine.witnessed_vector().unwrap());
+    assert!(
+        collected.get(own) > delivered_of(&t_b1).get(own),
+        "premise: B's records hold an old token below its collected range"
+    );
+    let newer = delivered_of(&t_a2);
+    assert!(
+        collected.iter().all(|(q, at)| at.min(witnessed.get(q)) <= newer.get(q)),
+        "premise: the receiver holds a newer token, above B's collected range: {collected:?} {newer:?}"
+    );
+    let at = keeper.seen().len();
+    // One Backoff across the passes, as the product's loop carries one.
+    let mut backoff = dispatch::Backoff::default();
+
+    pass(&b, node(0xBB), &mut backoff).await;
+
+    let first = keeper.seen().get(at).cloned();
+    assert!(
+        first.as_ref().is_some_and(|s| s.status == 412),
+        "CLAIM: B's first request is refused 412: {first:?}"
+    );
+    pass(&b, node(0xBB), &mut backoff).await;
+    pass(&b, node(0xBB), &mut backoff).await;
+    assert_eq!(invalidates_applied(&keeper), 0, "CLAIM: no event is applied: {:?}", keeper.seen());
+    assert!(
+        keeper.applied_ids().contains(&"3".to_string()),
+        "CLAIM: the next wanted entry (3) arrives: {:?}",
+        keeper.applied_ids()
+    );
+}
+
+/// WH-39, the wait outlasts retention, a FOREIGN token (7n :1221; revision 6, ruled (A)). W writes document 1; A takes it
+/// and delivers it to a keeping receiver (T_A, whose H names W). B takes everything A holds but W's 1, so N1 makes it
+/// wait. A writes 20 and 21; B takes them; a retention pass on B removes everything but 21. B makes NO write of its own
+/// between the retention pass and its read-again pass (its wait is in memory). Then B takes W's 1, so it holds H.
+/// PREMISES: B waits before retention; retention's record on B at A is above T_A's (B has collected past the position);
+/// after the read-again, B's coarse horizon is above `to[B]`, read off the receiver's token. CLAIMS: (0) nothing is sent
+/// while H is not held; (1) ONE `eventsNotRetained` is applied; (2) then delivery goes on: the next wanted write (3) is
+/// the next body and is applied, and the subscription is active.
+#[tokio::test]
+async fn a_wait_that_outlasts_retention_tells_the_receiver_to_read_again_then_delivers() {
+    let id = "wh_n2_39";
+    let (dw, da, db) =
+        (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (w, a, b) = (state_for(&dw), state_for(&da), state_for(&db));
+    insert(&w, 1);
+    let one = stamp_of(&w.engine, kimmy_core::OpKind::Insert, 1);
+    let keeper = Arc::new(Keeper::default());
+    let addr = serve(Arc::clone(&keeper)).await;
+    register_keeping(&a, id, &format!("http://{addr}/hook"));
+    a.engine.apply_batch(&everything(&w.engine)).unwrap();
+    fresh_pass(&a, node(0xAA)).await;
+    let t_a = keeper.held().expect("premise: A delivers W's 1, and the receiver holds T_A");
+    assert!(
+        h_of(read_token(&t_a).as_ref()).get(one.origin()) >= one.hlc,
+        "premise: T_A's H names W's 1"
+    );
+    let without_one: Vec<_> =
+        everything(&a.engine).into_iter().filter(|e| e.stamp != one).collect();
+    b.engine.apply_batch(&without_one).unwrap();
+    assert!(
+        !holds(&b.engine, 1) && b.engine.witnessed_vector().unwrap().get(one.origin()) < one.hlc,
+        "premise: B holds the subscription and not W's 1"
+    );
+    let from_a = keeper.seen().len();
+    fresh_pass(&b, node(0xBB)).await;
+    assert_eq!(keeper.seen().len(), from_a, "premise: B waits for W's 1: it sends nothing");
+
+    later();
+    insert(&a, 20);
+    later();
+    insert(&a, 21);
+    b.engine.apply_batch(&own_entries(&a.engine)).unwrap();
+    retention_now(&b);
+    let a_origin = a.engine.origin();
+    assert!(
+        b.engine.oplog_collected().unwrap().get(a_origin) > delivered_of(&t_a).get(a_origin),
+        "premise: retention on B has collected past the position"
+    );
+    fresh_pass(&b, node(0xBB)).await;
+    assert_eq!(
+        keeper.seen().len(),
+        from_a,
+        "CLAIM: nothing is sent while H is not held: {:?}",
+        keeper.seen().iter().skip(from_a).collect::<Vec<_>>()
+    );
+
+    b.engine.apply_batch(&the_insert(&w.engine, 1)).unwrap();
+    assert!(holds(&b.engine, 1), "premise: B holds W's 1, and so H");
+    fresh_pass(&b, node(0xBB)).await;
+
+    assert_eq!(
+        read_agains_applied(&keeper),
+        1,
+        "CLAIM: ONE `eventsNotRetained` is applied: {:?}",
+        keeper.seen().iter().skip(from_a).collect::<Vec<_>>()
+    );
+    let to = keeper.held().unwrap_or_default();
+    let b_origin = b.engine.origin();
+    assert!(
+        b.engine.oplog_collected_through().unwrap() > delivered_of(&to).get(b_origin),
+        "PREMISE: B's coarse horizon is above to[B], read off the receiver's token"
+    );
+    insert(&b, 3);
+    fresh_pass(&b, node(0xBB)).await;
+    fresh_pass(&b, node(0xBB)).await;
+    let seen = keeper.seen();
+    let told =
+        seen.iter().position(|s| s.status == 200 && a_read_again_alone(s)).unwrap_or(seen.len());
+    let next = seen.get(told + 1);
+    assert!(
+        next.is_some_and(|s| ids_in(s).first().map(String::as_str) == Some("3") && s.status == 200),
+        "CLAIM: then delivery goes on: the next wanted write (3) is the next body, and it is applied: {:?}",
+        seen.iter().map(|s| (s.status, ids_in(s))).collect::<Vec<_>>()
+    );
+    assert!(active(&b, id), "CLAIM: nothing stopped: the subscription is active");
+}
+
+/// WH-40, the OWN leg (7n :1222; revision 6): X delivers document 1 (T_X1, X's own token); Y takes everything; X writes
+/// 2 and Y takes it; a retention pass on each removes everything but 2. Y's pass runs BEFORE X's registry writes reach
+/// Y (none ever do here). PREMISES: T_X1 is X's own; X and Y both hold H; retention has passed the token on both.
+/// Y passes, then X twice. CLAIMS: (1) the receiver applies ONE `invalidate`; (2) X's send is refused `412`. (There is
+/// no premise that both members sent.)
+#[tokio::test]
+async fn two_members_collected_past_ones_own_token_one_invalidate_is_applied_and_the_other_is_refused()
+ {
+    let id = "wh_n2_40";
+    let (dx, dy) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (x, y) = (state_for(&dx), state_for(&dy));
+    let keeper = Arc::new(Keeper::default());
+    let addr = serve(Arc::clone(&keeper)).await;
+    register_keeping(&x, id, &format!("http://{addr}/hook"));
+    insert(&x, 1);
+    fresh_pass(&x, node(0xAA)).await;
+    let t_x1 = keeper.held().expect("premise: X delivers 1, and the receiver holds T_X1");
+    replicate(&y, &x);
+    later();
+    insert(&x, 2);
+    replicate(&y, &x);
+    retention_now(&x);
+    retention_now(&y);
+    let xo = x.engine.origin();
+    assert_eq!(issuer_of(&t_x1), Some(xo), "premise: T_X1 is X's own token");
+    let h = h_of(read_token(&t_x1).as_ref());
+    for member in [&x, &y] {
+        assert!(
+            member.engine.witnessed_vector().unwrap().covers(&h),
+            "premise: X and Y both hold H"
+        );
+        assert!(
+            member.engine.oplog_collected().unwrap().get(xo) > delivered_of(&t_x1).get(xo),
+            "premise: retention has passed the token on both"
+        );
+    }
+
+    fresh_pass(&y, node(0xBB)).await;
+    let x_at = keeper.seen().len();
+    // One Backoff across the passes, as the product's loop carries one.
+    let mut backoff = dispatch::Backoff::default();
+    pass(&x, node(0xAA), &mut backoff).await;
+    pass(&x, node(0xAA), &mut backoff).await;
+
+    assert_eq!(
+        invalidates_applied(&keeper),
+        1,
+        "CLAIM: the receiver applies ONE `invalidate`: {:?}",
+        keeper.seen()
+    );
+    let from_x = keeper.seen().get(x_at).cloned();
+    assert!(
+        from_x.as_ref().is_some_and(|s| s.status == 412),
+        "CLAIM: the other member's (X's) send is refused 412: {from_x:?}"
+    );
+}
+
+/// WH-40, the FOREIGN leg (7n :1222; revision 6, ruled (A)): the token is a third member's. Z delivers document 1
+/// (T_Z) and writes 2 and 3; X and Y take everything, and X takes what Y holds; a retention pass on each removes
+/// everything but 3. X refuses T_Z
+/// (`Collected`) and its read-again is applied; Y refuses it too and is refused `412`, naming X's `to`. Z writes 4 and
+/// Y takes it; Y's resume pass runs BEFORE any next pass of X's. PREMISES: (p1) at every origin, Y's collected record
+/// capped at Y's witnessed vector is at or below X's `to`; (p2) Y's coarse horizon is above X's `to` at Y's own origin
+/// (Y is behind there by its belief write after the `412`). CLAIMS: (1) the receiver applies ONE `invalidate`; (2) Y
+/// is refused `412`; (3) Y resumes from X's `to`: the next wanted write (4) is the next body, sent by Y with `from`
+/// X's `to`, and it is applied.
+#[tokio::test]
+async fn two_members_collected_past_a_third_members_token_the_refused_one_resumes_from_the_new_token()
+ {
+    let id = "wh_n2_40f";
+    let (dz, dx, dy) =
+        (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (z, x, y) = (state_for(&dz), state_for(&dx), state_for(&dy));
+    let keeper = Arc::new(Keeper::default());
+    let addr = serve(Arc::clone(&keeper)).await;
+    register_keeping(&z, id, &format!("http://{addr}/hook"));
+    insert(&z, 1);
+    fresh_pass(&z, node(0xCC)).await;
+    let t_z = keeper.held().expect("premise: Z delivers 1, and the receiver holds T_Z");
+    later();
+    insert(&z, 2);
+    later();
+    insert(&z, 3);
+    replicate(&x, &z);
+    replicate(&y, &z);
+    // For (p1) at Y's own origin: X holds what Y wrote of its own before retention, so X's `to` (its cap) covers it.
+    x.engine.apply_batch(&own_entries(&y.engine)).unwrap();
+    retention_now(&x);
+    retention_now(&y);
+    let zo = z.engine.origin();
+    for member in [&x, &y] {
+        assert!(
+            member.engine.oplog_collected().unwrap().get(zo) > delivered_of(&t_z).get(zo),
+            "premise: X and Y have each collected past T_Z, a third member's token"
+        );
+    }
+
+    fresh_pass(&x, node(0xAA)).await;
+    let x_to = keeper.held().unwrap_or_default();
+    assert!(
+        read_agains_applied(&keeper) == 1
+            && x_to != t_z
+            && issuer_of(&x_to) == Some(x.engine.origin()),
+        "premise: X's read-again is applied, and the receiver holds X's `to`: {:?}",
+        keeper.seen()
+    );
+    let y_at = keeper.seen().len();
+    fresh_pass(&y, node(0xBB)).await;
+    let refused = keeper.seen().get(y_at).cloned();
+    let resumed_at = keeper.seen().len();
+
+    let (collected, witnessed) =
+        (y.engine.oplog_collected().unwrap(), y.engine.witnessed_vector().unwrap());
+    let x_delivered = delivered_of(&x_to);
+    assert!(
+        collected.iter().all(|(q, at)| at.min(witnessed.get(q)) <= x_delivered.get(q)),
+        "premise (p1): Y's collected record, capped at its witnessed vector, is at or below X's `to`"
+    );
+    let yo = y.engine.origin();
+    assert!(
+        y.engine.oplog_collected_through().unwrap() > x_delivered.get(yo)
+            && witnessed.get(yo) > x_delivered.get(yo),
+        "premise (p2): Y's coarse horizon is above X's `to` at Y's own origin, where Y is behind"
+    );
+    later();
+    insert(&z, 4);
+    y.engine.apply_batch(&the_insert(&z.engine, 4)).unwrap();
+    fresh_pass(&y, node(0xBB)).await;
+
+    assert_eq!(
+        invalidates_applied(&keeper),
+        1,
+        "CLAIM: the receiver applies ONE `invalidate`: {:?}",
+        keeper.seen()
+    );
+    assert!(
+        refused
+            .as_ref()
+            .is_some_and(|s| s.status == 412 && s.token.as_deref() == Some(x_to.as_str())),
+        "CLAIM: Y is refused 412, naming X's `to`: {refused:?}"
+    );
+    let next = keeper.seen().get(resumed_at).cloned();
+    assert!(
+        next.as_ref().is_some_and(|s| ids_in(s).first().map(String::as_str) == Some("4")
+            && from_of(s) == Some(x_to.as_str())
+            && s.status == 200),
+        "CLAIM: Y resumes from X's `to`: the next wanted write (4) is the next body, sent from X's `to`, and applied: \
+         {next:?}"
+    );
+}
+
+/// WH-41, a receiver with NO token (7n :1223): A delivers document 1 to it. B takes the subscription and `orders`, and
+/// none of A's progress records; B writes 2 and 3, and a retention pass removes everything on B but 3. PREMISES: B
+/// holds no progress record of the subscription; B has collected past its own view. CLAIMS: (1) B's first body is ONE
+/// bare `invalidate`, `eventsNotRetained`, alone; (2) the subscription is active on B; (3) delivery goes on: document
+/// 4, written after, is applied, and B sends no second `invalidate`.
+#[tokio::test]
+async fn a_member_collected_past_its_own_view_tells_a_receiver_with_no_token_to_read_again() {
+    let id = "wh_n2_41";
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b) = (state_for(&da), state_for(&db));
+    let keeper = Arc::new(Keeper::default());
+    *keeper.accepts_all.lock() = true;
+    let addr = serve(Arc::clone(&keeper)).await;
+    register_tokenless(&a, id, &format!("http://{addr}/hook"));
+    insert(&a, 1);
+    fresh_pass(&a, node(0xAA)).await;
+    assert_eq!(keeper.applied_ids(), vec!["1".to_string()], "premise: A delivers 1");
+    let progress = a
+        .engine
+        .get_collection("__kimmy", "__webhook_progress")
+        .expect("premise: A keeps its progress")
+        .id;
+    let without_records: Vec<_> =
+        everything(&a.engine).into_iter().filter(|e| e.collection != progress).collect();
+    b.engine.apply_batch(&without_records).unwrap();
+    let mut records = Vec::new();
+    if let Ok(meta) = b.engine.get_collection("__kimmy", "__webhook_progress") {
+        b.engine
+            .for_each_doc(&meta, WalkScope::Background, |_key, document| {
+                records.push(document.get_str("_id").unwrap_or_default().to_string());
+                Ok(true)
+            })
+            .unwrap();
+    }
+    assert!(records.is_empty(), "premise: B holds none of A's progress records: {records:?}");
+    later();
+    insert(&b, 2);
+    later();
+    insert(&b, 3);
+    let two = stamp_of(&b.engine, kimmy_core::OpKind::Insert, 2);
+    retention_now(&b);
+    assert!(
+        !b.engine.has_oplog_entry(&two).unwrap()
+            && b.engine.oplog_collected_through().unwrap() >= two.hlc,
+        "premise: B has collected past its own view"
+    );
+    let at = keeper.seen().len();
+
+    fresh_pass(&b, node(0xBB)).await;
+
+    let first = keeper.seen().get(at).cloned();
+    assert!(
+        first.as_ref().is_some_and(a_read_again_alone),
+        "CLAIM: B's first body is ONE bare `invalidate`, `eventsNotRetained`, alone: {first:?}"
+    );
+    assert!(active(&b, id), "CLAIM: the subscription is active on B");
+    insert(&b, 4);
+    fresh_pass(&b, node(0xBB)).await;
+    fresh_pass(&b, node(0xBB)).await;
+    let from_b: Vec<Seen> = keeper.seen().into_iter().skip(at).collect();
+    assert!(
+        keeper.applied_ids().contains(&"4".to_string())
+            && from_b
+                .iter()
+                .filter(|s| events_of(s).iter().any(|e| e["operationType"] == "invalidate"))
+                .count()
+                == 1,
+        "CLAIM: delivery goes on: 4 is applied, and B sends no second `invalidate`: {:?}",
+        from_b.iter().map(|s| (s.status, ids_in(s))).collect::<Vec<_>>()
+    );
+}
+
+/// The world WH-24r's two legs share (7n :1205; N1): 1c-2's (ii) here, 1c-3's (i) over 1c-2's commit. A delivers
+/// document 1 (T1), then 2 (T2), and makes a quiet pass; a retention pass removes everything but the newest; the
+/// receiver is restored to T1, holding what it applied up to it; A writes 3. PREMISE: retention's record at A is above
+/// T1's.
+struct Restored {
+    _dir: tempfile::TempDir,
+    state: kimmy_api::SharedState,
+    keeper: Arc<Keeper>,
+    t1: String,
+}
+
+async fn a_receiver_restored_below_retention(id: &str) -> Restored {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    let keeper = Arc::new(Keeper::default());
+    let addr = serve(Arc::clone(&keeper)).await;
+    register_keeping(&state, id, &format!("http://{addr}/hook"));
+    insert(&state, 1);
+    fresh_pass(&state, node(0xAA)).await;
+    let t1 = keeper.held().expect("premise: 1 is delivered, and the receiver holds T1");
+    let at_t1 = keeper.applied.lock().len();
+    later();
+    insert(&state, 2);
+    fresh_pass(&state, node(0xAA)).await;
+    assert!(keeper.held().is_some_and(|t2| t2 != t1), "premise: 2 is delivered (T2)");
+    fresh_pass(&state, node(0xAA)).await;
+    retention_now(&state);
+    let own = state.engine.origin();
+    assert!(
+        state.engine.oplog_collected().unwrap().get(own) > delivered_of(&t1).get(own),
+        "premise: retention's record at A is above T1's"
+    );
+    keeper.restore(Some(t1.clone()), at_t1);
+    later();
+    insert(&state, 3);
+    Restored { _dir: dir, state, keeper, t1 }
+}
+
+/// WH-24r (ii) (7n :1205, draft 7d; N1): [`a_receiver_restored_below_retention`]. The restored receiver's token is
+/// planned from alone. CLAIM: exactly ONE `eventsNotRetained` is applied, and it was sent from T1. (On 1c-2 no
+/// coverage is written.)
+#[tokio::test]
+async fn a_restored_receivers_collected_token_is_told_to_read_again_once() {
+    let world = a_receiver_restored_below_retention("wh_n2_24r_ii").await;
+    let (state, keeper) = (&world.state, &world.keeper);
+
+    for _ in 0..3 {
+        fresh_pass(state, node(0xAA)).await;
+    }
+
+    let seen = keeper.seen();
+    let applied: Vec<&Seen> =
+        seen.iter().filter(|s| s.status == 200 && events_of(s).iter().any(is_read_again)).collect();
+    assert!(
+        read_agains_applied(keeper) == 1
+            && applied.len() == 1
+            && from_of(applied[0]) == Some(world.t1.as_str()),
+        "CLAIM: exactly ONE `eventsNotRetained` is applied where collected, sent from T1: {:?}",
+        seen.iter()
+            .map(|s| (s.status, from_of(s) == Some(world.t1.as_str()), events_of(s)))
+            .collect::<Vec<_>>()
     );
 }

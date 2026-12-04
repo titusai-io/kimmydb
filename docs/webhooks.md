@@ -107,11 +107,28 @@ progress, so nothing is lost and nothing is sent five times.
 
 **A takeover can send again what an earlier node sent.** The node that takes
 over plans from what it holds itself: it reads another node's progress, or
-the token a receiver holds, only lowered to what it has received. A change the
+any token a receiver holds, its own or another node's, only lowered to what
+it has received. A change the
 earlier node sent and the new one has not yet received is therefore sent again
 once it arrives, rather than passed over. The same holds for a subscription's
 first delivery, which starts from the progress recorded when it was registered.
 That is a repeat, which `eventId` deduplicates, never a loss.
+
+**A node waits for a write the receiver was shown and the node lacks.** A
+receiver that keeps a token has been shown the writes its token names. A node
+that lacks one of them sends that subscription nothing until it holds it, and
+the listing names the nodes it waits for in `waitingOn` (each
+`{ node, since, listed }`).
+
+**After a rewind** (`kimmyd restore --until`), a write the rewind discarded is
+not waited for: a rewound database runs alone or seeds a new cluster, and no
+node will send that write back to it. Where that is all a node lacks, the
+receiver is told to read again (one `invalidate`, `eventsNotRetained`, as
+below), and delivery goes on. Where the node also lacks another node's write, it
+still waits, and names that node only. A rewound node put back into a cluster
+that still holds the discarded writes ([ADR-044](decisions.md) says it must not
+be) can therefore tell a receiver to read again while the node holding them is
+down.
 
 **A receiver with no token can be told a change again after delivery moves.**
 If the new node has delivered or recorded progress since it took over, a change
@@ -151,21 +168,44 @@ too, and webhooks are not what failed.
 endpoint delays only its own deliveries; every other subscription on the node
 keeps its cadence.
 
-**A subscription that falls too far behind is invalidated.** If the events it
-still owes have been collected under `storage.oplog_retention_secs`, they no
-longer exist anywhere, so it stops rather than resuming from whatever is left —
-which would silently skip everything collected, a gap the receiver could never
-detect. The same contract a lagging change stream gets as `410`.
-
-An invalidated subscription records why, and a listing shows it:
+**While its endpoint cannot be reached, a subscription waits and stays
+active.** Its place does not move, and a listing says why, for as long as it
+lasts:
 
 ```json
-{ "id": "wh_…", "state": "invalidated",
-  "invalidReason": "delivery fell behind storage.oplog_retention_secs…" }
+{ "id": "wh_…",
+  "unreachable": { "since": 1764720000000,
+                   "lastAnswer": "endpoint returned 503 Service Unavailable",
+                   "owes": { "events": 12, "readAgain": null } } }
 ```
 
-Recovery is to register a new one. It will start from now, so the gap is not
-silently papered over.
+`since` is this node's clock (ms) at the first failed delivery of the run,
+`lastAnswer` the last failure as the delivery saw it, and `owes` what the
+delivery it could not make carries: its events, and the reason of the
+read-again it carries, alone or ahead of its events, else `null`; that reason
+is `eventsNotRetained` or `StateApplied`. `events` counts the change events
+in the delivery that failed (an `invalidate` is not one), not the backlog
+behind it. The field goes once a delivery lands or the receiver names the
+token it holds.
+
+**No subscription is stopped for falling behind retention.** If events it still
+owes have been collected under `storage.oplog_retention_secs`, they no longer
+exist anywhere, so resuming from whatever is left would silently skip them, a
+gap the receiver could never detect. Instead the receiver is told to **read
+again**: it is sent one delivery carrying one `invalidate` event, reason
+`eventsNotRetained`, alone, and nothing else is sent before it.
+
+- A receiver that keeps a token (`receiverToken: true`) gets it as a
+  conditional delivery, `from` the token it holds, like any other: it applies
+  it only where `from` is the token it holds, and otherwise answers `412`,
+  naming that token.
+- A receiver with no token gets one bare `invalidate`.
+
+The receiver reads the collection again, and delivery goes on from there: what
+the read covers is not sent. A node decides this per origin, and only where
+something was collected above the place the subscription has reached and at or
+below what the node holds, so a subscription that has missed nothing is never
+told to read again.
 
 ---
 
@@ -246,7 +286,7 @@ delivered without it:
 The change is still delivered — only the copy of the document is not, and the
 receiver can read it from the collection. Dropping the event instead would
 leave a gap the receiver could never detect, which is the whole reason
-invalidation exists rather than silently resuming.
+a receiver behind retention is told to read again rather than silently resumed.
 
 ---
 
@@ -256,7 +296,7 @@ invalidation exists rather than silently resuming.
 |---|---|
 | `kimmy_webhook_deliveries_total{outcome}` | `delivered` / `failed` batches |
 | `kimmy_webhook_events_total` | Events pushed. A `conflictResolved` event counts each time it is sent, and one lost write can be sent more than once |
-| `kimmy_webhook_subscriptions{state}` | `active` / `invalidated`, as this node sees the registry |
+| `kimmy_webhook_subscriptions{state}` | `active` / `invalidated`, as this node sees the registry. Nothing invalidates a subscription any more, so `invalidated` reads 0 |
 | `kimmy_webhook_backlog_seconds` | Age of the oldest undelivered event |
 
 **`kimmy_webhook_backlog_seconds` is the one to alert on.** It answers "how far
@@ -269,7 +309,7 @@ nodes.
 `kimmy_webhook_subscriptions` is per node and counts the whole registry, which
 replicates; take the max across nodes rather than the sum.
 
-Registering and removing a subscription, and any invalidation, are recorded on
+Registering and removing a subscription are recorded on
 the `kimmy::audit` target — registering one grants ongoing egress, so it belongs
 in the same stream as authorization decisions.
 
