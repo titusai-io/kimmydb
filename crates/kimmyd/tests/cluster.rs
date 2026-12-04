@@ -5463,15 +5463,15 @@ async fn doc_v(client: &reqwest::Client, node: &Node, token: &str, id: i64) -> O
 
 /// Every member of a cluster rewound to one target (`kimmyd restore --until`, the documented
 /// procedure), where B and A judged C's write of `orders/1` against A's later write that the
-/// rewind discards: C's write lost last-writer-wins on both, so neither appended it, and C's
-/// later write of `orders/2`, at or below the target, keeps both covering C past it. After
-/// the rewind B and A put `orders/1` back to A's first write, which they hold, and C holds its
-/// own; no pull sends C's write again, since both cover it. The cut digest finds the
-/// difference and the document repair (ADR-237) takes C's row: every member ends with C's
-/// write.
+/// rewind discards: C's write lost last-writer-wins on both, and each kept it in its log,
+/// marked as never applied (ADR-275); C's later write of `orders/2`, at or below the target,
+/// keeps both covering C past it. The rewind folds the kept write back: every member holds
+/// C's write, and no document repair is applied over a settle window in which the divergence
+/// check has run on A and on B. The repair itself is pinned by the convergence model's
+/// hand-built row (ADR-243's addendum).
 #[tokio::test]
 #[ignore = "boots a real three-node cluster; run with --ignored"]
-async fn a_rewound_cluster_repairs_a_row_a_member_judged_against_a_discarded_write() {
+async fn a_rewound_cluster_puts_back_the_judged_write_each_member_kept() {
     let client = reqwest::Client::new();
     let (mut a, mut b, mut c) = three_nodes(&client).await;
     eventually("gossip to form", || all_report(&client, vec![&a, &b, &c], 2)).await;
@@ -5639,7 +5639,7 @@ async fn a_rewound_cluster_repairs_a_row_a_member_judged_against_a_discarded_wri
     let nodes = [&a, &b, &c];
     eprintln!("after the rewind: orders/1 {:?}", doc_vs(&client, &nodes, &tokens, 1).await);
     let started = std::time::Instant::now();
-    eventually("every member to hold C's write of orders/1", || {
+    eventually("CLAIM (1): every member holds C's write of orders/1", || {
         let (client, nodes, tokens) = (&client, &nodes, &tokens);
         async move {
             doc_vs(client, nodes, tokens, 1).await.iter().all(|v| v.as_deref() == Some("\"c\""))
@@ -5647,26 +5647,58 @@ async fn a_rewound_cluster_repairs_a_row_a_member_judged_against_a_discarded_wri
     })
     .await;
     eprintln!("every member holds C's write {} ms after the start", started.elapsed().as_millis());
-    // A repair is counted when its pull ends, which can be after the page that wrote the row.
-    let series = "kimmy_sync_digest_repairs_total{outcome=\"applied\"}";
-    eventually("the document repair to count what it applied", || {
-        let (client, a, b) = (&client, &a, &b);
-        async move {
-            a.gauge(client, series).await.unwrap_or(0) + b.gauge(client, series).await.unwrap_or(0)
-                >= 1
+    // The settle window. Each member restarted after its restore, so each counter counts from the
+    // restart, and the repair the judged write once needed landed 4 to 9 s after the start: the
+    // window runs at least 20 s, and until the divergence check has run at least 6 times on A and
+    // on B (three contacts with each peer), so a 0 is a check that ran and found nothing, not one
+    // that never looked. Every sample of the repairs applied, summed over the three, must read 0.
+    let applied = "kimmy_sync_digest_repairs_total{outcome=\"applied\"}";
+    let ran = "kimmy_sync_divergence_checks_total{outcome=\"ran\"}";
+    let deadline = started + patience();
+    loop {
+        let mut repairs = Vec::new();
+        for (name, node) in ["A", "B", "C"].into_iter().zip(nodes) {
+            repairs.push(
+                node.gauge(&client, applied)
+                    .await
+                    .unwrap_or_else(|| panic!("premise: {name}'s /metrics answered `applied`")),
+            );
         }
-    })
-    .await;
+        assert_eq!(
+            repairs.iter().sum::<u64>(),
+            0,
+            "CLAIM (2): no document repair is applied over the settle window: A, B, C {repairs:?} \
+             {} ms after the start",
+            started.elapsed().as_millis()
+        );
+        let ran_a = a.gauge(&client, ran).await.expect("premise: A's /metrics answered `ran`");
+        let ran_b = b.gauge(&client, ran).await.expect("premise: B's /metrics answered `ran`");
+        if started.elapsed() >= Duration::from_secs(20) && ran_a >= 6 && ran_b >= 6 {
+            eprintln!(
+                "settle window {} ms; divergence checks ran: A {ran_a}, B {ran_b}; repairs \
+                 applied: A, B, C {repairs:?}",
+                started.elapsed().as_millis()
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "premise: the divergence check ran at least 6 times on A ({ran_a}) and on B ({ran_b}) \
+             within {:?}",
+            patience()
+        );
+        tokio::time::sleep(POLL).await;
+    }
 }
 
 /// Every member of a cluster rewound to one target (`kimmyd restore --until`, the documented
 /// procedure), where the rewind removes a document that two members judged a write at or below
 /// the target against. C, cut off, inserts `orders/1` and then `orders/2`; A inserts `orders/1`
 /// after the target, and B takes A's insert. When C rejoins, A and B judge C's insert of
-/// `orders/1` against A's and neither appends it; C takes A's. The rewind removes `orders/1` on
-/// A and B, whose oplogs hold no entry of it at or below the target, and leaves no tombstone;
-/// C puts its own insert back. A and B keep C's insert of `orders/2`, so their coverage of C
-/// stays above the judged write (ADR-246), and the divergence check's repair brings it back.
+/// `orders/1` against A's, and each keeps it in its log, marked as never applied (ADR-275); C
+/// takes A's. The rewind removes A's insert on A and B and leaves no tombstone; C puts its own
+/// insert back. A and B keep C's insert of `orders/2`, so their coverage of C stays above the
+/// judged write (ADR-246), and the rewind's fold reads the kept insert and puts it back.
 /// Every member ends with C's write, and a write on A and on B afterwards deletes it nowhere.
 #[tokio::test]
 #[ignore = "boots a real three-node cluster; run with --ignored"]

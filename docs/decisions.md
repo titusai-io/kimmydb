@@ -30703,6 +30703,29 @@ never shipped (ADR-029), a definition refused as a rival, which is judged the sa
 judged against a write of a document the rewind restores, which the bound under `F` lowers anyway, or removes, whose
 tombstone outranks it.
 
+**Addendum, 2026-12-04: a judged write the log keeps is put back by the rewind, and the repair's case is a judged write
+the log does not hold.** Since
+[ADR-275](#adr-275--a-members-log-keeps-every-write-its-vectors-come-to-cover-marked-where-it-was-not-applied) a member
+keeps in its log every write its vectors come to cover, marked as never applied where it lost. The judged write above
+(C's t150 write on B) is in B's log, marked, and the rewind's fold reads it: the member puts the judged write back
+itself, and the members agree with no document repair. **"A judged write below a kept entry of its origin is the
+document repair's" now holds only where the judged write is not in the member's log**: an entry retention collected,
+or one taken out by hand. There invariant I still keeps the coverage at the later kept entry, no pull sends the judged
+write again, and the cut digest and the document repair take the row as that paragraph says. Its 8.4 s was measured
+before ADR-275, in a world where the judged write was not kept.
+
+The tests change with it. The cluster harness's rewound-cluster test is now
+`a_rewound_cluster_puts_back_the_judged_write_each_member_kept`: in the same world, every member holds C's write, and
+no document repair is applied over a settle window in which the divergence check ran on A and on B; it no longer
+reaches the repair. The convergence model's
+`a_restored_document_below_a_kept_entry_of_the_judged_origin_restores_the_kept_write` pins the fold of the kept write,
+and `rewind_field_tests.rs`'s
+`a_rewind_puts_back_a_field_write_that_lost_on_arrival_and_was_kept` pins its `field` twin.
+`a_restored_document_below_a_kept_entry_of_the_judged_origin_is_healed_by_the_document_repair`, which takes the judged
+write out by hand, is now the repair's only pin. **Tests** above names
+`a_rewound_cluster_repairs_a_row_a_member_judged_against_a_discarded_write` as running the repair through real
+processes: that test is the one renamed here, and it no longer reaches the repair.
+
 ---
 
 ## ADR-244 — A restore re-derives the held marks from the backup's own vector

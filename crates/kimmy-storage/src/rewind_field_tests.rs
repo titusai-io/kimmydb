@@ -79,6 +79,54 @@ fn a_rewind_puts_back_both_fields_two_members_wrote_concurrently() {
     );
 }
 
+/// The `field` twin of the convergence model's judged-below-a-kept-entry world: C's write of
+/// `orders/1` loses its field on B to B's own later write, and C's later write of `orders/2` is
+/// applied. B's log keeps C's write (ADR-275), so B's rewind to C's newest entry folds it with A's
+/// first write and puts C's value back, and B then agrees with C with no exchange.
+#[test]
+fn a_rewind_puts_back_a_field_write_that_lost_on_arrival_and_was_kept() {
+    let (a, _da) = engine();
+    let (b, _db) = engine();
+    let (c, _dc) = engine();
+    let ca = field_collection(&a);
+    a.insert(&ca, doc! { "_id": 1, "v": "a-first" }).unwrap();
+    later();
+    b.apply_batch(&entries(&a)).unwrap();
+    c.apply_batch(&entries(&a)).unwrap();
+    let cb = b.get_collection("shop", "orders").unwrap();
+    let cc = c.get_collection("shop", "orders").unwrap();
+    c.replace(&cc, &DocId::Int64(1), doc! { "_id": 1, "v": "c" }, false).unwrap();
+    later();
+    c.insert(&cc, doc! { "_id": 2, "v": "c" }).unwrap();
+    let judged = crate::docs::record_stamp(&c, &cc, &DocId::Int64(1))
+        .unwrap()
+        .expect("premise: C holds its write of orders/1");
+    let target = newest(&c);
+    later();
+    b.replace(&cb, &DocId::Int64(1), doc! { "_id": 1, "v": "b-later" }, false).unwrap();
+    b.apply_batch(&entries(&c)).unwrap();
+    assert_eq!(
+        read(&b, &cb, 1),
+        want(doc! { "_id": 1, "v": "b-later" }),
+        "premise: C's write lost on B"
+    );
+    assert!(b.has_oplog_entry(&judged).unwrap(), "premise: B's log holds C's write");
+    assert!(read(&b, &cb, 2).is_some(), "premise: B holds C's orders/2");
+
+    let outcome = b.rewind_to(target);
+
+    assert!(
+        outcome.as_ref().is_ok_and(|outcome| outcome.reverted == 1),
+        "CLAIM (1): the rewind is not refused and puts orders/1 back: {outcome:?}"
+    );
+    assert_eq!(
+        read(&b, &cb, 1),
+        want(doc! { "_id": 1, "v": "c" }),
+        "CLAIM (2): B restores C's kept write"
+    );
+    assert_eq!(read(&b, &cb, 1), read(&c, &cc, 1), "CLAIM (3): B agrees with C with no exchange");
+}
+
 #[test]
 fn a_rewind_removes_a_field_document_created_after_the_target_and_leaves_no_tombstone() {
     let (a, _da) = engine();
