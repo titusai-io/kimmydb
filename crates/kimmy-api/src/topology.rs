@@ -126,6 +126,10 @@ pub async fn topology(
             if let Some(label) = my_catching_up(&state) {
                 listed["catchingUp"] = json!(label);
             }
+            // The webhook margin check's finding: present only while it holds.
+            if let Some(warning) = state.webhook_margin_warning.get() {
+                listed["webhookMarginWarning"] = warning.clone();
+            }
         } else if peers_catching_up.iter().any(|n| n.to_string() == node) {
             listed["catchingUp"] = json!(true);
         }
@@ -155,6 +159,10 @@ pub async fn topology(
         if let Some(label) = my_catching_up(&state) {
             let last = nodes.len() - 1;
             nodes[last]["catchingUp"] = json!(label);
+        }
+        if let Some(warning) = state.webhook_margin_warning.get() {
+            let last = nodes.len() - 1;
+            nodes[last]["webhookMarginWarning"] = warning.clone();
         }
         let last = nodes.len() - 1;
         add_class_view(&state, &mut nodes[last], Some(me), true);

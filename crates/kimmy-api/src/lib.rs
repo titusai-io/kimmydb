@@ -151,6 +151,7 @@ pub fn state_with_policies(
         webhook_unreachable: Default::default(),
         local_login: std::sync::OnceLock::new(),
         expiry_off: std::sync::OnceLock::new(),
+        webhook_margin_warning: std::sync::OnceLock::new(),
         aggregate_memory: std::sync::OnceLock::new(),
     }))
 }

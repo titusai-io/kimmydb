@@ -135,6 +135,10 @@ pub struct AppState {
     /// for `kimmy_ttl_collections`: without clustering there is no block to say
     /// it (ADR-201). Unset reads as on.
     pub(crate) expiry_off: std::sync::OnceLock<bool>,
+    /// The webhook margin check's finding: set once at startup where the margin is at least the
+    /// oplog retention ([`crate::dispatch::Limits::margin_warning`]), and shown in this node's own topology entry as
+    /// `webhookMarginWarning`. Unset: no warning, and no field.
+    pub(crate) webhook_margin_warning: std::sync::OnceLock<serde_json::Value>,
     /// What an aggregation may hold: the per-request limit and the node's pool
     /// (ADR-269). Set once at startup from `aggregate.memory_limit_bytes` and
     /// `aggregate.memory_pool_bytes`; unset reads as the defaults.
@@ -404,6 +408,11 @@ impl AppState {
     /// second call is ignored.
     pub fn set_expiry_off(&self, off: bool) {
         let _ = self.expiry_off.set(off);
+    }
+
+    /// Record the webhook margin check's finding. Called once, at startup; a second call is ignored.
+    pub fn set_webhook_margin_warning(&self, warning: serde_json::Value) {
+        let _ = self.webhook_margin_warning.set(warning);
     }
 
     /// Choose what aggregations may hold (ADR-269). Called once, at startup; a second

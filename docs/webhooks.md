@@ -137,6 +137,25 @@ it already. **A receiver that needs its copy to end right across a change of
 the delivering node keeps a token** (`receiverToken: true`): every delivery
 then names where the receiver stands, and the node plans from that.
 
+**A quiet subscription's token is moved before retention reaches it.** A
+receiver that keeps a token on a collection with no wanted change for a long
+time holds a token that grows old while the oplog moves on in other
+collections. Before retention can collect what lies between that token and
+the present, the delivering node sends it a delivery with **no events**:
+`from` the token it holds, `to` a token for as far as the node has looked,
+and `events: []`. The receiver accepts it as it accepts any delivery: it
+applies nothing, stores `to`, and answers `2xx` with `X-Kimmy-Token: <to>`.
+A node sends one at most once per margin (below), where the token is within
+the margin of `storage.oplog_retention_secs`, or names nothing for a node
+whose writes it has looked through (once for each such node, for example
+just after a node joins and takes a subscription over); a failed one is
+retried under backoff like any delivery. On a quiet pass the node also
+records how far it looked from the token the receiver holds (`coverage`,
+below), so that the node that delivers next plans from there and does not
+look through it again: at every pass while a long run of writes the
+subscription does not want lies ahead, and once per progress heartbeat once
+it has looked through to the present.
+
 Progress is kept in the system collection `__webhook_progress`, one record per
 subscription and node (`_id` = `{subscription}:{node}`), whose `delivered` document is
 keyed by origin, `<node uuid>/<36 hex digits of the epoch>`, with the position as 10
@@ -146,7 +165,12 @@ not binary, or a value that is not 10 bytes. The events it covered are sent agai
 (at-least-once, as before), not skipped. The node logs it once per process for each
 subscription and key, at `WARN`, naming the subscription, the record and the key and
 what is wrong with it (`a webhook progress entry cannot be read`); further hits are
-`DEBUG`. No metric counts it.
+`DEBUG`. No metric counts it. A subscription whose receiver keeps a token
+also records, after a quiet pass, `coverage`: `{ of, through }`, where `of`
+is the first 8 bytes of the SHA-256 of the token the receiver holds, in hex,
+and `through` is how far the node looked from it, keyed as `delivered` is.
+Every node's coverage of the token a receiver holds counts; a coverage of any
+other token is ignored.
 
 **Moving a node does not move its subscriptions.** Ownership follows the node
 id, which lives in the database file — so a pod rescheduled onto a new IP, a
@@ -206,6 +230,15 @@ the read covers is not sent. A node decides this per origin, and only where
 something was collected above the place the subscription has reached and at or
 below what the node holds, so a subscription that has missed nothing is never
 told to read again.
+
+A receiver that keeps a token on a quiet subscription is spared this by the
+delivery with no events (above), provided the margin, the progress heartbeat,
+a dispatcher pass, one retry and `storage.max_clock_skew_secs`, and one
+second over (379 s at the defaults), is below `storage.oplog_retention_secs`,
+and **every node keeps the same oplog retention**: a node that takes over
+with a shorter one can have collected what the token still needs. A node
+whose margin is not below its retention says so at start
+([operations](operations.md#configuration)).
 
 ---
 

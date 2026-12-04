@@ -123,6 +123,14 @@ pub struct Limits {
     /// Not a knob an operator sets — a cadence. See
     /// [`Limits::DEFAULT_PROGRESS_HEARTBEAT`] for why it exists at all.
     pub progress_heartbeat: Duration,
+    /// How long this member's retention keeps the oplog (`storage.oplog_retention_secs`).
+    pub oplog_retention: Duration,
+    /// From the moment a quiet subscription's token comes due to the pass that sends it: one tick.
+    pub dispatcher_pass: Duration,
+    /// One failed delivery, its first backoff, and the pass that tries again.
+    pub one_retry: Duration,
+    /// How far ahead of this member's clock another member's may run (`storage.max_clock_skew_secs`).
+    pub clock_difference: Duration,
 }
 
 impl Limits {
@@ -139,6 +147,43 @@ impl Limits {
     /// that the horizon never catches up, rare enough that an idle node writes
     /// once a minute per subscription rather than once per two-second tick.
     pub const DEFAULT_PROGRESS_HEARTBEAT: Duration = Duration::from_secs(60);
+
+    /// The margin a quiet subscription's token is moved by ahead of retention: the heartbeat
+    /// scan, a dispatcher pass, one retry and the allowed clock difference, and a second over.
+    pub fn margin(&self) -> Duration {
+        self.progress_heartbeat
+            + self.dispatcher_pass
+            + self.one_retry
+            + self.clock_difference
+            + Duration::from_secs(1)
+    }
+
+    /// A token's component older than this, at `now_ms`, is within the margin of retention:
+    /// `now − oplog retention + margin`.
+    pub fn moved_before(&self, now_ms: u64) -> Hlc {
+        let retention = u64::try_from(self.oplog_retention.as_millis()).unwrap_or(u64::MAX);
+        let margin = u64::try_from(self.margin().as_millis()).unwrap_or(u64::MAX);
+        Hlc::new(now_ms.saturating_sub(retention).saturating_add(margin), 0)
+    }
+
+    /// **The configuration check:** where the margin is at least the oplog
+    /// retention, a quiet subscription's token can be collected before an empty delivery moves it, and its receiver is told to read
+    /// again. The node still starts; it says so once, in a log line and in its own topology entry
+    /// (`webhookMarginWarning`). `None` where the retention is above the margin. The four terms, the margin and the
+    /// retention, in seconds.
+    pub fn margin_warning(&self) -> Option<Value> {
+        let margin = self.margin();
+        (margin >= self.oplog_retention).then(|| {
+            json!({
+                "progressHeartbeatSecs": self.progress_heartbeat.as_secs(),
+                "dispatcherPassSecs": self.dispatcher_pass.as_secs(),
+                "oneRetrySecs": self.one_retry.as_secs(),
+                "clockDifferenceSecs": self.clock_difference.as_secs(),
+                "marginSecs": margin.as_secs(),
+                "oplogRetentionSecs": self.oplog_retention.as_secs(),
+            })
+        })
+    }
 }
 
 impl Default for Limits {
@@ -149,6 +194,10 @@ impl Default for Limits {
             max_concurrent_deliveries: 8,
             max_payload_bytes: 1024 * 1024,
             progress_heartbeat: Self::DEFAULT_PROGRESS_HEARTBEAT,
+            oplog_retention: Duration::from_secs(24 * 60 * 60),
+            dispatcher_pass: TICK,
+            one_retry: DELIVERY_TIMEOUT + BACKOFF_MIN.saturating_mul(2) + TICK,
+            clock_difference: Duration::from_millis(kimmy_storage::DEFAULT_MAX_CLOCK_SKEW_MS),
         }
     }
 }
@@ -180,6 +229,9 @@ pub struct Backoff {
     failures: std::collections::HashMap<String, (u32, std::time::Instant)>,
     /// When this process last wrote a subscription's progress on the heartbeat.
     wrote: std::collections::HashMap<String, std::time::Instant>,
+    /// When a keeping receiver last accepted an empty delivery of a subscription: at most one is sent a
+    /// period, and the period is the margin. In memory: a restart may send one more, which is harmless.
+    empty_accepted: std::collections::HashMap<String, std::time::Instant>,
     /// Test seam: called right after a subscription's window has been scanned, so a
     /// test can land an entry at the one point where reading this node's position
     /// too late would cover an entry the scan never saw.
@@ -289,6 +341,7 @@ impl Backoff {
     fn prune(&mut self, live: &std::collections::HashSet<&str>) {
         self.failures.retain(|id, _| live.contains(id.as_str()));
         self.wrote.retain(|id, _| live.contains(id.as_str()));
+        self.empty_accepted.retain(|id, _| live.contains(id.as_str()));
     }
 
     /// Whether the heartbeat wrote this subscription's progress less than `window` ago.
@@ -299,6 +352,16 @@ impl Backoff {
     /// The heartbeat has just written this subscription's progress.
     fn note_wrote(&mut self, subscription: &str) {
         self.wrote.insert(subscription.to_string(), std::time::Instant::now());
+    }
+
+    /// Whether a receiver of this subscription accepted an empty delivery less than `period` ago (the empty delivery's period).
+    fn empty_within(&self, subscription: &str, period: Duration) -> bool {
+        self.empty_accepted.get(subscription).is_some_and(|at| at.elapsed() < period)
+    }
+
+    /// A receiver of this subscription has just accepted an empty delivery.
+    fn note_empty(&mut self, subscription: &str) {
+        self.empty_accepted.insert(subscription.to_string(), std::time::Instant::now());
     }
 
     /// Consecutive failures recorded for a subscription.
@@ -580,6 +643,20 @@ pub(crate) fn progress_collection(
     }
 }
 
+/// The progress collection where it exists, `None` where it does not (no progress recorded on this member yet). A
+/// reader asks this one, and never creates the collection: [`progress_collection`] is for a writer.
+fn progress_collection_if_any(
+    state: &SharedState,
+) -> kimmy_storage::Result<Option<kimmy_storage::CollectionMeta>> {
+    match state.engine.get_collection(WEBHOOKS_DB, PROGRESS_COLLECTION) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(kimmy_storage::StorageError::Core(kimmy_core::Error::CollectionNotFound {
+            ..
+        })) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// The progress record of `subscription` on this node, delivered up to
 /// `progress`: its id, and the document.
 pub(crate) fn progress_record(
@@ -710,6 +787,19 @@ fn record_keeping(
     delivered: &VersionVector,
     boundary: Option<u64>,
 ) -> Result<(), String> {
+    record_keeping_with(state, subscription, belief, delivered, boundary, None)
+}
+
+/// [`record_keeping`], with the coverage of a quiet pass: `coverage` is the token the pass planned
+/// from and the vector it scanned from that token. Like every write of the record, it carries the boundary.
+fn record_keeping_with(
+    state: &SharedState,
+    subscription: &str,
+    belief: &Belief,
+    delivered: &VersionVector,
+    boundary: Option<u64>,
+    coverage: Option<(&str, &VersionVector)>,
+) -> Result<(), String> {
     let meta = progress_collection(state).map_err(|e| e.to_string())?;
     let (id, mut document) = progress_record(state, subscription, delivered);
     document.insert("holds", belief.holds.clone());
@@ -718,22 +808,122 @@ fn record_keeping(
     if let Some(boundary) = boundary {
         document.insert(BOUNDARY_FIELD, i64::try_from(boundary).unwrap_or(i64::MAX));
     }
+    if let Some((token, through)) = coverage {
+        // `through` is written as `delivered` is.
+        let (_, scanned) = progress_record(state, subscription, through);
+        let through = scanned.get_document("delivered").cloned().unwrap_or_default();
+        document.insert(COVERAGE_FIELD, doc! { "of": token_digest(token), "through": through });
+    }
     state.engine.replace(&meta, &id, document, true).map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// The field of a keeping subscription's progress record that holds the arrival boundary (N2-D).
 const BOUNDARY_FIELD: &str = "boundary";
 
+/// The field of a keeping subscription's progress record that holds a quiet pass's coverage:
+/// `{ of, through }`, the digest of the token the pass planned from and the vector it scanned (written as `delivered`
+/// is). What one member scanned from a token and found nothing in to send, the next member planning from that token
+/// need not scan again: it plans from the join.
+const COVERAGE_FIELD: &str = "coverage";
+
+/// A token's digest as a coverage names it: the first 8 bytes of the SHA-256 of the token as the receiver
+/// holds it, in lower-case hex.
+fn token_digest(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(token.as_bytes())[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The coverage of `token`: the join of what EVERY member's record of `subscription` covers of it, each
+/// record whose coverage's `of` is the token's digest. Empty where none does. An entry that cannot be read counts as
+/// covering nothing, as [`read_delivered`] says.
+fn read_coverage(
+    state: &SharedState,
+    subscription: &str,
+    token: &str,
+) -> kimmy_storage::Result<VersionVector> {
+    let mut coverage = VersionVector::new();
+    let Some(meta) = progress_collection_if_any(state)? else {
+        return Ok(coverage);
+    };
+    let digest = token_digest(token);
+    let prefix = format!("{subscription}:");
+    state.engine.for_each_doc(&meta, kimmy_storage::WalkScope::Background, |_id, document| {
+        if let Ok(record) = document.get_str("_id")
+            && record.starts_with(&prefix)
+            && let Ok(covered) = document.get_document(COVERAGE_FIELD)
+            && covered.get_str("of").is_ok_and(|of| of == digest)
+            && let Ok(through) = covered.get_document("through")
+        {
+            read_delivered(subscription, record, through, &mut coverage);
+        }
+        Ok(true)
+    })?;
+    Ok(coverage)
+}
+
+/// The coverage of `token` THIS member's own record of `subscription` holds, `None` where it holds none of it.
+fn own_coverage_of(
+    state: &SharedState,
+    subscription: &str,
+    token: &str,
+) -> kimmy_storage::Result<Option<VersionVector>> {
+    let Some(meta) = progress_collection_if_any(state)? else {
+        return Ok(None);
+    };
+    let (id, _) = progress_record(state, subscription, &VersionVector::new());
+    let digest = token_digest(token);
+    Ok(state.engine.get(&meta, &id)?.and_then(|document| {
+        let covered = document.get_document(COVERAGE_FIELD).ok()?;
+        if covered.get_str("of").ok()? != digest {
+            return None;
+        }
+        let mut through = VersionVector::new();
+        let record = document.get_str("_id").unwrap_or_default().to_string();
+        read_delivered(subscription, &record, covered.get_document("through").ok()?, &mut through);
+        Some(through)
+    }))
+}
+
+/// Whether this member's coverage of `token` is due to be written: its own record was last written `heartbeat` or
+/// more before `now_ms`, by its stamp; no own record counts as due. Where this pass `rewrote` the record for
+/// N2-D (in [`start_from_token`], on every pass from another member's token), the stamp is this pass's and says
+/// nothing: coverage is due there where the record holds none of `token` (the rewrite carries one of the same token).
+///
+/// **A window that stopped short of the cap** (`reached_cap` false) is stale whatever the member last wrote:
+/// its coverage is due that pass, so a long run of entries that are not the
+/// subscription's is walked a window a pass, not a window a heartbeat. Only a window that reached the cap waits.
+fn coverage_due(
+    state: &SharedState,
+    subscription: &str,
+    token: &str,
+    now_ms: u64,
+    heartbeat: Duration,
+    rewrote: bool,
+    reached_cap: bool,
+) -> kimmy_storage::Result<bool> {
+    if !reached_cap {
+        return Ok(true);
+    }
+    if rewrote {
+        return Ok(own_coverage_of(state, subscription, token)?.is_none());
+    }
+    let Some(meta) = progress_collection_if_any(state)? else {
+        return Ok(true);
+    };
+    let (id, _) = progress_record(state, subscription, &VersionVector::new());
+    let heartbeat = u64::try_from(heartbeat.as_millis()).unwrap_or(u64::MAX);
+    Ok(match state.engine.document_stamp(&meta, &id)? {
+        None => true,
+        Some(stamp) => now_ms.saturating_sub(stamp.hlc.wall_ms) >= heartbeat,
+    })
+}
+
 /// The arrival boundary THIS member's own progress record holds for `subscription` (N2-D), `None` where it holds none.
 /// Only the member's own record: the boundary is a position in this member's arrival order, and another member's
 /// record names one in its own.
 fn read_boundary(state: &SharedState, subscription: &str) -> kimmy_storage::Result<Option<u64>> {
-    let meta = match state.engine.get_collection(WEBHOOKS_DB, PROGRESS_COLLECTION) {
-        Ok(meta) => meta,
-        Err(kimmy_storage::StorageError::Core(kimmy_core::Error::CollectionNotFound {
-            ..
-        })) => return Ok(None),
-        Err(e) => return Err(e),
+    let Some(meta) = progress_collection_if_any(state)? else {
+        return Ok(None);
     };
     let (id, _) = progress_record(state, subscription, &VersionVector::new());
     Ok(state
@@ -904,6 +1094,13 @@ struct FromToken {
     lowest: Option<Hlc>,
     /// The arrival boundary in force for this pass (N2-D): entries that arrived below it are judged. `None`: none.
     boundary: Option<u64>,
+    /// What quiet passes scanned from the token planned from: the join of every member's coverage
+    /// of it ([`read_coverage`]). Empty for the first delivery. The pass plans from the token's delivered vector joined
+    /// with it, lowered to the cap.
+    coverage: VersionVector,
+    /// This pass rewrote this member's own record for N2-D (a token another member issued): its stamp is this pass's,
+    /// and says nothing of when coverage was last written.
+    rewrote_record: bool,
 }
 
 impl FromToken {
@@ -974,6 +1171,8 @@ fn start_from_token(state: &SharedState, job: &Job) -> kimmy_storage::Result<Kee
             h: VersionVector::new(),
             lowest: None,
             boundary: recorded,
+            coverage: VersionVector::new(),
+            rewrote_record: false,
         }));
     };
     let verdict =
@@ -984,6 +1183,7 @@ fn start_from_token(state: &SharedState, job: &Job) -> kimmy_storage::Result<Kee
     }
     end_wait(state, &job.id);
     let issued = token.issued.clone().expect("a decoded keeping token is an issued token");
+    let belief_place = belief.place.clone();
     let another_members = issued.by != state.engine.origin();
     let mut from = FromToken {
         belief,
@@ -993,14 +1193,27 @@ fn start_from_token(state: &SharedState, job: &Job) -> kimmy_storage::Result<Kee
         h: issued.h.unwrap_or_default(),
         lowest: issued.lowest,
         boundary: recorded,
+        coverage: read_coverage(state, &job.id, &belief_place)?,
+        rewrote_record: false,
     };
     Ok(match verdict.refused {
         Some(refused) => KeepingStart::Refused(refused, from),
         None => {
             if another_members {
                 from.boundary = Some(verdict.position);
-                record_keeping(state, &job.id, &from.belief, &from.delivered, from.boundary)
-                    .map_err(kimmy_storage::StorageError::Transaction)?;
+                // The record is replaced whole: a coverage of this same token, which this member scanned, is kept,
+                // and any other goes.
+                let kept = own_coverage_of(state, &job.id, &from.belief.place)?;
+                record_keeping_with(
+                    state,
+                    &job.id,
+                    &from.belief,
+                    &from.delivered,
+                    from.boundary,
+                    kept.as_ref().map(|through| (from.belief.place.as_str(), through)),
+                )
+                .map_err(kimmy_storage::StorageError::Transaction)?;
+                from.rewrote_record = true;
             }
             KeepingStart::Plan(from)
         }
@@ -1088,6 +1301,84 @@ fn read_again(
                 belief: from.belief.clone(),
                 place_delivered: from.delivered.clone(),
                 boundary: from.boundary,
+                empty: false,
+            }),
+        },
+        events: 0,
+        job,
+    }
+}
+
+/// **The empty delivery's due test at one origin:** the scan there, capped at
+/// the cap (`scanned_at`), is above the token's own component there (`token_at`), and that component is older than the
+/// threshold (`moved_before`, `now − retention + margin`). A token that names no component for an origin has
+/// [`Hlc::ZERO`] there, older than any threshold: one empty delivery for each origin new to a token is the design (an
+/// origin the scan reached only by the carry-forward comes due too; once a `to` names it, every later `to` does).
+fn empty_delivery_due_at(token_at: Hlc, scanned_at: Hlc, moved_before: Hlc) -> bool {
+    scanned_at > token_at && token_at < moved_before
+}
+
+/// Whether the empty delivery is due for `from`'s token after `scan`, the vector the pass scanned from it (under the cap): at some
+/// origin, by [`empty_delivery_due_at`]. Tested on the token's own vector, never on the place planned from.
+fn empty_delivery_due(from: &FromToken, scan: &VersionVector, moved_before: Hlc) -> bool {
+    scan.iter().any(|(origin, scanned)| {
+        empty_delivery_due_at(
+            from.delivered.get(origin),
+            scanned.min(from.cap.get(origin)),
+            moved_before,
+        )
+    })
+}
+
+/// Whether this pass sends `from`'s receiver an empty delivery: a token planned from, an owed `invalidate` first
+/// (not here: `lost()` is answered before), the delivery due, the subscription out of backoff, and no empty delivery accepted
+/// within the period (the margin).
+fn sends_empty_delivery(
+    from: &FromToken,
+    scan: &VersionVector,
+    job: &Job,
+    backoff: &Backoff,
+    limits: Limits,
+    now_ms: u64,
+) -> bool {
+    from.place.is_some()
+        && !from.lost()
+        && empty_delivery_due(from, scan, limits.moved_before(now_ms))
+        && backoff.ready(&job.id)
+        && !backoff.empty_within(&job.id, limits.margin())
+}
+
+/// **The empty delivery:** `from` the token the receiver holds, `to` a token for the token's
+/// vector joined with the scan and lowered to the cap, and NO events. H is the token's, unmoved: nothing is shown. The
+/// chain's `lowest` is the token's. Once it is accepted, it is recorded as any keeping delivery is: the new place, with
+/// no coverage (the coverage of the old token goes).
+fn empty_delivery(
+    state: &SharedState,
+    job: Job,
+    from: &FromToken,
+    scan: &VersionVector,
+) -> Planned {
+    let mut delivered = from.delivered.clone();
+    delivered.merge(scan);
+    let delivered = delivered.meet(&from.cap);
+    let stamp = stamp_for(state, from, &delivered);
+    let to = keeping_token(state, &job, stamp, delivered.clone(), from.h.clone(), from.lowest);
+    let body = keeping_envelope(&job.id, &from.belief.holds, &to, &[]);
+    Planned {
+        progress: delivered.clone(),
+        cap: delivered.clone(),
+        through: WindowEnd::Exhausted,
+        delivery: Delivery {
+            body,
+            stamps: Vec::new(),
+            first_event_id: first_event_id(&[]),
+            keeping: Some(KeepingSend {
+                to,
+                delivered,
+                belief: from.belief.clone(),
+                place_delivered: from.delivered.clone(),
+                boundary: from.boundary,
+                empty: true,
             }),
         },
         events: 0,
@@ -1128,6 +1419,8 @@ struct KeepingSend {
     place_delivered: VersionVector,
     /// The arrival boundary in force for the pass (N2-D), which every record write after the answer carries.
     boundary: Option<u64>,
+    /// An empty delivery: once it is accepted, the period starts again.
+    empty: bool,
 }
 
 /// How a delivery landed.
@@ -1708,6 +2001,7 @@ fn keeping_delivery(
             belief: from.belief.clone(),
             place_delivered: from.delivered.clone(),
             boundary: from.boundary,
+            empty: false,
         }),
     }
 }
@@ -1946,9 +2240,15 @@ pub async fn dispatch_once_owned(
             // A tokenless subscription reads the cap here, BEFORE the window (as the version vector was read before,
             // and for the same reason: an entry appended between this read and the scan is above it, so it stays
             // uncovered and is delivered by a later pass), after its records, and plans from V1-W's place under it.
+            //
+            // **Coverage:** a token's place is its delivered vector JOINED with what quiet passes covered of
+            // it ([`FromToken::coverage`]), then lowered to the cap. So E3 below reads the joined place: coverage can
+            // spare a read-again, never cause one.
             let (mut progress, cap) = match keeping.as_ref() {
                 Some(from) if from.place.is_some() => {
-                    (from.delivered.meet(&from.cap), from.cap.clone())
+                    let mut place = from.delivered.clone();
+                    place.merge(&from.coverage);
+                    (place.meet(&from.cap), from.cap.clone())
                 }
                 Some(from) => (from.delivered.clone(), from.cap.clone()),
                 None => {
@@ -1996,6 +2296,21 @@ pub async fn dispatch_once_owned(
                 if let Some(keeping) = keeping.as_ref().filter(|k| k.lost()) {
                     let reason = kimmy_storage::InvalidateReason::StateApplied.as_str();
                     planned.push(read_again(state, job, keeping, progress, reason));
+                    continue;
+                }
+                // **The empty delivery:** nothing to send, and the token may still be old where what was scanned from it
+                // is not. Here no window was read: the scan is the token's coverage.
+                if let Some(keeping) = keeping.as_ref()
+                    && sends_empty_delivery(
+                        keeping,
+                        &keeping.coverage,
+                        &job,
+                        backoff,
+                        limits,
+                        now_ms,
+                    )
+                {
+                    planned.push(empty_delivery(state, job, keeping, &keeping.coverage));
                 }
                 continue;
             };
@@ -2102,12 +2417,73 @@ pub async fn dispatch_once_owned(
             if batch.is_empty()
                 && let Some(keeping) = &keeping
             {
-                // A keeping receiver's place moves only with a delivery: no heartbeat writes it, so a quiet
-                // subscription reads this window again at its next pass (coverage and E2's empty delivery are 1c's).
-                // A receiver that holds none still gets its read-again ([MINE W20]).
+                // A keeping receiver's place moves only with a delivery: no heartbeat writes it. A receiver that holds
+                // none still gets its read-again ([MINE W20]).
                 if keeping.lost() {
                     let reason = kimmy_storage::InvalidateReason::StateApplied.as_str();
                     planned.push(read_again(state, job, keeping, progress, reason));
+                    continue;
+                }
+                if keeping.place.is_none() {
+                    continue;
+                }
+                // **The scan:** the place planned from (the token joined with its coverage, under the
+                // cap), with every entry this window examined at or below the cap, carried forward as far as the
+                // window went (as the tokenless heartbeat below carries its place).
+                let mut scan = progress.clone();
+                for entry in &scanned {
+                    if entry.stamp.hlc <= cap.get(entry.stamp.origin()) {
+                        scan.observe(entry.stamp);
+                    }
+                }
+                carry_forward(&mut scan, &cap, end);
+                // **The empty delivery:** the token is moved by an empty delivery where it is old and the scan is not.
+                if sends_empty_delivery(keeping, &scan, &job, backoff, limits, now_ms) {
+                    planned.push(empty_delivery(state, job, keeping, &scan));
+                    continue;
+                }
+                // **Coverage:** otherwise the scan is recorded as this token's coverage in this member's own record, with
+                // the boundary in force, so the next pass, here or on another member, plans from it and does
+                // not scan it again: at once where this window stopped short of the cap, else on the heartbeat.
+                let reached_cap = cap.iter().all(|(origin, hlc)| scan.get(origin) >= hlc);
+                let due = coverage_due(
+                    state,
+                    &job.id,
+                    &keeping.belief.place,
+                    now_ms,
+                    limits.progress_heartbeat,
+                    keeping.rewrote_record,
+                    reached_cap,
+                );
+                match due {
+                    Ok(false) => {}
+                    Ok(true) => match record_keeping_with(
+                        state,
+                        &job.id,
+                        &keeping.belief,
+                        &keeping.delivered,
+                        keeping.boundary,
+                        Some((keeping.belief.place.as_str(), &scan)),
+                    ) {
+                        Ok(()) => {
+                            local_oks += 1;
+                            class_step::ok();
+                        }
+                        Err(e) => {
+                            warn!(subscription = %job.id, error = %e, "could not record a webhook's coverage");
+                            local_faults += 1;
+                            class_step::local_fault();
+                        }
+                    },
+                    Err(kimmy_storage::StorageError::Stopping(reason)) => {
+                        debug!(%reason, "webhook dispatch ended: this node is shutting down");
+                        return true;
+                    }
+                    Err(e) => {
+                        warn!(subscription = %job.id, error = %e, "could not read a webhook's own progress record");
+                        local_faults += 1;
+                        class_step::local_fault();
+                    }
                 }
                 continue;
             }
@@ -2305,6 +2681,11 @@ pub async fn dispatch_once_owned(
                 // with nothing wanted in it (this node's own, say) does not pin the
                 // next scan at its floor.
                 carry_forward(&mut plan.progress, &plan.cap, plan.through);
+                // An accepted empty delivery starts the period again; a failed one does not, and is retried under
+                // the backoff.
+                if plan.delivery.keeping.as_ref().is_some_and(|keeping| keeping.empty) {
+                    backoff.note_empty(&plan.job.id);
+                }
                 #[cfg(test)]
                 if backoff.stop_after_accept.as_ref().is_some_and(|stop| stop()) {
                     return outcome;
@@ -6538,6 +6919,1387 @@ pub(crate) mod tests {
             applied_after_the_read_again(&world.receiver, AFTER_Z),
             "CLAIM (e3): then delivery goes on: z is applied after the read-again: {:?}",
             summary(&world.receiver.heard())
+        );
+    }
+
+    // -- WH 1c-3: coverage (7n 6.3 W18) and E2, the empty delivery (7n 6.6) ------------------------------------------
+    //
+    // Every margin and threshold a premise reads is computed HERE, from the `Limits` fields the test set (the tester's
+    // F6): a premise never calls the product's margin or threshold.
+
+    const SECOND_MS: u64 = 1_000;
+    const HOUR_MS: u64 = 60 * 60 * SECOND_MS;
+    const DAY_MS: u64 = 24 * HOUR_MS;
+
+    /// The origin of the hand-stamped writes of the E2 rows: a member these tests never run, whose entries are applied
+    /// as a peer's are (`apply_remote`), at the stamps the row names.
+    fn quiet_origin() -> NodeId {
+        node(0x77)
+    }
+
+    /// The digest a record's coverage names the token it was scanned from by (1c-3, as ruled): the first 8 bytes of
+    /// the SHA-256 of the token as the receiver holds it, in lower-case hex.
+    fn token_digest(token: &str) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(token.as_bytes())[..8].iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// The coverage `member`'s progress record of `subscription` holds, as `state` holds that record (7n 6.3 W18;
+    /// 1c-3's field, as ruled: `coverage: { of, through }`, `through` written as `delivered` is): the digest of the token
+    /// it was scanned from, and its vector. `None` where the record, or the field, is not there.
+    fn coverage_in(
+        state: &SharedState,
+        subscription: &str,
+        member: &SharedState,
+    ) -> Option<(String, VersionVector)> {
+        let meta = state.engine.get_collection(WEBHOOKS_DB, PROGRESS_COLLECTION).ok()?;
+        let id = format!("{subscription}:{}", member.engine.node_id());
+        let record = state.engine.get(&meta, &DocId::String(id.clone())).unwrap()?;
+        let coverage = record.get_document("coverage").ok()?;
+        let of = coverage.get_str("of").ok()?.to_string();
+        let mut through = VersionVector::new();
+        read_delivered(subscription, &id, coverage.get_document("through").ok()?, &mut through);
+        Some((of, through))
+    }
+
+    /// The coverage `state`'s OWN progress record of `subscription` holds.
+    fn own_coverage(state: &SharedState, subscription: &str) -> Option<(String, VersionVector)> {
+        coverage_in(state, subscription, state)
+    }
+
+    /// E2's margin, by the test's own arithmetic over `limits`: the heartbeat, the pass, one retry and the clock
+    /// difference, and 1 s over (as ruled).
+    fn margin_of(limits: &Limits) -> Duration {
+        limits.progress_heartbeat
+            + limits.dispatcher_pass
+            + limits.one_retry
+            + limits.clock_difference
+            + Duration::from_secs(1)
+    }
+
+    /// E2's threshold at `now_ms`, `now − oplog retention + margin`, by the test's own arithmetic over `limits`.
+    fn threshold_of(limits: &Limits, now_ms: u64) -> Hlc {
+        let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        Hlc::new(
+            now_ms.saturating_sub(ms(limits.oplog_retention)).saturating_add(ms(margin_of(limits))),
+            0,
+        )
+    }
+
+    /// Limits under which the margin is 1 s (the heartbeat, the pass, the retry and the difference all 0), and the oplog
+    /// retention is `retention`: every pass records, and E2's threshold is `now − retention + 1 s`.
+    fn e2_limits(retention: Duration) -> Limits {
+        Limits {
+            progress_heartbeat: Duration::ZERO,
+            dispatcher_pass: Duration::ZERO,
+            one_retry: Duration::ZERO,
+            clock_difference: Duration::ZERO,
+            oplog_retention: retention,
+            ..Limits::default()
+        }
+    }
+
+    /// A HAND-STAMPED insert of `{ _id: id }` into `shop.<collection>`, of `origin` at `(wall_ms, 0)`, applied on `state`
+    /// as a peer's entry is. PREMISE: `state` applied it. Its entry.
+    fn a_stamped(
+        state: &SharedState,
+        collection: &str,
+        origin: NodeId,
+        wall_ms: u64,
+        id: i64,
+    ) -> OplogEntry {
+        let meta = state.engine.get_collection("shop", collection).unwrap();
+        let entry = OplogEntry {
+            stamp: Stamp::new(Hlc::new(wall_ms, 0), origin, Epoch::ZERO),
+            kind: OpKind::Insert,
+            collection: meta.id,
+            doc_id: Some(DocId::Int64(id)),
+            body: Some(bson::serialize_to_vec(&bson::doc! { "_id": id }).unwrap()),
+            meta: None,
+        };
+        the_same_entry_on(state, collection, &entry);
+        entry
+    }
+
+    /// `state` applies `entry`, of `shop.<collection>`, as a peer's entry. PREMISE: it is applied.
+    fn the_same_entry_on(state: &SharedState, collection: &str, entry: &OplogEntry) {
+        let meta = state.engine.get_collection("shop", collection).unwrap();
+        assert!(
+            state.engine.apply_remote(&meta, entry).unwrap()
+                && state.engine.has_oplog_entry(&entry.stamp).unwrap(),
+            "premise: the hand-stamped entry {:?} is applied and logged",
+            entry.stamp
+        );
+    }
+
+    /// `state`'s write of `{ _id: id }` into `shop.elsewhere`, a collection no subscription here wants: its entry.
+    fn write_elsewhere(state: &SharedState, id: i64) -> OplogEntry {
+        let meta = state
+            .engine
+            .get_collection("shop", "elsewhere")
+            .or_else(|_| state.engine.create_collection("shop", "elsewhere"))
+            .unwrap();
+        state.engine.insert(&meta, bson::doc! { "_id": id }).unwrap();
+        logged(state)
+            .into_iter()
+            .rfind(|e| e.collection == meta.id && e.doc_id == Some(DocId::Int64(id)))
+            .expect("premise: the write elsewhere is logged")
+    }
+
+    /// The requests of `heard` that carried no event: empty deliveries.
+    fn empty_requests(heard: &[Heard]) -> Vec<Heard> {
+        heard.iter().filter(|h| h.events().is_empty()).cloned().collect()
+    }
+
+    /// Whether `pass` holds ONE empty delivery from `from` that the receiver accepted, and the receiver now holds its
+    /// `to`.
+    fn an_empty_delivery_accepted(pass: &[Heard], from: &str, receiver: &KeepingReceiver) -> bool {
+        let empty = empty_requests(pass);
+        empty.len() == 1
+            && empty[0].status == 200
+            && empty[0].answered
+            && empty[0].sent_from() == Some(from)
+            && empty[0].sent_to().is_some()
+            && receiver.held().as_deref() == empty[0].sent_to()
+    }
+
+    /// The H of `token` (the one it carries, or its delivered vector where it carries none).
+    fn h_of(subscription: &str, token: &str) -> Option<VersionVector> {
+        decode_token(subscription, token).and_then(|t| t.issued).map(|i| i.h.unwrap_or(i.delivered))
+    }
+
+    /// One member, A, a keeping subscription on `shop.orders` registered with its seed, and `shop.elsewhere`, which no
+    /// subscription wants. The receiver holds nothing yet.
+    async fn a_member_keeping(
+        subscription: &str,
+    ) -> (tempfile::TempDir, SharedState, Arc<KeepingReceiver>) {
+        let dir = tempfile::tempdir().unwrap();
+        let a = crate::state::tests::a_state(&dir);
+        a.engine.create_collection("shop", "orders").unwrap();
+        a.engine.create_collection("shop", "elsewhere").unwrap();
+        let (addr, receiver) = a_keeping_receiver().await;
+        register_seeded(&a, subscription, hook_for(addr, true));
+        a_moment();
+        (dir, a, receiver)
+    }
+
+    /// A delivers what it owes (a pass under the default limits); PREMISE: the receiver accepted it, applying `ids`.
+    /// The token it holds.
+    async fn delivered_from_nothing(
+        a: &SharedState,
+        receiver: &KeepingReceiver,
+        ids: &[i64],
+    ) -> String {
+        a_keeping_pass(a, node(0xAA), &mut Backoff::default()).await;
+        let token = receiver.held().unwrap_or_else(|| {
+            panic!(
+                "premise: A delivered and the receiver holds A's token: {:?}",
+                summary(&receiver.heard())
+            )
+        });
+        assert_eq!(
+            receiver.applied().iter().map(|e| e["documentKey"]["_id"].clone()).collect::<Vec<_>>(),
+            ids.iter().map(|id| serde_json::json!(id)).collect::<Vec<_>>(),
+            "premise: the receiver applied {ids:?}, from A"
+        );
+        token
+    }
+
+    /// WH-37 (b) (7n :1219, draft 6b M2 and 6c; N2; the tester's F3 (a)). One member, A, a quiet subscription: A
+    /// delivers document 1 (T1); a second later A writes `x` to ANOTHER collection and passes under a heartbeat of 0.
+    /// CLAIM 1 (N2): A's own record holds coverage under T1's digest, at or below A's witnessed vector, and the
+    /// subscription is caught up as the cure makes it: the coverage covers every entry at or below the cap of the pass
+    /// that wrote it (at or above the witnessed vector read just before that pass), and no wanted entry is owed above
+    /// the token joined with it. Then the retention is set, in the test, so that E2's threshold falls between T1's
+    /// component and the coverage's. PREMISES: the token's component is older than the threshold, and the coverage's is
+    /// not. CLAIM: THE RUNNING DISPATCHER makes the empty delivery: one request with no events, from T1, accepted, and
+    /// the receiver holds its `to`.
+    #[tokio::test]
+    async fn a_quiet_subscriptions_running_dispatcher_moves_the_token_by_an_empty_delivery() {
+        let subscription = "wh_1c_37b";
+        let (_dir, a, receiver) = a_member_keeping(subscription).await;
+        write_of(&a, 1, "a");
+        let t1 = delivered_from_nothing(&a, &receiver, &[1]).await;
+        std::thread::sleep(Duration::from_secs(1));
+        let x = write_elsewhere(&a, 1);
+        let before = a.engine.witnessed_vector().unwrap();
+        let at = receiver.heard().len();
+        a_pass_under(&a, node(0xAA), &mut Backoff::default(), every_pass_records()).await;
+        assert!(
+            receiver.heard().len() == at,
+            "premise: the quiet pass sends nothing: {:?}",
+            summary(&receiver.heard()[at..])
+        );
+
+        let coverage = own_coverage(&a, subscription);
+        let witnessed = a.engine.witnessed_vector().unwrap();
+        let token = held_vector(&receiver, subscription).expect("premise: the receiver holds T1");
+        let caught_up = coverage.as_ref().is_some_and(|(of, through)| {
+            let mut joined = token.clone();
+            joined.merge(through);
+            *of == token_digest(&t1)
+                && through.iter().all(|(origin, hlc)| witnessed.get(origin) >= hlc)
+                && before.iter().all(|(origin, hlc)| through.get(origin) >= hlc)
+                && logged(&a)
+                    .iter()
+                    .filter(|e| e.collection == orders_id())
+                    .all(|e| joined.get(e.stamp.origin()) >= e.stamp.hlc)
+        });
+        assert!(
+            caught_up,
+            "CLAIM 1: A's own record holds coverage under T1's digest ({}), at or below A's witnessed vector, covering \
+             every entry at or below its pass's cap, and nothing wanted is owed: {coverage:?}",
+            token_digest(&t1)
+        );
+
+        let own = a.engine.origin();
+        let (_, through) = coverage.unwrap();
+        let mid = (token.get(own).wall_ms + x.stamp.hlc.wall_ms) / 2;
+        let now = kimmy_storage::physical_now_ms();
+        let limits =
+            e2_limits(Duration::from_millis(now.saturating_sub(mid)) + Duration::from_secs(1));
+        let threshold = threshold_of(&limits, kimmy_storage::physical_now_ms());
+        assert!(
+            token.get(own) < threshold && through.get(own) >= threshold,
+            "premise: T1's component is older than the threshold, and the coverage's is not: T1 {:?}, coverage {:?}, \
+             threshold {threshold:?}",
+            token.get(own),
+            through.get(own)
+        );
+        let at = receiver.heard().len();
+        a_pass_under(&a, node(0xAA), &mut Backoff::default(), limits).await;
+        assert!(
+            an_empty_delivery_accepted(&receiver.heard()[at..], &t1, &receiver),
+            "CLAIM: the running dispatcher makes the empty delivery, from T1, and the receiver holds its `to`: {:?}",
+            summary(&receiver.heard()[at..])
+        );
+    }
+
+    /// WH-37 (b), the early-`continue` leg (the tester's F3 (b), on the manager's order: a world that reaches the early
+    /// `continue` with E2 due). M, another member, is made first, and B takes M's own entries (its start-up writes)
+    /// before it writes, so the token B issues names M's origin (PREMISE: T names M's origin; a token that named
+    /// nothing for M would make an empty delivery due on M's own first pass, which records no coverage). B delivers
+    /// document 1 from nothing (T, B's OWN token); the record write that follows is B's last entry. M takes B's own
+    /// entries, and passes under a heartbeat of 0: its first pass, from T (a token M did not issue), finds nothing
+    /// wanted. CLAIM 1 (N2): M's own record holds coverage under
+    /// T's digest, and it covers B's record write. B then takes M's progress records by a ONE-COLLECTION page, so B holds
+    /// M's record as state and its witnessed vector does not hold M's write of it. PREMISES: B holds M's coverage; T
+    /// joined with it covers B's witnessed vector (B's next pass is caught up at its cap: the early `continue`); T's
+    /// component at B is older than the threshold under the limits set; the coverage is above it there. CLAIM: B's
+    /// pass sends the empty delivery, from T, accepted, and the receiver holds its `to`.
+    #[tokio::test]
+    async fn a_caught_up_subscription_whose_token_is_old_is_sent_the_empty_delivery_at_the_early_continue()
+     {
+        let subscription = "wh_1c_37b2";
+        let (_dir, b, receiver) = a_member_keeping(subscription).await;
+        let dir_m = tempfile::tempdir().unwrap();
+        let m = crate::state::tests::a_state(&dir_m);
+        b.engine.apply_batch(&own_logged(&m)).unwrap();
+        write_of(&b, 1, "b");
+        let t = delivered_from_nothing(&b, &receiver, &[1]).await;
+        let m_origin = m.engine.origin();
+        assert!(
+            held_vector_of(subscription, &t).is_some_and(|t| t.get(m_origin) > Hlc::ZERO),
+            "premise: T names M's origin"
+        );
+        let record_write = logged(&b).pop().expect("premise: B's log is not empty");
+        assert!(
+            record_write.collection == progress_collection(&b).unwrap().id,
+            "premise: B's last entry is its record write: {:?}",
+            record_write.collection
+        );
+
+        m.engine.apply_batch(&own_logged(&b)).unwrap();
+        let at = receiver.heard().len();
+        a_pass_under(&m, node(0xCC), &mut Backoff::default(), every_pass_records()).await;
+        assert!(
+            receiver.heard().len() == at,
+            "premise: M's pass sends nothing: {:?}",
+            summary(&receiver.heard()[at..])
+        );
+        let coverage = own_coverage(&m, subscription);
+        let b_origin = b.engine.origin();
+        assert!(
+            coverage.as_ref().is_some_and(|(of, through)| {
+                *of == token_digest(&t) && through.get(b_origin) >= record_write.stamp.hlc
+            }),
+            "CLAIM 1: M's own record holds coverage under T's digest ({}), covering B's record write: {coverage:?}",
+            token_digest(&t)
+        );
+
+        by_pages(&b, &m, progress_collection(&m).unwrap().id);
+        let (_, through) = coverage.unwrap();
+        assert_eq!(
+            coverage_in(&b, subscription, &m).map(|c| c.1),
+            Some(through.clone()),
+            "premise: B holds M's record, with its coverage"
+        );
+        let token = held_vector(&receiver, subscription).expect("premise: the receiver holds T");
+        let mut joined = token.clone();
+        joined.merge(&through);
+        let witnessed = b.engine.witnessed_vector().unwrap();
+        assert!(
+            joined.meet(&witnessed).behind(&witnessed).is_none(),
+            "premise: T joined with M's coverage covers B's witnessed vector, so B's pass is caught up at its cap: \
+             joined {joined:?}, witnessed {witnessed:?}"
+        );
+        let limits = e2_limits(Duration::from_secs(1));
+        let threshold = threshold_of(&limits, kimmy_storage::physical_now_ms());
+        assert!(
+            token.get(b_origin) < threshold && through.get(b_origin) > token.get(b_origin),
+            "premise: T's component at B is older than the threshold ({threshold:?}), and the coverage is above it: \
+             T {:?}, coverage {:?}",
+            token.get(b_origin),
+            through.get(b_origin)
+        );
+        let at = receiver.heard().len();
+        a_pass_under(&b, node(0xBB), &mut Backoff::default(), limits).await;
+        assert!(
+            an_empty_delivery_accepted(&receiver.heard()[at..], &t, &receiver),
+            "CLAIM: B's pass sends the empty delivery, from T, and the receiver holds its `to`: {:?}",
+            summary(&receiver.heard()[at..])
+        );
+    }
+
+    /// WH-37 (a) (7n :1219, draft 7f; F3), a GREEN pin. A delivers document 1 (T1); B takes A's own entries as they
+    /// stand then. A delivers document 2 (T2), the NEWER token; B takes only document 2's entry, and holds none of
+    /// A's later records. B's retention removes every entry older than B's own start-up writes, which T2 does not name
+    /// (no member of B's origin reached A). PREMISES: B has collected past T1's vector;
+    /// (F3) at every origin, B's collected record, capped at B's witnessed vector, is at or below T2's vector. B passes,
+    /// three times. CLAIMS: no `eventsNotRetained` is applied (one refused `412` from T1 is allowed), and the newer
+    /// token is planned from; then B writes document 3, and it is the next body applied.
+    #[tokio::test]
+    async fn a_member_that_never_heard_of_the_newer_token_gives_the_receiver_no_read_again_it_accepts()
+     {
+        let subscription = "wh_1c_37a";
+        let (_dir, a, receiver) = a_member_keeping(subscription).await;
+        write_of(&a, 1, "a");
+        let t1 = delivered_from_nothing(&a, &receiver, &[1]).await;
+        let old_records = own_logged(&a);
+        a_moment();
+        let two = write_of(&a, 2, "a");
+        a_keeping_pass(&a, node(0xAA), &mut Backoff::default()).await;
+        let t2 = receiver.held().filter(|t2| *t2 != t1).expect("premise: A delivered 2 (T2)");
+
+        let dir_b = tempfile::tempdir().unwrap();
+        let b = crate::state::tests::a_state(&dir_b);
+        b.engine.apply_batch(&old_records).unwrap();
+        b.engine.apply_batch(std::slice::from_ref(&two)).unwrap();
+        a_moment();
+        b.engine
+            .collect_garbage_at(before_its_own(&b), kimmy_storage::RetentionPolicy::new(0, 86_400))
+            .unwrap();
+        let collected = b.engine.oplog_collected().unwrap();
+        let witnessed = b.engine.witnessed_vector().unwrap();
+        let (old, newer) = (
+            held_vector_of(subscription, &t1).unwrap(),
+            held_vector_of(subscription, &t2).unwrap(),
+        );
+        assert!(
+            collected.iter().any(|(origin, hlc)| hlc.min(witnessed.get(origin)) > old.get(origin)),
+            "premise: B has collected past T1's vector: collected {collected:?}, T1 {old:?}"
+        );
+        assert!(
+            collected
+                .iter()
+                .all(|(origin, hlc)| hlc.min(witnessed.get(origin)) <= newer.get(origin)),
+            "premise (F3): at every origin B's collected record, capped, is at or below T2's vector: collected \
+             {collected:?}, T2 {newer:?}"
+        );
+
+        let at = receiver.heard().len();
+        for _ in 0..3 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+        let from_b = receiver.heard()[at..].to_vec();
+        assert!(
+            read_agains_applied(&receiver) == 0
+                && from_b
+                    .iter()
+                    .filter(|h| h.status == 412)
+                    .all(|h| h.sent_from() == Some(t1.as_str()))
+                && place_of(&b, subscription).is_some_and(|place| place != t1),
+            "CLAIM: no `eventsNotRetained` is applied (one refused `412` from T1 is allowed), and the newer token is \
+             planned from: {:?}",
+            summary(&from_b)
+        );
+        let before = receiver.applied().len();
+        write_of(&b, 3, "b");
+        for _ in 0..2 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+        assert_eq!(
+            receiver.applied().get(before).map(|e| e["documentKey"]["_id"].clone()),
+            Some(serde_json::json!(3)),
+            "CLAIM: then the next wanted write, document 3, is the next body applied: {:?}",
+            summary(&receiver.heard()[at..])
+        );
+    }
+
+    /// The time of `member`'s oldest own entry (its start-up writes): a retention pass run as of then removes every entry
+    /// older, and none of `member`'s own. PREMISE: `member` logged one.
+    fn before_its_own(member: &SharedState) -> u64 {
+        own_logged(member)
+            .iter()
+            .map(|e| e.stamp.hlc.wall_ms)
+            .min()
+            .expect("premise: the member logged its own start-up writes")
+    }
+
+    /// The delivered vector of `token`, decoded.
+    fn held_vector_of(subscription: &str, token: &str) -> Option<VersionVector> {
+        decode_token(subscription, token).and_then(|t| t.issued).map(|i| i.delivered)
+    }
+
+    /// WH-37 (c)'s and (e)'s second half (7n :1219, draft 7 S1 and 7f): B takes `b_takes` (A's own entries from before
+    /// E2) and `quiet` (the quiet origin's entries, u among them), then a NEWER entry of the quiet origin. One retention
+    /// pass, by hand, on B: it removes every entry older than B's own start-up writes, which the token does not name (no
+    /// member of B's origin reached A). PREMISES: it removed u, and nothing of B's origin. B passes three times. CLAIM:
+    /// the receiver ACCEPTS no `eventsNotRetained` (one refused `412` is allowed).
+    async fn b_removes_u_and_takes_over(
+        receiver: &KeepingReceiver,
+        b_takes: &[OplogEntry],
+        quiet: &[(&str, OplogEntry)],
+        u: &OplogEntry,
+    ) {
+        let dir_b = tempfile::tempdir().unwrap();
+        let b = crate::state::tests::a_state(&dir_b);
+        b.engine.apply_batch(b_takes).unwrap();
+        for (collection, entry) in quiet {
+            the_same_entry_on(&b, collection, entry);
+        }
+        a_moment();
+        a_stamped(&b, "elsewhere", quiet_origin(), kimmy_storage::physical_now_ms(), 199);
+        a_moment();
+        b.engine
+            .collect_garbage_at(before_its_own(&b), kimmy_storage::RetentionPolicy::new(0, 86_400))
+            .unwrap();
+        assert!(
+            !b.engine.has_oplog_entry(&u.stamp).unwrap()
+                && b.engine.oplog_collected().unwrap().get(u.stamp.origin()) >= u.stamp.hlc,
+            "premise: B's retention pass removed u"
+        );
+        assert_eq!(
+            b.engine.oplog_collected().unwrap().get(b.engine.origin()),
+            Hlc::ZERO,
+            "premise: B's retention pass removed nothing of B's own origin"
+        );
+        let at = receiver.heard().len();
+        for _ in 0..3 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+        assert!(
+            read_agains_applied(receiver) == 0,
+            "CLAIM: the receiver accepts no `eventsNotRetained` (one refused `412` is allowed): {:?}",
+            summary(&receiver.heard()[at..])
+        );
+    }
+
+    /// WH-37 (c), THE QUIET ORIGIN (7n :1219, draft 6c M1, 7 S1, 7f; N-b). W's write T (wanted, stamped an hour ago) is
+    /// delivered: the token's component for W is T. A then takes W's earlier write, stamped a day and an hour ago, and a
+    /// retention pass (2 h) removes it, so the record of what was removed for W stands a day below T. W then writes u,
+    /// wanted by no subscription, stamped now. PREMISES: the record removed for W
+    /// stands a day below T; (N-b, storage) u is in A's oplog, above the token's component, at or below A's witnessed
+    /// vector; under the limits set (retention 600 s, margin 1 s) T is older than the threshold and u is not older than
+    /// `now − retention`. A passes. CLAIM: THE EMPTY DELIVERY IS ACCEPTED BEFORE the retention pass on B. Then
+    /// [`b_removes_u_and_takes_over`].
+    #[tokio::test]
+    async fn a_quiet_origins_token_component_is_moved_before_a_takeover_removes_what_it_scanned() {
+        let subscription = "wh_1c_37c";
+        let dir = tempfile::tempdir().unwrap();
+        let a = crate::state::tests::a_state(&dir);
+        a.engine.create_collection("shop", "orders").unwrap();
+        a.engine.create_collection("shop", "elsewhere").unwrap();
+        let (addr, receiver) = a_keeping_receiver().await;
+        register_seeded(&a, subscription, hook_for(addr, true));
+        a_moment();
+        let now = kimmy_storage::physical_now_ms();
+        let t = a_stamped(&a, "orders", quiet_origin(), now - HOUR_MS, 20);
+        let token_text = delivered_from_nothing(&a, &receiver, &[20]).await;
+        let token = held_vector(&receiver, subscription).unwrap();
+        // W's earlier write, a day below T, and the retention pass that removes it (T, an hour old, it keeps).
+        let removed = a_stamped(&a, "elsewhere", quiet_origin(), now - DAY_MS - HOUR_MS, 100);
+        a.engine
+            .collect_garbage_at(
+                kimmy_storage::physical_now_ms(),
+                kimmy_storage::RetentionPolicy::new(2 * 3_600, 86_400),
+            )
+            .unwrap();
+        assert!(
+            !a.engine.has_oplog_entry(&removed.stamp).unwrap()
+                && a.engine.has_oplog_entry(&t.stamp).unwrap(),
+            "premise: retention removed W's earlier write and kept T"
+        );
+        let w = t.stamp.origin();
+        let collected = a.engine.oplog_collected().unwrap().get(w);
+        assert!(
+            token.get(w) == t.stamp.hlc
+                && collected >= removed.stamp.hlc
+                && collected.wall_ms + DAY_MS <= t.stamp.hlc.wall_ms,
+            "premise: the token's component for W is T, and the record removed for W stands a day below it: token \
+             {:?}, collected {collected:?}, T {:?}",
+            token.get(w),
+            t.stamp
+        );
+        let b_takes = own_logged(&a);
+
+        let u = a_stamped(&a, "elsewhere", quiet_origin(), kimmy_storage::physical_now_ms(), 101);
+        let limits = e2_limits(Duration::from_secs(600));
+        let now = kimmy_storage::physical_now_ms();
+        let threshold = threshold_of(&limits, now);
+        assert!(
+            a.engine.has_oplog_entry(&u.stamp).unwrap()
+                && u.stamp.hlc > token.get(w)
+                && u.stamp.hlc <= a.engine.witnessed_vector().unwrap().get(w),
+            "premise (N-b): u is in A's oplog, above the token's component, at or below A's witnessed vector"
+        );
+        assert!(
+            t.stamp.hlc < threshold && u.stamp.hlc.wall_ms >= now.saturating_sub(600 * SECOND_MS),
+            "premise: T is older than the threshold ({threshold:?}), and u is not older than `now − retention`"
+        );
+        let at = receiver.heard().len();
+        a_pass_under(&a, node(0xAA), &mut Backoff::default(), limits).await;
+        assert!(
+            an_empty_delivery_accepted(&receiver.heard()[at..], &token_text, &receiver),
+            "CLAIM: the empty delivery is accepted before the retention pass on B: {:?}",
+            summary(&receiver.heard()[at..])
+        );
+
+        b_removes_u_and_takes_over(
+            &receiver,
+            &b_takes,
+            &[("orders", t), ("elsewhere", u.clone())],
+            &u,
+        )
+        .await;
+    }
+
+    /// WH-37 (d), THE MARGIN's TERMS, a leg at the threshold (7n :1219, draft 6d; N-b). The limits set the pass, the
+    /// retry and the clock difference to 60 s each (far above the test's run), the heartbeat to 0, and keep the default
+    /// retention of 24 h: the margin is 181 s. W's write T, wanted, is hand-stamped 30 s past the threshold, and
+    /// delivered; then W writes u, wanted by none, stamped now. PREMISES, asserted: the three terms; the margin; T's age
+    /// (past the threshold by less than the smallest of the three terms); (N-b) u is in A's oplog, above the token's
+    /// component, at or below A's witnessed vector. CLAIM: THIS PASS SENDS THE EMPTY DELIVERY.
+    #[tokio::test]
+    async fn a_token_component_just_past_the_threshold_is_moved_by_an_empty_delivery() {
+        let subscription = "wh_1c_37d";
+        let (_dir, a, receiver) = a_member_keeping(subscription).await;
+        let limits = Limits {
+            progress_heartbeat: Duration::ZERO,
+            dispatcher_pass: Duration::from_secs(60),
+            one_retry: Duration::from_secs(60),
+            clock_difference: Duration::from_secs(60),
+            ..Limits::default()
+        };
+        let threshold = threshold_of(&limits, kimmy_storage::physical_now_ms());
+        let t = a_stamped(&a, "orders", quiet_origin(), threshold.wall_ms - 30 * SECOND_MS, 20);
+        let token_text = delivered_from_nothing(&a, &receiver, &[20]).await;
+        let token = held_vector(&receiver, subscription).unwrap();
+        let w = t.stamp.origin();
+        let u = a_stamped(&a, "elsewhere", quiet_origin(), kimmy_storage::physical_now_ms(), 101);
+
+        let smallest = limits.dispatcher_pass.min(limits.one_retry).min(limits.clock_difference);
+        assert!(
+            smallest >= Duration::from_secs(60)
+                && limits.progress_heartbeat.is_zero()
+                && limits.oplog_retention == Duration::from_secs(24 * 60 * 60)
+                && margin_of(&limits) == Duration::from_secs(181),
+            "premise: the three terms are 60 s each, the heartbeat 0, the retention 24 h, and the margin 181 s"
+        );
+        let threshold = threshold_of(&limits, kimmy_storage::physical_now_ms());
+        let past = threshold.wall_ms.saturating_sub(token.get(w).wall_ms);
+        assert!(
+            token.get(w) == t.stamp.hlc
+                && token.get(w) < threshold
+                && u128::from(past) < smallest.as_millis(),
+            "premise: T is past the threshold ({threshold:?}) by less than the smallest term: by {past} ms"
+        );
+        assert!(
+            a.engine.has_oplog_entry(&u.stamp).unwrap()
+                && u.stamp.hlc > token.get(w)
+                && u.stamp.hlc <= a.engine.witnessed_vector().unwrap().get(w),
+            "premise (N-b): u is in A's oplog, above the token's component, at or below A's witnessed vector"
+        );
+        let at = receiver.heard().len();
+        a_pass_under(&a, node(0xAA), &mut Backoff::default(), limits).await;
+        assert!(
+            an_empty_delivery_accepted(&receiver.heard()[at..], &token_text, &receiver),
+            "CLAIM: this pass sends the empty delivery: {:?}",
+            summary(&receiver.heard()[at..])
+        );
+    }
+
+    /// WH-37 (e), A NEW ORIGIN (7n :1219, draft 7 M1, 7f; N-b): "a token with no component for an origin counts as older
+    /// than any threshold". A delivers document 1 from its seed: the token names A's origin alone. W, new to the token,
+    /// writes u, wanted by no subscription, stamped now. PREMISES: the token names no component for W; every component
+    /// it does name is younger than the threshold under the default limits; (N-b) u is in A's oplog, the token has no
+    /// component for W, and u is at or below A's witnessed vector. A passes under the default limits. CLAIM: THE EMPTY
+    /// DELIVERY IS ACCEPTED BEFORE u IS REMOVED. Then [`b_removes_u_and_takes_over`], B lacking A's coverage records.
+    #[tokio::test]
+    async fn a_new_origins_first_write_moves_the_token_by_an_empty_delivery() {
+        let subscription = "wh_1c_37e";
+        let (_dir, a, receiver) = a_member_keeping(subscription).await;
+        write_of(&a, 1, "a");
+        let token_text = delivered_from_nothing(&a, &receiver, &[1]).await;
+        let token = held_vector(&receiver, subscription).unwrap();
+        let b_takes = own_logged(&a);
+        let u = a_stamped(&a, "elsewhere", quiet_origin(), kimmy_storage::physical_now_ms(), 101);
+        let w = u.stamp.origin();
+
+        let threshold = threshold_of(&Limits::default(), kimmy_storage::physical_now_ms());
+        assert!(
+            token.iter().all(|(origin, _)| origin != w)
+                && token.iter().all(|(_, hlc)| hlc >= threshold),
+            "premise: the token names no component for W, and every one it names is younger than the threshold \
+             ({threshold:?}): {token:?}"
+        );
+        assert!(
+            a.engine.has_oplog_entry(&u.stamp).unwrap()
+                && u.stamp.hlc <= a.engine.witnessed_vector().unwrap().get(w),
+            "premise (N-b): u is in A's oplog, the token has no component for W, and u is at or below A's witnessed \
+             vector"
+        );
+        let at = receiver.heard().len();
+        a_keeping_pass(&a, node(0xAA), &mut Backoff::default()).await;
+        assert!(
+            an_empty_delivery_accepted(&receiver.heard()[at..], &token_text, &receiver),
+            "CLAIM: the empty delivery is accepted before u is removed: {:?}",
+            summary(&receiver.heard()[at..])
+        );
+
+        b_removes_u_and_takes_over(&receiver, &b_takes, &[("elsewhere", u.clone())], &u).await;
+    }
+
+    /// The limits of WH-38's later passes: the retention 1 h, the pass term 600 s and every other term 0, so the margin
+    /// (601 s, and the period between empty deliveries) is below the retention and far above the test's run.
+    fn wh38_limits() -> Limits {
+        Limits {
+            progress_heartbeat: Duration::ZERO,
+            dispatcher_pass: Duration::from_secs(600),
+            one_retry: Duration::ZERO,
+            clock_difference: Duration::ZERO,
+            oplog_retention: Duration::from_secs(3_600),
+            ..Limits::default()
+        }
+    }
+
+    /// WH-38, E2's guard (7n :1220, drafts 6b and 6c; revision 6, "WH-38's world"), a GREEN guard. One member, A, a quiet
+    /// subscription. W's write T, wanted, stamped an hour ago, is delivered; W then writes u, wanted by none, stamped
+    /// just above T (red rev 6: OLD, so an empty delivery's `to` leaves W's component old). First, three passes under a
+    /// heartbeat of 0 and the default limits, A writing elsewhere before each. PREMISES: the margin is below the
+    /// retention; every component with something to move is younger than the threshold. Then four passes under
+    /// [`wh38_limits`], with one backoff, a pass interval ([`TICK`]) apart, A writing elsewhere and W one more unwanted
+    /// entry, stamped just above its last (W's backlog arriving late), before each. PREMISES: the margin is below the
+    /// retention; T is older than the threshold, and the scan (u) is above it; before each later pass, W's new entry is
+    /// older than the threshold and the newest at W, as A holds it (so E2 is due at every later pass, and only the period
+    /// holds it to one). PREMISE, at the start and at the end: no boundary is in A's record. CLAIMS, counting EVERY
+    /// request with no events: none in the first passes; at most ONE in the later passes (a period is the margin); and H
+    /// is unmoved by it.
+    #[tokio::test]
+    async fn a_quiet_subscription_is_sent_at_most_one_empty_delivery_a_period_and_never_while_young()
+     {
+        let subscription = "wh_1c_38";
+        let (_dir, a, receiver) = a_member_keeping(subscription).await;
+        let t_ms = kimmy_storage::physical_now_ms() - HOUR_MS;
+        let t = a_stamped(&a, "orders", quiet_origin(), t_ms, 20);
+        delivered_from_nothing(&a, &receiver, &[20]).await;
+        assert_eq!(
+            read_boundary(&a, subscription).unwrap(),
+            None,
+            "premise: no boundary at the start"
+        );
+        let token = held_vector(&receiver, subscription).unwrap();
+        let w = t.stamp.origin();
+        a_stamped(&a, "elsewhere", quiet_origin(), t_ms + 1, 101);
+
+        let young = every_pass_records();
+        let threshold = threshold_of(&young, kimmy_storage::physical_now_ms());
+        assert!(
+            margin_of(&young) < young.oplog_retention
+                && token.iter().all(|(_, hlc)| hlc >= threshold),
+            "premise: the margin is below the retention, and every component is younger than the threshold \
+             ({threshold:?}): {token:?}"
+        );
+        let at = receiver.heard().len();
+        for id in 1..=3 {
+            write_elsewhere(&a, id);
+            a_pass_under(&a, node(0xAA), &mut Backoff::default(), young).await;
+        }
+        let first = receiver.heard()[at..].to_vec();
+
+        let old = wh38_limits();
+        let threshold = threshold_of(&old, kimmy_storage::physical_now_ms());
+        assert!(
+            margin_of(&old) < old.oplog_retention
+                && token.get(w) < threshold
+                && a.engine.witnessed_vector().unwrap().get(w) > token.get(w),
+            "premise: the margin is below the retention; T is older than the threshold ({threshold:?}) and the scan is \
+             above it"
+        );
+        let at = receiver.heard().len();
+        let mut backoff = Backoff::default();
+        for id in 4..=7 {
+            if id > 4 {
+                tokio::time::sleep(TICK).await;
+            }
+            write_elsewhere(&a, id);
+            let backlog =
+                a_stamped(&a, "elsewhere", quiet_origin(), t_ms + 1 + id.unsigned_abs(), 200 + id);
+            let threshold = threshold_of(&old, kimmy_storage::physical_now_ms());
+            assert!(
+                backlog.stamp.hlc < threshold
+                    && a.engine.witnessed_vector().unwrap().get(w) == backlog.stamp.hlc,
+                "premise: W's entry before later pass {id} is older than the threshold ({threshold:?}) and the \
+                 newest at W, as A holds it: {:?}",
+                backlog.stamp
+            );
+            a_pass_under(&a, node(0xAA), &mut backoff, old).await;
+        }
+        let later = receiver.heard()[at..].to_vec();
+        assert_eq!(
+            read_boundary(&a, subscription).unwrap(),
+            None,
+            "premise: no boundary at the end"
+        );
+
+        assert!(
+            empty_requests(&first).is_empty(),
+            "CLAIM: no request with no events while every component with something to move is younger than the \
+             threshold: {:?}",
+            summary(&first)
+        );
+        let empty = empty_requests(&later);
+        assert!(
+            empty.len() <= 1,
+            "CLAIM: at most one request with no events in a period: {:?}",
+            summary(&later)
+        );
+        assert!(
+            empty.iter().all(|h| {
+                let (from, to) =
+                    (h.sent_from().unwrap_or_default(), h.sent_to().unwrap_or_default());
+                h_of(subscription, from).is_some()
+                    && h_of(subscription, from) == h_of(subscription, to)
+            }),
+            "CLAIM: H is unmoved by an empty delivery: {:?}",
+            summary(&later)
+        );
+    }
+
+    /// WH-38's leg, AN IDLE ORIGIN (7n :1220, drafts 6b S1 and 6c), a GREEN guard. One member, A. W's write T, wanted,
+    /// stamped an hour ago, is delivered, and W writes nothing more. Four passes under [`wh38_limits`], A writing
+    /// elsewhere before each. PREMISES: T is older than the threshold, and the scan is not above it (A's witnessed
+    /// vector at W is T's); every other component is younger; no boundary at the start or the end. CLAIM: NO REQUEST over
+    /// those passes.
+    #[tokio::test]
+    async fn an_idle_origin_past_the_threshold_with_nothing_to_move_is_sent_nothing() {
+        let subscription = "wh_1c_38i";
+        let (_dir, a, receiver) = a_member_keeping(subscription).await;
+        let t =
+            a_stamped(&a, "orders", quiet_origin(), kimmy_storage::physical_now_ms() - HOUR_MS, 20);
+        delivered_from_nothing(&a, &receiver, &[20]).await;
+        assert_eq!(
+            read_boundary(&a, subscription).unwrap(),
+            None,
+            "premise: no boundary at the start"
+        );
+        let token = held_vector(&receiver, subscription).unwrap();
+        let w = t.stamp.origin();
+
+        let limits = wh38_limits();
+        let threshold = threshold_of(&limits, kimmy_storage::physical_now_ms());
+        assert!(
+            token.get(w) < threshold
+                && a.engine.witnessed_vector().unwrap().get(w) == token.get(w)
+                && token.iter().filter(|(origin, _)| *origin != w).all(|(_, hlc)| hlc >= threshold),
+            "premise: T is older than the threshold ({threshold:?}), the scan is not above it, and every other \
+             component is younger: {token:?}"
+        );
+        let at = receiver.heard().len();
+        let mut backoff = Backoff::default();
+        for id in 1..=4 {
+            write_elsewhere(&a, id);
+            a_pass_under(&a, node(0xAA), &mut backoff, limits).await;
+        }
+        assert_eq!(
+            read_boundary(&a, subscription).unwrap(),
+            None,
+            "premise: no boundary at the end"
+        );
+        assert!(
+            receiver.heard().len() == at,
+            "CLAIM: no request over several heartbeats: {:?}",
+            summary(&receiver.heard()[at..])
+        );
+    }
+
+    /// WH-47 (c) (7n :1229; N2): the token B hands on is E2's. [`a_takeover_lacking_e`]; B writes `x` to ANOTHER
+    /// collection (B's origin, of which A's token names nothing), and passes under a heartbeat of 0, with nothing
+    /// wanted. PREMISES: A's token names no component for B's origin; (storage) x is in B's oplog, at or below B's
+    /// witnessed vector. CLAIM 1 (N2): the receiver ACCEPTS an empty delivery from B, and holds a `to` B issued. Then A
+    /// takes B's own entries. PREMISES: the token A plans from was issued by B; A holds e. CLAIM: A DELIVERS e.
+    #[tokio::test]
+    async fn the_token_an_empty_delivery_hands_on_lets_the_next_deliver_what_its_maker_lacked() {
+        let world = a_takeover_lacking_e("wh_1c_47c", kimmy_core::MergePolicy::Document).await;
+        let x = write_elsewhere(&world.b, 1);
+        let a_token = world.receiver.held().unwrap_or_default();
+        let token = held_vector(&world.receiver, world.subscription).unwrap_or_default();
+        assert!(
+            token.iter().all(|(origin, _)| origin != x.stamp.origin())
+                && world.b.engine.has_oplog_entry(&x.stamp).unwrap()
+                && x.stamp.hlc <= world.b.engine.witnessed_vector().unwrap().get(x.stamp.origin()),
+            "premise: A's token names no component for B's origin, and x is in B's oplog under its witnessed vector"
+        );
+        let at = world.receiver.heard().len();
+        a_pass_under(&world.b, node(0xBB), &mut Backoff::default(), every_pass_records()).await;
+        let pass = world.receiver.heard()[at..].to_vec();
+        let by = world
+            .receiver
+            .held()
+            .and_then(|t| decode_token(world.subscription, &t))
+            .and_then(|t| t.issued)
+            .map(|issued| issued.by);
+        assert!(
+            an_empty_delivery_accepted(&pass, &a_token, &world.receiver)
+                && by == Some(world.b.engine.origin()),
+            "CLAIM 1: the receiver accepts an empty delivery from B, and holds a `to` B issued: {:?}",
+            summary(&pass)
+        );
+
+        world.a.engine.apply_batch(&own_logged(&world.b)).unwrap();
+        assert!(
+            place_of(&world.a, world.subscription)
+                .and_then(|t| decode_token(world.subscription, &t))
+                .and_then(|t| t.issued)
+                .is_some_and(|i| i.by == world.b.engine.origin()),
+            "premise: the token A plans from was issued by B"
+        );
+        assert!(holds_as(&world.a, E, "e"), "premise: A holds e");
+        let at = world.receiver.heard().len();
+        for _ in 0..2 {
+            a_keeping_pass(&world.a, node(0xAA), &mut Backoff::default()).await;
+        }
+        assert!(
+            carries(&world.receiver.applied(), &world.e),
+            "CLAIM: A delivers e: {:?}",
+            summary(&world.receiver.heard()[at..])
+        );
+    }
+
+    /// WH-47 (e) (7n :1229; N2; the tester's F7): the same for a pass that records COVERAGE and delivers nothing, A
+    /// planning with it. [`a_takeover_lacking_e`]; B sends u, accepted ([`b_sends_u`]). W then replaces e with f, and B
+    /// takes `shop.orders` by a one-collection page, so it holds f under `Hold`, above its witnessed vector, and its log
+    /// holds f and not e (survivor wh47e; WH-52 (e)'s held construction). B writes `x` to ANOTHER collection and passes
+    /// under a heartbeat of 0. PREMISES: u accepted, and the receiver holds a token B issued; every component of it is
+    /// younger than the threshold under the default limits (no E2 is due); B holds f above its witnessed vector, and
+    /// its log holds f and not e; the window starts at or below f; the pass sends nothing. CLAIM 1 (N2): B's own record
+    /// holds coverage under the digest of the receiver's token, at or below B's witnessed vector at every origin. Then A
+    /// takes B's own entries. PREMISES: the token A plans from was issued by B; A holds e. CLAIM: A, PLANNING WITH IT,
+    /// DELIVERS e.
+    #[tokio::test]
+    async fn the_coverage_a_member_lacking_a_change_records_lets_the_next_deliver_it() {
+        let world = a_takeover_lacking_e("wh_1c_47e", kimmy_core::MergePolicy::Document).await;
+        let (u, pass) =
+            b_sends_u(&world.b, &world.receiver, world.subscription, &mut Backoff::default()).await;
+        let held = world.receiver.held().unwrap_or_default();
+        assert!(
+            u_accepted(&pass, &u)
+                && decode_token(world.subscription, &held)
+                    .and_then(|t| t.issued)
+                    .is_some_and(|i| i.by == world.b.engine.origin()),
+            "premise: u is accepted, and the receiver holds a token B issued: {:?}",
+            summary(&pass)
+        );
+        let token = held_vector(&world.receiver, world.subscription).unwrap_or_default();
+        let threshold = threshold_of(&Limits::default(), kimmy_storage::physical_now_ms());
+        assert!(
+            token.iter().all(|(_, hlc)| hlc >= threshold),
+            "premise: every component of B's token is younger than the threshold ({threshold:?}): {token:?}"
+        );
+        a_moment();
+        let on_w = world.w.engine.get_collection("shop", "orders").unwrap();
+        world
+            .w
+            .engine
+            .replace(&on_w, &DocId::Int64(E), bson::doc! { "_id": E, "v": "f" }, false)
+            .unwrap();
+        let f = newest_of(&world.w, E);
+        by_pages(&world.b, &world.w, orders_id());
+        let witnessed = world.b.engine.witnessed_vector().unwrap();
+        let (o, own) = (world.e.stamp.origin(), world.b.engine.origin());
+        assert!(
+            witnessed.get(o) < world.e.stamp.hlc
+                && witnessed.get(o) < f.stamp.hlc
+                && holds_as(&world.b, E, "f"),
+            "premise: B holds document 5 as f wrote it, its witnessed vector lacks e, and f stands above it"
+        );
+        assert!(
+            world.b.engine.oplog_entry(&f.stamp).unwrap().is_some()
+                && world.b.engine.oplog_entry(&world.e.stamp).unwrap().is_none(),
+            "premise: B's log holds f (under `Hold`) and not e"
+        );
+        write_elsewhere(&world.b, 1);
+        let witnessed = world.b.engine.witnessed_vector().unwrap();
+        assert!(
+            token.get(own) < f.stamp.hlc && witnessed.get(own) > token.get(own),
+            "premise: the window starts at or below f: the token's component at B's origin is below f, and behind B's \
+             witnessed vector: token {:?}, witnessed {:?}, f {:?}",
+            token.get(own),
+            witnessed.get(own),
+            f.stamp
+        );
+        let at = world.receiver.heard().len();
+        a_pass_under(&world.b, node(0xBB), &mut Backoff::default(), every_pass_records()).await;
+        assert!(
+            world.receiver.heard().len() == at,
+            "premise: the pass sends nothing: {:?}",
+            summary(&world.receiver.heard()[at..])
+        );
+        let coverage = own_coverage(&world.b, world.subscription);
+        let witnessed = world.b.engine.witnessed_vector().unwrap();
+        assert!(
+            coverage.as_ref().is_some_and(|(of, through)| {
+                *of == token_digest(&held)
+                    && through.iter().all(|(origin, hlc)| witnessed.get(origin) >= hlc)
+            }),
+            "CLAIM 1: B's own record holds coverage under the receiver's token's digest ({}), at or below B's \
+             witnessed vector: {coverage:?}",
+            token_digest(&held)
+        );
+
+        world.a.engine.apply_batch(&own_logged(&world.b)).unwrap();
+        assert!(
+            place_of(&world.a, world.subscription)
+                .and_then(|t| decode_token(world.subscription, &t))
+                .and_then(|t| t.issued)
+                .is_some_and(|i| i.by == world.b.engine.origin()),
+            "premise: the token A plans from was issued by B"
+        );
+        assert!(holds_as(&world.a, E, "e"), "premise: A holds e");
+        let at = world.receiver.heard().len();
+        for _ in 0..2 {
+            a_keeping_pass(&world.a, node(0xAA), &mut Backoff::default()).await;
+        }
+        assert!(
+            carries(&world.receiver.applied(), &world.e),
+            "CLAIM: A, planning with B's coverage, delivers e: {:?}",
+            summary(&world.receiver.heard()[at..])
+        );
+    }
+
+    /// WH-52 (e) (7n :1234, (e), draft 7d S1 and S3; NIT 4), a GREEN pin. The held world of
+    /// [`a_change_held_above_the_cap`], built with a GAP so that the token's components can stand on either side of a
+    /// threshold: W makes `shop.orders`; B takes its creation, and the keeping subscription is registered on B; W
+    /// writes w0 (document 10), which B takes. Two seconds later B writes u (document 3, B's origin) and delivers w0 and
+    /// u from nothing. Then W writes e (document 7) and f (its replace), and B takes document 7 by a ONE-COLLECTION page,
+    /// so it holds f under `Hold`, above its cap, and never sees e. The limits (every term 0, so the margin is 1 s) set
+    /// the threshold half a second after w0. PREMISES: B holds f above its witnessed vector, and its log holds f and not
+    /// e; the window starts at or below f (the token's component at B's origin, below f, is behind B's witnessed vector);
+    /// the HELD ORIGIN's token component is PAST the threshold (NIT 4), and B's is YOUNGER. CLAIM: NO EMPTY DELIVERY over
+    /// three passes. Witness, in the same test: B writes document 9 (B's origin, under its cap), and it is the next body.
+    #[tokio::test]
+    async fn an_entry_held_above_the_cap_at_an_old_component_moves_no_token() {
+        let subscription = "wh_1c_52e";
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let (w, b) =
+            (crate::state::tests::a_state(&dirs[0]), crate::state::tests::a_state(&dirs[1]));
+        let on_w = w.engine.create_collection("shop", "orders").unwrap();
+        b.engine.apply_batch(&creations(&w)).unwrap();
+        let (addr, receiver) = a_keeping_receiver().await;
+        register_seeded(&b, subscription, hook_for(addr, true));
+        a_moment();
+        let w0 = write_of(&w, 10, "w0");
+        let through_w0: Vec<_> = logged(&w).into_iter().filter(|x| x.stamp <= w0.stamp).collect();
+        b.engine.apply_batch(&through_w0).unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        let u = write_of(&b, U, "u");
+        a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        assert!(
+            u_accepted(&receiver.heard(), &u)
+                && receiver.applied().iter().any(|e| e["documentKey"]["_id"] == 10),
+            "premise: B delivered w0 and u, accepted: {:?}",
+            summary(&receiver.heard())
+        );
+        a_moment();
+        let e = write_of(&w, HELD, "e");
+        a_moment();
+        w.engine
+            .replace(&on_w, &DocId::Int64(HELD), bson::doc! { "_id": HELD, "v": "f" }, false)
+            .unwrap();
+        let f = newest_of(&w, HELD);
+        by_pages(&b, &w, orders_id());
+
+        let witnessed = b.engine.witnessed_vector().unwrap();
+        let (o, own) = (e.stamp.origin(), b.engine.origin());
+        assert!(
+            witnessed.get(o) < e.stamp.hlc
+                && witnessed.get(o) < f.stamp.hlc
+                && holds_as(&b, HELD, "f"),
+            "premise: B holds document 7 as f wrote it, its witnessed vector lacks e, and f stands above it"
+        );
+        assert!(
+            b.engine.oplog_entry(&f.stamp).unwrap().is_some()
+                && b.engine.oplog_entry(&e.stamp).unwrap().is_none(),
+            "premise: B's log holds f (under `Hold`) and not e"
+        );
+        let token =
+            held_vector(&receiver, subscription).expect("premise: the receiver holds B's token");
+        assert!(
+            token.get(own) < f.stamp.hlc && witnessed.get(own) > token.get(own),
+            "premise: the window starts at or below f: the token's component at B's origin is below f, and behind B's \
+             witnessed vector: token {:?}, witnessed {:?}, f {:?}",
+            token.get(own),
+            witnessed.get(own),
+            f.stamp
+        );
+        let target = token.get(o).wall_ms + 500;
+        let now = kimmy_storage::physical_now_ms();
+        let limits =
+            e2_limits(Duration::from_millis(now.saturating_sub(target)) + Duration::from_secs(1));
+        let threshold = threshold_of(&limits, kimmy_storage::physical_now_ms());
+        assert!(
+            token.get(o) < threshold && token.get(own) >= threshold,
+            "premise: the held origin's token component is past the threshold ({threshold:?}), and B's is younger: \
+             {token:?}"
+        );
+        let at = receiver.heard().len();
+        let mut backoff = Backoff::default();
+        for _ in 0..3 {
+            a_pass_under(&b, node(0xBB), &mut backoff, limits).await;
+        }
+        assert!(
+            empty_requests(&receiver.heard()[at..]).is_empty(),
+            "CLAIM: no empty delivery is made over several heartbeats: {:?}",
+            summary(&receiver.heard()[at..])
+        );
+        let before = receiver.applied().len();
+        write_of(&b, W, "w");
+        for _ in 0..2 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+        assert_eq!(
+            receiver.applied().get(before).map(|e| e["documentKey"]["_id"].clone()),
+            Some(serde_json::json!(W)),
+            "CLAIM (the witness): a later wanted insert under the cap, of B's origin, is the next body: {:?}",
+            summary(&receiver.heard()[at..])
+        );
+    }
+
+    /// WH-52 (h) (7n :1234; survivor wh52e; the tester's world, 2720ac8c §3): the cap of the pass that reads no window,
+    /// where the scan is the token's coverage. W makes `shop.orders`, and B takes its creation only; W writes e
+    /// (document 5), which A takes. Two seconds later B writes `b0` to ANOTHER collection, which A takes, so the token
+    /// names B's origin. A registers the keeping subscription with its seed, writes document 1 and delivers it: the
+    /// receiver holds T, A's. W writes `e2` to a third collection, which A takes, and A passes under a heartbeat of 0.
+    /// PREMISES: T is A's, at or above e at o (W's origin) and at or above b0 at B's; every component of T is younger
+    /// than the threshold, and T names every origin A has witnessed (no E2 is due on A); A's pass sends nothing. CLAIM 1
+    /// (N2): A's own record holds coverage under T's digest, at or above e2 at o, above T there. Then B takes A's own
+    /// entries up to T's component at A's origin (not A's record writes after the delivery), and the progress
+    /// collection by a ONE-COLLECTION page, so it holds A's record (its coverage of T) as state, under `Hold`, with no
+    /// grant. PREMISES: B holds A's record as A does (the page of a system collection is taken); B's belief names T; B's
+    /// witnessed vector at o is below e, and B holds T's H; nothing is behind (T is at or above B's witnessed vector at
+    /// every origin). The limits (every term 0, so the margin is 1 s) set the threshold half a second after T's
+    /// component at o. PREMISE: T's component at o is past the threshold, and every other is younger. B passes once.
+    /// CLAIM 2: NO EMPTY DELIVERY is made from the coverage held above B's cap.
+    #[tokio::test]
+    async fn a_coverage_held_above_the_cap_at_an_old_component_moves_no_token() {
+        let subscription = "wh_1c_52h";
+        let dirs = [
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        ];
+        let (w, a, b) = (
+            crate::state::tests::a_state(&dirs[0]),
+            crate::state::tests::a_state(&dirs[1]),
+            crate::state::tests::a_state(&dirs[2]),
+        );
+        w.engine.create_collection("shop", "orders").unwrap();
+        b.engine.apply_batch(&creations(&w)).unwrap();
+        let e = write_of(&w, E, "e");
+        a.engine.apply_batch(&logged(&w)).unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        let b0 = write_elsewhere(&b, 1);
+        a.engine.apply_batch(&own_logged(&b)).unwrap();
+        let (addr, receiver) = a_keeping_receiver().await;
+        register_seeded(&a, subscription, hook_for(addr, true));
+        a_moment();
+        write_of(&a, 1, "a");
+        a_keeping_pass(&a, node(0xAA), &mut Backoff::default()).await;
+        let t = receiver.held().unwrap_or_default();
+        let token = held_vector(&receiver, subscription).unwrap_or_default();
+        let (o, own_a, own_b) = (e.stamp.origin(), a.engine.origin(), b.engine.origin());
+        assert!(
+            decode_token(subscription, &t).and_then(|t| t.issued).is_some_and(|i| i.by == own_a)
+                && token.get(o) >= e.stamp.hlc
+                && token.get(own_b) >= b0.stamp.hlc,
+            "premise: the receiver holds T, A's, at or above e at o and at or above b0 at B's origin: {:?}",
+            summary(&receiver.heard())
+        );
+
+        a_moment();
+        let other = w.engine.create_collection("shop", "other").unwrap();
+        w.engine.insert(&other, bson::doc! { "_id": 1i64 }).unwrap();
+        let e2 = logged(&w).pop().expect("premise: W's write to a third collection is logged");
+        let above_e: Vec<_> = logged(&w).into_iter().filter(|x| x.stamp > e.stamp).collect();
+        a.engine.apply_batch(&above_e).unwrap();
+        let threshold = threshold_of(&every_pass_records(), kimmy_storage::physical_now_ms());
+        let witnessed_a = a.engine.witnessed_vector().unwrap();
+        assert!(
+            token.iter().all(|(_, hlc)| hlc >= threshold)
+                && witnessed_a.iter().all(|(origin, _)| token.get(origin) > Hlc::ZERO),
+            "premise: every component of T is younger than the threshold ({threshold:?}), and T names every origin A \
+             has witnessed, so no E2 is due on A: T {token:?}, witnessed {witnessed_a:?}"
+        );
+        let at = receiver.heard().len();
+        a_pass_under(&a, node(0xAA), &mut Backoff::default(), every_pass_records()).await;
+        assert!(
+            receiver.heard().len() == at,
+            "premise: A's pass sends nothing: {:?}",
+            summary(&receiver.heard()[at..])
+        );
+        let coverage = own_coverage(&a, subscription);
+        assert!(
+            coverage.as_ref().is_some_and(|(of, through)| {
+                *of == token_digest(&t)
+                    && through.get(o) >= e2.stamp.hlc
+                    && e2.stamp.hlc > token.get(o)
+            }),
+            "CLAIM 1: A's own record holds coverage under T's digest ({}), at or above e2 at o, above T there: \
+             {coverage:?}",
+            token_digest(&t)
+        );
+
+        let upto = token.get(own_a);
+        let before: Vec<_> = own_logged(&a).into_iter().filter(|x| x.stamp.hlc <= upto).collect();
+        b.engine.apply_batch(&before).unwrap();
+        let progress = a.engine.get_collection(WEBHOOKS_DB, PROGRESS_COLLECTION).unwrap();
+        by_pages(&b, &a, progress.id);
+        let record = DocId::String(format!("{subscription}:{}", a.engine.node_id()));
+        let read = |s: &SharedState| {
+            s.engine
+                .get_collection(WEBHOOKS_DB, PROGRESS_COLLECTION)
+                .ok()
+                .and_then(|meta| s.engine.get(&meta, &record).unwrap())
+        };
+        assert!(
+            read(&b).is_some() && read(&b) == read(&a),
+            "premise: B holds A's record as A does (the page of the progress collection is taken): {:?}",
+            read(&b)
+        );
+        assert_eq!(
+            place_of(&b, subscription).as_deref(),
+            Some(t.as_str()),
+            "premise: B's belief names T"
+        );
+        let witnessed = b.engine.witnessed_vector().unwrap();
+        let h = decode_token(subscription, &t)
+            .and_then(|t| t.issued)
+            .and_then(|i| i.h)
+            .unwrap_or_default();
+        assert!(
+            witnessed.get(o) < e.stamp.hlc
+                && h.iter().all(|(origin, hlc)| witnessed.get(origin) >= hlc),
+            "premise: B's witnessed vector at o is below e, and B holds T's H: witnessed {witnessed:?}, H {h:?}"
+        );
+        assert!(
+            witnessed.iter().all(|(origin, hlc)| token.get(origin) >= hlc),
+            "premise: nothing is behind: T is at or above B's witnessed vector at every origin: T {token:?}, \
+             witnessed {witnessed:?}"
+        );
+
+        let target = token.get(o).wall_ms + 500;
+        let now = kimmy_storage::physical_now_ms();
+        let limits =
+            e2_limits(Duration::from_millis(now.saturating_sub(target)) + Duration::from_secs(1));
+        let threshold = threshold_of(&limits, kimmy_storage::physical_now_ms());
+        assert!(
+            token.get(o) < threshold
+                && token.iter().filter(|(origin, _)| *origin != o).all(|(_, hlc)| hlc >= threshold),
+            "premise: T's component at o is past the threshold ({threshold:?}), and every other is younger: \
+             {token:?}"
+        );
+        let at = receiver.heard().len();
+        a_pass_under(&b, node(0xBB), &mut Backoff::default(), limits).await;
+        assert!(
+            empty_requests(&receiver.heard()[at..]).is_empty(),
+            "CLAIM 2: no empty delivery is made from a coverage held above the cap: {:?}",
+            summary(&receiver.heard()[at..])
+        );
+    }
+
+    /// WH-27 S4, THE COVERAGE HALF (7n 7.4; Q8; N2; the tester's F4), beside the belief half. [`a_takeover`] with, on W
+    /// after document 1: 64 wanted inserts (documents 100 on), then 600 writes to ANOTHER collection (more than two whole
+    /// windows, `BATCH * 4` = 256, of nothing wanted: the cut pass's window ends some 190 into them, and to1 is carried to
+    /// its end), then the older and the newer write of document 7. B writes one entry to the other collection before its
+    /// takeover pass, so its cap holds its own origin and to1 names it (a token that lacks an origin is moved by E2 at
+    /// once, which this row is not about). B's takeover pass is cut short and accepted (to1). PREMISES: the cut, on the
+    /// wire; to1 names B's origin; B's belief names to1; B's record holds a boundary. B's next pass runs under a heartbeat
+    /// of 0: its window holds nothing wanted. PREMISE: it sends nothing. CLAIMS: (1, N2) a heartbeat writes coverage into
+    /// B's record, under to1's digest; (2) that write keeps the boundary. Then B is RESTARTED, and
+    /// [`the_older_write_was_never_applied_and_the_next_is`].
+    #[tokio::test]
+    async fn a_coverage_write_between_the_cut_batch_and_a_restart_keeps_the_boundary() {
+        let world = a_takeover("wh_n2_27s4", |w| {
+            let on_w = w.engine.get_collection("shop", "orders").unwrap();
+            for id in 100..164 {
+                w.engine.insert(&on_w, bson::doc! { "_id": id }).unwrap();
+            }
+            for id in 0..600 {
+                write_elsewhere(w, id);
+            }
+            w.engine.insert(&on_w, bson::doc! { "_id": X, "v": "older" }).unwrap();
+            w.engine
+                .replace(&on_w, &DocId::Int64(X), bson::doc! { "_id": X, "v": "newer" }, false)
+                .unwrap();
+        })
+        .await;
+        write_elsewhere(&world.b, 9_000);
+        let at = world.receiver.heard().len();
+        a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        let to_1 = cut_and_accepted(&world.receiver.heard()[at..]);
+        assert!(
+            held_vector_of(world.subscription, &to_1)
+                .is_some_and(|to1| to1.get(world.b.engine.origin()) > Hlc::ZERO),
+            "premise: to1 names B's origin"
+        );
+        assert_eq!(
+            place_of(&world.b, world.subscription).as_deref(),
+            Some(to_1.as_str()),
+            "premise: the cut pass was recorded: B's belief names to1"
+        );
+        let boundary = read_boundary(&world.b, world.subscription).unwrap();
+        assert!(boundary.is_some(), "premise: B's record holds a boundary");
+
+        let at = world.receiver.heard().len();
+        a_pass_under(&world.b, node(0xBB), &mut Backoff::default(), every_pass_records()).await;
+        assert!(
+            world.receiver.heard().len() == at,
+            "premise: the pass after the cut sends nothing: {:?}",
+            summary(&world.receiver.heard()[at..])
+        );
+        let coverage = own_coverage(&world.b, world.subscription);
+        assert!(
+            coverage.as_ref().is_some_and(|(of, _)| *of == token_digest(&to_1)),
+            "CLAIM 1: a heartbeat writes coverage into B's record, under to1's digest ({}): {coverage:?}",
+            token_digest(&to_1)
+        );
+        assert_eq!(
+            read_boundary(&world.b, world.subscription).unwrap(),
+            boundary,
+            "CLAIM 2: the coverage write keeps the boundary"
+        );
+
+        let b = restarted(world.b);
+        for _ in 0..3 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+        the_older_write_was_never_applied_and_the_next_is(&b, &world.receiver).await;
+    }
+
+    /// W18-walk (plan -5; 7n 6.3 W18): a pass whose window stopped short of the cap is coverage-stale whatever the
+    /// member last wrote, so it records coverage that pass; only a window that reached the cap waits for the heartbeat.
+    /// One member, A, a quiet keeping subscription, at the DEFAULT limits: A delivers document 1 (T1), then writes 1,000
+    /// entries to ANOTHER collection, then document 2. PREMISES: the unwanted run is more than three windows (`BATCH * 4`
+    /// = 256 each); the heartbeat is the default 60 s; the receiver holds T1. A passes six times, one backoff, well
+    /// inside a heartbeat. CLAIM: document 2 is the next body applied: the run is walked a window a pass, not a window a
+    /// heartbeat.
+    #[tokio::test]
+    async fn a_quiet_subscription_behind_a_long_unwanted_run_delivers_within_a_few_passes_at_the_default_heartbeat()
+     {
+        const RUN: i64 = 1_000;
+        const _: () = assert!(
+            RUN as usize > 3 * BATCH * 4,
+            "premise: the unwanted run is more than three windows"
+        );
+        let subscription = "wh_1c_w18w";
+        let (_dir, a, receiver) = a_member_keeping(subscription).await;
+        write_of(&a, 1, "a");
+        let t1 = delivered_from_nothing(&a, &receiver, &[1]).await;
+        let elsewhere = a.engine.get_collection("shop", "elsewhere").unwrap();
+        for id in 0..RUN {
+            a.engine.insert(&elsewhere, bson::doc! { "_id": id }).unwrap();
+        }
+        write_of(&a, 2, "a");
+        let limits = Limits::default();
+        assert_eq!(
+            limits.progress_heartbeat,
+            Duration::from_secs(60),
+            "premise: the heartbeat is the default 60 s"
+        );
+        assert_eq!(receiver.held().as_deref(), Some(t1.as_str()), "premise: the receiver holds T1");
+        let before = receiver.applied().len();
+        let mut backoff = Backoff::default();
+        for _ in 0..6 {
+            a_pass_under(&a, node(0xAA), &mut backoff, limits).await;
+        }
+        assert_eq!(
+            receiver.applied().get(before).map(|e| e["documentKey"]["_id"].clone()),
+            Some(serde_json::json!(2)),
+            "CLAIM: within six passes at the default heartbeat, document 2 is the next body applied: {:?}",
+            summary(&receiver.heard())
+        );
+    }
+
+    /// W18-walk, THE FOREIGN-TOKEN LEG: the same walk where the member plans from a token ANOTHER member issued, so every
+    /// pass rewrites its own record for N2-D before it scans. A window that stopped short of the cap is coverage-stale
+    /// on that pass too. B writes one entry of its own, which A takes before it delivers, so A's token names B's origin
+    /// (and no empty delivery is due there). A delivers document 1 (T1), writes 1,000 entries to ANOTHER collection,
+    /// then document 2. B takes A's own entries. PREMISES: the unwanted run is more than three windows; the heartbeat is
+    /// the default 60 s; B's belief names T1, a token B did not issue; T1 names B's origin. B passes six times, one
+    /// backoff, well inside a heartbeat. CLAIM: document 2 is the next body applied.
+    #[tokio::test]
+    async fn a_takeover_behind_a_long_unwanted_run_delivers_within_a_few_passes_at_the_default_heartbeat()
+     {
+        const RUN: i64 = 1_000;
+        const _: () = assert!(
+            RUN as usize > 3 * BATCH * 4,
+            "premise: the unwanted run is more than three windows"
+        );
+        let subscription = "wh_1c_w18f";
+        let (_dir, a, receiver) = a_member_keeping(subscription).await;
+        let dir_b = tempfile::tempdir().unwrap();
+        let b = crate::state::tests::a_state(&dir_b);
+        let b_own = b.engine.create_collection("shop", "b_own").unwrap();
+        b.engine.insert(&b_own, bson::doc! { "_id": 1i64 }).unwrap();
+        let b_writes: Vec<_> =
+            own_logged(&b).into_iter().filter(|e| e.collection == b_own.id).collect();
+        a.engine.apply_batch(&b_writes).unwrap();
+        a_moment();
+        write_of(&a, 1, "a");
+        let t1 = delivered_from_nothing(&a, &receiver, &[1]).await;
+        let elsewhere = a.engine.get_collection("shop", "elsewhere").unwrap();
+        for id in 0..RUN {
+            a.engine.insert(&elsewhere, bson::doc! { "_id": id }).unwrap();
+        }
+        write_of(&a, 2, "a");
+        b.engine.apply_batch(&own_logged(&a)).unwrap();
+        let limits = Limits::default();
+        assert_eq!(
+            limits.progress_heartbeat,
+            Duration::from_secs(60),
+            "premise: the heartbeat is the default 60 s"
+        );
+        assert_eq!(
+            place_of(&b, subscription).as_deref(),
+            Some(t1.as_str()),
+            "premise: B's belief names T1, a token B did not issue"
+        );
+        assert!(
+            held_vector_of(subscription, &t1)
+                .is_some_and(|t1| t1.get(b.engine.origin()) > Hlc::ZERO),
+            "premise: T1 names B's origin"
+        );
+        let before = receiver.applied().len();
+        let mut backoff = Backoff::default();
+        for _ in 0..6 {
+            a_pass_under(&b, node(0xBB), &mut backoff, limits).await;
+        }
+        assert_eq!(
+            receiver.applied().get(before).map(|e| e["documentKey"]["_id"].clone()),
+            Some(serde_json::json!(2)),
+            "CLAIM: within six passes from another member's token at the default heartbeat, document 2 is the next \
+             body applied: {:?}",
+            summary(&receiver.heard())
         );
     }
 }

@@ -3682,3 +3682,125 @@ async fn a_start_with_a_write_of_its_own_parked_fails_where_the_member_cannot_be
     assert!(data.join("kimmy.replay-floor").exists(), "premise: the floor was written");
     assert!(run.log().contains("catching-up marker"), "the error names the marker: {}", run.log());
 }
+
+// ---------------------------------------------------------------------------
+// WH 1c-3: the check of E2's margin against the oplog retention (WH-45)
+// ---------------------------------------------------------------------------
+
+/// The four terms of E2's margin at their defaults, by the test's own arithmetic (the tester's F6: literals, never
+/// the product's function): the heartbeat 60 s, a dispatcher pass 2 s, one retry 16 s (the delivery's deadline 10 s,
+/// the first backoff 4 s, a pass 2 s), the allowed clock difference 300 s.
+const FOUR_TERMS_AT_DEFAULTS_SECS: u64 = 60 + 2 + 16 + 300;
+
+/// The margin at the defaults: the four terms and 1 s over (as ruled), 379 s.
+const MARGIN_AT_DEFAULTS_SECS: u64 = FOUR_TERMS_AT_DEFAULTS_SECS + 1;
+
+/// What the check's warning line says, in part (1c-3's red fixes it): the cure's line carries it.
+const MARGIN_LINE: &str = "webhook margin";
+
+/// WH-45 (a)'s retention: below the sum of the four terms (a premise, checked
+/// when the test is built).
+const RETENTION_BELOW_THE_TERMS_SECS: u64 = 200;
+const _: () = assert!(RETENTION_BELOW_THE_TERMS_SECS < FOUR_TERMS_AT_DEFAULTS_SECS);
+
+/// A node started with `storage.oplog_retention_secs = retention` and a
+/// collection every 60 s, so that the start's own refusals (config.rs: the
+/// interval at most the retention; tombstones at least the retention and the
+/// skew, by default 24 h and 300 s) all pass. Whether it STARTED, its log (read
+/// once the start's check has had 3 s to write), and its own entry of
+/// `GET /v1/topology` (`None` where it did not start). The node is stopped.
+async fn a_node_retaining(
+    name: &str,
+    retention: u64,
+) -> (Result<(), String>, String, Option<serde_json::Value>) {
+    let dir = tempfile::tempdir().unwrap();
+    let client = reqwest::Client::new();
+    let mut run = Run::spawn_with_storage(
+        dir.path(),
+        name,
+        &format!("oplog_retention_secs = {retention}\ngc_interval_secs = 60"),
+    );
+    let started = run.try_ready(&client, ports::BOUND_HTTP_LINE).await;
+    if started.is_err() {
+        let _ = run.wait_exit();
+        return (started, run.log(), None);
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !run.log().contains(MARGIN_LINE) && Instant::now() < deadline {
+        tokio::time::sleep(POLL).await;
+    }
+    let port = *run.http.get().unwrap();
+    let url = |path: &str| format!("http://127.0.0.1:{port}{path}");
+    let login: serde_json::Value = client
+        .post(url("/v1/auth/login"))
+        .json(&serde_json::json!({ "user": "root", "password": "harness-root-password" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = login["token"].as_str().expect("a token").to_string();
+    let topology: serde_json::Value = client
+        .get(url("/v1/topology"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let me = topology["nodes"]
+        .as_array()
+        .and_then(|nodes| nodes.iter().find(|n| n["self"] == true).cloned())
+        .unwrap_or_else(|| panic!("premise: the topology names this node: {topology}"));
+    run.signal("TERM");
+    assert!(run.wait_exit().success(), "premise: the node stops cleanly: {}", run.log());
+    (started, run.log(), Some(me))
+}
+
+/// Whether `log` holds the check's warning: a WARN line that carries [`MARGIN_LINE`].
+fn warned_of_the_margin(log: &str) -> bool {
+    log.lines().any(|line| line.contains("WARN") && line.contains(MARGIN_LINE))
+}
+
+/// WH-45 (a) (7n :1227, as ruled; the tester's F5): an oplog retention BELOW the sum of the four terms (200 s against
+/// 378 s at the defaults). CLAIMS: (1) it STARTS; (2) the log line is written, and the status field says so: this
+/// node's own topology entry carries `webhookMarginWarning`.
+#[tokio::test]
+async fn a_retention_below_the_margins_terms_starts_and_says_so() {
+    let (started, log, me) = a_node_retaining("wh45a", RETENTION_BELOW_THE_TERMS_SECS).await;
+    assert!(started.is_ok(), "CLAIM 1: it STARTS: {started:?}");
+    let me = me.expect("the node started");
+    assert!(
+        warned_of_the_margin(&log) && !me["webhookMarginWarning"].is_null(),
+        "CLAIM: the log line is written, and the status field says so: {me}; log: {log}"
+    );
+}
+
+/// WH-45 (b): an oplog retention EQUAL to the margin (379 s at the defaults). CLAIMS: (1) it STARTS; (2) the log line
+/// is written, and the status field says so.
+#[tokio::test]
+async fn a_retention_equal_to_the_margin_starts_and_says_so() {
+    assert_eq!(MARGIN_AT_DEFAULTS_SECS, 379, "premise: the margin at the defaults is 379 s");
+    let (started, log, me) = a_node_retaining("wh45b", MARGIN_AT_DEFAULTS_SECS).await;
+    assert!(started.is_ok(), "CLAIM 1: it STARTS: {started:?}");
+    let me = me.expect("the node started");
+    assert!(
+        warned_of_the_margin(&log) && !me["webhookMarginWarning"].is_null(),
+        "CLAIM: the log line is written, and the status field says so: {me}; log: {log}"
+    );
+}
+
+/// WH-45 (c), a GREEN guard: an oplog retention just ABOVE the margin (380 s). PREMISE: it starts. CLAIM: no log line,
+/// and no status field.
+#[tokio::test]
+async fn a_retention_above_the_margin_says_nothing() {
+    let (started, log, me) = a_node_retaining("wh45c", MARGIN_AT_DEFAULTS_SECS + 1).await;
+    assert!(started.is_ok(), "premise: it starts: {started:?}");
+    let me = me.expect("the node started");
+    assert!(
+        !warned_of_the_margin(&log) && me.get("webhookMarginWarning").is_none(),
+        "CLAIM: no log line, and no status field: {me}; log: {log}"
+    );
+}

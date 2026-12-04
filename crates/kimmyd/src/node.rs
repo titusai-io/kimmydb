@@ -1482,10 +1482,30 @@ async fn start_and_serve(
         let limits = kimmy_api::dispatch::Limits {
             max_concurrent_deliveries: config.webhooks.max_concurrent_deliveries,
             max_payload_bytes: config.webhooks.max_payload_bytes,
+            oplog_retention: Duration::from_secs(config.storage.oplog_retention_secs),
+            clock_difference: Duration::from_secs(config.storage.max_clock_skew_secs),
             // A cadence rather than a policy, so it stays out of the config
-            // file — see `Limits::DEFAULT_PROGRESS_HEARTBEAT`.
+            // file — see `Limits::DEFAULT_PROGRESS_HEARTBEAT`. The pass and the
+            // retry terms are the dispatcher's own.
             ..Default::default()
         };
+        // The webhook margin check: a margin at or above the oplog retention lets a quiet
+        // subscription's token be collected before it is moved. The node starts; it says so here, once, and in its
+        // own topology entry.
+        if let Some(warning) = limits.margin_warning() {
+            warn!(
+                progress_heartbeat_secs = limits.progress_heartbeat.as_secs(),
+                dispatcher_pass_secs = limits.dispatcher_pass.as_secs(),
+                one_retry_secs = limits.one_retry.as_secs(),
+                clock_difference_secs = limits.clock_difference.as_secs(),
+                margin_secs = limits.margin().as_secs(),
+                oplog_retention_secs = limits.oplog_retention.as_secs(),
+                "the webhook margin is at least storage.oplog_retention_secs: a quiet webhook subscription's token can \
+                 be collected before it is moved, and its receiver told to read again; raise the oplog retention above \
+                 the margin"
+            );
+            state.set_webhook_margin_warning(warning);
+        }
         // This node's own id, which exists whether or not clustering does —
         // so ownership needs no placeholder address for the single-node case.
         // With no member set, the union is just `me` and one node owns

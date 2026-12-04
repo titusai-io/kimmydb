@@ -3023,23 +3023,52 @@ async fn a_member_collected_past_its_own_view_tells_a_receiver_with_no_token_to_
     );
 }
 
-/// The world WH-24r's two legs share (7n :1205; N1): 1c-2's (ii) here, 1c-3's (i) over 1c-2's commit. A delivers
-/// document 1 (T1), then 2 (T2), and makes a quiet pass; a retention pass removes everything but the newest; the
-/// receiver is restored to T1, holding what it applied up to it; A writes 3. PREMISE: retention's record at A is above
-/// T1's.
+/// The world WH-24r's two legs share (7n :1205; N1, N-a): 1c-2's (ii), and 1c-3's (i). A delivers document 1 (T1), then
+/// 2 (T2); then A writes `x`, to ANOTHER collection, which no subscription wants, and makes a quiet pass under a
+/// heartbeat of 0, so the pass has nothing to send (where 1c-3 records coverage, under T2's digest). That pass reaches
+/// the empty keeping batch because the record write of 2's accepted delivery is an own-origin entry above T2 (the
+/// tester's F2), with or without `x`; `x` is kept, as ruled, and is not needed. With `collect`, a retention pass removes
+/// everything but the newest; without it (WH-24r (i), F1) what T1 names is still in the log. The receiver is restored to
+/// T1, holding what it applied up to it; A writes 3. PREMISE, with `collect`: retention's record at A is above T1's.
+///
+/// With `b_covers` (WH-24r (i), red rev 5), a second member B makes a coverage of T2 that outlives A's: B writes `b0`
+/// to its own collection, which A takes before it delivers, so T2 names B's origin (else B's pass from T2 is due an
+/// empty delivery at an origin new to the token, the 37b2 lesson). After A's quiet pass, A writes `x2` elsewhere (so
+/// B's window does not lean on A's record writes alone); B takes A's own entries and makes one pass from T2 under a
+/// heartbeat of 0, recording coverage under T2's digest in ITS OWN record; A takes B's own entries. A's `412` from T1
+/// later rewrites A's own record only: B's coverage of T2 stays, as A holds it.
 struct Restored {
     _dir: tempfile::TempDir,
     state: kimmy_api::SharedState,
     keeper: Arc<Keeper>,
     t1: String,
+    t2: String,
+    x: kimmy_core::Stamp,
+    /// A's write of document 2, as `shop.orders` logged it.
+    two: kimmy_core::Stamp,
+    /// With `b_covers`: B's directory, B, and `b0`.
+    b: Option<(tempfile::TempDir, kimmy_api::SharedState, kimmy_core::Stamp)>,
 }
 
 async fn a_receiver_restored_below_retention(id: &str) -> Restored {
+    a_receiver_restored(id, true, false).await
+}
+
+async fn a_receiver_restored(id: &str, collect: bool, b_covers: bool) -> Restored {
     let dir = tempfile::tempdir().unwrap();
     let state = state_for(&dir);
     let keeper = Arc::new(Keeper::default());
     let addr = serve(Arc::clone(&keeper)).await;
     register_keeping(&state, id, &format!("http://{addr}/hook"));
+    let b = if b_covers {
+        let b_dir = tempfile::tempdir().unwrap();
+        let b = state_for(&b_dir);
+        let b0 = insert_in(&b, "b_own", 0);
+        state.engine.apply_batch(&own_entries(&b.engine)).unwrap();
+        Some((b_dir, b, b0))
+    } else {
+        None
+    };
     insert(&state, 1);
     fresh_pass(&state, node(0xAA)).await;
     let t1 = keeper.held().expect("premise: 1 is delivered, and the receiver holds T1");
@@ -3047,18 +3076,68 @@ async fn a_receiver_restored_below_retention(id: &str) -> Restored {
     later();
     insert(&state, 2);
     fresh_pass(&state, node(0xAA)).await;
-    assert!(keeper.held().is_some_and(|t2| t2 != t1), "premise: 2 is delivered (T2)");
-    fresh_pass(&state, node(0xAA)).await;
-    retention_now(&state);
-    let own = state.engine.origin();
-    assert!(
-        state.engine.oplog_collected().unwrap().get(own) > delivered_of(&t1).get(own),
-        "premise: retention's record at A is above T1's"
+    let t2 = keeper.held().filter(|t2| *t2 != t1).expect("premise: 2 is delivered (T2)");
+    let orders_id = orders(&state).id;
+    let two = everything(&state.engine)
+        .into_iter()
+        .filter(|e| e.collection == orders_id && e.doc_id == Some(kimmy_core::DocId::Int64(2)))
+        .map(|e| e.stamp)
+        .max()
+        .expect("premise: A's write of 2 is logged");
+    if let Some((_, _, b0)) = &b {
+        assert!(
+            delivered_of(&t2).get(b0.origin()) >= b0.hlc,
+            "premise: T2 names B's origin, at or above b0 ({b0:?}): {:?}",
+            delivered_of(&t2)
+        );
+    }
+    later();
+    let x = insert_elsewhere(&state, 1);
+    // F2, printed for the red run (test side only): where the quiet pass plans from, T2's vector lowered to the
+    // witnessed vector, and what it is `behind` there (`None`: the early `continue`; `Some`: the empty keeping batch).
+    let witnessed = state.engine.witnessed_vector().unwrap();
+    let planned = delivered_of(&t2).meet(&witnessed);
+    eprintln!(
+        "F2 [{id}]: the quiet pass after T2 is behind at {:?} (T2 lowered {planned:?}; witnessed {witnessed:?})",
+        planned.behind(&witnessed)
     );
+    let at = keeper.seen().len();
+    pass_under(&state, node(0xAA), every_pass_records()).await;
+    assert!(
+        keeper.seen().len() == at && keeper.held().as_deref() == Some(t2.as_str()),
+        "premise: the quiet pass sends nothing, and the receiver still holds T2: {:?}",
+        keeper.seen()[at..].iter().map(|s| (s.status, events_of(s))).collect::<Vec<_>>()
+    );
+    if let Some((_, b, _)) = &b {
+        later();
+        insert_elsewhere(&state, 2);
+        b.engine.apply_batch(&own_entries(&state.engine)).unwrap();
+        assert!(holds(&b.engine, 2), "premise: B holds 2");
+        let at = keeper.seen().len();
+        pass_under(b, node(0xBB), every_pass_records()).await;
+        assert!(
+            keeper.seen().len() == at && keeper.held().as_deref() == Some(t2.as_str()),
+            "premise: B's pass sends nothing, and the receiver still holds T2: {:?}",
+            keeper.seen()[at..].iter().map(|s| (s.status, events_of(s))).collect::<Vec<_>>()
+        );
+        let b_origin = b.engine.origin();
+        let held = state.engine.witnessed_vector().unwrap().get(b_origin);
+        let news: Vec<_> =
+            own_entries(&b.engine).into_iter().filter(|e| e.stamp.hlc > held).collect();
+        state.engine.apply_batch(&news).unwrap();
+    }
+    if collect {
+        retention_now(&state);
+        let own = state.engine.origin();
+        assert!(
+            state.engine.oplog_collected().unwrap().get(own) > delivered_of(&t1).get(own),
+            "premise: retention's record at A is above T1's"
+        );
+    }
     keeper.restore(Some(t1.clone()), at_t1);
     later();
     insert(&state, 3);
-    Restored { _dir: dir, state, keeper, t1 }
+    Restored { _dir: dir, state, keeper, t1, t2, x, two, b }
 }
 
 /// WH-24r (ii) (7n :1205, draft 7d; N1): [`a_receiver_restored_below_retention`]. The restored receiver's token is
@@ -3083,6 +3162,231 @@ async fn a_restored_receivers_collected_token_is_told_to_read_again_once() {
         "CLAIM: exactly ONE `eventsNotRetained` is applied where collected, sent from T1: {:?}",
         seen.iter()
             .map(|s| (s.status, from_of(s) == Some(world.t1.as_str()), events_of(s)))
+            .collect::<Vec<_>>()
+    );
+}
+
+// -- WH 1c-3: coverage and E2 (7n 6.3 W18, 6.6 E2) --------------------------------------------------------------------
+
+/// Insert `{ _id: id }` into `shop.elsewhere`, a collection no subscription here wants, and return its stamp.
+fn insert_elsewhere(state: &kimmy_api::SharedState, id: i64) -> kimmy_core::Stamp {
+    let meta = state
+        .engine
+        .create_collection("shop", "elsewhere")
+        .unwrap_or_else(|_| state.engine.get_collection("shop", "elsewhere").unwrap());
+    state.engine.insert(&meta, doc! { "_id": id }).unwrap();
+    everything(&state.engine)
+        .into_iter()
+        .filter(|e| e.collection == meta.id && e.doc_id == Some(kimmy_core::DocId::Int64(id)))
+        .map(|e| e.stamp)
+        .max()
+        .expect("premise: the write elsewhere is logged")
+}
+
+/// Insert `{ _id: id }` into `shop.<collection>` on `state`, and return its stamp (WH-24r (i): B's own write, `b0`).
+fn insert_in(state: &kimmy_api::SharedState, collection: &str, id: i64) -> kimmy_core::Stamp {
+    let meta = state
+        .engine
+        .create_collection("shop", collection)
+        .unwrap_or_else(|_| state.engine.get_collection("shop", collection).unwrap());
+    state.engine.insert(&meta, doc! { "_id": id }).unwrap();
+    everything(&state.engine)
+        .into_iter()
+        .filter(|e| e.collection == meta.id && e.doc_id == Some(kimmy_core::DocId::Int64(id)))
+        .map(|e| e.stamp)
+        .max()
+        .expect("premise: the write is logged")
+}
+
+/// Limits under which every pass of a subscription with nothing to send records (the heartbeat at 0).
+fn every_pass_records() -> dispatch::Limits {
+    dispatch::Limits {
+        progress_heartbeat: std::time::Duration::ZERO,
+        ..dispatch::Limits::default()
+    }
+}
+
+/// E2's threshold, `now − oplog retention + margin`, computed by the TEST from the fields of `limits` (F6: a premise
+/// never reads the product's margin or threshold): the margin is the heartbeat, the pass, one retry and the clock
+/// difference, and 1 s over (as ruled).
+fn threshold_of(limits: &dispatch::Limits, now_ms: u64) -> Hlc {
+    let margin = limits.progress_heartbeat
+        + limits.dispatcher_pass
+        + limits.one_retry
+        + limits.clock_difference
+        + std::time::Duration::from_secs(1);
+    let ms = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    Hlc::new(now_ms.saturating_sub(ms(limits.oplog_retention)).saturating_add(ms(margin)), 0)
+}
+
+/// One pass under `limits`, with no backoff carried.
+async fn pass_under(
+    state: &kimmy_api::SharedState,
+    me: NodeId,
+    limits: dispatch::Limits,
+) -> dispatch::DispatchOutcome {
+    let client =
+        reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let policy = EgressPolicy::new(WEBHOOKS, vec!["127.0.0.1".into()]);
+    dispatch::dispatch_once(
+        state,
+        &client,
+        &policy,
+        me,
+        &BTreeSet::new(),
+        &mut dispatch::Backoff::default(),
+        limits,
+    )
+    .await
+}
+
+/// The digest a record's coverage names the token it was scanned from by (1c-3, as ruled): the first 8 bytes of the
+/// SHA-256 of the token as the receiver holds it, in lower-case hex.
+fn token_digest(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(token.as_bytes())[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The coverage THIS member's own progress record of `subscription` holds (7n 6.3 W18; 1c-3's field, as ruled:
+/// `coverage: { of, through }`): the digest of the token it was scanned from, and its vector. `None` where the record,
+/// or the field, is not there.
+fn coverage_of(e: &Engine, subscription: &str) -> Option<(String, kimmy_core::VersionVector)> {
+    coverage_in(e, subscription, &e.node_id().to_string())
+}
+
+/// The coverage the progress record of `subscription` written by member `node` holds, as `e` holds it (WH-24r (i):
+/// B's record, as A holds it). `None` where the record, or the field, is not there.
+fn coverage_in(
+    e: &Engine,
+    subscription: &str,
+    node: &str,
+) -> Option<(String, kimmy_core::VersionVector)> {
+    let meta = e.get_collection("__kimmy", "__webhook_progress").ok()?;
+    let id = kimmy_core::DocId::String(format!("{subscription}:{node}"));
+    let record = e.get(&meta, &id).unwrap()?;
+    let coverage = record.get_document("coverage").ok()?;
+    let of = coverage.get_str("of").ok()?.to_string();
+    let mut through = kimmy_core::VersionVector::new();
+    for (key, value) in coverage.get_document("through").ok()? {
+        let origin: kimmy_core::Origin =
+            key.parse().unwrap_or_else(|_| panic!("the coverage names an origin: {key}"));
+        let bson::Bson::Binary(binary) = value else {
+            panic!("the coverage holds an encoded stamp at {key}: {value:?}")
+        };
+        let bytes = <[u8; kimmy_core::HLC_ENCODED_LEN]>::try_from(binary.bytes.as_slice())
+            .unwrap_or_else(|_| panic!("the coverage holds an encoded stamp at {key}"));
+        through.insert(origin, Hlc::from_bytes(bytes));
+    }
+    Some((of, through))
+}
+
+/// WH-24r (i) (7n :1205; N1, N2, N-a): [`a_receiver_restored`], with NO retention pass and with B's coverage of T2
+/// (red rev 5: one member alone cannot hold a coverage of another token than the one it plans from, since every write
+/// of its record but the coverage write drops it). The restored receiver's token is planned from alone. CLAIMS: (1)
+/// the quiet pass recorded coverage in A's own record under the digest of T2, the receiver's NEWER token, and it covers
+/// `x`; (1b) B's pass recorded coverage in B's record, as A holds it, under T2's digest, and it covers 2; (2) what T1
+/// names is sent again: the receiver applies 2 again, then 3, each once.
+#[tokio::test]
+async fn a_restored_receivers_token_is_planned_from_alone_and_what_it_names_is_sent_again() {
+    let id = "wh_n2_24r_i";
+    let world = a_receiver_restored(id, false, true).await;
+    let (state, keeper) = (&world.state, &world.keeper);
+    let coverage = coverage_of(&state.engine, id);
+    assert!(
+        coverage.as_ref().is_some_and(|(of, through)| {
+            *of == token_digest(&world.t2) && through.get(world.x.origin()) >= world.x.hlc
+        }),
+        "CLAIM: the quiet pass recorded coverage in A's own record, under T2's digest ({}), covering x ({:?}): {coverage:?}",
+        token_digest(&world.t2),
+        world.x
+    );
+    let (_, b, _) = world.b.as_ref().expect("the world has B");
+    let b_coverage = coverage_in(&state.engine, id, &b.engine.node_id().to_string());
+    assert!(
+        b_coverage.as_ref().is_some_and(|(of, through)| {
+            *of == token_digest(&world.t2) && through.get(world.two.origin()) >= world.two.hlc
+        }),
+        "CLAIM 1b: B's pass recorded coverage in B's record, as A holds it, under T2's digest ({}), covering 2 ({:?}): {b_coverage:?}",
+        token_digest(&world.t2),
+        world.two
+    );
+
+    for _ in 0..3 {
+        fresh_pass(state, node(0xAA)).await;
+    }
+
+    assert_eq!(
+        keeper.applied_ids(),
+        vec!["1".to_string(), "2".to_string(), "3".to_string()],
+        "CLAIM: T1 is planned from alone: 2 is sent again, then 3, each applied once: {:?}",
+        keeper
+            .seen()
+            .iter()
+            .map(|s| (s.status, from_of(s) == Some(world.t1.as_str()), ids_in(s)))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// WH-24 (7n :1204, draft 7d), a quiet subscription with an OWN token: A delivers document 1 (T1); then, for longer than
+/// a retention of 0, A writes only to ANOTHER collection (`x1`, then `x2`), with a quiet pass under a heartbeat of 0
+/// after each; a retention pass removes everything but the newest; then A writes 2, which is wanted. PREMISES: the
+/// receiver holds T1 through the quiet stretch; T1's vector is below what was collected; every component of T1 is
+/// YOUNGER than E2's threshold under the default limits (so no empty delivery is due). CLAIMS: (1) NO `invalidate` is
+/// sent; (2) the next wanted entry, 2, is delivered, its `from` T1, and applied.
+#[tokio::test]
+async fn a_quiet_subscription_is_sent_no_invalidate_and_its_next_write_comes_from_the_old_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    let keeper = Arc::new(Keeper::default());
+    let addr = serve(Arc::clone(&keeper)).await;
+    register_keeping(&state, "wh_n2_24", &format!("http://{addr}/hook"));
+    insert(&state, 1);
+    fresh_pass(&state, node(0xAA)).await;
+    let t1 = keeper.held().expect("premise: 1 is delivered, and the receiver holds T1");
+    let at = keeper.seen().len();
+    for id in 1..=2 {
+        later();
+        insert_elsewhere(&state, id);
+        pass_under(&state, node(0xAA), every_pass_records()).await;
+    }
+    assert!(
+        keeper.seen().len() == at && keeper.held().as_deref() == Some(t1.as_str()),
+        "premise: the quiet stretch sends nothing, and the receiver holds T1: {:?}",
+        keeper.seen()[at..].iter().map(|s| (s.status, events_of(s))).collect::<Vec<_>>()
+    );
+    retention_now(&state);
+    let own = state.engine.origin();
+    assert!(
+        state.engine.oplog_collected().unwrap().get(own) > delivered_of(&t1).get(own),
+        "premise: T1's vector is below what was collected"
+    );
+    let threshold = threshold_of(&dispatch::Limits::default(), kimmy_storage::physical_now_ms());
+    assert!(
+        delivered_of(&t1).iter().all(|(_, hlc)| hlc >= threshold),
+        "premise: every component of T1 is younger than E2's threshold under the default limits, as the test \
+         computes it ({threshold:?}): {:?}",
+        delivered_of(&t1)
+    );
+    later();
+    insert(&state, 2);
+    for _ in 0..2 {
+        fresh_pass(&state, node(0xAA)).await;
+    }
+
+    let seen = keeper.seen()[at..].to_vec();
+    assert!(
+        seen.iter().all(|s| events_of(s).iter().all(|e| e["operationType"] != "invalidate")),
+        "CLAIM: NO `invalidate` is sent: {:?}",
+        seen.iter().map(|s| (s.status, events_of(s))).collect::<Vec<_>>()
+    );
+    let first = seen.first();
+    assert!(
+        first.is_some_and(|s| {
+            s.status == 200 && from_of(s) == Some(t1.as_str()) && ids_in(s) == vec!["2".to_string()]
+        }) && keeper.applied_ids() == vec!["1".to_string(), "2".to_string()],
+        "CLAIM: the next wanted entry, 2, is delivered from T1 and applied: {:?}",
+        seen.iter()
+            .map(|s| (s.status, from_of(s) == Some(t1.as_str()), ids_in(s)))
             .collect::<Vec<_>>()
     );
 }
