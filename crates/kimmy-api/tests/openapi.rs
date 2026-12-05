@@ -487,6 +487,54 @@ fn every_versioned_route_carries_the_protocol_major() {
     );
 }
 
+/// Unit WH, 1d, R4 (ii) (tracker item 10): the listing's two status fields are in the spec.
+/// `waitingOn` (N1's wait) is in every listed subscription; `unreachable` (1c-2) only while its
+/// receiver cannot be reached. The listing has no `state` field, so the spec gains none.
+/// CLAIMS: (1) `waitingOn` is declared and required, each item `{ node, since, listed }`;
+/// (2) `unreachable` is declared and not required, with `since`, `lastAnswer` and `owes`
+/// `{ events, readAgain }`, `readAgain` one of the two read-again reasons, or null.
+#[test]
+fn the_webhook_schema_declares_unreachable_and_waiting_on() {
+    let webhook = &spec()["components"]["schemas"]["Webhook"];
+    assert!(webhook["properties"].get("id").is_some(), "premise: the `Webhook` schema: {webhook}");
+    let required: BTreeSet<&str> = webhook["required"]
+        .as_array()
+        .map(|r| r.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let has = |schema: &Value, names: &[&str]| {
+        names.iter().all(|name| schema["properties"].get(*name).is_some())
+    };
+
+    let waiting = &webhook["properties"]["waitingOn"];
+    assert!(
+        required.contains("waitingOn")
+            && waiting["type"] == "array"
+            && has(&waiting["items"], &["node", "since", "listed"]),
+        "CLAIM 1: `waitingOn` is declared and required, each item `{{ node, since, listed }}`: \
+         {waiting}"
+    );
+
+    let unreachable = &webhook["properties"]["unreachable"];
+    let owes = &unreachable["properties"]["owes"];
+    let again = &owes["properties"]["readAgain"];
+    let branches: Vec<&Value> =
+        again["oneOf"].as_array().map(|b| b.iter().collect()).unwrap_or_else(|| vec![again]);
+    let reasons: BTreeSet<&str> = branches
+        .iter()
+        .flat_map(|b| b["enum"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !required.contains("unreachable")
+            && has(unreachable, &["since", "lastAnswer", "owes"])
+            && has(owes, &["events", "readAgain"])
+            && reasons == BTreeSet::from(["EventsNotRetained", "StateApplied"])
+            && branches.iter().any(|b| b["type"] == "null"),
+        "CLAIM 2: `unreachable` is declared and not required, with `since`, `lastAnswer` and \
+         `owes` `{{ events, readAgain }}`, `readAgain` one of the two reasons or null: {unreachable}"
+    );
+}
+
 /// A response schema may not forbid unknown properties.
 ///
 /// This is what makes "a new response field is additive" true rather than
@@ -1976,7 +2024,21 @@ async fn every_documented_operation_answers_as_the_specification_says() {
         )
         .await;
     let hook_id = registered["id"].as_str().expect("a subscription id").to_string();
-    c.check("GET", hooks_t, hooks, Some(&root), None, 200).await;
+    let listing = c.check("GET", hooks_t, hooks, Some(&root), None, 200).await;
+    // Unit WH, 1d, R4 (i) (tracker item 10): a response schema is open (above), so a listed field
+    // the spec never declared passes the validation; this says every one is declared.
+    let declared = &spec()["components"]["schemas"]["Webhook"]["properties"];
+    let listed = listing["webhooks"].as_array().cloned().unwrap_or_default();
+    let undeclared: Vec<String> = listed
+        .iter()
+        .filter_map(Value::as_object)
+        .flat_map(|hook| hook.keys().filter(|key| declared.get(key.as_str()).is_none()).cloned())
+        .collect();
+    assert!(
+        !listed.is_empty() && undeclared.is_empty(),
+        "CLAIM: the listing holds the subscription, and every key of it is a declared property of \
+         `Webhook`; undeclared: {undeclared:?}; listed: {listing}"
+    );
 
     // -- change streams ----------------------------------------------------
     let upgraded = c.server.handshake("/v1/db/shop/coll/orders/watch", &root).await;

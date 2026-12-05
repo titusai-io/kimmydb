@@ -29,7 +29,7 @@ struct Received {
     event_id: String,
 }
 
-/// Unit WH, 1c-2's guards: the bodies of `seen` that hold an `invalidate` event (a NEEDLESS `eventsNotRetained`, where
+/// Unit WH, 1c-2's guards: the bodies of `seen` that hold an `invalidate` event (a NEEDLESS `EventsNotRetained`, where
 /// nothing this subscription wanted was collected).
 fn invalidates_in(seen: &[Received]) -> Vec<String> {
     seen.iter()
@@ -41,6 +41,14 @@ fn invalidates_in(seen: &[Received]) -> Vec<String> {
         })
         .map(|r| r.body.clone())
         .collect()
+}
+
+/// Unit WH, 1d (7n §6.6, E1): whether the registry still holds subscription `id`. No member stops a subscription, and
+/// the stopped state is gone, so a stop could now only be a delete: "still registered" is what each guard pins.
+fn registered(state: &kimmy_api::SharedState, id: &str) -> bool {
+    state.engine.get_collection("__kimmy", "__webhooks").is_ok_and(|meta| {
+        state.engine.get(&meta, &kimmy_core::DocId::String(id.to_string())).unwrap().is_some()
+    })
 }
 
 /// A receiver that records what arrives and answers with `status`.
@@ -684,7 +692,7 @@ async fn a_caught_up_subscription_survives_garbage_collection() {
     let dir = tempfile::tempdir().unwrap();
     let state = state_for(&dir);
     let (addr, seen, hits) = receiver(200).await;
-    register(&state, &format!("http://{addr}/hook"), vec![]);
+    let id = register(&state, &format!("http://{addr}/hook"), vec![]);
 
     let coll = state.engine.create_collection("shop", "orders").unwrap();
     state.engine.insert(&coll, doc! { "_id": 1 }).unwrap();
@@ -706,14 +714,17 @@ async fn a_caught_up_subscription_survives_garbage_collection() {
         )
         .unwrap();
 
-    let outcome = pass(&state).await;
+    pass(&state).await;
     // Unit WH, 1c-2: nothing it wanted was collected, so no member tells its receiver to read again.
     assert!(
         invalidates_in(&seen.lock()).is_empty(),
         "CLAIM: no body sent holds an `invalidate`: {:?}",
         invalidates_in(&seen.lock())
     );
-    assert_eq!(outcome.invalidated, 0, "a caught-up subscription must survive GC: {outcome:?}");
+    assert!(
+        registered(&state, &id),
+        "CLAIM: the subscription is still registered (unit WH 1d, E1)"
+    );
 
     // ...and it still works afterwards.
     state.engine.insert(&coll, doc! { "_id": 2 }).unwrap();
@@ -761,7 +772,10 @@ async fn a_webhook_on_a_quiet_collection_does_not_fall_past_retention() {
         invalidates_in(&seen.lock())
     );
     assert_eq!(outcome.delivered, 0, "none of that was its collection");
-    assert_eq!(outcome.invalidated, 0, "{outcome:?}");
+    assert!(
+        registered(&state, &id),
+        "CLAIM: the subscription is still registered (unit WH 1d, E1)"
+    );
 
     // The property the retention horizon depends on: the position moved over
     // the entries that were not this subscription's, so it is no longer sitting
@@ -1164,16 +1178,16 @@ async fn progress_from_a_peer_that_is_ahead_does_not_invalidate_this_node() {
         )
         .unwrap();
 
-    let outcome = pass(&state).await;
+    pass(&state).await;
     // Unit WH, 1c-2: caught up, it has missed nothing, so its receiver is not told to read again.
     assert!(
         invalidates_in(&seen.lock()).is_empty(),
         "CLAIM: no body sent holds an `invalidate`: {:?}",
         invalidates_in(&seen.lock())
     );
-    assert_eq!(
-        outcome.invalidated, 0,
-        "a subscription a peer has already carried forward has missed nothing: {outcome:?}"
+    assert!(
+        registered(&state, &id),
+        "CLAIM: a subscription a peer has already carried forward is still registered (unit WH 1d, E1)"
     );
 }
 
@@ -1216,7 +1230,7 @@ async fn a_stop_while_planning_invalidates_no_subscription() {
         )
         .unwrap();
     state.engine.stop_walks_after_rows(registry + progress + 1);
-    let outcome = pass(&state).await;
+    pass(&state).await;
     assert!(state.engine.walks_stopping(), "the stop came during the pass");
     // Unit WH, 1c-2: a stop while planning tells no receiver to read again.
     assert!(
@@ -1224,12 +1238,8 @@ async fn a_stop_while_planning_invalidates_no_subscription() {
         "CLAIM: no body sent holds an `invalidate`: {:?}",
         invalidates_in(&seen.lock())
     );
-    assert_eq!(outcome.invalidated, 0, "{outcome:?}");
-    let registry = state.engine.get_collection("__kimmy", "__webhooks").unwrap();
     for id in [first, second] {
-        let stored =
-            state.engine.get(&registry, &kimmy_core::DocId::String(id.clone())).unwrap().unwrap();
-        assert_ne!(stored.get_str("state").ok(), Some("invalidated"), "{id} was invalidated");
+        assert!(registered(&state, &id), "CLAIM: {id} is still registered (unit WH 1d, E1)");
     }
 }
 

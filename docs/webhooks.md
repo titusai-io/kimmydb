@@ -123,7 +123,7 @@ the listing names the nodes it waits for in `waitingOn` (each
 **After a rewind** (`kimmyd restore --until`), a write the rewind discarded is
 not waited for: a rewound database runs alone or seeds a new cluster, and no
 node will send that write back to it. Where that is all a node lacks, the
-receiver is told to read again (one `invalidate`, `eventsNotRetained`, as
+receiver is told to read again (one `invalidate`, `EventsNotRetained`, as
 below), and delivery goes on. Where the node also lacks another node's write, it
 still waits, and names that node only. A rewound node put back into a cluster
 that still holds the discarded writes ([ADR-044](decisions.md) says it must not
@@ -207,17 +207,17 @@ lasts:
 `lastAnswer` the last failure as the delivery saw it, and `owes` what the
 delivery it could not make carries: its events, and the reason of the
 read-again it carries, alone or ahead of its events, else `null`; that reason
-is `eventsNotRetained` or `StateApplied`. `events` counts the change events
+is `EventsNotRetained` or `StateApplied`. `events` counts the change events
 in the delivery that failed (an `invalidate` is not one), not the backlog
 behind it. The field goes once a delivery lands or the receiver names the
-token it holds.
+token it holds, or `none`.
 
 **No subscription is stopped for falling behind retention.** If events it still
 owes have been collected under `storage.oplog_retention_secs`, they no longer
 exist anywhere, so resuming from whatever is left would silently skip them, a
 gap the receiver could never detect. Instead the receiver is told to **read
 again**: it is sent one delivery carrying one `invalidate` event, reason
-`eventsNotRetained`, alone, and nothing else is sent before it.
+`EventsNotRetained`, alone, and nothing else is sent before it.
 
 - A receiver that keeps a token (`receiverToken: true`) gets it as a
   conditional delivery, `from` the token it holds, like any other: it applies
@@ -329,7 +329,7 @@ a receiver behind retention is told to read again rather than silently resumed.
 |---|---|
 | `kimmy_webhook_deliveries_total{outcome}` | `delivered` / `failed` batches |
 | `kimmy_webhook_events_total` | Events pushed. A `conflictResolved` event counts each time it is sent, and one lost write can be sent more than once |
-| `kimmy_webhook_subscriptions{state}` | `active` / `invalidated`, as this node sees the registry. Nothing invalidates a subscription any more, so `invalidated` reads 0 |
+| `kimmy_webhook_subscriptions{state}` | `active` / `unreadable`, as this node sees the registry. `unreadable` counts records that do not decode as a subscription, and should read 0 |
 | `kimmy_webhook_backlog_seconds` | Age of the oldest undelivered event |
 
 **`kimmy_webhook_backlog_seconds` is the one to alert on.** It answers "how far

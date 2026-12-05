@@ -376,8 +376,8 @@ each one turned a named test red:
 |---|---|
 | Backoff ignored, so a failing endpoint is retried every tick | `a_failing_endpoint_backs_off_without_stalling_another` |
 | Backoff shared, so a healthy endpoint waits behind a failing one | same test |
-| No invalidation past retention | `a_subscription_that_falls_past_retention_is_invalidated_not_silently_gapped` |
-| An invalidated subscription keeps dialling | same test |
+| No read-again past retention, so the receiver never learns of the gap | `a_member_collected_past_its_own_token_tells_the_receiver_to_read_again_and_goes_on` |
+| A subscription past retention is stopped instead of told to read again | same test |
 | Progress not seeded, so a new subscription replays history | `a_new_subscription_does_not_replay_history` |
 
 ### Webhook delivery, six for six

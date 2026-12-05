@@ -4146,7 +4146,7 @@ components:
             at least `storage.oplog_retention_secs`. A quiet webhook
             subscription whose receiver keeps a token can then have its token
             collected before it is moved, and its receiver is told to read
-            again (`eventsNotRetained`). The node starts and serves as usual;
+            again (`EventsNotRetained`). The node starts and serves as usual;
             raise the oplog retention above the margin. Every value is in
             seconds.
           properties:
@@ -4986,7 +4986,7 @@ components:
     Webhook:
       type: object
       description: A registered subscription. The signing secret is never included.
-      required: [id, database, collection, url, operations, createdBy, createdMs]
+      required: [id, database, collection, url, operations, createdBy, createdMs, waitingOn]
       properties:
         id: { type: string }
         database: { type: string }
@@ -5004,6 +5004,56 @@ components:
             Who registered it. A subscription outlives the token that created
             it, so the record of who asked for it matters.
         createdMs: { type: integer }
+        waitingOn:
+          type: array
+          description: |
+            The nodes the answering node waits for before it sends this
+            subscription anything more: a write its receiver was shown and the
+            answering node lacks. Empty where it waits for nothing.
+          items:
+            type: object
+            required: [node, since, listed]
+            properties:
+              node: { type: string }
+              since:
+                type: integer
+                description: The answering node's clock (ms) when the wait began.
+              listed:
+                type: boolean
+                description: Whether the answering node's member list holds the node.
+        unreachable:
+          type: object
+          description: |
+            Present only while the answering node cannot reach the
+            subscription's endpoint. The subscription waits, and stays
+            registered; the field goes once a delivery lands or the receiver
+            names the token it holds, or `none`.
+          required: [since, lastAnswer, owes]
+          properties:
+            since:
+              type: integer
+              description: The answering node's clock (ms) at the first failed delivery of the run.
+            lastAnswer:
+              type: string
+              description: The last failure, as the delivery saw it.
+            owes:
+              type: object
+              description: What the delivery it could not make carries.
+              required: [events, readAgain]
+              properties:
+                events:
+                  type: integer
+                  description: |
+                    The change events in the delivery that failed (an
+                    `invalidate` is not one), not the backlog behind it.
+                readAgain:
+                  oneOf:
+                    - type: string
+                      enum: [EventsNotRetained, StateApplied]
+                    - type: "null"
+                  description: |
+                    The reason of the read-again the delivery carries, alone or
+                    ahead of its events; null where it carries none.
 
     ChangeEvent:
       description: |

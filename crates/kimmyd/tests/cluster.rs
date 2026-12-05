@@ -6308,6 +6308,17 @@ fn delivered_ids(webhooks: &Requests) -> std::collections::BTreeSet<i64> {
         .collect()
 }
 
+/// How many `invalidate` events a webhook receiver has been sent (unit WH, 1d).
+fn invalidates_sent(webhooks: &Requests) -> usize {
+    webhooks
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|(_, body)| body["events"].as_array().cloned().unwrap_or_default())
+        .filter(|event| event["operationType"] == "invalidate")
+        .count()
+}
+
 /// The texts an embedding provider has been asked for.
 fn embedded_texts(embeddings: &Requests) -> std::collections::BTreeSet<String> {
     embeddings
@@ -6745,7 +6756,12 @@ async fn a_marked_restore_held_by_its_guard_does_no_owner_work() {
 /// RET: a restore held for longer than its retention, and a retention pass besides, still
 /// delivers what it owes once it is let in and has caught up, and its subscription stands. Its
 /// position in the history is as old as its backup, and a pass during the hold, or straight after
-/// it, would remove what lies beyond that position and have the subscription invalidated.
+/// it, would remove what lies beyond that position, and its receiver would be told to read again.
+///
+/// Re-pinned by unit WH, 1d (7n §6.6, E1): no member stops a subscription, so the old check for
+/// a stop could never fail. The wait ends on the owed events delivered, or on any `invalidate`
+/// sent, so that a needless read-again fails at a CLAIM and not at the wait's deadline. CLAIMS:
+/// no `invalidate` is sent; documents 1 and 2 are delivered; the listing holds the subscription.
 #[tokio::test]
 #[ignore = "boots real nodes and waits a minute; run with --ignored"]
 async fn a_restore_held_longer_than_its_retention_still_delivers_what_it_owes() {
@@ -6754,18 +6770,23 @@ async fn a_restore_held_longer_than_its_retention_still_delivers_what_it_owes() 
     // run once, over a history kept 20 s; and a hold longer than the two together.
     let retention = "gc_interval_secs = 15\noplog_retention_secs = 20";
     let run = held_restore_for(&client, true, Duration::from_secs(40), retention).await;
-    let stopped = || run.node.log().contains("webhook stopped");
-    eventually("the owed events to be delivered, or the subscription to be stopped", || {
-        let delivered = delivered_ids(&run.webhooks) == std::collections::BTreeSet::from([1, 2]);
-        let either = delivered || stopped();
+    let owed = std::collections::BTreeSet::from([1, 2]);
+    eventually("the owed events to be delivered, or an `invalidate` to be sent", || {
+        let either = delivered_ids(&run.webhooks) == owed || invalidates_sent(&run.webhooks) > 0;
         async move { either }
     })
     .await;
-    assert!(!stopped(), "the subscription was invalidated:\n{}", run.node.log());
+    assert_eq!(
+        invalidates_sent(&run.webhooks),
+        0,
+        "CLAIM: no `invalidate` is sent:\n{}",
+        run.node.log()
+    );
+    assert_eq!(delivered_ids(&run.webhooks), owed, "CLAIM: documents 1 and 2 are delivered");
     let hooks = client.get(run.node.url("/v1/db/shop/coll/orders/webhooks"));
     let (status, hooks) = answered(hooks.bearer_auth(&run.token)).await;
     assert_eq!(status, "200 -", "{hooks}");
-    assert!(!hooks.to_string().contains("invalidated"), "{hooks}");
+    assert_eq!(hooks["count"], 1, "CLAIM: the listing holds the subscription: {hooks}");
     run.assert_nothing_before_the_pass("a webhook", &run.webhooks);
     let listening = run.node.log().lines().find(|l| l.contains(LISTENING)).and_then(logged_at);
     let held = seconds_from(listening.unwrap(), run.passed_at());

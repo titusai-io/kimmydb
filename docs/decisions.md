@@ -1523,6 +1523,12 @@ it.
 
 ## ADR-045 — Webhook delivery is owned by a derived node, over replicated progress
 
+> **Amended 2026-12-04: no subscription is invalidated.** One whose progress retention has
+> collected is not stopped: its receiver is told to read again (one `invalidate`, reason
+> `EventsNotRetained`), and delivery goes on ([Webhooks](webhooks.md)). The heartbeat's "was
+> invalidated for falling behind" below is the history it fixed, and the gap "invalidation exists
+> to avoid" is the one the read-again now avoids.
+
 **Decision.** Each subscription is delivered by exactly one node, chosen by
 rendezvous hashing over the live SWIM member set. Every node records what it has
 delivered as a `VersionVector` in its **own** progress document, and any node
@@ -20443,6 +20449,10 @@ The differential (the members of `$addToSet: "$v"` are exactly the buckets of `$
 
 ## ADR-187 — A gauge is read at the scrape where it can be, and every other gauge's writer publishes its age
 
+> **Amended 2026-12-04.** `kimmy_webhook_subscriptions{state}` counts two states, `active` and
+> `unreadable`. Nothing stops a subscription any more, so the `invalidated` row, which read 0, is
+> gone from the page and from the OTLP bridge (`kimmy.webhook.subscriptions.invalidated`).
+
 > **Amended by [ADR-213](#adr-213--a-member-that-cannot-do-a-class-of-work-yields-it-judged-by-its-own-heartbeats-against-its-peers).**
 > `ttl_expiry` and `yield_evaluator` join the progress rows.
 
@@ -22660,6 +22670,11 @@ the decision above refused) and *delaying the first step until the node
 serves*, which leaves the commit on the start and depends on task order.
 
 ## ADR-201 — What a member says about itself on the sync contact decides who may own expiry, webhooks and embeddings
+
+> **Amended 2026-12-04.** A subscription is no longer invalidated by the wait. The first member to
+> become eligible after every candidate owner was catching up for longer than
+> `oplog_retention_secs` tells its receiver to read again (`EventsNotRetained`) and goes on
+> delivering; no operator re-creates it. There is still no retention hold for it.
 
 > **Amended by [ADR-247](#adr-247--a-member-that-sees-a-peer-come-up-or-renamed-exchanges-facts-blocks-with-it-at-once).** A
 > member that sees a peer come up or renamed, or rejoins itself, exchanges blocks with that peer at once, on the
@@ -32457,6 +32472,10 @@ mutants on the apply, the hold and the burial (each of the model's mutants has a
 **Consequences.** A resume token issued before a rewind may redeliver events after the member reopens, because the epoch is minted anew and the member is no longer the token's issuer; the same holds across a restore. The clients that treat a stamp or a token as opaque are unaffected by their length. The far-future check on a received vector's clock and the retirement of old epochs are separate decisions and are not part of this one.
 
 ## ADR-274 — A host that is told a newer epoch of its node exists halts, and the newest epoch of a node wins
+
+> **Amended 2026-12-04.** A webhook position held by a restore that has passed and is still marked
+> can still be collected, but the subscription is not invalidated: its receiver is told to read
+> again (`EventsNotRetained`), as for any marked member.
 
 **Status:** accepted, for 0.62.0, in the wipe release that [ADR-272](#adr-272--an-out-that-replaces-a-populated-collection-is-atomic-on-each-member-and-a-write-that-races-it-is-lost-and-reported) and [ADR-273](#adr-273--an-origin-is-a-node-and-an-epoch-and-a-stamp-carries-both) ride in: it adds frame fields at cluster protocol 4 and one table, and no migration. Ruled by Chris, 2026-11-14 ("Narrow": containment only) and 2026-11-23 (build it in 0.62.0). It was ruled for 0.61.0 and lands in 0.62.0. The guard was rebuilt before the release (2026-11-27) after a run showed it passing a restore that had learned nothing; Chris ruled the same day that a restore which reaches no running member waits.
 

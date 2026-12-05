@@ -850,9 +850,9 @@ fn by_pages(to: &Engine, from: &Engine, id: kimmy_core::ids::CollectionId) {
     }
 }
 
-/// `ReadAgain`: an `invalidate` whose reason is `eventsNotRetained` (E3; the name a proposal, as the plan has it).
+/// `ReadAgain`: an `invalidate` whose reason is `EventsNotRetained` (E3; the name ruled in unit WH 1d).
 fn is_read_again(event: &Value) -> bool {
-    event["operationType"] == "invalidate" && event["reason"] == "eventsNotRetained"
+    event["operationType"] == "invalidate" && event["reason"] == "EventsNotRetained"
 }
 
 /// A keeping token as a receiver holds it, decoded, for the cure's premises that read H and `lowest` off the token:
@@ -894,7 +894,7 @@ fn assert_b_refuses_the_token(b_seen: &[Seen]) {
         .unwrap_or_else(|| panic!("CLAIM: B sends the receiver a read-again: nothing sent"));
     assert!(
         events_of(first).iter().any(is_read_again),
-        "CLAIM: B's first request is the read-again (eventsNotRetained): {}",
+        "CLAIM: B's first request is the read-again (EventsNotRetained): {}",
         first.body
     );
     let upto =
@@ -909,7 +909,7 @@ fn assert_b_refuses_the_token(b_seen: &[Seen]) {
 /// drop, delivers to a keeping receiver an old record of the dropped life (document 1); B, which swept it under the
 /// drop, takes over. PREMISES: A's request carried document 1's event, stamped at or below the drop; B swept document 1
 /// (its floor at or above that stamp). CLAIM: B refuses the token's plan as ADR-278 refuses a stream's: its first request
-/// is the read-again (`eventsNotRetained`), never the next change (document 4) after a record it removed.
+/// is the read-again (`EventsNotRetained`), never the next change (document 4) after a record it removed.
 #[tokio::test]
 async fn a_takeover_after_a_sweep_tells_the_receiver_to_read_again() {
     let (dm, da, db) =
@@ -2272,7 +2272,7 @@ async fn a_delete_sent_where_no_record_stands_makes_the_taker_over_wait_for_what
 //
 // No member stops a subscription for retention (E1). Where, at some origin, retention's record capped at the cap is
 // above the position planned from, the member tells the receiver to read again (E3): a keeping receiver ONE conditional
-// `invalidate`, `eventsNotRetained`, from the token it holds; a receiver with no token one bare `invalidate`. Delivery
+// `invalidate`, `EventsNotRetained`, from the token it holds; a receiver with no token one bare `invalidate`. Delivery
 // then goes on.
 
 /// A retention pass on `state`, by hand, now: it removes every entry older than now except the newest (gc.rs :221).
@@ -2287,17 +2287,14 @@ fn retention_now(state: &kimmy_api::SharedState) {
         .unwrap();
 }
 
-/// Whether the registry holds subscription `id` ACTIVE: its `state` is not `invalidated` (E1).
+/// Whether the registry holds subscription `id` ACTIVE (E1): present. Since unit WH 1d no subscription has a stopped
+/// state, so a stop could only be a delete; presence is what one breaks.
 fn active(state: &kimmy_api::SharedState, id: &str) -> bool {
     let meta = state.engine.get_collection("__kimmy", "__webhooks").expect("premise: the registry");
-    state
-        .engine
-        .get(&meta, &kimmy_core::DocId::String(id.to_string()))
-        .unwrap()
-        .is_some_and(|d| d.get_str("state").ok() != Some("invalidated"))
+    state.engine.get(&meta, &kimmy_core::DocId::String(id.to_string())).unwrap().is_some()
 }
 
-/// How many read-agains (`eventsNotRetained`) the receiver applied.
+/// How many read-agains (`EventsNotRetained`) the receiver applied.
 fn read_agains_applied(keeper: &Keeper) -> usize {
     keeper.applied.lock().iter().filter(|e| is_read_again(e)).count()
 }
@@ -2307,7 +2304,7 @@ fn invalidates_applied(keeper: &Keeper) -> usize {
     keeper.applied.lock().iter().filter(|e| e["operationType"] == "invalidate").count()
 }
 
-/// Whether `seen` carried ONE event, a read-again (`eventsNotRetained`), alone.
+/// Whether `seen` carried ONE event, a read-again (`EventsNotRetained`), alone.
 fn a_read_again_alone(seen: &Seen) -> bool {
     let events = events_of(seen);
     events.len() == 1 && is_read_again(&events[0])
@@ -2405,7 +2402,7 @@ async fn collected_past_its_own_token(id: &str, then: &[Answer]) -> CollectedPas
 }
 
 /// WH-35 (a), OWN token (7n :1217): [`collected_past_its_own_token`]. CLAIMS: (1) the receiver applies ONE `invalidate`,
-/// `eventsNotRetained`; (2) then the next wanted write (document 4) is the next body, and it is applied; (3) the
+/// `EventsNotRetained`; (2) then the next wanted write (document 4) is the next body, and it is applied; (3) the
 /// subscription is active.
 #[tokio::test]
 async fn a_member_collected_past_its_own_token_tells_the_receiver_to_read_again_and_goes_on() {
@@ -2419,7 +2416,7 @@ async fn a_member_collected_past_its_own_token_tells_the_receiver_to_read_again_
     assert_eq!(
         read_agains_applied(keeper),
         1,
-        "CLAIM: the receiver applies ONE `invalidate`, `eventsNotRetained`: {:?}",
+        "CLAIM: the receiver applies ONE `invalidate`, `EventsNotRetained`: {:?}",
         keeper.seen()
     );
     insert(state, 4);
@@ -2441,7 +2438,7 @@ async fn a_member_collected_past_its_own_token_tells_the_receiver_to_read_again_
 /// requests get no answer at all, and then a `412` with no `X-Kimmy-Token`. CLAIMS: (1) the subscription is active;
 /// (2) the member sent twice: no answer, then a `412` with no token; (3) its listing says why, in `unreachable`
 /// (`{ since, lastAnswer, owes }`, Q6); (3b) it owes what the delivery that failed carried: no change event, and E3's
-/// read-again (`{ events: 0, readAgain: "eventsNotRetained" }`); (4) when the receiver answers again, it is sent THAT
+/// read-again (`{ events: 0, readAgain: "EventsNotRetained" }`); (4) when the receiver answers again, it is sent THAT
 /// `invalidate`: the first request it answers is the read-again, alone, from T1, and it is applied; (5) it applies ONE.
 #[tokio::test]
 async fn an_unreachable_receiver_leaves_the_subscription_active_and_is_sent_that_invalidate_when_it_answers()
@@ -2474,7 +2471,7 @@ async fn an_unreachable_receiver_leaves_the_subscription_active_and_is_sent_that
     );
     assert_eq!(
         why["owes"],
-        serde_json::json!({ "events": 0, "readAgain": "eventsNotRetained" }),
+        serde_json::json!({ "events": 0, "readAgain": "EventsNotRetained" }),
         "CLAIM: it owes what the delivery that failed carried: no change event, and E3's read-again: {status}"
     );
 
@@ -2573,13 +2570,61 @@ async fn an_unreachable_receiver_that_holds_no_token_is_owed_the_read_again_that
     );
 }
 
+/// Unit WH 1d, G7 (tracker v10 item 11, the owes NIT): a receiver that answers `412` naming `none` has named the token
+/// it holds, so it is reachable and `unreachable` goes. A keeping receiver applies document 1 (T1); the member's send
+/// of 2 gets no answer. The receiver then forgets everything, and the next send is refused `412` naming `none`.
+/// CLAIMS: (1) while it does not answer, the listing has `unreachable`; (2) once it has answered `412` naming `none`,
+/// the listing has no `unreachable`.
+#[tokio::test]
+async fn a_receiver_that_answers_412_naming_none_is_no_longer_unreachable() {
+    let id = "wh_n2_1d_g7";
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    let keeper = Arc::new(Keeper::default());
+    let addr = serve(Arc::clone(&keeper)).await;
+    register_keeping(&state, id, &format!("http://{addr}/hook"));
+    insert(&state, 1);
+    fresh_pass(&state, node(0xAA)).await;
+    assert!(
+        keeper.applied_ids() == vec!["1".to_string()] && keeper.held().is_some(),
+        "premise: 1 is applied, and the receiver holds T1: {:?}",
+        keeper.seen()
+    );
+    insert(&state, 2);
+    keeper.script.lock().push_back(Answer::Silent);
+    fresh_pass(&state, node(0xAA)).await; // no answer
+
+    let status = listed(&state, id);
+    assert!(
+        status.get("unreachable").is_some(),
+        "CLAIM (1): while the receiver does not answer, the listing has `unreachable`: {status}"
+    );
+    keeper.forget();
+    let at = keeper.seen().len();
+    fresh_pass(&state, node(0xAA)).await;
+    assert!(
+        keeper
+            .seen()
+            .get(at)
+            .is_some_and(|s| s.status == 412 && s.token.as_deref() == Some("none")),
+        "premise: the receiver answered `412` naming `none`: {:?}",
+        keeper.seen().get(at..)
+    );
+    let status = listed(&state, id);
+    assert!(
+        status.get("unreachable").is_none(),
+        "CLAIM (2): once the receiver has answered `412` naming `none`, the listing has no \
+         `unreachable`: {status}"
+    );
+}
+
 /// WH-35 (c), a RED row (7n :1217 [W22]; Chris's ruling of 2026-12-03, "after a rewind, read again"): the entry of the
 /// token the receiver holds is discarded by a rewind. A delivers document 1 (T1); a rewind to a target below it discards
 /// it, and the member reopens (a new epoch). Every collection is made before the target: a rewind refuses across a
 /// schema change. A writes 2: its first send, from no belief, is refused `412` naming T1. PREMISES: nothing is collected
 /// (`oplog_collected_through() == Hlc::ZERO`); after the reopen, the member's witnessed vector at T1's origin is below
 /// T1's H there (the only lack is one the rewind made). CLAIMS: the receiver applies ONE `invalidate`,
-/// `eventsNotRetained`; then delivery goes on: document 3 is applied after it.
+/// `EventsNotRetained`; then delivery goes on: document 3 is applied after it.
 #[tokio::test]
 async fn a_token_whose_entry_a_rewind_discarded_is_told_to_read_again_then_delivery_goes_on() {
     let id = "wh_n2_35c";
@@ -2628,7 +2673,7 @@ async fn a_token_whose_entry_a_rewind_discarded_is_told_to_read_again_then_deliv
     assert_eq!(
         read_agains_applied(&keeper),
         1,
-        "CLAIM: the receiver applies ONE `invalidate`, `eventsNotRetained`: {:?}",
+        "CLAIM: the receiver applies ONE `invalidate`, `EventsNotRetained`: {:?}",
         keeper
             .seen()
             .iter()
@@ -2719,7 +2764,7 @@ async fn a_stale_own_belief_below_the_collected_range_is_refused_and_the_next_wa
 /// between the retention pass and its read-again pass (its wait is in memory). Then B takes W's 1, so it holds H.
 /// PREMISES: B waits before retention; retention's record on B at A is above T_A's (B has collected past the position);
 /// after the read-again, B's coarse horizon is above `to[B]`, read off the receiver's token. CLAIMS: (0) nothing is sent
-/// while H is not held; (1) ONE `eventsNotRetained` is applied; (2) then delivery goes on: the next wanted write (3) is
+/// while H is not held; (1) ONE `EventsNotRetained` is applied; (2) then delivery goes on: the next wanted write (3) is
 /// the next body and is applied, and the subscription is active.
 #[tokio::test]
 async fn a_wait_that_outlasts_retention_tells_the_receiver_to_read_again_then_delivers() {
@@ -2776,7 +2821,7 @@ async fn a_wait_that_outlasts_retention_tells_the_receiver_to_read_again_then_de
     assert_eq!(
         read_agains_applied(&keeper),
         1,
-        "CLAIM: ONE `eventsNotRetained` is applied: {:?}",
+        "CLAIM: ONE `EventsNotRetained` is applied: {:?}",
         keeper.seen().iter().skip(from_a).collect::<Vec<_>>()
     );
     let to = keeper.held().unwrap_or_default();
@@ -2865,7 +2910,8 @@ async fn two_members_collected_past_ones_own_token_one_invalidate_is_applied_and
 /// capped at Y's witnessed vector is at or below X's `to`; (p2) Y's coarse horizon is above X's `to` at Y's own origin
 /// (Y is behind there by its belief write after the `412`). CLAIMS: (1) the receiver applies ONE `invalidate`; (2) Y
 /// is refused `412`; (3) Y resumes from X's `to`: the next wanted write (4) is the next body, sent by Y with `from`
-/// X's `to`, and it is applied.
+/// X's `to`, and it is applied. Unit WH 1d (the tester's brief check, MUST 1): X's read-again applied, and the receiver
+/// holding X's `to`, is product output, so it is CLAIM (0), no premise.
 #[tokio::test]
 async fn two_members_collected_past_a_third_members_token_the_refused_one_resumes_from_the_new_token()
  {
@@ -2903,7 +2949,8 @@ async fn two_members_collected_past_a_third_members_token_the_refused_one_resume
         read_agains_applied(&keeper) == 1
             && x_to != t_z
             && issuer_of(&x_to) == Some(x.engine.origin()),
-        "premise: X's read-again is applied, and the receiver holds X's `to`: {:?}",
+        "CLAIM (0): X's read-again (`EventsNotRetained`) is applied, and the receiver holds X's \
+         `to`: {:?}",
         keeper.seen()
     );
     let y_at = keeper.seen().len();
@@ -2954,7 +3001,7 @@ async fn two_members_collected_past_a_third_members_token_the_refused_one_resume
 /// WH-41, a receiver with NO token (7n :1223): A delivers document 1 to it. B takes the subscription and `orders`, and
 /// none of A's progress records; B writes 2 and 3, and a retention pass removes everything on B but 3. PREMISES: B
 /// holds no progress record of the subscription; B has collected past its own view. CLAIMS: (1) B's first body is ONE
-/// bare `invalidate`, `eventsNotRetained`, alone; (2) the subscription is active on B; (3) delivery goes on: document
+/// bare `invalidate`, `EventsNotRetained`, alone; (2) the subscription is active on B; (3) delivery goes on: document
 /// 4, written after, is applied, and B sends no second `invalidate`.
 #[tokio::test]
 async fn a_member_collected_past_its_own_view_tells_a_receiver_with_no_token_to_read_again() {
@@ -3004,7 +3051,7 @@ async fn a_member_collected_past_its_own_view_tells_a_receiver_with_no_token_to_
     let first = keeper.seen().get(at).cloned();
     assert!(
         first.as_ref().is_some_and(a_read_again_alone),
-        "CLAIM: B's first body is ONE bare `invalidate`, `eventsNotRetained`, alone: {first:?}"
+        "CLAIM: B's first body is ONE bare `invalidate`, `EventsNotRetained`, alone: {first:?}"
     );
     assert!(active(&b, id), "CLAIM: the subscription is active on B");
     insert(&b, 4);
@@ -3020,6 +3067,71 @@ async fn a_member_collected_past_its_own_view_tells_a_receiver_with_no_token_to_
                 == 1,
         "CLAIM: delivery goes on: 4 is applied, and B sends no second `invalidate`: {:?}",
         from_b.iter().map(|s| (s.status, ids_in(s))).collect::<Vec<_>>()
+    );
+}
+
+/// Unit WH 1d, R5 (Q1, ruled by the manager): the read-again for retention is spelled `EventsNotRetained`, as the
+/// stream's reasons are (`StateApplied` stands beside it in `owes.readAgain`). The world is WH-41's, built the same way:
+/// A delivers document 1 to a receiver with NO token; B takes the subscription and `orders`, and none of A's progress
+/// records; B writes 2 and 3, and a retention pass removes everything on B but 3. PREMISES: B holds no progress record
+/// of the subscription; B has collected past its own view. CLAIM: B's first body is ONE event, an `invalidate` whose
+/// `reason` is the string `EventsNotRetained`, read off the raw body (not through `is_read_again`).
+#[tokio::test]
+async fn the_read_again_for_retention_is_spelled_events_not_retained() {
+    let id = "wh_n2_1d_r5";
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b) = (state_for(&da), state_for(&db));
+    let keeper = Arc::new(Keeper::default());
+    *keeper.accepts_all.lock() = true;
+    let addr = serve(Arc::clone(&keeper)).await;
+    register_tokenless(&a, id, &format!("http://{addr}/hook"));
+    insert(&a, 1);
+    fresh_pass(&a, node(0xAA)).await;
+    assert_eq!(keeper.applied_ids(), vec!["1".to_string()], "premise: A delivers 1");
+    let progress = a
+        .engine
+        .get_collection("__kimmy", "__webhook_progress")
+        .expect("premise: A keeps its progress")
+        .id;
+    let without_records: Vec<_> =
+        everything(&a.engine).into_iter().filter(|e| e.collection != progress).collect();
+    b.engine.apply_batch(&without_records).unwrap();
+    let mut records = Vec::new();
+    if let Ok(meta) = b.engine.get_collection("__kimmy", "__webhook_progress") {
+        b.engine
+            .for_each_doc(&meta, WalkScope::Background, |_key, document| {
+                records.push(document.get_str("_id").unwrap_or_default().to_string());
+                Ok(true)
+            })
+            .unwrap();
+    }
+    assert!(records.is_empty(), "premise: B holds none of A's progress records: {records:?}");
+    later();
+    insert(&b, 2);
+    later();
+    insert(&b, 3);
+    let two = stamp_of(&b.engine, kimmy_core::OpKind::Insert, 2);
+    retention_now(&b);
+    assert!(
+        !b.engine.has_oplog_entry(&two).unwrap()
+            && b.engine.oplog_collected_through().unwrap() >= two.hlc,
+        "premise: B has collected past its own view"
+    );
+    let at = keeper.seen().len();
+
+    fresh_pass(&b, node(0xBB)).await;
+
+    let first = keeper.seen().get(at).map(|s| s.body.clone());
+    let events = first
+        .as_ref()
+        .and_then(|body| body.get("events").and_then(Value::as_array).cloned())
+        .unwrap_or_default();
+    assert!(
+        events.len() == 1
+            && events[0]["operationType"] == "invalidate"
+            && events[0]["reason"] == Value::String("EventsNotRetained".to_string()),
+        "CLAIM: B's first body is ONE event, an `invalidate` whose `reason` is `EventsNotRetained`: \
+         {first:?}"
     );
 }
 
@@ -3141,7 +3253,7 @@ async fn a_receiver_restored(id: &str, collect: bool, b_covers: bool) -> Restore
 }
 
 /// WH-24r (ii) (7n :1205, draft 7d; N1): [`a_receiver_restored_below_retention`]. The restored receiver's token is
-/// planned from alone. CLAIM: exactly ONE `eventsNotRetained` is applied, and it was sent from T1. (On 1c-2 no
+/// planned from alone. CLAIM: exactly ONE `EventsNotRetained` is applied, and it was sent from T1. (On 1c-2 no
 /// coverage is written.)
 #[tokio::test]
 async fn a_restored_receivers_collected_token_is_told_to_read_again_once() {
@@ -3159,7 +3271,7 @@ async fn a_restored_receivers_collected_token_is_told_to_read_again_once() {
         read_agains_applied(keeper) == 1
             && applied.len() == 1
             && from_of(applied[0]) == Some(world.t1.as_str()),
-        "CLAIM: exactly ONE `eventsNotRetained` is applied where collected, sent from T1: {:?}",
+        "CLAIM: exactly ONE `EventsNotRetained` is applied where collected, sent from T1: {:?}",
         seen.iter()
             .map(|s| (s.status, from_of(s) == Some(world.t1.as_str()), events_of(s)))
             .collect::<Vec<_>>()

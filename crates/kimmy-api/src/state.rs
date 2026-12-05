@@ -328,7 +328,6 @@ impl AppState {
             // state needs no writer, so it cannot be left unwritten, frozen
             // or late. A registry that cannot be read fails the scrape.
             webhook_active: subscriptions.active,
-            webhook_invalidated: subscriptions.invalidated,
             webhook_unreadable: subscriptions.unreadable,
             // Counted by address rather than node id, so the gauge keeps
             // meaning "membership entries" even during the moment a moved

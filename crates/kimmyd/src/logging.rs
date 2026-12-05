@@ -881,13 +881,6 @@ impl TelemetryGuard {
         );
         observe!(
             u64_observable_gauge,
-            "kimmy.webhook.subscriptions.invalidated",
-            "{subscription}",
-            "Invalidated subscriptions, counted from this node's registry at export.",
-            webhook_invalidated
-        );
-        observe!(
-            u64_observable_gauge,
             "kimmy.webhook.subscriptions.unreadable",
             "{subscription}",
             "Registry records that do not decode as a subscription, counted at export.",
@@ -3710,6 +3703,23 @@ mod tests {
         let after = source.find("/// Register every instrument of the hold decomposition").unwrap();
         let end = source.find("#[cfg(test)]\nmod tests").expect("the tests");
         format!("{}{}", &source[..list], &source[after..end])
+    }
+
+    /// Unit WH, 1d, R3 (7n §6.6, "THE STOPPED STATE IS REMOVED"): no member stops a subscription,
+    /// so the bridge has no instrument counting stopped ones. CLAIM: the bridge registers no
+    /// `kimmy.webhook.subscriptions.invalidated`.
+    #[test]
+    fn the_bridge_has_no_instrument_for_a_stopped_subscription() {
+        let bridge = instrument_source();
+        assert!(
+            bridge.contains("\"kimmy.webhook.subscriptions.active\",")
+                && bridge.contains("\"kimmy.webhook.subscriptions.unreadable\","),
+            "premise: the source read is the bridge, with the webhook subscription instruments"
+        );
+        assert!(
+            !bridge.contains("\"kimmy.webhook.subscriptions.invalidated\""),
+            "CLAIM: the bridge registers no `kimmy.webhook.subscriptions.invalidated`"
+        );
     }
 
     #[test]

@@ -210,10 +210,6 @@ pub struct DispatchOutcome {
     pub skipped_not_owner: usize,
     /// Subscriptions passed over because they are still backing off.
     pub skipped_backoff: usize,
-    /// Subscriptions stopped because the history they needed was collected. Always 0 since unit WH 1c-2: no member
-    /// stops a subscription for retention (E1); its receiver is told to read again instead (E3), which this does not
-    /// count. Its readers go in 1d.
-    pub invalidated: usize,
     /// Deliveries a keeping receiver refused with `412`, naming the token it holds (unit WH, N2): not a failure of the
     /// endpoint, and no backoff. The member plans from what was named at its next pass.
     pub refused: usize,
@@ -377,7 +373,7 @@ impl Backoff {
 ///
 /// An error when the records could not all be read, the node's stop
 /// included: a union of the ones that were would be lower than the truth, and
-/// a subscription planned from it could be invalidated as fallen behind.
+/// a subscription planned from it could be told to read again as fallen behind.
 ///
 /// An entry of a record that cannot be read (a key that is not an origin, such
 /// as the node-only form written before epochs, or a value that is not an HLC)
@@ -727,9 +723,9 @@ const TOKEN_TAG: u8 = b'W';
 /// The bytes of the subscription's digest a token carries ([MINE W11]: the token holds the subscription).
 const TOKEN_DIGEST_LEN: usize = 8;
 
-/// The reason a receiver is told to read again because this member cannot continue from its token (E3; the name a
-/// proposal, as the plan has it).
-const EVENTS_NOT_RETAINED: &str = "eventsNotRetained";
+/// The reason a receiver is told to read again because this member cannot continue from its token (E3; the name
+/// ruled in unit WH 1d).
+const EVENTS_NOT_RETAINED: &str = "EventsNotRetained";
 
 fn subscription_digest(subscription: &str) -> [u8; TOKEN_DIGEST_LEN] {
     use sha2::{Digest, Sha256};
@@ -1387,7 +1383,7 @@ fn empty_delivery(
 }
 
 /// E3's read-again for a receiver with NO token (unit WH, 1c-2): one delivery carrying one bare `invalidate`,
-/// `eventsNotRetained`, alone. Once it is accepted, the record moves from `progress` to the present place under the
+/// `EventsNotRetained`, alone. Once it is accepted, the record moves from `progress` to the present place under the
 /// cap (`through` the whole window: every origin is raised to the cap), so what lies at or below it is covered by the
 /// receiver's read and not sent. No event is counted as delivered.
 fn bare_read_again(job: Job, progress: VersionVector, cap: VersionVector) -> Planned {
@@ -1766,7 +1762,6 @@ struct Job {
     collection: String,
     collection_id: u64,
     operations: Vec<String>,
-    invalidated: bool,
     /// `receiverToken: true`: the receiver keeps a token, and N2 holds (unit WH, 6.1).
     keeps_token: bool,
 }
@@ -1814,9 +1809,6 @@ pub fn subscription_counts(
             |_key, document| {
                 match document {
                     None => counts.unreadable += 1,
-                    Some(d) if d.get_str("state").is_ok_and(|s| s == "invalidated") => {
-                        counts.invalidated += 1
-                    }
                     Some(_) => counts.active += 1,
                 }
                 Ok(true)
@@ -1830,7 +1822,6 @@ pub fn subscription_counts(
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SubscriptionCounts {
     pub active: u64,
-    pub invalidated: u64,
     /// Records that do not decode as a document.
     pub unreadable: u64,
 }
@@ -1885,7 +1876,6 @@ fn load_jobs(state: &SharedState) -> kimmy_storage::Result<Vec<Job>> {
                 collection: coll.to_string(),
                 collection_id,
                 operations,
-                invalidated: document.get_str("state").is_ok_and(|s| s == "invalidated"),
                 keeps_token: document.get_bool("receiverToken").unwrap_or(false),
             });
             Ok(true)
@@ -2166,9 +2156,6 @@ pub async fn dispatch_once_owned(
                 outcome.skipped_not_owner += 1;
                 continue;
             }
-            if job.invalidated {
-                continue;
-            }
             owned_jobs += 1;
 
             // **A receiver that keeps a token (unit WH, N2, 6.4):** the pass starts from the token it is believed to
@@ -2367,10 +2354,10 @@ pub async fn dispatch_once_owned(
             //   it in silence. Read after, a pass made before the window is in the record, and one made after it took
             //   nothing the window did not already hold.
             // - **One read-again, alone.** A keeping receiver is sent ONE conditional `invalidate`,
-            //   `eventsNotRetained`, from the token it is believed to hold, `to` the present place under the cap. A
+            //   `EventsNotRetained`, from the token it is believed to hold, `to` the present place under the cap. A
             //   receiver with no token is sent one bare `invalidate`, and once it accepts it the record moves to the
             //   present place under the cap. What lies at or below that place is covered by the receiver's read, not
-            //   sent. It counts as no event delivered, and not as `invalidated`.
+            //   sent. It counts as no event delivered, and stops nothing.
             // - A store an earlier build collected has its record seeded once with the coarse horizon at every origin
             //   it holds (`seed_collected_if_untracked`), which would cost one needless read-again here; 0.62.0 is a
             //   wipe, so no such store reaches it.
@@ -2493,7 +2480,7 @@ pub async fn dispatch_once_owned(
                 // over them, because deciding an entry is not yours *is* the work,
                 // and a position that never moves is one the retention horizon
                 // eventually overtakes. A webhook on a quiet collection in a busy
-                // database would otherwise be invalidated for falling behind events
+                // database would otherwise be told to read again for events
                 // it was never going to be sent.
                 //
                 // Safe by construction: `scanned` is contiguous from `from`, and
@@ -3161,8 +3148,8 @@ pub(crate) mod tests {
     ///
     /// Re-pinned by unit WH, 1c-2 (F4): no member stops a subscription for retention (E1); the receiver, which has no
     /// token, is told to read again (E3). The receiver records each body. CLAIMS: (1) the FIRST body it gets after the
-    /// seam's removal is the bare `invalidate`, `eventsNotRetained`, with no insert body before it; (2) the subscription
-    /// is active (the registry's `state`); (3) a second `dispatch_once` sends no second `invalidate`.
+    /// seam's removal is the bare `invalidate`, `EventsNotRetained`, with no insert body before it; (2) the subscription
+    /// is present in the registry; (3) a second `dispatch_once` sends no second `invalidate`.
     #[tokio::test]
     async fn a_removal_between_the_horizon_and_the_window_is_not_passed_over() {
         let dir = tempfile::tempdir().unwrap();
@@ -3225,7 +3212,7 @@ pub(crate) mod tests {
             first_body
                 .as_ref()
                 .is_some_and(|events| events.len() == 1 && is_read_again(&events[0])),
-            "CLAIM: the first body after the removal is the bare `invalidate`, `eventsNotRetained`, with no insert \
+            "CLAIM: the first body after the removal is the bare `invalidate`, `EventsNotRetained`, with no insert \
              body before it: {:?} ({outcome:?})",
             receiver.ids_from(0)
         );
@@ -3239,9 +3226,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// `ReadAgain`: an `invalidate` whose reason is `eventsNotRetained` (E3).
+    /// `ReadAgain`: an `invalidate` whose reason is `EventsNotRetained` (E3).
     fn is_read_again(event: &serde_json::Value) -> bool {
-        event["operationType"] == "invalidate" && event["reason"] == EVENTS_NOT_RETAINED
+        event["operationType"] == "invalidate" && event["reason"] == "EventsNotRetained"
     }
 
     /// How many bodies `receiver` was sent that hold an `invalidate`.
@@ -3257,14 +3244,11 @@ pub(crate) mod tests {
             .count()
     }
 
-    /// Whether the registry holds `subscription` ACTIVE: present, and its `state` is not `invalidated` (unit WH, E1).
+    /// Whether the registry holds `subscription` ACTIVE (unit WH, E1): present. Since unit WH 1d no subscription has a
+    /// stopped state, so a stop could only be a delete; presence is what one breaks.
     fn active(state: &SharedState, subscription: &str) -> bool {
         state.engine.get_collection(WEBHOOKS_DB, WEBHOOKS_COLLECTION).is_ok_and(|meta| {
-            state
-                .engine
-                .get(&meta, &DocId::String(subscription.to_string()))
-                .unwrap()
-                .is_some_and(|d| d.get_str("state").ok() != Some("invalidated"))
+            state.engine.get(&meta, &DocId::String(subscription.to_string())).unwrap().is_some()
         })
     }
 
@@ -3534,7 +3518,6 @@ pub(crate) mod tests {
             collection: "orders".into(),
             collection_id: 1,
             operations: Vec::new(),
-            invalidated: false,
             keeps_token: false,
         };
         (
@@ -3863,6 +3846,11 @@ pub(crate) mod tests {
     /// (ADR-187), with no dispatcher pass behind them, and a record the
     /// dispatcher cannot load is counted: it is registered, and not being
     /// delivered is not a reason to vanish from the count.
+    ///
+    /// Re-pinned by unit WH, 1d, R1 (7n §6.6, "THE STOPPED STATE IS REMOVED"): wh_b's record carries a `state` of
+    /// `invalidated`, which only a build before unit WH 1c-2 wrote and no 0.62.0 store holds, written here by hand. No
+    /// `state` is read any more. CLAIMS: (1) every record that decodes is counted active, wh_b among them; (2) the page
+    /// says so and has no `invalidated` value. The dispatcher's load skipping the malformed wh_c is a guard, after.
     #[test]
     fn the_subscription_counts_are_read_at_the_scrape_and_count_what_the_dispatcher_skips() {
         let dir = tempfile::tempdir().unwrap();
@@ -3877,17 +3865,72 @@ pub(crate) mod tests {
             "collection": "orders", "operations": ["insert"],
         };
         subscribe(&state, "wh_a", whole.clone());
-        let mut invalidated = whole;
-        invalidated.insert("state", "invalidated");
-        subscribe(&state, "wh_b", invalidated);
+        let mut stated = whole;
+        stated.insert("state", "invalidated");
+        subscribe(&state, "wh_b", stated);
         subscribe(&state, "wh_c", bson::doc! { "url": "https://example.com/no-secret" });
 
-        assert_eq!(load_jobs(&state).unwrap().len(), 2, "the dispatcher skips the malformed one");
         let readings = state.storage_readings().unwrap();
-        assert_eq!((readings.webhook_active, readings.webhook_invalidated), (2, 1));
+        assert_eq!(
+            readings.webhook_active, 3,
+            "CLAIM 1: every record that decodes is counted active: a stored `state` is not read"
+        );
         let out = state.metrics.render_with(&readings);
-        assert!(out.contains("kimmy_webhook_subscriptions{state=\"active\"} 2\n"), "{out}");
-        assert!(out.contains("kimmy_webhook_subscriptions{state=\"invalidated\"} 1\n"), "{out}");
+        assert!(
+            out.contains("kimmy_webhook_subscriptions{state=\"active\"} 3\n")
+                && !out.contains("kimmy_webhook_subscriptions{state=\"invalidated\"}"),
+            "CLAIM 2: the page counts 3 active, and has no `invalidated` value: {out}"
+        );
+        assert_eq!(load_jobs(&state).unwrap().len(), 2, "the dispatcher skips the malformed one");
+    }
+
+    /// Unit WH, 1d, R2 (7n §6.6, "THE STOPPED STATE IS REMOVED"): a subscription whose stored record carries a `state`
+    /// of `invalidated`, which only a build before unit WH 1c-2 wrote and no 0.62.0 store holds (written here by hand),
+    /// is delivered as any other: the dispatcher reads no `state`. wh_t, the same subscription with no `state`, posts to
+    /// the same receiver; each body names its subscription. CLAIMS: in one pass, (1) wh_t is sent document 1, and (2)
+    /// so is wh_s.
+    #[tokio::test]
+    async fn a_subscription_whose_record_carries_a_state_is_delivered() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::tests::a_state(&dir);
+        let watched = state.engine.create_collection("shop", "orders").unwrap();
+        let (addr, receiver) = a_telling_receiver().await;
+        let whole = bson::doc! {
+            "url": format!("http://{addr}/hook"), "secret": "s", "database": "shop",
+            "collection": "orders", "operations": ["insert"],
+        };
+        subscribe(&state, "wh_t", whole.clone());
+        let mut stated = whole;
+        stated.insert("state", "invalidated");
+        subscribe(&state, "wh_s", stated);
+        state.engine.insert(&watched, bson::doc! { "_id": 1i64 }).unwrap();
+        let policy = EgressPolicy::new(crate::egress::WEBHOOKS, vec!["127.0.0.1".into()]);
+        let client = client(&policy).unwrap();
+        let (me, live) = (NodeId::generate(), BTreeSet::new());
+        let mut backoff = Backoff::default();
+
+        let outcome =
+            dispatch_once(&state, &client, &policy, me, &live, &mut backoff, Limits::default())
+                .await;
+
+        let sent_one = |subscription: &str| {
+            receiver.bodies().iter().any(|b| {
+                b["subscription"] == subscription
+                    && b["events"]
+                        .as_array()
+                        .is_some_and(|e| e.iter().any(|e| e["documentKey"]["_id"] == 1))
+            })
+        };
+        assert!(
+            sent_one("wh_t"),
+            "CLAIM 1: wh_t, with no `state`, is sent document 1: {:?} ({outcome:?})",
+            receiver.bodies()
+        );
+        assert!(
+            sent_one("wh_s"),
+            "CLAIM 2: wh_s, whose record carries a `state`, is sent document 1 too: {:?} ({outcome:?})",
+            receiver.bodies()
+        );
     }
 
     /// A registry that cannot be read is an error from the dispatcher's load,
@@ -3994,10 +4037,7 @@ pub(crate) mod tests {
         state.engine.store_undecodable_doc_for_test(&meta, b"\x00broken");
 
         let readings = state.storage_readings().expect("one bad record does not fail the scrape");
-        assert_eq!(
-            (readings.webhook_active, readings.webhook_invalidated, readings.webhook_unreadable),
-            (1, 0, 1)
-        );
+        assert_eq!((readings.webhook_active, readings.webhook_unreadable), (1, 1));
         let out = state.metrics.render_with(&readings);
         assert!(out.contains("kimmy_webhook_subscriptions{state=\"unreadable\"} 1\n"), "{out}");
         // And delivery goes on for every other subscription: the bad record is
@@ -6428,7 +6468,7 @@ pub(crate) mod tests {
 
     /// WH-33 (a), a KEEPING receiver (7n :1215; revision 6, 1c-2). The subscription delivers document 1, so the receiver
     /// holds a token; then [`a_removal_at_the_seam`]. CLAIMS: the position does not pass 2 in silence: (1) the receiver
-    /// applies ONE `invalidate`, `eventsNotRetained`; (2) delivery goes on: document 4, written after, is applied.
+    /// applies ONE `invalidate`, `EventsNotRetained`; (2) delivery goes on: document 4, written after, is applied.
     #[tokio::test]
     async fn a_removal_between_retentions_read_and_the_window_is_told_to_a_keeping_receiver() {
         let dir = tempfile::tempdir().unwrap();
@@ -6454,7 +6494,7 @@ pub(crate) mod tests {
         assert_eq!(
             told,
             1,
-            "CLAIM: the receiver applies ONE `invalidate`, `eventsNotRetained`: {:?}",
+            "CLAIM: the receiver applies ONE `invalidate`, `EventsNotRetained`: {:?}",
             summary(&receiver.heard())
         );
         let four = write_of(&state, 4, "four");
@@ -6469,7 +6509,7 @@ pub(crate) mod tests {
     }
 
     /// WH-33 (b), a subscription with NO `receiverToken` (7n :1215, M2), at the same seam. CLAIMS: (1) the first body
-    /// after the seam is ONE bare `invalidate`, `eventsNotRetained`, alone; (2) delivery goes on: document 4, written
+    /// after the seam is ONE bare `invalidate`, `EventsNotRetained`, alone; (2) delivery goes on: document 4, written
     /// after, is sent.
     #[tokio::test]
     async fn a_removal_between_retentions_read_and_the_window_is_told_to_a_receiver_with_no_token()
@@ -6498,7 +6538,7 @@ pub(crate) mod tests {
             receiver.bodies().get(at).map(|b| b["events"].as_array().cloned().unwrap_or_default());
         assert!(
             first.as_ref().is_some_and(|events| events.len() == 1 && is_read_again(&events[0])),
-            "CLAIM: the first body after the seam is ONE bare `invalidate`, `eventsNotRetained`, alone: {:?}",
+            "CLAIM: the first body after the seam is ONE bare `invalidate`, `EventsNotRetained`, alone: {:?}",
             receiver.ids_from(at)
         );
         let four = write_of(&state, 4, "four");
@@ -6524,7 +6564,7 @@ pub(crate) mod tests {
     ///
     /// PREMISES: (i) f is the HIGHEST stamp retention removes, so `oplog_collected_through() == f`; (ii) the next wanted
     /// entry's origin, A's, has `token[A] < f`; (iii) at every origin q other than o, `min(collected[q],
-    /// witnessed[q]) <= token[q]`; (7h) `token[o] >= f`. CLAIM: NO `eventsNotRetained` is sent, and 11 arrives.
+    /// witnessed[q]) <= token[q]`; (7h) `token[o] >= f`. CLAIM: NO `EventsNotRetained` is sent, and 11 arrives.
     #[tokio::test]
     async fn retention_of_an_entry_held_above_the_cap_sends_no_read_again() {
         let subscription = "wh_1c_48";
@@ -6630,7 +6670,7 @@ pub(crate) mod tests {
         assert!(
             !after.iter().any(|h| h.events().iter().any(is_read_again))
                 && carries(&receiver.applied(), &eleven),
-            "CLAIM: no `eventsNotRetained` is sent, and the next wanted entry (11) arrives: {:?}",
+            "CLAIM: no `EventsNotRetained` is sent, and the next wanted entry (11) arrives: {:?}",
             summary(&after)
         );
     }
@@ -6739,7 +6779,7 @@ pub(crate) mod tests {
         built
     }
 
-    /// The read-agains (`eventsNotRetained`) the receiver applied.
+    /// The read-agains (`EventsNotRetained`) the receiver applied.
     fn read_agains_applied(receiver: &KeepingReceiver) -> usize {
         receiver.applied().iter().filter(|e| is_read_again(e)).count()
     }
@@ -6765,7 +6805,7 @@ pub(crate) mod tests {
     /// x, which the rewind discarded). PREMISES, from the engine, after the reopen: (d-p1) the stamp was kept; (d-p2)
     /// the H component was discarded; (d-p3) A is below H at A_old; (d-p3b) A holds y, so the rewind's lack at A_old is
     /// the ONLY lack; (d-p4) nothing is collected; (d-p5) the receiver holds the token and A's record names it.
-    /// CLAIMS: (d1) ONE read-again (`invalidate`, `eventsNotRetained`), from the token; (d2) then delivery goes on:
+    /// CLAIMS: (d1) ONE read-again (`invalidate`, `EventsNotRetained`), from the token; (d2) then delivery goes on:
     /// z is applied after it.
     #[tokio::test]
     async fn a_token_whose_h_names_a_write_a_rewind_discarded_is_told_to_read_again_then_delivery_goes_on()
@@ -6814,7 +6854,7 @@ pub(crate) mod tests {
 
         assert!(
             read_agains_applied(&world.receiver) == 1 && read_again_from(&world.receiver, &built),
-            "CLAIM (d1): ONE read-again (`invalidate`, `eventsNotRetained`), from the token: {:?}",
+            "CLAIM (d1): ONE read-again (`invalidate`, `EventsNotRetained`), from the token: {:?}",
             summary(&world.receiver.heard())
         );
         write_of(a, AFTER_Z, "z");
@@ -6835,7 +6875,7 @@ pub(crate) mod tests {
     /// is below H at both origins, and lacks w; (e-p4) nothing is collected; (e-p5) the receiver holds the token and A's
     /// record names it. The window of claim (1) starts when the belief names the token: here at the first pass (no
     /// first send from `""`). CLAIMS: (e1a) nothing is sent; (e1b) `waitingOn` names the peer's node and NOT A's. Then A
-    /// applies w; PREMISE (e-p6) A holds w. CLAIMS: (e2) ONE read-again (`invalidate`, `eventsNotRetained`), from the
+    /// applies w; PREMISE (e-p6) A holds w. CLAIMS: (e2) ONE read-again (`invalidate`, `EventsNotRetained`), from the
     /// token; (e3) then delivery goes on: z is applied after it.
     #[tokio::test]
     async fn a_rewound_member_lacking_another_nodes_write_waits_for_it_then_tells_the_receiver_to_read_again()
@@ -6908,7 +6948,7 @@ pub(crate) mod tests {
         }
         assert!(
             read_agains_applied(&world.receiver) == 1 && read_again_from(&world.receiver, &built),
-            "CLAIM (e2): ONE read-again (`invalidate`, `eventsNotRetained`), from the token: {:?}",
+            "CLAIM (e2): ONE read-again (`invalidate`, `EventsNotRetained`), from the token: {:?}",
             summary(&world.receiver.heard())
         );
         write_of(a, AFTER_Z, "z");
@@ -7266,7 +7306,7 @@ pub(crate) mod tests {
     /// A's later records. B's retention removes every entry older than B's own start-up writes, which T2 does not name
     /// (no member of B's origin reached A). PREMISES: B has collected past T1's vector;
     /// (F3) at every origin, B's collected record, capped at B's witnessed vector, is at or below T2's vector. B passes,
-    /// three times. CLAIMS: no `eventsNotRetained` is applied (one refused `412` from T1 is allowed), and the newer
+    /// three times. CLAIMS: no `EventsNotRetained` is applied (one refused `412` from T1 is allowed), and the newer
     /// token is planned from; then B writes document 3, and it is the next body applied.
     #[tokio::test]
     async fn a_member_that_never_heard_of_the_newer_token_gives_the_receiver_no_read_again_it_accepts()
@@ -7319,7 +7359,7 @@ pub(crate) mod tests {
                     .filter(|h| h.status == 412)
                     .all(|h| h.sent_from() == Some(t1.as_str()))
                 && place_of(&b, subscription).is_some_and(|place| place != t1),
-            "CLAIM: no `eventsNotRetained` is applied (one refused `412` from T1 is allowed), and the newer token is \
+            "CLAIM: no `EventsNotRetained` is applied (one refused `412` from T1 is allowed), and the newer token is \
              planned from: {:?}",
             summary(&from_b)
         );
@@ -7355,7 +7395,7 @@ pub(crate) mod tests {
     /// E2) and `quiet` (the quiet origin's entries, u among them), then a NEWER entry of the quiet origin. One retention
     /// pass, by hand, on B: it removes every entry older than B's own start-up writes, which the token does not name (no
     /// member of B's origin reached A). PREMISES: it removed u, and nothing of B's origin. B passes three times. CLAIM:
-    /// the receiver ACCEPTS no `eventsNotRetained` (one refused `412` is allowed).
+    /// the receiver ACCEPTS no `EventsNotRetained` (one refused `412` is allowed).
     async fn b_removes_u_and_takes_over(
         receiver: &KeepingReceiver,
         b_takes: &[OplogEntry],
@@ -7390,7 +7430,7 @@ pub(crate) mod tests {
         }
         assert!(
             read_agains_applied(receiver) == 0,
-            "CLAIM: the receiver accepts no `eventsNotRetained` (one refused `412` is allowed): {:?}",
+            "CLAIM: the receiver accepts no `EventsNotRetained` (one refused `412` is allowed): {:?}",
             summary(&receiver.heard()[at..])
         );
     }

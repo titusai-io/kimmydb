@@ -233,7 +233,6 @@ pub struct StorageReadings {
     /// that fails fails the scrape, as every other reading here does, instead
     /// of reporting none.
     pub webhook_active: u64,
-    pub webhook_invalidated: u64,
     /// Registry records that do not decode as a document: counted, rather
     /// than failing the scrape, so one bad record is visible without taking
     /// the page down.
@@ -536,7 +535,6 @@ pub struct MetricsSnapshot {
     pub webhook_failed: u64,
     pub webhook_events: u64,
     pub webhook_active: u64,
-    pub webhook_invalidated: u64,
     pub webhook_unreadable: u64,
     pub webhook_backlog_secs: u64,
     pub cluster_members: u64,
@@ -1670,7 +1668,6 @@ impl Metrics {
             webhook_failed: self.get(&self.webhook_failed),
             webhook_events: self.get(&self.webhook_events),
             webhook_active: readings.webhook_active,
-            webhook_invalidated: readings.webhook_invalidated,
             webhook_unreadable: readings.webhook_unreadable,
             webhook_backlog_secs: self.get(&self.webhook_backlog_secs),
             cluster_members: readings.cluster_members,
@@ -2116,7 +2113,6 @@ impl Metrics {
              # HELP kimmy_webhook_subscriptions Registered subscriptions by state, counted from this node's registry when this page is read.\n\
              # TYPE kimmy_webhook_subscriptions gauge\n\
              kimmy_webhook_subscriptions{{state=\"active\"}} {wh_active}\n\
-             kimmy_webhook_subscriptions{{state=\"invalidated\"}} {wh_invalid}\n\
              kimmy_webhook_subscriptions{{state=\"unreadable\"}} {wh_unreadable}\n\
              # HELP kimmy_webhook_backlog_seconds Age of the oldest undelivered event, across subscriptions this node owns, as of the dispatcher's last pass; kimmy_task_progress_age_seconds says how old that is.\n\
              # TYPE kimmy_webhook_backlog_seconds gauge\n\
@@ -2395,7 +2391,6 @@ impl Metrics {
             index_unkeyed = readings.index_unkeyed,
             index_unkeyed_refusals = readings.index_unkeyed_refusals,
             wh_active = readings.webhook_active,
-            wh_invalid = readings.webhook_invalidated,
             wh_unreadable = readings.webhook_unreadable,
             wh_backlog = self.get(&self.webhook_backlog_secs),
             cluster = readings.cluster_members,
@@ -3128,7 +3123,7 @@ fn render_yield(out: &mut String, y: &YieldReading) {
     }
     let _ = writeln!(
         out,
-        "# HELP kimmy_owner_class_owned Items of the class this member owned at its last owner check: owned non-invalidated subscriptions, owned embedding collections, TTL collections it expires. 0 while the class is yielded or gated, and the last value it had while its task is stuck (a stalled class does not update it). Read it beside the state: a negative test that nothing owned work proves nothing. For embeddings the count is set by the worker's loop, so while a provider call is held it lags until the call ends; the class is judged by its heartbeat meanwhile.\n\
+        "# HELP kimmy_owner_class_owned Items of the class this member owned at its last owner check: owned subscriptions, owned embedding collections, TTL collections it expires. 0 while the class is yielded or gated, and the last value it had while its task is stuck (a stalled class does not update it). Read it beside the state: a negative test that nothing owned work proves nothing. For embeddings the count is set by the worker's loop, so while a provider call is held it lags until the call ends; the class is judged by its heartbeat meanwhile.\n\
          # TYPE kimmy_owner_class_owned gauge"
     );
     for (i, class) in classes.into_iter().enumerate() {
@@ -3622,7 +3617,6 @@ mod tests {
             sync_ddl_relogged: 91,
             sync_horizon_state_held: 92,
             webhook_active: 15,
-            webhook_invalidated: 16,
             webhook_unreadable: 38,
             cluster_members: 18,
             writer_wait: kimmy_storage::WriterWaitSnapshot {
@@ -4280,7 +4274,6 @@ kimmy_webhook_events_total 27
 # HELP kimmy_webhook_subscriptions Registered subscriptions by state, counted from this node's registry when this page is read.
 # TYPE kimmy_webhook_subscriptions gauge
 kimmy_webhook_subscriptions{state=\"active\"} 15
-kimmy_webhook_subscriptions{state=\"invalidated\"} 16
 kimmy_webhook_subscriptions{state=\"unreadable\"} 38
 # HELP kimmy_webhook_backlog_seconds Age of the oldest undelivered event, across subscriptions this node owns, as of the dispatcher's last pass; kimmy_task_progress_age_seconds says how old that is.
 # TYPE kimmy_webhook_backlog_seconds gauge
@@ -4803,7 +4796,7 @@ kimmy_owner_class_state{class=\"embeddings\",state=\"suspect\"} 0
 kimmy_owner_class_state{class=\"embeddings\",state=\"stalled\",cause=\"local\"} 0
 kimmy_owner_class_state{class=\"embeddings\",state=\"stalled\",cause=\"runtime\"} 0
 kimmy_owner_class_state{class=\"embeddings\",state=\"stalled\",cause=\"probation\"} 0
-# HELP kimmy_owner_class_owned Items of the class this member owned at its last owner check: owned non-invalidated subscriptions, owned embedding collections, TTL collections it expires. 0 while the class is yielded or gated, and the last value it had while its task is stuck (a stalled class does not update it). Read it beside the state: a negative test that nothing owned work proves nothing. For embeddings the count is set by the worker's loop, so while a provider call is held it lags until the call ends; the class is judged by its heartbeat meanwhile.
+# HELP kimmy_owner_class_owned Items of the class this member owned at its last owner check: owned subscriptions, owned embedding collections, TTL collections it expires. 0 while the class is yielded or gated, and the last value it had while its task is stuck (a stalled class does not update it). Read it beside the state: a negative test that nothing owned work proves nothing. For embeddings the count is set by the worker's loop, so while a provider call is held it lags until the call ends; the class is judged by its heartbeat meanwhile.
 # TYPE kimmy_owner_class_owned gauge
 kimmy_owner_class_owned{class=\"ttl\"} 1601
 kimmy_owner_class_owned{class=\"webhooks\"} 1602
@@ -5085,10 +5078,6 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
         ));
         expect(&format!("kimmy_webhook_events_total {}\n", s.webhook_events));
         expect(&format!("kimmy_webhook_subscriptions{{state=\"active\"}} {}\n", s.webhook_active));
-        expect(&format!(
-            "kimmy_webhook_subscriptions{{state=\"invalidated\"}} {}\n",
-            s.webhook_invalidated
-        ));
         expect(&format!(
             "kimmy_webhook_subscriptions{{state=\"unreadable\"}} {}\n",
             s.webhook_unreadable
@@ -5660,8 +5649,8 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
                 // Since ADR-187, one progress age per background writer, with
                 // no startup behind this render to leave any out.
                 + PROGRESS_WRITERS.len()
-                // And a third subscription state, for records that do not decode.
-                + 1
+                // A third subscription state, for records that do not decode, was counted here; unit WH 1d
+                // removed `invalidated`, so the two states are `active` and `unreadable`, and nothing is added.
                 // ADR-189: batches stopped at a creation waiting for the drop
                 // purger, a third reason for a skipped entry.
                 + 1
