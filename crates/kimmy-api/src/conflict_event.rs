@@ -111,14 +111,21 @@ fn loser_value_json(value: &LossValue) -> Value {
     }
 }
 
-/// The winner with its value left out: its stamp stays, so a receiver still knows which write won.
-fn winner_json_without_value(winner: Option<ConflictWinner>) -> Value {
+/// Why a webhook event leaves a value or a document out because it alone exceeds `webhooks.max_payload_bytes`: a token,
+/// as `historyEntry` is (unit WH, pair 2). The same for a `conflictResolved`'s winner and a document event's document.
+pub const PAYLOAD_TOO_LARGE: &str = "payloadTooLarge";
+
+/// Why a webhook's `conflictResolved` leaves both values out: its receiver keeps no token (unit WH, pair 2; W14).
+const NO_RECEIVER_TOKEN: &str = "noReceiverToken";
+
+/// The winner with its value left out for `reason`: its stamp stays, so a receiver still knows which write won.
+fn winner_json_without_value(winner: Option<ConflictWinner>, reason: &str) -> Value {
     match winner {
         None => Value::Null,
         Some(winner) => json!({
             "stamp": stamp_text(&winner.stamp),
             "valueOmitted": true,
-            "omittedReason": "value exceeds webhooks.max_payload_bytes; read the cell from the collection",
+            "omittedReason": reason,
         }),
     }
 }
@@ -173,7 +180,7 @@ pub fn body_reported(entry: &OplogEntry, report: &ConflictReport) -> Option<Valu
 
 /// What a loss entry tells, without a resume token: the fields a change stream and a webhook share. `winner` is what the caller read at its
 /// delivery. With `omit_winner_value` the winner's value is left out and says so (a webhook event that would not fit its payload cap,
-/// where an event is never dropped for its size): `{"stamp": …, "valueOmitted": true, "omittedReason": …}`.
+/// where an event is never dropped for its size): `{"stamp": …, "valueOmitted": true, "omittedReason": "payloadTooLarge"}`.
 pub fn body(
     entry: &OplogEntry,
     winner: Option<ConflictWinner>,
@@ -185,8 +192,11 @@ pub fn body(
     let id = entry.doc_id.as_ref()?;
     let (key, value) =
         kimmy_core::merge_state::MergeState::decode_loss_record(entry.body.as_deref()?).ok()?;
-    let winner =
-        if omit_winner_value { winner_json_without_value(winner) } else { winner_json(winner) };
+    let winner = if omit_winner_value {
+        winner_json_without_value(winner, PAYLOAD_TOO_LARGE)
+    } else {
+        winner_json(winner)
+    };
     Some(json!({
         "operationType": "conflictResolved",
         "eventId": conflict_event_id(entry.collection, id, &key),
@@ -201,6 +211,24 @@ pub fn body(
         },
         "winner": winner,
     }))
+}
+
+/// [`body`] for a webhook receiver that keeps NO token (unit WH, pair 2; plan draft 7n, 6.5, and Chris's W14): no value of
+/// either write. `winner` is `{"stamp": …, "valueOmitted": true, "omittedReason": "noReceiverToken"}` (a winner read for its
+/// stamp is not a document sent; a `null` winner stays `null`), and `loser` is the same with the lost write's stamp, its
+/// value and `truncated` (which describes the value) left out. `path`, `kind`, `documentKey` and the ids stay. A report
+/// of an ended life is [`body_reported`]'s, whose `historyEntry` is kept over this reason.
+pub fn body_without_values(entry: &OplogEntry, winner: Option<ConflictWinner>) -> Option<Value> {
+    let mut event = body(entry, None, false)?;
+    let (key, _) =
+        kimmy_core::merge_state::MergeState::decode_loss_record(entry.body.as_deref()?).ok()?;
+    event["winner"] = winner_json_without_value(winner, NO_RECEIVER_TOKEN);
+    event["loser"] = json!({
+        "stamp": stamp_text(&key.stamp),
+        "valueOmitted": true,
+        "omittedReason": NO_RECEIVER_TOKEN,
+    });
+    Some(event)
 }
 
 /// Whether `entry` is a loss entry [`body`] can render: a document key and a body that decodes.

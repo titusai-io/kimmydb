@@ -19,6 +19,13 @@ curl -X POST https://node:7878/v1/db/shop/coll/orders/webhooks \
 `operations` is optional: absent or empty is `insert`, `update`, `replace` and `delete`. `conflictResolved` is the one operation that is
 never implied: name it to be told of [lost writes](#lost-writes-conflictresolved).
 
+`receiverToken` is optional. `true` registers a receiver that keeps a token: every
+delivery names where the receiver stands ([In a cluster](#in-a-cluster)), and it
+is sent documents and the values of a lost write ([What an event
+shows](#what-an-event-shows)). Absent or `false`, the receiver keeps no token and
+is sent neither. The listing shows it as registered. New in 0.62.0: before it, a
+registration could not carry it.
+
 Registering requires the **`webhook`** action on the collection. It is separate
 from `watch` on purpose: a change stream ends when the client disconnects and
 dies with its token, while a webhook keeps sending to an address the grant never
@@ -46,7 +53,9 @@ The timestamp is **inside** the signature. Signing the body alone would leave it
 free to change, so a captured delivery could be replayed later with a fresh
 timestamp and still verify.
 
-The body is a batch:
+The body is a batch. To a receiver that keeps a token (`receiverToken: true`, [In a
+cluster](#in-a-cluster)) an event carries the document, and the body also carries the
+`from` and `to` tokens:
 
 ```json
 { "subscription": "wh_…",
@@ -54,6 +63,15 @@ The body is a batch:
                 "database": "shop", "collection": "orders",
                 "clusterTime": "1786…", "documentKey": {"_id": 1},
                 "fullDocument": {"_id": 1, "item": "widget"} } ] }
+```
+
+To a receiver that keeps no token the same event carries no document ([What an
+event shows](#what-an-event-shows)):
+
+```json
+{ "eventId": "1786…-ec4c…-0000…", "operationType": "insert",
+  "database": "shop", "collection": "orders", "clusterTime": "1786…",
+  "documentKey": {"_id": 1}, "documentOmitted": "noReceiverToken" }
 ```
 
 Every event names its database and collection, so one receiver fed by several
@@ -92,6 +110,43 @@ across nodes, which is what the leaderless design says everywhere else.
 **A new subscription starts from now.** Registering does not replay history —
 otherwise a webhook on a busy collection would be answered with up to a whole
 `oplog_retention_secs` of events nobody asked for.
+
+---
+
+## What an event shows
+
+**To a receiver that keeps a token, a document event is what a [change
+stream](change-streams.md) shows**, read by the delivering node when it sends the
+event, never the write's own copy of the document:
+
+- In a `field` collection the event carries the document as the delivering node
+  holds it, under the write's name. Where the document stands, a delete is sent as
+  `replace`; where it does not, any write of it is sent as `delete`. So a receiver
+  that applies each event's document in order ends holding what that node holds.
+- `operations` is judged on the name **sent**: a subscription that lists `delete`
+  alone is told a removal that arrives under an update's entry.
+- In a `document` collection the event carries the write's own document.
+- A write of a collection that was dropped, and perhaps made again, is sent
+  **bare**: its own name, `documentKey`, and no `fullDocument`. Nothing of its
+  content is sent in any form. Every such write is still sent, in order.
+- A stored document that cannot be read sends nothing for the subscription in that
+  pass: never the write's own copy, and never a bare event. A later pass delivers it
+  once it can be read.
+
+**A receiver that keeps no token is sent no document, in any collection.** Each
+document event is bare, under the write's own name, with `documentKey` and
+`documentOmitted: "noReceiverToken"`. The name says what was written, not what
+stands now: **on such an event, read the document; do not apply the name.**
+`operations` is judged on that name. Its
+[`conflictResolved`](#lost-writes-conflictresolved) events carry no value of either
+write.
+
+**Changed in 0.62.0, for receivers.** A receiver that keeps no token was sent
+`fullDocument`, and `conflictResolved`'s `winner.value`, `loser.value` and
+`loser.truncated`; it is now sent none of them. Registration now takes
+`receiverToken`: register with `"receiverToken": true` to be sent documents.
+The reason an oversized event gives (`omittedReason`) was a sentence; it is now
+the token `payloadTooLarge`.
 
 ---
 
@@ -303,8 +358,9 @@ before.
 ### When a document is too large
 
 Batches are trimmed to fit `max_payload_bytes`; whatever does not fit goes in
-the next request. A **single** event whose document alone exceeds the cap is
-delivered without it:
+the next request. The size is the size of what is sent: in a `field` collection,
+the document the delivering node holds. A **single** event whose document alone
+exceeds the cap is delivered without it:
 
 ```json
 {
@@ -312,9 +368,13 @@ delivered without it:
   "operationType": "update",
   "documentKey": { "_id": 42 },
   "fullDocumentOmitted": true,
-  "omittedReason": "document exceeds webhooks.max_payload_bytes; fetch it from the collection"
+  "omittedReason": "payloadTooLarge"
 }
 ```
+
+`omittedReason` is a token. Until 0.62.0 it was the sentence `"document exceeds
+webhooks.max_payload_bytes; fetch it from the collection"`, which
+`payloadTooLarge` replaces.
 
 The change is still delivered — only the copy of the document is not, and the
 receiver can read it from the collection. Dropping the event instead would
@@ -378,6 +438,13 @@ The fields are the ones a [change stream](change-streams.md#conflictresolved) ca
 that was dropped (its stamp, its value, cut to `storage.loss_value_cut_bytes` (64 by default) and marked `truncated` when longer). `winner` is what stands **at the moment of
 delivery**, read by the node that delivers: the stamp and value of the cell now at `path`, or `null` when the document is gone.
 
+**To a receiver that keeps no token, neither value is sent.** `loser` is `{"stamp": …, "valueOmitted": true, "omittedReason":
+"noReceiverToken"}`, with no `truncated` (which describes the value), and `winner` is the same with the winner's stamp (`null` stays
+`null`). `path`, `kind`, `documentKey` and the ids stay. **A report of a life that has ended** (the collection was dropped, and
+perhaps made again) leaves both values out for every receiver, as a [change stream](change-streams.md#conflictresolved) does:
+`"winner": {"valueOmitted": true, "omittedReason": "historyEntry"}` with no stamp, and `loser` with its stamp and `"omittedReason":
+"historyEntry"`. That reason is kept over `noReceiverToken`.
+
 ### What to do with it
 
 **Deduplicate on `eventId`, and never compare bodies.** The `eventId` is `cr1-` and a SHA-256 of the collection, the document key, the
@@ -402,8 +469,11 @@ The loser's value is cut, but the winner can be a whole subdocument or array. An
 
 ```json
 "winner": { "stamp": "1795…-9f3c…-0000…", "valueOmitted": true,
-            "omittedReason": "value exceeds webhooks.max_payload_bytes; read the cell from the collection" }
+            "omittedReason": "payloadTooLarge" }
 ```
+
+Until 0.62.0 this `omittedReason` was the sentence `"value exceeds webhooks.max_payload_bytes; read the cell from the
+collection"`, which the token `payloadTooLarge` replaces.
 
 ---
 

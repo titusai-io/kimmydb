@@ -3358,6 +3358,16 @@ paths:
                   items:
                     type: string
                     enum: [insert, update, replace, delete, conflictResolved]
+                receiverToken:
+                  type: boolean
+                  default: false
+                  description: |
+                    `true` registers a receiver that keeps a token: every
+                    delivery names where the receiver stands, and it is sent
+                    each event's `fullDocument` and a `conflictResolved`
+                    event's values. Absent or `false`, the receiver keeps no
+                    token and is sent neither (`documentOmitted:
+                    "noReceiverToken"`). See docs/webhooks.md. New in 0.62.0.
       responses:
         "200":
           description: Registered. The secret appears here and nowhere else.
@@ -4986,7 +4996,7 @@ components:
     Webhook:
       type: object
       description: A registered subscription. The signing secret is never included.
-      required: [id, database, collection, url, operations, createdBy, createdMs, waitingOn]
+      required: [id, database, collection, url, operations, receiverToken, createdBy, createdMs, waitingOn]
       properties:
         id: { type: string }
         database: { type: string }
@@ -4998,6 +5008,11 @@ components:
           items:
             type: string
             enum: [insert, update, replace, delete, conflictResolved]
+        receiverToken:
+          type: boolean
+          description: |
+            Whether the receiver keeps a token, as registered: `false` for a
+            subscription registered without it.
         createdBy:
           type: string
           description: |
@@ -5175,7 +5190,10 @@ components:
               description: |
                 The lost write. In a report of an ended life (its entry or the lost write is
                 history of a life that has ended, or the collection is gone) its value is left
-                out: `valueOmitted`, with `omittedReason: historyEntry`.
+                out: `valueOmitted`, with `omittedReason: historyEntry`. A webhook whose receiver
+                keeps no token (`receiverToken` not set) is sent no value of either write: the
+                same form, with `omittedReason: noReceiverToken`, and `historyEntry` where both
+                hold.
               oneOf:
                 - type: object
                   required: [stamp, value, truncated]
@@ -5191,7 +5209,7 @@ components:
                   properties:
                     stamp: { type: string }
                     valueOmitted: { const: true }
-                    omittedReason: { const: historyEntry }
+                    omittedReason: { enum: [historyEntry, noReceiverToken] }
             winner:
               description: |
                 The winner at delivery: the cell now at the path, read from the stored
@@ -5200,7 +5218,11 @@ components:
                 itself. `null` when the document or the cell is gone. For a record about
                 the whole document, the stamp of the standing life and `value: null`. In a
                 report of an ended life, left out with no stamp (no winner is read):
-                `valueOmitted`, `omittedReason: historyEntry`; never `null` there.
+                `valueOmitted`, `omittedReason: historyEntry`; never `null` there. A webhook
+                leaves the value out and keeps the stamp where the event alone exceeds
+                `webhooks.max_payload_bytes` (`omittedReason: payloadTooLarge`) and where its
+                receiver keeps no token (`omittedReason: noReceiverToken`; a `null` winner stays
+                `null`).
               oneOf:
                 - type: "null"
                 - type: object
@@ -5213,6 +5235,12 @@ components:
                   properties:
                     valueOmitted: { const: true }
                     omittedReason: { const: historyEntry }
+                - type: object
+                  required: [stamp, valueOmitted, omittedReason]
+                  properties:
+                    stamp: { type: string }
+                    valueOmitted: { const: true }
+                    omittedReason: { enum: [payloadTooLarge, noReceiverToken] }
         - type: object
           title: invalidate
           description: |

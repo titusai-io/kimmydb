@@ -1453,8 +1453,45 @@ fn wanted(entry: &OplogEntry, collection_id: u64, operations: &[String]) -> bool
     operations.is_empty() || operations.iter().any(|o| o == name)
 }
 
+/// **What a keeping subscription's batch is taken from** (unit WH, pair 2; plan draft 7n, 4): its `operations` is judged
+/// on the name SENT, which only the read makes (a `field` entry is shown as the member holds the document), so a document
+/// entry of the collection is taken here whatever its kind, and judged after the read ([`assemble`]); what the list
+/// leaves out is then covered as an entry that is not wanted is. A list that names no document operation lists no
+/// document event under any name, so there, and for any other entry, it is judged as [`wanted`] judges it.
+fn taken_for_keeping(entry: &OplogEntry, collection_id: u64, operations: &[String]) -> bool {
+    if entry.kind.is_document()
+        && (operations.is_empty()
+            || operations.iter().any(|o| DOCUMENT_OPERATIONS.contains(&o.as_str())))
+    {
+        return entry.collection.0 == collection_id;
+    }
+    wanted(entry, collection_id, operations)
+}
+
+/// The names a document event is sent under.
+const DOCUMENT_OPERATIONS: [&str; 4] = ["insert", "update", "replace", "delete"];
+
+/// Whether `operations` asks for an event sent under `name` (an empty list: the document operations).
+fn listed(operations: &[String], name: &str) -> bool {
+    operations.is_empty() || operations.iter().any(|o| o == name)
+}
+
+/// The name a document entry's own write is shown by.
+fn own_operation(kind: OpKind) -> &'static str {
+    match kind {
+        OpKind::Insert => "insert",
+        OpKind::Update => "update",
+        OpKind::Replace => "replace",
+        OpKind::Delete => "delete",
+        _ => "unknown",
+    }
+}
+
 /// The operation name a subscription lists to be told of lost writes.
 const CONFLICT_RESOLVED: &str = "conflictResolved";
+
+/// Why a document event is sent without its document (unit WH, pair 2): its receiver keeps no token (W14, W17).
+const NO_RECEIVER_TOKEN: &str = "noReceiverToken";
 
 /// The event body a receiver gets, in the change-stream shape.
 ///
@@ -1494,6 +1531,38 @@ fn render_without_document(entry: &OplogEntry, database: &str, collection: &str)
     if let Some(id) = &entry.doc_id {
         payload["documentKey"] = json!({ "_id": crate::json::bson_to_json(&id.to_bson()) });
     }
+    payload
+}
+
+/// **A document entry's event for a receiver that keeps a token, as S2 shows it** (unit WH, pair 2; plan draft 7n, 4):
+/// the name and the document of `shown`, the read [`kimmy_storage::Engine::shown_for_delivery`] made, never the entry's
+/// own body. An entry S2 sends bare (history here, or a collection with no row) goes under its own name with
+/// `documentKey` and no `fullDocument`; so does one the read showed nothing for. With `with_document` false the
+/// document is left out (rule 2 of [`assemble`]).
+fn render_shown(
+    entry: &OplogEntry,
+    database: &str,
+    collection: &str,
+    shown: Option<&kimmy_storage::Shown>,
+    with_document: bool,
+) -> Value {
+    let mut payload = render_without_document(entry, database, collection);
+    if let Some(shown) = shown {
+        payload["operationType"] = json!(shown.operation);
+        if with_document && let Some(document) = &shown.document {
+            payload["fullDocument"] = crate::json::document_to_json(document);
+        }
+    }
+    payload
+}
+
+/// **A document entry's event for a receiver that keeps no token** (unit WH, pair 2; plan draft 7n, 6.5, [MINE W17],
+/// and Chris's W14: every collection): the bare form, under the entry's own name, with `documentKey` and
+/// `documentOmitted: "noReceiverToken"`, and no document. No read is made for it. The name is the write's and says
+/// nothing of what stands now: such a receiver reads the document.
+fn render_tokenless(entry: &OplogEntry, database: &str, collection: &str) -> Value {
+    let mut payload = render_without_document(entry, database, collection);
+    payload["documentOmitted"] = json!(NO_RECEIVER_TOKEN);
     payload
 }
 
@@ -1545,6 +1614,7 @@ fn assemble(
         h: VersionVector::new(),
         lowest: None,
         passed_over: 0,
+        filtered: 0,
     };
     // Accumulated rather than re-serialising the whole batch per candidate,
     // which would be quadratic in the batch size. Compact JSON adds exactly the
@@ -1570,10 +1640,24 @@ fn assemble(
             out.passed_over += 1;
             continue;
         }
+        // **`operations` is judged on the name SENT** (unit WH, pair 2; plan draft 7n, 4): a keeping subscription's
+        // document entry was taken whatever its kind ([`taken_for_keeping`]), and its event's name is the one the read
+        // made. One the list leaves out sends nothing, and is covered as an entry that is not wanted is: its stamp joins
+        // what the delivery covers, and nothing joins H or the chain's `lowest`.
+        if keeping.is_some() && entry.kind.is_document() {
+            let sent =
+                shown.shown.as_ref().map_or_else(|| own_operation(entry.kind), |s| s.operation);
+            if !listed(&job.operations, sent) {
+                out.stamps.push(entry.stamp);
+                out.filtered += 1;
+                continue;
+            }
+        }
         // A loss entry is told by the owner whatever its origin (V6M2), as the event of its record: the same
         // `eventId` for every entry that carries it. What it reports is read here, at the delivery being planned.
+        // The size judged below is the size of what is sent: for a keeping receiver, the document S2 showed.
         let Some(candidate) =
-            render_entry(entry, &job.database, &job.collection, shown.report.as_ref(), false)
+            render_entry(entry, &job.database, &job.collection, &shown, job.keeps_token, false)
         else {
             continue;
         };
@@ -1594,7 +1678,8 @@ fn assemble(
                     entry,
                     &job.database,
                     &job.collection,
-                    shown.report.as_ref(),
+                    &shown,
+                    job.keeps_token,
                     true,
                 )
                 .unwrap_or(candidate);
@@ -1607,11 +1692,23 @@ fn assemble(
                 break;
             }
             // Rule 2: too large on its own, so the document comes off rather
-            // than the event being skipped.
-            let mut stripped = render_without_document(entry, &job.database, &job.collection);
-            stripped["fullDocumentOmitted"] = json!(true);
-            stripped["omittedReason"] =
-                json!("document exceeds webhooks.max_payload_bytes; fetch it from the collection");
+            // than the event being skipped. The size was judged on what is sent (unit WH, pair 2): for a keeping
+            // receiver the document S2 showed, so the event keeps S2's name. One with no token is sent no document
+            // (W14), so its event goes as it is (rule 3).
+            let stripped = if job.keeps_token {
+                let mut stripped = render_shown(
+                    entry,
+                    &job.database,
+                    &job.collection,
+                    shown.shown.as_ref(),
+                    false,
+                );
+                stripped["fullDocumentOmitted"] = json!(true);
+                stripped["omittedReason"] = json!(crate::conflict_event::PAYLOAD_TOO_LARGE);
+                stripped
+            } else {
+                candidate
+            };
             out.events.push(stripped);
             out.take(entry, &shown);
             warn!(
@@ -1648,6 +1745,9 @@ struct Assembled {
     lowest: Option<Hlc>,
     /// How many of `stamps` were passed over below the boundary (N2-D), with no event.
     passed_over: usize,
+    /// How many of `stamps` a keeping subscription's `operations` left out by the name sent (unit WH, pair 2), with no
+    /// event.
+    filtered: usize,
 }
 
 impl Assembled {
@@ -1675,27 +1775,42 @@ impl Assembled {
     }
 }
 
-/// One entry as the event a receiver gets: a document change in the change-stream shape, or a loss entry as
-/// `conflictResolved`, reporting what S2's one read found (`report`: none where it found nothing to tell).
+/// One entry as the event a receiver gets, from what S2's one read found (`shown`): a document change in the
+/// change-stream shape, or a loss entry as `conflictResolved` (its report: none where the read found nothing to tell).
 /// `None` for a loss entry that cannot be told (`wanted` keeps those out of a batch).
+///
+/// **Unit WH, pair 2** (plan draft 7n, 4 and 6.5): a receiver that keeps a token (`keeps_token`) is sent a document
+/// event as S2 shows it ([`render_shown`]), never the entry's body; one that keeps none is sent the bare form
+/// ([`render_tokenless`]) and a `conflictResolved` with neither value ([`crate::conflict_event::body_without_values`]).
+/// A report of an ended life leaves both values out as `historyEntry` for either receiver: that reason is kept over
+/// `noReceiverToken`.
 fn render_entry(
     entry: &OplogEntry,
     database: &str,
     collection: &str,
-    report: Option<&ConflictReport>,
+    shown: &ShownForDelivery,
+    keeps_token: bool,
     omit_winner_value: bool,
 ) -> Option<Value> {
     if !entry.kind.is_loss_record() {
-        return Some(render(entry, database, collection));
+        return Some(if keeps_token {
+            render_shown(entry, database, collection, shown.shown.as_ref(), true)
+        } else {
+            render_tokenless(entry, database, collection)
+        });
     }
-    let mut event = match report {
-        Some(ConflictReport::EndedLife) => {
+    let mut event = match (&shown.report, keeps_token) {
+        (Some(ConflictReport::EndedLife), _) => {
             crate::conflict_event::body_reported(entry, &ConflictReport::EndedLife)?
         }
-        Some(ConflictReport::Winner(winner)) => {
+        (Some(ConflictReport::Winner(winner)), true) => {
             crate::conflict_event::body(entry, winner.clone(), omit_winner_value)?
         }
-        None => crate::conflict_event::body(entry, None, omit_winner_value)?,
+        (None, true) => crate::conflict_event::body(entry, None, omit_winner_value)?,
+        (Some(ConflictReport::Winner(winner)), false) => {
+            crate::conflict_event::body_without_values(entry, winner.clone())?
+        }
+        (None, false) => crate::conflict_event::body_without_values(entry, None)?,
     };
     event["database"] = json!(database);
     event["collection"] = json!(collection);
@@ -2393,8 +2508,18 @@ pub async fn dispatch_once_owned(
             // ONE predicate for the backlog count and the batch (unit WH 1c-1): wanted, not covered, and stamped at
             // or below the cap at its origin. An entry above the cap arrived after the one read: a later pass, whose
             // cap holds it, sends it. (An entry another member's write superseded is skipped in storage, K1.)
+            //
+            // A keeping subscription's document entries are judged on the name SENT, after the read (unit WH, pair 2):
+            // they are taken here whatever their kind ([`taken_for_keeping`]), and what `assemble` leaves out by its
+            // list is covered with the batch, so `taken` and this count stay one count.
+            let keeps = keeping.is_some();
             let owed = |e: &&OplogEntry| {
-                wanted(e, job.collection_id, &job.operations)
+                let taken = if keeps {
+                    taken_for_keeping(e, job.collection_id, &job.operations)
+                } else {
+                    wanted(e, job.collection_id, &job.operations)
+                };
+                taken
                     && progress.get(e.stamp.origin()) < e.stamp.hlc
                     && e.stamp.hlc <= cap.get(e.stamp.origin())
             };
@@ -2578,8 +2703,9 @@ pub async fn dispatch_once_owned(
                 }
             };
             let taken = assembled.stamps.len();
-            // Sent: what was taken, less what was passed over below the boundary (N2-D).
-            let events = taken - assembled.passed_over;
+            // Sent: what was taken, less what was passed over below the boundary (N2-D) and what the list left out by
+            // the name sent (unit WH, pair 2).
+            let events = taken - assembled.passed_over - assembled.filtered;
             // A batch passed over whole still sends its request, with no events: its `to` covers what was passed over,
             // so the next pass does not take the same entries again.
             // Through the whole window when this batch takes every wanted entry in it;

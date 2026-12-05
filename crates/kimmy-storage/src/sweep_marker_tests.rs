@@ -3377,10 +3377,12 @@ fn a_clients_vector_of_a_document_of_its_id_alone_is_refused_where_the_drop_was_
 /// | `snapshot.rs`, a carried delete with no live row under it | no live document is left | no live chunk is removed |
 /// | `rewind.rs`, three, with the member stopped | not decided here | not decided here |
 /// | `live_count.rs`, one: `put_bare_tombstone` writing through `put_record` | its callers' | its callers' |
+/// | `engine.rs`, one: a test seam (`test-hooks` only), a live record over a live one under the document's own stamp | not a product write: no worker is woken | the same |
 #[test]
 fn every_writer_of_the_documents_table_is_listed() {
     let listed: std::collections::BTreeMap<String, usize> = [
         ("docs.rs", 6),
+        ("engine.rs", 1),
         ("late_drop.rs", 4),
         ("live_count.rs", 1),
         ("modify.rs", 1),

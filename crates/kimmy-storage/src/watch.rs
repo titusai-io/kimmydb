@@ -272,15 +272,31 @@ enum Told {
     PassedOver,
 }
 
-/// Test seams (unit ST, S2): how many reads of a stored document, on this thread, made an event (FS-9); and a hook run
-/// once, the next time a stream on this thread has read a batch and is about to make the event of an entry of it, ahead
-/// of any read of that entry's document (ST-31).
+/// The count of S2's reads of a stored document record (unit WH, pair 2; FS-9 and WH-30 read it from the dispatcher's
+/// tests): how many reads of a stored document, on this thread, made an event. Test builds and `test-hooks` only, and it
+/// changes nothing it counts: a build without them has no counter and no bump.
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod document_read_seam {
+    thread_local! {
+        pub(crate) static DOCUMENT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// How many reads of a stored document, on this thread, have made an event so far.
+    pub fn document_reads_for_tests() -> usize {
+        DOCUMENT_READS.with(std::cell::Cell::get)
+    }
+}
+
+/// Test seams (unit ST, S2): how many reads of a stored document, on this thread, made an event (FS-9; the count is
+/// [`document_read_seam`]'s, named here as before); and a hook run once, the next time a stream on this thread has read a
+/// batch and is about to make the event of an entry of it, ahead of any read of that entry's document (ST-31).
 #[cfg(test)]
 pub(crate) mod shown_seam {
     use std::cell::RefCell;
 
+    pub(crate) use super::document_read_seam::DOCUMENT_READS;
+
     thread_local! {
-        pub(crate) static DOCUMENT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         static BEFORE_THE_READ: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     }
 
@@ -384,6 +400,11 @@ pub struct ShownForDelivery {
     pub oldest: Option<Hlc>,
     /// For a loss entry: what its `conflictResolved` reports. `None` for any other, or one that cannot be told.
     pub report: Option<crate::conflict_winner::ConflictReport>,
+    /// **S2 in the webhook's render** (unit WH, pair 2; plan draft 7n, 4): for a document entry, what the event shows,
+    /// from the same read as `h_term`: the name and the document a SHOWN stream sends for it (bare, under its own name,
+    /// for an entry that is history here or whose collection has no row; a `document` standing life's own image; a
+    /// `field` entry's member document where it stands, `delete` where it does not). `None` for any other entry.
+    pub shown: Option<Shown>,
     /// **N2-D** (unit WH, pair 1b): the entry arrived below the boundary it was judged by, and the stored record says
     /// the receiver must not be sent it. No event is sent for it, and it is covered as an entry that is not wanted is.
     pub passed_over: bool,
@@ -2725,8 +2746,8 @@ impl Engine {
         let Some(id) = &entry.doc_id else {
             return Ok((Told::Shown(Shown::bare(entry), None, None), found));
         };
-        #[cfg(test)]
-        shown_seam::DOCUMENT_READS.with(|reads| reads.set(reads.get() + 1));
+        #[cfg(any(test, feature = "test-hooks"))]
+        document_read_seam::DOCUMENT_READS.with(|reads| reads.set(reads.get() + 1));
         let key = crate::docs::doc_key(id)?;
         // The document; the oldest counted cell of the state it is made from (unit ST, R3, [MINE 11]): an event can
         // carry cells older than its entry, and the chain's `lowest` takes them. Counted as the embedding worker reads a
@@ -2854,8 +2875,9 @@ impl Engine {
 
     /// **What a keeping webhook's event shows, from S2's one read** (unit WH, pair 1a): the read a SHOWN stream makes for
     /// the same entry ([`Self::told`] for a document entry, [`Self::told_report`] for a loss entry), so that the
-    /// dispatcher and the stream take H, `lowest` and a `conflictResolved` report from the same function. Read where the
-    /// pass plans, one entry at a time, as the stream reads them. The mark is not judged here yet (pair 3).
+    /// dispatcher and the stream take H, `lowest`, a `conflictResolved` report and (unit WH, pair 2) the event a document
+    /// entry shows from the same function. Read where the pass plans, one entry at a time, as the stream reads them. The
+    /// mark is not judged here yet (pair 3).
     ///
     /// **N2-D** (unit WH, pair 1b; plan draft 7n, 6.4): `judged_below` is the arrival boundary the member's progress
     /// record holds, if any. An entry that arrived below it is judged as a SHOWN stream judges one below its resume's
@@ -2872,6 +2894,7 @@ impl Engine {
                     h_term: term,
                     oldest: None,
                     report: Some(report),
+                    shown: None,
                     passed_over: false,
                 },
                 ToldReport::Unreadable | ToldReport::Ended(_) => ShownForDelivery::default(),
@@ -2887,8 +2910,8 @@ impl Engine {
             None => false,
         };
         Ok(match self.told(entry, None, None, judged)?.0 {
-            Told::Shown(_, oldest, term) => {
-                ShownForDelivery { h_term: term, oldest, report: None, passed_over: false }
+            Told::Shown(shown, oldest, term) => {
+                ShownForDelivery { h_term: term, oldest, report: None, shown, passed_over: false }
             }
             Told::PassedOver => {
                 ShownForDelivery { passed_over: true, ..ShownForDelivery::default() }

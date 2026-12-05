@@ -1685,6 +1685,8 @@ enum Told {
     Burial,
     /// The member is stopped while it runs (a rewind); not traced against tokens (plan 1.3).
     Stopped,
+    /// A test seam only (`test-hooks`, which only `[dev-dependencies]` turn on), never a product route: nothing is told.
+    TestSeam,
 }
 
 /// Every product function that writes the documents table through `live_count`, as `file::function`, and how it is
@@ -1705,6 +1707,7 @@ const WRITERS: &[(&str, Told)] = &[
     ("gc.rs::remove_tombstones", Told::NoRead),
     ("engine.rs::purge_chunk", Told::Burial),
     ("rewind.rs::rewind_to", Told::Stopped),
+    ("engine.rs::put_raw_record_for_tests", Told::TestSeam),
 ];
 
 /// The one function that writes the mark (plan 1.3, 1.4).

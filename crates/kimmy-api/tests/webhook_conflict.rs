@@ -32,10 +32,14 @@ async fn register(
     state: &kimmy_api::SharedState,
     operations: Option<Vec<&str>>,
 ) -> Result<serde_json::Value, kimmy_api::error::ApiError> {
-    let request = kimmy_api::webhooks::RegisterRequest {
-        url: "http://127.0.0.1:9/hook".into(),
-        operations: operations.map(|names| names.into_iter().map(String::from).collect()),
-    };
+    // Unit WH, pair 2: the request from the body a caller sends (decoded as the API decodes it), whatever fields the
+    // request has.
+    let mut body = serde_json::json!({ "url": "http://127.0.0.1:9/hook" });
+    if let Some(names) = operations {
+        body["operations"] = serde_json::json!(names);
+    }
+    let request: kimmy_api::webhooks::RegisterRequest =
+        serde_json::from_value(body).expect("CLAIM: the registration's body decodes");
     kimmy_api::webhooks::register(
         state,
         &root(),
@@ -119,7 +123,9 @@ struct Received {
     event_id: String,
 }
 
-/// A receiver that records what arrives and answers 200.
+/// A receiver that records what arrives and answers 200. To a keeping subscription's request (one that carries `to`) it
+/// answers as a keeping receiver that applied it: with `X-Kimmy-Token: <to>` (unit WH, pair 2: the re-pinned rows keep a
+/// token, 7n section 10).
 async fn receiver() -> (std::net::SocketAddr, Arc<Mutex<Vec<Received>>>) {
     let seen: Arc<Mutex<Vec<Received>>> = Arc::default();
     let hits = Arc::new(AtomicUsize::new(0));
@@ -133,6 +139,7 @@ async fn receiver() -> (std::net::SocketAddr, Arc<Mutex<Vec<Received>>>) {
             tokio::spawn(async move {
                 let mut raw = Vec::new();
                 let mut buf = [0u8; 4096];
+                let mut echo = String::new();
                 loop {
                     let n = match stream.read(&mut buf).await {
                         Ok(0) | Err(_) => break,
@@ -153,6 +160,12 @@ async fn receiver() -> (std::net::SocketAddr, Arc<Mutex<Vec<Received>>>) {
                         };
                         let len: usize = header("content-length").parse().unwrap_or(0);
                         if body.len() >= len {
+                            if let Some(to) = serde_json::from_str::<Value>(body)
+                                .ok()
+                                .and_then(|b| b.get("to").and_then(Value::as_str).map(String::from))
+                            {
+                                echo = format!("X-Kimmy-Token: {to}\r\n");
+                            }
                             recorded.lock().push(Received {
                                 body: body.to_string(),
                                 event_id: header("x-kimmy-event-id"),
@@ -162,9 +175,10 @@ async fn receiver() -> (std::net::SocketAddr, Arc<Mutex<Vec<Received>>>) {
                         }
                     }
                 }
-                let _ = stream
-                    .write_all(b"HTTP/1.1 200 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await;
+                let response = format!(
+                    "HTTP/1.1 200 X\r\n{echo}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
             });
         }
     });
@@ -174,6 +188,21 @@ async fn receiver() -> (std::net::SocketAddr, Arc<Mutex<Vec<Received>>>) {
 /// A subscription stored directly, as the registry holds one, so that a test of delivery does not depend on registration. No progress
 /// is seeded: it is delivered whatever the oplog holds.
 fn subscribe(state: &kimmy_api::SharedState, url: &str, operations: &[&str]) -> String {
+    subscribe_as(state, url, operations, false)
+}
+
+/// The same, for a receiver that keeps a token (`receiverToken: true`; unit WH, pair 2: W14 sends a receiver that keeps
+/// none no value of either write, so a row that reads the values keeps a token, 7n section 10).
+fn subscribe_keeping(state: &kimmy_api::SharedState, url: &str, operations: &[&str]) -> String {
+    subscribe_as(state, url, operations, true)
+}
+
+fn subscribe_as(
+    state: &kimmy_api::SharedState,
+    url: &str,
+    operations: &[&str],
+    keeping: bool,
+) -> String {
     let meta = state
         .engine
         .create_system_collection("__kimmy", "__webhooks")
@@ -190,6 +219,7 @@ fn subscribe(state: &kimmy_api::SharedState, url: &str, operations: &[&str]) -> 
                 "url": url.to_string(),
                 "operations": operations.iter().map(|o| o.to_string()).collect::<Vec<_>>(),
                 "secret": "test-webhook-secret",
+                "receiverToken": keeping,
                 "createdBy": "root",
                 "createdMs": 1i64,
             },
@@ -282,7 +312,7 @@ async fn an_owner_with_a_clash() -> (
 #[tokio::test]
 async fn a_subscription_that_lists_conflict_resolved_is_delivered_the_clash() {
     let (state, _d, _other, _od, addr, seen) = an_owner_with_a_clash().await;
-    subscribe(&state, &format!("http://{addr}/hook"), &["conflictResolved"]);
+    subscribe_keeping(&state, &format!("http://{addr}/hook"), &["conflictResolved"]);
 
     let outcome = pass(&state).await;
 
@@ -409,7 +439,7 @@ async fn the_winner_is_the_cell_at_delivery() {
     later();
     // The cell is written again after the record's entries: the winner is what stands when the event is delivered.
     state.engine.replace(&coll, &DocId::Int64(1), doc! { "_id": 1, "x": 3 }, false).unwrap();
-    subscribe(&state, &format!("http://{addr}/hook"), &["conflictResolved"]);
+    subscribe_keeping(&state, &format!("http://{addr}/hook"), &["conflictResolved"]);
 
     pass(&state).await;
 
@@ -428,7 +458,7 @@ async fn the_winner_of_a_removed_field_is_the_removal_with_no_value() {
     let coll: CollectionMeta = state.engine.get_collection("shop", "orders").unwrap();
     later();
     state.engine.replace(&coll, &DocId::Int64(1), doc! { "_id": 1 }, false).unwrap();
-    subscribe(&state, &format!("http://{addr}/hook"), &["conflictResolved"]);
+    subscribe_keeping(&state, &format!("http://{addr}/hook"), &["conflictResolved"]);
 
     pass(&state).await;
 
@@ -596,7 +626,7 @@ async fn a_conflict_event_whose_winner_exceeds_the_cap_is_delivered_without_its_
         .engine
         .replace(&coll, &DocId::Int64(1), doc! { "_id": 1, "x": "w".repeat(6_000) }, false)
         .unwrap();
-    subscribe(&state, &format!("http://{addr}/hook"), &["conflictResolved"]);
+    subscribe_keeping(&state, &format!("http://{addr}/hook"), &["conflictResolved"]);
     let limits = dispatch::Limits { max_payload_bytes: 2_000, ..Default::default() };
     let mut backoff = dispatch::Backoff::default();
 
@@ -624,4 +654,206 @@ async fn a_conflict_event_whose_winner_exceeds_the_cap_is_delivered_without_its_
     );
     // And the subscription advances rather than wedging on the event.
     assert_eq!(pass_under(&state, &mut backoff, limits).await.delivered, 0);
+    // Unit WH, pair 2 (the manager's Q4): the reason is a token, as `historyEntry` is.
+    assert!(
+        told.iter().all(|e| e["winner"]["omittedReason"] == "payloadTooLarge"),
+        "CLAIM: the winner says why its value is left out with the token `payloadTooLarge`: {told:#?}"
+    );
+}
+
+// ---- Unit WH, pair 2: a receiver that keeps no token is sent no value of either write (W14; 7n 6.5 and 7.5) -------------
+
+/// WH-30c's marked texts: the clashing writes' values, a winner's sub-document, a winner standing at the path, a lost
+/// path, and a counter's total.
+const MARK_ONE: &str = "wh2-wh30c-mark-one";
+const MARK_TWO: &str = "wh2-wh30c-mark-two";
+const MARK_SUB: &str = "wh2-wh30c-sub-winner";
+const MARK_WINNER: &str = "wh2-wh30c-winner";
+const MARK_PATH: &str = "wh2_wh30c_lost_path";
+const MARK_TOTAL: i64 = 777_313_777;
+
+/// [`a_clash`], each write's value a marked text.
+fn a_marked_clash(owner: &Engine) -> (Engine, tempfile::TempDir) {
+    let ca = owner.get_collection("shop", "orders").unwrap();
+    owner.insert(&ca, doc! { "_id": 1, "x": 0 }).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let other = Engine::open(&dir.path().join("other.redb")).unwrap();
+    other.apply_batch(&everything(owner)).unwrap();
+    let cb = other.get_collection("shop", "orders").unwrap();
+    later();
+    owner.replace(&ca, &DocId::Int64(1), doc! { "_id": 1, "x": MARK_ONE }, false).unwrap();
+    other.replace(&cb, &DocId::Int64(1), doc! { "_id": 1, "x": MARK_TWO }, false).unwrap();
+    later();
+    owner.apply_batch(&everything(&other)).unwrap();
+    other.apply_batch(&everything(owner)).unwrap();
+    owner.apply_batch(&everything(&other)).unwrap();
+    (other, dir)
+}
+
+/// Document 1 standing on the owner with [`MARK_WINNER`] at `x`, and a loss entry for `x` relayed to it from another
+/// member, losing `value` (a counter's total, or a list of paths: what no write of the API makes at once).
+fn a_relayed_loss(owner: &Engine, value: LossValue) -> (Engine, tempfile::TempDir) {
+    let coll = owner.get_collection("shop", "orders").unwrap();
+    owner.insert(&coll, doc! { "_id": 1, "x": MARK_WINNER }).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let other = Engine::open(&dir.path().join("other.redb")).unwrap();
+    let writer = WriterId { node: other.node_id(), epoch: other.epoch() };
+    let loser = MStamp { hlc: Hlc::new(kimmy_storage::physical_now_ms(), 0), writer };
+    let key = LossKey::field(LossKind::Clash, Path::flat("x").unwrap(), loser);
+    let entry = OplogEntry {
+        stamp: Stamp::new(
+            Hlc::new(kimmy_storage::physical_now_ms() + 1, 0),
+            other.node_id(),
+            other.epoch(),
+        ),
+        kind: OpKind::LossRecord,
+        collection: coll.id,
+        doc_id: Some(DocId::Int64(1)),
+        body: Some(MergeState::encode_loss_record(&key, &value)),
+        meta: None,
+    };
+    owner.apply_batch(std::slice::from_ref(&entry)).unwrap();
+    assert!(!loss_entries(owner).is_empty(), "premise: the owner holds the loss entry");
+    (other, dir)
+}
+
+/// Whether `text` holds `mark`. A mark of digits alone (the counter's total) counts only as a whole number, with no digit
+/// or `.` on either side, so the digits of an HLC or a stamp cannot hold it (the tester's N7 on rev 2).
+fn holds_mark(text: &str, mark: &str) -> bool {
+    if !mark.bytes().all(|b| b.is_ascii_digit()) {
+        return text.contains(mark);
+    }
+    let bytes = text.as_bytes();
+    let apart = |at: Option<&u8>| at.is_none_or(|b| !b.is_ascii_digit() && *b != b'.');
+    text.match_indices(mark).any(|(at, _)| {
+        apart(at.checked_sub(1).and_then(|i| bytes.get(i))) && apart(bytes.get(at + mark.len()))
+    })
+}
+
+/// WH-30c (draft 4, M1; turned over; 7n 6.5 and 7.5): `conflictResolved` to a receiver with no token, a leg each for a
+/// scalar clash (leg 0), a sub-document or array winner (1), a counter's total (2), and a record whose loser is a list of
+/// paths (3); one test a leg (the tester's SHOULD 1 on rev 2, so each leg is shown red at base on its own). CLAIMS: neither
+/// `winner.value` nor `loser.value` nor any text of either is in the body; both say `valueOmitted` and `noReceiverToken`
+/// (a `null` winner stays `null`), the loser with no `truncated`; `path`, `kind`, the stamps and the ids stay.
+async fn wh30c(n: usize, leg: &str) {
+    use kimmy_core::merge_state::Num;
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_for(&dir);
+        state
+            .engine
+            .create_collection_with_policy("shop", "orders", MergePolicy::Field, None)
+            .unwrap();
+        let (addr, seen) = receiver().await;
+        let (_other, _od, marks) = match n {
+            0 => {
+                let (other, od) = a_marked_clash(&state.engine);
+                (other, od, vec![MARK_ONE.to_string(), MARK_TWO.to_string()])
+            }
+            1 => {
+                let (other, od) = a_marked_clash(&state.engine);
+                later();
+                let coll = state.engine.get_collection("shop", "orders").unwrap();
+                state
+                    .engine
+                    .replace(
+                        &coll,
+                        &DocId::Int64(1),
+                        doc! { "_id": 1, "x": { "deep": [MARK_SUB] } },
+                        false,
+                    )
+                    .unwrap();
+                (other, od, vec![MARK_ONE.to_string(), MARK_TWO.to_string(), MARK_SUB.to_string()])
+            }
+            2 => {
+                let (other, od) = a_relayed_loss(
+                    &state.engine,
+                    LossValue::Total(Num::Int64(i128::from(MARK_TOTAL))),
+                );
+                (other, od, vec![MARK_WINNER.to_string(), MARK_TOTAL.to_string()])
+            }
+            _ => {
+                let (other, od) = a_relayed_loss(
+                    &state.engine,
+                    LossValue::Fields(vec![Path::flat(MARK_PATH).unwrap()]),
+                );
+                (other, od, vec![MARK_WINNER.to_string(), MARK_PATH.to_string()])
+            }
+        };
+        subscribe(&state, &format!("http://{addr}/hook"), &["conflictResolved"]);
+
+        pass(&state).await;
+
+        let told = conflict_events(&seen);
+        let text = seen.lock().iter().map(|d| d.body.clone()).collect::<Vec<_>>().join("\n");
+        assert!(
+            !told.is_empty() && marks.iter().all(|m| !holds_mark(&text, m)),
+            "CLAIM ({leg}): neither `winner.value` nor `loser.value` nor any text of either is in the body: {text}"
+        );
+        let omitted = |v: &Value| {
+            v["valueOmitted"] == true
+                && v["omittedReason"] == "noReceiverToken"
+                && v.get("value").is_none()
+                && v["stamp"].is_string()
+        };
+        assert!(
+            told.iter().all(|e| {
+                omitted(&e["loser"])
+                    && e["loser"].get("truncated").is_none()
+                    && (e["winner"].is_null() || omitted(&e["winner"]))
+                    && e["path"] == "x"
+                    && e["kind"].is_string()
+                    && e["eventId"].as_str().is_some_and(|id| id.starts_with("cr1-"))
+                    && e["documentKey"]["_id"] == 1
+            }),
+            "CLAIM ({leg}): both say `valueOmitted` and `noReceiverToken`, the loser with no `truncated`; `path`, `kind`, \
+             the stamps and the ids stay: {told:#?}"
+        );
+    }
+}
+
+/// WH-30c0, [`wh30c`]'s leg 0.
+#[tokio::test]
+async fn a_tokenless_conflict_resolved_carries_neither_value_of_a_scalar_clash() {
+    wh30c(0, "a scalar clash").await;
+}
+
+/// WH-30c1, [`wh30c`]'s leg 1.
+#[tokio::test]
+async fn a_tokenless_conflict_resolved_carries_neither_value_of_a_sub_document_winner() {
+    wh30c(1, "a sub-document or array winner").await;
+}
+
+/// WH-30c2, [`wh30c`]'s leg 2.
+#[tokio::test]
+async fn a_tokenless_conflict_resolved_carries_neither_value_of_a_counters_total() {
+    wh30c(2, "a counter's total").await;
+}
+
+/// WH-30c3, [`wh30c`]'s leg 3.
+#[tokio::test]
+async fn a_tokenless_conflict_resolved_carries_neither_value_of_a_loser_of_paths() {
+    wh30c(3, "a loser that is a list of paths").await;
+}
+
+/// WH-30cg, a GUARD (WH-30c's): a scalar clash to a receiver with `receiverToken: true`. CLAIM: both values are sent.
+#[tokio::test]
+async fn a_keeping_conflict_resolved_carries_both_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    state.engine.create_collection_with_policy("shop", "orders", MergePolicy::Field, None).unwrap();
+    let (addr, seen) = receiver().await;
+    let (_other, _od) = a_marked_clash(&state.engine);
+    subscribe_keeping(&state, &format!("http://{addr}/hook"), &["conflictResolved"]);
+
+    pass(&state).await;
+
+    let told = conflict_events(&seen);
+    assert!(
+        !told.is_empty()
+            && told
+                .iter()
+                .all(|e| e["loser"]["value"].is_string() && e["winner"]["value"].is_string()),
+        "CLAIM (the guard, `receiverToken: true`): both values are sent: {told:#?}"
+    );
 }

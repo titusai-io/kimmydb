@@ -115,6 +115,9 @@ fn a_far_future_carried_delete_of_a_field_document_stops_the_page_and_applies_on
 #[test]
 fn every_file_that_writes_a_document_record_is_a_route_the_audit_names() {
     let known: std::collections::BTreeSet<&str> = [
+        // A test seam only (`test-hooks`, which only `[dev-dependencies]` turn on), never a product route: a live record
+        // over a live one under the document's own stored stamp; no remote stamp or state, the count unmoved.
+        "engine.rs",
         "docs.rs", // local writes, the document policy's apply, and the field apply behind the choke point
         "late_drop.rs", // a drop's bare tombstones, stamped by the (collection-level) drop entry
         "modify.rs", // a local update's write

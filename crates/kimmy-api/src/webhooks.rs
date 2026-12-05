@@ -90,6 +90,9 @@ pub struct Subscription {
     pub operations: Vec<WebhookOperation>,
     /// HMAC key for signing deliveries. Never returned after registration.
     pub secret: String,
+    /// The receiver keeps a token (`receiverToken: true`): every delivery names where it stands, and it is sent the
+    /// documents and the values of a lost write. One that keeps none is sent neither.
+    pub receiver_token: bool,
     /// Who registered it, for the audit trail. A subscription outlives the
     /// token that created it, so the record of who asked for it matters.
     pub created_by: String,
@@ -105,6 +108,7 @@ impl Subscription {
             "url": self.url.clone(),
             "operations": self.operations.iter().map(|o| o.name()).collect::<Vec<_>>(),
             "secret": self.secret.clone(),
+            "receiverToken": self.receiver_token,
             "createdBy": self.created_by.clone(),
             "createdMs": self.created_ms as i64,
         }
@@ -121,6 +125,8 @@ impl Subscription {
                 .get_array("operations")
                 .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>())
                 .unwrap_or_default(),
+            // What the dispatcher reads: a subscription stored with no field keeps no token.
+            "receiverToken": doc.get_bool("receiverToken").unwrap_or(false),
             "createdBy": doc.get_str("createdBy").unwrap_or_default(),
             "createdMs": doc.get_i64("createdMs").unwrap_or_default(),
         })
@@ -134,6 +140,10 @@ pub struct RegisterRequest {
     pub url: String,
     #[serde(default, deserialize_with = "crate::json::non_null_field")]
     pub operations: Option<Vec<String>>,
+    /// `receiverToken: true` registers a receiver that keeps a token, and is sent documents and the values of a lost
+    /// write; without it (or `false`) a receiver is sent neither. `null` is refused, as a missing value is not.
+    #[serde(default, rename = "receiverToken")]
+    pub receiver_token: bool,
 }
 
 /// Ensure the registry collection exists, and hand back its metadata.
@@ -212,6 +222,7 @@ pub async fn register(
         url: request.url.clone(),
         operations,
         secret: new_secret(),
+        receiver_token: request.receiver_token,
         created_by: auth.principal().user.clone(),
         created_ms: kimmy_storage::physical_now_ms(),
     };
@@ -362,7 +373,11 @@ mod tests {
         let policy =
             EgressPolicy::new(crate::egress::WEBHOOKS, Vec::new()).with_lookup(hung.lookup());
         let auth = Auth(kimmy_auth::Principal::new("root", vec![kimmy_auth::Grant::superuser()]));
-        let request = RegisterRequest { url: "http://hangs.example/hook".into(), operations: None };
+        let request = RegisterRequest {
+            url: "http://hangs.example/hook".into(),
+            operations: None,
+            receiver_token: false,
+        };
 
         let turns_while_held = std::sync::Arc::new(AtomicUsize::new(0));
         let probe = tokio::spawn({
@@ -416,7 +431,11 @@ mod tests {
             tokio::task::yield_now().await;
         }
         let auth = Auth(kimmy_auth::Principal::new("root", vec![kimmy_auth::Grant::superuser()]));
-        let request = RegisterRequest { url: "http://new.example/hook".into(), operations: None };
+        let request = RegisterRequest {
+            url: "http://new.example/hook".into(),
+            operations: None,
+            receiver_token: false,
+        };
         let err = register(&state, &auth, "shop", "orders", &request, &policy).await.unwrap_err();
         assert_eq!(err.status, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{}", err.message);
         assert_eq!(err.code, crate::error::ErrorCode::ResolverBusy);
@@ -441,6 +460,7 @@ mod tests {
             url: "https://example.com/hook".into(),
             operations: vec![WebhookOperation::Insert],
             secret: "SUPERSECRETVALUE".into(),
+            receiver_token: true,
             created_by: "root".into(),
             created_ms: 1,
         };

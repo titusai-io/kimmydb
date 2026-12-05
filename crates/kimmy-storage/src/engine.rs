@@ -3207,6 +3207,57 @@ impl Engine {
         self.clock_offset_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Make document `id`'s stored record unreadable, as a damaged store holds one (unit WH, pair 2, WH-17; the write of
+    /// unit ST's FS-10): a live record under the document's own stamp whose header decodes and whose body is not a BSON
+    /// document. Answers the record it replaced, for [`Self::put_record_back_for_tests`]; `None`, writing nothing, where
+    /// no live document stands. Test builds and `test-hooks` only: no product path reaches it.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn make_record_unreadable_for_tests(
+        &self,
+        coll: &CollectionMeta,
+        id: &kimmy_core::DocId,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(stamp) = self.document_stamp(coll, id)? else {
+            return Ok(None);
+        };
+        let record = crate::codec::encode_doc_record(&kimmy_core::DocRecord::live(
+            stamp,
+            b"not a bson document".to_vec(),
+        ));
+        self.put_raw_record_for_tests(coll, id, &record)
+    }
+
+    /// Put back the record [`Self::make_record_unreadable_for_tests`] replaced. Test builds and `test-hooks` only.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn put_record_back_for_tests(
+        &self,
+        coll: &CollectionMeta,
+        id: &kimmy_core::DocId,
+        raw: &[u8],
+    ) -> Result<()> {
+        self.put_raw_record_for_tests(coll, id, raw).map(|_| ())
+    }
+
+    /// Write `raw` as document `id`'s stored record, as it stands, in one write; answers the record it replaced.
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn put_raw_record_for_tests(
+        &self,
+        coll: &CollectionMeta,
+        id: &kimmy_core::DocId,
+        raw: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
+        let key = crate::docs::doc_key(id)?;
+        let txn = self.begin_write(crate::WriterHolder::Replication)?;
+        let replaced = {
+            let mut docs = txn.open_table(crate::tables::DOCS)?;
+            let replaced = docs.get((coll.id.0, key.as_slice()))?.map(|old| old.value().to_vec());
+            crate::live_count::put_record(&txn, &mut docs, coll.id.0, &key, raw)?;
+            replaced
+        };
+        txn.commit()?;
+        Ok(replaced)
+    }
+
     /// Count `n` refusals U1 made of entries or states from `origin`.
     pub fn count_clock_refused(&self, origin: &kimmy_core::Origin, n: u64) {
         self.clock_refusals.lock().add(origin, n);

@@ -83,6 +83,7 @@ async fn receiver_taking(
             tokio::spawn(async move {
                 let mut raw = Vec::new();
                 let mut buf = [0u8; 4096];
+                let mut echo = String::new();
                 // Read until the body is complete, using Content-Length.
                 loop {
                     let n = match stream.read(&mut buf).await {
@@ -111,6 +112,16 @@ async fn receiver_taking(
                                     })
                                     .unwrap_or_default()
                             };
+                            // A keeping subscription's request carries `to`: a 2xx echoes it, as a keeping receiver
+                            // that applied it does (unit WH, pair 2: the re-pinned rows keep a token, 7n section 10).
+                            if (200..300).contains(&status)
+                                && let Some(to) =
+                                    serde_json::from_str::<serde_json::Value>(body).ok().and_then(
+                                        |b| b.get("to").and_then(|t| t.as_str()).map(String::from),
+                                    )
+                            {
+                                echo = format!("X-Kimmy-Token: {to}\r\n");
+                            }
                             recorded.lock().push(Received {
                                 body: body.to_string(),
                                 signature: header("x-kimmy-signature"),
@@ -126,7 +137,7 @@ async fn receiver_taking(
                     tokio::time::sleep(delay).await;
                 }
                 let response = format!(
-                    "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 {status} X\r\n{echo}Content-Length: 0\r\nConnection: close\r\n\r\n"
                 );
                 let _ = stream.write_all(response.as_bytes()).await;
             });
@@ -185,6 +196,63 @@ fn register_as(state: &kimmy_api::SharedState, id: &str, url: &str, ops: Vec<&st
         )
         .unwrap();
     id
+}
+
+/// Register a subscription whose receiver keeps a token (`receiverToken: true`). Unit WH, pair 2: W14 sends a receiver
+/// that keeps none no document, so a row that reads a document keeps a token (7n section 10).
+fn register_keeping(state: &kimmy_api::SharedState, url: &str, ops: Vec<&str>) -> String {
+    let meta = state
+        .engine
+        .create_system_collection("__kimmy", "__webhooks")
+        .unwrap_or_else(|_| state.engine.get_collection("__kimmy", "__webhooks").unwrap());
+    let id = format!("wh_test_{}", uuid::Uuid::new_v4().simple());
+    state
+        .engine
+        .insert(
+            &meta,
+            doc! {
+                "_id": id.clone(),
+                "database": "shop",
+                "collection": "orders",
+                "url": url.to_string(),
+                "operations": ops.iter().map(|o| o.to_string()).collect::<Vec<_>>(),
+                "secret": "test-webhook-secret",
+                "receiverToken": true,
+                "createdBy": "root",
+                "createdMs": 1i64,
+            },
+        )
+        .unwrap();
+    id
+}
+
+/// A registration's body decoded as the API decodes it (`routes.rs`, `JsonBody<RegisterRequest>`: serde, an unknown
+/// field refused, which the API answers with a 422, `WrongShape`). Unit WH, pair 2: a pushed row builds its request
+/// from the body a caller sends, not from the struct's fields, so it reads the same however many fields it has.
+fn registration(body: serde_json::Value) -> Result<kimmy_api::webhooks::RegisterRequest, String> {
+    serde_json::from_value(body).map_err(|e| e.to_string())
+}
+
+/// Register through the real path (`webhooks::register`, as the route does once the body is decoded), so the seeding
+/// runs; answers the registration's reply.
+async fn register_through_the_api(
+    state: &kimmy_api::SharedState,
+    request: &kimmy_api::webhooks::RegisterRequest,
+) -> serde_json::Value {
+    let auth = kimmy_api::state::Auth(kimmy_auth::Principal::new(
+        "root",
+        vec![kimmy_auth::Grant::superuser()],
+    ));
+    kimmy_api::webhooks::register(
+        state,
+        &auth,
+        "shop",
+        "orders",
+        request,
+        &EgressPolicy::new(WEBHOOKS, vec!["127.0.0.1".into()]),
+    )
+    .await
+    .expect("CLAIM: the registration is made")
 }
 
 /// This node's id. Ownership hashes node ids rather than addresses, so a test
@@ -311,7 +379,8 @@ async fn a_write_is_delivered_and_the_signature_verifies() {
     let dir = tempfile::tempdir().unwrap();
     let state = state_for(&dir);
     let (addr, seen, _) = receiver(200).await;
-    register(&state, &format!("http://{addr}/hook"), vec![]);
+    // Unit WH, pair 2: a receiver that keeps a token, as this row reads the document (W14).
+    register_keeping(&state, &format!("http://{addr}/hook"), vec![]);
 
     let coll = state.engine.create_collection("shop", "orders").unwrap();
     state.engine.insert(&coll, doc! { "_id": 1, "item": "widget" }).unwrap();
@@ -655,25 +724,15 @@ async fn a_new_subscription_does_not_replay_history() {
         state.engine.insert(&coll, doc! { "_id": i, "when": "before" }).unwrap();
     }
 
-    // Registered through the real path, so the seeding runs.
-    let auth = kimmy_api::state::Auth(kimmy_auth::Principal::new(
-        "root",
-        vec![kimmy_auth::Grant::superuser()],
-    ));
-    let request = kimmy_api::webhooks::RegisterRequest {
-        url: format!("http://{addr}/hook"),
-        operations: None,
-    };
-    kimmy_api::webhooks::register(
-        &state,
-        &auth,
-        "shop",
-        "orders",
-        &request,
-        &EgressPolicy::new(WEBHOOKS, vec!["127.0.0.1".into()]),
+    // Registered through the real path, so the seeding runs. Unit WH, pair 2: with a token kept (`receiverToken:
+    // true`), since W14 sends a receiver that keeps none no document, and this row reads the document.
+    let request = registration(
+        serde_json::json!({ "url": format!("http://{addr}/hook"), "receiverToken": true }),
     )
-    .await
-    .expect("registration");
+    .unwrap_or_else(|e| {
+        panic!("CLAIM: a registration that carries `receiverToken: true` is taken: {e}")
+    });
+    register_through_the_api(&state, &request).await;
 
     assert_eq!(pass(&state).await.delivered, 0, "history must not be replayed");
 
@@ -899,10 +958,9 @@ async fn removing_a_subscription_stops_delivery_and_clears_its_progress() {
         &auth,
         "shop",
         "orders",
-        &kimmy_api::webhooks::RegisterRequest {
-            url: format!("http://{addr}/hook"),
-            operations: None,
-        },
+        // Unit WH, pair 2: the request from the body a caller sends, whatever fields the request has.
+        &registration(serde_json::json!({ "url": format!("http://{addr}/hook") }))
+            .expect("CLAIM: a registration of a url alone is taken"),
         &EgressPolicy::new(WEBHOOKS, vec!["127.0.0.1".into()]),
     )
     .await
@@ -998,7 +1056,7 @@ async fn an_oversized_document_is_delivered_without_it_rather_than_dropped() {
     let dir = tempfile::tempdir().unwrap();
     let state = state_for(&dir);
     let (addr, seen, _) = receiver(200).await;
-    register(&state, &format!("http://{addr}/hook"), vec![]);
+    register_keeping(&state, &format!("http://{addr}/hook"), vec![]);
 
     let coll = state.engine.create_collection("shop", "orders").unwrap();
     state.engine.insert(&coll, doc! { "_id": 1, "blob": "x".repeat(4_000) }).unwrap();
@@ -1027,7 +1085,7 @@ async fn a_batch_is_trimmed_to_the_payload_cap() {
     let dir = tempfile::tempdir().unwrap();
     let state = state_for(&dir);
     let (addr, seen, hits) = receiver(200).await;
-    register(&state, &format!("http://{addr}/hook"), vec![]);
+    register_keeping(&state, &format!("http://{addr}/hook"), vec![]);
 
     let coll = state.engine.create_collection("shop", "orders").unwrap();
     for i in 0..8i64 {
@@ -1580,4 +1638,83 @@ async fn a_long_run_of_entries_that_are_not_wanted_is_walked_one_window_per_pass
         passes += 1;
     }
     assert_eq!(delivered, 1, "the wanted entry is delivered within {passes} passes");
+}
+
+/// The listed subscription `id` of `shop.orders`, as `GET .../webhooks` answers it.
+fn listed(state: &kimmy_api::SharedState, id: &str) -> serde_json::Value {
+    let auth = kimmy_api::state::Auth(kimmy_auth::Principal::new(
+        "root",
+        vec![kimmy_auth::Grant::superuser()],
+    ));
+    let all =
+        kimmy_api::webhooks::list(state, &auth, "shop", "orders").expect("CLAIM: the listing");
+    all["webhooks"]
+        .as_array()
+        .and_then(|hooks| hooks.iter().find(|hook| hook["id"] == serde_json::json!(id)))
+        .cloned()
+        .expect("CLAIM: the subscription is listed")
+}
+
+/// API-1 (unit WH, pair 2, the manager's ruling C): a caller registers a receiver that keeps a token. Through the real
+/// path: the body decoded as the API decodes it, then `webhooks::register`. CLAIMS: the registration is taken (at
+/// a8da0d2a the request refuses the field, and the API answers 422, `WrongShape`); the receiver is sent the document
+/// it was registered to be sent; the listing says it keeps a token.
+#[tokio::test]
+async fn a_registration_that_carries_receiver_token_is_sent_the_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    let (addr, seen, _) = receiver(200).await;
+    let coll = state.engine.create_collection("shop", "orders").unwrap();
+
+    let request = registration(serde_json::json!({ "url": format!("http://{addr}/hook"), "receiverToken": true }))
+        .unwrap_or_else(|e| {
+            panic!("CLAIM: a registration that carries `receiverToken: true` is taken (else the API answers 422): {e}")
+        });
+    let registered = register_through_the_api(&state, &request).await;
+    let id = registered["id"].as_str().expect("CLAIM: the registration names its id").to_string();
+
+    state.engine.insert(&coll, doc! { "_id": 1, "item": "api1-kept-widget" }).unwrap();
+    assert_eq!(pass(&state).await.delivered, 1, "CLAIM: the insert is delivered");
+    let body: serde_json::Value = serde_json::from_str(&seen.lock()[0].body).unwrap();
+    assert_eq!(
+        body["events"][0]["fullDocument"],
+        serde_json::json!({ "_id": 1, "item": "api1-kept-widget" }),
+        "CLAIM: the receiver registered with `receiverToken: true` is sent the document: {body}"
+    );
+    assert_eq!(
+        listed(&state, &id)["receiverToken"],
+        serde_json::json!(true),
+        "CLAIM: the listing says the receiver keeps a token"
+    );
+}
+
+/// API-1g, a GUARD (unit WH, pair 2): a registration that does not carry `receiverToken` keeps no token. CLAIMS: the
+/// stored subscription reads as keeping none (what the dispatcher reads, a missing field as `false`), and the listing
+/// does not say it keeps one.
+#[tokio::test]
+async fn a_registration_without_receiver_token_keeps_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    state.engine.create_collection("shop", "orders").unwrap();
+
+    let request = registration(serde_json::json!({ "url": "http://127.0.0.1:9/hook" }))
+        .expect("CLAIM: a registration of a url alone is taken");
+    let registered = register_through_the_api(&state, &request).await;
+    let id = registered["id"].as_str().expect("CLAIM: the registration names its id").to_string();
+
+    let registry = state.engine.get_collection("__kimmy", "__webhooks").unwrap();
+    let stored = state
+        .engine
+        .get(&registry, &kimmy_core::DocId::String(id.clone()))
+        .unwrap()
+        .expect("CLAIM: the subscription is stored");
+    assert!(
+        !stored.get_bool("receiverToken").unwrap_or(false),
+        "CLAIM: the subscription keeps no token: {stored:?}"
+    );
+    assert_ne!(
+        listed(&state, &id)["receiverToken"],
+        serde_json::json!(true),
+        "CLAIM: the listing does not say it keeps a token"
+    );
 }

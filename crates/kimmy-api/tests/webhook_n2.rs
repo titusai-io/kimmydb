@@ -1301,6 +1301,7 @@ async fn a_takeover_waits_for_the_cells_a_page_brought_to_what_was_shown() {
         "premise: the document A sent it from holds W's cell and Q's: {:?}",
         a.engine.get(&on_a, &x).unwrap()
     );
+    let applied_from_a = keeper.applied.lock().len();
 
     later();
     q.engine.replace(&made, &x, doc! { "_id": 1, "b": 3 }, false).unwrap();
@@ -1367,6 +1368,20 @@ async fn a_takeover_waits_for_the_cells_a_page_brought_to_what_was_shown() {
     assert!(
         stamps.windows(2).all(|w| w[0] < w[1]),
         "CLAIM: the receiver never goes back: document 1's events are applied in stamp order, each once: {stamps:?}"
+    );
+    // S2's render (pair 2; 7o note rev 3, item 3): the content claim, beside the stamp claim, which stays.
+    let after_a: Vec<Value> = keeper
+        .applied
+        .lock()
+        .iter()
+        .skip(applied_from_a)
+        .filter(|e| e["documentKey"]["_id"] == 1)
+        .cloned()
+        .collect();
+    assert!(!after_a.is_empty(), "CLAIM: B sent an event of document 1 (Q's later entry)");
+    assert!(
+        after_a.iter().all(|e| e["fullDocument"].get("a").is_some()),
+        "CLAIM: the receiver never goes back: no later event of document 1 lacks W's cell: {after_a:#?}"
     );
 }
 
@@ -3501,4 +3516,980 @@ async fn a_quiet_subscription_is_sent_no_invalidate_and_its_next_write_comes_fro
             .map(|s| (s.status, from_of(s) == Some(t1.as_str()), ids_in(s)))
             .collect::<Vec<_>>()
     );
+}
+
+// -- Unit WH, pair 2 (WH plan, draft 7n, 4, 6.5, 7.2 and 7.5): S2 in the webhook's render ---------------------------------
+
+/// A `field` collection `shop.orders` on `state`.
+fn field_orders(state: &kimmy_api::SharedState) -> kimmy_storage::CollectionMeta {
+    state
+        .engine
+        .create_collection_with_policy("shop", "orders", kimmy_core::MergePolicy::Field, None)
+        .unwrap_or_else(|_| state.engine.get_collection("shop", "orders").unwrap())
+}
+
+/// A `document` collection `shop.orders` on `state`.
+fn document_orders(state: &kimmy_api::SharedState) -> kimmy_storage::CollectionMeta {
+    state
+        .engine
+        .create_collection_with_policy("shop", "orders", kimmy_core::MergePolicy::Document, None)
+        .unwrap_or_else(|_| state.engine.get_collection("shop", "orders").unwrap())
+}
+
+/// How many reads of a stored document, on this thread, have made an event (ST's counter, read through the
+/// `test-hooks` seam). A `#[tokio::test]` runs the pass on the test's own thread.
+fn document_reads() -> usize {
+    kimmy_storage::watch::document_read_seam::document_reads_for_tests()
+}
+
+/// The name an entry's own write is shown by.
+fn own_name(kind: kimmy_core::OpKind) -> &'static str {
+    match kind {
+        kimmy_core::OpKind::Insert => "insert",
+        kimmy_core::OpKind::Update => "update",
+        kimmy_core::OpKind::Replace => "replace",
+        kimmy_core::OpKind::Delete => "delete",
+        _ => "not a document's",
+    }
+}
+
+/// Every document entry `of` holds of `shop.orders`, in its log.
+fn document_entries(of: &Engine) -> Vec<kimmy_core::OplogEntry> {
+    let id = kimmy_core::CollectionId::derive("shop", "orders");
+    everything(of).into_iter().filter(|e| e.collection == id && e.kind.is_document()).collect()
+}
+
+/// Every request body `keeper` saw, as text.
+fn bodies(keeper: &Keeper) -> String {
+    keeper.seen().iter().map(|s| s.body.to_string()).collect::<Vec<_>>().join("\n")
+}
+
+/// The event of `entry` among `events`, if any.
+fn event_of<'a>(events: &'a [Value], entry: &kimmy_core::OplogEntry) -> Option<&'a Value> {
+    let id = dispatch::event_id(entry);
+    events.iter().find(|e| e["eventId"] == id.as_str())
+}
+
+/// What `state` holds of document `id` of `shop.orders`, as an event writes a document; `None` where none stands.
+fn stored_of(state: &kimmy_api::SharedState, id: i64) -> Option<Value> {
+    let meta = state.engine.get_collection("shop", "orders").ok()?;
+    state
+        .engine
+        .get(&meta, &kimmy_core::DocId::Int64(id))
+        .unwrap()
+        .map(|d| kimmy_api::json::document_to_json(&d))
+}
+
+/// What a receiver that applies each event's document in order ends holding of document `id`: the last `fullDocument`,
+/// nothing after a `delete`.
+fn mirror_of(events: &[Value], id: i64) -> Option<Value> {
+    let mut held = None;
+    for event in events.iter().filter(|e| e["documentKey"]["_id"] == id) {
+        if let Some(document) = event.get("fullDocument") {
+            held = Some(document.clone());
+        } else if event["operationType"] == "delete" {
+            held = None;
+        }
+    }
+    held
+}
+
+/// What a receiver sent `entries` (document `id`'s, in the order they reached the member) with each entry's OWN body and
+/// name would end holding (pair 1's render): a premise's reading of the stored entries, never of a render.
+fn entry_bodies_leave(entries: &[kimmy_core::OplogEntry], id: i64) -> Option<Value> {
+    let mut held = None;
+    for entry in entries.iter().filter(|e| e.doc_id == Some(kimmy_core::DocId::Int64(id))) {
+        held = if entry.kind == kimmy_core::OpKind::Delete {
+            None
+        } else {
+            entry.document().ok().flatten().map(|d| kimmy_api::json::document_to_json(&d))
+        };
+    }
+    held
+}
+/// A keeping receiver, served, registered on `state` under `id` for `operations` (empty: the document operations).
+async fn keeping_receiver(
+    state: &kimmy_api::SharedState,
+    id: &str,
+    operations: &[&str],
+) -> Arc<Keeper> {
+    let keeper = Arc::new(Keeper::default());
+    let addr = serve(Arc::clone(&keeper)).await;
+    register_keeping_for(state, id, &format!("http://{addr}/hook"), operations);
+    keeper
+}
+
+/// A receiver with no token, served, registered on `state` under `id` for `operations` (empty: the document operations).
+async fn tokenless_receiver(
+    state: &kimmy_api::SharedState,
+    id: &str,
+    operations: &[&str],
+) -> Arc<Keeper> {
+    let keeper = Arc::new(Keeper::default());
+    *keeper.accepts_all.lock() = true;
+    let addr = serve(Arc::clone(&keeper)).await;
+    let meta = state
+        .engine
+        .create_system_collection("__kimmy", "__webhooks")
+        .unwrap_or_else(|_| state.engine.get_collection("__kimmy", "__webhooks").unwrap());
+    state
+        .engine
+        .insert(
+            &meta,
+            doc! {
+                "_id": id,
+                "database": "shop",
+                "collection": "orders",
+                "url": format!("http://{addr}/hook"),
+                "operations": operations.iter().map(|o| o.to_string()).collect::<Vec<_>>(),
+                "secret": HOOK_SECRET,
+                "receiverToken": false,
+                "createdBy": "root",
+                "createdMs": 1i64,
+            },
+        )
+        .unwrap();
+    keeper
+}
+
+/// FS-6a's five two-member worlds (the probe's, as the manager gave them: the probe measured the change stream, which
+/// sends in ARRIVAL order, so the webhook's form has a delivery pass BETWEEN the two arrivals). Members A (which
+/// delivers) and B of a `field` collection hold document 1 (none in world 5). B writes first (t1); A, which has not heard
+/// it, writes later (t2) (in world 2, A deletes first and B writes later: there A ends wrong by the order of the writes
+/// themselves); A's receiver is registered and A passes, sending its own write; only then does B's write reach
+/// A, and A passes again. Answers A's state and the document-1 entries A delivers in the order they reached it (its own,
+/// then B's; a premise filters them by `entries_for_delivery`, the dispatcher's own walk), with the receiver and B.
+async fn fs6a_world(
+    world: u8,
+    id: &str,
+) -> (
+    kimmy_api::SharedState,
+    tempfile::TempDir,
+    kimmy_api::SharedState,
+    tempfile::TempDir,
+    Arc<Keeper>,
+    Vec<kimmy_core::OplogEntry>,
+) {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b) = (state_for(&da), state_for(&db));
+    let on_a = field_orders(&a);
+    let x = kimmy_core::DocId::Int64(1);
+    if world != 5 {
+        a.engine.insert(&on_a, doc! { "_id": 1, "a": 0, "b": 0 }).unwrap();
+    }
+    replicate(&b, &a);
+    let on_b = b.engine.get_collection("shop", "orders").unwrap();
+    later();
+    // The earlier write, at t1 (B's, but for world 2).
+    match world {
+        // Different fields: B writes `b`.
+        1 => {
+            b.engine.replace(&on_b, &x, doc! { "_id": 1, "a": 0, "b": 1 }, false).unwrap();
+        }
+        // The same field: B writes `a`, 2.
+        4 => {
+            b.engine.replace(&on_b, &x, doc! { "_id": 1, "a": 2, "b": 0 }, false).unwrap();
+        }
+        // A delete, then an update elsewhere: A's delete is the earlier, so that the member that ends wrong (by the
+        // order the two reach it) is A, the one that delivers.
+        2 => assert!(a.engine.delete(&on_a, &x).unwrap(), "premise: A deletes document 1"),
+        // An update elsewhere, then a delete: B's update is the earlier.
+        3 => {
+            b.engine.replace(&on_b, &x, doc! { "_id": 1, "a": 0, "b": 1 }, false).unwrap();
+        }
+        _ => {
+            b.engine.insert(&on_b, doc! { "_id": 1, "b": 2 }).unwrap();
+        }
+    }
+    later();
+    // The later write, at t2, not having heard the earlier (A's, but for world 2).
+    match world {
+        // Different fields: A writes `a`.
+        1 => {
+            a.engine.replace(&on_a, &x, doc! { "_id": 1, "a": 1, "b": 0 }, false).unwrap();
+        }
+        // B writes `b`.
+        2 => {
+            b.engine.replace(&on_b, &x, doc! { "_id": 1, "a": 0, "b": 1 }, false).unwrap();
+        }
+        3 => assert!(a.engine.delete(&on_a, &x).unwrap(), "premise: A deletes document 1"),
+        // The same field: A writes `a`, 1.
+        4 => {
+            a.engine.replace(&on_a, &x, doc! { "_id": 1, "a": 1, "b": 0 }, false).unwrap();
+        }
+        _ => {
+            a.engine.insert(&on_a, doc! { "_id": 1, "a": 1 }).unwrap();
+        }
+    }
+    let keeper = keeping_receiver(&a, id, &[]).await;
+    fresh_pass(&a, node(0xAA)).await;
+    let mine = own_entries(&a.engine);
+    b.engine.apply_batch(&mine).unwrap();
+    a.engine.apply_batch(&own_entries(&b.engine)).unwrap();
+    fresh_pass(&a, node(0xAA)).await;
+    fresh_pass(&a, node(0xAA)).await;
+    let delivered: std::collections::HashSet<kimmy_core::Stamp> = a
+        .engine
+        .entries_for_delivery(Hlc::ZERO, 100_000, WalkScope::Background)
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|e| e.stamp)
+        .collect();
+    let arrived: Vec<kimmy_core::OplogEntry> = mine
+        .into_iter()
+        .chain(own_entries(&b.engine))
+        .filter(|e| {
+            e.collection == kimmy_core::CollectionId::derive("shop", "orders")
+                && e.kind.is_document()
+                && delivered.contains(&e.stamp)
+        })
+        .collect();
+    (a, da, b, db, keeper, arrived)
+}
+
+/// FS-6a (7n 7.2, HP; the tester's five cases are the probe's five two-member worlds, as ruled; one test a world, the
+/// tester's SHOULD 1 on rev 2, so each world is shown red at base on its own). Through the dispatcher, with a real socket
+/// and a keeping receiver, the delivering member A is the one that ENDED WRONG: what the document-1 entries it delivers,
+/// with their own bodies and names in the order they reached it, would leave a receiver holding is not what it holds
+/// (PREMISE, read from the stored entries and the stored document). CLAIM: the receiver ends holding what A holds.
+async fn fs6a(world: u8, name: &str) {
+    let (a, _da, _b, _db, keeper, arrived) = fs6a_world(world, "wh2_fs6a").await;
+    assert_ne!(
+        entry_bodies_leave(&arrived, 1),
+        stored_of(&a, 1),
+        "premise (world {world}, {name}): A ended wrong: its delivered entries, in the order they reached it, leave \
+         other than it holds: {arrived:?}"
+    );
+
+    let applied = keeper.applied.lock().clone();
+    assert_eq!(
+        mirror_of(&applied, 1),
+        stored_of(&a, 1),
+        "CLAIM (world {world}, {name}): the receiver ends holding what the delivering member holds: {applied:#?}"
+    );
+}
+
+/// FS-6a1, [`fs6a`]'s world 1: B writes `b`, A writes `a`.
+#[tokio::test]
+async fn a_keeping_receiver_ends_as_the_member_after_writes_of_different_fields() {
+    fs6a(1, "different fields").await;
+}
+
+/// FS-6a2, [`fs6a`]'s world 2: A deletes, then B writes `b`.
+#[tokio::test]
+async fn a_keeping_receiver_ends_as_the_member_after_a_delete_then_an_update_elsewhere() {
+    fs6a(2, "a delete, then an update elsewhere").await;
+}
+
+/// FS-6a3, [`fs6a`]'s world 3: B writes `b`, then A deletes; B's write reaches A after A has sent its delete.
+#[tokio::test]
+async fn a_keeping_receiver_ends_as_the_member_after_an_update_elsewhere_then_a_delete() {
+    fs6a(3, "an update elsewhere, then a delete").await;
+}
+
+/// FS-6a4, [`fs6a`]'s world 4: B writes `a` 2, then A writes `a` 1.
+#[tokio::test]
+async fn a_keeping_receiver_ends_as_the_member_after_writes_of_the_same_field() {
+    fs6a(4, "the same field").await;
+}
+
+/// FS-6a5, [`fs6a`]'s world 5: B and A each insert document 1.
+#[tokio::test]
+async fn a_keeping_receiver_ends_as_the_member_after_two_inserts_of_one_id() {
+    fs6a(5, "two inserts of one _id").await;
+}
+
+/// FS-6b (7n 7.2). The world (the tester's S4): a `field` collection; document 1 inserted, written again (an update or
+/// replace entry) and then deleted, all before the first delivery, so that the stored record says no document stands
+/// and every entry of document 1 is shown as a `delete`, the `Delete` entry's own among them. A subscription that lists
+/// `delete` alone. PREMISES, read from the stored entries and record: the second write is not logged as a delete; the
+/// removal is logged as one (and is wanted by its kind, so the claim names the OTHER entry); document 1 does not stand.
+/// CLAIM: the removal that arrives under the second write's entry is told, as `delete`.
+#[tokio::test]
+async fn an_operations_list_of_delete_alone_is_told_a_removal_under_another_entry_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    let meta = field_orders(&state);
+    let x = kimmy_core::DocId::Int64(1);
+    state.engine.insert(&meta, doc! { "_id": 1, "v": 1 }).unwrap();
+    later();
+    state.engine.replace(&meta, &x, doc! { "_id": 1, "v": 2 }, false).unwrap();
+    later();
+    assert!(state.engine.delete(&meta, &x).unwrap(), "premise: document 1 is deleted");
+    let writes = document_entries(&state.engine);
+    let second: Vec<&kimmy_core::OplogEntry> = writes
+        .iter()
+        .filter(|e| !matches!(e.kind, kimmy_core::OpKind::Insert | kimmy_core::OpKind::Delete))
+        .collect();
+    assert_eq!(
+        second.len(),
+        1,
+        "premise: document 1's second write is logged as an update or a replace, not a delete: {writes:?}"
+    );
+    assert!(
+        writes.iter().any(|e| e.kind == kimmy_core::OpKind::Delete),
+        "premise: the removal is logged as a delete too: {writes:?}"
+    );
+    assert!(!holds(&state.engine, 1), "premise: the stored record says document 1 does not stand");
+
+    let keeper = keeping_receiver(&state, "wh2_fs6b", &["delete"]).await;
+    fresh_pass(&state, node(0xAA)).await;
+    fresh_pass(&state, node(0xAA)).await;
+
+    let applied = keeper.applied.lock().clone();
+    assert!(
+        event_of(&applied, second[0]).is_some_and(|e| e["operationType"] == "delete"),
+        "CLAIM: the removal that arrives under the {:?} entry is told, as `delete`: {applied:#?}",
+        second[0].kind
+    );
+}
+
+/// FS-6f, a GUARD (7n 4 and 7.2). The world (the tester's S4): a `field` collection and a subscription that lists
+/// `insert`; document 1 inserted, then written 65 times more (more than a batch, 64), each an update or replace whose
+/// SENT name, document 1 standing, is its own and not listed; then document 2 inserted. PREMISES, read from the stored
+/// entries and record: the 65 entries are logged as updates or replaces; document 1 stands. CLAIM: document 2's insert is
+/// delivered, within six passes.
+#[tokio::test]
+async fn more_than_a_batch_of_unlisted_sent_names_then_a_listed_one_is_delivered() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    let meta = field_orders(&state);
+    let x = kimmy_core::DocId::Int64(1);
+    state.engine.insert(&meta, doc! { "_id": 1, "n": -1 }).unwrap();
+    for n in 0..65i64 {
+        state.engine.replace(&meta, &x, doc! { "_id": 1, "n": n }, false).unwrap();
+    }
+    state.engine.insert(&meta, doc! { "_id": 2, "n": 0 }).unwrap();
+    let unlisted = document_entries(&state.engine)
+        .iter()
+        .filter(|e| {
+            matches!(e.kind, kimmy_core::OpKind::Update | kimmy_core::OpKind::Replace)
+                && e.doc_id == Some(x.clone())
+        })
+        .count();
+    assert_eq!(unlisted, 65, "premise: 65 entries of document 1 are updates or replaces");
+    assert!(
+        holds(&state.engine, 1),
+        "premise: document 1 stands, so each is sent under its own name"
+    );
+
+    let keeper = keeping_receiver(&state, "wh2_fs6f", &["insert"]).await;
+    for _ in 0..6 {
+        fresh_pass(&state, node(0xAA)).await;
+        if keeper.applied_ids().contains(&"2".to_string()) {
+            break;
+        }
+    }
+
+    assert!(
+        keeper.applied_ids().contains(&"2".to_string()),
+        "CLAIM: document 2's insert is delivered, within six passes: {:?}",
+        keeper.applied_ids()
+    );
+}
+
+/// The marked text of FS-6h's entries.
+const FS6H_TEXT: &str = "wh2-fs6h-the-entrys-body";
+
+/// FS-6h (7n 4 and 7.2): a `field` entry of a life dropped before delivery is history here (the removal's `invalidate`
+/// after it is pair 3's, M1). Document 1 is written twice, the collection is dropped before either entry is delivered,
+/// and the name is made again, so a row stands and both entries are at or below its drop record. PREMISE: the new row was
+/// made above both entries. CLAIM: each goes out BARE: under its own name, with `documentKey` and no `fullDocument`, and
+/// no request carries the entries' text.
+#[tokio::test]
+async fn a_field_entry_of_a_life_dropped_before_delivery_goes_out_bare() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    let meta = field_orders(&state);
+    let x = kimmy_core::DocId::Int64(1);
+    state.engine.insert(&meta, doc! { "_id": 1, "t": FS6H_TEXT }).unwrap();
+    later();
+    state.engine.replace(&meta, &x, doc! { "_id": 1, "t": FS6H_TEXT, "n": 2 }, false).unwrap();
+    let written = document_entries(&state.engine);
+    later();
+    assert!(
+        state.engine.drop_collection("shop", "orders").unwrap(),
+        "premise: the collection is dropped"
+    );
+    state.engine.finish_purges_now().unwrap();
+    later();
+    let remade = field_orders(&state);
+    assert!(
+        written.len() == 2 && written.iter().all(|e| e.stamp.hlc < remade.created),
+        "premise: the name is made again above both entries (history here): {written:?}, {:?}",
+        remade.created
+    );
+
+    let keeper = keeping_receiver(&state, "wh2_fs6h", &[]).await;
+    fresh_pass(&state, node(0xAA)).await;
+    fresh_pass(&state, node(0xAA)).await;
+
+    let applied = keeper.applied.lock().clone();
+    assert!(
+        written.iter().all(|entry| event_of(&applied, entry).is_some_and(|e| {
+            e["operationType"] == own_name(entry.kind)
+                && e["documentKey"]["_id"] == 1
+                && e.get("fullDocument").is_none()
+        })),
+        "CLAIM: each entry goes out bare, under its own name, with `documentKey` and no `fullDocument`: {applied:#?}"
+    );
+    assert!(!bodies(&keeper).contains(FS6H_TEXT), "CLAIM: no request carries the entries' text");
+}
+
+/// FS-9's marked texts and its caps.
+const FS9_BLOB: usize = 3_000;
+
+/// FS-9, a GUARD with a `field` leg (7n 4 and 7.2; draft 6b, S2: the count is of the read of the STORED DOCUMENT RECORD
+/// of a standing life; the test of whether an entry is a dropped life's is not counted).
+/// - `document`, a standing life: CLAIMS: each event is its entry's own image; no stored document was read for them.
+/// - `document`, oversized: CLAIM: the event still goes, with `fullDocumentOmitted` and no `fullDocument`.
+/// - `field`: the STORED document over the cap with the entry's body under it (PREMISE, read from the stored entry and
+///   document). CLAIM: the event, judged on what is sent, goes stripped.
+/// - Q5 (the manager's ruling): CLAIM: each stripped event says `omittedReason: "payloadTooLarge"`.
+///
+/// The read counter's positive control, in this row (the tester's N4 on rev 2): one `field` S2 read on this thread moves
+/// it by one (PREMISE), so the `document` leg's unmoved counter is a read not made, not a counter that cannot move.
+#[tokio::test]
+async fn a_document_collections_event_is_the_entrys_and_reads_no_stored_document() {
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_for(&dir);
+        let meta = field_orders(&state);
+        state.engine.insert(&meta, doc! { "_id": 1, "v": "control" }).unwrap();
+        let reads = document_reads();
+        state
+            .engine
+            .shown_for_delivery(&own_entry(&state.engine, kimmy_core::OpKind::Insert, 1), None)
+            .unwrap();
+        assert_eq!(
+            document_reads(),
+            reads + 1,
+            "CLAIM (the control): one `field` S2 read on this thread moves the counter"
+        );
+    }
+    let mut stripped = Vec::new();
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_for(&dir);
+        let meta = document_orders(&state);
+        state.engine.insert(&meta, doc! { "_id": 1, "v": "first" }).unwrap();
+        later();
+        state
+            .engine
+            .replace(&meta, &kimmy_core::DocId::Int64(1), doc! { "_id": 1, "v": "second" }, false)
+            .unwrap();
+        let written = document_entries(&state.engine);
+        let keeper = keeping_receiver(&state, "wh2_fs9_doc", &[]).await;
+        let reads = document_reads();
+        fresh_pass(&state, node(0xAA)).await;
+        fresh_pass(&state, node(0xAA)).await;
+        let read = document_reads() - reads;
+
+        let applied = keeper.applied.lock().clone();
+        assert!(
+            written.len() == 2
+                && written.iter().all(|entry| event_of(&applied, entry).is_some_and(|e| {
+                    e["operationType"] == own_name(entry.kind)
+                        && Some(&e["fullDocument"])
+                            == entry
+                                .document()
+                                .ok()
+                                .flatten()
+                                .map(|d| kimmy_api::json::document_to_json(&d))
+                                .as_ref()
+                })),
+            "CLAIM (`document`, a standing life): each event is its entry's own image: {applied:#?}"
+        );
+        assert_eq!(
+            read, 0,
+            "CLAIM (`document`, a standing life): no stored document was read for them"
+        );
+    }
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_for(&dir);
+        let meta = document_orders(&state);
+        state.engine.insert(&meta, doc! { "_id": 1, "blob": "x".repeat(4_000) }).unwrap();
+        let keeper = keeping_receiver(&state, "wh2_fs9_big", &[]).await;
+        let limits = dispatch::Limits { max_payload_bytes: 1_000, ..dispatch::Limits::default() };
+        pass_under(&state, node(0xAA), limits).await;
+
+        let applied = keeper.applied.lock().clone();
+        let event = applied.iter().find(|e| e["documentKey"]["_id"] == 1).cloned();
+        assert!(
+            event.as_ref().is_some_and(|e| e["fullDocumentOmitted"] == true
+                && e.get("fullDocument").is_none()
+                && e["operationType"] == "insert"),
+            "CLAIM (`document`, oversized): the event still goes, with `fullDocumentOmitted` and no `fullDocument`: \
+             {applied:#?}"
+        );
+        stripped.extend(event);
+    }
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_for(&dir);
+        let meta = field_orders(&state);
+        state.engine.insert(&meta, doc! { "_id": 1, "v": "small" }).unwrap();
+        later();
+        state
+            .engine
+            .replace(
+                &meta,
+                &kimmy_core::DocId::Int64(1),
+                doc! { "_id": 1, "v": "small", "blob": "y".repeat(FS9_BLOB) },
+                false,
+            )
+            .unwrap();
+        let first = own_entry(&state.engine, kimmy_core::OpKind::Insert, 1);
+        let body = first.document().ok().flatten().map(|d| kimmy_api::json::document_to_json(&d));
+        assert!(
+            body.as_ref().is_some_and(|b| b.to_string().len() < 200)
+                && stored_of(&state, 1).is_some_and(|d| d.to_string().len() > FS9_BLOB),
+            "premise: the insert entry's body is under the cap and the stored document over it: {body:?}"
+        );
+        let keeper = keeping_receiver(&state, "wh2_fs9_field", &[]).await;
+        let limits = dispatch::Limits { max_payload_bytes: 2_000, ..dispatch::Limits::default() };
+        pass_under(&state, node(0xAA), limits).await;
+
+        let applied = keeper.applied.lock().clone();
+        let event = event_of(&applied, &first).cloned();
+        assert!(
+            event.as_ref().is_some_and(
+                |e| e["fullDocumentOmitted"] == true && e.get("fullDocument").is_none()
+            ),
+            "CLAIM (`field`): the event, judged on the stored document it sends, goes stripped: {applied:#?}"
+        );
+        stripped.extend(event);
+    }
+    assert!(
+        stripped.len() == 2 && stripped.iter().all(|e| e["omittedReason"] == "payloadTooLarge"),
+        "CLAIM (Q5): each stripped event says `omittedReason: \"payloadTooLarge\"`: {stripped:#?}"
+    );
+}
+
+/// The marked text of WH-17's entry.
+const WH17_TEXT: &str = "wh2-wh17-the-entrys-body";
+
+/// WH-17 (W8), a GREEN pin (7n 4 and 7.2), `field`: document 1's stored record is made unreadable (the `test-hooks`
+/// seam; its header decodes, its body does not). CLAIMS: nothing of the subscription is sent (so nothing of the entry's
+/// body); the position and the token are unmoved; once the record is put back, a later pass delivers.
+#[tokio::test]
+async fn an_unreadable_record_sends_nothing_and_a_later_pass_delivers() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    let meta = field_orders(&state);
+    let x = kimmy_core::DocId::Int64(1);
+    state.engine.insert(&meta, doc! { "_id": 1, "t": WH17_TEXT }).unwrap();
+    let keeper = keeping_receiver(&state, "wh2_wh17", &[]).await;
+    let raw = state
+        .engine
+        .make_record_unreadable_for_tests(&meta, &x)
+        .unwrap()
+        .expect("premise: document 1's record stood, and is made unreadable");
+
+    fresh_pass(&state, node(0xAA)).await;
+    fresh_pass(&state, node(0xAA)).await;
+
+    assert!(
+        keeper.seen().is_empty(),
+        "CLAIM: nothing of the subscription is sent: {:?}",
+        keeper.seen()
+    );
+    assert!(
+        keeper.held().is_none() && coverage_of(&state.engine, "wh2_wh17").is_none(),
+        "CLAIM: the position and the token are unmoved"
+    );
+
+    state.engine.put_record_back_for_tests(&meta, &x, &raw).unwrap();
+    fresh_pass(&state, node(0xAA)).await;
+
+    assert!(
+        keeper.applied_ids().contains(&"1".to_string()),
+        "CLAIM: once the record is put back, a later pass delivers: {:?}",
+        keeper.seen()
+    );
+}
+
+/// WH-42's marked texts: w1's and w2's.
+const WH42_W1: &str = "wh2-wh42-w1-text";
+const WH42_W2: &str = "wh2-wh42-w2-text";
+
+/// WH-42's world (7n 4 and 7.2): a `document` collection; w1 and w2 (documents 1 and 2, each with a marked text) are
+/// written and the collection dropped before either is delivered; where `remade`, the name is made again, so a row
+/// stands and w1 and w2 are history. PREMISES: both are written; the removal is complete; where `remade`, the new row
+/// was made above both. Delivered to a keeping receiver, or to one with no token. Answers w1's and w2's entries, the
+/// events the receiver applied, and every request body as text.
+async fn wh42(remade: bool, keeping: bool) -> (Vec<kimmy_core::OplogEntry>, Vec<Value>, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    let meta = document_orders(&state);
+    state.engine.insert(&meta, doc! { "_id": 1, "t": WH42_W1 }).unwrap();
+    state.engine.insert(&meta, doc! { "_id": 2, "t": WH42_W2 }).unwrap();
+    let written = document_entries(&state.engine);
+    assert_eq!(written.len(), 2, "premise: w1 and w2 are written: {written:?}");
+    later();
+    assert!(
+        state.engine.drop_collection("shop", "orders").unwrap(),
+        "premise: the collection is dropped"
+    );
+    state.engine.finish_purges_now().unwrap();
+    if remade {
+        later();
+        let row = document_orders(&state);
+        assert!(
+            written.iter().all(|e| e.stamp.hlc < row.created),
+            "premise: the name is made again above w1 and w2"
+        );
+    }
+    assert!(
+        !holds(&state.engine, 1) && !holds(&state.engine, 2),
+        "premise: the removal is complete"
+    );
+    let keeper = if keeping {
+        keeping_receiver(&state, "wh2_wh42", &[]).await
+    } else {
+        tokenless_receiver(&state, "wh2_wh42", &[]).await
+    };
+    fresh_pass(&state, node(0xAA)).await;
+    fresh_pass(&state, node(0xAA)).await;
+    let applied = keeper.applied.lock().clone();
+    (written, applied, bodies(&keeper))
+}
+
+/// WH-42's claims (the manager's M1: the `invalidate` after them is pair 3's): w1 then w2 are delivered, each BARE (its
+/// own name, `documentKey`, no `fullDocument`), and NEITHER MARKED TEXT IS IN ANY REQUEST BODY.
+fn assert_wh42(leg: &str, written: &[kimmy_core::OplogEntry], applied: &[Value], bodies: &str) {
+    let ours: Vec<&Value> = applied.iter().filter(|e| e["operationType"] != "invalidate").collect();
+    assert!(
+        ours.len() == 2
+            && written.iter().zip(&ours).all(|(entry, e)| {
+                e["eventId"] == dispatch::event_id(entry).as_str()
+                    && e["operationType"] == own_name(entry.kind)
+                    && e["documentKey"]["_id"]
+                        == entry
+                            .doc_id
+                            .as_ref()
+                            .map_or(Value::Null, |id| kimmy_api::json::bson_to_json(&id.to_bson()))
+                    && e.get("fullDocument").is_none()
+            }),
+        "CLAIM ({leg}): w1 then w2 are delivered, each bare: its own name, `documentKey`, no `fullDocument`: {ours:#?}"
+    );
+    assert!(
+        !bodies.contains(WH42_W1) && !bodies.contains(WH42_W2),
+        "CLAIM ({leg}): neither marked text is in any request body: {bodies}"
+    );
+}
+
+/// WH-42 (a), no row: a keeping receiver, then one with no token.
+#[tokio::test]
+async fn a_dropped_lifes_document_entries_go_bare_with_no_row() {
+    for (keeping, leg) in
+        [(true, "no row, a keeping receiver"), (false, "no row, a receiver with no token")]
+    {
+        let (written, applied, bodies) = wh42(false, keeping).await;
+        assert_wh42(leg, &written, &applied, &bodies);
+    }
+}
+
+/// WH-42 (b), the name made again: a keeping receiver, then one with no token.
+#[tokio::test]
+async fn a_dropped_lifes_document_entries_go_bare_with_the_name_made_again() {
+    for (keeping, leg) in [
+        (true, "the name made again, a keeping receiver"),
+        (false, "the name made again, a receiver with no token"),
+    ] {
+        let (written, applied, bodies) = wh42(true, keeping).await;
+        assert_wh42(leg, &written, &applied, &bodies);
+    }
+}
+
+/// WH-32 and WH-44's marked texts (draft 6b, S4): the lost write's value and the new life's document at that path.
+const LOST_TEXT: &str = "wh2-the-lost-value";
+const NEW_LIFE_TEXT: &str = "wh2-the-new-lifes-value";
+
+/// WH-32 (a)'s world (draft 5; unit ST's NR-23 world, `field`), on the delivering member M (`m`, the webhook state's
+/// engine): M has written X's field `x` (its winner). P's older write of `x` (holding [`LOST_TEXT`]) lost to it on M0,
+/// which reported it. Q drops the collection (D), which M has not heard. M then takes M0's report, relayed, and reports
+/// the loss itself, stamped after D by its clock, over a lost write at or below D; then D (and M finishes its purge);
+/// and, where `remade` (leg (a)), Q's new life of the name, with X holding [`NEW_LIFE_TEXT`] at `x`; otherwise (leg (b))
+/// no row. PREMISES: each stamp's order (the report's entry is NOT history, its lost write IS); where `remade`, the new
+/// row stands. Answers the lost write's stamp as an event writes it.
+fn an_ended_lifes_report(m: &Engine, remade: bool) -> String {
+    use kimmy_core::{DocId, MergePolicy, OpKind, OplogEntry};
+    let coll = m.create_collection_with_policy("shop", "orders", MergePolicy::Field, None).unwrap();
+    let own = |e: &Engine| -> Vec<OplogEntry> {
+        everything(e).into_iter().filter(|x| x.stamp.node == e.node_id()).collect()
+    };
+    let x = DocId::Int64(1);
+    m.insert(&coll, doc! { "_id": 1, "x": "first" }).unwrap();
+    let dirs: Vec<tempfile::TempDir> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (p, m0, q) = (
+        Engine::open(&dirs[0].path().join("p.redb")).unwrap(),
+        Engine::open(&dirs[1].path().join("m0.redb")).unwrap(),
+        Engine::open(&dirs[2].path().join("q.redb")).unwrap(),
+    );
+    for other in [&p, &m0, &q] {
+        other.apply_batch(&everything(m)).unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    p.replace(
+        &p.get_collection("shop", "orders").unwrap(),
+        &x,
+        doc! { "_id": 1, "x": LOST_TEXT },
+        false,
+    )
+    .unwrap();
+    let lost = own(&p).pop().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    m.replace(&coll, &x, doc! { "_id": 1, "x": "won" }, false).unwrap();
+    let won = own(m).pop().unwrap();
+    m0.apply_batch(&[won.clone(), lost.clone()]).unwrap();
+    let relayed: Vec<OplogEntry> =
+        own(&m0).into_iter().filter(|e| e.kind.is_loss_record()).collect();
+    assert!(!relayed.is_empty(), "premise: M0 reported the loss");
+    q.apply_batch(std::slice::from_ref(&won)).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert!(q.drop_collection("shop", "orders").unwrap(), "premise: Q drops the collection");
+    q.finish_purges_now().unwrap();
+    let dropped: Vec<OplogEntry> = everything(&q)
+        .into_iter()
+        .filter(|e| e.kind == OpKind::DropCollection && e.collection == coll.id)
+        .collect();
+    assert_eq!(dropped.len(), 1, "premise: D's entry");
+    let d = dropped[0].stamp;
+    assert!(lost.stamp.hlc <= d.hlc, "premise: the lost write is at or below D");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    m.apply_batch(&relayed).unwrap();
+    m.apply_batch(&dropped).unwrap();
+    m.finish_purges_now().unwrap();
+    if remade {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        q.create_collection_with_policy("shop", "orders", MergePolicy::Field, None).unwrap();
+        q.insert(
+            &q.get_collection("shop", "orders").unwrap(),
+            doc! { "_id": 1, "x": NEW_LIFE_TEXT },
+        )
+        .unwrap();
+        let new_life: Vec<OplogEntry> = own(&q)
+            .into_iter()
+            .filter(|e| e.collection == coll.id && e.stamp.hlc > d.hlc)
+            .collect();
+        m.apply_batch(&new_life).unwrap();
+        assert!(
+            m.get_collection("shop", "orders").is_ok_and(|c| c.created > d.hlc),
+            "premise: the new life's row stands"
+        );
+    }
+    let report = own(m)
+        .into_iter()
+        .find(|e| e.kind.is_loss_record())
+        .expect("premise: M reported the loss itself");
+    assert!(
+        report.stamp.hlc > d.hlc,
+        "premise: M's report is stamped above D (its entry is not history)"
+    );
+    format!("{}-{}-{}", lost.stamp.hlc, lost.stamp.node, lost.stamp.epoch.to_hex())
+}
+
+/// The `conflictResolved` events `applied` holds.
+fn reports_in(applied: &[Value]) -> Vec<Value> {
+    applied.iter().filter(|e| e["operationType"] == "conflictResolved").cloned().collect()
+}
+
+/// WH-32's claims, on a keeping receiver's report of an ended life: `winner` is `{valueOmitted: true, omittedReason:
+/// "historyEntry"}` (no stamp, no value, not `null`), and H is unmoved by the request that carried it.
+async fn assert_wh32(remade: bool, leg: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    an_ended_lifes_report(&state.engine, remade);
+    let keeper = keeping_receiver(&state, "wh2_wh32", &["conflictResolved"]).await;
+    fresh_pass(&state, node(0xAA)).await;
+    fresh_pass(&state, node(0xAA)).await;
+
+    let applied = keeper.applied.lock().clone();
+    let reports = reports_in(&applied);
+    assert!(
+        !reports.is_empty()
+            && reports.iter().all(|r| {
+                r["winner"]
+                    == serde_json::json!({ "valueOmitted": true, "omittedReason": "historyEntry" })
+            }),
+        "CLAIM ({leg}): `winner` is {{valueOmitted: true, omittedReason: \"historyEntry\"}}: no stamp, no value, not \
+         null: {reports:#?}"
+    );
+    let carried = keeper
+        .seen()
+        .into_iter()
+        .filter(|s| s.status == 200 && !reports_in(&events_of(s)).is_empty())
+        .collect::<Vec<_>>();
+    assert!(
+        !carried.is_empty()
+            && carried.iter().all(|s| {
+                h_of(to_of(s).and_then(read_token).as_ref())
+                    == h_of(from_of(s).and_then(read_token).as_ref())
+            }),
+        "CLAIM ({leg}): H is unmoved by the request that carried the report: {carried:?}"
+    );
+}
+
+/// WH-32 (a), a GREEN pin (draft 5, Q2): the report minted above an unheard drop, the name made again.
+#[tokio::test]
+async fn an_ended_lifes_report_minted_above_an_unheard_drop_omits_the_winner() {
+    assert_wh32(true, "the name made again").await;
+}
+
+/// WH-32 (b), a GREEN pin (draft 5, Q2): the collection gone, no row.
+#[tokio::test]
+async fn an_ended_lifes_report_with_no_row_omits_the_winner() {
+    assert_wh32(false, "no row").await;
+}
+
+/// WH-44's claims (draft 6b, S4), on WH-32 (a)'s world with its marked texts: NEITHER MARKED TEXT IS IN ANY REQUEST
+/// BODY; `loser` is `{stamp, valueOmitted: true, omittedReason: "historyEntry"}` with no `truncated`; `winner` is
+/// `{valueOmitted: true, omittedReason: "historyEntry"}` with no stamp.
+async fn assert_wh44(keeping: bool, leg: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    let lost_stamp = an_ended_lifes_report(&state.engine, true);
+    let keeper = if keeping {
+        keeping_receiver(&state, "wh2_wh44", &["conflictResolved"]).await
+    } else {
+        tokenless_receiver(&state, "wh2_wh44", &["conflictResolved"]).await
+    };
+    fresh_pass(&state, node(0xAA)).await;
+    fresh_pass(&state, node(0xAA)).await;
+
+    let text = bodies(&keeper);
+    assert!(
+        !text.contains(LOST_TEXT) && !text.contains(NEW_LIFE_TEXT),
+        "CLAIM ({leg}): neither marked text is in any request body: {text}"
+    );
+    let applied = keeper.applied.lock().clone();
+    let reports = reports_in(&applied);
+    let mine = reports.iter().find(|r| r["loser"]["stamp"] == lost_stamp.as_str());
+    assert!(
+        mine.is_some_and(|r| r["loser"]
+            == serde_json::json!({ "stamp": lost_stamp, "valueOmitted": true, "omittedReason": "historyEntry" })),
+        "CLAIM ({leg}): `loser` is {{stamp, valueOmitted: true, omittedReason: \"historyEntry\"}}, with no `truncated`: \
+         {reports:#?}"
+    );
+    assert!(
+        mine.is_some_and(|r| r["winner"]
+            == serde_json::json!({ "valueOmitted": true, "omittedReason": "historyEntry" })),
+        "CLAIM ({leg}): `winner` is {{valueOmitted: true, omittedReason: \"historyEntry\"}}, with no stamp: {reports:#?}"
+    );
+}
+
+/// WH-44 (a), a GREEN pin (draft 6b, S4; Q2): a keeping receiver.
+#[tokio::test]
+async fn an_ended_lifes_report_carries_no_document_content_to_a_keeping_receiver() {
+    assert_wh44(true, "a keeping receiver").await;
+}
+
+/// WH-44 (b), a GREEN pin on the base (the tester's S1: the order of the two reasons can be wrong only in the cure or a
+/// plant): a receiver with no token. Its report of an ended life says `historyEntry`, never `noReceiverToken`.
+#[tokio::test]
+async fn an_ended_lifes_report_carries_no_document_content_to_a_receiver_with_no_token() {
+    assert_wh44(false, "a receiver with no token").await;
+}
+
+/// WH-30's marked text.
+const WH30_TEXT: &str = "wh2-wh30-the-document";
+
+/// WH-30 (W14, W17; 7n 6.5 and 7.5): subscriptions with no `receiverToken`, a leg each, `field` and `document`. Document 1
+/// is inserted and written again; in the `field` leg document 2 is also inserted and deleted, so that S2 would name its
+/// insert `delete` (the name from the member's state differs from the entry's: the plant note). CLAIMS: no event carries
+/// `fullDocument`, nor the document's text; each carries `documentOmitted: "noReceiverToken"`, `documentKey` and its
+/// entry's own name; no S2 read is made (ST's counter unmoved, the tester's S5: with a positive control in the same row,
+/// one `field` S2 read that moves it).
+#[tokio::test]
+async fn a_tokenless_receiver_is_sent_no_document_in_either_policy() {
+    for field in [true, false] {
+        let leg = if field { "`field`" } else { "`document`" };
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_for(&dir);
+        let meta = if field { field_orders(&state) } else { document_orders(&state) };
+        state.engine.insert(&meta, doc! { "_id": 1, "t": WH30_TEXT }).unwrap();
+        later();
+        state
+            .engine
+            .replace(
+                &meta,
+                &kimmy_core::DocId::Int64(1),
+                doc! { "_id": 1, "t": WH30_TEXT, "n": 2 },
+                false,
+            )
+            .unwrap();
+        if field {
+            later();
+            state.engine.insert(&meta, doc! { "_id": 2, "t": WH30_TEXT }).unwrap();
+            later();
+            assert!(
+                state.engine.delete(&meta, &kimmy_core::DocId::Int64(2)).unwrap(),
+                "premise: document 2 is deleted"
+            );
+            assert!(
+                !holds(&state.engine, 2),
+                "premise: no document 2 stands, so S2 would name its insert `delete`"
+            );
+            let reads = document_reads();
+            state
+                .engine
+                .shown_for_delivery(&own_entry(&state.engine, kimmy_core::OpKind::Insert, 1), None)
+                .unwrap();
+            assert_eq!(
+                document_reads(),
+                reads + 1,
+                "CLAIM (the positive control): one `field` S2 read on this thread moves the counter"
+            );
+        }
+        let written = document_entries(&state.engine);
+        let keeper = tokenless_receiver(&state, "wh2_wh30", &[]).await;
+        let reads = document_reads();
+        fresh_pass(&state, node(0xAA)).await;
+        fresh_pass(&state, node(0xAA)).await;
+        let read = document_reads() - reads;
+
+        let applied = keeper.applied.lock().clone();
+        assert!(
+            !applied.is_empty()
+                && applied.iter().all(|e| e.get("fullDocument").is_none())
+                && !bodies(&keeper).contains(WH30_TEXT),
+            "CLAIM ({leg}): no event carries `fullDocument`, nor the document's text: {applied:#?}"
+        );
+        assert!(
+            written.iter().all(|entry| event_of(&applied, entry).is_some_and(|e| {
+                e["documentOmitted"] == "noReceiverToken"
+                    && e["documentKey"]["_id"].is_number()
+                    && e["operationType"] == own_name(entry.kind)
+            })),
+            "CLAIM ({leg}): each carries `documentOmitted: \"noReceiverToken\"`, `documentKey` and its entry's own name: \
+             {applied:#?}"
+        );
+        assert_eq!(read, 0, "CLAIM ({leg}): no S2 read is made");
+    }
+}
+
+/// WH-30g, a GUARD (7n 7.5): the same with `receiverToken: true`, a leg each, `field` and `document`, one insert (whose
+/// body is what stands). CLAIM: the event carries the document, as stored.
+#[tokio::test]
+async fn a_keeping_receiver_is_sent_documents_as_s2_says() {
+    for field in [true, false] {
+        let leg = if field { "`field`" } else { "`document`" };
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_for(&dir);
+        let meta = if field { field_orders(&state) } else { document_orders(&state) };
+        state.engine.insert(&meta, doc! { "_id": 1, "t": "wh2-wh30g" }).unwrap();
+        let keeper = keeping_receiver(&state, "wh2_wh30g", &[]).await;
+        fresh_pass(&state, node(0xAA)).await;
+
+        let applied = keeper.applied.lock().clone();
+        assert!(
+            stored_of(&state, 1).is_some()
+                && applied.iter().any(|e| e["documentKey"]["_id"] == 1
+                    && e.get("fullDocument") == stored_of(&state, 1).as_ref()),
+            "CLAIM ({leg}): the event carries the document, as stored: {applied:#?}"
+        );
+    }
 }
