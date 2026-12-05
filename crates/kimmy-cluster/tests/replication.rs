@@ -9855,6 +9855,17 @@ async fn a_peer_that_refuses_the_replay_for_a_hole_for_the_whole_wait_is_given_u
 /// time between them and the last round is the peer's sync and three rounds,
 /// and the retention is 5 s, which a host has to stall for in that stretch to
 /// age the writes out. A run that does so says how long it took.
+///
+/// **That stretch still lost the race under a full parallel run** (9.7 s between
+/// the writes and the last round, on 2026-12-04): the retention is also how long
+/// the test sleeps to age the first writes out of the peer's oplog, so it cannot
+/// grow freely. The loss is now stamped a minute ahead of the real clock instead:
+/// the writer's logical clock is led past it (`advance_clock_past`, as a member
+/// leads its own startup write past lost ones), so the clamp passes the loss only
+/// after the lead and the retention, 65 s, not after 5 s. The lead stays far inside
+/// the skew bound (300 s), and everything that makes the floor stale (the first
+/// writes, the peer's collection, the backup, the restore, the arming) comes before
+/// it, on the real clock.
 #[tokio::test]
 async fn a_floor_older_than_the_peers_oplog_still_reads_back_a_newer_loss() {
     let retention = Duration::from_secs(5);
@@ -9902,9 +9913,20 @@ async fn a_floor_older_than_the_peers_oplog_still_reads_back_a_newer_loss() {
     catch_up.arm_replay(position, Some(retention)).unwrap();
     assert!(catch_up.replay_floor() > old_floor, "the floor is clamped past the stale one");
 
-    // The loss: writes the backup does not hold, which the peer syncs.
+    // The loss: writes the backup does not hold, which the peer syncs, stamped
+    // LOSS_LEAD_MS ahead of the real clock, so the clamp (`now - retention`, on the
+    // process clock) passes it only after LOSS_LEAD_MS and the retention of real
+    // time, not after the retention.
+    const LOSS_LEAD_MS: u64 = 60_000;
+    let origin = writer.engine.origin();
+    let lead = Hlc::new(kimmy_storage::physical_now_ms() + LOSS_LEAD_MS, 0);
+    writer.engine.advance_clock_past(&kimmy_core::Stamp::new(lead, origin.node, origin.epoch));
     let written = std::time::Instant::now();
     writer.engine.insert_many(&meta, (4..7i64).map(|i| doc! { "_id": i }).collect()).unwrap();
+    assert!(
+        writer.engine.version_vector().unwrap().get(origin).wall_ms >= lead.wall_ms,
+        "premise: the loss is stamped {LOSS_LEAD_MS} ms ahead"
+    );
     let mut rounds_pulled = 0;
     while !peer.engine.version_vector().unwrap().covers(&writer.engine.version_vector().unwrap()) {
         kimmy_storage::test_pull::rounds(
@@ -9922,8 +9944,10 @@ async fn a_floor_older_than_the_peers_oplog_still_reads_back_a_newer_loss() {
         restored.engine.count(&orders, kimmy_storage::WalkScope::Request).unwrap(),
         7,
         "the writes made after the backup are read back ({:?} between the writes and the last \
-         round, against a retention of {retention:?}, which is how long the clamp reads back)",
-        written.elapsed()
+         round, against a retention of {retention:?}, which is how long the clamp reads back, \
+         and a loss stamped {:?} ahead)",
+        written.elapsed(),
+        Duration::from_millis(LOSS_LEAD_MS)
     );
     // The count alone does not say the replay did it: the restored member's own
     // vector is below the loss here, so an ordinary pull serves the same rows.
@@ -9933,8 +9957,9 @@ async fn a_floor_older_than_the_peers_oplog_still_reads_back_a_newer_loss() {
         catch_up.reason(),
         Some(kimmy_cluster::CatchUpReason::Restored),
         "the replay marked the member ({:?} between the writes and the last round, against a \
-         retention of {retention:?})",
-        written.elapsed()
+         retention of {retention:?} and a loss stamped {:?} ahead)",
+        written.elapsed(),
+        Duration::from_millis(LOSS_LEAD_MS)
     );
 }
 
