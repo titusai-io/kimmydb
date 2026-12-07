@@ -9063,6 +9063,27 @@ pub(crate) mod tests {
         }
     }
 
+    /// Limits under which E2's threshold is the fixed stamp `(at_ms, 0)`, whatever the clock reads. The oplog
+    /// retention is longer than the age of any clock, so `now - retention` is 0 at every `now`, and the margin carries
+    /// the stamp: it is 1 s over the clock difference (the heartbeat, the pass and the retry are 0), so the clock
+    /// difference is `at_ms` less 1 s. Every pass records (the heartbeat is 0). Asserted here: the threshold is
+    /// `(at_ms, 0)` at the clock now and an hour on, so that no delay of a slow machine can move it between a premise
+    /// and a pass.
+    fn limits_with_threshold_at(at_ms: u64) -> Limits {
+        let limits = Limits {
+            clock_difference: Duration::from_millis(at_ms.saturating_sub(1_000)),
+            ..e2_limits(Duration::from_millis(u64::MAX))
+        };
+        let now = kimmy_storage::physical_now_ms();
+        assert!(
+            at_ms >= 1_000
+                && threshold_of(&limits, now) == Hlc::new(at_ms, 0)
+                && threshold_of(&limits, now + 3_600_000) == Hlc::new(at_ms, 0),
+            "premise: the threshold is the one stamp {at_ms} at every reading of the clock"
+        );
+        limits
+    }
+
     /// A HAND-STAMPED insert of `{ _id: id }` into `shop.<collection>`, of `origin` at `(wall_ms, 0)`, applied on `state`
     /// as a peer's entry is. PREMISE: `state` applied it. Its entry.
     fn a_stamped(
@@ -9174,10 +9195,10 @@ pub(crate) mod tests {
     /// CLAIM 1 (N2): A's own record holds coverage under T1's digest, at or below A's witnessed vector, and the
     /// subscription is caught up as the cure makes it: the coverage covers every entry at or below the cap of the pass
     /// that wrote it (at or above the witnessed vector read just before that pass), and no wanted entry is owed above
-    /// the token joined with it. Then the retention is set, in the test, so that E2's threshold falls between T1's
-    /// component and the coverage's. PREMISES: the token's component is older than the threshold, and the coverage's is
-    /// not. CLAIM: THE RUNNING DISPATCHER makes the empty delivery: one request with no events, from T1, accepted, and
-    /// the receiver holds its `to`.
+    /// the token joined with it. Then the limits are set, in the test, so that E2's threshold is a fixed stamp between
+    /// T1's component and the coverage's. PREMISES: the token's component is older than the threshold, and the
+    /// coverage's is not. CLAIM: THE RUNNING DISPATCHER makes the empty delivery: one request with no events, from T1,
+    /// accepted, and the receiver holds its `to`.
     #[tokio::test]
     async fn a_quiet_subscriptions_running_dispatcher_moves_the_token_by_an_empty_delivery() {
         let subscription = "wh_1c_37b";
@@ -9219,9 +9240,7 @@ pub(crate) mod tests {
         let own = a.engine.origin();
         let (_, through) = coverage.unwrap();
         let mid = (token.get(own).wall_ms + x.stamp.hlc.wall_ms) / 2;
-        let now = kimmy_storage::physical_now_ms();
-        let limits =
-            e2_limits(Duration::from_millis(now.saturating_sub(mid)) + Duration::from_secs(1));
+        let limits = limits_with_threshold_at(mid);
         let threshold = threshold_of(&limits, kimmy_storage::physical_now_ms());
         assert!(
             token.get(own) < threshold && through.get(own) >= threshold,
@@ -9956,11 +9975,12 @@ pub(crate) mod tests {
     /// threshold: W makes `shop.orders`; B takes its creation, and the keeping subscription is registered on B; W
     /// writes w0 (document 10), which B takes. Two seconds later B writes u (document 3, B's origin) and delivers w0 and
     /// u from nothing. Then W writes e (document 7) and f (its replace), and B takes document 7 by a ONE-COLLECTION page,
-    /// so it holds f under `Hold`, above its cap, and never sees e. The limits (every term 0, so the margin is 1 s) set
-    /// the threshold half a second after w0. PREMISES: B holds f above its witnessed vector, and its log holds f and not
-    /// e; the window starts at or below f (the token's component at B's origin, below f, is behind B's witnessed vector);
-    /// the HELD ORIGIN's token component is PAST the threshold (NIT 4), and B's is YOUNGER. CLAIM: NO EMPTY DELIVERY over
-    /// three passes. Witness, in the same test: B writes document 9 (B's origin, under its cap), and it is the next body.
+    /// so it holds f under `Hold`, above its cap, and never sees e. The limits set the threshold at a fixed stamp half a
+    /// second after w0 (see [`limits_with_threshold_at`]). PREMISES: B holds f above its witnessed vector, and its log
+    /// holds f and not e; the window starts at or below f (the token's component at B's origin, below f, is behind B's
+    /// witnessed vector); the HELD ORIGIN's token component is PAST the threshold (NIT 4), and B's is YOUNGER. CLAIM: NO
+    /// EMPTY DELIVERY over three passes. Witness, in the same test: B writes document 9 (B's origin, under its cap), and
+    /// it is the next body.
     #[tokio::test]
     async fn an_entry_held_above_the_cap_at_an_old_component_moves_no_token() {
         let subscription = "wh_1c_52e";
@@ -10017,9 +10037,7 @@ pub(crate) mod tests {
             f.stamp
         );
         let target = token.get(o).wall_ms + 500;
-        let now = kimmy_storage::physical_now_ms();
-        let limits =
-            e2_limits(Duration::from_millis(now.saturating_sub(target)) + Duration::from_secs(1));
+        let limits = limits_with_threshold_at(target);
         let threshold = threshold_of(&limits, kimmy_storage::physical_now_ms());
         assert!(
             token.get(o) < threshold && token.get(own) >= threshold,
@@ -10061,8 +10079,9 @@ pub(crate) mod tests {
     /// collection by a ONE-COLLECTION page, so it holds A's record (its coverage of T) as state, under `Hold`, with no
     /// grant. PREMISES: B holds A's record as A does (the page of a system collection is taken); B's belief names T; B's
     /// witnessed vector at o is below e, and B holds T's H; nothing is behind (T is at or above B's witnessed vector at
-    /// every origin). The limits (every term 0, so the margin is 1 s) set the threshold half a second after T's
-    /// component at o. PREMISE: T's component at o is past the threshold, and every other is younger. B passes once.
+    /// every origin). The limits set the threshold at a fixed stamp half a second after T's component at o (see
+    /// [`limits_with_threshold_at`]). PREMISE: T's component at o is past the threshold, and every other is younger.
+    /// B passes once.
     /// CLAIM 2: NO EMPTY DELIVERY is made from the coverage held above B's cap.
     #[tokio::test]
     async fn a_coverage_held_above_the_cap_at_an_old_component_moves_no_token() {
@@ -10172,9 +10191,7 @@ pub(crate) mod tests {
         );
 
         let target = token.get(o).wall_ms + 500;
-        let now = kimmy_storage::physical_now_ms();
-        let limits =
-            e2_limits(Duration::from_millis(now.saturating_sub(target)) + Duration::from_secs(1));
+        let limits = limits_with_threshold_at(target);
         let threshold = threshold_of(&limits, kimmy_storage::physical_now_ms());
         assert!(
             token.get(o) < threshold
