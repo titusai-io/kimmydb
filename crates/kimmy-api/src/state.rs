@@ -124,6 +124,13 @@ pub struct AppState {
     /// or is answered. Read by the subscription's status in the API (`unreachable`). In memory, as `webhook_waits` is.
     pub(crate) webhook_unreachable:
         parking_lot::Mutex<std::collections::BTreeMap<String, crate::dispatch::Unreachable>>,
+    /// Each webhook subscription this member delivers whose drop `invalidate` waits for a change held above the cap
+    /// (unit WH, pair 3, hold (a)): the change, and since when, by subscription id. Cleared by a pass in which no change
+    /// the `invalidate` waits for stands above the cap (no drop owed included), where this member does not own the
+    /// subscription, and where the subscription is gone. Read by the subscription's status in the API
+    /// (`dropNoticeHeld`). In memory, as `webhook_waits` is.
+    pub(crate) webhook_drop_holds:
+        parking_lot::Mutex<std::collections::BTreeMap<String, crate::dispatch::DropHold>>,
     /// Where a local token may be minted from (ADR-100).
     ///
     /// A `OnceLock` like `federation`, and for the same reason: there is one

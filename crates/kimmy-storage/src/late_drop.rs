@@ -29,7 +29,7 @@
 //! stragglers of a drop applied before this rule existed.
 
 use kimmy_core::{CollectionId, DocId, Hlc, Stamp};
-use redb::ReadableTable;
+use redb::{ReadableDatabase, ReadableTable};
 use tracing::{debug, info, warn};
 
 use crate::codec;
@@ -273,6 +273,91 @@ pub(crate) fn owes_a_sweep(standing: &CollectionMeta, dropped: Hlc) -> bool {
     dropped < standing.created && standing.incarnation_floor.is_none_or(|floor| floor < dropped)
 }
 
+/// **The records a sweep still owes** (unit WH, pair 3; plan draft 7n, 2.1, ruled (a)): `standing`'s record of a sweep
+/// it owes where that record is ABOVE the row's floor (or no floor is taken), so records of the life the drop ended are
+/// still to be removed. It is the exact complement, over `sweep_owed`, of [`the_pass_still_owed`], and is read through
+/// it: the record wherever that function does not keep it. That function keeps the record after the floor is taken up
+/// to it until the pass over the vector shadow's rows is done: that pass removes vectors, which no webhook carries, so
+/// it holds nothing back here. The row's own floor is read there alone, as the audit of direct floor reads lists it. A
+/// probe that holds until the shadow pass is done asks the record whole, and is not this.
+fn the_records_still_owed(standing: &CollectionMeta) -> Option<Stamp> {
+    standing.sweep_owed.filter(|_| the_pass_still_owed(standing).is_none())
+}
+
+/// What a webhook is told of a collection's removals (unit WH, pair 3; plan draft 7n, 2.1): T, the time of the latest
+/// removal, once that removal is complete here, or why no new time is told yet. [`Engine::removal_time`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemovalTime {
+    /// No removal of the collection is held here: no drop record of it or of its database, and no floor.
+    Nothing,
+    /// T: the latest of the collection's drop record, its database's and the standing row's floor, by `Hlc`, the
+    /// removal complete here.
+    Complete(Hlc),
+    /// A removal is still under way here: no new time is told until it is complete.
+    Pending(RemovalPending),
+}
+
+/// Why a removal is not yet complete here ([`RemovalTime::Pending`]), with the time it is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemovalPending {
+    /// A drop record (the collection's or its database's) stands over a row whose life began at or before it: the life
+    /// is not yet buried. A database's drop commits its record first and buries its collections after.
+    NotBuried(Hlc),
+    /// The standing row owes a sweep for a drop record: its floor is not yet taken up to it.
+    SweepOwed(Hlc),
+    /// The standing row's record of the sweep it owes is above its floor: records are still to be removed.
+    RecordsOwed(Hlc),
+}
+
+impl Engine {
+    /// **T, and whether it is complete** (unit WH, pair 3; plan draft 7n, 2.1), for the collection `db.name`: ONE
+    /// function, in ONE read transaction. It reads the standing row (its floor, `created` and the sweep it owes) and
+    /// the drop records of the collection (D1) and of its database (D2).
+    ///
+    /// - **No row stands:** T is the later of D1 and D2, complete.
+    /// - **A row stands:** the removal is complete where, for each of D1 and D2 held, the row's life began after it and
+    ///   the row owes no sweep for it (`owes_a_sweep`), and the row's record of an owed sweep is not above its floor.
+    ///   Then T is `floor_in`'s: the later of the floor in force and both records, with no second copy of that
+    ///   rule. Otherwise it is pending, with the reason.
+    ///
+    /// A webhook's dispatcher reads it first in a subscription's pass, ahead of the window, and a registration reads it
+    /// for the subscription's baseline. Only drops set a floor or a record, so T is a drop's time.
+    pub fn removal_time(&self, db: &str, name: &str) -> Result<RemovalTime> {
+        let txn = self.db().begin_read()?;
+        let collections = txn.open_table(tables::COLLECTIONS)?;
+        let dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
+        let record = |id: CollectionId| -> Result<Option<Hlc>> {
+            match dropped.get(id.0)? {
+                Some(raw) => Ok(Some(codec::decode_oplog_key(raw.value())?.hlc)),
+                None => Ok(None),
+            }
+        };
+        let database = record(kimmy_core::database_drop_id(db))?;
+        let row: Option<CollectionMeta> = match collections.get((db, name))? {
+            Some(value) => Some(serde_json::from_slice(value.value())?),
+            None => None,
+        };
+        let Some(row) = row else {
+            let collection = record(CollectionId::derive(db, name))?;
+            return Ok(collection
+                .max(database)
+                .map_or(RemovalTime::Nothing, RemovalTime::Complete));
+        };
+        for at in [record(row.id)?, database].into_iter().flatten() {
+            if row.created <= at {
+                return Ok(RemovalTime::Pending(RemovalPending::NotBuried(at)));
+            }
+            if owes_a_sweep(&row, at) {
+                return Ok(RemovalTime::Pending(RemovalPending::SweepOwed(at)));
+            }
+        }
+        if let Some(owed) = the_records_still_owed(&row) {
+            return Ok(RemovalTime::Pending(RemovalPending::RecordsOwed(owed.hlc)));
+        }
+        Ok(Self::floor_in(&dropped, &row)?.map_or(RemovalTime::Nothing, RemovalTime::Complete))
+    }
+}
+
 impl Engine {
     /// [`Self::sweep_late_drop_until`], stopped by the engine's own stop: what
     /// an apply and a snapshot page ask.
@@ -355,6 +440,9 @@ impl Engine {
         let mut kept_after = false;
         loop {
             stop()?;
+            // S-sweep (unit WH, pair 3): a stop a test armed lands here, as the node's stop does.
+            #[cfg(any(test, feature = "test-hooks"))]
+            crate::drop_seams::stop_the_sweep_if_armed()?;
             if !started {
                 // Definitions first, so the floor can be committed with the
                 // last chunk of records.
@@ -498,6 +586,8 @@ impl Engine {
             let marked = held.take().is_some();
             #[cfg(test)]
             hooks::after_a_chunk();
+            #[cfg(any(test, feature = "test-hooks"))]
+            crate::drop_seams::a_sweep_chunk_committed();
             if marked {
                 self.wake_for_a_mark();
             }
@@ -1546,6 +1636,9 @@ impl Engine {
         };
         let shadow_name = kimmy_core::vector_meta::shadow_name(name);
         let removed = self.walk_the_shadows_sources(db, &shadow_name, owed, stop)?;
+        // S-shadow (unit WH, pair 3): a stop a test armed lands here, the rows walked and the record not yet cleared.
+        #[cfg(any(test, feature = "test-hooks"))]
+        crate::drop_seams::stop_the_shadow_pass_if_armed()?;
         let txn = self.begin_write(WriterHolder::Drop)?;
         match read_collection(&txn, db, name)? {
             // A later one, recorded while the pass ran, stays.

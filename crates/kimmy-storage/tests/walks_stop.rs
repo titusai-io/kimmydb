@@ -77,6 +77,9 @@ const STOP_AWARE_WALKS: &[&str] = &[
     "snapshot::Engine::snapshot_rows",
     // The marks a pull names to its peer.
     "sync::Engine::held_marks_covered_by",
+    // The changes held under a mark at or below a removal's time, which a
+    // webhook's drop notice waits for.
+    "sync::Engine::held_stamps_through",
     // Where a change stream starts, and what it replays.
     "watch::Engine::first_arrival_at_or_after",
     "watch::Engine::first_arrival_stamped_after",

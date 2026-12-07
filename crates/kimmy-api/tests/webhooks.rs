@@ -1718,3 +1718,48 @@ async fn a_registration_without_receiver_token_keeps_none() {
         "CLAIM: the listing does not say it keeps a token"
     );
 }
+
+/// WH-7's refusal leg (unit WH, pair 3; WH plan, draft 7n, 3.1), a GUARD: an `invalidate` is sent whatever `operations`
+/// lists, so a registration may not name it. It is refused as an unknown operation, at the decode or at the
+/// registration. CLAIMS: the registration is refused, and no subscription is stored.
+#[tokio::test]
+async fn a_registration_naming_invalidate_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    state.engine.create_collection("shop", "orders").unwrap();
+
+    let body =
+        serde_json::json!({ "url": "http://127.0.0.1:9/hook", "operations": ["invalidate"] });
+    let refused = match registration(body) {
+        Err(_) => true,
+        Ok(request) => {
+            let auth = kimmy_api::state::Auth(kimmy_auth::Principal::new(
+                "root",
+                vec![kimmy_auth::Grant::superuser()],
+            ));
+            kimmy_api::webhooks::register(
+                &state,
+                &auth,
+                "shop",
+                "orders",
+                &request,
+                &EgressPolicy::new(WEBHOOKS, vec!["127.0.0.1".into()]),
+            )
+            .await
+            .is_err()
+        }
+    };
+    assert!(refused, "CLAIM: a registration that names `invalidate` in `operations` is refused");
+    let stored = state.engine.get_collection("__kimmy", "__webhooks").ok().map_or(0, |registry| {
+        let mut n = 0;
+        state
+            .engine
+            .for_each_doc(&registry, kimmy_storage::WalkScope::Background, |_, _| {
+                n += 1;
+                Ok(true)
+            })
+            .unwrap();
+        n
+    });
+    assert_eq!(stored, 0, "CLAIM: no subscription is stored");
+}

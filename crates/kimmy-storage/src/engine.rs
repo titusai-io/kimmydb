@@ -109,6 +109,8 @@ pub enum FailPoint {
     MetPeerWrite,
     /// [`Engine::own_parked_events`]: the read of this member's own parked stamps.
     ParkedStampsRead,
+    /// The read of a collection's changes held under a mark, at or below its removal's time (unit WH, pair 3).
+    HeldStampsRead,
 }
 
 /// What an armed fault's error says.
@@ -5851,6 +5853,17 @@ impl Engine {
         } else {
             false
         };
+        // S-db (unit WH, pair 3): a stop a test armed lands here, the record committed and nothing buried, answered as a
+        // stop at the first burial's writer would be.
+        #[cfg(any(test, feature = "test-hooks"))]
+        if head_landed && crate::drop_seams::the_database_drop_stops_here() {
+            return Err(Self::partly_dropped(
+                &[],
+                head_landed,
+                None,
+                StorageError::Stopping(crate::StopReason::DrainDeadline),
+            ));
+        }
         // A drop of several collections is several commits. Once one has
         // landed the request is part done, and it keeps going (ADR-192): the
         // later burials wait for the writer with no budget, and a failure

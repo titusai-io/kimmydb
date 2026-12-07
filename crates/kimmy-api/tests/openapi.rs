@@ -2983,3 +2983,55 @@ async fn readyz_while_catching_up_matches_its_documented_responses() {
     validate_response("GET", "/readyz", 200, &body);
     assert_eq!(body["unknown_because"], "no_counting_peer", "{body}");
 }
+
+/// OA-3 (unit WH, pair 3; WH plan, draft 7n, 3.1): a webhook is now sent an `invalidate` for a dropped collection too,
+/// with an id and a time, and that event is in the spec. CLAIMS: (1) the `invalidate` branch of `ChangeEvent` declares
+/// `eventId` and `clusterTime`; (2) its `reason` names `CollectionDropped`; (3) no list of operations a webhook
+/// registers or is listed with offers `invalidate`, which is sent whatever the list says.
+#[test]
+fn the_webhook_schema_declares_the_invalidates_id_and_a_drop() {
+    let branches = spec()["components"]["schemas"]["ChangeEvent"]["oneOf"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let invalidate = branches
+        .iter()
+        .find(|b| b["properties"]["operationType"]["const"] == "invalidate")
+        .expect("CLAIM: `ChangeEvent` has an `invalidate` branch");
+    let properties = &invalidate["properties"];
+    assert!(
+        properties.get("eventId").is_some() && properties.get("clusterTime").is_some(),
+        "CLAIM 1: the `invalidate` event declares `eventId` and `clusterTime`: {invalidate}"
+    );
+    assert!(
+        properties["reason"].to_string().contains("CollectionDropped"),
+        "CLAIM 2: the `invalidate`'s `reason` names `CollectionDropped`: {}",
+        properties["reason"]
+    );
+
+    let mut lists: Vec<Value> = Vec::new();
+    for item in spec()["paths"]
+        .as_object()
+        .map(|paths| paths.values().collect::<Vec<_>>())
+        .unwrap_or_default()
+    {
+        let post = &item["post"];
+        if post["x-kimmy-action"] == "webhook" {
+            let schema = &post["requestBody"]["content"]["application/json"]["schema"];
+            lists.push(schema["properties"]["operations"]["items"]["enum"].clone());
+        }
+    }
+    lists.push(
+        spec()["components"]["schemas"]["Webhook"]["properties"]["operations"]["items"]["enum"]
+            .clone(),
+    );
+    let offered: Vec<&Value> = lists.iter().filter_map(Value::as_array).flatten().collect();
+    assert!(
+        lists.len() >= 2 && lists.iter().all(Value::is_array),
+        "CLAIM 3: the registration and the listing each declare their operations: {lists:?}"
+    );
+    assert!(
+        !offered.iter().any(|name| **name == "invalidate"),
+        "CLAIM 3: no list of operations offers `invalidate`: {offered:?}"
+    );
+}

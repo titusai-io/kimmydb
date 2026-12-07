@@ -1257,6 +1257,64 @@ impl Engine {
         Ok(out)
     }
 
+    /// The stamps of the entries of `collection` this member's log holds under a held mark (`OPLOG_HELD`), stamped at or
+    /// below `t` by `Hlc`, that a consumer is handed ([`Self::entries_for_delivery`]'s rule) and `takes` accepts, in stamp
+    /// order.
+    ///
+    /// **What it is for** (unit WH, pair 3): by invariant I (`OPLOG_VERSIONS`) every entry above the version vector has a
+    /// mark, so this is the part of the log at or below `t` that a delivery planned under a cap cannot see. A drop's
+    /// `invalidate` waits for what it answers. The dispatcher reads it after the removal's time and BEFORE its cap: an
+    /// entry not marked here is already at or below the version vector, so at or below a cap read later.
+    ///
+    /// `takes` is asked inside the read transaction, so it must be pure: a test of the entry alone, which calls no engine
+    /// function and takes no lock.
+    ///
+    /// A key this build cannot read is passed over, as [`Self::held_marks_covered_by`] passes over one, and so is a mark
+    /// whose entry the log does not hold.
+    ///
+    /// **Cost.** One seek, then for each mark at or below `t` its key and at most two point reads. The walk ends at the
+    /// first mark above `t`, and retention takes a mark with its entry, so a removal older than the oplog's retention
+    /// costs the one seek. A page can leave tens of thousands of marks, so it answers stamps: one entry's body is held at
+    /// a time, and none is kept.
+    pub fn held_stamps_through(
+        &self,
+        collection: CollectionId,
+        t: Hlc,
+        takes: impl Fn(&OplogEntry) -> bool,
+    ) -> Result<Vec<Stamp>> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.fail_if_armed(crate::engine::FailPoint::HeldStampsRead)?;
+        let txn = self.db().begin_read()?;
+        // Read for a webhook delivery, which no client waits on: it ends at the signal.
+        let walk = self.walk(WalkScope::Background);
+        let held = open_walk_table(&txn, crate::tables::OPLOG_HELD, walk)?;
+        let oplog = open_walk_table(&txn, crate::tables::OPLOG, walk)?;
+        let unapplied = open_walk_table(&txn, crate::tables::OPLOG_UNAPPLIED, walk)?;
+        let mut out = Vec::new();
+        for row in held.iter()? {
+            let (key, _) = row?;
+            // not a row: a mark's key, which a newer build may write (ADR-160).
+            let Ok(stamp) = crate::codec::decode_oplog_key(key.value()) else {
+                continue;
+            };
+            if stamp.hlc > t {
+                break;
+            }
+            let Some(value) = oplog.get(key.value())? else {
+                continue;
+            };
+            let entry = crate::codec::decode_oplog_entry(key.value(), value.value())?;
+            if entry.collection == collection
+                && !entry.kind.is_local_observation()
+                && takes(&entry)
+                && unapplied.get(key.value())?.is_none()
+            {
+                out.push(stamp);
+            }
+        }
+        Ok(out)
+    }
+
     /// Merge a batch of entries received from a peer.
     ///
     /// Each document entry goes through `apply_remote_in_txn`, so

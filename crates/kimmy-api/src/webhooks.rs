@@ -250,9 +250,18 @@ pub async fn register(
     // other. The seed was its own commit, after the subscription's, and a
     // failure in it was logged and answered `200`, leaving a subscription
     // that replayed history.
+    //
+    // **The baseline** (unit WH, pair 3; [MINE W5]): the seed also stores `endedThrough`, the removal time T of the
+    // collection as this member reads it, where that removal is complete, and nothing where it is pending: the
+    // subscription is told of no removal it was registered after, and of every one it was not. A receiver that keeps a
+    // token takes it into its first `to`.
     state.engine.write_batch(kimmy_storage::WriterHolder::Write, |scope| {
         let now = state.engine.version_vector()?;
-        let (id, seed) = crate::dispatch::progress_record(state, &subscription.id, &now);
+        let baseline = match state.engine.removal_time(db, coll)? {
+            kimmy_storage::RemovalTime::Complete(t) => Some(t),
+            _ => None,
+        };
+        let (id, seed) = crate::dispatch::progress_seed(state, &subscription.id, &now, baseline);
         scope.insert(&meta, subscription.to_document())?;
         scope.replace(&progress, &id, seed, true)?;
         Ok(())
@@ -300,6 +309,11 @@ pub fn list(state: &SharedState, auth: &Auth, db: &str, coll: &str) -> Result<Va
                 // only while it is: since when, the last answer, and what it owes.
                 if let Some(unreachable) = crate::dispatch::unreachable_of(state, &listed["id"]) {
                     listed["unreachable"] = unreachable;
+                }
+                // Unit WH, pair 3 (hold (a)): why a drop's `invalidate` waits, present only while it does: the change
+                // held above this member's cap that it waits for, and since when.
+                if let Some(held) = crate::dispatch::drop_notice_held_of(state, &listed["id"]) {
+                    listed["dropNoticeHeld"] = held;
                 }
                 out.push(listed);
             }

@@ -499,6 +499,25 @@ Where these differ from the reference (MongoDB 6.0), they differ on purpose:
 
 ---
 
+## 🟡 A webhook is told of its collection's drop by one `invalidate` and goes on, where the reference's stream ends, and a late change from before the drop is not sent
+
+**Raised 2026-12-05, with webhooks' drop notice.**
+
+- **One `invalidate`, and the subscription goes on.** The reference tells a stream that watches a dropped collection
+  with a `drop` event and then an `invalidate`, and closes the cursor. A webhook here is sent one `invalidate`, reason
+  `CollectionDropped`, after the dropped collection's own changes, and its subscription stays registered: the changes
+  of a new collection of the same name follow the event. A webhook has no cursor to close, and a subscription the drop
+  ended would have to be registered again with nothing to say where its receiver stood
+  ([Webhooks](webhooks.md#when-the-collection-is-dropped-invalidate)).
+- **A late change from before the drop is not sent.** With no leader, a change stamped before the drop can reach the
+  delivering node after the receiver was told. It cannot be put ahead of the event any more, and sent after it, it would
+  put a removed document back into a copy just read again, so it is not sent: the one exception to at-least-once
+  ([Webhooks](webhooks.md#delivery-is-at-least-once)).
+
+**To close:** none planned.
+
+---
+
 ## 🟡 A map marker is not reported beside its own children, and an implicit map is never reported as a loser
 
 **Raised 2026-11-19, with the loss records of the field-level merge (Q7 Step 4).** The merge state keeps a marker for every map (an explicit `a: {…}`, or the implicit one a write to `a.y` makes where `a` is absent).

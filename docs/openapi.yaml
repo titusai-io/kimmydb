@@ -3354,7 +3354,9 @@ paths:
                     `replace` and `delete`. `conflictResolved` is never in that
                     default; a subscription is sent it only if it lists it, and
                     only a collection whose `mergePolicy` is `field` can be
-                    subscribed to it (`400` otherwise).
+                    subscribed to it (`400` otherwise). `invalidate` is not an
+                    operation to list: it is sent whatever this says (`400` if
+                    listed).
                   items:
                     type: string
                     enum: [insert, update, replace, delete, conflictResolved]
@@ -5068,7 +5070,23 @@ components:
                     - type: "null"
                   description: |
                     The reason of the read-again the delivery carries, alone or
-                    ahead of its events; null where it carries none.
+                    ahead of its events; null where it carries none. A dropped
+                    collection's `invalidate` is not a read-again: null.
+        dropNoticeHeld:
+          type: object
+          description: |
+            Present only while the answering node holds back the `invalidate`
+            for a dropped collection, because a change from before the drop
+            that the receiver has not been sent cannot be sent yet. The
+            `invalidate` follows that change.
+          required: [since, entry]
+          properties:
+            since:
+              type: integer
+              description: The answering node's clock (ms) when the hold began.
+            entry:
+              type: string
+              description: The change it waits for, as an event id names it.
 
     ChangeEvent:
       description: |
@@ -5261,16 +5279,37 @@ components:
             change the stream was never handed (a sweep, or `StateApplied`): a
             token of that stream's chain is then refused as expired, and the
             client reads the collection again.
+
+            **A webhook** is sent this event too, in a delivery's `events`,
+            whatever its `operations` list. There it does not end the
+            subscription: the receiver reads the collection again, replaces
+            its copy, and applies the events after it, for every reason. A
+            webhook's `invalidate` carries `eventId` and `clusterTime`; a
+            stream's frame carries neither.
           required: [operationType, reason]
           properties:
+            eventId:
+              type: string
+              description: |
+                Webhooks only. The same for every send of this `invalidate`:
+                a retry, and another member that takes the subscription over
+                from the same token, send the same id. A receiver that has
+                already acted on an id can drop it.
             operationType:
               const: invalidate
+            clusterTime:
+              type: string
+              description: |
+                Webhooks only. The HLC the receiver reads again from, in the
+                form every event's `clusterTime` has; for a dropped collection,
+                the time of the drop.
             reason:
               type: string
               description: |
                 | Value | Meaning |
                 |---|---|
-                | `CollectionDropped` | The collection being watched was dropped, or a sweep of a drop changed it under the stream. Only streams scoped to it end; a node that learns of the drop by replication ends its streams too |
+                | `CollectionDropped` | The collection being watched was dropped, or a sweep of a drop changed it under the stream. Only streams scoped to it end; a node that learns of the drop by replication ends its streams too. A webhook is sent it once, after the dropped collection's last changes, and its subscription goes on |
+                | `EventsNotRetained` | Webhooks only. The events after the receiver's token can no longer be read |
                 | `ConsumerLagged` | Retention collected the range this stream was about to read |
                 | `ResumeTokenExpired` | The resume point has been collected from the oplog |
                 | `StateApplied` | A snapshot page, or a change delivered again, changed the collection with no event this stream was handed |

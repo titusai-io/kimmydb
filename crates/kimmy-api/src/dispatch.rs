@@ -237,6 +237,11 @@ pub struct Backoff {
     /// committed after a horizon read first would go unseen.
     #[cfg(test)]
     before_scan: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Test seam (unit WH, pair 3; WH-34): called ONCE, just after a keeping subscription's window is read
+    /// (`entries_for_delivery`), so a test can apply an entry and then a drop that the window never saw. Taken when it
+    /// runs.
+    #[cfg(test)]
+    after_window: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Test seam (unit WH, 1b; WH-28): called as a keeping subscription's pass begins, before its one read
     /// (`resume_verdict`), so a test can bring writes that arrive below the boundary that read takes and inside the
     /// vector it witnesses.
@@ -269,6 +274,16 @@ impl Backoff {
     #[cfg(test)]
     pub(crate) fn with_before_scan_hook(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
         self.before_scan = Some(Arc::new(hook));
+        self
+    }
+
+    /// Call `hook` ONCE, just after the next keeping subscription's window read (tests only).
+    #[cfg(test)]
+    pub(crate) fn with_after_window_hook(
+        mut self,
+        hook: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        self.after_window = Some(Arc::new(hook));
         self
     }
 
@@ -399,6 +414,10 @@ struct ProgressRecords {
     own: Option<(VersionVector, Option<Stamp>)>,
     /// Every other member's record's delivered vector.
     others: Vec<VersionVector>,
+    /// **`told`** for a subscription with no token (unit WH, pair 3; plan draft 7n, 2.2): the latest `endedThrough` of
+    /// every record, the registration's seed (the baseline, W5) among them, merged by maximum as `delivered` is.
+    /// `None`: no record says the receiver was told of a removal.
+    ended_through: Option<Hlc>,
 }
 
 impl ProgressRecords {
@@ -466,6 +485,9 @@ fn progress_records(
             let mut delivered = VersionVector::new();
             if let Ok(vector) = document.get_document("delivered") {
                 read_delivered(subscription, record, vector, &mut delivered);
+            }
+            if let Some(ended) = ended_through_of(&document) {
+                records.ended_through = records.ended_through.max(Some(ended));
             }
             if record == own_key {
                 own = Some(delivered);
@@ -669,19 +691,57 @@ fn progress_record_of(
     subscription: &str,
     progress: &VersionVector,
 ) -> (kimmy_core::DocId, Document) {
-    let mut delivered = Document::new();
-    for (node, hlc) in progress.iter() {
-        delivered.insert(
-            node.to_string(),
-            bson::Binary {
-                subtype: bson::spec::BinarySubtype::Generic,
-                bytes: hlc.to_bytes().to_vec(),
-            },
-        );
-    }
+    let delivered = delivered_document(progress);
     let id = progress_record_id(node_id, subscription);
     let document = doc! { "_id": id.clone(), "delivered": delivered };
     (kimmy_core::DocId::String(id), document)
+}
+
+/// A vector as a progress record writes `delivered`: each origin's wire string, each value a generic `Binary` of
+/// [`Hlc::to_bytes`], in the vector's own order (origins ascending).
+fn delivered_document(vector: &VersionVector) -> Document {
+    let mut delivered = Document::new();
+    for (node, hlc) in vector.iter() {
+        delivered.insert(node.to_string(), hlc_binary(hlc));
+    }
+    delivered
+}
+
+/// An `Hlc` as a progress record stores one: its own byte encoding, as a generic `Binary` (its wall clock is a `u64`,
+/// which BSON cannot hold as an integer above `i64::MAX`).
+fn hlc_binary(hlc: Hlc) -> bson::Binary {
+    bson::Binary { subtype: bson::spec::BinarySubtype::Generic, bytes: hlc.to_bytes().to_vec() }
+}
+
+/// The field of a progress record with no token that holds `told` (unit WH, pair 3; plan draft 7n, 2.2): the removal
+/// time T its receiver accepted the `invalidate` of, stored as `delivered`'s values are. The registration's seed holds
+/// the baseline (W5). A keeping subscription's `told` is its token's, and its record holds none.
+const ENDED_THROUGH_FIELD: &str = "endedThrough";
+
+/// The `endedThrough` a progress record holds, `None` where it holds none or one that does not read (which counts as
+/// nothing told: the cost is an `invalidate` sent again, never an entry left out).
+fn ended_through_of(document: &Document) -> Option<Hlc> {
+    let bson::Bson::Binary(binary) = document.get(ENDED_THROUGH_FIELD)? else {
+        return None;
+    };
+    let bytes = <[u8; kimmy_core::HLC_ENCODED_LEN]>::try_from(binary.bytes.as_slice()).ok()?;
+    Some(Hlc::from_bytes(bytes))
+}
+
+/// The registration's progress seed (unit WH, pair 3; [MINE W5]): `subscription`'s record on this node, delivered up to
+/// `delivered`, with the baseline `endedThrough` where the registering member reads a complete removal T, and none
+/// where T is pending or there is none.
+pub(crate) fn progress_seed(
+    state: &SharedState,
+    subscription: &str,
+    delivered: &VersionVector,
+    ended_through: Option<Hlc>,
+) -> (kimmy_core::DocId, Document) {
+    let (id, mut seed) = progress_record(state, subscription, delivered);
+    if let Some(ended) = ended_through {
+        seed.insert(ENDED_THROUGH_FIELD, hlc_binary(ended));
+    }
+    (id, seed)
 }
 
 /// The id of the progress record `node` writes for `subscription`.
@@ -689,14 +749,17 @@ fn progress_record_id(node_id: NodeId, subscription: &str) -> String {
     format!("{subscription}:{node_id}")
 }
 
-/// Record what this node has delivered.
+/// Record what this node has delivered, and `told` (unit WH, pair 3; plan draft 7n, 2.2): the record is replaced whole,
+/// so EVERY write carries `endedThrough`, the heartbeat's among them. It only ever holds a removal's time T: what the
+/// records already told, or a T whose `invalidate` the receiver has just accepted.
 fn record_progress(
     state: &SharedState,
     subscription: &str,
     progress: &VersionVector,
+    ended_through: Option<Hlc>,
 ) -> Result<(), String> {
     let meta = progress_collection(state).map_err(|e| e.to_string())?;
-    let (id, document) = progress_record(state, subscription, progress);
+    let (id, document) = progress_seed(state, subscription, progress, ended_through);
     state.engine.replace(&meta, &id, document, true).map(|_| ()).map_err(|e| e.to_string())
 }
 
@@ -1038,14 +1101,19 @@ pub struct Unreachable {
 /// A delivery of `plan` failed with `answer`: the subscription's `unreachable` status begins, or goes on.
 fn note_unreachable(state: &SharedState, plan: &Planned, answer: &str) {
     // A read-again leads its envelope, alone or ahead of the change events (`KeepingFrame`'s `first`); no change
-    // event is an `invalidate`.
+    // event is an `invalidate`. A drop's `invalidate` (unit WH, pair 3) is not a read-again: it is the removal told,
+    // and `readAgain` names only the two read-again reasons.
     let read_again = serde_json::from_str::<Value>(&plan.delivery.body)
         .ok()
         .and_then(|body| body["events"].as_array().cloned())
         .and_then(|events| match events.first() {
-            Some(first) if first["operationType"] == "invalidate" => {
-                first["reason"].as_str().map(str::to_string)
-            }
+            Some(first) if first["operationType"] == "invalidate" => first["reason"]
+                .as_str()
+                .filter(|reason| {
+                    *reason == EVENTS_NOT_RETAINED
+                        || *reason == kimmy_storage::InvalidateReason::StateApplied.as_str()
+                })
+                .map(str::to_string),
             _ => None,
         });
     let mut unreachable = state.webhook_unreachable.lock();
@@ -1069,6 +1137,38 @@ pub(crate) fn unreachable_of(state: &SharedState, id: &Value) -> Option<Value> {
         "lastAnswer": known.last_answer,
         "owes": { "events": known.events, "readAgain": known.read_again },
     }))
+}
+
+/// A drop's `invalidate` held by hold (a) (unit WH, pair 3; plan draft 7n, 3, draft 7g): a change of the dropped life,
+/// at or below T, that this member holds only above its cap (as a page left it), waited for so that `told` does not
+/// filter it for good. The hold ends when a pull brings the cover, or retention takes the change.
+#[derive(Clone, Debug)]
+pub struct DropHold {
+    /// This member's clock (ms) when the hold was first seen.
+    since_ms: u64,
+    /// The change the `invalidate` waits for.
+    entry: Stamp,
+}
+
+/// Says what hold (a) holds the subscription `id`'s drop `invalidate` for, as this pass found it: `entry`, since the first
+/// pass that found it held, whatever change it waits for now; or nothing (`None`), which ends the status.
+fn note_drop_hold(state: &SharedState, id: &str, now_ms: u64, entry: Option<Stamp>) {
+    let mut holds = state.webhook_drop_holds.lock();
+    let Some(entry) = entry else {
+        holds.remove(id);
+        return;
+    };
+    let since_ms = holds.get(id).map_or(now_ms, |known| known.since_ms);
+    holds.insert(id.to_owned(), DropHold { since_ms, entry });
+}
+
+/// The subscription `id`'s `dropNoticeHeld` status, `{ since, entry }` (`entry` the held change's `eventId`), while
+/// hold (a) holds its drop's `invalidate`; `None` where it does not.
+pub(crate) fn drop_notice_held_of(state: &SharedState, id: &Value) -> Option<Value> {
+    let id = id.as_str()?;
+    let holds = state.webhook_drop_holds.lock();
+    let known = holds.get(id)?;
+    Some(json!({ "since": known.since_ms, "entry": stamp_event_id(&known.entry) }))
 }
 
 /// Where a keeping subscription's pass starts (6.4): the token it believes the receiver holds.
@@ -1097,6 +1197,18 @@ struct FromToken {
     /// This pass rewrote this member's own record for N2-D (a token another member issued): its stamp is this pass's,
     /// and says nothing of when coverage was last written.
     rewrote_record: bool,
+    /// **`told`** (unit WH, pair 3; plan draft 7n, 2.2 and 6.3, [MINE W11]): the removal time the receiver was told of.
+    /// On a token, the token's `endedThrough`, and the records decide nothing. For the first delivery, the records'
+    /// (the registration's seed, W5), as a pass with no token reads it: its first `to` carries it. `None`: nothing
+    /// told.
+    told: Option<Hlc>,
+    /// **The floor, as T's judgement** (unit WH, pair 3, cure site 0, ruled option (3)): the verdict refused the token
+    /// `BelowTheFloor`. Only drops set a floor, so for a keeping webhook that refusal is not a read-again: the pass
+    /// plans from the token, and [`owes_the_drop`] reads this with the token's own `lowest` and T.
+    below_the_floor: bool,
+    /// The stored union of every member's progress record (unit WH, pair 3; [`ProgressRecords::union`]), read for the
+    /// first delivery only: a read-again there takes its `B` from it, as a pass with no token does. Empty on a token.
+    union: VersionVector,
 }
 
 impl FromToken {
@@ -1169,6 +1281,9 @@ fn start_from_token(state: &SharedState, job: &Job) -> kimmy_storage::Result<Kee
             boundary: recorded,
             coverage: VersionVector::new(),
             rewrote_record: false,
+            told: records.ended_through,
+            below_the_floor: false,
+            union: records.union(),
         }));
     };
     let verdict =
@@ -1191,8 +1306,24 @@ fn start_from_token(state: &SharedState, job: &Job) -> kimmy_storage::Result<Kee
         boundary: recorded,
         coverage: read_coverage(state, &job.id, &belief_place)?,
         rewrote_record: false,
+        told: issued.ended_through,
+        below_the_floor: false,
+        union: VersionVector::new(),
     };
-    Ok(match verdict.refused {
+    // **Cure site 0** (unit WH, pair 3, ruled; option (3)): ADR-278's floor refusal is the stream's, and stays so in
+    // `resume_verdict`. Here, in the webhook's own reading of it, it is REPLACED by T's judgement, and never sends an
+    // `EventsNotRetained`: only drops set a floor. The pass plans from the token, and its owed test
+    // ([`owes_the_drop`]) reads the refusal with the token's own `lowest` and T, never `told`: where `lowest` is at or
+    // below T the drop's order is owed whatever `told` says; a token refused by its stamp alone is planned from as any
+    // token is. `Rewound`, `Collected` and `HeldSpan` are refused as before.
+    let refused = match verdict.refused {
+        Some(ResumeRefusal::BelowTheFloor) => {
+            from.below_the_floor = true;
+            None
+        }
+        refused => refused,
+    };
+    Ok(match refused {
         Some(refused) => KeepingStart::Refused(refused, from),
         None => {
             if another_members {
@@ -1216,7 +1347,9 @@ fn start_from_token(state: &SharedState, job: &Job) -> kimmy_storage::Result<Kee
     })
 }
 
-/// A keeping token issued by this member, at `stamp`, for `delivered`, with H and the chain's `lowest`.
+/// A keeping token issued by this member, at `stamp`, for `delivered`, with H, the chain's `lowest`, and `endedThrough`
+/// (unit WH, pair 3; [MINE W11]): the removal time its receiver was told of, carried into EVERY token issued, a
+/// read-again's and an empty delivery's among them, so a token never forgets what was told.
 fn keeping_token(
     state: &SharedState,
     job: &Job,
@@ -1224,10 +1357,12 @@ fn keeping_token(
     delivered: VersionVector,
     h: VersionVector,
     lowest: Option<Hlc>,
+    ended_through: Option<Hlc>,
 ) -> String {
     let token = ResumeToken::issued(stamp, state.engine.origin(), delivered)
         .in_chain(None, lowest)
-        .in_h(Some(h));
+        .in_h(Some(h))
+        .in_ended_through(ended_through);
     encode_token(&job.id, &token)
 }
 
@@ -1249,16 +1384,92 @@ fn stamp_for(state: &SharedState, from: &FromToken, delivered: &VersionVector) -
     )
 }
 
-/// An `invalidate` event: the receiver reads again (`reason`). Its id and its time are pair 3's; the time here is
-/// this member's clock at the plan.
-fn invalidate_event(job: &Job, reason: &str) -> Value {
+/// **The stamp of the token a drop's `invalidate` leads to** (unit WH, pair 3, cure site 0; ruled, R1): the top of the
+/// pass's cap, as [`stamp_for`] gives it for the cap, which is the stamp of the read-again the event replaces, kept. It
+/// is not raised where it is at or below T: the told token is not before T because its `endedThrough` is T and its
+/// chain has no `lowest`, and the floor may still refuse it by its stamp, which the owed test does not act on
+/// ([`owes_the_drop`]). The cap's top, not the place's: the receiver reads again under the cap, so a rewind that
+/// discards what that read showed discards the stamp, and the token is refused `Rewound`.
+fn told_stamp(state: &SharedState, from: &FromToken) -> Stamp {
+    stamp_for(state, from, &from.cap)
+}
+
+/// **Whether the drop's `invalidate` is owed this pass** (unit WH, pair 3; plan draft 7n, 3, rule 2; cure site 0, ruled
+/// option (3)): only where T is complete here (a pending removal owes nothing yet, and the pass plans as it would
+/// without it), and then
+/// - **by `told`:** T is above the removal time the receiver was told of;
+/// - **by the floor, for a keeping receiver:** its token was refused `BelowTheFloor` and the token's own chain `lowest`
+///   (not the stamp it falls back to) is at or below T: the chain delivered something of the life T ended, so the
+///   drop's order is owed whatever `told` says. A token refused by its stamp alone owes nothing by the floor: what that
+///   says of a webhook's token, `endedThrough` already says, through `told`.
+fn owes_the_drop(
+    removal: &kimmy_storage::RemovalTime,
+    told: Option<Hlc>,
+    keeping: Option<&FromToken>,
+) -> Option<Hlc> {
+    let &kimmy_storage::RemovalTime::Complete(t) = removal else { return None };
+    let by_the_floor = keeping
+        .is_some_and(|from| from.below_the_floor && from.lowest.is_some_and(|lowest| lowest <= t));
+    (by_the_floor || told.is_none_or(|told| told < t)).then_some(t)
+}
+
+/// **W6's `eventId` of an `invalidate`** (unit WH, pair 3; plan draft 7n, 3.1): `invalidate-<collection id, 16
+/// hex>-<B>- <point>`, `B` an `Hlc` written as its `Display` (`{wall}.{counter}`, the text of every event's
+/// `clusterTime`), and `<point>` what the delivery continues from ([`point_of_from`], [`point_of_union`]). A retry of
+/// the same send repeats it; a delivery accepted in between changes it.
+fn invalidate_id(job: &Job, b: Hlc, point: &str) -> String {
+    format!("invalidate-{:016x}-{b}-{point}", job.collection_id)
+}
+
+/// `<point>` for a keeping receiver (W6): the first 16 hex characters of the SHA-256 of the `from` token as it is sent
+/// in the body (empty for a first delivery, or a receiver that holds none). A token's digest as a coverage names it.
+fn point_of_from(from: &str) -> String {
+    token_digest(from)
+}
+
+/// `<point>` for a receiver with no token (W6; the byte form ruled, Q-R3): the first 16 hex characters of the SHA-256
+/// of the stored union's BSON bytes, the vector written as a progress record writes `delivered`
+/// ([`delivered_document`]).
+fn point_of_union(union: &VersionVector) -> String {
+    use sha2::{Digest, Sha256};
+    // A document of binaries under string keys always encodes; an empty `<point>` would only be a weaker id.
+    let bytes = bson::serialize_to_vec(&delivered_document(union)).unwrap_or_default();
+    Sha256::digest(&bytes)[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The `Hlc` of the highest stamp `vector` names, else [`Hlc::ZERO`].
+fn top_hlc(vector: &VersionVector) -> Hlc {
+    top_of(vector).map_or(Hlc::ZERO, |top| top.hlc)
+}
+
+/// **`B` of a keeping read-again** (unit WH, pair 3; the WH 3 brief, (a) 5, ruled), never this member's cap or
+/// progress: on a token, from the TOKEN the receiver presented, which every member decodes the same (the `Hlc` of the
+/// top of its delivered vector, else of its own stamp); on a first delivery, which plans as a pass with no token does,
+/// from the stored union; else [`Hlc::ZERO`].
+fn read_again_b(from: &FromToken) -> Hlc {
+    match &from.place {
+        Some(token) => top_of(&from.delivered).map_or(token.hlc, |top| top.hlc),
+        None => top_hlc(&from.union),
+    }
+}
+
+/// An `invalidate` event (unit WH, pair 3; plan draft 7n, 3.1): the receiver reads the collection again, replaces its
+/// copy, and applies later events on top, whatever the `reason` (which only says why). `clusterTime` is `b` in the
+/// id's own text, and the id is W6's.
+fn invalidate_event(job: &Job, reason: &str, b: Hlc, point: &str) -> Value {
     json!({
+        "eventId": invalidate_id(job, b, point),
         "operationType": "invalidate",
         "reason": reason,
-        "clusterTime": Hlc::new(kimmy_storage::physical_now_ms(), 0).to_string(),
+        "clusterTime": b.to_string(),
         "database": job.database,
         "collection": job.collection,
     })
+}
+
+/// A keeping read-again's `invalidate`: `B` from the presented token ([`read_again_b`]), `<point>` the `from` as sent.
+fn keeping_read_again_event(job: &Job, from: &FromToken, reason: &str) -> Value {
+    invalidate_event(job, reason, read_again_b(from), &point_of_from(&from.belief.holds))
 }
 
 /// A keeping delivery's body: the envelope with `from` and `to`, all of it signed.
@@ -1270,7 +1481,8 @@ fn keeping_envelope(subscription: &str, from: &str, to: &str, events: &[Value]) 
 /// `delivered`: the receiver reads again and goes on from there. The new token's H is the old one lowered, origin by
 /// origin, to the pass's cap (an `invalidate` adds nothing to it): H is unchanged wherever N1 passed; it is lowered
 /// only where a rewind discarded what it names, so the next pass does not refuse the token this member has just issued
-/// for the same discarded write. The chain's `lowest` starts again with the read.
+/// for the same discarded write. The chain's `lowest` starts again with the read, and `told` is carried (unit WH, pair
+/// 3). Its `invalidate` carries W6's id, with `B` from the presented token ([`read_again_b`]).
 fn read_again(
     state: &SharedState,
     job: Job,
@@ -1279,8 +1491,60 @@ fn read_again(
     reason: &str,
 ) -> Planned {
     let stamp = stamp_for(state, from, &delivered);
-    let to = keeping_token(state, &job, stamp, delivered.clone(), from.h.meet(&from.cap), None);
-    let events = vec![invalidate_event(&job, reason)];
+    let to = keeping_token(
+        state,
+        &job,
+        stamp,
+        delivered.clone(),
+        from.h.meet(&from.cap),
+        None,
+        from.told,
+    );
+    let event = keeping_read_again_event(&job, from, reason);
+    keeping_alone(job, from, to, delivered, event)
+}
+
+/// **The drop's `invalidate` to a keeping receiver** (unit WH, pair 3; plan draft 7n, 3 and 3.1; cure sites 0 and 4):
+/// ONE event, alone, `reason` `CollectionDropped`, `B` = T (the cut), `<point>` the `from` as sent. Its `to` covers the
+/// place carried as far as the pass may (`delivered`: never past a wanted entry above T, which still goes after it),
+/// and carries `endedThrough` = T, the chain's `lowest` started again and the stamp of the cap's top
+/// ([`told_stamp`]). So the told token is not before T, and nothing of the collection at or below T is sent after
+/// it. H is unmoved: an `invalidate` adds nothing to it.
+fn drop_notice(
+    state: &SharedState,
+    job: Job,
+    from: &FromToken,
+    delivered: VersionVector,
+    t: Hlc,
+) -> Planned {
+    let told = from.told.max(Some(t));
+    let to = keeping_token(
+        state,
+        &job,
+        told_stamp(state, from),
+        delivered.clone(),
+        from.h.clone(),
+        None,
+        told,
+    );
+    let event = invalidate_event(
+        &job,
+        kimmy_storage::InvalidateReason::CollectionDropped.as_str(),
+        t,
+        &point_of_from(&from.belief.holds),
+    );
+    keeping_alone(job, from, to, delivered, event)
+}
+
+/// A keeping delivery of `event` alone, `to` a token for `delivered`.
+fn keeping_alone(
+    job: Job,
+    from: &FromToken,
+    to: String,
+    delivered: VersionVector,
+    event: Value,
+) -> Planned {
+    let events = vec![event];
     let body = keeping_envelope(&job.id, &from.belief.holds, &to, &events);
     let first_event_id = first_event_id(&events);
     Planned {
@@ -1301,6 +1565,7 @@ fn read_again(
             }),
         },
         events: 0,
+        ended_through: None,
         job,
     }
 }
@@ -1358,7 +1623,15 @@ fn empty_delivery(
     delivered.merge(scan);
     let delivered = delivered.meet(&from.cap);
     let stamp = stamp_for(state, from, &delivered);
-    let to = keeping_token(state, &job, stamp, delivered.clone(), from.h.clone(), from.lowest);
+    let to = keeping_token(
+        state,
+        &job,
+        stamp,
+        delivered.clone(),
+        from.h.clone(),
+        from.lowest,
+        from.told,
+    );
     let body = keeping_envelope(&job.id, &from.belief.holds, &to, &[]);
     Planned {
         progress: delivered.clone(),
@@ -1378,6 +1651,7 @@ fn empty_delivery(
             }),
         },
         events: 0,
+        ended_through: None,
         job,
     }
 }
@@ -1385,9 +1659,50 @@ fn empty_delivery(
 /// E3's read-again for a receiver with NO token (unit WH, 1c-2): one delivery carrying one bare `invalidate`,
 /// `EventsNotRetained`, alone. Once it is accepted, the record moves from `progress` to the present place under the
 /// cap (`through` the whole window: every origin is raised to the cap), so what lies at or below it is covered by the
-/// receiver's read and not sent. No event is counted as delivered.
-fn bare_read_again(job: Job, progress: VersionVector, cap: VersionVector) -> Planned {
-    let events = vec![invalidate_event(&job, EVENTS_NOT_RETAINED)];
+/// receiver's read and not sent. No event is counted as delivered. Its id's `B` and `<point>` both come from the stored
+/// union (`union`, unit WH, pair 3: `B` its top, [`Hlc::ZERO`] where it is empty), and its record keeps `told`.
+fn bare_read_again(
+    job: Job,
+    progress: VersionVector,
+    cap: VersionVector,
+    union: &VersionVector,
+    told: Option<Hlc>,
+) -> Planned {
+    let event = invalidate_event(&job, EVENTS_NOT_RETAINED, top_hlc(union), &point_of_union(union));
+    bare_alone(job, progress, cap, WindowEnd::Exhausted, event, told)
+}
+
+/// **The drop's `invalidate` to a receiver with no token** (unit WH, pair 3; plan draft 7n, 3 and 3.1): ONE bare event,
+/// alone, `reason` `CollectionDropped`, `B` = T, `<point>` the stored union. Once it is accepted the record moves as
+/// far as `through` (never past a wanted entry above T, which still goes after it) and keeps `endedThrough` = T.
+fn bare_drop_notice(
+    job: Job,
+    progress: VersionVector,
+    cap: VersionVector,
+    through: WindowEnd,
+    union: &VersionVector,
+    told: Option<Hlc>,
+    t: Hlc,
+) -> Planned {
+    let event = invalidate_event(
+        &job,
+        kimmy_storage::InvalidateReason::CollectionDropped.as_str(),
+        t,
+        &point_of_union(union),
+    );
+    bare_alone(job, progress, cap, through, event, told.max(Some(t)))
+}
+
+/// A delivery of `event` alone to a receiver with no token, recorded once accepted with `ended_through`.
+fn bare_alone(
+    job: Job,
+    progress: VersionVector,
+    cap: VersionVector,
+    through: WindowEnd,
+    event: Value,
+    ended_through: Option<Hlc>,
+) -> Planned {
+    let events = vec![event];
     Planned {
         delivery: Delivery {
             body: envelope(&job.id, &events),
@@ -1397,8 +1712,9 @@ fn bare_read_again(job: Job, progress: VersionVector, cap: VersionVector) -> Pla
         },
         progress,
         cap,
-        through: WindowEnd::Exhausted,
+        through,
         events: 0,
+        ended_through,
         job,
     }
 }
@@ -2039,6 +2355,10 @@ struct Planned {
     delivery: Delivery,
     /// Events in the batch — the count `DispatchOutcome` and the metrics report.
     events: usize,
+    /// For a subscription with no token: `told`, as its record keeps it once the delivery is accepted (unit WH, pair 3;
+    /// plan draft 7n, 2.2). What the records already told, or the T of a drop's `invalidate` this delivery carries.
+    /// Unused for a keeping receiver, whose token carries it.
+    ended_through: Option<Hlc>,
 }
 
 /// The `to` token's size, estimated before the batch is chosen: a token over every origin it can carry, for the
@@ -2055,7 +2375,7 @@ fn estimated_to(
     let mut h = from.h.clone();
     h.merge(&delivered);
     let stamp = stamp_for(state, from, &delivered);
-    keeping_token(state, job, stamp, delivered, h, Some(Hlc::MAX)).len()
+    keeping_token(state, job, stamp, delivered, h, Some(Hlc::MAX), Some(Hlc::MAX)).len()
         + r#","from":"","to":"""#.len()
 }
 
@@ -2093,7 +2413,7 @@ fn keeping_delivery(
         Some(last) => *last,
         None => stamp_for(state, from, &delivered),
     };
-    let to = keeping_token(state, job, stamp, delivered.clone(), h, lowest);
+    let to = keeping_token(state, job, stamp, delivered.clone(), h, lowest, from.told);
     let first_event_id = first_event_id(&assembled.events);
     let body = keeping_envelope(&job.id, &from.belief.holds, &to, &assembled.events);
     Delivery {
@@ -2259,6 +2579,7 @@ pub async fn dispatch_once_owned(
         backoff.prune(&live);
         state.webhook_waits.lock().retain(|id, _| live.contains(id.as_str()));
         state.webhook_unreachable.lock().retain(|id, _| live.contains(id.as_str()));
+        state.webhook_drop_holds.lock().retain(|id, _| live.contains(id.as_str()));
         let mut owned_jobs = 0u64;
         for job in jobs {
             // A beat per subscription planned: a plan over a great many is long
@@ -2268,10 +2589,70 @@ pub async fn dispatch_once_owned(
                 // A member that does not deliver the subscription waits for nothing on its behalf.
                 state.webhook_waits.lock().remove(&job.id);
                 state.webhook_unreachable.lock().remove(&job.id);
+                state.webhook_drop_holds.lock().remove(&job.id);
                 outcome.skipped_not_owner += 1;
                 continue;
             }
             owned_jobs += 1;
+
+            // **T** (unit WH, pair 3; plan draft 7n, 2.1; cure site 4): what this member holds of the collection's
+            // removals, read FIRST in the subscription's pass, ahead of the token's verdict and the window. Read after
+            // the window, a drop applied in between would be told before an entry of its life the window never saw. A
+            // failed read sends nothing for the subscription this pass: no plan is made without knowing what is owed.
+            let removal = match state.engine.removal_time(&job.database, &job.collection) {
+                Ok(removal) => removal,
+                Err(kimmy_storage::StorageError::Stopping(reason)) => {
+                    debug!(%reason, "webhook dispatch ended: this node is shutting down");
+                    return true;
+                }
+                Err(e) => {
+                    warn!(subscription = %job.id, error = %e, "could not read a collection's removal time");
+                    read_failed = true;
+                    local_faults += 1;
+                    class_step::local_fault();
+                    continue;
+                }
+            };
+            // **What this member holds at or below T, above its version vector** (unit WH, pair 3; hold (a)): the
+            // collection's changes under a held mark, which a window may start above and a caught-up pass reads no
+            // window for. Read AFTER T, so nothing of the ended life can come after it, and BEFORE the cap (the token's
+            // one read, or the tokenless read of the witnessed vector): a change not marked now is under the version
+            // vector now, so under the cap, and the window answers for it. Read after the cap, a cover landing in
+            // between would take the mark while the cap did not hold the change, and the drop would be told past it.
+            // What the subscription takes of the log is the job's alone, so it is asked here, for either kind of
+            // receiver, and only the stamps are kept.
+            let keeps = job.keeps_token;
+            let taken = |e: &OplogEntry| {
+                if keeps {
+                    taken_for_keeping(e, job.collection_id, &job.operations)
+                } else {
+                    wanted(e, job.collection_id, &job.operations)
+                }
+            };
+            let held_below_t = match removal {
+                kimmy_storage::RemovalTime::Complete(t) => state.engine.held_stamps_through(
+                    kimmy_core::CollectionId(job.collection_id),
+                    t,
+                    taken,
+                ),
+                kimmy_storage::RemovalTime::Nothing | kimmy_storage::RemovalTime::Pending(_) => {
+                    Ok(Vec::new())
+                }
+            };
+            let held_below_t = match held_below_t {
+                Ok(held) => held,
+                Err(kimmy_storage::StorageError::Stopping(reason)) => {
+                    debug!(%reason, "webhook dispatch ended: this node is shutting down");
+                    return true;
+                }
+                Err(e) => {
+                    warn!(subscription = %job.id, error = %e, "could not read the changes held below a collection's removal");
+                    read_failed = true;
+                    local_faults += 1;
+                    class_step::local_fault();
+                    continue;
+                }
+            };
 
             // **A receiver that keeps a token (unit WH, N2, 6.4):** the pass starts from the token it is believed to
             // hold, not from the records: ONE verdict on it (the one read, the refusals, N1), N1's wait answered first
@@ -2294,6 +2675,8 @@ pub async fn dispatch_once_owned(
                             ResumeRefusal::HeldSpan => {
                                 kimmy_storage::InvalidateReason::StateApplied.as_str()
                             }
+                            // `BelowTheFloor` never reaches here: [`start_from_token`] answers it with T's judgement
+                            // (unit WH, pair 3, cure site 0). The arm stays for the match.
                             ResumeRefusal::Rewound
                             | ResumeRefusal::Collected
                             | ResumeRefusal::BelowTheFloor => EVENTS_NOT_RETAINED,
@@ -2346,13 +2729,15 @@ pub async fn dispatch_once_owned(
             // **Coverage:** a token's place is its delivered vector JOINED with what quiet passes covered of
             // it ([`FromToken::coverage`]), then lowered to the cap. So E3 below reads the joined place: coverage can
             // spare a read-again, never cause one.
-            let (mut progress, cap) = match keeping.as_ref() {
+            let (mut progress, cap, told, union) = match keeping.as_ref() {
                 Some(from) if from.place.is_some() => {
                     let mut place = from.delivered.clone();
                     place.merge(&from.coverage);
-                    (place.meet(&from.cap), from.cap.clone())
+                    (place.meet(&from.cap), from.cap.clone(), from.told, VersionVector::new())
                 }
-                Some(from) => (from.delivered.clone(), from.cap.clone()),
+                Some(from) => {
+                    (from.delivered.clone(), from.cap.clone(), from.told, from.union.clone())
+                }
                 None => {
                     let records = match progress_records(state, &job.id) {
                         Ok(records) => records,
@@ -2386,14 +2771,44 @@ pub async fn dispatch_once_owned(
                         hook();
                     }
                     // **V1-W** (7n 6.5, as corrected): this member's own record, raised by another's lowered to the
-                    // cap only where it has none, or that record covers its own record's stamp.
-                    (records.place(&cap), cap)
+                    // cap only where it has none, or that record covers its own record's stamp. `told` is the
+                    // records' (unit WH, pair 3), and the id of a read-again or a drop's `invalidate` names the stored
+                    // union.
+                    (records.place(&cap), cap, records.ended_through, records.union())
                 }
             };
+            // **The drop's `invalidate`, owed** (unit WH, pair 3; plan draft 7n, 3, rule 2; cure site 0): T is complete
+            // here, and above `told` or below the refused token's chain `lowest` ([`owes_the_drop`]).
+            let owed_drop = owes_the_drop(&removal, told, keeping.as_ref());
+            // **Hold (a), asked of the held list** (unit WH, pair 3): the first change at or below T the drop's
+            // `invalidate` waits for, wherever the window starts and whether or not there is one. The same tests as the
+            // window's search below: taken (asked as the list was read), not told past, above the place, at or below T,
+            // and the cap no part of it.
+            let waits_for = |held: &Stamp, t: Hlc| {
+                told.is_none_or(|told| held.hlc > told)
+                    && progress.get(held.origin()) < held.hlc
+                    && held.hlc <= t
+            };
+            let waited_for = owed_drop
+                .and_then(|t| held_below_t.iter().copied().find(|held| waits_for(held, t)));
+            // **Hold (a)'s status** (draft 7g), set and ended HERE alone: the first of those changes that stands ABOVE the
+            // cap, so that cannot be sent yet. A cover can leave the mark of a change the cap now holds: the event still
+            // waits for that one, which goes first, but nothing holds it back, and the status does not name it.
+            let held_back = owed_drop.and_then(|t| {
+                held_below_t
+                    .iter()
+                    .copied()
+                    .find(|held| waits_for(held, t) && held.hlc > cap.get(held.origin()))
+            });
+            note_drop_hold(state, &job.id, now_ms, held_back);
             // `behind` answers "from where must I read", which is the same question anti-entropy asks of a peer.
             // `None` means the place already covers everything this node held at the cap: it is caught up, and there
-            // is nothing to read, invalidate or deliver.
-            let Some(from) = progress.behind(&cap) else {
+            // is nothing to read or deliver. **The owed test is asked ahead of this early `continue`** (unit WH, pair
+            // 3; plan draft 7n, 3, draft 5 M1), only to decide whether there is anything to do: a removal by a page's
+            // sweep appends nothing, so a caught-up subscription is still owed the drop's `invalidate`. While hold (a)
+            // holds that event, there is nothing to do here either.
+            let behind = progress.behind(&cap);
+            if behind.is_none() && (owed_drop.is_none() || waited_for.is_some()) {
                 // Nothing new: a receiver that holds none still gets its read-again ([MINE W20]).
                 if let Some(keeping) = keeping.as_ref().filter(|k| k.lost()) {
                     let reason = kimmy_storage::InvalidateReason::StateApplied.as_str();
@@ -2415,7 +2830,7 @@ pub async fn dispatch_once_owned(
                     planned.push(empty_delivery(state, job, keeping, &keeping.coverage));
                 }
                 continue;
-            };
+            }
 
             // Backoff is checked after the progress read but before the oplog scan
             // and the delivery. Reading a small system collection is not what one
@@ -2426,10 +2841,27 @@ pub async fn dispatch_once_owned(
                 // events just failed, so it is precisely the one falling behind.
                 // The resume point's age is the honest approximation available
                 // without reading the oplog.
-                backlog_ms = backlog_ms.max(now_ms.saturating_sub(from.wall_ms));
+                if let Some(from) = behind {
+                    backlog_ms = backlog_ms.max(now_ms.saturating_sub(from.wall_ms));
+                }
                 outcome.skipped_backoff += 1;
                 continue;
             }
+            // **Caught up, and the drop's `invalidate` owed** (unit WH, pair 3): everything at or below the cap is
+            // delivered, so nothing at or below T under it is left to go first, and there is no window to read. Nothing
+            // at or below T is held above it either (`waited_for`). The event goes alone; its `to` is the place. (A
+            // receiver that holds none is told to read again by it.)
+            let Some(from) = behind else {
+                let Some(t) = owed_drop.filter(|_| waited_for.is_none()) else { continue };
+                debug!(subscription = %job.id, %t, "a collection's removal is told to a webhook's receiver");
+                planned.push(match &keeping {
+                    Some(keeping) => drop_notice(state, job, keeping, progress, t),
+                    None => {
+                        bare_drop_notice(job, progress, cap, WindowEnd::Exhausted, &union, told, t)
+                    }
+                });
+                continue;
+            };
 
             #[cfg(test)]
             if let Some(hook) = &backoff.before_scan {
@@ -2456,6 +2888,12 @@ pub async fn dispatch_once_owned(
                     continue;
                 }
             };
+            #[cfg(test)]
+            if keeping.is_some()
+                && let Some(hook) = backoff.after_window.take()
+            {
+                hook();
+            }
             // **E3's first test** (unit WH, 1c-2; plan draft 7n, 6.4 step 1, 6.6 E3, W30): the events this
             // subscription still needs may have been collected. No member stops a subscription for that (E1): where,
             // at some origin, what retention has removed there, capped at the cap, is above the place planned from,
@@ -2493,7 +2931,7 @@ pub async fn dispatch_once_owned(
                 debug!(subscription = %job.id, "a webhook's events were collected; its receiver is told to read again");
                 planned.push(match &keeping {
                     Some(from) => read_again(state, job, from, cap, EVENTS_NOT_RETAINED),
-                    None => bare_read_again(job, progress, cap),
+                    None => bare_read_again(job, progress, cap, &union, told),
                 });
                 continue;
             }
@@ -2503,8 +2941,9 @@ pub async fn dispatch_once_owned(
             }
             // Where the window ended: the oplog's end, or the last entry it examined.
             // Every entry from `from` through there was looked at, wanted or not.
-            let end = window_end(&window);
-            let scanned = window.entries;
+            let mut end = window_end(&window);
+            let (exhausted, scanned_to) = (window.exhausted, window.scanned_to);
+            let mut scanned = window.entries;
             // ONE predicate for the backlog count and the batch (unit WH 1c-1): wanted, not covered, and stamped at
             // or below the cap at its origin. An entry above the cap arrived after the one read: a later pass, whose
             // cap holds it, sends it. (An entry another member's write superseded is skipped in storage, K1.)
@@ -2512,19 +2951,76 @@ pub async fn dispatch_once_owned(
             // A keeping subscription's document entries are judged on the name SENT, after the read (unit WH, pair 2):
             // they are taken here whatever their kind ([`taken_for_keeping`]), and what `assemble` leaves out by its
             // list is covered with the batch, so `taken` and this count stay one count.
-            let keeps = keeping.is_some();
+            //
+            // **Rule 1** (unit WH, pair 3; plan draft 7n, 3): THE FILTER IS `told` ALONE, in this ONE predicate, for
+            // either kind of receiver. An entry stamped at or below the removal time the receiver was told of is never
+            // sent (the one exception to at-least-once: it would put a removed document back into a copy just read
+            // again). It is covered as an entry that is not wanted is.
+            let untold = |e: &OplogEntry| told.is_none_or(|told| e.stamp.hlc > told);
             let owed = |e: &&OplogEntry| {
-                let taken = if keeps {
-                    taken_for_keeping(e, job.collection_id, &job.operations)
-                } else {
-                    wanted(e, job.collection_id, &job.operations)
-                };
-                taken
+                taken(e)
+                    && untold(e)
                     && progress.get(e.stamp.origin()) < e.stamp.hlc
                     && e.stamp.hlc <= cap.get(e.stamp.origin())
             };
             let undelivered_wanted = scanned.iter().filter(owed).count();
-            let batch: Vec<OplogEntry> = scanned.iter().filter(owed).take(BATCH).cloned().collect();
+            let mut batch: Vec<OplogEntry> =
+                scanned.iter().filter(owed).take(BATCH).cloned().collect();
+            // **The drop's `invalidate`: ORDER, NOT OMISSION** (unit WH, pair 3; plan draft 7n, 3, rules 2 and 3, hold
+            // (a); the ONE site of the cut, T). While it is owed:
+            // - every wanted, undelivered entry at or below T under the cap goes FIRST, in the window's order: the
+            //   batch is cut at T, so entries on both sides of it never share a delivery;
+            // - then the `invalidate`, ALONE, once the scan has gone past every stamp at T's `Hlc` (or reached the
+            //   log's end) and found no wanted, undelivered entry at or below T, asked WITHOUT the cap (hold (a)): an
+            //   entry held above the cap at or below T is waited for, since `told` would filter it for good once told;
+            // - then what is above T. While the event waits, nothing above T goes, and the place moves no further than
+            //   the first wanted entry above T.
+            if let Some(t) = owed_drop {
+                batch.retain(|e| e.stamp.hlc <= t);
+                if batch.is_empty() {
+                    let held = scanned
+                        .iter()
+                        .find(|e| {
+                            taken(e)
+                                && untold(e)
+                                && progress.get(e.stamp.origin()) < e.stamp.hlc
+                                && e.stamp.hlc <= t
+                        })
+                        .map(|e| e.stamp);
+                    let past = exhausted || scanned_to > t;
+                    if let Some(at) = scanned.iter().position(|e| owed(&e) && e.stamp.hlc > t) {
+                        end = WindowEnd::Before(scanned[at].stamp);
+                        scanned.truncate(at);
+                    }
+                    // The window's search sees only what the window scanned: the held list answers for what stands below
+                    // where it started.
+                    let held = held.or(waited_for);
+                    if held.is_none() && past {
+                        // The place, carried over what this window scanned short of what still goes after the event.
+                        let mut place = progress.clone();
+                        for entry in &scanned {
+                            if entry.stamp.hlc <= cap.get(entry.stamp.origin()) {
+                                place.observe(entry.stamp);
+                            }
+                        }
+                        carry_forward(&mut place, &cap, end);
+                        debug!(subscription = %job.id, %t, "a collection's removal is told to a webhook's receiver");
+                        planned.push(match &keeping {
+                            Some(keeping) => drop_notice(state, job, keeping, place, t),
+                            None => bare_drop_notice(
+                                job,
+                                place.clone(),
+                                place,
+                                WindowEnd::Exhausted,
+                                &union,
+                                told,
+                                t,
+                            ),
+                        });
+                        continue;
+                    }
+                }
+            }
 
             if batch.is_empty()
                 && let Some(keeping) = &keeping
@@ -2645,7 +3141,7 @@ pub async fn dispatch_once_owned(
                     // was looked at, so each is as far on as the window reached,
                     // and not past the cap.
                     carry_forward(&mut progress, &cap, end);
-                    match record_progress(state, &job.id, &progress) {
+                    match record_progress(state, &job.id, &progress, told) {
                         Ok(()) => {
                             backoff.note_wrote(&job.id);
                             local_oks += 1;
@@ -2673,8 +3169,9 @@ pub async fn dispatch_once_owned(
             let frame = keeping.as_ref().map(|from| KeepingFrame {
                 reserve: from.belief.holds.len() + estimated_to(state, &job, from, &progress, &cap),
                 first: if from.lost() {
-                    vec![invalidate_event(
+                    vec![keeping_read_again_event(
                         &job,
+                        from,
                         kimmy_storage::InvalidateReason::StateApplied.as_str(),
                     )]
                 } else {
@@ -2721,7 +3218,15 @@ pub async fn dispatch_once_owned(
                     keeping_delivery(state, &job, from, assembled, &progress, &cap, through)
                 }
             };
-            planned.push(Planned { job, progress, cap, through, delivery, events });
+            planned.push(Planned {
+                job,
+                progress,
+                cap,
+                through,
+                delivery,
+                events,
+                ended_through: told,
+            });
         }
         // The owner checks ran: what this member owns, and a plan that read what it
         // needed is a local success.
@@ -2821,7 +3326,9 @@ pub async fn dispatch_once_owned(
                             keeping.boundary,
                         )
                     }
-                    None => record_progress(state, &plan.job.id, &plan.progress),
+                    None => {
+                        record_progress(state, &plan.job.id, &plan.progress, plan.ended_through)
+                    }
                 };
                 match recorded {
                     Ok(()) => {
@@ -5022,6 +5529,216 @@ pub(crate) mod tests {
         the_older_write_was_never_applied_and_the_next_is(&world.b, &world.receiver).await;
     }
 
+    // --- Unit WH, pair 3 (WH plan, draft 7n, 2, 3, 3.1; 7.4 WH-34, 7.5 WH-52 (d); the WH 3 brief, revision 4) ------------
+    //
+    // A drop's `invalidate`: `reason` `CollectionDropped`, `clusterTime` T (the drop's own `Hlc`, written as `Hlc`'s
+    // `Display`, `{wall}.{counter}`), and W6's id, `invalidate-<collection id, 16 hex>-<T>-<point>`, `<point>` the first
+    // 16 hex of the SHA-256 of the `from` token as it was sent in the body (a keeping receiver). Labels (u07): a
+    // `premise:` asserts only what the test itself set up (its own steps, hold (a), `state_held`, a seam's own state);
+    // every assert on what the product answers, sends or stores is a `CLAIM`.
+
+    /// The events `receiver` applied from the `at`-th on, by what each is: `"inv"` for an `invalidate`, else its
+    /// document's `_id` as text. "Before the `invalidate`" is then one comparison of two indexes.
+    fn applied_order_from(receiver: &KeepingReceiver, at: usize) -> Vec<String> {
+        receiver
+            .applied()
+            .get(at..)
+            .unwrap_or_default()
+            .iter()
+            .map(|e| {
+                if e["operationType"] == "invalidate" {
+                    "inv".to_string()
+                } else {
+                    e["documentKey"]["_id"].to_string()
+                }
+            })
+            .collect()
+    }
+
+    /// W6's id of a drop's `invalidate` (the WH 3 brief, (a) 5): `invalidate-<collection id, 16 hex>-<T>-<point>`, T
+    /// written as the HLC (`{wall}.{counter}`), `<point>` the first 16 hex characters of the SHA-256 of the `from` token
+    /// as it was sent in the body ([`token_digest`]).
+    fn a_drops_event_id(collection: kimmy_core::CollectionId, t: Hlc, from: &str) -> String {
+        format!("invalidate-{:016x}-{t}-{}", collection.0, token_digest(from))
+    }
+
+    /// The M3 witness rule for the drop of `shop.orders`, on the first accepted request that carried an `invalidate`:
+    /// its `reason` (`CollectionDropped`), its `clusterTime` (T, in the id's own text) and its `eventId` (W6's, `<point>`
+    /// from that request's `from` as sent). Each is a CLAIM: it reads what was sent.
+    fn assert_the_drops_invalidate(receiver: &KeepingReceiver, t: Hlc, leg: &str) {
+        let heard = receiver.heard();
+        let Some(request) = heard.iter().find(|h| {
+            h.status == 200 && h.events().iter().any(|e| e["operationType"] == "invalidate")
+        }) else {
+            panic!(
+                "CLAIM ({leg}): an accepted request carried the `invalidate`: {:?}",
+                summary(&heard)
+            );
+        };
+        let event = request
+            .events()
+            .into_iter()
+            .find(|e| e["operationType"] == "invalidate")
+            .unwrap_or_default();
+        let from = request.sent_from().unwrap_or_default();
+        assert_eq!(
+            event["reason"], "CollectionDropped",
+            "CLAIM ({leg}): the `invalidate`'s reason is `CollectionDropped`: {event}"
+        );
+        assert_eq!(
+            event["clusterTime"].as_str(),
+            Some(t.to_string().as_str()),
+            "CLAIM ({leg}): the `invalidate`'s `clusterTime` is T, the drop's `Hlc`, the id's own text: {event}"
+        );
+        assert_eq!(
+            event["eventId"].as_str(),
+            Some(a_drops_event_id(orders_id(), t, from).as_str()),
+            "CLAIM ({leg}): the `invalidate` carries W6's id, `<point>` from the `from` sent ({from:?}): {event}"
+        );
+    }
+
+    /// T as the test reads it: the drop's own stamp, as the drop's record of `shop.orders` on `state` carries it (the
+    /// stored record is the product's: a CLAIM, a setup read).
+    fn t_of_the_drop(state: &SharedState) -> Hlc {
+        state
+            .engine
+            .collection_dropped_at(orders_id())
+            .unwrap()
+            .expect("CLAIM (setup read): the drop's record of `shop.orders` stands")
+            .hlc
+    }
+
+    /// WH-34 (WH plan, draft 7n, 7.4, draft 5 M1 and draft 6b S3; the WH 3 brief, (b), Q-R2): T and the window, a
+    /// keeping receiver. S makes `shop.orders`, writes document 1 and delivers it, so the receiver holds S's token. S then
+    /// writes u (document 3), wanted: the subscription is BEHIND when the pass starts, by construction (u is written after
+    /// the last accepted delivery), with no assert. On that pass the seam just AFTER the window read
+    /// (`Backoff::with_after_window_hook`, run once) applies e (document 5), an entry of the life, and then the drop of
+    /// `shop.orders`, and finishes its purge, so the removal is complete. The window holds u and neither of those, by
+    /// construction (both are made at the seam, after the window was read to the log's end). Three more passes follow.
+    /// PREMISE: the seam ran (its own flag). RED CLAIM: over that pass and the ones after it the receiver applies u, then
+    /// e, then the `invalidate`; then that `invalidate`'s `reason`, `clusterTime` T and id (M3), T the drop's own stamp.
+    /// The planted patch (`wh3-t-read-after-the-window`) moves T's read past the seam: that pass then reads T, and the
+    /// `invalidate` goes before e.
+    #[tokio::test]
+    async fn a_change_and_a_drop_applied_just_after_the_window_read_send_u_then_e_then_the_invalidate()
+     {
+        let subscription = "wh_3_34";
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::state::tests::a_state(&dir);
+        s.engine.create_collection("shop", "orders").unwrap();
+        write_of(&s, 1, "first");
+        let (addr, receiver) = a_keeping_receiver().await;
+        subscribe(&s, subscription, hook_for(addr, true));
+        a_keeping_pass(&s, node(0x34), &mut Backoff::default()).await;
+        assert!(
+            receiver.held().is_some(),
+            "CLAIM (setup read): the first delivery was accepted, and the receiver holds S's token: {:?}",
+            summary(&receiver.heard())
+        );
+        a_moment();
+        write_of(&s, U, "u");
+        let at = receiver.applied().len();
+
+        let seamed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (engine, once) = (Arc::clone(&s.engine), Arc::clone(&seamed));
+        let mut seam = Backoff::default().with_after_window_hook(move || {
+            once.store(true, std::sync::atomic::Ordering::SeqCst);
+            let on = engine.get_collection("shop", "orders").unwrap();
+            engine.insert(&on, bson::doc! { "_id": E, "v": "e" }).unwrap();
+            engine.drop_collection("shop", "orders").unwrap();
+            engine.finish_purges_now().unwrap();
+        });
+        a_keeping_pass(&s, node(0x34), &mut seam).await;
+        assert!(
+            seamed.load(std::sync::atomic::Ordering::SeqCst),
+            "premise: the seam ran, just after the pass's window read"
+        );
+        for _ in 0..3 {
+            a_keeping_pass(&s, node(0x34), &mut Backoff::default()).await;
+        }
+
+        let (u, e) = (serde_json::json!(U).to_string(), serde_json::json!(E).to_string());
+        assert_eq!(
+            applied_order_from(&receiver, at),
+            vec![u, e, "inv".to_string()],
+            "CLAIM (u, e, then the invalidate): the receiver applies u, then e, then ONE `invalidate`, and nothing else: \
+             {:?}",
+            summary(&receiver.heard())
+        );
+        let t = t_of_the_drop(&s);
+        assert_the_drops_invalidate(&receiver, t, "the invalidate");
+    }
+
+    /// WH-34b (the WH 3 brief, revision 7; the manager's ruling on the plant `wh3-t-read-after-the-window`): T and
+    /// the window, with NOTHING wanted in the window, a keeping receiver. S makes `shop.orders` and `shop.other`,
+    /// writes document 1 of `shop.orders` and delivers it, so the receiver holds S's token. S then writes x, an insert
+    /// into `shop.other`, which the subscription does not take: the subscription is BEHIND when the pass starts, by
+    /// construction (x is written after the last accepted delivery), with no assert, and the pass's batch is empty. On
+    /// that pass the seam just AFTER the window read (`Backoff::with_after_window_hook`, run once) applies e (document
+    /// 5), an entry of the life, and then the drop of `shop.orders` (no re-creation), and finishes its purge, so the
+    /// removal is complete. The window holds x and neither of those, by construction (both are made at the seam, after
+    /// the window was read to the log's end). Three more passes follow. PREMISE: the seam ran (its own flag). RED
+    /// CLAIM: over that pass and the ones after it the receiver applies e, then the `invalidate`, and nothing else;
+    /// then that `invalidate`'s `reason`, `clusterTime` T and id (M3), T the drop's own stamp. CLAIM (setup read):
+    /// the first delivery was accepted.
+    ///
+    /// **The plant it separates:** `wh3-t-read-after-the-window`, which reads T past the seam. That pass then holds
+    /// T complete, its batch is empty, nothing at or below T is held, and the window reached the log's end: the
+    /// `invalidate` goes in that very pass, before e, and e, at or below the `told` T, is never sent. WH-34's world
+    /// cannot show it: there u, wanted, is that pass's batch, so the `invalidate` waits for it under the plant too,
+    /// and u, e, then the `invalidate` holds in both builds (the coder's and the tester's analyses, 7:40 PM). At
+    /// 0f94b262 no `invalidate` tells a drop with no row (as in WH-3n): e is applied alone, and the CLAIM fails.
+    #[tokio::test]
+    async fn a_change_and_a_drop_applied_just_after_a_window_read_with_nothing_wanted_send_e_then_the_invalidate()
+     {
+        let subscription = "wh_3_34b";
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::state::tests::a_state(&dir);
+        s.engine.create_collection("shop", "orders").unwrap();
+        let elsewhere = s.engine.create_collection("shop", "other").unwrap();
+        write_of(&s, 1, "first");
+        let (addr, receiver) = a_keeping_receiver().await;
+        subscribe(&s, subscription, hook_for(addr, true));
+        a_keeping_pass(&s, node(0x34), &mut Backoff::default()).await;
+        assert!(
+            receiver.held().is_some(),
+            "CLAIM (setup read): the first delivery was accepted, and the receiver holds S's token: {:?}",
+            summary(&receiver.heard())
+        );
+        a_moment();
+        // x: an insert into `shop.other`, which this subscription does not take.
+        s.engine.insert(&elsewhere, bson::doc! { "_id": 11i64, "v": "x" }).unwrap();
+        let at = receiver.applied().len();
+
+        let seamed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (engine, once) = (Arc::clone(&s.engine), Arc::clone(&seamed));
+        let mut seam = Backoff::default().with_after_window_hook(move || {
+            once.store(true, std::sync::atomic::Ordering::SeqCst);
+            let on = engine.get_collection("shop", "orders").unwrap();
+            engine.insert(&on, bson::doc! { "_id": E, "v": "e" }).unwrap();
+            engine.drop_collection("shop", "orders").unwrap();
+            engine.finish_purges_now().unwrap();
+        });
+        a_keeping_pass(&s, node(0x34), &mut seam).await;
+        assert!(
+            seamed.load(std::sync::atomic::Ordering::SeqCst),
+            "premise: the seam ran, just after the pass's window read"
+        );
+        for _ in 0..3 {
+            a_keeping_pass(&s, node(0x34), &mut Backoff::default()).await;
+        }
+
+        let e = serde_json::json!(E).to_string();
+        assert_eq!(
+            applied_order_from(&receiver, at),
+            vec![e, "inv".to_string()],
+            "CLAIM (e, then the invalidate): the receiver applies e, then ONE `invalidate`, and nothing else: {:?}",
+            summary(&receiver.heard())
+        );
+        let t = t_of_the_drop(&s);
+        assert_the_drops_invalidate(&receiver, t, "WH-34b, the invalidate");
+    }
+
     // --- Unit WH, pair 1c, step 1c-1 (WH plan 1c, revision 6, 20bcbbf0: the cap, V1 and V1-W) -----------------------------
     //
     // The cap is the witnessed vector of the pass's one read. V1: a keeping subscription plans from its token's vector
@@ -5924,6 +6641,1187 @@ pub(crate) mod tests {
             to.get(v.stamp.origin()) >= v.stamp.hlc,
             "CLAIM: the pass's `to` reaches v: {to:?}, v {:?}",
             v.stamp
+        );
+    }
+
+    /// WH-52 (d), hold (a) (WH plan, draft 7n, 7.5, :1234, draft 7d S1; the WH 3 brief, (b), S5; pair 3). The world of
+    /// (a) and (b), [`a_change_held_above_the_cap`], for a keeping receiver: g is f, document 7's replace of origin o, held
+    /// by B under `Hold` above its cap, and B's place at o is below w0, so the window starts below g. **S5:** the world's
+    /// page is of a `document` collection (`create_collection` makes one), so it applies no `field` state; PREMISE: B's
+    /// `state_held` is not above the position. CLAIM (the position part): B's place at g's origin is below g. Then B drops
+    /// `shop.orders` and finishes its purge, so a drop's `invalidate` is owed, with T the drop's own stamp; g is at or below
+    /// T and still above B's cap (read: CLAIMs). B passes. CLAIM: NO `invalidate` that pass (vacuous on 0f94b262). Then the
+    /// cover: B pulls W's whole log, which raises its vector past g (read: a CLAIM); PREMISE (hold (a), by the test's
+    /// steps): every write of the dropped collection the test made was made on W and handed to B by the cover, so nothing
+    /// wanted at or below T stands above the next pass's cap. Three more passes. RED CLAIM: after the cover, g, then the
+    /// `invalidate`; then that `invalidate`'s `reason`, `clusterTime` T and id (M3). The pass before the cover carries
+    /// w0 (wanted, at or below T, under the cap), so its batch is not empty and hold (a)'s search does not run on it:
+    /// this row does not reach the hold. WH-52e (w0 written elsewhere) reaches it, and WH-52f asks the same order with one
+    /// more pass before the cover.
+    #[tokio::test]
+    async fn a_drops_invalidate_waits_while_a_change_below_t_is_held_above_the_cap_and_follows_it_after_the_cover()
+     {
+        let subscription = "wh_3_52d";
+        let (addr, receiver) = a_keeping_receiver().await;
+        let world = a_change_held_above_the_cap(subscription, hook_for(addr, true));
+        let o = world.f.stamp.origin();
+        let position = record_of(&world.b, subscription, &world.b).unwrap_or_default();
+        let held = world.b.engine.state_held().unwrap();
+        assert!(
+            held.iter().all(|(origin, hlc)| hlc <= position.get(origin)),
+            "premise: (S5) the page applied no `field` state: B's `state_held` is not above the position: \
+             state_held {held:?}, position {position:?}"
+        );
+        assert!(
+            position.get(o) < world.f.stamp.hlc,
+            "CLAIM (the position part): g stands above where the pass's window starts: B's place at g's origin is \
+             below g: {position:?}, g {:?}",
+            world.f.stamp
+        );
+
+        a_moment();
+        assert!(
+            world.b.engine.drop_collection("shop", "orders").unwrap(),
+            "CLAIM (setup read): the drop of `shop.orders` answers that it dropped it"
+        );
+        world.b.engine.finish_purges_now().unwrap();
+        let t = t_of_the_drop(&world.b);
+        assert!(
+            world.f.stamp.hlc <= t
+                && world.b.engine.witnessed_vector().unwrap().get(o) < world.f.stamp.hlc,
+            "CLAIM (setup read): g is at or below T, and still above B's cap: g {:?}, T {t}",
+            world.f.stamp
+        );
+
+        a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        let pass = receiver.heard();
+        assert!(
+            !pass.iter().any(|h| h.events().iter().any(|e| e["operationType"] == "invalidate")),
+            "CLAIM (no invalidate that pass): while g stands above the cap, no `invalidate` is sent: {:?}",
+            summary(&pass)
+        );
+
+        let handed: Vec<Stamp> = logged(&world.w).iter().map(|x| x.stamp).collect();
+        a_pull(&world.b, &world.w);
+        assert!(
+            handed.contains(&world.e.stamp) && handed.contains(&world.f.stamp),
+            "premise: (hold (a), by the test's steps) every write of the dropped collection the test made was made on \
+             W, and the cover handed W's whole log to B before the next pass: nothing wanted at or below T stands \
+             above its cap"
+        );
+        assert!(
+            world.b.engine.witnessed_vector().unwrap().get(o) >= world.f.stamp.hlc,
+            "CLAIM (setup read): the cover raises B's vector past g"
+        );
+        let at = receiver.applied().len();
+        for _ in 0..3 {
+            a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        }
+
+        let after = receiver.applied().get(at..).unwrap_or_default().to_vec();
+        let g_at = after.iter().position(|e| e["eventId"] == event_id(&world.f).as_str());
+        let invalidate_at = after.iter().position(|e| e["operationType"] == "invalidate");
+        assert!(
+            matches!((g_at, invalidate_at), (Some(g), Some(invalidate)) if g < invalidate),
+            "CLAIM (after the cover, g, then the invalidate): the receiver applies g, then the `invalidate`: {:?}",
+            applied_order_from(&receiver, at)
+        );
+        assert_the_drops_invalidate(&receiver, t, "the invalidate");
+    }
+
+    /// [`a_change_held_above_the_cap`] with w0 written to ANOTHER collection (`shop.elsewhere`, wanted by no
+    /// subscription here), so that nothing at or below T under the cap is left for the subscription, and the first
+    /// pass after a drop has an empty batch. Everything else is that world's, premises included: B's witnessed vector
+    /// lacks e and f stands above it; B's log holds f and not e; f is IN THE PASS's WINDOW: B's own record at o is below
+    /// w0, which is under the cap.
+    fn a_change_held_above_the_cap_w0_elsewhere(
+        subscription: &str,
+        hook: bson::Document,
+    ) -> HeldAbove {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let (w, b) =
+            (crate::state::tests::a_state(&dirs[0]), crate::state::tests::a_state(&dirs[1]));
+        let on_w = w.engine.create_collection("shop", "orders").unwrap();
+        b.engine.apply_batch(&creations(&w)).unwrap();
+        register_seeded(&b, subscription, hook);
+        a_moment();
+        let w0 = write_elsewhere(&w, 10);
+        a_moment();
+        let e = write_of(&w, HELD, "e");
+        a_moment();
+        w.engine
+            .replace(&on_w, &DocId::Int64(HELD), bson::doc! { "_id": HELD, "v": "f" }, false)
+            .unwrap();
+        let f = newest_of(&w, HELD);
+        let through_w0: Vec<_> = logged(&w).into_iter().filter(|x| x.stamp <= w0.stamp).collect();
+        b.engine.apply_batch(&through_w0).unwrap();
+        by_pages(&b, &w, orders_id());
+
+        let witnessed = b.engine.witnessed_vector().unwrap();
+        let o = e.stamp.origin();
+        assert!(
+            witnessed.get(o) < e.stamp.hlc
+                && witnessed.get(o) < f.stamp.hlc
+                && holds_as(&b, HELD, "f"),
+            "premise: B holds document 7 as f wrote it, its witnessed vector lacks e, and f stands above it: \
+             witnessed {:?}, e {:?}, f {:?}",
+            witnessed.get(o),
+            e.stamp,
+            f.stamp
+        );
+        assert!(
+            b.engine.oplog_entry(&f.stamp).unwrap().is_some()
+                && b.engine.oplog_entry(&e.stamp).unwrap().is_none(),
+            "premise: B's log holds f (under `Hold`) and not e"
+        );
+        assert!(
+            record_of(&b, subscription, &b).is_some_and(|own| own.get(o) < w0.stamp.hlc)
+                && witnessed.get(o) >= w0.stamp.hlc,
+            "premise: f is in the pass's window: B's place at o is below w0 (written elsewhere), which is under the \
+             cap: {:?}",
+            records_of(&b, subscription)
+        );
+        HeldAbove { _dirs: dirs, w, b, e, f }
+    }
+
+    /// The subscription `id` as the API lists it on `state` (every subscription of `shop.orders`), as root.
+    fn listed_on(state: &SharedState, id: &str) -> serde_json::Value {
+        let root = crate::state::Auth(kimmy_auth::Principal::new(
+            "root",
+            vec![kimmy_auth::Grant::superuser()],
+        ));
+        let all = crate::webhooks::list(state, &root, "shop", "orders")
+            .expect("CLAIM (setup read): the API answers the list");
+        all["webhooks"]
+            .as_array()
+            .and_then(|hooks| hooks.iter().find(|h| h["id"] == id))
+            .cloned()
+            .unwrap_or_else(|| panic!("CLAIM (setup read): the subscription is listed: {all}"))
+    }
+
+    /// WH-52e, hold (a) REACHED (the WH 3 planted run's survivor `wh3-the-drops-search-asked-with-the-cap`; the
+    /// manager's ruling of 2026-12-07). WH-52 (d)'s world with w0 written ELSEWHERE
+    /// ([`a_change_held_above_the_cap_w0_elsewhere`]), for a keeping receiver: g is f, held by B under `Hold` above its
+    /// cap, B's place at o is below w0, so the window starts below g, and nothing the subscription wants at or below T
+    /// is under the cap. PREMISE (S5): B's `state_held` is not above the position. CLAIM (the position part): B's place
+    /// at g's origin is below g. B drops `shop.orders` and finishes its purge (T, the drop's own stamp); g is at or below
+    /// T and still above B's cap (setup reads). B passes: its batch is EMPTY, so hold (a)'s search runs. CLAIMS: NO
+    /// `invalidate` that pass; and the subscription as the API lists it carries `dropNoticeHeld`, naming g's `eventId`
+    /// (the rule that a held drop notice is shown). Then the cover, as WH-52 (d)'s (a CLAIM that it raises B's vector
+    /// past g), and three passes. CLAIMS: g, then the `invalidate`; its `reason`, `clusterTime` T and id. At 0f94b262 no
+    /// `dropNoticeHeld` is listed: RED at that CLAIM.
+    #[tokio::test]
+    async fn a_drops_invalidate_held_by_a_change_above_the_cap_with_nothing_else_owed_waits_and_is_listed_as_held()
+     {
+        let subscription = "wh_3_52e";
+        let (addr, receiver) = a_keeping_receiver().await;
+        let world = a_change_held_above_the_cap_w0_elsewhere(subscription, hook_for(addr, true));
+        let o = world.f.stamp.origin();
+        let position = record_of(&world.b, subscription, &world.b).unwrap_or_default();
+        let held = world.b.engine.state_held().unwrap();
+        assert!(
+            held.iter().all(|(origin, hlc)| hlc <= position.get(origin)),
+            "premise: (S5) the page applied no `field` state: B's `state_held` is not above the position: \
+             state_held {held:?}, position {position:?}"
+        );
+        assert!(
+            position.get(o) < world.f.stamp.hlc,
+            "CLAIM (the position part): g stands above where the pass's window starts: B's place at g's origin is \
+             below g: {position:?}, g {:?}",
+            world.f.stamp
+        );
+
+        a_moment();
+        assert!(
+            world.b.engine.drop_collection("shop", "orders").unwrap(),
+            "CLAIM (setup read): the drop of `shop.orders` answers that it dropped it"
+        );
+        world.b.engine.finish_purges_now().unwrap();
+        let t = t_of_the_drop(&world.b);
+        assert!(
+            world.f.stamp.hlc <= t
+                && world.b.engine.witnessed_vector().unwrap().get(o) < world.f.stamp.hlc,
+            "CLAIM (setup read): g is at or below T, and still above B's cap: g {:?}, T {t}",
+            world.f.stamp
+        );
+
+        a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        let pass = receiver.heard();
+        assert!(
+            !pass.iter().any(|h| h.events().iter().any(|e| e["operationType"] == "invalidate")),
+            "CLAIM (WH-52e, no invalidate that pass): while g stands above the cap, no `invalidate` is sent: {:?}",
+            summary(&pass)
+        );
+        let listed = listed_on(&world.b, subscription);
+        assert_eq!(
+            listed["dropNoticeHeld"]["entry"].as_str(),
+            Some(event_id(&world.f).as_str()),
+            "CLAIM (WH-52e, the hold is listed): the subscription's `dropNoticeHeld` names g's `eventId`: {listed}"
+        );
+
+        let handed: Vec<Stamp> = logged(&world.w).iter().map(|x| x.stamp).collect();
+        a_pull(&world.b, &world.w);
+        assert!(
+            handed.contains(&world.e.stamp) && handed.contains(&world.f.stamp),
+            "premise: (hold (a), by the test's steps) every write of the dropped collection the test made was made on \
+             W, and the cover handed W's whole log to B before the next pass: nothing wanted at or below T stands \
+             above its cap"
+        );
+        assert!(
+            world.b.engine.witnessed_vector().unwrap().get(o) >= world.f.stamp.hlc,
+            "CLAIM (setup read): the cover raises B's vector past g"
+        );
+        let at = receiver.applied().len();
+        for _ in 0..3 {
+            a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        }
+
+        let after = receiver.applied().get(at..).unwrap_or_default().to_vec();
+        let g_at = after.iter().position(|e| e["eventId"] == event_id(&world.f).as_str());
+        let invalidate_at = after.iter().position(|e| e["operationType"] == "invalidate");
+        assert!(
+            matches!((g_at, invalidate_at), (Some(g), Some(invalidate)) if g < invalidate),
+            "CLAIM (WH-52e, after the cover, g, then the invalidate): the receiver applies g, then the \
+             `invalidate`: {:?}",
+            applied_order_from(&receiver, at)
+        );
+        assert_the_drops_invalidate(&receiver, t, "WH-52e");
+    }
+
+    /// WH-52f, an F1 PROBE (the WH 3 survivors analyses' F-1 and F1; the manager's rulings of 2026-12-07: data loss is
+    /// shown RED first, and F1 is closed in cure rev 4). WH-52 (d) exactly, with ONE more keeping pass of B before the
+    /// cover. The first pass delivers w0 and sends no `invalidate` (CLAIM, as WH-52 (d)'s). CLAIM (setup read): the
+    /// second pass's window starts ABOVE g (the token's vector met with B's cap, asked `behind` of the cap: B's own
+    /// origin, whose place holds the drop's entry, is the only one behind). The second pass finds w0 delivered and g
+    /// still above the cap. CLAIMS: no `invalidate`, `CollectionDropped`, in that pass (on cure rev 3 this is where F1
+    /// shows); the subscription as listed carries `dropNoticeHeld` naming g's `eventId` (at 0f94b262 none is listed:
+    /// RED at that CLAIM); from the second pass on, through the cover and three passes, the receiver applies g, and then
+    /// ONE `invalidate`, after it; that `invalidate`'s `reason`, `clusterTime` T and id; and once it is sent, no
+    /// `dropNoticeHeld` is listed.
+    #[tokio::test]
+    async fn a_drops_invalidate_waits_for_a_change_held_above_the_cap_after_a_pass_that_delivered_below_t()
+     {
+        let subscription = "wh_3_52f";
+        let (addr, receiver) = a_keeping_receiver().await;
+        let world = a_change_held_above_the_cap(subscription, hook_for(addr, true));
+        let o = world.f.stamp.origin();
+        let position = record_of(&world.b, subscription, &world.b).unwrap_or_default();
+        let held = world.b.engine.state_held().unwrap();
+        assert!(
+            held.iter().all(|(origin, hlc)| hlc <= position.get(origin)),
+            "premise: (S5) the page applied no `field` state: B's `state_held` is not above the position: \
+             state_held {held:?}, position {position:?}"
+        );
+        assert!(
+            position.get(o) < world.f.stamp.hlc,
+            "CLAIM (the position part): g stands above where the pass's window starts: B's place at g's origin is \
+             below g: {position:?}, g {:?}",
+            world.f.stamp
+        );
+
+        a_moment();
+        assert!(
+            world.b.engine.drop_collection("shop", "orders").unwrap(),
+            "CLAIM (setup read): the drop of `shop.orders` answers that it dropped it"
+        );
+        world.b.engine.finish_purges_now().unwrap();
+        let t = t_of_the_drop(&world.b);
+        assert!(
+            world.f.stamp.hlc <= t
+                && world.b.engine.witnessed_vector().unwrap().get(o) < world.f.stamp.hlc,
+            "CLAIM (setup read): g is at or below T, and still above B's cap: g {:?}, T {t}",
+            world.f.stamp
+        );
+
+        a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        let pass = receiver.heard();
+        assert!(
+            !pass.iter().any(|h| h.events().iter().any(|e| e["operationType"] == "invalidate")),
+            "CLAIM (WH-52f, no invalidate that pass): while g stands above the cap, no `invalidate` is sent: {:?}",
+            summary(&pass)
+        );
+        let at = receiver.applied().len();
+        let next_start = the_next_windows_start(&world.b, &receiver, subscription);
+        assert!(
+            next_start.is_some_and(|start| start > world.f.stamp.hlc),
+            "CLAIM (WH-52f, setup read): the second pass's window starts above g: {next_start:?}, g {:?}",
+            world.f.stamp
+        );
+        let heard = receiver.heard().len();
+        a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        let second = receiver.heard().get(heard..).unwrap_or_default().to_vec();
+        assert_eq!(
+            drop_notices(&second),
+            0,
+            "CLAIM (WH-52f, no drop notice in the second pass): while g stands above the cap, no `invalidate`, \
+             `CollectionDropped`, is sent: {:?}",
+            summary(&second)
+        );
+        let listed = listed_on(&world.b, subscription);
+        assert_eq!(
+            listed["dropNoticeHeld"]["entry"].as_str(),
+            Some(event_id(&world.f).as_str()),
+            "CLAIM (WH-52f, the hold is listed): the subscription's `dropNoticeHeld` names g's `eventId`: {listed}"
+        );
+
+        let handed: Vec<Stamp> = logged(&world.w).iter().map(|x| x.stamp).collect();
+        a_pull(&world.b, &world.w);
+        assert!(
+            handed.contains(&world.e.stamp) && handed.contains(&world.f.stamp),
+            "premise: (hold (a), by the test's steps) every write of the dropped collection the test made was made on \
+             W, and the cover handed W's whole log to B before the next pass: nothing wanted at or below T stands \
+             above its cap"
+        );
+        assert!(
+            world.b.engine.witnessed_vector().unwrap().get(o) >= world.f.stamp.hlc,
+            "CLAIM (setup read): the cover raises B's vector past g"
+        );
+        for _ in 0..3 {
+            a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        }
+
+        let after = receiver.applied().get(at..).unwrap_or_default().to_vec();
+        let g_at = after.iter().position(|e| e["eventId"] == event_id(&world.f).as_str());
+        let invalidates: Vec<usize> = after
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e["operationType"] == "invalidate")
+            .map(|(i, _)| i)
+            .collect();
+        assert!(
+            matches!((g_at, invalidates.as_slice()), (Some(g), [invalidate]) if g < *invalidate),
+            "CLAIM (WH-52f, g, then ONE invalidate): from the second pass on, the receiver applies g, then ONE \
+             `invalidate`, after it: {:?}",
+            applied_order_from(&receiver, at)
+        );
+        assert_the_drops_invalidate(&receiver, t, "WH-52f");
+        let listed = listed_on(&world.b, subscription);
+        assert!(
+            listed.get("dropNoticeHeld").is_none(),
+            "CLAIM (WH-52f, the hold is gone once the notice is sent): no `dropNoticeHeld` is listed: {listed}"
+        );
+    }
+
+    /// The `invalidate`s, `CollectionDropped`, that `heard` carried: a drop's notices.
+    fn drop_notices(heard: &[Heard]) -> usize {
+        heard
+            .iter()
+            .flat_map(Heard::events)
+            .filter(|e| e["operationType"] == "invalidate" && e["reason"] == "CollectionDropped")
+            .count()
+    }
+
+    /// The `invalidate`s, `CollectionDropped`, `receiver` applied from the `at`-th event on.
+    fn drop_notices_applied_from(receiver: &KeepingReceiver, at: usize) -> usize {
+        receiver
+            .applied()
+            .get(at..)
+            .unwrap_or_default()
+            .iter()
+            .filter(|e| e["operationType"] == "invalidate" && e["reason"] == "CollectionDropped")
+            .count()
+    }
+
+    /// Where `state`'s next keeping pass starts its window, read as the pass reads it: the vector of the token
+    /// `receiver` holds, met with `state`'s witnessed vector (the cap), asked `behind` of the cap. A setup read of the
+    /// store and the wire, not of the dispatcher. `None`: the receiver holds no token, or nothing is behind.
+    fn the_next_windows_start(
+        state: &SharedState,
+        receiver: &KeepingReceiver,
+        subscription: &str,
+    ) -> Option<Hlc> {
+        let place = held_vector(receiver, subscription)?;
+        let cap = state.engine.witnessed_vector().unwrap();
+        place.meet(&cap).behind(&cap)
+    }
+
+    /// `state` drops `shop.orders` and finishes its purge, so the removal is complete there: T, the drop's own stamp.
+    fn drops_the_orders(state: &SharedState) -> Hlc {
+        a_moment();
+        assert!(
+            state.engine.drop_collection("shop", "orders").unwrap(),
+            "CLAIM (setup read): the drop of `shop.orders` answers that it dropped it"
+        );
+        state.engine.finish_purges_now().unwrap();
+        t_of_the_drop(state)
+    }
+
+    /// WH-52g, the cover lands INSIDE the pass (hardproblems' F1 analysis, 4962eec4, section 6 R-1, path 3; the
+    /// manager's ruling of 2026-12-07). WH-52f's world and steps, with the cover moved INTO the second pass: it runs
+    /// from the seam just after the keeping pass's one read (`Backoff::with_after_read_hook`, once), so after the
+    /// pass's cap is read. The first pass delivers w0 and sends no `invalidate` (CLAIM). CLAIM (setup read): the second
+    /// pass's window starts above g. CLAIM (setup read): the cover landed inside the second pass: the seam ran, and B's
+    /// vector has passed g. CLAIMS: no `invalidate`, `CollectionDropped`, in that pass (a list of held changes read
+    /// after the cap finds g released, while the cap and the window do not hold g); then, over three passes, g, then
+    /// ONE `invalidate`; that `invalidate`'s `reason`, `clusterTime` T and id. At 0f94b262 no `invalidate` follows g:
+    /// RED at that CLAIM.
+    #[tokio::test]
+    async fn a_drops_invalidate_waits_for_a_change_whose_cover_lands_inside_the_pass_after_its_cap()
+    {
+        let leg = "WH-52g";
+        let subscription = "wh_3_52g";
+        let (addr, receiver) = a_keeping_receiver().await;
+        let world = a_change_held_above_the_cap(subscription, hook_for(addr, true));
+        let o = world.f.stamp.origin();
+        let t = drops_the_orders(&world.b);
+        assert!(
+            world.f.stamp.hlc <= t
+                && world.b.engine.witnessed_vector().unwrap().get(o) < world.f.stamp.hlc,
+            "CLAIM ({leg}, setup read): g is at or below T, and still above B's cap: g {:?}, T {t}",
+            world.f.stamp
+        );
+
+        a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        let first = receiver.heard();
+        assert_eq!(
+            drop_notices(&first),
+            0,
+            "CLAIM ({leg}, no drop notice in the first pass): {:?}",
+            summary(&first)
+        );
+        let at = receiver.applied().len();
+        let next_start = the_next_windows_start(&world.b, &receiver, subscription);
+        assert!(
+            next_start.is_some_and(|start| start > world.f.stamp.hlc),
+            "CLAIM ({leg}, setup read): the second pass's window starts above g: {next_start:?}, g {:?}",
+            world.f.stamp
+        );
+
+        let seamed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (into, from, once) =
+            (Arc::clone(&world.b.engine), Arc::clone(&world.w.engine), Arc::clone(&seamed));
+        let mut seam = Backoff::default().with_after_read_hook(move || {
+            if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let window = from
+                    .entries_for_peer(Hlc::ZERO, 100_000, kimmy_storage::WalkScope::Background)
+                    .unwrap();
+                into.apply_peer_batch(
+                    &from.witnessed_vector().unwrap(),
+                    &window.entries,
+                    window.scanned_to,
+                    window.exhausted,
+                )
+                .unwrap();
+            }
+        });
+        let heard = receiver.heard().len();
+        a_keeping_pass(&world.b, node(0xBB), &mut seam).await;
+        let second = receiver.heard().get(heard..).unwrap_or_default().to_vec();
+        assert!(
+            seamed.load(std::sync::atomic::Ordering::SeqCst)
+                && world.b.engine.witnessed_vector().unwrap().get(o) >= world.f.stamp.hlc,
+            "CLAIM ({leg}, setup read): the cover landed inside the second pass, after its one read: the seam ran, and \
+             B's vector has passed g"
+        );
+        assert_eq!(
+            drop_notices(&second),
+            0,
+            "CLAIM ({leg}, no drop notice in the pass the cover landed in): g was held when the pass read its cap: {:?}",
+            summary(&second)
+        );
+
+        for _ in 0..3 {
+            a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        }
+        let after = receiver.applied().get(at..).unwrap_or_default().to_vec();
+        let g_at = after.iter().position(|e| e["eventId"] == event_id(&world.f).as_str());
+        let invalidates: Vec<usize> = after
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e["operationType"] == "invalidate")
+            .map(|(i, _)| i)
+            .collect();
+        assert!(
+            matches!((g_at, invalidates.as_slice()), (Some(g), [invalidate]) if g < *invalidate),
+            "CLAIM (WH-52g, g, then ONE invalidate): from the second pass on, the receiver applies g, then ONE \
+             `invalidate`, after it: {:?}",
+            applied_order_from(&receiver, at)
+        );
+        assert_the_drops_invalidate(&receiver, t, leg);
+    }
+
+    /// WH-52h, the held list is asked BY COLLECTION (hardproblems' F1 analysis, 4962eec4, section 6 R-2; the manager's
+    /// ruling of 2026-12-07). W makes `shop.orders` and `shop.other`; B takes both creations, and the subscription is
+    /// registered on B with its seed, for a keeping receiver. W writes document 7 of `shop.other` (e) and replaces it (g);
+    /// B takes `shop.other` by a one-collection page, so it holds g under `Hold` above its cap. B writes 1 into
+    /// `shop.orders` and passes: 1 is delivered (CLAIM (setup read)). B drops `shop.orders` (T). CLAIM (setup read): g,
+    /// of `shop.other`, is at or below T, B's log holds it, and it stands above B's cap. Three passes, with NO cover.
+    /// CLAIMS: the receiver applies the drop's ONE `invalidate`, `CollectionDropped` (a change of another collection
+    /// does not hold it); its `reason`, `clusterTime` T and id; no `dropNoticeHeld` is listed. At 0f94b262 no
+    /// `CollectionDropped` `invalidate` is sent: RED at the first.
+    #[tokio::test]
+    async fn a_change_of_another_collection_held_above_the_cap_does_not_hold_a_drops_invalidate() {
+        let leg = "WH-52h";
+        let subscription = "wh_3_52h";
+        let (addr, receiver) = a_keeping_receiver().await;
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let (w, b) =
+            (crate::state::tests::a_state(&dirs[0]), crate::state::tests::a_state(&dirs[1]));
+        w.engine.create_collection("shop", "orders").unwrap();
+        let other = w.engine.create_collection("shop", "other").unwrap();
+        b.engine.apply_batch(&creations(&w)).unwrap();
+        register_seeded(&b, subscription, hook_for(addr, true));
+        a_moment();
+        w.engine.insert(&other, bson::doc! { "_id": HELD, "v": "e" }).unwrap();
+        a_moment();
+        w.engine
+            .replace(&other, &DocId::Int64(HELD), bson::doc! { "_id": HELD, "v": "g" }, false)
+            .unwrap();
+        let g = logged(&w)
+            .into_iter()
+            .rfind(|x| x.collection == other.id && x.doc_id == Some(DocId::Int64(HELD)))
+            .expect("premise: g is logged");
+        by_pages(&b, &w, other.id);
+        a_moment();
+        let one = write_of(&b, 1, "one");
+        a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        assert!(
+            carries(&receiver.applied(), &one),
+            "CLAIM ({leg}, setup read): 1 is delivered: {:?}",
+            summary(&receiver.heard())
+        );
+
+        let t = drops_the_orders(&b);
+        let o = g.stamp.origin();
+        assert!(
+            g.collection != orders_id()
+                && g.stamp.hlc <= t
+                && b.engine.oplog_entry(&g.stamp).unwrap().is_some()
+                && b.engine.witnessed_vector().unwrap().get(o) < g.stamp.hlc,
+            "CLAIM ({leg}, setup read): g, of `shop.other`, at or below T, is in B's log and above its cap: g {:?}, T \
+             {t}",
+            g.stamp
+        );
+        let at = receiver.applied().len();
+        for _ in 0..3 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+        assert_eq!(
+            drop_notices_applied_from(&receiver, at),
+            1,
+            "CLAIM (WH-52h): with g of another collection still held above the cap, the receiver applies the drop's \
+             ONE `invalidate`, CollectionDropped, with no cover: {:?}",
+            applied_order_from(&receiver, at)
+        );
+        assert_the_drops_invalidate(&receiver, t, leg);
+        let listed = listed_on(&b, subscription);
+        assert!(
+            listed.get("dropNoticeHeld").is_none(),
+            "CLAIM ({leg}): no `dropNoticeHeld` is listed: {listed}"
+        );
+    }
+
+    /// WH-52t, WH-52f for a receiver with NO token (hardproblems' F1 analysis, 4962eec4, section 6 R-3; the manager's
+    /// ruling of 2026-12-07). [`a_change_held_above_the_cap`] for a TELLING receiver (the subscription registered on B
+    /// with its seed). B drops `shop.orders` (T); g is at or below T and above B's cap (CLAIM (setup read)). The first
+    /// pass delivers w0; the second finds g still above the cap. CLAIMS: no `invalidate`, `CollectionDropped`, in either
+    /// pass; the subscription as listed carries `dropNoticeHeld` naming g's `eventId` (at 0f94b262 none is listed: RED
+    /// at that CLAIM); after the cover and three passes, g, then ONE `invalidate`, `CollectionDropped`, after it, with
+    /// `clusterTime` T and an `eventId` of W6's form for `shop.orders` and T (its `<point>`, of the stored union, is
+    /// claimed by n2's tokenless rows); once it is sent, no `dropNoticeHeld` is listed.
+    #[tokio::test]
+    async fn a_drops_invalidate_waits_for_a_change_held_above_the_cap_for_a_receiver_with_no_token()
+    {
+        let leg = "WH-52t";
+        let subscription = "wh_3_52t";
+        let (addr, receiver) = a_telling_receiver().await;
+        let world = a_change_held_above_the_cap(subscription, hook_for(addr, false));
+        let o = world.f.stamp.origin();
+        let t = drops_the_orders(&world.b);
+        assert!(
+            world.f.stamp.hlc <= t
+                && world.b.engine.witnessed_vector().unwrap().get(o) < world.f.stamp.hlc,
+            "CLAIM ({leg}, setup read): g is at or below T, and still above B's cap: g {:?}, T {t}",
+            world.f.stamp
+        );
+        let is_a_drop_notice = |e: &serde_json::Value| {
+            e["operationType"] == "invalidate" && e["reason"] == "CollectionDropped"
+        };
+
+        a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        let at = receiver.bodies().len();
+        a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        assert!(
+            !receiver.told_from(0).iter().any(is_a_drop_notice),
+            "CLAIM ({leg}, no drop notice in the first two passes): while g stands above the cap: {:?}",
+            receiver.ids_from(0)
+        );
+        let listed = listed_on(&world.b, subscription);
+        assert_eq!(
+            listed["dropNoticeHeld"]["entry"].as_str(),
+            Some(event_id(&world.f).as_str()),
+            "CLAIM (WH-52t, the hold is listed): the subscription's `dropNoticeHeld` names g's `eventId`: {listed}"
+        );
+
+        a_pull(&world.b, &world.w);
+        assert!(
+            world.b.engine.witnessed_vector().unwrap().get(o) >= world.f.stamp.hlc,
+            "CLAIM ({leg}, setup read): the cover raises B's vector past g"
+        );
+        for _ in 0..3 {
+            a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        }
+        let after = receiver.told_from(at);
+        let g_at = after.iter().position(|e| e["eventId"] == event_id(&world.f).as_str());
+        let notices: Vec<usize> =
+            after.iter().enumerate().filter(|(_, e)| is_a_drop_notice(e)).map(|(i, _)| i).collect();
+        assert!(
+            matches!((g_at, notices.as_slice()), (Some(g), [notice]) if g < *notice),
+            "CLAIM (WH-52t, g, then ONE invalidate): from the second pass on, the receiver is sent g, then ONE \
+             `invalidate`, CollectionDropped, after it: {:?}",
+            receiver.ids_from(at)
+        );
+        let notice = after.into_iter().find(|e| is_a_drop_notice(e)).unwrap_or_default();
+        let prefix = format!("invalidate-{:016x}-{t}-", orders_id().0);
+        assert!(
+            notice["clusterTime"].as_str() == Some(t.to_string().as_str())
+                && notice["eventId"].as_str().is_some_and(|id| id.starts_with(&prefix)),
+            "CLAIM ({leg}): the `invalidate`'s `clusterTime` is T, and its `eventId` is W6's for `shop.orders` and T \
+             ({prefix}<point>): {notice}"
+        );
+        let listed = listed_on(&world.b, subscription);
+        assert!(
+            listed.get("dropNoticeHeld").is_none(),
+            "CLAIM ({leg}, the hold is gone once the notice is sent): no `dropNoticeHeld` is listed: {listed}"
+        );
+    }
+
+    /// WH-52i, the held list is judged against `told` (hardproblems' F1 analysis, 4962eec4, section 6 R-4; the
+    /// manager's ruling of 2026-12-07). W makes `shop.orders`; B takes its creation. W writes document 7 (e) and
+    /// replaces it (g); B takes `shop.orders` by a one-collection page, so it holds g under `Hold` above its cap. B drops
+    /// `shop.orders` (T1). CLAIM (setup read): g is at or below T1, B's log holds it, and it stands above B's cap. B
+    /// makes the name again, and the subscription is registered on B through the API (`webhooks::register`, for a
+    /// keeping receiver), so its baseline is T1 ([MINE W5]). B writes 1, of the new life, and passes: 1 is delivered
+    /// (CLAIM (setup read)), and the receiver's `to` carries the baseline. B drops the name again (T2). CLAIM (setup
+    /// read): T2 is above T1, and B still holds g above its cap. Three passes, with NO cover. CLAIMS: the receiver
+    /// applies the T2 drop's ONE `invalidate`, `CollectionDropped` (a held change at or below what was told does not
+    /// hold it); its `reason`, `clusterTime` T2 and id. At 0f94b262 no `CollectionDropped` `invalidate` is sent: RED
+    /// at the first.
+    #[tokio::test]
+    async fn a_change_held_at_or_below_what_was_told_does_not_hold_a_later_drops_invalidate() {
+        let leg = "WH-52i";
+        let (addr, receiver) = a_keeping_receiver().await;
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let (w, b) =
+            (crate::state::tests::a_state(&dirs[0]), crate::state::tests::a_state(&dirs[1]));
+        let on_w = w.engine.create_collection("shop", "orders").unwrap();
+        b.engine.apply_batch(&creations(&w)).unwrap();
+        a_moment();
+        write_of(&w, HELD, "e");
+        a_moment();
+        w.engine
+            .replace(&on_w, &DocId::Int64(HELD), bson::doc! { "_id": HELD, "v": "g" }, false)
+            .unwrap();
+        let g = newest_of(&w, HELD);
+        by_pages(&b, &w, orders_id());
+        let o = g.stamp.origin();
+        let held_above = |b: &SharedState| {
+            b.engine.oplog_entry(&g.stamp).unwrap().is_some()
+                && b.engine.witnessed_vector().unwrap().get(o) < g.stamp.hlc
+        };
+
+        let t1 = drops_the_orders(&b);
+        assert!(
+            g.stamp.hlc <= t1 && held_above(&b),
+            "CLAIM ({leg}, setup read): g is at or below T1, in B's log and above its cap: g {:?}, T1 {t1}",
+            g.stamp
+        );
+        a_moment();
+        b.engine.create_collection("shop", "orders").unwrap();
+        let root = crate::state::Auth(kimmy_auth::Principal::new(
+            "root",
+            vec![kimmy_auth::Grant::superuser()],
+        ));
+        let request = crate::webhooks::RegisterRequest {
+            url: format!("http://{addr}/hook"),
+            operations: None,
+            receiver_token: true,
+        };
+        let policy = EgressPolicy::new(crate::egress::WEBHOOKS, vec!["127.0.0.1".into()]);
+        let registered = crate::webhooks::register(&b, &root, "shop", "orders", &request, &policy)
+            .await
+            .expect("CLAIM (WH-52i, setup read): the registration is taken");
+        let subscription = registered["id"]
+            .as_str()
+            .expect("CLAIM (WH-52i, setup read): the registration answers its id")
+            .to_string();
+        a_moment();
+        let one = write_of(&b, 1, "one");
+        a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        assert!(
+            carries(&receiver.applied(), &one),
+            "CLAIM ({leg}, setup read): 1, of the new life, is delivered: {:?}",
+            summary(&receiver.heard())
+        );
+
+        let t2 = drops_the_orders(&b);
+        assert!(
+            t2 > t1 && held_above(&b),
+            "CLAIM ({leg}, setup read): the second drop (T2) is above T1, and B still holds g above its cap: T1 {t1}, \
+             T2 {t2}"
+        );
+        let at = receiver.applied().len();
+        for _ in 0..3 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+        assert_eq!(
+            drop_notices_applied_from(&receiver, at),
+            1,
+            "CLAIM (WH-52i): with g, at or below what was told (T1), still held above the cap, the receiver applies \
+             the T2 drop's ONE `invalidate`, CollectionDropped, with no cover: {:?}",
+            applied_order_from(&receiver, at)
+        );
+        assert_the_drops_invalidate(&receiver, t2, leg);
+        let listed = listed_on(&b, &subscription);
+        assert!(
+            listed.get("dropNoticeHeld").is_none(),
+            "CLAIM ({leg}): no `dropNoticeHeld` is listed: {listed}"
+        );
+    }
+
+    /// WH-52j, the held list ends at T (hardproblems' F1 analysis, 4962eec4, section 6 R-5; plan 7n :454–459; the
+    /// manager's ruling of 2026-12-07). W makes `shop.orders`; B takes its creation, and the subscription is registered
+    /// on B with its seed, for a keeping receiver. Then W writes 1 (so it is above the seed), B takes W's log, and B
+    /// delivers 1 (CLAIM (setup read)). W drops the name (T), finishes its purge, makes the name again, and writes h,
+    /// document 7 of the new life. B takes W's log through the drop and finishes its purge, then through the new life's
+    /// creation, and takes `shop.orders` by a one-collection page, so it holds h under `Hold` above its cap. CLAIM (setup
+    /// read): h is above T, in B's log and above its cap. Three passes, with NO cover. CLAIMS: the receiver applies the
+    /// drop's ONE `invalidate`, `CollectionDropped` (a held change above T does not hold it), and not h; its `reason`,
+    /// `clusterTime` T and id. Then the cover (CLAIM (setup read): B's vector passes h) and three passes. CLAIM: h
+    /// follows the `invalidate`. At 0f94b262 no `CollectionDropped` `invalidate` is sent: RED at the first.
+    #[tokio::test]
+    async fn a_change_held_above_t_does_not_hold_the_drops_invalidate_and_follows_it_after_the_cover()
+     {
+        let leg = "WH-52j";
+        let subscription = "wh_3_52j";
+        let (addr, receiver) = a_keeping_receiver().await;
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let (w, b) =
+            (crate::state::tests::a_state(&dirs[0]), crate::state::tests::a_state(&dirs[1]));
+        w.engine.create_collection("shop", "orders").unwrap();
+        b.engine.apply_batch(&creations(&w)).unwrap();
+        register_seeded(&b, subscription, hook_for(addr, true));
+        a_moment();
+        let one = write_of(&w, 1, "one");
+        b.engine.apply_batch(&logged(&w)).unwrap();
+        a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        assert!(
+            carries(&receiver.applied(), &one),
+            "CLAIM ({leg}, setup read): 1 is delivered: {:?}",
+            summary(&receiver.heard())
+        );
+
+        a_moment();
+        assert!(
+            w.engine.drop_collection("shop", "orders").unwrap(),
+            "CLAIM ({leg}, setup read): W's drop of `shop.orders` answers that it dropped it"
+        );
+        w.engine.finish_purges_now().unwrap();
+        let dropped = logged(&w).into_iter().rfind(|x| x.kind == OpKind::DropCollection);
+        a_moment();
+        w.engine.create_collection("shop", "orders").unwrap();
+        let remade = logged(&w).into_iter().rfind(|x| x.kind == OpKind::CreateCollection);
+        a_moment();
+        let h = write_of(&w, HELD, "h");
+        let (Some(dropped), Some(remade)) = (dropped, remade) else {
+            panic!("premise: W's drop and its making the name again are logged");
+        };
+        let through = |end: Stamp| -> Vec<OplogEntry> {
+            logged(&w).into_iter().filter(|x| x.stamp <= end).collect()
+        };
+        b.engine.apply_batch(&through(dropped.stamp)).unwrap();
+        b.engine.finish_purges_now().unwrap();
+        b.engine.apply_batch(&through(remade.stamp)).unwrap();
+        by_pages(&b, &w, orders_id());
+        let t = t_of_the_drop(&b);
+        let o = h.stamp.origin();
+        assert!(
+            h.stamp.hlc > t
+                && b.engine.oplog_entry(&h.stamp).unwrap().is_some()
+                && b.engine.witnessed_vector().unwrap().get(o) < h.stamp.hlc,
+            "CLAIM ({leg}, setup read): h is above T, in B's log and above its cap: h {:?}, T {t}",
+            h.stamp
+        );
+
+        let at = receiver.applied().len();
+        for _ in 0..3 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+        assert!(
+            drop_notices_applied_from(&receiver, at) == 1
+                && !carries(&receiver.applied()[at..], &h),
+            "CLAIM (WH-52j, the notice goes): with h, above T, still held above the cap, the receiver applies the \
+             drop's ONE `invalidate`, CollectionDropped, and not h, with no cover: {:?}",
+            applied_order_from(&receiver, at)
+        );
+        assert_the_drops_invalidate(&receiver, t, leg);
+
+        a_pull(&b, &w);
+        assert!(
+            b.engine.witnessed_vector().unwrap().get(o) >= h.stamp.hlc,
+            "CLAIM ({leg}, setup read): the cover raises B's vector past h"
+        );
+        for _ in 0..3 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+        let after = receiver.applied().get(at..).unwrap_or_default().to_vec();
+        let h_at = after.iter().position(|e| e["eventId"] == event_id(&h).as_str());
+        let notice_at = after
+            .iter()
+            .position(|e| e["operationType"] == "invalidate" && e["reason"] == "CollectionDropped");
+        assert!(
+            matches!((notice_at, h_at), (Some(notice), Some(h)) if notice < h),
+            "CLAIM ({leg}, then h): after the cover, h follows the `invalidate`: {:?}",
+            applied_order_from(&receiver, at)
+        );
+    }
+
+    /// WH-52k, the held list is judged against the place (hardproblems' F1 analysis, 4962eec4, section 6 R-6; the
+    /// manager's ruling of 2026-12-07). [`a_change_held_above_the_cap`] for a keeping receiver (g is f, held by B under
+    /// `Hold` above its cap). W writes x (document 8); B takes a window of W's that carries e and x and OMITS g, with W's
+    /// witnessed vector (held_gap_tests.rs's covered mark that is not superseded). CLAIM (setup read): B's version
+    /// vector has passed g, and g's held mark stands (`held_marks_covered_by` names it). B passes. CLAIM (setup read): the
+    /// receiver's token has passed g at g's origin (the place is above g). B drops `shop.orders` (T). CLAIM (setup
+    /// read): g is at or below T and its mark still stands. Three passes, with NO cover. CLAIMS: the receiver applies
+    /// the drop's ONE `invalidate`, `CollectionDropped` (a held change at or below the place does not hold it); its
+    /// `reason`, `clusterTime` T and id. At 0f94b262 no `CollectionDropped` `invalidate` is sent: RED at the first.
+    #[tokio::test]
+    async fn a_change_held_at_or_below_the_place_does_not_hold_the_drops_invalidate() {
+        let leg = "WH-52k";
+        let subscription = "wh_3_52k";
+        let (addr, receiver) = a_keeping_receiver().await;
+        let world = a_change_held_above_the_cap(subscription, hook_for(addr, true));
+        let (b, g) = (&world.b, &world.f);
+        let o = g.stamp.origin();
+        a_moment();
+        let x = write_of(&world.w, 8, "x");
+        b.engine
+            .apply_peer_batch(
+                &world.w.engine.witnessed_vector().unwrap(),
+                &[world.e.clone(), x.clone()],
+                x.stamp.hlc,
+                true,
+            )
+            .unwrap();
+        let marked = |b: &SharedState| {
+            b.engine
+                .held_marks_covered_by(&b.engine.witnessed_vector().unwrap())
+                .unwrap()
+                .iter()
+                .any(|(span, stamps)| span.origin == o && stamps.contains(&g.stamp.hlc))
+        };
+        assert!(
+            b.engine.version_vector().unwrap().get(o) >= g.stamp.hlc && marked(b),
+            "CLAIM ({leg}, setup read): a window that omits g raises B's version vector past it, and g's held mark \
+             stands: vector {:?}, g {:?}",
+            b.engine.version_vector().unwrap().get(o),
+            g.stamp
+        );
+        a_keeping_pass(b, node(0xBB), &mut Backoff::default()).await;
+        let place = held_vector(&receiver, subscription).unwrap_or_default();
+        assert!(
+            place.get(o) >= g.stamp.hlc,
+            "CLAIM ({leg}, setup read): the receiver's token has passed g at its origin: {place:?}, g {:?}",
+            g.stamp
+        );
+
+        let t = drops_the_orders(b);
+        assert!(
+            g.stamp.hlc <= t && marked(b),
+            "CLAIM ({leg}, setup read): g is at or below T, and its held mark still stands: g {:?}, T {t}",
+            g.stamp
+        );
+        let at = receiver.applied().len();
+        for _ in 0..3 {
+            a_keeping_pass(b, node(0xBB), &mut Backoff::default()).await;
+        }
+        assert_eq!(
+            drop_notices_applied_from(&receiver, at),
+            1,
+            "CLAIM (WH-52k): with g's mark standing at or below the place, the receiver applies the drop's ONE \
+             `invalidate`, CollectionDropped, with no cover: {:?}",
+            applied_order_from(&receiver, at)
+        );
+        assert_the_drops_invalidate(&receiver, t, leg);
+    }
+
+    /// WH-52m, WH-52n and WH-52p's opening: WH-52e's world and steps through its listed hold, for a keeping receiver.
+    /// [`a_change_held_above_the_cap_w0_elsewhere`] (g is f); B drops `shop.orders` (T), g at or below T and above B's
+    /// cap (setup reads); B passes. CLAIM: the subscription as the API lists it carries `dropNoticeHeld`, naming g's
+    /// `eventId`. At 0f94b262 none is listed: the three rows are RED at that CLAIM.
+    async fn a_listed_hold(
+        subscription: &str,
+        leg: &str,
+    ) -> (HeldAbove, std::net::SocketAddr, Arc<KeepingReceiver>) {
+        let (addr, receiver) = a_keeping_receiver().await;
+        let world = a_change_held_above_the_cap_w0_elsewhere(subscription, hook_for(addr, true));
+        let g = world.f.stamp;
+        let t = drops_the_orders(&world.b);
+        assert!(
+            g.hlc <= t && world.b.engine.witnessed_vector().unwrap().get(g.origin()) < g.hlc,
+            "CLAIM ({leg}, setup read): g is at or below T, and above B's cap: g {g:?}, T {t}"
+        );
+        a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        let listed = listed_on(&world.b, subscription);
+        assert_eq!(
+            listed["dropNoticeHeld"]["entry"].as_str(),
+            Some(event_id(&world.f).as_str()),
+            "CLAIM ({leg}, the hold is listed): the subscription's `dropNoticeHeld` names g's `eventId`: {listed}"
+        );
+        (world, addr, receiver)
+    }
+
+    /// WH-52m, the status ends with the ownership (the tester's pre-read of cure rev 4, MUST 1; the manager's ruling of
+    /// 2026-12-07). [`a_listed_hold`]; a moment later B passes again, and holds it still. CLAIM: `since` is as the first
+    /// pass left it, and g is still named. Then B passes with another member live that owns the subscription. PREMISE: B
+    /// does not own it in that view. CLAIM (setup read): the pass skips it as not B's. CLAIM: no `dropNoticeHeld` is
+    /// listed on B, which holds back nothing it does not deliver. At 0f94b262 RED at "the hold is listed".
+    #[tokio::test]
+    async fn a_member_that_no_longer_delivers_a_subscription_lists_no_drop_notice_held() {
+        let leg = "WH-52m";
+        let subscription = "wh_3_52m";
+        let (world, _addr, _receiver) = a_listed_hold(subscription, leg).await;
+        let me = node(0xBB);
+        let first = listed_on(&world.b, subscription)["dropNoticeHeld"].clone();
+        a_moment();
+        a_keeping_pass(&world.b, me, &mut Backoff::default()).await;
+        let second = listed_on(&world.b, subscription)["dropNoticeHeld"].clone();
+        assert!(
+            first["since"].is_u64() && second == first,
+            "CLAIM ({leg}, since): a second pass that holds the notice leaves `since` as the first set it, and names g \
+             still: first {first}, second {second}"
+        );
+        let members = (1..=u8::MAX)
+            .filter(|&byte| byte != 0xBB)
+            .map(|byte| BTreeSet::from([node(byte)]))
+            .find(|members| !crate::ownership::owns(subscription, me, members))
+            .expect("premise: some member is ranked above B for the subscription");
+        let policy = EgressPolicy::new(crate::egress::WEBHOOKS, vec!["127.0.0.1".into()]);
+        let client = client(&policy).unwrap();
+        let outcome = dispatch_once(
+            &world.b,
+            &client,
+            &policy,
+            me,
+            &members,
+            &mut Backoff::default(),
+            Limits::default(),
+        )
+        .await;
+        assert_eq!(
+            outcome.skipped_not_owner, 1,
+            "CLAIM ({leg}, setup read): the pass skips the subscription as another member's"
+        );
+        let listed = listed_on(&world.b, subscription);
+        assert!(
+            listed.get("dropNoticeHeld").is_none(),
+            "CLAIM ({leg}): no `dropNoticeHeld` is listed by a member that does not deliver the subscription: {listed}"
+        );
+    }
+
+    /// WH-52n, the status ends with its subscription (the tester's pre-read of cure rev 4, MUST 1; the manager's ruling of
+    /// 2026-12-07). [`a_listed_hold`]; then the subscription's registry document is removed (CLAIM (setup read): the
+    /// removal answers that it removed it), B passes, and the same id is registered again. CLAIM: no `dropNoticeHeld` is
+    /// listed, before any further pass. Read off the API's listing. At 0f94b262 RED at "the hold is listed".
+    #[tokio::test]
+    async fn a_subscription_removed_and_registered_again_lists_no_drop_notice_held_of_the_first() {
+        let leg = "WH-52n";
+        let subscription = "wh_3_52n";
+        let (world, addr, _receiver) = a_listed_hold(subscription, leg).await;
+        let b = &world.b;
+        let registry = b.engine.get_collection(WEBHOOKS_DB, WEBHOOKS_COLLECTION).unwrap();
+        assert!(
+            b.engine.delete(&registry, &DocId::String(subscription.to_string())).unwrap(),
+            "CLAIM ({leg}, setup read): the removal of the subscription answers that it removed it"
+        );
+        a_keeping_pass(b, node(0xBB), &mut Backoff::default()).await;
+        register_seeded(b, subscription, hook_for(addr, true));
+        let listed = listed_on(b, subscription);
+        assert!(
+            listed.get("dropNoticeHeld").is_none(),
+            "CLAIM ({leg}): no `dropNoticeHeld` of the removed subscription is listed: {listed}"
+        );
+    }
+
+    /// WH-52p, the status ends when its change can be sent (the tester's pre-read of cure rev 4, SHOULD 1; the manager's
+    /// ruling of 2026-12-07, as amended). [`a_listed_hold`]; then the cover, as a batch with NO window (`apply_batch`),
+    /// which raises B's vector past g and leaves g's held mark. CLAIMS (setup read): B's witnessed vector has passed g,
+    /// and g's mark still stands (`held_marks_covered_by` names it). Then one pass whose answer is lost, so B's place
+    /// does not move. CLAIMS (setup read): that pass sent ONE request, it carried g, and its answer was lost; and it sent
+    /// no `invalidate`, `CollectionDropped`. CLAIM: no `dropNoticeHeld` is listed, although the drop's event has not gone:
+    /// nothing at or below T stands above the cap. At 0f94b262 RED at "the hold is listed".
+    #[tokio::test]
+    async fn a_drop_notice_is_not_listed_as_held_once_its_change_is_covered_though_it_has_not_gone()
+    {
+        let leg = "WH-52p";
+        let subscription = "wh_3_52p";
+        let (world, _addr, receiver) = a_listed_hold(subscription, leg).await;
+        let (b, g) = (&world.b, world.f.stamp);
+        b.engine.apply_batch(&logged(&world.w)).unwrap();
+        let witnessed = b.engine.witnessed_vector().unwrap();
+        assert!(
+            witnessed.get(g.origin()) >= g.hlc,
+            "CLAIM ({leg}, setup read): the cover raises B's witnessed vector past g: {witnessed:?}, g {g:?}"
+        );
+        assert!(
+            b.engine
+                .held_marks_covered_by(&witnessed)
+                .unwrap()
+                .iter()
+                .any(|(span, stamps)| { span.origin == g.origin() && stamps.contains(&g.hlc) }),
+            "CLAIM ({leg}, setup read): a cover with no window leaves g's held mark standing: g {g:?}"
+        );
+        let before = receiver.heard().len();
+        receiver.lose_next.store(true, std::sync::atomic::Ordering::SeqCst);
+        a_keeping_pass(b, node(0xBB), &mut Backoff::default()).await;
+        let pass = receiver.heard().get(before..).unwrap_or_default().to_vec();
+        assert!(
+            pass.len() == 1
+                && !pass[0].answered
+                && pass[0].events().iter().any(|e| e["eventId"] == event_id(&world.f).as_str()),
+            "CLAIM ({leg}, setup read): the pass sent ONE request, it carried g, and its answer was lost: {:?}",
+            summary(&pass)
+        );
+        assert_eq!(
+            drop_notices(&pass),
+            0,
+            "CLAIM ({leg}, setup read): the drop's `invalidate` has not gone: {:?}",
+            summary(&pass)
+        );
+        let listed = listed_on(b, subscription);
+        assert!(
+            listed.get("dropNoticeHeld").is_none(),
+            "CLAIM ({leg}): no `dropNoticeHeld` is listed once the cap holds g: {listed}"
+        );
+    }
+
+    /// WH-52q and WH-52r's opening: WH-52f's world and steps through its first pass, for a keeping receiver.
+    /// [`a_change_held_above_the_cap`] (g is f); B drops `shop.orders` (T), g at or below T and above B's cap (setup
+    /// reads); B passes, which delivers w0. CLAIM: the subscription as the API lists it carries `dropNoticeHeld`, naming
+    /// g's `eventId`. At 0f94b262 none is listed: the two rows are RED at that CLAIM. CLAIM (setup read): the next pass's
+    /// window starts ABOVE g, so only the held list can see g there, and the receiver's place covers w0.
+    async fn a_listed_hold_below_the_window(
+        subscription: &str,
+        leg: &str,
+    ) -> (HeldAbove, Arc<KeepingReceiver>, Hlc) {
+        let (addr, receiver) = a_keeping_receiver().await;
+        let world = a_change_held_above_the_cap(subscription, hook_for(addr, true));
+        let g = world.f.stamp;
+        let t = drops_the_orders(&world.b);
+        assert!(
+            g.hlc <= t && world.b.engine.witnessed_vector().unwrap().get(g.origin()) < g.hlc,
+            "CLAIM ({leg}, setup read): g is at or below T, and above B's cap: g {g:?}, T {t}"
+        );
+        a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        let listed = listed_on(&world.b, subscription);
+        assert_eq!(
+            listed["dropNoticeHeld"]["entry"].as_str(),
+            Some(event_id(&world.f).as_str()),
+            "CLAIM ({leg}, the hold is listed): the subscription's `dropNoticeHeld` names g's `eventId`: {listed}"
+        );
+        let next_start = the_next_windows_start(&world.b, &receiver, subscription);
+        assert!(
+            next_start.is_some_and(|start| start > g.hlc),
+            "CLAIM ({leg}, setup read): the second pass's window starts above g: {next_start:?}, g {g:?}"
+        );
+        (world, receiver, t)
+    }
+
+    /// WH-52q, the held read FAILS (the tester's pre-read of the rev 11 papers, SHOULD 1; the manager's ruling of
+    /// 2026-12-07). [`a_listed_hold_below_the_window`]; then one pass in which the read of the held changes fails
+    /// (`FailPoint::HeldStampsRead`, once), as T's own failed read does. CLAIM: nothing is sent for the subscription in
+    /// that pass: a failure taken as "nothing held" would tell the drop past g, which would never be sent. CLAIM (setup
+    /// read): a read of that pass failed (it wrote no backlog). Then a pass without the failure. CLAIMS: still no
+    /// `invalidate`, `CollectionDropped`, and the hold still names g; CLAIM (setup read): g is still above B's cap. At
+    /// 0f94b262 RED at "the hold is listed".
+    #[tokio::test]
+    async fn a_failed_read_of_the_changes_held_below_a_drop_sends_nothing_that_pass() {
+        let leg = "WH-52q";
+        let subscription = "wh_3_52q";
+        let (world, receiver, _t) = a_listed_hold_below_the_window(subscription, leg).await;
+        let (b, g) = (&world.b, world.f.stamp);
+        let at = receiver.heard().len();
+        b.metrics.set_webhook_backlog(42);
+        b.engine.fail_next_for_test(kimmy_storage::FailPoint::HeldStampsRead, 1);
+        a_keeping_pass(b, node(0xBB), &mut Backoff::default()).await;
+        let failed = receiver.heard().get(at..).unwrap_or_default().to_vec();
+        assert!(
+            failed.is_empty(),
+            "CLAIM ({leg}, nothing is sent): the read of the held changes failed, so nothing is sent that pass: {:?}",
+            summary(&failed)
+        );
+        let now = std::time::Instant::now();
+        let backlog = b.metrics.snapshot_with_at(&Default::default(), now).webhook_backlog_secs;
+        assert_eq!(
+            backlog, 42,
+            "CLAIM ({leg}, setup read): a read of that pass failed, so it wrote no backlog"
+        );
+
+        a_keeping_pass(b, node(0xBB), &mut Backoff::default()).await;
+        let next = receiver.heard().get(at..).unwrap_or_default().to_vec();
+        assert_eq!(
+            drop_notices(&next),
+            0,
+            "CLAIM ({leg}, no drop notice after the failure): while g stands above the cap, no `invalidate`, \
+             `CollectionDropped`, is sent: {:?}",
+            summary(&next)
+        );
+        assert!(
+            b.engine.witnessed_vector().unwrap().get(g.origin()) < g.hlc,
+            "CLAIM ({leg}, setup read): g is still above B's cap: g {g:?}"
+        );
+        let listed = listed_on(b, subscription);
+        assert_eq!(
+            listed["dropNoticeHeld"]["entry"].as_str(),
+            Some(event_id(&world.f).as_str()),
+            "CLAIM ({leg}, the hold stands): the subscription's `dropNoticeHeld` still names g's `eventId`: {listed}"
+        );
+    }
+
+    /// WH-52r, the hold ENDS BY RETENTION (docs/webhooks.md; the tester's pre-read of the rev 11 papers, SHOULD 1 (b); the
+    /// manager's ruling of 2026-12-07). [`a_listed_hold_below_the_window`]; then retention on B removes every entry older
+    /// than just above g, g and its mark with them, as WH-48 does it. B's place covers w0, so what retention took below
+    /// the cap is not owed, and no read-again is due. CLAIM (setup read): g is out of B's log, and B's cap has still not
+    /// passed it. Three passes. CLAIMS: ONE `invalidate` is applied, `CollectionDropped`, with its `clusterTime` T and
+    /// its id, and no other `invalidate`; no `dropNoticeHeld` is listed. At 0f94b262 RED at "the hold is listed".
+    #[tokio::test]
+    async fn a_drops_invalidate_is_sent_once_retention_takes_the_change_it_waits_for() {
+        let leg = "WH-52r";
+        let subscription = "wh_3_52r";
+        let (world, receiver, t) = a_listed_hold_below_the_window(subscription, leg).await;
+        let (b, g) = (&world.b, world.f.stamp);
+        let at = receiver.applied().len();
+        b.engine
+            .collect_garbage_at(
+                g.hlc.wall_ms + 1 + 1_000,
+                kimmy_storage::RetentionPolicy::new(1, u64::MAX),
+            )
+            .unwrap();
+        assert!(
+            b.engine.oplog_entry(&g).unwrap().is_none()
+                && b.engine.witnessed_vector().unwrap().get(g.origin()) < g.hlc,
+            "CLAIM ({leg}, setup read): retention took g out of B's log, and B's cap has not passed it: g {g:?}"
+        );
+        for _ in 0..3 {
+            a_keeping_pass(b, node(0xBB), &mut Backoff::default()).await;
+        }
+        let invalidates = receiver
+            .applied()
+            .get(at..)
+            .unwrap_or_default()
+            .iter()
+            .filter(|e| e["operationType"] == "invalidate")
+            .count();
+        assert!(
+            invalidates == 1 && drop_notices_applied_from(&receiver, at) == 1,
+            "CLAIM ({leg}): once retention has taken g, the receiver applies ONE `invalidate`, CollectionDropped: {:?}",
+            applied_order_from(&receiver, at)
+        );
+        assert_the_drops_invalidate(&receiver, t, leg);
+        let listed = listed_on(b, subscription);
+        assert!(
+            listed.get("dropNoticeHeld").is_none(),
+            "CLAIM ({leg}, the hold is gone once the notice is sent): no `dropNoticeHeld` is listed: {listed}"
         );
     }
 

@@ -44,7 +44,7 @@ use std::path::Path;
 
 /// Storage calls whose cost is the size of a collection, the oplog or the
 /// store rather than of one key.
-const WALKS: [&str; 27] = [
+const WALKS: [&str; 28] = [
     ".for_each_doc(",
     ".for_each_doc_or_undecodable(",
     ".for_each_doc_after(",
@@ -65,6 +65,8 @@ const WALKS: [&str; 27] = [
     ".entries_for_peer",
     // The same window without what a consumer is not handed: webhook delivery's.
     ".entries_for_delivery(",
+    // The log's held marks up to a removal's time, each with its entry.
+    ".held_stamps_through(",
     ".read_oplog_",
     // Every stored vector of a collection.
     ".for_each_vector(",

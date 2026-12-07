@@ -1708,6 +1708,10 @@ const WRITERS: &[(&str, Told)] = &[
     ("engine.rs::purge_chunk", Told::Burial),
     ("rewind.rs::rewind_to", Told::Stopped),
     ("engine.rs::put_raw_record_for_tests", Told::TestSeam),
+    // Unit WH, pair 3's test seams (`test-hooks` only, in `lib.rs::drop_seams`) WRITE NOTHING, so none is listed: an
+    // entry here would be a writer that no longer writes, and fail the guard below. S-floor (at `docs.rs::floor_in`),
+    // S-sweep (`late_drop.rs::sweep_until_with`), S-shadow (`late_drop.rs::finish_the_pass_over_the_shadow`) and S-db
+    // (`engine.rs::drop_database`) only answer an error where a stop or a full disk would, or count: nothing is told.
 ];
 
 /// The one function that writes the mark (plan 1.3, 1.4).

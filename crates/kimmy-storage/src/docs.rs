@@ -2261,6 +2261,9 @@ impl Engine {
         dropped: &impl redb::ReadableTable<u64, &'static [u8]>,
         coll: &CollectionMeta,
     ) -> Result<Option<kimmy_core::Hlc>> {
+        // S-floor (unit WH, pair 3): a read a test armed for this collection fails here, as a full disk would.
+        #[cfg(any(test, feature = "test-hooks"))]
+        crate::drop_seams::fail_the_floor_read_if_armed(coll.id)?;
         let mut floor = coll.floor_in_force();
         for id in [coll.id, kimmy_core::database_drop_id(&coll.db)] {
             if let Some(raw) = dropped.get(id.0)? {

@@ -107,6 +107,13 @@ delivered; answer anything else, or time out, and it is retried.
 **Ordering holds per subscription per origin node.** There is no total order
 across nodes, which is what the leaderless design says everywhere else.
 
+**The one exception: a late change of a dropped collection is not sent.** Once
+a receiver has been told a collection was dropped (an `invalidate`, reason
+`CollectionDropped`, [below](#when-the-collection-is-dropped-invalidate)), a
+change stamped at or before that drop that reaches the delivering node only
+afterwards is never sent to it. Sent, it would put a removed document back into
+a copy the receiver has just read again.
+
 **A new subscription starts from now.** Registering does not replay history —
 otherwise a webhook on a busy collection would be answered with up to a whole
 `oplog_retention_secs` of events nobody asked for.
@@ -294,6 +301,72 @@ and **every node keeps the same oplog retention**: a node that takes over
 with a shorter one can have collected what the token still needs. A node
 whose margin is not below its retention says so at start
 ([operations](operations.md#configuration)).
+
+---
+
+## When the collection is dropped: `invalidate`
+
+**Every subscription is told when its collection is dropped**, by itself or with
+its database: one event, sent whatever `operations` lists (`invalidate` cannot
+be listed; registering with it is `400`), to a receiver that keeps a token and to
+one that does not. **The subscription goes on.** If the name is made again, the
+new collection's changes follow the event.
+
+```json
+{ "eventId": "invalidate-<collection id, 16 hex>-<B>-<point>",
+  "operationType": "invalidate", "reason": "CollectionDropped",
+  "clusterTime": "<B>", "database": "shop", "collection": "orders" }
+```
+
+**It comes in order, not in place of what came before.** The node first sends
+every change of the dropped collection it holds and has not sent, then the
+`invalidate`, alone, then what follows. It is sent once the drop's removal is
+complete on the delivering node: while the node is still removing the dropped
+documents, no `invalidate` is sent, and the subscription's other changes still
+go. A subscription registered after the removal was complete is not told it.
+
+**The receiver's part is the same for every reason** (`CollectionDropped`, and
+the read-again reasons `EventsNotRetained` and `StateApplied`): read the
+collection again, replace its copy with what it reads, and apply the events
+that follow on top. The reason only says why. `CollectionDropped` does not mean
+"delete your copy and wait": the read may find a new collection of the same
+name.
+
+**The id and `clusterTime`.** Every `invalidate` a webhook is sent carries an
+`eventId` and a `clusterTime`. `<B>` is an HLC, written as `clusterTime` is on
+every event: for a drop, the drop's time; for a read-again, the place the
+delivery continues from. `<point>` names where the delivery continues from: the
+first 16 hex characters of a SHA-256 of the `from` token sent, or, to a receiver
+with no token, of the progress every node has recorded for the subscription,
+merged (the highest each node's record reached, origin by origin). A retry
+repeats the id, and so does another node that takes the subscription over from
+the same token. A receiver that has acted on an id can drop it when it arrives
+again.
+
+**While a change from before the drop is held back, so is the event.** A node
+can hold a change of the dropped collection that it cannot send yet (a change
+it received only as a page of another node's state, until a pull brings the
+entry that covers it). The `invalidate` waits for that change, and nothing
+after the drop is sent meanwhile. A listing says so for as long as it lasts:
+
+```json
+{ "id": "wh_…",
+  "dropNoticeHeld": { "since": 1764720000000,
+                      "entry": "1794482424658.0-92182685-…" } }
+```
+
+`since` is this node's clock (ms) when the wait began, and `entry` the change
+it waits for, as an `eventId` names it. The wait ends when a pull brings the
+change's cover, or when retention takes the change; the event is then sent, and
+the field goes.
+
+A drop's `invalidate` is not a read-again: in `unreachable.owes`, a delivery
+that carries one says `readAgain: null`.
+
+**Not told yet: a name replaced in one step.** A collection replaced under its
+name in one step ([ADR-272](decisions.md)'s replacing `$out`) is to be told with
+its own reason when that writer comes. Until it comes, `$out` writes only into a
+new or empty collection, and nothing replaces a name that way.
 
 ---
 

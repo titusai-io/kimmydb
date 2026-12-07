@@ -94,6 +94,124 @@ pub use walk::WalkScope;
 pub mod watch;
 pub mod writer_hold;
 
+/// Test seams of a drop's stops and of the floor's read (unit WH, pair 3, S4): where a stop or a failed read lands in a
+/// late drop's sweep, in its pass over the vector shadow's rows, in a database's drop, and in the read of a collection's
+/// floor, for the rows of kimmy-api that `#[cfg(test)]` hooks cannot reach. Test builds and `test-hooks` only, which
+/// only `[dev-dependencies]` turn on. Each is a thread-local, armed and fired on the thread that applies, drops or reads
+/// (a test's own), and one-shot. **None of them writes anything**: each answers an error where a real stop or a full
+/// disk would, or counts, and a build without them has no seam, no count and no ask.
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod drop_seams {
+    use std::cell::Cell;
+
+    use kimmy_core::ids::CollectionId;
+
+    use crate::error::{Result, StopReason, StorageError};
+
+    thread_local! {
+        /// The collection whose next read of its floor on this thread fails.
+        static FAIL_THE_FLOOR_READ_OF: Cell<Option<CollectionId>> = const { Cell::new(None) };
+        /// How many reads of a floor on this thread the seam above has failed.
+        static FLOOR_READS_FAILED: Cell<usize> = const { Cell::new(0) };
+        /// Stop a late drop's sweep on this thread once this many of its chunks have committed since the arming.
+        static STOP_THE_SWEEP_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+        /// The chunks a late drop's sweep committed on this thread since the last arming of the stop above.
+        static SWEEP_CHUNKS: Cell<usize> = const { Cell::new(0) };
+        /// Stop the next pass over a vector shadow's rows on this thread after its last chunk, before its end.
+        static STOP_THE_SHADOW_PASS: Cell<bool> = const { Cell::new(false) };
+        /// Stop the next database drop on this thread after its record, before its burials.
+        static STOP_THE_DATABASE_DROP: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// **S-floor** (ST-21): the next read on this thread of `id`'s floor ([`crate::Engine`]'s `floor_in`, which T's
+    /// read goes through) answers an I/O error carrying [`crate::ARMED_FAULT`], as a full disk would, and disarms. A
+    /// read of any other collection's floor passes, and leaves it armed. A thread-local because `floor_in` takes no
+    /// engine, so [`crate::Engine::fail_next_for_test`] cannot reach it; so it holds only where the read runs on the
+    /// arming thread. Any read of that floor fires it, an apply's as much as a stream's.
+    pub fn fail_the_next_floor_read_for_tests(id: CollectionId) {
+        FAIL_THE_FLOOR_READ_OF.with(|armed| armed.set(Some(id)));
+    }
+
+    /// How many reads of a floor S-floor has failed on this thread so far: its own count, to show it fired.
+    pub fn floor_reads_failed_for_tests() -> usize {
+        FLOOR_READS_FAILED.with(Cell::get)
+    }
+
+    /// At the read of `id`'s floor: the armed fault, where S-floor is armed for `id`.
+    pub(crate) fn fail_the_floor_read_if_armed(id: CollectionId) -> Result<()> {
+        if FAIL_THE_FLOOR_READ_OF.with(Cell::get) != Some(id) {
+            return Ok(());
+        }
+        FAIL_THE_FLOOR_READ_OF.with(|armed| armed.set(None));
+        FLOOR_READS_FAILED.with(|failed| failed.set(failed.get() + 1));
+        Err(StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            crate::engine::ARMED_FAULT,
+        )))
+    }
+
+    /// **S-sweep** (WH-3k, WH-5b): a late drop's sweep on this thread answers `Stopping` at its stop ask between two
+    /// chunks once `chunks` of its chunks have committed since this call, as the node's stop does there, and disarms.
+    /// `0` stops it before its first chunk, ahead of its definitions and of the commit that records what it owes. The
+    /// chunks that landed stand; the rest is run by the next sweep of the collection, at a start
+    /// ([`crate::Engine::reconcile_late_drops`]) or by the drop arriving again. Resets the count below to zero.
+    pub fn stop_the_sweep_after_chunks_for_tests(chunks: usize) {
+        SWEEP_CHUNKS.with(|count| count.set(0));
+        STOP_THE_SWEEP_AFTER.with(|armed| armed.set(Some(chunks)));
+    }
+
+    /// How many chunks a late drop's sweep has committed on this thread since S-sweep was last armed: its own count.
+    pub fn sweep_chunks_committed_for_tests() -> usize {
+        SWEEP_CHUNKS.with(Cell::get)
+    }
+
+    /// After a chunk of a late drop's sweep commits.
+    pub(crate) fn a_sweep_chunk_committed() {
+        SWEEP_CHUNKS.with(|count| count.set(count.get() + 1));
+    }
+
+    /// At a late drop's sweep's stop ask between two chunks: `Stopping` where S-sweep is armed and its chunks have
+    /// committed.
+    pub(crate) fn stop_the_sweep_if_armed() -> Result<()> {
+        let Some(chunks) = STOP_THE_SWEEP_AFTER.with(Cell::get) else { return Ok(()) };
+        if SWEEP_CHUNKS.with(Cell::get) < chunks {
+            return Ok(());
+        }
+        STOP_THE_SWEEP_AFTER.with(|armed| armed.set(None));
+        Err(StorageError::Stopping(StopReason::Shutdown))
+    }
+
+    /// **S-shadow** (WH-62): the next pass on this thread over a vector shadow's rows by what they were made from
+    /// answers `Stopping` once its last chunk has committed, before the collection's record of the sweep it owes is
+    /// cleared, and disarms: the collection's floor is at the drop and the record still stands. The pass is finished by
+    /// the next sweep of the collection, or at a start ([`crate::Engine::reconcile_late_drops`]).
+    pub fn stop_the_shadow_pass_before_its_end_for_tests() {
+        STOP_THE_SHADOW_PASS.with(|armed| armed.set(true));
+    }
+
+    /// At the end of the pass over a shadow's rows, before the record is cleared: `Stopping` where S-shadow is armed.
+    pub(crate) fn stop_the_shadow_pass_if_armed() -> Result<()> {
+        if STOP_THE_SHADOW_PASS.with(|armed| armed.replace(false)) {
+            return Err(StorageError::Stopping(StopReason::Shutdown));
+        }
+        Ok(())
+    }
+
+    /// **S-db** (WH-3e): the next [`crate::Engine::drop_database`] on this thread of a database that exists answers as a
+    /// stop at the drain's deadline would at its first burial: once the database's drop record has committed, before
+    /// any collection is buried, and disarms. The record stands, and the collections it covers are buried by
+    /// [`crate::Engine::bury_under_database_tombstones`] (or at a start, by
+    /// [`crate::Engine::reconcile_database_tombstones`]).
+    pub fn stop_the_next_database_drop_before_its_burials_for_tests() {
+        STOP_THE_DATABASE_DROP.with(|armed| armed.set(true));
+    }
+
+    /// In a database's drop, after its record and before its burials: whether S-db is armed, which disarms it.
+    pub(crate) fn the_database_drop_stops_here() -> bool {
+        STOP_THE_DATABASE_DROP.with(|armed| armed.replace(false))
+    }
+}
+
 #[cfg(test)]
 mod decimal_cost_tests;
 #[cfg(test)]
@@ -388,6 +506,7 @@ pub use hold_meter::{
 pub use index::{
     CandidateOrder, Dropped, IndexScan, IndexScanOutcome, KeyHold, ScanExtras, UnkeyedPage,
 };
+pub use late_drop::{RemovalPending, RemovalTime};
 pub use loss_pending::LossRefusal;
 pub use merge::{SinkCounts, SinkMode, SinkOutcome, WhenMatched};
 pub use meta::{

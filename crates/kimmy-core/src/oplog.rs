@@ -235,6 +235,10 @@ pub struct Issued {
     /// answers "not yet" until then. `None` on the WAKE-UP reader's token; empty on a SHOWN chain that showed nothing,
     /// which asks for nothing. A token with none is judged by its delivered vector.
     pub h: Option<VersionVector>,
+    /// **`endedThrough`** (unit WH, pair 3; plan draft 7n, 2.2 and 6.3, [MINE W11]): on a keeping webhook's token, the
+    /// latest removal time T its receiver was told of, by a collection's `invalidate` it accepted. Its member sends no
+    /// entry of the collection stamped at or below it. `None`: nothing told, and on every stream's token.
+    pub ended_through: Option<Hlc>,
 }
 
 /// A single-stamp token: the stamp's key form, `hlc ‖ node ‖ epoch`.
@@ -246,10 +250,11 @@ const SINGLE_STAMP_LEN: usize = Stamp::KEY_LEN;
 /// unit ST fields it names. One version is read at a time.
 const ISSUED_VERSION: u8 = 5;
 
-/// The flag byte's bits: which of the unit ST fields follow, in this order.
+/// The flag byte's bits: which of the unit ST fields follow, in this order, then unit WH's `endedThrough`.
 const HAS_OPENED: u8 = 1;
 const HAS_LOWEST: u8 = 2;
 const HAS_H: u8 = 4;
+const HAS_ENDED: u8 = 8;
 
 /// `version ‖ hlc ‖ node ‖ epoch ‖ issued-by (node ‖ epoch) ‖ pass (u64, big-endian) ‖ origin count (u16, big-endian)`.
 const ISSUED_HEADER_LEN: usize = 1 + Stamp::KEY_LEN + Origin::LEN + 8 + 2;
@@ -279,7 +284,15 @@ impl ResumeToken {
         Self {
             hlc: stamp.hlc,
             origin: stamp.origin(),
-            issued: Some(Issued { by, delivered, pass: 0, opened: None, lowest: None, h: None }),
+            issued: Some(Issued {
+                by,
+                delivered,
+                pass: 0,
+                opened: None,
+                lowest: None,
+                h: None,
+                ended_through: None,
+            }),
         }
     }
 
@@ -296,6 +309,15 @@ impl ResumeToken {
     pub fn in_h(mut self, h: Option<VersionVector>) -> Self {
         if let Some(issued) = &mut self.issued {
             issued.h = h;
+        }
+        self
+    }
+
+    /// This token with the removal time its receiver was told of (unit WH, pair 3). A token with no issuer is returned
+    /// as it is.
+    pub fn in_ended_through(mut self, ended_through: Option<Hlc>) -> Self {
+        if let Some(issued) = &mut self.issued {
+            issued.ended_through = ended_through;
         }
         self
     }
@@ -341,7 +363,8 @@ impl ResumeToken {
         // Version 5's tail (unit ST): which fields follow, then each that does.
         let flags = u8::from(issued.opened.is_some()) * HAS_OPENED
             + u8::from(issued.lowest.is_some()) * HAS_LOWEST
-            + u8::from(issued.h.is_some()) * HAS_H;
+            + u8::from(issued.h.is_some()) * HAS_H
+            + u8::from(issued.ended_through.is_some()) * HAS_ENDED;
         buf.push(flags);
         for hlc in [issued.opened, issued.lowest].into_iter().flatten() {
             buf.extend_from_slice(&hlc.to_bytes());
@@ -353,6 +376,9 @@ impl ResumeToken {
                 buf.extend_from_slice(&origin.to_bytes());
                 buf.extend_from_slice(&hlc.to_bytes());
             }
+        }
+        if let Some(ended) = issued.ended_through {
+            buf.extend_from_slice(&ended.to_bytes());
         }
         URL_SAFE_NO_PAD.encode(buf)
     }
@@ -396,7 +422,7 @@ impl ResumeToken {
         let delivered = vector_at(&raw, ISSUED_HEADER_LEN, origins)?;
         // Version 5's tail (unit ST): a flag byte, then the fields it names, and nothing after.
         let flags = raw[tail];
-        if flags & !(HAS_OPENED | HAS_LOWEST | HAS_H) != 0 {
+        if flags & !(HAS_OPENED | HAS_LOWEST | HAS_H | HAS_ENDED) != 0 {
             return Err(Error::MalformedResumeToken);
         }
         let mut at = tail + 1;
@@ -428,10 +454,20 @@ impl ResumeToken {
         } else {
             None
         };
+        let ended_through = if flags & HAS_ENDED != 0 {
+            if raw.len() < at + HLC_ENCODED_LEN {
+                return Err(Error::MalformedResumeToken);
+            }
+            let hlc = hlc_at(&raw, at);
+            at += HLC_ENCODED_LEN;
+            Some(hlc)
+        } else {
+            None
+        };
         if raw.len() != at {
             return Err(Error::MalformedResumeToken);
         }
-        let issued = Issued { by, delivered, pass, opened, lowest, h };
+        let issued = Issued { by, delivered, pass, opened, lowest, h, ended_through };
         Ok(Self { hlc, origin, issued: Some(issued) })
     }
 }
