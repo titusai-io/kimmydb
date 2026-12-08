@@ -367,7 +367,8 @@ pub enum ResumeRefusal {
     Rewound,
     /// Retention collected an origin past the token's vector (capped at the witnessed vector).
     Collected,
-    /// A span this member holds only as state stands above the token's vector (ADR-224).
+    /// A span this member holds only as state stands above the token's vector (ADR-224). A stream's resume is refused
+    /// for it; [`Engine::resume_verdict`], a webhook's, never answers it.
     HeldSpan,
     /// The token's entry, or the lowest stamp its chain delivered, is at or below the collection's floor in force
     /// (ADR-278).
@@ -2794,14 +2795,11 @@ impl Engine {
 
     /// A token another member issued, refused by what this member's log no longer holds for it (ADR-173, ADR-224): an
     /// origin retention collected past the token's vector (the record capped at the witnessed vector), or a span held
-    /// only as state above it. The stream's resume and a keeping webhook's verdict (unit WH, 1a) both read it.
+    /// only as state above it. The stream's resume reads both; a keeping webhook's verdict (unit WH, 1a) reads the first
+    /// alone ([`Self::collected_past`]), because a webhook is told of a span by a notice ahead of its changes and not
+    /// refused for it.
     fn refuses_a_foreign_vector(&self, delivered: &VersionVector) -> Result<Option<ResumeRefusal>> {
-        let collected = self.oplog_collected()?;
-        let witnessed = self.witnessed_vector()?;
-        if collected
-            .iter()
-            .any(|(origin, hlc)| hlc.min(witnessed.get(origin)) > delivered.get(origin))
-        {
+        if self.collected_past(delivered)? {
             return Ok(Some(ResumeRefusal::Collected));
         }
         if self.state_held()?.iter().any(|(origin, hlc)| hlc > delivered.get(origin)) {
@@ -2810,11 +2808,23 @@ impl Engine {
         Ok(None)
     }
 
+    /// Whether retention collected an origin past the token's vector `delivered`, the record capped at the witnessed
+    /// vector.
+    fn collected_past(&self, delivered: &VersionVector) -> Result<bool> {
+        let collected = self.oplog_collected()?;
+        let witnessed = self.witnessed_vector()?;
+        Ok(collected
+            .iter()
+            .any(|(origin, hlc)| hlc.min(witnessed.get(origin)) > delivered.get(origin)))
+    }
+
     /// **The verdict on a keeping webhook's token** (unit WH, pair 1a; plan draft 7n, section 10): ONE function, in the
     /// stream's order. First the ONE read ([`Self::position_and_witnessed`]); then the refusals a stream's resume makes
-    /// (a rewind that discarded the token's entry; for another member's token, an origin collected past its vector, or
-    /// a span held only as state above it; then ADR-278's floor: the token's entry, or the lowest stamp its chain
-    /// delivered, at or below the collection's floor in force); then N1's test on the one read's witnessed vector.
+    /// (a rewind that discarded the token's entry; for another member's token, an origin collected past its vector;
+    /// then ADR-278's floor: the token's entry, or the lowest stamp its chain delivered, at or below the collection's
+    /// floor in force); then N1's test on the one read's witnessed vector. **A span held only as state above the
+    /// token's vector is not a refusal here**: a stream cannot be served it, but a webhook is told of it by a notice,
+    /// which the dispatcher asks of [`Self::state_held`] and the token, and the floor is judged in the same pass.
     ///
     /// Every refusal is read after the one read (ADR-279), and the verdict says both what refuses and what N1 lacks: the
     /// caller answers N1's wait first (E4), then a refusal. N1's test itself stays private: a caller cannot ask it
@@ -2859,9 +2869,9 @@ impl Engine {
         }
         if let Some(issued) = &token.issued
             && issued.by != self.origin()
-            && let Some(refused) = self.refuses_a_foreign_vector(&issued.delivered)?
+            && self.collected_past(&issued.delivered)?
         {
-            return Ok(Some(refused));
+            return Ok(Some(ResumeRefusal::Collected));
         }
         // A webhook's chain carries its `lowest` with no `opened`; a token with none takes its own stamp, as a stream's
         // with no chain does.

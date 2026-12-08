@@ -260,6 +260,11 @@ pub struct Backoff {
     /// version vector, where 1c-1 reads the cap), so a test can bring an entry that arrives above that read.
     #[cfg(test)]
     after_cap_read: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Test seam (unit WH, 4b; WH-12): called just BEFORE a subscription with no token reads the cap (the witnessed
+    /// vector), so a test can commit a whole page's grant where a read of the span's top taken ahead of the cap would
+    /// miss what the grant raises. A keeping subscription has `before_read` for the same place.
+    #[cfg(test)]
+    before_cap_read: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Backoff {
@@ -318,6 +323,16 @@ impl Backoff {
         hook: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         self.after_cap_read = Some(Arc::new(hook));
+        self
+    }
+
+    /// Call `hook` just before each tokenless subscription's cap is read (tests only).
+    #[cfg(test)]
+    pub(crate) fn with_before_cap_read_hook(
+        mut self,
+        hook: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        self.before_cap_read = Some(Arc::new(hook));
         self
     }
 
@@ -418,6 +433,9 @@ struct ProgressRecords {
     /// every record, the registration's seed (the baseline, W5) among them, merged by maximum as `delivered` is.
     /// `None`: no record says the receiver was told of a removal.
     ended_through: Option<Hlc>,
+    /// What the records say a notice told a receiver with no token of the span ([`SpanTold`]): `heldTold` and `markTold`
+    /// of every record, each merged by maximum as `delivered` is.
+    span: SpanTold,
 }
 
 impl ProgressRecords {
@@ -488,6 +506,12 @@ fn progress_records(
             }
             if let Some(ended) = ended_through_of(&document) {
                 records.ended_through = records.ended_through.max(Some(ended));
+            }
+            if let Ok(held) = document.get_document(HELD_TOLD_FIELD) {
+                read_delivered(subscription, record, held, &mut records.span.held);
+            }
+            if let Ok(marks) = document.get_document(MARK_TOLD_FIELD) {
+                read_delivered(subscription, record, marks, &mut records.span.marks);
             }
             if record == own_key {
                 own = Some(delivered);
@@ -749,18 +773,39 @@ fn progress_record_id(node_id: NodeId, subscription: &str) -> String {
     format!("{subscription}:{node_id}")
 }
 
+/// The fields of a progress record with no token that hold what a notice told of the span ([`SpanTold`]): `heldTold`,
+/// the highest write held as state that an accepted `invalidate` told of at each origin, and `markTold`, the time of each
+/// member's own mark that one told of. Both are stored as `delivered`'s values are. The registration's seed holds
+/// neither: a new subscription is owed the span. A keeping subscription's are its token's, and its record holds none.
+const HELD_TOLD_FIELD: &str = "heldTold";
+const MARK_TOLD_FIELD: &str = "markTold";
+
 /// Record what this node has delivered, and `told` (unit WH, pair 3; plan draft 7n, 2.2): the record is replaced whole,
 /// so EVERY write carries `endedThrough`, the heartbeat's among them. It only ever holds a removal's time T: what the
-/// records already told, or a T whose `invalidate` the receiver has just accepted.
+/// records already told, or a T whose `invalidate` the receiver has just accepted. **It carries `heldTold` and
+/// `markTold` the same way**: what the records already told of the span, or what an `invalidate` the receiver has just
+/// accepted told. A writer that left them out would have the span told again.
 fn record_progress(
     state: &SharedState,
     subscription: &str,
     progress: &VersionVector,
     ended_through: Option<Hlc>,
+    span: &SpanTold,
 ) -> Result<(), String> {
     let meta = progress_collection(state).map_err(|e| e.to_string())?;
-    let (id, document) = progress_seed(state, subscription, progress, ended_through);
+    let (id, mut document) = progress_seed(state, subscription, progress, ended_through);
+    insert_span(&mut document, span);
     state.engine.replace(&meta, &id, document, true).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Write what `span` holds into a progress record's `document`: nothing for a part that is empty.
+fn insert_span(document: &mut Document, span: &SpanTold) {
+    if !span.held.is_empty() {
+        document.insert(HELD_TOLD_FIELD, delivered_document(&span.held));
+    }
+    if !span.marks.is_empty() {
+        document.insert(MARK_TOLD_FIELD, delivered_document(&span.marks));
+    }
 }
 
 // --- N2: a receiver that keeps a token (unit WH, pair 1a; plan draft 7n, 6.1 to 6.4) ---------------------------------
@@ -846,11 +891,16 @@ fn record_keeping(
     delivered: &VersionVector,
     boundary: Option<u64>,
 ) -> Result<(), String> {
-    record_keeping_with(state, subscription, belief, delivered, boundary, None)
+    record_keeping_with(state, subscription, belief, delivered, boundary, None, None)
 }
 
 /// [`record_keeping`], with the coverage of a quiet pass: `coverage` is the token the pass planned
 /// from and the vector it scanned from that token. Like every write of the record, it carries the boundary.
+///
+/// `ended_through` is what a record written before any token was accepted still holds, and the replacement keeps: the
+/// removal time told (`endedThrough`, the registration's baseline). A record that replaced it without it would have the
+/// receiver told of a removal that came before it was registered. A first delivery has been told nothing of the span, so
+/// none is kept.
 fn record_keeping_with(
     state: &SharedState,
     subscription: &str,
@@ -858,9 +908,13 @@ fn record_keeping_with(
     delivered: &VersionVector,
     boundary: Option<u64>,
     coverage: Option<(&str, &VersionVector)>,
+    ended_through: Option<Hlc>,
 ) -> Result<(), String> {
     let meta = progress_collection(state).map_err(|e| e.to_string())?;
     let (id, mut document) = progress_record(state, subscription, delivered);
+    if let Some(ended) = ended_through {
+        document.insert(ENDED_THROUGH_FIELD, hlc_binary(ended));
+    }
     document.insert("holds", belief.holds.clone());
     document.insert("place", belief.place.clone());
     document.insert("heardMs", belief.heard_ms);
@@ -1100,7 +1154,7 @@ pub struct Unreachable {
 
 /// A delivery of `plan` failed with `answer`: the subscription's `unreachable` status begins, or goes on.
 fn note_unreachable(state: &SharedState, plan: &Planned, answer: &str) {
-    // A read-again leads its envelope, alone or ahead of the change events (`KeepingFrame`'s `first`); no change
+    // A read-again leads its envelope, alone or ahead of the change events (`assemble`'s `first`); no change
     // event is an `invalidate`. A drop's `invalidate` (unit WH, pair 3) is not a read-again: it is the removal told,
     // and `readAgain` names only the two read-again reasons.
     let read_again = serde_json::from_str::<Value>(&plan.delivery.body)
@@ -1209,6 +1263,12 @@ struct FromToken {
     /// The stored union of every member's progress record (unit WH, pair 3; [`ProgressRecords::union`]), read for the
     /// first delivery only: a read-again there takes its `B` from it, as a pass with no token does. Empty on a token.
     union: VersionVector,
+    /// **The arrival position of the pass's one read**, the same read as [`Self::cap`]: where the fresh arrival boundary
+    /// of every read-again is taken ([`take_boundary`]).
+    position: u64,
+    /// What the receiver was told of the span: the token's `heldTold` and mark times told. Empty
+    /// for the first delivery: a new subscription is owed the span.
+    span: SpanTold,
 }
 
 impl FromToken {
@@ -1269,7 +1329,9 @@ fn start_from_token(state: &SharedState, job: &Job) -> kimmy_storage::Result<Kee
         // The first delivery (Q9) starts as a tokenless pass does: V1-W's place, under the cap this read takes. With
         // no record of its own, this member adopts another's, lowered; from its first accepted send the token rules.
         let records = progress_records(state, &job.id)?;
-        let cap = state.engine.witnessed_vector()?;
+        // The position and the cap are ONE read: a read-again of the first delivery takes its boundary from the same
+        // position as it takes its cap.
+        let (position, cap) = state.engine.position_and_witnessed()?;
         let delivered = records.place(&cap);
         return Ok(KeepingStart::Plan(FromToken {
             belief,
@@ -1284,6 +1346,8 @@ fn start_from_token(state: &SharedState, job: &Job) -> kimmy_storage::Result<Kee
             told: records.ended_through,
             below_the_floor: false,
             union: records.union(),
+            position,
+            span: SpanTold::default(),
         }));
     };
     let verdict =
@@ -1309,13 +1373,16 @@ fn start_from_token(state: &SharedState, job: &Job) -> kimmy_storage::Result<Kee
         told: issued.ended_through,
         below_the_floor: false,
         union: VersionVector::new(),
+        position: verdict.position,
+        span: SpanTold { held: issued.held_told, marks: issued.mark_told },
     };
     // **Cure site 0** (unit WH, pair 3, ruled; option (3)): ADR-278's floor refusal is the stream's, and stays so in
     // `resume_verdict`. Here, in the webhook's own reading of it, it is REPLACED by T's judgement, and never sends an
     // `EventsNotRetained`: only drops set a floor. The pass plans from the token, and its owed test
     // ([`owes_the_drop`]) reads the refusal with the token's own `lowest` and T, never `told`: where `lowest` is at or
     // below T the drop's order is owed whatever `told` says; a token refused by its stamp alone is planned from as any
-    // token is. `Rewound`, `Collected` and `HeldSpan` are refused as before.
+    // token is. `Rewound` and `Collected` are refused as before; a span held as state is not a refusal here, it is told by
+    // a notice ([`SpanDue`]).
     let refused = match verdict.refused {
         Some(ResumeRefusal::BelowTheFloor) => {
             from.below_the_floor = true;
@@ -1327,29 +1394,56 @@ fn start_from_token(state: &SharedState, job: &Job) -> kimmy_storage::Result<Kee
         Some(refused) => KeepingStart::Refused(refused, from),
         None => {
             if another_members {
-                from.boundary = Some(verdict.position);
-                // The record is replaced whole: a coverage of this same token, which this member scanned, is kept,
-                // and any other goes.
-                let kept = own_coverage_of(state, &job.id, &from.belief.place)?;
-                record_keeping_with(
-                    state,
-                    &job.id,
-                    &from.belief,
-                    &from.delivered,
-                    from.boundary,
-                    kept.as_ref().map(|through| (from.belief.place.as_str(), through)),
-                )
-                .map_err(kimmy_storage::StorageError::Transaction)?;
-                from.rewrote_record = true;
+                take_boundary(state, job, &mut from)?;
             }
             KeepingStart::Plan(from)
         }
     })
 }
 
+/// **The fresh arrival boundary, taken in ONE place:** the position of the pass's one read
+/// ([`FromToken::position`]), recorded in this member's OWN progress record BEFORE anything is sent; the record write
+/// failing, nothing is sent. Every site that sends a read-again calls it, after the subscription's backoff check: the
+/// pass over a token another member issued ([`start_from_token`]), the refused token's, the lost receiver's, E3's, the
+/// drop's and the notice's. After a read-again the receiver holds what a read of this member showed, so an entry that
+/// arrived before the read, and is sent after it, is passed over where this member already holds a newer version of its
+/// document ([`kimmy_storage::Engine::shown_for_delivery`]).
+///
+/// The record is replaced whole: a coverage of this same token, which this member scanned, is kept, and any other goes.
+/// A later boundary replaces an earlier one, and only judges more.
+///
+/// **It returns at once where this pass has already taken it:** the pass's one read gives one position, so a takeover that
+/// then sends a read-again would write the same record a second time in the same pass, and each write replicates. The
+/// check is here, in the one function, and not at its callers.
+fn take_boundary(
+    state: &SharedState,
+    job: &Job,
+    from: &mut FromToken,
+) -> kimmy_storage::Result<()> {
+    if from.rewrote_record && from.boundary == Some(from.position) {
+        return Ok(());
+    }
+    from.boundary = Some(from.position);
+    let kept = own_coverage_of(state, &job.id, &from.belief.place)?;
+    record_keeping_with(
+        state,
+        &job.id,
+        &from.belief,
+        &from.delivered,
+        from.boundary,
+        kept.as_ref().map(|through| (from.belief.place.as_str(), through)),
+        from.place.is_none().then_some(from.told).flatten(),
+    )
+    .map_err(kimmy_storage::StorageError::Transaction)?;
+    from.rewrote_record = true;
+    Ok(())
+}
+
 /// A keeping token issued by this member, at `stamp`, for `delivered`, with H, the chain's `lowest`, and `endedThrough`
 /// (unit WH, pair 3; [MINE W11]): the removal time its receiver was told of, carried into EVERY token issued, a
-/// read-again's and an empty delivery's among them, so a token never forgets what was told.
+/// read-again's and an empty delivery's among them, so a token never forgets what was told. It carries what was told of
+/// the span (`span`) the same way.
+#[allow(clippy::too_many_arguments)]
 fn keeping_token(
     state: &SharedState,
     job: &Job,
@@ -1358,11 +1452,13 @@ fn keeping_token(
     h: VersionVector,
     lowest: Option<Hlc>,
     ended_through: Option<Hlc>,
+    span: &SpanTold,
 ) -> String {
     let token = ResumeToken::issued(stamp, state.engine.origin(), delivered)
         .in_chain(None, lowest)
         .in_h(Some(h))
-        .in_ended_through(ended_through);
+        .in_ended_through(ended_through)
+        .in_span_told(span.held.clone(), span.marks.clone());
     encode_token(&job.id, &token)
 }
 
@@ -1417,6 +1513,96 @@ fn owes_the_drop(
     (by_the_floor || told.is_none_or(|told| told < t)).then_some(t)
 }
 
+// --- The span: state this member holds with no change of its own -----------------------------------------------------
+//
+// A write can reach this member as state only: a snapshot page's document, a delete a page carried, a write its own
+// witnessed vector claimed and lacked (`state_held`, and the collection's mark). The changes that made it are not here
+// to send, so the receiver is told once, by an `invalidate` with the reason `StateApplied` (the notice), to read again.
+// The notice goes in front of the pass's batch, for either kind of receiver, and its `to` goes as far as the pass
+// looked. A receiver is told again only when more arrives.
+
+/// **What a receiver was told of the span.** A keeping receiver's is in its token and a receiver with no token's in the
+/// progress records; every token and every record written carries it, so what was told is never forgotten.
+#[derive(Clone, Debug, Default)]
+struct SpanTold {
+    /// Per origin, the highest write held as state that an accepted `invalidate` told of.
+    held: VersionVector,
+    /// Per member, the time of its own mark of the collection that an accepted `invalidate` told of. A member's times
+    /// are its own clock's, so each is compared only with the same member's.
+    marks: VersionVector,
+}
+
+/// **What a pass owes a receiver of the span:** the part of what the pass read that the receiver stands short of and was
+/// not told.
+#[derive(Debug, Default)]
+struct SpanDue {
+    /// Per origin, the writes held as state above both the place the receiver stands at and what it was told.
+    tops: VersionVector,
+    /// This member's mark time of the collection, where it is above the one told for this member, with the member.
+    mark: Option<(kimmy_core::Origin, Hlc)>,
+}
+
+impl SpanDue {
+    /// Nothing is owed.
+    fn is_empty(&self) -> bool {
+        self.tops.is_empty() && self.mark.is_none()
+    }
+
+    /// **`B` of an `invalidate` that pays this:** the owed top, else the time of the mark that is owed.
+    fn b(&self) -> Option<Hlc> {
+        top_of(&self.tops).map(|top| top.hlc).or(self.mark.map(|(_, time)| time))
+    }
+}
+
+/// What the `invalidate`s of one pass pay of the span: what is owed ([`SpanDue`], which they name in their ids), and what
+/// the receiver will have been told once it accepts one (`told`), which is what the pass READ, never what a later read
+/// finds: a write that lands in between is owed by the next pass.
+struct Pays {
+    due: SpanDue,
+    told: SpanTold,
+}
+
+/// **Read the span, AFTER the pass's cap, and judge what is owed.** `standing` is the place the pass plans from: the
+/// token's delivered vector joined with what quiet passes covered of it and lowered to the cap, or for a receiver with no
+/// token the place planned from; `was` is what it was told. A top is owed where it is above both; a mark time where it is
+/// above the one told for this member.
+///
+/// Read after the cap, so a state applied after the cap's read is told by this pass or the next and never skipped: it is
+/// above the cap, and a place never passes the cap.
+fn pays_of(
+    state: &SharedState,
+    job: &Job,
+    standing: &VersionVector,
+    was: &SpanTold,
+) -> kimmy_storage::Result<Pays> {
+    let tops = state.engine.state_held()?;
+    let mark = match state.engine.get_collection(&job.database, &job.collection) {
+        Ok(row) => row.mark.for_webhooks(),
+        Err(kimmy_storage::StorageError::Core(kimmy_core::Error::CollectionNotFound {
+            ..
+        })) => None,
+        Err(e) => return Err(e),
+    };
+    let member = state.engine.origin();
+    let mut due = SpanDue::default();
+    for (origin, top) in tops.iter() {
+        if top > standing.get(origin) && top > was.held.get(origin) {
+            due.tops.insert(origin, top);
+        }
+    }
+    let mut told = was.clone();
+    told.held.merge(&tops);
+    if let Some(time) = mark {
+        if time > was.marks.get(member) {
+            due.mark = Some((member, time));
+        }
+        let mut read = VersionVector::new();
+        read.insert(member, time);
+        told.marks.merge(&read);
+    }
+    Ok(Pays { due, told })
+}
+
 /// **W6's `eventId` of an `invalidate`** (unit WH, pair 3; plan draft 7n, 3.1): `invalidate-<collection id, 16
 /// hex>-<B>- <point>`, `B` an `Hlc` written as its `Display` (`{wall}.{counter}`, the text of every event's
 /// `clusterTime`), and `<point>` what the delivery continues from ([`point_of_from`], [`point_of_union`]). A retry of
@@ -1433,11 +1619,21 @@ fn point_of_from(from: &str) -> String {
 
 /// `<point>` for a receiver with no token (W6; the byte form ruled, Q-R3): the first 16 hex characters of the SHA-256
 /// of the stored union's BSON bytes, the vector written as a progress record writes `delivered`
-/// ([`delivered_document`]).
-fn point_of_union(union: &VersionVector) -> String {
+/// ([`delivered_document`]). **An `invalidate` that pays a top or a mark time hashes what it pays after the union**
+/// (`pays`: the owed tops, and this member's mark time with the member): two events of one union that tell different
+/// things have two ids, so a receiver that drops an id it has acted on never drops one that tells it more. An event that
+/// pays nothing keeps the id it always had.
+fn point_of_union(union: &VersionVector, pays: &SpanDue) -> String {
     use sha2::{Digest, Sha256};
     // A document of binaries under string keys always encodes; an empty `<point>` would only be a weaker id.
-    let bytes = bson::serialize_to_vec(&delivered_document(union)).unwrap_or_default();
+    let mut bytes = bson::serialize_to_vec(&delivered_document(union)).unwrap_or_default();
+    if !pays.is_empty() {
+        let mut paid = doc! { "held": delivered_document(&pays.tops) };
+        if let Some((member, time)) = pays.mark {
+            paid.insert("mark", doc! { "member": member.to_string(), "time": hlc_binary(time) });
+        }
+        bytes.extend(bson::serialize_to_vec(&paid).unwrap_or_default());
+    }
     Sha256::digest(&bytes)[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -1471,9 +1667,11 @@ fn invalidate_event(job: &Job, reason: &str, b: Hlc, point: &str) -> Value {
     })
 }
 
-/// A keeping read-again's `invalidate`: `B` from the presented token ([`read_again_b`]), `<point>` the `from` as sent.
-fn keeping_read_again_event(job: &Job, from: &FromToken, reason: &str) -> Value {
-    invalidate_event(job, reason, read_again_b(from), &point_of_from(&from.belief.holds))
+/// A keeping read-again's `invalidate`: `B` the owed top, or the time of the mark that is owed, where it pays the span
+/// ([`SpanDue::b`]), else from the presented token ([`read_again_b`]); `<point>` the `from` as sent.
+fn keeping_read_again_event(job: &Job, from: &FromToken, reason: &str, pays: &Pays) -> Value {
+    let b = pays.due.b().unwrap_or_else(|| read_again_b(from));
+    invalidate_event(job, reason, b, &point_of_from(&from.belief.holds))
 }
 
 /// A keeping delivery's body: the envelope with `from` and `to`, all of it signed.
@@ -1491,12 +1689,17 @@ fn keeping_envelope(subscription: &str, from: &str, to: &str, events: &[Value]) 
 /// **The token's stamp is the top of the cap** ([`told_stamp`]), whatever `delivered` is: the receiver reads again
 /// under the cap, so a rewind that discards what that read showed must discard the stamp. Taken from `delivered`, a
 /// place short of the cap (a window cut short in entries none wanted) would leave the stamp below what it read.
+///
+/// **It pays the span its pass read** (`pays`): its `to` carries what the pass read of the tops and the mark, and its
+/// `B` is the owed top, or the time of the mark that is owed, where something is owed. The same function sends the
+/// span's notice, with the reason `StateApplied`.
 fn read_again(
     state: &SharedState,
     job: Job,
     from: &FromToken,
     delivered: VersionVector,
     reason: &str,
+    pays: &Pays,
 ) -> Planned {
     let stamp = told_stamp(state, from);
     let to = keeping_token(
@@ -1507,8 +1710,9 @@ fn read_again(
         from.h.meet(&from.cap),
         None,
         from.told,
+        &pays.told,
     );
-    let event = keeping_read_again_event(&job, from, reason);
+    let event = keeping_read_again_event(&job, from, reason, pays);
     keeping_alone(job, from, to, delivered, event)
 }
 
@@ -1518,12 +1722,16 @@ fn read_again(
 /// and carries `endedThrough` = T, the chain's `lowest` started again and the stamp of the cap's top
 /// ([`told_stamp`]). So the told token is not before T, and nothing of the collection at or below T is sent after
 /// it. H is unmoved: an `invalidate` adds nothing to it.
+///
+/// **It pays the span too** (`pays`), and its `B` stays T: where a drop and a span are owed together this one event is
+/// told, after the held entries at or below T, and no notice goes beside it.
 fn drop_notice(
     state: &SharedState,
     job: Job,
     from: &FromToken,
     delivered: VersionVector,
     t: Hlc,
+    pays: &Pays,
 ) -> Planned {
     let told = from.told.max(Some(t));
     let to = keeping_token(
@@ -1534,6 +1742,7 @@ fn drop_notice(
         from.h.clone(),
         None,
         told,
+        &pays.told,
     );
     let event = invalidate_event(
         &job,
@@ -1574,6 +1783,7 @@ fn keeping_alone(
         },
         events: 0,
         ended_through: None,
+        span: SpanTold::default(),
         job,
     }
 }
@@ -1639,6 +1849,7 @@ fn empty_delivery(
         from.h.clone(),
         from.lowest,
         from.told,
+        &from.span,
     );
     let body = keeping_envelope(&job.id, &from.belief.holds, &to, &[]);
     Planned {
@@ -1660,6 +1871,7 @@ fn empty_delivery(
         },
         events: 0,
         ended_through: None,
+        span: SpanTold::default(),
         job,
     }
 }
@@ -1669,20 +1881,34 @@ fn empty_delivery(
 /// cap (`through` the whole window: every origin is raised to the cap), so what lies at or below it is covered by the
 /// receiver's read and not sent. No event is counted as delivered. Its id's `B` and `<point>` both come from the stored
 /// union (`union`, unit WH, pair 3: `B` its top, [`Hlc::ZERO`] where it is empty), and its record keeps `told`.
+///
+/// **It pays the span its pass read** (`pays`): where something is owed its `B` is the owed top, or the time of the mark
+/// that is owed, and its `<point>` hashes what it pays ([`point_of_union`]); its record keeps what the pass read. The
+/// same function sends the span's notice, with the reason `StateApplied`.
 fn bare_read_again(
     job: Job,
+    reason: &str,
     progress: VersionVector,
     cap: VersionVector,
     union: &VersionVector,
     told: Option<Hlc>,
+    pays: &Pays,
 ) -> Planned {
-    let event = invalidate_event(&job, EVENTS_NOT_RETAINED, top_hlc(union), &point_of_union(union));
-    bare_alone(job, progress, cap, WindowEnd::Exhausted, event, told)
+    let event = bare_read_again_event(&job, reason, union, pays);
+    bare_alone(job, progress, cap, WindowEnd::Exhausted, event, told, &pays.told)
+}
+
+/// The `invalidate` of [`bare_read_again`], which also goes in front of a batch.
+fn bare_read_again_event(job: &Job, reason: &str, union: &VersionVector, pays: &Pays) -> Value {
+    let b = pays.due.b().unwrap_or_else(|| top_hlc(union));
+    invalidate_event(job, reason, b, &point_of_union(union, &pays.due))
 }
 
 /// **The drop's `invalidate` to a receiver with no token** (unit WH, pair 3; plan draft 7n, 3 and 3.1): ONE bare event,
 /// alone, `reason` `CollectionDropped`, `B` = T, `<point>` the stored union. Once it is accepted the record moves as
-/// far as `through` (never past a wanted entry above T, which still goes after it) and keeps `endedThrough` = T.
+/// far as `through` (never past a wanted entry above T, which still goes after it) and keeps `endedThrough` = T. It pays
+/// the span too (`pays`): its `<point>` hashes what it pays, and its record keeps what the pass read.
+#[allow(clippy::too_many_arguments)]
 fn bare_drop_notice(
     job: Job,
     progress: VersionVector,
@@ -1691,17 +1917,18 @@ fn bare_drop_notice(
     union: &VersionVector,
     told: Option<Hlc>,
     t: Hlc,
+    pays: &Pays,
 ) -> Planned {
     let event = invalidate_event(
         &job,
         kimmy_storage::InvalidateReason::CollectionDropped.as_str(),
         t,
-        &point_of_union(union),
+        &point_of_union(union, &pays.due),
     );
-    bare_alone(job, progress, cap, through, event, told.max(Some(t)))
+    bare_alone(job, progress, cap, through, event, told.max(Some(t)), &pays.told)
 }
 
-/// A delivery of `event` alone to a receiver with no token, recorded once accepted with `ended_through`.
+/// A delivery of `event` alone to a receiver with no token, recorded once accepted with `ended_through` and `span`.
 fn bare_alone(
     job: Job,
     progress: VersionVector,
@@ -1709,6 +1936,7 @@ fn bare_alone(
     through: WindowEnd,
     event: Value,
     ended_through: Option<Hlc>,
+    span: &SpanTold,
 ) -> Planned {
     let events = vec![event];
     Planned {
@@ -1723,6 +1951,7 @@ fn bare_alone(
         through,
         events: 0,
         ended_through,
+        span: span.clone(),
         job,
     }
 }
@@ -1924,21 +2153,27 @@ fn envelope_overhead(subscription: &str) -> usize {
 /// H and its oldest cell the chain's `lowest`. A read that fails is an error for a keeping subscription, whose token
 /// must not claim an event whose H it did not read; for a subscription with no token a loss entry is then told with no
 /// winner, as it was before.
+///
+/// `first` are the `invalidate`s that go in front of the batch, for either kind of receiver: the read-again a receiver
+/// that holds none is owed, or the notice of the span. They are counted in the payload, and the first change is sent
+/// whatever they leave of it (rule 2 asks `len() == ahead`, never `is_empty()`).
 fn assemble(
     engine: &kimmy_storage::Engine,
     job: &Job,
     entries: &[OplogEntry],
     max_payload_bytes: usize,
     keeping: Option<&KeepingFrame>,
+    first: Vec<Value>,
 ) -> kimmy_storage::Result<Assembled> {
     let subscription = job.id.as_str();
     let mut out = Assembled {
-        events: keeping.map(|frame| frame.first.clone()).unwrap_or_default(),
+        events: first,
         stamps: Vec::new(),
         h: VersionVector::new(),
         lowest: None,
         passed_over: 0,
         filtered: 0,
+        told: None,
     };
     // Accumulated rather than re-serialising the whole batch per candidate,
     // which would be quadratic in the batch size. Compact JSON adds exactly the
@@ -2053,8 +2288,6 @@ struct KeepingFrame {
     /// The bytes reserved in the envelope for `from` and `to`. `to` is made once the batch is chosen, so its size is
     /// estimated from the vectors it can carry; an estimate short of it lets the body pass the cap by the difference.
     reserve: usize,
-    /// Events that go first: the read-again owed to a receiver that holds none ([MINE W20]).
-    first: Vec<Value>,
     /// The arrival boundary in force (N2-D): an entry that arrived below it is judged by the record stored for it.
     boundary: Option<u64>,
 }
@@ -2072,6 +2305,10 @@ struct Assembled {
     /// How many of `stamps` a keeping subscription's `operations` left out by the name sent (unit WH, pair 2), with no
     /// event.
     filtered: usize,
+    /// What the `invalidate` in front of the events tells of the span, once the receiver accepts it, where one is in
+    /// front (set by the caller): a keeping delivery's token carries it, and is made as a read-again's is. `None`: none
+    /// is in front, and the token carries what the receiver was told.
+    told: Option<SpanTold>,
 }
 
 impl Assembled {
@@ -2367,23 +2604,29 @@ struct Planned {
     /// plan draft 7n, 2.2). What the records already told, or the T of a drop's `invalidate` this delivery carries.
     /// Unused for a keeping receiver, whose token carries it.
     ended_through: Option<Hlc>,
+    /// For a subscription with no token: what its record keeps of the span once the delivery is accepted ([`SpanTold`]):
+    /// what the records already told, or what the `invalidate` this delivery carries told. Unused for a keeping receiver,
+    /// whose token carries it.
+    span: SpanTold,
 }
 
 /// The `to` token's size, estimated before the batch is chosen: a token over every origin it can carry, for the
-/// payload cap's reserve, with the JSON of `from` and `to` around it.
+/// payload cap's reserve, with the JSON of `from` and `to` around it. `span` is what the token can carry of the span: the
+/// most a delivery of this pass can tell ([`Pays::told`]).
 fn estimated_to(
     state: &SharedState,
     job: &Job,
     from: &FromToken,
     progress: &VersionVector,
     cap: &VersionVector,
+    span: &SpanTold,
 ) -> usize {
     let mut delivered = progress.clone();
     delivered.merge(cap);
     let mut h = from.h.clone();
     h.merge(&delivered);
     let stamp = stamp_for(state, from, &delivered);
-    keeping_token(state, job, stamp, delivered, h, Some(Hlc::MAX), Some(Hlc::MAX)).len()
+    keeping_token(state, job, stamp, delivered, h, Some(Hlc::MAX), Some(Hlc::MAX), span).len()
         + r#","from":"","to":"""#.len()
 }
 
@@ -2412,7 +2655,10 @@ fn keeping_delivery(
     carry_forward(&mut delivered, cap, through);
     let mut h = from.h.clone();
     h.merge(&assembled.h);
-    let kept = if from.lost() { None } else { from.lowest };
+    // A frame that opens with a read-again, the lost receiver's or the span's notice (`assembled.told`), starts the chain
+    // again, as that read-again does alone.
+    let reads_again = assembled.told.is_some();
+    let kept = if reads_again { None } else { from.lowest };
     let lowest = match (kept, assembled.lowest) {
         (Some(kept), Some(new)) => Some(kept.min(new)),
         (kept, new) => kept.or(new),
@@ -2420,11 +2666,12 @@ fn keeping_delivery(
     // A frame that opens with a read-again is stamped as that read-again is alone: from the top of the cap, not from
     // its last event, so a rewind of what the receiver reads again is seen by the token.
     let stamp = match assembled.stamps.last() {
-        _ if from.lost() => told_stamp(state, from),
+        _ if reads_again => told_stamp(state, from),
         Some(last) => *last,
         None => stamp_for(state, from, &delivered),
     };
-    let to = keeping_token(state, job, stamp, delivered.clone(), h, lowest, from.told);
+    let span = assembled.told.as_ref().unwrap_or(&from.span);
+    let to = keeping_token(state, job, stamp, delivered.clone(), h, lowest, from.told, span);
     let first_event_id = first_event_id(&assembled.events);
     let body = keeping_envelope(&job.id, &from.belief.holds, &to, &assembled.events);
     Delivery {
@@ -2592,6 +2839,26 @@ pub async fn dispatch_once_owned(
         state.webhook_unreachable.lock().retain(|id, _| live.contains(id.as_str()));
         state.webhook_drop_holds.lock().retain(|id, _| live.contains(id.as_str()));
         let mut owned_jobs = 0u64;
+        // A read or a record write that fails ends this subscription's pass with nothing sent for it: the node's stop
+        // ends the whole pass quietly, any other error is a local fault, and the subscription is not measured.
+        macro_rules! or_skip {
+            ($subscription:expr, $read:expr, $what:literal) => {
+                match $read {
+                    Ok(read) => read,
+                    Err(kimmy_storage::StorageError::Stopping(reason)) => {
+                        debug!(%reason, "webhook dispatch ended: this node is shutting down");
+                        return true;
+                    }
+                    Err(e) => {
+                        warn!(subscription = %$subscription, error = %e, $what);
+                        read_failed = true;
+                        local_faults += 1;
+                        class_step::local_fault();
+                        continue;
+                    }
+                }
+            };
+        }
         for job in jobs {
             // A beat per subscription planned: a plan over a great many is long
             // and must not read as stuck.
@@ -2668,14 +2935,14 @@ pub async fn dispatch_once_owned(
             // **A receiver that keeps a token (unit WH, N2, 6.4):** the pass starts from the token it is believed to
             // hold, not from the records: ONE verdict on it (the one read, the refusals, N1), N1's wait answered first
             // (E4), then a refusal, which tells the receiver to read again (E3) from this member's present place.
-            let keeping = if job.keeps_token {
+            let mut keeping = if job.keeps_token {
                 #[cfg(test)]
                 if let Some(hook) = &backoff.before_read {
                     hook();
                 }
                 match start_from_token(state, &job) {
                     Ok(KeepingStart::Waits) => continue,
-                    Ok(KeepingStart::Refused(refused, from)) => {
+                    Ok(KeepingStart::Refused(refused, mut from)) => {
                         // The read-again is a delivery to the receiver, so it waits for the subscription's backoff as
                         // a change does: a receiver that does not answer is not dialled again at every pass. Nothing
                         // is recorded and the verdict is read afresh each pass, so the refusal stands and the
@@ -2690,18 +2957,30 @@ pub async fn dispatch_once_owned(
                         // state again, and a window of entries none wanted would stall it.
                         let present = from.cap.clone();
                         let reason = match refused {
-                            // A span this member holds only as state: the state was applied with no event.
+                            // `HeldSpan` and `BelowTheFloor` never reach here: the webhook's verdict does not answer a
+                            // span held as state (the notice tells it, below), and [`start_from_token`] answers the
+                            // floor with T's judgement. The arms stay for the match.
                             ResumeRefusal::HeldSpan => {
                                 kimmy_storage::InvalidateReason::StateApplied.as_str()
                             }
-                            // `BelowTheFloor` never reaches here: [`start_from_token`] answers it with T's judgement
-                            // (unit WH, pair 3, cure site 0). The arm stays for the match.
                             ResumeRefusal::Rewound
                             | ResumeRefusal::Collected
                             | ResumeRefusal::BelowTheFloor => EVENTS_NOT_RETAINED,
                         };
                         debug!(subscription = %job.id, ?refused, reason, "a webhook's token is refused here; its receiver is told to read again");
-                        planned.push(read_again(state, job, &from, present, reason));
+                        // The read-again pays the span its pass reads, and takes the fresh arrival boundary, after the
+                        // backoff check and before it is sent.
+                        let pays = or_skip!(
+                            job.id,
+                            pays_of(state, &job, &from.delivered, &from.span),
+                            "could not read the state this member holds without its changes"
+                        );
+                        or_skip!(
+                            job.id,
+                            take_boundary(state, &job, &mut from),
+                            "could not record a webhook's arrival boundary"
+                        );
+                        planned.push(read_again(state, job, &from, present, reason, &pays));
                         continue;
                     }
                     Ok(KeepingStart::Plan(from)) => {
@@ -2748,15 +3027,20 @@ pub async fn dispatch_once_owned(
             // **Coverage:** a token's place is its delivered vector JOINED with what quiet passes covered of
             // it ([`FromToken::coverage`]), then lowered to the cap. So E3 below reads the joined place: coverage can
             // spare a read-again, never cause one.
-            let (mut progress, cap, told, union) = match keeping.as_ref() {
+            let (mut progress, cap, told, union, span) = match keeping.as_ref() {
                 Some(from) if from.place.is_some() => {
                     let mut place = from.delivered.clone();
                     place.merge(&from.coverage);
-                    (place.meet(&from.cap), from.cap.clone(), from.told, VersionVector::new())
+                    let place = place.meet(&from.cap);
+                    (place, from.cap.clone(), from.told, VersionVector::new(), from.span.clone())
                 }
-                Some(from) => {
-                    (from.delivered.clone(), from.cap.clone(), from.told, from.union.clone())
-                }
+                Some(from) => (
+                    from.delivered.clone(),
+                    from.cap.clone(),
+                    from.told,
+                    from.union.clone(),
+                    from.span.clone(),
+                ),
                 None => {
                     let records = match progress_records(state, &job.id) {
                         Ok(records) => records,
@@ -2775,6 +3059,10 @@ pub async fn dispatch_once_owned(
                             continue;
                         }
                     };
+                    #[cfg(test)]
+                    if let Some(hook) = &backoff.before_cap_read {
+                        hook();
+                    }
                     let cap = match state.engine.witnessed_vector() {
                         Ok(cap) => cap,
                         Err(e) => {
@@ -2792,13 +3080,27 @@ pub async fn dispatch_once_owned(
                     // **V1-W** (7n 6.5, as corrected): this member's own record, raised by another's lowered to the
                     // cap only where it has none, or that record covers its own record's stamp. `told` is the
                     // records' (unit WH, pair 3), and the id of a read-again or a drop's `invalidate` names the stored
-                    // union.
-                    (records.place(&cap), cap, records.ended_through, records.union())
+                    // union. So is what the receiver was told of the span.
+                    (records.place(&cap), cap, records.ended_through, records.union(), records.span)
                 }
             };
+            // **The span, read AFTER the cap** (see [`pays_of`]): what this pass owes the receiver of the state this
+            // member holds with no change of its own, and what it will have been told once an `invalidate` that pays it
+            // is accepted. Read before anything moves `progress`: the place the receiver stands at is what was planned
+            // from.
+            let pays = or_skip!(
+                job.id,
+                pays_of(state, &job, &progress, &span),
+                "could not read the state this member holds without its changes"
+            );
+            // A receiver that holds none is owed a read-again, which pays the span itself.
+            let lost = keeping.as_ref().is_some_and(FromToken::lost);
             // **The drop's `invalidate`, owed** (unit WH, pair 3; plan draft 7n, 3, rule 2; cure site 0): T is complete
             // here, and above `told` or below the refused token's chain `lowest` ([`owes_the_drop`]).
             let owed_drop = owes_the_drop(&removal, told, keeping.as_ref());
+            // **The notice** (see [`SpanDue`]): the span is owed, and nothing else that is owed pays it. A receiver that
+            // holds none is sent a read-again that pays it, and the drop's `invalidate`, where it is owed, pays it too.
+            let notice_owed = owed_drop.is_none() && !lost && !pays.due.is_empty();
             // **Hold (a), asked of the held list** (unit WH, pair 3): the first change at or below T the drop's
             // `invalidate` waits for, wherever the window starts and whether or not there is one. The same tests as the
             // window's search below: taken (asked as the list was read), not told past, above the place, at or below T,
@@ -2829,7 +3131,8 @@ pub async fn dispatch_once_owned(
             let behind = progress.behind(&cap);
             if behind.is_none() && (owed_drop.is_none() || waited_for.is_some()) {
                 // Nothing new: a receiver that holds none still gets its read-again ([MINE W20]).
-                if let Some(keeping) = keeping.as_ref().filter(|k| k.lost()) {
+                let reason = kimmy_storage::InvalidateReason::StateApplied.as_str();
+                if let Some(keeping) = keeping.as_mut().filter(|k| k.lost()) {
                     // It waits for the subscription's backoff, as a change does below. The receiver still holds none,
                     // so the read-again is owed again at the next pass, and goes at the first one after the backoff
                     // ends.
@@ -2837,8 +3140,33 @@ pub async fn dispatch_once_owned(
                         outcome.skipped_backoff += 1;
                         continue;
                     }
-                    let reason = kimmy_storage::InvalidateReason::StateApplied.as_str();
-                    planned.push(read_again(state, job, keeping, progress, reason));
+                    or_skip!(
+                        job.id,
+                        take_boundary(state, &job, keeping),
+                        "could not record a webhook's arrival boundary"
+                    );
+                    planned.push(read_again(state, job, keeping, progress, reason, &pays));
+                    continue;
+                }
+                // **The notice, alone** (see [`SpanDue`]): the place is carried as far as the pass looked, which is the
+                // cap, and the receiver is told to read again. It waits for the backoff as a read-again does.
+                if notice_owed {
+                    if !backoff.ready(&job.id) {
+                        outcome.skipped_backoff += 1;
+                        continue;
+                    }
+                    debug!(subscription = %job.id, "a webhook's receiver is told of state held without its changes");
+                    planned.push(match keeping.as_mut() {
+                        Some(keeping) => {
+                            or_skip!(
+                                job.id,
+                                take_boundary(state, &job, keeping),
+                                "could not record a webhook's arrival boundary"
+                            );
+                            read_again(state, job, keeping, progress, reason, &pays)
+                        }
+                        None => bare_read_again(job, reason, progress, cap, &union, told, &pays),
+                    });
                     continue;
                 }
                 // **The empty delivery:** nothing to send, and the token may still be old where what was scanned from it
@@ -2880,11 +3208,25 @@ pub async fn dispatch_once_owned(
             let Some(from) = behind else {
                 let Some(t) = owed_drop.filter(|_| waited_for.is_none()) else { continue };
                 debug!(subscription = %job.id, %t, "a collection's removal is told to a webhook's receiver");
-                planned.push(match &keeping {
-                    Some(keeping) => drop_notice(state, job, keeping, progress, t),
-                    None => {
-                        bare_drop_notice(job, progress, cap, WindowEnd::Exhausted, &union, told, t)
+                planned.push(match keeping.as_mut() {
+                    Some(keeping) => {
+                        or_skip!(
+                            job.id,
+                            take_boundary(state, &job, keeping),
+                            "could not record a webhook's arrival boundary"
+                        );
+                        drop_notice(state, job, keeping, progress, t, &pays)
                     }
+                    None => bare_drop_notice(
+                        job,
+                        progress,
+                        cap,
+                        WindowEnd::Exhausted,
+                        &union,
+                        told,
+                        t,
+                        &pays,
+                    ),
                 });
                 continue;
             };
@@ -2955,9 +3297,24 @@ pub async fn dispatch_once_owned(
                 .any(|(origin, removed)| removed.min(cap.get(origin)) > progress.get(origin))
             {
                 debug!(subscription = %job.id, "a webhook's events were collected; its receiver is told to read again");
-                planned.push(match &keeping {
-                    Some(from) => read_again(state, job, from, cap, EVENTS_NOT_RETAINED),
-                    None => bare_read_again(job, progress, cap, &union, told),
+                planned.push(match keeping.as_mut() {
+                    Some(from) => {
+                        or_skip!(
+                            job.id,
+                            take_boundary(state, &job, from),
+                            "could not record a webhook's arrival boundary"
+                        );
+                        read_again(state, job, from, cap, EVENTS_NOT_RETAINED, &pays)
+                    }
+                    None => bare_read_again(
+                        job,
+                        EVENTS_NOT_RETAINED,
+                        progress,
+                        cap,
+                        &union,
+                        told,
+                        &pays,
+                    ),
                 });
                 continue;
             }
@@ -3031,8 +3388,15 @@ pub async fn dispatch_once_owned(
                         }
                         carry_forward(&mut place, &cap, end);
                         debug!(subscription = %job.id, %t, "a collection's removal is told to a webhook's receiver");
-                        planned.push(match &keeping {
-                            Some(keeping) => drop_notice(state, job, keeping, place, t),
+                        planned.push(match keeping.as_mut() {
+                            Some(keeping) => {
+                                or_skip!(
+                                    job.id,
+                                    take_boundary(state, &job, keeping),
+                                    "could not record a webhook's arrival boundary"
+                                );
+                                drop_notice(state, job, keeping, place, t, &pays)
+                            }
                             None => bare_drop_notice(
                                 job,
                                 place.clone(),
@@ -3041,6 +3405,7 @@ pub async fn dispatch_once_owned(
                                 &union,
                                 told,
                                 t,
+                                &pays,
                             ),
                         });
                         continue;
@@ -3049,16 +3414,18 @@ pub async fn dispatch_once_owned(
             }
 
             if batch.is_empty()
-                && let Some(keeping) = &keeping
+                && let Some(keeping) = keeping.as_mut()
             {
                 // A keeping receiver's place moves only with a delivery: no heartbeat writes it. A receiver that holds
                 // none still gets its read-again ([MINE W20]).
+                let reason = kimmy_storage::InvalidateReason::StateApplied.as_str();
                 if keeping.lost() {
-                    let reason = kimmy_storage::InvalidateReason::StateApplied.as_str();
-                    planned.push(read_again(state, job, keeping, progress, reason));
-                    continue;
-                }
-                if keeping.place.is_none() {
+                    or_skip!(
+                        job.id,
+                        take_boundary(state, &job, keeping),
+                        "could not record a webhook's arrival boundary"
+                    );
+                    planned.push(read_again(state, job, keeping, progress, reason, &pays));
                     continue;
                 }
                 // **The scan:** the place planned from (the token joined with its coverage, under the
@@ -3071,6 +3438,21 @@ pub async fn dispatch_once_owned(
                     }
                 }
                 carry_forward(&mut scan, &cap, end);
+                // **The notice, alone** (see [`SpanDue`]): the receiver is told, and its place is the scan, as far as the
+                // pass looked. A first delivery is owed it too.
+                if notice_owed {
+                    debug!(subscription = %job.id, "a webhook's receiver is told of state held without its changes");
+                    or_skip!(
+                        job.id,
+                        take_boundary(state, &job, keeping),
+                        "could not record a webhook's arrival boundary"
+                    );
+                    planned.push(read_again(state, job, keeping, scan, reason, &pays));
+                    continue;
+                }
+                if keeping.place.is_none() {
+                    continue;
+                }
                 // **The empty delivery:** the token is moved by an empty delivery where it is old and the scan is not.
                 if sends_empty_delivery(keeping, &scan, &job, backoff, limits, now_ms) {
                     planned.push(empty_delivery(state, job, keeping, &scan));
@@ -3098,6 +3480,7 @@ pub async fn dispatch_once_owned(
                         &keeping.delivered,
                         keeping.boundary,
                         Some((keeping.belief.place.as_str(), &scan)),
+                        None,
                     ) {
                         Ok(()) => {
                             local_oks += 1;
@@ -3152,6 +3535,30 @@ pub async fn dispatch_once_owned(
                 // pass, and what carries it there is the position this pass records, so
                 // a long run of entries that are not the subscription's is walked one
                 // window per pass and not one per interval.
+                //
+                // **The notice, alone** (see [`SpanDue`]): the receiver is told, and the record moves as far as the
+                // pass looked (what it scanned at or below the cap), as the heartbeat below carries it.
+                if notice_owed {
+                    let mut place = progress.clone();
+                    for entry in &scanned {
+                        if entry.stamp.hlc <= cap.get(entry.stamp.origin()) {
+                            place.observe(entry.stamp);
+                        }
+                    }
+                    carry_forward(&mut place, &cap, end);
+                    debug!(subscription = %job.id, "a webhook's receiver is told of state held without its changes");
+                    let reason = kimmy_storage::InvalidateReason::StateApplied.as_str();
+                    planned.push(bare_read_again(
+                        job,
+                        reason,
+                        place.clone(),
+                        place,
+                        &union,
+                        told,
+                        &pays,
+                    ));
+                    continue;
+                }
                 let stale = now_ms.saturating_sub(from.wall_ms)
                     >= limits.progress_heartbeat.as_millis() as u64
                     && !(matches!(end, WindowEnd::Exhausted)
@@ -3167,7 +3574,7 @@ pub async fn dispatch_once_owned(
                     // was looked at, so each is as far on as the window reached,
                     // and not past the cap.
                     carry_forward(&mut progress, &cap, end);
-                    match record_progress(state, &job.id, &progress, told) {
+                    match record_progress(state, &job.id, &progress, told, &span) {
                         Ok(()) => {
                             backoff.note_wrote(&job.id);
                             local_oks += 1;
@@ -3192,25 +3599,35 @@ pub async fn dispatch_once_owned(
                 backlog_ms = backlog_ms.max(now_ms.saturating_sub(oldest.stamp.hlc.wall_ms));
             }
 
+            // **An `invalidate` in front of the batch,** for either kind of receiver: the read-again a receiver that holds
+            // none is owed, or the span's notice. It pays the span (`pays`), and the delivery's `to` carries what it told.
+            // It is a read-again, so the fresh arrival boundary is taken before the batch is judged by it.
+            let leads = lost || notice_owed;
+            let reason = kimmy_storage::InvalidateReason::StateApplied.as_str();
+            let first = if !leads {
+                Vec::new()
+            } else if let Some(from) = keeping.as_mut() {
+                or_skip!(
+                    job.id,
+                    take_boundary(state, &job, from),
+                    "could not record a webhook's arrival boundary"
+                );
+                vec![keeping_read_again_event(&job, from, reason, &pays)]
+            } else {
+                vec![bare_read_again_event(&job, reason, &union, &pays)]
+            };
             let frame = keeping.as_ref().map(|from| KeepingFrame {
-                reserve: from.belief.holds.len() + estimated_to(state, &job, from, &progress, &cap),
-                first: if from.lost() {
-                    vec![keeping_read_again_event(
-                        &job,
-                        from,
-                        kimmy_storage::InvalidateReason::StateApplied.as_str(),
-                    )]
-                } else {
-                    Vec::new()
-                },
+                reserve: from.belief.holds.len()
+                    + estimated_to(state, &job, from, &progress, &cap, &pays.told),
                 boundary: from.boundary,
             });
-            let assembled = match assemble(
+            let mut assembled = match assemble(
                 &state.engine,
                 &job,
                 &batch,
                 limits.max_payload_bytes,
                 frame.as_ref(),
+                first,
             ) {
                 Ok(assembled) => assembled,
                 Err(kimmy_storage::StorageError::Stopping(reason)) => {
@@ -3238,6 +3655,9 @@ pub async fn dispatch_once_owned(
                 Some(last) if taken < undelivered_wanted => WindowEnd::Through(*last),
                 _ => end,
             };
+            if leads {
+                assembled.told = Some(pays.told.clone());
+            }
             let delivery = match &keeping {
                 None => assembled.into_delivery(&job.id),
                 Some(from) => {
@@ -3252,6 +3672,7 @@ pub async fn dispatch_once_owned(
                 delivery,
                 events,
                 ended_through: told,
+                span: if leads { pays.told } else { span },
             });
         }
         // The owner checks ran: what this member owns, and a plan that read what it
@@ -3352,9 +3773,13 @@ pub async fn dispatch_once_owned(
                             keeping.boundary,
                         )
                     }
-                    None => {
-                        record_progress(state, &plan.job.id, &plan.progress, plan.ended_through)
-                    }
+                    None => record_progress(
+                        state,
+                        &plan.job.id,
+                        &plan.progress,
+                        plan.ended_through,
+                        &plan.span,
+                    ),
                 };
                 match recorded {
                     Ok(()) => {
@@ -7888,15 +8313,14 @@ pub(crate) mod tests {
     /// `UniqueViolation`, which no window carries), as WH-53's world makes N's; B pulls P's window, so B's witnessed vector
     /// at o stands above its version vector. Then P makes a LATER write of document 1, and B takes `shop.notes` by a
     /// one-collection page, which carries that row strictly newer than what B holds, so it holds a span of o as state
-    /// (`state_held`), above A's token (`WH-1c-1-red-r-world-coder-2.md`). B then makes more than `BATCH * 4` ordinary writes of its own to ANOTHER
-    /// collection (F7), before the takeover. B's takeover refuses A's token as `HeldSpan` and sends the read-again
-    /// (`StateApplied`), which the receiver applies; then B writes w (document 9) to the subscription's collection.
-    /// PREMISES: version(B)[o] < witnessed(B)[o], before and after P's later write and the page; state_held(B)[o] above
-    /// A's token at o; B's verdict on A's token is
-    /// `HeldSpan`; the unwanted entries are B's own, in another collection, each above version(B)[o], more than
-    /// `BATCH * 4`; (F7) at every origin other than o where the next pass is behind, the place is at or above the newest
-    /// unwanted entry; the horizon is ZERO. CLAIMS: (1) the receiver applies ONE read-again (`StateApplied`); (2) w is the
-    /// next body, within three passes after the accept.
+    /// (`state_held`), above A's token (`WH-1c-1-red-r-world-coder-2.md`). B then makes more than `BATCH * 4` ordinary
+    /// writes of its own to ANOTHER collection, before the takeover. **Changed in WH 4b:** the takeover sends the notice
+    /// (`StateApplied`), which the receiver applies, and whose `to` stops where its window stopped (there is no refusal and no
+    /// cap-high `to` any more); then B writes w (document 9) to the subscription's collection. PREMISES: version(B)[o] <
+    /// witnessed(B)[o], before and after P's later write and the page; state_held(B)[o] above A's token at o; the unwanted
+    /// entries are B's own, in another collection, each above version(B)[o], more than `BATCH * 4`; the horizon is ZERO.
+    /// CLAIMS: (1) the receiver applies ONE notice (`StateApplied`); (2) w is the NEXT body, within three passes after the
+    /// accept (the filler sends no body); (3) ONE `StateApplied` goes in all.
     #[tokio::test]
     async fn a_read_again_after_a_held_span_does_not_stall_the_next_wanted_write() {
         let world = a_takeover("wh_1c_47r", |_| {}).await;
@@ -7971,12 +8395,6 @@ pub(crate) mod tests {
             held > token_at_o,
             "premise: B holds a span of o as state above A's token: state_held[o] {held:?}, token[o] {token_at_o:?}"
         );
-        let verdict = world.b.engine.resume_verdict(orders_id(), &token).unwrap();
-        assert_eq!(
-            verdict.refused,
-            Some(ResumeRefusal::HeldSpan),
-            "premise: B's verdict on A's token is `HeldSpan`"
-        );
         assert_eq!(
             world.b.engine.oplog_collected_through().unwrap(),
             Hlc::ZERO,
@@ -7994,35 +8412,37 @@ pub(crate) mod tests {
         assert_eq!(
             read_agains,
             1,
-            "CLAIM: the receiver applies one read-again (`StateApplied`): {:?}",
+            "CLAIM (WH-47 (r), 1): the receiver applies one notice (`StateApplied`): {:?}",
             summary(&world.receiver.heard()[at..])
         );
+        // WH 4b (plan 2, section 5): the read-again's `to` is no longer the cap. The notice's `to` stops where the window
+        // stopped, and this world's filler (more than `BATCH * 4` entries) lies beyond one window, so the place may be
+        // short of the newest unwanted entry. What the row claims is that the stall does not come back: the passes that
+        // follow walk the rest, and w is the first document sent. Read the window's end as the place's.
         let to = held_vector(&world.receiver, world.subscription).unwrap_or_default();
-        let present = world.b.engine.version_vector().unwrap();
-        let short: Vec<_> = present
-            .iter()
-            .filter(|(origin, hlc)| *origin != o && to.get(*origin) < *hlc)
-            .filter(|(origin, _)| to.get(*origin) < newest.hlc)
-            .collect();
-        assert!(
-            short.is_empty(),
-            "premise (F7): at every origin other than o where the next pass is behind, the place is at or above the \
-             newest unwanted entry: {short:?}"
-        );
 
         let w = write_of(&world.b, W, "w");
         let at = world.receiver.heard().len();
         for _ in 0..3 {
             a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
-            if world.receiver.heard().len() > at {
-                break;
-            }
         }
+        // The filler is unwanted, so a pass over it sends no request: the next request after the accept is the next body.
         let next = world.receiver.heard().get(at).cloned();
         assert!(
-            next.as_ref().is_some_and(|h| h.status == 200 && carries(&h.events(), &w)),
-            "CLAIM: w is the next body, within three passes after the accept: {:?}",
+            next.as_ref().is_some_and(|h| {
+                h.status == 200
+                    && carries(&h.events(), &w)
+                    && h.events().iter().all(|e| e["operationType"] != "invalidate")
+            }),
+            "CLAIM (WH-47 (r), 2): w is the NEXT body, within three passes after the accept: the notice's `to` {to:?}, \
+             the newest unwanted entry {newest:?}, the requests {:?}",
             summary(&world.receiver.heard()[at..])
+        );
+        assert_eq!(
+            state_applied_among(&world.receiver.applied()),
+            1,
+            "CLAIM (WH-47 (r), 3): ONE `StateApplied` goes in all: {:?}",
+            summary(&world.receiver.heard())
         );
     }
 
@@ -10597,6 +11017,239 @@ pub(crate) mod tests {
             "CLAIM ({leg}, no other `invalidate`): and the `invalidate` events of any reason sent after the cover \
              number exactly one: {:?}",
             summary(&sent)
+        );
+    }
+
+    // -- WH 4b, part 2: WH-12 (the read order) and 4.11 (a page that lands while the delivery is open) ------------------------
+    //
+    // These rows need a seam in the pass, which only this module can name (`Backoff`'s hooks are `#[cfg(test)]` and
+    // `pub(crate)`), so they live here and not in n2. Every row claims what the receiver is SENT. A `premise` reads the
+    // test's own steps and what storage answers to them. Nothing here names a field or a function the cure adds.
+
+    /// `to` takes the whole of `from` by snapshot pages, as STATE, and is granted `from`'s version vector (a page of the
+    /// WHOLE database grants the sender's vector, unlike [`by_pages`], which scopes one collection and grants nothing).
+    fn by_whole_pages(to: &kimmy_storage::Engine, from: &kimmy_storage::Engine) {
+        let mut progress = kimmy_storage::SnapshotProgress::whole_database();
+        let mut pages = 0;
+        while !progress.is_complete() {
+            let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+            kimmy_storage::test_pull::counted(
+                &mut pages,
+                8,
+                to.apply_snapshot_page(from.node_id(), &mut progress, &page)
+                    .expect("premise: the page is taken"),
+            );
+        }
+    }
+
+    /// Document `n` of `shop.notes` (a `field` collection, made on `engine` if it is not there) written on `engine`. Answers
+    /// the write's stamp.
+    fn writes_notes(engine: &kimmy_storage::Engine, n: i64) -> Stamp {
+        let notes = engine
+            .create_collection_with_policy("shop", "notes", kimmy_core::MergePolicy::Field, None)
+            .unwrap_or_else(|_| engine.get_collection("shop", "notes").unwrap());
+        engine.insert(&notes, bson::doc! { "_id": n, "n": n }).unwrap();
+        let origin = engine.origin();
+        engine
+            .entries_for_peer(Hlc::ZERO, 100_000, kimmy_storage::WalkScope::Background)
+            .unwrap()
+            .entries
+            .into_iter()
+            .filter(|e| {
+                e.stamp.origin() == origin
+                    && e.collection == notes.id
+                    && e.doc_id == Some(DocId::Int64(n))
+            })
+            .map(|e| e.stamp)
+            .max()
+            .expect("premise: the write is logged")
+    }
+
+    /// The `StateApplied` events among `events`.
+    fn state_applied_among(events: &[serde_json::Value]) -> usize {
+        events
+            .iter()
+            .filter(|e| e["operationType"] == "invalidate" && e["reason"] == "StateApplied")
+            .count()
+    }
+
+    /// WH-12's world, for both receivers: B holds `shop.orders` (`document`) and a subscription made with its seed; S holds
+    /// one document of `shop.notes`. B writes document 1 (a wanted entry to send) and S writes document 1 of `notes`
+    /// (the span's top). Answers the directories, B, S and the stamp of S's write.
+    fn a_wanted_entry_and_a_span_to_come(
+        subscription: &str,
+        keeping: bool,
+        addr: std::net::SocketAddr,
+    ) -> ([tempfile::TempDir; 2], SharedState, SharedState, Stamp) {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let (b, s) =
+            (crate::state::tests::a_state(&dirs[0]), crate::state::tests::a_state(&dirs[1]));
+        b.engine.create_collection("shop", "orders").unwrap();
+        register_seeded(&b, subscription, hook_for(addr, keeping));
+        a_moment();
+        write_of(&b, 1, "one");
+        a_moment();
+        let top = writes_notes(&s.engine, 1);
+        (dirs, b, s, top)
+    }
+
+    /// WH-12, the read order, a receiver that KEEPS a token (the seam is `before_read`, just ahead of the pass's one read).
+    /// A whole page's grant commits at the seam, in a pass with a wanted entry to send (`document` 1): it raises B's
+    /// witnessed vector to S's top and B's `state_held` with it. PREMISES: the seam ran in that pass; B's witnessed vector
+    /// covers the top and `state_held` holds it. CLAIM (setup read): that pass delivers document 1. CLAIM (WH-12, 1): the
+    /// receiver applies ONE `invalidate`, `StateApplied`, in this pass or the next: `state_held` is read AFTER the cap, so the
+    /// grant is read with it. RED today at 1: nothing tells the receiver. Plants: the tops read ahead of the seam, which
+    /// puts the place over the top with nothing told. (The mark read early is no plant: it is compared with the time told, so
+    /// reading it early only delays the notice to the next pass, which the claim allows.)
+    #[tokio::test]
+    async fn a_whole_pages_grant_that_lands_just_ahead_of_the_read_is_told_to_a_keeping_receiver() {
+        let (leg, subscription) = ("WH-12", "wh4b_12");
+        let (addr, receiver) = a_keeping_receiver().await;
+        let (_dirs, b, s, top) = a_wanted_entry_and_a_span_to_come(subscription, true, addr);
+        let seamed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (engine_b, engine_s, once) =
+            (Arc::clone(&b.engine), Arc::clone(&s.engine), Arc::clone(&seamed));
+        let mut backoff = Backoff::default().with_before_read_hook(move || {
+            if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                by_whole_pages(&engine_b, &engine_s);
+            }
+        });
+        a_keeping_pass(&b, node(0xBB), &mut backoff).await;
+        assert!(
+            seamed.load(std::sync::atomic::Ordering::SeqCst)
+                && b.engine.witnessed_vector().unwrap().get(top.origin()) >= top.hlc
+                && b.engine.state_held().unwrap().get(top.origin()) >= top.hlc,
+            "premise ({leg}): the seam ran in that pass, and the grant put the top under B's cap and in `state_held`"
+        );
+        assert!(
+            receiver.applied().iter().any(|e| e["documentKey"]["_id"] == 1),
+            "CLAIM ({leg}, setup read): that pass delivers document 1: {:?}",
+            summary(&receiver.heard())
+        );
+        a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        assert_eq!(
+            state_applied_among(&receiver.applied()),
+            1,
+            "CLAIM ({leg}, 1): the receiver applies ONE `StateApplied`, in the seam's pass or the next: {:?}",
+            summary(&receiver.heard())
+        );
+    }
+
+    /// WH-12n: WH-12 for a receiver with NO token. The seam is `before_cap_read`, the new test seam just ahead of the cap's
+    /// read in the tokenless arm (the one product change of part 2). The premises and claims are WH-12's, on the bodies the
+    /// telling receiver kept. RED today at 1.
+    #[tokio::test]
+    async fn a_whole_pages_grant_that_lands_just_ahead_of_the_read_is_told_to_a_receiver_with_no_token()
+     {
+        let (leg, subscription) = ("WH-12n", "wh4b_12n");
+        let (addr, receiver) = a_telling_receiver().await;
+        let (_dirs, b, s, top) = a_wanted_entry_and_a_span_to_come(subscription, false, addr);
+        let seamed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (engine_b, engine_s, once) =
+            (Arc::clone(&b.engine), Arc::clone(&s.engine), Arc::clone(&seamed));
+        let mut backoff = Backoff::default().with_before_cap_read_hook(move || {
+            if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                by_whole_pages(&engine_b, &engine_s);
+            }
+        });
+        a_keeping_pass(&b, node(0xBB), &mut backoff).await;
+        assert!(
+            seamed.load(std::sync::atomic::Ordering::SeqCst)
+                && b.engine.witnessed_vector().unwrap().get(top.origin()) >= top.hlc
+                && b.engine.state_held().unwrap().get(top.origin()) >= top.hlc,
+            "premise ({leg}): the seam ran in that pass, and the grant put the top under B's cap and in `state_held`"
+        );
+        assert!(
+            receiver.told_from(0).iter().any(|e| e["documentKey"]["_id"] == 1),
+            "CLAIM ({leg}, setup read): that pass delivers document 1: {:?}",
+            receiver.ids_from(0)
+        );
+        a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        assert_eq!(
+            state_applied_among(&receiver.told_from(0)),
+            1,
+            "CLAIM ({leg}, 1): the receiver is sent ONE `StateApplied`, in the seam's pass or the next: {:?}",
+            receiver.ids_from(0)
+        );
+    }
+
+    /// 4.11, a receiver with NO token: a page that lands while the delivery is open. B holds `shop.orders` (`field`) with
+    /// document 1 and a subscription made with its seed; S writes document 1 of `notes` and B takes `notes` by a
+    /// one-collection page, so a top stands above the place. B's first pass sends the notice and document 1; the seam
+    /// `stop_after_accept` runs after the receiver accepts and before the pass records: S writes document 2 of `notes`,
+    /// B takes `notes` again by a page (a second, higher top), and the seam answers "go on". PREMISES: the seam ran; the
+    /// second top is above the first. CLAIMS (4.11): (1) the first pass sends ONE `StateApplied`; (2) the next pass sends
+    /// ONE more, for the top the page raised while the delivery was open; (3) the pass after it sends none. RED today at 1.
+    /// Plant: the tops recorded as told are read at the acceptance (2). No keeping leg: a keeping receiver's `to` is built
+    /// before the send, so that fault has no place to be.
+    #[tokio::test]
+    async fn a_page_that_lands_while_the_delivery_is_open_is_told_by_the_next_pass_to_a_receiver_with_no_token()
+     {
+        let (leg, subscription) = ("4.11", "wh4b_411");
+        let (addr, receiver) = a_telling_receiver().await;
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let (b, s) =
+            (crate::state::tests::a_state(&dirs[0]), crate::state::tests::a_state(&dirs[1]));
+        b.engine
+            .create_collection_with_policy("shop", "orders", kimmy_core::MergePolicy::Field, None)
+            .unwrap();
+        register_seeded(&b, subscription, hook_for(addr, false));
+        a_moment();
+        write_of(&b, 1, "one");
+        a_moment();
+        let first = writes_notes(&s.engine, 1);
+        let notes_id = s.engine.get_collection("shop", "notes").unwrap().id;
+        by_pages(&b, &s, notes_id);
+        let second = Arc::new(parking_lot::Mutex::new(None::<Stamp>));
+        let (engine_b, engine_s, put) =
+            (Arc::clone(&b.engine), Arc::clone(&s.engine), Arc::clone(&second));
+        let mut stopping = Backoff::default().with_stop_after_accept(move || {
+            if put.lock().is_none() {
+                a_moment();
+                *put.lock() = Some(writes_notes(&engine_s, 2));
+                let mut progress = kimmy_storage::SnapshotProgress::of_collection(notes_id);
+                let mut pages = 0;
+                while !progress.is_complete() {
+                    let page = engine_s
+                        .snapshot_page(progress.after().cloned(), progress.scope())
+                        .unwrap();
+                    kimmy_storage::test_pull::counted(
+                        &mut pages,
+                        8,
+                        engine_b
+                            .apply_snapshot_page(engine_s.node_id(), &mut progress, &page)
+                            .expect("premise: the page is taken"),
+                    );
+                }
+            }
+            false
+        });
+        a_keeping_pass(&b, node(0xBB), &mut stopping).await;
+        let second = second.lock().expect("premise: the seam ran, after the receiver accepted");
+        assert!(
+            second.hlc > first.hlc
+                && b.engine.state_held().unwrap().get(second.origin()) >= second.hlc,
+            "premise ({leg}): the second top {second:?} is above the first {first:?} and in `state_held`"
+        );
+        assert_eq!(
+            state_applied_among(&receiver.told_from(0)),
+            1,
+            "CLAIM ({leg}, 1): the first pass sends ONE `StateApplied`: {:?}",
+            receiver.ids_from(0)
+        );
+        a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        assert_eq!(
+            state_applied_among(&receiver.told_from(0)),
+            2,
+            "CLAIM ({leg}, 2): the next pass sends ONE more, for the top the page raised while the delivery was open: {:?}",
+            receiver.ids_from(0)
+        );
+        a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        assert_eq!(
+            state_applied_among(&receiver.told_from(0)),
+            2,
+            "CLAIM ({leg}, 3): the pass after it sends none: {:?}",
+            receiver.ids_from(0)
         );
     }
 }

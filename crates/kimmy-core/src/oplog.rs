@@ -239,6 +239,15 @@ pub struct Issued {
     /// latest removal time T its receiver was told of, by a collection's `invalidate` it accepted. Its member sends no
     /// entry of the collection stamped at or below it. `None`: nothing told, and on every stream's token.
     pub ended_through: Option<Hlc>,
+    /// **`heldTold`**: on a keeping webhook's token, per origin, the highest write held as state (and not as an entry)
+    /// that an `invalidate` its receiver accepted told of. A member plans a notice only for state above this and above
+    /// the place it plans from (this token's delivered vector, joined with what quiet passes covered of it and lowered to
+    /// the pass's cap). Empty: none told, and on every stream's token.
+    pub held_told: VersionVector,
+    /// **The mark times told**: on a keeping webhook's token, per member (the origin it writes under), the time of that
+    /// member's own mark of the collection that an `invalidate` its receiver accepted told of. A member's times are its
+    /// own clock's, so each is compared only with the same member's. Empty: none told, and on every stream's token.
+    pub mark_told: VersionVector,
 }
 
 /// A single-stamp token: the stamp's key form, `hlc ‖ node ‖ epoch`.
@@ -250,11 +259,16 @@ const SINGLE_STAMP_LEN: usize = Stamp::KEY_LEN;
 /// unit ST fields it names. One version is read at a time.
 const ISSUED_VERSION: u8 = 5;
 
-/// The flag byte's bits: which of the unit ST fields follow, in this order, then unit WH's `endedThrough`.
+/// The flag byte's bits: which of the unit ST fields follow, in this order, then unit WH's `endedThrough`, then the
+/// vector of what was told of state held (`heldTold`) and the vector of mark times told, each a count and its origins as
+/// `h` is.
 const HAS_OPENED: u8 = 1;
 const HAS_LOWEST: u8 = 2;
 const HAS_H: u8 = 4;
 const HAS_ENDED: u8 = 8;
+const HAS_HELD_TOLD: u8 = 16;
+const HAS_MARK_TOLD: u8 = 32;
+const FLAGS: u8 = HAS_OPENED | HAS_LOWEST | HAS_H | HAS_ENDED | HAS_HELD_TOLD | HAS_MARK_TOLD;
 
 /// `version ‖ hlc ‖ node ‖ epoch ‖ issued-by (node ‖ epoch) ‖ pass (u64, big-endian) ‖ origin count (u16, big-endian)`.
 const ISSUED_HEADER_LEN: usize = 1 + Stamp::KEY_LEN + Origin::LEN + 8 + 2;
@@ -292,6 +306,8 @@ impl ResumeToken {
                 lowest: None,
                 h: None,
                 ended_through: None,
+                held_told: VersionVector::new(),
+                mark_told: VersionVector::new(),
             }),
         }
     }
@@ -318,6 +334,16 @@ impl ResumeToken {
     pub fn in_ended_through(mut self, ended_through: Option<Hlc>) -> Self {
         if let Some(issued) = &mut self.issued {
             issued.ended_through = ended_through;
+        }
+        self
+    }
+
+    /// This token with what its receiver was told of state held (`held_told`) and of each member's mark (`mark_told`). A
+    /// token with no issuer is returned as it is.
+    pub fn in_span_told(mut self, held_told: VersionVector, mark_told: VersionVector) -> Self {
+        if let Some(issued) = &mut self.issued {
+            issued.held_told = held_told;
+            issued.mark_told = mark_told;
         }
         self
     }
@@ -364,7 +390,9 @@ impl ResumeToken {
         let flags = u8::from(issued.opened.is_some()) * HAS_OPENED
             + u8::from(issued.lowest.is_some()) * HAS_LOWEST
             + u8::from(issued.h.is_some()) * HAS_H
-            + u8::from(issued.ended_through.is_some()) * HAS_ENDED;
+            + u8::from(issued.ended_through.is_some()) * HAS_ENDED
+            + u8::from(!issued.held_told.is_empty()) * HAS_HELD_TOLD
+            + u8::from(!issued.mark_told.is_empty()) * HAS_MARK_TOLD;
         buf.push(flags);
         for hlc in [issued.opened, issued.lowest].into_iter().flatten() {
             buf.extend_from_slice(&hlc.to_bytes());
@@ -379,6 +407,18 @@ impl ResumeToken {
         }
         if let Some(ended) = issued.ended_through {
             buf.extend_from_slice(&ended.to_bytes());
+        }
+        // A vector is cut at `MAX_TOKEN_ORIGINS`, as `h` is. A cut `heldTold` names fewer origins than were told, so the
+        // notice for an origin left out is owed again at every pass: a cluster that large is outside what a token holds.
+        for told in [&issued.held_told, &issued.mark_told] {
+            if !told.is_empty() {
+                let named = told.len().min(MAX_TOKEN_ORIGINS);
+                buf.extend_from_slice(&(named as u16).to_be_bytes());
+                for (origin, hlc) in told.iter().take(named) {
+                    buf.extend_from_slice(&origin.to_bytes());
+                    buf.extend_from_slice(&hlc.to_bytes());
+                }
+            }
         }
         URL_SAFE_NO_PAD.encode(buf)
     }
@@ -422,7 +462,7 @@ impl ResumeToken {
         let delivered = vector_at(&raw, ISSUED_HEADER_LEN, origins)?;
         // Version 5's tail (unit ST): a flag byte, then the fields it names, and nothing after.
         let flags = raw[tail];
-        if flags & !(HAS_OPENED | HAS_LOWEST | HAS_H | HAS_ENDED) != 0 {
+        if flags & !FLAGS != 0 {
             return Err(Error::MalformedResumeToken);
         }
         let mut at = tail + 1;
@@ -464,10 +504,29 @@ impl ResumeToken {
         } else {
             None
         };
+        let mut take_told = |present: bool| -> Result<VersionVector> {
+            if !present {
+                return Ok(VersionVector::new());
+            }
+            if raw.len() < at + 2 {
+                return Err(Error::MalformedResumeToken);
+            }
+            let named = u16::from_be_bytes([raw[at], raw[at + 1]]) as usize;
+            at += 2;
+            if named == 0 || named > MAX_TOKEN_ORIGINS || raw.len() < at + named * ORIGIN_LEN {
+                return Err(Error::MalformedResumeToken);
+            }
+            let told = vector_at(&raw, at, named)?;
+            at += named * ORIGIN_LEN;
+            Ok(told)
+        };
+        let held_told = take_told(flags & HAS_HELD_TOLD != 0)?;
+        let mark_told = take_told(flags & HAS_MARK_TOLD != 0)?;
         if raw.len() != at {
             return Err(Error::MalformedResumeToken);
         }
-        let issued = Issued { by, delivered, pass, opened, lowest, h, ended_through };
+        let issued =
+            Issued { by, delivered, pass, opened, lowest, h, ended_through, held_told, mark_told };
         Ok(Self { hlc, origin, issued: Some(issued) })
     }
 }
@@ -814,6 +873,116 @@ mod tests {
         assert!(
             ResumeToken::decode(&URL_SAFE_NO_PAD.encode(&raw)).is_err(),
             "CLAIM: a byte after the fields the flag names is malformed"
+        );
+    }
+
+    /// Unit WH (white-box, with the cure): the span's two vectors, `heldTold` and the mark times told, round-trip each alone,
+    /// both and neither, with the chain's `opened` and `lowest`, `endedThrough` and H beside them; a count of zero, a
+    /// vector cut short and a bit nobody sets are malformed.
+    #[test]
+    fn a_tokens_span_fields_round_trip_beside_the_chain_the_removal_time_and_h() {
+        let at = |named: &[(Origin, Hlc)]| {
+            let mut vector = VersionVector::new();
+            for (origin, hlc) in named {
+                vector.insert(*origin, *hlc);
+            }
+            vector
+        };
+        let held = at(&[
+            (origin(3, 1), Hlc::new(1_700_000_000_300, 2)),
+            (origin(9, 4), Hlc::new(1_700_000_000_200, 5)),
+        ]);
+        let marks = at(&[(origin(9, 4), Hlc::new(1_700_000_000_400, 1))]);
+        let h = at(&[(origin(3, 1), Hlc::new(1_700_000_000_100, 0))]);
+        let ended = Hlc::new(1_700_000_000_050, 1);
+        let beside = || {
+            let (opened, lowest) = (Hlc::new(1_700_000_000_100, 3), Hlc::new(1_700_000_000_050, 1));
+            issued_token()
+                .in_chain(Some(opened), Some(lowest))
+                .in_h(Some(h.clone()))
+                .in_ended_through(Some(ended))
+        };
+        let with = |held_told: &VersionVector, mark_told: &VersionVector| {
+            let mut token = beside();
+            if let Some(issued) = token.issued.as_mut() {
+                issued.held_told = held_told.clone();
+                issued.mark_told = mark_told.clone();
+            }
+            token
+        };
+        let none = VersionVector::new();
+        for (told, marked) in [(&none, &none), (&held, &none), (&none, &marks), (&held, &marks)] {
+            let token = with(told, marked);
+            let back = ResumeToken::decode_client(&token.encode()).unwrap();
+            assert_eq!(
+                back, token,
+                "CLAIM: the token round-trips (held {told:?}, marks {marked:?})"
+            );
+            let issued = back.issued.unwrap();
+            let (held_told, mark_told) = (&issued.held_told, &issued.mark_told);
+            assert_eq!(
+                (held_told, mark_told, issued.ended_through, issued.h.as_ref(), issued.pass),
+                (told, marked, Some(ended), Some(&h), 7),
+                "CLAIM: each field comes back where it was, beside the chain, the removal time and H"
+            );
+        }
+
+        // Neither: no flag bit of the span is set, and the token is as one without the fields (the bytes before them).
+        assert_eq!(
+            with(&none, &none).encode(),
+            beside().encode(),
+            "CLAIM: a token that was told nothing of the span writes nothing for it"
+        );
+
+        // The span alone, so that the bytes after the flag byte are its count and origins.
+        let tail = ISSUED_HEADER_LEN + 2 * ORIGIN_LEN;
+        let mut only = issued_token();
+        if let Some(issued) = only.issued.as_mut() {
+            issued.held_told = held.clone();
+        }
+        let raw = URL_SAFE_NO_PAD.decode(only.encode()).unwrap();
+        assert_eq!(raw[tail], HAS_HELD_TOLD, "premise: the flag byte names `heldTold` alone");
+        assert_eq!(
+            raw.len(),
+            tail + 1 + 2 + 2 * ORIGIN_LEN,
+            "premise: its count and two origins follow the flag byte"
+        );
+        assert!(
+            ResumeToken::decode(&URL_SAFE_NO_PAD.encode(&raw)).is_ok(),
+            "premise: the token reads"
+        );
+
+        let mut zero = raw.clone();
+        zero[tail + 1..tail + 3].copy_from_slice(&0u16.to_be_bytes());
+        // Cut after the count, so that the length check cannot refuse it: only a zero count can.
+        zero.truncate(tail + 3);
+        assert!(
+            ResumeToken::decode(&URL_SAFE_NO_PAD.encode(&zero)).is_err(),
+            "CLAIM: a count of zero, with its flag set, is malformed"
+        );
+        let mut cut = raw.clone();
+        cut.pop();
+        assert!(
+            ResumeToken::decode(&URL_SAFE_NO_PAD.encode(&cut)).is_err(),
+            "CLAIM: a vector cut short is malformed"
+        );
+        let mut past = raw.clone();
+        past[tail + 1..tail + 3].copy_from_slice(&3u16.to_be_bytes());
+        assert!(
+            ResumeToken::decode(&URL_SAFE_NO_PAD.encode(&past)).is_err(),
+            "CLAIM: a count past the bytes that follow is malformed"
+        );
+        let mut unknown = raw.clone();
+        unknown[tail] |= 128;
+        assert!(
+            ResumeToken::decode(&URL_SAFE_NO_PAD.encode(&unknown)).is_err(),
+            "CLAIM: a bit nobody sets is malformed"
+        );
+        let mut after = raw;
+        after.push(0);
+        assert!(
+            ResumeToken::decode(&URL_SAFE_NO_PAD.encode(&after)).is_err(),
+            "CLAIM: a byte after the vectors the flags name is malformed"
         );
     }
 

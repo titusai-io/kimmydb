@@ -1905,7 +1905,7 @@ fn a_new_chain_after_a_restart_opens_above_a_mark_ahead_of_the_clock() {
                 rows.get(("shop", "orders")).unwrap().expect("premise: the row").value(),
             )
             .unwrap();
-            let planted = crate::meta::CollectionMark { swept: Some(ahead), applied: None };
+            let planted = crate::meta::CollectionMark { swept: Some(ahead), ..Default::default() };
             row["mark"] = serde_json::to_value(planted).unwrap();
             rows.insert(("shop", "orders"), serde_json::to_vec(&row).unwrap().as_slice()).unwrap();
         }

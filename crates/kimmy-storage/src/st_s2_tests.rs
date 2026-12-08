@@ -392,7 +392,7 @@ async fn the_claimed_entry_is_sent(scope: WatchScope, e_before_the_resume: bool)
             scope,
             WatchOptions { resume_after: Some(token), start_at: None, ..Default::default() },
         )
-        .expect("premise: the own token resumes");
+        .expect("CLAIM: the own token resumes");
     if !e_before_the_resume {
         m.apply_batch(std::slice::from_ref(&e)).unwrap();
     }
@@ -451,7 +451,7 @@ async fn the_second_reconnect_on_the_member_that_lacked_e1_is_sent_it() {
     m2.apply_batch(std::slice::from_ref(&e2)).unwrap();
     claim_without_holding(&m2, &e1);
 
-    let mut on_m2 = open(&m2, Some(m1_token)).expect("premise: M2 serves the resume");
+    let mut on_m2 = open(&m2, Some(m1_token)).expect("CLAIM: M2 serves the resume");
     // The stream reads to the tail before e3, so the token e3's event carries is past the tail: its vector is the
     // member's witnessed one, which claims e1.
     let before = drain(&mut on_m2, &m2).await;
@@ -471,7 +471,7 @@ async fn the_second_reconnect_on_the_member_that_lacked_e1_is_sent_it() {
         "premise: M2's own token, covering e1"
     );
     drop(on_m2);
-    let mut again = open(&m2, Some(own)).expect("premise: M2 resumes its own token");
+    let mut again = open(&m2, Some(own)).expect("CLAIM: M2 resumes its own token");
 
     m2.apply_batch(std::slice::from_ref(&e1)).unwrap();
 
@@ -553,7 +553,7 @@ async fn a_foreign_token_covering_e(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_entry_after_a_foreign_resumes_boundary_is_sent() {
     let (_m1, m2, e, token, _dirs) = a_foreign_token_covering_e(MergePolicy::Field).await;
-    let mut resumed = open(&m2, Some(token)).expect("premise: M2 serves the foreign resume");
+    let mut resumed = open(&m2, Some(token)).expect("CLAIM: M2 serves the foreign resume");
 
     m2.apply_batch(std::slice::from_ref(&e)).unwrap();
 
@@ -613,7 +613,7 @@ async fn an_entry_appended_before_a_foreign_resumes_search_is_sent() {
     let resumed = open(&m2, Some(token));
 
     assert!(fired.get(), "premise: the seam fired");
-    let mut resumed = resumed.expect("premise: M2 serves the foreign resume");
+    let mut resumed = resumed.expect("CLAIM: M2 serves the foreign resume");
     assert!(
         m2.arrival_of(&e.stamp).unwrap().is_some_and(|at| at > before),
         "premise: e lies after every position held before"

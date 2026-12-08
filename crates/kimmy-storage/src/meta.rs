@@ -139,8 +139,9 @@ pub struct CollectionMeta {
     pub mark: CollectionMark,
 }
 
-/// The two times of a collection's mark (unit ST, R2), each minted by this member in the commit that made the change
-/// (`crate::collection_mark::raise`), and each only rising.
+/// The times of a collection's mark (unit ST, R2), each minted by this member in the commit that made the change
+/// (`crate::collection_mark::raise`), and each only rising. Two are read by a change stream; the third is for a webhook
+/// alone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollectionMark {
     /// A sweep removed a live document, or rewrote one to another.
@@ -150,12 +151,24 @@ pub struct CollectionMark {
     /// again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied: Option<Hlc>,
+    /// A `field` entry that moved a document arrived as a new entry, and this member's witnessed vector had covered it
+    /// before: a repair that gives back a write the member had claimed and lacked. A change stream reads the entry
+    /// itself and is told by it, so only a webhook reads this time ([`Self::for_webhooks`]): neither [`Self::risen_over`]
+    /// nor [`Self::latest`] does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook: Option<Hlc>,
 }
 
 impl CollectionMark {
-    /// Neither time has been raised.
+    /// No time has been raised.
     pub fn is_empty(&self) -> bool {
-        self.swept.is_none() && self.applied.is_none()
+        self.swept.is_none() && self.applied.is_none() && self.webhook.is_none()
+    }
+
+    /// The time a webhook compares with the one it told its receiver of: the later of `applied` and `webhook`. A sweep's
+    /// time is not here: a drop is told by its own removal time.
+    pub fn for_webhooks(&self) -> Option<Hlc> {
+        self.applied.max(self.webhook)
     }
 
     /// The reason a stream that kept `kept` ends where this mark has risen over it: the sweep's reason wins where both
@@ -183,6 +196,7 @@ impl CollectionMark {
         CollectionMark {
             swept: self.swept.max(other.swept),
             applied: self.applied.max(other.applied),
+            webhook: self.webhook.max(other.webhook),
         }
     }
 }

@@ -7,6 +7,10 @@
 //! every read: a later time ends it (`CollectionDropped` for the sweep, which wins where both rose; else
 //! `StateApplied`). A resume of a chain opened at or before either time is refused.
 //!
+//! A third time, `webhook`, is raised where a repair by replay gives back a `field` write this member had claimed and
+//! lacked. Only a webhook reads it: a stream is told of such an entry by the entry, so neither the streams' comparison
+//! nor their resume's refusal reads it, and the clock at open and the row's joins do.
+//!
 //! **One function writes it** ([`raise`]), and only under [`MarkGuard`]: a marking commit's mint-to-commit and an
 //! open's read-to-mint exclude each other (plan 1.4), so no stream opens between a mark's mint and its commit with an
 //! `opened` above a time it never saw.
@@ -19,13 +23,15 @@ use crate::error::Result;
 use crate::meta::CollectionMeta;
 use crate::tables;
 
-/// Which of the two times a commit raises.
+/// Which of the times a commit raises.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Raise {
     /// A sweep's chunk.
     Swept,
     /// A page's state, or a change delivered again.
     Applied,
+    /// A new `field` entry that gave back a write this member's witnessed vector had covered: only a webhook reads it.
+    Webhook,
 }
 
 /// Held from before a marking commit's mint until that commit has returned, and by an open from before its read
@@ -90,6 +96,7 @@ pub(crate) fn raise(
         match raise {
             Raise::Swept => row.mark.swept = Some(time),
             Raise::Applied => row.mark.applied = Some(time),
+            Raise::Webhook => row.mark.webhook = Some(time),
         }
         Engine::put_collection_meta(txn, &row)?;
         raised = true;

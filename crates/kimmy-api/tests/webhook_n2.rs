@@ -176,6 +176,9 @@ async fn serve(keeper: Arc<Keeper>) -> std::net::SocketAddr {
                         status: 200,
                         token: None,
                     });
+                    if answer == Answer::LostOnTheWay {
+                        return; // applied, and the answer is lost on the way back (WH 4b, 4.8 (iii) and (iv))
+                    }
                     let _ = stream
                         .write_all(
                             b"HTTP/1.1 200 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -1059,14 +1062,19 @@ async fn a_takeover_after_a_sweep_reads_the_oldest_cell_shown_not_the_events_sta
         .expect("premise: A logs its write");
     fresh_pass(&a, node(0xAA)).await;
     let from_a = keeper.seen();
-    let a_events: Vec<Value> = from_a.iter().flat_map(events_of).collect();
+    // WH 4b (plan 2, section 5): A's mark of the collection stands (it holds the old cell as a page's state would), so
+    // the right build lets ONE `invalidate`, the notice, ride in front of the update. The row is about the update.
+    let (notices, a_events): (Vec<Value>, Vec<Value>) =
+        from_a.iter().flat_map(events_of).partition(|e| e["operationType"] == "invalidate");
     assert!(
-        !a_events.is_empty()
+        notices.len() <= 1
+            && !a_events.is_empty()
             && a_events.iter().all(|e| {
                 e["documentKey"]["_id"] == 1
                     && (e["operationType"] == "update" || e["operationType"] == "replace")
             }),
-        "premise: A's requests carried document 1's update alone: {a_events:?}"
+        "CLAIM (setup read): A's requests carried document 1's update alone, with at most one `invalidate` in front: \
+         {notices:?} {a_events:?}"
     );
     assert!(update.hlc > dropped.hlc, "premise: the update is stamped above the drop");
     let shown = a
@@ -1165,12 +1173,13 @@ fn root() -> kimmy_api::state::Auth {
 
 /// The subscription `id` as the API lists it.
 fn listed(state: &kimmy_api::SharedState, id: &str) -> Value {
-    let all = kimmy_api::webhooks::list(state, &root(), "shop", "orders").expect("the list");
+    let all = kimmy_api::webhooks::list(state, &root(), "shop", "orders")
+        .expect("CLAIM (setup read): the API lists");
     all["webhooks"]
         .as_array()
         .and_then(|hooks| hooks.iter().find(|h| h["id"] == id || h["_id"] == id))
         .cloned()
-        .unwrap_or_else(|| panic!("premise: the subscription is listed: {all}"))
+        .unwrap_or_else(|| panic!("CLAIM (setup read): the subscription is listed: {all}"))
 }
 
 /// WH-23: the wait, and saying why. A writer W makes document 1; A takes it as an entry and delivers it to a keeping
@@ -1278,9 +1287,9 @@ fn creation(maker: &Engine) -> Vec<kimmy_core::OplogEntry> {
 /// document 1 and lacks W's cell; B holds a write of its own to send (document 2). CLAIMS: B sends nothing while it
 /// lacks W's cell, and its status names W in `waitingOn`; once B holds W's write it continues: the receiver applies
 /// document 2; the receiver never goes back: document 1's events are applied in stamp order (pair 1 sends the entry's
-/// body; S2's render, pair 2, adds "no later event of document 1 lacks W's cell" beside it). (A right build's A also sends the span's `StateApplied`, after every wanted entry it holds at or below the
-/// span's top and before the rest: the premise looks for document 1's event among A's requests, not at a place in
-/// them.)
+/// body; S2's render, pair 2, adds "no later event of document 1 lacks W's cell" beside it). (A right build's A also
+/// sends the span's `StateApplied`, and the notice goes in front of the batch: the premise looks for document 1's event
+/// among A's requests, not at a place in them.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_takeover_waits_for_the_cells_a_page_brought_to_what_was_shown() {
     logs();
@@ -1610,12 +1619,13 @@ async fn a_takeover_after_a_report_waits_for_what_the_winner_was_shaped_by() {
     let from_a = keeper.seen();
     let received: Vec<Value> = from_a.iter().flat_map(events_of).collect();
     let report = received.iter().position(a_report_of_one).unwrap_or_else(|| {
-        panic!("premise: A's request carried the report of document 1: {from_a:?}")
+        panic!("CLAIM (setup read): A's request carried the report of document 1: {from_a:?}")
     });
     assert!(
-        received[..report].is_empty(),
-        "premise: before the report the receiver was sent nothing that can add a term to H (no change event of any \
-         document, no other report), so no term of H can cover w: {:?}",
+        received[..report].iter().all(|e| e["operationType"] == "invalidate"),
+        "CLAIM (setup read): before the report the receiver was sent nothing that can add a term to H (no change event of any \
+         document, no other report; WH 4b allows an `invalidate`, which adds nothing to H), so no term of H can \
+         cover w: {:?}",
         &received[..report]
     );
     let held = a.engine.get(&orders(&a), &x).unwrap();
@@ -1626,7 +1636,7 @@ async fn a_takeover_after_a_report_waits_for_what_the_winner_was_shaped_by() {
                 .and_then(|d| d.get("s"))
                 .and_then(|s| s.as_i32().map(i64::from).or_else(|| s.as_i64()))
                 == Some(8),
-        "premise: the report is at path `s`, whose value at A is Q's number, 7, with w's increment on it: {} \
+        "CLAIM (setup read): the report is at path `s`, whose value at A is Q's number, 7, with w's increment on it: {} \
          {held:?}",
         received[report]
     );
@@ -1636,17 +1646,17 @@ async fn a_takeover_after_a_report_waits_for_what_the_winner_was_shaped_by() {
         reported
             .split_once('-')
             .is_some_and(|(_, writer)| !writer.starts_with(&format!("{r_origin}-"))),
-        "premise: the winner A reports at `s` is not w: its stamp is not of R's origin ({r_origin}): {}",
+        "CLAIM (setup read): the winner A reports at `s` is not w: its stamp is not of R's origin ({r_origin}): {}",
         received[report]
     );
     let carrying = from_a
         .iter()
         .find(|seen| events_of(seen).iter().any(a_report_of_one))
-        .expect("premise: a request carried the report");
+        .expect("CLAIM (setup read): a request carried the report");
     let before = h_of(read_token(from_of(carrying).unwrap_or_default()).as_ref());
     assert!(
         before.get(w_write.origin()) < w_write.hlc,
-        "premise (the cure, S3, read off the token): the H on the token sent before the report does not cover w: \
+        "CLAIM (setup read, the cure, S3, read off the token): the H on the token sent before the report does not cover w: \
          {before:?}"
     );
 
@@ -1862,8 +1872,9 @@ fn carries(events: &[Value], entry: &kimmy_core::OplogEntry) -> bool {
 }
 
 /// WH-27g, a GUARD (WH plan, draft 7n, 7.4): one member that never lost delivery, and two updates of one document
-/// between two of its passes. A never plans from a token it did not issue, so it takes no boundary and passes nothing
-/// over. CLAIM: both updates arrive, in order. Green on the base, which passes nothing over; shown by its planted bug,
+/// between two of its passes. A never plans from a token it did not issue, and sends no read-again, so it takes no
+/// boundary and passes nothing over (a boundary is taken before every read-again, WH 4b). CLAIM: both updates arrive,
+/// in order. Green on the base, which passes nothing over; shown by its planted bug,
 /// the pass-over anywhere in the window.
 #[tokio::test]
 async fn two_updates_between_two_passes_of_a_member_that_never_lost_delivery_both_arrive() {
@@ -8174,13 +8185,16 @@ async fn id_world_held_span(
     (dirs, b, keeper, t_a)
 }
 
-/// WH-9r (2) (Q4, M1): [`id_world_held_span`]. B's pass refuses A's token `HeldSpan` and sends the read-again,
-/// `StateApplied`, from T_A (dispatch.rs :2302); its first send is met by `Silent`, and the next pass retries it.
-/// CLAIMS: each body carries ONE `invalidate`, `StateApplied`, with W6's id, `B` the `Hlc` of the top of T_A's delivered
-/// vector (never B's cap), `<point>` of the `from` sent, and `clusterTime` = `B`; the retry repeats the id and `B`. RED
-/// at 0f94b262 at the id.
+/// WH-9r (2) (Q4, M1): [`id_world_held_span`]. B's pass sends the read-again, `StateApplied`, from T_A; its first send is
+/// met by `Silent`, and the next pass retries it. CLAIMS: each body carries ONE `invalidate`, `StateApplied`, with W6's
+/// id, `<point>` of the `from` sent, and `clusterTime` = `B`; the retry repeats the id and `B`.
+///
+/// **Changed in WH 4b (plan 2, section 5): RED before the cure, at `B`.** `B` is now the OWED TOP (the top of B's
+/// `state_held`, which this world's page raised), and there is no refusal. Before the cure it is the `Hlc` of the top of
+/// T_A's delivered vector, which the refusal's read-again carried: the id's `B` claim fails there. The other claims
+/// (from T_A, ONE `invalidate`, `StateApplied`, the retry's same id) hold before and after.
 #[tokio::test]
-async fn a_held_span_refusals_read_again_carries_w6s_id_with_b_from_the_presented_token() {
+async fn a_held_spans_read_again_carries_w6s_id_with_b_the_owed_top() {
     let leg = "WH-9r (2)";
     let (_dirs, b, keeper, t_a) = id_world_held_span("wh3_9r_2").await;
     keeper.script.lock().push_back(Answer::Silent);
@@ -8199,7 +8213,7 @@ async fn a_held_span_refusals_read_again_carries_w6s_id_with_b_from_the_presente
         &sent[0],
         &sent[1],
         "StateApplied",
-        id_world_b_of(&t_a),
+        top_hlc(&b.engine.state_held().unwrap()),
         [id_world_point_of_body(&sent[0]), id_world_point_of_body(&sent[1])],
         leg,
     );
@@ -8266,9 +8280,20 @@ async fn id_world_lost_on_an_empty_batch(
 
     fresh_pass(&a, node(0xAA)).await;
     let first = keeper.seen();
+    // WH 4b (plan 2, section 5): A holds W's cell as state above its place, so the right build rides the notice in
+    // front of this delivery. It is told and accepted here; the world goes on from it. An `invalidate` has no
+    // `documentKey`, which `ids_in` writes as `null`.
+    let documents: Vec<String> = first
+        .first()
+        .map(ids_in)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|id| id != "null")
+        .collect();
     assert!(
-        first.len() == 1 && first[0].status == 200 && ids_in(&first[0]) == vec!["1".to_string()],
-        "CLAIM (setup read): A's first delivery carries document 1 alone, and is accepted: {:?}",
+        first.len() == 1 && first[0].status == 200 && documents == vec!["1".to_string()],
+        "CLAIM (setup read): A's first delivery carries document 1 alone (a notice may ride in front of it), and is \
+         accepted: {:?}",
         id_world_summary(&keeper, 0)
     );
     let t1 = keeper.held().expect("CLAIM (setup read): the receiver holds T1");
@@ -9051,6 +9076,10 @@ async fn the_read_again_waits_out_its_backoff(
     began: std::time::Instant,
     leg: &str,
 ) {
+    // WH 4b (addendum 1, section 4): the pass that waits writes nothing. Before the cure it never wrote; on the right
+    // build the first pass records a boundary before it sends, so a plant that records ahead of the backoff check
+    // writes again here.
+    let newest_before = own_entries(&state.engine).into_iter().map(|e| e.stamp).max();
     let second = pass(state, me, backoff).await;
     let went = began.elapsed();
     assert!(
@@ -9066,6 +9095,12 @@ async fn the_read_again_waits_out_its_backoff(
     assert_eq!(
         second.skipped_backoff, 1,
         "CLAIM ({leg}, the backoff, counted): and it counts the subscription as skipped for its backoff: {second:?}"
+    );
+    assert_eq!(
+        own_entries(&state.engine).into_iter().map(|e| e.stamp).max(),
+        newest_before,
+        "CLAIM ({leg}, the wait writes nothing): the member's newest entry of its own is the same before and after \
+         the pass that waits"
     );
     fresh_pass(state, me).await;
     let sent = drop_world_sent_since(keeper, at + 1);
@@ -9116,6 +9151,69 @@ async fn a_read_again_owed_to_a_receiver_holding_no_token_waits_for_the_backoff_
         first.failed, 1,
         "CLAIM ({leg}, setup read): the unanswered read-again is counted as a failed delivery: {first:?}"
     );
+
+    // WH 4b (addendum 1, section 4), PLANTED BY HAND: on the right build the first pass records a boundary before it
+    // sends, and that record is an entry of A's own that A's place lacks, so A would no longer be caught up at the
+    // second pass, and the ordinary backoff check, further on, would skip it: the plant "the wait at the caught-up arm
+    // left out" would never be reached. So M's progress record is written again by hand, its coverage of T2 raised at
+    // A's origin to A's newest entry of its own, and A takes it by a one-collection page, which grants nothing. M
+    // cannot do it with a pass: it would take A's record, believe the receiver holds none, and send a read-again
+    // itself. M is opened again over its directory (it was closed when the world was made).
+    let m = state_for(&w._dirs.2);
+    let a_origin = w.a.engine.origin();
+    let newest = own_entries(&w.a.engine)
+        .into_iter()
+        .map(|e| e.stamp)
+        .max()
+        .expect("premise: A's log is not empty");
+    let progress = m.engine.get_collection("__kimmy", "__webhook_progress").unwrap();
+    let key = kimmy_core::DocId::String(format!("{id}:{}", m.engine.node_id()));
+    let mut record = m
+        .engine
+        .get(&progress, &key)
+        .unwrap()
+        .expect("CLAIM (setup read): M's progress record stands, with its coverage");
+    let mut coverage = record
+        .get_document("coverage")
+        .cloned()
+        .expect("CLAIM (setup read): M's record holds a coverage");
+    let mut through = coverage.get_document("through").cloned().unwrap_or_default();
+    through.insert(
+        a_origin.to_string(),
+        bson::Binary {
+            subtype: bson::spec::BinarySubtype::Generic,
+            bytes: newest.hlc.to_bytes().to_vec(),
+        },
+    );
+    coverage.insert("through", through);
+    record.insert("coverage", coverage);
+    m.engine.replace(&progress, &key, record, false).unwrap();
+    by_pages(&w.a.engine, &m.engine, progress.id);
+    let mut places = Vec::new();
+    let on_a = w.a.engine.get_collection("__kimmy", "__webhook_progress").unwrap();
+    w.a.engine
+        .for_each_doc(&on_a, WalkScope::Background, |_, document| {
+            if document.get_str("_id").is_ok_and(|key| key.starts_with(&format!("{id}:")))
+                && document.get_str("holds").is_ok_and(str::is_empty)
+                && let Ok(place) = document.get_str("place")
+                && !place.is_empty()
+            {
+                places.push(place.to_string());
+            }
+            Ok(true)
+        })
+        .unwrap();
+    let mut joined = places.first().map(|t2| delivered_of(t2)).unwrap_or_default();
+    let (_, through) = coverage_in(&w.a.engine, id, &m.engine.node_id().to_string())
+        .expect("CLAIM (setup read): A holds M's record again, with its coverage");
+    joined.merge(&through);
+    let witnessed = w.a.engine.witnessed_vector().unwrap();
+    assert!(
+        joined.meet(&witnessed).behind(&witnessed).is_none(),
+        "CLAIM ({leg}, setup read): T2 joined with M's coverage covers A's witnessed vector, so A's second pass is \
+         caught up at its cap: joined {joined:?}, witnessed {witnessed:?}"
+    );
+
     the_read_again_waits_out_its_backoff(&w.a, node(0xAA), &w.keeper, &mut backoff, at, began, leg)
         .await;
 }
@@ -9810,11 +9908,59 @@ async fn a_field_row_held_as_state_then_dropped(
     FieldHeldThenDropped { _dirs: (dw, db), w, b, keeper, t }
 }
 
+/// What the drop's event pays in this world, for a receiver with no token: B's `state_held` is f at W's origin and nothing
+/// else, and the receiver stands below f and was told of nothing, so the one top {W: f} is owed. No row of `shop.orders`
+/// stands on B, so no mark is. PREMISE: `state_held` on B is exactly that top. CLAIM (setup read): the stored union at
+/// W's origin is below f.
+fn the_top_the_drops_event_pays(
+    world: &FieldHeldThenDropped,
+    id: &str,
+    leg: &str,
+) -> kimmy_core::VersionVector {
+    let f = stamp_of(&world.w.engine, kimmy_core::OpKind::Insert, 5);
+    let mut top = kimmy_core::VersionVector::new();
+    top.insert(f.origin(), f.hlc);
+    let held = world.b.engine.state_held().unwrap();
+    assert_eq!(held, top, "premise ({leg}, `state_held`): B holds f as state, and nothing else");
+    let union = stored_union(&world.b.engine, id);
+    assert!(
+        union.get(f.origin()) < f.hlc,
+        "CLAIM ({leg}, setup read): the stored union at W's origin is below f: {union:?}, f {f:?}"
+    );
+    top
+}
+
+/// `<point>` of an `invalidate` that pays `tops` and no mark, for a receiver with no token: the BSON bytes of the stored
+/// union, as [`point_of_union`] hashes them, then those of `{ held: tops }`, with the tops written as the union is.
+fn point_of_union_and_tops(
+    union: &kimmy_core::VersionVector,
+    tops: &kimmy_core::VersionVector,
+) -> String {
+    let written = |vector: &kimmy_core::VersionVector| {
+        let mut document = bson::Document::new();
+        for (origin, hlc) in vector.iter() {
+            document.insert(
+                origin.to_string(),
+                bson::Binary {
+                    subtype: bson::spec::BinarySubtype::Generic,
+                    bytes: hlc.to_bytes().to_vec(),
+                },
+            );
+        }
+        document
+    };
+    let mut bytes = bson::serialize_to_vec(&written(union)).unwrap();
+    bytes.extend(bson::serialize_to_vec(&doc! { "held": written(tops) }).unwrap());
+    hex16(&bytes)
+}
+
 /// The claims both receivers end in. B passes four times. CLAIMS: the receiver applies ONE `invalidate`,
 /// `CollectionDropped`, with T and its id, and nothing else of the ended life: the bodies are document 1 and then it
-/// (no read-again for the state B holds, and no body carries document 5). Then B pulls what W holds, the entry of f
-/// among it, and passes three times. CLAIMS: nothing more of the ended life, and nothing is told again. The name is made
-/// again on B and a later insert is the next body.
+/// (no read-again for the state B holds, and no body carries document 5). The id's `<point>` is of `from` for a receiver
+/// that keeps a token; with no token it is of the stored union and the top the event pays
+/// ([`the_top_the_drops_event_pays`]). Then B pulls what W holds, the entry of f among it, and passes three times.
+/// CLAIMS: nothing more of the ended life, and nothing is told again. The name is made again on B and a later insert is
+/// the next body.
 async fn the_field_row_is_never_sent(
     world: &FieldHeldThenDropped,
     id: &str,
@@ -9822,6 +9968,7 @@ async fn the_field_row_is_never_sent(
     keeping: bool,
 ) {
     let (b, keeper, t) = (&world.b, &world.keeper, world.t);
+    let paid = (!keeping).then(|| the_top_the_drops_event_pays(world, id, leg));
     let log = order_world_passes(b, node(0xBB), dispatch::Limits::default(), id, keeper, 4).await;
 
     let order = order_of(keeper);
@@ -9832,7 +9979,26 @@ async fn the_field_row_is_never_sent(
     );
     let (at, seen) = order_world_told(keeper, 0)
         .unwrap_or_else(|| panic!("CLAIM ({leg}): the `invalidate` was sent: {order:?}"));
-    order_world_assert_told(&seen, at, keeping, &log, t.hlc, orders_id(), leg);
+    match &paid {
+        None => order_world_assert_told(&seen, at, keeping, &log, t.hlc, orders_id(), leg),
+        Some(tops) => {
+            let told = invalidates_in(&events_of(&seen));
+            assert_eq!(
+                told.len(),
+                1,
+                "CLAIM ({leg}): the request carries ONE `invalidate`: {}",
+                seen.body
+            );
+            assert_the_invalidate(
+                &told[0],
+                "CollectionDropped",
+                t.hlc,
+                &point_of_union_and_tops(&order_world_union_at(&log, at), tops),
+                orders_id(),
+                leg,
+            );
+        }
+    }
 
     replicate(b, &world.w);
     for _ in 0..3 {
@@ -9857,8 +10023,10 @@ async fn the_field_row_is_never_sent(
 }
 
 /// A `field` row held as state and then dropped, a receiver with NO token. See [`a_field_row_held_as_state_then_dropped`].
-/// Nothing asks about a span for such a receiver, so the drop is told alone and f's entry, when it arrives, is history.
-/// CLAIM (WH-71t): ONE `invalidate`, `CollectionDropped`, and nothing of the ended life after it. GREEN.
+/// The receiver was never told of f, which B holds as state, so the drop's event pays it: the drop is told alone, with an
+/// id that covers the stored union and that top. f's entry, when it arrives, is history. CLAIM (WH-71t): ONE
+/// `invalidate`, `CollectionDropped`, with T and that id, and nothing of the ended life after it. RED before the cure at
+/// "carries W6's id": the point is then of the stored union alone. Plant: the drop's event hashes nothing of what it pays.
 #[tokio::test]
 async fn a_field_row_held_as_state_then_dropped_is_told_as_a_drop_alone_to_a_receiver_with_no_token()
  {
@@ -9878,4 +10046,3094 @@ async fn a_field_row_held_as_state_then_dropped_is_told_as_a_drop_alone_to_a_rec
     let id = "wh4a_71o";
     let world = a_field_row_held_as_state_then_dropped(id, leg, true).await;
     the_field_row_is_never_sent(&world, id, leg, true).await;
+}
+
+// -- WH 4b, part 1: a write the member's vector claimed and its log lacked (WH-54), the drop's backlog (WH-4-DB), the --
+// -- lost read-again's frame (4.9), the `field` span (WH-10) and ordinary replication (WH-54h) -----------------------
+//
+// The cure for these rows tells a receiver to read again (an `invalidate`, `StateApplied`) where something changed what a
+// read of the collection returns and no change of the receiver's own place can carry it, and, after any read-again, it
+// does not send a change for a document the member already holds a newer version of. Every row claims what the receiver
+// is SENT or applies; a `premise` reads the test's own steps and what storage answers to them. Nothing here names a field
+// or a function the cure adds: the notice is told by the `invalidate` the receiver applies, and the times it rests on
+// are read where storage already shows them (`state_held`, the row's `mark.applied`, the token's `endedThrough`).
+
+/// How many `invalidate` events, reason `StateApplied`, the receiver applied.
+fn state_applied_applied(keeper: &Keeper) -> usize {
+    invalidates(keeper).iter().filter(|e| e["reason"] == "StateApplied").count()
+}
+
+/// The entry stamped `stamp` in `of`'s log, whole.
+fn entry_stamped(of: &Engine, stamp: kimmy_core::Stamp) -> kimmy_core::OplogEntry {
+    everything(of)
+        .into_iter()
+        .find(|e| e.stamp == stamp)
+        .unwrap_or_else(|| panic!("premise: the log holds the entry stamped {stamp:?}"))
+}
+
+/// The time of the last state applied to `shop.orders` on `state` with no arrival of its own: its row's mark.
+fn orders_applied_mark(state: &kimmy_api::SharedState) -> Option<Hlc> {
+    state
+        .engine
+        .get_collection("shop", "orders")
+        .expect("premise: `shop.orders` stands")
+        .mark
+        .applied
+}
+
+/// What the receiver's place covers, as the member keeps it: the delivered vector of the token a receiver that keeps
+/// one holds, or the stored union of the progress records of a receiver with none.
+fn the_place_of(
+    state: &kimmy_api::SharedState,
+    id: &str,
+    keeper: &Keeper,
+    keeping: bool,
+) -> kimmy_core::VersionVector {
+    if keeping {
+        keeper.held().map(|token| delivered_of(&token)).unwrap_or_default()
+    } else {
+        stored_union(&state.engine, id)
+    }
+}
+
+/// The removal time the receiver was told of, read where the member keeps it: the token's `endedThrough` for a receiver
+/// that keeps one, and the stored progress records' for one with none (`None` where no removal was told).
+fn ended_through_of_the_receiver(
+    state: &kimmy_api::SharedState,
+    id: &str,
+    keeper: &Keeper,
+    keeping: bool,
+) -> Option<Hlc> {
+    if keeping {
+        let token = keeper.held()?;
+        return read_token(&token)?.issued?.ended_through;
+    }
+    let meta = state.engine.get_collection("__kimmy", dispatch::PROGRESS_COLLECTION).ok()?;
+    let prefix = format!("{id}:");
+    let mut told = None;
+    state
+        .engine
+        .for_each_doc(&meta, WalkScope::Background, |_, document| {
+            if document.get_str("_id").is_ok_and(|key| key.starts_with(&prefix))
+                && let Some(bson::Bson::Binary(raw)) = document.get("endedThrough")
+                && let Ok(bytes) = raw.bytes.as_slice().try_into()
+            {
+                told = told.max(Some(Hlc::from_bytes(bytes)));
+            }
+            Ok(true)
+        })
+        .unwrap();
+    told
+}
+
+// -- WH-54: a member whose vector claimed a write its log lacked, and the write is replayed -------------------------------
+
+/// WH-54's world, PLANTED BY HAND (a claimed vector). W makes `shop.orders` (`document`, or `field` where `field` is
+/// asked) with document 1; B takes it by entries and has a receiver (keeping, or with no token). W then writes document
+/// 5 (u), which B does not take. B's witnessed vector is raised to W's by `absorb_witnessed`, so it CLAIMS u while its log
+/// holds no entry of it and no document 5 stands: a member whose vector was raised past a write it never applied, as a
+/// restore or a repair leaves it. B passes once, which delivers document 1; the window is the whole log, so the receiver's
+/// place is carried to B's cap, which covers u. PREMISE: B's witnessed vector claims u, B holds no entry of it and no
+/// document 5. CLAIMS (setup read): document 1 is delivered, and the receiver's place covers u at W's origin. Answers the
+/// directories, W, B, the receiver and u.
+struct ClaimedWorld {
+    dirs: (tempfile::TempDir, tempfile::TempDir),
+    w: kimmy_api::SharedState,
+    b: kimmy_api::SharedState,
+    keeper: Arc<Keeper>,
+    u: kimmy_core::Stamp,
+}
+
+async fn a_vector_that_claims_a_write_the_member_lacks(
+    id: &str,
+    leg: &str,
+    field: bool,
+    keeping: bool,
+) -> ClaimedWorld {
+    let (dw, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (w, b) = (state_for(&dw), state_for(&db));
+    let on_w = if field { field_orders(&w) } else { document_orders(&w) };
+    w.engine.insert(&on_w, doc! { "_id": 1_i64, "v": 1_i64 }).unwrap();
+    replicate(&b, &w);
+    let keeper = if keeping {
+        keeping_receiver(&b, id, &[]).await
+    } else {
+        tokenless_receiver(&b, id, &[]).await
+    };
+    later();
+    let u = drop_world_insert(&w, 5);
+    b.engine.absorb_witnessed(&w.engine.witnessed_vector().unwrap()).unwrap();
+    assert!(
+        b.engine.witnessed_vector().unwrap().get(u.origin()) >= u.hlc
+            && b.engine.oplog_entry(&u).unwrap().is_none()
+            && !holds_in(&b.engine, "orders", 5),
+        "premise ({leg}): B's witnessed vector claims u, and B holds no entry of u and no document 5: u {u:?}"
+    );
+    fresh_pass(&b, node(0xBB)).await;
+    assert_eq!(
+        keeper.applied_ids(),
+        vec!["1".to_string()],
+        "CLAIM ({leg}, setup read): B delivers document 1"
+    );
+    let place = the_place_of(&b, id, &keeper, keeping);
+    assert!(
+        place.get(u.origin()) >= u.hlc,
+        "CLAIM ({leg}, setup read): the accepted delivery's place covers u at W's origin: place {place:?}, u {u:?}"
+    );
+    ClaimedWorld { dirs: (dw, db), w, b, keeper, u }
+}
+
+/// The replay of u on B (`apply_batch` of W's entry, which B's vector already claims). PREMISE (before it, `field`
+/// only): the row holds no time. CLAIMS (setup read), after it: document 5 stands on B; for a `document`
+/// collection the row's mark (`applied`) rose, which is the `document` arm's own clause for a write the vector had
+/// covered; for a `field` collection the row held no time before (so a plant that loses an unread time is reached), it
+/// did NOT rise and `state_held` did not move, so the leg proves the route the cure adds and not the older one.
+fn the_replay(world: &ClaimedWorld, field: bool, leg: &str) {
+    let (b, u) = (&world.b, world.u);
+    let (mark, held) = (orders_applied_mark(b), b.engine.state_held().unwrap());
+    if field {
+        let row = b.engine.get_collection("shop", "orders").unwrap();
+        assert!(
+            row.mark.applied.is_none() && row.mark.swept.is_none(),
+            "premise ({leg}): the row holds no time before the replay, so a plant that loses an unread time is reached: \
+             {:?}",
+            (row.mark.applied, row.mark.swept)
+        );
+    }
+    let entry = entry_stamped(&world.w.engine, u);
+    b.engine.apply_batch(std::slice::from_ref(&entry)).unwrap();
+    assert!(
+        holds_in(&b.engine, "orders", 5),
+        "CLAIM ({leg}, setup read): the replay of u changed B: document 5 stands"
+    );
+    if field {
+        assert!(
+            orders_applied_mark(b) == mark && b.engine.state_held().unwrap() == held,
+            "CLAIM ({leg}, setup read): the replay of a `field` entry raised no mark and moved no `state_held`: mark {mark:?} \
+             then {:?}",
+            orders_applied_mark(b)
+        );
+    } else {
+        assert!(
+            orders_applied_mark(b) > mark,
+            "CLAIM ({leg}, setup read): the replay of a `document` entry the vector had covered raised the row's mark: {mark:?} \
+             then {:?}",
+            orders_applied_mark(b)
+        );
+    }
+}
+
+/// The first half of WH-54's claims, for every leg. B passes three times. CLAIM (`leg`): the receiver applies ONE
+/// `invalidate`, `StateApplied`: it is told to read again, because what a read of the collection returns changed and
+/// nothing the receiver was sent carries it.
+async fn the_repair_is_told_once(b: &kimmy_api::SharedState, keeper: &Keeper, leg: &str) {
+    for _ in 0..3 {
+        fresh_pass(b, node(0xBB)).await;
+    }
+    assert_eq!(
+        state_applied_applied(keeper),
+        1,
+        "CLAIM ({leg}): the receiver applies ONE `invalidate`, StateApplied, after the repair: {:?}",
+        order_world_requests(keeper)
+    );
+}
+
+/// The second half, for every leg (WH-54c). A heartbeat's write, a restart of B and two passes. CLAIM (WH-54c): the
+/// receiver is still told ONCE, and was sent it once. Then the witness: a later insert of another document (9) is the
+/// next body, with no `invalidate`.
+async fn and_never_again(
+    b: kimmy_api::SharedState,
+    dir: &tempfile::TempDir,
+    keeper: &Keeper,
+    leg: &str,
+) {
+    pass_under(&b, node(0xBB), every_pass_records()).await; // a heartbeat's write
+    let b = order_world_restart(b, dir);
+    for _ in 0..2 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    assert!(
+        state_applied_applied(keeper) == 1 && invalidates_sent(keeper).len() == 1,
+        "CLAIM ({leg}, WH-54c): after a heartbeat's write and a restart the receiver is not told a second time: {:?}",
+        order_world_requests(keeper)
+    );
+    later();
+    drop_world_insert(&b, 9);
+    let at = keeper.seen().len();
+    fresh_pass(&b, node(0xBB)).await;
+    assert!(
+        drop_world_next_body_is(keeper, at, 9),
+        "CLAIM ({leg}, the witness): a later insert is the next body, with no `invalidate`: {:?}",
+        drop_world_sent_since(keeper, at)
+    );
+}
+
+/// WH-54 (a), a `document` collection, a receiver that KEEPS a token. B's vector claims u, which B lacks, and B's
+/// accepted delivery covers it ([`a_vector_that_claims_a_write_the_member_lacks`], planted by hand). The replay gives u
+/// back below the place (the row's mark rises, a `document` clause), so it is never sent. CLAIMS (WH-54a): the receiver
+/// applies ONE `invalidate`, `StateApplied`; (WH-54c) it is not told again by passes, a heartbeat or a restart; the
+/// witness is the next body. RED today at the first: nothing tells the receiver, and u is never sent.
+#[tokio::test]
+async fn a_write_replayed_below_the_place_of_a_keeping_receiver_is_told_to_it_once_in_a_document_collection()
+ {
+    let (leg, id) = ("WH-54a", "wh4b_54a");
+    let world = a_vector_that_claims_a_write_the_member_lacks(id, leg, false, true).await;
+    the_replay(&world, false, leg);
+    let ClaimedWorld { dirs, b, keeper, .. } = world;
+    the_repair_is_told_once(&b, &keeper, leg).await;
+    and_never_again(b, &dirs.1, &keeper, leg).await;
+}
+
+/// WH-54 (b): (a) for a receiver with NO token. The place is the stored records' union, which covers u. CLAIMS (WH-54b),
+/// (WH-54c) and the witness as (a). RED today at the first.
+#[tokio::test]
+async fn a_write_replayed_below_the_place_of_a_receiver_with_no_token_is_told_to_it_once_in_a_document_collection()
+ {
+    let (leg, id) = ("WH-54b", "wh4b_54b");
+    let world = a_vector_that_claims_a_write_the_member_lacks(id, leg, false, false).await;
+    the_replay(&world, false, leg);
+    let ClaimedWorld { dirs, b, keeper, .. } = world;
+    the_repair_is_told_once(&b, &keeper, leg).await;
+    and_never_again(b, &dirs.1, &keeper, leg).await;
+}
+
+/// WH-54 (d), "2a", a receiver that KEEPS a token, a `document` collection. WH-54 (a)'s steps, PLANTED BY HAND the same
+/// way, with an older write of u's document. W writes document 7 (x0) and document 1; A and B take them. A replaces 7 as
+/// e (`v: "e"`); then W, which never took e, replaces 7 as u (`v: "u"`), stamped above e. B's witnessed vector is raised to
+/// W's (it claims u and lacks it), and B passes: it delivers document 1 and 7 (x0), and the place covers u at W's
+/// origin. THEN e comes to B by a window and is applied (B holds document 7 as e), so e stands above the place at A's
+/// origin, under the cap, and unsent; and THEN u is replayed (B holds 7 as u). No pass ran in between. PREMISES: B's
+/// witnessed vector claims u and B lacks it; before the replay B holds 7 as e and the entry e. CLAIMS (setup read):
+/// document 7 (x0) is delivered with 1, nothing of e has been sent; after the replay B holds 7 as u and the row's mark
+/// rose. CLAIMS (WH-54d):
+/// the receiver applies ONE `invalidate`, `StateApplied`; after it no body carries document 7 at an image other than the
+/// one B holds (`u`'s), so e is not sent over it; (WH-54c) and the witness as (a). RED today at the first: e goes, with
+/// its own older image, and nothing tells the receiver to read.
+#[tokio::test]
+async fn an_older_write_applied_and_unsent_is_not_sent_over_the_newer_one_a_replay_gives_back() {
+    let (leg, id) = ("WH-54d", "wh4b_54d");
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (w, a, b) = (state_for(&dirs[0]), state_for(&dirs[1]), state_for(&dirs[2]));
+    let on_w = document_orders(&w);
+    w.engine.insert(&on_w, doc! { "_id": 1_i64, "v": "1" }).unwrap();
+    w.engine.insert(&on_w, doc! { "_id": 7_i64, "v": "x0" }).unwrap();
+    replicate(&a, &w);
+    replicate(&b, &w);
+    let keeper = keeping_receiver(&b, id, &[]).await;
+    later();
+    let on_a = a.engine.get_collection("shop", "orders").unwrap();
+    let seven = kimmy_core::DocId::Int64(7);
+    a.engine.replace(&on_a, &seven, doc! { "_id": 7_i64, "v": "e" }, false).unwrap();
+    let e = stamp_of(&a.engine, kimmy_core::OpKind::Replace, 7);
+    later();
+    w.engine.replace(&on_w, &seven, doc! { "_id": 7_i64, "v": "u" }, false).unwrap();
+    let u = stamp_of(&w.engine, kimmy_core::OpKind::Replace, 7);
+    assert!(e < u, "premise ({leg}): u is stamped above e: e {e:?}, u {u:?}");
+    b.engine.absorb_witnessed(&w.engine.witnessed_vector().unwrap()).unwrap();
+    assert!(
+        b.engine.witnessed_vector().unwrap().get(u.origin()) >= u.hlc
+            && b.engine.oplog_entry(&u).unwrap().is_none(),
+        "premise ({leg}): B's witnessed vector claims u, and B holds no entry of u: u {u:?}"
+    );
+    fresh_pass(&b, node(0xBB)).await;
+    assert_eq!(
+        keeper.applied_ids(),
+        vec!["1".to_string(), "7".to_string()],
+        "CLAIM ({leg}, setup read): B delivers documents 1 and 7 (x0)"
+    );
+    let place = the_place_of(&b, id, &keeper, true);
+    assert!(
+        place.get(u.origin()) >= u.hlc && place.get(e.origin()) < e.hlc,
+        "CLAIM ({leg}, setup read): the place covers u at W's origin and lacks e at A's: place {place:?}, e {e:?}"
+    );
+    b.engine.apply_batch(std::slice::from_ref(&entry_stamped(&a.engine, e))).unwrap();
+    assert!(
+        stored_of(&b, 7).is_some_and(|d| d["v"] == "e")
+            && b.engine.oplog_entry(&e).unwrap().is_some()
+            && b.engine.witnessed_vector().unwrap().get(e.origin()) >= e.hlc,
+        "premise ({leg}): B holds document 7 as e, the entry e is in B's log and under its cap"
+    );
+    assert!(
+        event_of(&applied_events(&keeper), &entry_stamped(&a.engine, e)).is_none(),
+        "CLAIM ({leg}, setup read): nothing of e has been sent"
+    );
+    let mark = orders_applied_mark(&b);
+    b.engine.apply_batch(std::slice::from_ref(&entry_stamped(&w.engine, u))).unwrap();
+    assert!(
+        stored_of(&b, 7).is_some_and(|d| d["v"] == "u") && orders_applied_mark(&b) > mark,
+        "CLAIM ({leg}, setup read): the replay of u changed document 7 on B to u's, and the row's mark rose"
+    );
+
+    the_repair_is_told_once(&b, &keeper, leg).await;
+    let applied = applied_events(&keeper);
+    let notice = applied.iter().position(|e| e["operationType"] == "invalidate").unwrap_or(0);
+    let stored = stored_of(&b, 7);
+    let sevens: Vec<&Value> =
+        applied[notice..].iter().filter(|event| event["documentKey"]["_id"] == 7).collect();
+    assert!(
+        sevens.iter().all(|event| event.get("fullDocument") == stored.as_ref()),
+        "CLAIM ({leg}, no older image): after the `invalidate` no body carries document 7 at an image other than B's \
+         ({stored:?}): {sevens:?}"
+    );
+    and_never_again(b, &dirs[2], &keeper, leg).await;
+}
+
+/// WH-54 (e): a `field` collection, a receiver that KEEPS a token, the new clause: the replay by `apply_batch` of an
+/// entry the vector had covered. The world is (a)'s, `field` ([`a_vector_that_claims_a_write_the_member_lacks`], planted
+/// by hand). PREMISE ([`the_replay`]): document 5 stands on B, the row's mark did not rise and `state_held` did not
+/// move. Between the repair and the next pass an index is made on the collection and B is closed and opened again.
+/// CLAIMS (WH-54e): the receiver applies ONE `invalidate`, `StateApplied`; (WH-54c) and the witness as (a). RED today at
+/// the first: a `field` apply that is a new arrival raises no mark, and nothing else tells the receiver.
+#[tokio::test]
+async fn a_write_replayed_below_the_place_of_a_keeping_receiver_is_told_to_it_once_in_a_field_collection()
+ {
+    let (leg, id) = ("WH-54e", "wh4b_54e");
+    let world = a_vector_that_claims_a_write_the_member_lacks(id, leg, true, true).await;
+    the_replay(&world, true, leg);
+    let ClaimedWorld { dirs, b, keeper, .. } = world;
+    let fields = vec![kimmy_storage::IndexField::ascending("v")];
+    b.engine.create_index("shop", "orders", fields, false, None).unwrap();
+    assert!(
+        holds_in(&b.engine, "orders", 5),
+        "premise ({leg}): the index was made on `shop.orders`, which still holds document 5"
+    );
+    let b = order_world_restart(b, &dirs.1);
+    the_repair_is_told_once(&b, &keeper, leg).await;
+    and_never_again(b, &dirs.1, &keeper, leg).await;
+}
+
+/// WH-54 (f): (e) for a receiver with NO token. CLAIMS (WH-54f), (WH-54c) and the witness as (a). RED today at the
+/// first.
+#[tokio::test]
+async fn a_write_replayed_below_the_place_of_a_receiver_with_no_token_is_told_to_it_once_in_a_field_collection()
+ {
+    let (leg, id) = ("WH-54f", "wh4b_54f");
+    let world = a_vector_that_claims_a_write_the_member_lacks(id, leg, true, false).await;
+    the_replay(&world, true, leg);
+    let ClaimedWorld { dirs, b, keeper, .. } = world;
+    let fields = vec![kimmy_storage::IndexField::ascending("v")];
+    b.engine.create_index("shop", "orders", fields, false, None).unwrap();
+    assert!(
+        holds_in(&b.engine, "orders", 5),
+        "premise ({leg}): the index was made on `shop.orders`, which still holds document 5"
+    );
+    let b = order_world_restart(b, &dirs.1);
+    the_repair_is_told_once(&b, &keeper, leg).await;
+    and_never_again(b, &dirs.1, &keeper, leg).await;
+}
+
+/// WH-54 (g): a `field` collection, a receiver that KEEPS a token, the mark route. The world is (e)'s, up to B's
+/// delivery (PLANTED BY HAND: a claimed vector). Then B takes `shop.orders` from W by a one-collection page, so document 5
+/// reaches it as STATE: no entry, the row's mark rises, and `state_held` at W's origin is u's, which the receiver's place
+/// already covers, so nothing but the mark tells it. CLAIMS (setup read): document 5 stands on B, B's log holds no
+/// entry of u, the row's mark rose, and `state_held` is not above the place at W's origin. CLAIMS (WH-54g): the receiver applies ONE
+/// `invalidate`, `StateApplied`; (WH-54c) and the witness as (a). RED today at the first.
+#[tokio::test]
+async fn a_page_that_changes_a_document_below_the_place_of_a_keeping_receiver_is_told_to_it_once_in_a_field_collection()
+ {
+    let (leg, id) = ("WH-54g", "wh4b_54g");
+    let world = a_vector_that_claims_a_write_the_member_lacks(id, leg, true, true).await;
+    let (b, u) = (&world.b, world.u);
+    let mark = orders_applied_mark(b);
+    by_pages(&b.engine, &world.w.engine, orders_id());
+    let place = the_place_of(b, id, &world.keeper, true);
+    assert!(
+        holds_in(&b.engine, "orders", 5)
+            && b.engine.oplog_entry(&u).unwrap().is_none()
+            && orders_applied_mark(b) > mark
+            && b.engine.state_held().unwrap().get(u.origin()) <= place.get(u.origin()),
+        "CLAIM ({leg}, setup read): the page brought document 5 as state, with no entry of u, the row's mark rose and \
+         `state_held` is not above the place: mark {mark:?} then {:?}, place {place:?}",
+        orders_applied_mark(b)
+    );
+    let ClaimedWorld { dirs, b, keeper, .. } = world;
+    the_repair_is_told_once(&b, &keeper, leg).await;
+    and_never_again(b, &dirs.1, &keeper, leg).await;
+}
+
+// -- WH-4-DB: the drop's backlog, a receiver that keeps a token ---------------------------------------------------------
+
+/// WH-4-DB (addendum 1, section 3), a receiver that KEEPS a token, one member. `shop.orders` is a `document` collection.
+/// Document 1 is delivered (the member's own token). `orders` is dropped (T) and made again; in the new life document
+/// 2 is inserted and replaced twice (`first`, `second`, `third`), with no pass in between, so its three entries are in
+/// the log above T. PREMISES: the new row's floor is T, and the three entries of document 2 are in the log, above T.
+/// CLAIMS (setup read): document 1 is delivered; T is complete. CLAIMS: (WH-4-DB, the drop's event) the first pass sends
+/// the drop's `invalidate`, alone; (WH-4-DB) after it exactly ONE event of document 2 is sent, and it carries the newest
+/// image: the member holds only the newest, and an older image sent after the receiver's read would put it back; (the
+/// witness) a later insert is the next body. RED today at the second: the three entries go, the first two with their
+/// older images.
+#[tokio::test]
+async fn a_drops_backlog_of_the_new_life_is_sent_to_a_keeping_receiver_as_the_newest_image_alone() {
+    let (leg, id) = ("WH-4-DB", "wh4b_4db");
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    document_orders(&state);
+    let keeper = keeping_receiver(&state, id, &[]).await;
+    insert(&state, 1);
+    fresh_pass(&state, node(0xAA)).await;
+    assert_eq!(
+        keeper.applied_ids(),
+        vec!["1".to_string()],
+        "CLAIM ({leg}, setup read): document 1 is delivered"
+    );
+    later();
+    let t = drop_orders(&state);
+    later();
+    let on = document_orders(&state);
+    let two = kimmy_core::DocId::Int64(2);
+    state.engine.insert(&on, doc! { "_id": 2_i64, "v": "first" }).unwrap();
+    later();
+    state.engine.replace(&on, &two, doc! { "_id": 2_i64, "v": "second" }, false).unwrap();
+    later();
+    state.engine.replace(&on, &two, doc! { "_id": 2_i64, "v": "third" }, false).unwrap();
+    let row = state.engine.get_collection("shop", "orders").expect("premise: the new row stands");
+    let backlog: Vec<_> = document_entries(&state.engine)
+        .into_iter()
+        .filter(|e| e.doc_id == Some(two.clone()))
+        .collect();
+    assert!(
+        row.incarnation_floor == Some(t.hlc)
+            && backlog.len() == 3
+            && backlog.iter().all(|e| e.stamp.hlc > t.hlc),
+        "premise ({leg}): the new row's floor is T, and the three entries of document 2 are in the log above it: \
+         floor {:?}, T {t:?}, entries {:?}",
+        row.incarnation_floor,
+        backlog.iter().map(|e| e.stamp).collect::<Vec<_>>()
+    );
+    assert!(
+        matches!(
+            state.engine.removal_time("shop", "orders"),
+            Ok(kimmy_storage::RemovalTime::Complete(complete)) if complete == t.hlc
+        ),
+        "CLAIM ({leg}, setup read): T is complete, and is the drop's own stamp {t:?}"
+    );
+
+    let at = keeper.seen().len();
+    fresh_pass(&state, node(0xAA)).await;
+    let first = keeper.seen().get(at).cloned();
+    assert!(
+        first.as_ref().is_some_and(|seen| {
+            let events = events_of(seen);
+            seen.status == 200 && events.len() == 1 && is_the_drop_notice(seen, &events[0], t.hlc)
+        }),
+        "CLAIM ({leg}, the drop's event): the first pass sends the drop's `invalidate`, alone: {:?}",
+        order_world_requests(&keeper)
+    );
+    for _ in 0..3 {
+        fresh_pass(&state, node(0xAA)).await;
+    }
+    let applied = applied_events(&keeper);
+    let of_two: Vec<&Value> = applied.iter().filter(|e| e["documentKey"]["_id"] == 2).collect();
+    assert!(
+        of_two.len() == 1 && of_two[0].get("fullDocument") == stored_of(&state, 2).as_ref(),
+        "CLAIM ({leg}): after the drop's event exactly ONE event of document 2 is sent, and it carries the newest \
+         image ({:?}): {of_two:?}",
+        stored_of(&state, 2)
+    );
+    later();
+    drop_world_insert(&state, 9);
+    let at = keeper.seen().len();
+    fresh_pass(&state, node(0xAA)).await;
+    assert!(
+        drop_world_next_body_is(&keeper, at, 9),
+        "CLAIM ({leg}, the witness): a later insert is the next body, with no `invalidate`: {:?}",
+        drop_world_sent_since(&keeper, at)
+    );
+}
+
+// -- 4.9: the lost read-again's frame, a receiver that keeps a token ----------------------------------------------------
+
+/// The frame world of 4.9 (plan 2, 4.9). `shop.orders` is a `document` collection on B, which has document 1 and a
+/// receiver that KEEPS a token; B passes once, so the receiver holds T1, B's own token. A and W
+/// take the collection's creation (and nothing else). A, which holds nothing of W, writes document 7 as e (`v: "e"`)
+/// and B takes it by a window (`apply_batch`), so e is applied on B, under its cap, above its place at A's origin. W,
+/// which has taken A's entry, replaces 7 as f (`v: "f"`), and B takes `shop.orders` from W by a one-collection page, so
+/// B holds f in its log (under `Hold`), stores f, and its cap does not reach f: a page of one collection grants
+/// nothing. PREMISES: B's witnessed vector covers e and not f; B stores f; both entries are in B's log. CLAIM
+/// (setup read): no notice is owed before the frame (the row's mark has not risen and `state_held` is not above the
+/// place at W's origin). The receiver then forgets its token. CLAIM (setup read): the next pass sends e from T1 and the receiver refuses it `412` naming
+/// `none`. The pass after it sends the frame. Answers the directories, B, W, the receiver and f.
+struct LostFrame {
+    _dirs: Vec<tempfile::TempDir>,
+    b: kimmy_api::SharedState,
+    w: kimmy_api::SharedState,
+    keeper: Arc<Keeper>,
+    f: kimmy_core::Stamp,
+}
+
+async fn a_receiver_that_lost_its_token_with_an_older_write_owed(id: &str, leg: &str) -> LostFrame {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (b, a, w) = (state_for(&dirs[0]), state_for(&dirs[1]), state_for(&dirs[2]));
+    let seven = kimmy_core::DocId::Int64(7);
+    document_orders(&b);
+    insert(&b, 1);
+    let creations = creation(&b.engine);
+    a.engine.apply_batch(&creations).unwrap();
+    w.engine.apply_batch(&creations).unwrap();
+    let keeper = keeping_receiver(&b, id, &[]).await;
+    fresh_pass(&b, node(0xBB)).await;
+    let t1 = keeper.held().unwrap_or_else(|| {
+        panic!(
+            "CLAIM ({leg}, setup read): document 1 is delivered, and the receiver holds T1: {:?}",
+            keeper.seen()
+        )
+    });
+    later();
+    let on_a = a.engine.get_collection("shop", "orders").unwrap();
+    a.engine.insert(&on_a, doc! { "_id": 7_i64, "v": "e" }).unwrap();
+    let e = stamp_of(&a.engine, kimmy_core::OpKind::Insert, 7);
+    b.engine.apply_batch(&own_entries(&a.engine)).unwrap();
+    w.engine.apply_batch(&own_entries(&a.engine)).unwrap();
+    later();
+    let on_w = w.engine.get_collection("shop", "orders").unwrap();
+    w.engine.replace(&on_w, &seven, doc! { "_id": 7_i64, "v": "f" }, false).unwrap();
+    let f = stamp_of(&w.engine, kimmy_core::OpKind::Replace, 7);
+    by_pages(&b.engine, &w.engine, orders_id());
+    let witnessed = b.engine.witnessed_vector().unwrap();
+    assert!(
+        witnessed.get(e.origin()) >= e.hlc
+            && witnessed.get(f.origin()) < f.hlc
+            && stored_of(&b, 7).is_some_and(|d| d["v"] == "f")
+            && b.engine.oplog_entry(&e).unwrap().is_some()
+            && b.engine.oplog_entry(&f).unwrap().is_some(),
+        "premise ({leg}): B's cap covers e and not f, B stores f, and both entries are in its log: witnessed \
+         {witnessed:?}, e {e:?}, f {f:?}"
+    );
+    let place = delivered_of(&t1);
+    assert!(
+        orders_applied_mark(&b).is_none()
+            && b.engine.state_held().unwrap().get(f.origin()) <= place.get(f.origin()),
+        "CLAIM ({leg}, setup read): no notice is owed before the frame: B's mark has not risen and `state_held` is not above the \
+         place at W's origin: mark {:?}, state_held {:?}, place {place:?}",
+        orders_applied_mark(&b),
+        b.engine.state_held().unwrap()
+    );
+    keeper.forget();
+    let at = keeper.seen().len();
+    fresh_pass(&b, node(0xBB)).await;
+    assert!(
+        keeper.seen().get(at).is_some_and(|seen| {
+            seen.status == 412
+                && seen.token.as_deref() == Some("none")
+                && from_of(seen) == Some(t1.as_str())
+                && ids_in(seen) == vec!["7".to_string()]
+        }),
+        "CLAIM ({leg}, setup read): B sends e from T1 and the receiver, which holds none, refuses it `412` naming \
+         `none`: {:?}",
+        id_world_summary(&keeper, at)
+    );
+    LostFrame { _dirs: dirs, b, w, keeper, f }
+}
+
+/// WH-4.9, the lost read-again's frame, a receiver that KEEPS a token. [`LostFrame`]: the
+/// next pass sends ONE envelope, the read-again `StateApplied` first and e behind it. CLAIM (setup read): the request
+/// from empty that carries the `invalidate` first is accepted. CLAIMS (WH-4.9): (2) from the read-again on no body
+/// carries document 7 at an image other than the one B holds (f's): the receiver reads f, and an older image sent
+/// behind the read would put e back for good where W never comes back; (3) the witness: a later insert (document 9) is
+/// the next body; (4) after a pull covers W, f is sent (an entry equal to the stored record is sent), and it carries
+/// B's image. RED today at (2): e follows the read-again in the same envelope.
+#[tokio::test]
+async fn a_lost_read_again_is_not_followed_by_an_older_image_of_a_document_the_member_holds_newer()
+{
+    let (leg, id) = ("WH-4.9", "wh4b_49");
+    let world = a_receiver_that_lost_its_token_with_an_older_write_owed(id, leg).await;
+    let (b, keeper, f) = (&world.b, &world.keeper, world.f);
+    let at = keeper.seen().len();
+
+    fresh_pass(b, node(0xBB)).await; // the frame
+
+    let told = order_world_told(keeper, at);
+    assert!(
+        told.as_ref().is_some_and(|(_, seen)| {
+            seen.status == 200
+                && from_of(seen) == Some("")
+                && events_of(seen).first().is_some_and(|e| {
+                    e["operationType"] == "invalidate" && e["reason"] == "StateApplied"
+                })
+        }),
+        "CLAIM ({leg}, setup read): the read-again, StateApplied, leads an accepted request from empty: {:?}",
+        id_world_summary(keeper, at)
+    );
+    let applied = applied_events(keeper);
+    let read_at = applied.iter().position(|e| e["operationType"] == "invalidate").unwrap_or(0);
+    let stored = stored_of(b, 7);
+    let sevens: Vec<&Value> =
+        applied[read_at..].iter().filter(|event| event["documentKey"]["_id"] == 7).collect();
+    assert!(
+        sevens.iter().all(|event| event.get("fullDocument") == stored.as_ref()),
+        "CLAIM ({leg}): from the read-again on no body carries document 7 at an image other than B's ({stored:?}): \
+         {sevens:?}"
+    );
+    later();
+    drop_world_insert(b, 9);
+    let at = keeper.seen().len();
+    fresh_pass(b, node(0xBB)).await;
+    assert!(
+        drop_world_next_body_is(keeper, at, 9),
+        "CLAIM ({leg}, the witness): a later insert is the next body, with no `invalidate`: {:?}",
+        drop_world_sent_since(keeper, at)
+    );
+    replicate(b, &world.w);
+    for _ in 0..3 {
+        fresh_pass(b, node(0xBB)).await;
+    }
+    let f_entry = entry_stamped(&world.w.engine, f);
+    assert!(
+        event_of(&applied_events(keeper), &f_entry)
+            .is_some_and(|event| event.get("fullDocument") == stored_of(b, 7).as_ref()),
+        "CLAIM ({leg}, after a pull): f is sent once a pull covers W, with B's image: {:?}",
+        id_world_summary(keeper, at)
+    );
+}
+
+/// Two writes of one document, held above the cap at two origins, and a receiver that holds the member's own token or a
+/// token another member issued. `shop.orders` is a `document` collection. W1 writes document 7 as g (`v: "g"`); W2,
+/// which has taken it, replaces it as f (`v: "f"`); each comes to the delivering member by a ONE-COLLECTION page, g
+/// first, so both are in its log and above its cap at their origins and it stores f. Answers the directories, the
+/// delivering member, W1, the receiver, g and f.
+struct HeldPair {
+    _dirs: Vec<tempfile::TempDir>,
+    b: kimmy_api::SharedState,
+    w1: kimmy_api::SharedState,
+    keeper: Arc<Keeper>,
+    g: kimmy_core::Stamp,
+    f: kimmy_core::Stamp,
+}
+
+/// The claims both legs of 4.9 end in. The member takes g's entry alone by a batch, which covers g's origin
+/// and not f's (PREMISE: its witnessed vector covers g and not f); then three passes. CLAIM: no body carries g, which
+/// the member holds as an older image of a document it stores as f. Then the witness: a later insert (document 9) is
+/// the next body, with no `invalidate`.
+async fn the_older_of_two_held_writes_is_never_sent(world: &HeldPair, leg: &str) {
+    let (b, w1, keeper, g, f) = (&world.b, &world.w1, &world.keeper, world.g, world.f);
+    let g_entry = entry_stamped(&w1.engine, g);
+    b.engine.apply_batch(std::slice::from_ref(&g_entry)).unwrap();
+    let witnessed = b.engine.witnessed_vector().unwrap();
+    assert!(
+        witnessed.get(g.origin()) >= g.hlc && witnessed.get(f.origin()) < f.hlc,
+        "premise ({leg}): the pull covers g's origin and not f's: witnessed {witnessed:?}, g {g:?}, f {f:?}"
+    );
+    for _ in 0..3 {
+        fresh_pass(b, node(0xBB)).await;
+    }
+    assert!(
+        !bodies(keeper).contains(&dispatch::event_id(&g_entry)),
+        "CLAIM ({leg}): no body carries g, an older image of document 7, which B holds as f: {:?}",
+        order_world_requests(keeper)
+    );
+    later();
+    drop_world_insert(b, 9);
+    let at = keeper.seen().len();
+    fresh_pass(b, node(0xBB)).await;
+    assert!(
+        drop_world_next_body_is(keeper, at, 9),
+        "CLAIM ({leg}, the witness): a later insert is the next body, with no `invalidate`: {:?}",
+        drop_world_sent_since(keeper, at)
+    );
+}
+
+/// WH-4.9 (ii), E3's read-again on B's own token (addendum 1, section 2). B has document 1, delivered (T1); W1 and W2 take
+/// the collection's creation. W1 writes `shop.elsewhere` (w0, which the subscription does not want), then g; W2 takes g
+/// and replaces it as f. B takes W1's entries through w0 by a window, then g and f by pages ([`HeldPair`]). Retention on
+/// B (a cutoff just below g) removes w0 and what is older, so it has collected something above B's place at W1's
+/// origin and at or below its cap: E3 speaks. PREMISES: g is at least 2 ms after w0; both g and f are above B's cap at
+/// their origins and in its log. CLAIMS (setup read): retention removed w0 and kept g and f; B's pass sends ONE
+/// `invalidate`, `EventsNotRetained`, alone, from T1, and the receiver applies it. Then [`the_older_of_two_held_writes_is_never_sent`].
+/// RED today at its CLAIM: g, above the read-again's place and under the cap the pull gives, is sent with its older image.
+#[tokio::test]
+async fn the_older_of_two_writes_held_above_the_cap_is_not_sent_after_a_read_again_for_collected_events()
+ {
+    let (leg, id) = ("WH-4.9 (ii)", "wh4b_49ii");
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (b, w1, w2) = (state_for(&dirs[0]), state_for(&dirs[1]), state_for(&dirs[2]));
+    let seven = kimmy_core::DocId::Int64(7);
+    document_orders(&b);
+    insert(&b, 1);
+    let creations = creation(&b.engine);
+    w1.engine.apply_batch(&creations).unwrap();
+    w2.engine.apply_batch(&creations).unwrap();
+    let keeper = keeping_receiver(&b, id, &[]).await;
+    fresh_pass(&b, node(0xBB)).await;
+    let t1 = keeper.held().unwrap_or_else(|| {
+        panic!(
+            "CLAIM ({leg}, setup read): document 1 is delivered, and the receiver holds T1: {:?}",
+            keeper.seen()
+        )
+    });
+    later();
+    let w0 = insert_in(&w1, "elsewhere", 10);
+    later();
+    let on_w1 = w1.engine.get_collection("shop", "orders").unwrap();
+    w1.engine.insert(&on_w1, doc! { "_id": 7_i64, "v": "g" }).unwrap();
+    let g = stamp_of(&w1.engine, kimmy_core::OpKind::Insert, 7);
+    w2.engine.apply_batch(&the_insert(&w1.engine, 7)).unwrap();
+    later();
+    let on_w2 = w2.engine.get_collection("shop", "orders").unwrap();
+    w2.engine.replace(&on_w2, &seven, doc! { "_id": 7_i64, "v": "f" }, false).unwrap();
+    let f = stamp_of(&w2.engine, kimmy_core::OpKind::Replace, 7);
+    let through_w0: Vec<_> = everything(&w1.engine).into_iter().filter(|x| x.stamp <= w0).collect();
+    b.engine.apply_batch(&through_w0).unwrap();
+    by_pages(&b.engine, &w1.engine, orders_id());
+    by_pages(&b.engine, &w2.engine, orders_id());
+    let witnessed = b.engine.witnessed_vector().unwrap();
+    assert!(
+        w0.hlc.wall_ms + 1 < g.hlc.wall_ms
+            && witnessed.get(g.origin()) >= w0.hlc
+            && witnessed.get(g.origin()) < g.hlc
+            && witnessed.get(f.origin()) < f.hlc
+            && stored_of(&b, 7).is_some_and(|d| d["v"] == "f")
+            && b.engine.has_oplog_entry(&g).unwrap()
+            && b.engine.has_oplog_entry(&f).unwrap(),
+        "premise ({leg}): g was written after w0; g and f are above B's cap at their origins and in its log, and B \
+         stores f: witnessed {witnessed:?}, w0 {w0:?}, g {g:?}, f {f:?}"
+    );
+    let now = g.hlc.wall_ms - 1 + 1_000;
+    b.engine.collect_garbage_at(now, kimmy_storage::RetentionPolicy::new(1, u64::MAX)).unwrap();
+    assert!(
+        !b.engine.has_oplog_entry(&w0).unwrap()
+            && b.engine.has_oplog_entry(&g).unwrap()
+            && b.engine.has_oplog_entry(&f).unwrap(),
+        "CLAIM ({leg}, setup read): retention removed w0 from B's log and kept g and f"
+    );
+    let at = keeper.seen().len();
+    fresh_pass(&b, node(0xBB)).await;
+    assert!(
+        keeper.seen().get(at).is_some_and(|seen| {
+            seen.status == 200 && a_read_again_alone(seen) && from_of(seen) == Some(t1.as_str())
+        }) && read_agains_applied(&keeper) == 1,
+        "CLAIM ({leg}, setup read): B's pass sends the read-again for what retention took, `EventsNotRetained`, alone, \
+         from T1, and the receiver applies it: {:?}",
+        id_world_summary(&keeper, at)
+    );
+
+    the_older_of_two_held_writes_is_never_sent(&HeldPair { _dirs: dirs, b, w1, keeper, g, f }, leg)
+        .await;
+}
+
+/// WH-4.9 (iii), a refused token (addendum 1, section 2: the refusal returns before the boundary is taken). WH-14b's
+/// world: X delivers document 1 to a receiver that keeps a token (it holds X's token), Y takes everything X holds, X
+/// writes document 2 and Y takes it, and a retention pass on Y removes every older entry, so Y refuses X's token as
+/// collected. THEN W1 writes g and W2, which has taken it, replaces it as f; Y takes both by one-collection pages
+/// ([`HeldPair`], Y delivers). CLAIM (setup read): retention has passed X's token on Y; Y's pass sends ONE
+/// `invalidate`, `EventsNotRetained`, alone, from X's token, and the receiver applies it. PREMISES and CLAIM as (ii).
+/// RED today at the CLAIM: after the read-again the receiver holds Y's own token, no pass takes a boundary, and g is
+/// sent.
+#[tokio::test]
+async fn the_older_of_two_writes_held_above_the_cap_is_not_sent_after_the_read_again_of_a_refused_token()
+ {
+    let (leg, id) = ("WH-4.9 (iii)", "wh4b_49iii");
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (x, y, w1, w2) =
+        (state_for(&dirs[0]), state_for(&dirs[1]), state_for(&dirs[2]), state_for(&dirs[3]));
+    let seven = kimmy_core::DocId::Int64(7);
+    document_orders(&x);
+    insert(&x, 1);
+    let creations = creation(&x.engine);
+    w1.engine.apply_batch(&creations).unwrap();
+    w2.engine.apply_batch(&creations).unwrap();
+    let keeper = keeping_receiver(&x, id, &[]).await;
+    fresh_pass(&x, node(0xAA)).await;
+    let t_x = keeper
+        .held()
+        .expect("CLAIM (setup read): X delivers document 1, and the receiver holds X's token");
+    replicate(&y, &x);
+    later();
+    insert(&x, 2);
+    replicate(&y, &x);
+    retention_now(&y);
+    let xo = x.engine.origin();
+    assert!(
+        y.engine.oplog_collected().unwrap().get(xo) > delivered_of(&t_x).get(xo),
+        "CLAIM ({leg}, setup read): retention has passed X's token on Y"
+    );
+    later();
+    let on_w1 = w1.engine.get_collection("shop", "orders").unwrap();
+    w1.engine.insert(&on_w1, doc! { "_id": 7_i64, "v": "g" }).unwrap();
+    let g = stamp_of(&w1.engine, kimmy_core::OpKind::Insert, 7);
+    w2.engine.apply_batch(&the_insert(&w1.engine, 7)).unwrap();
+    later();
+    let on_w2 = w2.engine.get_collection("shop", "orders").unwrap();
+    w2.engine.replace(&on_w2, &seven, doc! { "_id": 7_i64, "v": "f" }, false).unwrap();
+    let f = stamp_of(&w2.engine, kimmy_core::OpKind::Replace, 7);
+    by_pages(&y.engine, &w1.engine, orders_id());
+    by_pages(&y.engine, &w2.engine, orders_id());
+    let witnessed = y.engine.witnessed_vector().unwrap();
+    assert!(
+        witnessed.get(g.origin()) < g.hlc
+            && witnessed.get(f.origin()) < f.hlc
+            && stored_of(&y, 7).is_some_and(|d| d["v"] == "f")
+            && y.engine.has_oplog_entry(&g).unwrap()
+            && y.engine.has_oplog_entry(&f).unwrap(),
+        "premise ({leg}): g and f are above Y's cap at their origins and in its log, and Y stores f: witnessed \
+         {witnessed:?}, g {g:?}, f {f:?}"
+    );
+    let at = keeper.seen().len();
+    fresh_pass(&y, node(0xBB)).await;
+    assert!(
+        keeper.seen().get(at).is_some_and(|seen| {
+            seen.status == 200 && a_read_again_alone(seen) && from_of(seen) == Some(t_x.as_str())
+        }) && read_agains_applied(&keeper) == 1,
+        "CLAIM ({leg}, setup read): Y refuses X's token and sends the read-again, `EventsNotRetained`, alone, from \
+         it, and the receiver applies it: {:?}",
+        id_world_summary(&keeper, at)
+    );
+
+    the_older_of_two_held_writes_is_never_sent(
+        &HeldPair { _dirs: dirs, b: y, w1, keeper, g, f },
+        leg,
+    )
+    .await;
+}
+
+// -- WH-10: a span of state a page held above the place, a `field` collection ------------------------------------------
+
+/// WH-10's world (the plan's 4.2: 7n's `field_span_by_page`, built here from the plan's words), a `field` collection.
+/// B makes `shop.orders` and W takes its creation; B's receiver is registered (it keeps a token, or it does not) and B
+/// delivers document 2, so the receiver has a place. W then writes document 3 (y) into `orders`, which B does not take,
+/// and makes ANOTHER `field` collection, `shop.notes`, with one document: that write is the top. B takes `notes` from W
+/// by a ONE-COLLECTION page, as state: B holds W's top as state, which a page of one collection does not add to B's
+/// witnessed vector. B then writes document 1, a wanted entry under its cap, which no pass has sent. PREMISES: y is
+/// below the top; B's `state_held` is at the top at W's origin and its witnessed vector is not; document 3 is not on B.
+/// CLAIMS (setup read): B delivers document 2. HAND-BUILT: B's own wanted entry (document 1) stands beside a span a
+/// page held (the plan's world), and no other member takes a part. Answers the directories, W, B, the receiver and the top.
+struct SpanWorld {
+    _dirs: (tempfile::TempDir, tempfile::TempDir),
+    w: kimmy_api::SharedState,
+    b: kimmy_api::SharedState,
+    keeper: Arc<Keeper>,
+    top: kimmy_core::Stamp,
+}
+
+async fn a_span_held_above_the_place_over_a_wanted_entry(
+    id: &str,
+    leg: &str,
+    keeping: bool,
+) -> SpanWorld {
+    let (dw, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (w, b) = (state_for(&dw), state_for(&db));
+    field_orders(&b);
+    replicate(&w, &b);
+    let keeper = if keeping {
+        keeping_receiver(&b, id, &[]).await
+    } else {
+        tokenless_receiver(&b, id, &[]).await
+    };
+    insert(&b, 2);
+    fresh_pass(&b, node(0xBB)).await;
+    assert_eq!(
+        keeper.applied_ids(),
+        vec!["2".to_string()],
+        "CLAIM ({leg}, setup read): B delivers document 2"
+    );
+    later();
+    let on_w = w.engine.get_collection("shop", "orders").unwrap();
+    w.engine.insert(&on_w, doc! { "_id": 3_i64, "v": 3_i64 }).unwrap();
+    let y = stamp_of(&w.engine, kimmy_core::OpKind::Insert, 3);
+    later();
+    let notes = w
+        .engine
+        .create_collection_with_policy("shop", "notes", kimmy_core::MergePolicy::Field, None)
+        .unwrap();
+    w.engine.insert(&notes, doc! { "_id": 1_i64, "n": 1_i64 }).unwrap();
+    let top = own_entries(&w.engine)
+        .into_iter()
+        .filter(|e| e.collection == notes.id && e.kind == kimmy_core::OpKind::Insert)
+        .map(|e| e.stamp)
+        .max()
+        .expect("premise: W logs its write of `notes`");
+    by_pages(&b.engine, &w.engine, notes.id);
+    later();
+    insert(&b, 1);
+    let witnessed = b.engine.witnessed_vector().unwrap();
+    assert!(
+        y < top
+            && b.engine.state_held().unwrap().get(top.origin()) >= top.hlc
+            && witnessed.get(top.origin()) < top.hlc
+            && !holds_in(&b.engine, "orders", 3),
+        "premise ({leg}): y is below the top; B holds the top as state and its witnessed vector lacks it; document 3 \
+         is not on B: y {y:?}, top {top:?}, witnessed {witnessed:?}"
+    );
+    SpanWorld { _dirs: (dw, db), w, b, keeper, top }
+}
+
+/// WH-10's claims, both kinds of receiver ([`a_span_held_above_the_place_over_a_wanted_entry`]). The endpoint fails the
+/// first send once (the script answers `Silent`), and B passes twice. CLAIM (setup read): the first request got no
+/// answer and the second was answered `200`. CLAIMS (WH-10): (1) the first body carries the `invalidate`, StateApplied,
+/// at index 0, then the entry (document 1); (2) the retry carries the same events, so the same id, and the receiver
+/// applies ONE `invalidate`; (3) after three passes and a heartbeat's write the receiver has still applied ONE and was sent two (the
+/// failed send and its retry), and the witness: a later insert (9) is the next body; (4) `endedThrough` has not moved: a
+/// span is not a removal; (5) y, a wanted entry of W's origin stamped below the top, arrives later by a batch and IS
+/// delivered (its message prints the receiver's place and the top).
+async fn the_span_is_told_with_the_entry_once_and_what_arrives_below_it_is_delivered(
+    world: SpanWorld,
+    id: &str,
+    leg: &str,
+    keeping: bool,
+) {
+    let SpanWorld { _dirs, w, b, keeper, top } = world;
+    keeper.script.lock().push_back(Answer::Silent);
+    let at = keeper.seen().len();
+    fresh_pass(&b, node(0xBB)).await; // unanswered
+    fresh_pass(&b, node(0xBB)).await; // the retry
+    let sent: Vec<Seen> = keeper.seen().into_iter().skip(at).collect();
+    assert!(
+        sent.len() == 2 && sent[0].status == 0 && sent[1].status == 200,
+        "CLAIM ({leg}, setup read): the first send got no answer and the retry was answered: {:?}",
+        id_world_summary(&keeper, at)
+    );
+    let first = events_of(&sent[0]);
+    assert!(
+        first.len() == 2
+            && first[0]["operationType"] == "invalidate"
+            && first[0]["reason"] == "StateApplied"
+            && first[1]["documentKey"]["_id"] == 1,
+        "CLAIM ({leg}, 1): the first body carries the `invalidate`, StateApplied, at index 0, then the entry (document \
+         1): {:?}",
+        id_world_summary(&keeper, at)
+    );
+    assert!(
+        events_of(&sent[1]) == first
+            && from_of(&sent[1]) == from_of(&sent[0])
+            && state_applied_applied(&keeper) == 1,
+        "CLAIM ({leg}, 2): the retry carries the same events, the same id, and the receiver applies ONE `invalidate`: \
+         {:?}",
+        order_world_requests(&keeper)
+    );
+    for _ in 0..3 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    pass_under(&b, node(0xBB), every_pass_records()).await; // a heartbeat's write
+    assert!(
+        state_applied_applied(&keeper) == 1 && invalidates_sent(&keeper).len() == 2,
+        "CLAIM ({leg}, 3): after the acceptance no second `invalidate` is sent, by passes or a heartbeat: {:?}",
+        order_world_requests(&keeper)
+    );
+    later();
+    drop_world_insert(&b, 9);
+    let at = keeper.seen().len();
+    fresh_pass(&b, node(0xBB)).await;
+    assert!(
+        drop_world_next_body_is(&keeper, at, 9),
+        "CLAIM ({leg}, the witness): a later insert is the next body, with no `invalidate`: {:?}",
+        drop_world_sent_since(&keeper, at)
+    );
+    assert!(
+        ended_through_of_the_receiver(&b, id, &keeper, keeping).is_none(),
+        "CLAIM ({leg}, 4): `endedThrough` has not moved: {:?}",
+        ended_through_of_the_receiver(&b, id, &keeper, keeping)
+    );
+    b.engine.apply_batch(&the_insert(&w.engine, 3)).unwrap();
+    let place = the_place_of(&b, id, &keeper, keeping);
+    for _ in 0..3 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    assert!(
+        keeper.applied_ids().contains(&"3".to_string()),
+        "CLAIM ({leg}, 5): y, W's wanted entry below the top, is delivered when it arrives (the receiver's place was \
+         {place:?}, the top {top:?}): {:?}",
+        id_world_summary(&keeper, 0)
+    );
+}
+
+/// WH-10, the `field` half, a receiver that KEEPS a token ([`a_span_held_above_the_place_over_a_wanted_entry`]). RED
+/// today at claim 1: the body carries document 1 alone, with no `invalidate`, from an own token (the held span is asked
+/// of another member's token only).
+#[tokio::test]
+async fn a_span_a_page_held_above_the_place_of_a_keeping_receiver_is_told_with_the_wanted_entry_once()
+ {
+    let (leg, id) = ("WH-10", "wh4b_10");
+    let world = a_span_held_above_the_place_over_a_wanted_entry(id, leg, true).await;
+    the_span_is_told_with_the_entry_once_and_what_arrives_below_it_is_delivered(
+        world, id, leg, true,
+    )
+    .await;
+}
+
+/// WH-10, the `field` half, a receiver with NO token. RED today at claim 1: the body carries document 1 alone, bare,
+/// with no `invalidate`.
+#[tokio::test]
+async fn a_span_a_page_held_above_the_place_of_a_receiver_with_no_token_is_told_with_the_wanted_entry_once()
+ {
+    let (leg, id) = ("WH-10n", "wh4b_10n");
+    let world = a_span_held_above_the_place_over_a_wanted_entry(id, leg, false).await;
+    the_span_is_told_with_the_entry_once_and_what_arrives_below_it_is_delivered(
+        world, id, leg, false,
+    )
+    .await;
+}
+
+// -- WH-54h: ordinary replication into a `field` collection tells no one -----------------------------------------
+
+/// WH-54h, ordinary replication into `field`, a GREEN row (the plan's 4.6). A makes `shop.orders` (`field`) with
+/// document 1 (cells `p`, `q`, `r`); C and B take it, and B's receiver (keeps a token, or not) is delivered the seed. A
+/// and C then each write document 1 at the same time, and neither has heard the other: A sets `p` and `q`, C sets `q` and
+/// `r` (`q` is in common). Each also inserts two documents and deletes one of them (A: 20, 21, deletes 21; C: 30, 31,
+/// deletes 30). B takes A's window (A's entries above the seed), passes; takes C's window, passes; takes both again,
+/// passes. CLAIMS (setup read): document 1 as B stores it changed at each of the two windows (otherwise the plant is not
+/// reached).
+/// CLAIMS (WH-54h): no `invalidate` is sent to the receiver at any time; for a receiver that keeps a token, the events
+/// it applied leave it holding each of the documents 1, 20, 21, 30 and 31 as B stores it; the witness: a later insert
+/// (9) is the next body. A receiver with no token is sent no document, so it has no mirror to read.
+async fn field_windows_tell_no_one(id: &str, leg: &str, keeping: bool) {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (a, c, b) = (state_for(&dirs[0]), state_for(&dirs[1]), state_for(&dirs[2]));
+    let on_a = field_orders(&a);
+    let x = kimmy_core::DocId::Int64(1);
+    a.engine.insert(&on_a, doc! { "_id": 1_i64, "p": 0_i64, "q": 0_i64, "r": 0_i64 }).unwrap();
+    replicate(&c, &a);
+    replicate(&b, &a);
+    let keeper = if keeping {
+        keeping_receiver(&b, id, &[]).await
+    } else {
+        tokenless_receiver(&b, id, &[]).await
+    };
+    fresh_pass(&b, node(0xBB)).await;
+    assert_eq!(
+        keeper.applied_ids(),
+        vec!["1".to_string()],
+        "CLAIM ({leg}, setup read): B delivers the seed, document 1"
+    );
+    later();
+    let seed = own_entries(&a.engine).into_iter().map(|e| e.stamp).max().unwrap();
+    let on_c = c.engine.get_collection("shop", "orders").unwrap();
+    a.engine
+        .replace(&on_a, &x, doc! { "_id": 1_i64, "p": 1_i64, "q": 1_i64, "r": 0_i64 }, false)
+        .unwrap();
+    c.engine
+        .replace(&on_c, &x, doc! { "_id": 1_i64, "p": 0_i64, "q": 2_i64, "r": 2_i64 }, false)
+        .unwrap();
+    for n in [20_i64, 21] {
+        a.engine.insert(&on_a, doc! { "_id": n, "v": n }).unwrap();
+    }
+    for n in [30_i64, 31] {
+        c.engine.insert(&on_c, doc! { "_id": n, "v": n }).unwrap();
+    }
+    assert!(
+        a.engine.delete(&on_a, &kimmy_core::DocId::Int64(21)).unwrap()
+            && c.engine.delete(&on_c, &kimmy_core::DocId::Int64(30)).unwrap(),
+        "premise ({leg}): A deletes document 21 and C deletes document 30"
+    );
+    let from_a: Vec<_> = own_entries(&a.engine).into_iter().filter(|e| e.stamp > seed).collect();
+    let from_c = own_entries(&c.engine);
+
+    let stood = stored_of(&b, 1);
+    b.engine.apply_batch(&from_a).unwrap();
+    let after_a = stored_of(&b, 1);
+    assert!(
+        after_a != stood,
+        "CLAIM ({leg}, setup read): A's window changed document 1 on B: {stood:?} then {after_a:?}"
+    );
+    for _ in 0..3 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    b.engine.apply_batch(&from_c).unwrap();
+    let after_c = stored_of(&b, 1);
+    assert!(
+        after_c != after_a,
+        "CLAIM ({leg}, setup read): C's window changed document 1 on B: {after_a:?} then {after_c:?}"
+    );
+    for _ in 0..3 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    b.engine.apply_batch(&from_a).unwrap();
+    b.engine.apply_batch(&from_c).unwrap();
+    for _ in 0..3 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+
+    assert!(
+        invalidates_sent(&keeper).is_empty(),
+        "CLAIM ({leg}): no `invalidate` is sent to the receiver, by a window of a member that wrote at the same time, \
+         nor by taking either again: {:?}",
+        order_world_requests(&keeper)
+    );
+    if keeping {
+        let applied = applied_events(&keeper);
+        for n in [1_i64, 20, 21, 30, 31] {
+            assert_eq!(
+                mirror_of(&applied, n),
+                stored_of(&b, n),
+                "CLAIM ({leg}): the events applied leave the receiver holding document {n} as B stores it"
+            );
+        }
+    }
+    later();
+    drop_world_insert(&b, 9);
+    let at = keeper.seen().len();
+    fresh_pass(&b, node(0xBB)).await;
+    assert!(
+        drop_world_next_body_is(&keeper, at, 9),
+        "CLAIM ({leg}, the witness): a later insert is the next body, with no `invalidate`: {:?}",
+        drop_world_sent_since(&keeper, at)
+    );
+}
+
+/// WH-54h, a receiver that KEEPS a token ([`field_windows_tell_no_one`]). GREEN today
+/// and on the fixed build; the plant, the webhook time raised on every `field` apply that moves a document, dies at its
+/// first CLAIM (the window's apply raises the time, and the receiver is sent an `invalidate`).
+#[tokio::test]
+async fn windows_of_two_writers_of_one_document_into_a_field_collection_tell_a_keeping_receiver_nothing()
+ {
+    field_windows_tell_no_one("wh4b_54h_k", "WH-54h", true).await;
+}
+
+/// WH-54h, a receiver with NO token. GREEN, as the keeping leg.
+#[tokio::test]
+async fn windows_of_two_writers_of_one_document_into_a_field_collection_tell_a_receiver_with_no_token_nothing()
+ {
+    field_windows_tell_no_one("wh4b_54h_n", "WH-54h", false).await;
+}
+
+// -- WH 4b, part 2: the notice alone (4.2), the drop with a span (4.3), the debt that travels (4.4), the repeated id
+// -- (4.8), the held newer write (4.7), the stall (4.10), the cap's notice (4.12), `Collected` (4.13) and a new
+// -- subscription (4.14) ------------------------------------------------------------------------------------------------
+//
+// The same rules as part 1: every row claims what the receiver is SENT or applies, a `premise` reads the test's own steps
+// and what storage answers to them, and what the dispatcher sent or storage did to the world is a `CLAIM (.., setup
+// read)`. Nothing here names a field or a function the cure adds. A claim is numbered `CLAIM (<row>, <n>)`; a leg with no
+// token ends its label in `n`.
+
+/// Whether the first event of `seen` is the notice: an `invalidate`, `StateApplied`.
+fn opens_with_the_notice(seen: &Seen) -> bool {
+    events_of(seen)
+        .first()
+        .is_some_and(|e| e["operationType"] == "invalidate" && e["reason"] == "StateApplied")
+}
+
+/// The first request `keeper` saw from index `at` on that the receiver applied and that carries document `id`'s event,
+/// with its index.
+fn the_request_carrying(keeper: &Keeper, at: usize, id: i64) -> Option<(usize, Seen)> {
+    keeper
+        .seen()
+        .into_iter()
+        .enumerate()
+        .skip(at)
+        .find(|(_, seen)| seen.status == 200 && ids_in(seen).contains(&id.to_string()))
+}
+
+/// The `eventId`s of the `invalidate` events a receiver that DROPS an id it has acted on acts on: each id once, in the
+/// order it first came, from the requests that receiver answered `200`. A receiver with no token is sent no `from`, so
+/// this is all it has to tell one notice from another (`docs/webhooks.md`, the id).
+fn ids_acted_on(keeper: &Keeper) -> Vec<String> {
+    let mut acted: Vec<String> = Vec::new();
+    for seen in keeper.seen().iter().filter(|s| s.status == 200) {
+        for event in invalidates_in(&events_of(seen)) {
+            if let Some(id) = event["eventId"].as_str()
+                && !acted.iter().any(|known| known == id)
+            {
+                acted.push(id.to_string());
+            }
+        }
+    }
+    acted
+}
+
+/// W writes document `n` of `shop.notes` (a `field` collection, made on W if it is not there) and B takes `shop.notes` by a
+/// one-collection page, as state: B's `state_held` at W's origin is the write's, B logs no entry of it, and the page
+/// grants B's witnessed vector nothing. Answers the write's stamp. PREMISE: B's `state_held` covers it.
+fn a_page_of_notes(
+    w: &kimmy_api::SharedState,
+    b: &kimmy_api::SharedState,
+    n: i64,
+) -> kimmy_core::Stamp {
+    a_page_of_notes_by(w, b, n, false)
+}
+
+/// W writes document `n` of `shop.notes` (a `field` collection, made on W if it is not there). Answers the collection and
+/// the write's stamp, W's own entry of it.
+fn a_note_written_on(
+    w: &kimmy_api::SharedState,
+    n: i64,
+) -> (kimmy_storage::CollectionMeta, kimmy_core::Stamp) {
+    later();
+    let notes = w
+        .engine
+        .create_collection_with_policy("shop", "notes", kimmy_core::MergePolicy::Field, None)
+        .unwrap_or_else(|_| w.engine.get_collection("shop", "notes").unwrap());
+    w.engine.insert(&notes, doc! { "_id": n, "n": n }).unwrap();
+    let written = own_entries(&w.engine)
+        .into_iter()
+        .filter(|e| e.collection == notes.id && e.doc_id == Some(kimmy_core::DocId::Int64(n)))
+        .map(|e| e.stamp)
+        .max()
+        .expect("premise: W logs its write");
+    (notes, written)
+}
+
+/// [`a_page_of_notes`], by a page of the WHOLE database where `whole` is asked: that page grants B the sender's vector, so
+/// B's witnessed vector covers the write (the cap is at the top). W must hold nothing but `notes` then.
+fn a_page_of_notes_by(
+    w: &kimmy_api::SharedState,
+    b: &kimmy_api::SharedState,
+    n: i64,
+    whole: bool,
+) -> kimmy_core::Stamp {
+    let (notes, written) = a_note_written_on(w, n);
+    if whole {
+        by_whole_pages(&b.engine, &w.engine);
+    } else {
+        by_pages(&b.engine, &w.engine, notes.id);
+    }
+    assert!(
+        b.engine.state_held().unwrap().get(written.origin()) >= written.hlc
+            && b.engine.oplog_entry(&written).unwrap().is_none(),
+        "premise (`state_held`): B holds W's write of `notes` {n} as state, from the page, with no entry of it: {written:?}"
+    );
+    written
+}
+
+// -- 4.4 WH-4-7: item 7's leg, a span the member holds as state and another member holds as an entry --------------------
+
+/// WH-4-7's world, with its `absorb_witnessed` PLANTED BY HAND. P makes `shop.orders` (`field`), so that P's last entry is
+/// the creation; B takes the creation only and has a receiver (keeping, or with no token). P writes h (document 5) and B
+/// takes `orders` by a one-collection page: B holds h as STATE, with no entry. B's witnessed vector is raised to P's by
+/// `absorb_witnessed`, which stands for a peer's batch that raises the witnessed vector alone (a page of one collection
+/// grants nothing, and an ordinary pull would bring h's entry too). B writes u (document 7, wanted) and passes once; with
+/// `fails` the endpoint does not answer that send, so nothing is accepted. PREMISE: on B, `version[o] < h <= witnessed[o]`,
+/// `state_held[o] >= h`, and B's log has no entry of h. Answers the directories, B, C (which holds every entry of P and of B), the receiver, h and u.
+struct DebtWorld {
+    _dirs: Vec<tempfile::TempDir>,
+    b: kimmy_api::SharedState,
+    c: kimmy_api::SharedState,
+    keeper: Arc<Keeper>,
+    h: kimmy_core::Stamp,
+    u: kimmy_core::Stamp,
+}
+
+async fn a_span_held_as_state_and_a_member_that_holds_it_as_an_entry(
+    id: &str,
+    leg: &str,
+    keeping: bool,
+    fails: bool,
+) -> DebtWorld {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (p, b, c) = (state_for(&dirs[0]), state_for(&dirs[1]), state_for(&dirs[2]));
+    let on_p = field_orders(&p);
+    replicate(&b, &p);
+    let keeper = if keeping {
+        keeping_receiver(&b, id, &[]).await
+    } else {
+        tokenless_receiver(&b, id, &[]).await
+    };
+    later();
+    p.engine.insert(&on_p, doc! { "_id": 5_i64, "n": 5_i64 }).unwrap();
+    let h = stamp_of(&p.engine, kimmy_core::OpKind::Insert, 5);
+    by_pages(&b.engine, &p.engine, orders_id());
+    b.engine.absorb_witnessed(&p.engine.witnessed_vector().unwrap()).unwrap();
+    assert!(
+        b.engine.version_vector().unwrap().get(h.origin()) < h.hlc
+            && b.engine.witnessed_vector().unwrap().get(h.origin()) >= h.hlc
+            && b.engine.state_held().unwrap().get(h.origin()) >= h.hlc
+            && b.engine.oplog_entry(&h).unwrap().is_none(),
+        "premise ({leg}): on B `version[o] < h <= witnessed[o]`, the top at o is at or above h, and B's log has no entry \
+         of h: h {h:?}"
+    );
+    later();
+    let u = drop_world_insert(&b, 7);
+    if fails {
+        keeper.script.lock().push_back(Answer::Silent);
+    }
+    fresh_pass(&b, node(0xBB)).await;
+    replicate(&c, &p);
+    replicate(&c, &b);
+    DebtWorld { _dirs: dirs, b, c, keeper, h, u }
+}
+
+/// PREMISES on C (the plan's), read after CLAIM 2: h is in C's log and under C's cap, and C's own top at P's origin is not
+/// above B's place there.
+fn c_holds_h_under_its_cap_and_its_top_is_not_above(
+    c: &kimmy_api::SharedState,
+    h: kimmy_core::Stamp,
+    place: &kimmy_core::VersionVector,
+    leg: &str,
+) {
+    assert!(
+        c.engine.oplog_entry(&h).unwrap().is_some()
+            && c.engine.witnessed_vector().unwrap().get(h.origin()) >= h.hlc
+            && c.engine.state_held().unwrap().get(h.origin()) <= place.get(h.origin()),
+        "premise ({leg}): h is in C's log and under C's cap, and C's top at P's origin is not above B's place: h {h:?}, \
+         C's top {:?}, place {place:?}",
+        c.engine.state_held().unwrap()
+    );
+}
+
+/// WH-4-7, item 7's leg, a receiver that KEEPS a token ([`DebtWorld`], planted by hand). B's pass delivers u. C holds
+/// every entry of P and of B, h among them, and takes over. CLAIMS (WH-4-7): (1) the request that carries u opens with
+/// the notice, `StateApplied`; (3) C sends no `invalidate`, and a later insert is C's next body. CLAIM (setup read) (2)
+/// between them: the token the receiver was given stands at or above h at P's origin. RED today at 1: u goes alone, and
+/// nothing tells the receiver of h, which no later pass of C sends (C's place covers it). Plants: the notice after the
+/// batch (1); a build that owes the span to C as well, or tells it again (3).
+#[tokio::test]
+async fn a_span_held_as_state_is_told_in_front_of_the_write_to_a_keeping_receiver_and_a_takeover_tells_nothing_more()
+ {
+    let (leg, id) = ("WH-4-7", "wh4b_47");
+    let world =
+        a_span_held_as_state_and_a_member_that_holds_it_as_an_entry(id, leg, true, false).await;
+    let DebtWorld { b, c, keeper, h, u, .. } = world;
+    let carried = the_request_carrying(&keeper, 0, 7);
+    assert!(
+        carried.as_ref().is_some_and(|(_, seen)| opens_with_the_notice(seen)),
+        "CLAIM ({leg}, 1): the request that carries u ({u:?}) opens with the notice, StateApplied: {:?}",
+        order_world_requests(&keeper)
+    );
+    let place = the_place_of(&b, id, &keeper, true);
+    assert!(
+        place.get(h.origin()) >= h.hlc,
+        "CLAIM ({leg}, 2, setup read): the accepted token stands at or above h at P's origin: place {place:?}, h {h:?}"
+    );
+    c_holds_h_under_its_cap_and_its_top_is_not_above(&c, h, &place, leg);
+    let at = keeper.seen().len();
+    for _ in 0..3 {
+        fresh_pass(&c, node(0xCC)).await;
+    }
+    assert_eq!(
+        state_applied_applied(&keeper),
+        1,
+        "CLAIM ({leg}, 3): C, taking over, tells nothing more: {:?}",
+        drop_world_sent_since(&keeper, at)
+    );
+    later();
+    drop_world_insert(&c, 9);
+    let at = keeper.seen().len();
+    fresh_pass(&c, node(0xCC)).await;
+    assert!(
+        drop_world_next_body_is(&keeper, at, 9),
+        "CLAIM ({leg}, 3, the witness): a later insert is C's next body, with no `invalidate`: {:?}",
+        drop_world_sent_since(&keeper, at)
+    );
+}
+
+/// WH-4-7n: WH-4-7 for a receiver with NO token. The place C takes over is the stored records' union, which B's accepted
+/// delivery carried to its cap, over h. CLAIMS (WH-4-7n, 1), (2, setup read: the stored union stands at or above h at P's
+/// origin) and (3), as WH-4-7. RED today at 1. Plants as WH-4-7.
+#[tokio::test]
+async fn a_span_held_as_state_is_told_in_front_of_the_write_to_a_receiver_with_no_token_and_a_takeover_tells_nothing_more()
+ {
+    let (leg, id) = ("WH-4-7n", "wh4b_47n");
+    let world =
+        a_span_held_as_state_and_a_member_that_holds_it_as_an_entry(id, leg, false, false).await;
+    let DebtWorld { b, c, keeper, h, u, .. } = world;
+    let carried = the_request_carrying(&keeper, 0, 7);
+    assert!(
+        carried.as_ref().is_some_and(|(_, seen)| opens_with_the_notice(seen)),
+        "CLAIM ({leg}, 1): the request that carries u ({u:?}) opens with the notice, StateApplied: {:?}",
+        order_world_requests(&keeper)
+    );
+    let place = the_place_of(&b, id, &keeper, false);
+    assert!(
+        place.get(h.origin()) >= h.hlc,
+        "CLAIM ({leg}, 2, setup read): the stored union stands at or above h at P's origin: union {place:?}, h {h:?}"
+    );
+    c_holds_h_under_its_cap_and_its_top_is_not_above(&c, h, &place, leg);
+    let at = keeper.seen().len();
+    for _ in 0..3 {
+        fresh_pass(&c, node(0xCC)).await;
+    }
+    assert_eq!(
+        state_applied_applied(&keeper),
+        1,
+        "CLAIM ({leg}, 3): C, taking over, tells nothing more: {:?}",
+        drop_world_sent_since(&keeper, at)
+    );
+    later();
+    drop_world_insert(&c, 9);
+    let at = keeper.seen().len();
+    fresh_pass(&c, node(0xCC)).await;
+    assert!(
+        drop_world_next_body_is(&keeper, at, 9),
+        "CLAIM ({leg}, 3, the witness): a later insert is C's next body, with no `invalidate`: {:?}",
+        drop_world_sent_since(&keeper, at)
+    );
+}
+
+/// The claims of WH-4-7's leg (ii), for both receivers. B's send of u was not answered, so nothing was accepted and the
+/// receiver holds nothing of B's. C takes over (three passes). CLAIM (`leg`, 1): some request C sent carries h, document
+/// 5: C does not plan from a place B never had accepted. GREEN today and on the fixed build.
+async fn c_sends_h_after_the_lost_send(world: DebtWorld, leg: &str) {
+    let DebtWorld { c, keeper, h, .. } = world;
+    let at = keeper.seen().len();
+    for _ in 0..3 {
+        fresh_pass(&c, node(0xCC)).await;
+    }
+    assert!(
+        the_request_carrying(&keeper, at, 5).is_some(),
+        "CLAIM ({leg}, 1): C sends h ({h:?}), document 5, since B's send was never accepted: {:?}",
+        drop_world_sent_since(&keeper, at)
+    );
+}
+
+/// WH-4-7 (ii), keeping, GREEN today. B's send of u (with the notice, on the fixed build) fails, so the receiver holds
+/// nothing, and C takes over. CLAIM (WH-4-7ii, 1): C sends h. A keeping receiver's place is the token it was given, which
+/// it never was, so the plant "the place recorded before the acceptance" cannot reach this leg; see WH-4-7iin.
+#[tokio::test]
+async fn a_write_whose_send_failed_does_not_hide_the_span_from_the_member_that_takes_over_a_keeping_receiver()
+ {
+    let (leg, id) = ("WH-4-7ii", "wh4b_47ii");
+    let world =
+        a_span_held_as_state_and_a_member_that_holds_it_as_an_entry(id, leg, true, true).await;
+    c_sends_h_after_the_lost_send(world, leg).await;
+}
+
+/// WH-4-7 (ii)n, no token, GREEN today. As WH-4-7ii. Plant: the place recorded before the acceptance, so that C plans from
+/// a union over h and sends nothing of it, dies at the claim.
+#[tokio::test]
+async fn a_write_whose_send_failed_does_not_hide_the_span_from_the_member_that_takes_over_a_receiver_with_no_token()
+ {
+    let (leg, id) = ("WH-4-7iin", "wh4b_47iin");
+    let world =
+        a_span_held_as_state_and_a_member_that_holds_it_as_an_entry(id, leg, false, true).await;
+    c_sends_h_after_the_lost_send(world, leg).await;
+}
+
+/// `to` takes the whole of `from` by snapshot pages, as STATE, and is granted `from`'s version vector: a page of the whole
+/// database grants the sender's vector, unlike the one-collection page of [`by_pages`], which grants nothing.
+fn by_whole_pages(to: &Engine, from: &Engine) {
+    let mut progress = kimmy_storage::SnapshotProgress::whole_database();
+    let mut pages = 0;
+    while !progress.is_complete() {
+        let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+        kimmy_storage::test_pull::counted(
+            &mut pages,
+            8,
+            to.apply_snapshot_page(from.node_id(), &mut progress, &page)
+                .expect("premise: the page is taken"),
+        );
+    }
+}
+
+// -- 4.8 The repeated id, no token: a receiver that drops an id it has acted on -------------------------------------------
+
+/// The world of 4.8, for a receiver with NO token. W makes `shop.orders` (`field`) with document 1; B takes it by entries
+/// and has a receiver, whose first pass delivers document 1. In 4.8 the receiver is the one that drops an id it has acted
+/// on ([`ids_acted_on`]): the notice that tells it to read again is told by its id alone, so two notices that share an
+/// id are one notice. CLAIM (setup read): B delivers document 1. Answers the directories, W, B and the receiver. Each
+/// row's label ends in the leg's own letter; every leg is a receiver with no token, so none takes an `n`.
+async fn a_field_world_with_document_one_delivered(
+    id: &str,
+    leg: &str,
+    keeping: bool,
+) -> (Vec<tempfile::TempDir>, kimmy_api::SharedState, kimmy_api::SharedState, Arc<Keeper>) {
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (w, b) = (state_for(&dirs[0]), state_for(&dirs[1]));
+    let on_w = field_orders(&w);
+    w.engine.insert(&on_w, doc! { "_id": 1_i64, "n": 1_i64 }).unwrap();
+    replicate(&b, &w);
+    let keeper = if keeping {
+        keeping_receiver(&b, id, &[]).await
+    } else {
+        tokenless_receiver(&b, id, &[]).await
+    };
+    fresh_pass(&b, node(0xBB)).await;
+    assert_eq!(
+        keeper.applied_ids(),
+        vec!["1".to_string()],
+        "CLAIM ({leg}, setup read): B delivers document 1"
+    );
+    (dirs, w, b, keeper)
+}
+
+/// [`a_field_world_with_document_one_delivered`] for a receiver with no token.
+async fn a_receiver_with_no_token_that_dedupes_on_the_id(
+    id: &str,
+    leg: &str,
+) -> (Vec<tempfile::TempDir>, kimmy_api::SharedState, kimmy_api::SharedState, Arc<Keeper>) {
+    a_field_world_with_document_one_delivered(id, leg, false).await
+}
+
+/// The `clusterTime` of the last `invalidate` the receiver was sent (its `B`), as text; empty where none was sent.
+fn the_b_of_the_last_notice(keeper: &Keeper) -> String {
+    invalidates_sent(keeper)
+        .last()
+        .and_then(|e| e["clusterTime"].as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// 4.8 (i): two pages, each raising the top, with the union standing still between the two sends. W's page of `notes`
+/// (document 1) lands on B and B passes; the receiver acts on the notice and the answer is LOST (`LostOnTheWay`), so the
+/// member records nothing and the stored union does not move. W's page of `notes` (document 2), stamped above it, lands
+/// and B passes again. PREMISE: the second write is stamped above the first (the top rises). CLAIMS (4.8i): (1) after the
+/// first pass the receiver has acted on ONE id; (2, setup read) the stored union before the second send is the one before
+/// the first (the lost answer wrote nothing), so the two ids can differ only by what is paid; (3) after the second pass
+/// the receiver has acted on TWO ids, so it reads what the second page brought; (4) the second notice's `B`, its
+/// `clusterTime`, is the owed top, B's `state_held` top; (5) two more passes act on nothing more. RED today at 1: a
+/// receiver with no token is told nothing. Plants: `B` and `<point>` from the stored union alone (3: the union stands
+/// still, so the two ids are one); `B` not the owed top (4).
+#[tokio::test]
+async fn two_pages_with_the_union_standing_still_are_two_notices_to_a_receiver_that_drops_an_id_it_has_acted_on()
+ {
+    let (leg, id) = ("4.8i", "wh4b_48i");
+    let (_dirs, w, b, keeper) = a_receiver_with_no_token_that_dedupes_on_the_id(id, leg).await;
+    let first = a_page_of_notes(&w, &b, 1);
+    let union_before = stored_union(&b.engine, id);
+    keeper.script.lock().push_back(Answer::LostOnTheWay);
+    fresh_pass(&b, node(0xBB)).await;
+    assert_eq!(
+        ids_acted_on(&keeper).len(),
+        1,
+        "CLAIM ({leg}, 1): after the first page the receiver acts on ONE notice: {:?}",
+        order_world_requests(&keeper)
+    );
+    let second = a_page_of_notes(&w, &b, 2);
+    assert!(
+        second.hlc > first.hlc,
+        "premise ({leg}): the second page's write is stamped above the first's: {first:?} then {second:?}"
+    );
+    let union_after = stored_union(&b.engine, id);
+    assert_eq!(
+        union_before, union_after,
+        "CLAIM ({leg}, 2, setup read): the stored union stands still between the two sends: {union_before:?} then \
+         {union_after:?}"
+    );
+    fresh_pass(&b, node(0xBB)).await;
+    assert_eq!(
+        ids_acted_on(&keeper).len(),
+        2,
+        "CLAIM ({leg}, 3): after the second page the receiver acts on a SECOND notice, with an id of its own: {:?}",
+        order_world_requests(&keeper)
+    );
+    let top = top_hlc(&b.engine.state_held().unwrap());
+    assert_eq!(
+        the_b_of_the_last_notice(&keeper),
+        top.to_string(),
+        "CLAIM ({leg}, 4): the second notice's `B` is the owed top: {:?}",
+        order_world_requests(&keeper)
+    );
+    for _ in 0..2 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    assert_eq!(
+        ids_acted_on(&keeper).len(),
+        2,
+        "CLAIM ({leg}, 5): two more passes act on nothing more: {:?}",
+        order_world_requests(&keeper)
+    );
+}
+
+/// The world of 4.8 (ii) and (iii), for a receiver with no token: [`a_receiver_with_no_token_that_dedupes_on_the_id`], then
+/// W writes Y (document 5 of `orders`) and, stamped above it, document 1 of `notes`; B takes `notes` by a page. Answers
+/// the directories, W, B, the receiver, B's whole `state_held` vector and the row's mark of `orders`.
+async fn a_top_told_and_a_page_that_raises_only_the_mark_to_come(
+    id: &str,
+    leg: &str,
+) -> (
+    Vec<tempfile::TempDir>,
+    kimmy_api::SharedState,
+    kimmy_api::SharedState,
+    Arc<Keeper>,
+    kimmy_core::VersionVector,
+    Option<Hlc>,
+) {
+    let (dirs, w, b, keeper) = a_receiver_with_no_token_that_dedupes_on_the_id(id, leg).await;
+    later();
+    let on_w = w.engine.get_collection("shop", "orders").unwrap();
+    w.engine.insert(&on_w, doc! { "_id": 5_i64, "n": 5_i64 }).unwrap();
+    a_page_of_notes(&w, &b, 1);
+    let (held, mark) = (b.engine.state_held().unwrap(), orders_applied_mark(&b));
+    (dirs, w, b, keeper, held, mark)
+}
+
+/// The premise of 4.8 (ii) and (iii) after W's page of `orders` lands on B: Y stands on B, the row's mark of `orders` rose
+/// above `mark`, and B's whole `state_held` vector is what it was (`held`), so only the mark can speak.
+fn only_the_mark_rose(
+    b: &kimmy_api::SharedState,
+    held: &kimmy_core::VersionVector,
+    mark: Option<Hlc>,
+    leg: &str,
+) {
+    only_the_mark_rose_on(b, 5, held, mark, leg);
+}
+
+/// [`only_the_mark_rose`] for the page's document `id`.
+fn only_the_mark_rose_on(
+    b: &kimmy_api::SharedState,
+    id: i64,
+    held: &kimmy_core::VersionVector,
+    mark: Option<Hlc>,
+    leg: &str,
+) {
+    assert!(
+        holds_in(&b.engine, "orders", id)
+            && orders_applied_mark(b) > mark
+            && b.engine.state_held().unwrap() == *held,
+        "premise ({leg}): the page brought document {id} as state, the row's mark rose and `state_held` did not move: \
+         mark {mark:?} then {:?}, `state_held` {held:?} then {:?}",
+        orders_applied_mark(b),
+        b.engine.state_held().unwrap()
+    );
+}
+
+/// 4.8 (ii): page 2 raises ONLY the mark. W writes Y (document 5 of `orders`, a `field` collection) and then document 1 of
+/// `notes`, stamped above it. B takes `notes` by a page and passes (told: the top). B then takes `orders` by a page: Y
+/// comes as state, under the told top, so only the row's mark rises. B passes. PREMISE (the page): Y stands, the mark rose,
+/// the top did not move. CLAIMS (4.8ii): (1) the first pass is acted on as ONE notice; (2) the second pass is acted on as a
+/// SECOND notice, so the receiver reads what the page brought; (3) its `B` is the time told where no top is owed, the row's
+/// mark. RED today at 1. Plants: the mark not asked, with no token (2); `B` taken from the told top where no top is owed (3).
+/// "The mark left out of `<point>`" cannot die here (the first notice paid the top, so the two ids differ in `B` alone);
+/// it dies at 4.8iii.
+#[tokio::test]
+async fn a_page_that_raises_only_the_mark_is_a_second_notice_to_a_receiver_that_drops_an_id_it_has_acted_on()
+ {
+    let (leg, id) = ("4.8ii", "wh4b_48ii");
+    let (_dirs, w, b, keeper, held, mark) =
+        a_top_told_and_a_page_that_raises_only_the_mark_to_come(id, leg).await;
+    fresh_pass(&b, node(0xBB)).await;
+    assert_eq!(
+        ids_acted_on(&keeper).len(),
+        1,
+        "CLAIM ({leg}, 1): the top is told: the receiver acts on ONE notice: {:?}",
+        order_world_requests(&keeper)
+    );
+    by_pages(&b.engine, &w.engine, orders_id());
+    only_the_mark_rose(&b, &held, mark, leg);
+    fresh_pass(&b, node(0xBB)).await;
+    assert_eq!(
+        ids_acted_on(&keeper).len(),
+        2,
+        "CLAIM ({leg}, 2): the page that raised the mark is told: the receiver acts on a SECOND notice: {:?}",
+        order_world_requests(&keeper)
+    );
+    let told = orders_applied_mark(&b).map(|m| m.to_string()).unwrap_or_default();
+    assert_eq!(
+        the_b_of_the_last_notice(&keeper),
+        told,
+        "CLAIM ({leg}, 3): the second notice's `B` is the row's mark, the time told where no top is owed: {:?}",
+        order_world_requests(&keeper)
+    );
+}
+
+/// 4.8 (iii): the notice is acted on and its answer is lost; a page that raises only the mark lands; the retry goes. The
+/// world of (ii). The first send and an exact retry (nothing landed in between) are both answered by `LostOnTheWay`: the
+/// receiver applied them, and the member recorded neither. B then takes `orders` by a page (only the mark rises), and
+/// passes. CLAIMS (4.8iii): (1) the exact retry repeats the id, so the receiver has acted on ONE id after two sends (the
+/// guard for retries: a clock's time hashed into the id would fail it); (2) the retry after the page carries an id of its
+/// own, so the receiver acts on it and reads what the page brought; (3) two more passes act on nothing more. RED today at
+/// 1: nothing is told. Plant: the mark left out of `<point>` (2).
+#[tokio::test]
+async fn a_notice_acted_on_whose_answer_was_lost_is_a_new_notice_when_a_page_that_raises_only_the_mark_lands()
+ {
+    let (leg, id) = ("4.8iii", "wh4b_48iii");
+    let (_dirs, w, b, keeper, held, mark) =
+        a_top_told_and_a_page_that_raises_only_the_mark_to_come(id, leg).await;
+    keeper.script.lock().push_back(Answer::LostOnTheWay);
+    keeper.script.lock().push_back(Answer::LostOnTheWay);
+    fresh_pass(&b, node(0xBB)).await;
+    fresh_pass(&b, node(0xBB)).await;
+    let sent = invalidates_sent(&keeper).len();
+    assert!(
+        sent == 2 && ids_acted_on(&keeper).len() == 1,
+        "CLAIM ({leg}, 1): the exact retry repeats the id: two notices sent, ONE id acted on: {:?}",
+        order_world_requests(&keeper)
+    );
+    by_pages(&b.engine, &w.engine, orders_id());
+    only_the_mark_rose(&b, &held, mark, leg);
+    fresh_pass(&b, node(0xBB)).await;
+    assert_eq!(
+        ids_acted_on(&keeper).len(),
+        2,
+        "CLAIM ({leg}, 2): the retry after the page carries an id of its own: {:?}",
+        order_world_requests(&keeper)
+    );
+    for _ in 0..2 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    assert_eq!(
+        ids_acted_on(&keeper).len(),
+        2,
+        "CLAIM ({leg}, 3): two more passes act on nothing more: {:?}",
+        order_world_requests(&keeper)
+    );
+}
+
+/// `to`, which holds nothing of `shop.orders` yet, takes everything `from` has logged: a life of the name, its drop and the
+/// name made again. In one batch the drop leaves the first life's rows to the purge, and the second creation waits for
+/// them, so the batch ends before it. The purge is finished on `to`, and the log is taken again. Nothing is made on `to`:
+/// the new life it holds is `from`'s, at `from`'s stamp. PREMISE: it stands on `to`, made when `from` made it.
+fn replicate_through_the_purge(
+    to: &kimmy_api::SharedState,
+    from: &kimmy_api::SharedState,
+    leg: &str,
+) {
+    replicate(to, from);
+    to.engine.finish_purges_now().unwrap();
+    replicate(to, from);
+    let made = |on: &kimmy_api::SharedState| {
+        on.engine.get_collection("shop", "orders").map(|row| row.created).ok()
+    };
+    assert!(
+        made(to).is_some() && made(to) == made(from),
+        "premise ({leg}): the name made again stands on the member that took the log: {:?}, {:?}",
+        made(to),
+        made(from)
+    );
+}
+
+/// 4.8 (iv), WORLD BUILT BY HAND: (iii) with a drop's event in place of the notice, and only the mark rising. W makes
+/// `shop.orders` (`field`) with document 1; B takes it and delivers it (receiver with no token). B drops `orders` (T), its
+/// removal completes, and the name is made again on B. Q takes B's new life by entries (the drop's record, the creation),
+/// writes document 8 into it, and then document 1 of `notes`, stamped above it; B takes `notes` from Q by a
+/// one-collection page BEFORE the first send, so the drop's event pays that top. B passes: the drop's event, answer
+/// `LostOnTheWay`. B then takes `orders` from Q by a one-collection page (document 8 as state, under the top), and passes:
+/// the retry. PREMISES: T is complete on B before the first send; after the second page document 8 stands on B, the row's
+/// mark rose and `state_held`'s top did not move (only the mark can speak). CLAIMS (4.8iv): (1, setup read) the first send
+/// is the drop's event, acted on once; (2) the retry, with only the mark risen in between, carries a different id and the
+/// receiver acts on it. RED today at 2: T and the union are as they were, so the id is the same and the receiver drops it.
+/// Plant: what is paid hashed for the notice alone (2).
+#[tokio::test]
+async fn a_drops_event_whose_answer_was_lost_is_a_new_event_when_a_page_raises_only_the_mark_in_between()
+ {
+    let (leg, id) = ("4.8iv", "wh4b_48iv");
+    let (_dirs, _w, b, keeper) = a_receiver_with_no_token_that_dedupes_on_the_id(id, leg).await;
+    let dq = tempfile::tempdir().unwrap();
+    let q = state_for(&dq);
+    later();
+    let (t, _) = drop_world_drop_on(&b);
+    later();
+    field_orders(&b);
+    replicate_through_the_purge(&q, &b, leg);
+    later();
+    drop_world_insert(&q, 8);
+    a_page_of_notes(&q, &b, 1);
+    assert!(
+        matches!(
+            b.engine.removal_time("shop", "orders"),
+            Ok(kimmy_storage::RemovalTime::Complete(complete)) if complete == t.hlc
+        ),
+        "premise ({leg}): T is complete on B before the first send: T {t:?}"
+    );
+    keeper.script.lock().push_back(Answer::LostOnTheWay);
+    fresh_pass(&b, node(0xBB)).await;
+    let dropped =
+        invalidates_sent(&keeper).iter().filter(|e| e["reason"] == "CollectionDropped").count();
+    assert!(
+        dropped == 1 && ids_acted_on(&keeper).len() == 1,
+        "CLAIM ({leg}, 1, setup read): the first send is the drop's event, acted on once: {:?}",
+        order_world_requests(&keeper)
+    );
+    let (held, mark) = (b.engine.state_held().unwrap(), orders_applied_mark(&b));
+    by_pages(&b.engine, &q.engine, orders_id());
+    only_the_mark_rose_on(&b, 8, &held, mark, leg);
+    fresh_pass(&b, node(0xBB)).await;
+    assert_eq!(
+        ids_acted_on(&keeper).len(),
+        2,
+        "CLAIM ({leg}, 2): the retry, with the mark risen in between, carries an id of its own: {:?}",
+        order_world_requests(&keeper)
+    );
+}
+
+// -- 4.3 A drop and a span together: WH-16 and the `field` row's leg v ---------------------------------------------------
+
+/// The shapes of WH-16's world: a wanted entry above T (`Plain`, leg 1), one at or below T with the cap at the top
+/// (`WholePage`, leg (ii)), two writes of one document above T (`Newer`, leg (iii)), and, for WH-59, none of x but h of
+/// another origin, above T and below the top, held (`Held`).
+#[derive(Clone, Copy, PartialEq)]
+enum Wh16 {
+    Plain,
+    WholePage,
+    Newer,
+    Held,
+}
+
+/// WH-16's world. B makes `shop.orders` (`document`) with document 1 and has a receiver (keeping, B's own token, or with no
+/// token), which is delivered document 1. Then, by shape: `WholePage` writes document 2 (wanted, at or below T, undelivered)
+/// first. B drops `orders` (T) and makes the name again. `Plain` writes x (document 2) in the new life, above T; a third
+/// member R takes B's life and writes y (document 4), above x, which B takes later. `Newer` writes x (document 2) and then
+/// replaces it as x', both above T. Last, S (which holds only `shop.notes`, a `field` collection) writes document 1 of it,
+/// stamped above all of those, and B takes `notes` by a one-collection page (the cap does not move), or, for `WholePage`,
+/// by a page of the whole database (the cap is granted S's vector, so it is at the top). PREMISES: T is below x (and x
+/// below y, y below the top); in `WholePage` document 2's entry is below T and B's cap covers the top. CLAIM (setup read):
+/// B delivers document 1. Answers the directories, B, S, R, the receiver, T and the top's stamp.
+struct DropAndSpan {
+    dirs: Vec<tempfile::TempDir>,
+    b: kimmy_api::SharedState,
+    r: kimmy_api::SharedState,
+    keeper: Arc<Keeper>,
+    t: kimmy_core::Stamp,
+}
+
+async fn a_drop_and_a_span_owed_in_one_pass(
+    id: &str,
+    leg: &str,
+    keeping: bool,
+    shape: Wh16,
+) -> DropAndSpan {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (b, s, r) = (state_for(&dirs[0]), state_for(&dirs[1]), state_for(&dirs[2]));
+    document_orders(&b);
+    drop_world_insert(&b, 1);
+    let keeper = if keeping {
+        keeping_receiver(&b, id, &[]).await
+    } else {
+        tokenless_receiver(&b, id, &[]).await
+    };
+    fresh_pass(&b, node(0xBB)).await;
+    assert_eq!(
+        keeper.applied_ids(),
+        vec!["1".to_string()],
+        "CLAIM ({leg}, setup read): B delivers document 1"
+    );
+    later();
+    let held_below_t = (shape == Wh16::WholePage).then(|| drop_world_insert(&b, 2));
+    later();
+    let (t, _) = drop_world_drop_on(&b);
+    later();
+    let on_b = document_orders(&b);
+    later();
+    let x = matches!(shape, Wh16::Plain | Wh16::Newer).then(|| drop_world_insert(&b, 2));
+    if shape == Wh16::Newer {
+        later();
+        b.engine
+            .replace(&on_b, &kimmy_core::DocId::Int64(2), doc! { "_id": 2_i64, "v": "x'" }, false)
+            .unwrap();
+    }
+    let y = if matches!(shape, Wh16::Plain | Wh16::Held) {
+        replicate_through_the_purge(&r, &b, leg);
+        later();
+        Some(drop_world_insert(&r, 4))
+    } else {
+        None
+    };
+    let top = a_page_of_notes_by(&s, &b, 1, shape == Wh16::WholePage);
+    assert!(
+        x.is_none_or(|x| t.hlc < x.hlc && x.hlc < top.hlc)
+            && y.is_none_or(|y| {
+                x.is_none_or(|x| x.hlc < y.hlc) && t.hlc < y.hlc && y.hlc < top.hlc
+            })
+            && held_below_t.is_none_or(|h| h.hlc < t.hlc)
+            && (shape != Wh16::WholePage
+                || b.engine.witnessed_vector().unwrap().get(top.origin()) >= top.hlc),
+        "premise ({leg}): T is below x, x below y, y below the top; with a whole page the entry is below T and the cap \
+         covers the top: T {t:?}, x {x:?}, y {y:?}, the top {top:?}, the entry {held_below_t:?}"
+    );
+    if shape == Wh16::Held {
+        by_pages(&b.engine, &r.engine, orders_id());
+    }
+    DropAndSpan { dirs, b, r, keeper, t }
+}
+
+/// The claims of WH-16 (leg 1), for both receivers. B passes four times. CLAIMS (`leg`): (1) the receiver applies document
+/// 1, then ONE `invalidate`, `CollectionDropped`, ALONE, and then x (document 2), and no `StateApplied`: the drop's event
+/// pays the span; (2) after a heartbeat's write, a restart and two passes, still ONE event, sent once; (3) `endedThrough`
+/// is T; (4) y (document 4), of another origin, above T and below the top, arrives afterwards and IS delivered, as the
+/// next body.
+async fn the_drop_pays_the_span_and_y_is_delivered(
+    world: DropAndSpan,
+    id: &str,
+    leg: &str,
+    keeping: bool,
+) {
+    let DropAndSpan { dirs, b, r, keeper, t } = world;
+    order_world_passes(&b, node(0xBB), dispatch::Limits::default(), id, &keeper, 4).await;
+    let told = invalidates(&keeper);
+    assert!(
+        order_of(&keeper) == order_world_order(&["1", "inv", "2"])
+            && told.len() == 1
+            && told[0]["reason"] == "CollectionDropped"
+            && state_applied_applied(&keeper) == 0,
+        "CLAIM ({leg}, 1): document 1, then ONE `invalidate`, CollectionDropped, and then x: {:?}",
+        order_world_requests(&keeper)
+    );
+    pass_under(&b, node(0xBB), every_pass_records()).await;
+    let b = order_world_restart(b, &dirs[0]);
+    for _ in 0..2 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    assert!(
+        invalidates(&keeper).len() == 1 && invalidates_sent(&keeper).len() == 1,
+        "CLAIM ({leg}, 2): a heartbeat, a restart and passes send no second one: {:?}",
+        order_world_requests(&keeper)
+    );
+    assert_eq!(
+        ended_through_of_the_receiver(&b, id, &keeper, keeping),
+        Some(t.hlc),
+        "CLAIM ({leg}, 3): `endedThrough` is T {t:?}"
+    );
+    replicate(&b, &r);
+    let at = keeper.seen().len();
+    for _ in 0..3 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    assert!(
+        drop_world_next_body_is(&keeper, at, 4),
+        "CLAIM ({leg}, 4): y, above T and below the top, is the next body: {:?}",
+        drop_world_sent_since(&keeper, at)
+    );
+}
+
+/// WH-16, a receiver that KEEPS a token (B's own). GREEN today, and a guard for the cure: the cut is T and the span is
+/// ignored, so today document 1, ONE `CollectionDropped`, and x follow one another; on the fixed build the drop's event
+/// pays the span, so no `StateApplied` comes with it. Plants: the notice sent as well as the drop's event (1, or 2); the
+/// drop's acceptance not recording the tops, so a later pass tells them again (2); the cut at the greater of T and the top
+/// (1: x goes before the event).
+#[tokio::test]
+async fn a_drop_and_a_span_owed_in_one_pass_are_told_once_to_a_keeping_receiver_and_y_is_delivered()
+{
+    let (leg, id) = ("WH-16", "wh4b_16");
+    let world = a_drop_and_a_span_owed_in_one_pass(id, leg, true, Wh16::Plain).await;
+    the_drop_pays_the_span_and_y_is_delivered(world, id, leg, true).await;
+}
+
+/// WH-16n: WH-16 for a receiver with NO token. `endedThrough` is read from the stored records. GREEN today.
+#[tokio::test]
+async fn a_drop_and_a_span_owed_in_one_pass_are_told_once_to_a_receiver_with_no_token_and_y_is_delivered()
+ {
+    let (leg, id) = ("WH-16n", "wh4b_16n");
+    let world = a_drop_and_a_span_owed_in_one_pass(id, leg, false, Wh16::Plain).await;
+    the_drop_pays_the_span_and_y_is_delivered(world, id, leg, false).await;
+}
+
+/// The claims of WH-16 (ii): document 2 is wanted at or below T and nothing wanted is above it. B passes four times.
+/// CLAIMS (`leg`): (1) the receiver applies document 1, document 2, and then ONE `invalidate`, CollectionDropped, and no
+/// `StateApplied`: the held entry is not held back for the notice and the notice does not come ahead of it; (2) a later
+/// insert into the name made again (document 3) is the next body, with no `invalidate`.
+async fn the_entry_at_or_below_t_comes_before_the_one_event(
+    world: DropAndSpan,
+    id: &str,
+    leg: &str,
+) {
+    let DropAndSpan { b, keeper, .. } = world;
+    order_world_passes(&b, node(0xBB), dispatch::Limits::default(), id, &keeper, 4).await;
+    let told = invalidates(&keeper);
+    assert!(
+        order_of(&keeper) == order_world_order(&["1", "2", "inv"])
+            && told.len() == 1
+            && told[0]["reason"] == "CollectionDropped",
+        "CLAIM ({leg}, 1): document 1, document 2, and then ONE `invalidate`, CollectionDropped: {:?}",
+        order_world_requests(&keeper)
+    );
+    later();
+    drop_world_insert(&b, 3);
+    let at = keeper.seen().len();
+    fresh_pass(&b, node(0xBB)).await;
+    assert!(
+        drop_world_next_body_is(&keeper, at, 3),
+        "CLAIM ({leg}, 2, the witness): a later insert is the next body, with no `invalidate`: {:?}",
+        drop_world_sent_since(&keeper, at)
+    );
+}
+
+/// WH-16 (ii), keeping, after a whole page's grant. GREEN today. Plant: the notice ahead of the entries at or below T (1).
+#[tokio::test]
+async fn an_entry_at_or_below_t_is_sent_before_the_one_event_after_a_whole_pages_grant_to_a_keeping_receiver()
+ {
+    let (leg, id) = ("WH-16ii", "wh4b_16ii");
+    let world = a_drop_and_a_span_owed_in_one_pass(id, leg, true, Wh16::WholePage).await;
+    the_entry_at_or_below_t_comes_before_the_one_event(world, id, leg).await;
+}
+
+/// WH-16 (ii)n: for a receiver with NO token. GREEN today.
+#[tokio::test]
+async fn an_entry_at_or_below_t_is_sent_before_the_one_event_after_a_whole_pages_grant_to_a_receiver_with_no_token()
+ {
+    let (leg, id) = ("WH-16iin", "wh4b_16iin");
+    let world = a_drop_and_a_span_owed_in_one_pass(id, leg, false, Wh16::WholePage).await;
+    the_entry_at_or_below_t_comes_before_the_one_event(world, id, leg).await;
+}
+
+/// WH-16 (iii), keeping, `orders` a `document` collection. x and a newer write x' of document 2 are both between T and the
+/// top. B passes four times. CLAIMS (WH-16iii): (1) ONE `invalidate`, CollectionDropped, and no `StateApplied`; (2) after
+/// the event some body carries document 2, and the last image sent is the one B holds. GREEN today. A guard: x and x'
+/// may go in either order, because the drop's event takes the fresh boundary and the older image is passed over; what
+/// must hold is that the last image of document 2 sent after the event is the one B holds.
+#[tokio::test]
+async fn the_last_image_sent_after_the_drops_event_is_the_one_the_member_holds() {
+    let (leg, id) = ("WH-16iii", "wh4b_16iii");
+    let world = a_drop_and_a_span_owed_in_one_pass(id, leg, true, Wh16::Newer).await;
+    let DropAndSpan { b, keeper, .. } = world;
+    order_world_passes(&b, node(0xBB), dispatch::Limits::default(), id, &keeper, 4).await;
+    let told = invalidates(&keeper);
+    assert!(
+        told.len() == 1 && told[0]["reason"] == "CollectionDropped",
+        "CLAIM ({leg}, 1): ONE `invalidate`, CollectionDropped: {:?}",
+        order_world_requests(&keeper)
+    );
+    let applied = applied_events(&keeper);
+    let event = applied.iter().position(|e| e["operationType"] == "invalidate").unwrap_or(0);
+    let twos: Vec<&Value> =
+        applied[event..].iter().filter(|e| e["documentKey"]["_id"] == 2).collect();
+    let stored = stored_of(&b, 2);
+    assert!(
+        twos.last().is_some_and(|last| last.get("fullDocument") == stored.as_ref()),
+        "CLAIM ({leg}, 2): after the event the last image sent of document 2 is the one B holds ({stored:?}): {twos:?}"
+    );
+}
+
+/// The `field` row, leg v (a takeover), a keeping receiver. A takes W's `shop.orders` (`field`) with document 1 and
+/// delivers it to a keeping receiver (A's token, T_A); B takes everything A holds. Then the world of
+/// [`a_field_row_held_as_state_then_dropped`] on B: W writes document 5 (f); B takes `orders` by a one-collection page, so
+/// it holds f as state; W drops `orders` (T, above f) and B takes the drop by a page, so its removal completes. B's pass
+/// takes the receiver over, from A's token. CLAIM (setup read): A delivers document 1 and the receiver holds T_A; B holds
+/// no row of `orders`, the drop's record at T, and f below T. CLAIMS (WH-71v, the shared claims of
+/// [`the_field_row_is_never_sent`]): document 1 and ONE `invalidate`, CollectionDropped, and nothing of f then or after a
+/// pull; a later insert into the name made again is the next body. RED today at the first: the `HeldSpan` refusal sends
+/// `StateApplied` first, and the drop's event on the next pass makes two. Plant: the `HeldSpan` refusal kept.
+#[tokio::test]
+async fn a_field_row_held_as_state_then_dropped_is_told_as_a_drop_alone_to_a_receiver_taken_over_from_another_member()
+ {
+    let (leg, id) = ("WH-71v", "wh4b_71v");
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (a, w, b) = (state_for(&dirs[0]), state_for(&dirs[1]), state_for(&dirs[2]));
+    let on_w = field_orders(&w);
+    w.engine.insert(&on_w, doc! { "_id": 1_i64, "n": 1_i64 }).unwrap();
+    replicate(&a, &w);
+    let keeper = keeping_receiver(&a, id, &[]).await;
+    fresh_pass(&a, node(0xAA)).await;
+    assert!(
+        keeper.applied_ids() == vec!["1".to_string()] && keeper.held().is_some(),
+        "CLAIM ({leg}, setup read): A delivers document 1, and the receiver holds A's token"
+    );
+    replicate(&b, &a);
+    later();
+    w.engine.insert(&on_w, doc! { "_id": 5_i64, "n": 5_i64 }).unwrap();
+    let f = stamp_of(&w.engine, kimmy_core::OpKind::Insert, 5);
+    by_pages(&b.engine, &w.engine, orders_id());
+    assert!(
+        b.engine.state_held().unwrap().get(f.origin()) >= f.hlc
+            && b.engine.oplog_entry(&f).unwrap().is_none(),
+        "premise (`state_held`): B holds W's write as state, from the page, with no entry of it"
+    );
+    later();
+    let t = drop_orders(&w);
+    by_pages(&b.engine, &w.engine, orders_id());
+    b.engine.finish_purges_now().unwrap();
+    assert!(
+        b.engine.get_collection("shop", "orders").is_err()
+            && b.engine.collection_dropped_at(orders_id()).unwrap() == Some(t)
+            && f.hlc < t.hlc,
+        "CLAIM ({leg}, setup read): B holds no row of `shop.orders`, the drop's record at T, and f is below T: f {f:?}, \
+         T {t:?}"
+    );
+    let mut dirs = dirs.into_iter();
+    let (_da, dw, db) = (dirs.next().unwrap(), dirs.next().unwrap(), dirs.next().unwrap());
+    let world = FieldHeldThenDropped { _dirs: (dw, db), w, b, keeper, t };
+    the_field_row_is_never_sent(&world, id, leg, true).await;
+}
+
+// -- 4.2 The notice alone: WH-11, WH-11g, WH-13, WH-13t and WH-59 --------------------------------------------------------
+
+/// WH-11's world, a `document` collection and a page of the WHOLE database. P makes `shop.orders` (`document`) and inserts
+/// document 6 (`v: "1"`); B takes it and has a receiver (keeping, or with no token), which is delivered document 6. P
+/// replaces document 6 (`v: "2"`, r) and B takes the entry, so r is in B's log, under B's cap and unsent. S, which holds
+/// only `shop.notes`, writes document 1 of it and B takes the whole database from S by pages, so the page grants B's cap
+/// the top and B holds the write as state: the top is above the receiver's place, and the cap is at the top. P then
+/// inserts document 7, stamped above the top, and B takes it. PREMISES: r is in B's log, document 6 stands at r's own
+/// value (`v: "2"`: the fresh boundary passes over an older change of a document the node holds newer, and r is the
+/// newest), and 7 is stamped above the top. CLAIM (setup read): B delivers document 6. Answers the directories, B and the
+/// receiver.
+async fn a_document_collection_after_a_whole_pages_grant(
+    id: &str,
+    leg: &str,
+    keeping: bool,
+) -> (Vec<tempfile::TempDir>, kimmy_api::SharedState, Arc<Keeper>) {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (p, b, s) = (state_for(&dirs[0]), state_for(&dirs[1]), state_for(&dirs[2]));
+    let on_p = document_orders(&p);
+    p.engine.insert(&on_p, doc! { "_id": 6_i64, "v": "1" }).unwrap();
+    replicate(&b, &p);
+    let keeper = if keeping {
+        keeping_receiver(&b, id, &[]).await
+    } else {
+        tokenless_receiver(&b, id, &[]).await
+    };
+    fresh_pass(&b, node(0xBB)).await;
+    assert_eq!(
+        keeper.applied_ids(),
+        vec!["6".to_string()],
+        "CLAIM ({leg}, setup read): B delivers document 6"
+    );
+    later();
+    p.engine
+        .replace(&on_p, &kimmy_core::DocId::Int64(6), doc! { "_id": 6_i64, "v": "2" }, false)
+        .unwrap();
+    let r = stamp_of(&p.engine, kimmy_core::OpKind::Replace, 6);
+    replicate(&b, &p);
+    let top = a_page_of_notes_by(&s, &b, 1, true);
+    later();
+    p.engine.insert(&on_p, doc! { "_id": 7_i64, "v": "7" }).unwrap();
+    let seven = stamp_of(&p.engine, kimmy_core::OpKind::Insert, 7);
+    replicate(&b, &p);
+    assert!(
+        b.engine.oplog_entry(&r).unwrap().is_some()
+            && stored_of(&b, 6).is_some_and(|d| d["v"] == "2")
+            && r.hlc < top.hlc
+            && top.hlc < seven.hlc,
+        "premise ({leg}): r is in B's log and document 6 stands at r's value, and 7 is stamped above the top: r {r:?}, \
+         top {top:?}, 7 {seven:?}"
+    );
+    (dirs, b, keeper)
+}
+
+/// The claim of WH-11, for both receivers. B passes three times. CLAIM (`leg`, 1): the receiver applies document 6, and
+/// then, from this pass, the notice (`StateApplied`) ahead of `replace 6`, and `insert 7` after it: `6`, `inv`, `6`, `7`.
+async fn the_notice_goes_ahead_of_replace_six(
+    b: &kimmy_api::SharedState,
+    keeper: &Keeper,
+    leg: &str,
+) {
+    for _ in 0..3 {
+        fresh_pass(b, node(0xBB)).await;
+    }
+    assert!(
+        order_of(keeper) == order_world_order(&["6", "inv", "6", "7"])
+            && state_applied_applied(keeper) == 1,
+        "CLAIM ({leg}, 1): the whole list: document 6, the notice, `replace 6`, `insert 7`: {:?}",
+        order_world_requests(keeper)
+    );
+}
+
+/// WH-11, the `document` half after a whole page, a receiver that KEEPS a token. RED today at the list: no notice stands
+/// in it (the whole page's grant means no refusal). Plants: the question asked for `field` only; the notice after the
+/// batch.
+#[tokio::test]
+async fn a_span_a_whole_page_granted_is_told_ahead_of_the_wanted_entries_to_a_keeping_receiver() {
+    let (leg, id) = ("WH-11", "wh4b_11");
+    let (_dirs, b, keeper) = a_document_collection_after_a_whole_pages_grant(id, leg, true).await;
+    the_notice_goes_ahead_of_replace_six(&b, &keeper, leg).await;
+}
+
+/// WH-11n: WH-11 for a receiver with NO token. RED today at the list.
+#[tokio::test]
+async fn a_span_a_whole_page_granted_is_told_ahead_of_the_wanted_entries_to_a_receiver_with_no_token()
+ {
+    let (leg, id) = ("WH-11n", "wh4b_11n");
+    let (_dirs, b, keeper) = a_document_collection_after_a_whole_pages_grant(id, leg, false).await;
+    the_notice_goes_ahead_of_replace_six(&b, &keeper, leg).await;
+}
+
+/// The events the receiver applied from index `at` on, each as `inv`, or `<operationType>:<_id>`.
+fn named_events_from(keeper: &Keeper, at: usize) -> Vec<String> {
+    applied_events(keeper)
+        .iter()
+        .skip(at)
+        .map(|e| {
+            if e["operationType"] == "invalidate" {
+                "inv".to_string()
+            } else {
+                format!(
+                    "{}:{}",
+                    e["operationType"].as_str().unwrap_or("?"),
+                    e["documentKey"]["_id"]
+                )
+            }
+        })
+        .collect()
+}
+
+/// WH-11w, 7n's world of a whole page that brings `orders` itself (`document_span_by_page`; the names as measured on
+/// v0.61.0, on a PLAIN receiver, one registered with no `receiverToken`: the list a keeping receiver is sent rests on
+/// reading). P makes `shop.orders` (`document`) with documents 1, 3 and 6; B takes them and has a receiver (keeping, or
+/// with no token), which is delivered 1, 3 and 6 (CLAIM, setup read). P then replaces 1, inserts 2, deletes 3, inserts and
+/// deletes 5, and replaces 6. B takes the WHOLE database from P by pages, so B holds all of that as state (held entries) and
+/// its cap is granted P's vector. P then inserts 7, above the top, and B takes it by its entry. PREMISES: documents 1, 2, 6
+/// and 7 stand on B at their entry's own stamp, 3 does not stand, and B holds no entry of 5. CLAIM (`leg`, 1): after the
+/// first three, the receiver applies the notice, then `replace 1`, `replace 2`, `delete 3`, `replace 6`, `insert 7`, and
+/// nothing of 5. RED today at 1: no notice stands in the list. Plants: the question asked for `field` only; the notice
+/// after the batch.
+async fn a_whole_page_that_brings_the_collection_itself(id: &str, leg: &str, keeping: bool) {
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let (p, b) = (state_for(&dirs[0]), state_for(&dirs[1]));
+    let on_p = document_orders(&p);
+    for n in [1_i64, 3, 6] {
+        p.engine.insert(&on_p, doc! { "_id": n, "v": "0" }).unwrap();
+    }
+    replicate(&b, &p);
+    let keeper = if keeping {
+        keeping_receiver(&b, id, &[]).await
+    } else {
+        tokenless_receiver(&b, id, &[]).await
+    };
+    fresh_pass(&b, node(0xBB)).await;
+    assert_eq!(
+        keeper.applied_ids(),
+        order_world_ids([1, 3, 6]),
+        "CLAIM ({leg}, setup read): B delivers documents 1, 3 and 6"
+    );
+    let delivered = applied_events(&keeper).len();
+    let replace = |n: i64, v: &str| {
+        p.engine
+            .replace(&on_p, &kimmy_core::DocId::Int64(n), doc! { "_id": n, "v": v }, false)
+            .unwrap();
+    };
+    later();
+    replace(1, "1b");
+    later();
+    p.engine.insert(&on_p, doc! { "_id": 2_i64, "v": "2" }).unwrap();
+    later();
+    p.engine.delete(&on_p, &kimmy_core::DocId::Int64(3)).unwrap();
+    later();
+    p.engine.insert(&on_p, doc! { "_id": 5_i64, "v": "5" }).unwrap();
+    later();
+    p.engine.delete(&on_p, &kimmy_core::DocId::Int64(5)).unwrap();
+    later();
+    replace(6, "6b");
+    by_whole_pages(&b.engine, &p.engine);
+    later();
+    p.engine.insert(&on_p, doc! { "_id": 7_i64, "v": "7" }).unwrap();
+    b.engine.apply_batch(&the_insert(&p.engine, 7)).unwrap();
+    let on_b = b.engine.get_collection("shop", "orders").unwrap();
+    let stands_at = |n: i64, kind: kimmy_core::OpKind| {
+        b.engine.document_stamp(&on_b, &kimmy_core::DocId::Int64(n)).unwrap()
+            == Some(stamp_of(&p.engine, kind, n))
+    };
+    assert!(
+        stands_at(1, kimmy_core::OpKind::Replace)
+            && stands_at(2, kimmy_core::OpKind::Insert)
+            && stands_at(6, kimmy_core::OpKind::Replace)
+            && stands_at(7, kimmy_core::OpKind::Insert)
+            && !holds_in(&b.engine, "orders", 3)
+            && everything(&b.engine).iter().all(|e| e.doc_id != Some(kimmy_core::DocId::Int64(5))),
+        "premise ({leg}): documents 1, 2, 6 and 7 stand at their entry's own stamp, 3 does not stand, and B holds no \
+         entry of 5"
+    );
+    for _ in 0..3 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    assert_eq!(
+        named_events_from(&keeper, delivered),
+        order_world_order(&["inv", "replace:1", "replace:2", "delete:3", "replace:6", "insert:7"]),
+        "CLAIM ({leg}, 1): the notice, then `replace 1`, `replace 2`, `delete 3`, `replace 6`, `insert 7`, and nothing of 5: \
+         {:?}",
+        order_world_requests(&keeper)
+    );
+}
+
+/// WH-11w, a receiver that KEEPS a token. RED today at 1.
+#[tokio::test]
+async fn a_whole_page_that_brings_the_collection_itself_is_told_ahead_of_its_changes_to_a_keeping_receiver()
+ {
+    a_whole_page_that_brings_the_collection_itself("wh4b_11w", "WH-11w", true).await;
+}
+
+/// WH-11wn: WH-11w for a receiver with NO token, the PLAIN receiver the list was measured on (v0.61.0). RED today at 1.
+#[tokio::test]
+async fn a_whole_page_that_brings_the_collection_itself_is_told_ahead_of_its_changes_to_a_receiver_with_no_token()
+ {
+    a_whole_page_that_brings_the_collection_itself("wh4b_11wn", "WH-11wn", false).await;
+}
+
+/// WH-11g: a span the place already covers is told nothing. S writes document 1 of `shop.notes` and A takes it as an
+/// ENTRY, so A holds no span and tells nothing; A's first pass delivers document 1 and carries the receiver's place over
+/// S's write. B takes only A's own entries, then the whole database from S by pages, so B holds the same write as state,
+/// and takes the receiver over. PREMISES: A's `state_held` is empty at S; B's cap and its `state_held` stand at the top.
+/// CLAIM (setup read): A delivers document 1 and nothing else, the list being exactly `["1"]`. CLAIMS (WH-11g): (1) B's
+/// passes tell nothing more than A's did, which was nothing: B is silent because the place covers the span, not because
+/// it was told; (2) a later insert is the next body, with no `invalidate`. GREEN today and on the fixed build: the place
+/// stands at the top.
+async fn a_span_the_place_already_covers(id: &str, leg: &str, keeping: bool) {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (a, b, s) = (state_for(&dirs[0]), state_for(&dirs[1]), state_for(&dirs[2]));
+    document_orders(&a);
+    drop_world_insert(&a, 1);
+    let keeper = if keeping {
+        keeping_receiver(&a, id, &[]).await
+    } else {
+        tokenless_receiver(&a, id, &[]).await
+    };
+    let (_, top) = a_note_written_on(&s, 1);
+    replicate(&a, &s);
+    assert!(
+        a.engine.state_held().unwrap().get(top.origin()) == Hlc::ZERO,
+        "premise ({leg}): A took S's write as an entry, so its `state_held` is empty at S: {:?}",
+        a.engine.state_held()
+    );
+    fresh_pass(&a, node(0xAA)).await;
+    let order = order_of(&keeper);
+    assert!(
+        order == ["1"],
+        "CLAIM ({leg}, setup read): A delivers document 1 and nothing else: {order:?}"
+    );
+    b.engine.apply_batch(&own_entries(&a.engine)).unwrap();
+    by_whole_pages(&b.engine, &s.engine);
+    assert!(
+        b.engine.witnessed_vector().unwrap().get(top.origin()) >= top.hlc
+            && b.engine.state_held().unwrap().get(top.origin()) >= top.hlc,
+        "premise ({leg}): B's cap and `state_held` stand at the top {top:?}"
+    );
+    let told = state_applied_applied(&keeper);
+    for _ in 0..3 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    assert_eq!(
+        state_applied_applied(&keeper),
+        told,
+        "CLAIM ({leg}, 1): B, taking over, tells nothing more than A did: {:?}",
+        order_world_requests(&keeper)
+    );
+    later();
+    drop_world_insert(&b, 9);
+    let at = keeper.seen().len();
+    fresh_pass(&b, node(0xBB)).await;
+    assert!(
+        drop_world_next_body_is(&keeper, at, 9),
+        "CLAIM ({leg}, 2, the witness): a later insert is the next body, with no `invalidate`: {:?}",
+        drop_world_sent_since(&keeper, at)
+    );
+}
+
+/// WH-11g, a receiver that keeps a token. GREEN. Plants: every `state_held` row told; the place not asked (1).
+#[tokio::test]
+async fn a_span_the_place_already_covers_is_told_to_a_keeping_receiver_by_no_one() {
+    a_span_the_place_already_covers("wh4b_11g", "WH-11g", true).await;
+}
+
+/// WH-11gn: WH-11g for a receiver with no token. GREEN. Plants: as WH-11g (1).
+#[tokio::test]
+async fn a_span_the_place_already_covers_is_told_to_a_receiver_with_no_token_by_no_one() {
+    a_span_the_place_already_covers("wh4b_11gn", "WH-11gn", false).await;
+}
+
+/// The top as WH-13 reads it, from storage after each step: B's `state_held` at S's origin is at or above `top`, and B's
+/// witnessed vector is below it, so the top is above the cap and a plant that reads the span from the place alone is
+/// reached. PREMISE, re-read after every step.
+fn the_top_is_still_above_the_cap(
+    b: &kimmy_api::SharedState,
+    top: kimmy_core::Stamp,
+    leg: &str,
+    step: &str,
+) {
+    assert!(
+        b.engine.state_held().unwrap().get(top.origin()) >= top.hlc
+            && b.engine.witnessed_vector().unwrap().get(top.origin()) < top.hlc,
+        "premise ({leg}, {step}): the top {top:?} is above B's cap: `state_held` {:?}, witnessed {:?}",
+        b.engine.state_held().unwrap(),
+        b.engine.witnessed_vector().unwrap()
+    );
+}
+
+/// WH-13's steps and claims, the told half, for both receivers. The world is [`a_field_world_with_document_one_delivered`]
+/// and S's page of `notes` (one collection, so the page grants B nothing and the top stays above the cap), told and
+/// accepted by B's first pass. CLAIM (`leg`, 1, setup read): the receiver applies ONE `invalidate`, `StateApplied`. Then
+/// each step, with a PASS AFTER IT before the claim: a heartbeat's write (a pass under `every_pass_records`); where a
+/// receiver keeps a token, a coverage write (300 unwanted entries, which stop the window short, so coverage is due at once;
+/// CLAIM (setup read): the coverage this member's own record holds changed, which `stored_union` does not show, for it reads
+/// `delivered` alone; a receiver with no token has no coverage writer, so it has no such step); where it keeps a token, a
+/// failed delivery then a `412` (a write whose answer is `LostOnTheWay`: the receiver holds the new token, the next pass is
+/// refused `412` naming it, and that writes the record; CLAIM (setup read): exactly one request was answered `412`, and it
+/// named the token the receiver held); and a restart of B. PREMISE after each: the
+/// top is above the cap. CLAIMS (`leg`, 2 to 5): the receiver was sent ONE notice in all.
+async fn a_span_told_is_not_told_again(id: &str, leg: &str, keeping: bool) {
+    let (dirs, w, b, keeper) = a_field_world_with_document_one_delivered(id, leg, keeping).await;
+    let top = a_page_of_notes(&w, &b, 1);
+    fresh_pass(&b, node(0xBB)).await;
+    assert_eq!(
+        state_applied_applied(&keeper),
+        1,
+        "CLAIM ({leg}, 1, setup read): the span is told, once: {:?}",
+        order_world_requests(&keeper)
+    );
+    the_top_is_still_above_the_cap(&b, top, leg, "after the first pass");
+
+    pass_under(&b, node(0xBB), every_pass_records()).await;
+    fresh_pass(&b, node(0xBB)).await;
+    the_top_is_still_above_the_cap(&b, top, leg, "after a heartbeat's write");
+    assert_eq!(
+        invalidates_sent(&keeper).len(),
+        1,
+        "CLAIM ({leg}, 2): a heartbeat's write tells nothing again: {:?}",
+        order_world_requests(&keeper)
+    );
+
+    if keeping {
+        let coverage = coverage_of(&b.engine, id);
+        order_world_filler(&b, 300);
+        fresh_pass(&b, node(0xBB)).await;
+        assert!(
+            coverage_of(&b.engine, id) != coverage,
+            "CLAIM ({leg}, 3, setup read): the coverage write changed the coverage this member's record holds: \
+             {coverage:?} then {:?}",
+            coverage_of(&b.engine, id)
+        );
+        fresh_pass(&b, node(0xBB)).await;
+        the_top_is_still_above_the_cap(&b, top, leg, "after a coverage write");
+        assert_eq!(
+            invalidates_sent(&keeper).len(),
+            1,
+            "CLAIM ({leg}, 3): a coverage write tells nothing again: {:?}",
+            order_world_requests(&keeper)
+        );
+
+        later();
+        drop_world_insert(&b, 2);
+        keeper.script.lock().push_back(Answer::LostOnTheWay);
+        let before = keeper.seen().len();
+        fresh_pass(&b, node(0xBB)).await;
+        let held = keeper.held();
+        for _ in 0..2 {
+            fresh_pass(&b, node(0xBB)).await;
+        }
+        let refused: Vec<_> =
+            keeper.seen().into_iter().skip(before).filter(|s| s.status == 412).collect();
+        assert!(
+            refused.len() == 1 && held.is_some() && refused[0].token == held,
+            "CLAIM ({leg}, 4, setup read): one request was answered `412`, naming the token the receiver held {held:?}: \
+             {refused:?}"
+        );
+        the_top_is_still_above_the_cap(&b, top, leg, "after a 412");
+        assert_eq!(
+            invalidates_sent(&keeper).len(),
+            1,
+            "CLAIM ({leg}, 4): a failed delivery and the `412` that follows it tell nothing again: {:?}",
+            order_world_requests(&keeper)
+        );
+    }
+
+    let b = order_world_restart(b, &dirs[1]);
+    fresh_pass(&b, node(0xBB)).await;
+    the_top_is_still_above_the_cap(&b, top, leg, "after a restart");
+    assert_eq!(
+        invalidates_sent(&keeper).len(),
+        1,
+        "CLAIM ({leg}, 5): a restart of B tells nothing again, ONE notice in all: {:?}",
+        order_world_requests(&keeper)
+    );
+}
+
+/// WH-13, the told half, a receiver that KEEPS a token. RED today at 1 (setup read): the span is never told, so the
+/// plants below (`heldTold` left out of one record writer at a time: the heartbeat's, the coverage's, the one after a
+/// `412`, the restart's; and the heartbeat alone passing `None` for `heldTold`, which dies at claim 2) are reached only
+/// on the fixed build; a keeping receiver reads `heldTold` from its token, so most of them die only with no token. The
+/// manifest of the plants must say which one reaches which claim.
+#[tokio::test]
+async fn a_span_told_to_a_keeping_receiver_is_not_told_again_by_a_heartbeat_a_coverage_write_a_412_or_a_restart()
+ {
+    a_span_told_is_not_told_again("wh4b_13", "WH-13", true).await;
+}
+
+/// WH-13n: WH-13 for a receiver with NO token, which answers every signed request `200`, so the coverage and `412` steps
+/// are left out (a tokenless receiver has no coverage writer and judges no `from`). RED today at 1.
+#[tokio::test]
+async fn a_span_told_to_a_receiver_with_no_token_is_not_told_again_by_a_heartbeat_or_a_restart() {
+    a_span_told_is_not_told_again("wh4b_13n", "WH-13n", false).await;
+}
+
+/// WH-13t, a receiver with NO token: told by A, not told again by B. A takes S's page of `notes` (one collection) and
+/// tells the span in its first pass. B takes everything A holds, A's progress record among it, and the same page, so B's
+/// top is above B's cap and above the place A's record names. PREMISE: the top is above B's cap. CLAIM (WH-13t, 1): A
+/// tells it (ONE `StateApplied`); CLAIM (2): B's passes tell nothing more; (3) a later insert is the next body. RED today
+/// at 1. Plant: `heldTold` read from this member's own record alone (2).
+#[tokio::test]
+async fn a_span_told_by_a_member_is_not_told_again_by_the_member_that_takes_over_a_receiver_with_no_token()
+ {
+    let (leg, id) = ("WH-13t", "wh4b_13t");
+    let (dirs, w, a, keeper) = a_field_world_with_document_one_delivered(id, leg, false).await;
+    let top = a_page_of_notes(&w, &a, 1);
+    fresh_pass(&a, node(0xBB)).await;
+    assert_eq!(
+        state_applied_applied(&keeper),
+        1,
+        "CLAIM ({leg}, 1): A tells the span, once: {:?}",
+        order_world_requests(&keeper)
+    );
+    let db = tempfile::tempdir().unwrap();
+    let b = state_for(&db);
+    replicate(&b, &a);
+    by_pages(&b.engine, &w.engine, w.engine.get_collection("shop", "notes").unwrap().id);
+    the_top_is_still_above_the_cap(&b, top, leg, "on B before its pass");
+    for _ in 0..3 {
+        fresh_pass(&b, node(0xCC)).await;
+    }
+    assert_eq!(
+        invalidates_sent(&keeper).len(),
+        1,
+        "CLAIM ({leg}, 2): B tells nothing more: {:?}",
+        order_world_requests(&keeper)
+    );
+    later();
+    drop_world_insert(&b, 9);
+    let at = keeper.seen().len();
+    fresh_pass(&b, node(0xCC)).await;
+    assert!(
+        drop_world_next_body_is(&keeper, at, 9),
+        "CLAIM ({leg}, 3, the witness): a later insert is the next body, with no `invalidate`: {:?}",
+        drop_world_sent_since(&keeper, at)
+    );
+    drop(dirs);
+}
+
+/// The claims of WH-59, for both receivers: h of the new life, held above the cap, between T and the top, does not hold the
+/// drop's event back. [`a_drop_and_a_span_owed_in_one_pass`] with `Held`: B takes h (document 4) from R by a
+/// one-collection page of `orders`, so it is in B's log under a held mark, above the cap. PREMISE: h is in B's log and
+/// the cap is below it. B passes four times. CLAIMS (`leg`): (1) document 1 and ONE `invalidate`, CollectionDropped, with no
+/// `dropNoticeHeld` listed and no `StateApplied`, and h is not sent; (2) after a pull covers h it is sent, as the next body,
+/// and no second `invalidate` is.
+async fn h_held_above_the_cap_does_not_hold_the_drops_event_back(
+    world: DropAndSpan,
+    id: &str,
+    leg: &str,
+) {
+    let DropAndSpan { b, r, keeper, .. } = world;
+    let h = stamp_of(&r.engine, kimmy_core::OpKind::Insert, 4);
+    assert!(
+        b.engine.oplog_entry(&h).unwrap().is_some()
+            && b.engine.witnessed_vector().unwrap().get(h.origin()) < h.hlc,
+        "premise ({leg}): h {h:?} is in B's log, above B's cap"
+    );
+    order_world_passes(&b, node(0xBB), dispatch::Limits::default(), id, &keeper, 4).await;
+    let told = invalidates(&keeper);
+    assert!(
+        order_of(&keeper) == order_world_order(&["1", "inv"])
+            && told.len() == 1
+            && told[0]["reason"] == "CollectionDropped"
+            && state_applied_applied(&keeper) == 0,
+        "CLAIM ({leg}, 1): document 1 and ONE `invalidate`, CollectionDropped, and h is not sent: {:?}",
+        order_world_requests(&keeper)
+    );
+    let shown = listed(&b, id);
+    assert!(
+        shown.get("dropNoticeHeld").is_none(),
+        "CLAIM ({leg}, 1, the listing): the subscription as listed carries no `dropNoticeHeld`: {shown}"
+    );
+    replicate(&b, &r);
+    let at = keeper.seen().len();
+    for _ in 0..3 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    assert!(
+        drop_world_next_body_is(&keeper, at, 4) && invalidates_sent(&keeper).len() == 1,
+        "CLAIM ({leg}, 2): after a pull covers h it is the next body, and no second `invalidate` is sent: {:?}",
+        drop_world_sent_since(&keeper, at)
+    );
+}
+
+/// WH-59, a receiver that keeps a token. GREEN today, and it must stay green: it exists for the cure's likeliest slip.
+/// Plant: the drop's hold searched to the greater cut, in the held list's bound and in the window's search together.
+#[tokio::test]
+async fn a_write_of_the_new_life_held_above_the_cap_does_not_hold_the_drop_back_from_a_keeping_receiver()
+ {
+    let (leg, id) = ("WH-59", "wh4b_59");
+    let world = a_drop_and_a_span_owed_in_one_pass(id, leg, true, Wh16::Held).await;
+    h_held_above_the_cap_does_not_hold_the_drops_event_back(world, id, leg).await;
+}
+
+/// WH-59n: WH-59 for a receiver with NO token. GREEN today.
+#[tokio::test]
+async fn a_write_of_the_new_life_held_above_the_cap_does_not_hold_the_drop_back_from_a_receiver_with_no_token()
+ {
+    let (leg, id) = ("WH-59n", "wh4b_59n");
+    let world = a_drop_and_a_span_owed_in_one_pass(id, leg, false, Wh16::Held).await;
+    h_held_above_the_cap_does_not_hold_the_drops_event_back(world, id, leg).await;
+}
+
+// -- 4.7 The held newer write, "2b", a receiver that keeps a token -----------------------------------------------------
+
+/// 4.7's world, a `document` collection. B has document 1 and a keeping receiver, which is delivered it (B's own token).
+/// A and W take the collection's creation (and nothing else). A writes document 7 as e (`v: "e"`) and B takes it by a
+/// window, so e is applied on B, under its cap, above the place. W, which has taken A's entry, replaces 7 as f (`v:
+/// "f"`) and B takes `shop.orders` from W by a one-collection page: B holds f in its log (held), stores f, and its cap
+/// does not reach W. S then writes document 1 of `notes` (a `field` collection) and B takes it by a one-collection page,
+/// so B's `state_held` top is above the place. No pull ever covers W. PREMISES: B stores f; B's cap covers e and not f; e
+/// is in B's log; the top is above the cap. CLAIM (setup read): B delivers document 1. Answers the directories, B and the
+/// receiver.
+async fn a_held_newer_write_over_an_older_one_under_the_cap(
+    id: &str,
+    leg: &str,
+) -> (Vec<tempfile::TempDir>, kimmy_api::SharedState, Arc<Keeper>) {
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (b, a, w, s) =
+        (state_for(&dirs[0]), state_for(&dirs[1]), state_for(&dirs[2]), state_for(&dirs[3]));
+    document_orders(&b);
+    insert(&b, 1);
+    let creations = creation(&b.engine);
+    a.engine.apply_batch(&creations).unwrap();
+    w.engine.apply_batch(&creations).unwrap();
+    let keeper = keeping_receiver(&b, id, &[]).await;
+    fresh_pass(&b, node(0xBB)).await;
+    assert_eq!(
+        keeper.applied_ids(),
+        vec!["1".to_string()],
+        "CLAIM ({leg}, setup read): B delivers document 1"
+    );
+    later();
+    let on_a = a.engine.get_collection("shop", "orders").unwrap();
+    a.engine.insert(&on_a, doc! { "_id": 7_i64, "v": "e" }).unwrap();
+    let e = stamp_of(&a.engine, kimmy_core::OpKind::Insert, 7);
+    b.engine.apply_batch(&own_entries(&a.engine)).unwrap();
+    w.engine.apply_batch(&own_entries(&a.engine)).unwrap();
+    later();
+    let on_w = w.engine.get_collection("shop", "orders").unwrap();
+    w.engine
+        .replace(&on_w, &kimmy_core::DocId::Int64(7), doc! { "_id": 7_i64, "v": "f" }, false)
+        .unwrap();
+    let f = stamp_of(&w.engine, kimmy_core::OpKind::Replace, 7);
+    by_pages(&b.engine, &w.engine, orders_id());
+    let top = a_page_of_notes(&s, &b, 1);
+    let witnessed = b.engine.witnessed_vector().unwrap();
+    assert!(
+        witnessed.get(e.origin()) >= e.hlc
+            && witnessed.get(f.origin()) < f.hlc
+            && witnessed.get(top.origin()) < top.hlc
+            && stored_of(&b, 7).is_some_and(|d| d["v"] == "f")
+            && b.engine.oplog_entry(&e).unwrap().is_some(),
+        "premise ({leg}): B's cap covers e and not f, B stores f, e is in B's log, and the top is above the cap: \
+         witnessed {witnessed:?}, e {e:?}, f {f:?}, top {top:?}"
+    );
+    (dirs, b, keeper)
+}
+
+/// 4.7, "2b", a receiver that KEEPS a token. [`a_held_newer_write_over_an_older_one_under_the_cap`]: e is under the cap
+/// and unsent, f (the newer write of document 7) is held above it, and a top is above the place. B passes three times.
+/// CLAIMS (WH-47H): (1) the receiver applies ONE `invalidate`, `StateApplied`, though f is held; (2) from it on no body
+/// carries document 7 at an image other than B's (f's), so e is not sent over the newer one; (3) the witness: a later
+/// insert (document 9) is the next body, with no `invalidate`. RED today at 1: nothing is told and e is sent. Plant: the
+/// notice without the fresh boundary, which sends e (2).
+#[tokio::test]
+async fn a_held_newer_write_does_not_hold_the_notice_back_and_the_older_write_is_not_sent_over_it()
+{
+    let (leg, id) = ("WH-47H", "wh4b_47h");
+    let (_dirs, b, keeper) = a_held_newer_write_over_an_older_one_under_the_cap(id, leg).await;
+    for _ in 0..3 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    assert_eq!(
+        state_applied_applied(&keeper),
+        1,
+        "CLAIM ({leg}, 1): the receiver applies ONE `invalidate`, StateApplied, though f is held: {:?}",
+        order_world_requests(&keeper)
+    );
+    let applied = applied_events(&keeper);
+    let notice = applied.iter().position(|e| e["operationType"] == "invalidate").unwrap_or(0);
+    let stored = stored_of(&b, 7);
+    let sevens: Vec<&Value> =
+        applied[notice..].iter().filter(|event| event["documentKey"]["_id"] == 7).collect();
+    assert!(
+        sevens.iter().all(|event| event.get("fullDocument") == stored.as_ref()),
+        "CLAIM ({leg}, 2): after the `invalidate` no body carries document 7 at an image other than B's ({stored:?}): \
+         {sevens:?}"
+    );
+    later();
+    drop_world_insert(&b, 9);
+    let at = keeper.seen().len();
+    fresh_pass(&b, node(0xBB)).await;
+    assert!(
+        drop_world_next_body_is(&keeper, at, 9),
+        "CLAIM ({leg}, 3, the witness): a later insert is the next body, with no `invalidate`: {:?}",
+        drop_world_sent_since(&keeper, at)
+    );
+}
+
+// -- 4.10 The stall: a page before each pass ------------------------------------------------------------------------------
+
+/// The stall's passes. Before every pass W writes another document of `notes` and B takes `notes` by a one-collection page,
+/// so each pass owes a notice, until document 2 (x) has reached the receiver or `most` passes have run. CLAIMS (`leg`, 1):
+/// after the `k`-th pass the receiver has been told `k` times, each pass sending its own notice. Answers how many passes
+/// ran. The page must go on until x has arrived, or a plant that stalls the window catches up in a quiet pass.
+async fn pages_before_passes_until_x_arrives(
+    w: &kimmy_api::SharedState,
+    b: &kimmy_api::SharedState,
+    keeper: &Keeper,
+    leg: &str,
+    most: i64,
+) -> i64 {
+    let mut passes = 0;
+    while passes < most && !keeper.applied_ids().contains(&"2".to_string()) {
+        passes += 1;
+        a_page_of_notes(w, b, passes);
+        fresh_pass(b, node(0xBB)).await;
+        assert_eq!(
+            state_applied_applied(keeper) as i64,
+            passes,
+            "CLAIM ({leg}, 1, pass {passes}): each pass sends a notice: {:?}",
+            order_world_requests(keeper)
+        );
+    }
+    passes
+}
+
+/// The stall's world with x after 600 unwanted entries: [`a_field_world_with_document_one_delivered`], then 600 inserts into
+/// `shop.filler` (a collection nobody wants) and x (document 2) after them. A window is `BATCH * 4` = 256 entries, so x is
+/// in the third window.
+async fn x_behind_a_stall_of_unwanted_entries(
+    id: &str,
+    leg: &str,
+    keeping: bool,
+) -> (Vec<tempfile::TempDir>, kimmy_api::SharedState, kimmy_api::SharedState, Arc<Keeper>) {
+    let (dirs, w, b, keeper) = a_field_world_with_document_one_delivered(id, leg, keeping).await;
+    order_world_filler(&b, 600);
+    later();
+    drop_world_insert(&b, 2);
+    (dirs, w, b, keeper)
+}
+
+/// 4.10 (i), a receiver that KEEPS a token. 600 unwanted entries, then x; a page before each pass. CLAIMS (WH-4-10i): (1)
+/// each pass sends a notice; (2) x arrives within three passes, the windows it needs. RED today at 1: nothing is told. Plant:
+/// the notice's `to` is the place planned from, so the window never moves.
+#[tokio::test]
+async fn a_notice_every_pass_does_not_stall_a_keeping_receiver_behind_unwanted_entries() {
+    let (leg, id) = ("WH-4-10i", "wh4b_410i");
+    let (_dirs, w, b, keeper) = x_behind_a_stall_of_unwanted_entries(id, leg, true).await;
+    let passes = pages_before_passes_until_x_arrives(&w, &b, &keeper, leg, 8).await;
+    assert!(
+        passes <= 3 && keeper.applied_ids().contains(&"2".to_string()),
+        "CLAIM ({leg}, 2): x arrives within the three passes its windows need: {passes} passes: {:?}",
+        order_world_requests(&keeper)
+    );
+}
+
+/// 4.10 (ii): (i) for a receiver with NO token. RED today at 1. Plant: the notice's `to` is the place planned from.
+#[tokio::test]
+async fn a_notice_every_pass_does_not_stall_a_receiver_with_no_token_behind_unwanted_entries() {
+    let (leg, id) = ("WH-4-10iin", "wh4b_410iin");
+    let (_dirs, w, b, keeper) = x_behind_a_stall_of_unwanted_entries(id, leg, false).await;
+    let passes = pages_before_passes_until_x_arrives(&w, &b, &keeper, leg, 8).await;
+    assert!(
+        passes <= 3 && keeper.applied_ids().contains(&"2".to_string()),
+        "CLAIM ({leg}, 2): x arrives within the three passes its windows need: {passes} passes: {:?}",
+        order_world_requests(&keeper)
+    );
+}
+
+/// 4.10 (iii), a receiver with NO token: x is in the FIRST window (the 600 unwanted entries come after it), and a page
+/// before each pass. CLAIMS (WH-4-10iiin): (1) each pass sends a notice; (2) x arrives in the first pass. RED today at 1.
+/// Plant: the notice sent alone, with no batch behind it (2).
+#[tokio::test]
+async fn a_notice_every_pass_is_sent_with_the_batch_behind_it_to_a_receiver_with_no_token() {
+    let (leg, id) = ("WH-4-10iiin", "wh4b_410iiin");
+    let (_dirs, w, b, keeper) = a_field_world_with_document_one_delivered(id, leg, false).await;
+    later();
+    drop_world_insert(&b, 2);
+    later();
+    order_world_filler(&b, 600);
+    let passes = pages_before_passes_until_x_arrives(&w, &b, &keeper, leg, 8).await;
+    assert!(
+        passes == 1 && keeper.applied_ids().contains(&"2".to_string()),
+        "CLAIM ({leg}, 2): x arrives in the first pass: {passes} passes: {:?}",
+        order_world_requests(&keeper)
+    );
+}
+
+// -- 4.12 The payload cap: the lost frame and the notice ------------------------------------------------------------------
+
+/// 4.12's claims for both legs, after the passes: the receiver applied document 7 (e, larger than the payload cap) ONCE, with
+/// `fullDocumentOmitted` and no `fullDocument`, and document 8 (g, wanted, behind it) after it. CLAIMS (`leg`, 2): e once,
+/// stripped; (3) g after e. Neither is skipped.
+fn e_is_stripped_once_and_g_follows(keeper: &Keeper, leg: &str) {
+    let applied = applied_events(keeper);
+    let es: Vec<&Value> = applied.iter().filter(|e| e["documentKey"]["_id"] == 7).collect();
+    assert!(
+        es.len() == 1
+            && es[0]["fullDocumentOmitted"] == true
+            && es[0].get("fullDocument").is_none(),
+        "CLAIM ({leg}, 2): e is sent once, with its `fullDocument` left out: {:?}",
+        order_world_requests(keeper)
+    );
+    let order = order_of(keeper);
+    assert!(
+        order
+            .iter()
+            .position(|x| x == "8")
+            .zip(order.iter().position(|x| x == "7"))
+            .is_some_and(|(g, e)| e < g),
+        "CLAIM ({leg}, 3): g is sent after e: {order:?} {:?}",
+        order_world_requests(keeper)
+    );
+}
+
+/// The world of 4.12 (i) and (ii): B (`document`, document 1 delivered to a keeping receiver, B's own token), and A, which
+/// takes the creation and writes e (document 7, with a 4,000-byte blob) and then g (document 8), which B takes by a
+/// window, so both are under B's cap and unsent. PREMISE: e and g are in B's log, under B's cap. Answers the directories,
+/// B and the receiver.
+async fn e_larger_than_the_cap_and_g_behind_it(
+    id: &str,
+    leg: &str,
+) -> (Vec<tempfile::TempDir>, kimmy_api::SharedState, Arc<Keeper>) {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (b, a) = (state_for(&dirs[0]), state_for(&dirs[1]));
+    document_orders(&b);
+    insert(&b, 1);
+    a.engine.apply_batch(&creation(&b.engine)).unwrap();
+    let keeper = keeping_receiver(&b, id, &[]).await;
+    fresh_pass(&b, node(0xBB)).await;
+    assert_eq!(
+        keeper.applied_ids(),
+        vec!["1".to_string()],
+        "CLAIM ({leg}, setup read): B delivers document 1"
+    );
+    later();
+    let on_a = a.engine.get_collection("shop", "orders").unwrap();
+    a.engine.insert(&on_a, doc! { "_id": 7_i64, "blob": "x".repeat(4_000) }).unwrap();
+    later();
+    a.engine.insert(&on_a, doc! { "_id": 8_i64, "v": 8_i64 }).unwrap();
+    let (e, g) = (
+        stamp_of(&a.engine, kimmy_core::OpKind::Insert, 7),
+        stamp_of(&a.engine, kimmy_core::OpKind::Insert, 8),
+    );
+    b.engine.apply_batch(&own_entries(&a.engine)).unwrap();
+    assert!(
+        b.engine.oplog_entry(&e).unwrap().is_some()
+            && b.engine.oplog_entry(&g).unwrap().is_some()
+            && b.engine.witnessed_vector().unwrap().get(g.origin()) >= g.hlc,
+        "premise ({leg}): e and g are in B's log, under B's cap: e {e:?}, g {g:?}"
+    );
+    (dirs, b, keeper)
+}
+
+/// 4.12 (i), a receiver that KEEPS a token, the lost read-again's frame. [`e_larger_than_the_cap_and_g_behind_it`]; the
+/// receiver forgets its token, B's send is refused `412` naming `none`, and the next passes send the frame (the
+/// read-again, then e, then g) under a payload cap of 1,000 bytes. CLAIMS (WH-4-12): (1, setup read) the read-again is
+/// sent; (2) e once, stripped; (3) g after it. GREEN today and on the fixed build. Plant: in `assemble`, "the batch is empty"
+/// asked as `events.is_empty()` in place of `len() == ahead` (2 or 3).
+#[tokio::test]
+async fn an_oversized_change_behind_the_lost_frames_notice_is_sent_once_with_its_document_left_out_and_the_next_follows()
+ {
+    let (leg, id) = ("WH-4-12", "wh4b_412");
+    let (_dirs, b, keeper) = e_larger_than_the_cap_and_g_behind_it(id, leg).await;
+    keeper.forget();
+    let limits = dispatch::Limits { max_payload_bytes: 1_000, ..dispatch::Limits::default() };
+    for _ in 0..4 {
+        pass_under(&b, node(0xBB), limits).await;
+    }
+    assert!(
+        invalidates(&keeper).len() == 1,
+        "CLAIM ({leg}, 1, setup read): the read-again is sent, once: {:?}",
+        order_world_requests(&keeper)
+    );
+    e_is_stripped_once_and_g_follows(&keeper, leg);
+}
+
+/// 4.12 (ii), a receiver that KEEPS a token, the notice in front. The same world with no lost token and a top above the
+/// place (S's page of `notes`, one collection). B passes under a payload cap of 1,000 bytes. CLAIMS (WH-4-12ii): (1) the
+/// request that carries e opens with the notice, `StateApplied`; (2) e once, stripped; (3) g after it. RED today at 1: no
+/// notice stands in front. Plant: "the batch is empty" asked as `events.is_empty()` (2). A receiver with no token is sent
+/// no document, so nothing of its batch is stripped and it has no leg.
+#[tokio::test]
+async fn an_oversized_change_behind_the_span_notice_is_sent_once_with_its_document_left_out_and_the_next_follows()
+ {
+    let (leg, id) = ("WH-4-12ii", "wh4b_412ii");
+    let (dirs, b, keeper) = e_larger_than_the_cap_and_g_behind_it(id, leg).await;
+    let s = state_for(&dirs[2]);
+    a_page_of_notes(&s, &b, 1);
+    let limits = dispatch::Limits { max_payload_bytes: 1_000, ..dispatch::Limits::default() };
+    for _ in 0..4 {
+        pass_under(&b, node(0xBB), limits).await;
+    }
+    assert!(
+        the_request_carrying(&keeper, 0, 7).is_some_and(|(_, seen)| opens_with_the_notice(&seen)),
+        "CLAIM ({leg}, 1): the request that carries e opens with the notice, StateApplied: {:?}",
+        order_world_requests(&keeper)
+    );
+    e_is_stripped_once_and_g_follows(&keeper, leg);
+}
+
+// -- 4.13 `Collected` pays the span, a receiver that keeps a token -------------------------------------------------------
+
+/// 4.13, a GUARD. A delivers document 1 to a keeping receiver (T_A) and then writes 2 and 3; B takes everything A holds and
+/// a retention pass on B removes 2 and keeps 3, so B has collected past the token. S writes document 1 of `notes` and B
+/// takes it by a one-collection page, so B also holds a top above its CAP (with the top under the cap, the read-again's
+/// `to` would cover it and the plant would survive). B takes the receiver over. PREMISES: 2 is removed and 3 held; B's
+/// retention record at A's origin is above T_A's; the token is another member's; the top is above B's cap. CLAIMS
+/// (WH-4-13): (1) ONE `invalidate` in all, `EventsNotRetained`, and no `StateApplied` after it; (2) the witness: a later
+/// insert is the next body, with no `invalidate`. GREEN today: nothing owes a span, and the refusal for `Collected` is
+/// asked before the held span. Plant: the read-again does not record the tops its pass read (1, or 2).
+#[tokio::test]
+async fn a_read_again_for_collected_events_pays_the_span_so_no_notice_follows_it() {
+    let (leg, id) = ("WH-4-13", "wh4b_413");
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (a, b, s) = (state_for(&dirs[0]), state_for(&dirs[1]), state_for(&dirs[2]));
+    document_orders(&a);
+    insert(&a, 1);
+    let keeper = keeping_receiver(&a, id, &[]).await;
+    fresh_pass(&a, node(0xAA)).await;
+    let t_a = keeper
+        .held()
+        .expect("CLAIM (setup read): A delivers document 1, and the receiver holds T_A");
+    later();
+    insert(&a, 2);
+    later();
+    insert(&a, 3);
+    let (two, three) = (
+        stamp_of(&a.engine, kimmy_core::OpKind::Insert, 2),
+        stamp_of(&a.engine, kimmy_core::OpKind::Insert, 3),
+    );
+    replicate(&b, &a);
+    retention_now(&b);
+    let top = a_page_of_notes(&s, &b, 1);
+    let own = a.engine.origin();
+    assert!(
+        !b.engine.has_oplog_entry(&two).unwrap()
+            && b.engine.has_oplog_entry(&three).unwrap()
+            && b.engine.oplog_collected().unwrap().get(own) > delivered_of(&t_a).get(own)
+            && issuer_of(&t_a) == Some(own)
+            && b.engine.witnessed_vector().unwrap().get(top.origin()) < top.hlc,
+        "premise ({leg}): 2 is removed and 3 held, B's retention record at A's origin is above T_A's, the token is A's, \
+         and the top {top:?} is above B's cap"
+    );
+    for _ in 0..3 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    let told = invalidates(&keeper);
+    assert!(
+        told.len() == 1
+            && told[0]["reason"] == "EventsNotRetained"
+            && state_applied_applied(&keeper) == 0,
+        "CLAIM ({leg}, 1): ONE `invalidate` in all, EventsNotRetained, and no `StateApplied` after it: {:?}",
+        order_world_requests(&keeper)
+    );
+    later();
+    drop_world_insert(&b, 9);
+    let at = keeper.seen().len();
+    fresh_pass(&b, node(0xBB)).await;
+    assert!(
+        drop_world_next_body_is(&keeper, at, 9),
+        "CLAIM ({leg}, 2, the witness): a later insert is the next body, with no `invalidate`: {:?}",
+        drop_world_sent_since(&keeper, at)
+    );
+}
+
+// -- 4.14 A new subscription (Q4) --------------------------------------------------------------------------------------
+
+/// 4.14, registered THROUGH THE API (only `register` writes a seed, and the plant is a baseline in it). B makes
+/// `shop.orders` (`field`) with document 1 and takes `notes` from S by a one-collection page, so B holds a top above its
+/// version vector; THEN the subscription is made (keeping, or with no token), and its seed covers document 1. PREMISE: the
+/// top is above B's version vector at S's origin. CLAIMS (`leg`): (1) the first request is ONE `StateApplied`, alone; (2)
+/// later passes send no second one; (3) the witness: a later insert is the next body, with no `invalidate`. RED today at 1.
+/// Plant: a baseline in the seed (the subscription records the top as told when it is made).
+async fn a_subscription_made_after_the_span(leg: &str, keeping: bool) {
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (b, s) = (state_for(&dirs[0]), state_for(&dirs[1]));
+    field_orders(&b);
+    drop_world_insert(&b, 1);
+    let top = a_page_of_notes(&s, &b, 1);
+    assert!(
+        b.engine.version_vector().unwrap().get(top.origin()) < top.hlc,
+        "premise ({leg}): the top {top:?} is above B's version vector at S's origin"
+    );
+    let (keeper, _) = order_world_registered_through_the_api(&b, keeping).await;
+    fresh_pass(&b, node(0xBB)).await;
+    assert!(
+        keeper.seen().first().is_some_and(|seen| {
+            seen.status == 200 && events_of(seen).len() == 1 && opens_with_the_notice(seen)
+        }) && state_applied_applied(&keeper) == 1,
+        "CLAIM ({leg}, 1): the first request is ONE `StateApplied`, alone (the seed covers document 1): {:?}",
+        order_world_requests(&keeper)
+    );
+    for _ in 0..3 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    assert_eq!(
+        state_applied_applied(&keeper),
+        1,
+        "CLAIM ({leg}, 2): later passes send no second one: {:?}",
+        order_world_requests(&keeper)
+    );
+    later();
+    drop_world_insert(&b, 9);
+    let at = keeper.seen().len();
+    fresh_pass(&b, node(0xBB)).await;
+    assert!(
+        drop_world_next_body_is(&keeper, at, 9),
+        "CLAIM ({leg}, 3, the witness): a later insert is the next body, with no `invalidate`: {:?}",
+        drop_world_sent_since(&keeper, at)
+    );
+}
+
+/// 4.14, a keeping receiver. RED today at 1.
+#[tokio::test]
+async fn a_subscription_made_after_a_span_is_told_it_once_at_its_first_pass_when_it_keeps_a_token()
+{
+    a_subscription_made_after_the_span("WH-4-14", true).await;
+}
+
+/// 4.14n, a receiver with no token. RED today at 1.
+#[tokio::test]
+async fn a_subscription_made_after_a_span_is_told_it_once_at_its_first_pass_when_it_has_no_token() {
+    a_subscription_made_after_the_span("WH-4-14n", false).await;
+}
+
+// -- S1 The mark times told, kept for each member ------------------------------------------------------------------------
+
+/// S1, for both receivers: the times of a collection's mark that notices told are kept for each member, and a member's time is
+/// compared only with the same member's. `orders` is `field`. WORLD BUILT BY HAND from [`a_field_world_with_document_one_delivered`]
+/// (W makes `orders` with document 1; B takes it by entries and delivers it): X takes W's entries, then W writes Y (document 5
+/// of `orders`); C takes B's entries, then takes `orders` from W by a page, so Y stands on C as state and C's mark of `orders` is
+/// EARLY; X writes document 6 of `orders`; W writes document 1 of `notes` (stamped above Y) and B takes it by a page, then takes
+/// `orders` from X by a page, which brings document 6 and not Y, so B's mark is LATER than C's. B passes: its tops and its mark
+/// are owed, so it tells both in one notice, and the receiver accepts it. C takes B's entries again, B's records among them, and
+/// takes over. B then takes C's entries, writes document 9 and passes again. PREMISES: C's mark is set and below B's; C holds Y
+/// and B does not; no top C holds is above one B holds, so what B told covers C's tops. CLAIM (`leg`, 1): B's pass brings ONE
+/// notice, which the receiver applies. CLAIM (`leg`, 2): C's passes bring ONE more notice, for C's own mark, which no time told
+/// stands for (two in all). CLAIM (`leg`, 3): B's passes bring none (still two in all), so B's time is told for B still and C's
+/// notice has not taken its place. CLAIM (`leg`, 4, the witness): the last event the receiver applied is document 9, so
+/// delivery did go back to B. RED today at 1 for both legs: nothing tells B's span. Plants: one time kept for all members, the
+/// greatest (2); the told times of a notice replacing what was told instead of joining it (3, a keeping receiver); the same,
+/// with the last record written taken in place of all the members' (3, no token: the replacement alone lives).
+async fn a_marks_time_told_is_kept_for_each_member(id: &str, leg: &str, keeping: bool) {
+    let (_dirs, w, b, keeper) = a_field_world_with_document_one_delivered(id, leg, keeping).await;
+    let (x_dir, c_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (x, c) = (state_for(&x_dir), state_for(&c_dir));
+    replicate(&x, &w);
+    later();
+    let on_w = w.engine.get_collection("shop", "orders").unwrap();
+    w.engine.insert(&on_w, doc! { "_id": 5_i64, "n": 5_i64 }).unwrap();
+    later();
+    replicate(&c, &b);
+    by_pages(&c.engine, &w.engine, orders_id());
+    later();
+    drop_world_insert(&x, 6);
+    a_page_of_notes(&w, &b, 1);
+    by_pages(&b.engine, &x.engine, orders_id());
+    let (mark_c, mark_b) = (orders_applied_mark(&c), orders_applied_mark(&b));
+    assert!(
+        mark_c.is_some() && mark_c < mark_b,
+        "premise ({leg}): C's mark of `orders` is set and below B's: C {mark_c:?}, B {mark_b:?}"
+    );
+    assert!(
+        holds_in(&c.engine, "orders", 5) && !holds_in(&b.engine, "orders", 5),
+        "premise ({leg}): Y (document 5) stands on C and not on B"
+    );
+    let (held_b, held_c) = (b.engine.state_held().unwrap(), c.engine.state_held().unwrap());
+    assert!(
+        held_c.iter().all(|(origin, hlc)| held_b.get(origin) >= hlc),
+        "premise ({leg}): no top C holds is above one B holds: B {held_b:?}, C {held_c:?}"
+    );
+
+    fresh_pass(&b, node(0xBB)).await;
+    assert_eq!(
+        state_applied_applied(&keeper),
+        1,
+        "CLAIM ({leg}, 1): B tells its tops and its mark in ONE notice, accepted: {:?}",
+        order_world_requests(&keeper)
+    );
+    replicate(&c, &b);
+    for _ in 0..3 {
+        fresh_pass(&c, node(0xCC)).await;
+    }
+    assert_eq!(
+        state_applied_applied(&keeper),
+        2,
+        "CLAIM ({leg}, 2): C, whose mark is below B's, is told its own mark: ONE more notice: {:?}",
+        order_world_requests(&keeper)
+    );
+    replicate(&b, &c);
+    later();
+    drop_world_insert(&b, 9);
+    for _ in 0..3 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    assert_eq!(
+        state_applied_applied(&keeper),
+        2,
+        "CLAIM ({leg}, 3): B, back on the delivery, tells nothing more: {:?}",
+        order_world_requests(&keeper)
+    );
+    assert_eq!(
+        order_of(&keeper).last().map(String::as_str),
+        Some("9"),
+        "CLAIM ({leg}, 4, the witness): the last event the receiver applied is document 9: {:?}",
+        order_world_requests(&keeper)
+    );
+}
+
+/// S1, a receiver that KEEPS a token. RED today at 1 (by reading): B holds its own token, which the pass does not judge, so
+/// no notice goes to the receiver (only a member that takes over another's token is told to read again, by the refusal for
+/// a span held as state). Past claim 1, today's code would pass claim 2 (C takes over B's token and the refusal speaks, once)
+/// and fail claim 3 (B takes over C's token and the same refusal speaks again).
+#[tokio::test]
+async fn a_marks_time_told_is_kept_for_each_member_to_a_keeping_receiver() {
+    a_marks_time_told_is_kept_for_each_member("wh4b_s1", "S1", true).await;
+}
+
+/// S1n, a receiver with NO token. RED today at 1: a pass with no token tells no span, so B tells nothing.
+#[tokio::test]
+async fn a_marks_time_told_is_kept_for_each_member_to_a_receiver_with_no_token() {
+    a_marks_time_told_is_kept_for_each_member("wh4b_s1n", "S1n", false).await;
 }

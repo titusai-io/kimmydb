@@ -1188,6 +1188,10 @@ pub(crate) struct WriteTxn<'a> {
     /// naming the changed document (unit ST, R2: a page's state, a change delivered again): [`Self::commit`] raises
     /// their mark's `applied` last, just before the inner commit, under the mark's lock (`crate::collection_mark`).
     state_applied: parking_lot::Mutex<std::collections::BTreeSet<(String, String)>>,
+    /// The collections, as (database, name), in which this transaction applied a new `field` entry that moved a document
+    /// and that this member's witnessed vector had covered before: [`Self::commit`] raises their mark's `webhook` time
+    /// with the `applied` one, and a change stream reads neither.
+    state_replayed: parking_lot::Mutex<std::collections::BTreeSet<(String, String)>>,
     /// This member's witnessed vector as it stood before this transaction raised it (unit ST, NR-27): read once, by
     /// [`Self::snapshot_witnessed`] where a run of entries opens the transaction, or else at its first use
     /// ([`Self::witnessed_before`]), which a single entry's apply asks before it raises anything.
@@ -1223,6 +1227,13 @@ impl WriteTxn<'_> {
     /// document (unit ST, R2): its mark's `applied` is raised at the commit.
     pub(crate) fn note_state_applied(&self, db: &str, collection: &str) {
         self.state_applied.lock().insert((db.to_string(), collection.to_string()));
+    }
+
+    /// Note that this transaction gave back, as a new `field` entry, a write of `db.collection` that this member's
+    /// witnessed vector had covered before: its mark's `webhook` time is raised at the commit. A stream is handed the
+    /// entry, so it is told by the entry, and the time is read by a webhook alone.
+    pub(crate) fn note_state_replayed(&self, db: &str, collection: &str) {
+        self.state_replayed.lock().insert((db.to_string(), collection.to_string()));
     }
 
     /// Read this member's witnessed vector now, before anything in this transaction raises it, as
@@ -1261,10 +1272,10 @@ impl WriteTxn<'_> {
         Ok(out)
     }
 
-    /// Whether this transaction owes no `applied` mark, so its commit takes no mark's lock. A caller that holds the
-    /// lock across its commit asks it: the lock is not re-entrant.
+    /// Whether this transaction owes no `applied` or `webhook` mark, so its commit takes no mark's lock. A caller that
+    /// holds the lock across its commit asks it: the lock is not re-entrant.
     pub(crate) fn owes_no_applied_mark(&self) -> bool {
-        self.state_applied.lock().is_empty()
+        self.state_applied.lock().is_empty() && self.state_replayed.lock().is_empty()
     }
 
     /// Note that this transaction stored a row of the vector collection of `db.collection` that another member wrote,
@@ -1327,7 +1338,13 @@ impl WriteTxn<'_> {
         // 1.3): last, before the inner commit, under the mark's lock, which is held until the commit has landed.
         let owed: Vec<(String, String)> =
             std::mem::take(&mut *self.state_applied.lock()).into_iter().collect();
-        let marking = match owed.is_empty() {
+        // A collection whose `applied` time rises in this commit needs no `webhook` time beside it: a webhook reads the
+        // later of the two.
+        let replayed: Vec<(String, String)> = std::mem::take(&mut *self.state_replayed.lock())
+            .into_iter()
+            .filter(|collection| !owed.contains(collection))
+            .collect();
+        let marking = match owed.is_empty() && replayed.is_empty() {
             true => None,
             false => {
                 let held = self.engine.lock_the_mark();
@@ -1337,6 +1354,13 @@ impl WriteTxn<'_> {
                     &held,
                     &owed,
                     crate::collection_mark::Raise::Applied,
+                )?;
+                crate::collection_mark::raise(
+                    self.engine,
+                    &self,
+                    &held,
+                    &replayed,
+                    crate::collection_mark::Raise::Webhook,
                 )?;
                 Some(held)
             }
@@ -5287,6 +5311,7 @@ impl Engine {
                 // The mark's times have no entry either, and a new chain's `opened` must be minted above them (unit ST,
                 // plan 1.4): a clock resumed below its own mark would refuse that chain's tokens.
                 high = high.max(meta.mark.latest().unwrap_or(Hlc::ZERO));
+                high = high.max(meta.mark.webhook.unwrap_or(Hlc::ZERO));
                 for index in &meta.indexes {
                     high = high.max(index.created.map_or(Hlc::ZERO, |stamp| stamp.hlc));
                 }
@@ -5533,6 +5558,7 @@ impl Engine {
             holder,
             replicated_vector_rows: Default::default(),
             state_applied: Default::default(),
+            state_replayed: Default::default(),
             witnessed_before: Default::default(),
             live_counts: Default::default(),
             loss_minted: Default::default(),

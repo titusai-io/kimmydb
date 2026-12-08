@@ -15,7 +15,12 @@ use std::path::Path;
 const PHYSICAL_BY_NAME: &[(&str, usize, &str)] = &[
     ("topology.rs", 1, "the node registry: an internal collection"),
     ("webhooks.rs", 1, "the webhook registry: an internal collection"),
-    ("dispatch.rs", 6, "the webhook registry and its progress rows: internal collections"),
+    (
+        "dispatch.rs",
+        7,
+        "the webhook registry and its progress rows: internal collections; the mark of the subscription's own \
+         collection, under the name its id is derived from (the change that delivers a swapped name changes it)",
+    ),
     (
         "vectors.rs",
         2,

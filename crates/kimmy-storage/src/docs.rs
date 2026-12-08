@@ -2437,6 +2437,12 @@ impl Engine {
                 .get(codec::oplog_key(&entry.stamp).as_slice())?
                 .is_none()
                 || crate::engine::is_marked_unapplied(txn, &entry.stamp)?);
+        // **A new entry that gives back a write this member's witnessed vector had covered** (a repair by replay): the
+        // vector as it stood BEFORE the append below raises it. A stream is handed the new entry and told by it, and a
+        // token this member issued covers the write, so a receiver that keeps a token skips the entry wherever it
+        // arrives: only a webhook is told, by the mark's `webhook` time.
+        let replayed =
+            new_arrival && txn.witnessed_before()?.get(entry.stamp.origin()) >= entry.stamp.hlc;
         // A snapshot document is state, not history: no entry, no held mark.
         let released = if position == Position::Hold {
             false
@@ -2453,6 +2459,8 @@ impl Engine {
         // commit (unit ST, plan 1.2).
         if !new_arrival {
             txn.note_state_applied(&coll.db, &coll.name);
+        } else if replayed {
+            txn.note_state_replayed(&coll.db, &coll.name);
         }
         // As above: a document this write moved, with nothing new in the log to wake the embedding worker for it.
         if !new_arrival && next.is_some() {
