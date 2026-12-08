@@ -1366,7 +1366,8 @@ fn keeping_token(
     encode_token(&job.id, &token)
 }
 
-/// The highest stamp `vector` names: a read-again's token's own stamp, at the place it leads to.
+/// The highest stamp `vector` names, `None` where it names none: what [`stamp_for`] stamps a token with, and where the
+/// `B` of an `invalidate` is read from ([`top_hlc`], [`read_again_b`]).
 fn top_of(vector: &VersionVector) -> Option<Stamp> {
     vector
         .iter()
@@ -1384,12 +1385,15 @@ fn stamp_for(state: &SharedState, from: &FromToken, delivered: &VersionVector) -
     )
 }
 
-/// **The stamp of the token a drop's `invalidate` leads to** (unit WH, pair 3, cure site 0; ruled, R1): the top of the
-/// pass's cap, as [`stamp_for`] gives it for the cap, which is the stamp of the read-again the event replaces, kept. It
-/// is not raised where it is at or below T: the told token is not before T because its `endedThrough` is T and its
-/// chain has no `lowest`, and the floor may still refuse it by its stamp, which the owed test does not act on
-/// ([`owes_the_drop`]). The cap's top, not the place's: the receiver reads again under the cap, so a rewind that
-/// discards what that read showed discards the stamp, and the token is refused `Rewound`.
+/// **The stamp of the token a read-again or a drop's `invalidate` leads to** (unit WH, pair 3, cure site 0; ruled, R1):
+/// the top of the pass's cap, as [`stamp_for`] gives it for the cap, which is the stamp of the read-again the event
+/// replaces, kept. A drop's `invalidate` takes it, and so does every read-again, alone ([`read_again`]) or leading a
+/// frame ([`keeping_delivery`]), wherever its place falls short of the cap. It is not raised where it is at or below T:
+/// the told token is not before T because its `endedThrough` is T and its chain has no `lowest`, and the floor may
+/// still refuse it by its stamp, which the owed test does not act on ([`owes_the_drop`]). The cap's top, not the
+/// place's: the receiver reads again under the cap, so a rewind that discards what that read showed discards the
+/// stamp, and the token is refused `Rewound`. It lasts only until the next delivery the receiver accepts: an ordinary
+/// delivery's token is stamped at its own last event.
 fn told_stamp(state: &SharedState, from: &FromToken) -> Stamp {
     stamp_for(state, from, &from.cap)
 }
@@ -1483,6 +1487,10 @@ fn keeping_envelope(subscription: &str, from: &str, to: &str, events: &[Value]) 
 /// only where a rewind discarded what it names, so the next pass does not refuse the token this member has just issued
 /// for the same discarded write. The chain's `lowest` starts again with the read, and `told` is carried (unit WH, pair
 /// 3). Its `invalidate` carries W6's id, with `B` from the presented token ([`read_again_b`]).
+///
+/// **The token's stamp is the top of the cap** ([`told_stamp`]), whatever `delivered` is: the receiver reads again
+/// under the cap, so a rewind that discards what that read showed must discard the stamp. Taken from `delivered`, a
+/// place short of the cap (a window cut short in entries none wanted) would leave the stamp below what it read.
 fn read_again(
     state: &SharedState,
     job: Job,
@@ -1490,7 +1498,7 @@ fn read_again(
     delivered: VersionVector,
     reason: &str,
 ) -> Planned {
-    let stamp = stamp_for(state, from, &delivered);
+    let stamp = told_stamp(state, from);
     let to = keeping_token(
         state,
         &job,
@@ -2409,7 +2417,10 @@ fn keeping_delivery(
         (Some(kept), Some(new)) => Some(kept.min(new)),
         (kept, new) => kept.or(new),
     };
+    // A frame that opens with a read-again is stamped as that read-again is alone: from the top of the cap, not from
+    // its last event, so a rewind of what the receiver reads again is seen by the token.
     let stamp = match assembled.stamps.last() {
+        _ if from.lost() => told_stamp(state, from),
         Some(last) => *last,
         None => stamp_for(state, from, &delivered),
     };
@@ -2665,6 +2676,14 @@ pub async fn dispatch_once_owned(
                 match start_from_token(state, &job) {
                     Ok(KeepingStart::Waits) => continue,
                     Ok(KeepingStart::Refused(refused, from)) => {
+                        // The read-again is a delivery to the receiver, so it waits for the subscription's backoff as
+                        // a change does: a receiver that does not answer is not dialled again at every pass. Nothing
+                        // is recorded and the verdict is read afresh each pass, so the refusal stands and the
+                        // read-again goes at the first pass after the backoff ends.
+                        if !backoff.ready(&job.id) {
+                            outcome.skipped_backoff += 1;
+                            continue;
+                        }
                         // The read-again's place is this member's present place under the cap: the cap itself, which
                         // the next pass asks `behind` of (ONE VECTOR, unit WH 1c-1). Below it, at an origin where the
                         // witnessed vector is above the version vector, the next pass would read what it holds only as
@@ -2811,6 +2830,13 @@ pub async fn dispatch_once_owned(
             if behind.is_none() && (owed_drop.is_none() || waited_for.is_some()) {
                 // Nothing new: a receiver that holds none still gets its read-again ([MINE W20]).
                 if let Some(keeping) = keeping.as_ref().filter(|k| k.lost()) {
+                    // It waits for the subscription's backoff, as a change does below. The receiver still holds none,
+                    // so the read-again is owed again at the next pass, and goes at the first one after the backoff
+                    // ends.
+                    if !backoff.ready(&job.id) {
+                        outcome.skipped_backoff += 1;
+                        continue;
+                    }
                     let reason = kimmy_storage::InvalidateReason::StateApplied.as_str();
                     planned.push(read_again(state, job, keeping, progress, reason));
                     continue;
@@ -10381,6 +10407,196 @@ pub(crate) mod tests {
             "CLAIM: within six passes from another member's token at the default heartbeat, document 2 is the next \
              body applied: {:?}",
             summary(&receiver.heard())
+        );
+    }
+
+    /// The change after a drop's `invalidate` that retention released. [`a_listed_hold_below_the_window`]; then, WHILE
+    /// the hold stands, the name is made again on B and y is written to it (y is above T, so it goes after the drop's
+    /// `invalidate`, which waits for g). One pass. CLAIM (WH-52s, the hold stands): nothing is sent: y does not go ahead
+    /// of the `invalidate`. Then retention on B removes every entry older than just above g, g and its mark with them, as
+    /// WH-52r does it; the cut is below y. CLAIMS (setup read): g is out of B's log, and B's cap has not passed it; y is
+    /// still in B's log. Three passes. CLAIMS: the receiver applies ONE `invalidate`, `CollectionDropped`, with T and its id;
+    /// from the first of those events on, exactly the `invalidate` and then y (11), and not g or w0 (WH-52s); and it was
+    /// sent no other `invalidate`. GREEN: the hold ended, and what follows it is what follows any `invalidate`, though y
+    /// was written before it was told.
+    #[tokio::test]
+    async fn the_change_after_a_drops_invalidate_that_retention_released_is_the_next_body() {
+        let leg = "WH-52s";
+        let subscription = "wh_4_52s";
+        let (world, receiver, t) = a_listed_hold_below_the_window(subscription, leg).await;
+        const Y: i64 = 11;
+        let (b, g) = (&world.b, world.f.stamp);
+        let at = receiver.applied().len();
+        a_moment();
+        b.engine.create_collection("shop", "orders").unwrap();
+        let y = write_of(b, Y, "y");
+        let heard_at = receiver.heard().len();
+        a_keeping_pass(b, node(0xBB), &mut Backoff::default()).await;
+        let sent = receiver.heard().get(heard_at..).unwrap_or_default().to_vec();
+        assert!(
+            sent.is_empty(),
+            "CLAIM ({leg}, the hold stands): while g stands above the cap, nothing is sent, y not ahead of the \
+             `invalidate`: {:?}",
+            summary(&sent)
+        );
+        b.engine
+            .collect_garbage_at(
+                g.hlc.wall_ms + 1 + 1_000,
+                kimmy_storage::RetentionPolicy::new(1, u64::MAX),
+            )
+            .unwrap();
+        assert!(
+            b.engine.oplog_entry(&g).unwrap().is_none()
+                && b.engine.witnessed_vector().unwrap().get(g.origin()) < g.hlc,
+            "CLAIM ({leg}, setup read): retention took g out of B's log, and B's cap has not passed it: g {g:?}"
+        );
+        assert!(
+            b.engine.has_oplog_entry(&y.stamp).unwrap(),
+            "CLAIM ({leg}, setup read): the retention cut is below y, which stays in B's log: y {:?}",
+            y.stamp
+        );
+        for _ in 0..3 {
+            a_keeping_pass(b, node(0xBB), &mut Backoff::default()).await;
+        }
+        assert!(
+            drop_notices_applied_from(&receiver, at) == 1,
+            "CLAIM ({leg}, setup read): the receiver applies the drop's ONE `invalidate`: {:?}",
+            applied_order_from(&receiver, at)
+        );
+        assert_the_drops_invalidate(&receiver, t, leg);
+
+        assert_eq!(
+            applied_order_from(&receiver, at),
+            vec!["inv".to_string(), Y.to_string()],
+            "CLAIM ({leg}): from `at` on, the receiver applies the `invalidate` and then y, and nothing else: {:?}",
+            summary(&receiver.heard())
+        );
+        assert_eq!(
+            receiver
+                .heard()
+                .iter()
+                .flat_map(Heard::events)
+                .filter(|e| e["operationType"] == "invalidate")
+                .count(),
+            1,
+            "CLAIM ({leg}): and the receiver was sent no other `invalidate`: {:?}",
+            summary(&receiver.heard())
+        );
+    }
+
+    /// A read-again for collected events goes while a drop's `invalidate` waits, and the drop is still owed after it.
+    /// [`a_listed_hold`] (g, held above B's cap and at or below T, is named by the status; B's place at the origin is
+    /// below w0, which B holds under its cap); then retention on B removes every entry older than just below g, so w0
+    /// goes with what came before it and g stays. w0 is in `shop.elsewhere`, which the subscription does not want: the
+    /// read-again test asks by origin (what retention removed there, against the place), not by what is wanted, so it
+    /// still fires. CLAIM (setup read): w0 is out of B's log, g is in it, and B's cap has not passed g. B passes. CLAIM
+    /// (WH-55): the pass sends ONE `invalidate`, `EventsNotRetained`, alone, and the receiver applies it (so no
+    /// `CollectionDropped` goes with it); the status still names g's `eventId`. That status is set before the read-again
+    /// is sent, so it does not show the drop is still owed once the read-again is accepted: one more pass. CLAIMS (WH-55,
+    /// the drop is still owed): that pass sends nothing (no second read-again, no `CollectionDropped`), and the status
+    /// still names g. Then the cover, as WH-52p does it (`apply_batch` of W's log, with no window), and three passes.
+    /// CLAIMS: g is applied, then the `invalidate`; exactly ONE `CollectionDropped` is sent after the cover, and the
+    /// `invalidate` events of any reason sent after it number exactly one. GREEN: what retention took below the cap is
+    /// the receiver's to read again, a held change is not a reason to leave it unsaid, and the read-again does not tell
+    /// the drop.
+    #[tokio::test]
+    async fn a_read_again_for_collected_events_goes_while_a_drops_invalidate_is_held() {
+        let leg = "WH-55";
+        let subscription = "wh_4_55";
+        let (world, _addr, receiver) = a_listed_hold(subscription, leg).await;
+        let (b, g) = (&world.b, world.f.stamp);
+        let w0 = logged(&world.w)
+            .into_iter()
+            .rfind(|x| x.doc_id == Some(DocId::Int64(10)) && x.kind == OpKind::Insert)
+            .expect("premise: the write elsewhere is logged on W");
+        assert!(
+            w0.stamp.hlc.wall_ms + 1 < g.hlc.wall_ms,
+            "premise: g was written after w0, with the pauses of the world's steps between: w0 {:?}, g {g:?}",
+            w0.stamp
+        );
+        b.engine
+            .collect_garbage_at(
+                g.hlc.wall_ms - 1 + 1_000,
+                kimmy_storage::RetentionPolicy::new(1, u64::MAX),
+            )
+            .unwrap();
+        assert!(
+            !b.engine.has_oplog_entry(&w0.stamp).unwrap()
+                && b.engine.has_oplog_entry(&g).unwrap()
+                && b.engine.witnessed_vector().unwrap().get(g.origin()) < g.hlc,
+            "CLAIM ({leg}, setup read): retention took w0 out of B's log, g is still in it, and B's cap has not passed \
+             g: w0 {:?}, g {g:?}",
+            w0.stamp
+        );
+        let at = receiver.heard().len();
+
+        a_keeping_pass(b, node(0xBB), &mut Backoff::default()).await;
+
+        let sent = receiver.heard().get(at..).unwrap_or_default().to_vec();
+        assert!(
+            sent.len() == 1
+                && sent[0].status == 200
+                && sent[0].events().len() == 1
+                && is_read_again(&sent[0].events()[0]),
+            "CLAIM ({leg}): the pass sends the read-again, ONE `invalidate`, EventsNotRetained, alone, and the receiver \
+             applies it: {:?}",
+            summary(&sent)
+        );
+        let listed = listed_on(b, subscription);
+        assert_eq!(
+            listed["dropNoticeHeld"]["entry"].as_str(),
+            Some(event_id(&world.f).as_str()),
+            "CLAIM ({leg}, the hold stands): the subscription's `dropNoticeHeld` still names g's `eventId`: {listed}"
+        );
+
+        let at = receiver.heard().len();
+        a_keeping_pass(b, node(0xBB), &mut Backoff::default()).await;
+        let again = receiver.heard().get(at..).unwrap_or_default().to_vec();
+        assert!(
+            again.is_empty(),
+            "CLAIM ({leg}, the drop is still owed): the read-again was accepted, and that pass sends nothing: no \
+             second read-again, and no drop `invalidate` while g is held: {:?}",
+            summary(&again)
+        );
+        let listed = listed_on(b, subscription);
+        assert_eq!(
+            listed["dropNoticeHeld"]["entry"].as_str(),
+            Some(event_id(&world.f).as_str()),
+            "CLAIM ({leg}, the drop is still owed): after the read-again was accepted, `dropNoticeHeld` still names g's \
+             `eventId`: {listed}"
+        );
+
+        b.engine.apply_batch(&logged(&world.w)).unwrap();
+        let (heard_at, applied_at) = (receiver.heard().len(), receiver.applied().len());
+        for _ in 0..3 {
+            a_keeping_pass(b, node(0xBB), &mut Backoff::default()).await;
+        }
+        let after = receiver.applied().get(applied_at..).unwrap_or_default().to_vec();
+        let g_at = after.iter().position(|e| e["eventId"] == event_id(&world.f).as_str());
+        let invalidate_at = after.iter().position(|e| e["operationType"] == "invalidate");
+        assert!(
+            matches!((g_at, invalidate_at), (Some(first), Some(notice)) if first < notice),
+            "CLAIM ({leg}, after the cover, g, then the drop's `invalidate`): the receiver applies g, then the \
+             `invalidate`: {:?}",
+            applied_order_from(&receiver, applied_at)
+        );
+        let sent = receiver.heard().get(heard_at..).unwrap_or_default().to_vec();
+        assert_eq!(
+            drop_notices(&sent),
+            1,
+            "CLAIM ({leg}, the drop is told once): exactly ONE `invalidate`, `CollectionDropped`, is sent after the \
+             cover: {:?}",
+            summary(&sent)
+        );
+        assert_eq!(
+            sent.iter()
+                .flat_map(Heard::events)
+                .filter(|e| e["operationType"] == "invalidate")
+                .count(),
+            1,
+            "CLAIM ({leg}, no other `invalidate`): and the `invalidate` events of any reason sent after the cover \
+             number exactly one: {:?}",
+            summary(&sent)
         );
     }
 }
