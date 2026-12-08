@@ -13137,3 +13137,534 @@ async fn a_marks_time_told_is_kept_for_each_member_to_a_keeping_receiver() {
 async fn a_marks_time_told_is_kept_for_each_member_to_a_receiver_with_no_token() {
     a_marks_time_told_is_kept_for_each_member("wh4b_s1n", "S1n", false).await;
 }
+
+// -- WH 4c: tell the drop again ------------------------------------------------------------------------------------------
+//
+// A member that sends a read-again while its own removal of a dropped collection is not through the removal time the
+// receiver was told of builds a token that says so, and the receiver then reads the old life's documents back from it.
+// The member that has finished the removal tells the drop once more, and that clears the mark. Only a receiver that keeps a
+// token has one: with no token there is no mark, which is a stated limit, so there is no row for it. Every row claims what
+// the receiver is SENT or applies, and names nothing the cure adds.
+
+/// How many `invalidate` events, reason `CollectionDropped`, the receiver applied.
+fn collection_dropped_applied(keeper: &Keeper) -> usize {
+    invalidates(keeper).iter().filter(|e| e["reason"] == "CollectionDropped").count()
+}
+
+/// The `invalidate` events, reason `CollectionDropped`, in the requests the receiver answered `200` from request `at` on.
+fn collection_dropped_since(keeper: &Keeper, at: usize) -> Vec<Value> {
+    keeper
+        .seen()
+        .iter()
+        .skip(at)
+        .filter(|seen| seen.status == 200)
+        .flat_map(|seen| invalidates_in(&events_of(seen)))
+        .filter(|event| event["reason"] == "CollectionDropped")
+        .collect()
+}
+
+/// Whether `events` is exactly ONE drop notice whose `clusterTime` is `t`, and it is the last `invalidate` the receiver
+/// applied.
+fn one_drop_notice_for_t_and_it_is_the_last(keeper: &Keeper, events: &[Value], t: Hlc) -> bool {
+    events.len() == 1
+        && cluster_time(&events[0]["clusterTime"]) == (t.wall_ms, u64::from(t.counter))
+        && invalidates(keeper).last().is_some_and(|last| last["reason"] == "CollectionDropped")
+}
+
+/// `member` is given the drop's entry and finishes the removal. PREMISE: its removal is complete at `t`.
+fn the_drop_is_given_to(
+    member: &kimmy_api::SharedState,
+    drop_entry: &kimmy_core::OplogEntry,
+    t: &kimmy_core::Stamp,
+    leg: &str,
+    who: &str,
+) {
+    member.engine.apply_batch(std::slice::from_ref(drop_entry)).unwrap();
+    member.engine.finish_purges_now().unwrap();
+    assert!(
+        matches!(
+            member.engine.removal_time("shop", "orders"),
+            Ok(kimmy_storage::RemovalTime::Complete(complete)) if complete == t.hlc
+        ),
+        "premise ({leg}): {who}'s removal is complete at T once it is given the drop: T {t:?}, removal {:?}",
+        member.engine.removal_time("shop", "orders")
+    );
+}
+
+/// The world of the 4c rows. WORLD BUILT BY HAND. A makes `shop.orders` with document 1 and delivers it to a receiver that
+/// keeps a token (T_A); B takes everything A holds; W takes it too and writes document 3, which B does not take yet; then A
+/// drops `orders` (T), finishes its removal and tells the receiver (it holds T2, and has applied ONE more
+/// `CollectionDropped`). B is given neither the drop nor A's newer record. W writes document 1 of `shop.notes` and B takes it
+/// by a page, so B holds state the receiver was never told of. B's first send is from T_A and is refused `412` naming T2; B
+/// passes five times, and its read-again from T2 is accepted: B built that token while its own removal was not begun, and
+/// before it held document 3. Only then does B take document 3 as an entry and pass twice more; document 3 is at or below T,
+/// which the receiver was told, so it is not sent. With `dropped_before` the name was dropped once before (T0), made again
+/// and registered after, so B's removal is complete at T0, which is below T. A's first pass sends the first life's document
+/// 1 and tells no drop, and B's first send, from T_A, is a `CollectionDropped` at T0, refused `412`. B and W take A's log
+/// twice, the second time after their purges. CLAIM (setup read): A tells the drop (T) once;
+/// the first send was refused `412` naming T2, and the receiver applied ONE `StateApplied` after it. PREMISES: document 3's
+/// stamp is below T; documents 1 and 3 stand on B; B's removal is not begun (or, with `dropped_before`, complete at T0).
+/// Answers the directories (A's, B's, W's), B, the receiver, T and the drop's entry, and how many requests the receiver had
+/// seen when B began to pass.
+struct BehindTheDrop {
+    dirs: Vec<tempfile::TempDir>,
+    b: kimmy_api::SharedState,
+    keeper: Arc<Keeper>,
+    t: kimmy_core::Stamp,
+    drop_entry: kimmy_core::OplogEntry,
+    at_b: usize,
+}
+
+async fn a_member_that_sent_a_read_again_before_its_removal(id: &str, leg: &str) -> BehindTheDrop {
+    the_world_of_the_read_again(id, leg, false).await
+}
+
+async fn the_world_of_the_read_again(id: &str, leg: &str, dropped_before: bool) -> BehindTheDrop {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (a, b, w) = (state_for(&dirs[0]), state_for(&dirs[1]), state_for(&dirs[2]));
+    let t0 = if dropped_before {
+        insert(&a, 1);
+        later();
+        let t0 = drop_orders(&a);
+        later();
+        Some(t0)
+    } else {
+        None
+    };
+    insert(&a, 1);
+    let keeper = keeping_receiver(&a, id, &[]).await;
+    fresh_pass(&a, node(0xAA)).await;
+    let t_a = keeper.held().unwrap_or_else(|| {
+        panic!(
+            "CLAIM ({leg}, setup read): A delivers document 1, and the receiver holds T_A: {:?}",
+            keeper.seen()
+        )
+    });
+    let told_before = collection_dropped_applied(&keeper);
+    replicate(&b, &a);
+    replicate(&w, &a);
+    if dropped_before {
+        b.engine.finish_purges_now().unwrap();
+        w.engine.finish_purges_now().unwrap();
+        // The first window stopped at the second creation, which waits for the purge of the first life: take the rest.
+        replicate(&b, &a);
+        replicate(&w, &a);
+        assert!(
+            b.engine.get_collection("shop", "orders").is_ok()
+                && w.engine.get_collection("shop", "orders").is_ok(),
+            "premise ({leg}): the name made again stands on B and on W"
+        );
+    }
+    later();
+    let on_w = w.engine.get_collection("shop", "orders").unwrap();
+    w.engine.insert(&on_w, doc! { "_id": 3_i64, "v": 3_i64 }).unwrap();
+    later();
+    let t = drop_orders(&a);
+    assert!(
+        stamp_of(&w.engine, kimmy_core::OpKind::Insert, 3).hlc < t.hlc,
+        "premise ({leg}): document 3 was written on W before the drop: {:?}, T {t:?}",
+        stamp_of(&w.engine, kimmy_core::OpKind::Insert, 3)
+    );
+    let drop_entry = everything(&a.engine)
+        .into_iter()
+        .filter(|e| e.kind == kimmy_core::OpKind::DropCollection && e.collection == orders_id())
+        .max_by_key(|e| e.stamp)
+        .expect("CLAIM (setup read): the drop's entry is logged");
+    for _ in 0..3 {
+        fresh_pass(&a, node(0xAA)).await;
+    }
+    let t2 = keeper.held().unwrap_or_default();
+    assert!(
+        collection_dropped_applied(&keeper) == told_before + 1 && !t2.is_empty() && t2 != t_a,
+        "CLAIM ({leg}, setup read): A tells the drop (T) once, and the receiver holds a token of A's after it: {:?}",
+        order_world_requests(&keeper)
+    );
+    a_page_of_notes(&w, &b, 1);
+    let at_b = keeper.seen().len();
+    for _ in 0..5 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    let refused = keeper
+        .seen()
+        .iter()
+        .skip(at_b)
+        .any(|s| s.status == 412 && s.token.as_deref() == Some(t2.as_str()));
+    assert!(
+        refused
+            && state_applied_applied(&keeper) == 1
+            && keeper.held().is_some_and(|held| held != t2),
+        "CLAIM ({leg}, setup read): B's send from T_A is refused `412` naming T2, and its read-again from T2 is \
+         accepted: {:?}",
+        id_world_summary(&keeper, at_b)
+    );
+    // Document 3 reaches B only now, as an entry, after the read-again was accepted: its token's vector cannot cover it.
+    let document_3: Vec<_> = everything(&w.engine)
+        .into_iter()
+        .filter(|e| {
+            e.kind == kimmy_core::OpKind::Insert && e.doc_id == Some(kimmy_core::DocId::Int64(3))
+        })
+        .collect();
+    b.engine.apply_batch(&document_3).unwrap();
+    for _ in 0..2 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    let removal_is_as_expected = match t0 {
+        None => matches!(
+            b.engine.removal_time("shop", "orders"),
+            Ok(kimmy_storage::RemovalTime::Nothing)
+        ),
+        Some(t0) => matches!(
+            b.engine.removal_time("shop", "orders"),
+            Ok(kimmy_storage::RemovalTime::Complete(complete)) if complete == t0.hlc
+        ),
+    };
+    assert!(
+        holds_in(&b.engine, "orders", 1)
+            && holds_in(&b.engine, "orders", 3)
+            && removal_is_as_expected,
+        "premise ({leg}): documents 1 and 3 stand on B, and B's removal is {}: {:?}",
+        t0.map_or("not begun".to_string(), |t0| format!("complete at the earlier drop {t0:?}")),
+        b.engine.removal_time("shop", "orders")
+    );
+    BehindTheDrop { dirs, b, keeper, t, drop_entry, at_b }
+}
+
+/// WH-4-2b, a receiver that keeps a token. [`a_member_that_sent_a_read_again_before_its_removal`], then B is given the drop
+/// and passes three times. PREMISE: B's removal is complete at T. CLAIMS (WH-4-2b): (1) from the passes on, the receiver
+/// applied ONE `invalidate`, `CollectionDropped`, with T as its `clusterTime`, and it is the last `invalidate` applied: B
+/// tells the drop once more, now that its removal is complete; (2) a heartbeat's write, a restart of B and more passes tell
+/// it no more; (3) from the first `invalidate` on, no event applied is at or below T: document 3, written below T and
+/// reaching B only after its read-again was accepted, is never sent; (4) a later insert into the name made again is the
+/// next body. RED today at 1: B's token says the drop was told, and nothing says the read-again was built before B's
+/// removal. Plants: the mark never set, or not read where the drop is owed (1); the drop's token keeping the mark (1, B
+/// passes three times and sends it each time); the removal time told lowered in the read-again's token (3).
+#[tokio::test]
+async fn a_member_that_sent_a_read_again_before_its_removal_tells_the_drop_again_when_it_has_finished_it()
+ {
+    let (leg, id) = ("WH-4-2b", "wh4c_2b");
+    let world = a_member_that_sent_a_read_again_before_its_removal(id, leg).await;
+    let (keeper, t) = (Arc::clone(&world.keeper), world.t);
+    the_drop_is_given_to(&world.b, &world.drop_entry, &t, leg, "B");
+    let at = keeper.seen().len();
+    for _ in 0..3 {
+        fresh_pass(&world.b, node(0xBB)).await;
+    }
+    let told = collection_dropped_since(&keeper, at);
+    assert!(
+        one_drop_notice_for_t_and_it_is_the_last(&keeper, &told, t.hlc),
+        "CLAIM ({leg}, 1): B, whose removal is complete, tells the drop once more, and it is the last `invalidate`: {:?}",
+        order_world_requests(&keeper)
+    );
+    pass_under(&world.b, node(0xBB), every_pass_records()).await;
+    fresh_pass(&world.b, node(0xBB)).await;
+    let b = order_world_restart(world.b, &world.dirs[1]);
+    for _ in 0..2 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    assert_eq!(
+        collection_dropped_applied(&keeper),
+        2,
+        "CLAIM ({leg}, 2): a heartbeat's write, a restart and more passes tell the drop no more: {:?}",
+        order_world_requests(&keeper)
+    );
+    drop_world_nothing_at_or_below_after(&keeper, t.hlc, &format!("{leg}, 3"));
+    later();
+    insert(&b, 2);
+    let at = keeper.seen().len();
+    fresh_pass(&b, node(0xBB)).await;
+    assert!(
+        drop_world_next_body_is(&keeper, at, 2),
+        "CLAIM ({leg}, 4): a later insert into the name made again is the next body, with no `invalidate`: {:?}",
+        drop_world_sent_since(&keeper, at)
+    );
+}
+
+/// WH-4-2b, the member that takes over first. [`a_member_that_sent_a_read_again_before_its_removal`]; C takes everything B
+/// holds, B's record among it, and is given the drop, so its removal is complete; B is never given the drop. C passes three
+/// times. PREMISES: document 1 stands on C and C's removal is not begun before it is given the drop; B's removal is not begun
+/// after. CLAIM (WH-4-2b, C first): from C's passes on, the receiver applied ONE `invalidate`, `CollectionDropped`, with T as
+/// its `clusterTime`, the last `invalidate` applied: the mark is in the token the receiver holds, not in B's memory or
+/// record. RED today: C finds the drop already told. Plant: the mark kept in B's memory or record only.
+#[tokio::test]
+async fn a_member_that_takes_over_a_read_again_built_before_its_members_removal_tells_the_drop_again()
+ {
+    let (leg, id) = ("WH-4-2b, C first", "wh4c_2b_c");
+    let world = a_member_that_sent_a_read_again_before_its_removal(id, leg).await;
+    let (keeper, t) = (Arc::clone(&world.keeper), world.t);
+    let c_dir = tempfile::tempdir().unwrap();
+    let c = state_for(&c_dir);
+    replicate(&c, &world.b);
+    assert!(
+        holds_in(&c.engine, "orders", 1)
+            && matches!(
+                c.engine.removal_time("shop", "orders"),
+                Ok(kimmy_storage::RemovalTime::Nothing)
+            ),
+        "premise ({leg}): document 1 stands on C and C's removal is not begun: {:?}",
+        c.engine.removal_time("shop", "orders")
+    );
+    the_drop_is_given_to(&c, &world.drop_entry, &t, leg, "C");
+    assert!(
+        matches!(
+            world.b.engine.removal_time("shop", "orders"),
+            Ok(kimmy_storage::RemovalTime::Nothing)
+        ),
+        "premise ({leg}): B is not given the drop: {:?}",
+        world.b.engine.removal_time("shop", "orders")
+    );
+    let at = keeper.seen().len();
+    for _ in 0..3 {
+        fresh_pass(&c, node(0xCC)).await;
+    }
+    let told = collection_dropped_since(&keeper, at);
+    assert!(
+        one_drop_notice_for_t_and_it_is_the_last(&keeper, &told, t.hlc),
+        "CLAIM ({leg}, 1): C, whose removal is complete, tells the drop once more, and it is the last `invalidate`: {:?}",
+        order_world_requests(&keeper)
+    );
+}
+
+/// WH-4-2b, an ordinary delivery between the read-again and the removal.
+/// [`a_member_that_sent_a_read_again_before_its_removal`]; B writes document 2 into the collection it still holds (above T)
+/// and passes, and the receiver accepts it. CLAIM (setup read): document 2 is the last event applied. B is then given the
+/// drop and passes three times. PREMISE: B's removal is complete at T. CLAIM (WH-4-2b, a delivery between, 1): from those
+/// passes on, the receiver applied ONE `invalidate`, `CollectionDropped`, with T as its `clusterTime`, the last `invalidate`
+/// applied: the mark rode through the ordinary delivery. RED today at 1. Plant: the ordinary delivery's token dropping the
+/// mark.
+#[tokio::test]
+async fn the_drop_is_told_again_after_an_ordinary_delivery_follows_the_read_again_and_comes_before_the_removal()
+ {
+    let (leg, id) = ("WH-4-2b, a delivery between", "wh4c_2b_between");
+    let world = a_member_that_sent_a_read_again_before_its_removal(id, leg).await;
+    let (keeper, t) = (Arc::clone(&world.keeper), world.t);
+    later();
+    insert(&world.b, 2);
+    fresh_pass(&world.b, node(0xBB)).await;
+    assert_eq!(
+        keeper.applied_ids().last(),
+        Some(&"2".to_string()),
+        "CLAIM ({leg}, setup read): B's ordinary delivery of document 2 is accepted: {:?}",
+        order_world_requests(&keeper)
+    );
+    the_drop_is_given_to(&world.b, &world.drop_entry, &t, leg, "B");
+    let at = keeper.seen().len();
+    for _ in 0..3 {
+        fresh_pass(&world.b, node(0xBB)).await;
+    }
+    let told = collection_dropped_since(&keeper, at);
+    assert!(
+        one_drop_notice_for_t_and_it_is_the_last(&keeper, &told, t.hlc),
+        "CLAIM ({leg}, 1): B tells the drop once more after the ordinary delivery, and it is the last `invalidate`: {:?}",
+        order_world_requests(&keeper)
+    );
+}
+
+/// WH-4-2b, a name dropped once before. [`the_world_of_the_read_again`] with the name dropped (T0), made again and only
+/// then registered, so B takes it all and its removal is complete at T0, below T, before the drop is given to it. B's
+/// read-again from T2 is accepted as in the other rows. B passes three more times. CLAIM (WH-4-2b, an earlier drop, 1): the
+/// receiver applies no `CollectionDropped` from B's passes (its first send, refused `412`, is not applied) until B is
+/// given the drop, whatever the mark says: its removal is not through T. B is then given the drop and passes three
+/// times. PREMISE: B's removal is complete at T. CLAIM (WH-4-2b, an earlier drop, 2): from those passes on, the
+/// receiver applied ONE `invalidate`, `CollectionDropped`, with T as its `clusterTime`, the last `invalidate`
+/// applied. GREEN at 1 today. RED today at 2: B's token says T was told, and nothing says the read-again was built
+/// while B's removal was only through T0. Plants: a removal that is complete at any time taken as through T, so the
+/// mark is never set (2); the drop owed by the mark with no check of the time told (1).
+#[tokio::test]
+async fn a_member_whose_earlier_removal_is_complete_tells_the_drop_only_once_it_has_finished_the_later_one()
+ {
+    let (leg, id) = ("WH-4-2b, an earlier drop", "wh4c_2b_again");
+    let world = the_world_of_the_read_again(id, leg, true).await;
+    let (keeper, t) = (Arc::clone(&world.keeper), world.t);
+    for _ in 0..3 {
+        fresh_pass(&world.b, node(0xBB)).await;
+    }
+    let early = collection_dropped_since(&keeper, world.at_b);
+    assert!(
+        early.is_empty(),
+        "CLAIM ({leg}, 1): B, whose removal is through the earlier drop only, tells no drop before it is given T: {:?}",
+        order_world_requests(&keeper)
+    );
+    the_drop_is_given_to(&world.b, &world.drop_entry, &t, leg, "B");
+    let at = keeper.seen().len();
+    for _ in 0..3 {
+        fresh_pass(&world.b, node(0xBB)).await;
+    }
+    let told = collection_dropped_since(&keeper, at);
+    assert!(
+        one_drop_notice_for_t_and_it_is_the_last(&keeper, &told, t.hlc),
+        "CLAIM ({leg}, 2): B, whose removal is now complete at T, tells the drop once more, the last `invalidate`: {:?}",
+        order_world_requests(&keeper)
+    );
+}
+
+/// WH-4-2b, the guard. GREEN today and on the fixed build. A makes `shop.orders` with document 1 and delivers it (T_A); B takes
+/// everything A holds; A drops `orders` (T), finishes its removal and tells the receiver (T2); B is given the drop, so its
+/// removal is complete BEFORE it sends anything, and passes three times. CLAIM (1): the receiver applied ONE
+/// `CollectionDropped` in all. The name is made again on B, which writes document 2 of the new life; the receiver forgets its
+/// token; B passes four times. CLAIM (setup read): the receiver accepted a request from an empty `from` that opens with an
+/// `invalidate` (B's read-again, built while its removal was complete). CLAIM (2): still ONE `CollectionDropped` in all. CLAIM
+/// (3, the witness): the last event applied is document 2. Plant: the mark always set (2).
+#[tokio::test]
+async fn a_read_again_from_a_member_whose_removal_is_finished_does_not_have_the_drop_told_again() {
+    let (leg, id) = ("WH-4-2b, a finished removal", "wh4c_2b_guard");
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (a, b) = (state_for(&dirs[0]), state_for(&dirs[1]));
+    insert(&a, 1);
+    let keeper = keeping_receiver(&a, id, &[]).await;
+    fresh_pass(&a, node(0xAA)).await;
+    assert_eq!(
+        keeper.applied_ids(),
+        vec!["1".to_string()],
+        "CLAIM ({leg}, setup read): A delivers document 1"
+    );
+    replicate(&b, &a);
+    later();
+    let t = drop_orders(&a);
+    let drop_entry = order_world_drop_entry(&a.engine);
+    for _ in 0..3 {
+        fresh_pass(&a, node(0xAA)).await;
+    }
+    the_drop_is_given_to(&b, &drop_entry, &t, leg, "B");
+    for _ in 0..3 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    assert_eq!(
+        collection_dropped_applied(&keeper),
+        1,
+        "CLAIM ({leg}, 1): the receiver was told the drop once, by A: {:?}",
+        order_world_requests(&keeper)
+    );
+    later();
+    insert(&b, 2);
+    keeper.forget();
+    let at = keeper.seen().len();
+    for _ in 0..4 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    assert!(
+        keeper.seen().iter().skip(at).any(|seen| {
+            seen.status == 200
+                && from_of(seen) == Some("")
+                && !invalidates_in(&events_of(seen)).is_empty()
+        }),
+        "CLAIM ({leg}, setup read): B's read-again from an empty `from` is accepted: {:?}",
+        id_world_summary(&keeper, at)
+    );
+    assert_eq!(
+        collection_dropped_applied(&keeper),
+        1,
+        "CLAIM ({leg}, 2): no second `CollectionDropped` follows the read-again: {:?}",
+        order_world_requests(&keeper)
+    );
+    assert_eq!(
+        order_of(&keeper).last().map(String::as_str),
+        Some("2"),
+        "CLAIM ({leg}, 3, the witness): the last event applied is document 2: {:?}",
+        order_world_requests(&keeper)
+    );
+}
+
+/// WH-4-2b, a refused token. A receiver that keeps a token. WORLD BUILT BY HAND, with three members. A makes `shop.orders`
+/// with document 1 and delivers it (T_A); B takes everything A holds; A drops `orders` (T), finishes its removal and tells
+/// the receiver, which holds T2, A's own token. W, which has taken nothing of A's, writes documents 10 and 11 of
+/// `shop.elsewhere`, a collection the subscription does not want; B takes W's own entries, and a retention pass on B
+/// removes every entry but the newest, document 11's. B has now collected, at W's origin, past what T2 delivered, so it
+/// refuses T2. B is not given the drop, and takes no page of `notes`, so no span is owed: the only `invalidate` it sends is
+/// the read-again, `EventsNotRetained`. B passes four times; its first send, from T_A, is a read-again (T_A names nothing
+/// of W's either, so it is refused `Collected` here too) and is refused `412` naming T2. PREMISES: document 10's entry is
+/// out of B's log; retention's record on B at W's origin is above T2's delivered vector there; T2's issuer is A; B
+/// holds nothing as state above T2's vector and no mark of `orders`; document 1 stands on B and B's removal is not
+/// begun. CLAIM (setup read): a send was refused `412` naming T2, and the receiver then applied ONE `EventsNotRetained`,
+/// alone, from T2, and no `CollectionDropped` from B. B is then given the drop and passes three times. PREMISE: B's
+/// removal is complete at T. CLAIM (WH-4-2b, a refused token, 1): from those passes on, the receiver applied ONE
+/// `invalidate`, `CollectionDropped`, with T as its `clusterTime`, and it is the last `invalidate` applied: B tells the
+/// drop once more, now that its removal is complete.
+/// RED today at 1: the read-again's token says the drop was told, and nothing says it was sent before B's removal.
+/// Plants: the mark not set where the read-again of a refused token is built (1).
+#[tokio::test]
+async fn a_member_that_refuses_the_receivers_token_tells_the_drop_again_when_it_has_finished_its_removal()
+ {
+    let (leg, id) = ("WH-4-2b, a refused token", "wh4c_2b_refused");
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (a, b, w) = (state_for(&dirs[0]), state_for(&dirs[1]), state_for(&dirs[2]));
+    insert(&a, 1);
+    let keeper = keeping_receiver(&a, id, &[]).await;
+    fresh_pass(&a, node(0xAA)).await;
+    let t_a = keeper.held().unwrap_or_else(|| {
+        panic!(
+            "CLAIM ({leg}, setup read): A delivers document 1, and the receiver holds T_A: {:?}",
+            keeper.seen()
+        )
+    });
+    let told_before = collection_dropped_applied(&keeper);
+    replicate(&b, &a);
+    later();
+    let t = drop_orders(&a);
+    let drop_entry = order_world_drop_entry(&a.engine);
+    for _ in 0..3 {
+        fresh_pass(&a, node(0xAA)).await;
+    }
+    let t2 = keeper.held().unwrap_or_default();
+    assert!(
+        collection_dropped_applied(&keeper) == told_before + 1 && !t2.is_empty() && t2 != t_a,
+        "CLAIM ({leg}, setup read): A tells the drop (T) once, and the receiver holds a token of A's after it: {:?}",
+        order_world_requests(&keeper)
+    );
+    later();
+    let ten = insert_elsewhere(&w, 10);
+    later();
+    insert_elsewhere(&w, 11);
+    b.engine.apply_batch(&own_entries(&w.engine)).unwrap();
+    retention_now(&b);
+    let w_origin = w.engine.origin();
+    let state_held = b.engine.state_held().unwrap();
+    let no_span = state_held.iter().all(|(o, held)| held <= delivered_of(&t2).get(o));
+    let orders_on_b = b.engine.get_collection("shop", "orders").unwrap();
+    let no_mark = orders_on_b.mark.for_webhooks().is_none();
+    assert!(
+        !b.engine.has_oplog_entry(&ten).unwrap()
+            && b.engine.oplog_collected().unwrap().get(w_origin) > delivered_of(&t2).get(w_origin)
+            && issuer_of(&t2) == Some(a.engine.origin())
+            && no_span
+            && no_mark
+            && holds_in(&b.engine, "orders", 1)
+            && matches!(
+                b.engine.removal_time("shop", "orders"),
+                Ok(kimmy_storage::RemovalTime::Nothing)
+            ),
+        "premise ({leg}): retention on B took document 10 and collected past T2 at W's origin; T2 is A's; B holds no \
+         state above T2 and no mark of `orders`; document 1 stands on B, and B's removal is not begun: {:?}",
+        b.engine.removal_time("shop", "orders")
+    );
+    let at_b = keeper.seen().len();
+    for _ in 0..4 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    let sent = keeper.seen();
+    let refused =
+        sent.iter().skip(at_b).any(|s| s.status == 412 && s.token.as_deref() == Some(t2.as_str()));
+    let read_again_from_t2 = sent
+        .iter()
+        .skip(at_b)
+        .any(|s| s.status == 200 && from_of(s) == Some(t2.as_str()) && a_read_again_alone(s));
+    assert!(
+        refused
+            && read_again_from_t2
+            && read_agains_applied(&keeper) == 1
+            && collection_dropped_applied(&keeper) == told_before + 1,
+        "CLAIM ({leg}, setup read): B's send is refused `412` naming T2, and its read-again from T2 is accepted \
+         alone, ONE `EventsNotRetained` in all, and no drop from B: {:?}",
+        id_world_summary(&keeper, at_b)
+    );
+    the_drop_is_given_to(&b, &drop_entry, &t, leg, "B");
+    let at = keeper.seen().len();
+    for _ in 0..3 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    let told = collection_dropped_since(&keeper, at);
+    assert!(
+        one_drop_notice_for_t_and_it_is_the_last(&keeper, &told, t.hlc),
+        "CLAIM ({leg}, 1): B, whose removal is complete, tells the drop once more, and it is the last `invalidate`: {:?}",
+        order_world_requests(&keeper)
+    );
+}

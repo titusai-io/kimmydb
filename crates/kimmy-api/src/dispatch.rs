@@ -434,7 +434,7 @@ struct ProgressRecords {
     /// `None`: no record says the receiver was told of a removal.
     ended_through: Option<Hlc>,
     /// What the records say a notice told a receiver with no token of the span ([`SpanTold`]): `heldTold` and `markTold`
-    /// of every record, each merged by maximum as `delivered` is.
+    /// of every record, each merged by maximum as `delivered` is. Never `drop_again`: a record has no such mark.
     span: SpanTold,
 }
 
@@ -1266,7 +1266,7 @@ struct FromToken {
     /// **The arrival position of the pass's one read**, the same read as [`Self::cap`]: where the fresh arrival boundary
     /// of every read-again is taken ([`take_boundary`]).
     position: u64,
-    /// What the receiver was told of the span: the token's `heldTold` and mark times told. Empty
+    /// What the receiver was told of the span: the token's `heldTold`, mark times told and "tell the drop again". Empty
     /// for the first delivery: a new subscription is owed the span.
     span: SpanTold,
 }
@@ -1374,7 +1374,11 @@ fn start_from_token(state: &SharedState, job: &Job) -> kimmy_storage::Result<Kee
         below_the_floor: false,
         union: VersionVector::new(),
         position: verdict.position,
-        span: SpanTold { held: issued.held_told, marks: issued.mark_told },
+        span: SpanTold {
+            held: issued.held_told,
+            marks: issued.mark_told,
+            drop_again: issued.drop_again,
+        },
     };
     // **Cure site 0** (unit WH, pair 3, ruled; option (3)): ADR-278's floor refusal is the stream's, and stays so in
     // `resume_verdict`. Here, in the webhook's own reading of it, it is REPLACED by T's judgement, and never sends an
@@ -1458,7 +1462,7 @@ fn keeping_token(
         .in_chain(None, lowest)
         .in_h(Some(h))
         .in_ended_through(ended_through)
-        .in_span_told(span.held.clone(), span.marks.clone());
+        .in_span_told(span.held.clone(), span.marks.clone(), span.drop_again);
     encode_token(&job.id, &token)
 }
 
@@ -1502,6 +1506,9 @@ fn told_stamp(state: &SharedState, from: &FromToken) -> Stamp {
 ///   (not the stamp it falls back to) is at or below T: the chain delivered something of the life T ended, so the
 ///   drop's order is owed whatever `told` says. A token refused by its stamp alone owes nothing by the floor: what that
 ///   says of a webhook's token, `endedThrough` already says, through `told`.
+/// - **by the mark, for a keeping receiver:** its token says "tell the drop again" ([`SpanTold::drop_again`]) and T is
+///   at or above `told`: a read-again was built by a member whose own removal was not yet through `told`, and this one
+///   has it complete, so the receiver is told the drop once more. The event's token no longer has the mark.
 fn owes_the_drop(
     removal: &kimmy_storage::RemovalTime,
     told: Option<Hlc>,
@@ -1510,7 +1517,18 @@ fn owes_the_drop(
     let &kimmy_storage::RemovalTime::Complete(t) = removal else { return None };
     let by_the_floor = keeping
         .is_some_and(|from| from.below_the_floor && from.lowest.is_some_and(|lowest| lowest <= t));
-    (by_the_floor || told.is_none_or(|told| told < t)).then_some(t)
+    let by_the_mark =
+        keeping.is_some_and(|from| from.span.drop_again) && told.is_none_or(|told| told <= t);
+    (by_the_floor || by_the_mark || told.is_none_or(|told| told < t)).then_some(t)
+}
+
+/// Whether this member's own removal of the collection is not yet through `told`, the removal time its receiver was told
+/// of: it holds none, holds one still pending, or holds an earlier one. A read-again built then marks its token "tell
+/// the drop again" ([`SpanTold::drop_again`]). `false` where nothing was told of a removal.
+fn behind_a_told_drop(removal: &kimmy_storage::RemovalTime, told: Option<Hlc>) -> bool {
+    told.is_some_and(
+        |told| !matches!(removal, kimmy_storage::RemovalTime::Complete(t) if *t >= told),
+    )
 }
 
 // --- The span: state this member holds with no change of its own -----------------------------------------------------
@@ -1530,6 +1548,8 @@ struct SpanTold {
     /// Per member, the time of its own mark of the collection that an accepted `invalidate` told of. A member's times
     /// are its own clock's, so each is compared only with the same member's.
     marks: VersionVector,
+    /// The token says the drop is to be told again ([`owes_the_drop`]). Only a keeping receiver's token carries it.
+    drop_again: bool,
 }
 
 /// **What a pass owes a receiver of the span:** the part of what the pass read that the receiver stands short of and was
@@ -1564,8 +1584,12 @@ struct Pays {
 
 /// **Read the span, AFTER the pass's cap, and judge what is owed.** `standing` is the place the pass plans from: the
 /// token's delivered vector joined with what quiet passes covered of it and lowered to the cap, or for a receiver with no
-/// token the place planned from; `was` is what it was told. A top is owed where it is above both; a mark time where it is
-/// above the one told for this member.
+/// token the place planned from; `was` is what it was told. A top is owed where it is above both; a mark time where it
+/// is above the one told for this member.
+///
+/// `behind_a_drop` is [`behind_a_told_drop`] for a keeping receiver and `false` for one with no token. It is ASSIGNED,
+/// not added to what `was` says: the token built from what this reads carries "tell the drop again" as this member's
+/// own removal stands now, so a member that has finished its removal never passes the mark on.
 ///
 /// Read after the cap, so a state applied after the cap's read is told by this pass or the next and never skipped: it is
 /// above the cap, and a place never passes the cap.
@@ -1574,6 +1598,7 @@ fn pays_of(
     job: &Job,
     standing: &VersionVector,
     was: &SpanTold,
+    behind_a_drop: bool,
 ) -> kimmy_storage::Result<Pays> {
     let tops = state.engine.state_held()?;
     let mark = match state.engine.get_collection(&job.database, &job.collection) {
@@ -1600,6 +1625,7 @@ fn pays_of(
         read.insert(member, time);
         told.marks.merge(&read);
     }
+    told.drop_again = behind_a_drop;
     Ok(Pays { due, told })
 }
 
@@ -1724,7 +1750,8 @@ fn read_again(
 /// it. H is unmoved: an `invalidate` adds nothing to it.
 ///
 /// **It pays the span too** (`pays`), and its `B` stays T: where a drop and a span are owed together this one event is
-/// told, after the held entries at or below T, and no notice goes beside it.
+/// told, after the held entries at or below T, and no notice goes beside it. Its token carries "tell the drop again" as
+/// `pays` has it, which is as this member's removal stands: clear, unless T is below what the receiver was told.
 fn drop_notice(
     state: &SharedState,
     job: Job,
@@ -2972,7 +2999,13 @@ pub async fn dispatch_once_owned(
                         // backoff check and before it is sent.
                         let pays = or_skip!(
                             job.id,
-                            pays_of(state, &job, &from.delivered, &from.span),
+                            pays_of(
+                                state,
+                                &job,
+                                &from.delivered,
+                                &from.span,
+                                behind_a_told_drop(&removal, from.told)
+                            ),
                             "could not read the state this member holds without its changes"
                         );
                         or_skip!(
@@ -3087,10 +3120,17 @@ pub async fn dispatch_once_owned(
             // **The span, read AFTER the cap** (see [`pays_of`]): what this pass owes the receiver of the state this
             // member holds with no change of its own, and what it will have been told once an `invalidate` that pays it
             // is accepted. Read before anything moves `progress`: the place the receiver stands at is what was planned
-            // from.
+            // from. A keeping receiver whose own removal of the collection is not yet through what it was told of marks
+            // the token of every read-again it is sent "tell the drop again".
             let pays = or_skip!(
                 job.id,
-                pays_of(state, &job, &progress, &span),
+                pays_of(
+                    state,
+                    &job,
+                    &progress,
+                    &span,
+                    keeping.is_some() && behind_a_told_drop(&removal, told)
+                ),
                 "could not read the state this member holds without its changes"
             );
             // A receiver that holds none is owed a read-again, which pays the span itself.
@@ -4439,6 +4479,36 @@ pub(crate) mod tests {
             reached.is_some_and(|reached| reached >= lost.stamp.hlc),
             "CLAIM: the position reaches past the write that was not delivered: {record}"
         );
+    }
+
+    /// **A member is behind the drop its receiver was told of** while its own removal of the collection is not yet
+    /// through it: it holds none, one still pending, or an earlier one. Nothing was told of a removal: it never is.
+    #[test]
+    fn a_member_is_behind_a_told_drop_unless_its_removal_is_complete_at_or_above_it() {
+        use kimmy_storage::RemovalPending::{NotBuried, SweepOwed};
+        use kimmy_storage::RemovalTime::{Complete, Nothing, Pending};
+        let at = |ms| Hlc::new(ms, 0);
+        let told = at(1_000);
+        let cases = [
+            ("no removal held", Nothing, true),
+            ("pending, below it", Pending(NotBuried(at(500))), true),
+            ("pending, above it", Pending(SweepOwed(at(2_000))), true),
+            ("complete, below it", Complete(at(999)), true),
+            ("complete, at it", Complete(told), false),
+            ("complete, above it by the counter", Complete(Hlc::new(1_000, 1)), false),
+            ("complete, above it", Complete(at(2_000)), false),
+        ];
+        for (what, removal, behind) in &cases {
+            assert_eq!(
+                behind_a_told_drop(removal, Some(told)),
+                *behind,
+                "CLAIM: with a drop told, a removal {what}"
+            );
+            assert!(
+                !behind_a_told_drop(removal, None),
+                "CLAIM: with no drop told, a removal {what} is never behind"
+            );
+        }
     }
 
     /// An origin is raised to the lower of its position and the window's end, and an

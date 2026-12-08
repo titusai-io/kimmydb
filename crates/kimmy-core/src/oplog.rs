@@ -248,6 +248,10 @@ pub struct Issued {
     /// member's own mark of the collection that an `invalidate` its receiver accepted told of. A member's times are its
     /// own clock's, so each is compared only with the same member's. Empty: none told, and on every stream's token.
     pub mark_told: VersionVector,
+    /// **Tell the drop again**: on a keeping webhook's token, a read-again was built by a member whose own removal of the
+    /// collection was not yet through the removal time the receiver had been told of. The member that completes that
+    /// removal owes the drop's `invalidate` once more, which clears it. `false` on every stream's token.
+    pub drop_again: bool,
 }
 
 /// A single-stamp token: the stamp's key form, `hlc ‖ node ‖ epoch`.
@@ -261,14 +265,16 @@ const ISSUED_VERSION: u8 = 5;
 
 /// The flag byte's bits: which of the unit ST fields follow, in this order, then unit WH's `endedThrough`, then the
 /// vector of what was told of state held (`heldTold`) and the vector of mark times told, each a count and its origins as
-/// `h` is.
+/// `h` is. [`HAS_AGAIN`] has no field after it: the bit is the whole of "tell the drop again".
 const HAS_OPENED: u8 = 1;
 const HAS_LOWEST: u8 = 2;
 const HAS_H: u8 = 4;
 const HAS_ENDED: u8 = 8;
 const HAS_HELD_TOLD: u8 = 16;
 const HAS_MARK_TOLD: u8 = 32;
-const FLAGS: u8 = HAS_OPENED | HAS_LOWEST | HAS_H | HAS_ENDED | HAS_HELD_TOLD | HAS_MARK_TOLD;
+const HAS_AGAIN: u8 = 64;
+const FLAGS: u8 =
+    HAS_OPENED | HAS_LOWEST | HAS_H | HAS_ENDED | HAS_HELD_TOLD | HAS_MARK_TOLD | HAS_AGAIN;
 
 /// `version ‖ hlc ‖ node ‖ epoch ‖ issued-by (node ‖ epoch) ‖ pass (u64, big-endian) ‖ origin count (u16, big-endian)`.
 const ISSUED_HEADER_LEN: usize = 1 + Stamp::KEY_LEN + Origin::LEN + 8 + 2;
@@ -308,6 +314,7 @@ impl ResumeToken {
                 ended_through: None,
                 held_told: VersionVector::new(),
                 mark_told: VersionVector::new(),
+                drop_again: false,
             }),
         }
     }
@@ -338,12 +345,18 @@ impl ResumeToken {
         self
     }
 
-    /// This token with what its receiver was told of state held (`held_told`) and of each member's mark (`mark_told`). A
-    /// token with no issuer is returned as it is.
-    pub fn in_span_told(mut self, held_told: VersionVector, mark_told: VersionVector) -> Self {
+    /// This token with what its receiver was told of state held (`held_told`), of each member's mark (`mark_told`), and
+    /// whether the drop is to be told again (`drop_again`). A token with no issuer is returned as it is.
+    pub fn in_span_told(
+        mut self,
+        held_told: VersionVector,
+        mark_told: VersionVector,
+        drop_again: bool,
+    ) -> Self {
         if let Some(issued) = &mut self.issued {
             issued.held_told = held_told;
             issued.mark_told = mark_told;
+            issued.drop_again = drop_again;
         }
         self
     }
@@ -392,7 +405,8 @@ impl ResumeToken {
             + u8::from(issued.h.is_some()) * HAS_H
             + u8::from(issued.ended_through.is_some()) * HAS_ENDED
             + u8::from(!issued.held_told.is_empty()) * HAS_HELD_TOLD
-            + u8::from(!issued.mark_told.is_empty()) * HAS_MARK_TOLD;
+            + u8::from(!issued.mark_told.is_empty()) * HAS_MARK_TOLD
+            + u8::from(issued.drop_again) * HAS_AGAIN;
         buf.push(flags);
         for hlc in [issued.opened, issued.lowest].into_iter().flatten() {
             buf.extend_from_slice(&hlc.to_bytes());
@@ -522,11 +536,22 @@ impl ResumeToken {
         };
         let held_told = take_told(flags & HAS_HELD_TOLD != 0)?;
         let mark_told = take_told(flags & HAS_MARK_TOLD != 0)?;
+        let drop_again = flags & HAS_AGAIN != 0;
         if raw.len() != at {
             return Err(Error::MalformedResumeToken);
         }
-        let issued =
-            Issued { by, delivered, pass, opened, lowest, h, ended_through, held_told, mark_told };
+        let issued = Issued {
+            by,
+            delivered,
+            pass,
+            opened,
+            lowest,
+            h,
+            ended_through,
+            held_told,
+            mark_told,
+            drop_again,
+        };
         Ok(Self { hlc, origin, issued: Some(issued) })
     }
 }
@@ -877,8 +902,9 @@ mod tests {
     }
 
     /// Unit WH (white-box, with the cure): the span's two vectors, `heldTold` and the mark times told, round-trip each alone,
-    /// both and neither, with the chain's `opened` and `lowest`, `endedThrough` and H beside them; a count of zero, a
-    /// vector cut short and a bit nobody sets are malformed.
+    /// both and neither, with the chain's `opened` and `lowest`, `endedThrough` and H beside them; so does the mark "tell
+    /// the drop again", alone and beside the two vectors, the one flag with no field after it; a count of zero, a vector
+    /// cut short, a byte after the mark and a bit nobody sets are malformed.
     #[test]
     fn a_tokens_span_fields_round_trip_beside_the_chain_the_removal_time_and_h() {
         let at = |named: &[(Origin, Hlc)]| {
@@ -902,34 +928,44 @@ mod tests {
                 .in_h(Some(h.clone()))
                 .in_ended_through(Some(ended))
         };
-        let with = |held_told: &VersionVector, mark_told: &VersionVector| {
+        let with = |held_told: &VersionVector, mark_told: &VersionVector, again: bool| {
             let mut token = beside();
             if let Some(issued) = token.issued.as_mut() {
                 issued.held_told = held_told.clone();
                 issued.mark_told = mark_told.clone();
+                issued.drop_again = again;
             }
             token
         };
         let none = VersionVector::new();
-        for (told, marked) in [(&none, &none), (&held, &none), (&none, &marks), (&held, &marks)] {
-            let token = with(told, marked);
-            let back = ResumeToken::decode_client(&token.encode()).unwrap();
-            assert_eq!(
-                back, token,
-                "CLAIM: the token round-trips (held {told:?}, marks {marked:?})"
-            );
-            let issued = back.issued.unwrap();
-            let (held_told, mark_told) = (&issued.held_told, &issued.mark_told);
-            assert_eq!(
-                (held_told, mark_told, issued.ended_through, issued.h.as_ref(), issued.pass),
-                (told, marked, Some(ended), Some(&h), 7),
-                "CLAIM: each field comes back where it was, beside the chain, the removal time and H"
-            );
+        for again in [false, true] {
+            for (told, marked) in [(&none, &none), (&held, &none), (&none, &marks), (&held, &marks)]
+            {
+                let token = with(told, marked, again);
+                let back = ResumeToken::decode_client(&token.encode())
+                    .expect("CLAIM: a token with the mark is read");
+                assert_eq!(
+                    back, token,
+                    "CLAIM: the token round-trips (held {told:?}, marks {marked:?}, again {again})"
+                );
+                let issued = back.issued.unwrap();
+                let (held_told, mark_told) = (&issued.held_told, &issued.mark_told);
+                assert_eq!(
+                    (held_told, mark_told, issued.drop_again, issued.ended_through, issued.pass),
+                    (told, marked, again, Some(ended), 7),
+                    "CLAIM: each field comes back where it was, beside the chain and the removal"
+                );
+                assert_eq!(
+                    issued.h.as_ref(),
+                    Some(&h),
+                    "CLAIM: H comes back beside the span and the mark"
+                );
+            }
         }
 
         // Neither: no flag bit of the span is set, and the token is as one without the fields (the bytes before them).
         assert_eq!(
-            with(&none, &none).encode(),
+            with(&none, &none, false).encode(),
             beside().encode(),
             "CLAIM: a token that was told nothing of the span writes nothing for it"
         );
@@ -950,6 +986,38 @@ mod tests {
         assert!(
             ResumeToken::decode(&URL_SAFE_NO_PAD.encode(&raw)).is_ok(),
             "premise: the token reads"
+        );
+
+        // The mark alone, then beside `heldTold`: its bit is the whole of it, no byte follows.
+        let mut again = issued_token();
+        if let Some(issued) = again.issued.as_mut() {
+            issued.drop_again = true;
+        }
+        let alone = URL_SAFE_NO_PAD.decode(again.encode()).unwrap();
+        assert_eq!(alone[tail], HAS_AGAIN, "premise: the flag byte names the mark alone");
+        assert_eq!(alone.len(), tail + 1, "premise: nothing follows the flag byte");
+        let back = ResumeToken::decode_client(&again.encode())
+            .expect("CLAIM: a token with the mark is read");
+        assert_eq!(back, again, "CLAIM: the mark alone round-trips");
+        let mut past_the_mark = alone;
+        past_the_mark.push(0);
+        assert!(
+            ResumeToken::decode(&URL_SAFE_NO_PAD.encode(&past_the_mark)).is_err(),
+            "CLAIM: a byte after the mark, which has no field, is malformed"
+        );
+        if let Some(issued) = again.issued.as_mut() {
+            issued.held_told = held.clone();
+        }
+        let beside_held = URL_SAFE_NO_PAD.decode(again.encode()).unwrap();
+        assert_eq!(
+            beside_held[tail],
+            HAS_HELD_TOLD | HAS_AGAIN,
+            "premise: the flag byte names `heldTold` and the mark"
+        );
+        assert_eq!(
+            beside_held.len(),
+            raw.len(),
+            "premise: the mark adds no byte to the vector's count and origins"
         );
 
         let mut zero = raw.clone();
