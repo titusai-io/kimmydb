@@ -132,7 +132,10 @@ fn with_the_first_held(
     });
     std::thread::scope(|scope| {
         let first = scope.spawn(first);
-        held.recv_timeout(Duration::from_secs(30)).expect("the first writer reached its write");
+        // A limit against a hang and no more, so it is long. Every tell and every guard's halt of the process takes one lock,
+        // whatever its directory, and a test that runs beside this one makes hundreds of synced writes under it: on a slow disk
+        // the first writer can wait for longer than 30 s before it gets here.
+        held.recv_timeout(Duration::from_secs(300)).expect("the first writer reached its write");
         let (finished, second_finished) = mpsc::channel();
         let second = scope.spawn(move || {
             second();
