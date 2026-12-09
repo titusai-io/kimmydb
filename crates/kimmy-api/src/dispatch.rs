@@ -1225,6 +1225,43 @@ pub(crate) fn drop_notice_held_of(state: &SharedState, id: &Value) -> Option<Val
     Some(json!({ "since": known.since_ms, "entry": stamp_event_id(&known.entry) }))
 }
 
+/// **The place that `EventsNotRetained` to a receiver with no token stands for,** kept from the pass that first planned the
+/// event until a delivery is accepted and recorded.
+///
+/// The receiver may act on the first send and its answer be lost, and a receiver that has acted on an id may drop it when
+/// it arrives again. So no send with that id may cover more than the first one did: each retry hashes THIS place into its
+/// id (`point_of_union`), and the acceptance of any of them moves the record to this place and no further. What landed
+/// since is above the record, so it is sent, or, where retention took it, told by a next event with an id of its own.
+///
+/// It is not changed because retention removed more: with a new place at each retry, a receiver that answers too late
+/// would be told to read again by every one of them. However old it is, a retry loses nothing by it. It ends where the
+/// delivery is recorded (the next event needs an id of its own), where the stored union has moved, where this member does
+/// not own the subscription, where the subscription is gone, and with the process.
+#[derive(Clone, Debug)]
+pub struct ReadAgainPlace {
+    /// The stored union the event was planned from, which its id names too.
+    union: VersionVector,
+    /// The cap of the pass that first planned the event.
+    place: VersionVector,
+}
+
+/// The place this pass's `EventsNotRetained` to a receiver with no token stands for ([`ReadAgainPlace`]): the kept one,
+/// while the stored union is the one it was kept with; else `cap`, this pass's, which is kept from now on.
+fn read_again_place(
+    state: &SharedState,
+    subscription: &str,
+    union: &VersionVector,
+    cap: VersionVector,
+) -> VersionVector {
+    let mut places = state.webhook_read_again_places.lock();
+    if let Some(kept) = places.get(subscription).filter(|kept| kept.union == *union) {
+        return kept.place.clone();
+    }
+    let kept = ReadAgainPlace { union: union.clone(), place: cap.clone() };
+    places.insert(subscription.to_owned(), kept);
+    cap
+}
+
 /// Where a keeping subscription's pass starts (6.4): the token it believes the receiver holds.
 struct FromToken {
     /// What the records say the receiver holds; default (holds none, no place) where none says.
@@ -1647,9 +1684,12 @@ fn point_of_from(from: &str) -> String {
 /// of the stored union's BSON bytes, the vector written as a progress record writes `delivered`
 /// ([`delivered_document`]). **An `invalidate` that pays a top or a mark time hashes what it pays after the union**
 /// (`pays`: the owed tops, and this member's mark time with the member): two events of one union that tell different
-/// things have two ids, so a receiver that drops an id it has acted on never drops one that tells it more. An event that
-/// pays nothing keeps the id it always had.
-fn point_of_union(union: &VersionVector, pays: &SpanDue) -> String {
+/// things have two ids, so a receiver that drops an id it has acted on never drops one that tells it more.
+///
+/// **`EventsNotRetained` hashes its place last** (`place`, [`ReadAgainPlace`]): its record moves over changes that were
+/// never sent, so its id says how far. The place alone, without what is paid. `None` for the span's notice and the drop's
+/// event, whose records pass over nothing the receiver is still to be sent.
+fn point_of_union(union: &VersionVector, pays: &SpanDue, place: Option<&VersionVector>) -> String {
     use sha2::{Digest, Sha256};
     // A document of binaries under string keys always encodes; an empty `<point>` would only be a weaker id.
     let mut bytes = bson::serialize_to_vec(&delivered_document(union)).unwrap_or_default();
@@ -1659,6 +1699,10 @@ fn point_of_union(union: &VersionVector, pays: &SpanDue) -> String {
             paid.insert("mark", doc! { "member": member.to_string(), "time": hlc_binary(time) });
         }
         bytes.extend(bson::serialize_to_vec(&paid).unwrap_or_default());
+    }
+    if let Some(place) = place {
+        let place = doc! { "place": delivered_document(place) };
+        bytes.extend(bson::serialize_to_vec(&place).unwrap_or_default());
     }
     Sha256::digest(&bytes)[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -1904,14 +1948,31 @@ fn empty_delivery(
 }
 
 /// E3's read-again for a receiver with NO token (unit WH, 1c-2): one delivery carrying one bare `invalidate`,
-/// `EventsNotRetained`, alone. Once it is accepted, the record moves from `progress` to the present place under the
-/// cap (`through` the whole window: every origin is raised to the cap), so what lies at or below it is covered by the
-/// receiver's read and not sent. No event is counted as delivered. Its id's `B` and `<point>` both come from the stored
-/// union (`union`, unit WH, pair 3: `B` its top, [`Hlc::ZERO`] where it is empty), and its record keeps `told`.
+/// `EventsNotRetained`, alone. Once it is accepted, the record is raised from `progress` to `place` at every origin
+/// (`through` the whole window), so what lies at or below it is covered by the receiver's read and not sent. `place` is the
+/// cap of the pass that FIRST planned the event ([`ReadAgainPlace`]), never a later pass's. No event is counted as
+/// delivered. Its id's `B` comes from the stored union (`union`, unit WH, pair 3: its top, [`Hlc::ZERO`] where it is
+/// empty), its `<point>` from the union and then the place, and its record keeps `told`.
 ///
 /// **It pays the span its pass read** (`pays`): where something is owed its `B` is the owed top, or the time of the mark
-/// that is owed, and its `<point>` hashes what it pays ([`point_of_union`]); its record keeps what the pass read. The
-/// same function sends the span's notice, with the reason `StateApplied`.
+/// that is owed, and its `<point>` hashes what it pays ([`point_of_union`]); its record keeps what the pass read.
+fn bare_collected_read_again(
+    job: Job,
+    progress: VersionVector,
+    place: VersionVector,
+    union: &VersionVector,
+    told: Option<Hlc>,
+    pays: &Pays,
+) -> Planned {
+    let b = pays.due.b().unwrap_or_else(|| top_hlc(union));
+    let point = point_of_union(union, &pays.due, Some(&place));
+    let event = invalidate_event(&job, EVENTS_NOT_RETAINED, b, &point);
+    bare_alone(job, progress, place, WindowEnd::Exhausted, event, told, &pays.told)
+}
+
+/// The span's notice for a receiver with NO token, alone: one delivery carrying one bare `invalidate` with `reason`, which
+/// pays what its pass read (`pays`), as [`bare_collected_read_again`] does. Once it is accepted, the record is raised from
+/// `progress` to `cap`, which the caller sets no further than the pass looked.
 fn bare_read_again(
     job: Job,
     reason: &str,
@@ -1928,7 +1989,7 @@ fn bare_read_again(
 /// The `invalidate` of [`bare_read_again`], which also goes in front of a batch.
 fn bare_read_again_event(job: &Job, reason: &str, union: &VersionVector, pays: &Pays) -> Value {
     let b = pays.due.b().unwrap_or_else(|| top_hlc(union));
-    invalidate_event(job, reason, b, &point_of_union(union, &pays.due))
+    invalidate_event(job, reason, b, &point_of_union(union, &pays.due, None))
 }
 
 /// **The drop's `invalidate` to a receiver with no token** (unit WH, pair 3; plan draft 7n, 3 and 3.1): ONE bare event,
@@ -1950,7 +2011,7 @@ fn bare_drop_notice(
         &job,
         kimmy_storage::InvalidateReason::CollectionDropped.as_str(),
         t,
-        &point_of_union(union, &pays.due),
+        &point_of_union(union, &pays.due, None),
     );
     bare_alone(job, progress, cap, through, event, told.max(Some(t)), &pays.told)
 }
@@ -2622,6 +2683,8 @@ struct Planned {
     /// The cap: the witnessed vector of the pass's one read, taken **before the window
     /// was scanned**, and how far the pass got through that window: once the batch
     /// lands, every origin is raised to the lower of the two (see `carry_forward`).
+    /// For `EventsNotRetained` to a receiver with no token, the place it stands for
+    /// instead, an earlier pass's cap where this is a retry ([`ReadAgainPlace`]).
     cap: VersionVector,
     through: WindowEnd,
     delivery: Delivery,
@@ -2865,6 +2928,7 @@ pub async fn dispatch_once_owned(
         state.webhook_waits.lock().retain(|id, _| live.contains(id.as_str()));
         state.webhook_unreachable.lock().retain(|id, _| live.contains(id.as_str()));
         state.webhook_drop_holds.lock().retain(|id, _| live.contains(id.as_str()));
+        state.webhook_read_again_places.lock().retain(|id, _| live.contains(id.as_str()));
         let mut owned_jobs = 0u64;
         // A read or a record write that fails ends this subscription's pass with nothing sent for it: the node's stop
         // ends the whole pass quietly, any other error is a local fault, and the subscription is not measured.
@@ -2895,6 +2959,7 @@ pub async fn dispatch_once_owned(
                 state.webhook_waits.lock().remove(&job.id);
                 state.webhook_unreachable.lock().remove(&job.id);
                 state.webhook_drop_holds.lock().remove(&job.id);
+                state.webhook_read_again_places.lock().remove(&job.id);
                 outcome.skipped_not_owner += 1;
                 continue;
             }
@@ -3317,7 +3382,8 @@ pub async fn dispatch_once_owned(
             // - **One read-again, alone.** A keeping receiver is sent ONE conditional `invalidate`,
             //   `EventsNotRetained`, from the token it is believed to hold, `to` the present place under the cap. A
             //   receiver with no token is sent one bare `invalidate`, and once it accepts it the record moves to the
-            //   present place under the cap. What lies at or below that place is covered by the receiver's read, not
+            //   place the event stands for: the cap of the pass that first planned it, kept for its retries, which its
+            //   id names ([`ReadAgainPlace`]). What lies at or below that place is covered by the receiver's read, not
             //   sent. It counts as no event delivered, and stops nothing.
             // - A store an earlier build collected has its record seeded once with the coarse horizon at every origin
             //   it holds (`seed_collected_if_untracked`), which would cost one needless read-again here; 0.62.0 is a
@@ -3346,15 +3412,10 @@ pub async fn dispatch_once_owned(
                         );
                         read_again(state, job, from, cap, EVENTS_NOT_RETAINED, &pays)
                     }
-                    None => bare_read_again(
-                        job,
-                        EVENTS_NOT_RETAINED,
-                        progress,
-                        cap,
-                        &union,
-                        told,
-                        &pays,
-                    ),
+                    None => {
+                        let place = read_again_place(state, &job.id, &union, cap);
+                        bare_collected_read_again(job, progress, place, &union, told, &pays)
+                    }
                 });
                 continue;
             }
@@ -3823,6 +3884,11 @@ pub async fn dispatch_once_owned(
                 };
                 match recorded {
                     Ok(()) => {
+                        // The record holds the place a read-again stood for, so a next one is another event
+                        // ([`ReadAgainPlace`]). Ended here, and not left to the union's having moved: where another
+                        // member's record came by a snapshot page, ahead of its own entry, the union can already be
+                        // above that place. A record that was NOT written keeps the place: the same event goes again.
+                        state.webhook_read_again_places.lock().remove(&plan.job.id);
                         // The position was just written: the heartbeat waits out its interval
                         // from here, not writing again on the first idle pass.
                         backoff.note_wrote(&plan.job.id);
@@ -9088,6 +9154,83 @@ pub(crate) mod tests {
         assert!(
             carries(&receiver.told_from(at), &four),
             "CLAIM: delivery goes on: 4 is sent: {:?}",
+            receiver.ids_from(at)
+        );
+    }
+
+    /// WH5-w: a read-again that the receiver accepted and this member did not record. A subscription with no token; document
+    /// 1 is delivered, documents 2 and 3 are written, and retention takes 2. The pass sends the read-again, the receiver
+    /// accepts it, and the seam `Backoff::with_stop_after_accept` stops the pass there, once: a write of the record that
+    /// fails leaves the same state. The process goes on, with what it holds in memory. Document 4 is written, and three
+    /// passes run with no seam. PREMISES: 2's entry is gone and 3's stands; the seam ran. CLAIMS (WH5-w): (setup read)
+    /// document 1 is delivered; the stopped pass recorded nothing; (1) `EventsNotRetained` is sent twice, with ONE id: the
+    /// receiver that has acted on it can drop the second; (2) document 4 is sent. RED before this unit's cure at 2: the
+    /// second send has the first one's id, and its acceptance moves the record over document 4. Plant: the place let go at
+    /// the answer, not where the record is written (1).
+    #[tokio::test]
+    async fn a_read_again_accepted_and_not_recorded_keeps_its_id_and_a_later_write_is_sent() {
+        let (leg, subscription) = ("WH5-w", "wh5_5w");
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::tests::a_state(&dir);
+        state.engine.create_collection("shop", "orders").unwrap();
+        let (addr, receiver) = a_telling_receiver().await;
+        register_seeded(&state, subscription, hook_for(addr, false));
+        a_moment();
+        let one = write_of(&state, 1, "one");
+        a_keeping_pass(&state, node(0xAA), &mut Backoff::default()).await;
+        assert!(
+            carries(&receiver.told_from(0), &one),
+            "CLAIM ({leg}, setup read): document 1 is delivered: {:?}",
+            receiver.ids_from(0)
+        );
+        a_moment();
+        let two = write_of(&state, 2, "two");
+        a_moment();
+        let three = write_of(&state, 3, "three");
+        state
+            .engine
+            .collect_garbage_at(
+                three.stamp.hlc.wall_ms + 1_000,
+                kimmy_storage::RetentionPolicy::new(1, u64::MAX),
+            )
+            .unwrap();
+        assert!(
+            !state.engine.has_oplog_entry(&two.stamp).unwrap()
+                && state.engine.has_oplog_entry(&three.stamp).unwrap(),
+            "premise ({leg}): retention took 2 and left 3"
+        );
+        let records = records_of(&state, subscription);
+        let at = receiver.bodies().len();
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let once = Arc::clone(&stopped);
+        let mut stopping = Backoff::default()
+            .with_stop_after_accept(move || !once.swap(true, std::sync::atomic::Ordering::SeqCst));
+        a_keeping_pass(&state, node(0xAA), &mut stopping).await;
+        assert!(
+            stopped.load(std::sync::atomic::Ordering::SeqCst),
+            "premise ({leg}): the pass stopped after the receiver accepted"
+        );
+        assert_eq!(
+            records_of(&state, subscription),
+            records,
+            "CLAIM ({leg}, setup read): the stopped pass recorded nothing"
+        );
+        a_moment();
+        let four = write_of(&state, 4, "four");
+        for _ in 0..3 {
+            a_keeping_pass(&state, node(0xAA), &mut Backoff::default()).await;
+        }
+        let told = receiver.told_from(at);
+        let again: Vec<_> = told.iter().filter(|e| is_read_again(e)).collect();
+        assert!(
+            again.len() == 2
+                && again[0]["eventId"].is_string()
+                && again[0]["eventId"] == again[1]["eventId"],
+            "CLAIM ({leg}, 1): `EventsNotRetained` is sent twice, with ONE id: {again:?}"
+        );
+        assert!(
+            carries(&told, &four),
+            "CLAIM ({leg}, 2): document 4 is sent: {:?}",
             receiver.ids_from(at)
         );
     }

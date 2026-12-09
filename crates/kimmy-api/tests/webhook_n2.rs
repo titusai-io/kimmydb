@@ -8516,8 +8516,40 @@ async fn id_world_tokenless_collected(
     (dirs, b, keeper)
 }
 
-/// WH-9r (5) and (6)'s run: B's bare read-again (dispatch.rs :2496), met by `Silent`, then retried; `B` and `<point>`
-/// from the stored union as B holds it before each pass.
+/// `<point>` of `EventsNotRetained` to a receiver with no token: the first 16 hex characters of the SHA-256 of the stored
+/// union's BSON bytes, then, where the event pays `tops` (none here pays a mark), of `{ held: <tops> }`'s, then of
+/// `{ place: <vector> }`'s: the place the record moves to once the event is accepted, which is the cap of the pass that
+/// first sent it, without the tops. Each vector is written as a progress record writes `delivered`. Made by the test, not
+/// with the product's function.
+fn point_of_union_tops_and_place(
+    union: &kimmy_core::VersionVector,
+    tops: &kimmy_core::VersionVector,
+    place: &kimmy_core::VersionVector,
+) -> String {
+    let written = |vector: &kimmy_core::VersionVector| {
+        let mut document = bson::Document::new();
+        for (origin, hlc) in vector.iter() {
+            document.insert(
+                origin.to_string(),
+                bson::Binary {
+                    subtype: bson::spec::BinarySubtype::Generic,
+                    bytes: hlc.to_bytes().to_vec(),
+                },
+            );
+        }
+        document
+    };
+    let mut bytes = bson::serialize_to_vec(&written(union)).unwrap();
+    if !tops.is_empty() {
+        bytes.extend(bson::serialize_to_vec(&doc! { "held": written(tops) }).unwrap());
+    }
+    bytes.extend(bson::serialize_to_vec(&doc! { "place": written(place) }).unwrap());
+    hex16(&bytes)
+}
+
+/// WH-9r (5) and (6)'s run: B's bare read-again (dispatch.rs :2496), met by `Silent`, then retried; `B` from the stored
+/// union as B holds it before each pass, and `<point>` from that union and the place the first send stands for: what B has
+/// witnessed before the first pass, which the retry repeats.
 async fn id_world_tokenless_leg(with_records: bool, id: &str, leg: &str) {
     let (_dirs, b, keeper) = id_world_tokenless_collected(id, with_records).await;
     let union = stored_union(&b.engine, id);
@@ -8528,6 +8560,8 @@ async fn id_world_tokenless_leg(with_records: bool, id: &str, leg: &str) {
         if with_records { "not empty" } else { "EMPTY" },
         if with_records { "holds" } else { "holds none of" }
     );
+    let nothing = kimmy_core::VersionVector::new();
+    let place = b.engine.witnessed_vector().unwrap();
     keeper.script.lock().push_back(Answer::Silent);
     let at = keeper.seen().len();
 
@@ -8546,23 +8580,27 @@ async fn id_world_tokenless_leg(with_records: bool, id: &str, leg: &str) {
         &sent[1],
         "EventsNotRetained",
         top_hlc(&union),
-        [point_of_union(&union), point_of_union(&again)],
+        [
+            point_of_union_tops_and_place(&union, &nothing, &place),
+            point_of_union_tops_and_place(&again, &nothing, &place),
+        ],
         leg,
     );
 }
 
 /// WH-9r (5) (Q4, M1; Q-R3): [`id_world_tokenless_collected`] with A's record at B. CLAIMS: each body carries ONE bare
 /// `invalidate`, `EventsNotRetained`, with W6's id, `B` the `Hlc` of the top of the stored union, `<point>` of the
-/// union's BSON bytes (Q-R3's form), and `clusterTime` = `B`; the retry repeats the id and `B`. RED at 0f94b262 at the
-/// id.
+/// union's BSON bytes (Q-R3's form) and then of the place the event stands for, and `clusterTime` = `B`; the retry
+/// repeats the id and `B`. RED at 0f94b262 at the id, and RED there again before the id named the place: the point was of
+/// the union alone.
 #[tokio::test]
 async fn a_tokenless_read_again_carries_w6s_id_with_b_from_the_stored_union() {
     id_world_tokenless_leg(true, "wh3_9r_5", "WH-9r (5)").await;
 }
 
 /// WH-9r (6) (M1: `B` = `Hlc::ZERO`): [`id_world_tokenless_collected`] with NO record at B, so the stored union is
-/// EMPTY. CLAIMS: as (5)'s, with `B` = `Hlc::ZERO` (`0.0`) and `<point>` of the empty union's bytes. RED at 0f94b262 at
-/// the id.
+/// EMPTY. CLAIMS: as (5)'s, with `B` = `Hlc::ZERO` (`0.0`) and `<point>` of the empty union's bytes and then of the place.
+/// RED at 0f94b262 at the id, and RED there again before the id named the place, as (5).
 #[tokio::test]
 async fn a_tokenless_read_again_over_an_empty_union_carries_w6s_id_with_b_zero() {
     id_world_tokenless_leg(false, "wh3_9r_6", "WH-9r (6)").await;
@@ -11818,6 +11856,629 @@ async fn a_drops_event_whose_answer_was_lost_is_a_new_event_when_a_page_raises_o
         2,
         "CLAIM ({leg}, 2): the retry, with the mark risen in between, carries an id of its own: {:?}",
         order_world_requests(&keeper)
+    );
+}
+
+// -- A read-again for collected changes, sent again after a write landed -------------------------------------------------
+//
+// The receiver keeps no token and drops an `invalidate` whose id it has acted on ([`ids_acted_on`]), as `docs/webhooks.md`
+// lets it. The member sends `EventsNotRetained` where retention took changes the receiver was never sent, and once that
+// is accepted it goes on from the place the event stands for. A write that lands after the receiver read, and before the
+// event is sent again or sent by another member, must reach it: in a body, or by an event with an id of its own.
+//
+// Labels as everywhere here: a `premise` reads the test's own steps and what storage answers to them; a `CLAIM (setup
+// read)` reads what the dispatcher sent or recorded on the way to the row's own claims.
+
+/// PREMISE: `state` holds nothing as state alone (`state_held` is empty) and `shop.orders` has no mark a webhook
+/// reads, so no `invalidate` pays anything, and two of them differ only by what delivery stands at. `when` names
+/// the step.
+fn owes_no_state(state: &kimmy_api::SharedState, leg: &str, when: &str) {
+    let held = state.engine.state_held().unwrap();
+    let mark = state.engine.get_collection("shop", "orders").unwrap().mark.for_webhooks();
+    assert!(
+        held.is_empty() && mark.is_none(),
+        "premise ({leg}, {when}): nothing is held as state alone and no mark stands: {held:?}, {mark:?}"
+    );
+}
+
+/// A retention pass on `state`, which removes every entry of its log but the newest. PREMISE: `gone` is removed,
+/// and `newest` still stands.
+fn retention_takes(
+    state: &kimmy_api::SharedState,
+    gone: &kimmy_core::Stamp,
+    newest: &kimmy_core::Stamp,
+    leg: &str,
+) {
+    retention_now(state);
+    assert!(
+        !state.engine.has_oplog_entry(gone).unwrap()
+            && state.engine.has_oplog_entry(newest).unwrap(),
+        "premise ({leg}): retention took the entry {gone:?} and left the newest, {newest:?}"
+    );
+}
+
+/// CLAIM (setup read): the stored union of `id`'s progress records on `state` is `before`, the one the first send
+/// is planned from: nothing was recorded here since, and no other member's record came.
+fn the_union_stands_still(
+    state: &kimmy_api::SharedState,
+    id: &str,
+    before: &kimmy_core::VersionVector,
+    leg: &str,
+) {
+    let now = stored_union(&state.engine, id);
+    assert_eq!(
+        &now, before,
+        "CLAIM ({leg}, setup read): the stored union is still the one the first send is planned from"
+    );
+}
+
+/// CLAIM (`leg`, `claim`): since request `at` the receiver was sent `sends` requests, each ONE `invalidate`,
+/// `EventsNotRetained`, alone, and it has acted on ONE id in all.
+fn the_read_agains_are_one_id(keeper: &Keeper, at: usize, sends: usize, leg: &str, claim: &str) {
+    let sent: Vec<Seen> = keeper.seen().into_iter().skip(at).collect();
+    assert!(
+        sent.len() == sends
+            && sent.iter().all(a_read_again_alone)
+            && ids_acted_on(keeper).len() == 1,
+        "CLAIM ({leg}, {claim}): EventsNotRetained, alone, sent {sends} time(s), and ONE id acted on: {:?}",
+        order_world_requests(keeper)
+    );
+}
+
+/// CLAIM (`leg`, `claim`) of WH5-a, WH5-s and WH5-t: the receiver, which had acted on one id before document 4 was
+/// written, was sent document 4, or has acted on a second id since, so it read the collection with document 4 in it.
+fn document_four_is_told(keeper: &Keeper, leg: &str, claim: &str) {
+    assert!(
+        the_request_carrying(keeper, 0, 4).is_some() || ids_acted_on(keeper).len() > 1,
+        "CLAIM ({leg}, {claim}): document 4 is sent, or a SECOND id is acted on after it was written: {:?}",
+        order_world_requests(keeper)
+    );
+}
+
+/// CLAIM (`leg`, the witness): delivery goes on. Document `id`, written on B now, is the next body, with no
+/// `invalidate`.
+async fn the_next_write_is_the_next_body(
+    b: &kimmy_api::SharedState,
+    keeper: &Keeper,
+    id: i64,
+    leg: &str,
+) {
+    later();
+    drop_world_insert(b, id);
+    let at = keeper.seen().len();
+    fresh_pass(b, node(0xBB)).await;
+    assert!(
+        drop_world_next_body_is(keeper, at, id),
+        "CLAIM ({leg}, the witness): document {id} is the next body, with no `invalidate`: {:?}",
+        drop_world_sent_since(keeper, at)
+    );
+}
+
+/// The end of WH5-v and WH5-e. B passes three times, and three times more. CLAIMS: (`leg`, the second read-again)
+/// the receiver has acted on TWO ids; (`leg`, quiet after it) the last three passes send no `invalidate`; (`leg`,
+/// the witness) document 6 is the next body.
+async fn a_second_read_again_and_then_quiet(
+    b: &kimmy_api::SharedState,
+    keeper: &Keeper,
+    leg: &str,
+) {
+    for _ in 0..3 {
+        fresh_pass(b, node(0xBB)).await;
+    }
+    assert_eq!(
+        ids_acted_on(keeper).len(),
+        2,
+        "CLAIM ({leg}, the second read-again): what retention took since is told, with an id of its own: {:?}",
+        order_world_requests(keeper)
+    );
+    let sent = invalidates_sent(keeper).len();
+    for _ in 0..3 {
+        fresh_pass(b, node(0xBB)).await;
+    }
+    assert_eq!(
+        invalidates_sent(keeper).len(),
+        sent,
+        "CLAIM ({leg}, quiet after it): three more passes send no `invalidate`: {:?}",
+        order_world_requests(keeper)
+    );
+    the_next_write_is_the_next_body(b, keeper, 6, leg).await;
+}
+
+/// WH5-a. The world of WH-9r (5) ([`id_world_tokenless_collected`]): B stands at A's record, retention took
+/// document 2 on B, and document 3 stands. B's read-again and an exact retry are both acted on and their answers
+/// lost. B writes document 4 and passes four times. PREMISES: B owes no state, before the first send and after
+/// the write. CLAIMS (WH5-a): (1) two sends, ONE id acted on: an exact retry repeats the id; (setup read) the
+/// stored union is the one of the first send; (2) document 4 is sent, or a second id is acted on; (the witness)
+/// document 5 is the next body. RED before this unit's cure at 2: the third send has the first one's id, so the
+/// receiver drops it, and the record moves over document 4. Plants: the id of the place kept and the record moved
+/// to the new cap (2); a clock's time in the id (1).
+#[tokio::test]
+async fn a_write_made_before_the_retry_of_a_read_again_is_told_to_a_receiver_with_no_token() {
+    let (leg, id) = ("WH5-a", "wh5_5a");
+    let (_dirs, b, keeper) = id_world_tokenless_collected(id, true).await;
+    owes_no_state(&b, leg, "before the first send");
+    let union = stored_union(&b.engine, id);
+    let at = keeper.seen().len();
+    keeper.script.lock().extend([Answer::LostOnTheWay, Answer::LostOnTheWay]);
+    fresh_pass(&b, node(0xBB)).await;
+    fresh_pass(&b, node(0xBB)).await;
+    the_read_agains_are_one_id(&keeper, at, 2, leg, "1");
+    later();
+    drop_world_insert(&b, 4);
+    owes_no_state(&b, leg, "after the write");
+    the_union_stands_still(&b, id, &union, leg);
+    for _ in 0..4 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    document_four_is_told(&keeper, leg, "2");
+    the_next_write_is_the_next_body(&b, &keeper, 5, leg).await;
+}
+
+/// WH5-b. The world of 4.8: B has delivered document 1, and a page of `notes` leaves it owing a top, W's write. B's
+/// notice is acted on and its answer lost. B writes documents 2 and 3 of `orders`, retention takes 2, and B passes
+/// twice. PREMISES: 2's entry is gone and 3's stands; at the notice and after retention B owes exactly that top,
+/// with no mark of `orders`; the top is above B's cap. CLAIMS (WH5-b): (setup read) the first send is ONE notice,
+/// `StateApplied`, acted on once; the stored union is the one of the notice; B's next request is `EventsNotRetained`,
+/// alone; (1) the receiver acts on a SECOND id (2 can no longer be sent, so only an event can tell it); then the
+/// id's form: `B` is the owed top, and `<point>` is of the union, the top paid, and the place, B's cap at that
+/// pass without the top; (the witness) document 4 is the next body. RED before this unit's cure at 1: the union,
+/// the owed top and `B` are the notice's, so the two events have one id. Plants: the place left out of the id,
+/// or hashed only where nothing is owed (1); the owed top joined to the place (the form).
+#[tokio::test]
+async fn a_read_again_after_a_notice_whose_answer_was_lost_has_an_id_of_its_own() {
+    let (leg, id) = ("WH5-b", "wh5_5b");
+    let (_dirs, w, b, keeper) = a_receiver_with_no_token_that_dedupes_on_the_id(id, leg).await;
+    let top = a_page_of_notes(&w, &b, 1);
+    let mut tops = kimmy_core::VersionVector::new();
+    tops.insert(top.origin(), top.hlc);
+    let owes_the_top_alone = |when: &str| {
+        let held = b.engine.state_held().unwrap();
+        let mark = b.engine.get_collection("shop", "orders").unwrap().mark.for_webhooks();
+        assert!(
+            held == tops && mark.is_none(),
+            "premise ({leg}, {when}): B holds W's write alone as state, and `orders` has no mark: {held:?}, {mark:?}"
+        );
+    };
+    owes_the_top_alone("at the notice");
+    let union = stored_union(&b.engine, id);
+    keeper.script.lock().push_back(Answer::LostOnTheWay);
+    fresh_pass(&b, node(0xBB)).await;
+    assert!(
+        invalidates_sent(&keeper).len() == 1
+            && state_applied_applied(&keeper) == 1
+            && ids_acted_on(&keeper).len() == 1,
+        "CLAIM ({leg}, setup read): the first send is ONE notice, StateApplied, acted on: {:?}",
+        order_world_requests(&keeper)
+    );
+    later();
+    let two = drop_world_insert(&b, 2);
+    later();
+    let three = drop_world_insert(&b, 3);
+    retention_takes(&b, &two, &three, leg);
+    owes_the_top_alone("after retention");
+    the_union_stands_still(&b, id, &union, leg);
+    let place = b.engine.witnessed_vector().unwrap();
+    assert!(
+        place.get(top.origin()) < top.hlc,
+        "premise ({leg}): the top is above B's cap, so the place does not hold it: {top:?}, {place:?}"
+    );
+    let at = keeper.seen().len();
+    fresh_pass(&b, node(0xBB)).await;
+    let sent: Vec<Seen> = keeper.seen().into_iter().skip(at).collect();
+    assert!(
+        sent.len() == 1 && a_read_again_alone(&sent[0]),
+        "CLAIM ({leg}, setup read): B's next request is EventsNotRetained, alone: {:?}",
+        order_world_requests(&keeper)
+    );
+    fresh_pass(&b, node(0xBB)).await;
+    assert_eq!(
+        ids_acted_on(&keeper).len(),
+        2,
+        "CLAIM ({leg}, 1): the receiver acts on a SECOND id, the one of EventsNotRetained: {:?}",
+        order_world_requests(&keeper)
+    );
+    assert_the_invalidate(
+        &id_world_the_one_invalidate(&sent[0], leg),
+        "EventsNotRetained",
+        top.hlc,
+        &point_of_union_tops_and_place(&union, &tops, &place),
+        orders_id(),
+        leg,
+    );
+    the_next_write_is_the_next_body(&b, &keeper, 4, leg).await;
+}
+
+/// WH5-t. A takeover, with no failed send. A delivers document 1 and writes 2 and 3; B takes A's log, its record
+/// among it; retention takes 2 on each. A's read-again is accepted and recorded on A, and nothing of A reaches
+/// B after that. B writes document 4 and passes three times. PREMISES: 2's entry is gone and 3's stands, on each
+/// member; neither owes state. CLAIMS (WH5-t): (setup read) A delivers document 1; B's stored union is the one A
+/// plans from; A sends ONE read-again, acted on once, and A's record moves to document 3; B's union has not moved;
+/// (1) document 4 is sent, or a second id is acted on; (the witness) document 5 is B's next body. RED before this
+/// unit's cure at 1: B plans from A's old record and sends A's id, so the receiver drops it, and B's record moves
+/// over document 4. Plant: the place left out of the id (1).
+#[tokio::test]
+async fn a_write_on_the_member_that_takes_over_is_told_after_the_first_members_read_again() {
+    let (leg, id) = ("WH5-t", "wh5_5t");
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (a, b) = (state_for(&dirs[0]), state_for(&dirs[1]));
+    let keeper = tokenless_receiver(&a, id, &[]).await;
+    insert(&a, 1);
+    fresh_pass(&a, node(0xAA)).await;
+    assert_eq!(
+        keeper.applied_ids(),
+        vec!["1".to_string()],
+        "CLAIM ({leg}, setup read): A delivers document 1"
+    );
+    later();
+    let two = drop_world_insert(&a, 2);
+    later();
+    let three = drop_world_insert(&a, 3);
+    replicate(&b, &a);
+    for member in [&a, &b] {
+        retention_takes(member, &two, &three, leg);
+        owes_no_state(member, leg, "before A's send");
+    }
+    let union = stored_union(&a.engine, id);
+    the_union_stands_still(&b, id, &union, leg);
+    let at = keeper.seen().len();
+    fresh_pass(&a, node(0xAA)).await;
+    the_read_agains_are_one_id(&keeper, at, 1, leg, "setup read");
+    assert!(
+        stored_union(&a.engine, id).get(three.origin()) >= three.hlc,
+        "CLAIM ({leg}, setup read): A's event is accepted, and A's record moves to document 3"
+    );
+    later();
+    drop_world_insert(&b, 4);
+    owes_no_state(&b, leg, "after the write");
+    the_union_stands_still(&b, id, &union, leg);
+    for _ in 0..3 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    document_four_is_told(&keeper, leg, "1");
+    the_next_write_is_the_next_body(&b, &keeper, 5, leg).await;
+}
+
+/// WH5-s. WH5-a's world, with a restart. B's read-again is acted on and its answer lost. B writes document 4,
+/// restarts, and passes three times. PREMISES: B owes no state, before the first send and after the restart. CLAIMS
+/// (WH5-s): (setup read) the first send is ONE read-again, acted on; the stored union is the one of that send;
+/// (1) document 4 is sent, or a second id is acted on; (the witness) document 5 is the next body. RED before this
+/// unit's cure at 1, as WH5-a. Plant: the place left out of the id (1): what a member keeps of the first send in
+/// memory is gone.
+#[tokio::test]
+async fn a_write_made_before_a_restart_and_the_retry_of_a_read_again_is_told() {
+    let (leg, id) = ("WH5-s", "wh5_5s");
+    let (dirs, b, keeper) = id_world_tokenless_collected(id, true).await;
+    owes_no_state(&b, leg, "before the first send");
+    let union = stored_union(&b.engine, id);
+    let at = keeper.seen().len();
+    keeper.script.lock().push_back(Answer::LostOnTheWay);
+    fresh_pass(&b, node(0xBB)).await;
+    the_read_agains_are_one_id(&keeper, at, 1, leg, "setup read");
+    later();
+    drop_world_insert(&b, 4);
+    let b = order_world_restart(b, &dirs[1]);
+    owes_no_state(&b, leg, "after the restart");
+    the_union_stands_still(&b, id, &union, leg);
+    for _ in 0..3 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    document_four_is_told(&keeper, leg, "1");
+    the_next_write_is_the_next_body(&b, &keeper, 5, leg).await;
+}
+
+/// WH5-v. WH5-a's world, and retention goes on. B's read-again is acted on and its answer lost. B writes documents
+/// 4 and 5, and retention takes 4. B passes once, then as [`a_second_read_again_and_then_quiet`]. PREMISES:
+/// 4's entry is gone and 5's stands; B owes no state, before the first send and after retention. CLAIMS (WH5-v):
+/// (setup read) the stored union is the one of the first send; (1) two sends, ONE id acted on: the retry repeats
+/// the id although retention has passed the place it names; (the second read-again) the receiver then acts on a
+/// SECOND id, so it reads 4 and 5; (quiet after it); (the witness) document 6 is the next body. RED before this
+/// unit's cure at the second read-again: the retry's acceptance moves the record over 4 and 5. Plants: a new
+/// place where retention has passed the old one (1); the record moved to the new cap (the second).
+#[tokio::test]
+async fn a_read_again_that_retention_overtakes_keeps_its_id_and_a_second_one_follows() {
+    let (leg, id) = ("WH5-v", "wh5_5v");
+    let (_dirs, b, keeper) = id_world_tokenless_collected(id, true).await;
+    owes_no_state(&b, leg, "before the first send");
+    let union = stored_union(&b.engine, id);
+    let at = keeper.seen().len();
+    keeper.script.lock().push_back(Answer::LostOnTheWay);
+    fresh_pass(&b, node(0xBB)).await;
+    later();
+    let four = drop_world_insert(&b, 4);
+    later();
+    let five = drop_world_insert(&b, 5);
+    retention_takes(&b, &four, &five, leg);
+    owes_no_state(&b, leg, "after retention");
+    the_union_stands_still(&b, id, &union, leg);
+    fresh_pass(&b, node(0xBB)).await;
+    the_read_agains_are_one_id(&keeper, at, 2, leg, "1");
+    a_second_read_again_and_then_quiet(&b, &keeper, leg).await;
+}
+
+/// WH5-r. The slow receiver: WH5-a's world, a busy member, and a receiver whose answers come too late. B's
+/// read-again is sent three times, each acted on and its answer lost, and after each send B writes a document:
+/// 4, 5 and 6. The fourth send is answered, and B passes three times more. PREMISES: B owes no state, before the
+/// first send and after the writes. CLAIMS (WH5-r): (setup read) the stored union is the one of the first send;
+/// (1) four sends, ONE id acted on: a receiver that reads before it answers does not read again at every retry;
+/// (2) documents 4, 5 and 6 are each sent. RED before this unit's cure at 2: the fourth send's acceptance moves
+/// the record over all three. Plants: the place not kept between passes (1); the id of the place kept and the
+/// record moved to the new cap (2).
+#[tokio::test]
+async fn a_read_again_retried_while_writes_land_keeps_its_id_and_each_write_is_sent() {
+    let (leg, id) = ("WH5-r", "wh5_5r");
+    let (_dirs, b, keeper) = id_world_tokenless_collected(id, true).await;
+    owes_no_state(&b, leg, "before the first send");
+    let union = stored_union(&b.engine, id);
+    let at = keeper.seen().len();
+    for written in 4..=6 {
+        keeper.script.lock().push_back(Answer::LostOnTheWay);
+        fresh_pass(&b, node(0xBB)).await;
+        later();
+        drop_world_insert(&b, written);
+    }
+    owes_no_state(&b, leg, "after the writes");
+    the_union_stands_still(&b, id, &union, leg);
+    fresh_pass(&b, node(0xBB)).await;
+    the_read_agains_are_one_id(&keeper, at, 4, leg, "1");
+    for _ in 0..3 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    assert!(
+        (4..=6).all(|written| the_request_carrying(&keeper, at, written).is_some()),
+        "CLAIM ({leg}, 2): documents 4, 5 and 6 are each sent: {:?}",
+        order_world_requests(&keeper)
+    );
+}
+
+/// WH5-d, a guard: the drop's event. WH-4h's world: document 1 is delivered and `orders` is dropped (T). The
+/// drop's event is acted on and its answer lost. The name is made again, document 2 is written, and three passes
+/// run. PREMISE: T is complete before the retry, and below document 2. CLAIMS (WH5-d): (1) two sends of the drop's
+/// event, alone, and ONE id acted on; (2) document 2 is the next body after the retry. GREEN before and after:
+/// the event's record stops before the first wanted change above T. Plant: the drop's event moves the record to
+/// the cap (2).
+#[tokio::test]
+async fn a_write_made_before_the_retry_of_a_drops_event_is_sent_after_it() {
+    let (leg, id) = ("WH5-d", "wh5_5d");
+    let dir = tempfile::tempdir().unwrap();
+    let b = state_for(&dir);
+    document_orders(&b);
+    let keeper = tokenless_receiver(&b, id, &[]).await;
+    drop_world_insert(&b, 1);
+    fresh_pass(&b, node(0xBB)).await;
+    assert_eq!(
+        keeper.applied_ids(),
+        vec!["1".to_string()],
+        "CLAIM ({leg}, setup read): document 1 is delivered"
+    );
+    later();
+    let t = drop_orders(&b);
+    let at = keeper.seen().len();
+    keeper.script.lock().push_back(Answer::LostOnTheWay);
+    fresh_pass(&b, node(0xBB)).await;
+    later();
+    document_orders(&b);
+    let two = drop_world_insert(&b, 2);
+    assert!(t.hlc < two.hlc, "premise ({leg}): document 2 is written above T: T {t:?}, 2 {two:?}");
+    assert!(
+        matches!(
+            b.engine.removal_time("shop", "orders"),
+            Ok(kimmy_storage::RemovalTime::Complete(complete)) if complete == t.hlc
+        ),
+        "premise ({leg}): T is complete before the retry: T {t:?}"
+    );
+    for _ in 0..3 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    let sent: Vec<Vec<Value>> = keeper.seen().iter().skip(at).take(2).map(events_of).collect();
+    assert!(
+        sent.len() == 2
+            && sent.iter().all(|e| e.len() == 1 && e[0]["reason"] == "CollectionDropped")
+            && ids_acted_on(&keeper).len() == 1,
+        "CLAIM ({leg}, 1): the retry repeats the drop's event, alone, and ONE id is acted on: {:?}",
+        order_world_requests(&keeper)
+    );
+    assert!(
+        drop_world_next_body_is(&keeper, at + 2, 2),
+        "CLAIM ({leg}, 2): document 2 is the next body after the retry: {:?}",
+        drop_world_sent_since(&keeper, at)
+    );
+}
+
+/// WH5-n, a guard: the notice. WH5-b's world, with no retention: B's notice is acted on and its answer lost,
+/// B writes document 2 and passes twice. CLAIMS (WH5-n): (setup read) the first send is ONE notice, acted on;
+/// (1) the retry repeats the id: two notices sent, ONE id acted on; (2) document 2 is sent. GREEN before and
+/// after: the retry goes in front of document 2, in one body. Plant: the notice goes alone on a retry and moves
+/// the record to the cap (2).
+#[tokio::test]
+async fn a_write_made_before_the_retry_of_a_notice_is_sent_to_a_receiver_with_no_token() {
+    let (leg, id) = ("WH5-n", "wh5_5n");
+    let (_dirs, w, b, keeper) = a_receiver_with_no_token_that_dedupes_on_the_id(id, leg).await;
+    a_page_of_notes(&w, &b, 1);
+    let at = keeper.seen().len();
+    keeper.script.lock().push_back(Answer::LostOnTheWay);
+    fresh_pass(&b, node(0xBB)).await;
+    assert!(
+        state_applied_applied(&keeper) == 1 && ids_acted_on(&keeper).len() == 1,
+        "CLAIM ({leg}, setup read): the first send is ONE notice, StateApplied, acted on: {:?}",
+        order_world_requests(&keeper)
+    );
+    later();
+    drop_world_insert(&b, 2);
+    for _ in 0..2 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    assert!(
+        state_applied_applied(&keeper) == 2
+            && invalidates_sent(&keeper).len() == 2
+            && ids_acted_on(&keeper).len() == 1,
+        "CLAIM ({leg}, 1): the retry repeats the notice's id: two sent, ONE id acted on: {:?}",
+        order_world_requests(&keeper)
+    );
+    assert!(
+        the_request_carrying(&keeper, at, 2).is_some(),
+        "CLAIM ({leg}, 2): document 2 is sent: {:?}",
+        order_world_requests(&keeper)
+    );
+}
+
+/// WH5-e, a guard: two read-agains in a row, every send answered. WH5-a's world: B's read-again is accepted. B writes
+/// documents 4 and 5, and retention takes 4 before a pass; then [`a_second_read_again_and_then_quiet`]. PREMISE:
+/// 4's entry is gone and 5's stands. CLAIMS (WH5-e): (setup read) the first send is ONE read-again, acted on;
+/// (the second read-again) the receiver acts on TWO ids; (quiet after it); (the witness) document 6 is the next
+/// body. GREEN before and after: the accepted event moved the union, so the second has an id of its own. Plant:
+/// a place kept past the acceptance.
+#[tokio::test]
+async fn changes_collected_after_an_accepted_read_again_are_told_by_a_second_one() {
+    let (leg, id) = ("WH5-e", "wh5_5e");
+    let (_dirs, b, keeper) = id_world_tokenless_collected(id, true).await;
+    let at = keeper.seen().len();
+    fresh_pass(&b, node(0xBB)).await;
+    the_read_agains_are_one_id(&keeper, at, 1, leg, "setup read");
+    later();
+    let four = drop_world_insert(&b, 4);
+    later();
+    let five = drop_world_insert(&b, 5);
+    retention_takes(&b, &four, &five, leg);
+    a_second_read_again_and_then_quiet(&b, &keeper, leg).await;
+}
+
+/// N writes documents `first` and `first + 1` into `orders`, and B takes what it has not witnessed of N's own entries, by a
+/// batch. Then retention on B takes `first` and leaves the other, the newest entry of B's log. PREMISES: B has witnessed
+/// both; the first one's entry is gone and the other's stands.
+fn two_writes_of_n_and_retention_takes_the_first(
+    n: &kimmy_api::SharedState,
+    b: &kimmy_api::SharedState,
+    first: i64,
+    leg: &str,
+) {
+    later();
+    let gone = drop_world_insert(n, first);
+    later();
+    let newest = drop_world_insert(n, first + 1);
+    takes_what_it_lacks_of(b, n, &newest, leg);
+    retention_takes(b, &gone, &newest, leg);
+}
+
+/// `to` takes by a batch the entries of `from`'s own origin that it has not witnessed. PREMISE: it has then witnessed
+/// `newest`.
+fn takes_what_it_lacks_of(
+    to: &kimmy_api::SharedState,
+    from: &kimmy_api::SharedState,
+    newest: &kimmy_core::Stamp,
+    leg: &str,
+) {
+    let seen = to.engine.witnessed_vector().unwrap().get(from.engine.origin());
+    let lacks: Vec<_> =
+        own_entries(&from.engine).into_iter().filter(|e| e.stamp.hlc > seen).collect();
+    to.engine.apply_batch(&lacks).unwrap();
+    assert!(
+        to.engine.witnessed_vector().unwrap().get(newest.origin()) >= newest.hlc,
+        "premise ({leg}): the batch is taken through {newest:?}"
+    );
+}
+
+/// A progress record of `id` on `state`, PLANTED BY HAND under the name of `member`, which no test member is: delivered
+/// through `hlc` at `origin`, and nothing at any other origin.
+fn a_record_planted_by_hand(
+    state: &kimmy_api::SharedState,
+    id: &str,
+    member: NodeId,
+    origin: kimmy_core::Origin,
+    hlc: Hlc,
+) {
+    let progress = state
+        .engine
+        .get_collection("__kimmy", dispatch::PROGRESS_COLLECTION)
+        .expect("CLAIM (setup read): the member keeps its progress");
+    let mut delivered = bson::Document::new();
+    delivered.insert(
+        origin.to_string(),
+        bson::Binary {
+            subtype: bson::spec::BinarySubtype::Generic,
+            bytes: hlc.to_bytes().to_vec(),
+        },
+    );
+    state
+        .engine
+        .insert(&progress, doc! { "_id": format!("{id}:{member}"), "delivered": delivered })
+        .unwrap();
+}
+
+/// WH5-p. An accepted read-again that leaves the stored union still, and a second one owed after it. **The world is
+/// PLANTED BY HAND:** the records of two members that no test member is, "a time far ahead" standing for records that
+/// cover B's cap. WH5-a's world, and B's first read-again is accepted, so B has a record of its own. A new member N takes
+/// B by whole pages and writes documents 4 and 5; B takes N's entries, and retention takes 4. On B two records are
+/// planted: X's, far ahead at B's origin, which B adopts (it covers B's own record), and Y's, far ahead at N's origin
+/// and nothing at B's, which B does not adopt. So the union covers B's cap, and B's place is below 4. B passes once,
+/// answered. N writes 6 and 7, B takes them, retention takes 6, and B passes three times. PREMISES: 4's and 6's entries
+/// are gone and 5's and 7's stand; B owes no state, before each read-again. CLAIMS (WH5-p): (setup read) the first send
+/// is ONE read-again, acted on; the union covers B's cap; the second send is a read-again with a SECOND id, and its
+/// acceptance leaves the union still; (1) the receiver has acted on THREE ids, so it reads 6; (2) three more passes send
+/// no `invalidate`; (the witness) document 8, written on N since X covers whatever B writes, is the next body. RED before
+/// this unit's cure at 1: the union is the second send's and the id names nothing else, so the third has its id. Plant:
+/// the place kept past the acceptance (1).
+#[tokio::test]
+async fn a_read_again_owed_after_one_that_left_the_union_still_has_an_id_of_its_own() {
+    let (leg, id) = ("WH5-p", "wh5_5p");
+    let (_dirs, b, keeper) = id_world_tokenless_collected(id, true).await;
+    let at = keeper.seen().len();
+    fresh_pass(&b, node(0xBB)).await;
+    the_read_agains_are_one_id(&keeper, at, 1, leg, "setup read");
+    let dir = tempfile::tempdir().unwrap();
+    let n = state_for(&dir);
+    by_whole_pages(&n.engine, &b.engine);
+    two_writes_of_n_and_retention_takes_the_first(&n, &b, 4, leg);
+    let ahead = Hlc::new(kimmy_storage::physical_now_ms() + 86_400_000, 0);
+    a_record_planted_by_hand(&b, id, node(0xE1), b.engine.origin(), ahead);
+    a_record_planted_by_hand(&b, id, node(0xE2), n.engine.origin(), ahead);
+    owes_no_state(&b, leg, "before the second read-again");
+    let (union, cap) = (stored_union(&b.engine, id), b.engine.witnessed_vector().unwrap());
+    assert!(
+        union.covers(&cap),
+        "CLAIM ({leg}, setup read): the stored union covers B's cap at every origin: {union:?}, {cap:?}"
+    );
+    fresh_pass(&b, node(0xBB)).await;
+    let sent: Vec<Seen> = keeper.seen().into_iter().skip(at).collect();
+    assert!(
+        sent.len() == 2 && sent.iter().all(a_read_again_alone) && ids_acted_on(&keeper).len() == 2,
+        "CLAIM ({leg}, setup read): the second send is EventsNotRetained, alone, with a SECOND id: {:?}",
+        order_world_requests(&keeper)
+    );
+    assert_eq!(
+        stored_union(&b.engine, id),
+        union,
+        "CLAIM ({leg}, setup read): the acceptance of the second read-again leaves the union still"
+    );
+    two_writes_of_n_and_retention_takes_the_first(&n, &b, 6, leg);
+    owes_no_state(&b, leg, "before the third read-again");
+    for _ in 0..3 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    assert_eq!(
+        ids_acted_on(&keeper).len(),
+        3,
+        "CLAIM ({leg}, 1): what retention took since is told, with a THIRD id: {:?}",
+        order_world_requests(&keeper)
+    );
+    let told = invalidates_sent(&keeper).len();
+    for _ in 0..3 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    assert_eq!(
+        invalidates_sent(&keeper).len(),
+        told,
+        "CLAIM ({leg}, 2): three more passes send no `invalidate`: {:?}",
+        order_world_requests(&keeper)
+    );
+    later();
+    let eight = drop_world_insert(&n, 8);
+    takes_what_it_lacks_of(&b, &n, &eight, leg);
+    let at = keeper.seen().len();
+    fresh_pass(&b, node(0xBB)).await;
+    assert!(
+        drop_world_next_body_is(&keeper, at, 8),
+        "CLAIM ({leg}, the witness): document 8 is the next body, with no `invalidate`: {:?}",
+        drop_world_sent_since(&keeper, at)
     );
 }
 

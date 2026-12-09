@@ -131,6 +131,13 @@ pub struct AppState {
     /// (`dropNoticeHeld`). In memory, as `webhook_waits` is.
     pub(crate) webhook_drop_holds:
         parking_lot::Mutex<std::collections::BTreeMap<String, crate::dispatch::DropHold>>,
+    /// The place that an `EventsNotRetained` event to a receiver with no token stands for, by subscription id, from the
+    /// pass that first planned the event until a delivery is accepted and recorded
+    /// ([`crate::dispatch::ReadAgainPlace`]). Cleared too where this member does not own the subscription, and where the
+    /// subscription is gone. In memory: after a restart the first pass takes a new place, so the event has a new id
+    /// wherever something landed meanwhile, and the receiver reads once more.
+    pub(crate) webhook_read_again_places:
+        parking_lot::Mutex<std::collections::BTreeMap<String, crate::dispatch::ReadAgainPlace>>,
     /// Where a local token may be minted from (ADR-100).
     ///
     /// A `OnceLock` like `federation`, and for the same reason: there is one
