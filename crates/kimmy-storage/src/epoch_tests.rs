@@ -462,7 +462,7 @@ fn no_table_key_is_built_from_a_nodes_bytes_alone() {
         }
         let text = std::fs::read_to_string(&path).unwrap();
         // production code only: up to the file's test module
-        let production = text.split("#[cfg(test)]\nmod ").next().unwrap();
+        let production = text.split("#[cfg(test)]\nmod tests {").next().unwrap();
         for (n, line) in production.lines().enumerate() {
             let code = line.split("//").next().unwrap();
             let by_node = code.contains(".node.to_bytes()")

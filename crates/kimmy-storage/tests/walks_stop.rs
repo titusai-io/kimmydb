@@ -751,8 +751,36 @@ fn declares(code: &str) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+/// A `#[cfg(test)]` item that is being skipped.
+#[derive(Default)]
+struct TestItem {
+    /// Its brackets that are still open.
+    open: i64,
+    /// A `where` was read, so a comma ends a bound and not the item.
+    bounds: bool,
+}
+
+impl TestItem {
+    /// Read the item's next line, `code`, and say whether the item ends on it: at
+    /// a `;`, a `,` or a closing brace outside all brackets of its own, or ahead
+    /// of the bracket that closes what it stands in.
+    fn ends_on(&mut self, code: &str) -> bool {
+        for c in code.chars() {
+            match c {
+                '(' | '[' | '{' => self.open += 1,
+                ')' | ']' | '}' => self.open -= 1,
+                _ => {}
+            }
+        }
+        self.bounds |= code == "where";
+        let comma = !self.bounds && code.ends_with(',');
+        self.open < 0 || (self.open == 0 && (comma || code.ends_with([';', '}'])))
+    }
+}
+
 /// Every function in `body` that is not test code, the innermost owning each
-/// line. A `#[cfg(test)]` item is skipped whole: a module or a function.
+/// line. A `#[cfg(test)]` item is skipped whole, to its own end ([`TestItem`]):
+/// a module, a function, a field, a statement or an arm of a match.
 fn functions(body: &str) -> Vec<Function> {
     let lines: Vec<&str> = body.lines().collect();
     let mut out: Vec<Function> = Vec::new();
@@ -760,8 +788,7 @@ fn functions(body: &str) -> Vec<Function> {
     let mut open: Vec<(usize, i64)> = Vec::new();
     let mut depth = 0i64;
     let mut in_string = false;
-    // Depth above which a `#[cfg(test)]` item is being skipped.
-    let mut skipping: Option<i64> = None;
+    let mut skipping: Option<TestItem> = None;
     let mut test_gate = false;
     let mut pending: Option<usize> = None;
     // (type, depth at which its impl opened), and an impl line not yet opened.
@@ -776,10 +803,7 @@ fn functions(body: &str) -> Vec<Function> {
         }
         if test_gate && !trimmed.starts_with("#[") && !trimmed.is_empty() {
             test_gate = false;
-            if trimmed.ends_with(';') {
-                continue;
-            }
-            skipping = Some(depth);
+            skipping = Some(TestItem::default());
         }
         if skipping.is_none()
             && open.is_empty()
@@ -827,12 +851,12 @@ fn functions(body: &str) -> Vec<Function> {
                         impls.pop();
                     }
                     depth -= 1;
-                    if skipping == Some(depth) {
-                        skipping = None;
-                    }
                 }
                 _ => {}
             }
+        }
+        if skipping.as_mut().is_some_and(|item| item.ends_on(trimmed)) {
+            skipping = None;
         }
     }
     out
@@ -1344,6 +1368,100 @@ fn the_scanner_finds_a_walk_and_skips_test_code() {
     for f in &fs {
         assert!(!iterations(f).is_empty(), "{} iterates a table", f.name);
     }
+}
+
+/// A test-only item is skipped to its own end, and the code after it is read:
+/// a walk there that is listed nowhere is found. The items are a function, a
+/// module, fields, statements and arms of a match, on one line and on several.
+#[test]
+fn a_test_only_item_hides_nothing_after_it() {
+    let in_an_impl = |item: &str| {
+        format!(
+            "impl S {{\n    #[cfg(test)]\n{item}    fn after() {{\n        t.iter()?;\n    }}\n}}\n"
+        )
+    };
+    let in_a_literal = |field: &str| {
+        in_the_code(&format!("        S {{\n            #[cfg(test)]\n{field}        }};\n"))
+    };
+    let in_a_match = |arm: &str| {
+        in_the_code(&format!(
+            "        match x {{\n            #[cfg(test)]\n{arm}            _ => {{}}\n        }}\n"
+        ))
+    };
+    let in_a_body = |statement: &str| in_the_code(&format!("        #[cfg(test)]\n{statement}"));
+    for (what, body) in [
+        ("a function", in_an_impl("    fn helper() {\n        u.iter()?;\n    }\n")),
+        (
+            "a function with bounds",
+            in_an_impl(
+                "    fn helper<T>(x: T)\n    where\n        T: Copy,\n    {\n        \
+                 u.iter()?;\n    }\n",
+            ),
+        ),
+        (
+            "a module",
+            format!(
+                "#[cfg(test)]\nmod hooks {{\n    fn helper() {{\n        u.iter()?;\n    }}\n}}\n{}",
+                in_the_code("")
+            ),
+        ),
+        (
+            "a field of a struct",
+            format!("struct S {{\n    #[cfg(test)]\n    seen: u64,\n}}\n{}", in_the_code("")),
+        ),
+        ("a field of a literal", in_a_literal("            seen: 0,\n")),
+        (
+            "a field whose value is a block",
+            in_a_literal("            seen: {\n                u.iter()?\n            },\n"),
+        ),
+        (
+            "a field whose value is a call on several lines",
+            in_a_literal(
+                "            seen: call(\n                u.iter()?,\n                1,\n            ),\n",
+            ),
+        ),
+        ("an arm on one line", in_a_match("            A => u.iter()?,\n")),
+        (
+            "an arm with a block",
+            in_a_match("            A => {\n                u.iter()?;\n            }\n"),
+        ),
+        (
+            "an arm of several patterns",
+            in_a_match("            A\n            | B => u.iter()?,\n"),
+        ),
+        ("a statement", in_a_body("        u.iter()?;\n")),
+        (
+            "a statement on several lines",
+            in_a_body("        call(\n            u.iter()?,\n            1,\n        );\n"),
+        ),
+        ("a block", in_a_body("        {\n            u.iter()?;\n        }\n")),
+        (
+            "the last expression of a block",
+            in_the_code(
+                "        if x {\n            #[cfg(test)]\n            u.iter()?\n        }\n",
+            ),
+        ),
+    ] {
+        let read = functions(&body);
+        let walks: Vec<&str> =
+            read.iter().filter(|f| !iterations(f).is_empty()).map(|f| f.name.as_str()).collect();
+        let wanted: &[&str] =
+            if body.contains("fn first") { &["S::first", "S::after"] } else { &["S::after"] };
+        assert_eq!(walks, wanted, "{what}: every walk after it is found:\n{body}");
+        assert!(
+            read.iter().flat_map(|f| &f.code).all(|line| !line.contains("u.iter")),
+            "{what}: it is test code itself, and no function owns it:\n{body}"
+        );
+    }
+}
+
+/// An `impl` of two functions that each walk a table. `code` stands in the
+/// first, ahead of its walk.
+fn in_the_code(code: &str) -> String {
+    format!(
+        "impl S {{\n    fn first() {{\n{code}        t.iter()?;\n    }}\n    fn after() {{\n        \
+         t.iter()?;\n    }}\n}}\n"
+    )
 }
 
 /// The guard's own mutants: each a way a stop-aware walk has read, or could

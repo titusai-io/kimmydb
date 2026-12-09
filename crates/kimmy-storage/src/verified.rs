@@ -1289,7 +1289,7 @@ mod tests {
         // `backup::tests::every_table_is_either_carried_by_a_backup_or_named_as_not`
         // holds that classification.
         let source = include_str!("backup.rs");
-        let named = source[..source.find("#[cfg(test)]").expect("the tests")]
+        let named = source[..source.find("#[cfg(test)]\nmod tests").expect("the tests")]
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"))
             .any(|line| line.contains("VECTOR_VERIFIED"));

@@ -273,7 +273,7 @@ fn no_production_code_builds_join_options_from_a_local_source() {
             continue;
         }
         let text = std::fs::read_to_string(&path).unwrap();
-        let production = text.split("#[cfg(test)]\nmod ").next().unwrap();
+        let production = text.split("#[cfg(test)]\nmod tests {").next().unwrap();
         assert!(
             !production.contains("JoinOptions::default()")
                 && !production.contains("JoinOptions::new("),

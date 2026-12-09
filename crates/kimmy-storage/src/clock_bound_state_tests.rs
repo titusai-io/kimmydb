@@ -138,7 +138,7 @@ fn every_file_that_writes_a_document_record_is_a_route_the_audit_names() {
             continue;
         }
         let text = std::fs::read_to_string(&path).unwrap();
-        let production = text.split("#[cfg(test)]\nmod ").next().unwrap();
+        let production = text.split("#[cfg(test)]\nmod tests {").next().unwrap();
         if production.contains("DocRecord::tombstone(") || production.contains("DocRecord::live(") {
             found.insert(name);
         }
