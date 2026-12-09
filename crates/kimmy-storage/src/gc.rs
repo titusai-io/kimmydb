@@ -307,6 +307,9 @@ impl Engine {
     fn remove_oplog_entries(&self, keys: &[Vec<u8>]) -> Result<usize> {
         let txn = self.begin_write(WriterHolder::Retention)?;
         let mut removed = 0usize;
+        // The collections of the document changes removed here that this member never sent: each was held above this
+        // member's cap, and it is above the witnessed vector, so no token this member issued covers it.
+        let mut unsent: std::collections::BTreeSet<CollectionId> = Default::default();
         {
             let mut oplog = txn.open_table(tables::OPLOG)?;
             let mut arrival = txn.open_table(tables::OPLOG_ARRIVAL)?;
@@ -335,6 +338,9 @@ impl Engine {
             // peer below it may lack something collected, this says at which
             // origins it actually does (ADR-097).
             let mut per_origin = kimmy_core::VersionVector::new();
+            // This member's witnessed vector as this transaction found it, read at the first held entry removed and
+            // not before: a pass that removes none reads nothing, and one that removes many reads it once.
+            let mut witnessed: Option<kimmy_core::VersionVector> = None;
             for key in keys {
                 // Collected in one transaction with the entries themselves,
                 // so the arrival index can never point at something that is
@@ -345,10 +351,14 @@ impl Engine {
                 };
                 // A violation entry's row goes with it, in this transaction:
                 // its header, from the value just removed, says whether it was
-                // one and whose (ADR-200).
-                if let Ok((OpKind::UniqueViolation, collection)) =
-                    codec::decode_oplog_kind_and_collection(old.value())
-                {
+                // one and whose (ADR-200). The same header says whether it was a document change, and in which
+                // collection, for the mark below.
+                let header = codec::decode_oplog_kind_and_collection(old.value());
+                let document_in = match header {
+                    Ok((kind, collection)) if kind.is_document() => Some(collection),
+                    _ => None,
+                };
+                if let Ok((OpKind::UniqueViolation, collection)) = header {
                     drop(old);
                     violations.remove(
                         crate::violations_table::row_key(collection, key.as_slice()).as_slice(),
@@ -383,7 +393,20 @@ impl Engine {
                     arrival.remove(seq)?;
                     highest_position = highest_position.max(Some(seq));
                 }
-                held.remove(key.as_slice())?;
+                // A held entry of a page was never sent, and what it changed is in the documents: where no token of
+                // this member covers it, the webhook of its collection is told to read again, which nothing else
+                // does once the entry is gone.
+                if held.remove(key.as_slice())?.is_some()
+                    && let Some(collection) = document_in
+                    && let Ok(stamp) = codec::decode_oplog_key(key)
+                {
+                    if witnessed.is_none() {
+                        witnessed = Some(txn.witnessed_before()?);
+                    }
+                    if witnessed.as_ref().is_some_and(|seen| stamp.hlc > seen.get(stamp.origin())) {
+                        unsent.insert(collection);
+                    }
+                }
                 let marked = unapplied.remove(key.as_slice())?.is_some();
                 if !marked {
                     highest_told = highest_told.max(seq);
@@ -427,6 +450,18 @@ impl Engine {
                         origin,
                         hlc,
                     )?;
+                }
+            }
+        }
+        // With every table above closed (a table opens once in a transaction): the rows that stand, matched by id. A
+        // collection with no row is passed over. The mark is raised by the commit below, under its lock.
+        if !unsent.is_empty() {
+            let rows = txn.open_table(tables::COLLECTIONS)?;
+            for row in rows.iter()? {
+                let (_, value) = row?;
+                let meta: crate::meta::CollectionMeta = serde_json::from_slice(value.value())?;
+                if unsent.contains(&meta.id) {
+                    txn.note_for_webhooks(&meta.db, &meta.name);
                 }
             }
         }
@@ -882,7 +917,7 @@ fn cutoff(now_ms: u64, retention_secs: u64) -> Hlc {
 mod tests {
     use super::*;
     use bson::doc;
-    use kimmy_core::DocId;
+    use kimmy_core::{DocId, MergePolicy};
 
     const HOUR_MS: u64 = 60 * 60 * 1000;
     const DAY: u64 = 24 * 60 * 60;
@@ -1371,5 +1406,284 @@ mod tests {
 
         assert_eq!(removed, 0);
         assert!(engine.get(&meta, &DocId::String("a".into())).unwrap().is_some(), "data kept");
+    }
+
+    // -- Unit WH, 4d: retention takes a change this member holds as state and has not sent ------------------------------
+    //
+    // A page's document (of a `document` collection) is kept as an entry under a held mark, above the witnessed vector, and
+    // raises no time of the collection's mark. Nothing tells a webhook of it but the entry, which a delivery planned under
+    // the cap does not send. Retention that takes the entry takes away what could have told it.
+
+    fn pause() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    /// Every entry `engine` has logged, as a peer is served it.
+    fn everything_of(engine: &Engine) -> Vec<kimmy_core::OplogEntry> {
+        engine.entries_for_peer(Hlc::ZERO, usize::MAX, WalkScope::Background).unwrap().entries
+    }
+
+    /// The stamp of `engine`'s newest write of document `id`.
+    fn stamp_of(engine: &Engine, id: i64) -> kimmy_core::Stamp {
+        everything_of(engine)
+            .into_iter()
+            .filter(|e| e.kind.is_document() && e.doc_id == Some(DocId::Int64(id)))
+            .map(|e| e.stamp)
+            .max()
+            .expect("premise: the write is logged")
+    }
+
+    /// `to` takes collection `id` of `from` by a one-collection page: what it carries is applied as state, under `Hold`,
+    /// and a scoped page grants nothing.
+    fn take_by_pages(to: &Engine, from: &Engine, id: CollectionId) {
+        let mut progress = crate::SnapshotProgress::of_collection(id);
+        let mut pages = 0;
+        while !progress.is_complete() {
+            let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+            crate::test_pull::counted(
+                &mut pages,
+                8,
+                to.apply_snapshot_page(from.node_id(), &mut progress, &page)
+                    .expect("premise: the page is taken"),
+            );
+        }
+    }
+
+    /// Whether `engine`'s log holds `stamp` under a held mark (`OPLOG_HELD`).
+    fn holds_a_held_mark(engine: &Engine, stamp: &kimmy_core::Stamp) -> bool {
+        let txn = engine.db().begin_read().unwrap();
+        let held = txn.open_table(tables::OPLOG_HELD).unwrap();
+        held.get(codec::oplog_key(stamp).as_slice()).unwrap().is_some()
+    }
+
+    /// The mark of `shop.<name>` on `engine`, as stored.
+    fn mark_of(engine: &Engine, name: &str) -> crate::meta::CollectionMark {
+        engine.get_collection("shop", name).unwrap().mark
+    }
+
+    /// One retention pass that removes every entry older than just above `g`, and keeps the rest.
+    fn retention_just_above(engine: &Engine, g: &kimmy_core::Stamp) {
+        engine
+            .collect_garbage_at(g.hlc.wall_ms + 1 + 1_000, RetentionPolicy::new(1, u64::MAX))
+            .unwrap();
+    }
+
+    /// W makes `shop.orders` (`document`) and writes document 10 (w0); B takes W's log in position and makes `shop.other`
+    /// with one document. W writes document 7 (g); B takes `shop.orders` by a one-collection page, so g is in B's log
+    /// under a held mark, above B's witnessed vector. B writes document 5 of `shop.orders` last, so g is not the newest
+    /// entry of its log (the newest is never collected).
+    ///
+    /// PREMISES: B's witnessed vector at W's origin covers w0 and is below g; g is in B's log under a held mark, and
+    /// document 7 stands on B; no row of B holds a time.
+    struct HeldAbove {
+        _dirs: [tempfile::TempDir; 2],
+        w: Engine,
+        b: Engine,
+        g: kimmy_core::Stamp,
+    }
+
+    fn a_change_held_above_the_cap() -> HeldAbove {
+        let (w, dw) = engine();
+        let (b, db) = engine();
+        let on_w =
+            w.create_collection_with_policy("shop", "orders", MergePolicy::Document, None).unwrap();
+        w.insert(&on_w, doc! { "_id": 10i64, "v": "w0" }).unwrap();
+        let w0 = stamp_of(&w, 10);
+        b.apply_batch(&everything_of(&w)).unwrap();
+        let other = b.create_collection("shop", "other").unwrap();
+        b.insert(&other, doc! { "_id": 1i64 }).unwrap();
+        pause();
+        w.insert(&on_w, doc! { "_id": 7i64, "v": "g" }).unwrap();
+        let g = stamp_of(&w, 7);
+        take_by_pages(&b, &w, on_w.id);
+        pause();
+        let on_b = b.get_collection("shop", "orders").unwrap();
+        b.insert(&on_b, doc! { "_id": 5i64, "v": "five" }).unwrap();
+
+        let witnessed = b.witnessed_vector().unwrap();
+        assert!(
+            witnessed.get(g.origin()) >= w0.hlc && witnessed.get(g.origin()) < g.hlc,
+            "premise: B's witnessed vector covers w0 and is below g: {witnessed:?}, w0 {w0:?}, \
+             g {g:?}"
+        );
+        assert!(
+            b.has_oplog_entry(&g).unwrap()
+                && holds_a_held_mark(&b, &g)
+                && b.get(&on_b, &DocId::Int64(7)).unwrap().is_some(),
+            "premise: g is in B's log under a held mark, and document 7 stands on B"
+        );
+        assert!(
+            mark_of(&b, "orders").is_empty() && mark_of(&b, "other").is_empty(),
+            "CLAIM (retention world, setup read): no row of B holds a time before retention"
+        );
+        HeldAbove { _dirs: [dw, db], w, b, g }
+    }
+
+    /// Retention takes g, a change held above the cap, in one pass. CLAIMS: (1) the row's `applied` and `swept` times are
+    /// not raised: no stream of the collection is ended by it; (2) its `webhook` time is raised: a webhook is told of the
+    /// change by the row, because the entry is gone; (3) the other collection's mark holds no time; (4) at the mint of the
+    /// time (`run_after_the_next_mint`, which runs after the mint and before the commit, on the thread of the pass) g is
+    /// still in the committed log: one transaction removes the entry and raises the time. RED today at 2.
+    #[test]
+    fn retention_taking_a_held_change_raises_the_webhook_time_of_its_collection_and_only_that() {
+        let HeldAbove { _dirs, b, g, .. } = a_change_held_above_the_cap();
+        let b = std::sync::Arc::new(b);
+        let at_the_mint = std::sync::Arc::new(parking_lot::Mutex::new(None::<bool>));
+        let (reader, seen) = (std::sync::Arc::clone(&b), std::sync::Arc::clone(&at_the_mint));
+        crate::collection_mark::seam::run_after_the_next_mint(move || {
+            *seen.lock() = Some(reader.has_oplog_entry(&g).unwrap());
+        });
+
+        retention_just_above(&b, &g);
+
+        assert!(
+            !b.has_oplog_entry(&g).unwrap(),
+            "CLAIM (retention, setup read): the pass removed g from B's log"
+        );
+        let row = mark_of(&b, "orders");
+        assert!(
+            row.applied.is_none() && row.swept.is_none(),
+            "CLAIM (retention, 1): retention raises neither `applied` nor `swept`: {row:?}"
+        );
+        assert!(
+            row.webhook.is_some(),
+            "CLAIM (retention, 2): retention raises the `webhook` time of the collection it took g \
+             from: {row:?}"
+        );
+        let other = mark_of(&b, "other");
+        assert!(
+            other.is_empty(),
+            "CLAIM (retention, 3): the mark of the other collection holds no time: {other:?}"
+        );
+        assert_eq!(
+            *at_the_mint.lock(),
+            Some(true),
+            "CLAIM (retention, 4): at the mint of the time g is still in the committed log, so one \
+             transaction removes it and raises the time (`Some(true)`); `None` is a seam that did \
+             not run"
+        );
+    }
+
+    /// Retention takes a change the witnessed vector has passed, whose held mark still stands (a cover, as a batch with
+    /// no window, raised the vector and left the mark). SETUP READS: the vector has passed g; g's mark still stands; the
+    /// cover raised no time. CLAIM: the row's mark holds no time: the receiver's place covers the change, and a notice
+    /// for it would be one for nothing. GREEN today.
+    #[test]
+    fn retention_taking_a_held_change_the_witnessed_vector_has_passed_raises_no_time() {
+        let HeldAbove { _dirs, w, b, g } = a_change_held_above_the_cap();
+        b.apply_batch(&everything_of(&w)).unwrap();
+        let witnessed = b.witnessed_vector().unwrap();
+        assert!(
+            witnessed.get(g.origin()) >= g.hlc
+                && b.held_marks_covered_by(&witnessed)
+                    .unwrap()
+                    .iter()
+                    .any(|(span, stamps)| span.origin == g.origin() && stamps.contains(&g.hlc)),
+            "CLAIM (retention covered, setup read): the cover raised B's witnessed vector past g \
+             and left g's held mark: {witnessed:?}"
+        );
+        assert!(
+            mark_of(&b, "orders").is_empty(),
+            "CLAIM (retention covered, setup read): the cover raised no time"
+        );
+
+        retention_just_above(&b, &g);
+
+        assert!(
+            !b.has_oplog_entry(&g).unwrap(),
+            "CLAIM (retention covered, setup read): the pass removed g from B's log"
+        );
+        let row = mark_of(&b, "orders");
+        assert!(
+            row.is_empty(),
+            "CLAIM (retention covered, 1): a change the witnessed vector had passed raises no \
+             time: {row:?}"
+        );
+    }
+
+    /// Retention takes an index's creation that B holds under a held mark above its cap (a page restored the definition
+    /// and logged it again, under `Hold`): it is not a document change. W makes `shop.orders` and then an index on it, B
+    /// takes the collection by a page, and B writes one more entry (the creation is not the newest of its log). PREMISES:
+    /// the creation of the index is in B's log under a held mark, above B's witnessed vector, and it is the only held
+    /// mark, so no document change is held; SETUP READ: the page raised no time. CLAIM: the row's mark holds no time. GREEN
+    /// today.
+    #[test]
+    fn retention_taking_a_held_index_creation_raises_no_time() {
+        let (w, _dw) = engine();
+        let (b, _db) = engine();
+        w.create_collection_with_policy("shop", "orders", MergePolicy::Document, None).unwrap();
+        pause();
+        w.create_index(
+            "shop",
+            "orders",
+            vec![crate::IndexField::ascending("v")],
+            false,
+            Some("by_v".into()),
+        )
+        .unwrap();
+        let made = w.get_collection("shop", "orders").unwrap().indexes[0]
+            .created
+            .expect("premise: the index carries the stamp it was made at");
+        take_by_pages(&b, &w, CollectionId::derive("shop", "orders"));
+        pause();
+        let on_b = b.get_collection("shop", "orders").unwrap();
+        b.insert(&on_b, doc! { "_id": 5i64, "v": "five" }).unwrap();
+        assert!(
+            b.witnessed_vector().unwrap().get(made.origin()) < made.hlc
+                && b.oplog_entry(&made).unwrap().is_some_and(|e| e.kind == OpKind::CreateIndex)
+                && holds_a_held_mark(&b, &made)
+                && b.held_len().unwrap() == 1,
+            "premise (retention index): the index's creation is in B's log under the only held \
+             mark, above its witnessed vector"
+        );
+        assert!(
+            mark_of(&b, "orders").is_empty(),
+            "CLAIM (retention index, setup read): the page raised no time"
+        );
+
+        retention_just_above(&b, &made);
+
+        assert!(
+            !b.has_oplog_entry(&made).unwrap(),
+            "CLAIM (retention index, setup read): the pass removed the creation from B's log"
+        );
+        let row = mark_of(&b, "orders");
+        assert!(
+            row.is_empty(),
+            "CLAIM (retention index, 1): the removal of an index's creation raises no time: {row:?}"
+        );
+    }
+
+    /// The time retention raised survives a backup and a restore: the restored row holds the time the member it came from
+    /// held. [`a_change_held_above_the_cap`]; retention takes g; backup, restore, open. SETUP READ: the restored log
+    /// does not hold g. CLAIM: the restored row's `webhook` time is a time, and the one the source held. RED today: the
+    /// source holds none.
+    #[test]
+    fn the_webhook_time_a_retention_pass_raised_survives_a_restore() {
+        let HeldAbove { _dirs, b, g, .. } = a_change_held_above_the_cap();
+        retention_just_above(&b, &g);
+        assert!(
+            !b.has_oplog_entry(&g).unwrap(),
+            "CLAIM (restore, setup read): the pass removed g from the source's log"
+        );
+        let source = mark_of(&b, "orders").webhook;
+        let mut backup = Vec::new();
+        b.backup_to(&mut backup, WalkScope::Request).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kimmy.redb");
+        crate::backup::restore(&path, &mut backup.as_slice()).unwrap();
+        let restored = Engine::open(&path).unwrap();
+        assert!(
+            !restored.has_oplog_entry(&g).unwrap(),
+            "CLAIM (restore, setup read): the restored log does not hold g"
+        );
+
+        let carried = mark_of(&restored, "orders").webhook;
+
+        assert!(
+            carried.is_some() && carried == source,
+            "CLAIM (restore, 1): the restored row's `webhook` time is the one the source held: \
+             source {source:?}, restored {carried:?}"
+        );
     }
 }

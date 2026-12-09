@@ -2460,7 +2460,7 @@ impl Engine {
         if !new_arrival {
             txn.note_state_applied(&coll.db, &coll.name);
         } else if replayed {
-            txn.note_state_replayed(&coll.db, &coll.name);
+            txn.note_for_webhooks(&coll.db, &coll.name);
         }
         // As above: a document this write moved, with nothing new in the log to wake the embedding worker for it.
         if !new_arrival && next.is_some() {

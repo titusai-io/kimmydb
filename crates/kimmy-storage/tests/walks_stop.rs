@@ -389,6 +389,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "gc::Engine::collections_arrived_after",
         "under retention's writer, the oplog's arrivals after the tail its walk of the log read: the writes that landed during that walk, and no more (ADR-275, B1)",
     ),
+    (
+        "gc::Engine::remove_oplog_entries",
+        "the member's own collections table, one row per collection, read whole inside retention's own write and only where the chunk (at most 1,000 entries) removed a held document change that no token of this member covers: at most once for each chunk, bounded by its catalogue, as check_restored reads the same table; the scan for the next chunk ends at the stop",
+    ),
     ("gc::Engine::scan_dropped_indexes", "the dropped-index registry: one row per drop"),
     (
         "gc::Engine::trim_violation_rows",

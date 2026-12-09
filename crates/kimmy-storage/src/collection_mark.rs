@@ -8,8 +8,10 @@
 //! `StateApplied`). A resume of a chain opened at or before either time is refused.
 //!
 //! A third time, `webhook`, is raised where a repair by replay gives back a `field` write this member had claimed and
-//! lacked. Only a webhook reads it: a stream is told of such an entry by the entry, so neither the streams' comparison
-//! nor their resume's refusal reads it, and the clock at open and the row's joins do.
+//! lacked, and where retention removes a document change that a snapshot page had left held above the cap, which this
+//! member never sent and no token this member issued covers (`gc.rs`, `remove_oplog_entries`). Only a webhook reads it:
+//! a stream is told of such an entry by the entry, so neither the streams' comparison nor their resume's refusal reads
+//! it, and the clock at open and the row's joins do.
 //!
 //! **One function writes it** ([`raise`]), and only under [`MarkGuard`]: a marking commit's mint-to-commit and an
 //! open's read-to-mint exclude each other (plan 1.4), so no stream opens between a mark's mint and its commit with an
@@ -30,7 +32,9 @@ pub(crate) enum Raise {
     Swept,
     /// A page's state, or a change delivered again.
     Applied,
-    /// A new `field` entry that gave back a write this member's witnessed vector had covered: only a webhook reads it.
+    /// A new `field` entry that gave back a write this member's witnessed vector had covered, or a held document change
+    /// that retention removed, which this member never sent and no token this member issued covers: only a webhook
+    /// reads it.
     Webhook,
 }
 

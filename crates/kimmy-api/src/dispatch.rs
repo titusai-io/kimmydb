@@ -9105,8 +9105,12 @@ pub(crate) mod tests {
     /// PREMISES: (i) f is the HIGHEST stamp retention removes, so `oplog_collected_through() == f`; (ii) the next wanted
     /// entry's origin, A's, has `token[A] < f`; (iii) at every origin q other than o, `min(collected[q],
     /// witnessed[q]) <= token[q]`; (7h) `token[o] >= f`. CLAIM: NO `EventsNotRetained` is sent, and 11 arrives.
+    ///
+    /// Retention's removal of f is told once, all the same: B held f as state, never sent it, and the removal raises the
+    /// collection's webhook time (`webhooks.md`). B sends ONE `invalidate`, `StateApplied`, ahead of 11, though the token
+    /// covers f (the time does not know that). The CLAIM is about the reason that must not be sent, `EventsNotRetained`.
     #[tokio::test]
-    async fn retention_of_an_entry_held_above_the_cap_sends_no_read_again() {
+    async fn retention_of_an_entry_held_above_the_cap_sends_no_events_not_retained() {
         let subscription = "wh_1c_48";
         let dirs = [
             tempfile::tempdir().unwrap(),
@@ -9213,6 +9217,284 @@ pub(crate) mod tests {
             "CLAIM: no `EventsNotRetained` is sent, and the next wanted entry (11) arrives: {:?}",
             summary(&after)
         );
+    }
+
+    // -- Unit WH, 4d: retention takes a change that B held as state and never sent (WH-57b) ---------------------------
+    //
+    // WH-48 asks that the removal is not told as `EventsNotRetained`. These rows ask what is told: the receiver reads again,
+    // once, for each removal. An `a_moment()` stands between the steps, so the stamps of one step are below those of the next.
+
+    /// A receiver of either kind, for a row that runs once for each.
+    enum Receiving {
+        Keeping(Arc<KeepingReceiver>),
+        Telling(Arc<TellingReceiver>),
+    }
+
+    impl Receiving {
+        /// Serve a receiver that keeps a token, or one that holds none.
+        async fn serving(keeping: bool) -> (std::net::SocketAddr, Receiving) {
+            if keeping {
+                let (addr, receiver) = a_keeping_receiver().await;
+                (addr, Receiving::Keeping(receiver))
+            } else {
+                let (addr, receiver) = a_telling_receiver().await;
+                (addr, Receiving::Telling(receiver))
+            }
+        }
+
+        /// Every event the receiver took, in order: a keeping receiver's applied events, or the events of every body a
+        /// receiver with no token was sent.
+        fn events(&self) -> Vec<serde_json::Value> {
+            match self {
+                Receiving::Keeping(receiver) => receiver.applied(),
+                Receiving::Telling(receiver) => receiver.told_from(0),
+            }
+        }
+
+        /// The place `state` plans from for `subscription`: the token's delivered vector, or the member's own record.
+        fn place(&self, state: &SharedState, subscription: &str) -> VersionVector {
+            match self {
+                Receiving::Keeping(receiver) => held_vector(receiver, subscription),
+                Receiving::Telling(_) => record_of(state, subscription, state),
+            }
+            .expect("premise: the member holds a place for the receiver")
+        }
+    }
+
+    /// What `events` are, in order: an `invalidate` is its reason, any other event is its document's `_id`.
+    fn what_was_told(events: &[serde_json::Value]) -> Vec<String> {
+        events
+            .iter()
+            .map(|e| {
+                if e["operationType"] == "invalidate" {
+                    e["reason"].as_str().unwrap_or_default().to_string()
+                } else {
+                    e["documentKey"]["_id"].to_string()
+                }
+            })
+            .collect()
+    }
+
+    /// What the receiver took from its `at`-th event on ([`what_was_told`]).
+    fn told_since(receiver: &Receiving, at: usize) -> Vec<String> {
+        what_was_told(receiver.events().get(at..).unwrap_or_default())
+    }
+
+    /// Passes of `state` until the receiver has taken `entry`, at most three. Whether it has.
+    async fn passes_until_taken(
+        state: &SharedState,
+        receiver: &Receiving,
+        entry: &OplogEntry,
+    ) -> bool {
+        for _ in 0..3 {
+            a_keeping_pass(state, node(0xBB), &mut Backoff::default()).await;
+            if carries(&receiver.events(), entry) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Retention on `state` removes every entry older than just above `g`, as WH-48 does it.
+    fn retention_just_above(state: &SharedState, g: &Stamp) {
+        state
+            .engine
+            .collect_garbage_at(
+                g.hlc.wall_ms + 1 + 1_000,
+                kimmy_storage::RetentionPolicy::new(1, u64::MAX),
+            )
+            .unwrap();
+    }
+
+    /// SETUP READS (ii) and (iii) after retention on B took `g`: g is out of B's log and `kept` is in it; B's witnessed
+    /// vector is still below g; and at EVERY origin retention has collected, `min(collected, witnessed)` is at or below
+    /// `place`, so no read-again for collected events is due at any origin, and what tells the receiver is the removal
+    /// of g alone.
+    fn assert_the_place_covers_all_but_g(
+        b: &SharedState,
+        g: &Stamp,
+        kept: &Stamp,
+        place: &VersionVector,
+        leg: &str,
+    ) {
+        let witnessed = b.engine.witnessed_vector().unwrap();
+        assert!(
+            !b.engine.has_oplog_entry(g).unwrap()
+                && b.engine.has_oplog_entry(kept).unwrap()
+                && witnessed.get(g.origin()) < g.hlc,
+            "CLAIM ({leg}, setup read): g is out of B's log, the entry kept is in it, and B's \
+             cap has not passed g: g {g:?}, witnessed {witnessed:?}"
+        );
+        for (q, at_q) in b.engine.oplog_collected().unwrap().iter() {
+            assert!(
+                at_q.min(witnessed.get(q)) <= place.get(q),
+                "CLAIM ({leg}, setup read): at {q:?}, min(collected, witnessed) is at or below \
+                 the place: collected {at_q:?}, witnessed {witnessed:?}, place {place:?}"
+            );
+        }
+    }
+
+    /// WH-57b and WH-57bn's one body, for a receiver that keeps a token and one that holds none. W makes `shop.orders`
+    /// (`document`); B takes its creation, and the subscription is registered on B with its seed. W writes w0 (document
+    /// 10); B takes W's entries through w0 in position and passes, which delivers w0. W writes g (document 7's insert);
+    /// B takes `shop.orders` by a one-collection page, so g is held under `Hold` above B's cap and is never sent. B writes
+    /// document 5 and delivers it: B's own earlier entries are stamped below g, so retention takes them too, and without
+    /// a delivery of B's own write after g the read-again for collected events would fire at B's own origin, and the row
+    /// would prove nothing. B writes y (document 11) and does not pass. Retention on B removes every entry older than just
+    /// above g.
+    ///
+    /// PREMISES: (i) before retention, g is in B's log above B's witnessed vector (a premise of the world), and the row's
+    /// mark is empty and no origin's `state_held` is above the receiver's place (a setup read of the product); (ii) after
+    /// retention, g is out of the log, y is in it, and B's witnessed vector is still below g; (iii) after it, at EVERY
+    /// origin retention has collected, `min(collected, witnessed)` is at or below the place ((ii) and (iii) are setup
+    /// reads too). CLAIMS: (1) two passes later the receiver took ONE `invalidate`, `StateApplied`, and then y: no
+    /// `EventsNotRetained`, and g never as an event; (2) three more passes send nothing, and a later insert on B (document
+    /// 12) is the next body; (3) W writes g2 (document 8); B takes it by a page, writes document 13 and delivers it;
+    /// retention takes g2 (setup reads (ii) and (iii) again): ONE more `StateApplied`, alone, and no `EventsNotRetained` in
+    /// all. RED today at 1: y arrives alone.
+    async fn a_change_retention_takes_before_it_was_sent(subscription: &str, keeping: bool) {
+        let leg = if keeping { "WH-57b" } else { "WH-57bn" };
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let (w, b) =
+            (crate::state::tests::a_state(&dirs[0]), crate::state::tests::a_state(&dirs[1]));
+        let (addr, receiver) = Receiving::serving(keeping).await;
+        w.engine
+            .create_collection_with_policy(
+                "shop",
+                "orders",
+                kimmy_core::MergePolicy::Document,
+                None,
+            )
+            .unwrap();
+        b.engine.apply_batch(&creations(&w)).unwrap();
+        register_seeded(&b, subscription, hook_for(addr, keeping));
+        a_moment();
+        let w0 = write_of(&w, 10, "w0");
+        let through_w0: Vec<_> = logged(&w).into_iter().filter(|x| x.stamp <= w0.stamp).collect();
+        b.engine.apply_batch(&through_w0).unwrap();
+        assert!(
+            passes_until_taken(&b, &receiver, &w0).await,
+            "CLAIM ({leg}, setup read): B delivers w0: {:?}",
+            what_was_told(&receiver.events())
+        );
+        a_moment();
+        let g = write_of(&w, HELD, "g");
+        by_pages(&b, &w, orders_id());
+        let o = g.stamp.origin();
+        let witnessed = b.engine.witnessed_vector().unwrap();
+        let (held, place) = (b.engine.state_held().unwrap(), receiver.place(&b, subscription));
+        assert!(
+            witnessed.get(o) >= w0.stamp.hlc
+                && witnessed.get(o) < g.stamp.hlc
+                && b.engine.oplog_entry(&g.stamp).unwrap().is_some()
+                && holds_as(&b, HELD, "g"),
+            "premise ({leg}, i): B's log holds g above its witnessed vector, which covers w0: \
+             {witnessed:?}, g {:?}",
+            g.stamp
+        );
+        assert!(
+            b.engine.get_collection("shop", "orders").unwrap().mark.is_empty()
+                && held.iter().all(|(origin, top)| top <= place.get(origin)),
+            "CLAIM ({leg}, setup read): the row's mark is empty, and no `state_held` is above \
+             the place: {held:?}"
+        );
+        a_moment();
+        let five = write_of(&b, 5, "five");
+        assert!(
+            passes_until_taken(&b, &receiver, &five).await && !carries(&receiver.events(), &g),
+            "CLAIM ({leg}, setup read): B delivers its own write, and not g, above its cap: {:?}",
+            what_was_told(&receiver.events())
+        );
+        a_moment();
+        let y = write_of(&b, 11, "y");
+
+        retention_just_above(&b, &g.stamp);
+
+        let place = receiver.place(&b, subscription);
+        assert_the_place_covers_all_but_g(&b, &g.stamp, &y.stamp, &place, leg);
+        let at = receiver.events().len();
+        for _ in 0..2 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+        assert_eq!(
+            told_since(&receiver, at),
+            ["StateApplied", "11"],
+            "CLAIM ({leg}, 1): once retention has taken g, the receiver is told ONE `invalidate`, \
+             `StateApplied`, and then y: no `EventsNotRetained`, and g is never an event: {:?}",
+            what_was_told(&receiver.events())
+        );
+
+        let at = receiver.events().len();
+        for _ in 0..3 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+        assert!(
+            told_since(&receiver, at).is_empty(),
+            "CLAIM ({leg}, 2): three more passes send no `invalidate`, and nothing else: {:?}",
+            what_was_told(&receiver.events())
+        );
+        a_moment();
+        write_of(&b, 12, "twelve");
+        for _ in 0..2 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+        assert_eq!(
+            told_since(&receiver, at),
+            ["12"],
+            "CLAIM ({leg}, 2): a later insert on B (document 12) is the next body: {:?}",
+            what_was_told(&receiver.events())
+        );
+
+        a_moment();
+        let g2 = write_of(&w, 8, "g2");
+        by_pages(&b, &w, orders_id());
+        a_moment();
+        let thirteen = write_of(&b, 13, "thirteen");
+        assert!(
+            b.engine.oplog_entry(&g2.stamp).unwrap().is_some()
+                && b.engine.witnessed_vector().unwrap().get(o) < g2.stamp.hlc,
+            "premise ({leg}, 3, i): B's log holds g2 above its witnessed vector"
+        );
+        assert!(
+            passes_until_taken(&b, &receiver, &thirteen).await,
+            "CLAIM ({leg}, setup read): B delivers document 13: {:?}",
+            what_was_told(&receiver.events())
+        );
+
+        retention_just_above(&b, &g2.stamp);
+
+        let place = receiver.place(&b, subscription);
+        assert_the_place_covers_all_but_g(&b, &g2.stamp, &thirteen.stamp, &place, leg);
+        let at = receiver.events().len();
+        for _ in 0..2 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+        assert_eq!(
+            told_since(&receiver, at),
+            ["StateApplied"],
+            "CLAIM ({leg}, 3): once retention has taken g2, the receiver is told ONE more \
+             `invalidate`, `StateApplied`, alone: {:?}",
+            what_was_told(&receiver.events())
+        );
+        let told = what_was_told(&receiver.events());
+        assert!(
+            told.iter().filter(|t| t.as_str() == "StateApplied").count() == 2
+                && !told.iter().any(|t| t.as_str() == "EventsNotRetained"),
+            "CLAIM ({leg}, 3): in all the receiver was told `StateApplied` twice, and never \
+             `EventsNotRetained`: {told:?}"
+        );
+    }
+
+    /// WH-57b, a receiver that keeps a token: [`a_change_retention_takes_before_it_was_sent`].
+    #[tokio::test]
+    async fn a_change_retention_takes_before_it_was_sent_is_told_to_a_keeping_receiver() {
+        a_change_retention_takes_before_it_was_sent("wh4d_57b", true).await;
+    }
+
+    /// WH-57bn, a receiver with NO token: [`a_change_retention_takes_before_it_was_sent`].
+    #[tokio::test]
+    async fn a_change_retention_takes_before_it_was_sent_is_told_to_a_receiver_with_no_token() {
+        a_change_retention_takes_before_it_was_sent("wh4d_57bn", false).await;
     }
 
     // ---- WH 1c-2, WH-35 (d) and (e): the read after a rewind (Chris's ruling of 2026-12-03, "after a rewind, read

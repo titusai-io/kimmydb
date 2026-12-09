@@ -1188,10 +1188,10 @@ pub(crate) struct WriteTxn<'a> {
     /// naming the changed document (unit ST, R2: a page's state, a change delivered again): [`Self::commit`] raises
     /// their mark's `applied` last, just before the inner commit, under the mark's lock (`crate::collection_mark`).
     state_applied: parking_lot::Mutex<std::collections::BTreeSet<(String, String)>>,
-    /// The collections, as (database, name), in which this transaction applied a new `field` entry that moved a document
-    /// and that this member's witnessed vector had covered before: [`Self::commit`] raises their mark's `webhook` time
-    /// with the `applied` one, and a change stream reads neither.
-    state_replayed: parking_lot::Mutex<std::collections::BTreeSet<(String, String)>>,
+    /// The collections, as (database, name), that a webhook must be told to read again for, and a change stream is
+    /// told of by an entry or not at all: [`Self::commit`] raises their mark's `webhook` time with the `applied` one
+    /// (see [`Self::note_for_webhooks`] for the two causes).
+    for_webhooks_noted: parking_lot::Mutex<std::collections::BTreeSet<(String, String)>>,
     /// This member's witnessed vector as it stood before this transaction raised it (unit ST, NR-27): read once, by
     /// [`Self::snapshot_witnessed`] where a run of entries opens the transaction, or else at its first use
     /// ([`Self::witnessed_before`]), which a single entry's apply asks before it raises anything.
@@ -1229,11 +1229,17 @@ impl WriteTxn<'_> {
         self.state_applied.lock().insert((db.to_string(), collection.to_string()));
     }
 
-    /// Note that this transaction gave back, as a new `field` entry, a write of `db.collection` that this member's
-    /// witnessed vector had covered before: its mark's `webhook` time is raised at the commit. A stream is handed the
-    /// entry, so it is told by the entry, and the time is read by a webhook alone.
-    pub(crate) fn note_state_replayed(&self, db: &str, collection: &str) {
-        self.state_replayed.lock().insert((db.to_string(), collection.to_string()));
+    /// Note that a webhook must be told to read `db.collection` again: its mark's `webhook` time is raised at the
+    /// commit. Two causes, and a change stream does not read this time:
+    /// - this transaction gave back, as a new `field` entry, a write that this member's witnessed vector had covered
+    ///   before (a repair by replay): a stream is handed the entry and told by it, and a token this member issued
+    ///   covers the write, so a receiver that keeps one skips the entry wherever it arrives;
+    /// - retention removed a document change that a snapshot page had left held above the cap, which this member never
+    ///   sent and no token this member issued covers (`gc.rs`, `remove_oplog_entries`): no entry offers it any more,
+    ///   and the documents hold it. The cost: a receiver that another member already sent the change to is told once
+    ///   more.
+    pub(crate) fn note_for_webhooks(&self, db: &str, collection: &str) {
+        self.for_webhooks_noted.lock().insert((db.to_string(), collection.to_string()));
     }
 
     /// Read this member's witnessed vector now, before anything in this transaction raises it, as
@@ -1275,7 +1281,7 @@ impl WriteTxn<'_> {
     /// Whether this transaction owes no `applied` or `webhook` mark, so its commit takes no mark's lock. A caller that
     /// holds the lock across its commit asks it: the lock is not re-entrant.
     pub(crate) fn owes_no_applied_mark(&self) -> bool {
-        self.state_applied.lock().is_empty() && self.state_replayed.lock().is_empty()
+        self.state_applied.lock().is_empty() && self.for_webhooks_noted.lock().is_empty()
     }
 
     /// Note that this transaction stored a row of the vector collection of `db.collection` that another member wrote,
@@ -1340,11 +1346,11 @@ impl WriteTxn<'_> {
             std::mem::take(&mut *self.state_applied.lock()).into_iter().collect();
         // A collection whose `applied` time rises in this commit needs no `webhook` time beside it: a webhook reads the
         // later of the two.
-        let replayed: Vec<(String, String)> = std::mem::take(&mut *self.state_replayed.lock())
+        let noted: Vec<(String, String)> = std::mem::take(&mut *self.for_webhooks_noted.lock())
             .into_iter()
             .filter(|collection| !owed.contains(collection))
             .collect();
-        let marking = match owed.is_empty() && replayed.is_empty() {
+        let marking = match owed.is_empty() && noted.is_empty() {
             true => None,
             false => {
                 let held = self.engine.lock_the_mark();
@@ -1359,7 +1365,7 @@ impl WriteTxn<'_> {
                     self.engine,
                     &self,
                     &held,
-                    &replayed,
+                    &noted,
                     crate::collection_mark::Raise::Webhook,
                 )?;
                 Some(held)
@@ -5558,7 +5564,7 @@ impl Engine {
             holder,
             replicated_vector_rows: Default::default(),
             state_applied: Default::default(),
-            state_replayed: Default::default(),
+            for_webhooks_noted: Default::default(),
             witnessed_before: Default::default(),
             live_counts: Default::default(),
             loss_minted: Default::default(),

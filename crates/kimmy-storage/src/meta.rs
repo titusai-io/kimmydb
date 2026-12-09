@@ -151,10 +151,12 @@ pub struct CollectionMark {
     /// again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied: Option<Hlc>,
-    /// A `field` entry that moved a document arrived as a new entry, and this member's witnessed vector had covered it
-    /// before: a repair that gives back a write the member had claimed and lacked. A change stream reads the entry
-    /// itself and is told by it, so only a webhook reads this time ([`Self::for_webhooks`]): neither [`Self::risen_over`]
-    /// nor [`Self::latest`] does.
+    /// A change a webhook's receiver may not have been told of, with no arrival of its own for it to be told by. Two
+    /// causes. A `field` entry that moved a document arrived as a new entry, and this member's witnessed vector had
+    /// covered it before: a repair that gives back a write the member had claimed and lacked. Or retention removed a
+    /// document change that a snapshot page had left held above the cap, which this member never sent and no token this
+    /// member issued covers: the documents hold it. A change stream reads an entry itself and is told by it, so only a
+    /// webhook reads this time ([`Self::for_webhooks`]): neither [`Self::risen_over`] nor [`Self::latest`] does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook: Option<Hlc>,
 }
