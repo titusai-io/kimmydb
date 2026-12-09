@@ -2679,6 +2679,312 @@ async fn a_receiver_that_answers_412_naming_none_is_no_longer_unreachable() {
     );
 }
 
+// -- The stalled gauge ------------------------------------------------------------------------------------------------
+
+/// What `/metrics` on `state` reads for `kimmy_webhook_subscriptions_stalled{cause}`; `None` where the page has no such
+/// line. The page is made as the route makes it: the readings are taken at the scrape.
+fn stalled_by(state: &kimmy_api::SharedState, cause: &str) -> Option<u64> {
+    let page = state.metrics.render_with(&state.storage_readings().unwrap());
+    let series = format!("kimmy_webhook_subscriptions_stalled{{cause=\"{cause}\"}} ");
+    page.lines().find_map(|line| line.strip_prefix(&series)?.parse().ok())
+}
+
+/// Both causes at once: (`waiting`, `unreachable`).
+fn stalled(state: &kimmy_api::SharedState) -> (Option<u64>, Option<u64>) {
+    (stalled_by(state, "waiting"), stalled_by(state, "unreachable"))
+}
+
+/// A pass on `state`, as `me`, in a view where another member is live and owns the subscription `id`. CLAIM (setup
+/// read): the pass skips it as another member's.
+async fn pass_as_not_the_owner(state: &kimmy_api::SharedState, me: NodeId, id: &str) {
+    let members = (1..=u8::MAX)
+        .map(|byte| BTreeSet::from([node(byte)]))
+        .find(|members| !kimmy_api::ownership::owns(id, me, members))
+        .expect("premise: some member is ranked above this one for the subscription");
+    let client =
+        reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let outcome = dispatch::dispatch_once(
+        state,
+        &client,
+        &EgressPolicy::new(WEBHOOKS, vec!["127.0.0.1".into()]),
+        me,
+        &members,
+        &mut dispatch::Backoff::default(),
+        dispatch::Limits::default(),
+    )
+    .await;
+    assert_eq!(
+        outcome.skipped_not_owner, 1,
+        "CLAIM (setup read): the pass skips the subscription as another member's: {outcome:?}"
+    );
+}
+
+/// The world of a wait, before it begins: W makes document 1; A holds the subscription `id`, takes W's write and
+/// delivers it to a keeping receiver. B holds the collection, a write of its own (document 2) and A's entries from BEFORE
+/// that delivery: the subscription, and no word of what the receiver holds. `tells_b` is what A has logged since, its
+/// progress record: B, which lacks W's write, waits from the first pass after it takes them. `hook` is where the
+/// receiver listens.
+struct WaitWorld {
+    _dirs: [tempfile::TempDir; 3],
+    w: kimmy_api::SharedState,
+    b: kimmy_api::SharedState,
+    keeper: Arc<Keeper>,
+    hook: std::net::SocketAddr,
+    tells_b: Vec<kimmy_core::OplogEntry>,
+}
+
+async fn a_wait_to_come(id: &str) -> WaitWorld {
+    let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+    let [w, a, b] = [0, 1, 2].map(|i| state_for(&dirs[i]));
+    insert(&w, 1);
+    let keeper = Arc::new(Keeper::default());
+    let hook = serve(Arc::clone(&keeper)).await;
+    register_keeping(&a, id, &format!("http://{hook}/hook"));
+    a.engine.apply_batch(&everything(&w.engine)).unwrap();
+    b.engine.apply_batch(&creation(&w.engine)).unwrap();
+    b.engine.apply_batch(&own_entries(&a.engine)).unwrap();
+    insert(&b, 2);
+    fresh_pass(&a, node(0xAA)).await;
+    assert_eq!(
+        keeper.applied_ids(),
+        vec!["1".to_string()],
+        "premise: A delivered W's document 1: {:?}",
+        keeper.seen()
+    );
+    assert!(!holds(&b.engine, 1) && holds(&b.engine, 2), "premise: B lacks W's write");
+    let tells_b = own_entries(&a.engine);
+    WaitWorld { _dirs: dirs, w, b, keeper, hook, tells_b }
+}
+
+/// Whether the API on `state` lists `id` as (waiting for a node, unreachable).
+fn listed_as_stalled(state: &kimmy_api::SharedState, id: &str) -> (bool, bool) {
+    let status = listed(state, id);
+    let waits = status["waitingOn"].as_array().is_some_and(|nodes| !nodes.is_empty());
+    (waits, status.get("unreachable").is_some())
+}
+
+/// GAUGE-1, cause `waiting`. [`a_wait_to_come`]. CLAIMS: (1) before the wait both causes read 0; (2) B waits, as its
+/// listing says, and `waiting` reads 1, `unreachable` 0, after a second pass too; (3) once another member delivers the
+/// subscription, B counts nothing; (4) back on B the wait is counted again; (5) W's write arrives, B delivers, and both
+/// read 0.
+#[tokio::test]
+async fn a_subscription_that_waits_is_counted_as_stalled_until_its_wait_ends() {
+    let id = "wh_gauge_1";
+    let world = a_wait_to_come(id).await;
+    let b = &world.b;
+    assert_eq!(stalled(b), (Some(0), Some(0)), "CLAIM (1): nothing is stalled before the wait");
+    b.engine.apply_batch(&world.tells_b).unwrap();
+
+    for pass in 1..=2 {
+        fresh_pass(b, node(0xBB)).await;
+        assert_eq!(
+            listed_as_stalled(b, id),
+            (true, false),
+            "CLAIM (setup read): the listing says that B waits (pass {pass})"
+        );
+        assert_eq!(
+            stalled(b),
+            (Some(1), Some(0)),
+            "CLAIM (2): the wait is counted, once, as `waiting` alone (pass {pass})"
+        );
+    }
+    pass_as_not_the_owner(b, node(0xBB), id).await;
+    assert_eq!(
+        stalled(b),
+        (Some(0), Some(0)),
+        "CLAIM (3): a member that does not deliver the subscription does not count it"
+    );
+    fresh_pass(b, node(0xBB)).await;
+    assert_eq!(stalled(b), (Some(1), Some(0)), "CLAIM (4): back on B, the wait is counted again");
+
+    b.engine.apply_batch(&everything(&world.w.engine)).unwrap();
+    fresh_pass(b, node(0xBB)).await;
+    assert!(
+        world.keeper.applied_ids().contains(&"2".to_string()),
+        "CLAIM (setup read): once B holds W's write it delivers: {:?}",
+        world.keeper.seen()
+    );
+    assert_eq!(stalled(b), (Some(0), Some(0)), "CLAIM (5): the wait has ended, and is not counted");
+}
+
+/// GAUGE-2, cause `unreachable`. A keeping receiver applies document 1; the member's send of document 2 gets no answer.
+/// CLAIMS: (1) while deliveries land both causes read 0; (2) after the failed one `unreachable` reads 1 and `waiting` 0,
+/// as the listing says; (3) once another member delivers the subscription, it is not counted; (4) back here, a failed
+/// delivery counts it again; (5) the receiver answers, document 2 is applied, and both read 0.
+#[tokio::test]
+async fn a_subscription_whose_endpoint_does_not_answer_is_counted_as_stalled_until_it_does() {
+    let id = "wh_gauge_2";
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    let keeper = Arc::new(Keeper::default());
+    let addr = serve(Arc::clone(&keeper)).await;
+    register_keeping(&state, id, &format!("http://{addr}/hook"));
+    insert(&state, 1);
+    fresh_pass(&state, node(0xAA)).await;
+    assert_eq!(keeper.applied_ids(), vec!["1".to_string()], "premise: document 1 is delivered");
+    assert_eq!(
+        stalled(&state),
+        (Some(0), Some(0)),
+        "CLAIM (1): a delivery that lands stalls nothing"
+    );
+
+    insert(&state, 2);
+    for (claim, moved_away) in [("(2)", true), ("(4)", false)] {
+        keeper.script.lock().push_back(Answer::Silent);
+        fresh_pass(&state, node(0xAA)).await; // no answer
+        assert_eq!(
+            listed_as_stalled(&state, id),
+            (false, true),
+            "CLAIM (setup read): the listing says that the endpoint cannot be reached"
+        );
+        assert_eq!(
+            stalled(&state),
+            (Some(0), Some(1)),
+            "CLAIM {claim}: the failed delivery is counted, as `unreachable` alone"
+        );
+        if moved_away {
+            pass_as_not_the_owner(&state, node(0xAA), id).await;
+            assert_eq!(
+                stalled(&state),
+                (Some(0), Some(0)),
+                "CLAIM (3): a member that does not deliver the subscription does not count it"
+            );
+        }
+    }
+    fresh_pass(&state, node(0xAA)).await;
+    assert_eq!(
+        keeper.applied_ids(),
+        vec!["1".to_string(), "2".to_string()],
+        "CLAIM (setup read): the receiver answers again, and applies document 2"
+    );
+    assert_eq!(stalled(&state), (Some(0), Some(0)), "CLAIM (5): it answers, and is not counted");
+}
+
+/// [`a_wait_to_come`], and B, which does not know yet what the receiver holds, sends first and gets no answer; then it
+/// learns what the receiver holds, and waits. CLAIM (setup read): its listing says both.
+async fn a_wait_behind_a_failed_delivery(id: &str) -> WaitWorld {
+    let world = a_wait_to_come(id).await;
+    world.keeper.script.lock().push_back(Answer::Silent);
+    fresh_pass(&world.b, node(0xBB)).await; // no answer
+    world.b.engine.apply_batch(&world.tells_b).unwrap();
+    fresh_pass(&world.b, node(0xBB)).await; // waits
+    assert_eq!(
+        listed_as_stalled(&world.b, id),
+        (true, true),
+        "CLAIM (setup read): B waits, and its last delivery failed: {}",
+        listed(&world.b, id)
+    );
+    world
+}
+
+/// GAUGE-3: one subscription, both causes ([`a_wait_behind_a_failed_delivery`]). CLAIMS: (1) it counts in both, as its
+/// listing says both; (2) W's write arrives, the delivery lands, and both read 0.
+#[tokio::test]
+async fn a_subscription_that_waits_behind_a_failed_delivery_counts_under_both_causes() {
+    let world = a_wait_behind_a_failed_delivery("wh_gauge_3").await;
+    let b = &world.b;
+    assert_eq!(stalled(b), (Some(1), Some(1)), "CLAIM (1): it counts under both causes");
+    b.engine.apply_batch(&everything(&world.w.engine)).unwrap();
+    fresh_pass(b, node(0xBB)).await;
+    assert_eq!(stalled(b), (Some(0), Some(0)), "CLAIM (2): both causes have ended");
+}
+
+/// GAUGE-4: a removed subscription leaves the count with its listing ([`a_wait_behind_a_failed_delivery`], which counts
+/// under both). It is removed through the API, and NO pass is made. CLAIMS: (1) it counts under both causes before;
+/// (2) both read 0 at the next scrape.
+#[tokio::test]
+async fn a_removed_subscription_is_not_counted_as_stalled_from_the_next_scrape_on() {
+    let id = "wh_gauge_4";
+    let world = a_wait_behind_a_failed_delivery(id).await;
+    let b = &world.b;
+    assert_eq!(stalled(b), (Some(1), Some(1)), "CLAIM (1): it counts under both causes");
+    let removed = kimmy_api::webhooks::remove(b, &root(), "shop", "orders", id)
+        .expect("CLAIM (setup read): the API removes it");
+    assert_eq!(removed["removed"], true, "CLAIM (setup read): the removal says so: {removed}");
+    assert_eq!(
+        stalled(b),
+        (Some(0), Some(0)),
+        "CLAIM (2): a removed subscription is not counted, before any pass"
+    );
+}
+
+/// WAY-OUT: the nodes that hold the shown write are gone for good, W which made it and A which delivered it
+/// (docs/webhooks.md, "What a webhook does not promise"). [`a_wait_to_come`], and B learns what the receiver holds;
+/// neither comes back. The subscription is then removed and registered again through the API, at the SAME receiver.
+/// CLAIMS: (1) before that B sends nothing over four passes, and its listing names W; (2) while the receiver still holds
+/// the old subscription's token, it refuses document 3 at each pass, naming that token: a failed delivery from an empty
+/// `from`, nothing applied, and the listing shows neither a wait nor an endpoint that cannot be reached; (3) once the
+/// receiver has forgotten the token, document 3 is applied from an empty `from`; (4) and document 4 from the token B
+/// gave it.
+#[tokio::test]
+async fn a_waiting_receiver_is_served_once_it_forgets_its_token_and_is_registered_again() {
+    let id = "wh_way_out";
+    let world = a_wait_to_come(id).await;
+    let b = &world.b;
+    b.engine.apply_batch(&world.tells_b).unwrap();
+    let lost = world.w.engine.node_id().to_string();
+    let before = world.keeper.seen().len();
+    for _ in 0..4 {
+        fresh_pass(b, node(0xBB)).await;
+    }
+    let status = listed(b, id);
+    assert!(
+        world.keeper.seen().len() == before
+            && status["waitingOn"]
+                .as_array()
+                .is_some_and(|nodes| nodes.iter().any(|n| n["node"] == lost.as_str())),
+        "CLAIM (1): B sends nothing, and its listing names W: {status}, {:?}",
+        world.keeper.seen().get(before..)
+    );
+
+    kimmy_api::webhooks::remove(b, &root(), "shop", "orders", id)
+        .expect("CLAIM (setup read): the API removes it");
+    let new_id = order_world_registered_at(b, world.hook, true).await;
+    let keeper = &world.keeper;
+    let old = keeper.held();
+    assert!(old.is_some(), "premise: the receiver still holds the old subscription's token");
+    insert(b, 3);
+    for pass in 1..=2 {
+        let outcome = fresh_pass(b, node(0xBB)).await;
+        let seen = keeper.seen();
+        assert!(
+            outcome.failed == 1
+                && seen.len() == before + pass
+                && seen
+                    .last()
+                    .is_some_and(|s| from_of(s) == Some("") && s.status == 412 && s.token == old),
+            "CLAIM (2): the receiver refuses the new subscription's delivery, naming the old one's token, and the \
+             delivery has failed (pass {pass}): {outcome:?}, {:?}",
+            seen.get(before..)
+        );
+        assert_eq!(
+            (keeper.applied_ids(), listed_as_stalled(b, &new_id)),
+            (vec!["1".to_string()], (false, false)),
+            "CLAIM (2): document 3 is not applied, and the listing shows nothing (pass {pass}): {}",
+            listed(b, &new_id)
+        );
+    }
+
+    keeper.forget();
+    fresh_pass(b, node(0xBB)).await;
+    assert!(
+        keeper.applied_ids() == vec!["1".to_string(), "3".to_string()]
+            && keeper.seen().last().is_some_and(|s| from_of(s) == Some("")),
+        "CLAIM (3): the receiver holds no token, and document 3 is applied from an empty `from`: {:?}",
+        keeper.seen().get(before..)
+    );
+    let held = keeper.held();
+    insert(b, 4);
+    fresh_pass(b, node(0xBB)).await;
+    assert!(
+        keeper.applied_ids() == vec!["1".to_string(), "3".to_string(), "4".to_string()]
+            && keeper.seen().last().is_some_and(|s| from_of(s) == held.as_deref()),
+        "CLAIM (4): and document 4, from the token B gave it: {:?}",
+        keeper.seen().get(before..)
+    );
+    assert!(!holds(&b.engine, 1), "guard: B never came to hold W's write");
+}
+
 /// WH-35 (c), a RED row (7n :1217 [W22]; Chris's ruling of 2026-12-03, "after a rewind, read again"): the entry of the
 /// token the receiver holds is discarded by a rewind. A delivers document 1 (T1); a rewind to a target below it discards
 /// it, and the member reopens (a new epoch). Every collection is made before the target: a rewind refuses across a
@@ -6712,6 +7018,17 @@ async fn order_world_registered_through_the_api(
     let keeper = Arc::new(Keeper::default());
     *keeper.accepts_all.lock() = !keeping;
     let addr = serve(Arc::clone(&keeper)).await;
+    let id = order_world_registered_at(state, addr, keeping).await;
+    (keeper, id)
+}
+
+/// [`order_world_registered_through_the_api`], at a receiver that is served at `addr` already. Answers the
+/// subscription's id.
+async fn order_world_registered_at(
+    state: &kimmy_api::SharedState,
+    addr: std::net::SocketAddr,
+    keeping: bool,
+) -> String {
     let request = order_world_registration(
         serde_json::json!({ "url": format!("http://{addr}/hook"), "receiverToken": keeping }),
     )
@@ -6730,7 +7047,7 @@ async fn order_world_registered_through_the_api(
         .unwrap_or_else(|| panic!("CLAIM (setup read): the registration is stored: {id}"));
     subscription.insert("secret", HOOK_SECRET);
     state.engine.replace(&meta, &key, subscription, false).unwrap();
-    (keeper, id)
+    id
 }
 
 // -- WH-15 (7n 7.1, HP's, the cut) ------------------------------------------------------------------------------------

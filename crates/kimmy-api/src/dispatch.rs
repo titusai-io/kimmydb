@@ -2556,24 +2556,37 @@ fn registry(
 /// so one bad record cannot take the whole page down with it. A registry
 /// that cannot be read is an error, and fails the scrape.
 ///
+/// What stalls a subscription this member delivers is counted in the same
+/// walk, from the two maps the listing reads (`waitingOn`, `unreachable`),
+/// and only for a record that stands: a removed subscription keeps its entry
+/// there until the next pass, and is counted no longer than it is listed.
+///
 /// Off the async worker: any principal with a webhook grant can add
 /// subscriptions, so the walk is as long as a client makes it (ADR-153).
 pub fn subscription_counts(
-    engine: &kimmy_storage::Engine,
+    state: &crate::state::AppState,
 ) -> kimmy_storage::Result<SubscriptionCounts> {
+    // Taken before the walk, so that no lock the dispatcher takes is held over it.
+    let waiting: BTreeSet<String> = state.webhook_waits.lock().keys().cloned().collect();
+    let unreachable: BTreeSet<String> = state.webhook_unreachable.lock().keys().cloned().collect();
     kimmy_storage::blocking(|| {
         let mut counts = SubscriptionCounts::default();
-        let Some(meta) = registry(engine)? else {
+        let Some(meta) = registry(&state.engine)? else {
             return Ok(counts);
         };
         // For a scrape of `/metrics`, which is a request.
-        engine.for_each_doc_or_undecodable(
+        state.engine.for_each_doc_or_undecodable(
             &meta,
             kimmy_storage::WalkScope::Request,
             |_key, document| {
-                match document {
-                    None => counts.unreadable += 1,
-                    Some(_) => counts.active += 1,
+                let Some(document) = document else {
+                    counts.unreadable += 1;
+                    return Ok(true);
+                };
+                counts.active += 1;
+                if let Ok(id) = document.get_str("_id") {
+                    counts.waiting += u64::from(waiting.contains(id));
+                    counts.unreachable += u64::from(unreachable.contains(id));
                 }
                 Ok(true)
             },
@@ -2588,6 +2601,12 @@ pub struct SubscriptionCounts {
     pub active: u64,
     /// Records that do not decode as a document.
     pub unreadable: u64,
+    /// Those this member sends nothing because it lacks a write their receiver
+    /// was shown ([`Wait`]). Active as well.
+    pub waiting: u64,
+    /// Those whose endpoint did not take this member's last delivery
+    /// ([`Unreachable`]). Active as well, and one can be waiting too.
+    pub unreachable: u64,
 }
 
 /// Every subscription the dispatcher can deliver.
@@ -5076,7 +5095,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::state::tests::a_state(&dir);
         assert_eq!(
-            subscription_counts(&state.engine).unwrap(),
+            subscription_counts(&state).unwrap(),
             SubscriptionCounts::default(),
             "no registry yet"
         );

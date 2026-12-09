@@ -237,6 +237,13 @@ pub struct StorageReadings {
     /// than failing the scrape, so one bad record is visible without taking
     /// the page down.
     pub webhook_unreadable: u64,
+    /// Subscriptions this node delivers and sends nothing, because it lacks a
+    /// write their receiver was shown: `waitingOn` in the listing. Read from the
+    /// map the listing reads, with the counts above.
+    pub webhook_waiting: u64,
+    /// Subscriptions whose endpoint did not take this node's last delivery:
+    /// `unreachable` in the listing. One can be in both.
+    pub webhook_unreachable: u64,
     /// Peers this node's SWIM membership currently holds, counted from the
     /// member set at the read (ADR-187); 0 with clustering off, by
     /// construction. It was written by the webhook dispatcher's loop, which
@@ -536,6 +543,8 @@ pub struct MetricsSnapshot {
     pub webhook_events: u64,
     pub webhook_active: u64,
     pub webhook_unreadable: u64,
+    pub webhook_waiting: u64,
+    pub webhook_unreachable: u64,
     pub webhook_backlog_secs: u64,
     pub cluster_members: u64,
     pub ownership: OwnershipReading,
@@ -1669,6 +1678,8 @@ impl Metrics {
             webhook_events: self.get(&self.webhook_events),
             webhook_active: readings.webhook_active,
             webhook_unreadable: readings.webhook_unreadable,
+            webhook_waiting: readings.webhook_waiting,
+            webhook_unreachable: readings.webhook_unreachable,
             webhook_backlog_secs: self.get(&self.webhook_backlog_secs),
             cluster_members: readings.cluster_members,
             ownership: readings.ownership,
@@ -2114,6 +2125,10 @@ impl Metrics {
              # TYPE kimmy_webhook_subscriptions gauge\n\
              kimmy_webhook_subscriptions{{state=\"active\"}} {wh_active}\n\
              kimmy_webhook_subscriptions{{state=\"unreadable\"}} {wh_unreadable}\n\
+             # HELP kimmy_webhook_subscriptions_stalled Active subscriptions this node delivers whose events are held up now, by cause, counted when this page is read; one can count under both.\n\
+             # TYPE kimmy_webhook_subscriptions_stalled gauge\n\
+             kimmy_webhook_subscriptions_stalled{{cause=\"waiting\"}} {wh_waiting}\n\
+             kimmy_webhook_subscriptions_stalled{{cause=\"unreachable\"}} {wh_unreachable}\n\
              # HELP kimmy_webhook_backlog_seconds Age of the oldest undelivered event, across subscriptions this node owns, as of the dispatcher's last pass; kimmy_task_progress_age_seconds says how old that is.\n\
              # TYPE kimmy_webhook_backlog_seconds gauge\n\
              kimmy_webhook_backlog_seconds {wh_backlog}\n\
@@ -2392,6 +2407,8 @@ impl Metrics {
             index_unkeyed_refusals = readings.index_unkeyed_refusals,
             wh_active = readings.webhook_active,
             wh_unreadable = readings.webhook_unreadable,
+            wh_waiting = readings.webhook_waiting,
+            wh_unreachable = readings.webhook_unreachable,
             wh_backlog = self.get(&self.webhook_backlog_secs),
             cluster = readings.cluster_members,
             lag = self.replication_lag_ms_now() as f64 / 1e3,
@@ -3618,6 +3635,8 @@ mod tests {
             sync_horizon_state_held: 92,
             webhook_active: 15,
             webhook_unreadable: 38,
+            webhook_waiting: 1_506,
+            webhook_unreachable: 1_507,
             cluster_members: 18,
             writer_wait: kimmy_storage::WriterWaitSnapshot {
                 buckets: [1, 2, 0, 0, 3, 0, 0, 1],
@@ -4275,6 +4294,10 @@ kimmy_webhook_events_total 27
 # TYPE kimmy_webhook_subscriptions gauge
 kimmy_webhook_subscriptions{state=\"active\"} 15
 kimmy_webhook_subscriptions{state=\"unreadable\"} 38
+# HELP kimmy_webhook_subscriptions_stalled Active subscriptions this node delivers whose events are held up now, by cause, counted when this page is read; one can count under both.
+# TYPE kimmy_webhook_subscriptions_stalled gauge
+kimmy_webhook_subscriptions_stalled{cause=\"waiting\"} 1506
+kimmy_webhook_subscriptions_stalled{cause=\"unreachable\"} 1507
 # HELP kimmy_webhook_backlog_seconds Age of the oldest undelivered event, across subscriptions this node owns, as of the dispatcher's last pass; kimmy_task_progress_age_seconds says how old that is.
 # TYPE kimmy_webhook_backlog_seconds gauge
 kimmy_webhook_backlog_seconds 17
@@ -5082,6 +5105,14 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             "kimmy_webhook_subscriptions{{state=\"unreadable\"}} {}\n",
             s.webhook_unreadable
         ));
+        expect(&format!(
+            "kimmy_webhook_subscriptions_stalled{{cause=\"waiting\"}} {}\n",
+            s.webhook_waiting
+        ));
+        expect(&format!(
+            "kimmy_webhook_subscriptions_stalled{{cause=\"unreachable\"}} {}\n",
+            s.webhook_unreachable
+        ));
         expect(&format!("kimmy_webhook_backlog_seconds {}\n", s.webhook_backlog_secs));
         expect(&format!("kimmy_cluster_members {}\n", s.cluster_members));
         expect(&format!("kimmy_replication_lag_seconds {}\n", s.replication_lag_ms as f64 / 1e3));
@@ -5743,7 +5774,9 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
                 // The HNSW graphs served while rebuilt, the builds queued or
                 // running, and the highest sampled unreached score among the
                 // graphs built here (ADR-245).
-                + 3,
+                + 3
+                // The webhook subscriptions whose events are held up, by its two causes.
+                + 2,
             "expected one sample per series: {out}"
         );
     }

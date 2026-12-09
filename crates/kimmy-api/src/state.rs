@@ -228,7 +228,7 @@ impl AppState {
         // scrape and per export, for the same reason the engine's numbers
         // are: a gauge that lags is a gauge an alert fires late on.
         let memory = crate::metrics::ProcessMemory::read();
-        let subscriptions = crate::dispatch::subscription_counts(&self.engine)?;
+        let subscriptions = crate::dispatch::subscription_counts(self)?;
         Ok(crate::metrics::StorageReadings {
             databases: databases.len() as u64,
             collections,
@@ -343,6 +343,8 @@ impl AppState {
             // or late. A registry that cannot be read fails the scrape.
             webhook_active: subscriptions.active,
             webhook_unreadable: subscriptions.unreadable,
+            webhook_waiting: subscriptions.waiting,
+            webhook_unreachable: subscriptions.unreachable,
             // Counted by address rather than node id, so the gauge keeps
             // meaning "membership entries" even during the moment a moved
             // node is known at two addresses. 0 with clustering off.

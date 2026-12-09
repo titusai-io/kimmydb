@@ -463,6 +463,7 @@ a receiver behind retention is told to read again rather than silently resumed.
 | `kimmy_webhook_deliveries_total{outcome}` | `delivered` / `failed` batches |
 | `kimmy_webhook_events_total` | Events pushed. A `conflictResolved` event counts each time it is sent, and one lost write can be sent more than once |
 | `kimmy_webhook_subscriptions{state}` | `active` / `unreadable`, as this node sees the registry. `unreadable` counts records that do not decode as a subscription, and should read 0 |
+| `kimmy_webhook_subscriptions_stalled{cause}` | Subscriptions this node delivers whose events are held up: `waiting` for a write another node holds (`waitingOn` in the listing), or `unreachable`. One can count in both |
 | `kimmy_webhook_backlog_seconds` | Age of the oldest undelivered event |
 
 **`kimmy_webhook_backlog_seconds` is the one to alert on.** It answers "how far
@@ -471,6 +472,13 @@ a slow one and a saturated one all show up in. It covers only the subscriptions
 this node **owns** — a node that has stood down reports nothing, so summing
 across a cluster does not multiply one subscription's lag by the number of
 nodes.
+
+**A subscription that waits for another node's write is not in it.** Alert on
+`kimmy_webhook_subscriptions_stalled{cause="waiting"}` as well, where it stays
+above 0 for longer than a few `cluster.sync_interval_secs`: the wait has no time
+limit, and the receiver is sent nothing while it lasts. A shorter one is ordinary
+after a takeover. Only the node that delivers a subscription counts it, so take
+the sum of this series across nodes, for each cause by itself.
 
 `kimmy_webhook_subscriptions` is per node and counts the whole registry, which
 replicates; take the max across nodes rather than the sum.

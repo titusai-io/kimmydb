@@ -888,6 +888,20 @@ impl TelemetryGuard {
         );
         observe!(
             u64_observable_gauge,
+            "kimmy.webhook.subscriptions.stalled.waiting",
+            "{subscription}",
+            "Subscriptions sent nothing until this node holds a write their receiver was shown.",
+            webhook_waiting
+        );
+        observe!(
+            u64_observable_gauge,
+            "kimmy.webhook.subscriptions.stalled.unreachable",
+            "{subscription}",
+            "Subscriptions whose endpoint did not take this node's last delivery.",
+            webhook_unreachable
+        );
+        observe!(
+            u64_observable_gauge,
             "kimmy.webhook.backlog",
             "s",
             "Age of the oldest undelivered event, across subscriptions this node owns.",
@@ -3720,6 +3734,34 @@ mod tests {
             !bridge.contains("\"kimmy.webhook.subscriptions.invalidated\""),
             "CLAIM: the bridge registers no `kimmy.webhook.subscriptions.invalidated`"
         );
+    }
+
+    /// The stalled gauge has one instrument for each cause. [`every_metrics_series_reaches_the_bridge`] matches a
+    /// labelled series by its stem, so either of the two would satisfy it for both, and
+    /// [`no_two_bridge_instruments_read_the_same_field`] would pass if each read the other's field. CLAIMS, for each
+    /// cause: (1) the bridge registers it, once; (2) it reads that cause's own field.
+    #[test]
+    fn both_causes_of_a_stalled_subscription_reach_the_bridge() {
+        let bridge = instrument_source();
+        assert!(
+            bridge.contains("\"kimmy.webhook.subscriptions.active\","),
+            "premise: the source read is the bridge, with the webhook subscription instruments"
+        );
+        for cause in ["waiting", "unreachable"] {
+            let instrument = format!("\"kimmy.webhook.subscriptions.stalled.{cause}\",");
+            assert_eq!(
+                bridge.matches(&instrument).count(),
+                1,
+                "CLAIM (1): the bridge registers {instrument} once"
+            );
+            let (_, call) = bridge.split_once(&instrument).unwrap();
+            let (arguments, _) = call.split_once(");").expect("premise: the call has an end");
+            assert_eq!(
+                arguments.rsplit(',').next().unwrap_or_default().trim(),
+                format!("webhook_{cause}"),
+                "CLAIM (2): {instrument} reads the field of its own cause"
+            );
+        }
     }
 
     #[test]
