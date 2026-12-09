@@ -370,10 +370,13 @@ pub struct Engine {
     /// The queue for the single writer (ADR-151). Taken before redb's own
     /// writer lock, held for the life of the [`WriteTxn`], and released when
     /// the transaction commits, aborts or is dropped. Two things redb's lock
-    /// does not give: a wait a caller can bound, and eventual fairness — a
-    /// path that takes and releases the writer in a tight loop is made to
-    /// hand it over rather than winning every time against a thread that
-    /// was woken and had to race for it.
+    /// does not give: a wait a caller can bound, and a hand-over — a path
+    /// that takes and releases the writer in a tight loop is made to give it
+    /// to the thread at the head of the queue, at most once a millisecond,
+    /// rather than winning every time against a thread that was woken and
+    /// had to race for it. The hand-over is the gate's own rule
+    /// (`gate_cell`) and not the mutex's: since `parking_lot` 0.13 a mutex
+    /// hands over only when it is asked to.
     writer_gate: WriterGate,
     /// Which hold has the writer, and since when, for the yield evaluator
     /// (ADR-220).
@@ -716,48 +719,68 @@ impl WriterHolder {
 }
 
 mod gate_cell {
-    /// The queue for the single writer (ADR-151): a mutex that, in a test build,
-    /// counts how many times it was taken.
+    use std::time::{Duration, Instant};
+
+    /// At most one hand-over in this time.
+    const HAND_OVER_EVERY: Duration = Duration::from_millis(1);
+
+    /// The queue for the single writer (ADR-151): a mutex that hands over to
+    /// the thread at the head of its queue by a rule of its own, and that, in a
+    /// test build, counts how many times it was taken and offered.
+    ///
+    /// The rule: a release gives the writer straight to the first parked thread
+    /// when [`HAND_OVER_EVERY`] or more has passed since the last hand-over that
+    /// a thread took, and otherwise frees it, so that a woken thread has to race
+    /// for it. A hold of that length or longer therefore always ends in an offer.
+    /// The time of that last hand-over is the mutex's own data ([`Turn`]), so
+    /// only the thread that holds the writer reads or writes it. The rule is in
+    /// [`GateGuard`]'s drop, which is the only way the writer is let go, so no
+    /// path can leave it out.
     ///
     /// In a module of its own so that its fields are private to it: the mutex
     /// cannot be reached from the rest of `engine.rs` except through `lock` and
     /// `try_lock_for`, which count, and `self.writer_gate.gate.lock()` does not
     /// compile.
     pub(super) struct WriterGate {
-        gate: parking_lot::Mutex<()>,
+        gate: parking_lot::Mutex<Turn>,
         #[cfg(test)]
         acquired: std::sync::atomic::AtomicU64,
+        #[cfg(test)]
+        offered: std::sync::atomic::AtomicU64,
+    }
+
+    /// What the gate's mutex guards.
+    struct Turn {
+        /// When the last hand-over that a thread took was made, or when the gate
+        /// was, before the first.
+        last: Instant,
+        /// How many times the writer has been taken. A release that made an
+        /// offer asks it whether a thread has had the writer since.
+        takes: u64,
     }
 
     impl WriterGate {
         pub(super) fn new() -> Self {
             Self {
-                gate: parking_lot::Mutex::new(()),
+                gate: parking_lot::Mutex::new(Turn { last: Instant::now(), takes: 0 }),
                 #[cfg(test)]
                 acquired: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(test)]
+                offered: std::sync::atomic::AtomicU64::new(0),
             }
         }
 
-        pub(super) fn lock(&self) -> parking_lot::MutexGuard<'_, ()> {
-            let guard = self.gate.lock();
-            self.took();
-            guard
+        pub(super) fn lock(&self) -> GateGuard<'_> {
+            self.took(self.gate.lock())
         }
 
-        pub(super) fn try_lock_for(
-            &self,
-            cap: std::time::Duration,
-        ) -> Option<parking_lot::MutexGuard<'_, ()>> {
-            let guard = self.gate.try_lock_for(cap)?;
-            self.took();
-            Some(guard)
+        pub(super) fn try_lock_for(&self, cap: Duration) -> Option<GateGuard<'_>> {
+            Some(self.took(self.gate.try_lock_for(cap)?))
         }
 
         #[cfg(test)]
-        pub(super) fn try_lock(&self) -> Option<parking_lot::MutexGuard<'_, ()>> {
-            let guard = self.gate.try_lock()?;
-            self.took();
-            Some(guard)
+        pub(super) fn try_lock(&self) -> Option<GateGuard<'_>> {
+            Some(self.took(self.gate.try_lock()?))
         }
 
         /// How many times the gate has been taken.
@@ -766,15 +789,88 @@ mod gate_cell {
             self.acquired.load(std::sync::atomic::Ordering::SeqCst)
         }
 
+        /// How many releases of the gate offered it to the head of the queue,
+        /// whether or not a thread was there to take it.
+        #[cfg(test)]
+        pub(super) fn offered(&self) -> u64 {
+            self.offered.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
         #[inline]
-        fn took(&self) {
+        fn took<'a>(&'a self, mut held: parking_lot::MutexGuard<'a, Turn>) -> GateGuard<'a> {
+            held.takes = held.takes.wrapping_add(1);
             #[cfg(test)]
             self.acquired.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            GateGuard {
+                held: Some(held),
+                #[cfg(test)]
+                gate: self,
+            }
+        }
+    }
+
+    /// The writer, held. Dropping it is the only way to let go of the writer,
+    /// and the drop applies the rule ([`WriterGate`]). It gives nothing out, so
+    /// the mutex's own guard cannot be released some other way.
+    #[must_use = "the writer is let go as soon as this is dropped"]
+    pub(crate) struct GateGuard<'a> {
+        /// `None` only inside the drop.
+        held: Option<parking_lot::MutexGuard<'a, Turn>>,
+        #[cfg(test)]
+        gate: &'a WriterGate,
+    }
+
+    #[cfg(test)]
+    impl GateGuard<'_> {
+        /// When the last hand-over that a thread took was made.
+        pub(super) fn last_hand_over(&self) -> Instant {
+            self.held.as_ref().expect("held until the drop").last
+        }
+    }
+
+    /// Whether a release at `now` offers the writer to the head of the queue,
+    /// where `last` is the time of the last hand-over that a thread took.
+    ///
+    /// -> for an offer, what `last` was, with `last` moved to `now`; `None` for
+    /// a plain release, with `last` as it was.
+    pub(super) fn offer(last: &mut Instant, now: Instant) -> Option<Instant> {
+        if now.saturating_duration_since(*last) < HAND_OVER_EVERY {
+            return None;
+        }
+        Some(std::mem::replace(last, now))
+    }
+
+    impl Drop for GateGuard<'_> {
+        fn drop(&mut self) {
+            let Some(mut held) = self.held.take() else { return };
+            let takes = held.takes;
+            let Some(before) = offer(&mut held.last, Instant::now()) else {
+                // Too soon after the last hand-over: `held` is dropped here,
+                // which frees the writer.
+                return;
+            };
+            #[cfg(test)]
+            self.gate.offered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mutex = parking_lot::MutexGuard::mutex(&held);
+            parking_lot::MutexGuard::unlock_fair(held);
+            #[cfg(test)]
+            super::writer_seam::offered();
+            // An offer that no thread took is not counted as a hand-over: a
+            // waiter that was awake between two sleeps would otherwise miss it
+            // and wait a whole period for the next. Nobody took it if the writer
+            // is free now and has not been taken since, which the count says: a
+            // thread that was handed the writer may have let go of it again
+            // already. Not [`WriterGate::took`], because this is no hold.
+            if let Some(mut turn) = mutex.try_lock()
+                && turn.takes == takes
+            {
+                turn.last = before;
+            }
         }
     }
 }
 
-use gate_cell::WriterGate;
+use gate_cell::{GateGuard, WriterGate};
 
 /// The writer-hold histogram, as a scrape reads it (ADR-159).
 ///
@@ -815,7 +911,8 @@ tokio::task_local! {
 }
 
 /// Test-only: run something when this thread is about to wait for the writer, after everything it does ahead of
-/// that wait. For a test that holds the writer and must know another thread has got that far.
+/// that wait. For a test that holds the writer and must know another thread has got that far. And the same for the
+/// moment between a release's offer of the writer and its look at whether a thread took it.
 #[cfg(test)]
 pub(crate) mod writer_seam {
     use std::cell::RefCell;
@@ -824,6 +921,7 @@ pub(crate) mod writer_seam {
 
     thread_local! {
         static AHEAD: RefCell<Option<Ahead>> = const { RefCell::new(None) };
+        static OFFERED: RefCell<Option<Ahead>> = const { RefCell::new(None) };
     }
 
     pub(crate) fn run_before_the_next_wait(f: impl FnOnce() + 'static) {
@@ -832,6 +930,18 @@ pub(crate) mod writer_seam {
 
     pub(super) fn reached() {
         if let Some(f) = AHEAD.with(|c| c.borrow_mut().take()) {
+            f();
+        }
+    }
+
+    /// Run `f` when this thread has next offered the writer to the queue as it let go of it, before it looks whether
+    /// a thread took the offer.
+    pub(crate) fn run_after_the_next_offer(f: impl FnOnce() + 'static) {
+        OFFERED.with(|c| *c.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub(super) fn offered() {
+        if let Some(f) = OFFERED.with(|c| c.borrow_mut().take()) {
             f();
         }
     }
@@ -870,7 +980,7 @@ fn write_wait_budget() -> Option<std::time::Duration> {
 pub struct WriterHold<'a> {
     /// `None` once let go, which happens *before* the hold is recorded —
     /// the order [`WriteTxn::release`] takes and states its reason for.
-    gate: Option<parking_lot::MutexGuard<'a, ()>>,
+    gate: Option<GateGuard<'a>>,
     engine: &'a Engine,
     held_from: std::time::Instant,
     holder: WriterHolder,
@@ -882,11 +992,7 @@ pub struct WriterHold<'a> {
 }
 
 impl WriterHold<'_> {
-    fn new<'a>(
-        engine: &'a Engine,
-        gate: parking_lot::MutexGuard<'a, ()>,
-        holder: WriterHolder,
-    ) -> WriterHold<'a> {
+    fn new<'a>(engine: &'a Engine, gate: GateGuard<'a>, holder: WriterHolder) -> WriterHold<'a> {
         engine.writer_hold.publish(holder);
         WriterHold {
             gate: Some(gate),
@@ -1165,7 +1271,7 @@ pub(crate) struct WriteTxn<'a> {
     /// The place in the writer queue (ADR-151). `None` once released, which
     /// `commit` does before waiting at the coalescing barrier — the flush
     /// leader takes the gate for its own transaction.
-    gate: Option<parking_lot::MutexGuard<'a, ()>>,
+    gate: Option<GateGuard<'a>>,
     /// When the writer was taken, for the hold measurement.
     held_from: std::time::Instant,
     /// What the hold is made of (ADR-176), metered from `held_from` to the
@@ -2445,7 +2551,7 @@ impl Engine {
     /// The gate, taken raw if it is free and with no hold built on it: the way a
     /// test asks what a reader would find the instant it is let go (ADR-220).
     #[cfg(test)]
-    pub(crate) fn try_raw_gate_for_test(&self) -> Option<parking_lot::MutexGuard<'_, ()>> {
+    pub(crate) fn try_raw_gate_for_test(&self) -> Option<GateGuard<'_>> {
         self.writer_gate.try_lock()
     }
 
@@ -2455,6 +2561,14 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn writer_gate_acquisitions(&self) -> u64 {
         self.writer_gate.acquired()
+    }
+
+    /// How many releases of the writer gate offered it to the head of its
+    /// queue, by any path: a test's way to ask whether every release applied
+    /// the gate's rule (`every_way_of_letting_go_of_the_writer_offers_it`).
+    #[cfg(test)]
+    pub(crate) fn writer_gate_offers(&self) -> u64 {
+        self.writer_gate.offered()
     }
 
     /// The word that says which hold has the writer, and since when. Cloned
@@ -5756,7 +5870,7 @@ impl Engine {
     /// [`Self::flush_now`] once the writer is held.
     fn flush_holding(
         &self,
-        gate: parking_lot::MutexGuard<'_, ()>,
+        gate: GateGuard<'_>,
     ) -> std::result::Result<Coverage, (Coverage, redb::CommitError)> {
         self.flush_holding_with(gate, None)
     }
@@ -5765,7 +5879,7 @@ impl Engine {
     /// ([`Engine::halt`]).
     fn flush_holding_with(
         &self,
-        gate: parking_lot::MutexGuard<'_, ()>,
+        gate: GateGuard<'_>,
         row: Option<(&str, &[u8])>,
     ) -> std::result::Result<Coverage, (Coverage, redb::CommitError)> {
         let mut gate = WriterHold::new(self, gate, WriterHolder::Durability);
@@ -9715,6 +9829,7 @@ mod tests {
             ),
             ("try_raw_gate_for_test", "exempt: a test's raw look at the gate"),
             ("writer_gate_acquisitions", "exempt: the test counter"),
+            ("writer_gate_offers", "exempt: the test counter of offers"),
         ];
         let mut gate = mentions("writer_gate");
         // The field and its constructor, which name it and take nothing.
@@ -12062,6 +12177,573 @@ mod tests {
             .await
             .unwrap();
         assert!(written.is_ok(), "{written:?}");
+    }
+
+    /// A thread that waits for the single writer is not passed over again and again by a thread
+    /// that takes it and lets it go in a loop (ADR-151). No document is written, so no disk is in
+    /// the test: all that is in it is the queue.
+    ///
+    /// Ten rounds, each with a fresh pair. L takes the writer, holds it for 4 ms (about what a
+    /// durable commit holds it for), lets go and takes it again at once, and counts each hold it
+    /// begins. W begins one write with a 30 s budget. The claim is judged by how often W PARKED:
+    /// the number of times it went to sleep in the queue, from the seam, as it is about to wait,
+    /// to the moment it holds the writer. A queue that hands the writer to a waiter parks W once.
+    /// A queue that lets L win each race wakes W at each release, and each time it is beaten it
+    /// parks again, so its parks are about the holds L makes. No more than 8 in each round.
+    /// 8, and not 1, leaves room for a stray sleep in redb's `begin_write`.
+    ///
+    /// How a park is counted: W reads its own `voluntary_ctxt_switches` from
+    /// `/proc/thread-self/status`, which needs nothing but `std`. Each sleep in a futex is one
+    /// voluntary switch. LOSING A CPU DOES NOT COUNT, and that is the point: being preempted,
+    /// and the `sched_yield` in the lock's spin, are involuntary switches, and are counted by
+    /// another field that is not read. So a busy machine that keeps W off its CPU can make the
+    /// wait long, and cannot make the claim fail. The holds and the wait in ms are printed beside
+    /// the parks, as the measure of that.
+    ///
+    /// LINUX ONLY. Where the count cannot be read the test prints that the claim is not judged
+    /// and does not assert it: it neither fails nor passes in silence there.
+    ///
+    /// How the other counts are made safe:
+    /// - L counts a hold after it has the writer, never before, so its count is of holds begun.
+    /// - W reads its second set of figures while it holds the writer, before the drop that lets
+    ///   go of it. L cannot begin a hold while W has it, and every hold L began has counted,
+    ///   because W could not take the writer until L let go of that one.
+    /// - The first set is read at the seam, which is ahead of W's wait: the holds L begins while
+    ///   W spins and parks are in the holds printed, and the parks are W's own and exact.
+    /// - No assert runs while L does: L is told to end and is joined after every round, and by a
+    ///   guard if this thread panics. W is bounded by its budget. A round W does not get through
+    ///   is printed as `never` with what it counted, and the test goes on to the next round.
+    ///
+    /// Every round is printed, those that passed too: this is also a measurement.
+    #[test]
+    fn a_waiter_for_the_writer_is_not_passed_over_by_a_thread_that_takes_it_in_a_loop() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+        use std::time::{Duration, Instant};
+
+        const ROUNDS: usize = 10;
+        const ALLOWED: u64 = 8;
+
+        /// W's own readings at the seam.
+        #[derive(Clone, Copy)]
+        struct Seen {
+            holds: u64,
+            parks: Option<u64>,
+            at: Instant,
+        }
+
+        /// What W counted from the seam to the moment it held the writer or gave up.
+        struct Counts {
+            parks: Option<u64>,
+            holds: u64,
+            ms: u128,
+        }
+
+        impl Counts {
+            fn show(&self) -> String {
+                let parks = match self.parks {
+                    Some(parks) => format!("{parks} parks"),
+                    None => "parks not read".to_string(),
+                };
+                format!("{parks}, {} holds, {} ms", self.holds, self.ms)
+            }
+        }
+
+        /// How a round ended.
+        enum Round {
+            Got(Counts),
+            Never(Counts),
+            Failed(String),
+        }
+
+        /// Ends L when the test ends, by whatever way it does.
+        struct EndLoop(Arc<AtomicBool>);
+
+        impl Drop for EndLoop {
+            fn drop(&mut self) {
+                self.0.store(true, SeqCst);
+            }
+        }
+
+        /// How many times this thread has gone to sleep of its own accord, by the kernel's count.
+        /// `None` where there is no such count: anywhere but Linux.
+        fn voluntary_switches() -> Option<u64> {
+            let status = std::fs::read_to_string("/proc/thread-self/status").ok()?;
+            let line = status.lines().find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))?;
+            line.trim().parse().ok()
+        }
+
+        fn between(end: Option<u64>, from: Option<u64>) -> Option<u64> {
+            Some(end?.saturating_sub(from?))
+        }
+
+        let (engine, _dir) = engine();
+        let engine = Arc::new(engine);
+        let mut rounds = Vec::with_capacity(ROUNDS);
+        for _ in 0..ROUNDS {
+            let begun = Arc::new(AtomicU64::new(0));
+            let ended = Arc::new(AtomicBool::new(false));
+            let _end = EndLoop(Arc::clone(&ended));
+
+            let (is_looping, looping_started) = std::sync::mpsc::channel();
+            let looping = {
+                let engine = Arc::clone(&engine);
+                let begun = Arc::clone(&begun);
+                let ended = Arc::clone(&ended);
+                std::thread::spawn(move || {
+                    while !ended.load(SeqCst) {
+                        let hold = engine.hold_writer(WriterHolder::Bulk);
+                        if begun.fetch_add(1, SeqCst) == 0 {
+                            let _ = is_looping.send(());
+                        }
+                        std::thread::sleep(Duration::from_millis(4));
+                        drop(hold);
+                    }
+                })
+            };
+            if looping_started.recv_timeout(Duration::from_secs(30)).is_err() {
+                ended.store(true, SeqCst);
+                let _ = looping.join();
+                rounds.push(Round::Failed("the looping thread never held the writer".into()));
+                continue;
+            }
+
+            let waiter = {
+                let engine = Arc::clone(&engine);
+                let begun = Arc::clone(&begun);
+                std::thread::spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+                    let budget = Duration::from_secs(30);
+                    runtime.block_on(with_write_wait_budget(budget, async {
+                        let seen = std::rc::Rc::new(std::cell::Cell::new(None::<Seen>));
+                        let counted = Arc::clone(&begun);
+                        let at_the_seam = std::rc::Rc::clone(&seen);
+                        writer_seam::run_before_the_next_wait(move || {
+                            let (holds, parks) = (counted.load(SeqCst), voluntary_switches());
+                            at_the_seam.set(Some(Seen { holds, parks, at: Instant::now() }));
+                        });
+                        let got = engine.begin_write(WriterHolder::Write);
+                        // Read while the writer is held, ahead of the drop that lets go of it.
+                        let (holds_end, parks_end) = (begun.load(SeqCst), voluntary_switches());
+                        let ended_at = Instant::now();
+                        let outcome = got.map(drop);
+                        seen.get().map(|seen| {
+                            let counts = Counts {
+                                parks: between(parks_end, seen.parks),
+                                holds: holds_end.saturating_sub(seen.holds),
+                                ms: ended_at.duration_since(seen.at).as_millis(),
+                            };
+                            (outcome, counts)
+                        })
+                    }))
+                })
+            };
+            let waited = waiter.join();
+            ended.store(true, SeqCst);
+            let looped = looping.join();
+
+            rounds.push(if looped.is_err() {
+                Round::Failed("the looping thread panicked".into())
+            } else {
+                match waited {
+                    Ok(Some((Ok(()), c))) => Round::Got(c),
+                    Ok(Some((Err(StorageError::WriterBusy { .. }), c))) => Round::Never(c),
+                    Ok(Some((Err(other), _))) => Round::Failed(format!("write: {other}")),
+                    Ok(None) => Round::Failed("the waiter never reached its wait".into()),
+                    Err(_) => Round::Failed("the waiter panicked".into()),
+                }
+            });
+        }
+
+        let lines: Vec<String> = rounds
+            .iter()
+            .enumerate()
+            .map(|(i, round)| match round {
+                Round::Got(counts) => format!("round {}: {}", i + 1, counts.show()),
+                Round::Never(counts) => format!("round {}: never after {}", i + 1, counts.show()),
+                Round::Failed(why) => format!("round {}: no count: {why}", i + 1),
+            })
+            .collect();
+        for line in &lines {
+            println!("MEASURED (writer hand-over) {line}");
+        }
+        let unread = rounds.iter().any(|round| match round {
+            Round::Got(counts) | Round::Never(counts) => counts.parks.is_none(),
+            Round::Failed(_) => false,
+        });
+        if unread {
+            println!(
+                "MEASURED (writer hand-over) not judged: this system gives no count of a \
+                 thread's voluntary context switches (Linux only), so the claim is not judged \
+                 here and the rounds above are a measurement only"
+            );
+        }
+        let fails = |round: &Round| match round {
+            Round::Got(counts) => counts.parks.is_some_and(|parks| parks > ALLOWED),
+            Round::Never(counts) => counts.parks.is_some(),
+            Round::Failed(_) => true,
+        };
+        let over = rounds.iter().filter(|round| fails(round)).count();
+        assert!(
+            over == 0,
+            "CLAIM (writer hand-over): no more than {ALLOWED} times does a waiter for the writer \
+             go to sleep in the queue before it holds the writer, against a thread that takes \
+             the writer in a loop; {over} of {ROUNDS} rounds did not. Every round: {}",
+            lines.join("; ")
+        );
+    }
+
+    /// A measurement, not a gate: how many of a TTL pass's deletes commit ahead of a client's
+    /// insert that is started beside the pass, and how long that insert takes. Ten rounds, each
+    /// with a fresh collection of 1,000 documents expired under a TTL index. The pass removes
+    /// them one commit each, and the insert is started from inside the pass, as its deletes
+    /// begin. The mode is the default, durable, and the store is in the temp dir, so every
+    /// commit is its own fsync: the figures belong to the disk under them. It asserts only that
+    /// the setup of each round is what it says, and prints one line a round.
+    ///
+    /// Two counts, both from the log in stamp order, which is commit order under one writer:
+    /// - `ahead`: the deletes before the client's insert.
+    /// - `ahead_waiting`: the same less the deletes that landed before the client was waiting,
+    ///   which is the number of commits at the seam on the client's thread (as it is about to
+    ///   wait) less the number before the pass began. A client woken late does not count the
+    ///   deletes it could not have waited for.
+    ///
+    /// `insert_total_ms` is the whole `insert` call, its own durable commit included. The insert
+    /// has no budget and waits for as long as it takes, which the pass bounds: it ends when the
+    /// pass does.
+    #[test]
+    #[ignore = "a measurement, not a gate: run it to read what it prints"]
+    fn an_insert_beside_a_ttl_pass_waits_behind_how_many_of_its_deletes() {
+        use bson::doc;
+        use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+        const ROUNDS: usize = 10;
+        const EXPIRED: i64 = 1_000;
+        let dt = |millis: i64| bson::Bson::DateTime(bson::DateTime::from_millis(millis));
+        let (engine, _dir) = engine();
+        let engine = Arc::new(engine);
+        assert_eq!(engine.durability(), DurabilityClass::Durable, "premise: the default");
+        for round in 1..=ROUNDS {
+            let name = format!("sessions{round}");
+            engine.create_collection("app", &name).unwrap();
+            let index = engine
+                .create_index_with(
+                    "app",
+                    &name,
+                    vec![kimmy_core::IndexField::ascending("seen")],
+                    false,
+                    Default::default(),
+                    Some("ttl_seen".into()),
+                    Some(60),
+                    None,
+                )
+                .unwrap();
+            let coll = engine.get_collection("app", &name).unwrap();
+            let docs: Vec<_> = (0..EXPIRED).map(|id| doc! { "_id": id, "seen": dt(0) }).collect();
+            engine.insert_many(&coll, docs).unwrap();
+            let standing = engine.count(&coll, crate::WalkScope::Request).unwrap();
+            assert_eq!(standing, EXPIRED as u64, "premise: every document is there");
+
+            let waiting_at = Arc::new(AtomicU64::new(u64::MAX));
+            let (go, started) = std::sync::mpsc::channel();
+            let before_the_pass = engine.commits();
+            let client = {
+                let engine = Arc::clone(&engine);
+                let coll = coll.clone();
+                let waiting_at = Arc::clone(&waiting_at);
+                std::thread::spawn(move || {
+                    let document = doc! { "_id": "client", "seen": dt(10_000_000_000_000) };
+                    let counting = Arc::clone(&engine);
+                    writer_seam::run_before_the_next_wait(move || {
+                        waiting_at.store(counting.commits(), SeqCst);
+                    });
+                    started.recv().expect("premise: the pass reaches its deletes");
+                    let asked = std::time::Instant::now();
+                    engine.insert(&coll, document).unwrap();
+                    asked.elapsed()
+                })
+            };
+            let pass = {
+                let engine = Arc::clone(&engine);
+                let (coll, index) = (coll.clone(), index.clone());
+                std::thread::spawn(move || {
+                    crate::expiry::hooks::after_the_next_scan(move || go.send(()).unwrap());
+                    engine.expire_documents(&coll, &index, 100_000).unwrap()
+                })
+            };
+            let outcome = pass.join().unwrap();
+            let total = client.join().unwrap();
+
+            let window =
+                engine.entries_for_peer(Hlc::ZERO, 100_000, crate::WalkScope::Background).unwrap();
+            assert!(window.exhausted, "premise: the whole log is read");
+            let of_this = |entry: &&OplogEntry| entry.collection == coll.id;
+            let log: Vec<_> = window.entries.iter().filter(of_this).collect();
+            let client_id = DocId::String("client".into());
+            let at = log
+                .iter()
+                .position(|entry| entry.doc_id.as_ref() == Some(&client_id))
+                .expect("premise: the client's insert is in the log");
+            let ahead = log[..at].iter().filter(|e| e.kind == OpKind::Delete).count() as u64;
+            let deletes = log.iter().filter(|e| e.kind == OpKind::Delete).count();
+            assert_eq!(deletes, EXPIRED as usize, "premise: every delete is in the log");
+            assert_eq!(outcome.deleted, EXPIRED as u64, "premise: all removed: {outcome:?}");
+            assert!(!outcome.truncated, "premise: the pass was not cut short: {outcome:?}");
+            assert!(engine.get(&coll, &client_id).unwrap().is_some(), "premise: the insert stands");
+            let waiting = waiting_at.load(SeqCst);
+            assert_ne!(waiting, u64::MAX, "premise: the insert reached its wait");
+            let landed = waiting.saturating_sub(before_the_pass);
+            println!(
+                "MEASURED (ttl) round {round}: ahead={ahead} ahead_waiting={} insert_total_ms={}",
+                ahead.saturating_sub(landed),
+                total.as_millis()
+            );
+        }
+    }
+
+    /// The gate's rule (`gate_cell::offer`) at its edge: a release exactly one
+    /// millisecond after the last hand-over that was taken is an offer, and the
+    /// next period runs from it. The millisecond is written out here, and not
+    /// read from the gate, because it is what ADR-151 promises.
+    #[test]
+    fn a_release_a_millisecond_after_the_last_hand_over_is_an_offer() {
+        let before = std::time::Instant::now();
+        let now = before + std::time::Duration::from_millis(1);
+        let mut last = before;
+        let offered = gate_cell::offer(&mut last, now);
+        assert_eq!(
+            offered,
+            Some(before),
+            "CLAIM (writer hand-over, at 1 ms, 1): the release is an offer, and gives back the \
+             time of the hand-over before it"
+        );
+        assert_eq!(
+            last, now,
+            "CLAIM (writer hand-over, at 1 ms, 2): the hand-over is recorded, so that the next \
+             millisecond runs from it"
+        );
+    }
+
+    /// The other side of the edge: a nanosecond short of the millisecond the
+    /// release is a plain one, and the period goes on running from the last
+    /// hand-over, not from this release. If it ran from the release, holds
+    /// shorter than a millisecond would never hand over.
+    #[test]
+    fn a_release_short_of_a_millisecond_after_the_last_hand_over_is_not_an_offer() {
+        use std::time::{Duration, Instant};
+        let before = Instant::now();
+        let now = before + (Duration::from_millis(1) - Duration::from_nanos(1));
+        let mut last = before;
+        let offered = gate_cell::offer(&mut last, now);
+        assert_eq!(
+            offered, None,
+            "CLAIM (writer hand-over, under 1 ms, 1): the release is not an offer"
+        );
+        assert_eq!(
+            last, before,
+            "CLAIM (writer hand-over, under 1 ms, 2): a release that is not an offer does not \
+             move the time of the last hand-over"
+        );
+    }
+
+    /// A clock that reads earlier than the last hand-over is a plain release
+    /// and not a panic: the drop of a guard is where this runs.
+    #[test]
+    fn a_release_timed_before_the_last_hand_over_is_not_an_offer() {
+        let now = std::time::Instant::now();
+        let before = now + std::time::Duration::from_secs(1);
+        let mut last = before;
+        let offered = gate_cell::offer(&mut last, now);
+        assert_eq!(
+            offered, None,
+            "CLAIM (writer hand-over, clock behind, 1): the release is not an offer"
+        );
+        assert_eq!(
+            last, before,
+            "CLAIM (writer hand-over, clock behind, 2): the time of the last hand-over has not \
+             moved"
+        );
+    }
+
+    /// Every way of letting go of the writer applies the gate's rule, and an
+    /// offer that no thread took is not counted as a hand-over.
+    ///
+    /// One thread, so nobody is ever parked and no offer is ever taken. The time
+    /// of the last hand-over then stays what it was when the gate was made, over
+    /// a millisecond ago, and EVERY release is an offer, however quickly one
+    /// follows another and however long this thread is kept off its CPU. A
+    /// release that went round the rule, or an offer that was counted with
+    /// nobody there to take it, leaves the two counts apart. The hundred holds
+    /// with nothing between them are for the second: if offers were counted, a
+    /// hundred releases inside a millisecond would make one.
+    #[test]
+    fn every_way_of_letting_go_of_the_writer_offers_it() {
+        use std::time::Duration;
+        let (engine, _dir) = engine();
+        let coll = engine.create_collection("shop", "orders").unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        let taken_before = engine.writer_gate_acquisitions();
+        let offered_before = engine.writer_gate_offers();
+
+        for _ in 0..100 {
+            drop(engine.hold_writer(WriterHolder::Write));
+        }
+        engine.begin_write(WriterHolder::Write).unwrap().commit().unwrap();
+        engine.begin_write(WriterHolder::Write).unwrap().abort().unwrap();
+        drop(engine.begin_write(WriterHolder::Write).unwrap());
+        // The coalescing barrier's leader takes the writer for its own flush.
+        engine.set_durability(DurabilityClass::Coalesced, Duration::from_millis(2));
+        engine.insert(&coll, bson::doc! { "_id": 1 }).unwrap();
+        engine.insert(&coll, bson::doc! { "_id": 2 }).unwrap();
+        let flushes = engine.flush_starts.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(flushes >= 1, "premise: the barrier's leader took the writer: {flushes}");
+        // These two let go of the writer with no hold built on it.
+        assert!(engine.close_writes(Duration::from_secs(5)), "premise: the writes are closed");
+        let refused = engine.insert(&coll, bson::doc! { "_id": 3 });
+        assert!(matches!(refused, Err(StorageError::Stopping(_))), "premise: {refused:?}");
+
+        let taken = engine.writer_gate_acquisitions() - taken_before;
+        let offered = engine.writer_gate_offers() - offered_before;
+        assert!(taken >= 108, "premise: every path above took the gate: {taken}");
+        assert_eq!(
+            offered, taken,
+            "CLAIM (writer hand-over, every release): with no thread waiting, each release of \
+             the writer is an offer, because none before it was taken"
+        );
+    }
+
+    /// A waiter that is handed the writer finds the hand-over recorded, the
+    /// thread that handed it over goes on at once, and a hold of two milliseconds
+    /// ends in an offer.
+    ///
+    /// This thread holds the writer until W is asleep in the queue, and lets go.
+    /// W then keeps the writer until this thread says that its release has come
+    /// back. So nothing here is a race, and no time is judged: W waits 30 s for
+    /// that word before it gives up.
+    ///
+    /// LINUX ONLY, for how W is seen to be asleep: the state in its `stat` file,
+    /// seen twice, two milliseconds apart, after the seam that is directly ahead
+    /// of its wait. Where that cannot be read the test prints that nothing is
+    /// judged.
+    #[test]
+    fn a_hand_over_that_a_waiter_takes_is_recorded_and_the_releasing_thread_goes_on() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use std::time::{Duration, Instant};
+
+        /// What W saw while it had the writer, and as it let go of it.
+        struct Took {
+            release_came_back: bool,
+            last: Instant,
+            offers: u64,
+        }
+
+        /// Whether the thread with this `stat` file is asleep. The thread's name
+        /// is in brackets and can hold anything, so the state is what follows the
+        /// last of them.
+        fn is_asleep(stat: &Path) -> bool {
+            std::fs::read_to_string(stat).is_ok_and(|stat| {
+                stat.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('S'))
+            })
+        }
+
+        let (engine, _dir) = engine();
+        let engine = Arc::new(engine);
+        let hold = engine.hold_writer(WriterHolder::Bulk);
+        let is_about_to_wait = Arc::new(AtomicBool::new(false));
+        let (say_who, who) = std::sync::mpsc::channel();
+        let (say_back, back) = std::sync::mpsc::channel::<()>();
+        let waiter = {
+            let engine = Arc::clone(&engine);
+            let is_about_to_wait = Arc::clone(&is_about_to_wait);
+            std::thread::spawn(move || {
+                let _ = say_who.send(std::fs::read_link("/proc/thread-self").ok());
+                writer_seam::run_before_the_next_wait(move || is_about_to_wait.store(true, SeqCst));
+                let txn = engine.begin_write(WriterHolder::Write).unwrap();
+                let last = txn.gate.as_ref().expect("W has the writer").last_hand_over();
+                let release_came_back = back.recv_timeout(Duration::from_secs(30)).is_ok();
+                std::thread::sleep(Duration::from_millis(2));
+                let offers = engine.writer_gate_offers();
+                drop(txn);
+                Took { release_came_back, last, offers: engine.writer_gate_offers() - offers }
+            })
+        };
+
+        let Some(thread) = who.recv().ok().flatten() else {
+            println!(
+                "NOT JUDGED (writer hand-over, taken): this system does not say whether a thread \
+                 is asleep (Linux only)"
+            );
+            drop(hold);
+            let _ = say_back.send(());
+            waiter.join().unwrap();
+            return;
+        };
+        let stat = Path::new("/proc").join(thread).join("stat");
+        let limit = Instant::now() + Duration::from_secs(30);
+        let mut asleep = 0;
+        while asleep < 2 && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(2));
+            let queued = is_about_to_wait.load(SeqCst) && is_asleep(&stat);
+            asleep = if queued { asleep + 1 } else { 0 };
+        }
+        let released_from = Instant::now();
+        drop(hold);
+        let _ = say_back.send(());
+        // No assert before this: W has let go of the writer, or given up.
+        let took = waiter.join().expect("premise: the waiter takes the writer");
+
+        assert_eq!(asleep, 2, "premise: the waiter was asleep in the queue before the release");
+        assert!(
+            took.release_came_back,
+            "CLAIM (writer hand-over, taken, 1): the thread that hands the writer over goes on \
+             while the waiter holds it"
+        );
+        assert!(
+            took.last >= released_from,
+            "CLAIM (writer hand-over, taken, 2): the waiter finds the hand-over it was given \
+             recorded in the gate; the last one recorded is {:?} older than the release",
+            released_from.duration_since(took.last)
+        );
+        assert_eq!(
+            took.offers, 1,
+            "CLAIM (writer hand-over, taken, 3): a hold of two milliseconds, begun by a \
+             hand-over, ends in an offer"
+        );
+    }
+
+    /// A thread that was given the writer and has let go of it again before the
+    /// releasing thread looks has taken the offer all the same: the hand-over
+    /// stays recorded, or there could be two in one millisecond.
+    ///
+    /// One thread, and the seam between a release's offer and its look: the
+    /// writer is taken and let go of right there. So the order is certain, on any
+    /// machine. Where nothing happens in between, the offer is not counted, and
+    /// [`every_way_of_letting_go_of_the_writer_offers_it`] is that row.
+    #[test]
+    fn a_hand_over_that_is_already_over_when_the_releasing_thread_looks_stays_recorded() {
+        let (engine, _dir) = engine();
+        let engine = Arc::new(engine);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let from = std::time::Instant::now();
+        let hold = engine.hold_writer(WriterHolder::Write);
+        let was_taken = std::rc::Rc::new(std::cell::Cell::new(false));
+        {
+            let engine = Arc::clone(&engine);
+            let was_taken = std::rc::Rc::clone(&was_taken);
+            writer_seam::run_after_the_next_offer(move || {
+                was_taken.set(engine.try_raw_gate_for_test().map(drop).is_some());
+            });
+        }
+        drop(hold);
+        assert!(was_taken.get(), "premise: the writer was offered, and taken before the look");
+        let gate = engine.try_raw_gate_for_test().expect("premise: the writer is free");
+        let last = gate.last_hand_over();
+        drop(gate);
+        assert!(
+            last >= from,
+            "CLAIM (writer hand-over, already over): an offer that was taken stays recorded; the \
+             last one recorded is {:?} older than the hold that made it",
+            from.duration_since(last)
+        );
     }
 }
 
