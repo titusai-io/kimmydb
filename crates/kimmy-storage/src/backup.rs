@@ -90,19 +90,19 @@ const T_COLLECTIONS_DROPPED: u8 = 9;
 const T_OPLOG_VERSIONS: u8 = 10;
 const T_INDEXES_DROPPED: u8 = 11;
 const T_MISSING_THROUGH: u8 = 12;
-// The register (Q6.6, unit A): the events in effect and the ones ahead of their position, the stage rows and the post-drop rows, copied as
+// The register: the events in effect and the ones ahead of their position, the stage rows and the post-drop rows, copied as
 // stored and checked together at the restore.
 const T_REGISTER: u8 = 13;
 const T_REGISTER_INFO: u8 = 14;
 const T_REGISTER_STAGES: u8 = 15;
 const T_REGISTER_POST: u8 = 16;
-// The names table and the base options (ADR-272; unit N), copied as stored and checked at the restore: the names of every physical the
+// The names table and the base options (ADR-272), copied as stored and checked at the restore: the names of every physical the
 // register has a row for, and the options a creation fixed for every collection.
 const T_REGISTER_NAMES: u8 = 17;
 const T_COLLECTION_BASE_OPTIONS: u8 = 18;
 // The entries of the log the source never applied: without it, a restored member would hand its consumers every one.
 const T_OPLOG_UNAPPLIED: u8 = 19;
-// [MINE 33]'s figure (unit ST, pair 4d-1; ADR-282): what a shown event with no record standing adds to H, kept where it
+// The figure (ADR-282): what a shown event with no record standing adds to H, kept where it
 // differs from the version vector. It cannot be worked out again from the log, whose entries retention removes while
 // the vector keeps their stamps, so a restored member reads it here. It changes the backup's format; 0.62.0 is a wipe
 // release, so no older backup is read.
@@ -226,7 +226,7 @@ impl Engine {
             out
         });
 
-        // The register, by the one module that opens its tables: a restored member answers for a swapped name as this one did (Q6.6, unit A).
+        // The register, by the one module that opens its tables: a restored member answers for a swapped name as this one did.
         for (tag, which) in [
             (T_REGISTER, crate::register::Carried::Register),
             (T_REGISTER_INFO, crate::register::Carried::Info),
@@ -702,7 +702,7 @@ fn restore_to_temp(
             )?;
         }
         // Judged whole, after every record is in and before anything is committed: a damaged or hand-made backup is refused by the check's
-        // own message, and the temporary file the caller removes is the only thing that was written (Q6.6, unit A). The restore itself runs
+        // own message, and the temporary file the caller removes is the only thing that was written. The restore itself runs
         // no settle pass and sets no purge deferral: it transcribes.
         crate::register::check_restored(&txn)?;
         txn.commit()?;
@@ -938,7 +938,7 @@ mod tests {
             older.stamp.epoch,
         );
         assert!(!engine.apply_remote(&orders, &older).unwrap(), "premise: it lost");
-        // And an observation of its own (unit ST, pair 4d-1), so [MINE 33]'s figure has a row: a peer's insert under a
+        // And an observation of its own, so the figure has a row: a peer's insert under a
         // unique value this member already holds, which it takes and reports.
         let peer_dir = tempfile::tempdir().unwrap();
         let peer = Engine::open(&peer_dir.path().join("kimmy.redb")).unwrap();
@@ -972,7 +972,7 @@ mod tests {
         // The register's five tags (its four tables and the names table) are written only for a member that holds register rows, which
         // this engine does not: the register tests (`backup_register_tests`) read each of them from the backup of a swapped name. The
         // base options are different: every creation writes one, so a populated engine's backup carries that tag; and the figure's
-        // (unit ST, pair 4d-1), which the observation above gives a row.
+        // row, which the observation above gives.
         let register_tags = T_REGISTER..=T_REGISTER_NAMES;
         let expected: Vec<u8> =
             (1..=CARRIED.len() as u8).filter(|tag| !register_tags.contains(tag)).collect();

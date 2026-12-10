@@ -1363,7 +1363,7 @@ fn a_drop_arriving_after_both_bindings_are_parked_floors_the_physical_that_is_se
     }
 }
 
-// -- Q6.6 unit C1: the definition floor travels in a snapshot page ---------------------------------------------------------------------------
+// -- The definition floor travels in a snapshot page ---------------------------------------------------------------------------
 //
 // A page's collection state carries the sender's definition floor. The receiver adopts it only inside the coverage the page names
 // (ADR-163), into its own definition floor and never into the incarnation floor, passes its clock over it, and floors what it already holds

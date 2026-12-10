@@ -2160,7 +2160,7 @@ mod tests {
     /// inside the file. Those are the orders the tests expect REDB to refuse (`reason_for`): a root that still fits, which this build's own
     /// check (`check_roots`) lets through. Whether the page, twice the size at order one and so at twice the distance from the first page,
     /// still fits at the store's own index depends on the layout (how many pages the tables a store holds took before its root, which
-    /// unit N moved by two tables), so the fixture does not depend on it: the index is lowered to the last page of that size the file
+    /// moved by two tables), so the fixture does not depend on it: the index is lowered to the last page of that size the file
     /// holds, which is unused and so no valid node, and redb panics reading it (the case these tests are about). The file is NOT padded
     /// instead: redb adjusts a file longer than its layout when it opens it, changing the store before it reads the root, and a
     /// refusal can then no longer say that nothing in it was changed. Orders of two or more are the ones this build refuses for lying

@@ -9,7 +9,7 @@
 //! **Probe 2/3**: the stage is created BELOW the drop. M drops (ordinary: M does not know the stage), T meets the drop (ordinary) and makes
 //! `orders` again, and then M meets the stage (it seeds the drop: the swap began below it) while T, whose identity stands as a later life,
 //! meets the stage last. The swap began below the drop, so the drop is the swap's on every member: T's life is buried as M's would be, and
-//! the two registers hold the same drop. The life T made is lost (Chris, 2026-11-23: lost and reported), by the seed, which counts it.
+//! the two registers hold the same drop. The life T made is lost (lost and reported), by the seed, which counts it.
 
 use kimmy_core::{
     CollectionId, Hlc, MergePolicy, OpKind, OplogEntry, RegisterEvent, Stamp, VersionVector,
@@ -280,7 +280,7 @@ fn a_stage_below_a_drop_ends_the_life_made_after_it_on_every_member() {
     );
     assert_eq!(e.m_drops, vec![e.drop.stamp], "M holds the drop");
     assert_eq!(e.other_drops, vec![e.drop.stamp], "and T holds the same drop");
-    // What each holds differs by one collection, and it is accepted for 0.62 (ruled): T's life was buried by its seed, so T holds none; M met
+    // What each holds differs by one collection, and it is accepted for 0.62: T's life was buried by its seed, so T holds none; M met
     // the stage first, and T's creation of `orders` arrived after M's seed put the drop in effect, so M holds an empty identity that its name
     // answers NOT FOUND for (the register's drop hides it, and nothing settles the name after a creation of the identity). Both answer NOT
     // FOUND; apart from that collection the two hold the same, with the same ids. Anti-entropy does not heal it, and the check found how it

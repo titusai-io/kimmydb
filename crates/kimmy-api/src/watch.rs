@@ -59,7 +59,7 @@ pub async fn watch_collection(
     // expired resume token is reported as a 410 rather than as an immediate,
     // unexplained socket close.
     let stream = state.engine.watch(WatchScope::Collection(meta.id), options).map_err(|e| {
-        // "Not yet" names the members it waits for, and whether this member's list has each ([MINE 18]): a client is
+        // "Not yet" names the members it waits for, and whether this member's list has each: a client is
         // told whom it waits for, and an operator can see that one is down. The member itself counts as listed.
         if let kimmy_storage::StorageError::Core(kimmy_core::Error::ResumeNotYet { behind }) = &e {
             let me = state.engine.node_id();
@@ -142,7 +142,7 @@ async fn pump(
             event = stream.next(&state.engine) => {
                 let Some(event) = event else { break };
                 // A loss entry of this member's own is an event of its own kind: the stream read what it reports with it
-                // (unit ST, pair 4d-2), and the render prints that.
+                // and the render prints that.
                 let rendered = match &event {
                     ChangeEvent::Change { entry, token, report: Some(report), .. }
                         if entry.kind.is_loss_record() =>
@@ -234,7 +234,7 @@ fn render(event: &ChangeEvent, full_document: bool) -> Option<Value> {
                         .collect::<Vec<_>>(),
                 }));
             }
-            // **What the event shows is the stream's** (unit ST, S2): for a `field` document entry, made from what the
+            // **What the event shows is the stream's** (S2): for a `field` document entry, made from what the
             // member holds when the entry was handed over; for an entry of a life that ended, its own name and no
             // document. Never built here from the entry.
             let shown = event.shown();

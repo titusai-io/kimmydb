@@ -1,11 +1,11 @@
-//! Unit P, P9 (tests first) and P10: the drop purger's COMPLETION for an id makes the collection again when the options row the id keeps is above
+//! P9 and P10: the drop purger's COMPLETION for an id makes the collection again when the options row the id keeps is above
 //! its floor, as a caller of the one remake function (`Engine::remake_from_the_row`).
 //!
 //! The case: a creation of a plain name stamped above its drop reaches a member whose purge is not done, by entries. The creation arm keeps the options
 //! row (above the floor) and then meets the old rows, so the creation waits for the purge and is left untaken; if its sender no longer serves it, the
 //! row stands above the floor with no collection. The purger's completion makes the collection from the row: the creation's life (created = the
 //! row's `at`, no marker) with the drop as its floor. The hold the register puts on the physicals it buries (`PURGE_NOT_BEFORE`) is not a plain
-//! name's and is not extended to one (ruled 5:35 PM: a hold to a join's grant would deadlock the join with the page's wait): a name the register
+//! name's and is not extended to one (a hold to a join's grant would deadlock the join with the page's wait): a name the register
 //! holds is a swapped name, which is never made again.
 
 use bson::doc;

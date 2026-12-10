@@ -146,7 +146,7 @@ fn a_write_the_receiver_made_after_the_drop_is_kept() {
     assert!(!has(&b, 1), "the previous life's document is still here");
     assert!(has(&b, 9), "a write stamped after the drop was buried with the life");
     assert!(has(&b, 2));
-    // And where it ends. UNIT P (P8a, the 3:33 PM dating split): the page names a creation of the name stamped AFTER the drop (the
+    // And where it ends. the page names a creation of the name stamped AFTER the drop (the
     // sender's life 2), which raises the options row above the drop, so the life the receiver keeps is that CREATION's life: dated by it, not
     // re-dated (no marker), with the sender's floor. (Before, a life that kept a write after the drop was re-dated to the drop's successor.)
     let held = b.get_collection("shop", "orders").unwrap();
@@ -264,8 +264,8 @@ fn a_standing_life_newer_than_the_arriving_one_is_not_buried() {
 #[test]
 fn a_member_holding_the_life_before_the_drop_takes_the_re_dated_life_with_the_drop_as_its_floor() {
     // ADR-231, extended: `m` keeps a write made after the drop, so its life is dated
-    // just above the drop, with the creation it had before in `redated_from`. UNIT P (P8b, ruled
-    // 4:44 PM): a member still holding the original life with nothing above the drop used to read
+    // just above the drop, with the creation it had before in `redated_from`. P8b:
+    // a member still holding the original life with nothing above the drop used to read
     // that as the same life continuing (the lineage clause) and keep its own rows; the page's floor
     // is a drop it has not taken, at or after its life's creation, so it applies the drop as a
     // carried drop, the keep test finds nothing of its life above it, and the life is buried and
@@ -354,7 +354,7 @@ fn a_create_that_arrives_before_the_drop_it_followed_converges_once_the_drop_arr
 
 // -- The predicate, one clause at a time, with its boundary --------------------------------
 
-/// UNIT P (P8b, ruled 4:44 PM): ONE predicate at both sites that read a page's floor, `page_floor_reaches_the_standing_life`: the floor the page
+/// ONE predicate at both sites that read a page's floor, `page_floor_reaches_the_standing_life`: the floor the page
 /// names (through its sender's coverage) is a drop this member has NOT taken, and it is at or after the standing life's creation. It replaces
 /// `arriving_life_ends_the_standing_one`, whose lineage clause and "arriving life is newer" clause are gone: what a member holds of a life the
 /// floor reaches is judged by the keep test when the floor is applied as a carried drop.
@@ -520,7 +520,7 @@ fn an_index_survives_the_burial_and_both_members_agree_on_it() {
 }
 
 /// The burial is its own transaction and the restore follows. What a failure between them leaves is the burial alone: the standing life ended, the
-/// tombstone at the floor, the page's progress not advanced. Modelled by running the burial and stopping, then retrying the whole page. UNIT P (P10b):
+/// tombstone at the floor, the page's progress not advanced. Modelled by running the burial and stopping, then retrying the whole page. P10b:
 /// a page whose own life stands above its floor no longer buries (it KEEPS, see the twin below), so the burial is reached here by a page whose life is
 /// NOT above the floor, which the state is edited into (an honest page never says so; the burial stays as the fallback for a page that does).
 #[test]
@@ -542,7 +542,7 @@ fn a_failure_between_the_burial_and_the_restore_leaves_nothing_that_does_not_hea
     assert_eq!(b.get_collection("shop", "orders").unwrap().incarnation_floor.unwrap(), floor);
 }
 
-/// The twin for the KEPT path (unit P, P10b): the page's life stands above the floor, so the standing life is kept, re-dated and swept in place, and
+/// The twin for the KEPT path (P10b): the page's life stands above the floor, so the standing life is kept, re-dated and swept in place, and
 /// the restore follows. A failure between them leaves the keep alone: the life stands (re-dated, with the floor taken and the document the drop ended
 /// swept), the tombstone at the floor, the progress not advanced. The retry of the whole page heals it: the floor is already taken, so the page asks
 /// nothing of the life again, and what the page brings is applied into it. The model runs the step alone, as the test above does, so the options row

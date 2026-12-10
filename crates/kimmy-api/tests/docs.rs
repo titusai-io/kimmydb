@@ -1076,7 +1076,7 @@ fn every_table_in_the_documentation_keeps_its_rows() {
 }
 
 // The size of the register a snapshot carries is bounded by one page, and the limit is the operator's to know with its number (ADR-272,
-// Q6.6, unit C2d): the row of the gauge says it, so that the day a snapshot refuses with the error that names the size, the table
+// Q6.6): the row of the gauge says it, so that the day a snapshot refuses with the error that names the size, the table
 // already told them what it meant and how far away it was.
 #[test]
 fn the_row_of_the_register_carry_gauge_names_its_limit_with_the_number() {

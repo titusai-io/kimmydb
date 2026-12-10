@@ -1,5 +1,5 @@
-//! Unit ST, pair 4b (N1-D; ST plan, draft 13e, 3.5.4 and 4.5), rows NR-1, NR-1c and NR-14: the coder's probe of fault
-//! 13 (unitST/evidence/probe-doc-resume-overwritten.patch, 80e73bd7) as rows. A `document` collection's change stream
+//! Rows NR-1, NR-1c and NR-14, a probe of fault
+//! 13 made into rows. A `document` collection's change stream
 //! resumed on ANOTHER member: the client must not end holding an overwritten document.
 //!
 //! Two writes of one document, made on two members that have not heard each other: C's s', then B's u, which is the

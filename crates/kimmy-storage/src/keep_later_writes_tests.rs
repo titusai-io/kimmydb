@@ -374,7 +374,7 @@ fn the_survivors_path_logs_buried_when_the_sweep_left_nothing() {
 /// The database's drop reaches the life it covers: what was written into it
 /// after the drop stands, re-dated, and what was written before goes. The
 /// dropper, which holds no life of it, takes the kept write as a fact above its
-/// floor: it makes the collection again from the row it keeps (unit P), and the
+/// floor: it makes the collection again from the row it keeps, and the
 /// existence half's scoped repair (ADR-231, extended) then agrees with it.
 #[test]
 fn a_database_drop_keeps_a_write_stamped_after_it_in_the_life_it_covers() {
@@ -395,7 +395,7 @@ fn a_database_drop_keeps_a_write_stamped_after_it_in_the_life_it_covers() {
     assert_eq!(docs_of(&d, "orders", &[1, 3]), vec![3]);
     assert!(!holds(&d, "items"), "nothing after: buried");
     assert_counts_exact(&d, "a database drop that kept");
-    // The dropper took the write above its floor and made the collection again from its row (unit P), the one life.
+    // The dropper took the write above its floor and made the collection again from its row, the one life.
     assert!(holds(&a, "orders"), "the write above the drop made it again on A");
     assert_eq!(docs_of(&a, "orders", &[1, 3]), vec![3], "with the write alone");
     // And the repair the existence half plans finds nothing to change.

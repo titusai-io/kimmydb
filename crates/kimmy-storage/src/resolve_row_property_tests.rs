@@ -1,4 +1,4 @@
-//! The resolve row is the pure function (ADR-272; Q6.6, the resolve row, unit R3).
+//! The resolve row is the pure function (ADR-272, the resolve row).
 //!
 //! The settle pass keeps one row per swapped name, and a resolution reads it instead of the name's events. The row is a cache with a
 //! rule: it is deleted by every transaction that makes a collection arrive or leave, written by the pass where the pass runs, and

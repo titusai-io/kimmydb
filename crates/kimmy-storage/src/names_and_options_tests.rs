@@ -1,4 +1,4 @@
-//! The names table and the base options (ADR-272; unit N): every site that writes them, and the one rule that orders the options.
+//! The names table and the base options (ADR-272): every site that writes them, and the one rule that orders the options.
 //!
 //! The writer sites, and the test that covers each:
 //! - `register::store` (an event in effect, parked): the first two tests;
@@ -577,7 +577,7 @@ fn pulled(to: &Engine, from: &Engine, progress: &mut SnapshotProgress) -> Vec<cr
     let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        // 128 = 4 x 32, the most measured: unitPGL/pgl-measure.txt:4812
+        // 128 = 4 x 32, the most measured
         crate::test_pull::counted(
             &mut pages_applied,
             128,
@@ -709,7 +709,7 @@ fn a_join_stopped_in_the_carry_resumes_from_its_stored_progress() {
 /// The staging is keyed by sender: a pull from ANOTHER sender that completes merges none of the rows a first sender's abandoned pull staged
 /// (here the options of collections that are gone, rows only the carry brings), and leaves them where they are until that sender's own
 /// pull starts again or is forgotten. The first pull is stopped in the middle of its carry, since the page that ends the carry merges
-/// what the pull staged (unit P).
+/// what the pull staged.
 #[test]
 fn a_pull_from_another_sender_does_not_merge_the_rows_a_first_sender_staged() {
     let (a, _da) = a_sender_with_ghosts(30);
@@ -757,7 +757,7 @@ fn a_pull_from_another_sender_does_not_merge_the_rows_a_first_sender_staged() {
 }
 
 /// A pull of `from` into `to`, stopped in the middle of the carry, before the page that ends it: the rows of the pages applied so far are
-/// staged and none is merged. (The page that ends the carry's walk merges the staging, before its first document: unit P.)
+/// staged and none is merged. (The page that ends the carry's walk merges the staging, before its first document.)
 fn stopped_in_the_carry(to: &Engine, from: &Engine) -> SnapshotProgress {
     let mut progress = SnapshotProgress::whole_database();
     let mut pages_applied = 0;
@@ -766,7 +766,7 @@ fn stopped_in_the_carry(to: &Engine, from: &Engine) -> SnapshotProgress {
         if page.next.as_ref().is_none_or(|next| next.carry == Carry::Done) {
             break;
         }
-        // 124 = 4 x 31, the most measured: unitPGL/pgl-measure-recut-storage.txt:272
+        // 124 = 4 x 31, the most measured
         crate::test_pull::counted(
             &mut pages_applied,
             124,
@@ -802,7 +802,7 @@ fn the_first_page_of_a_pull_empties_what_the_same_sender_left_staged() {
         let mut pages_applied = 0;
         while !fresh.is_complete() {
             let page = c.snapshot_page(fresh.after().cloned(), None).unwrap();
-            // 52 = 4 x 13, the most measured: unitPGL/pgl-measure.txt:4967
+            // 52 = 4 x 13, the most measured
             crate::test_pull::counted(
                 &mut pages_applied,
                 52,
@@ -848,8 +848,8 @@ fn forgetting_a_pull_forgets_its_staged_rows() {
     assert!(b.carry_stage_rows_for_test(a.node_id()).is_empty(), "forgotten with the pull");
 }
 
-/// The page that ENDS the carry's walk merges the rows the pull staged, and the rows it carries itself, before the pull's first document
-/// (unit P, ruled): a pull stopped on that page holds every row of the carry in its tables, nothing is left staged, and no document of
+/// The page that ENDS the carry's walk merges the rows the pull staged, and the rows it carries, before the pull's first document.
+/// Claim: a pull stopped on that page holds every row of the carry in its tables, nothing is left staged, and no document of
 /// the pull has been applied. The register's own rows ride the last page and are not in question here. Mutant: the merge left to the
 /// pull's completion (the rows are still staged, and none is held, when the pull stops on the page that ends the carry).
 #[test]
@@ -863,7 +863,7 @@ fn the_page_that_ends_the_carry_merges_what_the_pull_staged_before_the_first_doc
     loop {
         let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
         let ends = page.next.as_ref().is_some_and(|next| next.carry == Carry::Done);
-        // 124 = 4 x 31, the most measured: unitPGL/pgl-measure-recut-storage.txt:574
+        // 124 = 4 x 31, the most measured
         crate::test_pull::counted(
             &mut pages_applied,
             124,
@@ -913,7 +913,7 @@ fn a_whole_pull_of_one_page_merges_the_rows_only_the_carry_brings() {
 }
 
 /// A page that carries rows of the carry after the carry's walk has ended merges them, in its own transaction, before its documents and
-/// before the register is applied (unit P, ruled): the last page of a whole pull carries the names rows of its register's events, which are
+/// before the register is applied: the last page of a whole pull carries the names rows of its register's events, which are
 /// neither staged nor refused. Here the page after the carry carries a row this member does not hold (the options of a collection of
 /// another sender, gone there) and the page applies, and the row is held. Mutant: a late page's rows are not merged.
 #[test]
@@ -925,7 +925,7 @@ fn a_page_that_carries_rows_after_the_carry_has_ended_merges_them() {
     let mut pages_applied = 0;
     while progress.after().is_none_or(|cursor| matches!(cursor.carry, Carry::At(_))) {
         let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        // 124 = 4 x 31, the most measured: unitPGL/pgl-measure-recut-storage.txt:229
+        // 124 = 4 x 31, the most measured
         crate::test_pull::counted(
             &mut pages_applied,
             124,
@@ -991,7 +991,7 @@ fn a_whole_pull_of_several_pages_holds_the_names_row_its_last_page_carries() {
     assert!(keys(&j, Carried::Names).contains(&key), "and the joiner holds the names row");
 }
 
-/// UNIT P, P11a (tests first; ruled 6:35 PM and 6:33 PM follow-up): a joiner that already holds the options rows of the sender takes a pull of several pages
+/// a joiner that already holds the options rows of the sender takes a pull of several pages
 /// of the carry, and a retention pass far in the future of every stamp runs between two of them (every tombstone of the joiner is collectable, so no
 /// tombstone covers a gone collection's row any more). Every page of the carry carries the sender's tombstones, so a LATER page brings back the tombstone of a gone
 /// collection whose row the joiner held and judged not news. The joiner must end holding every options row the sender holds AND every one of those tombstones:
@@ -1050,9 +1050,9 @@ fn a_carried_row_whose_key_does_not_derive_from_its_names_refuses_the_page() {
 
 /// A member whose definition LAGS its options row (a delivery stopped between the row's commit and the definition's adoption of it, the
 /// crash half of row 5): the row is at the LATER creation's Hlc, the definition's policy stamp at the first. A joiner must hold the later
-/// one too, and the definition alone cannot tell it: the carry of the options row does. (Since unit P the definition follows the row every
+/// one too, and the definition alone cannot tell it: the carry of the options row does. (Since 0.62.0 the definition follows the row every
 /// time a creation is seen, so two creations of equal options met in order no longer leave this state: it is built by hand, as the stop leaves it.)
-/// WHY: under unit P a standing collection's page definition carries the row's policy stamp, so the carry is the only source of the later `at` exactly
+/// WHY: Un 0.62.0 a standing collection's page definition carries the row's policy stamp, so the carry is the only source of the later `at` exactly
 /// when the definition lags the row; with the definition equal to the row the assertion would pass with no carry at all.
 #[test]
 fn a_joiner_from_a_member_whose_definition_lags_its_row_holds_the_later_at() {
@@ -1440,7 +1440,7 @@ fn a_page_without_its_database_drop_does_not_decode() {
     );
 }
 
-// -- Rulings of 4:3x: scoped pulls STAGE (keyed by peer AND scope), and the carry page's cursor reserve is tested -------------------------------
+// -- Scoped pulls STAGE (keyed by peer AND scope), and the carry page's cursor reserve is tested -------------------------------
 
 /// A scoped pull and a whole-database pull from the SAME peer run interleaved, and neither empties or merges the other's staging: the
 /// whole pull is stopped in its carry (rows staged under the peer and no scope), and a scoped pull of a gone collection of that peer
@@ -1499,7 +1499,7 @@ fn a_carry_page_cut_by_the_budget_is_counted_within_its_room() {
                 page.carried.len()
             );
         }
-        // 60 = 4 x 15, the most measured: unitPGL/pgl-measure.txt:4746
+        // 60 = 4 x 15, the most measured
         crate::test_pull::counted(
             &mut pages_applied,
             60,
@@ -1592,10 +1592,10 @@ fn a_holder_whose_life_is_at_or_below_the_databases_drop_is_ended_by_it() {
 }
 
 /// A scoped pull of two pages, whose sender drops the collection between them, ends on a page with no document, delete or grant: the rows
-/// ride the first page, which ends the scoped carry and merges them in its own transaction, before the second page is asked for (unit P:
-/// not at the pull's completion). The sender's definition lags its options row (the
-/// state a stop between the row's commit and the definition's adoption leaves, built by hand: since unit P the definition otherwise follows
-/// the row), so the later creation's row is the one thing only the carry brings. WHY: under unit P a standing collection's page definition carries the
+/// ride the first page, which ends the scoped carry and merges them in its own transaction, before the second page is asked for,
+/// not at the pull's completion. The sender's definition lags its options row (the
+/// state a stop between the row's commit and the definition's adoption leaves, built by hand: since 0.62.0 the definition otherwise follows
+/// the row), so the later creation's row is the one thing only the carry brings. WHY: Un 0.62.0 a standing collection's page definition carries the
 /// row's policy stamp, so the carry is the only source exactly when the definition lags the row.
 #[test]
 fn a_scoped_pull_merges_its_rows_on_its_first_page_though_it_ends_on_a_page_of_nothing() {
@@ -1817,7 +1817,7 @@ fn a_stop_after_the_creation_commits_leaves_the_collection_its_options_row() {
     );
 }
 
-// -- a shadow's name that asks for `field` (unit S, S11): the forcing on the replicated route -----------------------------------------------
+// -- a shadow's name that asks for `field` (S11): the forcing on the replicated route -----------------------------------------------
 
 /// A `CreateCollection` entry for `name` that asks for `field` with the given `R` and `K`, made BY HAND: a replicated creation passes no door that validates a name (swap.rs), so this is the one live route on which a shadow's
 /// name can still arrive asking for a policy other than `document`, and two members that disagreed about it would diverge.
@@ -1908,7 +1908,7 @@ fn the_same_creation_under_a_plain_name_stays_field_and_keeps_its_r_and_k() {
     );
 }
 
-// -- the warn at the route tops (unit P): what a creation asked for is not what its options row keeps --------------------------------------------
+// -- the warn at the route tops: what a creation asked for is not what its options row keeps --------------------------------------------
 
 /// What `f` logged at `warn` or above, run under a subscriber of its own on this thread (the work is synchronous, so it is the thread that logs).
 fn logged_while(f: impl FnOnce()) -> String {
@@ -2009,7 +2009,7 @@ fn a_page_asking_for_options_the_row_does_not_keep_is_warned_of() {
     assert!(b.get_collection(DB, "orders").is_ok(), "and the page applied");
 }
 
-/// UNIT P, P12 (ruled 6:33 PM): the retention pass leaves every options row alone while a pull is IN FLIGHT in this process, and each end of a pull releases
+/// the retention pass leaves every options row alone while a pull is IN FLIGHT in this process, and each end of a pull releases
 /// it. The pull registers itself before the first row of its first page is judged: a joiner that holds every row of the sender judges them not news and writes
 /// nothing, so only the registration tells the pass. (1) After the FIRST page only: kept; after the last page: released, and the pass collects the rows of the gone
 /// collections. (2) A pull forgotten with `forget_snapshot_progress` (a pull the transport abandoned): released. Mutants: the pull registered after its first page;
@@ -2058,7 +2058,7 @@ fn a_pull_in_flight_defers_the_collector_and_each_end_of_the_pull_releases_it() 
     assert!(options_of(&b, "g3").is_none(), "collected once the pull is forgotten");
 }
 
-/// UNIT P, P12b: forgetting every pull of a peer (the cluster layer's sweep of a member its list lacks) releases the collector, and clears the stored record and what the
+/// forgetting every pull of a peer (the cluster layer's sweep of a member its list lacks) releases the collector, and clears the stored record and what the
 /// pull staged of the carry. (A) A joiner that holds every row, stopped in the carry: a far pass keeps the row; after the forget it collects it. (B) A joiner that held
 /// nothing, stopped in the carry: its pull is recorded and has staged rows; after the forget neither is left, and a second forget finds nothing. Mutants: the forget leaves
 /// the registry set; the forget leaves the stored record; the forget leaves the staging.

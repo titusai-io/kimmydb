@@ -1,4 +1,4 @@
-//! A binding the register refuses writes nothing, the seed included (ADR-272, decision 6; unit F1).
+//! A binding the register refuses writes nothing, the seed included (ADR-272, decision 6).
 //!
 //! The seed turns the tombstone of a drop a member applied before it knew of any swap into a logical drop, when the name's first event
 //! arrives. For a binding on a member whose identity is gone it does so whatever the stage's stamp, because what the binding makes

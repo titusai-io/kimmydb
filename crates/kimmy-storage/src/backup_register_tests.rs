@@ -1,4 +1,4 @@
-//! The backup carries the register (ADR-272, decisions 4, 6 and 13; Q6.6, unit A). A backup is the logical form of a store: every table that
+//! The backup carries the register (ADR-272, decisions 4, 6 and 13). A backup is the logical form of a store: every table that
 //! decides what the store means. REGISTER, REGISTER_INFO, REGISTER_STAGES and the post-drop row decide which physical a swapped name answers
 //! from, what is still only information, and what a name's next physical takes, and none of them was carried: a restored member that had
 //! swapped a name lost the swap (the buried identity was not in the backup and nothing named the stage), or held a stage nothing could bind.
@@ -402,7 +402,7 @@ fn a_drop_the_seed_put_in_the_register_is_carried_and_in_effect_after_a_restore(
     );
 }
 
-// -- Test 10: the definition floor across a backup (the manager's addition to unit A; the B4 note's carry line) ----------------------------
+// -- Test 10: the definition floor across a backup (the B4 note's carry line) ----------------------------
 //
 // 10a: a stage that holds a floor, restored, holds the same floor (a pin), and through the restored name a definition at or below it is history.
 // 10b: a name whose post-drop row holds a floor, restored, holds the same floor in the row, and the next physical takes it, and the first
@@ -646,7 +646,7 @@ fn the_register_tables_are_carried_and_none_is_classed_as_not_carried() {
         ..source.find("const NOT_CARRIED").expect("the not-carried list")];
     let not_carried = &source[source.find("const NOT_CARRIED").expect("the not-carried list")..];
     let not_carried = &not_carried[..not_carried.find("];").expect("its end")];
-    // The names table (unit N) is the fifth: a physical's id to its database and names.
+    // The names table is the fifth: a physical's id to its database and names.
     let tables =
         ["REGISTER", "REGISTER_INFO", "REGISTER_STAGES", "REGISTER_POST", "REGISTER_NAMES"];
     for table in tables {
@@ -673,7 +673,7 @@ fn collection_record<'a>(
 #[test]
 fn a_visible_physical_holding_a_definition_at_or_below_its_own_floor_refuses_the_restore_as_damaged()
  {
-    // consistency check 4 (the tester's finding, ruled): what a flip's floor leaves cannot be below the floor, so a backup that says so was
+    // consistency check 4: what a flip's floor leaves cannot be below the floor, so a backup that says so was
     // damaged or hand-made, and is named and refused
     let w = world();
     let (m, _d) = member(&w);
@@ -860,7 +860,7 @@ fn a_restore_leaves_no_purge_deferral_whatever_the_source_held() {
     assert_eq!(rows(&r), 0, "a restore has no request in flight: nothing is deferred");
 }
 
-// -- The restore writes to a temporary path and renames it over the target only after every check has passed (ruled) -----------------------
+// -- The restore writes to a temporary path and renames it over the target only after every check has passed -----------------------
 
 #[test]
 fn a_backup_cut_mid_way_leaves_no_file_at_the_target_and_no_temporary_file() {
@@ -1165,7 +1165,7 @@ fn the_visible_physical_is_the_newest_binding_whose_collection_is_alive_in_the_b
     );
 }
 
-// -- Unit N: the names table and the base options in a backup -----------------------------------------------------------------------------
+// -- The names table and the base options in a backup -----------------------------------------------------------------------------
 //
 // The names table and the base options are carried by a backup (tags 17 and 18), copied as stored, and the restore refuses a row whose key
 // does not derive from its names or that does not decode. The refusals are modelled on
@@ -1336,7 +1336,7 @@ fn a_base_options_row_that_does_not_decode_refuses_the_restore() {
     assert!(error.contains("does not decode"), "the refusal names the check: {error}");
 }
 
-// -- The restore check's two clauses (ADR-272, unit N): every register event id and stage row is NAMED, and every collection has an options row ----
+// -- The restore check's two clauses (ADR-272): every register event id and stage row is NAMED, and every collection has an options row ----
 
 /// An event of a name that no names row holds is a backup that would restore a register nothing can read by name: refused, whole.
 #[test]
@@ -1380,7 +1380,7 @@ fn a_backup_with_a_collection_that_has_no_options_row_is_refused() {
     assert!(error.contains("no options row"), "the refusal names the check: {error}");
 }
 
-/// w1g (the 6:12 AM ruling, "an options row with no collection is valid", one-way ON PURPOSE): a backup with a GONE collection (its tombstone, no collection) and NO options row for it is ACCEPTED. `check_restored` clause 2 refuses a STANDING collection with no row
+/// w1g: a backup with a GONE collection (its tombstone, no collection) and NO options row for it is ACCEPTED. `check_restored` clause 2 refuses a STANDING collection with no row
 /// (the test beside it) and says nothing of a gone one: P12's collector may have taken the row of a collection whose tombstones are collected, and the member's own backup must restore. EXPECTED: green at 30f3fc04 (read: clause 2 walks the collections that stand);
 /// it changes at NO P commit and must stay green through P4 (whose normal-form check on the carried and restored ROWS must not add a "row for every tombstone" demand) and P12. Mutant (P4): clause 2 also demands a row for every tombstoned id.
 /// If it is RED at the first run, that is a finding for P (the ruling is not what the code does), not a test bug.
@@ -1440,7 +1440,7 @@ fn a_name_the_sender_stores_after_the_names_walk_is_named_by_the_last_page() {
     let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = s.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        // 20 = 4 x 5, the most measured: unitPGL/pgl-measure.txt:6
+        // 20 = 4 x 5, the most measured
         crate::test_pull::counted(
             &mut pages_applied,
             20,
@@ -1487,7 +1487,7 @@ fn a_recreation_stored_after_the_names_walk_is_named_by_the_last_page_with_its_p
     let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = s.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        // 16 = 4 x 4, the most measured: unitPGL/pgl-measure.txt:10
+        // 16 = 4 x 4, the most measured
         crate::test_pull::counted(
             &mut pages_applied,
             16,

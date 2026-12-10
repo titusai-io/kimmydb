@@ -1885,7 +1885,7 @@ impl Engine {
             (violations, filings, previous != next)
         };
 
-        // Told by its entry only where the append gives it a new arrival (unit ST, plan 1.3): a key the log already
+        // Told by its entry only where the append gives it a new arrival (plan 1.3): a key the log already
         // holds keeps its place, which a reader may have passed (a page's second removal under one stamp, an entry held
         // as state), and its change is told by the mark. Every position appends here, `Hold` included.
         let new_arrival = txn
@@ -2131,8 +2131,8 @@ impl Engine {
         })
     }
 
-    /// A loss-record entry for a collection that is GONE here, stamped above its floor, whose name's row says `field` (unit P, ruled
-    /// 1:07 PM): no collection is made (a record alone is no fact that makes one, and a row is never built from records), the entry is
+    /// A loss-record entry for a collection that is GONE here, stamped above its floor, whose name's row says `field`:
+    /// no collection is made (a record alone is no fact that makes one, and a row is never built from records), the entry is
     /// appended, so this member serves it onward, and its record is PARKED by collection id and document key with the row's `R`
     /// (`retention_ms`), exactly as `relay_loss_record` parks one for a document that has no row. The write that makes the collection again
     /// finds it there, in either order.
@@ -2456,7 +2456,7 @@ impl Engine {
         let unkeyed = self.append_unkeyed(txn, unkeyed_details(coll.id, &id, &filings))?;
         // **What a read returns changed, and no new arrival names the document** (a page's state, a carried delete, an
         // entry this member held delivered again): no stream is handed it, so the collection's mark is raised at the
-        // commit (unit ST, plan 1.2).
+        // commit (plan 1.2).
         if !new_arrival {
             txn.note_state_applied(&coll.db, &coll.name);
         } else if replayed {

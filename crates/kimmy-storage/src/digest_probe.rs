@@ -234,10 +234,10 @@ pub struct Uncovered {
 /// collection it asks the peer to answer.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DigestAsk {
-    /// The cut both sides judge "above" by. At an origin this side holds RAISED (unit DV, D1-b: a stalled origin,
+    /// The cut both sides judge "above" by. At an origin this side holds RAISED (a stalled origin,
     /// compared whole) it is the greatest stamp there can be; elsewhere it is the plain figure.
     pub cut: VersionVector,
-    /// (unit DV, D1-b) The PLAIN cut, `min` of the two witnessed vectors, never raised: what the answer's two sets of
+    /// (D1-b) The PLAIN cut, `min` of the two witnessed vectors, never raised: what the answer's two sets of
     /// origins are judged against (DV-3), so that a raise holds while D1-a holds.
     #[serde(default)]
     pub plain: VersionVector,
@@ -276,11 +276,11 @@ pub struct DigestEntry {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct DigestReply {
     pub entries: Vec<DigestEntry>,
-    /// (unit DV, [MINE DV-3]) Each origin at which the ANSWERING member holds a record or a bare tombstone above the
+    /// Each origin at which the ANSWERING member holds a record or a bare tombstone above the
     /// ask's plain figure, with the highest such stamp: from its kept rows' `maxw` and `bare_max`, no walk.
     #[serde(default)]
     pub above: VersionVector,
-    /// (unit DV, D1-a (3)) Each origin at which the answering member's VERSION vector is above the ask's plain figure,
+    /// Each origin at which the answering member's VERSION vector is above the ask's plain figure,
     /// with its figure there.
     #[serde(default)]
     pub version_above: VersionVector,
@@ -347,19 +347,19 @@ pub struct DigestRound {
     pub malformed: usize,
     /// The cut the collections were compared at: `min(W_A, W_B)`. Empty for a round that
     /// compared nothing. A document repair counts progress only for rows at or below the
-    /// cut of the finding that planned it (repair design section 4, R3). (unit DV) The PLAIN cut, never raised, so that a
+    /// cut of the finding that planned it (repair design section 4, R3). The PLAIN cut, never raised, so that a
     /// repair a raised comparison plans counts as before.
     pub cut: VersionVector,
-    /// (unit DV) What D1-a is judged by for this peer, where the peer answered: the plain cut, and the two sets of origins
-    /// above it on each side ([MINE DV-3]).
+    /// What D1-a is judged by for this peer, where the peer answered: the plain cut, and the two sets of origins
+    /// above it on each side.
     pub marks: Option<DigestMarks>,
 }
 
-/// (unit DV, D1-b) The figure a raised origin's cut carries: later than any clock, and still a stamp the wire can carry
+/// (D1-b) The figure a raised origin's cut carries: later than any clock, and still a stamp the wire can carry
 /// (`Hlc::MAX` holds a `wall_ms` above `i64::MAX`, which BSON refuses, so an ask raised to it would never be sent).
 pub const RAISED_CUT: Hlc = Hlc::new(i64::MAX as u64, u16::MAX);
 
-/// (unit DV, D1-a) One answered comparison's evidence for the stall of each origin, against the plain cut.
+/// (D1-a) One answered comparison's evidence for the stall of each origin, against the plain cut.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DigestMarks {
     /// The plain cut, `min` of the two witnessed vectors.
@@ -420,12 +420,12 @@ struct Facet {
 /// The requester's side, kept between the plan and the comparison.
 #[derive(Clone, Debug)]
 pub struct DigestPlan {
-    /// The cut: `min(W_A, W_B)`, fixed by the request, with each RAISED origin at the greatest stamp (unit DV, D1-b).
+    /// The cut: `min(W_A, W_B)`, fixed by the request, with each RAISED origin at the greatest stamp (D1-b).
     pub cut: VersionVector,
-    /// (unit DV) The plain cut, never raised.
+    /// The plain cut, never raised.
     pub plain: VersionVector,
-    /// (unit DV) Whether any origin of the cut is raised: a comparison with a raised origin also defers where this
-    /// side's own kept row of the collection changed between the plan and the comparison ([MINE DV-4]).
+    /// Whether any origin of the cut is raised: a comparison with a raised origin also defers where this
+    /// side's own kept row of the collection changed between the plan and the comparison.
     pub raised: bool,
     /// What to send.
     pub ask: DigestAsk,
@@ -501,7 +501,7 @@ impl Engine {
     ///
     /// A read of the rows, and, only if some collection is busy, one scan of
     /// the oplog: run under [`crate::blocking`].
-    /// `raise` names the origins the caller holds STALLED against this peer (unit DV, D1-a, judged by the transport's
+    /// `raise` names the origins the caller holds STALLED against this peer (judged by the transport's
     /// per-peer state): each is raised to [`RAISED_CUT`] in the cut, so that nothing at it is "above the cut" for this
     /// comparison, on either side (D1-b). The plain cut goes with the ask.
     pub fn digest_plan(
@@ -615,7 +615,7 @@ impl Engine {
             }
             entries.push(entry);
         }
-        // The two sets of origins the requester judges D1-a by (unit DV, [MINE DV-3]), against the ask's plain figure.
+        // The two sets of origins the requester judges D1-a, against the ask's plain figure.
         let (above, version_above) = Self::digest_marks_in(&txn, &ask.plain)?;
         Ok(Some(DigestReply { entries, malformed: 0, above, version_above }))
     }
@@ -655,7 +655,7 @@ impl Engine {
             }
             // Every predicate again, and the uncovered set again: something
             // that landed between the plan and now defers the collection.
-            // (unit DV, [MINE DV-4]) At a RAISED origin a write is no longer uncovered, so the test above cannot see one
+            // At a RAISED origin a write is no longer uncovered, so the test above cannot see one
             // that landed between the plan and now: with a raised origin, a change of this side's own kept row moves the
             // collection too.
             let moved = then.created != fresh.created
@@ -708,7 +708,7 @@ impl Engine {
         Ok(out)
     }
 
-    /// (unit DV, D1-a (2) and (3); [MINE DV-3]) The two sets of origins judged against `plain`: each origin at which
+    /// The two sets of origins judged against `plain`: each origin at which
     /// this member holds a record or a bare tombstone above it (from every kept row's `maxw` and `bare_max`: no walk of
     /// the documents), with the highest such stamp; and each origin at which its VERSION vector is above it, with its
     /// figure there.

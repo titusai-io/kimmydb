@@ -509,7 +509,7 @@ fn after_a_moved_entry_is_removed_a_restarted_member_gives_no_position_again() {
     );
 }
 
-/// Fault 18, part 2 (ruled): a retention pass whose removals at or ahead of a reader are of marked entries alone tells
+/// Fault 18, part 2: a retention pass whose removals at or ahead of a reader are of marked entries alone tells
 /// no reader, as no reader was ever handed a marked entry. A cluster stream (the embedding worker reads one) open at the
 /// tail before `u` arrived is not ended, and a resume from a token it gave before the pass is accepted: the worker has
 /// nothing to rescan. Kills "the record includes marked entries".

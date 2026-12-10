@@ -159,7 +159,7 @@ pub enum Error {
     ResumeTokenExpired,
 
     /// A change stream's resume this member cannot serve yet: it does not hold every write that shaped a document the
-    /// client was shown on another member (unit ST, N1). `behind` names the members whose writes it lacks. It holds
+    /// client was shown on another member (N1). `behind` names the members whose writes it lacks. It holds
     /// them once replication brings them, and the same token is then served: a retry, never a new start.
     #[error(
         "this member does not yet hold every write the client was shown; it waits for member(s) {}; retry",

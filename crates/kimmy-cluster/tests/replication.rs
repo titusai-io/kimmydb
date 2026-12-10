@@ -718,7 +718,7 @@ async fn a_field_delete_crosses_the_wire_in_a_snapshot_and_kills_the_life_the_re
 /// and no drop tombstone, and its digest of the collection differs from B's. The repair pulls B's page as a
 /// Converge page, which does not carry the floor: the burial tombstone is a carried delete of a field document
 /// for C, and C refused one with no state as corrupt, on every round, until the repair was abandoned.
-/// UNIT P (P8b, ruled 4:44 PM): the page names B's floor, a drop C has not taken at or after its life's creation, so the
+/// the page names B's floor, a drop C has not taken at or after its life's creation, so the
 /// Converge pull ENDS at its first page (nothing applied, no Converge row written) and the count kind's snapshot of the
 /// collection is planned: only a snapshot's page applies the drop first. The snapshot buries C's life (nothing of it is
 /// above the drop) and takes B's, so C ends holding what B holds: Y, not X, with B's floor.
@@ -2117,7 +2117,7 @@ async fn holed_members(writes: usize, a_holes: &[usize], r_holes: &[usize]) -> (
     let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = o.engine.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        // 40 = 4 x 10, the most measured: unitPGL/pgl-measure-int6.txt:45
+        // 40 = 4 x 10, the most measured
         kimmy_storage::test_pull::counted(
             &mut pages_applied,
             40,
@@ -2256,7 +2256,7 @@ async fn a_mark_added_below_a_spans_resume_point_reopens_the_span_from_its_new_b
         let mut pages_applied = 0;
         while !progress.is_complete() {
             let page = o.engine.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-            // 24 = 4 x 6, the most measured: unitPGL/pgl-measure-int6.txt:8
+            // 24 = 4 x 6, the most measured
             kimmy_storage::test_pull::counted(
                 &mut pages_applied,
                 24,
@@ -2342,7 +2342,7 @@ async fn a_window_ending_on_a_stamp_the_spans_origin_shares_resumes_at_that_stam
     let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = a.engine.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        // 12 = 4 x 3, the most measured: unitPGL/pgl-measure-int6.txt:34
+        // 12 = 4 x 3, the most measured
         kimmy_storage::test_pull::counted(
             &mut pages_applied,
             12,
@@ -2419,7 +2419,7 @@ async fn a_span_whose_lowest_entry_the_peer_collected_does_not_stop_replication_
     let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = a.engine.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        // 24 = 4 x 6, the most measured: unitPGL/pgl-measure-int6.txt:25
+        // 24 = 4 x 6, the most measured
         kimmy_storage::test_pull::counted(
             &mut pages_applied,
             24,
@@ -9479,7 +9479,7 @@ async fn lost_tail(kept: u64, lost: u64, startup_write: bool) -> LostTail {
     // The peer pulls every write, the lost ones included, window by window.
     let mut rounds_pulled = 0;
     while !peer.engine.version_vector().unwrap().covers(&writer.engine.version_vector().unwrap()) {
-        // 12 = 4 x 3, the most measured: unitPGL/pgl-measure-recut-cluster.txt:7
+        // 12 = 4 x 3, the most measured
         kimmy_storage::test_pull::rounds(
             &mut rounds_pulled,
             12,

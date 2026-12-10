@@ -231,7 +231,7 @@ fn a_late_write_the_next_late_writer_had_seen_is_not_a_head() {
 
 // ---------------------------------------------------------------------------------------------------------------- point 2
 
-/// The HLC rule (design note Q-F6, the manager's ruling): the product witnesses every applied entry's stamp (raise only) and a
+/// The HLC rule (design note Q-F6): the product witnesses every applied entry's stamp (raise only) and a
 /// local write ticks strictly above; a joined page state's version vector is witnessed into the clock. The primitive first: a
 /// `Writer` refuses a stamp that is not above the state's version vector.
 #[test]

@@ -40,7 +40,7 @@ pub const SWAP_IN_PROGRESS_RETRY_AFTER_SECS: u64 = 2;
 /// vectors it held before it made their collection, or while that collection has not arrived, which nothing bounds.
 pub const VECTORS_SETTLING_RETRY_AFTER_SECS: u64 = 2;
 
-/// `Retry-After` on a `503 resume_not_yet` (unit ST, N1): a hint. The refusal lasts until replication brings this member
+/// `Retry-After` on a `503 resume_not_yet` (N1): a hint. The refusal lasts until replication brings this member
 /// the writes the client was shown, which nothing bounds where their writer is down.
 pub const RESUME_NOT_YET_RETRY_AFTER_SECS: u64 = 2;
 
@@ -90,7 +90,7 @@ pub enum ErrorCode {
     NoVectors,
     ResumeTokenExpired,
     /// A change stream's resume this member cannot serve yet: it lacks writes that shaped a document the client was
-    /// shown on another member (unit ST, N1). `503`, nothing sent; the same token is served once it holds them. The
+    /// shown on another member (N1). `503`, nothing sent; the same token is served once it holds them. The
     /// body's `behind` names the members it waits for.
     ResumeNotYet,
     RateLimited,
@@ -700,9 +700,9 @@ impl ApiError {
         }
     }
 
-    /// A change stream's resume this member cannot serve yet (unit ST, N1): it lacks writes the client was shown on another
+    /// A change stream's resume this member cannot serve yet (N1): it lacks writes the client was shown on another
     /// member, from the members `behind` names. The body carries `behind`, one `{node, member}` per node: `member` says
-    /// whether this member's list has it, as `listed` answers, and is left out where there is no list to ask ([MINE 18]).
+    /// whether this member's list has it, as `listed` answers, and is left out where there is no list to ask.
     /// Refused before the upgrade.
     pub fn resume_not_yet(
         behind: &[kimmy_core::NodeId],
@@ -2017,7 +2017,7 @@ mod tests {
         assert_eq!(e.code, ErrorCode::ResumeTokenExpired);
     }
 
-    /// The core error's own conversion (unit ST, N1). No route reaches it today: the watch route maps "not yet" itself,
+    /// The core error's own conversion (N1). No route reaches it today: the watch route maps "not yet" itself,
     /// to name membership, and no other caller opens a SHOWN stream. It stays for the exhaustive match, and answers the
     /// same form with no membership to name.
     #[test]

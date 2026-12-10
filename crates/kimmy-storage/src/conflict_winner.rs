@@ -23,13 +23,13 @@ pub struct ConflictWinner {
     pub value: Option<Value>,
 }
 
-/// What a `conflictResolved` event reports (unit ST, pair 4d-2): read with the event, in its one read, on a stream whose events
+/// What a `conflictResolved` event reports: read with the event, in its one read, on a stream whose events
 /// are shown, and carried by it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConflictReport {
     /// The winner now at the place the record is about: `None` where no record or no cell stands.
     Winner(Option<ConflictWinner>),
-    /// **A report of an ended life** ([MINE 26]): the entry is history, or its lost write's stamp is history by the same
+    /// **A report of an ended life**: the entry is history, or its lost write's stamp is history by the same
     /// predicate, or its collection has no row. No value of any life is sent: the winner and the loser are left out.
     EndedLife,
 }
@@ -97,8 +97,8 @@ impl Engine {
     }
 
     /// [`Self::conflict_report`] for the collection's row (`None`: no row), in a read the caller holds; and the term the
-    /// report adds to H (unit ST, H-R): the record's vector; with no record, or a state that names no writer ([MINE 22]),
-    /// the no-record term ([MINE 33]'s figure); nothing for an ended life.
+    /// report adds to H (H-R): the record's vector; with no record, or a state that names no writer,
+    /// the no-record term (the figure); nothing for an ended life.
     pub(crate) fn conflict_report_in(
         &self,
         txn: &redb::ReadTransaction,
@@ -112,7 +112,7 @@ impl Engine {
             return Ok(None);
         };
         let Some(row) = row else { return Ok(Some((ConflictReport::EndedLife, None))) };
-        // [MINE 26]: the predicate of history is S2-H's, the life's floor in force: the entry's own stamp, or its lost
+        // The predicate of history is S2-H's, the life's floor in force: the entry's own stamp, or its lost
         // write's, at or below it.
         let floor = Engine::floor_in(&txn.open_table(tables::COLLECTIONS_DROPPED)?, row)?;
         let history = |hlc: kimmy_core::Hlc| floor.is_some_and(|floor| hlc <= floor);

@@ -116,7 +116,7 @@ pub fn mutants() -> Vec<Mutant> {
             // again after the horizon moved (ADR-085), which the covered-entry skip short-circuits, so that
             // grader runs with the skip OFF. On the DEFAULT protocol (skip on) the scripted probe
             // `v3m1_order_independent` kills it: entries the receiver does not cover still meet a dead life older
-            // than the joined horizon, and the order of the entries then decides (option (a) of the manager's
+            // than the joined horizon, and the order of the entries then decides (option (a) of the design
             // note: the rule is NOT equivalent under the skip).
             grader: Horizon { skip: false },
             probe: HorizonOrder,

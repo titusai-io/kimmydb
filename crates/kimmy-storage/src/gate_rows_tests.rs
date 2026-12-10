@@ -1,7 +1,7 @@
 //! The remake gate: a held STAGE with no register event must not decide whether a fact above the floor remakes a gone collection (the function table's rule: events only).
 //!
 //! The product's gate (`gone_plan` -> `register::is_swapped`, register.rs ~2301) is "a register event OR a held stage of the name"; the table's touch rule is events only. They differ when a stage was created ABOVE the identity's tombstone (the drop
-//! was then a plain drop, not a logical one) and no binding has arrived: 11 of the table's 1,023 cases. Ruled: the gate is wrong; members that take the same facts in different orders differ (the probe at 7f48e27d showed it in the order D, sc, W).
+//! was then a plain drop, not a logical one) and no binding has arrived: 11 of the table's 1,023 cases. The gate is wrong; members that take the same facts in different orders differ (the probe at 7f48e27d showed it in the order D, sc, W).
 //!
 //! THE FACTS (`world(true)`): `orders` held with its first document (the prefix); a drop D by a member that took the prefix; a stage created at sc ABOVE D (no binding); a write W above D by a member that had not heard D. In every order the facts
 //! meet a member that starts alike (it took the prefix and holds no stage), and the purger runs after each fact (a creation or a remake that meets rows not yet purged waits, and these tests do not re-offer: the probe's "D, W, sc" ended gone for that reason alone).

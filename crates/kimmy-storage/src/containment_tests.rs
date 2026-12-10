@@ -32,7 +32,7 @@ fn an_epoch_ahead(ahead_ms: u64, random: u8) -> Epoch {
 
 /// A restore into a halted host's directory mints strictly above the epoch the marker names, and
 /// the told epoch starts ABOVE the host's own clock, or the floor would not be binding and a mint
-/// from the clock alone would pass for the wrong reason (the tester's D).
+/// from the clock alone would pass for the wrong reason.
 #[test]
 fn a_mint_with_a_floor_starts_strictly_above_it() {
     let dir = tempfile::tempdir().unwrap();

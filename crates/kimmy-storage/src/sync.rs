@@ -1759,7 +1759,7 @@ impl Engine {
     fn run_txn<'r, 'e>(&'e self, run: &'r mut Run<'e>) -> Result<&'r WriteTxn<'e>> {
         if run.txn.is_none() {
             let txn = self.begin_write(WriterHolder::Replication)?;
-            // Before any entry of the run raises it: what an entry's apply asks of the vector "before" (unit ST, NR-27).
+            // Before any entry of the run raises it: what an entry's apply asks of the vector "before" (NR-27).
             txn.snapshot_witnessed()?;
             run.txn = Some(txn);
         }
@@ -1931,7 +1931,7 @@ impl Engine {
         {
             return Ok(true);
         }
-        // The floor of a standing collection is the later of its own tombstone and its database's (unit P, B5): a write at or below the
+        // The floor of a standing collection is the later of its own tombstone and its database's (B5): a write at or below the
         // database's drop is of a life that drop ended, whether or not this life's own floor says so.
         if let Some(collection) = collection
             && let Some(dropped) = self.memo_database_dropped_at(memo, &collection.db)?
@@ -2104,7 +2104,7 @@ pub(crate) fn aims_at_a_previous_incarnation(current: &CollectionMeta, dropped: 
 }
 
 /// Whether the floor a page names reaches the life standing here: the page's sender names a drop (its incarnation floor, named by its own
-/// coverage, ADR-163) that this member has NOT taken, and that is at or after the standing life's creation (unit P, ruled 4:44 PM). Own floor
+/// coverage, ADR-163) that this member has NOT taken, and that is at or after the standing life's creation. Own floor
 /// absent or below the page's, AND the page's floor `>=` the standing creation: a floor below the creation is a drop the standing life
 /// was made after, which this member knows by its own floor; one this member has already taken is no news. `floor` is `None` when the page
 /// names none, or its coverage does not name it: no evidence of a drop. Nothing else is asked: not the arriving life's creation, not its
@@ -2143,14 +2143,14 @@ pub(crate) fn page_floor_reaches_the_standing_life(
 pub(crate) struct Memo {
     collections: HashMap<CollectionId, Option<Arc<CollectionMeta>>>,
     dropped: HashMap<CollectionId, Option<Stamp>>,
-    /// The drop of a database, by name (a standing collection's writes are judged by it too: unit P, B5).
+    /// The drop of a database, by name (a standing collection's writes are judged by it too: B5).
     databases: HashMap<String, Option<Stamp>>,
-    /// What is known of the collections that are not held here, read once each (unit P's remake).
+    /// What is known of the collections that are not held here, read once each.
     pub(crate) gone: HashMap<CollectionId, crate::remake::GonePlan>,
 }
 
 impl Memo {
-    /// A collection made in the page's own transaction (unit P's remake), which no read of the committed state can see yet.
+    /// A collection made in the page's own transaction, which no read of the committed state can see yet.
     pub(crate) fn put_collection(&mut self, meta: CollectionMeta) -> Arc<CollectionMeta> {
         let meta = Arc::new(meta);
         self.collections.insert(meta.id, Some(Arc::clone(&meta)));
@@ -2437,7 +2437,7 @@ enum Judged {
     History,
     /// To be applied, into this definition.
     Apply(Arc<CollectionMeta>),
-    /// A Q7 loss record above the floor of a gone `field` collection (unit P): appended and parked with this retention, and no collection
+    /// A Q7 loss record above the floor of a gone `field` collection: appended and parked with this retention, and no collection
     /// is made.
     ParkLoss { retention_ms: u64 },
 }
@@ -2458,7 +2458,7 @@ impl Engine {
         }
 
         let Some(collection) = collection else {
-            // A Q7 loss record of a collection that is gone here is no fact that makes it again (unit P, ruled 1:07 PM): at or below the
+            // A Q7 loss record of a collection that is gone here is no fact that makes it again: at or below the
             // floor, or of a `document` name, it is history; above the floor of a `field` name it is parked with the row's `R`; with no row
             // the window stops; with the drop's rows still to be purged it is left untaken.
             if entry.kind.is_loss_record() {
@@ -2507,7 +2507,7 @@ impl Engine {
                 outcome.superseded += 1;
                 return Ok(Judged::History);
             }
-            // No tombstone of its own, and the database's drop covers the write, for a member that holds the name's row (unit P: both
+            // No tombstone of its own, and the database's drop covers the write, for a member that holds the name's row (both
             // floors): history at once, with no fetch. Without the row a member cannot say the name was never swapped, and stops.
             if !entry.kind.is_loss_record()
                 && self
@@ -2664,7 +2664,7 @@ impl Engine {
             // Whatever the batch knew about collections may be wrong after
             // this, whether or not the change turns out to apply.
             *memo = Memo::default();
-            // A definition stamped above the floor of a collection that is gone here makes it again from its row (unit P), after the
+            // A definition stamped above the floor of a collection that is gone here makes it again from its row, after the
             // bound and before the change is applied to what then stands; a remake that meets the drop's rows still to be purged leaves the
             // entry untaken
             if matches!(
@@ -2772,7 +2772,7 @@ impl Engine {
         // holds only a tombstone for was witnessed durably and dragged the clock at the next open. The bound inside
         // `apply_remote_in_txn` is never reached on those paths.
         self.refuse_entry_past_the_bound(entry)?;
-        // A document or a delete stamped above the floor of a collection that is gone here makes it again from its row (unit P), before it
+        // A document or a delete stamped above the floor of a collection that is gone here makes it again from its row, before it
         // is judged: the run is committed first, as for a schema change, since the remake takes the writer. A Q7 loss record does not (it is
         // parked by its own rule), and one that meets the drop's rows still to be purged is left untaken.
         if !entry.kind.is_loss_record()
@@ -2880,7 +2880,7 @@ impl Engine {
         Ok(Step::Taken)
     }
 
-    /// A loss record above the floor of a gone `field` collection, appended and parked in the run's transaction (unit P). When this
+    /// A loss record above the floor of a gone `field` collection, appended and parked in the run's transaction. When this
     /// opens that transaction the batch's memo is forgotten, as wherever a run's transaction opens ([`Memo`]): what is judged after
     /// this is judged under the writer.
     fn park_a_loss_record<'e>(
@@ -3093,7 +3093,7 @@ impl Engine {
                 }
 
                 // The creation is SEEN, whatever becomes of it below (history under a drop, adopted by a collection standing, made): its
-                // base options are kept for the name's id when they rise, with the creation's own `Hlc`, the entry's stamp (unit N). One
+                // base options are kept for the name's id when they rise, with the creation's own `Hlc`, the entry's stamp. One
                 // helper for every route, so the definition and the row cannot hold different creations' options.
                 let seen = crate::register::BaseOptions::of_creation(
                     &target.db,
@@ -3112,7 +3112,7 @@ impl Engine {
                 );
                 self.note_creation_seen(&seen)?;
                 // The definition follows the row, compared every time a creation is seen (a standing life adopts here, from a creation judged
-                // history too), after the row has committed on its own (unit P).
+                // history too), after the row has committed on its own.
                 #[cfg(test)]
                 race_hooks::reach(race_hooks::Race::OptionsRowCommitted);
                 self.follow_the_options_row(&target.db, &target.name)?;
@@ -3207,7 +3207,7 @@ impl Engine {
                             Ok(Some(_)) => {
                                 debug!(db = %target.db, collection = %target.name, "created a replicated collection");
                                 // Made from this creation's own options: the row may hold a later creation's, seen and not applied (a stop
-                                // after its row committed), and the definition follows the row (unit P).
+                                // after its row committed), and the definition follows the row.
                                 self.follow_the_options_row(&target.db, &target.name)?;
                                 // A drop of the name in effect here can hide the collection just made (ADR-272, decision 5):
                                 // counted and warned of, where the members that serve it cannot see it.
@@ -3462,7 +3462,7 @@ impl Engine {
             }
             OpKind::CreateIndex => {
                 let target: kimmy_core::IndexCreate = bson::deserialize_from_slice(body)?;
-                // NOT refused here yet (unit S, S5): a stage's indexes are copied into it by its CREATION ENTRY (Q6.7 unit 1), and until that
+                // NOT refused here yet (S5): a stage's indexes are copied into it by its CREATION ENTRY (Q6.7 unit 1), and until that
                 // is built the join and floor tests make the copy by hand as a CreateIndex addressed to the stage. The refusal of this arm lands
                 // with unit 1, with `refuse_a_schema_change_of_a_hidden_physical` as for the three below.
                 match settle(self.apply_remote_index(&target, entry))? {
@@ -4456,7 +4456,7 @@ pub(crate) fn at_the_resume_start() {
     race_hooks::reach(race_hooks::Race::ResumeStart);
 }
 
-/// An open has made every check of where its stream starts and has not yet returned it (unit ST, row ST-19): a race
+/// An open has made every check of where its stream starts and has not yet returned it (row ST-19): a race
 /// point for tests, nothing in a build that ships.
 pub(crate) fn at_the_end_of_the_open() {
     #[cfg(test)]
@@ -4569,7 +4569,7 @@ pub(crate) mod race_hooks {
         /// A resume from another member's token has passed its refusals by stamp and has not yet searched for where it
         /// starts (fault 18): a retention pass can commit in between.
         ResumeStart,
-        /// An open has made every check of where its stream starts and has not yet returned the stream (unit ST): a
+        /// An open has made every check of where its stream starts and has not yet returned the stream: a
         /// sweep's chunk or a page can commit in between.
         OpenEnd,
     }
@@ -5409,7 +5409,7 @@ mod tests {
         // the cluster. Observed as `applied=0, superseded=1021` every five
         // seconds, with the lag gauge reading the cluster's age.
         //
-        // Converging is necessary but not sufficient to show the cure is
+        // Converging is necessary but not sufficient to show the fix is
         // there, and on its own it does not discriminate: once the scan
         // reaches the violation at the oplog's head, `scanned_to` is the
         // peer's newest stamp, so clipping each origin to it happens to give
@@ -9738,7 +9738,7 @@ mod tests {
     /// The ordinary concurrent drop-and-write, which must **not** stop a
     /// batch (ADR-148). B drops a collection; A, which has not heard the
     /// drop yet, writes into it, so the write is stamped *after* the drop.
-    /// Since unit P the write is a fact above the collection's floor, so it
+    /// Since 0.62.0 the write is a fact above the collection's floor, so it
     /// makes the collection again from the row B kept (the write-after-a-drop
     /// ruling): the write lands, nothing is stranded, and everything behind it
     /// in the window lands too. (Before, a tombstone at all made the write
@@ -9799,7 +9799,7 @@ mod tests {
     /// history here, and the count half's replay brings it back where it belongs;
     /// nothing replays a definition, so a definition stamped after the drop stops
     /// the batch, as a collection B has no record of does, until the life it
-    /// belongs to arrives. Since unit P a member that holds the row of the name does
+    /// belongs to arrives. Since 0.62.0 a member that holds the row of the name does
     /// not stop: the definition is a fact above the collection's floor, so it makes
     /// the collection again from the row, dated just above the drop and re-dated (the
     /// remains of the life the drop ended, which A keeps in the same shape once it
@@ -9860,7 +9860,7 @@ mod tests {
     }
 
     /// A page that carries a life this member refuses brings nothing of it back over the collection a
-    /// definition above the drop made (unit P; this was the bound on the later-life stop, ADR-236 item
+    /// definition above the drop made (this was the bound on the later-life stop, ADR-236 item
     /// 4, which a member that holds the row no longer meets): B dropped and purged `orders`, and A, which
     /// has not heard the drop, made an index above it, so B made the collection again from the row,
     /// re-dated, with the index and none of the rows the drop removed. A's scoped page carries A's life
@@ -9928,7 +9928,7 @@ mod tests {
         assert!(b.witnessed_vector().unwrap().covers(&a.version_vector().unwrap()));
     }
 
-    /// UNIT P (P8, the keep test): a definition made above a drop never stops a member that holds the row of the name, and an index
+    /// a definition made above a drop never stops a member that holds the row of the name, and an index
     /// created and dropped again above the drop leaves a tombstone that is itself a fact above it, so the life that made it is KEPT, re-dated
     /// and empty, and not buried. C made and dropped an index before it heard B's drop: it keeps its life; B makes the collection again from its
     /// row at C's `CreateIndex`; A, which has not heard the drop either, makes an index and then keeps its life; and every member ends holding
@@ -9979,7 +9979,7 @@ mod tests {
         assert_eq!(ids_on(&b, "shop", "other"), ids_on(&a, "shop", "other"), "nothing stranded");
     }
 
-    /// UNIT P (P8): the resumed-page shape. A made an index on its life and dropped it again after B's drop; B takes the index and its drop
+    /// the resumed-page shape. A made an index on its life and dropped it again after B's drop; B takes the index and its drop
     /// by entries without a stop (it makes the collection again from its row, empty), and A, which then hears the drop, KEEPS its life:
     /// the index's tombstone is above the drop, so the keep test spares it, and the sweep removes the rows the drop ended. Both hold one empty,
     /// re-dated life. (This was "the answer is read from a resumed page too": B stopped at A's index, a pull cut short and resumed was
@@ -10267,7 +10267,7 @@ mod tests {
     }
 
     /// A vector configuration stamped after a local drop is a definition above the collection's
-    /// floor too, and makes it again from the row as an index creation does (unit P): no stop.
+    /// floor too, and makes it again from the row as an index creation does: no stop.
     #[test]
     fn a_vector_configuration_stamped_after_a_local_drop_makes_the_collection_again() {
         let (a, _da) = engine();

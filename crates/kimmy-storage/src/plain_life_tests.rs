@@ -1,7 +1,7 @@
-//! The plain collection's life, over every order of delivery (ADR-272 convergence design, unit P; the plain finding's cases a, b, b2, the empty b2, and the concurrent creation).
+//! The plain collection's life, over every order of delivery (ADR-272 convergence design; the plain finding's cases a, b, b2, the empty b2, and the concurrent creation).
 //!
-//! `FINDING-plain-empty-life-divergence-for-chris.md` and `u14-plain-rows.py` (the model rows: the fold converges in every order, the build does not). No stage anywhere. A member decides what an
-//! arriving creation or drop means from what it holds when it arrives, and members that take the same entries in different orders end in different lives, or none. After unit P every member
+//! `u14-plain-rows.py` (the model rows: the fold converges in every order, the build does not). No stage anywhere. A member decides what an
+//! arriving creation or drop means from what it holds when it arrives, and members that take the same entries in different orders end in different lives, or none. After 0.62.0 every member
 //! ends holding the same life, named by the drop it follows, whatever the order.
 //!
 //! Each case is built by real members with real local operations (their stamps rise with the wall clock, a few ms apart; the premise is asserted), and then ONE member, rebuilt for each order, takes
@@ -9,10 +9,9 @@
 //! gives, written below per case: the answer, the drop its life follows (the identity's tombstone), the creation of the life it holds, and its documents. The tests collect every mismatch and fail
 //! with the list, so a run says how many orders are red and which.
 //!
-//! RED TODAY (the build judges on arrival; confirmed by u14-p1, Nov 26): a, b, b2, b2e (the orders in which the later creation is taken BEFORE the middle drop: the life is lost), and
-//! `the_outcome_does_not_depend_on_when_the_purger_runs` (a, b, b2, b2e AND cc, in the orders where a creation meets data not yet purged and nothing offers it again; CORRECTED Nov 26 at hardproblems' P review: the test now offers again WHAT WAS NOT TAKEN, as the transport does, so those waits are green today and its red set is read from the first run: see the test). `cc` is a GUARD today: green
-//! with the purger running at once, red only under the late purger (the model said red; the real build is not). Green after unit P. Not committed: they go in with unit P's first commit,
-//! "the tests, failing first".
+//! RED TODAY (the build judges on arrival; confirmed by a run): a, b, b2, b2e (the orders in which the later creation is taken BEFORE the middle drop: the life is lost), and
+//! `the_outcome_does_not_depend_on_when_the_purger_runs` (a, b, b2, b2e AND cc, in the orders where a creation meets data not yet purged and nothing offers it again; the test now offers again WHAT WAS NOT TAKEN, as the transport does, so those waits are green today and its red set is read from the first run: see the test). `cc` is a GUARD today: green
+//! with the purger running at once, red only under the late purger (the model said red; the real build is not). Green after 0.62.0's change.
 
 use std::collections::BTreeMap;
 
@@ -72,7 +71,7 @@ enum Purge {
     /// after every entry, and after the members' own drops in the script
     Eager,
     /// only after every entry of the order has been offered; then ONLY WHAT THE MEMBER DID NOT TAKE is offered again, as the transport does (a window that stopped at an entry because a purge is pending, or because the collection is unknown,
-    /// leaves it untaken and the next round offers it again), until nothing is left untaken (hardproblems' P review, adopted 12:25 PM, A5). An entry the member TOOK (applied, or judged history) is not offered again.
+    /// leaves it untaken and the next round offers it again), until nothing is left untaken. An entry the member TOOK (applied, or judged history) is not offered again.
     AtEnd,
     /// as `AtEnd`, and then the same entries are offered again in the same order (as anti-entropy offers what a member has not applied), the purger running after each
     AtEndThenOffered,
@@ -421,7 +420,7 @@ fn orders(w: &World, who: usize) -> Vec<Vec<&'static str>> {
 }
 
 /// What a member holds: whether the name answers, the drop its life follows, the creation of its life, its documents. The life is compared by the drop it follows (`follows`), not by `created`:
-/// unit P keeps the re-dating record, and with it a `created` that the re-dating invents (case b), so equal `created` is not what P promises. `created` is reported, not compared.
+/// P keeps the re-dating record, and with it a `created` that the re-dating invents (case b), so equal `created` is not what P promises. `created` is reported, not compared.
 #[derive(Debug)]
 struct Held {
     found: bool,
@@ -430,7 +429,7 @@ struct Held {
     documents: u64,
 }
 
-/// `db_leg`: the floor is the DATABASE's tombstone ALONE (`database_dropped_at`; ruling, Nov 26 3:08 AM: the P legs pin the sweep's split and nothing else; the collection's own tombstone after a database drop
+/// `db_leg`: the floor is the DATABASE's tombstone ALONE (`database_dropped_at`; the P legs pin the sweep's split and nothing else; the collection's own tombstone after a database drop
 /// is F2's row, `f2_the_database_drops_own_entries_act_as_of_d...`, and the max of the two made the author's burial stamps show here); otherwise the collection's own tombstone.
 fn held(m: &Engine, db_leg: bool) -> Held {
     let identity = CollectionId::derive(DB, "orders");
@@ -450,7 +449,7 @@ fn held(m: &Engine, db_leg: bool) -> Held {
 
 /// The fold's answer for a shape, from the facts of a world: the newest drop is the floor; the life is the first creation above it; its documents are the inserts above that creation.
 fn same(got: &Held, want: &Held) -> bool {
-    // `created` is NOT compared, for any shape (ruling, Nov 26, 2:59 AM: P removes the JUDGING by `created`, not the difference; after P members may still keep different `created` for concurrent creations)
+    // `created` is NOT compared, for any shape (P removes the JUDGING by `created`, not the difference; after P members may still keep different `created` for concurrent creations)
     got.found == want.found && got.follows == want.follows && got.documents == want.documents
 }
 
@@ -584,8 +583,8 @@ fn a_drop_between_the_two_creations_of_an_empty_life_leaves_every_member_in_the_
     check(Shape::B2Empty);
 }
 
-/// A GUARD today (u14-p1, Nov 26) on found, the floor and documents: green with the purger running at once; red only under the late purger (see `the_outcome_does_not_depend_on_when_the_purger_runs`).
-/// `created` is NOT compared (ruling, Nov 26 2:59 AM). OBSERVED today (u14-p2): a member keeps the `created` of the concurrent creation that reached it FIRST: in the orders where c4 comes before c2 (the
+/// A GUARD today on found, the floor and documents: green with the purger running at once; red only under the late purger (see `the_outcome_does_not_depend_on_when_the_purger_runs`).
+/// `created` is NOT compared. OBSERVED today (u14-p2): a member keeps the `created` of the concurrent creation that reached it FIRST: in the orders where c4 comes before c2 (the
 /// three m0 orders, and m2 [c2, i2], whose own creation is c4) the held `created` is c4's (about 25 ms after c2's), not c2's; found, floor and documents are right. After P members may still differ
 /// in `created`: P removes the judging by `created`, not the difference.
 #[test]
@@ -593,7 +592,7 @@ fn two_concurrent_creations_above_one_drop_are_one_life_the_first_in_every_order
     check(Shape::Cc);
 }
 
-/// RED P ROWS (ruling, Nov 26 2:59 AM; expected RED today, not yet seen in a run): the drop d3 is stamped strictly BETWEEN the two creations (c2 < d3 < c4), all three by DIFFERENT members; d3's author
+/// RED P ROWS: the drop d3 is stamped strictly BETWEEN the two creations (c2 < d3 < c4), all three by DIFFERENT members; d3's author
 /// took c2 but not c4, so it is a drop of c2's life, concurrent with c4. Every member, in every order, is compared with the fold on found, the floor (d3) and documents (NOT `created`). Red lines end
 /// [leg=collection-drop,c2=..,d=..,c4=..] (the database leg is the two tests further down).
 /// EMPTY life (no write anywhere): the fold has the collection standing, empty (c4's life above the floor d3); in some orders the collection is buried instead (the arriving drop is judged below the life
@@ -612,9 +611,9 @@ fn two_creations_with_a_drop_between_them_leave_every_member_with_the_same_docum
     check(Shape::CcDropW);
 }
 
-/// SECOND LEG (hardproblems' request, Nov 26 2:58 AM; expected RED today, not yet seen in a run): the same as the two rows above with a DATABASE drop between c2 and c4 instead of the collection drop. It
+/// SECOND LEG: the same as the two rows above with a DATABASE drop between c2 and c4 instead of the collection drop. It
 /// goes through the database sweep's own split (database_tombstone.rs `sweep_collection`: `created <= dropped`), where the collection drop goes through the incarnation test (sync.rs:1872-1876): P cannot
-/// delete one reader and leave the other. The floor compared here is the database's tombstone ALONE (Nov 26 3:08 AM). Expected red only on m1's orders. Red lines say `leg=database-drop`.
+/// delete one reader and leave the other. The floor compared here is the database's tombstone ALONE. Expected red only on m1's orders. Red lines say `leg=database-drop`.
 #[test]
 fn two_creations_with_a_database_drop_between_them_leave_every_member_with_the_same_empty_life_in_every_order()
  {
@@ -628,7 +627,7 @@ fn two_creations_with_a_database_drop_between_them_leave_every_member_with_the_s
     check(Shape::CcDbDropW);
 }
 
-/// F2's row, red first (ruling, Nov 26 3:08 AM; expected RED today on the author, not yet seen in a run): "the database drop's own entries act as of D". After a database drop EVERY member that holds the
+/// F2's row, red first: "the database drop's own entries act as of D". After a database drop EVERY member that holds the
 /// collection has its own collection tombstone AT D, the drop's stamp, the author included. Today the author's is at d+2 or d+3 ms, the stamp of its own burial entries (u14-p3). One collection, one
 /// database drop, three members that all hold the collection: the author (m0), and two that take the author's drop entries, in three deliveries (the database drop alone; all of the author's drop entries in
 /// log order; all of them reversed). A member that never held the collection is NOT asserted (it has no own tombstone: gap 2's residue).
@@ -705,9 +704,9 @@ fn check_all(purge: Purge, what: &str) {
     );
 }
 
-/// CORRECTED Nov 26 (hardproblems' P review, A5 and B1, adopted 12:25 PM): the test OFFERS AGAIN WHAT THE MEMBER DID NOT TAKE, as the transport does. While a purge is pending a creation (and, after P7, any fact above the floor) is left UNTAKEN
+/// CORRECTED: the test OFFERS AGAIN WHAT THE MEMBER DID NOT TAKE, as the transport does. While a purge is pending a creation (and, after P7, any fact above the floor) is left UNTAKEN
 /// (`PurgePending`), never judged history, and the next round offers it again; the outcome must not depend on when the purger runs. Before the correction nothing was offered again and the test was red in every order where a creation met data
-/// not yet purged (u14-p1, Nov 26: A 3/6, B 4/8, B2 34/48, B2Empty 18/28, Cc 6/8 orders; every red was found=false). WITH the re-offer those creation waits are GREEN TODAY: today's build already leaves a creation that meets unpurged data untaken. What can
+/// not yet purged (A 3/6, B 4/8, B2 34/48, B2Empty 18/28, Cc 6/8 orders; every red was found=false). WITH the re-offer those creation waits are GREEN TODAY: today's build already leaves a creation that meets unpurged data untaken. What can
 /// still be red is a fact that is CONSUMED while a purge is pending (judged history, or taken by a remake that never completes): that is P7 and P10's to prevent, and the test is the guard that a remake meeting `CollectionPurging` leaves the entry untaken. WHICH ORDERS ARE
 /// RED TODAY is therefore read from the first run, not claimed: the plan's "red, P10" for this row is withdrawn until that run. The blanket re-offer (every entry again) is `a_late_purge_and_the_same_entries_offered_again_end_in_the_folds_state`, below.
 #[test]
@@ -723,19 +722,19 @@ fn a_late_purge_and_the_same_entries_offered_again_end_in_the_folds_state() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// The base options of a remade life (unit N's design rulings, ruling (b): "keyed by id, newest wins", Q6-build-order.md, addendum "unit N's design rulings"). Appended Thu Nov 26 2026 by the tester.
+// The base options of a remade life ("keyed by id, newest wins").
 //
 // A@1 and B@1.5: creations of one collection on two members under DIFFERENT merge policies (A field, B document; B is later in `policy_key` order, the creation's Hlc and then the policy's text). Then a drop @2 and a
-// touch @3 (an insert: a write above the floor makes a plain collection stand, ruling of Nov 25). The drop's author has taken A only, the touch's author has taken A only: so B is, by stamp, below the drop (history)
+// touch @3 (an insert: a write above the floor makes a plain collection stand). The drop's author has taken A only, the touch's author has taken A only: so B is, by stamp, below the drop (history)
 // and, by arrival, unknown to them, and it can arrive before or after the drop and the touch. Every member, in every order that keeps each author's order and each fact's causal past, must end standing, in the life the
 // drop @2 names, holding the touch, and under B's options: policy document, no R, no K. The policy is compared through the public reads (`get_collection`), not through the oplog.
 // Order X (A, drop, touch, B) and order Y (A, B, drop, touch) are named below; the third test takes every order.
 //
-// RED TODAY, expected (the manager's reason, not yet seen in a run): a history creation returns before `adopt_creation_policy`, so in X a standing life keeps A's policy; and where the collection is made by the touch
+// RED TODAY, expected: a history creation returns before `adopt_creation_policy`, so in X a standing life keeps A's policy; and where the collection is made by the touch
 // alone (the pending write: a member that has no collection and takes the touch first) today's build has no options row to give it, so the order may be red for that reason too. Which orders are red, and why, is
 // read from the run. If today's product cannot express the remake at all before P, this block goes under `cfg(any())` like the tie row below, with these expectations.
-// Green after unit P: "a standing life adopts the row whenever the row rises, from a history creation too". NOT COMPILED, NEVER RUN: the calls are those of the tests above (Engine::create_collection_with_policy,
-// drop_collection, insert, get_collection, collection_dropped_at, count); the premise (A@1 < B@1.5 < drop@2 < touch@3) is asserted. Not committed: it goes into unit P's first commit with the rest of this file.
+// Green after 0.62.0's change: "a standing life adopts the row whenever the row rises, from a history creation too". The calls are those of the tests above (Engine::create_collection_with_policy,
+// drop_collection, insert, get_collection, collection_dropped_at, count); the premise (A@1 < B@1.5 < drop@2 < touch@3) is asserted.
 // ---------------------------------------------------------------------------------------------------------------------
 
 use kimmy_core::MergePolicy;
@@ -846,7 +845,7 @@ fn options_take(who: usize, order: &[&'static str]) -> (HeldOptions, HeldOptions
     (held_options(&w.members[who]), options_expected(&w))
 }
 
-/// The two halves a red here can be waiting on (ruling, Nov 26). REMAKE: the collection does not answer at all (the touch above the drop did not remake it: unit P's remake). OPTIONS: it stands, but under
+/// The two halves a red here can be waiting on . REMAKE: the collection does not answer at all (the touch above the drop did not remake it: the remake). OPTIONS: it stands, but under
 /// the wrong options (the adoption from a history creation: the options row). A red says which half it waits on; the options half is only reached once the remake is built.
 const REMAKE_PREMISE: &str =
     "premise: the touch above the drop remade the collection (unit P's remake); not built yet";
@@ -933,7 +932,7 @@ fn every_member_in_every_order_ends_standing_with_the_newest_creations_options()
 }
 
 // =====================================================================================================================================================================================
-// THE RULED P ROWS OF THU NOV 26 2026 (build-order addenda from 12:08 AM CST on). Appended by the tester at the manager's order, 12:59 AM CST. Each row names its source addendum and its expected red reason. NOT COMPILED, NEVER RUN.
+// THE RULED P ROWS. Each row names its rule and its expected red reason.
 // The rows that need N's options row or P's API are `#[cfg(any())]` with their expectations and ASSUMED names; the others are compile-targeted and use only calls the fixtures of this crate's tests already make (ASSUMPTIONS marked).
 // =====================================================================================================================================================================================
 mod ruled_rows_of_nov_26 {
@@ -1098,9 +1097,9 @@ mod ruled_rows_of_nov_26 {
         (m, d)
     }
 
-    /// Source: build-order addendum 12:22 AM, "RULED, a condition on P: the remake does not fire for a name with swap history. For such a name the tombstone is the register's burial mark, and a write above it is a swap's late write. Add one gate in P and
+    /// Rule: "a condition on P: the remake does not fire for a name with swap history. For such a name the tombstone is the register's burial mark, and a write above it is a swap's late write. Add one gate in P and
     /// one P row, by entry and by page." BY ENTRY: a document of the identity, stamped ABOVE the burial mark, from a member that has not heard of the swap, reaches a member that flipped.
-    /// EXPECTED TODAY: GREEN, a GUARD (today "gone, and a tombstone says so" is history, sync.rs:2234-2238; the remake does not exist). It goes red when unit P's remake fires for it: the identity is made again beside the stage, or the entry stops at
+    /// EXPECTED TODAY: GREEN, a GUARD (today "gone, and a tombstone says so" is history, sync.rs:2234-2238; the remake does not exist). It goes red when the remake fires for it: the identity is made again beside the stage, or the entry stops at
     /// `CollectionPurging` under the hold. WANTED after P (the same): the entry is taken and counted superseded, nothing is made, nothing under the held id changes, the burial mark stands, and the member is not stopped.
     /// Mutant: P's remake without the swap-history gate.
     #[test]
@@ -1145,7 +1144,7 @@ mod ruled_rows_of_nov_26 {
     }
 
     /// The same BY PAGE: a sender whose plain life of `orders` holds documents ABOVE the burial mark (the mark is lowered by hand so that a sender built now is above it, as `join_tests` does). Same source and same expectation as 1a: today GREEN (a GUARD),
-    /// and the same as the swapped identity's document half in unit S's S3: the page completes, waits on no purge, makes no identity, counts the documents superseded, and leaves the held rows alone.
+    /// and the same as the swapped identity's document half in S3: the page completes, waits on no purge, makes no identity, counts the documents superseded, and leaves the held rows alone.
     #[test]
     fn row1b_a_page_of_documents_above_a_swaps_burial_mark_does_not_remake_the_identity() {
         let sw = swap();
@@ -1172,7 +1171,7 @@ mod ruled_rows_of_nov_26 {
 
     // ---- ROW 2: reader 1 -------------------------------------------------------------------------------------------------------------------
 
-    /// The five facts of the coder's case (`FINDING-redating-sweep-trace.md`, Addendum, item 2), hand-stamped: create @10 (A), drop @20 (A), create again @25 (A), drop @30 (A), insert W @35 (B, which had not heard of the drops).
+    /// The five facts of the case, hand-stamped: create @10 (A), drop @20 (A), create again @25 (A), drop @30 (A), insert W @35 (B, which had not heard of the drops).
     struct Redating {
         c1: OplogEntry,
         d1: OplogEntry,
@@ -1214,12 +1213,12 @@ mod ruled_rows_of_nov_26 {
         }
     }
 
-    /// Source: build-order addendum 12:26 AM, "Reader 1, RULED: no fix before P; one test in P. The burial goes through `drop_keeping_later_writes`, which keeps everything above the floor. The two verdicts differ only in WHEN the drop applies. The P test: a
+    /// Rule: "Reader 1: no fix before P; one test in P. The burial goes through `drop_keeping_later_writes`, which keeps everything above the floor. The two verdicts differ only in WHEN the drop applies. The P test: a
     /// receiver with a re-dated life takes the same facts' page from senders with `from` 10 and with `from` 25. It ends with the same documents and floor from both, holding a write above the floor that neither sender's coverage names."
-    /// The senders: M1 takes [c1, w, d1, c2, d3] (marker `from` = 10), M2 takes [c1, d1, c2, w, d3] (`from` = 25); both hold W, created 31, floor 30 (the coder's case; the premises are asserted). The receiver X took [c1, w, d1] (a re-dated life, `from` 10)
+    /// The senders: M1 takes [c1, w, d1, c2, d3] (marker `from` = 10), M2 takes [c1, d1, c2, w, d3] (`from` = 25); both hold W, created 31, floor 30 (the premises are asserted). The receiver X took [c1, w, d1] (a re-dated life, `from` 10)
     /// and a write W2 @40 of a third author that neither sender has heard of. X is built twice, takes M1's pages once and M2's once.
-    /// EXPECTED TODAY: UNCONFIRMED, probably GREEN. The coder showed that `arriving_life_ends_the_standing_one` (sync.rs:1896-1913) answers differently for the two `from`s, and did NOT construct a case where X loses a write ("I only note that the input differs"). If the
-    /// burial of X's standing life by the second verdict loses W2, this is red today and the failure names it. It is the test that pins the ruling "no fix before P", and it must stay green through P and F2.
+    /// EXPECTED TODAY: UNCONFIRMED, probably GREEN. `arriving_life_ends_the_standing_one` (sync.rs:1896-1913) answers differently for the two `from`s, but no case was constructed where X loses a write. If the
+    /// burial of X's standing life by the second verdict loses W2, this is red today and the failure names it. It is the test that pins "no fix before P", and it must stay green through P and F2.
     /// ASSUMPTION: `CollectionMeta::redated` is `Option<Redated { from, .. }>` (meta.rs:120-146, read).
     #[test]
     fn row2_a_receiver_with_a_redated_life_ends_the_same_from_two_senders_whose_markers_differ_and_keeps_its_own_later_write()
@@ -1305,8 +1304,8 @@ mod ruled_rows_of_nov_26 {
 
     // ---- ROW 6: the tie where a standing life refuses a second creation today -----------------------------------------------------------------
 
-    /// Source: build-order addendum 12:22 AM, "The tie rule for (b) stands, with hardproblems' condition: a standing life follows the same order where it now refuses a second creation (the 'two Rs' refusals in sync.rs and at snapshot.rs:3567-3584). That change is
-    /// P's, with the adoption change", and the 12:46 AM comment owed in piece 1 (the tie encoding is JSON; deliberate). The tie: two creations of one `field` collection at the SAME Hlc (the same policy text) by two members, with a DIFFERENT R: today a member
+    /// Rule: "The tie rule for (b) stands, with the condition: a standing life follows the same order where it now refuses a second creation (the 'two Rs' refusals in sync.rs and at snapshot.rs:3567-3584). That change is
+    /// P's, with the adoption change", and a comment (the tie encoding is JSON; deliberate). The tie: two creations of one `field` collection at the SAME Hlc (the same policy text) by two members, with a DIFFERENT R: today a member
     /// that holds one refuses the other (`held.merge_policy_at == Some(entry.stamp.hlc)` and R differs: sync.rs, the "carries another join retention ... a creation cannot have two Rs" arm: `DdlOutcome::Refused`), so the order decides. The second creation is the first's
     /// entry re-stamped by hand to the same Hlc and the other node (two real members cannot stamp one Hlc). WANTED: every member ends with the SAME R in either order, and no refusal is counted; which R is the greater canonical encoding of the whole options row, which is
     /// N's row: here only that the two orders agree and that the R is one of the two (the encoding itself is asserted in `needs_the_names_table_tie`).

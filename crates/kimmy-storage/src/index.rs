@@ -1222,7 +1222,7 @@ fn logged_definition(db: &str, collection: &str, index: &IndexMeta) -> kimmy_cor
 /// The name an index entry of `collection` is logged under, and its id: the collection's own, except for a hidden physical (a stage, a
 /// recreation), whose entry is the one its origin logged for the LOGICAL name (the index was made on `orders` and copied to the
 /// physical), so that the entry under one stamp is the same bytes on every member and names a collection every peer can place
-/// (ADR-272, decision 6; Q6.6, unit C2c).
+/// (ADR-272, decision 6).
 fn logged_collection<'a>(db: &str, collection: &'a str) -> (&'a str, CollectionId) {
     let name = kimmy_core::swap::logical_of_stage(collection)
         .or_else(|| kimmy_core::logical_of_recreation(collection))

@@ -1,4 +1,4 @@
-//! The Document-vs-Field metamorphic check (phase F, point 4; Rust only, no combined Python model, ruled).
+//! The Document-vs-Field metamorphic check (phase F, point 4; Rust only, no combined Python model).
 //!
 //! On a workload where last-writer-wins and the join agree (no delete, every document written by one member only; so no two
 //! writes to a key are concurrent), the two policies must end identically: the same documents, the same appended / held /

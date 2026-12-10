@@ -104,7 +104,7 @@ fn converge_scope(into: &Engine, from: &Engine, scope: CollectionId) -> Snapshot
     let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        // 20 = 4 x 5, the most measured: unitPGL/pgl-measure.txt:4982
+        // 20 = 4 x 5, the most measured
         let done = crate::test_pull::counted(
             &mut pages_applied,
             20,
@@ -187,7 +187,7 @@ fn revc_a_retention_pass_between_two_converge_pages_resurrects_nothing() {
     let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = s.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        // 12 = 4 x 3, the most measured: unitPGL/pgl-measure.txt:5032
+        // 12 = 4 x 3, the most measured
         let done = crate::test_pull::counted(
             &mut pages_applied,
             12,
@@ -535,7 +535,7 @@ fn revc_a_third_members_collected_delete_is_the_documented_pairwise_window() {
     assert_eq!(done.created, 1, "the documented window did not open: {done:?}");
 }
 
-/// Minor m1 (convergence), **re-pinned by unit ST, C1 (fault 14; ADR-163's addendum): a document's carried delete is
+/// Minor m1 (convergence), **re-pinned in 0.62.0 (fault 14; ADR-163's addendum): a document's carried delete is
 /// no longer gated by the sender's coverage, so a repaired delete IS relayed.** C deletes `x`; A and B lose the entry
 /// (witnessed, not applied). B's repair from C applies the tombstone over B's live row. A's repair from B now applies
 /// B's tombstone too, though B's own coverage never named it: whoever takes a sender's coverage takes its whole state
@@ -1410,7 +1410,7 @@ fn random_history(seed: u64, steps: usize) -> Seen {
                             ));
                         }
                     } else if let Some((r_stamp, r_live)) = mine {
-                        // Unit ST, C1 (ADR-163's addendum): a newer delete is taken whether or not the
+                        // ADR-163's addendum: a newer delete is taken whether or not the
                         // sender's coverage names it, so none is set aside as "unvouched" any more.
                         let covered =
                             members[s].e().version_vector().unwrap().get(s_stamp.origin());

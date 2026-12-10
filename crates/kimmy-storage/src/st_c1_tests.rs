@@ -1,4 +1,4 @@
-//! Unit ST, pair 5: C1 (ST plan, draft 13e, 1.8 and 4.8; hardproblems part 6; fault 14). A snapshot page's carried
+//! C1. A snapshot page's carried
 //! DOCUMENT delete is applied whether or not the sender's coverage names its stamp, and is refused only where its stamp is
 //! beyond this member's clock bound, which stops the page:
 //! - C1-1: a member that took a delete bare, above its own vector, serves a whole snapshot: no receiver claims the older
@@ -109,7 +109,7 @@ fn window(b: &Engine, entries: &[OplogEntry]) {
     .unwrap();
 }
 
-/// C1's world (the tester's probe e68fb03e, in storage, the snapshot handed over by hand): A holds more rows than a page,
+/// C1's world: A holds more rows than a page,
 /// document 1 sorting first; B and M2 take them. A deletes document 1 (d1); later B, which has not heard d1, deletes it
 /// too (w). A takes ONE page of B's whole snapshot, said to be: a snapshot that stopped between two pages. So A stores w
 /// bare over d1, and A's own vector covers d1 and not w. M2 holds the document live and has heard neither delete.

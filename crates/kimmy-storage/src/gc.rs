@@ -128,7 +128,7 @@ impl Engine {
                 + self.collect_dropped_collections(tombstone_cutoff, oplog_cutoff)?
                 + self.collect_dropped_indexes(tombstone_cutoff)?,
         };
-        // After the tombstones: an options row nothing holds any more (unit P, P12) goes with the last tombstone that covered it
+        // After the tombstones: an options row nothing holds any more (P12) goes with the last tombstone that covered it
         self.collect_options_rows()?;
         // The one place the violations table's `through` moves forward, when
         // the table is ready, in every pass: a start that found no violation
@@ -151,7 +151,7 @@ impl Engine {
         Ok(outcome)
     }
 
-    /// Collect the options rows nothing holds (unit P, P12): no collection stands under the id, neither its own tombstone nor its database's is held,
+    /// Collect the options rows nothing holds (P12): no collection stands under the id, neither its own tombstone nor its database's is held,
     /// the id has no names row, and NO PULL IS IN FLIGHT: a pull this process is in the middle of (`pulls_in_flight`, set before a page's rows are
     /// judged, so on the first page too) judged the rows the member held not news and relies on them until it completes, and a later page of it may
     /// bring the tombstone of one; a stored progress record also defers the pass, as insurance. Never by comparing the row's `at` with a cutoff, and

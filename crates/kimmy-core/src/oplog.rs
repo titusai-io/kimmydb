@@ -223,14 +223,14 @@ pub struct Issued {
     /// is one the stream that issued it was allowed to read over. Never a number read later: a pass between the batch's
     /// read and the token's making was judged by nobody. 0 judges a resume on every removal.
     pub pass: u64,
-    /// For a collection stream's token (unit ST, R2): the issuing member's clock when the FIRST stream of this chain
+    /// For a collection stream's token (R2): the issuing member's clock when the FIRST stream of this chain
     /// was opened. A resume is refused where it is at or before the member's mark. `None` on any other stream's token,
     /// which is judged by its own stamp.
     pub opened: Option<Hlc>,
-    /// For a collection stream's token (unit ST, R3): the lowest stamp its chain delivered for the collection,
+    /// For a collection stream's token (R3): the lowest stamp its chain delivered for the collection,
     /// creations apart. Carried, and not yet read.
     pub lowest: Option<Hlc>,
-    /// **H** (unit ST, N1): on a SHOWN stream's token, a vector at or above every write that shaped a document its client
+    /// **H** (N1): on a SHOWN stream's token, a vector at or above every write that shaped a document its client
     /// was shown. A member serves a resume from another member's token only once its witnessed vector holds it, and
     /// answers "not yet" until then. `None` on the WAKE-UP reader's token; empty on a SHOWN chain that showed nothing,
     /// which asks for nothing. A token with none is judged by its delivered vector.
@@ -262,10 +262,10 @@ const SINGLE_STAMP_LEN: usize = Stamp::KEY_LEN;
 /// The first byte of an issued token. A single-stamp token has no version
 /// byte, and is told apart by its length, which no issued token can have.
 /// Version 4 carried the retention pass (fault 18); version 5 adds, after the delivered vector, a flag byte and the
-/// unit ST fields it names. One version is read at a time.
+/// v5 fields it names. One version is read at a time.
 const ISSUED_VERSION: u8 = 5;
 
-/// The flag byte's bits: which of the unit ST fields follow, in this order, then `endedThrough`, then the vector of what
+/// The flag byte's bits: which of the v5 fields follow, in this order, then `endedThrough`, then the vector of what
 /// was told of state held (`heldTold`) and the vector of mark times told, each a count and its origins as `h` is.
 /// [`HAS_AGAIN`] has no field after it: the bit is the whole of "tell the drop again".
 const HAS_OPENED: u8 = 1;
@@ -321,7 +321,7 @@ impl ResumeToken {
         }
     }
 
-    /// This token with its chain's `opened` and `lowest` (unit ST). A token with no issuer is returned as it is.
+    /// This token with its chain's `opened` and `lowest`. A token with no issuer is returned as it is.
     pub fn in_chain(mut self, opened: Option<Hlc>, lowest: Option<Hlc>) -> Self {
         if let Some(issued) = &mut self.issued {
             issued.opened = opened;
@@ -330,7 +330,7 @@ impl ResumeToken {
         self
     }
 
-    /// This token with its stream's H (unit ST, N1). A token with no issuer is returned as it is.
+    /// This token with its stream's H (N1). A token with no issuer is returned as it is.
     pub fn in_h(mut self, h: Option<VersionVector>) -> Self {
         if let Some(issued) = &mut self.issued {
             issued.h = h;
@@ -400,7 +400,7 @@ impl ResumeToken {
             buf.extend_from_slice(&origin.to_bytes());
             buf.extend_from_slice(&hlc.to_bytes());
         }
-        // Version 5's tail (unit ST): which fields follow, then each that does.
+        // Version 5's tail: which fields follow, then each that does.
         let flags = u8::from(issued.opened.is_some()) * HAS_OPENED
             + u8::from(issued.lowest.is_some()) * HAS_LOWEST
             + u8::from(issued.h.is_some()) * HAS_H
@@ -475,7 +475,7 @@ impl ResumeToken {
             return Err(Error::MalformedResumeToken);
         }
         let delivered = vector_at(&raw, ISSUED_HEADER_LEN, origins)?;
-        // Version 5's tail (unit ST): a flag byte, then the fields it names, and nothing after.
+        // Version 5's tail: a flag byte, then the fields it names, and nothing after.
         let flags = raw[tail];
         if flags & !FLAGS != 0 {
             return Err(Error::MalformedResumeToken);
@@ -783,7 +783,7 @@ mod tests {
     fn malformed_issued_tokens_are_rejected() {
         let raw = URL_SAFE_NO_PAD.decode(issued_token().encode()).unwrap();
 
-        // the version before the epoch existed, the ones before the pass and unit ST's fields, and one nobody issues
+        // the version before the epoch existed, the ones before the pass and v5's fields, and one nobody issues
         for version in [2, 3, 4, 6] {
             let mut wrong_version = raw.clone();
             wrong_version[0] = version;
@@ -875,7 +875,7 @@ mod tests {
         );
     }
 
-    /// ST-17 (unit ST, R2; white-box, with the cure): version 5 round-trips `opened` and `lowest`, each alone, both and
+    /// ST-17 (R2; white-box, with the fix): version 5 round-trips `opened` and `lowest`, each alone, both and
     /// neither, with K1's pass number beside them; a byte of the tail out of place is malformed.
     #[test]
     fn a_tokens_chain_fields_round_trip_beside_its_pass() {

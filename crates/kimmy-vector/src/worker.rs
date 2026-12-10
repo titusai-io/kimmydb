@@ -997,7 +997,7 @@ impl EmbeddingWorker {
                 resume_after: resume.clone(),
                 // No recorded position means everything so far is unembedded.
                 start_at: resume.is_none().then_some(Hlc::ZERO),
-                // The one reader that is shown no document (unit ST, plan 3.5.7): it acts on each entry, and keeps
+                // The one reader that is shown no document (plan 3.5.7): it acts on each entry, and keeps
                 // pair C's boundary.
                 reader: Reader::WakeUp,
             };

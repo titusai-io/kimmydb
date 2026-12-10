@@ -37,7 +37,7 @@ fn transfer_under(into: &Engine, from: &Engine, mut progress: SnapshotProgress) 
     let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        // 16 = 4 x 4, the most measured: unitPGL/pgl-measure.txt:5988
+        // 16 = 4 x 4, the most measured
         let outcome = crate::test_pull::counted(
             &mut pages_applied,
             16,
@@ -3744,9 +3744,9 @@ fn a_chunk_from_below_a_marker_with_no_record_is_refused_by_a_converge_page() {
     claim_refused_by(&world, counted, "a converge page");
 }
 
-// -- A stream of a vector collection is told when a sweep takes its chunks (unit ST, R2) ------------------------------
+// -- A stream of a vector collection is told when a sweep takes its chunks (R2) ------------------------------
 
-/// ST (the tester's SHOULD on ST-29, ruled): a client can watch a vector collection by its name (kimmy-api exec.rs's
+/// ST: a client can watch a vector collection by its name (kimmy-api exec.rs's
 /// `collection`, "the one place every client's read, write and subscription by name passes"). B made `shop.orders`, a
 /// `field` collection with a `byo` vector configuration, after A's drop of the name, took A's document 1 and holds a
 /// client's vector of it. A stream of the vector collection is open and idle when the drop reaches B: the sweep buries

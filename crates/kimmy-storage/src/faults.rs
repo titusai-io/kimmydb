@@ -1,8 +1,8 @@
 //! Records no write path can produce, for the tests of readers that must
 //! survive them (ADR-187): a document record that does not decode, a
 //! collection whose metadata does not, and a well-formed record written as it
-//! is (unit ST, NR-6 (ii): a `field` tombstone whose merge state names no
-//! writer, [MINE 22]). Under `cfg(test)` and the `test-hooks`
+//! is (NR-6 (ii): a `field` tombstone whose merge state names no
+//! writer). Under `cfg(test)` and the `test-hooks`
 //! feature, which only another crate's dev-dependency enables, so absent from
 //! every build that ships.
 //!
@@ -27,8 +27,8 @@ impl Engine {
         txn.commit().expect("the commit");
     }
 
-    /// Store `record` as the record of `id` in `coll`, as it is: a record no write path produces (unit ST, NR-6 (ii): a
-    /// `field` tombstone whose merge state names no writer, [MINE 22]). It replaces a tombstone with a tombstone, so the
+    /// Store `record` as the record of `id` in `coll`, as it is: a record no write path produces (NR-6 (ii): a
+    /// `field` tombstone whose merge state names no writer). It replaces a tombstone with a tombstone, so the
     /// live count has nothing to move.
     pub fn store_doc_record_for_test(
         &self,
@@ -50,7 +50,7 @@ impl Engine {
     }
 
     /// Raise this member's WITNESSED vector at `stamp`'s origin to `stamp`, with nothing applied, logged or served: **a
-    /// vector claim no write path produces** (unit ST, NR-27 (i)). Under K1 no healthy member's witnessed vector claims a
+    /// vector claim no write path produces** (NR-27 (i)). Under K1 no healthy member's witnessed vector claims a
     /// write it lacks; this plants that divergence, for a repair to heal. Only the witnessed vector moves: it stands at or
     /// above the served one already, so invariant I (ADR-173) holds, and no document, count or arrival changes.
     pub fn claim_witnessed_for_test(&self, stamp: &kimmy_core::Stamp) {

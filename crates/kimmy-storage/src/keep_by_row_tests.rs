@@ -1,6 +1,6 @@
-//! Unit P, P8 (i): the keep test of a drop reads the options row of the id. A standing life that a drop would bury (nothing of it is stamped above
+//! The keep test of a drop reads the options row of the id. A standing life that a drop would bury (nothing of it is stamped above
 //! the drop) is KEPT when the row's `at` is above the drop: a creation of the name stands above the drop, so the life is the CREATION's, dated by
-//! it, and not the remains of the life the drop ended (ruled 3:33 PM). It carries no Redated marker, the drop's floor is taken, and what the drop
+//! it, and not the remains of the life the drop ended. It carries no Redated marker, the drop's floor is taken, and what the drop
 //! ended of it is swept.
 
 use bson::doc;

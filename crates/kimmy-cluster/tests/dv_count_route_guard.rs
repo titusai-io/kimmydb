@@ -1,9 +1,8 @@
-//! Unit DV, row DV-11 (DV plan, draft 5): a GUARD. Fault 20's delete form with UNEQUAL counts is mended by the COUNT
+//! A GUARD. Fault 20's delete form with UNEQUAL counts is mended by the COUNT
 //! half of the divergence check, through the running loop, with nothing forced: B's count probe of A differs twice (a
 //! finding); the loop plans a `Replay` of the collection; A refuses it below its bare tombstone's held span (ADR-284);
 //! B takes the collection's snapshot, and ST's C1 applies the carried delete over B's live document, as an entry. GREEN
-//! at DV's red and at its cure: it pins that route. The world is the tester's probe's (80074eac); measured as
-//! `qswProbe-cand20count` leg (a).
+//! before and after the fix: it pins that route.
 //!
 //! The planned repair is read from the round report's record (`repairs_planned`). Claims are written as what
 //! should hold; a failure at a "premise:" line says nothing about the product.

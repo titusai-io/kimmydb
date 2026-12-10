@@ -40,8 +40,8 @@ const HOLE_ROUNDS: usize = 4 * (HOLE_DOCS_MOST as usize / kimmy_storage::SNAPSHO
 const BATCHES: usize = 32;
 /// How long the loop may go with no new event before a row says it hung: four times the longest gap between two of its
 /// events measured, 65,024 ms, under sixteen busy spinners at nice 0 with the test at nice 19
-/// (unitPGL/HPT-diag-3-gaps-coder.txt:6; a gap the old 60 s stop cut at >= 51,408 ms, :20, was cut there, not measured;
-/// unloaded the longest is 2,523 ms, unitPGL/HPT-diag-4-1.txt:441). Above the longest the loop is made to go with no
+/// (a gap the old 60 s stop cut at >= 51,408 ms was cut there, not measured;
+/// unloaded the longest is 2,523 ms). Above the longest the loop is made to go with no
 /// event, one round: its dial (`CONNECT_TIMEOUT`, 5 s, and `HANDSHAKE_TIMEOUT`, 10 s), its pages up to the round's limit,
 /// [`crate::transport::REQUEST_TIMEOUT`] less the 5 s page reserve, and the last page's request, `REQUEST_TIMEOUT` again:
 /// 70 s. **Only a hang guard:** what a row is decided by is the ticks its loop ran, which [`run_until`] counts.
@@ -116,8 +116,7 @@ async fn pull(into: &Node, from: &Node) {
 async fn pull_until_level(into: Arc<Engine>, from: SocketAddr) {
     let mut rounds = 0;
     loop {
-        // 16 = 4 x 4, the most measured: unitPGL/hpt-measure-diag4-unloaded.txt:14 (2 under load,
-        // unitPGL/hpt-measure-diag3-loaded.txt)
+        // 16 = 4 x 4, the most measured (2 under load)
         let outcome = kimmy_storage::test_pull::rounds(
             &mut rounds,
             16,
@@ -582,7 +581,7 @@ async fn a_full_carry_of(shape: Shape, how: Run, count: usize, cap: usize) -> (W
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_pull_is_given_a_round_in_every_tick_while_every_slot_is_carried() {
     let _alone = ONE_WORLD_AT_A_TIME.lock().await;
-    // 52 = 4 x 13, the ticks measured: unitPGL/HPT-diag-4-1.txt:3
+    // 52 = 4 x 13, the ticks measured
     const CAP: usize = 52;
     let (world, ticks) = a_full_carry_of(FIVE, AT_THE_SHORT_INTERVAL, 10, CAP).await;
     let first = a_carry_that_stays(&world, &ticks, READ);
@@ -642,7 +641,7 @@ async fn a_held_pull_whose_asked_pages_all_fault_is_judged_stalled_after_the_wai
         ticks.iter().position(|t| t.judged.as_ref().is_some_and(|(at, _)| *at > moved + WAIT))
     };
     let mut faults = None;
-    // 28 = 4 x 7, the ticks measured: unitPGL/HPT-diag-4-1.txt:66
+    // 28 = 4 x 7, the ticks measured
     const CAP: usize = 28;
     let ticks = run_until(
         &world,
@@ -703,7 +702,7 @@ async fn a_held_pull_whose_asked_pages_all_fault_is_judged_stalled_after_the_wai
 /// The row fixes a draining contact at two pulls a tick ([`Watch::set_drain_pulls`]). The loop makes another pull of a
 /// draining contact only while the slowest it has made still fits in what is left of the tick (ADR-157), so whether a
 /// tick has a second pull is a question of speed: under load no draining contact made one, and the row's premise failed
-/// (unitPGL/HPT-loaded-verify-1.log). The order the claim reads rests on no clock: the held pull's contact is taken
+/// The order the claim reads rests on no clock: the held pull's contact is taken
 /// only when no draining contact and no set-aside is left in the tick. This row and the set-aside's second ask are the
 /// only rows that set a count in place of the loop's time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -725,7 +724,6 @@ async fn the_held_pulls_round_comes_after_every_draining_pull_of_the_tick() {
     };
     let how = Run { interval: Duration::from_millis(1_500), catch_up: None, no_list: false };
     // 16 = 4 x 4, the ticks measured with two pulls a tick (the first full carry, tick 3, the two-pull tick):
-    // unitPGL/HPT-diag-5-unloaded-1.txt:11
     const CAP: usize = 16;
     let ticks = run_until(&world, &world.everyone(), how, &watch, CAP, |_, ticks| {
         !with_two(ticks).is_empty() || has_from_the_full_carry(ticks, &drains, LOOKED)
@@ -754,7 +752,7 @@ async fn the_held_pulls_round_comes_after_every_draining_pull_of_the_tick() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_held_pulls_round_displaces_no_draining_peer() {
     let _alone = ONE_WORLD_AT_A_TIME.lock().await;
-    // 32 = 4 x 8, the ticks measured: unitPGL/HPT-diag-4-1.txt:593
+    // 32 = 4 x 8, the ticks measured
     const CAP: usize = 32;
     let (world, ticks) = a_full_carry_of(FIVE, AT_THE_SHORT_INTERVAL, READ + 1, CAP).await;
     let first = a_carry_that_stays(&world, &ticks, READ + 1);
@@ -810,7 +808,7 @@ async fn the_held_pulls_added_round_earns_the_loops_back_off() {
             || quiet(ticks)
     };
     let mut stopped = false;
-    // 60 = 4 x 15, the ticks measured: unitPGL/HPT-diag-4-1.txt:275 (above [`QUIET_TICKS`] from the first full carry,
+    // 60 = 4 x 15, the ticks measured (above [`QUIET_TICKS`] from the first full carry,
     // at tick 3 measured, four times over: 52)
     const CAP: usize = 60;
     let ticks =
@@ -859,7 +857,7 @@ async fn the_held_pulls_added_round_earns_the_loops_back_off() {
 async fn two_held_pulls_take_turns_one_a_tick() {
     let _alone = ONE_WORLD_AT_A_TIME.lock().await;
     let shape = Shape { holders: 2, ..FIVE };
-    // 32 = 4 x 8, the ticks measured: unitPGL/HPT-diag-4-1.txt:552
+    // 32 = 4 x 8, the ticks measured
     const CAP: usize = 32;
     let (world, ticks) = a_full_carry_of(shape, AT_THE_SHORT_INTERVAL, READ, CAP).await;
     let first = a_carry_that_stays(&world, &ticks, READ);
@@ -902,7 +900,7 @@ async fn a_tick_that_ends_with_a_snapshot_set_aside_still_gives_the_held_pull_it
         })
     };
     let mut joined = false;
-    // 28 = 20, its own count from the full carry, + 4 x 2, the first full carry measured: unitPGL/HPT-diag-4-1.txt:372
+    // 28 = 20, its own count from the full carry, + 4 x 2, the first full carry measured
     // (4 x 6, the ticks measured, is less)
     const CAP: usize = 28;
     let ticks = run_until(&world, &listed, AT_THE_SHORT_INTERVAL, &watch, CAP, |members, ticks| {
@@ -940,7 +938,7 @@ async fn with_a_slot_free_the_held_pulls_peer_has_one_round_in_every_tick_and_th
     let _alone = ONE_WORLD_AT_A_TIME.lock().await;
     const TICKS: usize = 5;
     let shape = Shape { drains: 2, level: 1, ..FIVE };
-    // 28 = 4 x 7, the ticks measured: unitPGL/HPT-diag-4-1.txt:681
+    // 28 = 4 x 7, the ticks measured
     const CAP: usize = 28;
     let (world, ticks) = a_full_carry_of(shape, AT_THE_SHORT_INTERVAL, TICKS, CAP).await;
     let first = a_carry_that_stays(&world, &ticks, TICKS);
@@ -988,7 +986,7 @@ async fn the_held_pulls_refused_window_is_not_set_aside() {
             .and_then(|first| (first..ticks.len()).find(|&at| ticks[at].asked_a_page_of(holder)))
     };
     let mut allowed = false;
-    // 32 = 4 x 8, the ticks measured: unitPGL/HPT-diag-4-1.txt:510
+    // 32 = 4 x 8, the ticks measured
     const CAP: usize = 32;
     let ticks =
         run_until(&world, &world.everyone(), AT_THE_SHORT_INTERVAL, &watch, CAP, |_, ticks| {
@@ -1049,7 +1047,7 @@ async fn the_picked_contact_of_a_held_pull_is_not_set_aside_either() {
             t.rounds_with(holder).iter().any(|r| matches!(r.ended, Ended::Answered { .. }))
         })
     };
-    // 40 = 4 x 10, the ticks measured: unitPGL/HPT-diag-4-1.txt:635
+    // 40 = 4 x 10, the ticks measured
     const CAP: usize = 40;
     let ticks =
         run_until(&world, &world.everyone(), AT_THE_SHORT_INTERVAL, &watch, CAP, |_, ticks| {
@@ -1108,7 +1106,7 @@ async fn the_held_pulls_contact_is_not_carried() {
         let _ = tx.send(()).await;
     });
     let mut spawned = Vec::new();
-    // 52 = 40, its own count from the full carry, + 4 x 3, the first full carry measured: unitPGL/HPT-diag-4-1.txt:404
+    // 52 = 40, its own count from the full carry, + 4 x 3, the first full carry measured
     // (4 x 7, the ticks measured, is less)
     const CAP: usize = 52;
     let ticks =
@@ -1193,7 +1191,7 @@ async fn the_held_pulls_contact_the_rotation_picked_is_not_carried_either() {
     let how = Run { interval: Duration::from_millis(1), catch_up: None, no_list: false };
     let mut feed = Some((Arc::clone(&world.member.engine), origin.addr));
     let mut spawned = Vec::new();
-    // 28 = 4 x 7, the ticks measured: unitPGL/HPT-diag-4-1.txt:466
+    // 28 = 4 x 7, the ticks measured
     const CAP: usize = 28;
     let ticks = run_until(&world, &[holder], how, &watch, CAP, |_, ticks| {
         if ticks.iter().any(|t| t.asked_a_page_of(holder))
@@ -1233,7 +1231,7 @@ async fn a_loaded_pull_is_given_a_round_in_the_first_tick_that_leaves_its_peer_o
     {
         // the first run: the holder alone is listed, and the pull lands one page
         let watch = Watch::of(world.member.id(), Some(1));
-        // 8: 4 x 1, the ticks measured, is less: unitPGL/HPT-diag-4-1.txt:353
+        // 8: 4 x 1, the ticks measured, is less
         const CAP: usize = 8;
         let before =
             run_until(&world, &[holder], AT_THE_SHORT_INTERVAL, &watch, CAP, |_, ticks| {
@@ -1252,7 +1250,7 @@ async fn a_loaded_pull_is_given_a_round_in_the_first_tick_that_leaves_its_peer_o
         "premise: an unfinished pull is recorded: {recorded:?}"
     );
     let watch = Watch::of(world.member.id(), Some(1));
-    // 8: 4 x 2, the ticks measured, is less: unitPGL/HPT-diag-4-1.txt:357
+    // 8: 4 x 2, the ticks measured, is less
     const CAP: usize = 8;
     let ticks =
         run_until(&world, &world.everyone(), AT_THE_SHORT_INTERVAL, &watch, CAP, |_, ticks| {
@@ -1275,7 +1273,7 @@ async fn a_loaded_pull_is_given_a_round_in_the_first_tick_that_leaves_its_peer_o
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_member_with_no_member_list_gives_its_held_pull_a_round_in_every_tick() {
     let _alone = ONE_WORLD_AT_A_TIME.lock().await;
-    // Longer than any tick was measured to take (175.6 s under load, unitPGL/HPT-diag-3-full-record-coder.txt:62): a peer
+    // Longer than any tick was measured to take (175.6 s under load): a peer
     // reached in the ticks before the one the row reads it at counts as reached then.
     const WAIT: Duration = Duration::from_secs(600);
     let world = World::new(FIVE).await;
@@ -1288,7 +1286,7 @@ async fn a_member_with_no_member_list_gives_its_held_pull_a_round_in_every_tick(
     // Read when the first full carry is seen: whether the judge's set holds the pull's peer.
     let mut reached = None;
     let how = Run { interval: SHORT, catch_up: Some(Arc::clone(&catch_up)), no_list: true };
-    // 32 = 4 x 8, the ticks measured: unitPGL/HPT-diag-4-1.txt:111
+    // 32 = 4 x 8, the ticks measured
     const CAP: usize = 32;
     let ticks = run_until(&world, &world.everyone(), how, &watch, CAP, |_, ticks| {
         if reached.is_none() && the_first_full_carry(ticks, &drains).is_some() {
@@ -1337,7 +1335,7 @@ async fn a_turn_that_gets_no_contact_is_recorded_and_passes_on() {
             || quiet(ticks)
     };
     let mut stopped = false;
-    // 92 = 4 x 23, the ticks measured: unitPGL/HPT-diag-4-1.txt:158 (above [`QUIET_TICKS`] from the first full carry, at
+    // 92 = 4 x 23, the ticks measured (above [`QUIET_TICKS`] from the first full carry, at
     // tick 4 measured, four times over: 56)
     const CAP: usize = 92;
     let ticks =
@@ -1393,8 +1391,8 @@ async fn a_second_refusal_beside_a_held_pull(level: usize, again: bool) -> (Worl
     // A long interval: a refusal set aside is asked again in the same tick while time is left (with `again`, whatever is
     // left).
     let how = Run { interval: Duration::from_secs(3), catch_up: None, no_list: false };
-    // 12 = 4 x 3, the ticks measured in both rows: unitPGL/HPT-diag-4-1.txt:441 and :453; with the second ask fixed, 3
-    // again: unitPGL/HPT-diag-5-unloaded-1.txt:1
+    // 12 = 4 x 3, the ticks measured in both rows and :453; with the second ask fixed, 3
+    // again
     const CAP: usize = 12;
     let ticks = run_until(&world, &[holder], how, &watch, CAP, |members, ticks| {
         if !joined && ticks.iter().any(|t| t.asked_a_page_of(holder)) {
@@ -1475,7 +1473,7 @@ async fn the_held_pulls_contact_comes_after_the_set_asides_second_ask() {
 async fn with_no_held_pull_a_full_carry_contacts_the_carried_peers_alone() {
     let _alone = ONE_WORLD_AT_A_TIME.lock().await;
     let shape = Shape { holders: 0, level: 1, ..FIVE };
-    // 20 = 4 x 5, the ticks measured: unitPGL/HPT-diag-4-1.txt:715
+    // 20 = 4 x 5, the ticks measured
     const CAP: usize = 20;
     let (world, ticks) = a_full_carry_of(shape, AT_THE_SHORT_INTERVAL, READ, CAP).await;
     let said = told(&world, &ticks);

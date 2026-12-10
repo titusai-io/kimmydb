@@ -1,4 +1,4 @@
-//! Unit P: the page route makes a collection that is gone here again from its row when a fact the page brings is stamped above its floor
+//! The page route makes a collection that is gone here again from its row when a fact the page brings is stamped above its floor
 //! (`Engine::remake_in_txn`), at the three places a page's fact meets a collection that is not held: a document, a delete, and a definition
 //! of the collection's state. The carry's own merge is pinned by `plain_life_page_rows_tests` (pb1 to pb3, pe1).
 //!

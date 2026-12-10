@@ -1,5 +1,5 @@
-//! Unit ST, pair 1 (R2): a collection stream is told what changed under it with no event of its own (ST plan, draft
-//! 13a, sections 1 and 4.1). A sweep that removes or thins a live document ends the open stream `CollectionDropped`;
+//! A collection stream is told what changed under it with no event of its own.
+//! A sweep that removes or thins a live document ends the open stream `CollectionDropped`;
 //! state a snapshot page applies, or a held entry delivered again, ends it `StateApplied`; a resume with a token from a
 //! chain opened before either is refused (`410`, an expired token).
 //!
@@ -1792,7 +1792,7 @@ fn every_writer_of_the_documents_table_says_how_a_stream_is_told() {
     );
 }
 
-// -- White-box rows that go with the cure (ST-24's marks, ST-25, ST-36, ST-41) --------------------------------------
+// -- White-box rows that go with the fix (ST-24's marks, ST-25, ST-36, ST-41) --------------------------------------
 
 /// The row of `orders` as stored, read in a transaction of its own (never a cached copy).
 fn stored_row(e: &Engine) -> crate::meta::CollectionMeta {

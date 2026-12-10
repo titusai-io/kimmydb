@@ -1175,7 +1175,7 @@ fn q4_same_helper() {
     assert!(!Value::same(Some(&i(2)), &f(2.0)), "2 is not 2.0");
     assert!(!Value::same(Some(&f(2.0)), &i(2)));
     assert!(Value::same(Some(&f(2.0)), &f(2.0)));
-    // Doubles compare by bit pattern (ruled): a no-op leaves the stored bytes identical.
+    // Doubles compare by bit pattern: a no-op leaves the stored bytes identical.
     assert!(!Value::same(Some(&f(0.0)), &f(-0.0)), "0.0 and -0.0 are different bytes");
     assert!(Value::same(Some(&f(-0.0)), &f(-0.0)));
     assert!(Value::same(Some(&f(f64::NAN)), &f(f64::NAN)), "the same NaN bits are the same");
@@ -2361,7 +2361,7 @@ fn a_whole_document_loss_is_not_a_field_named_underscore() {
     });
 }
 
-// ---- doubles by bit pattern, decimals by their bytes (ruled) ------------------------------
+// ---- doubles by bit pattern, decimals by their bytes ------------------------------
 
 /// A Decimal128 in BSON's BID spelling (16 bytes, little-endian): a coefficient below 2^64 and an
 /// unbiased exponent, positive.

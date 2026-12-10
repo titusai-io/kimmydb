@@ -158,7 +158,7 @@ fn the_bound_applies_inside_and_refuses_past_it() {
     assert_eq!(outcome.clock_refused, 1, "past the bound is refused: {outcome:?}");
 }
 
-/// The bound is the receiver's PHYSICAL clock at apply, not its logical one (Chris's ruling). An honest entry 200 s
+/// The bound is the receiver's PHYSICAL clock at apply, not its logical one. An honest entry 200 s
 /// ahead, inside the bound, pushes the receiver's logical clock 200 s past its physical clock when it is applied; an
 /// entry 400 s ahead is then past the bound by the physical clock and only 200 s ahead of the logical one. Judged
 /// against the logical clock it would be let in, and the horizon it carries would move for every member that joined it.

@@ -99,7 +99,7 @@ impl Member {
         self.enforce_k(w, k.key);
     }
 
-    /// `K` (`field` collections, Chris's L34-B ruling, design note 1.4 rule 2): per `_id` the member keeps the `K` newest
+    /// `K` (`field` collections, L34-B, design note 1.4 rule 2): per `_id` the member keeps the `K` newest
     /// records by loser stamp across both families, `outReplaced`'s (`self.loss`) and Q7's (`MergeState.losses` of the head
     /// physical's state, ASSUMED here to be the serving physical's state at the end of the run) and drops the older `outReplaced` ones: a dropped record
     /// is reported at most once (its event was emitted on entry; `dropped_loss` refuses it a second entry). Q7's own records

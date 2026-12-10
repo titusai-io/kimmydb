@@ -1,5 +1,5 @@
-//! Unit DV, the PEER half of D1-a (3), pinned where the raise is decided (the manager's ruling at the cure, on the
-//! tester's trace, unitDV/evidence/DV-peer-half-reachability-tester.md): with an origin stalled past the stall time, an
+//! The PEER half of D1-a (3), pinned where the raise is decided:
+//! with an origin stalled past the stall time, an
 //! entry of it can reach the ANSWERER during the requester's contact, after the answerer's `Vectors` and before the ask
 //! (by another member's window, a push or a held release). The requester's cut is then unmoved and the answerer's
 //! version figure is above the plain figure, and only the peer half of (3) keeps the next ask plain. No real contact

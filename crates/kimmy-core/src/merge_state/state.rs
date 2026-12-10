@@ -143,13 +143,13 @@ pub const MAX_TOTAL: i128 = 1 << 119;
 // 64 writers' terms, each under twice the bound, sum inside i128.
 const _: () = assert!(MAX_TOTAL.checked_mul(128).is_some());
 
-/// The most writers that may contribute to one counter (design-ruled, Q9): a local `$inc` by a
+/// The most writers that may contribute to one counter: a local `$inc` by a
 /// writer that is not one of them yet is refused (a `400`) at this many. A state received with
 /// more is kept and reported ([`MergeState::over_caps`]), never refused (Q8).
 pub const MAX_CONTRIBUTORS: usize = 64;
 
 /// The most writers (incarnations: a node and an epoch, so every restore adds one) a document
-/// may mention (design-ruled, Q8; the compact form's writer table indexes them in one byte): a
+/// may mention (the compact form's writer table indexes them in one byte): a
 /// local write by a writer the document does not mention yet is refused at this many. A state
 /// received with more is kept and reported ([`MergeState::over_caps`]), never refused.
 pub const MAX_WRITERS: usize = 256;

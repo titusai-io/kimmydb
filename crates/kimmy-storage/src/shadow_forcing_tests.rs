@@ -1,4 +1,4 @@
-//! A vector shadow's merge policy is FORCED to `document` on every route (unit P's rows; the tester's, written Thu Nov 26 2026 against 859cfa17).
+//! A vector shadow's merge policy is FORCED to `document` on every route (against 859cfa17).
 //!
 //! WHY THESE ROWS EXIST. `MergePolicy::fixed_for(name)` (ddl.rs:99-105) makes every shadow name `document` whatever a creation asks, and it is
 //! applied at SEVEN sites: engine.rs:5908 (`create_collection_in_txn`, the one every route's creation goes through), engine.rs:5614
@@ -17,7 +17,7 @@
 //!    where an honest page never trips it. State still converges either way; the refusal is noise on one member and an
 //!    error on a pull. THE CONVERGENT ANSWER, one line in each site and the rule `of_creation` already follows: compare the entry's options THROUGH the forcing
 //!    (`R`/`K` read as `None` when `fixed_for(name)` is `document`), so a creation of a shadow name is never refused or an error for what the forcing discards.
-//!    ADOPTED (hardproblems' ruling, adopted by the manager Thu Nov 26 2026). The rule is stated on the EFFECTIVE policy: `R` and `K` are what `of_creation` keeps,
+//!    ADOPTED. The rule is stated on the EFFECTIVE policy: `R` and `K` are what `of_creation` keeps,
 //!    `None` unless the forced policy is `field`. In P the two "two Rs" refusals (sync.rs:2705 and the guard at snapshot.rs:4144-4161) go away, so PD1, PD2 and PF3 turn
 //!    green BY CONSTRUCTION. The three DESIGNED-RED rows below pin it.
 //! 2. `merge_policy_at` of a held shadow depends on arrival order (a later creation with the same forced policy and `R` moves nothing when it arrives
@@ -34,7 +34,7 @@
 //! - PF1 (a held shadow, a later creation carrying `field`, `R`, `K`): engine.rs:5614. Also reads the options row (register.rs:1385).
 //! - PF2 (two creations, both orders, fresh members): engine.rs:5908 (the member that meets the forged one FIRST makes the shadow from it) and
 //!   register.rs:1385 (the options row ties at `Hlc::ZERO` for a shadow and breaks the tie by policy text, so an unforced `field` row WINS in both orders).
-//! - PF3 (the page route, a fresh member, a forged page): DESIGNED RED at 859cfa17 (the manager's correction): the forged page makes the shadow, and the guard at
+//! - PF3 (the page route, a fresh member, a forged page): DESIGNED RED at 859cfa17: the forged page makes the shadow, and the guard at
 //!   snapshot.rs:4144-4161 in the SAME `restore_collection` call returns `Unsupported` against the collection it just made (its `R` is `None`, the page's is not), so the
 //!   pull fails. Green by construction in P (the guard goes away); THEN it kills engine.rs:5908 on the page's creation and register.rs:1385 through snapshot.rs:3978.
 //! - PD1, PD2 (ADOPTED, DESIGNED RED today, see 1): the redelivery refusal (sync.rs:2705) and the page error (snapshot.rs:4144-4161). Both go green with the rule in 1.
@@ -42,10 +42,6 @@
 //!   to install in backup_register_tests.rs, the backup rows. DESIGNED RED today. Mutants: the normal-form check removed at register.rs `judge_carried_row` (the page rows)
 //!   and at the restore check (the backup rows), `PF4-M1` and `PF4-M2`.
 //!
-//! Written against 859cfa17 (unit S's tip, on 7b6d2ba4 with N). NOT compiled, NOT run, NOT queued. First-compile checks: that `CollectionState`'s
-//! `merge_policy`, `join_retention_ms` and `loss_limits` are assignable from this crate; that a scoped page of a shadow by its id applies as any collection's does;
-//! `BaseOptions`' fields and `carried_rows` as `names_and_options_tests.rs` uses them. Install as crates/kimmy-storage/src/shadow_forcing_tests.rs with
-//! `#[cfg(test)] mod shadow_forcing_tests;`.
 
 use kimmy_core::{
     CollectionCreate, CollectionId, Epoch, Hlc, LossLimits, MergePolicy, NodeId, OpKind,
@@ -214,7 +210,7 @@ fn pf2_two_creations_of_a_shadow_leave_every_member_with_the_forced_shadow_in_bo
 // ---- PF3: the page route ------------------------------------------------------------------------------------------------------------------------
 
 /// A fresh member pulls the shadow from a sender whose pages say `field` with an `R` and a `K` (forged): the page's creation is made through the forcing.
-/// DESIGNED RED at 859cfa17 (the manager's correction, hardproblems' read): the page makes the shadow, and the guard at snapshot.rs:4144-4161 in the same `restore_collection` call
+/// DESIGNED RED at 859cfa17: the page makes the shadow, and the guard at snapshot.rs:4144-4161 in the same `restore_collection` call
 /// then returns `Unsupported` against the collection it just made (that collection's `R` is `None`, the page's is not), so `.expect("the pull applies")` fails. Green by construction
 /// in P (the rule on the effective policy removes the guard); then it kills engine.rs:5908 on the page's creation, and register.rs:1385 through the row the page route writes (snapshot.rs:3978).
 #[test]
@@ -227,7 +223,7 @@ fn pf3_designed_red_a_page_that_says_field_makes_the_forced_shadow_on_a_fresh_me
     is_the_forced_shadow(&m, "made from a page that said `field`");
 }
 
-// ---- PD1, PD2: ADOPTED (hardproblems' ruling, adopted by the manager Thu Nov 26 2026), DESIGNED RED today (see FOUND 1): a shadow-named creation is judged on its EFFECTIVE policy -----------
+// ---- PD1, PD2: ADOPTED, DESIGNED RED today (see FOUND 1): a shadow-named creation is judged on its EFFECTIVE policy -----------
 
 /// The same forged creation delivered TWICE to a fresh member, and once to a member whose shadow another creation made: none of the three is refused
 /// (`ddl_refused` 0), and the state is the forced shadow. RED at 859cfa17: the second delivery to the first member is refused (sync.rs:2705: the held

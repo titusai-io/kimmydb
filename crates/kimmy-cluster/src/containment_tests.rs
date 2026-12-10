@@ -264,7 +264,7 @@ fn replace_is_honoured_only_for_the_store_on_the_epoch_it_names() {
     assert!(!replace_honoured(None, minted), "no flag, no replace");
 }
 
-// -- halt takes the writer gate, which is not re-entrant (hardproblems' review) ------------
+// -- halt takes the writer gate, which is not re-entrant ------------
 
 /// `Engine::halt` waits for the writer, so a thread that holds a write transaction and calls it
 /// would wait for itself. The cluster crate opens no write transaction of its own, and a tell is

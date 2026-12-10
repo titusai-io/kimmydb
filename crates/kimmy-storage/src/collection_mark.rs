@@ -1,4 +1,4 @@
-//! The mark (unit ST, R2; ST plan, section 1): what changed a read of a standing collection with no event of its own.
+//! The mark (R2; ST plan, section 1): what changed a read of a standing collection with no event of its own.
 //!
 //! A sweep's chunk that removes a live document or rewrites one to another raises `swept`; a snapshot page's state,
 //! or an entry this member already held delivered again, that changes what a read returns and takes no new arrival

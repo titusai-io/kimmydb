@@ -71,7 +71,7 @@ pub struct World {
     /// the product routes: an entry held out of position is not covered (the servable vector skips it); the model's hold route
     /// counts a held entry as covered, and the differential is made with this off
     pub held_uncovered: bool,
-    /// HB-2 (B1 classification, the manager's ruling): on the product routes the oracle excludes, by name and with a count
+    /// HB-2 (B1 classification): on the product routes the oracle excludes, by name and with a count
     /// (`cnt_hb2_excluded`), a divergence confined to the stages of `hb2_stages` (see `oracle::hb2_stages`). Off only in the
     /// test that shows the exclusion is what clears HB-2's seeds.
     pub hb2_exclusion: bool,

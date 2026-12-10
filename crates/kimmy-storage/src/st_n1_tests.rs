@@ -1,4 +1,4 @@
-//! Unit ST, pair 4a (N1 and the one read; ST plan, draft 13d, 3.5.1 to 3.5.3, 3.5.5 and 4.5): every SHOWN stream's
+//! N1 and the one read: every SHOWN stream's
 //! token carries H, a vector at or above every write that shaped a document its client was shown; a member serves a
 //! resume only once its witnessed vector holds H, and until then answers "not yet", naming the members it is behind;
 //! a refusal answers first.
@@ -379,7 +379,7 @@ async fn a_resume_waits_for_cells_the_shown_member_took_by_a_page() {
     );
 }
 
-/// The issuer's own token (pair 4a, ruled with the cure): NR-5's world on two members. M0's write u reaches M1 by a
+/// The issuer's own token : NR-5's world on two members. M0's write u reaches M1 by a
 /// scoped page only, so M1's witnessed vector does not cover u (premise), and M1 shows its client its own later write of
 /// X, whose document carries u's cells. The client resumes on M1 with M1's own token: served at once, with no "not
 /// yet". M1 holds everything it showed.

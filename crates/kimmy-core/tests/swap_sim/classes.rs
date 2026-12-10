@@ -1,4 +1,4 @@
-//! The B1 classification of the product-route grid (`q7-logs/q6h-b1/`, the manager's rulings), as named classes with their own
+//! The classification of the product-route grid, as named classes with their own
 //! tests: HB-1 (a held entry servable before its release) is a harness bug, fixed; the rest are pinned here.
 
 #[cfg(test)]
@@ -51,7 +51,7 @@ mod tests {
         s.problems().keys().cloned().collect()
     }
 
-    /// HB-1's seeds (B1 classification, the manager's ruling: a harness bug): `doc_hold` takes a document entry whose physical the
+    /// HB-1's seeds (B1 classification: a harness bug): `doc_hold` takes a document entry whose physical the
     /// receiver does not know yet; `take_hold` removed it from `appended` at hold time, then the deferred apply appended the
     /// winner: held and servable at once, so a downstream member witnessed past it and flipped without the staged row.
     const HB1_SEEDS: [((usize, usize, usize), u64); 4] =
@@ -91,7 +91,7 @@ mod tests {
         }
     }
 
-    /// HB-2 (B1 classification, the manager's ruling: a harness class): a divergence confined to a vanished writer's never validly
+    /// HB-2 (B1 classification: a harness class): a divergence confined to a vanished writer's never validly
     /// bound stage that no client can see. The oracle excludes it by the structural set `oracle::hb2_stages` (from the write log
     /// and the members' states) and counts it (`cnt_hb2_excluded`). On each of HB-2's seeds the run is clean only BECAUSE of the
     /// exclusion: with it off the divergence is back, and the set is not empty.
@@ -627,7 +627,7 @@ mod tests {
     /// O8 (open design finding, FIX-1's consequence; `oracle::product_classes`): a live member keeps alive a vanished writer's stage
     /// that the oracle buries, because the writer's only non-lost entries above the stage's deadline are held out of position at
     /// live members and none is covered. The HB-2r seeds (101 and 730) show the shape inside HB-2's stages. Pinned in two
-    /// configurations (the manager's ruling): DEFAULT (HB-2 exclusion on): the run is clean, `cnt_o8_in_hb2 >= 1`, `cnt_o8 == 0`,
+    /// configurations: DEFAULT (HB-2 exclusion on): the run is clean, `cnt_o8_in_hb2 >= 1`, `cnt_o8 == 0`,
     /// `cnt_hb2_excluded == 1`; EXCLUSION OFF: the run's `alive_mismatch` and `oracle_state` appear, the marker `cnt_o8` fires (the
     /// HB-2 set is empty then) and every problem is classified O8, none unclassified.
     #[test]
@@ -701,7 +701,7 @@ mod tests {
         }
     }
 
-    /// GATE SIZE (the manager's ruling): the product-route grid at `Q6_GATE_RUNS` seeds (default 250) x 36 configurations on doc_hold
+    /// GATE SIZE: the product-route grid at `Q6_GATE_RUNS` seeds (default 250) x 36 configurations on doc_hold
     /// 0.3 and both routes 0.3, document policy, with every problem in a named class: 0 unclassified.
     #[test]
     #[ignore = "gate step: 250 seeds x 36 configs on two rows (set Q6_GATE_RUNS to change the size)"]

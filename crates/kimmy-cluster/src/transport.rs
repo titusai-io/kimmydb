@@ -1008,7 +1008,7 @@ fn is_local_failure(e: &kimmy_storage::StorageError) -> bool {
         // A snapshot page's row no page can carry: about the row, never an
         // apply's (ADR-249).
         E::SnapshotRowTooLarge { .. } => false,
-        // The register a snapshot carries does not fit a page: about the sender's own state, never an apply's (Q6.6, unit C2d).
+        // The register a snapshot carries does not fit a page: about the sender's own state, never an apply's.
         E::SnapshotRegisterCarryTooLarge { .. } => false,
     }
 }
@@ -3470,7 +3470,7 @@ where
     }
 }
 
-/// Clear the stored rows of the pulls `stalls` forgot in memory since the last call, and what each staged of the carry (ADR-272, unit P).
+/// Clear the stored rows of the pulls `stalls` forgot in memory since the last call, and what each staged of the carry (ADR-272).
 ///
 /// The retention pass collects no options row while a pull is recorded: a pull this node will never resume would keep every row for ever.
 /// A failure is said and not raised: the row stays, which is growth and no harm, and the next pull with the peer overwrites or completes it.
@@ -3505,7 +3505,7 @@ where
     // Noted for the contact's end, which the loop records (`round_ended`): the peer is reached,
     // its handshake done. The rest of the notes stand, since one contact can run several rounds.
     stalls.round.reached = Some(their_node);
-    // The scoped pulls an earlier round abandoned (a repair that did not advance, or ended): their stored rows go now (ADR-272, unit P).
+    // The scoped pulls an earlier round abandoned (a repair that did not advance, or ended): their stored rows go now (ADR-272).
     flush_forgotten_pulls(engine, stalls);
     // What is kept behind a write of this member's own that has since taken effect is applied
     // before anything is asked.
@@ -4750,10 +4750,10 @@ const OWN_FAULT_WARN_EVERY: Duration = Duration::from_secs(600);
 /// would not ask for, keyed by the collection the repair is on behalf of.
 /// Kept here for the same reason as the stall memo — it is read and written
 /// inside the round, against the peer the round is with.
-/// (unit DV, [MINE DV-2]) An origin is stalled only after at least this many answered probes, as well as the stall time.
+/// An origin is stalled only after at least this many answered probes, as well as the stall time.
 pub const STALL_PROBES: u32 = 3;
 
-/// (unit DV, D1-a) One (peer, origin)'s stall: the plain figure it has stood at, since when, over how many answered
+/// (D1-a) One (peer, origin)'s stall: the plain figure it has stood at, since when, over how many answered
 /// probes in a row D1-a (1) to (3) held.
 #[derive(Debug, Clone, Copy)]
 struct StallTrack {
@@ -4764,7 +4764,7 @@ struct StallTrack {
 
 #[derive(Debug, Default)]
 pub struct PeerStalls {
-    /// Whether this loop records, for its round report, each digest ask it sends and each repair it plans (unit DV):
+    /// Whether this loop records, for its round report, each digest ask it sends and each repair it plans:
     /// set only where a round observer is wired up (`ReplicationConfig::on_round`), so that a loop no one observes
     /// keeps nothing. Recording changes nothing sent, and no time of sending.
     pub(crate) recording: bool,
@@ -4772,10 +4772,10 @@ pub struct PeerStalls {
     pub(crate) recorded_asks: Vec<(NodeId, kimmy_storage::DigestAsk)>,
     /// The repairs this loop planned since the last report: peer, collection, kind (`recording` only).
     pub(crate) recorded_plans: Vec<(NodeId, CollectionId, Repair)>,
-    /// (unit DV) The stall time ([`crate::ReplicationConfig::digest_stall`]), carried here from the loop's config or set
+    /// The stall time ([`crate::ReplicationConfig::digest_stall`]), carried here from the loop's config or set
     /// by a row that drives its contacts by hand; `None` is the default.
     digest_stall: Option<std::time::Duration>,
-    /// (unit DV, D1-a, [MINE DV-1] and [MINE DV-6]) Per (peer, origin): the plain figure the origin has held, the first
+    /// Per (peer, origin): the plain figure the origin has held, the first
     /// answered probe at which D1-a (1) to (3) all held, and how many answered probes in a row they have held at. In
     /// memory only: a restart starts the count again.
     stall_tracks: HashMap<(NodeId, kimmy_core::Origin), StallTrack>,
@@ -4860,7 +4860,7 @@ pub struct PeerStalls {
     /// is with — and written after every page, before the next frame, so a
     /// round the timeout cancels leaves the pages it applied recorded.
     snapshots: HashMap<NodeId, SnapshotProgress>,
-    /// The pulls forgotten in memory (ADR-272, unit P), by peer and scope, whose stored rows are still to be cleared: the retention pass
+    /// The pulls forgotten in memory (ADR-272), by peer and scope, whose stored rows are still to be cleared: the retention pass
     /// collects no options row while a pull is recorded, so a pull nobody will resume must not stay recorded. Taken by
     /// [`flush_forgotten_pulls`], which has the engine.
     forgotten_pulls: Vec<(NodeId, Option<CollectionId>)>,
@@ -5623,7 +5623,7 @@ impl PeerStalls {
         Self::default()
     }
 
-    /// (unit DV, D1-a) Judge each origin's stall against `peer` from one answered probe's `marks`. An origin is STALLED
+    /// (D1-a) Judge each origin's stall against `peer` from one answered probe's `marks`. An origin is STALLED
     /// where, on every answered probe over at least the stall time and at least [`STALL_PROBES`] of them, (1) the plain
     /// figure has not moved, (2) one side or the other holds a record or a bare tombstone above it, and (3) neither
     /// side's version vector is above it. Any one failing starts the count again.
@@ -5658,7 +5658,7 @@ impl PeerStalls {
         }
     }
 
-    /// (unit DV, D1-a and D1-b) The origins this side holds STALLED against `peer`: raised in the next ask's cut.
+    /// (D1-a and D1-b) The origins this side holds STALLED against `peer`: raised in the next ask's cut.
     pub(crate) fn raised(&self, peer: NodeId) -> std::collections::BTreeSet<kimmy_core::Origin> {
         let stall = self.digest_stall();
         self.stall_tracks
@@ -5670,24 +5670,24 @@ impl PeerStalls {
             .collect()
     }
 
-    /// (unit DV) Set the stall time this loop's comparisons will judge by.
+    /// Set the stall time this loop's comparisons will judge by.
     pub fn set_digest_stall(&mut self, stall: std::time::Duration) {
         self.digest_stall = Some(stall);
     }
 
-    /// (unit DV) The stall time this loop holds: the one set, or the default ([`crate::DEFAULT_DIGEST_STALL`]): what
+    /// The stall time this loop holds: the one set, or the default ([`crate::DEFAULT_DIGEST_STALL`]): what
     /// `raised` judges by.
     pub fn digest_stall(&self) -> std::time::Duration {
         self.digest_stall.unwrap_or(crate::DEFAULT_DIGEST_STALL)
     }
 
-    /// (unit DV) Keep, from now, a record of each digest ask sent and each repair planned (`take_recorded`). Record only:
+    /// Keep, from now, a record of each digest ask sent and each repair planned (`take_recorded`). Record only:
     /// nothing sent, and no time of sending, changes.
     pub fn record(&mut self, on: bool) {
         self.recording = on;
     }
 
-    /// (unit DV) The asks sent and the repairs planned since the last take, emptied.
+    /// The asks sent and the repairs planned since the last take, emptied.
     #[allow(clippy::type_complexity)]
     pub fn take_recorded(
         &mut self,
@@ -6357,7 +6357,7 @@ impl PeerStalls {
         self.plan_repair_from(peer, collection, repair, false)
     }
 
-    /// Plan the snapshot that a stop at a collection this node cannot make asks for (unit P, w4). It is planned on the strength of the stop
+    /// Plan the snapshot that a stop at a collection this node cannot make asks for (w4). It is planned on the strength of the stop
     /// itself, an entry the node cannot take, and not on a finding, so it is exempt from the cooldown a finished repair leaves behind: a
     /// collection dropped and made again twice inside the cooldown, with the node stopped at a write each time, would otherwise wait out
     /// [`REPAIR_COOLDOWN_ROUNDS`] contacts for the second fetch. One that is already queued or running is still refused, as `plan_repair`
@@ -6401,14 +6401,14 @@ impl PeerStalls {
             repairs.done.remove(&(collection, kind));
         }
         repairs.queued.insert((collection, kind), repair);
-        // Record only (unit DV): filled only where a round observer is set; nothing planned changes.
+        // Record only: filled only where a round observer is set; nothing planned changes.
         if self.recording {
             self.recorded_plans.push((peer, collection, repair));
         }
         true
     }
 
-    /// Record `ask`, the digest ask this loop just sent to `peer`, for the round report (unit DV): only where a round
+    /// Record `ask`, the digest ask this loop just sent to `peer`, for the round report: only where a round
     /// observer is set (`recording`). Nothing sent changes, and no time of sending.
     pub(crate) fn record_ask(&mut self, peer: NodeId, ask: Option<&kimmy_storage::DigestAsk>) {
         if self.recording
@@ -7059,7 +7059,7 @@ impl PeerStalls {
     /// if there is one. The pages it applied stay applied; what is dropped
     /// is the cursor, for a round that showed the pull is no longer the
     /// one wanted.
-    /// The stored row of the pull, and what it staged of the carry, is cleared by [`flush_forgotten_pulls`] (ADR-272, unit P).
+    /// The stored row of the pull, and what it staged of the carry, is cleared by [`flush_forgotten_pulls`] (ADR-272).
     fn snapshot_forgotten(&mut self, peer: NodeId, scope: Option<CollectionId>) {
         if self.snapshots.get(&peer).is_some_and(|p| p.scope() == scope) {
             self.snapshots.remove(&peer);
@@ -7081,7 +7081,7 @@ impl PeerStalls {
     /// The peers whose pulls, recorded or held in memory, are to be forgotten: absent from the live member list (`live`) for
     /// [`MEMBER_GRACE`] without a break, by the loop guard's clock. Their in-memory pulls are removed here; the caller clears the stored
     /// rows. A peer listed again before the grace loses its clock. `None`, or an EMPTY list, forgets nothing and keeps no clock: a node
-    /// that has just started has no member list yet, and a list that is empty says nothing of who has left (ADR-272, unit P).
+    /// that has just started has no member list yet, and a list that is empty says nothing of who has left (ADR-272).
     pub fn pulls_of_unlisted_peers(
         &mut self,
         recorded: &[NodeId],
@@ -7522,7 +7522,7 @@ async fn ask_divergence<S>(
         kimmy_storage::DivergenceFindings,
         Option<kimmy_storage::DigestRound>,
         Option<kimmy_storage::DefinitionRound>,
-        // The digest ask sent, for the round report's record (unit DV); `None` where none was sent.
+        // The digest ask sent, for the round report's record; `None` where none was sent.
         Option<kimmy_storage::DigestAsk>,
     ),
     ProtocolError,
@@ -7589,7 +7589,7 @@ where
         (None, None) => None,
     };
 
-    // What this contact asks, kept for the round report's record (unit DV); a clone, so nothing sent changes.
+    // What this contact asks, kept for the round report's record; a clone, so nothing sent changes.
     let asked = ask.clone();
 
     // The definition digest (B3 half 2), asked of every peer on every checked
@@ -7658,7 +7658,7 @@ where
                         kimmy_storage::blocking(|| engine.digest_compare(&plan, &reply, budget)),
                     )? {
                         Some(verdicts) => {
-                            // (unit DV, D1-a) This side's two sets, against the same plain cut the peer judged by; a fault reading them
+                            // (D1-a) This side's two sets, against the same plain cut the peer judged by; a fault reading them
                             // costs this probe's evidence and nothing else.
                             let mine = degrade_digest(
                                 "marks",
@@ -7794,7 +7794,7 @@ struct DigestContext<'a> {
     /// The collections whose per-index detail the definition probe asks for:
     /// those whose definition digest differed at the last contact with this peer.
     detail: Vec<CollectionId>,
-    /// (unit DV, D1-b) The origins this side holds STALLED against the peer: raised in the cut of this contact's ask.
+    /// (D1-b) The origins this side holds STALLED against the peer: raised in the cut of this contact's ask.
     raise: std::collections::BTreeSet<kimmy_core::Origin>,
 }
 
@@ -10927,7 +10927,7 @@ mod tests {
     }
 
     /// A join whose last page the receiver refused (the sender buried a stage after the first page read it, by an event that page's grant
-    /// does not cover: ADR-272, decision 9; Q6.6, unit E) is asked for again from page one by this loop, and ends: the restart is the
+    /// does not cover: ADR-272, decision 9) is asked for again from page one by this loop, and ends: the restart is the
     /// pull's progress, the stage restarts it once, and the second pass completes with the newer stage whole.
     #[tokio::test]
     async fn a_join_the_last_page_restarts_asks_again_from_page_one_and_ends() {
@@ -11943,7 +11943,7 @@ mod tests {
         );
     }
 
-    /// UNIT P, P12b: a pull `PeerStalls` forgets in memory is cleared in storage by the flush, with its recorded row: the retention pass keeps every
+    /// a pull `PeerStalls` forgets in memory is cleared in storage by the flush, with its recorded row: the retention pass keeps every
     /// options row while a pull is recorded, so a pull nobody will resume must not stay recorded. Only a pull memory held is forgotten (a forget of
     /// another scope, or of a pull memory does not hold, changes nothing). Mutants: the forget does not queue the pull; the flush clears nothing.
     #[test]
@@ -11982,7 +11982,7 @@ mod tests {
         assert!(b.snapshots_to_resume().unwrap().is_empty());
     }
 
-    /// UNIT P, P12b: a repair abandoned for want of advancing (the other removal beside `snapshot_forgotten`) queues its scoped pull to be forgotten in storage.
+    /// a repair abandoned for want of advancing (the other removal beside `snapshot_forgotten`) queues its scoped pull to be forgotten in storage.
     /// Mutant: the abandonment does not queue the pull.
     #[test]
     fn an_abandoned_repair_queues_its_scoped_pull_to_be_forgotten_in_storage() {
@@ -12010,7 +12010,7 @@ mod tests {
         assert_eq!(stalls.take_forgotten_pulls(), vec![(peer, Some(collection))]);
     }
 
-    /// UNIT P, P12b: the end of a scoped repair (one of the two removals beside `snapshot_forgotten`) clears the stored row of its pull too.
+    /// the end of a scoped repair (one of the two removals beside `snapshot_forgotten`) clears the stored row of its pull too.
     /// Mutant: the removal does not queue the pull.
     #[test]
     fn a_repair_that_ends_clears_the_stored_row_of_its_scoped_pull() {
@@ -12386,7 +12386,7 @@ mod tests {
         assert_eq!(rounds[0].1, rounds[1].1, "the ordinary round repaired nothing: {rounds:?}");
     }
 
-    /// UNIT P, P12b: a round clears the stored rows of the pulls forgotten before it, first of all, so that every forget (the converged position's, the scoped
+    /// a round clears the stored rows of the pulls forgotten before it, first of all, so that every forget (the converged position's, the scoped
     /// repairs') reaches storage at the next round, and one call is the only place. A source guard: the call is in `sync_round` before its first request, and
     /// nowhere else in the production code. Mutant: the call removed.
     #[test]

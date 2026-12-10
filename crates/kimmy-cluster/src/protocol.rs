@@ -1797,7 +1797,7 @@ mod tests {
         assert_eq!(read.incarnation_floor, None);
     }
 
-    /// The definition floor (ADR-272, decision 6; Q6.6, unit C): carried when set, absent when unset, and none from a sender that
+    /// The definition floor (ADR-272, decision 6): carried when set, absent when unset, and none from a sender that
     /// predates it, so a page of a physical that replaced nothing is byte-for-byte what it was.
     #[test]
     fn a_definition_floor_is_carried_when_set_and_reads_as_none_from_a_sender_that_predates_it() {

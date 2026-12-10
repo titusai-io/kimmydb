@@ -469,7 +469,7 @@ fn a_replicated_validator_addressed_to_a_swapped_name_lands_on_the_bound_physica
 fn a_replicated_index_creation_addressed_to_a_stage_lands_on_that_stage() {
     // A STAND-IN, built by hand. Q6.7 carries the writer's copy of a definition in the stage's CREATION ENTRY (Q67-prebuild unit 1, point 1),
     // and a separate CreateIndex entry addressed to the stage is what that design rules out; until unit 1 builds it this entry stands in
-    // for the copy: a name with no register event of its own, found as a physical is. Unit S refuses it once unit 1 lands (S5).
+    // for the copy: a name with no register event of its own, found as a physical is.
     let pair = two_flipped_members();
     let index = kimmy_core::IndexMeta {
         id: kimmy_core::IndexMeta::derive_id("v_1"),
@@ -578,7 +578,7 @@ fn a_validator_carried_by_a_creation_names_the_collection_that_creation_made_not
     );
 }
 
-// -- The vector door and the swap (Q6.5-1; ADR-272, decision 12, ruled 2026-11-23) -------------------------------------------------------
+// -- The vector door and the swap (Q6.5-1; ADR-272, decision 12) -------------------------------------------------------
 //
 // A name with a register event of its own, in effect or only known ahead of its position, keeps no vector configuration in this release:
 // both doors refuse it with a 400. A name that only has a stage held, inside its deadline on this member's clock, is mid-`$out`: both

@@ -1,4 +1,4 @@
-//! Unit P, commit P7c: a Q7 loss record for a collection that is GONE here is no fact that makes it again (ruled 1:07 PM). The entries
+//! P7c: a Q7 loss record for a collection that is GONE here is no fact that makes it again. The entries
 //! route judges it by the name's row: above the floor of a `field` name it is appended and PARKED by collection id and document key with
 //! the row's `R`, no collection made (pf1 to pf3 of the page-and-order file pin that, and the order with a write); a `document` name's
 //! record is ignored; with no row the window stops and fetches; with the drop's rows still to be purged the entry is left untaken and

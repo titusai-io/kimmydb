@@ -10512,7 +10512,7 @@ pub(crate) mod tests {
 
     /// WH-37 (b). One member, A, a quiet subscription: A delivers document 1 (T1); a second later A writes `x` to
     /// ANOTHER collection and passes under a heartbeat of 0. CLAIM 1: A's own record holds coverage under T1's digest,
-    /// at or below A's witnessed vector, and the subscription is caught up as the cure makes it: the coverage covers
+    /// at or below A's witnessed vector, and the subscription is caught up as the fix makes it: the coverage covers
     /// every entry at or below the cap of the pass that wrote it (at or above the witnessed vector read just before
     /// that pass), and no wanted entry is owed above the token joined with it. Then the limits are set, in the test,
     /// so that E2's threshold is a fixed stamp between T1's component and the coverage's. PREMISES: the token's
@@ -11888,7 +11888,7 @@ pub(crate) mod tests {
     //
     // These rows need a seam in the pass, which only this module can name (`Backoff`'s hooks are `#[cfg(test)]` and
     // `pub(crate)`), so they live here and not in n2. Every row claims what the receiver is SENT. A `premise` reads the
-    // test's own steps and what storage answers to them. Nothing here names a field or a function the cure adds.
+    // test's own steps and what storage answers to them. Nothing here names a field or a function the fix adds.
 
     /// `to` takes the whole of `from` by snapshot pages, as STATE, and is granted `from`'s version vector (a page of the
     /// WHOLE database grants the sender's vector, unlike [`by_pages`], which scopes one collection and grants nothing).

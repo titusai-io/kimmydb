@@ -1,6 +1,6 @@
-//! Unit ST, row FS-1 (ST plan, draft 13b, 4.3): the tester's probe of what a change stream hands a consumer on a
-//! `field` collection after two concurrent writes (unitSW/evidence/fieldStream/probe-field-stream.patch, 06b3d903),
-//! CHANGED as the plan says: its consumer reads the EVENT's name and document (`ChangeEvent::shown`), not the entry's.
+//! A probe of what a change stream hands a consumer on a
+//! `field` collection after two concurrent writes,
+//! changed so that its consumer reads the EVENT's name and document (`ChangeEvent::shown`), not the entry's.
 //! Each member has one live stream over the collection. A consumer that keeps a copy of the document from the events
 //! (`delete` removes it; any other event with a document sets it) should end holding what its member holds. Members
 //! replicate with the transport's own `sync_once`, on command: both writes are made before either member takes the

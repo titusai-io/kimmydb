@@ -76,7 +76,7 @@ fn the_clock_is_unchanged_after_a_reopen_by_a_far_future_entry_for_a_dropped_col
     );
 }
 
-/// Unit P: an honest entry stamped ABOVE the tombstone of a collection this member kept the row of is a fact above its floor, so it makes the
+/// An honest entry stamped ABOVE the tombstone of a collection this member kept the row of is a fact above its floor, so it makes the
 /// collection again and is applied (it was judged history and not applied before); the bound is the same, and it is witnessed.
 #[test]
 fn an_honest_entry_above_a_dropped_collections_tombstone_makes_it_again_and_is_taken() {

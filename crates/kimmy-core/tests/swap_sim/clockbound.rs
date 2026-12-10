@@ -1,4 +1,4 @@
-//! U1 and its guard, in the swap harness (the bug plan "a far-future document entry drags every member's clock", ruled 2026-11-22):
+//! U1 and its guard, in the swap harness (the bug plan "a far-future document entry drags every member's clock"):
 //! every replicated stamp is bounded before it is witnessed, and a coordinator whose own stamps will be refused does not bind.
 //!
 //! The harness had no clock bound (`coverage.rs`: "far-future clock checks ... NOT FROZEN"). `World::clock_bound` is it: a window

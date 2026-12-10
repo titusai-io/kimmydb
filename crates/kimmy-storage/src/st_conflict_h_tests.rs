@@ -1,4 +1,4 @@
-//! Unit ST, pair 4d-2 (ST plan, draft 13e, 3.5.2: `conflictResolved` and [MINE 26]): a `conflictResolved` shown to a
+//! A `conflictResolved` shown to a
 //! client is a shown image, so H joins the vector of the record its winner is read from (with no record, the no-record
 //! term). The rows read H off the tokens the storage stream mints.
 //!
@@ -242,7 +242,7 @@ async fn a_reports_token_with_no_record_standing_waits_for_the_delete() {
     assert!(open(m2, Some(token)).is_ok(), "CLAIM: the delete taken, the same token is served");
 }
 
-// -- NR-23 (c): a report read under a mark that differs ([MINE 26], [MINE 10]) ------------------------------------------
+// -- NR-23 (c): a report read under a mark that differs ------------------------------------------
 
 /// NR-23 (c): `field`. M1's tail stream is open on the standing life. M1 takes M0's report of the clash at `s`, relayed,
 /// and reports it itself (no document entry of X ahead of it). The stream reads that batch; then, at the seam between the

@@ -241,7 +241,7 @@ impl Member {
         best
     }
 
-    /// RULE S's trigger (`swapmodel6e.py` `s_trigger`): with `s_bind_origin` (S-bind-origin, the manager's ruling): an entry addressed to
+    /// RULE S's trigger (`swapmodel6e.py` `s_trigger`): with `s_bind_origin` (S-bind-origin): an entry addressed to
     /// a physical created as a stage, written by the origin of the stage's creation entry (the stage's own job), whose stamp is below the
     /// stage's known valid binding or when none is known here. Otherwise the model's mark `e.staging`.
     pub fn s_trigger(&self, w: &World, e: &Entry) -> bool {

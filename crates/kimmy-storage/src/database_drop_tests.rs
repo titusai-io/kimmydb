@@ -357,7 +357,7 @@ fn a_create_older_than_a_database_drop_is_history_and_its_documents_are_supersed
     assert!(c.oplog_entry(&created.stamp).unwrap().is_some(), "a refused creation was withheld");
 
     // And a write of that collection stamped AFTER the drop is not history and not a stop: it is a fact above the floor of a collection
-    // that is gone here, which makes it again from the row the refused creation left (unit P: the write-after-a-drop ruling; the creation
+    // that is gone here, which makes it again from the row the refused creation left (the write-after-a-drop ruling; the creation
     // itself stays refused, and the life below the drop does not come back).
     let bl = b.get_collection("shop", "late").unwrap();
     b.insert(&bl, doc! { "_id": "z" }).unwrap();
@@ -482,7 +482,7 @@ fn a_definition_older_than_the_tombstone_is_not_restored_and_its_entries_are_his
         a.collection_dropped_at(late).unwrap().is_some(),
         "the refusal must leave the collection's own tombstone"
     );
-    // A later write of the refused collection, stamped above the drop, is not a stop: it makes the collection again from its row (unit P),
+    // A later write of the refused collection, stamped above the drop, is not a stop: it makes the collection again from its row,
     // with that write alone.
     let bl = b.get_collection("shop", "late").unwrap();
     b.insert(&bl, doc! { "_id": "more" }).unwrap();
@@ -1852,7 +1852,7 @@ async fn a_dropped_collections_stream_skips_an_old_entry_stamped_after_its_drop(
 /// A definition the database rule refuses is decided before the writer is
 /// taken, and NO CREATION IS ATTEMPTED for it. That is what this protects: the
 /// holds it costs are the record the refusal leaves and, once, the base options
-/// of the creation this member never saw (unit N: every creation seen from
+/// of the creation this member never saw (every creation seen from
 /// elsewhere raises its row, on the page route as on the entries route, in a
 /// transaction of its own only when the row rises). A second delivery of the
 /// same page costs no hold at all: the refusal is recorded and the row is held.

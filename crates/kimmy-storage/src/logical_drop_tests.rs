@@ -862,7 +862,7 @@ fn an_older_drop_that_arrives_while_only_a_binding_is_known_ahead_of_its_positio
 fn a_drop_below_a_stage_buries_the_life_a_member_made_after_it_and_the_register_holds_the_drop() {
     // The twin of `a_drop_aimed_at_a_life_that_ended_before_the_identity_is_the_old_rules_even_with_a_stage_held`, whose drop is far
     // below the stage: there the stage fails the test of a logical drop and the drop is an ordinary one. Here the stage is created BELOW
-    // the drop, and the identity is made above the drop by a member that did not know of the swap (Chris, 2026-11-23: lost and reported).
+    // the drop, and the identity is made above the drop by a member that did not know of the swap (lost and reported).
     // The drop is the swap's on every member that knows the stage, whether or not a life stands, so that members that meet the stage and
     // the drop in different orders end alike: the life is buried and the register holds the drop.
     let w = world();

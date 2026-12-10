@@ -299,12 +299,12 @@ impl Value {
 }
 
 impl Value {
-    /// The model's `same(a, b)` (Q4, ruled): the write diff compares value AND type, so `$set 2`
+    /// The model's `same(a, b)`: the write diff compares value AND type, so `$set 2`
     /// over a stored `2.0` is a write, and so is an `Int32` over an `Int64` of the same number.
     /// A missing field (`None`) is the same as `Unset`, not as `Null`: `$set x null` over a
     /// missing field is a write.
     ///
-    /// The rule (ruled): a no-op is a write that would leave the stored representation
+    /// The rule: a no-op is a write that would leave the stored representation
     /// byte-identical. So doubles compare by bit pattern (`0.0` is not `-0.0`, and a NaN is the
     /// same as a NaN of the same bits), a `Decimal128` by its 16 bytes (`1.0` and `1.00` differ),
     /// an array element by element and a document in an array field by field in order. That is

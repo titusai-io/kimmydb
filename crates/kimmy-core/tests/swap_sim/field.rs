@@ -2,7 +2,7 @@
 //! writer's whole state after the write (Q7 D1/D11), apply is the join, and a late write is reported per lost head.
 //! Everything here drives `merge_state` as it is on q7 (`Writer`, `join`, `MergeState`); nothing there is changed.
 //!
-//! Design: `kimmydb-reviews-0470-0480/q6-phaseF-design.md`. Decisions the note marks ASSUMED are marked here too.
+//! Design: the reviewed design note of phase F. Decisions the note marks ASSUMED are marked here too.
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -13,12 +13,12 @@ use kimmy_core::merge_state::{
 
 use crate::entry::*;
 
-/// RULED (the manager, after phase F report 1): an insert's own field cells are covered by the whole-insert write (Q7 D10 (1),
-/// made the `field` contract by Chris's note 3), so the REQUIRED set holds the insert's document-level write only. The one place
+/// An insert's own field cells are covered by the whole-insert write (Q7 D10 (1),
+/// made the `field` contract by design note 3), so the REQUIRED set holds the insert's document-level write only. The one place
 /// to change if the ruling changes: `false` requires every field cell of an insert as well (the allowed set holds them anyway).
 pub const REQUIRE_INSERT_FIELD_CELLS: bool = false;
 
-/// The cut of a loss record's value (Chris's L34-B ruling: 64 B, per value, with a `truncated` flag).
+/// The cut of a loss record's value (L34-B: 64 B, per value, with a `truncated` flag).
 pub const VALUE_CUT: usize = 64;
 
 pub fn p(name: &str) -> Path {

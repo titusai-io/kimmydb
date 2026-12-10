@@ -368,7 +368,7 @@ pub fn oracle(w: &mut World) -> Oracle {
 
 pub type Res = BTreeMap<String, i64>;
 
-/// The named classes of the product-route grid (the B1 classification and the manager's rulings) that a run's problems fall in,
+/// The named classes of the product-route grid (the B1 classification) that a run's problems fall in,
 /// and the problems no class explains (a failure). Every class is defined by a structural marker, not by its symptom alone:
 /// - `DF-1` (open design finding, atomicity): a partial flip in a run where a member treated as a loser an entry superseded only
 ///   by a version it does not cover (`cnt_df1_loser_superseded_by_uncovered`); explains `inv_partial_flip`.
@@ -450,7 +450,7 @@ pub fn product_classes(res: &Res, field: bool) -> (Vec<&'static str>, Vec<String
     (classes, residual)
 }
 
-/// HB-2's structural set (B1 classification; a HARNESS class, the manager's ruling): on the product routes, the stages that
+/// HB-2's structural set (B1 classification; a HARNESS class): on the product routes, the stages that
 /// - were created by a writer that has vanished (its create is in the write log, its member is gone for good),
 /// - have no valid binding anywhere in the write log (never validly bound: D9's rule, a pure function of the stamps), and
 /// - no live member serves or has ever served (`serving`, `ever_served`): no client can see them.

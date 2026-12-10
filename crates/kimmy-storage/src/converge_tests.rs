@@ -198,7 +198,7 @@ fn a_tombstone_for_an_id_with_no_row_writes_nothing_and_records_no_bare_tombston
     assert_eq!(done.left_tombstone, 1, "the tombstone was not counted");
 }
 
-/// Turned over by unit ST, C1 (fault 14; ADR-163's addendum): under `Converge` too, a tombstone the sender's coverage
+/// Turned over in 0.62.0 (fault 14; ADR-163's addendum): under `Converge` too, a tombstone the sender's coverage
 /// does not name is applied over a live document it out-stamps. It was "is ignored".
 #[test]
 fn a_tombstone_the_senders_coverage_does_not_name_is_applied() {
@@ -650,7 +650,7 @@ fn a_page_of_the_life_after_a_drop_that_ended_the_standing_life_ends_the_pull_an
     assert_eq!(value(&o, 2), None, "life 1's young document was written into life 0");
 }
 
-/// UNIT P (P8b): the page's floor, named by its sender's coverage, is below the life standing here: this member made its life AFTER the drop
+/// the page's floor, named by its sender's coverage, is below the life standing here: this member made its life AFTER the drop
 /// the floor names, so the drop did not end it, and the first page does not end the pull. (The shared predicate `page_floor_reaches_the_standing_life`
 /// asks "at or after the standing creation".) Mutant: the answer is always yes.
 #[test]

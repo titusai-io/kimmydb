@@ -100,7 +100,7 @@ fn field() -> Vec<IndexField> {
 /// a member that lacked the collection stopped at it (`defines_a_later_life`), asked for the
 /// scoped page, got the same tombstone back, and stopped again on every round: nothing
 /// past the index in that peer's window, in any collection, reached it by entries.
-/// UNIT P (P8): the tombstone of the dropped index is itself a fact stamped above the drop, so
+/// the tombstone of the dropped index is itself a fact stamped above the drop, so
 /// the keep test spares the life (re-dated, empty), and a member that holds the row of the
 /// name makes the collection again at the `CreateIndex` and does not stop.
 #[test]
@@ -175,7 +175,7 @@ fn finding_f7_a_049_burial_of_a_later_definition_wedges_a_050_puller() {
 /// life's definition made after the drop with the life, and granted the coverage of the
 /// definition's entry all the same. C, which keeps the life (re-dated by that drop, with a
 /// write made after it) and takes A's whole page, was granted the same coverage and never
-/// received the definition; nothing replays one. UNIT P's premise: a member that holds the row of
+/// received the definition; nothing replays one. The premise: a member that holds the row of
 /// the name takes the definition (and the write) above its drop from the page, as a fact above the
 /// floor that makes the collection again, so the coverage the page grants A is a coverage A HOLDS:
 /// "a page grants a definition's coverage only where the receiver holds it". A's page then carries

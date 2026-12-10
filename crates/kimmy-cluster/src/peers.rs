@@ -21,7 +21,7 @@ use crate::transport::{
 
 /// How often to run a round against every known peer.
 pub const DEFAULT_SYNC_INTERVAL: Duration = Duration::from_secs(5);
-/// (unit DV) How long an origin must stand stalled before the cut digest compares it whole ([MINE DV-2]). Internal.
+/// How long an origin must stand stalled before the cut digest compares it whole. Internal.
 pub const DEFAULT_DIGEST_STALL: Duration = Duration::from_secs(10 * 60);
 
 /// How often to re-resolve the seed sources.
@@ -57,10 +57,10 @@ pub type PeerStalenessHook = Arc<dyn Fn(NodeId, Option<u64>) + Send + Sync>;
 /// contact too, since a failure ends one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RoundReport {
-    /// (unit DV) Each digest ask this loop sent in the tick, with the peer it went to. Filled ONLY when
+    /// Each digest ask this loop sent in the tick, with the peer it went to. Filled ONLY when
     /// `ReplicationConfig::record_rounds_for_tests` is set: a record, which changes nothing sent and no time of sending.
     pub digest_asks: Vec<(NodeId, kimmy_storage::DigestAsk)>,
-    /// (unit DV) Each repair this loop planned in the tick: peer, collection, kind. Filled ONLY when
+    /// Each repair this loop planned in the tick: peer, collection, kind. Filled ONLY when
     /// `record_rounds_for_tests` is set, as `digest_asks`.
     pub repairs_planned: Vec<(NodeId, kimmy_core::CollectionId, crate::transport::Repair)>,
     /// Rounds in this tick that failed, whatever the cause: a peer that could
@@ -593,11 +593,11 @@ pub struct ReplicationConfig {
     /// metrics — and unlike `on_lag` it *is* called when no peer was
     /// reached, because "every round failed" is precisely the report.
     pub on_round: Option<RoundHook>,
-    /// (unit DV) How long an origin must stand stalled before the cut digest compares it whole (D1-a; [MINE DV-2]:
+    /// How long an origin must stand stalled before the cut digest compares it whole (D1-a;:
     /// 10 minutes, and at least `STALL_PROBES` answered probes). Internal, not an operator setting: the rows set it
     /// short. Carried into the loop's `PeerStalls`, which judges each (peer, origin) against it.
     pub digest_stall: Duration,
-    /// (unit DV) Fill the round report's `digest_asks` and `repairs_planned` (a record for tests: each ask and planned
+    /// Fill the round report's `digest_asks` and `repairs_planned` (a record for tests: each ask and planned
     /// repair cloned). Off by default; kimmyd never sets it.
     pub record_rounds_for_tests: bool,
     /// Where each peer's last advertised vector is kept, for the replication
@@ -859,7 +859,7 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
     // peer's vector exists.
     let mut stalls = PeerStalls::new();
     stalls.set_catch_up(config.catch_up.clone());
-    // The round report's records (unit DV) are kept only where a test asks for them: kimmyd always sets `on_round` (its
+    // The round report's records are kept only where a test asks for them: kimmyd always sets `on_round` (its
     // metrics), so its presence cannot be the test.
     stalls.recording = config.record_rounds_for_tests;
     stalls.set_digest_stall(config.digest_stall);
@@ -1219,7 +1219,7 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                 }
                 // A snapshot pull recorded with a member the live list has lacked for the grace is forgotten, with its staged carry: the
                 // retention pass keeps every options row while a pull is recorded, so a pull of a member that has gone must not stay
-                // (ADR-272, unit P). Nothing is judged without a member list.
+                // (ADR-272). Nothing is judged without a member list.
                 forget_pulls_of_unlisted_peers(
                     &engine,
                     &mut stalls,
@@ -2462,7 +2462,7 @@ impl DigestState {
 }
 
 /// Forget the snapshot pulls recorded with, or held for, a member the live list `live` has lacked for `crate::transport::MEMBER_GRACE`: in
-/// memory and in storage, with what each staged of the carry (ADR-272, unit P). A failure to read or to clear is said, and the row stays
+/// memory and in storage, with what each staged of the carry (ADR-272). A failure to read or to clear is said, and the row stays
 /// until a later tick: growth, no harm.
 pub(crate) fn forget_pulls_of_unlisted_peers(
     engine: &Engine,
@@ -5230,7 +5230,7 @@ mod tests {
         );
     }
 
-    /// UNIT P, P12b: a snapshot pull recorded with a member the live list lacks is forgotten, in memory and in storage, once the member has been
+    /// a snapshot pull recorded with a member the live list lacks is forgotten, in memory and in storage, once the member has been
     /// absent for the grace without a break; the retention pass keeps every options row while a pull is recorded, so a pull of a member that has gone
     /// must not stay. (i) absent for less than the grace: kept. (ii) absent for the grace: forgotten. (iii) listed again before the grace: the clock
     /// starts again. (iv) no member list, or an empty one: nothing is judged, and no clock runs. Mutants: no grace (forgotten when first seen
@@ -5285,7 +5285,7 @@ mod tests {
         assert_eq!((recorded(), held(&stalls)), (0, false), "forgotten, stored and held");
     }
 
-    /// UNIT P, P12b: a pull recorded with a member that is listed is never judged, whatever the clock says. Mutant: the pulls of listed members judged.
+    /// a pull recorded with a member that is listed is never judged, whatever the clock says. Mutant: the pulls of listed members judged.
     #[test]
     fn a_pull_recorded_with_a_listed_member_is_never_forgotten_whatever_the_clock_says() {
         let ((engine, _dir), peer, progress) = part_way_through_a_snapshot();
@@ -5345,7 +5345,7 @@ mod tests {
         assert_eq!(arguments.trim_end_matches(','), "peer,config.members.as_ref(),&pulled");
     }
 
-    /// UNIT P, P12b: the replication tick forgets the pulls of members the live list has lacked for the grace. A source guard: the call stands in `replicate`,
+    /// the replication tick forgets the pulls of members the live list has lacked for the grace. A source guard: the call stands in `replicate`,
     /// before the definition of the function. Mutant: the call removed.
     #[test]
     fn the_tick_forgets_the_pulls_of_unlisted_members() {

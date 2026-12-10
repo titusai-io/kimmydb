@@ -1,5 +1,5 @@
-//! Unit ST, pair 4c (V1; ST plan, draft 13e, 3.5.8 and 4.7), rows NR-29, NR-30 and FS-13's first leg: the tester's probe
-//! of candidate 17 (unitST/evidence/probe-vector-handed-on.patch, 4872a1e8) as rows. A resume token's delivered vector
+//! Rows NR-29, NR-30 and FS-13's first leg, a probe
+//! of candidate 17 made into rows. A resume token's delivered vector
 //! says what the client has, and the next member must skip, and hand on, only what IT holds.
 //!
 //! M0 inserts document 1; M2, which has not heard it, inserts document 1 too, later by the clock (e0); then M0 deletes

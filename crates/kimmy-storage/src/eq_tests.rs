@@ -1,4 +1,4 @@
-//! Unit EQ (ADR-272): after a schedule of deliveries, at quiescence, THREE comparisons on real engines. **Every member against
+//! ADR-272: after a schedule of deliveries, at quiescence, THREE comparisons on real engines. **Every member against
 //! the register function** of all the facts (`kimmy_core::register_function::fold`): members can all agree with one another and
 //! not with it. **Every member against the first**: the function says nothing of document bodies, options rows or names rows.
 //! **A swapped name's collection tombstones, of what has ended, against what is wanted of each member** ([`Column::Presence`]).

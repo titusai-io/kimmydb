@@ -1,23 +1,23 @@
-//! The rows of unit P that waited on unit N's API, written against N's tip, `7b6d2ba4` (origin/q6-0620; N is pushed). Written by the tester at the manager's order, Thu Nov 26 2026.
+//! Rows that need the options and names tables (N's API), written against N's tip, `7b6d2ba4` (origin/q6-0620; N is pushed).
 //!
 //! SUPERSEDES the four `#[cfg(any())]` blocks that waited on N:
-//!   - `needs_the_names_table_tie` (pending-unitP-plain-life-tests.rs): the tie row                  -> `tie_*` below
+//!   - `needs_the_names_table_tie` (an earlier file): the tie row                  -> `tie_*` below
 //!   - `needs_the_options_row` (same file): rows 3, 4 and 5                                          -> `row3_*`, `row4_*`, `row5_*`
-//!   - `needs_the_names_table` (pending-pendingwrite-rows-tests.rs): w1c and w3                      -> `w1c_*`, `w3_*`
+//!   - `needs_the_names_table` (another earlier file): w1c and w3                      -> `w1c_*`, `w3_*`
 //!
 //! The file tests the options rows and the names rows that N keeps: the tie rule for two creations at one Hlc (`tie_*`), a plain remake dated above the floor (`row3_*`),
 //! the life of the rows (`row4_*`, `w3_*`), the answer of the fetch (`w1c_*`) and a creation redelivered after its row committed (`row5_*`).
 //!
 //! BASE: it does NOT compile at 6e54fe17 (where the pending P files sit): it calls `register::{BaseOptions, Carried, carried_rows}`, `CARRY_OPTIONS` and the options and names tables, which N added. It compiles only after the rebase onto the new tip.
-//! STATUS: NOT COMPILED, NEVER RUN, NOT QUEUED. Every API call below was read against `git show 7b6d2ba4:...` (name AND signature: the table at the foot of this header). Nothing here is a claim about what the product does:
-//! the expected statuses are the tester's READS of the code at 7b6d2ba4 and must be read against the first run.
+//! Every API call below was read against `git show 7b6d2ba4:...` (name AND signature: the table at the foot of this header). Nothing here is a claim about what the product does:
+//! the expected statuses are reads of the code at 7b6d2ba4 and must be read against the first run.
 //!
 //! WHAT N GIVES (read): `register::BaseOptions` (pub(crate): db, name, at, merge_policy, join_retention_ms, loss_limits, stage; `of_creation`, `of_meta`), `register::note_base_options(&WriteTransaction, &BaseOptions) -> Result<bool>` (rise-only: the later creation by
 //! `(at, policy text)`, a tie to the greater JSON encoding of the whole row), `register::carried_rows(&ReadTransaction, Carried::{Names, Options}) -> Result<Vec<(Vec<u8>, Vec<u8>)>>` (rows as stored), the tables `REGISTER_NAMES` and `COLLECTION_BASE_OPTIONS`,
 //! `Engine::note_creation_seen` (sync.rs:2646: the creation is SEEN, in its own committed transaction, BEFORE the history judgement and the adoption), `SnapshotPage::{carried, dropped, dropped_database}`.
 //! WHAT N DOES NOT GIVE: a collector of either table (gc.rs never touches them), a names row for a plain collection (only stages, recreations and register events have one), any hook between the row's commit and the adoption.
 //!
-//! FOR THE FIRST COMPILE WHEN P STARTS (the manager, Nov 26; two unverified points): (1) the tie row's stage variant: whether the stage deadlines (now+60 s, now+90 s) are inside the clamp from the creation's stamp; (2) w3: whether the register keeps a stage's
+//! FOR THE FIRST COMPILE WHEN P STARTS (two unverified points): (1) the tie row's stage variant: whether the stage deadlines (now+60 s, now+90 s) are inside the clamp from the creation's stamp; (2) w3: whether the register keeps a stage's
 //! names row longer than the ruled collection rule says.
 //!
 //! EXPECTED STATUS AT 7b6d2ba4 (reads, not runs):
@@ -27,7 +27,7 @@
 //!   w3_* (a stage's names and options rows)   RED, on the last step likewise.
 //!   w1c_*                                     GUARD, green: N's tests :1026 and :1117 pin the same on the scoped page. This one pins it on the page the fetch answers with (transport.rs:1503 answers `engine.snapshot_page(after, collection)`).
 //!   row5_* (the state half)                   GUARD, probably green: the entries route adopts by comparison (sync.rs:2722-2730) whatever the row holds.
-//!   `needs_a_race_point_*` (the crash half)   cfg(any()): needs a Race point between sync.rs:2646 and :2730 (the coder's call when P is built).
+//!   `needs_a_race_point_*` (the crash half)   cfg(any()): needs a Race point between sync.rs:2646 and :2730.
 //!
 //! CALLS READ AT 7b6d2ba4 (name, signature):
 //!   Engine::apply_batch(&self, &[OplogEntry]) -> Result<SyncOutcome> (sync.rs:1169)        Engine::create_collection(&self, db, name) -> Result<CollectionMeta>
@@ -199,7 +199,7 @@ enum Differs {
     Stage,
 }
 
-/// Source: the manager's tie rule (Nov 26 12:22 AM and 12:46 AM: "the greater canonical encoding of the WHOLE options row wins ... the encoding is JSON; deliberate") and N's `options_rise`. Two creations of one name with the SAME Hlc and the same policy text
+/// Source: the tie rule ("the greater canonical encoding of the WHOLE options row wins ... the encoding is JSON; deliberate") and N's `options_rise`. Two creations of one name with the SAME Hlc and the same policy text
 /// and a different R, K or stage, by two members (two real members cannot stamp one Hlc, so both entries are minted at one wall time by two engines). The row is the same bytes on every member after both arrivals in EITHER order, and it is the greater
 /// of the two encodings of `BaseOptions::of_creation`: the encoding the route itself writes (JSON, so numbers compare as TEXT: nobody may make it numeric).
 /// The stage variant uses a stage's name and two deadlines (the honest body that carries `stage`); a plain name with a stage body is not refused on the entries route either (`reserved_name_without_its_marks` refuses only the other direction), but no honest member
@@ -284,7 +284,7 @@ fn tie_two_creations_at_one_hlc_with_another_r_k_or_stage_leave_the_greater_enco
 
 // ---- ROW 3: a plain remake whose row's `at` is below both tombstones ---------------------------------------------------------------------------------------------------------
 
-/// ROW 3. Source: build-order addendum 12:56 AM, "RULED (manager), binding on P: the remake is justified by the fact above the floor, never by the row's creation. It takes ONLY the options, the database and the name from the row. The life it makes is dated the floor (the drop's
+/// ROW 3. Rule: "the remake is justified by the fact above the floor, never by the row's creation. It takes ONLY the options, the database and the name from the row. The life it makes is dated the floor (the drop's
 /// successor, as a re-dated life is), and the row's `at` goes only into the policy stamp." Test owed: "a plain remake whose row's `at` is below both its own and its database's tombstone succeeds".
 /// Steps (t0 = the life's creation, the row's `at`): `orders` is created locally (its options row has `at` = t0); a drop of it at t0+20 and a drop of the database at t0+25 are taken (both tombstones above the row's `at`); a write at t0+40, above both floors, arrives (the touch).
 /// EXPECTED RED TODAY: the remake does not exist, so the touch is history and the collection stays gone (`get_collection` fails at "the remake stands"). Every premise before it is asserted, so a red at a premise is a different red.
@@ -333,7 +333,7 @@ fn row3_a_plain_remake_whose_rows_at_is_below_both_tombstones_succeeds_dated_abo
 
 // ---- ROW 4: the rule that keeps a row ---------------------------------------------------------------------------------------------------------------------------------------
 
-/// ROW 4. Source: the same addendum, "Collecting rows (w3): a row is kept while its own id's tombstone or its database's tombstone EXISTS. It is never decided by comparing `at` with a cutoff or a stamp." Test owed: "a row whose `at` is older than the tombstone retention is kept while its
+/// ROW 4. Rule: "Collecting rows (w3): a row is kept while its own id's tombstone or its database's tombstone EXISTS. It is never decided by comparing `at` with a cutoff or a stamp." Test owed: "a row whose `at` is older than the tombstone retention is kept while its
 /// tombstone is." Steps: `orders` is created (its options row has `at` = t0); a drop of it at t0+10 s and a drop of the database at t0+20 s are taken, and the purges are finished (a tombstone with rows under it is never collected). Three passes of `collect_garbage_at` (tombstone
 /// retention 1 s; the oplog's is a year): the first with a cutoff BELOW both tombstones but ABOVE the row's `at` (the row is older than the cutoff and both tombstones exist: KEPT); the second with a cutoff between the two (the collection's own tombstone is collected, the database's stays:
 /// KEPT); the third above both (both gone: COLLECTED). The tombstone stamps are hand-built ten seconds apart because the retention is in whole seconds.
@@ -416,7 +416,7 @@ fn row4_a_row_older_than_the_retention_is_kept_while_either_tombstone_exists_and
 
 // ---- w3: the rows of a stage ------------------------------------------------------------------------------------------------------------------------------------------------
 
-/// w3, rebound by the manager, and REBOUND AGAIN at P12 (ruled 6:20 PM, hardproblems: "NAMES rows are never collected in P"): a STAGE has a names row, and a names row outlives every
+/// w3, as rebound at P12 ("NAMES rows are never collected in P"): a STAGE has a names row, and a names row outlives every
 /// event and stage row of its name (the restore refuses a store that holds a stage row with no names row), and the options row of an id that has a names row is kept with it (the register's
 /// own rows refer to the pair). So after the database's tombstone and the stage's own are both collected, BOTH rows of the stage are KEPT, and the member still passes the restore check
 /// (a backup of it restores). The collected case is row 4's (a plain collection: no names row). It was a "collected when none covers it" test before P12; the flip is a fix-commit flip, as
@@ -484,7 +484,7 @@ fn w3_a_stages_names_and_options_rows_are_kept_while_a_tombstone_covers_it_and_c
 
 // ---- P12: an options row is kept while its collection stands and while a tombstone of its own covers it ----------------------------------------------------------------------
 
-/// UNIT P, P12: an options row is collected only when nothing holds it, and a collection that STANDS holds it, and the collection's OWN tombstone holds it (row 4 shows the database's, and the
+/// an options row is collected only when nothing holds it, and a collection that STANDS holds it, and the collection's OWN tombstone holds it (row 4 shows the database's, and the
 /// two tombstones' separation). A plain collection stands through a pass far in the future of every stamp (its row is kept: the restore requires an options row of every standing collection),
 /// is then dropped by a drop of its own (no database drop), and a pass whose cutoff is below that tombstone keeps the row (the tombstone is held), and a pass above it collects it. Mutants (P12): collected
 /// while the collection stands; collected while only its own tombstone stands.
@@ -525,7 +525,7 @@ fn an_options_row_is_kept_while_its_collection_stands_and_while_its_own_tombston
 
 // ---- P11: a names row outlives every event and stage row of its name ------------------------------------------------------------------------------------------------------
 
-/// UNIT P, P11 (tests first; the 6:08 AM BINDING note on w3): "a names row must outlive every event and stage row of its name, and an options row every standing collection, or the
+/// "a names row must outlive every event and stage row of its name, and an options row every standing collection, or the
 /// restore's clauses 1 and 2 refuse a valid backup". A member holds a plain `orders` and takes a stage of it and its binding: the register now holds a stage row and events of the name, the identity
 /// is buried at the binding's stamp, and the stage stands. A retention pass far in the future of every stamp collects the identity's tombstone (nothing covers it any more). The names rows of the
 /// name and of the stage are KEPT (a stage row and events refer to them), the stage's options row is kept (it stands), and a backup of the member restores: it is refused ("a stage row with no names
@@ -646,7 +646,7 @@ fn w1c_the_fetch_answer_carries_the_options_row_and_both_floors() {
     }
 }
 
-/// w1c, the THIRD LEG (P-plan.md section 8's case): a gone collection with NO tombstone of its own, under a database drop alone. The collection's own tombstone was collected (row4's step 2: a cutoff between the two drops) and the database's is kept, so the sender
+/// w1c, the THIRD LEG : a gone collection with NO tombstone of its own, under a database drop alone. The collection's own tombstone was collected (row4's step 2: a cutoff between the two drops) and the database's is kept, so the sender
 /// holds the options row, no own tombstone and the database's floor. The scoped answer carries the row as the sender stores it, no `dropped` (there is none to carry), and `dropped_database` (the sender's coverage names the entry, since it took it by a window).
 /// EXPECTED: GUARD, green at 30f3fc04 (read: `snapshot_page` reads the rows once for every scoped call, and names the database's drop for any collection that is gone here, whatever its own tombstone). It changes at NO P commit; it must stay green through P12, whose collector keeps
 /// the row while the database's tombstone is kept (w3). Mutants: the options row collected with the collection's own tombstone (the premise on the row fails); `dropped_database` named only when the collection has a tombstone of its own; the row carried only when there is one.
@@ -705,7 +705,7 @@ fn w1c_a_gone_collection_with_no_tombstone_of_its_own_carries_its_row_and_names_
 
 // ---- ROW 5: adoption by comparison, never when the row rises ----------------------------------------------------------------------------------------------------------------
 
-/// ROW 5, the state half. Source: build-order addendum 12:52 AM, "RULED, binding on P: a standing life adopts by COMPARING its definition with the row every time a creation is seen. It must NEVER adopt 'when the row rises'. The row commits first, and a redelivered creation
+/// ROW 5, the state half. Rule: "a standing life adopts by COMPARING its definition with the row every time a creation is seen. It must NEVER adopt 'when the row rises'. The row commits first, and a redelivered creation
 /// after a crash raises nothing, so adoption tied to the rise would be lost for good."
 /// The post-crash state is BUILT BY HAND (the crash itself is the cfg(any()) half below): a member takes creation A (a `field` collection, R = 1 h) and stands with A's options; the row is then raised to creation B's (a later Hlc, R = 48 h) in a transaction of its own, as
 /// `note_creation_seen` commits it before the adoption (the row holds B, the definition still holds A); the SAME creation B is then delivered. WANTED: the delivery applies, the standing life ends with B's options (adopted by comparing the definition with B, not because the row

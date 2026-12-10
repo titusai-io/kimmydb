@@ -480,7 +480,7 @@ fn claim_4_every_member_holds_and_reports_each_record_of_the_k_greatest_of_what_
 
 // ---- the limits belong to the creation, as `R` does ---------------------------------------------------------
 
-/// Unit P (the 11:36 AM ruling): the same creation met again with other limits is no longer refused. The options row orders the two
+/// The same creation met again with other limits is no longer refused. The options row orders the two
 /// (the greater encoding of the whole row, as text), and the definition follows the row.
 #[test]
 fn a_creation_met_again_with_other_loss_limits_is_settled_by_the_options_row_and_not_refused() {

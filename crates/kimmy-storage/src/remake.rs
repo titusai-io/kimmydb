@@ -1,5 +1,4 @@
-//! A collection that is gone is made again from the base options its name keeps when a fact of it is stamped above its floor (ADR-272,
-//! unit P).
+//! A gone collection is made again from the base options its name keeps when a fact of it is stamped above its floor (ADR-272).
 //!
 //! WHAT IS RULED. A plain collection STANDS when anything of it is stamped above its floor, the later of its own tombstone and its
 //! database's, and every member ends in the same life whatever the order its facts arrived in. Where the collection is gone (no collection
@@ -9,7 +8,7 @@
 //! by the unit's next commit), a swap's `OutLoss` touches no collection, and a stage, a recreation and a vector shadow are never made
 //! here: a stage's name is its swap's, and a shadow follows its parent's configuration (F2 decides it).
 //!
-//! WHAT IT MAKES. The options come from the ROW the name's id keeps (`register::BaseOptions`, unit N), not from the fact: the entry that
+//! WHAT IT MAKES. The options come from the ROW the name's id keeps (`register::BaseOptions`), not from the fact: the entry that
 //! made the collection may be long gone. `created` is the floor's successor (what a re-dated life holds), `incarnation_floor` the floor,
 //! `merge_policy_at` the row's `at`, and the collection takes its own tombstone at its database's drop when the floor is the database's
 //! (`create_collection_in_txn`). The life carries the `Redated` marker, with `from` the row's `at` and the arrival position of the next
@@ -62,7 +61,7 @@ pub(crate) struct GonePlan {
     floor: Option<Hlc>,
 }
 
-/// Which life a remake makes (ruled 3:33 PM).
+/// Which life a remake makes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Dating {
     /// The ROW's `at` is above the floor: a creation of the name stands above the drop, and the collection is that creation's life, which the
@@ -299,7 +298,7 @@ impl Engine {
         }
     }
 
-    /// What the entries route does with a Q7 loss record for a collection that is not held here (unit P, ruled 1:07 PM): the one kind of
+    /// What the entries route does with a Q7 loss record for a collection that is not held here: the one kind of
     /// fact that does not make the collection again.
     pub(crate) fn judge_a_loss_record_of_a_gone_name(
         &self,

@@ -2329,7 +2329,7 @@ async fn a_chunk_from_ahead_is_set_right_when_the_write_arrives_by_a_page() {
     a_chunk_from_ahead_is_set_right_when_the_document_arrives(Route::Page).await;
 }
 
-// Unit ST, NR-18 (pair 4c; ST plan, draft 13e, 3.5.7 and 4.5): the WAKE-UP reader, the worker, is judged by neither N1
+// The WAKE-UP reader, the worker, is judged by neither N1
 // nor N1-D. Guards: what a stream shown to a client must not be sent, the worker must still be handed.
 
 /// A `byo` `document` collection on A with document 1 and the client's vector of it; the worker has handled both, and

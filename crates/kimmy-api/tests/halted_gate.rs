@@ -183,7 +183,7 @@ async fn a_halted_host_opens_no_change_stream() {
     assert_eq!(upgrade.status(), 503);
 }
 
-/// The host stays up and observable (ruled 2026-11-24): liveness answers 200, so an orchestrator
+/// The host stays up and observable: liveness answers 200, so an orchestrator
 /// does not restart it into a loop, and the scrape is served.
 #[tokio::test]
 async fn a_halted_host_stays_alive_and_is_scraped() {

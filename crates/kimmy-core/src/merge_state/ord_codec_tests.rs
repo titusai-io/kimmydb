@@ -819,7 +819,7 @@ fn nothing_panics_on_a_decoded_state_and_version_one_refuses_an_order_state() {
 /// state itself non-associative at a small retention: the NOTE of `prop_tests::check_laws`), and decode
 /// cannot tell it from an honest state: each entry passes every check. The boundary of the order
 /// join's associativity is therefore "within retention", not "reachable by a causal history".
-/// `q7-logs/ord-goldens/o1_2_triple.py` (in the review files) prints the three entries from the model.
+/// The model prints the three entries.
 #[test]
 fn an_honest_history_beyond_retention_reaches_the_non_associative_triple() {
     let o = JoinOptions::default();

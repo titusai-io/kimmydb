@@ -60,7 +60,7 @@ use crate::{
     SyncOutcome, WalkScope, tables,
 };
 
-/// Unit EQ: every member against the register function, on these engines.
+/// Every member against the register function, on these engines.
 #[path = "eq_tests.rs"]
 mod eq_tests;
 
@@ -2714,7 +2714,7 @@ fn finding_f1_an_ignored_drop_from_a_page_records_no_tombstone() {
 /// stamp sorts above the drop's, so a member that has the drop first created the life;
 /// the member that made the creation took the drop as aimed at its life (`Hlc`, not
 /// `Stamp`) and buried it, and a write into the life then never reached that member.
-/// Ruled (ADR-236): a tie in one `Hlc` is the drop's on every route, so the creation is
+/// ADR-236: a tie in one `Hlc` is the drop's on every route, so the creation is
 /// history everywhere, nobody holds the life, and the write finds no collection.
 #[test]
 fn finding_f3_a_drop_and_a_creation_in_one_hlc() {
@@ -2968,7 +2968,7 @@ fn finding_f14_an_expansion_of_a_database_drop_stayed_at_the_drop_it_was_made_un
     );
 }
 
-/// F16 (the young-stamp model test's YS1, ruled 2026-10-15). A drop reached a member whose
+/// F16 (the young-stamp model test's YS1). A drop reached a member whose
 /// life held, after the drop, only a delete it had made: the sweep's last commit buried the
 /// life as left with nothing live, and the purge removed the delete, a write after the drop.
 /// The member then took a newer life of the name and held no record of the delete, so a
@@ -3889,7 +3889,7 @@ fn row_a_rewind_puts_back_the_standing_lifes_version_over_an_ended_lifes() {
     );
 }
 
-/// ADR-236's residual 1, accepted as by design (ruled 2026-10-15), pinned by its exact shape
+/// ADR-236's residual 1, accepted as by design, pinned by its exact shape
 /// so that a change in it shows. A drops the database while holding `items`, and buries it with
 /// an entry of its own stamp (t130.2A). B drops the database later, never having held `items`,
 /// and meets its creation only under its own drop, so it records the second drop's expansion
@@ -3939,7 +3939,7 @@ fn known_residual_a_collections_own_drop_and_a_later_database_drop() {
     );
 }
 
-/// ADR-236's residual 4, CLOSED by unit P's remake on every route (it was accepted, with the divergence repair restoring it, and pinned by
+/// ADR-236's residual 4, CLOSED by the remake on every route (it was accepted, with the divergence repair restoring it, and pinned by
 /// its exact failures). C writes `orders/2` into its life after A's database drop (t150.1C), B takes that life by a whole page and writes
 /// the document again (t160.1B). A, holding the drop, used to refuse B's life on a whole page and take the write as history, and C was
 /// granted past B's write, so the three members held different documents. Now A holds the name's row, so each write above the drop is a
@@ -3973,7 +3973,7 @@ fn residual_4_is_closed_by_the_remake_on_all_three_routes() {
     );
 }
 
-// `residual_4_is_closed_by_the_document_repair` (ADR-237) is retired by unit P: its premise, "the residual stands before the repair" (C
+// `residual_4_is_closed_by_the_document_repair` (ADR-237) is retired in 0.62.0: its premise, "the residual stands before the repair" (C
 // granted past B's write), no longer arises, since the remake closes it on every route (the test above). The Converge pull of a newer
 // write over a held older one, which it also exercised, is pinned by `converge_tests::a_newer_live_row_is_applied_over_a_held_live_row`.
 
@@ -4353,7 +4353,7 @@ fn the_enumeration_counts() {
 /// dropped again before the drop arrives: the creating member buried the life (nothing
 /// was stamped after the drop) and still served the `CreateIndex`; every member that
 /// lacked the collection stopped at it on every round, and A's later write in another
-/// collection never reached them by entries or by the repair. UNIT P (P8): the index's
+/// collection never reached them by entries or by the repair. the index's
 /// tombstone is a fact above the drop, so the keep test spares the life (re-dated, empty), and
 /// a member that holds the row makes the collection again at the `CreateIndex` and does not
 /// stop: `orders` stands, empty, on every member.
@@ -4388,7 +4388,7 @@ fn finding_f10_a_write_into_a_life_a_page_installed_over_an_unwitnessed_floor() 
 /// delivery in the schedule at all. B's life was buried by A's drop at quiescence with
 /// nothing stamped after it (the index was dropped), and A and C stopped at B's
 /// `CreateIndex` for good. Visible only to the `Wedged` check or a later write;
-/// `finding_f7_seed_13739_without_the_write` is the shape with no write. UNIT P (P8): the
+/// `finding_f7_seed_13739_without_the_write` is the shape with no write. the
 /// dropped index's tombstone keeps B's life (re-dated, empty), and every member holds `orders`, empty.
 #[test]
 fn finding_f7_seed_13739_without_the_write() {

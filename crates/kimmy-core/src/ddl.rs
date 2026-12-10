@@ -52,7 +52,7 @@ pub enum MergePolicy {
     Document,
 }
 
-/// Chris's 2026-11-04 ruling, as the steering text states it: the merge state a `field` document
+/// The 2026-11-04 decision, as the steering text states it: the merge state a `field` document
 /// carries costs about this many bytes of value per field at [`FIELD_POLICY_STEERING_FIELDS`]
 /// fields (L34-B measurement B0). B1 and B2 revise it; the constant is the one place the number
 /// lives, and `describe`, the OpenAPI document and the HTTP reference all read it from here.

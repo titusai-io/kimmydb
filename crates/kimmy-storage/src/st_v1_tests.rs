@@ -1,4 +1,4 @@
-//! Unit ST, pair 4c (V1; ST plan, draft 13e, 3.5.8 and 4.7): at every resume, the stream's delivered vector, and the
+//! V1: at every resume, the stream's delivered vector, and the
 //! vector it skips by, is the token's delivered vector LOWERED to this member's own witnessed vector, origin by origin,
 //! read in the resume's one read. A member skips, and hands on, only what it holds; every kind of entry is judged by
 //! that one vector.
@@ -427,9 +427,9 @@ async fn a_covered_drop_that_arrives_ends_the_stream_ahead_of_the_next_life() {
 }
 
 /// NR-35b: NR-35's claim with legal operations alone. ENGINE-LEVEL: no product surface hands a client a database or
-/// cluster token (the API's only watch route is a collection's, and the worker keeps its own tokens); this pins [MINE 4]
+/// cluster token (the API's only watch route is a collection's, and the worker keeps its own tokens); this pins
 /// with legal operations and guards a future database or cluster watch route. A token carries no scope, and a
-/// collection stream accepts a database stream's token ([MINE 4]). M1's database stream on `shop` passes over X's drop D of `orders`: a database stream does
+/// collection stream accepts a database stream's token. M1's database stream on `shop` passes over X's drop D of `orders`: a database stream does
 /// not end at a collection's drop, and the batch that takes D merges M1's witnessed vector into its delivered vector,
 /// so the stream covers D with the client never told of it. In a LATER batch it shows w, M2's own write into another
 /// collection of `shop` (w is not of D's origin, so M2 can hold it without D), and the client takes w's token. Premises:

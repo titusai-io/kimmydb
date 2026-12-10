@@ -138,7 +138,7 @@ impl Configured {
 }
 
 impl crate::Engine {
-    /// The swap wins (ADR-272, decision 12; ruled 2026-11-23): a name with a register event of its own, in effect or only known ahead of
+    /// The swap wins (ADR-272, decision 12): a name with a register event of its own, in effect or only known ahead of
     /// its position, keeps no vector configuration in this release, and answers `SwappedNameKeepsNoVectors` (a 400); a name that only has a stage held,
     /// inside its deadline on this member's clock, is mid-`$out` and answers the retryable [`StorageError::SwapInFlight`]. The register
     /// event decides before the held stage is asked, and a stage past its deadline is an orphan that blocks nothing. A local door only: a
@@ -344,7 +344,7 @@ impl crate::Engine {
             // top, and that function writes the options row of a local creation only. The creation is SEEN here, whatever becomes of it
             // (made, found standing, or history under the shadow's drop), and its options are kept for the shadow's id in this
             // transaction, which already holds the writer: `note_base_options` directly, not `note_creation_seen`, which takes the writer
-            // (unit N). A gone shadow is made again from this row.
+            //. A gone shadow is made again from this row.
             if let Configured::FromEntry(stamp) = by {
                 crate::register::note_base_options(
                     &txn,

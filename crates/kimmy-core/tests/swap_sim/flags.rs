@@ -47,7 +47,7 @@ pub struct Flags {
     /// or coverage, is appended and served onward; never a held (or held-then-deferred) entry. On in `v6` (off-switch `Q6_STAGEDROW=0`,
     /// mutant `m-staged-row-off`); a replay takes the switch from the trace header
     pub staged_row: bool,
-    /// RULE S's TRIGGER (manager ruling, S-bind-origin): a document entry addressed to a stage physical, whose origin is the origin of the
+    /// RULE S's TRIGGER: a document entry addressed to a stage physical, whose origin is the origin of the
     /// stage's creation entry, with a stamp below the stage's known valid binding (or no valid binding known here). Off (`Q6_TRIGGER=staging`):
     /// the model's mark `e.staging` (6d)
     pub s_bind_origin: bool,

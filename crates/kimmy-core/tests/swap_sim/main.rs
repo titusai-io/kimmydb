@@ -1,5 +1,5 @@
 //! The Q6 property harness for the atomic `$out` swap: a Rust, test-only model of the register and the drop routes,
-//! ported from the reviewed Python model (`kimmydb-reviews-0470-0480/q6v2-model/swapmodel5.py`, base `v5`) with the
+//! ported from the reviewed Python model (`swapmodel5.py`, base `v5`) with the
 //! product's relay (appended-only serving, witnessed skips, window order, ADR-224 after completion). Design:
 //! `q6-harness-design.md`. No product code is touched: the only product API read is `kimmy_core::merge_state`'s
 //! stamp types (and, in a later phase, its `Writer` for the `field` policy).
@@ -412,7 +412,7 @@ mod tests {
         "held_released_in_window",
     ];
 
-    /// ITEM Q's firing acceptance, per row (the manager's ruling of 2026-11-22, the reviewer's reading: the mechanism fired in the row, which is
+    /// ITEM Q's firing acceptance, per row (the mechanism fired in the row, which is
     /// the row's firing counters summed above 0, and not each counter on its own: the sub-mechanisms rest on pooled evidence). This asserts that
     /// and, beyond it, the two counters that are structural to every row (`repair_marks_written`, `held_released_in_window`) each in at
     /// least one ON run. `fired` maps a counter to (ON runs where it was above 0, its total over the ON runs).
@@ -640,7 +640,7 @@ mod tests {
             "ITEM Q CLASSES dh={dh} dr={dr} f={f}: runs per failure class OFF {class_off:?} / ON {class_on:?}"
         );
         // With repair marks the two modes keep different trajectories on the repair routes (the marks change what is held, so the relay draws
-        // diverge): per-seed identity no longer applies there. ACCEPTANCE (the manager's ruling): per row ON has 0 unclassified failures and no
+        // diverge): per-seed identity no longer applies there. ACCEPTANCE: per row ON has 0 unclassified failures and no
         // failure CLASS above OFF's by count (an excess is traced and ruled), and the mechanism fired (the firing counters, printed above).
         assert!(on_unclassified.is_empty(), "item Q grid: ON has unclassified failures");
         assert_mechanism_fired(&fired, &format!("dh={dh} dr={dr} f={f} seeds from {from}"));
@@ -938,7 +938,7 @@ mod tests {
                     }
                 }
                 Err(e) => {
-                    // a finding the manager has been told of, asserted by name and text so that it flips when fixed
+                    // a known finding, asserted by name and text so that it flips when fixed
                     let name = f.file_name().unwrap().to_string_lossy().into_owned();
                     if let Some((_, text)) = known.iter().find(|(n, _)| *n == name) {
                         assert!(e.contains(text), "{name}: the known disagreement changed: {e}");
@@ -1089,7 +1089,7 @@ mod tests {
         eprintln!("route traces: {holds} traces, {events} events, {views} member states compared");
     }
 
-    /// REPORT6 (b) and (d), 54,000 runs per row (`q6v2-model/REPORT6.md`): (route, rate, rule B on, partial flip, bury without newer
+    /// REPORT6 (b) and (d), 54,000 runs per row (model `REPORT6.md`): (route, rate, rule B on, partial flip, bury without newer
     /// visible, alive mismatch, served mismatch, false records, heads missing, diverged, invariant runs, refusal episodes, member-runs
     /// refusing at the steps' end and at the run's end). The episodes and the end counters are given for rule B on only.
     #[allow(clippy::type_complexity)]

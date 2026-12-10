@@ -413,7 +413,7 @@ pub(super) fn sum_checked(a: &Num, b: &Num) -> Option<Num> {
 
 /// `a + b` for the `$inc` of a counter under the `field` merge policy (the visible value and the writer's slot
 /// total; the `document` policy does its arithmetic in the engine and never reaches this module): [`sum_checked`],
-/// and `None` also when a decimal sum would round. "Exact or 400" (the design's D5, Chris's Q6 ruling): a total
+/// and `None` also when a decimal sum would round. "Exact or 400" (the design's D5): a total
 /// that rounded at the write would read a wrong value after a base write absorbed it, and each writer's slot
 /// would round on its own, so the visible value would depend on who added what (Amendment 9).
 pub(super) fn sum_exact(a: &Num, b: &Num) -> Option<Num> {

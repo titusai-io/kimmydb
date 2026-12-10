@@ -1,5 +1,5 @@
-//! Unit ST, pair 4d-3 (ST plan, draft 13e: 1.2's `document` apply that wins for a covered entry, 1.3's bare tombstone held
-//! as state, 3.5.8's own token; rows NR-26, NR-27 and NR-11 of 4.5, with the manager's rulings on the tester's 4d-3 prep):
+//! The `document` apply that wins for a covered entry, and a bare tombstone held
+//! as state; rows NR-26, NR-27 and NR-11:
 //! - NR-26: a snapshot that stops part-way leaves a bare tombstone; a resume over it is refused, and nothing is ended;
 //! - NR-27: a member whose own witnessed vector claimed a write it lacked ends its streams when the repair gives the write
 //!   back; a lagging member and an owed delete do not;
@@ -194,7 +194,7 @@ fn replayed(b: &Engine, entries: &[OplogEntry]) {
 
 // -- NR-26: the unfinished snapshot (a bare tombstone held as state) ------------------------------------------------------
 
-/// NR-26's world, `document`, as far as the client leaving (the tester's probe 57de26f6, in storage): M0 holds more rows
+/// NR-26's world, `document`, as far as the client leaving: M0 holds more rows
 /// than a page; M1 and M2 take them. A client's tail stream on M0 is shown the insert of document 1 (which sorts first):
 /// `token` is that event's. M2 takes the insert; M0 deletes document 1, then inserts a document that sorts last, and the
 /// stream is shown both: `shown_delete` is the later insert's token, which COVERS the delete (an event's token is minted

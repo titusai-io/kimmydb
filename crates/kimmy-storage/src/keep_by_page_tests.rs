@@ -1,4 +1,4 @@
-//! Unit P, P10b: a page that shows its life stands above the floor makes the standing life KEPT, not buried. A member that holds the life from before
+//! A page that shows its life stands above the floor makes the standing life KEPT, not buried. A member that holds the life from before
 //! a drop with nothing above it takes a sender's life that the drop re-dated (it holds writes made after the drop). The page names the drop's floor,
 //! which the member has not taken, so the member applies it as a carried drop; the keep test finds nothing above the drop, and the burial it used to
 //! take left the old rows to the purger and the member without the collection until the purge finished and the page came again (`NOT FOUND` for a

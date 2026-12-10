@@ -1,14 +1,13 @@
-//! Unit P's survivor rows s1 to s4 and the shadow row (the tester, Thu Nov 26 2026, against 30f3fc04; P6 of P-plan.md).
+//! Survivor rows s1 to s4 and the shadow row (against 30f3fc04).
 //!
-//! WHAT THE ROWS ARE. Build-order "For the tester", item 1 (added Wed Nov 25, 10:55 PM CST; ruled in FINDING-write-after-a-drop-is-judged-on-arrival.md): a plain collection STANDS when anything of it is stamped above its
+//! WHAT THE ROWS ARE. A plain collection STANDS when anything of it is stamped above its
 //! floor (a creation, a write, a delete, a definition), the same on every member in either order of delivery, and what the drop removed does not come back.
 //!   s1: a drop, then a write stamped above it by a member that had not heard, no creation after: the collection stands on every member with that one document.
 //!   s2: the same with a DELETE in place of the write.   s3: the same with a DEFINITION (an index created after the drop).
 //!   s4: a write stamped AT OR BELOW the drop that arrives after it is history: the collection stays gone.
-//!   shadow: a chunk stamped above a GONE vector shadow's floor is NOT remade by P (decided by F2's rule 2): the shadow stays gone. THIS ROW FLIPS AT F2 (ruling B2, 12:25 PM): it is a guard through P and is inverted, not deleted, when F2 gives the shadow its own remake.
-//! s1 to s4 were written on Nov 25 for the u14 harness (pending-harness-rows-tests.rs, ran once as u14-harness-1 in wt-q6t: s1, s2, s3, s5 red in the DROP-FIRST order, s4 green). This file is their P form: every row is split by the order of
-//! delivery (so a red set names the order, and P8's deletion of the `created` readers cannot flip a write-first guard unseen), each with premises, and module-local helpers. NOT compiled, NOT run, NOT queued; install as
-//! crates/kimmy-storage/src/survivor_rows_tests.rs with `#[cfg(test)] mod survivor_rows_tests;`.
+//!   shadow: a chunk stamped above a GONE vector shadow's floor is NOT remade by P (decided by F2's rule 2): the shadow stays gone. THIS ROW FLIPS AT F2 (B2): it is a guard through P and is inverted, not deleted, when F2 gives the shadow its own remake.
+//! s1 to s4 were written for an earlier harness (s1, s2, s3, s5 red in the DROP-FIRST order, s4 green). This file is their P form: every row is split by the order of
+//! delivery (so a red set names the order, and P8's deletion of the `created` readers cannot flip a write-first guard unseen), each with premises, and module-local helpers.
 //!
 //! s5 IS NOT HERE, ON PURPOSE. Its harness shape (a member that never held the collection, holding only the tombstone, takes the write) has no options row for the remake, so it could never go green: N keeps the base options, and a member that
 //! holds none finds them by the fetch. Its two halves are rows already: row3 (the n-api file: the row is held, the remake is dated above the floor) and w1a/w1b (the pending-write file: the member holds none, the fetch answers with the N row and both floors).
@@ -18,12 +17,12 @@
 //! - RED, the drop-first order (the drop is applied, then a fact above it meets the gone collection and is lost today): s1 (write), s2 (delete), s3 (definition). GREEN at P7. The write-first order is the ADR-231/235 survivors path and is GREEN today: the guards below must STAY green through P7 and P8.
 //! - GREEN guards: s4 in both orders (a fact at or below the floor is history), and the shadow row. They must stay green through P7 (mutants: a fact at or below the floor remakes; a shadow remade by its zero row) and P8.
 //!
-//! NOTE s1: P-plan.md maps s1 to the plain-life `one_insert_...` row. This s1 is the plain three-member shape of the same rule and goes green at P7 (the remake), where `one_insert_...` goes green at P8 (its creations and drops need the deleted `created` readers).
+//! NOTE s1: s1 maps to the plain-life `one_insert_...` row. This s1 is the plain three-member shape of the same rule and goes green at P7 (the remake), where `one_insert_...` goes green at P8 (its creations and drops need the deleted `created` readers).
 //!
-//! DEPENDS ON THE COMMIT PLAN'S RULINGS (the manager will say if one goes the other way):
-//! - ruling 3 (which facts remake): s2 and s3 assume a delete and a `CreateIndex` remake. If a definition does not, s3 is a guard (stays gone) instead of a red.
-//! - ruling 2 (shadows are not remade in P): the shadow row assumes it. If P remakes a shadow, the row is inverted.
-//! - ruling 4 (dated above the floor) and 5 (`is_history`): no row here reads either; row3 does.
+//! DEPENDS ON THESE RULES:
+//! - rule 3 (which facts remake): s2 and s3 assume a delete and a `CreateIndex` remake. If a definition does not, s3 is a guard (stays gone) instead of a red.
+//! - rule 2 (shadows are not remade in P): the shadow row assumes it. If P remakes a shadow, the row is inverted.
+//! - rule 4 (dated above the floor) and 5 (`is_history`): no row here reads either; row3 does.
 //!
 //! The mutants these rows are for: P7 "reading the collection's own tombstone only" (the database legs are the n-api and plain-life files'), "a write at or below the floor remakes" (s4), "a shadow remade by its zero row" (the shadow row),
 //! "the remake without the swap-history gate" (row1a, row1b, not here).
@@ -230,7 +229,7 @@ fn s1_a_write_above_a_drop_keeps_the_collection_with_that_one_document_when_the_
     the_survivor_row(Touch::Write, false, 1);
 }
 
-/// s2, the drop first. RED today, GREEN at P7 (the same remake for a deleted document: the collection stands with the delete applied, no document). Depends on ruling 3.
+/// s2, the drop first. RED today, GREEN at P7 (the same remake for a deleted document: the collection stands with the delete applied, no document). Depends on rule 3.
 #[test]
 fn s2_a_delete_above_a_drop_keeps_the_collection_when_the_drop_arrives_first() {
     the_survivor_row(Touch::Delete, true, 0);
@@ -242,7 +241,7 @@ fn s2_a_delete_above_a_drop_keeps_the_collection_when_the_delete_arrives_first()
     the_survivor_row(Touch::Delete, false, 0);
 }
 
-/// s3, the drop first. RED today (the index creation meets a gone collection: `Unknown`, or history by `defines_a_later_life`, sync.rs:1810), GREEN at P7 (the remake applies the definition). Depends on ruling 3.
+/// s3, the drop first. RED today (the index creation meets a gone collection: `Unknown`, or history by `defines_a_later_life`, sync.rs:1810), GREEN at P7 (the remake applies the definition). Depends on rule 3.
 #[test]
 fn s3_an_index_created_above_a_drop_keeps_the_collection_when_the_drop_arrives_first() {
     the_survivor_row(Touch::Definition, true, 0);
@@ -338,8 +337,8 @@ fn chunk_of(source: i64) -> VectorRecord {
     }
 }
 
-/// FLIPS AT F2 (ruling B2: P remakes NO shadow; the shadow's remake is F2's rule 2). A chunk stamped above a GONE vector shadow's floor is NOT remade by P: the shadow stays gone, and so does its parent (the chunk is a fact of the shadow, which has no facts of its own; a configuration makes a shadow). DEPENDS ON RULING 2 (shadows are not remade
-/// in P; the 12:26 AM ruling gives a shadow's remake to F2's rule 2): if P remakes a shadow this row is inverted. A GUARD, green today and through P7 (mutant: a shadow remade by its zero row, which is at or below every floor and keeps nothing standing by itself).
+/// FLIPS AT F2 (B2: P remakes NO shadow; the shadow's remake is F2's rule 2). A chunk stamped above a GONE vector shadow's floor is NOT remade by P: the shadow stays gone, and so does its parent (the chunk is a fact of the shadow, which has no facts of its own; a configuration makes a shadow). DEPENDS ON RULE 2 (shadows are not remade
+/// in P; a shadow's remake belongs to F2's rule 2): if P remakes a shadow this row is inverted. A GUARD, green today and through P7 (mutant: a shadow remade by its zero row, which is at or below every floor and keeps nothing standing by itself).
 /// Only the drop-first order is asserted: what the write-first order does to a chunk on a shadow dropped with its parent is the survivors path's, which this row does not claim.
 #[test]
 fn shadow_a_chunk_above_a_gone_shadows_floor_is_not_remade_when_the_drop_arrives_first() {
@@ -385,11 +384,11 @@ fn shadow_a_chunk_above_a_gone_shadows_floor_is_not_remade_when_the_drop_arrives
     assert!(c.get_collection(DB, "orders").is_err(), "and does not make its parent");
 }
 
-// ---- the Redated marker row (hardproblems' 1:10 PM ruling) --------------------------------------------------------------------------------------------
+// ---- the Redated marker row --------------------------------------------------------------------------------------------
 
 /// s1 in BOTH orders ends with the same `is_redated()` and the same own tombstone: the write-first order is the survivors path (a drop that met a write stamped after it re-dates the life and records the marker), the drop-first order is the remake (dated the floor's successor).
-/// The marker is a property of the life, so the two orders must agree on it, whichever value the ruling gives it (the coder reads whether the remake sets it); the own tombstone is the drop's in both. Both members must stand (the row compares the two lives, so a member that lost the
-/// collection fails on `stands`). RED today (the drop-first member loses the collection), GREEN at P7; if it is red at P7 on the marker alone, that is the finding the ruling is about.
+/// The marker is a property of the life, so the two orders must agree on it, whichever value the rule gives it; the own tombstone is the drop's in both. Both members must stand (the row compares the two lives, so a member that lost the
+/// collection fails on `stands`). RED today (the drop-first member loses the collection), GREEN at P7; if it is red at P7 on the marker alone, that is the finding the rule is about.
 #[test]
 fn s1_both_orders_end_with_the_same_redated_marker_and_the_same_own_tombstone() {
     let [(first, _d1), (second, _d2)] = survivor_both(Touch::Write);

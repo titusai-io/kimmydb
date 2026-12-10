@@ -1,40 +1,39 @@
-//! Unit P's rows from hardproblems' P review (build order, 12:25 PM CST addendum; the tester, Thu Nov 26 2026, against 30f3fc04). NOT compiled, NOT run, NOT queued. Install as
-//! crates/kimmy-storage/src/plain_life_page_rows_tests.rs with `#[cfg(test)] mod plain_life_page_rows_tests;`.
+//! Rows for the remake of a gone collection by a page and by the carry's merge, written against 30f3fc04.
 //!
-//! - pb1, pb2, pb3 (A2): the DROP-BETWEEN shape through a PAGE and through the CARRY's merge (the carry's names and options rows are merged when the carry's walk ends, BEFORE the pull's first document is applied; hardproblems' 1:10 PM ruling, not at the grant). The sender holds c2's life and has seen c4 (its options row is at c4); the receiver holds only
+//! - pb1, pb2, pb3 (A2): the DROP-BETWEEN shape through a PAGE and through the CARRY's merge (the carry's names and options rows are merged when the carry's walk ends, BEFORE the pull's first document is applied, not at the grant). The sender holds c2's life and has seen c4 (its options row is at c4); the receiver holds only
 //!   d3 (c2 < d3 < c4). The page's state (created = c2) is refused by d3, but the row with `at` = c4 is above the floor, so the collection stands and the receiver makes it. pb1: the whole-database pages as they
 //!   are. pb2: the same pages with their DEFINITIONS taken out, so only the carry brings the row (the carry's merge, before the pull's first document, must make it). pb3, a guard: a floor ABOVE the row's `at` makes nothing.
-//!   RED today (pb1, pb2: the state is refused and nothing remakes it; the page route has no remake). GREEN at P7 (A2: ONE function, "gone, never swapped, row at above the later floor: make it"; DATED by hardproblems' 3:33 PM split: a ROW above the floor makes the creation's life (created = the row's `at`, NO Redated marker), a FACT above the floor with the row's `at` at or below it makes the drop's remains (created = the floor's successor, the marker SET),
-//!   called at both route tops and at the carry's merge; the coder says if the page and carry callers land in another commit). pb3 is green today and must stay green: its mutant is "a remake whenever a row exists".
+//!   RED today (pb1, pb2: the state is refused and nothing remakes it; the page route has no remake). GREEN at P7 (A2: ONE function, "gone, never swapped, row at above the later floor: make it"; DATED by the split: a ROW above the floor makes the creation's life (created = the row's `at`, NO Redated marker), a FACT above the floor with the row's `at` at or below it makes the drop's remains (created = the floor's successor, the marker SET),
+//!   called at both route tops and at the carry's merge). pb3 is green today and must stay green: its mutant is "a remake whenever a row exists".
 //! - pc1, pc2 (A1, B3): the remake fires for EXACTLY the kinds the keep test counts, so gone-versus-standing does not depend on order. pc1: CreateIndex@5, DropIndex@6, drop@4, in the three causal orders. pc2: the
 //!   DropIndex ALONE above the floor (the index was made below it). pc3: a ConfigureVectors above the floor of a gone collection remakes it (it is not history), in both orders. Each: every order ends in the SAME state, the
 //!   fold's: the collection stands, dated above d4 (its own tombstone stays d4), with the facts above the floor applied. RED today (at least one order loses the collection or the fact), GREEN at P7 (B3: a document, a delete,
 //!   CreateIndex, DropIndex, ConfigureValidator and ConfigureVectors remake; the keep test counts the same kinds). Mutants (P7): the remake without DropIndex (pc2); without ConfigureVectors (pc3); the keep test counting
 //!   a kind the remake does not (pc1, pc2, pc3: the orders disagree).
 //! - pd1 (B5): `is_history` for a STANDING collection reads the DATABASE's drop too: a member holds a collection that stands, then holds a database tombstone D that no sweep has run under yet (the window the sweep closes
-//!   after the grant, the coder's 12:45 AM trace); a write at or below D is history, one above it is applied. RED today (`is_history` reads the collection's own tombstone and its incarnation floor, neither of which holds D),
+//!   after the grant); a write at or below D is history, one above it is applied. RED today (`is_history` reads the collection's own tombstone and its incarnation floor, neither of which holds D),
 //!   GREEN at P7 (B5: "reads both floors, memoised by database", 0.5 h and this test). Mutants: the database's floor not read; read only when the collection holds no own tombstone.
 //!   pd1 models the window with `record_database_tombstone` (pub(crate): the tombstone and nothing else); a member in the real window is one whose page carried D and whose sweep has not run.
 //!
 //! - pe1, pe2 (A3, B1): a remake that CANNOT run WAITS. pe1, the page route: the receiver holds the floor d3 and the unpurged rows of the collection it dropped; the page's state is refused by d3 but the row's `at` (c4) is above it, so the page waits WHOLE,
 //!   as `page_waits_on_a_purge` does: `purge_pending` names the id, nothing is applied, `progress` does not move, the purge is asked for; after the purge the same page applies and the collection is made. pe2, the entries route: a write above the floor that meets
 //!   `CollectionPurging` is left UNTAKEN (`PurgePending`: not appended, the window stops), never judged history; after the purge the transport's re-offer applies it and the collection stands with that write alone. RED today (the page's pre-check skips a state that the
-//!   tombstone makes history, so nothing waits; the gone arm judges the write history by the own tombstone), GREEN at P7 (A3: the remake's two route callers; the coder says if the page wait lands with P10).
-//!   There is NO "row still staged" wait to write (hardproblems' 1:10 PM ruling): the carry's names and options rows are merged when the carry's walk ends, before the pull's first document, so a row is held by the time any document is judged; pb2's outcome stands.
-//! - pf1, pf2, pf3 (Q7 `relay_loss_record`, docs.rs:1998-2092; hardproblems' 1:10 PM ruling): a LossRecord for a gone `field` collection is PARKED, not history. pf1: a LossRecord alone above the floor makes no collection and does not stop the window (green today, and at P7).
+//!   tombstone makes history, so nothing waits; the gone arm judges the write history by the own tombstone), GREEN at P7 (A3: the remake's two route callers).
+//!   There is NO "row still staged" wait to write: the carry's names and options rows are merged when the carry's walk ends, before the pull's first document, so a row is held by the time any document is judged; pb2's outcome stands.
+//! - pf1, pf2, pf3 (Q7 `relay_loss_record`, docs.rs:1998-2092): a LossRecord for a gone `field` collection is PARKED, not history. pf1: a LossRecord alone above the floor makes no collection and does not stop the window (green today, and at P7).
 //!   pf2: above the floor it is APPENDED (served onward) and PARKED by collection id and document with the row's R (its expiry is the loser's wall plus R), and no collection is made: RED today (the gone arm judges it history: not parked), GREEN at P7. pf3, the order row: drop@4, write@5,
 //!   LossRecord@6 on a `field` collection, in the orders (5, 6) and (6, 5): the same collection, the same loss record on the document, and the entry in both oplogs. RED today (both orders lose the write and the record), GREEN at P7. Mutant (P7): the record taken as history before the write
 //!   remakes the collection (the order (6, 5) loses the record).
-//! - ph1 (Redated marker ruling, hardproblems' 2:37 PM): a GUARD that a stage created below a database drop leaves the two orders of delivery ALIKE (the register's logical drops, the own tombstone, the standing of `orders` and of the stage). The count is not asserted: a stage creation that
+//! - ph1 (Redated marker): a GUARD that a stage created below a database drop leaves the two orders of delivery ALIKE (the register's logical drops, the own tombstone, the standing of `orders` and of the stage). The count is not asserted: a stage creation that
 //!   arrives after D is refused under D, so it is 0 as built. Its sibling is the survivor file's s1 marker row.
-//! - ph2 (the case the Redated ruling is really about): `orders` held, a stage created at sc, a database drop D above sc, a write W above D from a member that had not heard D, and a binding B of the stage above D and inside its deadline. One member takes them as "W, D, sc, B" (the life is
+//! - ph2 (the case the Redated marker is about): `orders` held, a stage created at sc, a database drop D above sc, a write W above D from a member that had not heard D, and a binding B of the stage above D and inside its deadline. One member takes them as "W, D, sc, B" (the life is
 //!   re-dated) and as "D, W, sc, B" (the collection is remade): both end alike in the register's events for `orders`, the own tombstone, the marker `is_redated()`, and whether `orders` and the stage stand. Expected GREEN today, count 1 or 0 in both (not asserted). Installed with P7b; mutant:
 //!   the remake sets no Redated marker.
 //!
-//! - pg1 (hardproblems' 3:33 PM, against P7b 13882962): the one stop path left after P7b flips the old "later-life stop" tests to remakes, `defines_a_later_life` (sync.rs:1832, the `UnknownCollection` arm ~2410): a CreateIndex stamped ABOVE a collection's
+//! - pg1 (against P7b 13882962): the one stop path left after P7b flips the old "later-life stop" tests to remakes, `defines_a_later_life` (sync.rs:1832, the `UnknownCollection` arm ~2410): a CreateIndex stamped ABOVE a collection's
 //!   tombstone reaches a member that holds the drop and NO options row for the id. The window STOPS (the transport plans the fetch), nothing is made before the fetch; after the fetch, whose page carries the row and the author's definition above the floor (so the page remakes the collection itself), the collection is held as P7b rules and the window proceeds.
 //!
-//! First-compile risks: `Hlc::successor` (pub, hlc.rs:65), `Engine::record_database_tombstone`, `index_dropped_at(CollectionId, u32)`, `IndexMeta::derive_id`, `VectorConfig`'s fields (as unit S's tests build it), and the page's `collections`
+//! First-compile risks: `Hlc::successor` (pub, hlc.rs:65), `Engine::record_database_tombstone`, `index_dropped_at(CollectionId, u32)`, `IndexMeta::derive_id`, `VectorConfig`'s fields (as S's tests build it), and the page's `collections`
 //! being assignable (pub) for pb2.
 
 use bson::doc;
@@ -218,7 +217,7 @@ fn pull(from: &Engine, into: &Engine, without_definitions: bool) {
     panic!("the pull did not complete in 50 pages");
 }
 
-/// What the receiver must hold after the pull: the collection stands, the CREATION's life (hardproblems' 3:33 PM dating split: made because the ROW's `at` is above the floor, so created = the row's `at`, c4, and NO Redated marker), under the ROW's options (`field`, from c4), the row's `at` in its policy stamp, and no document.
+/// What the receiver must hold after the pull: the collection stands, the CREATION's life (made because the ROW's `at` is above the floor, so created = the row's `at`, c4, and NO Redated marker), under the ROW's options (`field`, from c4), the row's `at` in its policy stamp, and no document.
 fn the_collection_c4_makes(m: &Engine, s: &Stamps, how: &str) {
     let held = m.get_collection(DB, "orders");
     assert!(held.is_ok(), "{how}: the row with `at` above the floor d3 makes the collection");
@@ -753,7 +752,7 @@ fn parked_under(e: &Engine, collection: CollectionId, key: &[u8]) -> Vec<Vec<u8>
         .collect()
 }
 
-/// pf2 (ruled, 1:10 PM): above the floor of a gone `field` collection the record is APPENDED (served onward) and PARKED by collection id and document key with the row's R (its expiry is the loser's wall plus R), and no collection is made. RED today (the gone arm judges
+/// pf2: above the floor of a gone `field` collection the record is APPENDED (served onward) and PARKED by collection id and document key with the row's R (its expiry is the loser's wall plus R), and no collection is made. RED today (the gone arm judges
 /// the record history by the own tombstone: nothing is parked), GREEN at P7. Mutants (P7): the record taken as history; parked with the node default for R and not the row's; parked but not appended (not served onward).
 #[test]
 fn pf2_a_relayed_loss_record_above_the_floor_of_a_gone_collection_is_appended_and_parked_with_the_rows_r()
@@ -841,7 +840,7 @@ fn pf3_a_write_and_a_loss_record_above_a_drop_end_alike_in_both_orders() {
     }
 }
 
-// ---- ph1: a stage created below a database drop (the Redated marker ruling) -----------------------------------------------------------------------------
+// ---- ph1: a stage created below a database drop (the Redated marker) -----------------------------------------------------------------------------
 
 /// The drop of the whole database by `by`, stamped `wall_ms`.
 fn database_drop_entry(by: &Engine, wall_ms: u64) -> OplogEntry {
@@ -865,7 +864,7 @@ fn logical_drops(m: &Engine) -> usize {
         .count()
 }
 
-/// ph1, a GUARD (hardproblems' 2:37 PM ruling): a member holds `orders` and a stage of it (`orders.__stg.h1`) created BELOW a database drop D (the author's creation is stamped before D). The stage's creation and D reach it in both orders, and the two orders end ALIKE: the same logical
+/// ph1, a GUARD: a member holds `orders` and a stage of it (`orders.__stg.h1`) created BELOW a database drop D (the author's creation is stamped before D). The stage's creation and D reach it in both orders, and the two orders end ALIKE: the same logical
 /// drops in the register, the same own tombstone for `orders`, the same standing of `orders` and of the stage. The EXACT COUNT of logical drops is not asserted: a stage creation that arrives after D is refused under D, so the count is 0 as built. Expected GREEN today. Mutant: a seed made only
 /// when the stage's creation arrives before D (the orders then differ).
 #[test]
@@ -954,9 +953,9 @@ fn standing(m: &Engine, stage: &str) -> Standing {
     }
 }
 
-/// ph2: the case the Redated ruling is about. `orders` is held (with its first document); a stage of it is created at sc; a database drop D is stamped above sc; a write W is made above D by a member that had not heard D; a binding B of the stage is stamped above D and inside the stage's
+/// ph2: the case the Redated marker is about. `orders` is held (with its first document); a stage of it is created at sc; a database drop D is stamped above sc; a write W is made above D by a member that had not heard D; a binding B of the stage is stamped above D and inside the stage's
 /// deadline. ONE member takes sc, D, W and B in two orders: "W, D, sc, B" (the write meets a standing collection, then D re-dates its life) and "D, W, sc, B" (D buries it, then W remakes it); each from a fresh member that holds `orders`. Both end ALIKE in the register's events for `orders`,
-/// the own tombstone, `is_redated()` and whether `orders` and the stage stand. The count of logical drops is NOT asserted (if B answers UnknownStage because sc was refused under D it is 0 in both; the row still guards "alike"). Expected GREEN today (hardproblems). Installed with P7b.
+/// the own tombstone, `is_redated()` and whether `orders` and the stage stand. The count of logical drops is NOT asserted (if B answers UnknownStage because sc was refused under D it is 0 in both; the row still guards "alike"). Expected GREEN today. Installed with P7b.
 /// Mutant (P7b): the remake sets no Redated marker (the "D, W, sc, B" member then differs from the re-dated one on `is_redated()`).
 #[test]
 fn ph2_a_write_above_a_database_drop_and_a_binding_of_a_stage_end_alike_re_dated_or_remade() {
@@ -1013,9 +1012,9 @@ fn ph2_a_write_above_a_database_drop_and_a_binding_of_a_stage_end_alike_re_dated
 
 // ---- pg1: the later-life stop, the one stop left after P7b ------------------------------------------------------------------------------------------------
 
-/// pg1 (hardproblems' 3:33 PM): a definition above a tombstone, at a member that holds the drop and NO options row for the id (it never saw the collection's creation, so `memo_gone_plan` has no row to make it from). The sender `a` holds the collection standing and creates the index `x`
+/// pg1: a definition above a tombstone, at a member that holds the drop and NO options row for the id (it never saw the collection's creation, so `memo_gone_plan` has no row to make it from). The sender `a` holds the collection standing and creates the index `x`
 /// above the drop (`z` took the collection and dropped it, `a` had not heard). The member takes the drop, then the `CreateIndex`: the window STOPS at it (`unknown_collection`; the transport plans the scoped fetch from that stop), and nothing is made by the stop. After the fetch (a scoped
-/// page of `a`'s collection: its creation is at or below the floor; it carries the options row AND the author's index definition stamped above the floor, so the page's own `restore_collection` remakes the collection from that definition, P7b's page site (2)) the retried entry is NOT stopped (applied or superseded, whichever the code does) and: the collection is held, dated just above the floor WITH the Redated marker (a FACT above the floor, the row's `at` at or below it: the drop's remains, per the 3:33 PM dating split), with the index, and the window is not stopped. The CreateIndex variant of
+/// page of `a`'s collection: its creation is at or below the floor; it carries the options row AND the author's index definition stamped above the floor, so the page's own `restore_collection` remakes the collection from that definition, P7b's page site (2)) the retried entry is NOT stopped (applied or superseded, whichever the code does) and: the collection is held, dated just above the floor WITH the Redated marker (a FACT above the floor, the row's `at` at or below it: the drop's remains, per the dating split), with the index, and the window is not stopped. The CreateIndex variant of
 /// "CreateIndex or ConfigureValidator". Expected GREEN at P7b. Mutants (P7b): the definition judged history at the first window (the stop removed); the remake made without a row (the first window does not stop); the retry stopped again after the page (the row is not read).
 #[test]
 fn pg1_a_definition_above_a_tombstone_stops_a_member_with_no_row_and_is_applied_after_the_fetch() {
@@ -1066,7 +1065,7 @@ fn pg1_a_definition_above_a_tombstone_stops_a_member_with_no_row_and_is_applied_
         row.at <= d3.stamp.hlc,
         "premise: the row's `at` is at or below the drop (the creation was before it), so only the FACT can make the collection"
     );
-    // The page itself may make the collection: it carries the author's index definition, stamped above the floor, so `restore_collection` remakes from it (P7b's page site (2), correct under the rulings). Not asserted either way.
+    // The page itself may make the collection: it carries the author's index definition, stamped above the floor, so `restore_collection` remakes from it (P7b's page site (2)). Not asserted either way.
 
     let retry = window(&m, std::slice::from_ref(&i));
     assert_eq!(

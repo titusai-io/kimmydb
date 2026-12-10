@@ -1,5 +1,5 @@
-//! The refusal of a schema change addressed to a stage physical, keyed on the name mark (ADR-272, decision 15; manager ruling of
-//! 2026-11-22): any DDL whose collection name carries `.__stg.` is refused before any lookup, create included, so the answer is the
+//! The refusal of a schema change addressed to a stage physical, keyed on the name mark (ADR-272, decision 15):
+//! any DDL whose collection name carries `.__stg.` is refused before any lookup, create included, so the answer is the
 //! same on every member whether or not the stage exists there. A refusal that depended on the stage being held would answer
 //! "not found" on one member and the refusal on another.
 

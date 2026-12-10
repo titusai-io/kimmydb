@@ -55,11 +55,11 @@ pub struct WatchOptions {
     pub resume_after: Option<ResumeToken>,
     /// Start at this logical time, inclusive. Ignored if `resume_after` is set.
     pub start_at: Option<Hlc>,
-    /// Who reads the stream (unit ST, plan 3.5.7).
+    /// Who reads the stream (plan 3.5.7).
     pub reader: Reader,
 }
 
-/// Who reads a stream: the open says (unit ST, plan 3.5.7, [MINE 23]).
+/// Who reads a stream: the open says.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Reader {
     /// A stream whose events can be shown to a client, of any scope: each `field` document event is made from what the
@@ -72,8 +72,8 @@ pub enum Reader {
 }
 
 impl WatchOptions {
-    /// The options of the one reader whose events are never shown to a client, the embedding worker (unit ST, plan
-    /// 3.5.7: WAKE-UP; every other open is SHOWN), resuming after `resume_after` when one is given.
+    /// The options of the one reader whose events are never shown to a client, the embedding worker (WAKE-UP;
+    /// every other open is SHOWN), resuming after `resume_after` when one is given.
     pub fn wake_up(resume_after: Option<ResumeToken>) -> Self {
         WatchOptions { resume_after, start_at: None, reader: Reader::WakeUp }
     }
@@ -109,12 +109,12 @@ struct ReplayRead {
     last: Option<u64>,
     /// The present retention pass, read in the read's transaction.
     pass: u64,
-    /// The watched collection's mark, read in the same transaction (unit ST, plan 1.5), for a collection stream; `None`
+    /// The watched collection's mark, read in the same transaction (plan 1.5), for a collection stream; `None`
     /// where the stream has none to compare, or the row is gone.
     mark: Option<crate::meta::CollectionMark>,
 }
 
-/// A collection stream's chain (unit ST, R2): when it was opened, and the mark and `created` its open read.
+/// A collection stream's chain (R2): when it was opened, and the mark and `created` its open read.
 #[derive(Clone, Debug)]
 struct Chain {
     /// The row the mark is read from: database and name.
@@ -129,7 +129,7 @@ struct Chain {
     lowest: Option<Hlc>,
 }
 
-/// Test seam (unit ST, row ST-35): how many times, on this thread, a stream's read of the burial notices found it had
+/// Test seam (row ST-35): how many times, on this thread, a stream's read of the burial notices found it had
 /// lagged them.
 #[cfg(test)]
 pub(crate) mod lag_seam {
@@ -138,7 +138,7 @@ pub(crate) mod lag_seam {
     }
 }
 
-/// Test seam (unit ST, the wake's row): run once when a stream on this thread next enters its wait, nothing new on disk,
+/// Test seam (the wake's row): run once when a stream on this thread next enters its wait, nothing new on disk,
 /// before it waits. A row that changes the store from there knows the stream is blocked, and only a wake can end it.
 #[cfg(test)]
 pub(crate) mod wait_seam {
@@ -159,7 +159,7 @@ pub(crate) mod wait_seam {
     }
 }
 
-/// Test seam (unit ST, N1; pair 4a): the members a "not yet" answer names, where `error` is one, and `None` for any
+/// Test seam (N1): the members a "not yet" answer names, where `error` is one, and `None` for any
 /// other.
 #[cfg(test)]
 pub(crate) fn not_yet_of(error: &StorageError) -> Option<Vec<kimmy_core::NodeId>> {
@@ -180,11 +180,11 @@ pub enum ChangeEvent {
     Change {
         entry: Arc<OplogEntry>,
         token: ResumeToken,
-        /// What a document event shows a client (unit ST, S2): made from the member's stored document, read when the
+        /// What a document event shows a client (S2): made from the member's stored document, read when the
         /// entry was handed over, on a SHOWN stream; the entry's own image on the WAKE-UP reader's. `None` for an entry
         /// that is no document's.
         shown: Option<Shown>,
-        /// What a `conflictResolved` event reports (unit ST, pair 4d-2): read with the event, in its one read, on a SHOWN
+        /// What a `conflictResolved` event reports: read with the event, in its one read, on a SHOWN
         /// stream, for a loss entry of this member's own. `None` for any other entry, and on the WAKE-UP reader.
         report: Option<crate::conflict_winner::ConflictReport>,
     },
@@ -200,7 +200,7 @@ pub enum ChangeEvent {
     Invalidate { reason: InvalidateReason },
 }
 
-/// What a document event shows a client (unit ST, plan 3.1): the name of its operation and the document, where one is
+/// What a document event shows a client (plan 3.1): the name of its operation and the document, where one is
 /// sent.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shown {
@@ -248,7 +248,7 @@ impl Shown {
     }
 }
 
-/// What [`Engine::told_report`] found for a loss entry (unit ST, pair 4d-2).
+/// What [`Engine::told_report`] found for a loss entry.
 enum ToldReport {
     /// The report, and the term it adds to H (`None`: none).
     Reported(crate::conflict_winner::ConflictReport, Option<VersionVector>),
@@ -258,15 +258,15 @@ enum ToldReport {
     Ended(InvalidateReason),
 }
 
-/// What S2's one read gives a document entry on a SHOWN stream (unit ST, plan 3.2).
+/// What S2's one read gives a document entry on a SHOWN stream (plan 3.2).
 enum Told {
-    /// The event shows this; for a `field` document shown, the oldest counted cell of the state it was made from (unit
-    /// ST, R3, [MINE 11]); and the term the event adds to the stream's H (unit ST, N1, H-R), `None` where it adds none.
+    /// The event shows this; for a `field` document shown, the oldest counted cell of the state it was made from (R3);
+    /// and the term the event adds to the stream's H (N1, H-R), `None` where it adds none.
     Shown(Option<Shown>, Option<Hlc>, Option<VersionVector>),
     /// The collection's mark rose over the one the stream kept: the stream ends, and nothing is sent for the entry
-    /// ([MINE 10]).
+    ///.
     Ended(InvalidateReason),
-    /// **N1-D** (unit ST, plan 3.5.4): a `document` entry below the resume's boundary that the stored record says the
+    /// **N1-D** (plan 3.5.4): a `document` entry below the resume's boundary that the stored record says the
     /// client must not be sent (an older write under a standing document, or anything but a delete where none stands).
     /// Nothing is sent for it.
     PassedOver,
@@ -287,7 +287,7 @@ pub mod document_read_seam {
     }
 }
 
-/// Test seams (unit ST, S2): how many reads of a stored document, on this thread, made an event (FS-9; the count is
+/// Test seams (S2): how many reads of a stored document, on this thread, made an event (FS-9; the count is
 /// [`document_read_seam`]'s, named here as before); and a hook run once, the next time a stream on this thread has read a
 /// batch and is about to make the event of an entry of it, ahead of any read of that entry's document (ST-31).
 #[cfg(test)]
@@ -334,7 +334,7 @@ pub enum InvalidateReason {
     /// [ADR-031]: ../../../docs/decisions.md
     CollectionDropped,
     /// State this member applied with no event of its own changed what a read of the watched collection returns: a
-    /// snapshot page, or a change delivered again (unit ST, R2). The client reads again. A collection stream alone.
+    /// snapshot page, or a change delivered again (R2). The client reads again. A collection stream alone.
     StateApplied,
 }
 
@@ -482,7 +482,7 @@ impl Engine {
             WatchScope::Collection(id) => Some((*id, self.subscribe_buried())),
             _ => None,
         };
-        // And the signal that a mark rose (unit ST), before the resolve for the same reason.
+        // And the signal that a mark rose, before the resolve for the same reason.
         let marked = match &scope {
             WatchScope::Collection(_) => Some(self.marked.subscribe()),
             _ => None,
@@ -509,15 +509,15 @@ impl Engine {
             one_read_at,
         } = resolved?;
 
-        // **Pair C's boundary is the WAKE-UP reader's, whatever its scope** (unit ST, plan 3.5.7): the embedding worker
+        // **Pair C's boundary is the WAKE-UP reader's, whatever its scope** (plan 3.5.7): the embedding worker
         // reads the stored document an entry names, so no document entry of any policy is passed over by the vector at
         // or after it. A SHOWN stream of any scope takes S3 instead, by the entry's collection's policy.
         let (spares_documents_from, spares_field_documents_from) = match options.reader {
             Reader::WakeUp => (opened.boundary, None),
             Reader::Shown => (None, opened.boundary),
         };
-        // **H (unit ST, N1)**, on a SHOWN stream alone. A new chain starts empty; a resumed one from its token's H, or,
-        // for a token that carries none, from its delivered vector ([MINE 21]: it errs toward waiting).
+        // **H (N1)**, on a SHOWN stream alone. A new chain starts empty; a resumed one from its token's H, or,
+        // for a token that carries none, from its delivered vector (it errs toward waiting).
         let h = match options.reader {
             Reader::WakeUp => None,
             Reader::Shown => {
@@ -557,7 +557,7 @@ impl Engine {
             chain,
             marked,
             h,
-            // N1-D's boundary, on a SHOWN resume (unit ST, plan 3.5.4): the one read's position, the member's own token
+            // N1-D's boundary, on a SHOWN resume (plan 3.5.4): the one read's position, the member's own token
             // too. An open with no token passes nothing over.
             judged_below: match options.reader {
                 Reader::Shown => one_read_at,
@@ -585,7 +585,7 @@ impl Engine {
             }
         }
 
-        // **[MINE 17] The one read (unit ST, plan 3.5.5)**, for every resume: this member's next
+        // **The one read**, for every resume: this member's next
         // arrival position and its witnessed vector, in one read transaction, before anything else of the resume is
         // read. N1's test is made on this witnessed vector, and the resume's boundary is this position: every entry at
         // or above it was appended by a member that already held what the test found. Every read a refusal rests on is
@@ -599,7 +599,7 @@ impl Engine {
         // refusal by stamp did not see is made after it, and judged; one made before it, the stream may read over.
         let present = crate::retention_record::present_pass_of(self.db())?;
 
-        // **The mark (unit ST, plan 1.4 and 1.6), for a collection stream:** read inside its lock, so that no marking
+        // **The mark (plan 1.4 and 1.6), for a collection stream:** read inside its lock, so that no marking
         // commit lands between this read and the mint of `opened`. A resume is refused where its chain was opened at or
         // before either time, this member's token or another's; a token with no `opened` (a database or cluster
         // token) is judged by its own stamp, and the stream it opens keeps that stamp as its `opened`. A new chain's
@@ -628,9 +628,9 @@ impl Engine {
                             }
                             None => self.next_stamp().hlc,
                         };
-                        // **R3 (unit ST, plan 2):** the lowest stamp the chain delivered. A collection stream's token
+                        // **R3 (plan 2):** the lowest stamp the chain delivered. A collection stream's token
                         // carries it (`opened` says it is one); a token with none, a database's or a cluster's
-                        // ([MINE 4]), takes its own stamp as the lowest.
+                        // takes its own stamp as the lowest.
                         let lowest =
                             options.resume_after.as_ref().and_then(|token| match &token.issued {
                                 Some(issued) if issued.opened.is_some() => issued.lowest,
@@ -659,8 +659,8 @@ impl Engine {
             // Resuming is exclusive of the token itself, so a client never sees
             // the last event it already acknowledged twice.
             (Some(token), _) => {
-                // **V1** (unit ST, plan 3.5.8), on a SHOWN stream: the vector it skips by and hands on is the token's,
-                // lowered to the witnessed vector of the one read. The WAKE-UP reader takes no V1 ([MINE 29]).
+                // **V1** (plan 3.5.8), on a SHOWN stream: the vector it skips by and hands on is the token's,
+                // lowered to the witnessed vector of the one read. The WAKE-UP reader takes no V1.
                 let lowered_to = match options.reader {
                     Reader::Shown => one_read.as_ref().map(|(_, witnessed)| witnessed),
                     Reader::WakeUp => None,
@@ -726,7 +726,7 @@ impl Engine {
         // vector says whether a token's client was told: a token at or below it, by
         // `Hlc`, a tie the drop's, is refused, this member's or another's.
         let floor_in_force = standing.as_ref().and_then(|live| live.floor_in_force());
-        // **R3 (unit ST, plan 2): a token whose chain delivered something at or below the floor in force is refused**,
+        // **R3 (plan 2): a token whose chain delivered something at or below the floor in force is refused**,
         // this member's or another's, by `Hlc`, a tie the floor's: what it delivered may be what that floor took away.
         // Both in [`below_the_floor`], which a keeping webhook's verdict reads too.
         let lowest = chain.as_ref().and_then(|chain| chain.lowest);
@@ -735,10 +735,10 @@ impl Engine {
         {
             return Err(expired());
         }
-        // **N1 (unit ST, plan 3.5.1 and 3.5.3): a SHOWN resume is served only once this member holds the token's H**,
-        // tested on the witnessed vector of the one read, and answered after every refusal above ([MINE 16]): "not
-        // yet", naming the members it is behind at ([MINE 18]). A token with no H is judged by its delivered vector
-        // ([MINE 21]). The member that issued the token holds everything it showed, so its own token never waits. It
+        // **N1 (plan 3.5.1 and 3.5.3): a SHOWN resume is served only once this member holds the token's H**,
+        // tested on the witnessed vector of the one read, and answered after every refusal above: "not
+        // yet", naming the members it is behind at. A token with no H is judged by its delivered vector
+        //. The member that issued the token holds everything it showed, so its own token never waits. It
         // stays after the start's search: the clamp, the floor in force and R3 are read after that search and can refuse.
         if options.reader == Reader::Shown
             && let Some(token) = &options.resume_after
@@ -1012,9 +1012,9 @@ impl Engine {
     /// chain began is one it may read over, at every later resume too. A single-stamp token held here carries none,
     /// and is judged on every removal.
     ///
-    /// `boundary` is the next arrival position the one read found, for an issued token (unit ST, [MINE 17]).
+    /// `boundary` is the next arrival position the one read found, for an issued token.
     ///
-    /// **V1** (unit ST, plan 3.5.8): with `lowered_to`, the witnessed vector of the one read, the stream's delivered
+    /// **V1** (plan 3.5.8): with `lowered_to`, the witnessed vector of the one read, the stream's delivered
     /// vector, the vector it skips by and the one its search for the start reads are the token's delivered vector
     /// lowered to it, origin by origin: a member skips, and hands on, only what it holds. What the token covers and this
     /// member lacks is above the stream's vector when it arrives, and is judged as any arrival is, of every kind. An
@@ -1058,7 +1058,7 @@ impl Engine {
                 None => Err(expired()),
             },
             Some(issued) => {
-                // The one read's (unit ST, [MINE 17]), read before anything else of this resume: what arrives from
+                // The one read's, read before anything else of this resume: what arrives from
                 // here on is not what the issuer's vector can be taken to have covered here.
                 let boundary = match boundary {
                     Some(boundary) => boundary,
@@ -1084,7 +1084,7 @@ impl Engine {
                     return Err(expired());
                 }
                 crate::sync::at_the_resume_start();
-                // **[MINE 25] The start is the lesser of the search's answer and the boundary** (unit ST, plan 3.5.5):
+                // **The start is the lesser of the search's answer and the boundary**:
                 // an entry the token covers, appended between the boundary's read and the search's, lies at or after
                 // the boundary; the search would pass it, and the stream would never read it. Read from the boundary,
                 // `accept` judges it (S3 for a `field` document entry, pair C's boundary for the WAKE-UP reader).
@@ -1135,7 +1135,7 @@ impl Engine {
     }
 
     /// The next arrival position and this member's witnessed vector, read in one transaction: a tail's start and what
-    /// it claims, and a resume's one read (unit ST, [MINE 17]). Public for a keeping webhook's pass, and still ONE
+    /// it claims, and a resume's one read. Public for a keeping webhook's pass, and still ONE
     /// read transaction returning both.
     pub fn position_and_witnessed(&self) -> Result<(u64, VersionVector)> {
         let txn = self.db().begin_read()?;
@@ -1394,7 +1394,7 @@ impl Engine {
             return Ok(None);
         }
         let pass = crate::retention_record::present_pass_in(&txn)?;
-        // The watched collection's mark, in this read's transaction, an empty read's too (unit ST, plan 1.5).
+        // The watched collection's mark, in this read's transaction, an empty read's too (plan 1.5).
         let mark = match mark_of {
             Some((db, name)) => crate::collection_mark::mark_in(&txn, db, name)?,
             None => None,
@@ -1822,7 +1822,7 @@ struct Resolved {
     passes_drops_below: Option<Hlc>,
     /// See `ChangeStream::chain`.
     chain: Option<Chain>,
-    /// The next arrival position the resume's one read found ([MINE 17]), for every resume.
+    /// The next arrival position the resume's one read found, for every resume.
     one_read_at: Option<u64>,
 }
 
@@ -2044,7 +2044,7 @@ fn report_resolve(
 
 /// What ended a stream's wait.
 enum Woken {
-    /// A mark rose (unit ST): read again. `true` where the channel closed.
+    /// A mark rose: read again. `true` where the channel closed.
     Marked(bool),
     Entry(std::result::Result<Arc<OplogEntry>, broadcast::error::RecvError>),
     Buried(
@@ -2104,7 +2104,7 @@ pub struct ChangeStream {
     spares_documents_from: Option<u64>,
     /// Whether the batch being handed over was read from that position on.
     batch_spares_documents: bool,
-    /// **S3** (unit ST, plan 3.3), on a SHOWN stream resumed from a token: the arrival position from which the vector
+    /// **S3** (plan 3.3), on a SHOWN stream resumed from a token: the arrival position from which the vector
     /// passes over no `field` document entry. For a token this member issued it is the stream's own start, so none is
     /// passed over; for another member's, the next position as it was read first at the resume.
     spares_field_documents_from: Option<u64>,
@@ -2138,15 +2138,15 @@ pub struct ChangeStream {
     /// Cache for database-scoped filtering.
     db_of_collection: HashMap<CollectionId, String>,
     finished: bool,
-    /// A collection stream's chain: its `opened`, the mark and `created` its open read (unit ST, R2).
+    /// A collection stream's chain: its `opened`, the mark and `created` its open read (R2).
     chain: Option<Chain>,
-    /// For a collection stream: the signal that a mark rose, which wakes it to read again (unit ST, plan 1.5).
+    /// For a collection stream: the signal that a mark rose, which wakes it to read again (plan 1.5).
     marked: Option<broadcast::Receiver<()>>,
-    /// **H** (unit ST, N1), on a SHOWN stream: a vector at or above every write that shaped a document its client was
+    /// **H** (N1), on a SHOWN stream: a vector at or above every write that shaped a document its client was
     /// shown, joined at each event by H-R. Every token carries it. `None` on the WAKE-UP reader's, whose tokens carry
     /// none.
     h: Option<VersionVector>,
-    /// **N1-D** (unit ST, plan 3.5.4), on a SHOWN stream resumed from any token, a single stamp's too: the arrival
+    /// **N1-D** (plan 3.5.4), on a SHOWN stream resumed from any token, a single stamp's too: the arrival
     /// position its one read found. A `document` entry below it is judged by the record this member stores for its `_id`.
     judged_below: Option<u64>,
 }
@@ -2248,8 +2248,8 @@ impl ChangeStream {
                     });
                 }
                 Ok(Some(ReplayRead { entries: batch, witnessed, last, pass, mark })) => {
-                    // **A mark that rose ends the stream before anything of this batch is handed over** (unit ST,
-                    // plan 1.5): something changed what a read of the collection returns with no event of its own.
+                    // **A mark that rose ends the stream before anything of this batch is handed over**:
+                    // something changed what a read of the collection returns with no event of its own.
                     if let (Some(chain), Some(now)) = (&self.chain, mark)
                         && let Some(reason) = now.risen_over(&chain.mark)
                     {
@@ -2340,7 +2340,7 @@ impl ChangeStream {
                     #[cfg(test)]
                     lag_seam::BURIED_LAGGED.with(|lagged| lagged.set(lagged.get() + 1));
                     let id = self.buried.as_ref().map(|(id, _)| *id);
-                    // **Absent, OR standing with another `created` than the open read** (unit ST, plan 1.7): every
+                    // **Absent, OR standing with another `created` than the open read** (plan 1.7): every
                     // write that moves a standing row's `created` sends a notice, so the stream missed one that
                     // concerned it.
                     let kept = self.chain.as_ref().map(|chain| chain.created);
@@ -2419,7 +2419,7 @@ impl ChangeStream {
         // issuer sends only ITS OWN loss entries, so it can cover this member's stamps without the client ever having been told
         // this member's records. A token this member issued itself (`issued.by == origin`) skips them as it skips any entry.
         //
-        // **S3** (unit ST, plan 3.3): on a SHOWN stream, a `field` document entry at or after the resume's boundary is
+        // **S3** (plan 3.3): on a SHOWN stream, a `field` document entry at or after the resume's boundary is
         // not passed over by the vector either. Its event is what this member holds, so sending it can only bring the
         // client to the member's document; passing it over would leave the client behind a change it never saw here.
         let covered = self.skip.as_ref().is_some_and(|skip| {
@@ -2451,10 +2451,10 @@ impl ChangeStream {
             return Some(ChangeEvent::Invalidate { reason: InvalidateReason::CollectionDropped });
         }
 
-        // **What the event shows** (unit ST, S2): on a SHOWN stream, a document entry's event is made from one read of
+        // **What the event shows** (S2): on a SHOWN stream, a document entry's event is made from one read of
         // what this member holds, now; the WAKE-UP reader is handed the entry's own image.
         let (shown, oldest, term, report) = match (self.reader, entry.kind.is_document()) {
-            // **A `conflictResolved` is a shown image** (unit ST, pair 4d-2): its winner is read here, in the event's one
+            // **A `conflictResolved` is a shown image**: its winner is read here, in the event's one
             // read, with the mark it is judged by and the term it adds to H.
             (Reader::Shown, false) if entry.kind.is_loss_record() => {
                 let named = self.named.get(&entry.collection).cloned();
@@ -2517,14 +2517,14 @@ impl ChangeStream {
             *below = (*below).min(entry.stamp.hlc);
         }
         // The chain's `lowest`: the entry's stamp, or the oldest counted cell of what its event showed where that is lower
-        // (unit ST, R3, [MINE 11]); a creation apart.
+        // (R3); a creation apart.
         if let Some(chain) = &mut self.chain
             && entry.kind != OpKind::CreateCollection
         {
             let at = oldest.map_or(entry.stamp.hlc, |cell| cell.min(entry.stamp.hlc));
             chain.lowest = Some(chain.lowest.map_or(at, |low| low.min(at)));
         }
-        // H takes the event's term before its token is made (unit ST, N1).
+        // H takes the event's term before its token is made (N1).
         if let (Some(h), Some(term)) = (&mut self.h, &term) {
             h.merge(term);
         }
@@ -2624,7 +2624,7 @@ pub(crate) fn row_by_id_in(
 }
 
 impl Engine {
-    /// **What a `conflictResolved` event reports** (unit ST, pair 4d-2, with [MINE 26] and [MINE 10]), read in one read
+    /// **What a `conflictResolved` event reports**, read in one read
     /// transaction with the collection's row: a mark that differs from the one the chain kept ends the stream before the
     /// report is sent; a report of an ended life (its entry or its lost write history, or no row) leaves its winner and
     /// loser out and adds nothing to H; any other is the winner as the record holds it now, with the record's vector
@@ -2658,10 +2658,10 @@ impl Engine {
         })
     }
 
-    /// **S2's one read** (unit ST, plan 3.1 and 3.2): what a SHOWN stream sends for the document entry `entry`, from
+    /// **S2's one read** (plan 3.1 and 3.2): what a SHOWN stream sends for the document entry `entry`, from
     /// one read transaction of the collection's row (its mark and floor), the drop records the history test reads,
     /// and the stored record. In this order:
-    /// - a mark risen over `kept` (a collection stream's) ends the stream, nothing sent for the entry ([MINE 10]);
+    /// - a mark risen over `kept` (a collection stream's) ends the stream, nothing sent for the entry;
     /// - an entry with no row, or one that is history here (at or below the id's or its database's drop record, or the
     ///   row's floor in force), is sent BARE: its own operation, no document (S2-H);
     /// - a `document` collection's entry of a standing life is its own image, and no document is read;
@@ -2697,13 +2697,13 @@ impl Engine {
         {
             return Ok((Told::Ended(reason), found));
         }
-        // An event sent bare shows no document: it adds nothing to H (unit ST, plan 3.5.2).
+        // An event sent bare shows no document: it adds nothing to H (plan 3.5.2).
         let floor = Engine::floor_in(&txn.open_table(tables::COLLECTIONS_DROPPED)?, &row)?;
         if floor.is_some_and(|floor| entry.stamp.hlc <= floor) {
             return Ok((Told::Shown(Shown::bare(entry), None, None), found));
         }
-        // **The term where no record stands (H-R, A1; unit ST, pair 4d-1): the member's version vector, with each of its
-        // own origins (its past epochs included) at [MINE 33]'s figure, read in this transaction.** The figure is the
+        // **The term where no record stands (H-R, A1): the member's version vector, with each of its
+        // own origins (its past epochs included) at the figure, read in this transaction.** The figure is the
         // version vector as it would stand had the member appended no observation, so H stands on no entry that no
         // window carries, and a member that holds every write the shown member can hand on serves the resume.
         let no_record = || Engine::figure_vector_in(&txn);
@@ -2721,7 +2721,7 @@ impl Engine {
                     Some(raw) => Some(codec::doc_record_header(raw.value())?),
                     None => None,
                 };
-                // **N1-D** (unit ST, plan 3.5.4), below the resume's boundary: does a document stand? Where one does,
+                // **N1-D** (plan 3.5.4), below the resume's boundary: does a document stand? Where one does,
                 // the entry is sent only if its stamp is not below the record's (the apply's own order, the full
                 // stamp), and every older entry is passed over, a delete among them. Where none does (a tombstone, or
                 // no record), every delete is sent and anything else is passed over. In the transaction that read the
@@ -2751,11 +2751,11 @@ impl Engine {
         #[cfg(any(test, feature = "test-hooks"))]
         document_read_seam::DOCUMENT_READS.with(|reads| reads.set(reads.get() + 1));
         let key = crate::docs::doc_key(id)?;
-        // The document; the oldest counted cell of the state it is made from (unit ST, R3, [MINE 11]): an event can
+        // The document; the oldest counted cell of the state it is made from (R3): an event can
         // carry cells older than its entry, and the chain's `lowest` takes them. Counted as the embedding worker reads a
         // field (`vector_source::oldest_counted_cell`, whose contract names that read): a change to one is a change to
         // the other. And H's term (H-R): the vector of the state the document is made from, the record's own; with no
-        // record, or a record whose state names no writer ([MINE 22]), the term with no record.
+        // record, or a record whose state names no writer, the term with no record.
         let (stored, oldest, term) = match txn
             .open_table(tables::DOCS)?
             .get((row.id.0, key.as_slice()))?
@@ -4268,7 +4268,7 @@ mod tests {
         // The client fails over to B before replication has carried A's writes
         // there, and B has taken a write of its own that never reached A. B does
         // not hold what the client was shown, so it answers "not yet", naming A
-        // (unit ST, N1).
+        // (N1).
         std::thread::sleep(std::time::Duration::from_millis(5));
         b.insert(&coll_b, doc! { "_id": "b1" }).unwrap();
         let waiting = b.watch(
@@ -4300,7 +4300,7 @@ mod tests {
         assert!(after.iter().all(|id| id == "a2" || id == "b2"), "{after:?}");
     }
 
-    /// The same world on the WAKE-UP reader, which shows no client a document and does not wait (unit ST, N1): the
+    /// The same world on the WAKE-UP reader, which shows no client a document and does not wait (N1): the
     /// resume opens on B BEFORE A's writes reach it, and nothing that arrives later is missed. The worker is handed
     /// every document entry at or after its resume's boundary (pair C), so a1, which the token covers, may come too.
     #[tokio::test]
@@ -4808,8 +4808,8 @@ mod tests {
         assert_eq!(ids(&[first.clone(), second.clone()]), vec!["a1", "a2"]);
         drop(on_a);
 
-        // B takes a1 first: the client was shown it, and a SHOWN resume is served only where that is held (unit ST,
-        // N1). a2 still reaches B only after the resume.
+        // B takes a1 first: the client was shown it, and a SHOWN resume is served only where that is held (N1).
+        // a2 still reaches B only after the resume.
         assert!(b.apply_remote(&coll_b, &first).unwrap());
         let mut on_b = b
             .watch(
@@ -4822,7 +4822,7 @@ mod tests {
     }
 
     /// The same claim where B HOLDS a2 at the resume, below the resume's boundary, so that only the token's vector
-    /// decides whether a2 is sent: the lowering to B's witnessed vector (unit ST, V1) uncovers nothing B holds. a1, the
+    /// decides whether a2 is sent: the lowering to B's witnessed vector (V1) uncovers nothing B holds. a1, the
     /// token's own event, may be sent again by a member other than the issuer.
     #[tokio::test]
     async fn a_token_claims_nothing_its_stream_had_read_but_not_yet_handed_over_where_the_member_holds_it()
@@ -4886,7 +4886,7 @@ mod tests {
         let mut on_a = a.watch(WatchScope::Collection(coll_a.id), WatchOptions::default()).unwrap();
         a.insert(&coll_a, doc! { "_id": "a1" }).unwrap();
         let (a1, _) = next_change(&a, &mut on_a).await;
-        // B takes a1, which the client was shown: a SHOWN resume is served only where that is held (unit ST, N1). B's
+        // B takes a1, which the client was shown: a SHOWN resume is served only where that is held (N1). B's
         // retention then collects a1 too, so the token is taken past a1's batch, from an index of A's (an event with no
         // document, which adds nothing to H): its vector covers a1, and only what the client lacks can refuse it. The
         // index's token is engine-level (the API renders no DDL event, so no client is handed one); its vector is the one

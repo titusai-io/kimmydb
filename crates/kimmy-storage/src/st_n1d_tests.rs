@@ -1,4 +1,4 @@
-//! Unit ST, pair 4b (N1-D; ST plan, draft 13e, 3.5.4 and 4.5): at every resume, on a SHOWN stream, a `document`
+//! N1-D: at every resume, on a SHOWN stream, a `document`
 //! collection's entry that lies below the resume's arrival boundary is judged by the record this member stores for its
 //! `_id`. Where a document stands, the entry is sent only if its stamp is not below the record's; where none stands, a
 //! delete is sent and anything else is passed over. At or above the boundary, and on an open with no token, nothing is

@@ -3695,7 +3695,7 @@ const FOUR_TERMS_AT_DEFAULTS_SECS: u64 = 60 + 2 + 16 + 300;
 /// The margin at the defaults: the four terms and 1 s over, 379 s.
 const MARGIN_AT_DEFAULTS_SECS: u64 = FOUR_TERMS_AT_DEFAULTS_SECS + 1;
 
-/// What the check's warning line says, in part: the cure's line carries it.
+/// What the check's warning line says, in part: the fix's line carries it.
 const MARGIN_LINE: &str = "webhook margin";
 
 /// WH-45 (a)'s retention: below the sum of the four terms (a premise, checked

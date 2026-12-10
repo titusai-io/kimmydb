@@ -326,7 +326,7 @@ impl Member {
             self.dochist.remove(&e.idx); // superseded on arrival: witnessed, not in the product's oplog, never served
             w.stats.bump("lww_losers_not_kept");
         }
-        // S1's NEGATIVE case (the manager's rule S trigger ruling): an ordinary write (not a staging write) arriving in position at a
+        // S1's NEGATIVE case: an ordinary write (not a staging write) arriving in position at a
         // physical that was created as a stage, e.g. a post-flip write of another origin, that is superseded on arrival by a version held
         // here (not gap 1) is NOT appended by rule S: the design text is the staging write of the stage's own job, not every entry
         // addressed to a stage physical. Counted (non-vacuity) and checked (`rule_s_negative_appended` must stay 0)
@@ -342,7 +342,7 @@ impl Member {
                 self.inv.insert("rule_s_appended_a_non_staging_write");
             }
         }
-        // gap 1's NON-STAGING half (the manager's 6d-delta ruling, `coder-gap1-check.py`): a non-staging document entry that arrives in
+        // gap 1's NON-STAGING half: a non-staging document entry that arrives in
         // position on a live physical and is superseded ONLY by a record held as an unfinished snapshot's state is appended (servable
         // onward). True by construction of the branch above; `m-no-append-in-position` breaks it, and this names it by a consequence
         // independent of the staged-row scenario. (The `field` path is not checked.)
@@ -428,8 +428,8 @@ impl Member {
             self.appended.insert(e.idx);
             w.stats.bump("appended_in_position");
         } else if f.staged_row && self.s_trigger(w, e) && !self.held_oop.contains(&e.idx) {
-            // rule S on the `field` policy too: an UNMODELLED EXTENSION (the Python model is `document`-only, open item O6; the manager
-            // confirmed it because the design text is about the staged row, not the merge policy, and leaving it off reopened an
+            // rule S on the `field` policy too: an UNMODELLED EXTENSION (the Python model is `document`-only, open item O6; this
+            // is so because the design text is about the staged row, not the merge policy, and leaving it off reopened an
             // unclassified partial flip, Field 5/1/5 doc_hold+doc_repair 0.3 seed 5). A staging entry arriving in position that
             // changes nothing here is appended and served onward. Its only evidence is the field grid at gate size (`classes.rs`)
             self.appended.insert(e.idx);

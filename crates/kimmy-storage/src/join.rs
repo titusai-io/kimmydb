@@ -336,7 +336,7 @@ impl Engine {
     }
 
     /// Adopt the definition floor `floor` a snapshot page carries, which the caller has held to what the sender's coverage names (ADR-163;
-    /// Q6.6, unit C1). The clock passes it first, as it passes an incarnation floor: a definition this member minted below an adopted floor
+    /// Q6.6). The clock passes it first, as it passes an incarnation floor: a definition this member minted below an adopted floor
     /// would be history here and on no other member. Then, in one transaction, the physical's definition floor is raised to it if it is
     /// higher than the one held (never lowered, never the incarnation floor), and what the physical already holds at or below it is floored
     /// as the flip floors a new physical: the index definitions, with their entry rows, and a validator. No index tombstone is written: the

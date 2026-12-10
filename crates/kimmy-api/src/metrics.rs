@@ -5644,7 +5644,7 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             + 1
             // Since ADR-272 (Q6.6, the resolve row), the scalar `kimmy_register_resolve_fallback_total`.
             + 1
-            // Since ADR-272 (Q6.6, unit E), the scalars `kimmy_snapshot_join_restarts_total` and
+            // Since ADR-272, the scalars `kimmy_snapshot_join_restarts_total` and
             // `kimmy_snapshot_listed_stages_left_total`.
             + 2
             // Since ADR-272 (decision 6), the two `by` samples of `kimmy_register_life_burials_total`.
@@ -6063,7 +6063,7 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
         assert_eq!(m.snapshot_with(&readings).register_life_burials, [2, 5]);
     }
 
-    /// ADR-272 (Q6.6, unit E): a snapshot restarted from its first page, and a listed stage a snapshot left standing, render as plain
+    /// ADR-272: a snapshot restarted from its first page, and a listed stage a snapshot left standing, render as plain
     /// counters present at 0, and reach the snapshot the OTLP bridge reads.
     #[test]
     fn the_snapshot_restart_counters_are_plain_counters_present_at_zero() {

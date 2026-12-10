@@ -1,10 +1,10 @@
-//! Unit DV (DV plan, draft 5a): fault 20, a write that outlives its maker only as a snapshot page's state, comes to every
+//! Fault 20, a write that outlives its maker only as a snapshot page's state, comes to every
 //! member through the divergence check, which compares a STALLED origin whole (D1). The rows the RUNNING LOOP drives:
 //! DV-1 (the delete, equal counts), DV-2 (the update; (b) the lost insert, equal counts), DV-3, DV-5, DV-7 (a), DV-8
 //! (repair off). Each sets the stall time short (`ReplicationConfig::digest_stall`, read by nothing at the red, live at
-//! the cure) and runs B's loop against A, the maker gone, past it. The world is the tester's probe's (80074eac), its
-//! helpers as in `dv_count_route_guard.rs`. At the cure every stall-dependent row is sized by CONTACTS (the manager's
-//! no-timing condition): the stall's passing is counted from the asks in the recorder ([`AskClock`]), and a wall-clock
+//! the fix) and runs B's loop against A, the maker gone, past it. Its
+//! helpers are as in `dv_count_route_guard.rs`. Every stall-dependent row is sized by CONTACTS (no timing
+//! condition): the stall's passing is counted from the asks in the recorder ([`AskClock`]), and a wall-clock
 //! bound is only a hang guard that decides no CLAIM. The hand-driven rows (DV-4, DV-6, DV-7 (b), DV-9, DV-10) are said
 //! to be.
 //! Claims are written as what should hold; a failure at a "premise:" line says nothing about the product.
@@ -209,9 +209,9 @@ fn lose_the_maker(w: Member) {
 /// The stall time the rows give: short, so that each row's run is well past it (and far inside 10 minutes).
 const STALL: Duration = Duration::from_secs(1);
 
-/// (the manager's no-timing condition, at the cure) How many contacts a row runs PAST THE STALL, counted by the asks in
+/// How many contacts a row runs PAST THE STALL, counted by the asks in
 /// the recorder: the stall has elapsed once the recorder holds at least [`kimmy_cluster::transport::STALL_PROBES`] asks
-/// and the newest came at least the stall time after the first. Under the cure the raise comes at the first or second
+/// and the newest came at least the stall time after the first. Under the fix the raise comes at the first or second
 /// such contact; a build that never raises is judged after these many, however fast or slow the machine runs.
 const PAST_THE_STALL: usize = 12;
 
@@ -220,7 +220,7 @@ const PAST_THE_STALL: usize = 12;
 const ROUNDS_PAST_THE_STALL: usize = 60;
 
 /// How many hand-driven contacts a row makes past the stall (as [`PAST_THE_STALL`] counts them): a raise comes at the
-/// first to third, and a finding takes two mismatches after it (8, the cure review's widening from 4).
+/// first to third, and a finding takes two mismatches after it (8, the fix review's widening from 4).
 const PAST_THE_STALL_BY_HAND: usize = 8;
 
 /// DV-13's page budget for the maker's whole-database pages, so that page 1 carries document 2 and leaves document 4 to
@@ -233,7 +233,7 @@ const HANG_GUARD: Duration = Duration::from_secs(300);
 
 /// When each recorded ask was seen, from the first: the stall's passing, counted through the recorder.
 ///
-/// **A LOWER BOUND, not the product's own clock** (the cure review's NIT 1): this runs from the FIRST RECORDED ASK, as the
+/// **A LOWER BOUND, not the product's own clock** (the fix review's NIT 1): this runs from the FIRST RECORDED ASK, as the
 /// test saw its report, while a stall's own clock (`StallTrack::since`) starts at the first answered probe at which D1-a
 /// (1) to (3) held, which can come later (the first contacts are the count's, or ask before the answers say anything).
 /// So "the recorder shows the stall elapsed" does not mean the product's stall has: the contacts every row makes past it
@@ -402,7 +402,7 @@ fn count_of(e: &Engine) -> u64 {
     e.count(&orders(e), WalkScope::Request).unwrap()
 }
 
-/// A takes B's window once, after the maker is lost, as A's own loop would (changed vs e43c61c9, the manager's ruling).
+/// A takes B's window once, after the maker is lost, as A's own loop would .
 /// B pulled the maker's insert and A never did, so B's version figure at the maker's origin stood above the plain
 /// figure: an entry B can still put in a window, which is lag (D1-a (3)), and with B's loop alone it stood there for
 /// good. PREMISES, asserted first: A holds no live document (its tombstone kept); neither side's version figure at o is
@@ -594,7 +594,7 @@ async fn probe_counted(
     said
 }
 
-/// Hand-driven contacts until the recorder shows the stall elapsed and `past` asks after it (the manager's no-timing
+/// Hand-driven contacts until the recorder shows the stall elapsed and `past` asks after it (no-timing
 /// condition). The short sleep between them paces the contacts and decides nothing; [`HANG_GUARD`] bounds the whole.
 async fn probe_past_the_stall(
     b: &Member,
@@ -674,7 +674,7 @@ async fn dv5_nothing_is_raised_before_the_stall_time() {
 /// lost and A taking B's window once (`a_takes_bs_window`, with its premises), the COUNT half mends B. PREMISE: B holds
 /// no document and the delete's entry. Then B's probes of A, kept in one `PeerStalls` with the short stall, past it.
 /// CLAIM: the collection is `compared equal=true`, not deferred. Then the kept page lands on A ALONE (changed vs
-/// 995b5c80, the cure review's SHOULD 2: a real page-only record at the raised origin, fault 20's own shape; PREMISES: it
+/// 995b5c80, the fix review's SHOULD 2: a real page-only record at the raised origin, fault 20's own shape; PREMISES: it
 /// is at the maker's origin, above the plain figure; A's version figure there is not; the counts are still equal).
 /// CLAIM: the next two probes of A find it (`compared equal=false`, twice).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -963,7 +963,7 @@ async fn dv7b_a_quiet_origin_that_wakes_is_not_stalled_at_once() {
     assert!(probes.no_finding(), "CLAIM: no finding: {probes:?}");
 }
 
-/// DV-4 (i'), a catch-up whose figure stands still: THE MIRROR (the manager's ruling at the cure; leg (i) as first worded
+/// DV-4 (i'), a catch-up whose figure stands still: THE MIRROR (leg (i) as first worded
 /// cannot be made of real contacts, since a contact pulls and a moving member's probe is held back by ADR-168's gate).
 /// The maker writes an UPDATE that only B takes, as an ENTRY by a window of one; A, whose loop is not running, does not;
 /// the maker is lost; the counts are equal. B's hand-driven probes of A, past the stall by contacts. PREMISES at each
@@ -1073,7 +1073,7 @@ async fn dv9_a_write_during_a_raised_comparison_defers_the_collection() {
 /// again, hand-driven; premise: A's version figure at o is above the plain figure). CLAIM: the SECOND probe after the
 /// window, the one after the first whose answer says so, is made at the plain cut at o.
 ///
-/// **What ends the raise here** (the cure review's NIT 2): the first contact after the window also PULLS A's entry, so B's
+/// **What ends the raise here** (the fix review's NIT 2): the first contact after the window also PULLS A's entry, so B's
 /// witnessed vector and with it the plain figure at o MOVE, and D1-a (1) ends the stall as surely as (3) does. The row
 /// pins that a raise is not latched once declared; that the answerer's version figure alone ends it, with the cut
 /// unmoved, is the in-crate row's (`transport::stall_decision_tests`).
@@ -1151,7 +1151,7 @@ async fn probe_definitions(
     (raised_here, said)
 }
 
-/// DV-12, a raised ask's definitions are answered (cure-only: its world IS the raise; hardproblems' ruling, point 5).
+/// DV-12, a raised ask's definitions are answered (its world IS the raise).
 /// DV-2's world; before it is lost, the maker makes an index of the collection, and a second page of the collection
 /// carries it to A alone: a definition stamped at the maker's origin above the plain figure, which B lacks. B's
 /// hand-driven probes of A, past the stall by contacts. PREMISE (at the first probe the definition digest answers): the
@@ -1230,8 +1230,8 @@ async fn dv12_a_raised_asks_definitions_are_answered() {
     );
 }
 
-/// DV-13, two lives at a raised origin (cure-only: its world IS the raise; hardproblems' ruling on the cure review's
-/// SHOULD 1, point 3, and its re-walk of point 1). The maker makes life 1 of the collection (document 1), which X and Y
+/// DV-13, two lives at a raised origin (its world IS the raise).
+/// The maker makes life 1 of the collection (document 1), which X and Y
 /// both take as entries; the maker then drops it and makes life 2 (documents 2 and 4). X takes PAGE 1 of a whole-database
 /// pull of the maker, which carries document 2 and is not the last, and the maker is lost: a pull that did not finish.
 /// Each page of a whole-database pull records the maker's drops at the maker's own stamp, and the coverage is granted
@@ -1251,9 +1251,9 @@ async fn dv12_a_raised_asks_definitions_are_answered() {
 /// snapshot it planned; and its premise that Y still holds life 1 races if Y's loop began that snapshot before it was
 /// stopped.
 ///
-/// **Timing (hardproblems' re-walk, point 1).** In the product X takes page 1 through the transport, so it stays marked
+/// **Timing.** In the product X takes page 1 through the transport, so it stays marked
 /// catching up, with repairs gated, until the dead sender's cursor is dropped after `MEMBER_GRACE` (12 hours). This row
-/// takes page 1 BY HAND, so X is never marked: it models the state after that grace. Not read by hardproblems, so not
+/// takes page 1 BY HAND, so X is never marked: it models the state after that grace. Not
 /// pinned here: `CatchUp::evaluate`; whether a member marked catching up still sends digest asks; the count half in this
 /// world; what Y does with an insert from X into a life whose older one it holds (X's write goes into another collection).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1280,7 +1280,7 @@ async fn dv13_two_lives_at_a_raised_origin_are_compared_and_mended_by_burial() {
         .unwrap();
     m.engine.insert(&life2, doc! { "_id": 2, "v": "life 2" }).unwrap();
     m.engine.insert(&life2, doc! { "_id": 4, "v": "life 2, on page 2" }).unwrap();
-    // A whole-database pull of the maker that does NOT finish (hardproblems' re-walk, point 1): every page records the
+    // A whole-database pull of the maker that does NOT finish: every page records the
     // maker's drops at its own stamp, and the coverage is granted with the last page only, so X takes page 1 and its
     // version and witnessed figures at o stay where they stood. The page budget makes the pull more than one page.
     m.engine.set_snapshot_page_bytes_for_test(Some(PAGE_BYTES_DV13));

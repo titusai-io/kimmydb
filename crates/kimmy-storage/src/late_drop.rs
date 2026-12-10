@@ -166,7 +166,7 @@ struct Chunk {
     /// The vector shadow this commit removed held vectors from, with the documents it removed or thinned.
     shadow_thinned: Option<CollectionId>,
     /// Whether this commit changed what a read of the collection returns: a live record removed (one whose body does
-    /// not decode counts), or a record rewritten to another document (unit ST: the mark, plan 1.3).
+    /// not decode counts), or a record rewritten to another document (the mark, plan 1.3).
     changed: bool,
 }
 
@@ -418,7 +418,7 @@ impl Engine {
         self.sweep_until_with(db, name, dropped, stop, false)
     }
 
-    /// [`Self::sweep_until`] for a life a page keeps (unit P, P10b: `kept_by_the_page`): the sweep's last chunk, which buries a re-dated life it
+    /// [`Self::sweep_until`] for a life a page keeps (P10b: `kept_by_the_page`): the sweep's last chunk, which buries a re-dated life it
     /// leaves empty, does not bury it: the page shows the life stands above the floor, and what it brings is applied into it.
     fn sweep_until_with(
         &self,
@@ -514,7 +514,7 @@ impl Engine {
                 // walked, and from the digest row, which counts tombstones and is
                 // never lowered, for one that landed in a range already walked. A
                 // shadow's rows are its parent's vectors, judged by its parent.
-                // The same keep test as the drop's (unit P): the options row above the drop, or a tombstone of one of its indexes above it,
+                // The same keep test as the drop's: the options row above the drop, or a tombstone of one of its indexes above it,
                 // keeps the life a sweep would otherwise bury.
                 let above_the_drop = !kimmy_core::vector_meta::is_shadow(&standing.name)
                     && (crate::register::base_options_in(&txn, standing.id)?
@@ -577,7 +577,7 @@ impl Engine {
                     Engine::put_collection_meta(&txn, &standing)?;
                 }
             }
-            // **The mark, in this chunk's own commit (unit ST, plan 1.2):** a chunk that changed what a read returns
+            // **The mark, in this chunk's own commit (plan 1.2):** a chunk that changed what a read returns
             // raises `swept` on the collection, and on the shadow whose held vectors it took. Last, just before the
             // commit, under the mark's lock, which is held until the commit returns (plan 1.4). A collection this commit
             // buries is gone, and its notice tells the streams.
@@ -884,7 +884,7 @@ impl Engine {
         let mut exhausted = true;
         let mut first_arrival: Option<u64> = None;
         let mut kept = false;
-        // Whether a record this chunk buries changed what a read returns (unit ST: the mark, plan 1.3).
+        // Whether a record this chunk buries changed what a read returns (the mark, plan 1.3).
         let mut read_changed = false;
         // A shadow row is kept only while its parent record is live: a chunk the
         // embedding worker stamped after the drop for a parent that was swept
@@ -1129,13 +1129,13 @@ impl Engine {
     }
 
     /// A replicated drop of the collection `db.name` has reached a member whose
-    /// life began at or before it (ADR-231, extended; ruled by Chris,
-    /// 2026-10-13): **keep what is stamped after the drop**.
+    /// life began at or before it (ADR-231, extended):
+    /// **keep what is stamped after the drop**.
     ///
     /// A collection's drop takes this path on every route (an entry, a scoped
     /// page, a whole page's carried drop), and so does a database's drop for
     /// every life its tombstone covers (ADR-236, amending ADR-229's "writes and
-    /// all"; ruled by Chris, 2026-10-14): `dropped` is then the database's
+    /// all"): `dropped` is then the database's
     /// tombstone, and the life is judged by its `created` like any other. A
     /// member that held a newer life of the name always kept such a write by
     /// its stamp; the member holding the covered life now does too.
@@ -1172,7 +1172,7 @@ impl Engine {
         self.drop_keeping_later_writes_with(db, name, dropped, stop, notify, false)
     }
 
-    /// [`Self::drop_keeping_later_writes`] with the decision of a page (unit P, P10b): `kept_by_the_page` says the page that carried the drop's floor
+    /// [`Self::drop_keeping_later_writes`] with the decision of a page (P10b): `kept_by_the_page` says the page that carried the drop's floor
     /// shows the life stands above it (its own life is dated above the floor), so a standing life the keep test would bury because nothing of
     /// it is above the drop is KEPT instead: re-dated to the drop's successor with the marker, its rows at or below the floor swept in place. The
     /// end state is the burial's and the page's restore, but the member is never without the collection and owes no purge. The options row still
@@ -1216,7 +1216,7 @@ impl Engine {
             return Ok(Dropped::Buried(false));
         };
         let mut shadow = read_collection(&txn, db, &shadow_name)?;
-        // A stage never takes the survivors path (ADR-272, decision 9; ruled by Chris, 2026-11-23): a row stamped after the drop kept the
+        // A stage never takes the survivors path (ADR-272, decision 9): a row stamped after the drop kept the
         // stage and its stage meta, the author's valid binding then made a partial output visible, and divergence repair spread it.
         // It is buried whole at the drop, whatever it holds. This is the one place every route to a drop passes: the sweep of a
         // database's drop, the replicated collection drop and the snapshot route.
@@ -1262,7 +1262,7 @@ impl Engine {
         // whatever range of the collection the sweep has already passed.
         let next = next_arrival_in(&txn)?;
         match kept {
-            // Kept because the options row says a creation of the name stands above the drop: this is the CREATION's life (ruled 3:33 PM),
+            // Kept because the options row says a creation of the name stands above the drop: this is the CREATION's life,
             // dated by the creation and not re-dated: no marker. What the drop ended of it is swept below, as for a re-dated life.
             Kept::Creation(at) => {
                 meta.created = at;
@@ -1329,7 +1329,7 @@ impl Engine {
     }
 
     /// What a collection holds stamped after `dropped`, read through the transaction that would bury it (the KEEP TEST). Three things keep a
-    /// life: the options row of its id, whose `at` above the drop says a creation of the name stands above it (unit P: then the life is the
+    /// life: the options row of its id, whose `at` above the drop says a creation of the name stands above it (then the life is the
     /// creation's, dated by it); and a fact stamped above it: a definition, a record or a delete (the digest row's high-water mark, or a
     /// seek when there is no row), or a tombstone of one of the id's indexes (an index created and dropped again above the drop leaves
     /// nothing else of it, and is the same kind of fact as the definition it removed).
@@ -1752,7 +1752,7 @@ impl Engine {
                 shadow.source_walk_owed = None;
                 Engine::put_collection_meta(&txn, &shadow)?;
             }
-            // **The mark (unit ST, plan 1.2):** a commit that takes chunks a read of the shadow returned raises the
+            // **The mark (plan 1.2):** a commit that takes chunks a read of the shadow returned raises the
             // shadow's `swept`, last, under the mark's lock, held until the commit returns; a client may watch the
             // shadow by its name.
             let held = (!found.is_empty()).then(|| self.lock_the_mark());
@@ -2057,8 +2057,8 @@ mod tests {
     /// removed on A, re-dated above the drop and floored at it. A has no
     /// collection to put the write in, but it keeps the name's row, and the
     /// write is stamped above its floor: it makes the collection again on A, dated
-    /// just above the drop with the same marker, holding the write alone (unit P;
-    /// before, the write waited on A as history until the existence repair brought
+    /// just above the drop with the same marker, holding the write alone (before,
+    /// the write waited on A as history until the existence repair brought
     /// the collection back).
     #[test]
     fn a_drop_that_meets_a_later_write_keeps_the_collection_re_dated_above_the_drop() {
@@ -2235,7 +2235,7 @@ mod tests {
             txn.commit().unwrap();
         }
         // The fixture's drop is stamped below the collection's real creation, and the life's `created` was moved below it by hand: the options
-        // row, which rises and never falls, still holds the real creation above the drop, and the keep test (unit P, P8a) would read it as the
+        // row, which rises and never falls, still holds the real creation above the drop, and the keep test (P8a) would read it as the
         // creation's life. The row follows the life the test says it is.
         crate::register::lower_the_options_row_for_test(&b, id, meta.created);
         let later = Stamp::new(Hlc::new(dropped.hlc.wall_ms + 5, 0), dropped.node, dropped.epoch);

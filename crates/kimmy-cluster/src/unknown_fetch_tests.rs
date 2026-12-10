@@ -1,4 +1,4 @@
-//! w4 of unit P's pending write (Q6-build-order.md, "The pending write"): the fetch of a collection a member cannot make is exempt from the repair cooldown. An unknown-collection stop is planned on the
+//! The fetch of a collection a member cannot make is exempt from the repair cooldown. An unknown-collection stop is planned on the
 //! strength of the stop itself (`plan_repair(peer, collection, Repair::Snapshot)`, transport.rs, the `(None, Some(unknown))` arm), and `plan_repair` refuses a collection whose repair ran against that peer
 //! and has not cooled (`REPAIR_COOLDOWN_ROUNDS` = 60 contacts, about 5 minutes at the default tick). A collection dropped and remade twice inside five minutes, with the member stopped at a write each time,
 //! would wait out the cooldown for the second fetch. Expected: the second fetch is planned AT ONCE. Today RED: `plan_repair` answers false while cooling.

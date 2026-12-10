@@ -537,7 +537,7 @@ fn a_rewind_mints_no_loss_entry_and_a_second_rewind_to_the_same_target_gives_the
 }
 
 /// A record the stored state holds, whose loss entries retention has collected and that no retained state entry carries, is
-/// dropped by the rewind (Q2, ruled by the manager 2026-11-20): the rewound state holds the records its retained history
+/// dropped by the rewind (Q2): the rewound state holds the records its retained history
 /// derives, and a record is an at-least-once extra (must <= have <= allowed). The record here has no loss behind it, so it
 /// is an extra. A REQUIRED head is never in this position: the two tests below show it re-derived or the document refused.
 /// Retention collects a loss entry without a trace (`gc.rs` raises the missing-through row only for entries that carry a state),

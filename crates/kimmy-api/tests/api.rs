@@ -25178,7 +25178,7 @@ async fn a_vector_of_a_document_of_its_id_alone_is_judged_by_its_life_through_th
     );
 }
 
-/// Unit ST, FS-2 and FS-15 (ST plan, draft 13b, 4.3): a `field` collection. The member deletes X; another member, not
+/// FS-2 and FS-15: a `field` collection. The member deletes X; another member, not
 /// having taken that, changes X; the member takes the change, and X stays gone. Answers the DOCUMENT events of the
 /// member's stream (opened before the writes) that name X: the join reports the change's loss to the delete as a
 /// `conflictResolved` of X too, which is not a document event and is left out.
@@ -25295,7 +25295,7 @@ async fn watch_answer(base: &str, path: &str, token: &str) -> (String, Value) {
     (head, serde_json::from_slice(&body).unwrap_or(Value::Null))
 }
 
-/// Unit ST, pair 4a: a client shown, on another member, a write of X this member lacks resumes here. `listed` says what
+/// A client shown, on another member, a write of X this member lacks resumes here. `listed` says what
 /// this member's cluster list holds: `None`, no list (not clustered); `Some(true)`, a list with the other member in it;
 /// `Some(false)`, a list without it. Answers the response head, its body, and the other member's node id.
 async fn a_resume_here_behind_another_member(listed: Option<bool>) -> (String, Value, String) {
@@ -25359,7 +25359,7 @@ async fn a_resume_here_behind_another_member(listed: Option<bool>) -> (String, V
     (head, body, other.node_id().to_string())
 }
 
-/// Unit ST, NR-12 (pair 4a): the answer's form through the route: `503`, code `resume_not_yet`, retry `wait`, a
+/// The answer's form through the route: `503`, code `resume_not_yet`, retry `wait`, a
 /// `Retry-After`, and the member it waits for named.
 #[tokio::test]
 async fn a_resume_on_a_member_behind_what_it_was_shown_is_answered_not_yet() {
@@ -25380,7 +25380,7 @@ async fn a_resume_on_a_member_behind_what_it_was_shown_is_answered_not_yet() {
     );
 }
 
-/// Unit ST, [MINE 18] (pair 4a): "not yet" says, for the member it waits for, whether this member's cluster list has it:
+/// The answer "not yet" says, for the member it waits for, whether this member's cluster list has it:
 /// `true` where the list holds it, `false` where the list does not (a member that is down), and nothing where there is
 /// no list.
 #[tokio::test]
@@ -25408,7 +25408,7 @@ async fn a_not_yet_answer_says_whether_the_member_list_has_the_member_it_waits_f
     );
 }
 
-// -- Unit ST, NR-23 (pair 4d-2, [MINE 26]): a report of an ended life ----------------------------------------------------
+// -- A report of an ended life ----------------------------------------------------
 
 /// The marked texts of NR-23 (d): the lost write's value and the new life's document at that path.
 const LOST_TEXT: &str = "nr23-the-lost-value";

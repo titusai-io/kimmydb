@@ -449,7 +449,7 @@ pub(crate) fn write_stage_row(
     value.extend_from_slice(physical.as_bytes());
     txn.open_table(tables::REGISTER_STAGES)?
         .insert(CollectionId::derive(db, physical).0.to_be_bytes().as_slice(), value.as_slice())?;
-    // the stage's physical and the name it belongs to are nameable from its creation on (unit N)
+    // the stage's physical and the name it belongs to are nameable from its creation on
     if let Some(logical) = kimmy_core::swap::logical_of_stage(physical) {
         note_names(txn, db, logical, physical)?;
         note_names(txn, db, logical, logical)?;
@@ -803,7 +803,7 @@ fn store(
     if put == Put::Stored {
         let key = row_key(CollectionId::derive(db, logical), &stamp);
         txn.open_table(table)?.insert(key.as_slice(), event.encode().as_slice())?;
-        // the name's first register row of any kind, in effect or parked, names its identity and a recreation's physical (unit N)
+        // the name's first register row of any kind, in effect or parked, names its identity and a recreation's physical
         note_event_names(txn, db, logical, &event)?;
     }
     Ok(put)
@@ -1052,7 +1052,7 @@ impl SeedAsk {
 /// - **The identity absent** (the drop took it whole, and no life is left for the seed to bury): a stage's creation seeds only when
 ///   the stage was created below the drop (a stage above it is one the drop never concerned, and a later life that a member made
 ///   without knowing of the swap would be hidden by a drop no member that met the creation after it would hold); a binding seeds
-///   whatever the stage's stamp (F3); an event that names no stage seeds (the recreation's `Create`, Q6.6 unit C2e).
+///   whatever the stage's stamp (F3); an event that names no stage seeds (the recreation's `Create`).
 /// - **The identity standing** (a life created after the drop, or the remains the drop kept): judged by the stage's stamp alone, for a
 ///   stage's creation and for a binding: the stage created below the drop, the swap began below it and the life is the one the drop
 ///   hides on every member that knew of the swap. An event that names no stage never seeds on a standing identity. A life lost this way
@@ -1204,7 +1204,7 @@ pub(crate) fn forget_life_burials() {
 /// Whether the register owns the collection id `id`: a stage row is kept under it (a stage this member has the creation of, whether or
 /// not it still holds the collection), or register rows are kept under it (the identity of a name this member has events of, in effect
 /// or ahead of their position). By id and never by name, because a register row does not carry its name. A stage this member has no
-/// creation row for is not recognised by id; the snapshot's stage rows (Q6.6, unit D) cover it.
+/// creation row for is not recognised by id; the snapshot's stage rows cover it.
 pub(crate) fn owns_id(txn: &redb::ReadTransaction, id: CollectionId) -> Result<bool> {
     if txn.open_table(tables::REGISTER_STAGES)?.get(id.0.to_be_bytes().as_slice())?.is_some() {
         return Ok(true);
@@ -1258,7 +1258,7 @@ pub(crate) fn owned_ids(
     Ok(owned)
 }
 
-/// What a snapshot's register carry did (Q6.6, unit C2b): the names it touched, and whether it wrote
+/// What a snapshot's register carry did: the names it touched, and whether it wrote
 /// anything at all. A page this member already holds writes nothing, and the page's transaction
 /// then commits nothing.
 pub(crate) struct CarryApplied {
@@ -1269,7 +1269,7 @@ pub(crate) struct CarryApplied {
 /// An event of a carry, held to the grant: its stamp, the decoded event, and the raw row it came in (key and value).
 type CarriedEvent<'a> = (Stamp, RegisterEvent, &'a [u8], &'a [u8]);
 
-/// What a snapshot's register carry did for one name it could name (Q6.6, unit C2b): the names, and the stamps of the events it put in
+/// What a snapshot's register carry did for one name it could name: the names, and the stamps of the events it put in
 /// effect, which the settle pass is told.
 pub(crate) struct CarriedName {
     pub(crate) db: String,
@@ -1302,7 +1302,7 @@ fn stage_row_names(
     Ok((db, physical))
 }
 
-// -- The names table and the base options (ADR-272; unit N) -----------------------------------------------------------------------------
+// -- The names table and the base options (ADR-272) -----------------------------------------------------------------------------
 
 /// The value of a names row: the database, the logical name and the physical, the first two length-prefixed.
 fn names_value(db: &str, logical: &str, physical: &str) -> Vec<u8> {
@@ -1394,7 +1394,7 @@ fn note_event_names(
 }
 
 /// The base options a creation fixes for a collection, with the database and name of the creation entry: what a later fact that names the
-/// collection by id needs to make it again when it is gone (unit N). `at` is the creation's own `Hlc`, which orders two creations of one
+/// collection by id needs to make it again when it is gone. `at` is the creation's own `Hlc`, which orders two creations of one
 /// name together with the policy's text ([`crate::meta::CollectionMeta::policy_key`]).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct BaseOptions {
@@ -1432,7 +1432,7 @@ impl BaseOptions {
     /// Whether the row is of the normal form: exactly what [`Self::of_creation`] makes of its own fields (the policy forced for a shadow and a
     /// system name, `R` and `K` kept for a `field` collection only, a shadow's `at` the constant zero). No creation route writes any other
     /// shape, so a row that is not of it comes from a member whose own check was bypassed: held, it would rise over the honest row
-    /// (`options_rise` orders by `(at, policy text)`) and be served on to every joiner for good (unit P, PF4).
+    /// (`options_rise` orders by `(at, policy text)`) and be served on to every joiner for good (PF4).
     pub(crate) fn is_of_normal_form(&self) -> bool {
         let normal = Self::of_creation(
             &self.db,
@@ -1449,7 +1449,7 @@ impl BaseOptions {
     /// Warn when what a creation ASKED for is not what [`Self::of_creation`] keeps: a shadow and a system name are `document` collections
     /// whatever is asked, and `R` and `K` belong to a `field` collection only. Called at the route tops that call `of_creation` (the entries
     /// route and the page route), with what the creation's body asked. It reads the body alone, so every member says the same, and it
-    /// counts nothing and changes no state (unit P).
+    /// counts nothing and changes no state.
     pub(crate) fn warn_if_asked_options_are_not_kept(
         &self,
         route: &str,
@@ -1553,7 +1553,7 @@ pub(crate) fn base_options_of(
     }
 }
 
-/// The options row of `id` as the writer `txn` sees it (unit P's remake reads it under the writer, after a carry's merge wrote it in the
+/// The options row of `id` as the writer `txn` sees it (the remake reads it under the writer, after a carry's merge wrote it in the
 /// same transaction): `None` when the row is absent.
 pub(crate) fn base_options_in(
     txn: &redb::WriteTransaction,
@@ -1579,7 +1579,7 @@ fn a_pull_is_in_flight(
     Ok(progress.iter()?.next().is_some())
 }
 
-/// Whether anything still holds an options row (unit P, P12): a collection stands under its id (by name: the key derives from the names the row
+/// Whether anything still holds an options row (P12): a collection stands under its id (by name: the key derives from the names the row
 /// holds), a tombstone of the collection's own or of its database is held (the id is covered: a remake from the row, a fetch's answer and the
 /// restore's clauses all read it), or the id has a NAMES row (a stage, a recreation or a swapped identity: a row the register's own rows refer to,
 /// which nothing collects). `names_row_held` is read by the caller from the names table it holds.
@@ -1841,7 +1841,7 @@ pub(crate) fn rows_of(txn: &redb::ReadTransaction, id: CollectionId) -> Result<V
     Ok(rows)
 }
 
-/// The names rows a register unit's events need on the page that carries it (unit N): the identity's row of each distinct id the events are
+/// The names rows a register unit's events need on the page that carries it: the identity's row of each distinct id the events are
 /// keyed by, and, for a recreation's `Create`, the row of the recreation's physical too (the database from the identity's row). As the
 /// table stores them (wire tag, key, value), in the transaction the events were read in.
 pub(crate) fn names_rows_of_events<'a>(
@@ -1980,7 +1980,7 @@ pub(crate) fn carry_seeds_for_tests() -> usize {
 }
 
 /// Seed the name's drop from the receiver's own tombstone for the identity, but only when that tombstone is ABOVE the grant for its
-/// origin (Q6.6, unit C2b; D1): one the sender could not have judged. A tombstone at or below the grant is the sender's to have used, and
+/// origin (D1): one the sender could not have judged. A tombstone at or below the grant is the sender's to have used, and
 /// seeding from it would put in this register a drop the sender's register does not hold.
 fn seed_above_the_grant(
     txn: &redb::WriteTransaction,
@@ -2008,7 +2008,7 @@ fn seed_above_the_grant(
 }
 
 /// The ids of the stage rows this member holds whose collection is NOT alive here (a stage it doomed or buried, or never held): what a
-/// whole-database snapshot's last page lists (ADR-272, decision 9; Q6.6, unit D). Read in the same read transaction as the carry's tables, so
+/// whole-database snapshot's last page lists (ADR-272, decision 9). Read in the same read transaction as the carry's tables, so
 /// that a stage buried between two reads is not listed with its row and flagged alive.
 pub(crate) fn not_alive_stage_ids(txn: &redb::ReadTransaction) -> Result<Vec<Vec<u8>>> {
     let stages = txn.open_table(tables::REGISTER_STAGES)?;
@@ -2024,7 +2024,7 @@ pub(crate) fn not_alive_stage_ids(txn: &redb::ReadTransaction) -> Result<Vec<Vec
     Ok(out)
 }
 
-/// D1 for an id that stays unnamed (Q6.6, unit C2e): when the receiver holds a tombstone for it ABOVE the grant and `REGISTER` holds no row
+/// D1 for an id that stays unnamed: when the receiver holds a tombstone for it ABOVE the grant and `REGISTER` holds no row
 /// for it, the tombstone is the name's drop (one the sender could not have judged), stored by id as `seed_above_the_grant` stores it for a
 /// name: no name is needed to write the row.
 fn seed_by_id_above_the_grant(
@@ -2109,7 +2109,7 @@ fn name_from_held_collections(
 }
 
 /// Put what a snapshot's last page carries of the sender's register into effect, in the last page's transaction (ADR-272, decisions 4
-/// and 6; Q6.6, unit C2b). The stage rows first (the door judges every binding by them); then, for each name, the events through the
+/// and 6). The stage rows first (the door judges every binding by them); then, for each name, the events through the
 /// one door with no seed of their own (one seed per name, before them, from the receiver's own tombstone, and only above the grant: D1),
 /// a timeline built once per name; then the post-drop rows, only for a name that reads dropped (D3). Every event and every definition of a
 /// post-drop row is held to the grant the page's first vector gave: above it, it is dropped and arrives by windows. A binding the door
@@ -2161,11 +2161,11 @@ pub(crate) fn apply_carried(
         }
         events.entry(id).or_default().push((stamp, event, key.as_slice(), value.as_slice()));
     }
-    // A name the carry's stage rows do not name may still be named by a hidden collection this member holds (Q6.6, unit C2e): a stage or a
+    // A name the carry's stage rows do not name may still be named by a hidden collection this member holds: a stage or a
     // recreation of it that a page from an older sender made with no stage row. The member's own collections are what the join's earlier
     // pages created, so this covers a join of several pages as the page's own collection states would, and a name found here goes
     // through the same door, pass and row as any other.
-    // The names table comes first (ADR-272, unit N): a join's carry brings the sender's names rows, which its last page merges in this
+    // The names table comes first (ADR-272): a join's carry brings the sender's names rows, which its last page merges in this
     // transaction before this runs, and an identity named there is named for good; the member's own collections are asked only of what
     // is still unnamed.
     let unnamed: std::collections::BTreeSet<u64> =
@@ -2194,7 +2194,7 @@ pub(crate) fn apply_carried(
             }
             continue;
         };
-        // the name is known here, so its identity is nameable from now on (unit N)
+        // the name is known here, so its identity is nameable from now on
         wrote |= note_names(txn, db, logical, logical)?;
         let seeded = seed_above_the_grant(txn, db, logical, granted)?;
         wrote |= seeded;
@@ -2413,7 +2413,7 @@ pub(crate) fn is_swapped_in(txn: &redb::WriteTransaction, db: &str, logical: &st
 }
 
 /// [`is_swapped_in`] with the collections table the caller already holds open: a table opened twice in one write transaction is an error
-/// in redb, and the creation path holds the catalogue open while it judges a vector shadow by its parent's name (unit S).
+/// in redb, and the creation path holds the catalogue open while it judges a vector shadow by its parent's name.
 pub(crate) fn is_swapped_with(
     txn: &redb::WriteTransaction,
     collections: &impl ReadableTable<(&'static str, &'static str), &'static [u8]>,
@@ -2499,7 +2499,7 @@ pub(crate) fn write_old_form_stage_row_for_test(engine: &crate::Engine, physical
     txn.commit().unwrap();
 }
 
-// -- The backup (ADR-272, decisions 4 and 13; Q6.6, unit A) -------------------------------------------------------------------------------
+// -- The backup (ADR-272, decisions 4 and 13) -------------------------------------------------------------------------------
 
 /// The tables a backup carries from this module (the four register tables, the names table and the base options): no other module opens
 /// them.
@@ -2683,7 +2683,7 @@ pub(crate) fn check_restored(txn: &redb::WriteTransaction) -> Result<()> {
         stages.push((db, physical));
     }
 
-    // a names row's key derives from the names it holds, and so does a base-options row's (unit N); what the rows name is kept for the two
+    // a names row's key derives from the names it holds, and so does a base-options row's; what the rows name is kept for the two
     // clauses below
     let mut named: std::collections::BTreeMap<u64, (String, String, String)> = Default::default();
     for (key, value) in raw_rows(txn, Carried::Names)? {
@@ -2856,7 +2856,7 @@ pub(crate) fn check_restored(txn: &redb::WriteTransaction) -> Result<()> {
         }
     }
 
-    // The invariants of the names table and the base options (unit N), last, so that every older check names its own damage first. Every
+    // The invariants of the names table and the base options, last, so that every older check names its own damage first. Every
     // register event, in effect or parked, is of a name some names row holds (the identity's, under the id the events are keyed by), and
     // every stage row's physical is held by a names row of its own; and every collection has an options row with its own names, because
     // every creation path writes one. The restore invents no row to satisfy them: a backup that breaks one is damaged.

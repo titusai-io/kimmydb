@@ -469,7 +469,7 @@ async fn a_stream_from_the_start_replays_nothing_old_where_the_drop_arrived_as_a
 
 /// A guard on the refusal's edge, with another member's token over a scoped page, where nothing but the floor can
 /// refuse it. The token one tick above the floor is the control. The page's floor removed document 1 here, which raised
-/// the collection's mark (unit ST, R2): a chain opened at or before it is refused for that. So each token's chain is
+/// the collection's mark (R2): a chain opened at or before it is refused for that. So each token's chain is
 /// opened after the mark, and only the floor is left to judge the token's own time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_token_in_the_floors_own_time_is_refused_and_one_tick_above_it_opens() {
@@ -494,7 +494,7 @@ async fn a_token_in_the_floors_own_time_is_refused_and_one_tick_above_it_opens()
     let above = resume(&w.b, &token(w.dropped.hlc.successor()));
     let tied = resume(&w.b, &token(w.dropped.hlc));
     // The old form: one tick above the floor with no chain fields, judged by its own stamp, which is at or below the
-    // mark (unit ST, R2): the mark refuses it, whatever the floor says.
+    // mark (R2): the mark refuses it, whatever the floor says.
     let chainless = resume(
         &w.b,
         &ResumeToken::issued(
@@ -656,7 +656,7 @@ async fn a_resume_that_is_accepted_replays_nothing_at_or_below_the_floor() {
         );
         assert!(w.b.arrival_of(&ended.stamp).unwrap().is_some(), "premise: B holds it");
     }
-    // Under N1 (unit ST, pair 4a) B serves only once it holds what the client was shown: it takes C's insert of 4, the
+    // Under N1 B serves only once it holds what the client was shown: it takes C's insert of 4, the
     // token's own entry, above the floor.
     let four: Vec<OplogEntry> =
         everything(&w.c).into_iter().filter(|e| e.stamp == token.to_stamp()).collect();

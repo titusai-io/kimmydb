@@ -140,7 +140,7 @@ fn winner_json(winner: Option<ConflictWinner>) -> Value {
     }
 }
 
-/// The event for `entry`, a loss entry, with what its change stream read with it (unit ST, pair 4d-2): the winner, or, for a
+/// The event for `entry`, a loss entry, with what its change stream read with it: the winner, or, for a
 /// report of an ended life, the winner and the loser left out ([`body_reported`]).
 pub fn render_reported(
     entry: &OplogEntry,
@@ -152,10 +152,10 @@ pub fn render_reported(
     Some(event)
 }
 
-/// What a report of an ended life sends of a value (unit ST, [MINE 26]): nothing, and why.
+/// What a report of an ended life sends of a value: nothing, and why.
 const HISTORY_ENTRY: &str = "historyEntry";
 
-/// [`body`] for what a change stream read: a winner, or, for a report of an ENDED LIFE ([MINE 26]), no value of any life:
+/// [`body`] for what a change stream read: a winner, or, for a report of an ENDED LIFE, no value of any life:
 /// `winner` is `{"valueOmitted": true, "omittedReason": "historyEntry"}` (no stamp: no winner was read; not `null`, which
 /// means deleted), and `loser` is `{"stamp": …, "valueOmitted": true, "omittedReason": "historyEntry"}`, its value and
 /// `truncated` (which describes the value) left out.

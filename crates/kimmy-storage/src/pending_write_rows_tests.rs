@@ -1,9 +1,8 @@
-//! "The pending write" rows of unit P (Q6-build-order.md, hardproblems and the manager, Nov 25): a write above the floor of a collection the member cannot make yet is a WAIT, not a loss and not a
+//! Rows for a pending write: a write above the floor of a collection the member cannot make yet is a WAIT, not a loss and not a
 //! divergence. Compiling today: w1a and w1b (the retry of a fetch ends in exactly one of two states), w2 (serve only what was taken), w5 (behind, not different). w4 (no repair cooldown) is a unit test of
-//! the repair planner and lives in `pending-unknownfetch-w4-tests.rs` (kimmy-cluster). w1c (the answer carries the N row and both floors) and w3 (N's life) need the names table N and are the `cfg(any())` blocks
-//! at the end of this file: red-first, with their expectations; the API they name is an ASSUMPTION to adapt when unit N exists.
-//! w1d and w1e (added Thu Nov 26, from P-plan.md section 8, the gone-collection case traced): a member that holds the DATABASE's tombstone and nothing else of the collection (no collection, no tombstone of its own, no options row), met by a write of it.
-//! NOT COMMITTED: pending, with the other unit P tests.
+//! the repair planner and lives in `unknown_fetch_tests.rs` (kimmy-cluster). w1c (the answer carries the N row and both floors) and w3 (N's life) need the names table N and are the `cfg(any())` blocks
+//! at the end of this file: red-first, with their expectations; the API they name is an ASSUMPTION to adapt when the names table exists.
+//! w1d and w1e (the gone-collection case): a member that holds the DATABASE's tombstone and nothing else of the collection (no collection, no tombstone of its own, no options row), met by a write of it.
 
 use bson::doc;
 use kimmy_core::{CollectionId, DocId, Hlc, MergePolicy, OpKind, OplogEntry, VersionVector};
@@ -189,7 +188,7 @@ fn the_databases_drop() -> (Engine, tempfile::TempDir, OplogEntry) {
     (d, dd, drop)
 }
 
-/// A member that holds the database's tombstone D and nothing else of `orders` (no collection, no tombstone of its own, and so no options row): the case P-plan.md section 8 traces. A member that has taken only D.
+/// A member that holds the database's tombstone D and nothing else of `orders` (no collection, no tombstone of its own, and so no options row). A member that has taken only D.
 fn holds_only_the_databases_tombstone(drop: &OplogEntry) -> (Engine, tempfile::TempDir) {
     let (m, dm) = engine();
     window(&m, std::slice::from_ref(drop));
@@ -270,7 +269,7 @@ fn w1d_a_write_above_the_databases_drop_makes_the_collection_from_the_fetched_ro
     );
 }
 
-/// A drop of `orders` by `by`, stamped `wall_ms` by hand, and the drop of the whole database (hardproblems' correction below needs stamps the test chooses).
+/// A drop of `orders` by `by`, stamped `wall_ms` by hand, and the drop of the whole database.
 fn hand_drop_of(by: &Engine, wall_ms: u64) -> OplogEntry {
     OplogEntry {
         stamp: kimmy_core::Stamp::new(Hlc::new(wall_ms, 0), by.node_id(), by.epoch()),
@@ -295,10 +294,10 @@ fn hand_database_drop(by: &Engine, wall_ms: u64) -> OplogEntry {
     .expect("the database drop encodes")
 }
 
-/// w1e (a), the CORRECTED row (hardproblems' P review, adopted 12:25 PM: "a document entry carries only the collection id, so a member with no row cannot read D"): a member that HOLDS the options row (and so knows the collection's database), whose own tombstone has been
+/// w1e (a), the CORRECTED row ("a document entry carries only the collection id, so a member with no row cannot read D"): a member that HOLDS the options row (and so knows the collection's database), whose own tombstone has been
 /// collected and which keeps the database's tombstone D, judges a write at or below D history AT ONCE: the window is not stopped, so no fetch is planned, and no collection is made. The state is built as w1c's third leg builds it (row4's collector pass between the two drops).
 /// RED today: the gone arm reads only the collection's OWN tombstone (sync.rs:2234), which the member no longer holds, so the window stops at the write (`unknown_collection` is not 0) and the transport plans a fetch (transport.rs:3583). GREEN at P7 (the gone arm reads BOTH floors).
-/// Mutant (P7): the gone arm reads the collection's own tombstone only (the database legs). Not asserted: WHERE the floor is read (the gone arm, or `is_history`, ruling 5).
+/// Mutant (P7): the gone arm reads the collection's own tombstone only (the database legs). Not asserted: WHERE the floor is read (the gone arm, or `is_history`).
 #[test]
 fn w1e_a_member_holding_the_row_judges_a_write_at_or_below_the_databases_drop_history_with_no_fetch()
  {
@@ -374,9 +373,9 @@ fn w1e_a_member_with_no_row_judges_a_write_at_or_below_the_databases_drop_histor
     );
 }
 
-/// w1f, the APPEND side of History (P-plan.md section 8, step 3): a member that holds the collection's own drop takes a write BELOW it. The write is judged history and the window is not stopped. Since K1 (ADR-275) the
+/// w1f, the APPEND side of History : a member that holds the collection's own drop takes a write BELOW it. The write is judged history and the window is not stopped. Since K1 (ADR-275) the
 /// member's log KEEPS the write, marked as never applied, and serves it onward with the drop that judged it (which shows the oplog read works); no consumer is handed it.
-/// The row once asked for no sender to serve a write it judged history, and said a failure here was a FINDING for unit P. The finding is hardproblems' B1 (unitK1/HP-K1-fix1-findings-AB.md, c0a6bf18): K1 serves
+/// The row once asked for no sender to serve a write it judged history; K1 serves
 /// such a write, and w1f's world, a receiver stopped for want of the fact that judged it, is UNREACHABLE. A write kept as history at or below a tombstone or a floor has its fact stamped above it, and the fact
 /// outlives it (tombstone retention is at least oplog retention plus the skew), so one fetch finds it (w1e). The exception is a write that is the newest entry of the whole log, which retention never
 /// collects, so it can outlive its fact (A4, accepted in P); B1's rule closes that case as well. The one world where the fact is below the write (a write above the collection's own tombstone, the

@@ -224,7 +224,7 @@ pub const OPLOG_VERSIONS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("
 /// entry raises both.
 pub const OPLOG_WITNESSED: TableDefinition<&[u8], &[u8]> = TableDefinition::new("oplog_witnessed");
 
-/// **[MINE 33]'s figure, where it differs from [`OPLOG_VERSIONS`]** (unit ST, pair 4d-1; ADR-282): origin (`node ||
+/// **the figure, where it differs from [`OPLOG_VERSIONS`]** (ADR-282): origin (`node ||
 /// epoch`, 34 bytes) -> the version vector at that origin as it would stand had this member appended no observation
 /// (`OpKind::is_local_observation`). Only this member appends observations, so a row is only ever of one of its own
 /// origins, its past epochs included. An origin with no row has the figure of the version vector.
@@ -369,7 +369,7 @@ pub const VECTOR_VERIFIED: TableDefinition<&str, &[u8]> = TableDefinition::new("
 pub const SNAPSHOT_PROGRESS: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("snapshot_progress");
 
-/// The rows of the carry a whole-database snapshot pull has received and not yet merged (ADR-272, unit N): the names table's rows and the
+/// The rows of the carry a whole-database snapshot pull has received and not yet merged (ADR-272): the names table's rows and the
 /// base options' of the sender, which ride the first pages of the pull and are merged into their own tables in the transaction that
 /// completes it. Key = the sender's node id (16 bytes), the pull's scope (1 byte, 0 for the whole database, 1 for one collection, then
 /// the collection's id, 8 bytes, only for 1), the carry's wire tag (1 byte) and the row's key; value = the row's value as its table stores
@@ -550,14 +550,14 @@ pub const REGISTER_STAGES: TableDefinition<&[u8], &[u8]> = TableDefinition::new(
 /// `crate::register`. Member-local state, not carried by a backup until Q6.6 does.
 pub const REGISTER_POST: TableDefinition<&[u8], &[u8]> = TableDefinition::new("register_post");
 
-/// `physical collection id (8) -> db length (u16, big-endian) || db || logical length (u16) || logical || physical (the rest)` (ADR-272;
-/// unit N): the names of every physical the register has a row for, so that an id nothing else names (a recreation's, a buried identity's)
+/// `physical collection id (8) -> db length (u16 big-endian) || db || logical length (u16) || logical || physical (the rest)` (ADR-272):
+/// the names of every physical the register has a row for, so that an id nothing else names (a recreation's, a buried identity's)
 /// can be named. The identity's physical IS the logical name. Written at a name's first register row of any kind (in effect, seeded,
 /// parked or carried), at a stage's creation and at a recreation's `Create` event; the row is a pure function of its names, so a write is
 /// idempotent, and its key must derive from them (a row that does not is corrupt). Carried by a backup. Written only by `crate::register`.
 pub const REGISTER_NAMES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("register_names");
 
-/// `collection id (8) -> register::BaseOptions as JSON` (ADR-272; unit N): the base options a creation fixes for a collection (its merge
+/// `collection id (8) -> register::BaseOptions as JSON` (ADR-272): the base options a creation fixes for a collection (its merge
 /// policy with the creation's Hlc, `R`, `K`, the stage's deadline) and the database and name of the creation entry, so that a collection
 /// that is gone, and has no definition row, can still be made again from what a later fact names by id. One row per id: the newest
 /// creation seen on any route, applied or judged history, by `(creation Hlc, policy text)`, a tie going to the greater encoding of the whole

@@ -1513,7 +1513,7 @@ fn takes_the_whole_state(member: &Engine, from: &Engine) {
     let mut pages_applied = 0;
     while !progress.is_complete() {
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        // 12 = 4 x 3, the most measured: unitPGL/pgl-measure.txt:6747
+        // 12 = 4 x 3, the most measured
         let applied = kimmy_storage::test_pull::counted(
             &mut pages_applied,
             12,

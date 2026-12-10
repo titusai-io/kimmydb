@@ -65,8 +65,8 @@ fn a_far_future_state_by_snapshot_is_refused_and_the_page_rolls_back() {
     assert!(progress.is_complete());
 }
 
-/// A carried delete of a `field` document past the bound STOPS THE PAGE, as a far-future page document does (unit ST,
-/// C1; ADR-163's addendum): the carried delete is no longer judged by the sender's coverage first, so its own bound is
+/// A carried delete of a `field` document past the bound STOPS THE PAGE, as a far-future page document does (C1;
+/// ADR-163's addendum): the carried delete is no longer judged by the sender's coverage first, so its own bound is
 /// asked (`apply_carried_field_tombstone`, U1), and the page is rolled back whole: nothing recorded, the snapshot not
 /// moved; once due, the same page applies it. It was "is not taken, and comes by entries once it is due", when the gate
 /// passed the delete over against the page's clamped coverage, so the bound was never asked here.

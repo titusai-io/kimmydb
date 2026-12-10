@@ -1,4 +1,4 @@
-//! Unit ST, pair 2 (S2 and S3; ST plan, draft 13b, sections 3.1 to 3.3, 3.5.7 and 4.3): a `field` event is what the
+//! S2 and S3: a `field` event is what the
 //! member holds, read when the entry is handed over; an entry of an ended life is sent bare; a resumed stream's vector
 //! passes over no `field` document entry at or after its boundary; the embedding worker's open (WAKE-UP) keeps pair C's
 //! boundary, and every other open is SHOWN.
@@ -143,7 +143,7 @@ fn with(operation: &'static str, document: Option<Document>) -> Shown {
     Shown { operation, document }
 }
 
-/// Plant a divergence: `on`'s witnessed vector claims `entry`, which its log and its document lack (unit ST, FS-11's
+/// Plant a divergence: `on`'s witnessed vector claims `entry`, which its log and its document lack (FS-11's
 /// world: what a repair leaves, said to be).
 fn claim_without_holding(on: &Engine, entry: &OplogEntry) {
     let mut claimed = VersionVector::new();
@@ -522,7 +522,7 @@ async fn a_foreign_token_covering_e(
     let third = drain(&mut on_m1, &m1).await;
     assert_eq!(handed(&third), vec![three.stamp], "premise: M1 handed the write of 3");
     // An event with no document, past the tail of 3's batch: an index of `orders` for the collection stream, another
-    // collection's creation for the cluster stream. Its token covers 2 and 3, and adds nothing to H (unit ST, N1), so M2
+    // collection's creation for the cluster stream. Its token covers 2 and 3, and adds nothing to H (N1), so M2
     // serves once it holds 2 and 3.
     later();
     if policy == MergePolicy::Field {
@@ -717,7 +717,7 @@ async fn the_wake_up_reader_is_handed_an_entry_appended_before_its_search() {
     assert!(handed(&events).contains(&e.stamp), "CLAIM: the reader is handed e: {events:?}");
 }
 
-// -- [MINE 10]: nothing is sent after a mark (ST-31) -----------------------------------------------------------------
+// --: nothing is sent after a mark (ST-31) -----------------------------------------------------------------
 
 /// ST-31, the page leg: a `field` stream on a standing life; a batch read holds entry e of X, history on no test; at the
 /// seam between the batch read and the read of X's document, a page applies a CARRIED DELETE of X (premises: X was live

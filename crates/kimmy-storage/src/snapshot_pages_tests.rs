@@ -77,7 +77,7 @@ fn finish(to: &Engine, from: &Engine, progress: &mut SnapshotProgress) -> Vec<Sn
     while !progress.is_complete() {
         // `take`'s two lines, with the apply counted (`crate::test_pull`).
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-        // 172 = 4 x 43, the most measured: unitPGL/pgl-measure.txt:5826
+        // 172 = 4 x 43, the most measured
         crate::test_pull::counted(
             &mut pages_applied,
             172,

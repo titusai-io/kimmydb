@@ -132,14 +132,14 @@ pub struct CollectionMeta {
     /// `created` leaves a value that no longer matches, and it is ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redated: Option<Redated>,
-    /// What changed a read of this collection with no event of its own (unit ST, R2; [`CollectionMark`]): the times a
+    /// What changed a read of this collection with no event of its own (R2; [`CollectionMark`]): the times a
     /// collection stream keeps at its open and compares at every read, and a resume's chain is refused by. Member-local:
     /// it never travels on a page, and no digest reads it.
     #[serde(default, skip_serializing_if = "CollectionMark::is_empty")]
     pub mark: CollectionMark,
 }
 
-/// The times of a collection's mark (unit ST, R2), each minted by this member in the commit that made the change
+/// The times of a collection's mark (R2), each minted by this member in the commit that made the change
 /// (`crate::collection_mark::raise`), and each only rising. Two are read by a change stream; the third is for a webhook
 /// alone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -276,12 +276,12 @@ pub struct Engine {
     /// it (`snapshot::SNAPSHOT_PAGE_BYTES`); 0 for the real one.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) snapshot_page_bytes_for_test: std::sync::atomic::AtomicUsize,
-    /// The stages this member has restarted a whole-database join for, by the sender it was joining from (Q6.6, unit E): a stage that
+    /// The stages this member has restarted a whole-database join for, by the sender it was joining from: a stage that
     /// already restarted a join does not restart it again, so the restarts of a join are bounded by the stages that caused one whatever
     /// the sender does. In memory only, and forgotten when the join completes.
     pub(crate) snapshot_restarted:
         Mutex<std::collections::HashMap<NodeId, std::collections::BTreeSet<CollectionId>>>,
-    /// The snapshot pulls this process is in the middle of, by sender and scope (ADR-272, unit P): set before the first row of a page is judged,
+    /// The snapshot pulls this process is in the middle of, by sender and scope (ADR-272): set before the first row of a page is judged,
     /// cleared when the pull completes or is forgotten (`forget_snapshot_progress`). The collector of the options rows leaves every row alone while
     /// one is registered. In memory only: a pull a restart interrupts begins again at page one.
     pub(crate) pulls_in_flight: Mutex<std::collections::HashSet<(NodeId, Option<CollectionId>)>>,
@@ -303,7 +303,7 @@ pub struct Engine {
     /// (`kimmy_register_life_burials_total{by}`, ADR-272, decision 6).
     pub(crate) register_life_burials: [std::sync::atomic::AtomicU64; 2],
     /// A test's hook on the page reader of this member as a SENDER: called at the start of every `snapshot_page`, with the cursor the
-    /// page is asked after, before anything of the page is read (Q6.6, unit E). Lets a test do to the sender what a client does
+    /// page is asked after, before anything of the page is read. Lets a test do to the sender what a client does
     /// between two pages of a join (bury a stage).
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) snapshot_reader_hook_for_test:
@@ -360,9 +360,9 @@ pub struct Engine {
     /// Burials of a swap's physicals by cause (`kimmy_out_buried_total{cause}`, [`OUT_BURIAL_CAUSES`]): added by the commit that
     /// finished them, never by the settle pass, which can still abort. Per member, since start, in no state and no digest.
     out_buried: [std::sync::atomic::AtomicU64; 4],
-    /// The mark's lock (unit ST, `crate::collection_mark`): a marking commit's mint-to-commit and an open's read-to-mint.
+    /// The mark's lock (`crate::collection_mark`): a marking commit's mint-to-commit and an open's read-to-mint.
     pub(crate) mark_lock: parking_lot::Mutex<()>,
-    /// Wakes every open stream to read again when a mark rises (unit ST, plan 1.5).
+    /// Wakes every open stream to read again when a mark rises (plan 1.5).
     pub(crate) marked: broadcast::Sender<()>,
     /// Loss records of a swap minted on this member (`kimmy_out_loss_records_total{kind}`, [`OUT_LOSS_KINDS`]). Nothing mints one yet
     /// (Q6.7), so both stay 0.
@@ -1291,14 +1291,14 @@ pub(crate) struct WriteTxn<'a> {
     /// the mark where it is stale. Judged row by row, a set part-way in would mark at every row.
     replicated_vector_rows: parking_lot::Mutex<std::collections::BTreeSet<(String, String, DocId)>>,
     /// The collections, as (database, name), in which this transaction changed what a read returns with no new arrival
-    /// naming the changed document (unit ST, R2: a page's state, a change delivered again): [`Self::commit`] raises
+    /// naming the changed document (R2: a page's state, a change delivered again): [`Self::commit`] raises
     /// their mark's `applied` last, just before the inner commit, under the mark's lock (`crate::collection_mark`).
     state_applied: parking_lot::Mutex<std::collections::BTreeSet<(String, String)>>,
     /// The collections, as (database, name), that a webhook must be told to read again for, and a change stream is
     /// told of by an entry or not at all: [`Self::commit`] raises their mark's `webhook` time with the `applied` one
     /// (see [`Self::note_for_webhooks`] for the two causes).
     for_webhooks_noted: parking_lot::Mutex<std::collections::BTreeSet<(String, String)>>,
-    /// This member's witnessed vector as it stood before this transaction raised it (unit ST, NR-27): read once, by
+    /// This member's witnessed vector as it stood before this transaction raised it (NR-27): read once, by
     /// [`Self::snapshot_witnessed`] where a run of entries opens the transaction, or else at its first use
     /// ([`Self::witnessed_before`]), which a single entry's apply asks before it raises anything.
     witnessed_before: parking_lot::Mutex<Option<kimmy_core::VersionVector>>,
@@ -1330,7 +1330,7 @@ pub(crate) struct WriteTxn<'a> {
 
 impl WriteTxn<'_> {
     /// Note that this transaction changed what a read of `db.collection` returns with no new arrival naming the
-    /// document (unit ST, R2): its mark's `applied` is raised at the commit.
+    /// document (R2): its mark's `applied` is raised at the commit.
     pub(crate) fn note_state_applied(&self, db: &str, collection: &str) {
         self.state_applied.lock().insert((db.to_string(), collection.to_string()));
     }
@@ -1359,7 +1359,7 @@ impl WriteTxn<'_> {
         Ok(())
     }
 
-    /// This member's witnessed vector as it stood before this transaction raised it (unit ST, NR-27): the snapshot a
+    /// This member's witnessed vector as it stood before this transaction raised it (NR-27): the snapshot a
     /// run took when it opened the transaction, or, for a transaction that took none, the vector read at this first
     /// ask, which a single entry's apply makes before its append raises anything.
     ///
@@ -1446,8 +1446,8 @@ impl WriteTxn<'_> {
                 &self, db, collection, source,
             )?;
         }
-        // The mark of each collection whose read this transaction changed with no arrival of its own (unit ST, plan
-        // 1.3): last, before the inner commit, under the mark's lock, which is held until the commit has landed.
+        // The mark of each collection whose read this transaction changed with no arrival of its own:
+        // last, before the inner commit, under the mark's lock, which is held until the commit has landed.
         let owed: Vec<(String, String)> =
             std::mem::take(&mut *self.state_applied.lock()).into_iter().collect();
         // A collection whose `applied` time rises in this commit needs no `webhook` time beside it: a webhook reads the
@@ -4044,7 +4044,7 @@ impl Engine {
         witnessed.merge(&stored);
 
         let raised = stored != before || witnessed != witnessed_before;
-        // **[MINE 33] (unit ST, pair 4d-1):** the figure takes the raise as the version vector does, from every row it
+        // **The figure** takes the raise as the version vector does, from every row it
         // was raised over, an observation's excepted: the KIND of each such row is read, and of no other.
         let raised_at: Vec<kimmy_core::Origin> = stored
             .iter()
@@ -4290,7 +4290,7 @@ impl Engine {
         let started = std::time::Instant::now();
         let mut walk = crate::verified::VerifiedWalk::default();
         let mut kept = kimmy_core::VersionVector::new();
-        // [MINE 33] (unit ST, pair 4d-1): what the rewind keeps, observations apart, so that the figure is lowered as the
+        // What the rewind keeps, observations apart, so that the figure is lowered as the
         // version vector would be had this member appended none. The KIND is read for this member's own rows alone: no
         // other member's observation is ever in this log.
         let mut kept_real = kimmy_core::VersionVector::new();
@@ -4338,7 +4338,7 @@ impl Engine {
                 collected.insert(decode_origin(node.value())?, decode_hlc(hlc.value())?);
             }
         }
-        // **The figure** ([MINE 33]), lowered from what it was by the rewind's own rule, with what the rewind keeps of real
+        // **The figure**, lowered from what it was by the rewind's own rule, with what the rewind keeps of real
         // entries; and where it would still rest on an observation the rewind kept (above every real entry kept, every
         // one retention removed, and every grant's top), it comes down to the highest of those. Worked out from the
         // vectors as they stood, before either is lowered below.
@@ -4451,7 +4451,7 @@ impl Engine {
         Ok(out)
     }
 
-    /// **[MINE 33]'s figure** (unit ST, pair 4d-1; ADR-282): the version vector with each of this member's origins at
+    /// **The figure** (ADR-282): the version vector with each of this member's origins at
     /// the figure, where [`tables::OPLOG_FIGURE`] holds one, so that it stands on no observation. What a shown event
     /// with no record standing adds to H (A1), and what a snapshot page advertises (A2).
     pub(crate) fn figure_vector_in(
@@ -4909,7 +4909,7 @@ impl Engine {
         peer: NodeId,
         scope: Option<CollectionId>,
     ) -> Result<bool> {
-        // What the pull staged of the carry goes with it (ADR-272, unit N), whether or not a cursor was stored.
+        // What the pull staged of the carry goes with it (ADR-272), whether or not a cursor was stored.
         let staged = crate::snapshot::clear_carry_stage(txn, peer, scope)?;
         let mut table = txn.open_table(tables::SNAPSHOT_PROGRESS)?;
         match Self::stored_snapshot_scope(&table, peer)? {
@@ -4936,7 +4936,7 @@ impl Engine {
 
     /// Clear a recorded snapshot pull with `peer` scoped to `scope`, and what it staged of the carry, in a transaction of its own. For
     /// a final page that wrote nothing, which has no page transaction to ride in, and for the cluster layer, which forgets a pull it has
-    /// abandoned (ADR-272, unit P: the retention pass collects no options row while a pull is stored, so a pull nobody resumes must not
+    /// abandoned (ADR-272: the retention pass collects no options row while a pull is stored, so a pull nobody resumes must not
     /// stay stored).
     pub fn forget_snapshot_progress(
         &self,
@@ -5435,8 +5435,8 @@ impl Engine {
                 high = high.max(meta.floor_in_force().unwrap_or(Hlc::ZERO));
                 high = high.max(meta.vector_changed.map_or(Hlc::ZERO, |stamp| stamp.hlc));
                 high = high.max(meta.validator_changed.map_or(Hlc::ZERO, |stamp| stamp.hlc));
-                // The mark's times have no entry either, and a new chain's `opened` must be minted above them (unit ST,
-                // plan 1.4): a clock resumed below its own mark would refuse that chain's tokens.
+                // The mark's times have no entry either, and a new chain's `opened` must be minted above them:
+                // a clock resumed below its own mark would refuse that chain's tokens.
                 high = high.max(meta.mark.latest().unwrap_or(Hlc::ZERO));
                 high = high.max(meta.mark.webhook.unwrap_or(Hlc::ZERO));
                 for index in &meta.indexes {
@@ -6317,7 +6317,7 @@ impl Engine {
         Ok(())
     }
 
-    /// Make the definition of the collection `db.name`, when this member holds it, follow the options row of its id (ADR-272, unit P): the
+    /// Make the definition of the collection `db.name`, when this member holds it, follow the options row of its id (ADR-272): the
     /// row is the final answer for the name's options (the later creation by `(Hlc, policy text)`, and a tie to the greater encoding of the
     /// whole row, `register::options_rise`), and the definition is compared with it EVERY time a creation is seen, never tied to the row
     /// having risen: the row commits first (`note_creation_seen`), so a delivery that stopped after it and is offered again raises nothing,
@@ -6548,7 +6548,7 @@ impl Engine {
                     meta.incarnation_floor = Some(floor);
                     changed = true;
                 }
-                // The creation's policy stamp, when the creation is a page's (unit N): the page's own, and not `created`, which for a life a
+                // The creation's policy stamp, when the creation is a page's: the page's own, and not `created`, which for a life a
                 // drop re-dated is the drop's successor, an invented stamp above the creation's. Set here, in the creation's own transaction,
                 // so no stop leaves the collection standing with the other.
                 let stage_info = stage.map(|stage| stage.info);
@@ -6605,7 +6605,7 @@ impl Engine {
         }
     }
 
-    /// The base options of a creation from elsewhere, kept for the name's id when they rise (unit N): the creation was SEEN, whatever
+    /// The base options of a creation from elsewhere, kept for the name's id when they rise: the creation was SEEN, whatever
     /// becomes of it (judged history, adopted by a collection standing, or made), and the options it fixed are a fact of the name. One
     /// helper for every route: the entries route calls it with the entry's stamp, the page route with the page's policy stamp held to its
     /// sender's coverage. Read first in a read transaction, so the writer is taken only for a rise. It holds no transaction of its own
@@ -6728,7 +6728,7 @@ impl Engine {
                 }
             }
 
-            // And one whose parent's NAME is swapped here (unit S): the swap discarded the parent's vector configuration, so the shadow has no
+            // And one whose parent's NAME is swapped here: the swap discarded the parent's vector configuration, so the shadow has no
             // parent to serve. Judged under the writer, by the parent's name, with the catalogue already open (a table opened twice in a write
             // transaction is an error in redb).
             if !log
@@ -6841,7 +6841,7 @@ impl Engine {
             // A collection arrives: the stored visibility row of its name may no longer be what the name serves (a stage whose binding is
             // in effect, made alive after it), so it goes, and the pass writes it again where it runs (ADR-272; Q6.6, the resolve row)
             crate::register::forget_visible_row(txn, db, name)?;
-            // The base options a LOCAL creation fixed, kept for the name's id (unit N): what a later fact that names the collection by
+            // The base options a LOCAL creation fixed, kept for the name's id: what a later fact that names the collection by
             // id needs to make it again once it is gone. A creation from elsewhere is kept by its route, with the creation's own `Hlc`
             // (the entry's stamp, or the page's policy stamp held to its sender's coverage), through `note_creation_seen`: `origin` is a
             // page's `created` there, which sits too low after a later creation and too high after a re-dated life.
@@ -7324,7 +7324,7 @@ impl Engine {
         Ok(())
     }
 
-    /// The settle pass for a name a snapshot's register carry put events in (Q6.6, unit C2b; D2). The pass is told what the carry stored:
+    /// The settle pass for a name a snapshot's register carry put events in (D2). The pass is told what the carry stored:
     /// the stamp of the visible event when the carry stored it (so the physical it makes visible is floored as a flip floors it), and the
     /// stamp of the newest logical drop it stored otherwise (so a drop that takes effect below a stage a stale receiver already serves
     /// floors what that stage holds). A join counts no swap: this member never served what the binding replaced, so what the pass counted
@@ -7355,13 +7355,13 @@ impl Engine {
         Ok(())
     }
 
-    /// A doomed burial is never taken from another member (ADR-272, decision 9; Q6.6, unit D). The last page of a whole-database snapshot
+    /// A doomed burial is never taken from another member (ADR-272, decision 9). The last page of a whole-database snapshot
     /// lists the sender's stage rows whose collection is not alive there; in the transaction that records the grant, after the grant's events
     /// took effect and the carried names were settled, this asks THIS member's own tests about each one it knows the creation of (its stage row
     /// is here), holds no collection of and holds no tombstone for: the loser rule and the burial by a later event, the stage counted as
     /// held, and when either names it, this member records its own tombstone at the stamp it gives, the stamp of the event visible HERE. A
     /// stage created above the grant is not this join's, an id with no stage row here is skipped, and a stage held here is the pass's. What
-    /// the member's tests do not bury is returned, for the join that must restart across a burial (unit E).
+    /// the member's tests do not bury is returned, for the join that must restart across a burial.
     pub(crate) fn tombstone_listed_stages_in_txn(
         txn: &WriteTxn<'_>,
         listed: &[serde_bytes::ByteBuf],
@@ -7387,7 +7387,7 @@ impl Engine {
             if tombstoned {
                 continue;
             }
-            // held here: the pass's, which keeps it (its events say so) or buries it; what is left standing is the join's to judge (unit E)
+            // held here: the pass's, which keeps it (its events say so) or buries it; what is left standing is the join's to judge
             if held {
                 out.held.push(id);
                 continue;
@@ -8248,7 +8248,7 @@ impl Engine {
             txn.abort()?;
         } else {
             txn.commit()?;
-            // The chunk that emptied the id's ranges completes the purge (unit P, P10): the one place that knows the dropped life's rows
+            // The chunk that emptied the id's ranges completes the purge (P10): the one place that knows the dropped life's rows
             // are gone. A plain name whose options row is above its floor (a creation of it was seen while the rows stood, and waited
             // for this purge) is made again from the row, with no entry to offer again: the creation's life, dated by the row, unmarked.
             // The remake judges everything again under its own writer (a name that is held, swapped, a stage or a shadow, or a row at or
@@ -8340,7 +8340,7 @@ impl Engine {
     ) -> Result<()> {
         let created = {
             let mut collections = txn.open_table(tables::COLLECTIONS)?;
-            // **The row's mark is never lowered by a write of the row (unit ST, plan 1.2):** a writer that read the row
+            // **The row's mark is never lowered by a write of the row (plan 1.2):** a writer that read the row
             // before a mark was raised, or built it from a copy, keeps the later of each time. A standing row that does
             // not decode is written over, as before.
             let standing: Option<CollectionMeta> = collections
@@ -8371,7 +8371,7 @@ impl Engine {
     }
 }
 
-/// What a join did with the stages a snapshot listed as not alive at its sender (Q6.6, unit D): the ones this member's own tests buried (it
+/// What a join did with the stages a snapshot listed as not alive at its sender: the ones this member's own tests buried (it
 /// recorded its own tombstone), the ones its database tombstone refuses, the ones it holds a collection of, and the ones it holds no
 /// collection of that its tests do not bury.
 #[derive(Debug, Default)]
@@ -8457,7 +8457,7 @@ fn decode_origin(bytes: &[u8]) -> Result<Origin> {
 /// Shared by both vectors, so they cannot drift in how they compare — and so a
 /// vector can only ever move forward, which is the invariant that keeps a
 /// rebuild from granting coverage the oplog never held.
-/// **[MINE 33]** (unit ST, pair 4d-1; ADR-282): keep [`tables::OPLOG_FIGURE`] beside a raise of the version vector at
+/// **The figure** (ADR-282): keep [`tables::OPLOG_FIGURE`] beside a raise of the version vector at
 /// `stamp`, called just before it. An observation's raise over a figure with no row leaves a row where the version vector
 /// stood; any other raise of an origin that has a row moves the row up to it, or drops the row where it passes the
 /// version vector (the figure is the vector again). A row is only ever of this member's own origins: only it appends
@@ -12888,7 +12888,7 @@ mod clearing {
         loop {
             let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
             if page.next.is_some() {
-                // 32 = 4 x 8, the most measured: unitPGL/pgl-measure-recut-storage.txt:37
+                // 32 = 4 x 8, the most measured
                 crate::test_pull::counted(
                     &mut pages_applied,
                     32,

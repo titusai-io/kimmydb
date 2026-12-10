@@ -313,7 +313,7 @@ pub struct SnapshotCursor {
     /// and every cursor it returns carries it back: the receiver stores the cursor whole.
     pub until_key: Option<Vec<u8>>,
     /// For a whole-database snapshot: where the CARRY stands, the rows of the sender's names table and base options that ride the first
-    /// pages, before the documents (ADR-272, unit N). [`Carry::At`] while carry rows remain to be sent, and the cursor then names no
+    /// pages, before the documents (ADR-272). [`Carry::At`] while carry rows remain to be sent, and the cursor then names no
     /// document (the document walk begins when the carry is done); [`Carry::Done`] once they are all sent, on every cursor that cuts the
     /// document walk, and always on a scoped page.
     ///
@@ -423,14 +423,14 @@ pub struct CollectionState {
     /// evidence, so nothing is buried.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub incarnation_floor: Option<Hlc>,
-    /// The sender's definition floor for this physical (`CollectionMeta::definition_floor`; ADR-272, decision 6; Q6.6, unit C): the `hlc` at or
+    /// The sender's definition floor for this physical (`CollectionMeta::definition_floor`; ADR-272, decision 6): the `hlc` at or
     /// below which a definition belongs to an earlier life of the name. A receiver adopts it only when the sender's coverage names it
     /// (ADR-163), into its own definition floor and never into the incarnation floor, which refuses documents. `None` for a physical that
     /// replaced nothing, and from a sender that predates the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub definition_floor: Option<Hlc>,
     /// The creation of a stage (`CollectionMeta::stage`: the stamp of its creation entry and its deadline; ADR-272, decisions 4 and 9;
-    /// Q6.6, unit C2). A receiver that makes the collection from this state writes the stage's row in the same transaction as the
+    /// Q6.6). A receiver that makes the collection from this state writes the stage's row in the same transaction as the
     /// collection, as the creation arm does, so no member holds a stage it has no creation row for. `None` for an ordinary collection,
     /// and from a sender that predates the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -495,7 +495,7 @@ fn hlc_is_named(hlc: Hlc, versions: &VersionVector) -> bool {
 }
 
 /// The latest definition a page's state names (an index's creation, a vector configuration, a validator change) that the sender's
-/// coverage names: the fact a collection gone here may be made again for (unit P). A state's own `created` is not one: it is the life's
+/// coverage names: the fact a collection gone here may be made again for. A state's own `created` is not one: it is the life's
 /// creation, and the options row says what that life began as.
 fn state_fact(state: &CollectionState, versions: &VersionVector) -> Option<Hlc> {
     state
@@ -704,7 +704,7 @@ pub struct SnapshotApplied {
     /// own tests did not bury (held and alive after the passes, or held none of) while the carry holds an event of the stage's name
     /// stamped above the grant: the sender buried the stage after the first page read it, by an event the grant does not cover. The page
     /// was rolled back whole (no carry, no grant, no burial), the progress is reset to page one, and the pull asks again from the
-    /// first page (ADR-272, decision 9; Q6.6, unit E). 1 on that page and 0 on every other. Read by the puller, which counts it.
+    /// first page (ADR-272, decision 9). 1 on that page and 0 on every other. Read by the puller, which counts it.
     pub restarts: usize,
 }
 
@@ -712,7 +712,7 @@ pub struct SnapshotApplied {
 #[cfg(any(test, feature = "test-hooks"))]
 pub type SnapshotReaderHook = dyn Fn(&Engine, Option<&SnapshotCursor>) + Send + Sync;
 
-/// The register a whole-database snapshot carries on its LAST page (ADR-272, decisions 4 and 6; Q6.6, unit C2b): the sender's events in
+/// The register a whole-database snapshot carries on its LAST page (ADR-272, decisions 4 and 6): the sender's events in
 /// effect, every stage row and the post-drop rows, as the tables hold them (raw, by id: a register row does not carry its name). Never
 /// the events ahead of their position (REGISTER_INFO): a parked event is above the sender's own coverage, and no page names an entry
 /// above its sender's coverage. The receiver holds every event to the grant it recorded from the first page and puts the rest in effect in
@@ -725,7 +725,7 @@ pub struct RegisterCarry {
     pub stages: Vec<(serde_bytes::ByteBuf, serde_bytes::ByteBuf)>,
     /// `REGISTER_POST` rows: key = the logical name's id (8), value = the row.
     pub posts: Vec<(serde_bytes::ByteBuf, serde_bytes::ByteBuf)>,
-    /// The ids (8 bytes each) of the stage rows above whose collection is NOT alive on the sender (ADR-272, decision 9; Q6.6, unit D): a
+    /// The ids (8 bytes each) of the stage rows above whose collection is NOT alive on the sender (ADR-272, decision 9): a
     /// stage it buried, or never held. The receiver asks its own tests about each, and takes nothing else from the sender.
     #[serde(default)]
     pub not_alive: Vec<serde_bytes::ByteBuf>,
@@ -747,7 +747,7 @@ const CARRY_FRAME: usize = 64;
 
 impl RegisterCarry {
     /// The bytes the carry takes on a page, as the sender measures it: the length of every key and value, a frame for each row and one
-    /// for the carry (Q6.6, unit C2d).
+    /// for the carry.
     pub fn encoded_len(&self) -> usize {
         let rows = |rows: &[(serde_bytes::ByteBuf, serde_bytes::ByteBuf)]| -> usize {
             rows.iter().map(|(key, value)| key.len() + value.len() + CARRY_ROW_FRAME).sum()
@@ -827,7 +827,7 @@ pub struct SnapshotPage {
     /// Tombstones share the page with documents — they count toward
     /// [`SNAPSHOT_PAGE`] and can end a page — so the cursor stays one walk in
     /// key order. A receiver applies one whether or not `versions` covers its stamp
-    /// (unit ST, C1: ADR-163's gate is kept for a collection's drop, not for a
+    /// (ADR-163's gate is kept for a collection's drop, not for a
     /// document's delete), refused only past its clock bound, and over a live
     /// document only where it out-stamps it: see `Engine::apply_carried_document_deletes`.
     pub deleted_documents: Vec<SnapshotTombstone>,
@@ -871,12 +871,12 @@ pub struct SnapshotPage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub register: Option<RegisterCarry>,
     /// The rows of the sender's names table and base options this page carries, on a whole-database snapshot: the first pages, before the
-    /// documents (ADR-272, unit N). REQUIRED (no default): a page without the list is malformed, and an empty list says there are no rows
+    /// documents (ADR-272). REQUIRED (no default): a page without the list is malformed, and an empty list says there are no rows
     /// on this page. The receiver stages them, by sender, as they arrive and merges them in the transaction of the page that ends the carry's walk, before
-    /// that page's first document and not at the grant (unit P).
+    /// that page's first document and not at the grant.
     pub carried: Vec<CarriedRow>,
     /// For a snapshot of one collection the sender no longer holds: the stamp of the DATABASE's drop, when the sender holds that tombstone
-    /// (ADR-272, unit N). The collection may be gone because its database was dropped, with no tombstone of its own (the database's expands
+    /// (ADR-272). The collection may be gone because its database was dropped, with no tombstone of its own (the database's expands
     /// lazily into the tombstones of the collections it reaches), and `dropped` names only the collection's own. Held to the sender's own
     /// coverage by the receiver, as every drop a page names is (ADR-163). `None` on a whole-database page, on a page of a collection that
     /// stands, and when the sender holds no such tombstone.
@@ -991,7 +991,7 @@ impl SnapshotProgress {
         self.complete = true;
     }
 
-    /// This progress after the join it is of restarts (Q6.6, unit E): page one again, no grant, nothing counted, and the kind of pull it was,
+    /// This progress after the join it is of restarts: page one again, no grant, nothing counted, and the kind of pull it was,
     /// which is what a superseding pull starts from (`PeerStalls::snapshot_progress` makes the same fresh one).
     pub(crate) fn restarted(&self) -> Self {
         SnapshotProgress {
@@ -1093,7 +1093,7 @@ impl SnapshotProgress {
 /// nothing for them), the tombstones it replaced at the finding's cut (progress), and the
 /// cut itself.
 /// What a page's rows left of the page: the bytes they used of the room and, when the walk is exhausted, the cursor after the last row they
-/// sent, which an early end resumes after (Q6.6, unit C2d).
+/// sent, which an early end resumes after.
 struct RowsWalk {
     used: usize,
     end: Option<SnapshotCursor>,
@@ -1212,7 +1212,7 @@ fn restage_carry(
     Ok(by_key(&before) != by_key(&news))
 }
 
-/// The page that ENDS the carry's walk (unit P): merge what the pull staged on its earlier pages (nothing, on a pull whose carry ends on
+/// The page that ENDS the carry's walk: merge what the pull staged on its earlier pages (nothing, on a pull whose carry ends on
 /// its first page, where whatever is staged is an earlier pull's and is discarded) and the rows this page carries into the names table and
 /// the base options, names first (kept if absent) and then the options (by the rule that orders them), and empty the staging, before the
 /// first document of the pull is applied and before the register's events are named from the names. Returns whether anything changed: the rows this page carries are not staged first, so a page this member already holds
@@ -1239,7 +1239,7 @@ fn merge_carry(
     order.extend(rows.iter().map(|judged| (judged.row.table, &judged.kind)));
     // the names table first: its tag is the lower
     order.sort_by_key(|(tag, _)| *tag);
-    // the collections whose options rows were merged: the ones a remake may be owed (unit P)
+    // the collections whose options rows were merged: the ones a remake may be owed
     let mut named = Vec::new();
     for (_, kind) in order {
         wrote |= crate::register::merge_carried_row(txn, kind)?;
@@ -1314,7 +1314,7 @@ fn judge_page_carry(scope: Option<CollectionId>, page: &SnapshotPage) -> Result<
 }
 
 impl Engine {
-    /// A scoped page of a collection the sender no longer holds may name the drop of its DATABASE (ADR-272, unit N): the collection's own
+    /// A scoped page of a collection the sender no longer holds may name the drop of its DATABASE (ADR-272): the collection's own
     /// tombstone, which `dropped` carries, does not follow a database dropped after it. Believed only up to the sender's own coverage
     /// (ADR-163), it is applied to the collection as a CARRIED DROP, as `dropped` is: a collection this member holds standing goes through
     /// the incarnation test, the sweep of what a life above the drop may still hold, the keeping of later writes and the register's
@@ -1415,7 +1415,7 @@ impl Engine {
         after: Option<SnapshotCursor>,
         scope: Option<CollectionId>,
     ) -> Result<SnapshotPage> {
-        // A test's doing to this sender what a client does between two pages (Q6.6, unit E): before anything of the page is read, so
+        // A test's doing to this sender what a client does between two pages: before anything of the page is read, so
         // what it did is what the page is read from. Taken out of the lock first, so a hook may take the engine's writer.
         #[cfg(any(test, feature = "test-hooks"))]
         {
@@ -1432,7 +1432,7 @@ impl Engine {
         // the documents, as it was, it could name an entry for a document
         // written behind the cursor in between.
         //
-        // **A2** (unit ST, pair 4d-1; ADR-282): the vector advertised is the figure, so a joiner's grant stands on no
+        // **A2** (ADR-282): the vector advertised is the figure, so a joiner's grant stands on no
         // observation of this member's, which no window carries and which a joiner could never hand on.
         let versions = self.figure_vector()?;
 
@@ -1469,8 +1469,8 @@ impl Engine {
             None if after.is_none() => (self.collection_states()?, None),
             None => (Vec::new(), None),
         };
-        // The rows of the carry that are the scoped collection's own, and the drop of its DATABASE when that is what reached it (ADR-272,
-        // unit N): the collection's names row and options row ride the first page of a scoped snapshot, and a collection that is gone names
+        // The rows of the carry that are the scoped collection's own, and the drop of its DATABASE when that reached it (ADR-272):
+        // the collection's names row and options row ride the first page of a scoped snapshot, and a collection that is gone names
         // the database's drop, which its own tombstone does not follow when the database was dropped later. The sender's own coverage
         // bounds what it names, as for every drop a page carries (ADR-163).
         let scoped_rows = match scope {
@@ -1499,7 +1499,7 @@ impl Engine {
         // scoped route names its one collection in `dropped` above. On every
         // page, so a drop that lands mid-transfer is carried (ADR-152's lesson,
         // ADR-162's application of it).
-        // The register's ids are left out (ADR-272, decisions 4 and 6; Q6.6, unit C3): a bound-out identity's, a stage's and a recreation's
+        // The register's ids are left out (ADR-272, decisions 4 and 6): a bound-out identity's, a stage's and a recreation's
         // burial is carried by the register's events, which a bare tombstone cannot say the meaning of (the receiver's own deferral,
         // `defers_a_carried_burial_the_register_owns`, is the second line).
         let dropped_collections = if scope.is_none() {
@@ -1534,7 +1534,7 @@ impl Engine {
         .map_or(0, |bytes| bytes.len());
         let first = after.is_none();
         let rows_room = self.snapshot_rows_room(fixed);
-        // The carry of a whole-database snapshot (ADR-272, unit N): the rows of the names table and the base options go first, on the first
+        // The carry of a whole-database snapshot (ADR-272): the rows of the names table and the base options go first, on the first
         // page after the definitions and on the pages after it, and the documents after them. The first page holds the documents too when
         // the carry leaves it room, so a small database is still one page; a later page that ends the carry holds nothing else, so that a
         // document too large for what the carry left is never refused for a room it does not have. The cursor says which walk the next
@@ -1610,10 +1610,10 @@ impl Engine {
         // above were collected under (design 13.1, "where it is read").
         let tombstone_horizon = self.tombstone_horizon()?;
         // The register rides the LAST page of a whole-database snapshot, read after `versions` (the order is what makes the carry safe: an
-        // event applied between the two reads has a stamp above `versions`, which the receiver drops) (Q6.6, unit C2b)
+        // event applied between the two reads has a stamp above `versions`, which the receiver drops)
         // It is measured once, here, on the page that exhausts the walk. With the rows it fits one page, and nothing changes. If it does not,
         // this page ends early, after its last row, and the carry rides the next page, which has nothing else on it and the whole room; and
-        // one that does not fit even that is refused by name, never cut (a truncated register is a silently wrong one) (Q6.6, unit C2d).
+        // one that does not fit even that is refused by name, never cut (a truncated register is a silently wrong one).
         let mut register = None;
         if scope.is_none() && next.is_none() {
             let (carry, names) = self.register_carry()?;
@@ -1676,7 +1676,7 @@ impl Engine {
                 .map(serde_bytes::ByteBuf::from)
                 .collect(),
         };
-        // The names of the ids the events are of ride the same page (unit N): the names walk of the first pages may have passed a name whose
+        // The names of the ids the events are of ride the same page: the names walk of the first pages may have passed a name whose
         // first event the sender stored after it, and a joiner that cannot name an id by a stage row or a collection stores its events by
         // id, a state a backup of it would be refused for. A recreation's `Create` carries the recreation's physical's row too, which a
         // joiner can never get later (`store` writes names when it newly stores an event, and the carry stores it). A row the joiner
@@ -1710,7 +1710,7 @@ impl Engine {
     }
 
     /// The carry's size is the gauge `kimmy_snapshot_register_carry_bytes`, set each time a carry is built; and at half of what a page can
-    /// hold it is a warning, once an hour, that names what the register has grown to and that its compaction is due (Q6.6, unit C2d).
+    /// hold it is a warning, once an hour, that names what the register has grown to and that its compaction is due.
     fn note_register_carry(&self, carry: &RegisterCarry, names_bytes: usize) {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = carry.encoded_len() + names_bytes;
@@ -1773,7 +1773,7 @@ impl Engine {
 
     /// Call `hook` at the start of every snapshot page this member serves, with the cursor the page is asked after (`None` for page
     /// one), before anything of the page is read; `None` takes it off. For a test that does to a sender what a client does between two
-    /// pages of a join (Q6.6, unit E).
+    /// pages of a join.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn set_snapshot_reader_hook_for_test(
         &self,
@@ -1783,7 +1783,7 @@ impl Engine {
     }
 
     /// The stages this member has restarted a whole-database join with `peer` for, and so does not restart it for again; empty once the
-    /// join completes (Q6.6, unit E).
+    /// join completes.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn snapshot_restarted_for_test(&self, peer: NodeId) -> Vec<CollectionId> {
         self.snapshot_restarted
@@ -1793,20 +1793,20 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    /// Record that this member already restarted a join with `peer` for `stages`, as a restart does (Q6.6, unit E).
+    /// Record that this member already restarted a join with `peer` for `stages`, as a restart does.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn note_restarted_for_test(&self, peer: NodeId, stages: &[CollectionId]) {
         self.snapshot_restarted.lock().entry(peer).or_default().extend(stages.iter().copied());
     }
 
     /// Whole-database joins this member restarted since start (`kimmy_snapshot_join_restarts_total`): the sender buried a stage after
-    /// the first page read it, by an event the first page's grant does not cover (Q6.6, unit E).
+    /// the first page read it, by an event the first page's grant does not cover.
     pub fn snapshot_join_restarts(&self) -> u64 {
         self.snapshot_join_restarts.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Stages a completed join's last page listed as not alive at the sender that this member left standing, or held none of, and did not
-    /// restart for (`kimmy_snapshot_listed_stages_left_total`): the sender's burial of them is not a fact this member has (Q6.6, unit E).
+    /// restart for (`kimmy_snapshot_listed_stages_left_total`): the sender's burial of them is not a fact this member has.
     pub fn snapshot_listed_stages_left(&self) -> u64 {
         self.snapshot_listed_stages_left.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -2074,7 +2074,7 @@ impl Engine {
         carried: &[Judged<'_>],
     ) -> Result<Option<CollectionId>> {
         let mut waits = None;
-        // A row the page carries that makes a collection gone here again (unit P) waits on the drop's rows as a definition does: the
+        // A row the page carries that makes a collection gone here again waits on the drop's rows as a definition does: the
         // remake would be made over them. The carry's merge makes it, in the page's transaction, and a page whose first pages staged
         // the row is waited for there.
         for judged in carried {
@@ -2095,14 +2095,14 @@ impl Engine {
             }
             // A swapped name is not made again beside its buried identity: `restore_collection`'s swapped branch creates no identity, so
             // it has nothing to wait for (the same predicate as that branch). A vector shadow is judged by its PARENT's name: its own is
-            // never swapped (no stage carries its prefix), and a shadow of a swapped name is not made either (unit S).
+            // never swapped (no stage carries its prefix), and a shadow of a swapped name is not made either.
             if self.name_or_parent_is_swapped(&state.db, &state.name)? {
                 continue;
             }
             let id = CollectionId::derive(&state.db, &state.name);
             // A definition the tombstone here makes history is not restored
             // (`restore_collection`'s rule), so it waits on nothing, unless a definition of it above the floor makes the collection
-            // again (unit P).
+            // again.
             let remade = self.remake_is_wanted(id, state_fact(state, &page.versions), None)?;
             if let Some(dropped) = self.collection_dropped_at(id)?
                 && crate::sync::creation_is_history(state.created, dropped.hlc)
@@ -2155,7 +2155,7 @@ impl Engine {
         // and no further, once, before anything below reads it (see `believed_page`).
         let believed = self.believed_page(page);
         let page = believed.as_ref().unwrap_or(page);
-        // The pull is IN FLIGHT from before the first row of its first page is judged (ADR-272, unit P): a row the member already holds is judged
+        // The pull is IN FLIGHT from before the first row of its first page is judged (ADR-272): a row the member already holds is judged
         // not news and not staged, and the pull relies on the copy staying until it completes, so the collector of the options rows leaves
         // every row alone while a pull is registered. In memory only: a pull a restart interrupts is sent again from page one.
         self.pulls_in_flight.lock().insert((peer, progress.scope));
@@ -2287,7 +2287,7 @@ impl Engine {
         // member's clock, is refused until due whatever the collection's merge policy, before anything is
         // applied: the page is a stop, as a far-future document of a `field` collection is.
         self.refuse_far_future_definitions(peer, page)?;
-        // A damaged row of the carry refuses the page before anything of it is applied (ADR-272, unit N).
+        // A damaged row of the carry refuses the page before anything of it is applied (ADR-272).
         let carry_rows = judge_page_carry(progress.scope, page)?;
         if progress.policy == SnapshotPolicy::Converge {
             return self.apply_converge_page(progress, page, &deletes);
@@ -2459,7 +2459,7 @@ impl Engine {
             progress.granted = Some(granted);
         }
         let complete = page.next.is_none();
-        // The page that ENDS the carry's walk (unit P): the names and options rows are merged there, in that page's transaction and BEFORE
+        // The page that ENDS the carry's walk: the names and options rows are merged there, in that page's transaction and BEFORE
         // the pull's first document is applied, and not at the grant, so that every remake from a carried row happens before any document of
         // the pull. A whole-database pull ends its carry on the page whose cursor leaves it (the first page when the rows fit it, with the
         // documents after them; otherwise a later page that holds nothing else); a scoped pull, whose rows ride its first page only, ends it
@@ -2480,7 +2480,7 @@ impl Engine {
         // advanced. It is one vector, on the last page only.
         let grant = if complete { progress.granted.clone() } else { None };
 
-        // The rows of the carry (ADR-272, unit N): the first page of the pull empties what an earlier pull of this sender (and scope) left
+        // The rows of the carry (ADR-272): the first page of the pull empties what an earlier pull of this sender (and scope) left
         // staged, every page in the middle of the carry stages the rows it carries, and the page that ends the carry's walk merges them, in
         // its transaction and before its first document (above). The staging is looked at on the first page (to empty what an earlier pull
         // left) and on the page that ends the carry (to merge what it staged): a page that ends the carry with no document, delete or grant
@@ -2541,7 +2541,7 @@ impl Engine {
             let mut state_moved = 0usize;
             for document in &page.documents {
                 let mut collection = self.memo_collection(&mut memo, document.collection)?;
-                // A document stamped above the floor of a collection that is gone here makes it again from its row (unit P), in the
+                // A document stamped above the floor of a collection that is gone here makes it again from its row, in the
                 // page's transaction: one whose drop's rows are not purged yet makes the page wait whole
                 if collection.is_none()
                     && self
@@ -2685,7 +2685,7 @@ impl Engine {
                 }
             }
             // The register the last page carries, put in effect BEFORE the grant is absorbed and settled AFTER it, in this one
-            // transaction (ADR-272, decision 4; Q6.6, unit C2b): the grant releases the parked events of this member it covers, and the
+            // transaction (ADR-272, decision 4): the grant releases the parked events of this member it covers, and the
             // pass then sees every event of the name. A damaged carry fails the page: nothing is applied and the progress does not move.
             let mut carried = Vec::new();
             if let (Some(carry), Some(granted)) = (&page.register, &grant) {
@@ -2705,8 +2705,8 @@ impl Engine {
                         Engine::tombstone_listed_stages_in_txn(&txn, &carry.not_alive, granted)?;
                     wrote |= !listed.buried.is_empty() || !listed.refused.is_empty();
                     // The sender buried a stage after the first page read it, by an event the grant does not cover: this member holds the
-                    // stage partly filled, or not at all, and the pass cannot bury it, because the event is parked above the grant (Q6.6,
-                    // unit E). The page is abandoned whole and the join asks again from page one, whose grant covers the event. A stage
+                    // stage partly filled, or not at all, and the pass cannot bury it, as the event is parked above the grant (Q6.6).
+                    // The page is abandoned whole and the join asks again from page one, whose grant covers the event. A stage
                     // that already restarted a join does not restart it again: the join completes and says what it left.
                     let across =
                         Self::listed_stages_buried_above_the_grant(&txn, carry, &listed, granted)?;
@@ -3274,14 +3274,14 @@ impl Engine {
         // over nothing.
         let mut converge = converge;
         let mut recorded = 0usize;
-        // No gate by the sender's coverage (unit ST, C1; fault 14). A record above a sender's coverage can have replaced
+        // No gate by the sender's coverage (C1; fault 14). A record above a sender's coverage can have replaced
         // one within it (a delete taken bare over an older one, ADR-228), so whoever takes the coverage takes the
         // sender's whole state for it: a delete the coverage does not name is applied as any other. It is refused only
         // past this member's clock bound, which stops the page (`record_bare_tombstone`, and the apply's own bound over a
         // live document). A collection's drop on a page keeps ADR-163's gate.
         for tombstone in deletes {
             let mut collection = self.memo_collection(memo, tombstone.collection)?;
-            // A delete stamped above the floor of a collection that is gone here makes it again from its row (unit P), as a document
+            // A delete stamped above the floor of a collection that is gone here makes it again from its row, as a document
             // does: not under `Converge`, which repairs what stands. One whose drop's rows are not purged yet fails the page with the
             // wait, which the page's caller answers (`SnapshotApplied::purge_pending`).
             if collection.is_none()
@@ -3510,7 +3510,7 @@ impl Engine {
     /// comes for it is not mistaken for a write it has applied.
     ///
     /// Reached for a tombstone that is not history here, whether or not the sender's
-    /// coverage names it (unit ST, C1), and whose key is **absent or held as a tombstone
+    /// coverage names it (C1), and whose key is **absent or held as a tombstone
     /// at an older stamp**; **its stamp is bounded first:** past this member's clock bound
     /// it is refused (`ClockRefused`), which stops the page as a far-future document does; a live document keeps its delete through the replicated path, and a
     /// newer record keeps its own. **Writes the record and the delete's held span**
@@ -3543,7 +3543,7 @@ impl Engine {
         )?;
         drop(docs);
         // The delete is held as state and not as an entry: a span at its stamp, so a resume whose token does not cover it
-        // is refused rather than served over it (unit ST, NR-26). No mark: a stream already open goes on.
+        // is refused rather than served over it (NR-26). No mark: a stream already open goes on.
         Engine::record_state_held_at_in_txn(txn, tombstone.stamp.origin(), tombstone.stamp.hlc)?;
         // The clock, as `apply_remote_in_txn` does for any entry it meets.
         self.witness(&tombstone.stamp);
@@ -3678,7 +3678,7 @@ impl Engine {
             if held.get(id).is_some_and(|existing| dropped <= existing) {
                 continue;
             }
-            // Not recorded when the register owns the id (Q6.6, unit B): this list is where a whole-database page's tombstone for an id
+            // Not recorded when the register owns the id: this list is where a whole-database page's tombstone for an id
             // this member holds nothing under is recorded, and `restore_collection_drop` is never reached for it.
             if register.is_none() {
                 register = Some(self.db().begin_read()?);
@@ -3802,7 +3802,7 @@ impl Engine {
         self.restore_collection_drop_with(id, dropped, false)
     }
 
-    /// [`Self::restore_collection_drop`] with the page's decision (unit P, P10b): see [`Engine::drop_keeping_later_writes_with`].
+    /// [`Self::restore_collection_drop`] with the page's decision (P10b): see [`Engine::drop_keeping_later_writes_with`].
     fn restore_collection_drop_with(
         &self,
         id: CollectionId,
@@ -3906,8 +3906,8 @@ impl Engine {
 
     /// Whether the register owns `id` although this member holds no collection under it, in which case the carried burial is NOT recorded:
     /// a stage whose creation this member knows (its row stays when the collection goes) or the identity of a name whose events it holds,
-    /// in effect or ahead of their position. A recorded tombstone would refuse what the register serves (ADR-272, decision 6; Q6.6,
-    /// unit B). The deferral is counted and warned, as the held branch's is. Asked by id: a register row does not carry its name. Both
+    /// in effect or ahead of their position. A recorded tombstone would refuse what the register serves (ADR-272, decision 6).
+    /// The deferral is counted and warned, as the held branch's is. Asked by id: a register row does not carry its name. Both
     /// routes that record a sender's tombstone for an id this member holds nothing under ask it: a scoped pull
     /// (`restore_collection_drop`) and the whole-database list (`apply_carried_drops`, which records the list in one transaction and
     /// never reaches `restore_collection_drop` for an id that is not live). Read through the caller's transaction, so the whole-database
@@ -3933,14 +3933,14 @@ impl Engine {
         Ok(owned)
     }
 
-    /// The creation arm's judgement for a stage this page has just made (ADR-272, decision 6; Q6.6, unit C2a): the first thing the
+    /// The creation arm's judgement for a stage this page has just made (ADR-272, decision 6): the first thing the
     /// register learns of a name may be this stage, with the name's drop already held here as the identity's tombstone, and then the
     /// drop is a logical drop at its stamp, as it is when the creation arrives as an entry (review of items 6 and 6b, F1). The stamp
     /// the seed asks of a standing identity is the stage's creation. A seed that put a drop in effect ends the remains of the identity
     /// now, by the settle pass, in the same transaction. On a whole-database pull a tombstone at or
     /// below the grant is the sender's to have judged (it holds the drop in its register if the
     /// swap began below it, and the last page carries it), so it is not seeded here: that would put
-    /// in this register a drop the sender's does not hold (Q6.6, unit C2b; D1).
+    /// in this register a drop the sender's does not hold (D1).
     fn judge_a_stage_a_page_made(
         &self,
         state: &CollectionState,
@@ -3971,7 +3971,7 @@ impl Engine {
     }
 
     /// The listed stages (held here after the passes, or held none of) whose name the carry holds an event of stamped ABOVE the grant:
-    /// the ones the sender buried by an event the first page's grant does not cover (ADR-272, decision 9; Q6.6, unit E). A stage whose
+    /// the ones the sender buried by an event the first page's grant does not cover (ADR-272, decision 9). A stage whose
     /// creation is above the grant is not in `listed` at all.
     fn listed_stages_buried_above_the_grant(
         txn: &crate::engine::WriteTxn<'_>,
@@ -4003,7 +4003,7 @@ impl Engine {
 
     /// The join with `peer` restarts for `stages`: they are remembered (a stage restarts a join once), the cursor the earlier pages
     /// persisted is forgotten in a transaction of its own, and the progress is the one a superseding pull starts from. The page that found
-    /// them was abandoned whole by the caller (Q6.6, unit E).
+    /// them was abandoned whole by the caller.
     fn restart_join(
         &self,
         peer: NodeId,
@@ -4231,7 +4231,7 @@ impl Engine {
             return Ok(Restored::Done(0));
         }
         // The creation is SEEN, whatever becomes of it below (history under a drop, a swapped name, adopted by a collection standing, made):
-        // its base options are kept for the name's id when they rise (unit N). The `Hlc` is the creation's policy stamp, as the policy is
+        // its base options are kept for the name's id when they rise. The `Hlc` is the creation's policy stamp, as the policy is
         // adopted below (`merge_policy_at`, else `created`), and NOT `created`, which sits too low after a later creation and too high
         // after a re-dated life (the drop's successor), so a joined member and an entry-fed one would hold different rows. Held to what
         // the sender's coverage names (ADR-163), as the policy is: a stamp it does not name raises nothing.
@@ -4278,7 +4278,7 @@ impl Engine {
             }
             return self.restore_definitions_of_a_swapped_name(state, versions).map(Restored::Done);
         }
-        // A vector shadow of a swapped name whose identity is gone (unit S): the swap discarded the parent's vector configuration, so the shadow
+        // A vector shadow of a swapped name whose identity is gone: the swap discarded the parent's vector configuration, so the shadow
         // has no parent to serve, and made here it would stand beside a name whose configuration this very page discards. Before the flip the
         // identity still stands with its vectors, and its shadow is legitimate. It is not made, and the page
         // reports it orphaned (`shadows_orphaned`), so that the pull planned for it is cancelled.
@@ -4293,7 +4293,7 @@ impl Engine {
             );
             return Ok(Restored::Done(0));
         }
-        // A definition of the page stamped above the floor of a collection that is gone here makes it again from its row (unit P): the
+        // A definition of the page stamped above the floor of a collection that is gone here makes it again from its row: the
         // life the page's state names is history, and what stands is what the row says, taking the definitions above the floor. A name
         // this member swapped was answered above. One whose drop's rows are not purged yet is waited for before the page
         // (`page_waits_on_a_purge`); met here all the same, it is the wait.
@@ -4425,7 +4425,7 @@ impl Engine {
 
         // The collection is held now, by this page's creation or by another of the name.
         // A stage has one creation. A held stage whose creation is not the page's is an inconsistent sender, refused by name as two
-        // join retentions for one creation are (Q6.6, unit C2a).
+        // join retentions for one creation are.
         {
             let held = self.get_collection(&state.db, &state.name)?;
             if let (Some(own), Some(theirs)) = (held.stage, state.stage)
@@ -4440,12 +4440,12 @@ impl Engine {
         }
         // The definition follows the options row (`follow_the_options_row`): the row rose above only for a creation the sender's coverage
         // names (written at the top of this restore), so the coverage gate holds where it protects what this member holds, and a page that
-        // carries another `R` than the one held for a creation is no inconsistency to refuse: the row orders the two (unit P).
+        // carries another `R` than the one held for a creation is no inconsistency to refuse: the row orders the two.
         self.follow_the_options_row(&state.db, &state.name)?;
 
         // The definition floor the page carries, when its coverage names it (ADR-163): adopted into the physical's definition floor, and
         // never into its incarnation floor, which refuses documents. The collection is held here by now, made by this page or held before,
-        // and the definitions judged below see the floor (Q6.6, unit C1).
+        // and the definitions judged below see the floor.
         let adopted = state.definition_floor.filter(|floor| hlc_is_named(*floor, versions));
         if let Some(floor) = adopted {
             self.adopt_definition_floor(&state.db, &state.name, floor)?;
@@ -4631,7 +4631,7 @@ impl Engine {
     }
 
     /// [`Self::name_has_events`] for the name that decides it: a vector shadow is judged by its parent's name, which is swapped by the
-    /// shadow rule's own test (unit S), left as it was.
+    /// shadow rule's own test, left as it was.
     fn name_or_parent_is_swapped(&self, db: &str, name: &str) -> Result<bool> {
         match kimmy_core::vector_meta::base_name(name) {
             Some(parent) => self.parent_is_swapped_and_absent(db, parent),
@@ -4649,7 +4649,7 @@ impl Engine {
 
     /// Whether a shadow's parent `parent` is swapped here AND its identity is not held. A name is swapped as soon as a stage of it is held or
     /// an event is parked, before the flip, while the identity still stands with its vectors and its shadow: that shadow is the identity's own
-    /// and legitimate. Only a swapped name whose identity is gone keeps no vector configuration (unit S).
+    /// and legitimate. Only a swapped name whose identity is gone keeps no vector configuration.
     fn parent_is_swapped_and_absent(&self, db: &str, parent: &str) -> Result<bool> {
         Ok(self.get_collection(db, parent).is_err() && self.name_is_swapped(db, parent)?)
     }
@@ -5150,7 +5150,7 @@ mod tests {
         let mut pages_applied = 0;
         while !progress.is_complete() {
             let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-            // 12 = 4 x 3, the most measured: unitPGL/pgl-measure.txt:5731
+            // 12 = 4 x 3, the most measured
             let outcome = crate::test_pull::counted(
                 &mut pages_applied,
                 12,
@@ -6369,7 +6369,7 @@ mod tests {
     /// serves it. Recreating it here would put it back on every member that
     /// had it right — the finding, reached through the repair rather than
     /// through a replayed `CreateCollection`, which `sync::apply_ddl` has
-    /// refused since ADR-034. The GUARD half (split by unit P): the page holds
+    /// refused since ADR-034. The GUARD half (split in 0.62.0): the page holds
     /// the life, and one document of it, both at or below the drop here, and
     /// nothing is made.
     #[test]
@@ -6400,7 +6400,7 @@ mod tests {
         );
     }
 
-    /// The FLIP half (unit P): a second document, written on A *after* the drop it has not heard about,
+    /// The FLIP half: a second document, written on A *after* the drop it has not heard about,
     /// is a fact above the collection's floor. The life the page names is history here, and the
     /// document at or below the drop with it, but the document above the drop makes the collection again
     /// from the row this node kept (the write-after-a-drop ruling): dated just above the drop, re-dated,
@@ -6450,7 +6450,7 @@ mod tests {
     /// is recorded in the drop's first commit, so the refusal is in place for
     /// the whole of the purge rather than from its end: neither the
     /// definition nor a document of the buried life comes back. The GUARD half
-    /// (split by unit P): the page's one document is at or below the drop.
+    /// (split in 0.62.0): the page's one document is at or below the drop.
     #[test]
     fn a_snapshot_does_not_recreate_a_collection_whose_drop_is_still_purging() {
         let (a, _da) = engine();
@@ -6483,7 +6483,7 @@ mod tests {
         assert!(b.get_collection("shop", "orders").is_err());
     }
 
-    /// The FLIP half of the chunked drop (unit P): a document above the drop, met while the drop's rows are
+    /// The FLIP half of the chunked drop: a document above the drop, met while the drop's rows are
     /// still filed under the id, makes the page WAIT whole (the remake would be made over them): nothing
     /// is applied and the progress does not move; the purge is asked for. After the purge the same page
     /// applies and makes the collection again from the row, holding document 2 alone.
@@ -8427,7 +8427,7 @@ mod tests {
 
     #[test]
     fn a_carried_delete_past_the_clock_bound_stops_the_page() {
-        // Re-pinned by unit ST, C1 (ADR-163's addendum): a document's carried
+        // Re-pinned in 0.62.0 (ADR-163's addendum): a document's carried
         // delete is no longer gated by the sender's coverage, so a stamp off the
         // wire is held by the clock bound instead. A delete stamped at the end of
         // time stops the page, as a far-future document does: nothing is applied
@@ -8489,7 +8489,7 @@ mod tests {
             let page = a.snapshot_page(progress.after().cloned(), None).unwrap();
             live.extend(page.documents.iter().map(|d| d.id.clone()));
             deleted.extend(page.deleted_documents.iter().map(|t| t.key.clone()));
-            // 12 = 4 x 3, the most measured: unitPGL/pgl-measure.txt:5774
+            // 12 = 4 x 3, the most measured
             crate::test_pull::counted(
                 &mut pages_applied,
                 12,
@@ -9021,7 +9021,7 @@ mod tests {
         let mut pages_applied = 0;
         while !progress.is_complete() {
             let page = a.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
-            // 36 = 4 x 9, the most measured: unitPGL/pgl-measure.txt:5682
+            // 36 = 4 x 9, the most measured
             crate::test_pull::counted(
                 &mut pages_applied,
                 36,
@@ -9842,7 +9842,7 @@ mod tests {
         assert!(c.get(&cc, &DocId::Int64(2)).unwrap().is_none(), "by page");
     }
 
-    /// Turned over by unit ST, C1 (fault 14; ADR-163's addendum): a document's carried delete is taken whether or not the
+    /// Turned over in 0.62.0 (fault 14; ADR-163's addendum): a document's carried delete is taken whether or not the
     /// sender's coverage names its stamp. It was "is not recorded".
     #[test]
     fn a_carried_delete_the_senders_coverage_does_not_name_is_recorded() {

@@ -34,7 +34,7 @@ pub mod faults;
 pub mod format;
 pub mod gc;
 pub mod own_clock;
-// The mark: what changed a read of a collection with no event of its own (unit ST, R2).
+// The mark: what changed a read of a collection with no event of its own (R2).
 mod collection_mark;
 // The field path of a write (insert, replace, delete) over a record's merge state.
 #[cfg(test)]

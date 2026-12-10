@@ -282,7 +282,7 @@ fn no_production_code_builds_join_options_from_a_local_source() {
     }
 }
 
-/// Unit P (the 11:36 AM ruling): the same creation met again with another `R` is no longer refused. The options row orders the two (the
+/// The same creation met again with another `R` is no longer refused. The options row orders the two (the
 /// later creation, and at one `Hlc` and one policy the greater encoding of the whole row, as text), and the definition follows the row.
 #[test]
 fn a_creation_met_again_with_another_join_retention_is_settled_by_the_options_row_and_not_refused()

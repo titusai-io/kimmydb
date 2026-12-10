@@ -2485,7 +2485,7 @@ fn a_document_nested_at_the_limit_feeds_a_chain_the_read_visits_within_the_bound
 /// O2-2 of the O2 review. A leaf write is also a write to each map above it; the upserts name the ancestors of their paths
 /// as the other writes do. An upsert of `a.b` and then a `$set` of a new field `c`: the map `a` has a place before `c`, so
 /// the document is `[a, a.b, c]` in every delivery order of the writer's entries (the model gives `[c, a, a.b]` here: it
-/// names no ancestor in an upsert; `q7-logs/o2-fix/nested_upsert_model_gap.py` shows it).
+/// names no ancestor in an upsert).
 #[test]
 fn an_upsert_of_a_nested_path_names_its_ancestors_so_a_later_set_goes_after_them() {
     let o = JoinOptions::default();

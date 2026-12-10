@@ -316,7 +316,7 @@ fn a_converging_repair_never_applies_the_senders_burial() {
     );
 }
 
-// -- Unit B (Q6.6): a tombstone the register owns, for an id this member holds no collection under ----------------------------------------
+// -- A tombstone the register owns, for an id this member holds no collection under ----------------------------------------
 //
 // The held branch above defers the burial of a collection the register judges. A member that holds NO collection under the carried id used
 // to record the sender's tombstone without asking: for a stage whose row it keeps (the creation is known, the collection is gone) or the
@@ -388,7 +388,7 @@ fn with_the_stage_tombstone_one_tick_lower(
     (lowered, carried)
 }
 
-/// What a tombstone under the stage's id may be after the join (Q6.6, unit D): none, or this member's OWN, the loser rule asked of its own
+/// What a tombstone under the stage's id may be after the join: none, or this member's OWN, the loser rule asked of its own
 /// events (a stage that no later binding keeps), recorded at the stamp of the event visible here, and never the stamp the sender carried.
 /// The register still decides the burial; it now decides it from this member's events, and records its own tombstone.
 fn assert_the_tombstone_is_this_members_own(
@@ -509,7 +509,7 @@ fn a_whole_database_page_delivered_twice_defers_the_stage_twice_and_records_no_t
 
 #[test]
 fn a_page_with_the_carry_delivered_twice_defers_once_and_keeps_the_members_own_tombstone() {
-    // With the carry, delivery 1 defers the carried burial and the receiver's own tests bury the stage (unit D): its own tombstone is
+    // With the carry, delivery 1 defers the carried burial and the receiver's own tests bury the stage: its own tombstone is
     // recorded at the stamp of its visible event. On delivery 2 the carried burial is not above that tombstone, and a drop at or below
     // the one held is skipped before the register is asked (`apply_carried_drops`), so it is not deferred: counting a no-op as deferred
     // would be wrong.
@@ -557,7 +557,7 @@ fn a_scoped_page_delivered_twice_defers_the_identity_twice_and_records_no_tombst
     }
 }
 
-// -- Unit C3: the sender leaves out of its carried drops every id the register owns --------------------------------------------------------
+// -- The sender leaves out of its carried drops every id the register owns --------------------------------------------------------
 
 fn ids_of(page: &crate::SnapshotPage) -> Vec<CollectionId> {
     page.dropped_collections.iter().map(|(id, _)| *id).collect()
@@ -629,7 +629,7 @@ fn an_identity_dropped_while_its_binding_is_only_parked_is_still_listed_and_buri
     assert!(j.get_collection(DB, "orders").is_err(), "and the receiver's identity is buried by it");
 }
 
-// -- Unit C2a: a stage arrives by a snapshot page with its creation and its row ---------------------------------------------------------------
+// -- A stage arrives by a snapshot page with its creation and its row ---------------------------------------------------------------
 
 fn the_stage_row_of(m: &Engine, physical: &str) -> Option<kimmy_core::StageMeta> {
     use redb::ReadableDatabase;
@@ -745,7 +745,7 @@ fn a_stage_a_page_made_below_a_drop_the_member_holds_as_a_tombstone_is_judged_as
     );
 }
 
-// -- Unit C2b: the register travels on the last page, held to the grant, and takes effect in the last page's transaction -----------------------
+// -- The register travels on the last page, held to the grant, and takes effect in the last page's transaction -----------------------
 
 type Patch<'a> = &'a dyn Fn(&mut crate::SnapshotPage);
 
@@ -1273,7 +1273,7 @@ fn the_receivers_own_tombstone_seeds_a_drop_only_above_the_grant() {
     }
 }
 
-// -- Unit C2b-2: a drop the page carries below the stage a stale receiver already serves (D2) -----
+// -- A drop the page carries below the stage a stale receiver already serves (D2) -----
 
 /// How many entry rows the index `name` has under `physical`, counted by the collection's id and
 /// the index's id, whether or not the physical still holds the definition (a count through the
@@ -1419,7 +1419,7 @@ fn a_binding_the_joiner_held_parked_takes_effect_in_the_page_that_covers_it_thou
     );
 }
 
-// -- Unit C2c: a restored index is logged under the logical name; a document with no collection is counted when it is skipped --------------
+// -- A restored index is logged under the logical name; a document with no collection is counted when it is skipped --------------
 
 /// The `CreateIndex` entry at `stamp` in `m`'s oplog.
 fn the_index_entry_at(m: &Engine, stamp: &Stamp) -> Option<OplogEntry> {
@@ -1592,7 +1592,7 @@ fn a_document_with_no_collection_that_the_grant_does_not_cover_is_counted_false_
     assert_eq!(j.snapshot_documents_skipped(), vec![("true", 0), ("false", 1)]);
 }
 
-// -- Unit C2a, the stage's stamp in the seed: an identity that stands as the remains of the drop ----------------------------------------------
+// -- The stage's stamp in the seed: an identity that stands as the remains of the drop ----------------------------------------------
 
 /// A `DropCollection` of `orders` stamped at `wall_ms` by `by`.
 fn drop_of_orders(by: &Engine, wall_ms: u64) -> OplogEntry {
@@ -1676,7 +1676,7 @@ fn a_stage_a_page_makes_is_judged_by_its_creation_against_the_drop_the_identity_
     }
 }
 
-// -- Unit C2d: the carry's measure, where it rides, and its cap ------------------------------------------------------------------------------
+// -- The carry's measure, where it rides, and its cap ------------------------------------------------------------------------------
 
 /// The name of the plain collection the carry-shape tests use: the first of `plain0`, `plain1`, ... whose id is among the highest the
 /// hash gives. The walk visits collections in id order and an early end resumes after the last row it sent, so the collection that
@@ -1717,7 +1717,7 @@ fn a_sender_and_the_size_of_its_carry() -> (Swap, usize, String) {
             whole.register.is_some(),
             "premise: the one page that exhausts the walk carries the register"
         );
-        // the unit the page carries: the register AND the names rows of its events' ids (unit N), which the gauge measures with it
+        // the unit the page carries: the register AND the names rows of its events' ids, which the gauge measures with it
         let size = s.sender.snapshot_register_carry_bytes() as usize;
         s.sender.set_snapshot_room_for_test(Some(size - 1));
         let probe = s.sender.snapshot_page(None, Some(plain)).unwrap();
@@ -1763,7 +1763,7 @@ fn a_carry_that_fits_rides_the_page_that_walks_the_last_row() {
 }
 
 /// The pages of the snapshot of `sender`, from the first, each asked after the cursor the one before it named, to the last page or the
-/// first error. The names and the options ride the first pages (ADR-272, unit N), so a test of where the register's carry rides follows
+/// first error. The names and the options ride the first pages (ADR-272), so a test of where the register's carry rides follows
 /// the cursor to it rather than asking for the first page and the one after.
 fn pages_to_the_end(sender: &Engine) -> (Vec<crate::SnapshotPage>, Option<crate::StorageError>) {
     let mut pages: Vec<crate::SnapshotPage> = Vec::new();
@@ -2140,7 +2140,7 @@ fn rule_four_with_a_stale_row_is_computed_and_counted() {
     assert_eq!(s.sender.register_resolve_fallbacks(), 1, "and the stale row is counted");
 }
 
-// -- Unit C2e: a name is nameable from the hidden collections the receiver holds, not only from the carry's stage rows ---------------------
+// -- A name is nameable from the hidden collections the receiver holds, not only from the carry's stage rows ---------------------
 
 /// The state a page from an OLDER sender left, made by hand: the stage's collection held with no stage row and no stage information in its
 /// definition (the page had no `stage` field and carried no register). No route reaches it now: a definition of a stage's name with no
@@ -2216,7 +2216,7 @@ fn a_joiner_refuses_a_stage_with_no_stage_information_and_the_name_stays_dropped
         vec![drop.stamp],
         "the joiner holds the drop"
     );
-    // The joiner names the id of the name from the names table the source's carry brings (unit N: a name's row is written at its first
+    // The joiner names the id of the name from the names table the source's carry brings (a name's row is written at its first
     // register row of any kind, and rides ONE page of the carry), so the pass ran for it and it holds the row the source holds. Nothing
     // is answered by the computation, and nothing is counted as a fallback.
     assert_eq!(
@@ -2312,7 +2312,7 @@ fn a_stale_member_holding_the_identity_buries_it_when_it_joins_from_events_with_
 }
 
 /// A FRESH joiner holds nothing of the name to name the events from (the identity, or a hidden collection of the name), and the sender
-/// holds no stage row for it, but the sender's names table has the name's row (unit N: written at the name's first register row of any
+/// holds no stage row for it, but the sender's names table has the name's row (written at the name's first register row of any
 /// kind, here the window's drop) and one page of the carry brings it. So the joiner names the events, runs the pass and holds the name's
 /// row: no resolve of the name is answered by the computation, and the stage's creation, taken later by a window, changes none of it.
 #[test]
@@ -2457,7 +2457,7 @@ fn a_hand_built_recreation_with_no_stage_row_is_named_from_its_collection_and_jo
     assert_eq!(j.register_resolve_fallbacks(), 0, "from the row: no fallback");
 }
 
-// -- Unit D (D-1): a doomed burial is never taken from another member; the receiver asks its own tests --------------------------------------
+// -- A doomed burial is never taken from another member; the receiver asks its own tests --------------------------------------
 
 const DOOMED: &str = "orders.__stg.d0";
 const LIVE1: &str = "orders.__stg.d1";
@@ -2665,7 +2665,7 @@ fn the_carrys_measure_counts_the_list_of_stages_not_alive() {
     );
 }
 
-// -- Unit E (D-4): a join across a burial restarts ----------------------------------------------------------------------------------------
+// -- A join across a burial restarts ----------------------------------------------------------------------------------------
 
 const F: [&str; 3] = ["orders.__stg.f1", "orders.__stg.f2", "orders.__stg.f3"];
 
@@ -2829,7 +2829,7 @@ fn the_senders_page_reader_hook_runs_before_each_page_with_the_cursor_asked_for(
     while !progress.is_complete() {
         asked.push(progress.after().map(ToString::to_string));
         let page = sender.snapshot_page(progress.after().cloned(), None).unwrap();
-        // 28 = 4 x 7, the most measured: unitPGL/pgl-measure.txt:17
+        // 28 = 4 x 7, the most measured
         crate::test_pull::counted(
             &mut pages_applied,
             28,
@@ -2860,7 +2860,7 @@ fn a_stage_buried_by_an_event_above_the_grant_is_listed_and_the_carry_holds_the_
     let mut pages_walked = 0;
     while let Some(after) = cursor {
         let page = w.sender.snapshot_page(Some(after), None).unwrap();
-        // 36 = 4 x 9, the most measured: unitPGL/pgl-measure-recut-storage.txt:10
+        // 36 = 4 x 9, the most measured
         cursor = crate::test_pull::walked(&mut pages_walked, 36, page.next.clone());
         last = Some(page);
     }
@@ -2907,7 +2907,7 @@ fn a_join_across_a_swap_above_its_grant_restarts_once_and_serves_the_newer_stage
     the_reader_ran(&w);
 }
 
-/// UNIT P, P12b (a guard, green when written): the page that restarts a join forgets the pull's stored row, so a pull that starts again is not
+/// the page that restarts a join forgets the pull's stored row, so a pull that starts again is not
 /// held by the row of the one it replaced (the retention pass leaves every options row alone while a progress record is stored). The row an earlier page
 /// stored is there before the restarting page, and gone after it.
 #[test]
@@ -2968,7 +2968,7 @@ fn the_progress_a_restart_leaves_is_the_progress_a_superseding_pull_starts_from(
     loop {
         let page = w.sender.snapshot_page(progress.after().cloned(), None).unwrap();
         let before = progress.clone();
-        // 40 = 4 x 10, the most measured: unitPGL/pgl-measure-recut-storage.txt:28
+        // 40 = 4 x 10, the most measured
         let done = crate::test_pull::counted(
             &mut pages_applied,
             40,
@@ -3158,7 +3158,7 @@ fn an_event_exactly_at_the_grant_is_not_above_it() {
     );
 }
 
-// -- Unit E, pinned: a stage above the receiver's own drop seeds nothing, so the restart has no seed of the receiver's to keep -----------
+// -- Pinned: a stage above the receiver's own drop seeds nothing, so the restart has no seed of the receiver's to keep -----------
 //
 // Page one of the first pass makes a stage of `orders`, created ABOVE this member's own identity tombstone, which is above the first grant
 // (`judge_a_stage_a_page_made`). A stage created above a drop is one the drop never concerned (ADR-272, decision 6), so the page seeds no

@@ -1,4 +1,4 @@
-//! Unit ST, pair 4d-1 ([MINE 33]; ST plan, draft 13e, 3.5.2 and 4.7): where a shown event has no record standing, H is
+//! Where a shown event has no record standing, H is
 //! joined with the shown member's VERSION vector, and at each of this member's own origins (its past epochs included)
 //! only up to the figure: the version vector as it would stand had the member appended no observation (A1). A page
 //! advertises the sender's own origins the same way (A2). The figure is kept per origin, carried by a backup, read by a
@@ -480,7 +480,7 @@ async fn a_joiner_from_a_restored_member_does_not_stand_on_its_old_origins_obser
     joined_from(&restored, p, old, &observation).await;
 }
 
-// -- NR-39: the figure is never too low ([MINE 33]) -------------------------------------------------------------------
+// -- NR-39: the figure is never too low -------------------------------------------------------------------
 
 /// (v2) Before the backup, N's last entry is an observation (below w, which N makes after the backup), so that under the
 /// cure a figure row stands at N's old origin, below its version vector, and the road that brings w back must move it.
@@ -767,7 +767,7 @@ async fn a_write_retention_took_is_waited_for_after_a_rewind_above_it() {
     waits_for_w(&n, &mm, &m3, old, &w, None, None).await;
 }
 
-// -- NR-6 (ii): a record whose state names no writer ([MINE 22]) -------------------------------------------------------
+// -- NR-6 (ii): a record whose state names no writer -------------------------------------------------------
 
 /// NR-6 (ii): `field`. M1 deletes X under a tail stream; its tombstone is then replaced, BY HAND (said to be: no healthy
 /// writer of one is known), by one whose merge state names no writer (premises: the record a tombstone, its state's
@@ -894,7 +894,7 @@ async fn a_resume_on_a_member_that_declined_the_last_ddl_it_witnessed_is_served(
     );
 }
 
-/// The world of NR-39 (f) and (g) (v3; the tester's SHOULD on v2): N makes w; M takes it; then, after w, N appends an
+/// The world of NR-39 (f) and (g): N makes w; M takes it; then, after w, N appends an
 /// OBSERVATION of its own (P inserts another document under w's `email`, and N takes it), its last entry; then an AGE
 /// retention pass, at a time between w and P's insert, takes w's entry and keeps P's insert and the younger observation
 /// above it (premises: w's entry gone, the observation and P's insert kept; N's version vector at its origin stands on
@@ -939,7 +939,7 @@ fn w_under_a_kept_observation_past_retention(n: &Engine, mm: &Engine, p: &Engine
     w
 }
 
-/// NR-39 (f) (v3; the tester's SHOULD on v2): (f)'s world, then N is REOPENED with the open's walk of the log (the
+/// NR-39 (f): (f)'s world, then N is REOPENED with the open's walk of the log (the
 /// rebuild an operator forces with `KIMMY_VERIFY_OPLOG_AT_OPEN=1`), which reads the kind of the rows it walks. The client
 /// is shown on N a delete with no record standing, made by P (a reopen keeps N's origin, so a delete of N's own would be
 /// a later write there, above w), and resumes on M3, which lacks w. The figure must stay at w: a figure

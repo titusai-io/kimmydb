@@ -855,7 +855,7 @@ fn is_read_again(event: &Value) -> bool {
     event["operationType"] == "invalidate" && event["reason"] == "EventsNotRetained"
 }
 
-/// A keeping token as a receiver holds it, decoded, for the cure's premises that read H and `lowest` off the token:
+/// A keeping token as a receiver holds it, decoded, for the fix's premises that read H and `lowest` off the token:
 /// `W`, the subscription's 8-byte digest, then the resume token. The empty `from` of a first delivery is no token.
 fn read_token(text: &str) -> Option<kimmy_core::ResumeToken> {
     use base64::Engine as _;
@@ -1540,7 +1540,7 @@ fn a_conflict_at_s(
 /// holds Q's write, INCREMENTS `s` (w, of R's origin, not the winner's stamp's): the register at `s` stays Q's, its
 /// stamp the winner's, while the record's vector carries R. A takes the document from R by a PAGE, w among it, and sends
 /// the `conflictResolved`; the receiver is sent no document event of it. B, which holds the winner's stamp and lacks w
-/// (R is down), takes over. PREMISES (the cure adds the read off the token ahead of the claims): before the report the
+/// (R is down), takes over. PREMISES (the fix adds the read off the token ahead of the claims): before the report the
 /// receiver was sent NOTHING that can add a term to H, no change event of any document and no other report, so no term
 /// of H can cover w but the report's own; A's request carried the report, at path `s`, whose value at A is Q's number
 /// with w's increment on it; the winner A reports at `s` is NOT w (its stamp is not of R's origin), so the winner's
@@ -1682,14 +1682,14 @@ async fn a_takeover_after_a_report_waits_for_what_the_winner_was_shaped_by() {
 /// delivered. D deletes the document; A takes the delete and its tombstone is collected. The receiver is restored to the
 /// token it held before the report, so A sends the report again, now with no record: `winner: null`, and H takes the
 /// no-record term, A's figure vector (its SERVABLE vector, with its own origins lowered). B, which lacks D's delete (D
-/// is down), takes over. PREMISES (the cure adds "H takes A's figure vector", read off the token, ahead of the claims):
+/// is down), takes over. PREMISES (the fix adds "H takes A's figure vector", read off the token, ahead of the claims):
 /// the report was sent once with the document standing, and again with `winner: null`; D's delete is covered by A's
 /// SERVABLE vector (`OPLOG_VERSIONS`, its version vector), not only witnessed; B holds the subscription and lacks D's
 /// delete, and holds a write of its own to send (document 2). CLAIMS: B waits: it sends nothing while it lacks the
 /// delete, and its status names D in `waitingOn`. B lacks P's and Q's writes of the conflict as well and waits for them
 /// too, so only the claim that names D tells a dropped no-record term apart. A's first pass after the restore is refused
 /// `412`, naming the token it was restored to; its second sends the report again from that token. The red's premise is
-/// the sender's output, true of both trees; the cure adds, beside its token-read line, that the request carrying the
+/// the sender's output, true of both trees; the fix adds, beside its token-read line, that the request carrying the
 /// report again was not answered `412`. A writes document 3 right after the restore, so its first pass has a wanted
 /// entry of its own to send, and the `412` and the resend from the named token do not hang on D's loss entries arriving.
 /// A tells those too: a loss entry is told as its record's event, whatever its origin (V6M2), so they carry the report
@@ -4984,7 +4984,7 @@ async fn an_ended_lifes_report_carries_no_document_content_to_a_keeping_receiver
     assert_wh44(true, "a keeping receiver").await;
 }
 
-/// WH-44 (b), a GREEN pin on the base (the order of the two reasons can be wrong only in the cure or a plant): a
+/// WH-44 (b), a GREEN pin on the base (the order of the two reasons can be wrong only in the fix or a plant): a
 /// receiver with no token. Its report of an ended life says `historyEntry`, never `noReceiverToken`.
 #[tokio::test]
 async fn an_ended_lifes_report_carries_no_document_content_to_a_receiver_with_no_token() {
@@ -5264,7 +5264,7 @@ fn drop_orders(state: &kimmy_api::SharedState) -> kimmy_core::Stamp {
 //
 // At 0f94b262 a keeping receiver whose token is at or below the row's floor in force (a drop's, `max(incarnation_floor,
 // sweep_owed)`) is refused `BelowTheFloor` and sent ONE `EventsNotRetained` read-again to the cap (dispatch.rs
-// :2286–2302); the cure replaces it. A receiver with no token, a first delivery and a drop with no row are not refused,
+// :2286–2302); the fix replaces it. A receiver with no token, a first delivery and a drop with no row are not refused,
 // and there nothing sends a drop's `invalidate`.
 
 /// WH-3e's "after the burial": the burials S-db held, run as the next apply of a database drop or a start runs them.
@@ -6767,7 +6767,7 @@ async fn a_sweep_stopped_after_a_chunk_sends_nothing_and_run_to_its_end_one_inva
 //
 // At 0f94b262 nothing sends a drop's own `invalidate`. A keeping receiver whose token is at or below the row's floor in
 // force (a drop's) is refused `BelowTheFloor` and sent ONE `EventsNotRetained` read-again to the cap (dispatch.rs
-// :2286–2302), which the cure replaces. Every RED test here dies at the claim its doc names; every assert before it is
+// :2286–2302), which the fix replaces. Every RED test here dies at the claim its doc names; every assert before it is
 // a premise of the test's own steps, or a CLAIM that holds at 0f94b262 (marked "setup read" where it only reads back
 // what the test's own step did).
 
@@ -8487,8 +8487,8 @@ async fn id_world_held_span(
 /// `Silent`, and the next pass retries it. CLAIMS: each body carries ONE `invalidate`, `StateApplied`, with the
 /// `invalidate` id, `<point>` of the `from` sent, and `clusterTime` = `B`; the retry repeats the id and `B`.
 ///
-/// **RED before the cure, at `B`.** `B` is the OWED TOP (the top of B's `state_held`, which this world's page raised),
-/// and there is no refusal. Before the cure it is the `Hlc` of the top of T_A's delivered vector, which the refusal's
+/// **RED before the fix, at `B`.** `B` is the OWED TOP (the top of B's `state_held`, which this world's page raised),
+/// and there is no refusal. Before the fix it is the `Hlc` of the top of T_A's delivered vector, which the refusal's
 /// read-again carried: the id's `B` claim fails there. The other claims (from T_A, ONE `invalidate`, `StateApplied`, the
 /// retry's same id) hold before and after.
 #[tokio::test]
@@ -9407,7 +9407,7 @@ async fn the_read_again_waits_out_its_backoff(
     began: std::time::Instant,
     leg: &str,
 ) {
-    // The pass that waits writes nothing. Before the cure it never wrote; on the right build the first pass records a
+    // The pass that waits writes nothing. Before the fix it never wrote; on the right build the first pass records a
     // boundary before it sends, so a plant that records ahead of the backoff check writes again here.
     let newest_before = own_entries(&state.engine).into_iter().map(|e| e.stamp).max();
     let second = pass(state, me, backoff).await;
@@ -10354,7 +10354,7 @@ async fn the_field_row_is_never_sent(
 /// A `field` row held as state and then dropped, a receiver with NO token. See [`a_field_row_held_as_state_then_dropped`].
 /// The receiver was never told of f, which B holds as state, so the drop's event pays it: the drop is told alone, with an
 /// id that covers the stored union and that top. f's entry, when it arrives, is history. CLAIM (WH-71t): ONE
-/// `invalidate`, `CollectionDropped`, with T and that id, and nothing of the ended life after it. RED before the cure at
+/// `invalidate`, `CollectionDropped`, with T and that id, and nothing of the ended life after it. RED before the fix at
 /// "carries the `invalidate` id": the point is then of the stored union alone. Plant: the drop's event hashes nothing of
 /// what it pays.
 #[tokio::test]
@@ -10385,7 +10385,7 @@ async fn a_field_row_held_as_state_then_dropped_is_told_as_a_drop_alone_to_a_rec
 // read of the collection returns and no change of the receiver's own place can carry it, and, after any read-again, it
 // does not send a change for a document the member already holds a newer version of. Every row claims what the receiver
 // is SENT or applies; a `premise` reads the test's own steps and what storage answers to them. Nothing here names a field
-// or a function the cure adds: the notice is told by the `invalidate` the receiver applies, and the times it rests on
+// or a function the fix adds: the notice is told by the `invalidate` the receiver applies, and the times it rests on
 // are read where storage already shows them (`state_held`, the row's `mark.applied`, the token's `endedThrough`).
 
 /// How many `invalidate` events, reason `StateApplied`, the receiver applied.
@@ -10517,7 +10517,7 @@ async fn a_vector_that_claims_a_write_the_member_lacks(
 /// only): the row holds no time. CLAIMS (setup read), after it: document 5 stands on B; for a `document`
 /// collection the row's mark (`applied`) rose, which is the `document` arm's own clause for a write the vector had
 /// covered; for a `field` collection the row held no time before (so a plant that loses an unread time is reached), it
-/// did NOT rise and `state_held` did not move, so the leg proves the route the cure adds and not the older one.
+/// did NOT rise and `state_held` did not move, so the leg proves the route the fix adds and not the older one.
 fn the_replay(world: &ClaimedWorld, field: bool, leg: &str) {
     let (b, u) = (&world.b, world.u);
     let (mark, held) = (orders_applied_mark(b), b.engine.state_held().unwrap());
@@ -11575,7 +11575,7 @@ async fn windows_of_two_writers_of_one_document_into_a_field_collection_tell_a_r
 //
 // The same rules as part 1: every row claims what the receiver is SENT or applies, a `premise` reads the test's own steps
 // and what storage answers to them, and what the dispatcher sent or storage did to the world is a `CLAIM (.., setup
-// read)`. Nothing here names a field or a function the cure adds. A claim is numbered `CLAIM (<row>, <n>)`; a leg with no
+// read)`. Nothing here names a field or a function the fix adds. A claim is numbered `CLAIM (<row>, <n>)`; a leg with no
 // token ends its label in `n`.
 
 /// Whether the first event of `seen` is the notice: an `invalidate`, `StateApplied`.
@@ -13604,7 +13604,7 @@ async fn h_held_above_the_cap_does_not_hold_the_drops_event_back(
     );
 }
 
-/// WH-59, a receiver that keeps a token. GREEN today, and it must stay green: it exists for the cure's likeliest slip.
+/// WH-59, a receiver that keeps a token. GREEN today, and it must stay green: it exists for the fix's likeliest slip.
 /// Plant: the drop's hold searched to the greater cut, in the held list's bound and in the window's search together.
 #[tokio::test]
 async fn a_write_of_the_new_life_held_above_the_cap_does_not_hold_the_drop_back_from_a_keeping_receiver()
@@ -14236,7 +14236,7 @@ async fn an_empty_delivery_after_a_takeover_hands_on_the_tops_told_and_a_keeping
 // receiver was told of builds a token that says so, and the receiver then reads the old life's documents back from it.
 // The member that has finished the removal tells the drop once more, and that clears the mark. Only a receiver that keeps a
 // token has one: with no token there is no mark, which is a stated limit, so there is no row for it. Every row claims what
-// the receiver is SENT or applies, and names nothing the cure adds.
+// the receiver is SENT or applies, and names nothing the fix adds.
 
 /// How many `invalidate` events, reason `CollectionDropped`, the receiver applied.
 fn collection_dropped_applied(keeper: &Keeper) -> usize {

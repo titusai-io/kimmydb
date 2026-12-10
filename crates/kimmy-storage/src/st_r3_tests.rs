@@ -1,4 +1,4 @@
-//! Unit ST, pair 3 (R3; ST plan, draft 13c, section 2 and 4.2): a collection stream's token remembers the lowest stamp
+//! R3: a collection stream's token remembers the lowest stamp
 //! its chain delivered (`lowest`, creations apart, and under `field` the oldest counted cell of what each event showed),
 //! and a resume whose `lowest` is at or below the member's floor in force is refused, on any member; a resumed stream's
 //! `lowest` seeds the drop test, so a drop that arrives later by its entry still ends it.
@@ -278,7 +278,7 @@ async fn a_chains_lowest_is_carried_across_a_resume() {
     assert!(refused(&resumed), "CLAIM: the resume on B is refused: {:?}", resumed.as_ref().err());
 }
 
-/// ST-37's [MINE 4] leg: B holds D's record and makes the collection over it, so its floor is there from its creation
+/// ST-37's leg: B holds D's record and makes the collection over it, so its floor is there from its creation
 /// and no mark has risen. A has not heard D. A database token of A's, stamped at R's stamp (at or below D), opens a
 /// COLLECTION stream on A, which is sent a later write; that token, resumed on B: refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -414,7 +414,7 @@ async fn a_relayed_creation_does_not_lower_lowest() {
 /// not heard D, and never held R's document. Then D's entry reaches C: the open stream ends `CollectionDropped`.
 /// Premise: D changes nothing on C (no mark).
 ///
-/// Under N1 (pair 4a) C serves only once it holds what the client was shown, R among it. It does so with no document of
+/// Under N1 C serves only once it holds what the client was shown, R among it. It does so with no document of
 /// R: C writes its own document 1 after D, then takes R, which loses to it and is kept marked, unapplied (K1), which
 /// raises C's witnessed vector. C takes A's later write too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -460,7 +460,7 @@ async fn a_drop_that_arrives_after_a_resume_ends_a_stream_whose_chain_delivered_
     );
 }
 
-// -- ST-33 ([MINE 11]): old cells in a new event ------------------------------------------------------------------
+// -- ST-33: old cells in a new event ------------------------------------------------------------------
 
 /// ST-33: `field`. A has not heard D; a chain opened at A's tail after B's sweep; A then writes another field of R's
 /// document, above D: the event carries A's document, which still holds R's old field. Premises: the entry is above
@@ -494,7 +494,7 @@ async fn a_token_whose_event_showed_an_old_cell_is_refused_where_it_was_swept() 
         shown.1
     );
     let token = last_token(&events);
-    // Under N1 (pair 4a), B holds what the client was shown: it takes A's write, so only a refusal can answer.
+    // Under N1, B holds what the client was shown: it takes A's write, so only a refusal can answer.
     let a_write: Vec<OplogEntry> =
         everything(&w.a).into_iter().filter(|e| e.stamp == token.to_stamp()).collect();
     assert_eq!(a_write.len(), 1, "premise: A's write is found");
@@ -563,7 +563,7 @@ async fn a_thinned_survivors_event_does_not_refuse_its_token() {
 // -- The chain's `opened` is not its `lowest` (the review's guard) --------------------------------------------------
 
 /// A guard: A's tail chain is opened BEFORE X's drop D, and A, which never hears D, delivers only a write above D. B
-/// made its life over D's record (its floor there from its creation, no mark), as in ST-37's [MINE 4] leg. Premises:
+/// made its life over D's record (its floor there from its creation, no mark), as in ST-37's leg. Premises:
 /// the chain's `opened` is at or below D, its `lowest` above D, B's mark empty. The resume on B is accepted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_chain_opened_before_the_drop_that_delivered_only_later_writes_is_accepted() {

@@ -14,7 +14,7 @@
 //!   naming a counted increment (`record-names-surviving-increment`), extras allowed. Also checked: the fold of the same
 //!   entries in the reverse order is byte-equal (`order-dependent`).
 //!
-//! The documented claim this proves (the manager's ruling C, 2026-11-20): *a required head is never lost by a rewind that
+//! The documented claim this proves: *a required head is never lost by a rewind that
 //! is not refused*, so a record whose entries retention collected and that no retained state carries may be dropped, and
 //! that drop is only ever of an allowed extra.
 

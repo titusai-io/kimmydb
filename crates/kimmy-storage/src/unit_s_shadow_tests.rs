@@ -1,4 +1,4 @@
-//! Unit S, the vector shadow of a swapped name: a snapshot page is judged by its parent's name (ADR-272, decisions 6 and 12). Tests first.
+//! The vector shadow of a swapped name: a snapshot page is judged by its parent's name (ADR-272, decisions 6 and 12). Tests first.
 //!
 //! - S1: a page whose shadow is newer than the buried shadow waits on nothing, and makes neither the shadow nor the identity;
 //! - S2: after the purge, a page makes no shadow beside the swapped name and reports it orphaned;
@@ -243,7 +243,7 @@ fn flipped_with(m: &Engine, w: &World, deferral: Duration) {
 // ---- S1: shadow, held ----------------------------------------------------------------------------------------------------------------------
 
 /// A member with vectors on `orders` and a purge deferral; the flip (the shadow is buried with the identity, its rows held); a sender whose `orders` AND shadow are above the burial stamp (the tombstones lowered by hand, the shadow's too). The
-/// first page. RED TODAY by hardproblems' read: the purge gate asks `name_is_swapped(db, "orders.__vectors")`, which is false (no stage carries that prefix), falls through to the tombstone test, finds the shadow's creation ABOVE the burial and its rows
+/// first page. RED TODAY: the purge gate asks `name_is_swapped(db, "orders.__vectors")`, which is false (no stage carries that prefix), falls through to the tombstone test, finds the shadow's creation ABOVE the burial and its rows
 /// still filed, and the page waits whole (snapshot.rs:1524-1539): `purge_pending` names the shadow's id and the progress does not move. WANTED: the page applies, no shadow and no identity are made, the rows under both ids are unchanged.
 /// Mutant: the rule only in `parent_buried_since` (not in the gate): the page still waits.
 #[test]
@@ -296,7 +296,7 @@ fn s1_a_page_whose_shadow_is_newer_than_the_buried_shadow_waits_on_nothing_and_m
 
 // ---- S2: shadow, nothing held ----------------------------------------------------------------------------------------------------------
 
-/// The same after the purge ran (nothing filed under either id). RED TODAY by hardproblems' read: with nothing to wait for, the page's shadow is not history and not orphaned (`parent_buried_since` compares only stamps, snapshot.rs:4105-4117), so it
+/// The same after the purge ran (nothing filed under either id). RED TODAY: with nothing to wait for, the page's shadow is not history and not orphaned (`parent_buried_since` compares only stamps, snapshot.rs:4105-4117), so it
 /// is created with no parent, under a name whose vector configuration the same page has just discarded. WANTED: no shadow is made, and `shadows_orphaned` names it (the transport then cancels a planned pull of it).
 /// Mutant: the shadow is not made but not reported orphaned.
 #[test]
@@ -333,8 +333,8 @@ fn s2_after_the_purge_a_page_makes_no_shadow_beside_the_swapped_name_and_reports
 // ---- S3: the document half for the identity (a GUARD) --------------------------------------------------------------------------------
 
 /// The document half for the identity, which no product test pins (`a_snapshot_page_of_a_life_newer_...` runs with the rows pending and asserts only that no identity is made and the index lands on the stage): the same page with DOCUMENTS of `orders`.
-/// The page completes, reports no purge wait, counts the documents superseded, and the rows under the held id are what they were. GREEN TODAY by hardproblems' read (snapshot.rs:1856-1890, sync.rs:1705-1723: "gone, and a tombstone says so" is history).
-/// It is the property unit P's remake (a fact above the floor that arrives where the collection is gone makes it again) and F2's move of the burial mark must not break for a SWAPPED name: a GUARD, not a red test. "Byte for byte" is the row count and the
+/// The page completes, reports no purge wait, counts the documents superseded, and the rows under the held id are what they were. GREEN TODAY (snapshot.rs:1856-1890, sync.rs:1705-1723: "gone, and a tombstone says so" is history).
+/// It is the property the remake (a fact above the floor that arrives where the collection is gone makes it again) and F2's move of the burial mark must not break for a SWAPPED name: a GUARD, not a red test. "Byte for byte" is the row count and the
 /// tombstone; there is no API that dumps the rows, so a document that changed in place is not caught (ASSUMPTION: the count plus the tombstone are what the finding's property needs; strengthen with a row read if one exists).
 #[test]
 fn s3_a_page_of_documents_of_the_swapped_identity_is_superseded_and_leaves_the_held_rows_untouched()
@@ -555,7 +555,7 @@ fn s12_a_shadow_whose_parent_name_is_swapped_before_the_writer_is_not_made() {
 
 // ---- S5-S8: S's third commit, one test per entry arm ------------------------------------------------------------------------------------
 
-/// The four entry arms a definition reaches the stage by. Decision 15: a schema change addressed to a stage is refused on the name alone; the honest traffic addresses the LOGICAL name (the coder's addendum, item 3), so the refusal is not a carve-out.
+/// The four entry arms a definition reaches the stage by. Decision 15: a schema change addressed to a stage is refused on the name alone; the honest traffic addresses the LOGICAL name, so the refusal is not a carve-out.
 #[derive(Clone, Copy, Debug)]
 enum Arm {
     #[allow(dead_code, reason = "built by S5, which lands with Q6.7 unit 1 (below)")]
@@ -649,7 +649,7 @@ fn assert_the_stage_gained_nothing(m: &Engine, arm: Arm, what: &str) {
 }
 
 /// One arm, both members: a member that HOLDS the stage (the entry is refused, counted, not applied: the stage gains nothing) and one that does NOT (it answers Refused too, not `UnknownCollection`: the window is not stopped, so a member that lacks the stage does not
-/// stall behind the entry and does not differ from one that holds it: decision 15's "an answer that depends on whether the stage is held would differ between members"). RED TODAY by the coder's read (sync.rs:3004, :3101, :3254, :3322; resolve_in
+/// stall behind the entry and does not differ from one that holds it: decision 15's "an answer that depends on whether the stage is held would differ between members"). RED TODAY (sync.rs:3004, :3101, :3254, :3322; resolve_in
 /// finds no register event under a physical name's id and answers `resolve_identity` with `visible: None`, so the target is the stage and the entry is applied): the member that holds it applies the entry; the member without it stops with `UnknownCollection`
 /// (sync.rs:3052-3060, :3330-3335).
 /// Mutant: the check only in two of the four arms (the other two stay red); the check after the stage is resolved (the held member still applies); the refusal as `UnknownCollection` for the member without the stage.
@@ -787,7 +787,7 @@ fn apply_one_page(m: &Engine, from: &Engine, page: &crate::SnapshotPage) -> crat
     m.apply_snapshot_page(from.node_id(), &mut progress, page).expect("the page applies")
 }
 
-/// The page's vector step on a HIDDEN state: a swapped name keeps no vector configuration and a stage never has one (decision 12; the coder's addendum, item 4: snapshot.rs:3955-4001 calls `configure_vectors_inner` on the physical name with no hidden-name check).
+/// The page's vector step on a HIDDEN state: a swapped name keeps no vector configuration and a stage never has one (decision 12; snapshot.rs:3955-4001 calls `configure_vectors_inner` on the physical name with no hidden-name check).
 /// WANTED: the step is refused through `settled_vector_step`'s Refused path: skipped, warned, counted in `ddl_refused`; the stage gains no configuration; the page completes. RED TODAY: the stage is configured and `ddl_refused` is 0. The "and no shadow" assert is
 /// a GUARD and not a red reason: a configuration applied from a page makes no shadow (vectors.rs, `Configured::FromSnapshot` => None).
 /// Mutant: the check placed before `settled_vector_step` raises instead of skipping (the page fails and is asked again every round).
@@ -838,7 +838,7 @@ fn s9b_a_page_whose_state_is_a_stage_and_turns_vectors_off_records_nothing_and_c
     assert_eq!(stage.vector_changed, None, "and the turn-off is not recorded on it");
 }
 
-/// The refusal must stay on the VECTOR step: a page from a sender whose visible physical is a stage carries that physical's indexes and validator (the join gave them), and the receiver applies them by `state.name`. GUARD, GREEN TODAY (the coder's read; the
+/// The refusal must stay on the VECTOR step: a page from a sender whose visible physical is a stage carries that physical's indexes and validator (the join gave them), and the receiver applies them by `state.name`. GUARD, GREEN TODAY (the
 /// index of a page lands on the stage in `a_snapshot_page_of_a_life_newer_...`'s second half through the name). It goes red if S's refusal is widened from the vector step to the whole hidden state.
 #[test]
 fn s10_a_page_whose_state_is_a_stage_still_builds_its_index_on_the_stage() {
@@ -855,10 +855,10 @@ fn s10_a_page_whose_state_is_a_stage_still_builds_its_index_on_the_stage() {
 
 // ---- S11: a client cannot create a collection named like a shadow ---------------------------------------------------------------------------
 
-/// RULED INTO S (the manager, build-order addendum "`is_shadow` and the look-alike name"): the shadow suffix `.__vectors` (`vector_meta::VECTOR_SUFFIX`) is refused by `validate_name`, where the recreation mark is refused. The product already treats such a name as a
+/// RULE: the shadow suffix `.__vectors` (`vector_meta::VECTOR_SUFFIX`) is refused by `validate_name`, where the recreation mark is refused. The product already treats such a name as a
 /// shadow (its policy is forced, it is hidden, skipped and swept as chunks), and vector_meta.rs says the segment is reserved, so a collection a client made under such a name never worked as an ordinary one: refusing it loses no working behaviour.
 /// RED TODAY: `validate_name` refuses only a leading `__`, so each creation door below SUCCEEDS on "a.b.__vectors". WANTED: `Error::InvalidName` from each door. A mid-name suffix ("orders.__vectors.x") is NOT pinned either way: it is unruled.
-/// The entries and page routes validate no names (the manager's ruling): honest peers create only through validated paths, and S's arm refusals cover the hidden physicals, so no row here for them; the product makes the shadow in `configure_vectors_inner` through `create_collection_in_txn`, which
+/// The entries and page routes validate no names: honest peers create only through validated paths, and S's arm refusals cover the hidden physicals, so no row here for them; the product makes the shadow in `configure_vectors_inner` through `create_collection_in_txn`, which
 /// validates no name and stays as it is (a test makes one by `create_system_collection`; names_and_options_tests.rs pins the replicated route). The pure rows of `validate_name` are kimmy-core's own (error.rs).
 const LOOKS_LIKE_A_SHADOW: &str = "a.b.__vectors";
 

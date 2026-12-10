@@ -907,7 +907,7 @@ mod tests {
 
     #[test]
     fn a_partial_filter_decides_a_decimal_by_its_exact_value_in_both_directions() {
-        // Chris's ruling (ADR-238, design 2.6). Through 0.50 a decimal at the
+        // ADR-238, design 2.6. Through 0.50 a decimal at the
         // filter path was undecidable: `{tier: {$lt: 3}}` never expired
         // `tier: Decimal128("1")`, and `{tier: {$gte: 3}}` expired it, having
         // ranked it equal to 3. Both are decided by the decimal's exact value

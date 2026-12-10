@@ -490,7 +490,7 @@ fn a_stage_is_buried_on_both_members_whichever_of_its_creation_and_the_drop_of_i
     );
 }
 
-// -- F4 of the review of items 6 and 6b (Chris, 2026-11-23): no cause is recorded; a binding is judged by the register alone ---------------
+// -- F4: no cause is recorded; a binding is judged by the register alone ---------------
 
 /// The drop of `orders`, stamped `wall_ms`, as a member `z` would send it.
 fn drop_of_orders(z: &Engine, wall_ms: u64) -> OplogEntry {
@@ -652,7 +652,7 @@ fn options_row_held(e: &Engine, physical: &str) -> bool {
 
 /// The world of B1's rows: `m` buried S1 at S2's binding (`t0 + 20 s`) and, if `late`, took the late write at `t0 + 30 s`,
 /// kept marked; if `newer`, `m` then wrote something of its own above it, so the late write is not the log's newest.
-/// S1's OPTIONS ROW is not B1's to keep here: a stage's names are kept from its creation on (unit N), and an options row
+/// S1's OPTIONS ROW is not B1's to keep here: a stage's names are kept from its creation on, and an options row
 /// whose id has a names row is never collected (P12), so the rows below state it as a premise, not a claim.
 struct Late {
     m: Engine,
@@ -868,7 +868,7 @@ fn an_unreadable_entry_keeps_an_expired_collection_tombstone() {
     assert_eq!(buried_at(m, S1), Some(world.w.bind_s2.stamp), "CLAIM: the tombstone is kept");
 }
 
-/// Row 9, the race (the tester's SHOULD, ruled in). Retention walks the log and finds no entry of S1, so S1's expired tombstone is
+/// Row 9, the race. Retention walks the log and finds no entry of S1, so S1's expired tombstone is
 /// to go; between the walk and the writer, a window lands the late write into S1, which is judged history against the tombstone still
 /// standing and kept, marked. The pass must not then remove the tombstone that judged it: it is B1's world again. The race is driven
 /// by the seam at `Race::TombstoneRemoval`.
