@@ -1,10 +1,18 @@
-//! The justification for ignoring RUSTSEC-2026-0387 in `deny.toml`.
+//! The justification for ignoring RUSTSEC-2026-0387 and RUSTSEC-2026-0620 in
+//! `deny.toml`.
 //!
 //! `crypto-bigint` 0.5.5 (through `jsonwebtoken`'s `rust_crypto` backend) has
 //! non-constant-time arithmetic. That is harmless while the server only
-//! *verifies* EC and RSA signatures, whose operands are all public. This test
-//! fails the day production code builds an EC or RSA **signing** key, which is
-//! when the ignore stops being true and `deny.toml` must be revisited.
+//! *verifies* EC and RSA signatures, whose operands are all public. The first
+//! test fails the day production code builds an EC or RSA **signing** key,
+//! which is when that ignore stops being true and `deny.toml` must be revisited.
+//!
+//! `curve25519-dalek` 4.1.3 (through the same backend's `ed25519-dalek`) can
+//! compute a wrong scalar multiplication in its AVX-512 backend. That is
+//! harmless while the server never computes on an Edwards point: it neither
+//! verifies EdDSA nor builds an Ed25519 key. The second test fails the day
+//! production code names EdDSA or builds an Ed25519 key, which is when that
+//! ignore stops being true.
 //!
 //! Test code and the fuzz harness may build such keys: they are fixtures.
 
@@ -24,6 +32,23 @@ const SIGNING_KEY_CONSTRUCTORS: [&str; 5] = [
     "EncodingKey::from_rsa_raw_components",
 ];
 
+/// What production code would name to verify EdDSA or build an Ed25519 key:
+/// the algorithm, `jsonwebtoken`'s Ed25519 key constructors (signing and
+/// verifying alike: verifying is the computation on an attacker's point), and
+/// the curve crates themselves. `DecodingKey::from_jwk` is not among them: the
+/// key it builds is used only under an `alg` from `OIDC_ALGORITHMS`, and naming
+/// EdDSA there is what this list catches.
+const ED25519_USES: [&str; 8] = [
+    "EdDSA",
+    "from_ed_der",
+    "from_ed_pem",
+    "from_ed_components",
+    "ed25519_dalek",
+    "curve25519_dalek",
+    "Ed25519",
+    "OctetKeyPair",
+];
+
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -41,8 +66,10 @@ fn production_of(text: &str) -> String {
     source::without_test_modules(text)
 }
 
-#[test]
-fn no_production_code_builds_an_ec_or_rsa_signing_key() {
+/// Every production source file of the workspace, as `(path, production text)`:
+/// each file without its test modules, with `*tests.rs` files and the fuzz
+/// harness left out.
+fn production_sources() -> Vec<(PathBuf, String)> {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut files = Vec::new();
     for entry in std::fs::read_dir(crates).unwrap() {
@@ -57,32 +84,55 @@ fn no_production_code_builds_an_ec_or_rsa_signing_key() {
         }
     }
     assert!(files.len() > 50, "premise: the walk found the workspace's sources");
-    let mut found = Vec::new();
+    let mut production = Vec::new();
     let mut cut = Vec::new();
     for file in files {
-        let text = std::fs::read_to_string(&file).unwrap();
         // Files that keep their tests in a sibling file are named `*tests.rs` and
         // skipped whole.
         if file.file_name().is_some_and(|n| n.to_string_lossy().ends_with("tests.rs")) {
             continue;
         }
+        let text = std::fs::read_to_string(&file).unwrap();
         // Put a constructor at the end of the file: it is only seen if the test reads that far.
         let at_the_end = "fn planted() {\n    EncodingKey::from_ec_der(&der);\n}\n";
         if !production_of(&format!("{text}{at_the_end}")).ends_with(at_the_end) {
             cut.push(file.display().to_string());
         }
-        let production = production_of(&text);
-        for constructor in SIGNING_KEY_CONSTRUCTORS {
-            if production.contains(constructor) {
-                found.push(format!("{}: {constructor}", file.display()));
+        production.push((file, production_of(&text)));
+    }
+    assert!(cut.is_empty(), "premise: every file is read to its end, but these are not: {cut:#?}");
+    production
+}
+
+fn found_in_production(names: &[&str]) -> Vec<String> {
+    let mut found = Vec::new();
+    for (file, production) in production_sources() {
+        for name in names {
+            if production.contains(name) {
+                found.push(format!("{}: {name}", file.display()));
             }
         }
     }
-    assert!(cut.is_empty(), "premise: every file is read to its end, but these are not: {cut:#?}");
+    found
+}
+
+#[test]
+fn no_production_code_builds_an_ec_or_rsa_signing_key() {
+    let found = found_in_production(&SIGNING_KEY_CONSTRUCTORS);
     assert!(
         found.is_empty(),
         "production code builds an EC or RSA signing key, so the RUSTSEC-2026-0387 ignore in \
          deny.toml no longer holds (the server was verify-only): {found:#?}"
+    );
+}
+
+#[test]
+fn no_production_code_uses_eddsa_or_an_ed25519_key() {
+    let found = found_in_production(&ED25519_USES);
+    assert!(
+        found.is_empty(),
+        "production code names EdDSA or an Ed25519 key, so the RUSTSEC-2026-0620 ignore in \
+         deny.toml no longer holds (the server never computed on an Edwards point): {found:#?}"
     );
 }
 
@@ -110,4 +160,18 @@ fn the_guard_finds_a_constructor_after_a_test_only_item() {
         !SIGNING_KEY_CONSTRUCTORS.iter().any(|c| production_of(&inside).contains(c)),
         "a test's own key is not production code"
     );
+}
+
+/// The same for the Ed25519 list: the two ways production code would come to
+/// compute on an Edwards point are each found, an `alg` added to the OIDC list
+/// and a key built from Ed25519 material.
+#[test]
+fn the_guard_finds_eddsa_and_an_ed25519_key_in_production_text() {
+    for snippet in [
+        "pub const OIDC_ALGORITHMS: [Algorithm; 3] = [Algorithm::RS256, Algorithm::ES256, Algorithm::EdDSA];\n#[cfg(test)]\nmod t {}",
+        "fn key() { let k = DecodingKey::from_ed_der(&der); }\n#[cfg(test)]\nmod t {}",
+    ] {
+        let production = production_of(snippet);
+        assert!(ED25519_USES.iter().any(|u| production.contains(u)), "{snippet}");
+    }
 }
