@@ -780,10 +780,7 @@ async fn a_caught_up_subscription_survives_garbage_collection() {
         "CLAIM: no body sent holds an `invalidate`: {:?}",
         invalidates_in(&seen.lock())
     );
-    assert!(
-        registered(&state, &id),
-        "CLAIM: the subscription is still registered (unit WH 1d, E1)"
-    );
+    assert!(registered(&state, &id), "CLAIM: the subscription is still registered (E1)");
 
     // ...and it still works afterwards.
     state.engine.insert(&coll, doc! { "_id": 2 }).unwrap();
@@ -831,10 +828,7 @@ async fn a_webhook_on_a_quiet_collection_does_not_fall_past_retention() {
         invalidates_in(&seen.lock())
     );
     assert_eq!(outcome.delivered, 0, "none of that was its collection");
-    assert!(
-        registered(&state, &id),
-        "CLAIM: the subscription is still registered (unit WH 1d, E1)"
-    );
+    assert!(registered(&state, &id), "CLAIM: the subscription is still registered (E1)");
 
     // The property the retention horizon depends on: the position moved over
     // the entries that were not this subscription's, so it is no longer sitting
@@ -1245,7 +1239,7 @@ async fn progress_from_a_peer_that_is_ahead_does_not_invalidate_this_node() {
     );
     assert!(
         registered(&state, &id),
-        "CLAIM: a subscription a peer has already carried forward is still registered (unit WH 1d, E1)"
+        "CLAIM: a subscription a peer has already carried forward is still registered (E1)"
     );
 }
 
@@ -1297,7 +1291,7 @@ async fn a_stop_while_planning_invalidates_no_subscription() {
         invalidates_in(&seen.lock())
     );
     for id in [first, second] {
-        assert!(registered(&state, &id), "CLAIM: {id} is still registered (unit WH 1d, E1)");
+        assert!(registered(&state, &id), "CLAIM: {id} is still registered (E1)");
     }
 }
 

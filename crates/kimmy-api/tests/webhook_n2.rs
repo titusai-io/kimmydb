@@ -905,7 +905,7 @@ fn assert_b_refuses_the_token(b_seen: &[Seen], t: Hlc) {
     });
     assert!(
         events_of(first).iter().any(|e| is_the_drop_notice(first, e, t)),
-        "CLAIM: B's first request is the drop's `invalidate` (CollectionDropped, at T {t}, with W6's id): {}",
+        "CLAIM: B's first request is the drop's `invalidate` (CollectionDropped, at T {t}, with the `invalidate` id): {}",
         first.body
     );
     let upto = b_seen
@@ -1614,7 +1614,7 @@ async fn a_takeover_after_a_report_waits_for_what_the_winner_was_shaped_by() {
     assert!(
         received[..report].iter().all(|e| e["operationType"] == "invalidate"),
         "CLAIM (setup read): before the report the receiver was sent nothing that can add a term to H (no change event of any \
-         document, no other report; WH 4b allows an `invalidate`, which adds nothing to H), so no term of H can \
+         document, no other report; an `invalidate` is allowed, which adds nothing to H), so no term of H can \
          cover w: {:?}",
         &received[..report]
     );
@@ -1646,7 +1646,7 @@ async fn a_takeover_after_a_report_waits_for_what_the_winner_was_shaped_by() {
     let before = h_of(read_token(from_of(carrying).unwrap_or_default()).as_ref());
     assert!(
         before.get(w_write.origin()) < w_write.hlc,
-        "CLAIM (setup read, the cure, S3, read off the token): the H on the token sent before the report does not cover w: \
+        "CLAIM (setup read, read off the token): the H on the token sent before the report does not cover w: \
          {before:?}"
     );
 
@@ -1782,7 +1782,7 @@ async fn a_takeover_after_a_report_with_no_record_waits_for_what_the_sender_coul
             seen.status != 412
                 && events_of(seen).iter().any(|e| a_report_of_one(e) && e["winner"].is_null())
         }),
-        "premise (the cure, N9): the request carrying the report again was not answered 412 (statuses {:?})",
+        "premise: the request carrying the report again was not answered 412 (statuses {:?})",
         requests.iter().map(|seen| seen.status).collect::<Vec<_>>()
     );
     let h = h_of(read_token(&keeper.held().unwrap_or_default()).as_ref());
@@ -3768,7 +3768,7 @@ async fn a_receiver_restored(id: &str, collect: bool, b_covers: bool) -> Restore
     let witnessed = state.engine.witnessed_vector().unwrap();
     let planned = delivered_of(&t2).meet(&witnessed);
     eprintln!(
-        "F2 [{id}]: the quiet pass after T2 is behind at {:?} (T2 lowered {planned:?}; witnessed {witnessed:?})",
+        "[{id}]: the quiet pass after T2 is behind at {:?} (T2 lowered {planned:?}; witnessed {witnessed:?})",
         planned.behind(&witnessed)
     );
     let at = keeper.seen().len();
@@ -4602,7 +4602,7 @@ async fn a_document_collections_event_is_the_entrys_and_reads_no_stored_document
     }
     assert!(
         stripped.len() == 2 && stripped.iter().all(|e| e["omittedReason"] == "payloadTooLarge"),
-        "CLAIM (Q5): each stripped event says `omittedReason: \"payloadTooLarge\"`: {stripped:#?}"
+        "CLAIM: each stripped event says `omittedReason: \"payloadTooLarge\"`: {stripped:#?}"
     );
 }
 
@@ -5225,7 +5225,7 @@ fn assert_the_invalidate(
     assert_eq!(
         e["eventId"].as_str(),
         Some(the_id(collection, b, point).as_str()),
-        "CLAIM ({leg}): the `invalidate` carries W6's id: {e}"
+        "CLAIM ({leg}): the `invalidate` carries the `invalidate` id: {e}"
     );
     assert_eq!(
         e["clusterTime"].as_str(),
@@ -5459,7 +5459,7 @@ async fn drop_world_wh1(
         );
         assert!(
             a.engine.state_held().unwrap().is_empty(),
-            "premise: S5: `state_held` is not above the position: a scoped page grants nothing, and it holds nothing"
+            "premise: `state_held` is not above the position: a scoped page grants nothing, and it holds nothing"
         );
     } else {
         replicate(&a, &m);
@@ -5795,7 +5795,7 @@ async fn a_caught_up_subscription_is_sent_the_invalidate_of_a_removal_that_appen
     );
     assert!(
         w.a.engine.state_held().unwrap().is_empty(),
-        "premise: S5: `state_held` is not above the position: a scoped page grants nothing, and it holds nothing"
+        "premise: `state_held` is not above the position: a scoped page grants nothing, and it holds nothing"
     );
     assert!(
         !holds(&w.a.engine, 1) && everything(&w.a.engine).len() == logged,
@@ -5968,7 +5968,7 @@ async fn caught_up_world(id: &str, leg: &str, g: bool) -> CaughtUpWorld {
     );
     assert!(
         w.a.engine.state_held().unwrap().is_empty(),
-        "premise ({leg}): S5: `state_held` is not above the position: a scoped page grants nothing, and it holds \
+        "premise ({leg}): `state_held` is not above the position: a scoped page grants nothing, and it holds \
          nothing"
     );
     assert!(
@@ -6642,7 +6642,7 @@ async fn an_older_drop_record_beneath_the_floor_is_told_at_the_floors_time() {
     );
     assert!(
         a.engine.state_held().unwrap().is_empty(),
-        "premise: S5: `state_held` is not above the position: a scoped page grants nothing, and it holds nothing"
+        "premise: `state_held` is not above the position: a scoped page grants nothing, and it holds nothing"
     );
     assert_eq!(
         a.engine.collection_dropped_at(orders_id()).unwrap(),
@@ -7423,8 +7423,9 @@ async fn the_entry_at_ts_own_hlc_just_past_a_window_cut_at_the_drop_goes_before_
 /// sent); (2) after the restart the retry carries the SAME `eventId` and `clusterTime`, first, and is accepted; (3)
 /// the receiver applies 1, the `invalidate`, 2, 3: nothing else of the subscription went before it; (4) after the
 /// second restart nothing is sent again: 3 is the next body, and the `invalidate` was sent twice in all. RED at
-/// 0f94b262 at (1), "the `invalidate`, with W6's id, is sent". At 0f94b262: T1 is below the new life's floor, so the
-/// pass is refused `BelowTheFloor`, and the unanswered send is an `EventsNotRetained` read-again, with no `eventId`.
+/// 0f94b262 at (1), "the `invalidate`, with the `invalidate` id, is sent". At 0f94b262: T1 is below the new life's
+/// floor, so the pass is refused `BelowTheFloor`, and the unanswered send is an `EventsNotRetained` read-again, with
+/// no `eventId`.
 #[tokio::test]
 async fn an_unanswered_invalidate_is_sent_again_with_its_id_and_not_again_after_a_restart() {
     let leg = "WH-4";
@@ -7474,8 +7475,8 @@ async fn an_unanswered_invalidate_is_sent_again_with_its_id_and_not_again_after_
     });
     let failed = failed.unwrap_or_else(|| {
         panic!(
-            "CLAIM ({leg}, the failed send): the `invalidate`, with W6's id, is sent first, from T1, and goes \
-             unanswered: {:?}",
+            "CLAIM ({leg}, the failed send): the `invalidate`, with the `invalidate` id, is sent first, from T1, \
+             and goes unanswered: {:?}",
             order_world_requests(&keeper)
         )
     });
@@ -7793,7 +7794,7 @@ async fn a_member_that_has_not_removed_sends_no_entry_at_or_below_what_another_t
     let held = c.engine.state_held().unwrap();
     assert!(
         union.covers(&held),
-        "premise: S5: C's `state_held` is not above the position (C took no page): {held:?} against {union:?}"
+        "premise: C's `state_held` is not above the position (C took no page): {held:?} against {union:?}"
     );
     for _ in 0..2 {
         fresh_pass(&c, node(0xCC)).await;
@@ -8142,7 +8143,7 @@ async fn a_retried_invalidate_repeats_its_event_id() {
 
     assert!(
         order_world_sent_with_the_id(&keeper, true, &[], t.hlc, orders_id()),
-        "CLAIM ({leg}): the `invalidate`'s `eventId` is in W6's form: {:?}",
+        "CLAIM ({leg}): the `invalidate`'s `eventId` is in the form of the `invalidate` id: {:?}",
         order_world_requests(&keeper)
     );
     let seen = keeper.seen();
@@ -8214,7 +8215,7 @@ async fn two_collections_dropped_with_their_database_are_told_with_two_ids() {
 
     assert!(
         order_world_sent_with_the_id(&orders_keeper, true, &[], t_orders.hlc, orders_id()),
-        "CLAIM ({leg}): `shop.orders`' `invalidate` carries W6's id, of its own collection, its T and its `from`: {:?}",
+        "CLAIM ({leg}): `shop.orders`' `invalidate` carries the `invalidate` id, of its own collection, its T and its `from`: {:?}",
         order_world_requests(&orders_keeper)
     );
     let (orders_at, orders_seen) = order_world_told(&orders_keeper, 0)
@@ -8222,7 +8223,7 @@ async fn two_collections_dropped_with_their_database_are_told_with_two_ids() {
     order_world_assert_told(&orders_seen, orders_at, true, &[], t_orders.hlc, orders_id(), leg);
     assert!(
         order_world_sent_with_the_id(&items_keeper, true, &[], t_items.hlc, items_id),
-        "CLAIM ({leg}): `shop.items`' `invalidate` carries W6's id, of its own collection, its T and its `from`: {:?}",
+        "CLAIM ({leg}): `shop.items`' `invalidate` carries the `invalidate` id, of its own collection, its T and its `from`: {:?}",
         order_world_requests(&items_keeper)
     );
     let (items_at, items_seen) = order_world_told(&items_keeper, 0)
@@ -8278,7 +8279,7 @@ async fn a_second_member_that_delivers_a_change_the_first_never_held_tells_with_
 
     assert!(
         order_world_sent_with_the_id(&keeper, false, &a_log, t.hlc, orders_id()),
-        "CLAIM ({leg}): A's `invalidate`'s `eventId` is in W6's form: {:?}",
+        "CLAIM ({leg}): A's `invalidate`'s `eventId` is in the form of the `invalidate` id: {:?}",
         order_world_requests(&keeper)
     );
     let (a_at, a_seen) = order_world_told(&keeper, 0)
@@ -8477,7 +8478,7 @@ async fn id_world_held_span(
     by_pages(&b.engine, &w.engine, notes.id);
     assert!(
         b.engine.state_held().unwrap().get(written.origin()) >= written.hlc,
-        "premise (S5's `state_held`): B holds W's write as state, from the page"
+        "premise (`state_held`): B holds W's write as state, from the page"
     );
     (dirs, b, keeper, t_a)
 }
@@ -8572,7 +8573,7 @@ async fn id_world_lost_on_an_empty_batch(
     a.engine.absorb_witnessed(&w.engine.witnessed_vector().unwrap()).unwrap();
     assert!(
         a.engine.state_held().unwrap().get(cell.origin()) >= cell.hlc,
-        "premise (S5's `state_held`): A holds W's cell as state, from the page"
+        "premise (`state_held`): A holds W's cell as state, from the page"
     );
 
     fresh_pass(&a, node(0xAA)).await;
@@ -10354,7 +10355,8 @@ async fn the_field_row_is_never_sent(
 /// The receiver was never told of f, which B holds as state, so the drop's event pays it: the drop is told alone, with an
 /// id that covers the stored union and that top. f's entry, when it arrives, is history. CLAIM (WH-71t): ONE
 /// `invalidate`, `CollectionDropped`, with T and that id, and nothing of the ended life after it. RED before the cure at
-/// "carries W6's id": the point is then of the stored union alone. Plant: the drop's event hashes nothing of what it pays.
+/// "carries the `invalidate` id": the point is then of the stored union alone. Plant: the drop's event hashes nothing of
+/// what it pays.
 #[tokio::test]
 async fn a_field_row_held_as_state_then_dropped_is_told_as_a_drop_alone_to_a_receiver_with_no_token()
  {

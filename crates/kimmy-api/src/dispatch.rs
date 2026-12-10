@@ -6583,7 +6583,7 @@ pub(crate) mod tests {
         assert_eq!(
             event["eventId"].as_str(),
             Some(a_drops_event_id(orders_id(), t, from).as_str()),
-            "CLAIM ({leg}): the `invalidate` carries W6's id, `<point>` from the `from` sent ({from:?}): {event}"
+            "CLAIM ({leg}): the `invalidate` carries the `invalidate` id, `<point>` from the `from` sent ({from:?}): {event}"
         );
     }
 
@@ -7126,7 +7126,7 @@ pub(crate) mod tests {
         assert!(
             token.get(u.stamp.origin()) < u.stamp.hlc
                 && records.iter().all(|(_, record)| record.get(u.stamp.origin()) < u.stamp.hlc),
-            "premise (N1): u's stamp is above the receiver's token and every member's record at u's origin: token \
+            "premise: u's stamp is above the receiver's token and every member's record at u's origin: token \
              {token:?}, records {records:?}, u {:?}",
             u.stamp
         );
@@ -7652,7 +7652,7 @@ pub(crate) mod tests {
         let held = world.b.engine.state_held().unwrap();
         assert!(
             held.iter().all(|(origin, hlc)| hlc <= position.get(origin)),
-            "premise: (S5) the page applied no `field` state: B's `state_held` is not above the position: \
+            "premise: the page applied no `field` state: B's `state_held` is not above the position: \
              state_held {held:?}, position {position:?}"
         );
         assert!(
@@ -7803,7 +7803,7 @@ pub(crate) mod tests {
         let held = world.b.engine.state_held().unwrap();
         assert!(
             held.iter().all(|(origin, hlc)| hlc <= position.get(origin)),
-            "premise: (S5) the page applied no `field` state: B's `state_held` is not above the position: \
+            "premise: the page applied no `field` state: B's `state_held` is not above the position: \
              state_held {held:?}, position {position:?}"
         );
         assert!(
@@ -7889,7 +7889,7 @@ pub(crate) mod tests {
         let held = world.b.engine.state_held().unwrap();
         assert!(
             held.iter().all(|(origin, hlc)| hlc <= position.get(origin)),
-            "premise: (S5) the page applied no `field` state: B's `state_held` is not above the position: \
+            "premise: the page applied no `field` state: B's `state_held` is not above the position: \
              state_held {held:?}, position {position:?}"
         );
         assert!(
@@ -8254,8 +8254,8 @@ pub(crate) mod tests {
         assert!(
             notice["clusterTime"].as_str() == Some(t.to_string().as_str())
                 && notice["eventId"].as_str().is_some_and(|id| id.starts_with(&prefix)),
-            "CLAIM ({leg}): the `invalidate`'s `clusterTime` is T, and its `eventId` is W6's for `shop.orders` and T \
-             ({prefix}<point>): {notice}"
+            "CLAIM ({leg}): the `invalidate`'s `clusterTime` is T, and its `eventId` is the `invalidate` id for \
+             `shop.orders` and T ({prefix}<point>): {notice}"
         );
         let listed = listed_on(&world.b, subscription);
         assert!(
@@ -9031,7 +9031,7 @@ pub(crate) mod tests {
         let records = records_of(&world.b, world.subscription);
         assert!(
             records.iter().all(|(_, record)| record.get(u.stamp.origin()) < u.stamp.hlc),
-            "premise (N1): u's stamp is above every member's record at u's origin: {records:?}"
+            "premise: u's stamp is above every member's record at u's origin: {records:?}"
         );
         u
     }
@@ -9054,7 +9054,7 @@ pub(crate) mod tests {
         let own = own.unwrap();
         assert!(
             own.get(world.e.stamp.origin()) < world.e.stamp.hlc,
-            "CLAIM (F8): B's own record is below e at e's origin: {:?}, e {:?}",
+            "CLAIM: B's own record is below e at e's origin: {:?}, e {:?}",
             own.get(world.e.stamp.origin()),
             world.e.stamp
         );
@@ -9202,7 +9202,7 @@ pub(crate) mod tests {
         a.engine.apply_batch(&own_logged(&b)).unwrap();
         assert!(
             record_of(&a, subscription, &a).is_none(),
-            "premise (N3): A has no own progress record before its turn"
+            "premise: A has no own progress record before its turn"
         );
         let at = receiver.bodies().len();
         a_keeping_pass(&a, node(0xAA), &mut Backoff::default()).await;
@@ -9692,7 +9692,7 @@ pub(crate) mod tests {
             .delivered;
         assert!(
             token.get(o) >= f.stamp.hlc,
-            "premise (7h): the token's own component at o is at or above f"
+            "premise (iv): the token's own component at o is at or above f"
         );
         a_moment();
         let eleven = write_of(&a, 11, "eleven");
@@ -10704,7 +10704,7 @@ pub(crate) mod tests {
             collected
                 .iter()
                 .all(|(origin, hlc)| hlc.min(witnessed.get(origin)) <= newer.get(origin)),
-            "premise (F3): at every origin B's collected record, capped, is at or below T2's vector: collected \
+            "premise: at every origin B's collected record, capped, is at or below T2's vector: collected \
              {collected:?}, T2 {newer:?}"
         );
 
@@ -10851,7 +10851,7 @@ pub(crate) mod tests {
             a.engine.has_oplog_entry(&u.stamp).unwrap()
                 && u.stamp.hlc > token.get(w)
                 && u.stamp.hlc <= a.engine.witnessed_vector().unwrap().get(w),
-            "premise (N-b): u is in A's oplog, above the token's component, at or below A's witnessed vector"
+            "premise: u is in A's oplog, above the token's component, at or below A's witnessed vector"
         );
         assert!(
             t.stamp.hlc < threshold && u.stamp.hlc.wall_ms >= now.saturating_sub(600 * SECOND_MS),
@@ -10918,7 +10918,7 @@ pub(crate) mod tests {
             a.engine.has_oplog_entry(&u.stamp).unwrap()
                 && u.stamp.hlc > token.get(w)
                 && u.stamp.hlc <= a.engine.witnessed_vector().unwrap().get(w),
-            "premise (N-b): u is in A's oplog, above the token's component, at or below A's witnessed vector"
+            "premise: u is in A's oplog, above the token's component, at or below A's witnessed vector"
         );
         let at = receiver.heard().len();
         a_pass_under(&a, node(0xAA), &mut Backoff::default(), limits).await;
@@ -10956,7 +10956,7 @@ pub(crate) mod tests {
         assert!(
             a.engine.has_oplog_entry(&u.stamp).unwrap()
                 && u.stamp.hlc <= a.engine.witnessed_vector().unwrap().get(w),
-            "premise (N-b): u is in A's oplog, the token has no component for W, and u is at or below A's witnessed \
+            "premise: u is in A's oplog, the token has no component for W, and u is at or below A's witnessed \
              vector"
         );
         let at = receiver.heard().len();

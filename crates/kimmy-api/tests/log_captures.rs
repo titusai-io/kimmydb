@@ -34,7 +34,7 @@ const GLOBAL_INSTALLS: [(&str, &str, &str); 9] = [
     (
         "kimmy-api/tests/webhook_n2.rs",
         "logs",
-        "the one global of WH's N2 rows, which must hear the dispatcher's blocking threads; a row tells its lines apart by its subscription's id",
+        "the one global of N2's rows, which must hear the dispatcher's blocking threads; a row tells its lines apart by its subscription's id",
     ),
     (
         "kimmy-storage/src/log_capture.rs",

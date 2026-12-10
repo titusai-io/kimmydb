@@ -121,8 +121,8 @@ const BOUNDED: [(&str, usize, &str); 7] = [
          `union_progress`'s call of `progress_records`, and `start_from_token`'s calls of \
          `read_belief`, `progress_records` and `read_coverage`, all held to `blocking` through \
          `WALKING_FUNCTIONS`: `dispatch_once` calls `load_jobs`, `progress_records` and \
-         `start_from_token` inside its plan's wrap (unit WH, 1a: a keeping subscription's start; \
-         1c-1: V1-W's records; 1c-3: the coverage of the token planned from)",
+         `start_from_token` inside its plan's wrap (a keeping subscription's start, V1-W's records and \
+         the coverage of the token planned from)",
     ),
     (
         "index.rs",
