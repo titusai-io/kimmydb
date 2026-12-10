@@ -414,12 +414,13 @@ impl Backoff {
 /// subscription, the record and the key, once per process for each
 /// (subscription, key); later hits log at `debug`. No metric counts it.
 ///
-/// A walk of every node's progress records ([`progress_records`]).
+/// A walk of every node's progress records ([`progress_records`]). The union is of every record, used or not, so which
+/// rewinds a record has to name changes nothing here.
 pub fn union_progress(
     state: &SharedState,
     subscription: &str,
 ) -> kimmy_storage::Result<VersionVector> {
-    Ok(progress_records(state, subscription, &[])?.union)
+    Ok(progress_records(state, subscription, None)?.union)
 }
 
 /// Every member's progress record of one subscription, as a pass plans from them (unit WH, pair 1c-1; plan draft 7n,
@@ -451,6 +452,9 @@ struct ProgressRecords {
     span: SpanTold,
     /// The maximum of every record, used or not: what [`union_progress`] answers, and what an `invalidate`'s id names.
     union: VersionVector,
+    /// The rewinds a record has to name (unit WH, pair 3): this member's own, and those the documents of the same walk
+    /// name ([`RewindDocuments`]). The receiver has to have been told of each.
+    rewinds: Vec<Origin>,
     /// A rewind is asked for, and no record names every one that is.
     before_a_rewind: bool,
 }
@@ -501,21 +505,25 @@ struct ProgressRecord {
 
 /// Read every member's progress record of `subscription` (a walk: the dispatcher calls it inside the plan's
 /// `blocking`, ADR-199), and the stamp of this member's own (one point read, `document_stamp`). An entry of a record
-/// that cannot be read counts as nothing delivered, as [`union_progress`] says. `rewinds` are the rewinds a record has to
-/// name to be used beside one that does ([`ProgressRecords`]); with none, every record is used.
+/// that cannot be read counts as nothing delivered, as [`union_progress`] says.
+///
+/// **The rewinds a record has to name** to be used beside one that does ([`ProgressRecords`]) are `own`, this store's own
+/// rewind, and those the documents of the same walk name ([`RewindDocuments`]): read with the records they judge, so a
+/// member that holds a record that names a rewind holds the rewind's document too. With none, every record is used.
 fn progress_records(
     state: &SharedState,
     subscription: &str,
-    rewinds: &[Origin],
+    own: Option<Origin>,
 ) -> kimmy_storage::Result<ProgressRecords> {
-    let mut records =
-        ProgressRecords { before_a_rewind: !rewinds.is_empty(), ..ProgressRecords::default() };
+    let mut records = ProgressRecords::default();
     let meta = match state.engine.get_collection(WEBHOOKS_DB, PROGRESS_COLLECTION) {
         Ok(meta) => meta,
         // Created on first use: no progress recorded anywhere yet.
         Err(kimmy_storage::StorageError::Core(kimmy_core::Error::CollectionNotFound {
             ..
         })) => {
+            records.rewinds = RewindDocuments::default().keys(state.engine.node_id(), own);
+            records.before_a_rewind = !records.rewinds.is_empty();
             return Ok(records);
         }
         Err(e) => return Err(e),
@@ -523,10 +531,13 @@ fn progress_records(
     let own_key = progress_record_id(state.engine.node_id(), subscription);
     let prefix = format!("{subscription}:");
     let mut read: Vec<ProgressRecord> = Vec::new();
+    let mut documents = RewindDocuments::default();
     state.engine.for_each_doc(&meta, kimmy_storage::WalkScope::Background, |_id, document| {
-        if let Ok(record) = document.get_str("_id")
-            && record.starts_with(&prefix)
-        {
+        let Ok(record) = document.get_str("_id") else {
+            return Ok(true);
+        };
+        documents.see(record);
+        if record.starts_with(&prefix) {
             let mut one = ProgressRecord {
                 own: record == own_key,
                 ended_through: ended_through_of(&document),
@@ -545,10 +556,11 @@ fn progress_records(
         }
         Ok(true)
     })?;
+    let rewinds = documents.keys(state.engine.node_id(), own);
     // With no rewind asked for, every record names them all.
-    let knows = |record: &ProgressRecord| names_every(&record.marks, rewinds);
-    records.before_a_rewind &= !read.iter().any(knows);
-    let mut own = None;
+    let knows = |record: &ProgressRecord| names_every(&record.marks, &rewinds);
+    records.before_a_rewind = !rewinds.is_empty() && !read.iter().any(knows);
+    let mut own_record = None;
     for record in read {
         records.union.merge(&record.delivered);
         records.span.marks.merge(&record.marks);
@@ -557,7 +569,7 @@ fn progress_records(
         }
         records.ended_through = records.ended_through.max(record.ended_through);
         if record.own {
-            own = Some(record.delivered);
+            own_record = Some(record.delivered);
         } else {
             records.others.push(record.delivered);
         }
@@ -568,11 +580,12 @@ fn progress_records(
         records.span.marks =
             records.span.marks.iter().filter(|(origin, _)| !rewinds.contains(origin)).collect();
     }
-    if let Some(own) = own {
+    if let Some(own) = own_record {
         let stamp =
             state.engine.document_stamp(&meta, &kimmy_core::DocId::String(own_key.clone()))?;
         records.own = Some((own, stamp));
     }
+    records.rewinds = rewinds;
     Ok(records)
 }
 
@@ -826,6 +839,31 @@ fn progress_record_id(node_id: NodeId, subscription: &str) -> String {
 /// neither: a new subscription is owed the span. A keeping subscription's are its token's, and its record holds none.
 const HELD_TOLD_FIELD: &str = "heldTold";
 const MARK_TOLD_FIELD: &str = "markTold";
+
+/// **Leave the other members the document that says that this store was rewound** (unit WH, pair 3): `rewind:<origin>`,
+/// the origin this store got from its last rewind, in the progress collection, where every member reads it.
+///
+/// It writes only where this store has a rewind, the progress collection is there, and the document is not: one document
+/// for each rewind, never replaced, with no field but its id. **It never creates the collection;** a later call writes
+/// the document once a registration has. The node's start calls it before a peer is served, because a member can stop
+/// before its first pass. Each pass calls it before its loop over the subscriptions, because after a restore to a time
+/// before the first webhook the collection comes later, and no start follows.
+///
+/// It writes as a client's write does, so the collection's validator, or a full disk, refuses it as it would refuse one.
+/// The error is returned and not logged here: the caller logs it, once.
+pub fn write_the_rewind(state: &SharedState) -> kimmy_storage::Result<()> {
+    let Some(key) = state.engine.rewind_origin()? else {
+        return Ok(());
+    };
+    let Some(meta) = progress_collection_if_any(state)? else {
+        return Ok(());
+    };
+    let id = rewind_id(key);
+    if state.engine.get(&meta, &kimmy_core::DocId::String(id.clone()))?.is_some() {
+        return Ok(());
+    }
+    state.engine.insert(&meta, doc! { "_id": id }).map(|_| ())
+}
 
 /// Record what this node has delivered, and `told` (unit WH, pair 3; plan draft 7n, 2.2): the record is replaced whole,
 /// so EVERY write carries `endedThrough`, the heartbeat's among them. It only ever holds a removal's time T: what the
@@ -1096,18 +1134,31 @@ fn read_boundary(state: &SharedState, subscription: &str) -> kimmy_storage::Resu
 /// The belief to plan from: of every member's record of `subscription`, the one heard latest ([MINE W15]). `None`
 /// where no record holds one: the first delivery, from nothing. A wrong choice costs one refused request, never a
 /// wrong send: N2 is the guard.
-fn read_belief(state: &SharedState, subscription: &str) -> kimmy_storage::Result<Option<Belief>> {
+///
+/// **And the rewinds the receiver has to have been told of** (unit WH, pair 3), read in the same walk: `own`, this
+/// store's own rewind, and those the progress collection's documents name ([`RewindDocuments`]). So the dispatcher walks
+/// the collection no more often than it did.
+fn read_belief(
+    state: &SharedState,
+    subscription: &str,
+    own: Option<Origin>,
+) -> kimmy_storage::Result<(Option<Belief>, Vec<Origin>)> {
+    let mut documents = RewindDocuments::default();
     let meta = match state.engine.get_collection(WEBHOOKS_DB, PROGRESS_COLLECTION) {
         Ok(meta) => meta,
         Err(kimmy_storage::StorageError::Core(kimmy_core::Error::CollectionNotFound {
             ..
-        })) => return Ok(None),
+        })) => return Ok((None, documents.keys(state.engine.node_id(), own))),
         Err(e) => return Err(e),
     };
     let prefix = format!("{subscription}:");
     let mut latest: Option<Belief> = None;
     state.engine.for_each_doc(&meta, kimmy_storage::WalkScope::Background, |_id, document| {
-        if document.get_str("_id").is_ok_and(|id| id.starts_with(&prefix))
+        let Ok(id) = document.get_str("_id") else {
+            return Ok(true);
+        };
+        documents.see(id);
+        if id.starts_with(&prefix)
             && let (Ok(holds), Ok(place), Ok(heard_ms)) =
                 (document.get_str("holds"), document.get_str("place"), document.get_i64("heardMs"))
             && latest.as_ref().is_none_or(|known| heard_ms > known.heard_ms)
@@ -1116,7 +1167,7 @@ fn read_belief(state: &SharedState, subscription: &str) -> kimmy_storage::Result
         }
         Ok(true)
     })?;
-    Ok(latest)
+    Ok((latest, documents.keys(state.engine.node_id(), own)))
 }
 
 /// What one keeping subscription waits for (N1's wait, [MINE W16]): the nodes whose writes this member lacks, and
@@ -1353,6 +1404,10 @@ struct FromToken {
     /// What the receiver was told of the span: the token's `heldTold`, mark times told and "tell the drop again". Empty
     /// for the first delivery: a new subscription is owed the span.
     span: SpanTold,
+    /// **The rewinds the receiver has to have been told of** (unit WH, pair 3): this store's own and those the progress
+    /// collection's documents name, read in the walk this start made ([`read_belief`]; for the first delivery,
+    /// [`progress_records`]). Every `invalidate` of the pass tells each ([`pays_of`]).
+    rewinds: Vec<Origin>,
 }
 
 impl FromToken {
@@ -1391,17 +1446,18 @@ enum KeepingStart {
 /// epoch (before a restore or a rewind minted the present one) is another member's, and the pass takes a fresh boundary
 /// rather than trust a record the restore or rewind may have taken back.
 ///
-/// `removal` is this member's own removal of the collection, and `rewinds` the rewinds the receiver has to have been told
-/// of ([`rewinds_to_tell`]): where the token does not name them all, it is not waited for
-/// ([`kimmy_storage::Engine::resume_verdict`]), and what it was told of a drop starts again ([`told_since_a_rewind`]). A
-/// first delivery has no token, so it knows of none.
+/// `removal` is this member's own removal of the collection, and `own` this store's own rewind. The rewinds the receiver
+/// has to have been told of are it and those the progress collection's documents name ([`FromToken::rewinds`]): where
+/// the token does not name them all, it is not waited for ([`kimmy_storage::Engine::resume_verdict`]), and what it was
+/// told of a drop starts again ([`told_since_a_rewind`]). A first delivery has no token, so it knows of none.
 fn start_from_token(
     state: &SharedState,
     job: &Job,
     removal: &kimmy_storage::RemovalTime,
-    rewinds: &[Origin],
+    own: Option<Origin>,
 ) -> kimmy_storage::Result<KeepingStart> {
-    let belief = read_belief(state, &job.id)?.unwrap_or_default();
+    let (belief, rewinds) = read_belief(state, &job.id, own)?;
+    let belief = belief.unwrap_or_default();
     let recorded = read_boundary(state, &job.id)?;
     let place = match belief.place.as_str() {
         "" => None,
@@ -1423,7 +1479,7 @@ fn start_from_token(
         end_wait(state, &job.id);
         // The first delivery (Q9) starts as a tokenless pass does: V1-W's place, under the cap this read takes. With
         // no record of its own, this member adopts another's, lowered; from its first accepted send the token rules.
-        let records = progress_records(state, &job.id, rewinds)?;
+        let records = progress_records(state, &job.id, own)?;
         // The position and the cap are ONE read: a read-again of the first delivery takes its boundary from the same
         // position as it takes its cap.
         let (position, cap) = state.engine.position_and_witnessed()?;
@@ -1438,17 +1494,18 @@ fn start_from_token(
             boundary: recorded,
             coverage: VersionVector::new(),
             rewrote_record: false,
-            told: told_since_a_rewind(records.ended_through, removal, rewinds.is_empty()),
+            told: told_since_a_rewind(records.ended_through, removal, records.rewinds.is_empty()),
             below_the_floor: false,
             union: records.union,
             position,
             span: SpanTold::default(),
+            rewinds: records.rewinds,
         }));
     };
     let verdict = state.engine.resume_verdict(
         kimmy_core::CollectionId(job.collection_id),
         &token,
-        rewinds,
+        &rewinds,
     )?;
     if !verdict.behind.is_empty() {
         begin_wait(state, &job.id, verdict.behind);
@@ -1471,7 +1528,7 @@ fn start_from_token(
         told: told_since_a_rewind(
             issued.ended_through,
             removal,
-            names_every(&issued.mark_told, rewinds),
+            names_every(&issued.mark_told, &rewinds),
         ),
         below_the_floor: false,
         union: VersionVector::new(),
@@ -1481,6 +1538,7 @@ fn start_from_token(
             marks: issued.mark_told,
             drop_again: issued.drop_again,
         },
+        rewinds,
     };
     // **Cure site 0** (unit WH, pair 3, ruled; option (3)): ADR-278's floor refusal is the stream's, and stays so in
     // `resume_verdict`. Here, in the webhook's own reading of it, it is REPLACED by T's judgement, and never sends an
@@ -1640,9 +1698,56 @@ fn behind_a_told_drop(removal: &kimmy_storage::RemovalTime, told: Option<Hlc>) -
 // from it, which an `invalidate` adds to the mark times it tells (`markTold`, [`SpanTold::marks`]): a receiver whose token
 // or record names it has read since.
 
-/// The rewinds a receiver has to have been told of, each by its origin: this store's own.
-fn rewinds_to_tell(state: &SharedState) -> kimmy_storage::Result<Vec<Origin>> {
-    Ok(state.engine.rewind_origin()?.into_iter().collect())
+// **The rewind travels** (unit WH, pair 3). A member that joins later, or was away, has to tell the receiver of a rewind
+// it did not take. So a rewound store leaves a document in the progress collection, which replicates as a record does:
+// `rewind:<origin>`, one for each rewind, never replaced ([`write_the_rewind`]). Whoever holds a record that names a
+// rewind holds its document: by entries the document is stamped below every record that names it, and by pages
+// `rewind:` comes before `wh_`.
+
+/// The prefix of the id of a rewind's document. No subscription's id starts so: a subscription's is `wh_` and a UUID,
+/// and its records' ids start with it.
+const REWIND_ID_PREFIX: &str = "rewind:";
+
+/// The id of the document of the rewind that gave a store the origin `key`.
+fn rewind_id(key: Origin) -> String {
+    format!("{REWIND_ID_PREFIX}{key}")
+}
+
+/// The rewinds the documents of one walk of the progress collection name, of each node the newest epoch (ADR-274: the
+/// newest epoch of a node wins). One document for each rewind, so no write replaces another, and the times the
+/// documents were written do not count.
+#[derive(Debug, Default)]
+struct RewindDocuments(std::collections::BTreeMap<NodeId, Epoch>);
+
+impl RewindDocuments {
+    /// One document of the walk, by its id: kept where it is a rewind's. An id that is not one, or whose origin cannot
+    /// be read, is passed over.
+    fn see(&mut self, id: &str) {
+        let Some(key) =
+            id.strip_prefix(REWIND_ID_PREFIX).and_then(|key| key.parse::<Origin>().ok())
+        else {
+            return;
+        };
+        let newest = self.0.entry(key.node).or_insert(key.epoch);
+        if key.epoch > *newest {
+            *newest = key.epoch;
+        }
+    }
+
+    /// **The rewinds a receiver has to have been told of:** `own`, this store's own from its META, which always counts,
+    /// and of every OTHER node the newest epoch the documents name. A document of this member's own node is not read: a
+    /// store knows its own rewind better than a copy of a document does.
+    fn keys(self, me: NodeId, own: Option<Origin>) -> Vec<Origin> {
+        let mut keys: Vec<Origin> = self
+            .0
+            .into_iter()
+            .filter(|(node, _)| *node != me)
+            .map(|(node, epoch)| Origin::new(node, epoch))
+            .collect();
+        keys.extend(own);
+        keys.sort();
+        keys
+    }
 }
 
 /// Whether the mark times told, `marks`, name every one of `rewinds`. No times are compared: an origin is there only
@@ -3074,9 +3179,9 @@ pub async fn dispatch_once_owned(
         let loaded = if class_step::test_fail_step(class_step::Class::Webhooks) {
             Err(kimmy_storage::StorageError::Transaction("test fail step".into()))
         } else {
-            load_jobs(state).and_then(|jobs| Ok((jobs, rewinds_to_tell(state)?)))
+            load_jobs(state).and_then(|jobs| Ok((jobs, state.engine.rewind_origin()?)))
         };
-        let (jobs, rewinds) = match loaded {
+        let (jobs, own) = match loaded {
             Ok(loaded) => loaded,
             Err(kimmy_storage::StorageError::Stopping(reason)) => {
                 debug!(%reason, "webhook dispatch ended: this node is shutting down");
@@ -3097,6 +3202,27 @@ pub async fn dispatch_once_owned(
                 return true;
             }
         };
+        // **The rewind's document** (unit WH, pair 3), before the loop over the subscriptions: so before the question who
+        // owns one, and once a pass. A member that delivers none of them still leaves it for the member that does.
+        // Where it cannot be written, NOTHING is sent this pass: a receiver told of this store's rewind by this member
+        // alone would hold a mark that no other member can recognise. One warning, not one for each subscription; the
+        // next pass tries again.
+        match write_the_rewind(state) {
+            Ok(()) => {}
+            Err(kimmy_storage::StorageError::Stopping(reason)) => {
+                debug!(%reason, "webhook dispatch ended: this node is shutting down");
+                return true;
+            }
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "could not leave the other members the document of this database's rewind; nothing was dispatched"
+                );
+                class_step::local_fault();
+                class_step::cycle(true);
+                return true;
+            }
+        }
         let live: std::collections::HashSet<&str> = jobs.iter().map(|j| j.id.as_str()).collect();
         backoff.prune(&live);
         state.webhook_waits.lock().retain(|id, _| live.contains(id.as_str()));
@@ -3206,7 +3332,7 @@ pub async fn dispatch_once_owned(
                 if let Some(hook) = &backoff.before_read {
                     hook();
                 }
-                match start_from_token(state, &job, &removal, &rewinds) {
+                match start_from_token(state, &job, &removal, own) {
                     Ok(KeepingStart::Waits) => continue,
                     Ok(KeepingStart::Refused(refused, mut from, not_waited_for)) => {
                         // The read-again is a delivery to the receiver, so it waits for the subscription's backoff as
@@ -3244,7 +3370,7 @@ pub async fn dispatch_once_owned(
                                 &from.delivered,
                                 &from.span,
                                 behind_a_told_drop(&removal, from.told),
-                                &rewinds
+                                &from.rewinds
                             ),
                             "could not read the state this member holds without its changes"
                         );
@@ -3310,12 +3436,19 @@ pub async fn dispatch_once_owned(
             // **Coverage:** a token's place is its delivered vector JOINED with what quiet passes covered of
             // it ([`FromToken::coverage`]), then lowered to the cap. So E3 below reads the joined place: coverage can
             // spare a read-again, never cause one.
-            let (mut progress, cap, told, union, span) = match keeping.as_ref() {
+            let (mut progress, cap, told, union, span, rewinds) = match keeping.as_ref() {
                 Some(from) if from.place.is_some() => {
                     let mut place = from.delivered.clone();
                     place.merge(&from.coverage);
                     let place = place.meet(&from.cap);
-                    (place, from.cap.clone(), from.told, VersionVector::new(), from.span.clone())
+                    (
+                        place,
+                        from.cap.clone(),
+                        from.told,
+                        VersionVector::new(),
+                        from.span.clone(),
+                        from.rewinds.clone(),
+                    )
                 }
                 Some(from) => (
                     from.delivered.clone(),
@@ -3323,9 +3456,10 @@ pub async fn dispatch_once_owned(
                     from.told,
                     from.union.clone(),
                     from.span.clone(),
+                    from.rewinds.clone(),
                 ),
                 None => {
-                    let records = match progress_records(state, &job.id, &rewinds) {
+                    let records = match progress_records(state, &job.id, own) {
                         Ok(records) => records,
                         // The node is stopping: the pass ends quietly, planning nothing from records it did not
                         // finish reading.
@@ -3370,7 +3504,7 @@ pub async fn dispatch_once_owned(
                         &removal,
                         !records.before_a_rewind,
                     );
-                    (place, cap, told, records.union, records.span)
+                    (place, cap, told, records.union, records.span, records.rewinds)
                 }
             };
             // **The span, read AFTER the cap** (see [`pays_of`]): what this pass owes the receiver of the state this
@@ -6053,7 +6187,7 @@ pub(crate) mod tests {
 
     /// The token B's next pass plans from: the place its records believe the receiver holds.
     fn place_of(state: &SharedState, subscription: &str) -> Option<String> {
-        read_belief(state, subscription).unwrap().map(|belief| belief.place)
+        read_belief(state, subscription, None).unwrap().0.map(|belief| belief.place)
     }
 
     /// The takeover the rows share.

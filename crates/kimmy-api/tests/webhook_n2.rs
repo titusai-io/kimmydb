@@ -15850,7 +15850,7 @@ async fn a_write_below_the_drop_is_sent(
     }
     assert!(
         keeper.applied_ids().contains(&"9".to_string()),
-        "CLAIM ({leg}, the write below the drop): the receiver is sent w, which came after it was told to read again: {}",
+        "CLAIM ({leg}, the write below the drop): the receiver is sent w, which is not in what it read: {}",
         what_was_sent(m, keeper, at, &nodes)
     );
     assert_eq!(
@@ -16869,5 +16869,728 @@ async fn a_plain_restore_with_no_rewind_still_waits_for_its_own_lost_writes() {
         keeper.applied_ids().contains(&"4".to_string()) && invalidates_sent(&keeper).is_empty(),
         "CLAIM ({leg}, and goes on): given 3, M sends 4, and no `invalidate`: {}",
         what_was_sent(&m, &keeper, at, &nodes)
+    );
+}
+
+// -- The other members of a cluster hear of the rewind ------------------------------------------------------------------
+//
+// A rewound store knows that it was rewound. A member that joins from it, or that takes the subscription over, has to tell
+// the receiver as well, so the store leaves the others one document for each rewind, beside the webhooks' progress. It is
+// written when the node starts, and by a pass where the start could not.
+
+/// What a node does for its webhooks when it starts, before it serves a peer.
+fn the_node_starts(state: &kimmy_api::SharedState) {
+    dispatch::write_the_rewind(state)
+        .unwrap_or_else(|e| panic!("CLAIM (setup read): the start can write the rewind: {e:?}"));
+}
+
+/// The id of the document that says that `rewound`, the origin a store got at its first open after a rewind, was rewound.
+fn id_of_the_rewind(rewound: kimmy_core::Origin) -> String {
+    format!("rewind:{rewound}")
+}
+
+/// The ids of the documents of rewinds that `e` holds.
+fn rewinds_written(e: &Engine) -> Vec<String> {
+    let mut ids = Vec::new();
+    let Ok(meta) = e.get_collection("__kimmy", dispatch::PROGRESS_COLLECTION) else { return ids };
+    e.for_each_doc(&meta, WalkScope::Background, |_, document| {
+        if let Ok(id) = document.get_str("_id")
+            && id.starts_with("rewind:")
+        {
+            ids.push(id.to_string());
+        }
+        Ok(true)
+    })
+    .unwrap();
+    ids
+}
+
+/// The document of `rewound`'s rewind, written on `state` by hand. Answers its stamp. Its body has a field that the
+/// store's own document has not, so that the write is a write also where `state` holds that document already: a replace
+/// with an unchanged body writes nothing (ADR-208). No reader of these documents reads more than their ids.
+fn write_a_rewind_by_hand(
+    state: &kimmy_api::SharedState,
+    rewound: kimmy_core::Origin,
+) -> kimmy_core::Stamp {
+    let meta = state.engine.get_collection("__kimmy", dispatch::PROGRESS_COLLECTION).unwrap();
+    let id = id_of_the_rewind(rewound);
+    let key = kimmy_core::DocId::String(id.clone());
+    state.engine.replace(&meta, &key, doc! { "_id": id, "byHand": true }, true).unwrap();
+    state.engine.document_stamp(&meta, &key).unwrap().expect("premise: the document is written")
+}
+
+/// The vector in `field` of the progress record that `node` wrote of `subscription`, as `e` holds the record: empty where
+/// the record or the field is not there.
+fn recorded_in(
+    e: &Engine,
+    subscription: &str,
+    node: NodeId,
+    field: &str,
+) -> kimmy_core::VersionVector {
+    let mut read = kimmy_core::VersionVector::new();
+    let Ok(meta) = e.get_collection("__kimmy", dispatch::PROGRESS_COLLECTION) else { return read };
+    let id = kimmy_core::DocId::String(format!("{subscription}:{node}"));
+    let Some(record) = e.get(&meta, &id).unwrap() else { return read };
+    let Ok(vector) = record.get_document(field) else { return read };
+    for (origin, value) in vector {
+        let origin: kimmy_core::Origin =
+            origin.parse().unwrap_or_else(|_| panic!("premise: {field} names an origin: {origin}"));
+        let bson::Bson::Binary(raw) = value else {
+            panic!("premise: {field} holds an encoded time: {value:?}")
+        };
+        let bytes = <[u8; kimmy_core::HLC_ENCODED_LEN]>::try_from(raw.bytes.as_slice())
+            .unwrap_or_else(|_| panic!("premise: {field} holds an encoded time: {value:?}"));
+        read.insert(origin, Hlc::from_bytes(bytes));
+    }
+    read
+}
+
+/// What the receiver had of document 7 before the rewind took it away.
+#[derive(Clone, Copy, PartialEq)]
+enum Had {
+    /// It was shown 7, and M has told it nothing since the rewind.
+    Shown,
+    /// It read 7 and was never shown it, and M has told it nothing since the rewind.
+    Read,
+    /// It was shown 7, and the rewound M told it to read again before N joined.
+    ShownAndTold,
+}
+
+/// **A member that joins from a rewound store, and then owns the subscription.** M's receiver has document 7 as `had` says.
+/// M is rewound, which takes 7 away, and starts. With `passes` M then passes once, while another member owns the
+/// subscription; without, it stops before its first pass. N, a new node with an empty store, takes everything M holds, by
+/// `pages` of a snapshot or by entries, and is the member that passes from then on.
+///
+/// CLAIMS (setup read): as the world's; N holds 1 and not 7, and has the subscription. CLAIM:
+/// [`is_told_and_delivery_goes_on`] on N. For [`Had::ShownAndTold`] the first half is M's, before N joins; there N goes on,
+/// and where it joined by entries (`leg`, no more) it tells the receiver nothing.
+async fn a_member_joins_from_a_rewound_store(
+    id: &str,
+    leg: &str,
+    had: Had,
+    pages: bool,
+    passes: bool,
+) {
+    let world = match had {
+        Had::Shown | Had::ShownAndTold => a_receiver_before_a_rewind(id, leg, true, true).await,
+        Had::Read => a_receiver_that_read_document_seven(id, leg, true).await,
+    };
+    let (_dir, m, keeper) = rewound_without_seven(world, leg);
+    the_node_starts(&m);
+    if had == Had::ShownAndTold {
+        let nodes = [("this member", m.engine.node_id())];
+        is_told(&m, &keeper, &format!("{leg}, the rewound member"), "document 7", &nodes).await;
+    } else if passes {
+        pass_as_not_the_owner(&m, node(0xAA), id).await;
+    }
+    let joined = tempfile::tempdir().unwrap();
+    let n = state_for(&joined);
+    if pages {
+        by_whole_pages(&n.engine, &m.engine);
+    } else {
+        replicate(&n, &m);
+    }
+    let nodes = [("this member", n.engine.node_id()), ("the rewound member", m.engine.node_id())];
+    listed(&n, id);
+    assert!(
+        holds(&n.engine, 1) && !holds(&n.engine, 7),
+        "CLAIM ({leg}, setup read): N holds 1 and not 7"
+    );
+    if had != Had::ShownAndTold {
+        is_told_and_delivery_goes_on(&n, &keeper, leg, "document 7", &nodes).await;
+        return;
+    }
+    let told = invalidates_applied(&keeper);
+    goes_on(&n, &keeper, leg, &nodes).await;
+    if !pages {
+        assert_eq!(
+            invalidates_applied(&keeper),
+            told,
+            "CLAIM ({leg}, no more): N tells the receiver nothing that M has told it: {:?}",
+            invalidates(&keeper)
+        );
+    }
+}
+
+/// N joins by entries, the receiver was shown 7: [`a_member_joins_from_a_rewound_store`].
+#[tokio::test]
+async fn a_member_that_joined_a_rewound_store_by_entries_tells_a_receiver_shown_what_was_discarded()
+{
+    let leg = "joined by entries, shown";
+    a_member_joins_from_a_rewound_store("join_se", leg, Had::Shown, false, true).await;
+}
+
+/// N joins by a snapshot, the receiver was shown 7: [`a_member_joins_from_a_rewound_store`].
+#[tokio::test]
+async fn a_member_that_joined_a_rewound_store_by_pages_tells_a_receiver_shown_what_was_discarded() {
+    let leg = "joined by pages, shown";
+    a_member_joins_from_a_rewound_store("join_sp", leg, Had::Shown, true, true).await;
+}
+
+/// N joins by entries, the receiver read 7 and was never shown it: [`a_member_joins_from_a_rewound_store`].
+#[tokio::test]
+async fn a_member_that_joined_a_rewound_store_by_entries_tells_a_receiver_that_read_what_was_discarded()
+ {
+    let leg = "joined by entries, read";
+    a_member_joins_from_a_rewound_store("join_re", leg, Had::Read, false, true).await;
+}
+
+/// N joins by a snapshot, the receiver read 7 and was never shown it. N holds what it took as state, and tells the receiver
+/// of that, so this row holds without the rewind's document: [`a_member_joins_from_a_rewound_store`].
+#[tokio::test]
+async fn a_member_that_joined_a_rewound_store_by_pages_tells_a_receiver_that_read_what_was_discarded()
+ {
+    let leg = "joined by pages, read";
+    a_member_joins_from_a_rewound_store("join_rp", leg, Had::Read, true, true).await;
+}
+
+/// M told the receiver before N joined by entries: [`a_member_joins_from_a_rewound_store`].
+#[tokio::test]
+async fn a_member_that_joined_a_rewound_store_by_entries_goes_on_where_the_receiver_was_told() {
+    let leg = "joined by entries, told";
+    a_member_joins_from_a_rewound_store("join_te", leg, Had::ShownAndTold, false, true).await;
+}
+
+/// M told the receiver before N joined by a snapshot: [`a_member_joins_from_a_rewound_store`].
+#[tokio::test]
+async fn a_member_that_joined_a_rewound_store_by_pages_goes_on_where_the_receiver_was_told() {
+    let leg = "joined by pages, told";
+    a_member_joins_from_a_rewound_store("join_tp", leg, Had::ShownAndTold, true, true).await;
+}
+
+/// M starts and never passes, and the receiver read 7 and was never shown it, so nothing but what the start wrote says that
+/// it has to read again: [`a_member_joins_from_a_rewound_store`].
+#[tokio::test]
+async fn a_member_that_joined_a_rewound_store_that_never_passed_tells_the_receiver() {
+    let leg = "stopped before its first pass";
+    a_member_joins_from_a_rewound_store("join_stop", leg, Had::Read, false, false).await;
+}
+
+/// **The webhook is gone after the rewind, its receiver registers again, and another member delivers.** M has document 1
+/// and has never had a webhook. Its backup and the target are taken ([`a_backup_and_a_target`]). The receiver registers,
+/// and M writes and delivers 7. The backup is restored and rewound, and M starts: it has no progress collection, so it can
+/// write nothing there. N, a new node, takes everything M holds. The receiver, which still has 7, registers again, on M or
+/// with `on_n` on N, and the other member takes the registration. M passes once, while another member owns the
+/// subscription, and N takes what M has written.
+///
+/// CLAIMS (setup read): 7 is delivered; the rewound store holds 1 and not 7, and has no progress collection after its
+/// start. CLAIMS: [`is_told_once`] on N.
+async fn the_receiver_registers_again_and_another_member_delivers(leg: &str, on_n: bool) {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let m = state_for(&dirs[0]);
+    document_orders(&m);
+    later();
+    drop_world_insert(&m, 1);
+    let (backup, until) = a_backup_and_a_target(&m, false).await;
+    let keeper = Arc::new(Keeper::default());
+    let addr = serve(Arc::clone(&keeper)).await;
+    order_world_registered_at(&m, addr, true).await;
+    later();
+    drop_world_insert(&m, 7);
+    for _ in 0..2 {
+        fresh_pass(&m, node(0xAA)).await;
+    }
+    assert_eq!(
+        keeper.applied_ids(),
+        vec!["7".to_string()],
+        "CLAIM ({leg}, setup read): 7 is delivered, and nothing from before the registration"
+    );
+    drop(m);
+
+    let (m, _) = rewind_and_open(restored_engine(&backup, &dirs[1]), &dirs[1], until, leg);
+    the_node_starts(&m);
+    assert!(
+        holds(&m.engine, 1)
+            && !holds(&m.engine, 7)
+            && m.engine.get_collection("__kimmy", dispatch::PROGRESS_COLLECTION).is_err(),
+        "CLAIM ({leg}, setup read): the rewound store holds 1 and not 7, and has no progress collection after its start"
+    );
+    let n = state_for(&dirs[2]);
+    let nodes = [("this member", n.engine.node_id()), ("the rewound member", m.engine.node_id())];
+    replicate(&n, &m);
+    keeper.forget();
+    let id = order_world_registered_at(if on_n { &n } else { &m }, addr, true).await;
+    if on_n {
+        replicate(&m, &n);
+    }
+    pass_as_not_the_owner(&m, node(0xAA), &id).await;
+    replicate(&n, &m);
+    listed(&n, &id);
+    later();
+    is_told_once(&n, &keeper, leg, 4, &nodes).await;
+}
+
+/// Registered again on the rewound member: [`the_receiver_registers_again_and_another_member_delivers`].
+#[tokio::test]
+async fn a_receiver_registered_again_on_the_rewound_member_is_told_once_by_another_member() {
+    let leg = "registered again on the rewound member";
+    the_receiver_registers_again_and_another_member_delivers(leg, false).await;
+}
+
+/// Registered again on the other member: [`the_receiver_registers_again_and_another_member_delivers`].
+#[tokio::test]
+async fn a_receiver_registered_again_on_another_member_is_told_once_by_that_member() {
+    let leg = "registered again on the other member";
+    the_receiver_registers_again_and_another_member_delivers(leg, true).await;
+}
+
+/// A rewound store that has no webhook starts and passes. CLAIM: it has no progress collection after it.
+#[tokio::test]
+async fn a_rewound_store_with_no_webhook_is_given_no_progress_collection() {
+    let leg = "no webhook";
+    let dir = tempfile::tempdir().unwrap();
+    let m = state_for(&dir);
+    document_orders(&m);
+    drop_world_insert(&m, 1);
+    let until = a_target_now();
+    drop_world_insert(&m, 7);
+    let m = rewound_in_place(m, &dir, until, leg);
+    the_node_starts(&m);
+    fresh_pass(&m, node(0xAA)).await;
+    assert!(
+        m.engine.get_collection("__kimmy", dispatch::PROGRESS_COLLECTION).is_err(),
+        "CLAIM ({leg}): neither the start nor a pass makes the progress collection"
+    );
+}
+
+/// **The start writes one document for the rewind.** The world is [`a_receiver_before_a_rewind`]'s, with 7 shown. CLAIMS:
+/// (`leg`, written) after the start the store holds one, for the origin that it got when it was opened after the rewind;
+/// (`leg`, once) another start of the same store, and one after a restart, leave it as it is; (`leg`, the webhook is
+/// removed) it stays when the webhook goes.
+#[tokio::test]
+async fn the_start_of_a_rewound_store_writes_the_rewind_once_and_a_removed_webhook_leaves_it() {
+    let (leg, id) = ("the document", "rewind_document");
+    let world = a_receiver_before_a_rewind(id, leg, true, true).await;
+    let (dir, m, _keeper) = rewound_without_seven(world, leg);
+    let written = vec![id_of_the_rewind(m.engine.origin())];
+    let stamp = |state: &kimmy_api::SharedState| {
+        let meta = state.engine.get_collection("__kimmy", dispatch::PROGRESS_COLLECTION).unwrap();
+        let key = kimmy_core::DocId::String(written[0].clone());
+        state.engine.document_stamp(&meta, &key).unwrap()
+    };
+    the_node_starts(&m);
+    assert_eq!(
+        rewinds_written(&m.engine),
+        written,
+        "CLAIM ({leg}, written): the start writes one document, for the rewound store's origin"
+    );
+    let first = stamp(&m);
+    later();
+    the_node_starts(&m);
+    let m = order_world_restart(m, &dir);
+    the_node_starts(&m);
+    assert!(
+        rewinds_written(&m.engine) == written && stamp(&m) == first,
+        "CLAIM ({leg}, once): a later start writes nothing: {:?}, {:?} and then {:?}",
+        rewinds_written(&m.engine),
+        first,
+        stamp(&m)
+    );
+    let removed = kimmy_api::webhooks::remove(&m, &root(), "shop", "orders", id);
+    assert!(removed.is_ok(), "CLAIM ({leg}, setup read): the webhook is removed");
+    assert_eq!(
+        rewinds_written(&m.engine),
+        written,
+        "CLAIM ({leg}, the webhook is removed): the document stays"
+    );
+}
+
+// -- Two members, both rewound ------------------------------------------------------------------------------------------
+
+/// When the deletion comes to the member that takes over.
+#[derive(Clone, Copy, PartialEq)]
+enum TheDeletionComes {
+    BeforeTheTakeover,
+    /// After it, and after that member has delivered a document of its own and so written its record.
+    AfterADelivery,
+}
+
+/// **A record from before the rewind is not used, also where another member told the receiver.** `shop.orders` is a
+/// `document` collection, and the receiver has no token. Q writes 9 and deletes it. M and P, which never had 9, take the
+/// whole of Q by a snapshot's pages: the deletion is covered and no entry of it is there. The receiver registers on M, P
+/// takes everything of M, and P passes once with its heartbeat due, so P has a record of its own that covers the deletion.
+/// The target is taken.
+/// M and P each write a 9 of their own, are rewound to the target, which lowers what they cover of Q to nothing, and start.
+/// M takes what P holds, and both take Q's insert. M tells the receiver, which reads 9. Then P takes the subscription over,
+/// with M's record; `comes` says when it takes the deletion.
+///
+/// PREMISES: M and P cover the deletion before the rewind, with no entry of it, and have it again at the end. CLAIMS (setup
+/// read): after the rewind P's coverage of Q is below the deletion and P's own record is not. CLAIMS: (`leg`, the first
+/// member tells) M tells ONE `invalidate`; (`leg`, the write sent again) the receiver applies the deletion, from P;
+/// (`leg`, told once) it applies no other `invalidate`; [`goes_on`] on P.
+async fn a_member_that_was_rewound_too_takes_over(leg: &str, comes: TheDeletionComes) {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (m, p, q) = (state_for(&dirs[0]), state_for(&dirs[1]), state_for(&dirs[2]));
+    let nodes = [
+        ("the first member", m.engine.node_id()),
+        ("the second member", p.engine.node_id()),
+        ("the peer", q.engine.node_id()),
+    ];
+    document_orders(&m);
+    for other in [&p, &q] {
+        other.engine.apply_batch(&creation(&m.engine)).unwrap();
+    }
+    drop_world_insert(&m, 1);
+    drop_world_insert(&q, 9);
+    let on_q = q.engine.get_collection("shop", "orders").unwrap();
+    q.engine.delete(&on_q, &kimmy_core::DocId::Int64(9)).unwrap();
+    let deletion = own_entry(&q.engine, kimmy_core::OpKind::Delete, 9);
+    let (from_q, at_hlc) = (deletion.stamp.origin(), deletion.stamp.hlc);
+    for rewound in [&m, &p] {
+        by_whole_pages(&rewound.engine, &q.engine);
+        assert!(
+            !holds(&rewound.engine, 9)
+                && !rewound.engine.has_oplog_entry(&deletion.stamp).unwrap()
+                && rewound.engine.witnessed_vector().unwrap().get(from_q) >= at_hlc,
+            "premise ({leg}): the member has the deletion from a page, covers it, and has no entry of it"
+        );
+    }
+    let (keeper, id) = order_world_registered_through_the_api(&m, false).await;
+    replicate(&p, &m);
+    later();
+    pass_under(&p, node(0xBB), every_pass_records()).await;
+    let until = a_target_now();
+    drop_world_insert(&m, 9);
+    drop_world_insert(&p, 9);
+
+    let m = rewound_in_place(m, &dirs[0], until, leg);
+    let p = rewound_in_place(p, &dirs[1], until, leg);
+    let (recorded, covered) = (
+        recorded_in(&p.engine, &id, p.engine.node_id(), "delivered").get(from_q),
+        p.engine.witnessed_vector().unwrap().get(from_q),
+    );
+    assert!(
+        !holds(&m.engine, 9) && !holds(&p.engine, 9) && covered < at_hlc && recorded >= at_hlc,
+        "CLAIM ({leg}, setup read): neither member holds 9, P's coverage of Q is below the deletion, and P's own record is \
+         not: covered {covered:?}, recorded {recorded:?}, the deletion {at_hlc:?}"
+    );
+    the_node_starts(&m);
+    the_node_starts(&p);
+    replicate(&m, &p);
+    for rewound in [&m, &p] {
+        rewound.engine.apply_batch(&the_insert(&q.engine, 9)).unwrap();
+        assert!(holds(&rewound.engine, 9), "premise ({leg}): the member holds Q's 9 again");
+    }
+    let (at, before) = (keeper.seen().len(), invalidates_applied(&keeper));
+    for _ in 0..4 {
+        fresh_pass(&m, node(0xAA)).await;
+    }
+    assert_eq!(
+        invalidates_applied(&keeper),
+        before + 1,
+        "CLAIM ({leg}, the first member tells): M tells the receiver ONE `invalidate`: {}",
+        what_was_sent(&m, &keeper, at, &nodes)
+    );
+
+    replicate(&p, &m);
+    if comes == TheDeletionComes::AfterADelivery {
+        insert(&p, 6);
+        for _ in 0..4 {
+            fresh_pass(&p, node(0xBB)).await;
+        }
+        assert!(
+            keeper.applied_ids().contains(&"6".to_string()),
+            "CLAIM ({leg}, setup read): P has taken over and delivers 6: {}",
+            what_was_sent(&p, &keeper, at, &nodes)
+        );
+    }
+    takes_what_it_lacks_of(&p, &q, &deletion.stamp, leg);
+    assert!(!holds(&p.engine, 9), "premise ({leg}): P has deleted 9 again");
+    for _ in 0..4 {
+        fresh_pass(&p, node(0xBB)).await;
+    }
+    assert!(
+        carries(&applied_events(&keeper), &deletion),
+        "CLAIM ({leg}, the write sent again): the receiver, which read 9 after M told it, is sent its deletion by P: {}",
+        what_was_sent(&p, &keeper, at, &nodes)
+    );
+    assert_eq!(
+        invalidates_applied(&keeper),
+        before + 1,
+        "CLAIM ({leg}, told once): P tells the receiver nothing that M has told it: {}",
+        what_was_sent(&p, &keeper, at, &nodes)
+    );
+    goes_on(&p, &keeper, leg, &nodes).await;
+}
+
+/// The deletion is there when P takes over, so P's cap covers it: [`a_member_that_was_rewound_too_takes_over`].
+#[tokio::test]
+async fn a_write_taken_again_before_a_rewound_member_takes_over_is_sent() {
+    let leg = "taken again before the takeover";
+    a_member_that_was_rewound_too_takes_over(leg, TheDeletionComes::BeforeTheTakeover).await;
+}
+
+/// The deletion comes after P's first delivery: [`a_member_that_was_rewound_too_takes_over`].
+#[tokio::test]
+async fn a_write_taken_again_after_a_rewound_member_took_over_is_sent() {
+    let leg = "taken again after the takeover";
+    a_member_that_was_rewound_too_takes_over(leg, TheDeletionComes::AfterADelivery).await;
+}
+
+/// Two members that were rewound, each of which has told its own rewind and not the other's.
+struct EachToldItsOwn {
+    _dirs: Vec<tempfile::TempDir>,
+    m: kimmy_api::SharedState,
+    p: kimmy_api::SharedState,
+    keeper: Arc<Keeper>,
+    nodes: [(&'static str, NodeId); 2],
+}
+
+/// M delivers document 1 to a receiver with no token, and P takes everything M holds. The target is taken. M writes 7 and P
+/// writes 8, and neither takes the other's. Both are rewound and start. Before either hears of the other, M passes as the
+/// owner, and then P does. Then each takes what the other holds.
+///
+/// CLAIMS (setup read): 1 is delivered; M no longer holds 7, nor P 8. CLAIMS: [`is_told_once`] on M, with document 4, and
+/// on P, with document 5.
+async fn two_members_that_each_told_their_own_rewind(id: &str, leg: &str) -> EachToldItsOwn {
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (m, p) = (state_for(&dirs[0]), state_for(&dirs[1]));
+    let nodes =
+        [("the first member", m.engine.node_id()), ("the second member", p.engine.node_id())];
+    document_orders(&m);
+    m.engine.create_system_collection("__kimmy", "__webhook_progress").unwrap();
+    let keeper = tokenless_receiver(&m, id, &[]).await;
+    later();
+    drop_world_insert(&m, 1);
+    fresh_pass(&m, node(0xAA)).await;
+    assert_eq!(
+        keeper.applied_ids(),
+        vec!["1".to_string()],
+        "CLAIM ({leg}, setup read): 1 is delivered"
+    );
+    replicate(&p, &m);
+    let until = a_target_now();
+    drop_world_insert(&m, 7);
+    drop_world_insert(&p, 8);
+    let m = rewound_in_place(m, &dirs[0], until, leg);
+    let p = rewound_in_place(p, &dirs[1], until, leg);
+    assert!(
+        holds(&m.engine, 1) && !holds(&m.engine, 7) && holds(&p.engine, 1) && !holds(&p.engine, 8),
+        "CLAIM ({leg}, setup read): both hold 1, M no longer 7 and P no longer 8"
+    );
+    the_node_starts(&m);
+    the_node_starts(&p);
+    is_told_once(&m, &keeper, &format!("{leg}, the first member's own"), 4, &nodes).await;
+    is_told_once(&p, &keeper, &format!("{leg}, the second member's own"), 5, &nodes).await;
+    replicate(&m, &p);
+    replicate(&p, &m);
+    EachToldItsOwn { _dirs: dirs, m, p, keeper, nodes }
+}
+
+/// **Two members told their own rewind each, so nobody has told both.** The receiver read M's store, and then P's, before
+/// the two had heard of each other ([`two_members_that_each_told_their_own_rewind`]). Once they have, what it read last may
+/// lack what M holds. CLAIMS: [`is_told_once`] on M; then [`nothing_more_is_told`] on P, which has taken what M holds.
+#[tokio::test]
+async fn a_receiver_told_of_two_rewinds_by_two_members_is_told_once_more_when_they_have_met() {
+    let leg = "each told its own";
+    let world = two_members_that_each_told_their_own_rewind("each_own", leg).await;
+    let EachToldItsOwn { m, p, keeper, nodes, .. } = &world;
+    is_told_once(m, keeper, leg, 6, nodes).await;
+    replicate(p, m);
+    nothing_more_is_told(p, keeper, leg, "on the other member").await;
+}
+
+/// **The same while a drop holds the notice back.** After [`two_members_that_each_told_their_own_rewind`], Q takes
+/// everything M holds and writes document 20 twice. M takes `shop.orders` from Q by a page, so it holds the second write
+/// above its cap and not the first. M drops `shop.orders`: the drop is owed, and waits for the write that M holds. M passes
+/// with its heartbeat due, first until P's document is out of the way, and then once more. Then M takes Q's entries.
+///
+/// PREMISE: M holds Q's second write above its cap. CLAIMS (setup read): nothing is told in these passes, and the last one
+/// sends nothing and writes M's record.
+/// CLAIMS: (`leg`, the record) the record does not say that the receiver was told of both rewinds; (`leg`, told once) with
+/// Q's entries M tells ONE `invalidate`, the drop's; [`nothing_more_is_told`].
+#[tokio::test]
+async fn a_heartbeat_under_a_held_drop_does_not_record_two_rewinds_as_told_that_two_members_told() {
+    let (leg, id) = ("each told its own, under a held drop", "each_own_held");
+    let world = two_members_that_each_told_their_own_rewind(id, leg).await;
+    let EachToldItsOwn { m, p, keeper, nodes, .. } = &world;
+    let dir = tempfile::tempdir().unwrap();
+    let q = state_for(&dir);
+    replicate(&q, m);
+    drop_world_insert(&q, 20);
+    later();
+    let on_q = q.engine.get_collection("shop", "orders").unwrap();
+    let twenty = kimmy_core::DocId::Int64(20);
+    q.engine.replace(&on_q, &twenty, doc! { "_id": 20_i64, "v": "second" }, false).unwrap();
+    let second = own_entries(&q.engine)
+        .into_iter()
+        .rfind(|e| e.doc_id == Some(twenty.clone()))
+        .expect("premise: the second write is logged")
+        .stamp;
+    by_pages(&m.engine, &q.engine, orders_id());
+    assert!(
+        m.engine.oplog_entry(&second).unwrap().is_some()
+            && m.engine.witnessed_vector().unwrap().get(second.origin()) < second.hlc,
+        "premise ({leg}): M holds Q's second write above its cap"
+    );
+    later();
+    let dropped = drop_orders(m);
+    assert!(dropped.hlc > second.hlc, "premise ({leg}): the drop is above Q's write");
+
+    let progress = m.engine.get_collection("__kimmy", dispatch::PROGRESS_COLLECTION).unwrap();
+    let own = kimmy_core::DocId::String(format!("{id}:{}", m.engine.node_id()));
+    let (from, before) = (keeper.seen().len(), invalidates_applied(keeper));
+    // What M has not sent itself, P's document 5, goes ahead of the drop.
+    for _ in 0..3 {
+        pass_under(m, node(0xAA), every_pass_records()).await;
+    }
+    let record_before = m.engine.document_stamp(&progress, &own).unwrap();
+    let at = keeper.seen().len();
+    later();
+    pass_under(m, node(0xAA), every_pass_records()).await;
+    assert!(
+        keeper.seen().len() == at
+            && invalidates_applied(keeper) == before
+            && m.engine.document_stamp(&progress, &own).unwrap() > record_before,
+        "CLAIM ({leg}, setup read): nothing is told under the held drop, and the last pass sends nothing and writes M's \
+         record: {}",
+        what_was_sent(m, keeper, from, nodes)
+    );
+    let told = recorded_in(&m.engine, id, m.engine.node_id(), "markTold");
+    assert!(
+        [m, p].iter().any(|member| told.get(member.engine.origin()) == Hlc::ZERO),
+        "CLAIM ({leg}, the record): the record does not say that the receiver was told of both rewinds, because no one \
+         `invalidate` told it of both: {told:?}"
+    );
+
+    m.engine.apply_batch(&own_entries(&q.engine)).unwrap();
+    for _ in 0..6 {
+        fresh_pass(m, node(0xAA)).await;
+    }
+    assert!(
+        collection_dropped_applied(keeper) == 1 && invalidates_applied(keeper) == before + 1,
+        "CLAIM ({leg}, told once): the receiver is told the drop, and no other `invalidate`: {}",
+        what_was_sent(m, keeper, at, nodes)
+    );
+    nothing_more_is_told(m, keeper, leg, "after the drop").await;
+}
+
+// -- Which rewind counts ------------------------------------------------------------------------------------------------
+
+/// **Two rewinds of one store, and the newer one counts, whenever its document was written.** M is rewound, and the
+/// receiver is told. M is rewound again, and stops. Neither rewind discards anything that the receiver was sent. N, a new
+/// node, takes everything M holds, the first rewind's document among them. The documents of both rewinds are then
+/// written there by hand: the second rewind's, and after it the first one's again.
+///
+/// PREMISE: the second origin is the newer one, and its document has the earlier stamp. CLAIMS: [`is_told_once`] on M,
+/// after the first rewind, and on N.
+#[tokio::test]
+async fn a_member_tells_of_the_newer_of_two_rewinds_where_its_document_is_the_older_one() {
+    let leg = "the documents of two rewinds";
+    let world = a_receiver_before_a_rewind("rewind_order", leg, true, false).await;
+    let (dir, m, keeper) = rewound_without_seven(world, leg);
+    let first = m.engine.origin();
+    let nodes = [("the rewound member", m.engine.node_id())];
+    is_told_once(&m, &keeper, &format!("{leg}, the first rewind"), 4, &nodes).await;
+    let until = a_target_now();
+    drop_world_insert(&m, 8);
+    let m = rewound_in_place(m, &dir, until, leg);
+    let second = m.engine.origin();
+
+    let joined = tempfile::tempdir().unwrap();
+    let n = state_for(&joined);
+    let nodes = [("this member", n.engine.node_id()), ("the rewound member", m.engine.node_id())];
+    replicate(&n, &m);
+    let second_written = write_a_rewind_by_hand(&n, second);
+    later();
+    let first_written = write_a_rewind_by_hand(&n, first);
+    assert!(
+        second.node == first.node && second > first && second_written.hlc < first_written.hlc,
+        "premise ({leg}): the second origin is the newer one, and its document has the earlier stamp: {first:?} \
+         {first_written:?}, {second:?} {second_written:?}"
+    );
+    is_told_once(&n, &keeper, leg, 5, &nodes).await;
+}
+
+/// **A member's own rewind is the one that its store knows, whatever a document says.** M is rewound, a backup of it is
+/// taken before any pass, and the backup is restored with no target: the store has another epoch, and was rewound under the
+/// earlier one. A document that names the new epoch as rewound is written by hand.
+///
+/// PREMISE: the new origin is the same node's, and newer. CLAIMS: [`is_told_once`]; (`leg`, its own rewind) M's record says
+/// that the receiver was told of the store's own rewind.
+#[tokio::test]
+async fn a_document_of_another_epoch_does_not_hide_the_rewind_of_the_members_own_store() {
+    let (leg, id) = ("its own rewind", "rewind_own");
+    let world = a_receiver_before_a_rewind(id, leg, false, true).await;
+    let (_dir, m, keeper) = rewound_without_seven(world, leg);
+    let rewound = m.engine.origin();
+    later();
+    let mut backup = Vec::new();
+    m.engine.backup_to(&mut backup, WalkScope::Request).unwrap();
+    drop(m);
+
+    let dir = tempfile::tempdir().unwrap();
+    drop(restored_engine(&backup, &dir));
+    let m = state_for(&dir);
+    let newer = m.engine.origin();
+    assert!(
+        newer.node == rewound.node && newer > rewound,
+        "premise ({leg}): the restored store has the same node and a newer epoch: {rewound:?}, {newer:?}"
+    );
+    the_node_starts(&m);
+    write_a_rewind_by_hand(&m, newer);
+    let nodes = [("this member", m.engine.node_id())];
+    is_told_once(&m, &keeper, leg, 4, &nodes).await;
+    let told = recorded_in(&m.engine, id, m.engine.node_id(), "markTold");
+    assert!(
+        told.get(rewound) > Hlc::ZERO,
+        "CLAIM ({leg}, its own rewind): the record says that the receiver was told of {rewound}: {told:?}"
+    );
+}
+
+// -- The document cannot be written -------------------------------------------------------------------------------------
+
+/// **A rewind that the other members cannot hear of is not told.** The world is [`a_receiver_before_a_rewind`]'s for a
+/// receiver with no token and document 7 shown, and after the rewind a second webhook is registered. A validator on the
+/// progress collection asks for a field that every progress record has and the rewind's document has not, so that document
+/// alone is refused. M starts, and document 4 is written.
+///
+/// CLAIMS: (`leg`, nothing is sent) a pass sends neither receiver anything; (`leg`, the log) it writes ONE `WARN` line that
+/// names the cause, and not one for each webhook. Then the validator is taken away, and [`is_told_once`]; (`leg`, written)
+/// the store holds the rewind's document.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pass_that_cannot_write_the_rewind_sends_nothing_and_the_next_one_tells_the_receiver() {
+    logs();
+    let (leg, id) = ("the write fails", "rewind_unwritten");
+    let world = a_receiver_before_a_rewind(id, leg, false, true).await;
+    let (_dir, m, keeper) = rewound_without_seven(world, leg);
+    let other = tokenless_receiver(&m, "rewind_unwritten_too", &[]).await;
+    let nodes = [("this member", m.engine.node_id())];
+    let spec = kimmy_core::ValidatorSpec {
+        schema: doc! { "required": ["delivered"] },
+        action: Default::default(),
+        level: Default::default(),
+    };
+    m.engine.set_validator("__kimmy", dispatch::PROGRESS_COLLECTION, Some(spec)).unwrap();
+    // The start is refused too, where it writes.
+    let _ = dispatch::write_the_rewind(&m);
+    insert(&m, 4);
+    let at = keeper.seen().len();
+    fresh_pass(&m, node(0xAA)).await;
+    assert!(
+        keeper.seen().len() == at && other.seen().is_empty(),
+        "CLAIM ({leg}, nothing is sent): a pass that cannot write the rewind's document sends nothing: {} The other \
+         receiver: {:?}",
+        what_was_sent(&m, &keeper, at, &nodes),
+        id_world_summary(&other, 0)
+    );
+    let text = String::from_utf8_lossy(&logs().0.lock().unwrap()).into_owned();
+    let warned: Vec<&str> = text
+        .lines()
+        .filter(|line| {
+            line.contains(" WARN ") && line.contains("validator") && line.contains("delivered")
+        })
+        .collect();
+    assert_eq!(
+        warned.len(),
+        1,
+        "CLAIM ({leg}, the log): one warning names the cause, and not one for each webhook: {warned:?}"
+    );
+    m.engine.set_validator("__kimmy", dispatch::PROGRESS_COLLECTION, None).unwrap();
+    is_told_once(&m, &keeper, leg, 5, &nodes).await;
+    assert_eq!(
+        rewinds_written(&m.engine),
+        vec![id_of_the_rewind(m.engine.origin())],
+        "CLAIM ({leg}, written): the next pass has written the document"
     );
 }

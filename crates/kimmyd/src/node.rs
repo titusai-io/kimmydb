@@ -1337,6 +1337,17 @@ async fn start_and_serve(
         });
     }
 
+    // A rewound store leaves the other members a document that names its rewind, before a peer can ask it anything: a
+    // member that joins later tells the webhooks' receivers of the rewind from it, also where this node stops before the
+    // dispatcher's first pass. Not fatal: each pass writes it too, where it is missing, and sends nothing while it cannot.
+    if let Err(e) = kimmy_api::dispatch::write_the_rewind(&state) {
+        warn!(
+            error = %e,
+            "could not leave the other members the document of this database's rewind; the webhook dispatcher tries \
+             again at each pass, and sends nothing until it can"
+        );
+    }
+
     // Published so `/v1/topology` can tell a client where this node is. The
     // record replicates like any other document, which is what lets one node
     // answer for the whole cluster; liveness comes from SWIM separately.
@@ -4099,6 +4110,25 @@ mod tests {
                 "{call}: open {open} < set {set} < spawn {spawn} and install {install}"
             );
         }
+    }
+
+    /// The other members can learn that this store was rewound as soon as they can ask it anything: the start writes it
+    /// before `spawn_cluster`, and after a halted host has left the ordinary start, whose store refuses every write. A
+    /// source check, as the clock bound's is: a real start cannot be stopped between the two.
+    #[test]
+    fn the_start_writes_the_rewind_before_the_cluster_is_spawned() {
+        let source = include_str!("node.rs");
+        let production = &source[..source.find("#[cfg(test)]\nmod tests").expect("the tests")];
+        let halted =
+            production.find("if let Some(halt) = engine.halted() {").expect("the halted start");
+        let spawn = production.find("let cluster = spawn_cluster(").expect("the spawn");
+        let write = production
+            .find("write_the_rewind(&state)")
+            .expect("CLAIM (the start, written): the start writes the rewind");
+        assert!(
+            halted < write && write < spawn,
+            "CLAIM (the start, in its place): halted {halted} < written {write} < spawn {spawn}"
+        );
     }
 
     /// The default join retention `R` a field collection created here takes comes from the tombstone retention
