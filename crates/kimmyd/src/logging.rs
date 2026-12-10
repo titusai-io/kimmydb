@@ -3719,9 +3719,8 @@ mod tests {
         format!("{}{}", &source[..list], &source[after..end])
     }
 
-    /// Unit WH, 1d, R3 (7n §6.6, "THE STOPPED STATE IS REMOVED"): no member stops a subscription,
-    /// so the bridge has no instrument counting stopped ones. CLAIM: the bridge registers no
-    /// `kimmy.webhook.subscriptions.invalidated`.
+    /// No member stops a subscription, so the bridge has no instrument counting stopped ones.
+    /// CLAIM: the bridge registers no `kimmy.webhook.subscriptions.invalidated`.
     #[test]
     fn the_bridge_has_no_instrument_for_a_stopped_subscription() {
         let bridge = instrument_source();

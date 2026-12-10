@@ -94,12 +94,12 @@ pub use walk::WalkScope;
 pub mod watch;
 pub mod writer_hold;
 
-/// Test seams of a drop's stops and of the floor's read (unit WH, pair 3, S4): where a stop or a failed read lands in a
-/// late drop's sweep, in its pass over the vector shadow's rows, in a database's drop, and in the read of a collection's
-/// floor, for the rows of kimmy-api that `#[cfg(test)]` hooks cannot reach. Test builds and `test-hooks` only, which
-/// only `[dev-dependencies]` turn on. Each is a thread-local, armed and fired on the thread that applies, drops or reads
-/// (a test's own), and one-shot. **None of them writes anything**: each answers an error where a real stop or a full
-/// disk would, or counts, and a build without them has no seam, no count and no ask.
+/// Test seams of a drop's stops and of the floor's read: where a stop or a failed read lands in a late drop's sweep, in
+/// its pass over the vector shadow's rows, in a database's drop, and in the read of a collection's floor, for the rows
+/// of kimmy-api that `#[cfg(test)]` hooks cannot reach. Test builds and `test-hooks` only, which only
+/// `[dev-dependencies]` turn on. Each is a thread-local, armed and fired on the thread that applies, drops or reads (a
+/// test's own), and one-shot. **None of them writes anything**: each answers an error where a real stop or a full disk
+/// would, or counts, and a build without them has no seam, no count and no ask.
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod drop_seams {
     use std::cell::Cell;

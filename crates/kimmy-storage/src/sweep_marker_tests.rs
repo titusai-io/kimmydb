@@ -3378,7 +3378,7 @@ fn a_clients_vector_of_a_document_of_its_id_alone_is_refused_where_the_drop_was_
 /// | `rewind.rs`, three, with the member stopped | not decided here | not decided here |
 /// | `live_count.rs`, one: `put_bare_tombstone` writing through `put_record` | its callers' | its callers' |
 /// | `engine.rs`, one: a test seam (`test-hooks` only), a live record over a live one under the document's own stamp | not a product write: no worker is woken | the same |
-/// | `docs.rs`, `late_drop.rs`, `engine.rs`: unit WH, pair 3's test seams (`test-hooks` only, in `lib.rs::drop_seams`), S-floor, S-sweep, S-shadow and S-db | they WRITE NOTHING, so add no call: no worker is woken | the same |
+/// | `docs.rs`, `late_drop.rs`, `engine.rs`: the drop seams (`test-hooks` only, in `lib.rs::drop_seams`), S-floor, S-sweep, S-shadow and S-db | they WRITE NOTHING, so add no call: no worker is woken | the same |
 #[test]
 fn every_writer_of_the_documents_table_is_listed() {
     let listed: std::collections::BTreeMap<String, usize> = [

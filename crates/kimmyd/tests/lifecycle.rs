@@ -3684,18 +3684,18 @@ async fn a_start_with_a_write_of_its_own_parked_fails_where_the_member_cannot_be
 }
 
 // ---------------------------------------------------------------------------
-// WH 1c-3: the check of E2's margin against the oplog retention (WH-45)
+// The check of E2's margin against the oplog retention (WH-45)
 // ---------------------------------------------------------------------------
 
-/// The four terms of E2's margin at their defaults, by the test's own arithmetic (the tester's F6: literals, never
-/// the product's function): the heartbeat 60 s, a dispatcher pass 2 s, one retry 16 s (the delivery's deadline 10 s,
-/// the first backoff 4 s, a pass 2 s), the allowed clock difference 300 s.
+/// The four terms of E2's margin at their defaults, by the test's own arithmetic (literals, never the product's
+/// function): the heartbeat 60 s, a dispatcher pass 2 s, one retry 16 s (the delivery's deadline 10 s, the first
+/// backoff 4 s, a pass 2 s), the allowed clock difference 300 s.
 const FOUR_TERMS_AT_DEFAULTS_SECS: u64 = 60 + 2 + 16 + 300;
 
-/// The margin at the defaults: the four terms and 1 s over (as ruled), 379 s.
+/// The margin at the defaults: the four terms and 1 s over, 379 s.
 const MARGIN_AT_DEFAULTS_SECS: u64 = FOUR_TERMS_AT_DEFAULTS_SECS + 1;
 
-/// What the check's warning line says, in part (1c-3's red fixes it): the cure's line carries it.
+/// What the check's warning line says, in part: the cure's line carries it.
 const MARGIN_LINE: &str = "webhook margin";
 
 /// WH-45 (a)'s retention: below the sum of the four terms (a premise, checked
@@ -3764,9 +3764,9 @@ fn warned_of_the_margin(log: &str) -> bool {
     log.lines().any(|line| line.contains("WARN") && line.contains(MARGIN_LINE))
 }
 
-/// WH-45 (a) (7n :1227, as ruled; the tester's F5): an oplog retention BELOW the sum of the four terms (200 s against
-/// 378 s at the defaults). CLAIMS: (1) it STARTS; (2) the log line is written, and the status field says so: this
-/// node's own topology entry carries `webhookMarginWarning`.
+/// WH-45 (a): an oplog retention BELOW the sum of the four terms (200 s against 378 s at the defaults). CLAIMS: (1)
+/// it STARTS; (2) the log line is written, and the status field says so: this node's own topology entry carries
+/// `webhookMarginWarning`.
 #[tokio::test]
 async fn a_retention_below_the_margins_terms_starts_and_says_so() {
     let (started, log, me) = a_node_retaining("wh45a", RETENTION_BELOW_THE_TERMS_SECS).await;

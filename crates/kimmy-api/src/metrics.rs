@@ -5680,10 +5680,10 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
                 // Since ADR-187, one progress age per background writer, with
                 // no startup behind this render to leave any out.
                 + PROGRESS_WRITERS.len()
-                // A third subscription state, for records that do not decode, was counted here; unit WH 1d
-                // removed `invalidated`, so the two states are `active` and `unreadable`, and nothing is added.
-                // ADR-189: batches stopped at a creation waiting for the drop
-                // purger, a third reason for a skipped entry.
+                // A third subscription state, for records that do not decode, was counted here; `invalidated`
+                // is removed, so the two states are `active` and `unreadable`, and nothing is added. ADR-189:
+                // batches stopped at a creation waiting for the drop purger, a third reason for a skipped
+                // entry.
                 + 1
                 // Replicated schema changes applied, pulled and pushed.
                 + 2

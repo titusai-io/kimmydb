@@ -1408,7 +1408,7 @@ mod tests {
         assert!(engine.get(&meta, &DocId::String("a".into())).unwrap().is_some(), "data kept");
     }
 
-    // -- Unit WH, 4d: retention takes a change this member holds as state and has not sent ------------------------------
+    // -- Retention takes a change this member holds as state and has not sent -------------------------------------------
     //
     // A page's document (of a `document` collection) is kept as an entry under a held mark, above the witnessed vector, and
     // raises no time of the collection's mark. Nothing tells a webhook of it but the entry, which a delivery planned under
@@ -1523,7 +1523,7 @@ mod tests {
     /// not raised: no stream of the collection is ended by it; (2) its `webhook` time is raised: a webhook is told of the
     /// change by the row, because the entry is gone; (3) the other collection's mark holds no time; (4) at the mint of the
     /// time (`run_after_the_next_mint`, which runs after the mint and before the commit, on the thread of the pass) g is
-    /// still in the committed log: one transaction removes the entry and raises the time. RED today at 2.
+    /// still in the committed log: one transaction removes the entry and raises the time. RED before the fix at 2.
     #[test]
     fn retention_taking_a_held_change_raises_the_webhook_time_of_its_collection_and_only_that() {
         let HeldAbove { _dirs, b, g, .. } = a_change_held_above_the_cap();
@@ -1656,8 +1656,8 @@ mod tests {
 
     /// The time retention raised survives a backup and a restore: the restored row holds the time the member it came from
     /// held. [`a_change_held_above_the_cap`]; retention takes g; backup, restore, open. SETUP READ: the restored log
-    /// does not hold g. CLAIM: the restored row's `webhook` time is a time, and the one the source held. RED today: the
-    /// source holds none.
+    /// does not hold g. CLAIM: the restored row's `webhook` time is a time, and the one the source held. RED before the
+    /// fix: the source holds none.
     #[test]
     fn the_webhook_time_a_retention_pass_raised_survives_a_restore() {
         let HeldAbove { _dirs, b, g, .. } = a_change_held_above_the_cap();

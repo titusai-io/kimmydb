@@ -13,8 +13,8 @@
 //! next owner resumes from the records rather than from the beginning — see
 //! [`crate::ownership`] for who that is and why deriving it is not leader
 //! election. It takes another member's record only lowered to what it holds
-//! itself (V1-W, unit WH 1c-1), so a change the earlier owner sent and the next
-//! owner lacks is sent again once it arrives: a repeat, never a loss.
+//! itself (V1-W), so a change the earlier owner sent and the next owner lacks
+//! is sent again once it arrives: a repeat, never a loss.
 //!
 //! # At-least-once, and why that is the honest guarantee
 //!
@@ -212,8 +212,8 @@ pub struct DispatchOutcome {
     pub skipped_not_owner: usize,
     /// Subscriptions passed over because they are still backing off.
     pub skipped_backoff: usize,
-    /// Deliveries a keeping receiver refused with `412`, naming the token it holds (unit WH, N2): not a failure of the
-    /// endpoint, and no backoff. The member plans from what was named at its next pass.
+    /// Deliveries a keeping receiver refused with `412`, naming the token it holds: not a failure of the endpoint, and
+    /// no backoff. The member plans from what was named at its next pass.
     pub refused: usize,
 }
 
@@ -239,32 +239,31 @@ pub struct Backoff {
     /// committed after a horizon read first would go unseen.
     #[cfg(test)]
     before_scan: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// Test seam (unit WH, pair 3; WH-34): called ONCE, just after a keeping subscription's window is read
-    /// (`entries_for_delivery`), so a test can apply an entry and then a drop that the window never saw. Taken when it
-    /// runs.
+    /// Test seam (WH-34): called ONCE, just after a keeping subscription's window is read (`entries_for_delivery`), so
+    /// a test can apply an entry and then a drop that the window never saw. Taken when it runs.
     #[cfg(test)]
     after_window: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// Test seam (unit WH, 1b; WH-28): called as a keeping subscription's pass begins, before its one read
-    /// (`resume_verdict`), so a test can bring writes that arrive below the boundary that read takes and inside the
-    /// vector it witnesses.
+    /// Test seam (WH-28): called as a keeping subscription's pass begins, before its one read (`resume_verdict`),
+    /// so a test can bring writes that arrive below the boundary that read takes and inside the vector it
+    /// witnesses.
     #[cfg(test)]
     before_read: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// Test seam (unit WH, 1b; WH-27): called after an endpoint accepted a delivery and before the pass records it.
-    /// `true` stops the member there, as a crash would: nothing of the delivery is recorded and the pass ends.
+    /// Test seam (WH-27): called after an endpoint accepted a delivery and before the pass records it. `true` stops
+    /// the member there, as a crash would: nothing of the delivery is recorded and the pass ends.
     #[cfg(test)]
     stop_after_accept: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
-    /// Test seam (unit WH, 1c-1; WH-46 (c)): called just after a keeping subscription's one read (`resume_verdict`, in
+    /// Test seam (WH-46 (c)): called just after a keeping subscription's one read (`resume_verdict`, in
     /// `start_from_token`), as its pass goes on to plan, so a test can bring an entry that arrives above the vector that
     /// read witnessed.
     #[cfg(test)]
     after_read: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// Test seam (unit WH, 1c-1; WH-50 (d)): called just after a subscription's position is read before its window (the
-    /// version vector, where 1c-1 reads the cap), so a test can bring an entry that arrives above that read.
+    /// Test seam (WH-50 (d)): called just after the cap of a subscription with no token is read (this member's
+    /// witnessed vector), before its window, so a test can bring an entry that arrives above that read.
     #[cfg(test)]
     after_cap_read: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// Test seam (unit WH, 4b; WH-12): called just BEFORE a subscription with no token reads the cap (the witnessed
-    /// vector), so a test can commit a whole page's grant where a read of the span's top taken ahead of the cap would
-    /// miss what the grant raises. A keeping subscription has `before_read` for the same place.
+    /// Test seam (WH-12): called just BEFORE a subscription with no token reads the cap (the witnessed vector), so a
+    /// test can commit a whole page's grant where a read of the span's top taken ahead of the cap would miss what the
+    /// grant raises. A keeping subscription has `before_read` for the same place.
     #[cfg(test)]
     before_cap_read: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -399,9 +398,9 @@ impl Backoff {
 }
 
 /// Read the union of every node's progress for a subscription: the maximum of
-/// every record. The dispatcher does not plan from it (unit WH 1c-1): it plans
-/// from V1-W's place ([`ProgressRecords::place`]), which takes another member's
-/// record only lowered to what this member holds.
+/// every record. The dispatcher does not plan from it: it plans from V1-W's
+/// place ([`ProgressRecords::place`]), which takes another member's record only
+/// lowered to what this member holds.
 ///
 /// An error when the records could not all be read, the node's stop
 /// included: a union of the ones that were would be lower than the truth, and
@@ -423,8 +422,8 @@ pub fn union_progress(
     Ok(progress_records(state, subscription, None)?.union)
 }
 
-/// Every member's progress record of one subscription, as a pass plans from them (unit WH, pair 1c-1; plan draft 7n,
-/// 6.5 V1-W): this member's own, with the stamp of the stored document, apart from the others.
+/// Every member's progress record of one subscription, as a pass plans from them (V1-W): this member's own, with the
+/// stamp of the stored document, apart from the others.
 ///
 /// **A record that does not name every rewind asked for is from before one of them.** What it says was delivered, and
 /// what it says was told of a drop, is of a store that is gone: a write the rewind took away can come back from another
@@ -442,9 +441,9 @@ struct ProgressRecords {
     own: Option<(VersionVector, Option<Stamp>)>,
     /// Every other member's record's delivered vector.
     others: Vec<VersionVector>,
-    /// **`told`** for a subscription with no token (unit WH, pair 3; plan draft 7n, 2.2): the latest `endedThrough` of
-    /// the records used, the registration's seed (the baseline, W5) among them, merged by maximum as `delivered` is.
-    /// `None`: no record says the receiver was told of a removal.
+    /// **`told`** for a subscription with no token: the latest `endedThrough` of the records used, the registration's
+    /// seed (the baseline) among them, merged by maximum as `delivered` is. `None`: no record says the receiver was
+    /// told of a removal.
     ended_through: Option<Hlc>,
     /// What the records say a notice told a receiver with no token of the span ([`SpanTold`]): `heldTold` and `markTold`
     /// of every record, used or not, each merged by maximum as `delivered` is. Where no record names every rewind asked
@@ -452,19 +451,18 @@ struct ProgressRecords {
     span: SpanTold,
     /// The maximum of every record, used or not: what [`union_progress`] answers, and what an `invalidate`'s id names.
     union: VersionVector,
-    /// The rewinds a record has to name (unit WH, pair 3): this member's own, and those the documents of the same walk
-    /// name ([`RewindDocuments`]). The receiver has to have been told of each.
+    /// The rewinds a record has to name: this member's own, and those the documents of the same walk name
+    /// ([`RewindDocuments`]). The receiver has to have been told of each.
     rewinds: Vec<Origin>,
     /// A rewind is asked for, and no record names every one that is.
     before_a_rewind: bool,
 }
 
 impl ProgressRecords {
-    /// **V1-W's adopt test** (plan draft 7n, 6.5, as corrected; hardproblems §4.2): another member's record is adopted
-    /// only where this member has no record of its own, or that record covers the stamp of this member's own record,
-    /// at that stamp's origin. Two stamps are two members' clocks, so the test compares this member's own stamp with a
-    /// figure at this member's own origin. Where it cannot tell (a stamp that cannot be read), it does not adopt: the
-    /// cost is a repeat, never a loss.
+    /// **V1-W's adopt test**: another member's record is adopted only where this member has no record of its own, or
+    /// that record covers the stamp of this member's own record, at that stamp's origin. Two stamps are two members'
+    /// clocks, so the test compares this member's own stamp with a figure at this member's own origin. Where it cannot
+    /// tell (a stamp that cannot be read), it does not adopt: the cost is a repeat, never a loss.
     fn adopts(&self, other: &VersionVector) -> bool {
         match &self.own {
             None => true,
@@ -797,9 +795,9 @@ fn hlc_binary(hlc: Hlc) -> bson::Binary {
     bson::Binary { subtype: bson::spec::BinarySubtype::Generic, bytes: hlc.to_bytes().to_vec() }
 }
 
-/// The field of a progress record with no token that holds `told` (unit WH, pair 3; plan draft 7n, 2.2): the removal
-/// time T its receiver accepted the `invalidate` of, stored as `delivered`'s values are. The registration's seed holds
-/// the baseline (W5). A keeping subscription's `told` is its token's, and its record holds none.
+/// The field of a progress record with no token that holds `told`: the removal time T its receiver accepted the
+/// `invalidate` of, stored as `delivered`'s values are. The registration's seed holds the baseline. A keeping
+/// subscription's `told` is its token's, and its record holds none.
 const ENDED_THROUGH_FIELD: &str = "endedThrough";
 
 /// The `endedThrough` a progress record holds, `None` where it holds none or one that does not read (which counts as
@@ -812,9 +810,9 @@ fn ended_through_of(document: &Document) -> Option<Hlc> {
     Some(Hlc::from_bytes(bytes))
 }
 
-/// The registration's progress seed (unit WH, pair 3; [MINE W5]): `subscription`'s record on this node, delivered up to
-/// `delivered`, with the baseline `endedThrough` where the registering member reads a complete removal T, and none
-/// where T is pending or there is none.
+/// The registration's progress seed: `subscription`'s record on this node, delivered up to `delivered`, with the
+/// baseline `endedThrough` where the registering member reads a complete removal T, and none where T is pending or
+/// there is none.
 pub(crate) fn progress_seed(
     state: &SharedState,
     subscription: &str,
@@ -840,8 +838,8 @@ fn progress_record_id(node_id: NodeId, subscription: &str) -> String {
 const HELD_TOLD_FIELD: &str = "heldTold";
 const MARK_TOLD_FIELD: &str = "markTold";
 
-/// **Leave the other members the document that says that this store was rewound** (unit WH, pair 3): `rewind:<origin>`,
-/// the origin this store got from its last rewind, in the progress collection, where every member reads it.
+/// **Leave the other members the document that says that this store was rewound**: `rewind:<origin>`, the origin this
+/// store got from its last rewind, in the progress collection, where every member reads it.
 ///
 /// It writes only where this store has a rewind, the progress collection is there, and the document is not: one document
 /// for each rewind, never replaced, with no field but its id. **It never creates the collection;** a later call writes
@@ -865,11 +863,11 @@ pub fn write_the_rewind(state: &SharedState) -> kimmy_storage::Result<()> {
     state.engine.insert(&meta, doc! { "_id": id }).map(|_| ())
 }
 
-/// Record what this node has delivered, and `told` (unit WH, pair 3; plan draft 7n, 2.2): the record is replaced whole,
-/// so EVERY write carries `endedThrough`, the heartbeat's among them. It only ever holds a removal's time T: what the
-/// records already told, or a T whose `invalidate` the receiver has just accepted. **It carries `heldTold` and
-/// `markTold` the same way**: what the records already told of the span, or what an `invalidate` the receiver has just
-/// accepted told. A writer that left them out would have the span told again.
+/// Record what this node has delivered, and `told`: the record is replaced whole, so EVERY write carries
+/// `endedThrough`, the heartbeat's among them. It only ever holds a removal's time T: what the records already told, or
+/// a T whose `invalidate` the receiver has just accepted. **It carries `heldTold` and `markTold` the same way**: what
+/// the records already told of the span, or what an `invalidate` the receiver has just accepted told. A writer that
+/// left them out would have the span told again.
 fn record_progress(
     state: &SharedState,
     subscription: &str,
@@ -893,31 +891,30 @@ fn insert_span(document: &mut Document, span: &SpanTold) {
     }
 }
 
-// --- N2: a receiver that keeps a token (unit WH, pair 1a; plan draft 7n, 6.1 to 6.4) ---------------------------------
+// --- N2: a receiver that keeps a token -------------------------------------------------------------------------------
 //
 // A webhook is a change stream whose client is the receiver. A subscription registered with `receiverToken: true` sends
 // every delivery FROM the token it believes the receiver holds and TO the token the delivery leads to, both in the
 // signed body. The receiver applies a delivery only where `from` is the token it holds, stores `to`, and answers 2xx
 // with `X-Kimmy-Token: <to>`; otherwise it applies nothing and answers `412` naming the token it holds, or `none`.
 //
-// For a keeping receiver the TOKEN decides what it is sent ([MINE W11]): the member plans from the token's delivered
-// vector, lowered to what it holds (V1, unit WH 1c-1), and the progress records keep only what each member heard the
-// receiver hold ([MINE W15]). A subscription with no token is delivered as before.
+// For a keeping receiver the TOKEN decides what it is sent: the member plans from the token's delivered vector,
+// lowered to what it holds (V1), and the progress records keep only what each member heard the receiver hold. A
+// subscription with no token is delivered as before.
 
 /// The header a keeping receiver answers with: the token it now holds, or [`HOLDS_NONE`].
 const TOKEN_HEADER: &str = "x-kimmy-token";
 
-/// What a receiver that holds no token names ([MINE W25]): no issued token is that short.
+/// What a receiver that holds no token names: no issued token is that short.
 const HOLDS_NONE: &str = "none";
 
 /// The first byte of a keeping receiver's token, ahead of the subscription's digest.
 const TOKEN_TAG: u8 = b'W';
 
-/// The bytes of the subscription's digest a token carries ([MINE W11]: the token holds the subscription).
+/// The bytes of the subscription's digest a token carries (the token holds the subscription).
 const TOKEN_DIGEST_LEN: usize = 8;
 
-/// The reason a receiver is told to read again because this member cannot continue from its token (E3; the name
-/// ruled in unit WH 1d).
+/// The reason a receiver is told to read again because this member cannot continue from its token (E3).
 const EVENTS_NOT_RETAINED: &str = "EventsNotRetained";
 
 fn subscription_digest(subscription: &str) -> [u8; TOKEN_DIGEST_LEN] {
@@ -928,8 +925,8 @@ fn subscription_digest(subscription: &str) -> [u8; TOKEN_DIGEST_LEN] {
     out
 }
 
-/// A keeping receiver's token on the wire ([MINE W11]): base64url over a tag, the subscription's digest and an issued
-/// resume token, which carries the issuing member, the delivered vector, H and the chain's `lowest`.
+/// A keeping receiver's token on the wire: base64url over a tag, the subscription's digest and an issued resume
+/// token, which carries the issuing member, the delivered vector, H and the chain's `lowest`.
 fn encode_token(subscription: &str, token: &ResumeToken) -> String {
     use base64::Engine as _;
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -942,8 +939,8 @@ fn encode_token(subscription: &str, token: &ResumeToken) -> String {
 }
 
 /// [`encode_token`]'s inverse. `None` for a token that does not decode, is not an issued token, or is another
-/// subscription's ([MINE W23]: a failed delivery, never a silent reset). Its sizes are bounded at decode as a stream
-/// token's are.
+/// subscription's (a failed delivery, never a silent reset). Its sizes are bounded at decode as a stream token's
+/// are.
 fn decode_token(subscription: &str, text: &str) -> Option<ResumeToken> {
     use base64::Engine as _;
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -955,7 +952,7 @@ fn decode_token(subscription: &str, text: &str) -> Option<ResumeToken> {
     ResumeToken::decode_client(&b64.encode(inner)).ok()
 }
 
-/// What a member believes a keeping receiver holds ([MINE W15]), as a progress record keeps it.
+/// What a member believes a keeping receiver holds, as a progress record keeps it.
 #[derive(Clone, Debug, Default)]
 struct Belief {
     /// The token the receiver is believed to hold, sent as `from`. Empty: it holds none.
@@ -967,8 +964,8 @@ struct Belief {
 }
 
 /// Record what this member heard a keeping receiver hold, with the delivered vector of the token it plans from, and
-/// the arrival boundary in force (N2-D, unit WH 1b; plan draft 7n, 6.4). **Every write of the record carries the
-/// boundary:** the record is replaced whole, so a write that left it out would lose it.
+/// the arrival boundary in force (N2-D). **Every write of the record carries the boundary:** the record is replaced
+/// whole, so a write that left it out would lose it.
 fn record_keeping(
     state: &SharedState,
     subscription: &str,
@@ -1131,13 +1128,13 @@ fn read_boundary(state: &SharedState, subscription: &str) -> kimmy_storage::Resu
         .and_then(|boundary| u64::try_from(boundary).ok()))
 }
 
-/// The belief to plan from: of every member's record of `subscription`, the one heard latest ([MINE W15]). `None`
-/// where no record holds one: the first delivery, from nothing. A wrong choice costs one refused request, never a
-/// wrong send: N2 is the guard.
+/// The belief to plan from: of every member's record of `subscription`, the one heard latest. `None` where no
+/// record holds one: the first delivery, from nothing. A wrong choice costs one refused request, never a wrong
+/// send: N2 is the guard.
 ///
-/// **And the rewinds the receiver has to have been told of** (unit WH, pair 3), read in the same walk: `own`, this
-/// store's own rewind, and those the progress collection's documents name ([`RewindDocuments`]). So the dispatcher walks
-/// the collection no more often than it did.
+/// **And the rewinds the receiver has to have been told of**, read in the same walk: `own`, this store's own rewind, and
+/// those the progress collection's documents name ([`RewindDocuments`]). So the dispatcher walks the collection no more
+/// often than it did.
 fn read_belief(
     state: &SharedState,
     subscription: &str,
@@ -1170,8 +1167,7 @@ fn read_belief(
     Ok((latest, documents.keys(state.engine.node_id(), own)))
 }
 
-/// What one keeping subscription waits for (N1's wait, [MINE W16]): the nodes whose writes this member lacks, and
-/// since when.
+/// What one keeping subscription waits for (N1's wait): the nodes whose writes this member lacks, and since when.
 #[derive(Clone, Debug)]
 pub struct Wait {
     nodes: Vec<NodeId>,
@@ -1214,8 +1210,8 @@ fn end_wait(state: &SharedState, subscription: &str) {
     }
 }
 
-/// The subscription `id`'s `waitingOn` status ([MINE W16]): each node this member waits for, since when (its clock,
-/// ms), and whether the member list holds it. Empty where it waits for nothing.
+/// The subscription `id`'s `waitingOn` status: each node this member waits for, since when (its clock, ms), and
+/// whether the member list holds it. Empty where it waits for nothing.
 pub(crate) fn waiting_on(state: &SharedState, id: &Value) -> Value {
     let Some(id) = id.as_str() else { return json!([]) };
     let members = state.members().map(kimmy_cluster::Members::node_ids);
@@ -1235,8 +1231,8 @@ pub(crate) fn waiting_on(state: &SharedState, id: &Value) -> Value {
     )
 }
 
-/// A subscription whose receiver this member cannot reach now (unit WH 1c-2, Q6): it waits under backoff and stays
-/// active, and its status says why.
+/// A subscription whose receiver this member cannot reach now: it waits under backoff and stays active, and its
+/// status says why.
 #[derive(Clone, Debug)]
 pub struct Unreachable {
     /// This member's clock (ms) at the first failed delivery of the run.
@@ -1253,8 +1249,8 @@ pub struct Unreachable {
 /// A delivery of `plan` failed with `answer`: the subscription's `unreachable` status begins, or goes on.
 fn note_unreachable(state: &SharedState, plan: &Planned, answer: &str) {
     // A read-again leads its envelope, alone or ahead of the change events (`assemble`'s `first`); no change
-    // event is an `invalidate`. A drop's `invalidate` (unit WH, pair 3) is not a read-again: it is the removal told,
-    // and `readAgain` names only the two read-again reasons.
+    // event is an `invalidate`. A drop's `invalidate` is not a read-again: it is the removal told, and `readAgain`
+    // names only the two read-again reasons.
     let read_again = serde_json::from_str::<Value>(&plan.delivery.body)
         .ok()
         .and_then(|body| body["events"].as_array().cloned())
@@ -1291,9 +1287,9 @@ pub(crate) fn unreachable_of(state: &SharedState, id: &Value) -> Option<Value> {
     }))
 }
 
-/// A drop's `invalidate` held by hold (a) (unit WH, pair 3; plan draft 7n, 3, draft 7g): a change of the dropped life,
-/// at or below T, that this member holds only above its cap (as a page left it), waited for so that `told` does not
-/// filter it for good. The hold ends when a pull brings the cover, or retention takes the change.
+/// A drop's `invalidate` held by hold (a): a change of the dropped life, at or below T, that this member holds only
+/// above its cap (as a page left it), waited for so that `told` does not filter it for good. The hold ends when a pull
+/// brings the cover, or retention takes the change.
 #[derive(Clone, Debug)]
 pub struct DropHold {
     /// This member's clock (ms) when the hold was first seen.
@@ -1360,18 +1356,18 @@ fn read_again_place(
     cap
 }
 
-/// Where a keeping subscription's pass starts (6.4): the token it believes the receiver holds.
+/// Where a keeping subscription's pass starts: the token it believes the receiver holds.
 struct FromToken {
     /// What the records say the receiver holds; default (holds none, no place) where none says.
     belief: Belief,
     /// The token planned from, decoded; `None` for the first delivery.
     place: Option<ResumeToken>,
-    /// The token's delivered vector, as it stands; for the first delivery, V1-W's place under the cap (the records,
-    /// unit WH 1c-1). The pass plans from it lowered to the cap ([`Self::cap`]).
+    /// The token's delivered vector, as it stands; for the first delivery, V1-W's place under the cap (the
+    /// records). The pass plans from it lowered to the cap ([`Self::cap`]).
     delivered: VersionVector,
-    /// **The cap** (unit WH, pair 1c-1; plan draft 7n, 6.4 step 3): the witnessed vector of the pass's one read
-    /// (`resume_verdict`'s; for the first delivery, the read of it the records are lowered to). Nothing above it is
-    /// planned, and the pass's place is never raised above it.
+    /// **The cap**: the witnessed vector of the pass's one read (`resume_verdict`'s; for the first delivery, the
+    /// read of it the records are lowered to). Nothing above it is planned, and the pass's place is never raised
+    /// above it.
     cap: VersionVector,
     /// The token's H, which every event sent joins.
     h: VersionVector,
@@ -1386,17 +1382,16 @@ struct FromToken {
     /// This pass rewrote this member's own record for N2-D (a token another member issued): its stamp is this pass's,
     /// and says nothing of when coverage was last written.
     rewrote_record: bool,
-    /// **`told`** (unit WH, pair 3; plan draft 7n, 2.2 and 6.3, [MINE W11]): the removal time the receiver was told of.
-    /// On a token, the token's `endedThrough`, and the records decide nothing. For the first delivery, the records'
-    /// (the registration's seed, W5), as a pass with no token reads it: its first `to` carries it. `None`: nothing
-    /// told.
+    /// **`told`**: the removal time the receiver was told of. On a token, the token's `endedThrough`, and the records
+    /// decide nothing. For the first delivery, the records' (the registration's seed), as a pass with no token reads
+    /// it: its first `to` carries it. `None`: nothing told.
     told: Option<Hlc>,
-    /// **The floor, as T's judgement** (unit WH, pair 3, cure site 0, ruled option (3)): the verdict refused the token
-    /// `BelowTheFloor`. Only drops set a floor, so for a keeping webhook that refusal is not a read-again: the pass
-    /// plans from the token, and [`owes_the_drop`] reads this with the token's own `lowest` and T.
+    /// **The floor, as T's judgement**: the verdict refused the token `BelowTheFloor`. Only drops set a floor, so for
+    /// a keeping webhook that refusal is not a read-again: the pass plans from the token, and [`owes_the_drop`] reads
+    /// this with the token's own `lowest` and T.
     below_the_floor: bool,
-    /// The stored union of every member's progress record (unit WH, pair 3; [`ProgressRecords::union`]), read for the
-    /// first delivery only: a read-again there takes its `B` from it, as a pass with no token does. Empty on a token.
+    /// The stored union of every member's progress record ([`ProgressRecords::union`]), read for the first delivery
+    /// only: a read-again there takes its `B` from it, as a pass with no token does. Empty on a token.
     union: VersionVector,
     /// **The arrival position of the pass's one read**, the same read as [`Self::cap`]: where the fresh arrival boundary
     /// of every read-again is taken ([`take_boundary`]).
@@ -1404,15 +1399,15 @@ struct FromToken {
     /// What the receiver was told of the span: the token's `heldTold`, mark times told and "tell the drop again". Empty
     /// for the first delivery: a new subscription is owed the span.
     span: SpanTold,
-    /// **The rewinds the receiver has to have been told of** (unit WH, pair 3): this store's own and those the progress
-    /// collection's documents name, read in the walk this start made ([`read_belief`]; for the first delivery,
+    /// **The rewinds the receiver has to have been told of**: this store's own and those the progress collection's
+    /// documents name, read in the walk this start made ([`read_belief`]; for the first delivery,
     /// [`progress_records`]). Every `invalidate` of the pass tells each ([`pays_of`]).
     rewinds: Vec<Origin>,
 }
 
 impl FromToken {
     /// The receiver holds none, and this member knows a place: it is owed one read-again with `from` empty, ahead of
-    /// what is sent from the place ([MINE W20]).
+    /// what is sent from the place.
     fn lost(&self) -> bool {
         self.belief.holds.is_empty() && self.place.is_some()
     }
@@ -1433,18 +1428,18 @@ enum KeepingStart {
 /// [`kimmy_storage::Engine::resume_verdict`] on the token the belief names (the one read, the refusals, N1), with N1's
 /// wait answered first (E4).
 ///
-/// **N2-D** (unit WH, pair 1b; plan draft 7n, 6.4): a pass that plans from a token another member issued takes the
-/// arrival boundary from the verdict's one read (`position`, [MINE 17]: no second read) and records it in this member's
-/// OWN progress record BEFORE it sends; the record write failing, nothing is sent. Every other pass judges by the
-/// boundary its record holds, read here: the boundary stays until the member next plans from another member's token. It
-/// is held in the record and not in memory, because a batch cut short leaves older entries for a later pass, which plans
-/// from this member's own token, perhaps after a restart. A member restarted while its belief still names another
-/// member's token (it stopped after the receiver accepted, before its record was written) takes a fresh boundary again,
-/// b2 at or above the b1 it took before: what arrived between the two is judged too, which is resume-safe, since every
-/// entry below b2 is one this member held before it sent from that token. A token "another member issued" is one of
-/// another ORIGIN (node and epoch), as `resume_verdict`'s refusals judge it: this node's own token from an earlier
-/// epoch (before a restore or a rewind minted the present one) is another member's, and the pass takes a fresh boundary
-/// rather than trust a record the restore or rewind may have taken back.
+/// **N2-D**: a pass that plans from a token another member issued takes the arrival boundary from the verdict's one read
+/// (`position`: no second read) and records it in this member's OWN progress record BEFORE it sends; the record write
+/// failing, nothing is sent. Every other pass judges by the boundary its record holds, read here: the boundary stays
+/// until the member next plans from another member's token. It is held in the record and not in memory, because a batch
+/// cut short leaves older entries for a later pass, which plans from this member's own token, perhaps after a restart. A
+/// member restarted while its belief still names another member's token (it stopped after the receiver accepted, before
+/// its record was written) takes a fresh boundary again, b2 at or above the b1 it took before: what arrived between the
+/// two is judged too, which is resume-safe, since every entry below b2 is one this member held before it sent from that
+/// token. A token "another member issued" is one of another ORIGIN (node and epoch), as `resume_verdict`'s refusals
+/// judge it: this node's own token from an earlier epoch (before a restore or a rewind minted the present one) is
+/// another member's, and the pass takes a fresh boundary rather than trust a record the restore or rewind may have taken
+/// back.
 ///
 /// `removal` is this member's own removal of the collection, and `own` this store's own rewind. The rewinds the receiver
 /// has to have been told of are it and those the progress collection's documents name ([`FromToken::rewinds`]): where
@@ -1477,8 +1472,8 @@ fn start_from_token(
     };
     let Some(token) = place else {
         end_wait(state, &job.id);
-        // The first delivery (Q9) starts as a tokenless pass does: V1-W's place, under the cap this read takes. With
-        // no record of its own, this member adopts another's, lowered; from its first accepted send the token rules.
+        // The first delivery starts as a tokenless pass does: V1-W's place, under the cap this read takes. With no
+        // record of its own, this member adopts another's, lowered; from its first accepted send the token rules.
         let records = progress_records(state, &job.id, own)?;
         // The position and the cap are ONE read: a read-again of the first delivery takes its boundary from the same
         // position as it takes its cap.
@@ -1540,13 +1535,12 @@ fn start_from_token(
         },
         rewinds,
     };
-    // **Cure site 0** (unit WH, pair 3, ruled; option (3)): ADR-278's floor refusal is the stream's, and stays so in
-    // `resume_verdict`. Here, in the webhook's own reading of it, it is REPLACED by T's judgement, and never sends an
-    // `EventsNotRetained`: only drops set a floor. The pass plans from the token, and its owed test
-    // ([`owes_the_drop`]) reads the refusal with the token's own `lowest` and T, never `told`: where `lowest` is at or
-    // below T the drop's order is owed whatever `told` says; a token refused by its stamp alone is planned from as any
-    // token is. `Rewound` and `Collected` are refused as before; a span held as state is not a refusal here, it is told by
-    // a notice ([`SpanDue`]).
+    // **The floor is not a refusal here**: ADR-278's floor refusal is the stream's, and stays so in `resume_verdict`.
+    // Here, in the webhook's own reading of it, it is REPLACED by T's judgement, and never sends an `EventsNotRetained`:
+    // only drops set a floor. The pass plans from the token, and its owed test ([`owes_the_drop`]) reads the refusal with
+    // the token's own `lowest` and T, never `told`: where `lowest` is at or below T the drop's order is owed whatever
+    // `told` says; a token refused by its stamp alone is planned from as any token is. `Rewound` and `Collected` are
+    // refused as before; a span held as state is not a refusal here, it is told by a notice ([`SpanDue`]).
     let refused = match verdict.refused {
         Some(ResumeRefusal::BelowTheFloor) => {
             from.below_the_floor = true;
@@ -1603,10 +1597,10 @@ fn take_boundary(
     Ok(())
 }
 
-/// A keeping token issued by this member, at `stamp`, for `delivered`, with H, the chain's `lowest`, and `endedThrough`
-/// (unit WH, pair 3; [MINE W11]): the removal time its receiver was told of, carried into EVERY token issued, a
-/// read-again's and an empty delivery's among them, so a token never forgets what was told. It carries what was told of
-/// the span (`span`) the same way.
+/// A keeping token issued by this member, at `stamp`, for `delivered`, with H, the chain's `lowest`, and
+/// `endedThrough`: the removal time its receiver was told of, carried into EVERY token issued, a read-again's and an
+/// empty delivery's among them, so a token never forgets what was told. It carries what was told of the span (`span`)
+/// the same way.
 #[allow(clippy::too_many_arguments)]
 fn keeping_token(
     state: &SharedState,
@@ -1645,22 +1639,21 @@ fn stamp_for(state: &SharedState, from: &FromToken, delivered: &VersionVector) -
     )
 }
 
-/// **The stamp of the token a read-again or a drop's `invalidate` leads to** (unit WH, pair 3, cure site 0; ruled, R1):
-/// the top of the pass's cap, as [`stamp_for`] gives it for the cap, which is the stamp of the read-again the event
-/// replaces, kept. A drop's `invalidate` takes it, and so does every read-again, alone ([`read_again`]) or leading a
-/// frame ([`keeping_delivery`]), wherever its place falls short of the cap. It is not raised where it is at or below T:
-/// the told token is not before T because its `endedThrough` is T and its chain has no `lowest`, and the floor may
-/// still refuse it by its stamp, which the owed test does not act on ([`owes_the_drop`]). The cap's top, not the
-/// place's: the receiver reads again under the cap, so a rewind that discards what that read showed discards the
-/// stamp, and the token is refused `Rewound`. It lasts only until the next delivery the receiver accepts: an ordinary
-/// delivery's token is stamped at its own last event.
+/// **The stamp of the token a read-again or a drop's `invalidate` leads to**: the top of the pass's cap, as
+/// [`stamp_for`] gives it for the cap, which is the stamp of the read-again the event replaces, kept. A drop's
+/// `invalidate` takes it, and so does every read-again, alone ([`read_again`]) or leading a frame
+/// ([`keeping_delivery`]), wherever its place falls short of the cap. It is not raised where it is at or below T: the
+/// told token is not before T because its `endedThrough` is T and its chain has no `lowest`, and the floor may still
+/// refuse it by its stamp, which the owed test does not act on ([`owes_the_drop`]). The cap's top, not the place's: the
+/// receiver reads again under the cap, so a rewind that discards what that read showed discards the stamp, and the
+/// token is refused `Rewound`. It lasts only until the next delivery the receiver accepts: an ordinary delivery's token
+/// is stamped at its own last event.
 fn told_stamp(state: &SharedState, from: &FromToken) -> Stamp {
     stamp_for(state, from, &from.cap)
 }
 
-/// **Whether the drop's `invalidate` is owed this pass** (unit WH, pair 3; plan draft 7n, 3, rule 2; cure site 0, ruled
-/// option (3)): only where T is complete here (a pending removal owes nothing yet, and the pass plans as it would
-/// without it), and then
+/// **Whether the drop's `invalidate` is owed this pass**: only where T is complete here (a pending removal owes nothing
+/// yet, and the pass plans as it would without it), and then
 /// - **by `told`:** T is above the removal time the receiver was told of;
 /// - **by the floor, for a keeping receiver:** its token was refused `BelowTheFloor` and the token's own chain `lowest`
 ///   (not the stamp it falls back to) is at or below T: the chain delivered something of the life T ended, so the
@@ -1698,11 +1691,11 @@ fn behind_a_told_drop(removal: &kimmy_storage::RemovalTime, told: Option<Hlc>) -
 // from it, which an `invalidate` adds to the mark times it tells (`markTold`, [`SpanTold::marks`]): a receiver whose token
 // or record names it has read since.
 
-// **The rewind travels** (unit WH, pair 3). A member that joins later, or was away, has to tell the receiver of a rewind
-// it did not take. So a rewound store leaves a document in the progress collection, which replicates as a record does:
-// `rewind:<origin>`, one for each rewind, never replaced ([`write_the_rewind`]). Whoever holds a record that names a
-// rewind holds its document: by entries the document is stamped below every record that names it, and by pages
-// `rewind:` comes before `wh_`.
+// **The rewind travels**. A member that joins later, or was away, has to tell the receiver of a rewind it did not take.
+// So a rewound store leaves a document in the progress collection, which replicates as a record does: `rewind:<origin>`,
+// one for each rewind, never replaced ([`write_the_rewind`]). Whoever holds a record that names a rewind holds its
+// document: by entries the document is stamped below every record that names it, and by pages `rewind:` comes before
+// `wh_`.
 
 /// The prefix of the id of a rewind's document. No subscription's id starts so: a subscription's is `wh_` and a UUID,
 /// and its records' ids start with it.
@@ -1918,26 +1911,25 @@ fn pays_of(
     Ok(Pays { due, told })
 }
 
-/// **W6's `eventId` of an `invalidate`** (unit WH, pair 3; plan draft 7n, 3.1): `invalidate-<collection id, 16
-/// hex>-<B>- <point>`, `B` an `Hlc` written as its `Display` (`{wall}.{counter}`, the text of every event's
-/// `clusterTime`), and `<point>` what the delivery continues from ([`point_of_from`], [`point_of_union`]). A retry of
-/// the same send repeats it; a delivery accepted in between changes it.
+/// **The `eventId` of an `invalidate`**: `invalidate-<collection id, 16 hex>-<B>-<point>`, `B` an `Hlc` written as
+/// its `Display` (`{wall}.{counter}`, the text of every event's `clusterTime`), and `<point>` what the delivery
+/// continues from ([`point_of_from`], [`point_of_union`]). A retry of the same send repeats it; a delivery accepted
+/// in between changes it.
 fn invalidate_id(job: &Job, b: Hlc, point: &str) -> String {
     format!("invalidate-{:016x}-{b}-{point}", job.collection_id)
 }
 
-/// `<point>` for a keeping receiver (W6): the first 16 hex characters of the SHA-256 of the `from` token as it is sent
-/// in the body (empty for a first delivery, or a receiver that holds none). A token's digest as a coverage names it.
+/// `<point>` for a keeping receiver: the first 16 hex characters of the SHA-256 of the `from` token as it is sent in
+/// the body (empty for a first delivery, or a receiver that holds none). A token's digest as a coverage names it.
 fn point_of_from(from: &str) -> String {
     token_digest(from)
 }
 
-/// `<point>` for a receiver with no token (W6; the byte form ruled, Q-R3): the first 16 hex characters of the SHA-256
-/// of the stored union's BSON bytes, the vector written as a progress record writes `delivered`
-/// ([`delivered_document`]). **An `invalidate` that pays a top or a mark time hashes what it pays after the union**
-/// (`pays`: the owed tops, this member's mark time with the member, and the rewinds it tells of): two events of one union
-/// that tell different things have two ids, so a receiver that drops an id it has acted on never drops one that tells it
-/// more.
+/// `<point>` for a receiver with no token: the first 16 hex characters of the SHA-256 of the stored union's BSON bytes,
+/// the vector written as a progress record writes `delivered` ([`delivered_document`]). **An `invalidate` that pays a top
+/// or a mark time hashes what it pays after the union** (`pays`: the owed tops, this member's mark time with the member,
+/// and the rewinds it tells of): two events of one union that tell different things have two ids, so a receiver that
+/// drops an id it has acted on never drops one that tells it more.
 ///
 /// **`EventsNotRetained` hashes its place last** (`place`, [`ReadAgainPlace`]): its record moves over changes that were
 /// never sent, so its id says how far. The place alone, without what is paid. `None` for the span's notice and the drop's
@@ -1969,10 +1961,9 @@ fn top_hlc(vector: &VersionVector) -> Hlc {
     top_of(vector).map_or(Hlc::ZERO, |top| top.hlc)
 }
 
-/// **`B` of a keeping read-again** (unit WH, pair 3; the WH 3 brief, (a) 5, ruled), never this member's cap or
-/// progress: on a token, from the TOKEN the receiver presented, which every member decodes the same (the `Hlc` of the
-/// top of its delivered vector, else of its own stamp); on a first delivery, which plans as a pass with no token does,
-/// from the stored union; else [`Hlc::ZERO`].
+/// **`B` of a keeping read-again**, never this member's cap or progress: on a token, from the TOKEN the receiver
+/// presented, which every member decodes the same (the `Hlc` of the top of its delivered vector, else of its own
+/// stamp); on a first delivery, which plans as a pass with no token does, from the stored union; else [`Hlc::ZERO`].
 fn read_again_b(from: &FromToken) -> Hlc {
     match &from.place {
         Some(token) => top_of(&from.delivered).map_or(token.hlc, |top| top.hlc),
@@ -1980,9 +1971,9 @@ fn read_again_b(from: &FromToken) -> Hlc {
     }
 }
 
-/// An `invalidate` event (unit WH, pair 3; plan draft 7n, 3.1): the receiver reads the collection again, replaces its
-/// copy, and applies later events on top, whatever the `reason` (which only says why). `clusterTime` is `b` in the
-/// id's own text, and the id is W6's.
+/// An `invalidate` event: the receiver reads the collection again, replaces its copy, and applies later events on
+/// top, whatever the `reason` (which only says why). `clusterTime` is `b` in the id's own text, and the id is
+/// [`invalidate_id`]'s.
 fn invalidate_event(job: &Job, reason: &str, b: Hlc, point: &str) -> Value {
     json!({
         "eventId": invalidate_id(job, b, point),
@@ -2010,8 +2001,8 @@ fn keeping_envelope(subscription: &str, from: &str, to: &str, events: &[Value]) 
 /// `delivered`: the receiver reads again and goes on from there. The new token's H is the old one lowered, origin by
 /// origin, to the pass's cap (an `invalidate` adds nothing to it): H is unchanged wherever N1 passed; it is lowered
 /// only where a rewind discarded what it names, so the next pass does not refuse the token this member has just issued
-/// for the same discarded write. The chain's `lowest` starts again with the read, and `told` is carried (unit WH, pair
-/// 3). Its `invalidate` carries W6's id, with `B` from the presented token ([`read_again_b`]).
+/// for the same discarded write. The chain's `lowest` starts again with the read, and `told` is carried. Its
+/// `invalidate` carries the `invalidate` id, with `B` from the presented token ([`read_again_b`]).
 ///
 /// **The token's stamp is the top of the cap** ([`told_stamp`]), whatever `delivered` is: the receiver reads again
 /// under the cap, so a rewind that discards what that read showed must discard the stamp. Taken from `delivered`, a
@@ -2043,12 +2034,11 @@ fn read_again(
     keeping_alone(job, from, to, delivered, event)
 }
 
-/// **The drop's `invalidate` to a keeping receiver** (unit WH, pair 3; plan draft 7n, 3 and 3.1; cure sites 0 and 4):
-/// ONE event, alone, `reason` `CollectionDropped`, `B` = T (the cut), `<point>` the `from` as sent. Its `to` covers the
-/// place carried as far as the pass may (`delivered`: never past a wanted entry above T, which still goes after it),
-/// and carries `endedThrough` = T, the chain's `lowest` started again and the stamp of the cap's top
-/// ([`told_stamp`]). So the told token is not before T, and nothing of the collection at or below T is sent after
-/// it. H is unmoved: an `invalidate` adds nothing to it.
+/// **The drop's `invalidate` to a keeping receiver**: ONE event, alone, `reason` `CollectionDropped`, `B` = T (the
+/// cut), `<point>` the `from` as sent. Its `to` covers the place carried as far as the pass may (`delivered`: never
+/// past a wanted entry above T, which still goes after it), and carries `endedThrough` = T, the chain's `lowest`
+/// started again and the stamp of the cap's top ([`told_stamp`]). So the told token is not before T, and nothing of the
+/// collection at or below T is sent after it. H is unmoved: an `invalidate` adds nothing to it.
 ///
 /// **It pays the span too** (`pays`), and its `B` stays T: where a drop and a span are owed together this one event is
 /// told, after the held entries at or below T, and no notice goes beside it. Its token carries "tell the drop again" as
@@ -2204,12 +2194,12 @@ fn empty_delivery(
     }
 }
 
-/// E3's read-again for a receiver with NO token (unit WH, 1c-2): one delivery carrying one bare `invalidate`,
-/// `EventsNotRetained`, alone. Once it is accepted, the record is raised from `progress` to `place` at every origin
-/// (`through` the whole window), so what lies at or below it is covered by the receiver's read and not sent. `place` is the
-/// cap of the pass that FIRST planned the event ([`ReadAgainPlace`]), never a later pass's. No event is counted as
-/// delivered. Its id's `B` comes from the stored union (`union`, unit WH, pair 3: its top, [`Hlc::ZERO`] where it is
-/// empty), its `<point>` from the union and then the place, and its record keeps `told`.
+/// E3's read-again for a receiver with NO token: one delivery carrying one bare `invalidate`, `EventsNotRetained`, alone.
+/// Once it is accepted, the record is raised from `progress` to `place` at every origin (`through` the whole window), so
+/// what lies at or below it is covered by the receiver's read and not sent. `place` is the cap of the pass that FIRST
+/// planned the event ([`ReadAgainPlace`]), never a later pass's. No event is counted as delivered. Its id's `B` comes from
+/// the stored union (`union`: its top, [`Hlc::ZERO`] where it is empty), its `<point>` from the union and then the place,
+/// and its record keeps `told`.
 ///
 /// **It pays the span its pass read** (`pays`): where something is owed its `B` is the owed top, or the time of the mark
 /// that is owed, and its `<point>` hashes what it pays ([`point_of_union`]); its record keeps what the pass read.
@@ -2249,10 +2239,10 @@ fn bare_read_again_event(job: &Job, reason: &str, union: &VersionVector, pays: &
     invalidate_event(job, reason, b, &point_of_union(union, &pays.due, None))
 }
 
-/// **The drop's `invalidate` to a receiver with no token** (unit WH, pair 3; plan draft 7n, 3 and 3.1): ONE bare event,
-/// alone, `reason` `CollectionDropped`, `B` = T, `<point>` the stored union. Once it is accepted the record moves as
-/// far as `through` (never past a wanted entry above T, which still goes after it) and keeps `endedThrough` = T. It pays
-/// the span too (`pays`): its `<point>` hashes what it pays, and its record keeps what the pass read.
+/// **The drop's `invalidate` to a receiver with no token**: ONE bare event, alone, `reason` `CollectionDropped`, `B` =
+/// T, `<point>` the stored union. Once it is accepted the record moves as far as `through` (never past a wanted entry
+/// above T, which still goes after it) and keeps `endedThrough` = T. It pays the span too (`pays`): its `<point>` hashes
+/// what it pays, and its record keeps what the pass read.
 #[allow(clippy::too_many_arguments)]
 fn bare_drop_notice(
     job: Job,
@@ -2351,11 +2341,11 @@ fn wanted(entry: &OplogEntry, collection_id: u64, operations: &[String]) -> bool
     operations.is_empty() || operations.iter().any(|o| o == name)
 }
 
-/// **What a keeping subscription's batch is taken from** (unit WH, pair 2; plan draft 7n, 4): its `operations` is judged
-/// on the name SENT, which only the read makes (a `field` entry is shown as the member holds the document), so a document
-/// entry of the collection is taken here whatever its kind, and judged after the read ([`assemble`]); what the list
-/// leaves out is then covered as an entry that is not wanted is. A list that names no document operation lists no
-/// document event under any name, so there, and for any other entry, it is judged as [`wanted`] judges it.
+/// **What a keeping subscription's batch is taken from**: its `operations` is judged on the name SENT, which only the
+/// read makes (a `field` entry is shown as the member holds the document), so a document entry of the collection is taken
+/// here whatever its kind, and judged after the read ([`assemble`]); what the list leaves out is then covered as an entry
+/// that is not wanted is. A list that names no document operation lists no document event under any name, so there, and
+/// for any other entry, it is judged as [`wanted`] judges it.
 fn taken_for_keeping(entry: &OplogEntry, collection_id: u64, operations: &[String]) -> bool {
     if entry.kind.is_document()
         && (operations.is_empty()
@@ -2388,7 +2378,7 @@ fn own_operation(kind: OpKind) -> &'static str {
 /// The operation name a subscription lists to be told of lost writes.
 const CONFLICT_RESOLVED: &str = "conflictResolved";
 
-/// Why a document event is sent without its document (unit WH, pair 2): its receiver keeps no token (W14, W17).
+/// Why a document event is sent without its document: its receiver keeps no token.
 const NO_RECEIVER_TOKEN: &str = "noReceiverToken";
 
 /// The event body a receiver gets, in the change-stream shape.
@@ -2432,11 +2422,11 @@ fn render_without_document(entry: &OplogEntry, database: &str, collection: &str)
     payload
 }
 
-/// **A document entry's event for a receiver that keeps a token, as S2 shows it** (unit WH, pair 2; plan draft 7n, 4):
-/// the name and the document of `shown`, the read [`kimmy_storage::Engine::shown_for_delivery`] made, never the entry's
-/// own body. An entry S2 sends bare (history here, or a collection with no row) goes under its own name with
-/// `documentKey` and no `fullDocument`; so does one the read showed nothing for. With `with_document` false the
-/// document is left out (rule 2 of [`assemble`]).
+/// **A document entry's event for a receiver that keeps a token, as S2 shows it**: the name and the document of
+/// `shown`, the read [`kimmy_storage::Engine::shown_for_delivery`] made, never the entry's own body. An entry S2 sends
+/// bare (history here, or a collection with no row) goes under its own name with `documentKey` and no `fullDocument`;
+/// so does one the read showed nothing for. With `with_document` false the document is left out (rule 2 of
+/// [`assemble`]).
 fn render_shown(
     entry: &OplogEntry,
     database: &str,
@@ -2454,10 +2444,9 @@ fn render_shown(
     payload
 }
 
-/// **A document entry's event for a receiver that keeps no token** (unit WH, pair 2; plan draft 7n, 6.5, [MINE W17],
-/// and Chris's W14: every collection): the bare form, under the entry's own name, with `documentKey` and
-/// `documentOmitted: "noReceiverToken"`, and no document. No read is made for it. The name is the write's and says
-/// nothing of what stands now: such a receiver reads the document.
+/// **A document entry's event for a receiver that keeps no token** (every collection): the bare form, under the
+/// entry's own name, with `documentKey` and `documentOmitted: "noReceiverToken"`, and no document. No read is made
+/// for it. The name is the write's and says nothing of what stands now: such a receiver reads the document.
 fn render_tokenless(entry: &OplogEntry, database: &str, collection: &str) -> Value {
     let mut payload = render_without_document(entry, database, collection);
     payload["documentOmitted"] = json!(NO_RECEIVER_TOKEN);
@@ -2493,7 +2482,7 @@ fn envelope_overhead(subscription: &str) -> usize {
 ///    happen with an enormous `_id`. A subscription that refused to send it
 ///    would never advance past it.
 ///
-/// Each event is read with S2's one read (unit WH, 1a: [`kimmy_storage::Engine::shown_for_delivery`]): a loss entry's
+/// Each event is read with S2's one read ([`kimmy_storage::Engine::shown_for_delivery`]): a loss entry's
 /// `conflictResolved` reports what that read found, and for a keeping subscription (`keeping`) every event's term joins
 /// H and its oldest cell the chain's `lowest`. A read that fails is an error for a keeping subscription, whose token
 /// must not claim an event whose H it did not read; for a subscription with no token a loss entry is then told with no
@@ -2544,10 +2533,10 @@ fn assemble(
             out.passed_over += 1;
             continue;
         }
-        // **`operations` is judged on the name SENT** (unit WH, pair 2; plan draft 7n, 4): a keeping subscription's
-        // document entry was taken whatever its kind ([`taken_for_keeping`]), and its event's name is the one the read
-        // made. One the list leaves out sends nothing, and is covered as an entry that is not wanted is: its stamp joins
-        // what the delivery covers, and nothing joins H or the chain's `lowest`.
+        // **`operations` is judged on the name SENT**: a keeping subscription's document entry was taken whatever its
+        // kind ([`taken_for_keeping`]), and its event's name is the one the read made. One the list leaves out sends
+        // nothing, and is covered as an entry that is not wanted is: its stamp joins what the delivery covers, and
+        // nothing joins H or the chain's `lowest`.
         if keeping.is_some() && entry.kind.is_document() {
             let sent =
                 shown.shown.as_ref().map_or_else(|| own_operation(entry.kind), |s| s.operation);
@@ -2596,9 +2585,9 @@ fn assemble(
                 break;
             }
             // Rule 2: too large on its own, so the document comes off rather
-            // than the event being skipped. The size was judged on what is sent (unit WH, pair 2): for a keeping
-            // receiver the document S2 showed, so the event keeps S2's name. One with no token is sent no document
-            // (W14), so its event goes as it is (rule 3).
+            // than the event being skipped. The size was judged on what is sent: for a keeping receiver the
+            // document S2 showed, so the event keeps S2's name. One with no token is sent no document, so its
+            // event goes as it is (rule 3).
             let stripped = if job.keeps_token {
                 let mut stripped = render_shown(
                     entry,
@@ -2628,7 +2617,7 @@ fn assemble(
     Ok(out)
 }
 
-/// What a keeping delivery's assembly adds (unit WH, N2).
+/// What a keeping delivery's assembly adds.
 struct KeepingFrame {
     /// The bytes reserved in the envelope for `from` and `to`. `to` is made once the batch is chosen, so its size is
     /// estimated from the vectors it can carry; an estimate short of it lets the body pass the cap by the difference.
@@ -2647,8 +2636,7 @@ struct Assembled {
     lowest: Option<Hlc>,
     /// How many of `stamps` were passed over below the boundary (N2-D), with no event.
     passed_over: usize,
-    /// How many of `stamps` a keeping subscription's `operations` left out by the name sent (unit WH, pair 2), with no
-    /// event.
+    /// How many of `stamps` a keeping subscription's `operations` left out by the name sent, with no event.
     filtered: usize,
     /// What the `invalidate` in front of the events tells of the span, once the receiver accepts it, where one is in
     /// front (set by the caller): a keeping delivery's token carries it, and is made as a read-again's is. `None`: none
@@ -2685,11 +2673,10 @@ impl Assembled {
 /// change-stream shape, or a loss entry as `conflictResolved` (its report: none where the read found nothing to tell).
 /// `None` for a loss entry that cannot be told (`wanted` keeps those out of a batch).
 ///
-/// **Unit WH, pair 2** (plan draft 7n, 4 and 6.5): a receiver that keeps a token (`keeps_token`) is sent a document
-/// event as S2 shows it ([`render_shown`]), never the entry's body; one that keeps none is sent the bare form
-/// ([`render_tokenless`]) and a `conflictResolved` with neither value ([`crate::conflict_event::body_without_values`]).
-/// A report of an ended life leaves both values out as `historyEntry` for either receiver: that reason is kept over
-/// `noReceiverToken`.
+/// **What each receiver is sent**: one that keeps a token (`keeps_token`) is sent a document event as S2 shows it
+/// ([`render_shown`]), never the entry's body; one that keeps none is sent the bare form ([`render_tokenless`]) and a
+/// `conflictResolved` with neither value ([`crate::conflict_event::body_without_values`]). A report of an ended life
+/// leaves both values out as `historyEntry` for either receiver: that reason is kept over `noReceiverToken`.
 fn render_entry(
     entry: &OplogEntry,
     database: &str,
@@ -2783,7 +2770,7 @@ struct Job {
     collection: String,
     collection_id: u64,
     operations: Vec<String>,
-    /// `receiverToken: true`: the receiver keeps a token, and N2 holds (unit WH, 6.1).
+    /// `receiverToken: true`: the receiver keeps a token, and N2 holds.
     keeps_token: bool,
 }
 
@@ -2945,8 +2932,8 @@ fn window_end(window: &kimmy_storage::OplogWindow) -> WindowEnd {
 /// witnessed vector of the pass's one read, before the window was scanned) and
 /// where the window ended, and never lower anything: the same rule as ADR-082's
 /// for a sync window, through the same function. The cap is the vector `behind`
-/// was asked of: ONE VECTOR (unit WH 1c-1), so a place carried forward is never
-/// left behind at an origin the next pass would read again for nothing.
+/// was asked of: ONE VECTOR, so a place carried forward is never left behind at
+/// an origin the next pass would read again for nothing.
 fn carry_forward(progress: &mut VersionVector, cap: &VersionVector, end: WindowEnd) {
     progress.merge(&coverage_up_to(cap, end));
 }
@@ -2966,9 +2953,9 @@ struct Planned {
     delivery: Delivery,
     /// Events in the batch — the count `DispatchOutcome` and the metrics report.
     events: usize,
-    /// For a subscription with no token: `told`, as its record keeps it once the delivery is accepted (unit WH, pair 3;
-    /// plan draft 7n, 2.2). What the records already told, or the T of a drop's `invalidate` this delivery carries.
-    /// Unused for a keeping receiver, whose token carries it.
+    /// For a subscription with no token: `told`, as its record keeps it once the delivery is accepted. What the records
+    /// already told, or the T of a drop's `invalidate` this delivery carries. Unused for a keeping receiver, whose
+    /// token carries it.
     ended_through: Option<Hlc>,
     /// For a subscription with no token: what its record keeps of the span once the delivery is accepted ([`SpanTold`]):
     /// what the records already told, or what the `invalidate` this delivery carries told. Unused for a keeping receiver,
@@ -3001,10 +2988,10 @@ fn estimated_to(
 /// cap as far as the window was gone through; its H joins each event's term; its chain's `lowest` takes theirs
 /// (starting again after a read-again).
 ///
-/// **`to` takes its cap ONLY from the plan's lowering (unit WH 1c-1, N-c).** The place planned from is the token's
-/// vector lowered to the cap, each event is at or below the cap, and the carry-forward is under it, so `to` is under
-/// the cap with no second cap of its own. In 1c-1 the lowering shows only through `to`: a second cap here, origin by
-/// origin, would hide a plan that was not lowered.
+/// **`to` takes its cap ONLY from the plan's lowering.** The place planned from is the token's vector lowered to the
+/// cap, each event is at or below the cap, and the carry-forward is under it, so `to` is under the cap with no
+/// second cap of its own. The lowering shows only through `to`: a second cap here, origin by origin, would hide a
+/// plan that was not lowered.
 fn keeping_delivery(
     state: &SharedState,
     job: &Job,
@@ -3055,10 +3042,10 @@ fn keeping_delivery(
     }
 }
 
-/// A keeping receiver refused a delivery with `412`, naming `named` (6.2). Not a failure of the endpoint and no
-/// backoff: this member records what was named, heard now ([MINE W15]), and plans from it at its next pass. `none`
-/// keeps the place, and the next delivery opens with one read-again from an empty `from` ([MINE W20]). A token this
-/// member cannot read, or another subscription's, is a failed delivery, under backoff, logged once ([MINE W23]).
+/// A keeping receiver refused a delivery with `412`, naming `named`. Not a failure of the endpoint and no backoff:
+/// this member records what was named, heard now, and plans from it at its next pass. `none` keeps the place, and
+/// the next delivery opens with one read-again from an empty `from`. A token this member cannot read, or another
+/// subscription's, is a failed delivery, under backoff, logged once.
 fn heard_named(
     state: &SharedState,
     plan: &Planned,
@@ -3202,11 +3189,10 @@ pub async fn dispatch_once_owned(
                 return true;
             }
         };
-        // **The rewind's document** (unit WH, pair 3), before the loop over the subscriptions: so before the question who
-        // owns one, and once a pass. A member that delivers none of them still leaves it for the member that does.
-        // Where it cannot be written, NOTHING is sent this pass: a receiver told of this store's rewind by this member
-        // alone would hold a mark that no other member can recognise. One warning, not one for each subscription; the
-        // next pass tries again.
+        // **The rewind's document**, before the loop over the subscriptions: so before the question who owns one, and
+        // once a pass. A member that delivers none of them still leaves it for the member that does. Where it cannot be
+        // written, NOTHING is sent this pass: a receiver told of this store's rewind by this member alone would hold a
+        // mark that no other member can recognise. One warning, not one for each subscription; the next pass tries again.
         match write_the_rewind(state) {
             Ok(()) => {}
             Err(kimmy_storage::StorageError::Stopping(reason)) => {
@@ -3265,10 +3251,10 @@ pub async fn dispatch_once_owned(
             }
             owned_jobs += 1;
 
-            // **T** (unit WH, pair 3; plan draft 7n, 2.1; cure site 4): what this member holds of the collection's
-            // removals, read FIRST in the subscription's pass, ahead of the token's verdict and the window. Read after
-            // the window, a drop applied in between would be told before an entry of its life the window never saw. A
-            // failed read sends nothing for the subscription this pass: no plan is made without knowing what is owed.
+            // **T**: what this member holds of the collection's removals, read FIRST in the subscription's pass, ahead
+            // of the token's verdict and the window. Read after the window, a drop applied in between would be told
+            // before an entry of its life the window never saw. A failed read sends nothing for the subscription this
+            // pass: no plan is made without knowing what is owed.
             let removal = match state.engine.removal_time(&job.database, &job.collection) {
                 Ok(removal) => removal,
                 Err(kimmy_storage::StorageError::Stopping(reason)) => {
@@ -3283,14 +3269,14 @@ pub async fn dispatch_once_owned(
                     continue;
                 }
             };
-            // **What this member holds at or below T, above its version vector** (unit WH, pair 3; hold (a)): the
-            // collection's changes under a held mark, which a window may start above and a caught-up pass reads no
-            // window for. Read AFTER T, so nothing of the ended life can come after it, and BEFORE the cap (the token's
-            // one read, or the tokenless read of the witnessed vector): a change not marked now is under the version
-            // vector now, so under the cap, and the window answers for it. Read after the cap, a cover landing in
-            // between would take the mark while the cap did not hold the change, and the drop would be told past it.
-            // What the subscription takes of the log is the job's alone, so it is asked here, for either kind of
-            // receiver, and only the stamps are kept.
+            // **What this member holds at or below T, above its version vector** (hold (a)): the collection's changes
+            // under a held mark, which a window may start above and a caught-up pass reads no window for. Read AFTER T,
+            // so nothing of the ended life can come after it, and BEFORE the cap (the token's one read, or the
+            // tokenless read of the witnessed vector): a change not marked now is under the version vector now, so
+            // under the cap, and the window answers for it. Read after the cap, a cover landing in between would take
+            // the mark while the cap did not hold the change, and the drop would be told past it. What the subscription
+            // takes of the log is the job's alone, so it is asked here, for either kind of receiver, and only the
+            // stamps are kept.
             let keeps = job.keeps_token;
             let taken = |e: &OplogEntry| {
                 if keeps {
@@ -3324,9 +3310,9 @@ pub async fn dispatch_once_owned(
                 }
             };
 
-            // **A receiver that keeps a token (unit WH, N2, 6.4):** the pass starts from the token it is believed to
-            // hold, not from the records: ONE verdict on it (the one read, the refusals, N1), N1's wait answered first
-            // (E4), then a refusal, which tells the receiver to read again (E3) from this member's present place.
+            // **A receiver that keeps a token:** the pass starts from the token it is believed to hold, not from the
+            // records: ONE verdict on it (the one read, the refusals, N1), N1's wait answered first (E4), then a
+            // refusal, which tells the receiver to read again (E3) from this member's present place.
             let mut keeping = if job.keeps_token {
                 #[cfg(test)]
                 if let Some(hook) = &backoff.before_read {
@@ -3344,9 +3330,9 @@ pub async fn dispatch_once_owned(
                             continue;
                         }
                         // The read-again's place is this member's present place under the cap: the cap itself, which
-                        // the next pass asks `behind` of (ONE VECTOR, unit WH 1c-1). Below it, at an origin where the
-                        // witnessed vector is above the version vector, the next pass would read what it holds only as
-                        // state again, and a window of entries none wanted would stall it.
+                        // the next pass asks `behind` of (ONE VECTOR). Below it, at an origin where the witnessed
+                        // vector is above the version vector, the next pass would read what it holds only as state
+                        // again, and a window of entries none wanted would stall it.
                         let present = from.cap.clone();
                         let reason = match refused {
                             // `HeldSpan` and `BelowTheFloor` never reach here: the webhook's verdict does not answer a
@@ -3419,15 +3405,15 @@ pub async fn dispatch_once_owned(
                 None
             };
 
-            // **The cap** (unit WH, pair 1c-1; plan draft 7n, 6.4 step 3): the witnessed vector of the pass's one read.
-            // Nothing above it is planned, and ONE VECTOR answers both `behind` and the carry-forward (WH-53).
+            // **The cap**: the witnessed vector of the pass's one read. Nothing above it is planned, and ONE VECTOR
+            // answers both `behind` and the carry-forward (WH-53).
             //
             // A keeping subscription's cap is its one read's (`resume_verdict`'s). **V1:** it plans from the token's
             // vector lowered, origin by origin, to the cap, its own token too, so a change the token covers and this
             // member lacks is in a later window. The lowering is kept only in the `to` of an accepted send (which
             // follows the plan): until one is accepted, the receiver holds the old token, nothing of this member's
-            // has reached it, and each pass lowers afresh (7n 6.4 step 3, as corrected). A first delivery's place is
-            // V1-W's, already under the cap.
+            // has reached it, and each pass lowers afresh. A first delivery's place is V1-W's, already under the
+            // cap.
             //
             // A tokenless subscription reads the cap here, BEFORE the window (as the version vector was read before,
             // and for the same reason: an entry appended between this read and the scan is above it, so it stays
@@ -3494,10 +3480,10 @@ pub async fn dispatch_once_owned(
                     if let Some(hook) = &backoff.after_cap_read {
                         hook();
                     }
-                    // **V1-W** (7n 6.5, as corrected): this member's own record, raised by another's lowered to the
-                    // cap only where it has none, or that record covers its own record's stamp. `told` is the
-                    // records' (unit WH, pair 3), and the id of a read-again or a drop's `invalidate` names the stored
-                    // union. So is what the receiver was told of the span.
+                    // **V1-W**: this member's own record, raised by another's lowered to the cap only where it has
+                    // none, or that record covers its own record's stamp. `told` is the records', and the id of a
+                    // read-again or a drop's `invalidate` names the stored union. So is what the receiver was told of
+                    // the span.
                     let place = records.place(&cap);
                     let told = told_since_a_rewind(
                         records.ended_through,
@@ -3526,16 +3512,16 @@ pub async fn dispatch_once_owned(
             );
             // A receiver that holds none is owed a read-again, which pays the span itself.
             let lost = keeping.as_ref().is_some_and(FromToken::lost);
-            // **The drop's `invalidate`, owed** (unit WH, pair 3; plan draft 7n, 3, rule 2; cure site 0): T is complete
-            // here, and above `told` or below the refused token's chain `lowest` ([`owes_the_drop`]).
+            // **The drop's `invalidate`, owed**: T is complete here, and above `told` or below the refused token's
+            // chain `lowest` ([`owes_the_drop`]).
             let owed_drop = owes_the_drop(&removal, told, keeping.as_ref());
             // **The notice** (see [`SpanDue`]): the span is owed, and nothing else that is owed pays it. A receiver that
             // holds none is sent a read-again that pays it, and the drop's `invalidate`, where it is owed, pays it too.
             let notice_owed = owed_drop.is_none() && !lost && !pays.due.is_empty();
-            // **Hold (a), asked of the held list** (unit WH, pair 3): the first change at or below T the drop's
-            // `invalidate` waits for, wherever the window starts and whether or not there is one. The same tests as the
-            // window's search below: taken (asked as the list was read), not told past, above the place, at or below T,
-            // and the cap no part of it.
+            // **Hold (a), asked of the held list**: the first change at or below T the drop's `invalidate` waits for,
+            // wherever the window starts and whether or not there is one. The same tests as the window's search below:
+            // taken (asked as the list was read), not told past, above the place, at or below T, and the cap no part of
+            // it.
             let waits_for = |held: &Stamp, t: Hlc| {
                 told.is_none_or(|told| held.hlc > told)
                     && progress.get(held.origin()) < held.hlc
@@ -3543,9 +3529,9 @@ pub async fn dispatch_once_owned(
             };
             let waited_for = owed_drop
                 .and_then(|t| held_below_t.iter().copied().find(|held| waits_for(held, t)));
-            // **Hold (a)'s status** (draft 7g), set and ended HERE alone: the first of those changes that stands ABOVE the
-            // cap, so that cannot be sent yet. A cover can leave the mark of a change the cap now holds: the event still
-            // waits for that one, which goes first, but nothing holds it back, and the status does not name it.
+            // **Hold (a)'s status**, set and ended HERE alone: the first of those changes that stands ABOVE the cap, so
+            // that cannot be sent yet. A cover can leave the mark of a change the cap now holds: the event still waits for
+            // that one, which goes first, but nothing holds it back, and the status does not name it.
             let held_back = owed_drop.and_then(|t| {
                 held_below_t
                     .iter()
@@ -3555,13 +3541,13 @@ pub async fn dispatch_once_owned(
             note_drop_hold(state, &job.id, now_ms, held_back);
             // `behind` answers "from where must I read", which is the same question anti-entropy asks of a peer.
             // `None` means the place already covers everything this node held at the cap: it is caught up, and there
-            // is nothing to read or deliver. **The owed test is asked ahead of this early `continue`** (unit WH, pair
-            // 3; plan draft 7n, 3, draft 5 M1), only to decide whether there is anything to do: a removal by a page's
-            // sweep appends nothing, so a caught-up subscription is still owed the drop's `invalidate`. While hold (a)
-            // holds that event, there is nothing to do here either.
+            // is nothing to read or deliver. **The owed test is asked ahead of this early `continue`**, only to decide
+            // whether there is anything to do: a removal by a page's sweep appends nothing, so a caught-up
+            // subscription is still owed the drop's `invalidate`. While hold (a) holds that event, there is nothing to
+            // do here either.
             let behind = progress.behind(&cap);
             if behind.is_none() && (owed_drop.is_none() || waited_for.is_some()) {
-                // Nothing new: a receiver that holds none still gets its read-again ([MINE W20]).
+                // Nothing new: a receiver that holds none still gets its read-again.
                 let reason = kimmy_storage::InvalidateReason::StateApplied.as_str();
                 if let Some(keeping) = keeping.as_mut().filter(|k| k.lost()) {
                     // It waits for the subscription's backoff, as a change does below. The receiver still holds none,
@@ -3632,10 +3618,10 @@ pub async fn dispatch_once_owned(
                 outcome.skipped_backoff += 1;
                 continue;
             }
-            // **Caught up, and the drop's `invalidate` owed** (unit WH, pair 3): everything at or below the cap is
-            // delivered, so nothing at or below T under it is left to go first, and there is no window to read. Nothing
-            // at or below T is held above it either (`waited_for`). The event goes alone; its `to` is the place. (A
-            // receiver that holds none is told to read again by it.)
+            // **Caught up, and the drop's `invalidate` owed**: everything at or below the cap is delivered, so nothing
+            // at or below T under it is left to go first, and there is no window to read. Nothing at or below T is held
+            // above it either (`waited_for`). The event goes alone; its `to` is the place. (A receiver that holds none
+            // is told to read again by it.)
             let Some(from) = behind else {
                 let Some(t) = owed_drop.filter(|_| waited_for.is_none()) else { continue };
                 debug!(subscription = %job.id, %t, "a collection's removal is told to a webhook's receiver");
@@ -3693,13 +3679,13 @@ pub async fn dispatch_once_owned(
             {
                 hook();
             }
-            // **E3's first test** (unit WH, 1c-2; plan draft 7n, 6.4 step 1, 6.6 E3, W30): the events this
-            // subscription still needs may have been collected. No member stops a subscription for that (E1): where,
-            // at some origin, what retention has removed there, capped at the cap, is above the place planned from,
-            // the receiver is told to read again, and delivery goes on from the present place under the cap.
+            // **E3's first test**: the events this subscription still needs may have been collected. No member stops
+            // a subscription for that (E1): where, at some origin, what retention has removed there, capped at the
+            // cap, is above the place planned from, the receiver is told to read again, and delivery goes on from
+            // the present place under the cap.
             //
-            // - **Per origin, capped** (W30): an entry held above the cap (under `Hold`) that retention removed is not
-            //   owed by this pass, whose place there is lowered to the cap; and an origin nothing was removed from owes
+            // - **Per origin, capped**: an entry held above the cap (under `Hold`) that retention removed is not owed
+            //   by this pass, whose place there is lowered to the cap; and an origin nothing was removed from owes
             //   nothing. The coarse horizon (one stamp against the lowest behind component) answered neither.
             // - **Read after the window, never before it** (fault 18, plan 4.2). A retention pass that committed
             //   between a record read first and the window took what the window then never saw, and the place passed
@@ -3754,18 +3740,18 @@ pub async fn dispatch_once_owned(
             let mut end = window_end(&window);
             let (exhausted, scanned_to) = (window.exhausted, window.scanned_to);
             let mut scanned = window.entries;
-            // ONE predicate for the backlog count and the batch (unit WH 1c-1): wanted, not covered, and stamped at
-            // or below the cap at its origin. An entry above the cap arrived after the one read: a later pass, whose
-            // cap holds it, sends it. (An entry another member's write superseded is skipped in storage, K1.)
+            // ONE predicate for the backlog count and the batch: wanted, not covered, and stamped at or below the
+            // cap at its origin. An entry above the cap arrived after the one read: a later pass, whose cap holds
+            // it, sends it. (An entry another member's write superseded is skipped in storage, K1.)
             //
-            // A keeping subscription's document entries are judged on the name SENT, after the read (unit WH, pair 2):
-            // they are taken here whatever their kind ([`taken_for_keeping`]), and what `assemble` leaves out by its
-            // list is covered with the batch, so `taken` and this count stay one count.
+            // A keeping subscription's document entries are judged on the name SENT, after the read: they are taken
+            // here whatever their kind ([`taken_for_keeping`]), and what `assemble` leaves out by its list is covered
+            // with the batch, so `taken` and this count stay one count.
             //
-            // **Rule 1** (unit WH, pair 3; plan draft 7n, 3): THE FILTER IS `told` ALONE, in this ONE predicate, for
-            // either kind of receiver. An entry stamped at or below the removal time the receiver was told of is never
-            // sent (the one exception to at-least-once: it would put a removed document back into a copy just read
-            // again). It is covered as an entry that is not wanted is.
+            // **Rule 1**: THE FILTER IS `told` ALONE, in this ONE predicate, for either kind of receiver. An entry
+            // stamped at or below the removal time the receiver was told of is never sent (the one exception to
+            // at-least-once: it would put a removed document back into a copy just read again). It is covered as an
+            // entry that is not wanted is.
             let untold = |e: &OplogEntry| told.is_none_or(|told| e.stamp.hlc > told);
             let owed = |e: &&OplogEntry| {
                 taken(e)
@@ -3776,8 +3762,8 @@ pub async fn dispatch_once_owned(
             let undelivered_wanted = scanned.iter().filter(owed).count();
             let mut batch: Vec<OplogEntry> =
                 scanned.iter().filter(owed).take(BATCH).cloned().collect();
-            // **The drop's `invalidate`: ORDER, NOT OMISSION** (unit WH, pair 3; plan draft 7n, 3, rules 2 and 3, hold
-            // (a); the ONE site of the cut, T). While it is owed:
+            // **The drop's `invalidate`: ORDER, NOT OMISSION** (rules 2 and 3, hold (a); the ONE site of the cut, T).
+            // While it is owed:
             // - every wanted, undelivered entry at or below T under the cap goes FIRST, in the window's order: the
             //   batch is cut at T, so entries on both sides of it never share a delivery;
             // - then the `invalidate`, ALONE, once the scan has gone past every stamp at T's `Hlc` (or reached the
@@ -3844,7 +3830,7 @@ pub async fn dispatch_once_owned(
                 && let Some(keeping) = keeping.as_mut()
             {
                 // A keeping receiver's place moves only with a delivery: no heartbeat writes it. A receiver that holds
-                // none still gets its read-again ([MINE W20]).
+                // none still gets its read-again.
                 let reason = kimmy_storage::InvalidateReason::StateApplied.as_str();
                 if keeping.lost() {
                     or_skip!(
@@ -4071,7 +4057,7 @@ pub async fn dispatch_once_owned(
             };
             let taken = assembled.stamps.len();
             // Sent: what was taken, less what was passed over below the boundary (N2-D) and what the list left out by
-            // the name sent (unit WH, pair 2).
+            // the name sent.
             let events = taken - assembled.passed_over - assembled.filtered;
             // A batch passed over whole still sends its request, with no events: its `to` covers what was passed over,
             // so the next pass does not take the same entries again.
@@ -4143,9 +4129,9 @@ pub async fn dispatch_once_owned(
     // --- Phase 3: apply, serially ------------------------------------------
     for (mut plan, result) in planned.into_iter().zip(results) {
         let result = match result {
-            // A keeping receiver named the token it holds (6.2): recorded, and planned from at the next pass.
+            // A keeping receiver named the token it holds: recorded, and planned from at the next pass.
             Ok(Landed::Named(named)) => {
-                // The receiver answered: it is reachable (Q6).
+                // The receiver answered: it is reachable.
                 state.webhook_unreachable.lock().remove(&plan.job.id);
                 heard_named(
                     state,
@@ -4184,7 +4170,7 @@ pub async fn dispatch_once_owned(
                 }
                 // Recorded only after the endpoint accepted it. Recording first
                 // would turn a failed delivery into a silently skipped event. A keeping receiver's record keeps the
-                // token it now holds, heard now (W15).
+                // token it now holds, heard now.
                 let recorded = match &plan.delivery.keeping {
                     Some(keeping) => {
                         let belief = Belief {
@@ -4250,8 +4236,8 @@ pub async fn dispatch_once_owned(
                 // at the next pass without counting against the backoff.
                 if !failure.lookups_busy {
                     backoff.failed(&plan.job.id);
-                    // It waits under backoff, stays active, and says why (unit WH 1c-2, Q6). Its place is not moved:
-                    // nothing here records it.
+                    // It waits under backoff, stays active, and says why. Its place is not moved: nothing here
+                    // records it.
                     note_unreachable(state, &plan, &failure.message);
                 }
                 state.metrics.record_webhook_delivery(false, plan.events);
@@ -4423,7 +4409,7 @@ async fn deliver_within(
             Err(format!("endpoint returned {status}").into())
         };
     };
-    // A keeping receiver (6.2): it accepts with a 2xx that echoes `to`, and refuses with a `412` naming what it holds.
+    // A keeping receiver: it accepts with a 2xx that echoes `to`, and refuses with a `412` naming what it holds.
     let named =
         response.headers().get(TOKEN_HEADER).and_then(|v| v.to_str().ok()).map(str::to_string);
     if status.is_success() {
@@ -4439,8 +4425,8 @@ async fn deliver_within(
     }
     match (status, named) {
         (reqwest::StatusCode::PRECONDITION_FAILED, Some(named)) => Ok(Landed::Named(named)),
-        // A `412` that names no token (a proxy's own) is a failed delivery, under backoff, and never "holds none"
-        // ([MINE W25]).
+        // A `412` that names no token (a proxy's own) is a failed delivery, under backoff, and never "holds
+        // none".
         (reqwest::StatusCode::PRECONDITION_FAILED, None) => {
             Err("endpoint returned 412 naming no token".to_string().into())
         }
@@ -4662,10 +4648,10 @@ pub(crate) mod tests {
     /// `Backoff::with_before_scan_hook`), and removes an insert the subscription wants and was never sent, keeping a
     /// newer one. Its position never passes it in silence.
     ///
-    /// Re-pinned by unit WH, 1c-2 (F4): no member stops a subscription for retention (E1); the receiver, which has no
-    /// token, is told to read again (E3). The receiver records each body. CLAIMS: (1) the FIRST body it gets after the
-    /// seam's removal is the bare `invalidate`, `EventsNotRetained`, with no insert body before it; (2) the subscription
-    /// is present in the registry; (3) a second `dispatch_once` sends no second `invalidate`.
+    /// No member stops a subscription for retention (E1); the receiver, which has no token, is told to read again (E3).
+    /// The receiver records each body. CLAIMS: (1) the FIRST body it gets after the seam's removal is the bare
+    /// `invalidate`, `EventsNotRetained`, with no insert body before it; (2) the subscription is present in the
+    /// registry; (3) a second `dispatch_once` sends no second `invalidate`.
     #[tokio::test]
     async fn a_removal_between_the_horizon_and_the_window_is_not_passed_over() {
         let dir = tempfile::tempdir().unwrap();
@@ -4760,8 +4746,8 @@ pub(crate) mod tests {
             .count()
     }
 
-    /// Whether the registry holds `subscription` ACTIVE (unit WH, E1): present. Since unit WH 1d no subscription has a
-    /// stopped state, so a stop could only be a delete; presence is what one breaks.
+    /// Whether the registry holds `subscription` ACTIVE (E1): present. No subscription has a stopped state, so a stop
+    /// could only be a delete; presence is what one breaks.
     fn active(state: &SharedState, subscription: &str) -> bool {
         state.engine.get_collection(WEBHOOKS_DB, WEBHOOKS_COLLECTION).is_ok_and(|meta| {
             state.engine.get(&meta, &DocId::String(subscription.to_string())).unwrap().is_some()
@@ -5429,10 +5415,10 @@ pub(crate) mod tests {
     /// dispatcher cannot load is counted: it is registered, and not being
     /// delivered is not a reason to vanish from the count.
     ///
-    /// Re-pinned by unit WH, 1d, R1 (7n §6.6, "THE STOPPED STATE IS REMOVED"): wh_b's record carries a `state` of
-    /// `invalidated`, which only a build before unit WH 1c-2 wrote and no 0.62.0 store holds, written here by hand. No
-    /// `state` is read any more. CLAIMS: (1) every record that decodes is counted active, wh_b among them; (2) the page
-    /// says so and has no `invalidated` value. The dispatcher's load skipping the malformed wh_c is a guard, after.
+    /// No subscription is stopped: wh_b's record carries a `state` of `invalidated`, which only an earlier build wrote
+    /// and no 0.62.0 store holds, written here by hand. No `state` is read any more. CLAIMS: (1) every record that
+    /// decodes is counted active, wh_b among them; (2) the page says so and has no `invalidated` value. The
+    /// dispatcher's load skipping the malformed wh_c is a guard, after.
     #[test]
     fn the_subscription_counts_are_read_at_the_scrape_and_count_what_the_dispatcher_skips() {
         let dir = tempfile::tempdir().unwrap();
@@ -5466,11 +5452,10 @@ pub(crate) mod tests {
         assert_eq!(load_jobs(&state).unwrap().len(), 2, "the dispatcher skips the malformed one");
     }
 
-    /// Unit WH, 1d, R2 (7n §6.6, "THE STOPPED STATE IS REMOVED"): a subscription whose stored record carries a `state`
-    /// of `invalidated`, which only a build before unit WH 1c-2 wrote and no 0.62.0 store holds (written here by hand),
-    /// is delivered as any other: the dispatcher reads no `state`. wh_t, the same subscription with no `state`, posts to
-    /// the same receiver; each body names its subscription. CLAIMS: in one pass, (1) wh_t is sent document 1, and (2)
-    /// so is wh_s.
+    /// No subscription is stopped: a subscription whose stored record carries a `state` of `invalidated`, which only an
+    /// earlier build wrote and no 0.62.0 store holds (written here by hand), is delivered as any other: the dispatcher
+    /// reads no `state`. wh_t, the same subscription with no `state`, posts to the same receiver; each body names its
+    /// subscription. CLAIMS: in one pass, (1) wh_t is sent document 1, and (2) so is wh_s.
     #[tokio::test]
     async fn a_subscription_whose_record_carries_a_state_is_delivered() {
         let dir = tempfile::tempdir().unwrap();
@@ -5554,7 +5539,7 @@ pub(crate) mod tests {
     /// not measured. It used to read a failed version vector as caught up, and
     /// skip a subscription whose oplog window it could not read, and then
     /// report a healthy backlog either way. The position read is the cap's, the
-    /// witnessed vector, since unit WH 1c-1 (it was the version vector).
+    /// witnessed vector (it was the version vector).
     #[tokio::test]
     async fn a_pass_whose_later_reads_fail_writes_no_backlog_and_no_progress() {
         for (arm, break_it) in [
@@ -6003,13 +5988,12 @@ pub(crate) mod tests {
         );
     }
 
-    // --- Unit WH, pair 1b (WH plan, draft 7n, 6.4: N2-D; 7.4: WH-27 and WH-28) ---------------------------------------
+    // --- N2-D (WH-27 and WH-28) --------------------------------------------------------------------------------------
     //
     // A member that first plans from a token it did not issue records the arrival boundary in its own progress record
     // before it sends; below that boundary N1-D's pass-over applies to a `document` collection's entries. Every row's
     // writes of document 7 arrive at B before the pass that takes the boundary: below it BY CONSTRUCTION, never read off
-    // the record. PREMISE of every row (7n, 6.4; fault 18): arrival positions are never reused. No window here collects
-    // by retention.
+    // the record. PREMISE of every row: arrival positions are never reused. No window here collects by retention.
 
     /// Document 7: the one whose older write is the row's.
     const X: i64 = 7;
@@ -6048,11 +6032,10 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// A receiver that keeps one token, as N2 says a keeping receiver does (WH plan, draft 7n, 6.1 and 6.2): it applies a
-    /// delivery only if its `from` is the token it holds, stores `to` and echoes it (`X-Kimmy-Token`); otherwise it
-    /// applies nothing and answers `412` naming the token it holds, or `none`. It keeps the events it applied, in order,
-    /// and every request as it judged it. `lose_next` loses the next answer on the way back, the request judged (WH-20's
-    /// lost answer).
+    /// A receiver that keeps one token, as N2 says a keeping receiver does: it applies a delivery only if its `from` is
+    /// the token it holds, stores `to` and echoes it (`X-Kimmy-Token`); otherwise it applies nothing and answers `412`
+    /// naming the token it holds, or `none`. It keeps the events it applied, in order, and every request as it judged it.
+    /// `lose_next` loses the next answer on the way back, the request judged (WH-20's lost answer).
     #[derive(Default)]
     struct KeepingReceiver {
         held: parking_lot::Mutex<Option<String>>,
@@ -6339,12 +6322,12 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-27, leg (a) (WH plan, draft 7n, 7.4, the parenthetical: "after a whole pass, a record made after the send is
-    /// there and the restart reads it"). B takes over from A's token, its batch cut short (64 inserts ahead of document 7);
-    /// the receiver accepts and the pass records. B is RESTARTED. Its next pass plans from B's OWN token, so it takes no
-    /// boundary, and judges by the one its record holds: the older write of document 7, below it and older than the
-    /// newer write B stores, is passed over. PREMISES: the cut, on the wire; the pass was recorded (B's belief names its
-    /// own token). CLAIMS, WITH THE WITNESS: [`the_older_write_was_never_applied_and_the_next_is`].
+    /// WH-27, leg (a) (after a whole pass, a record made after the send is there and the restart reads it). B takes over
+    /// from A's token, its batch cut short (64 inserts ahead of document 7); the receiver accepts and the pass records. B
+    /// is RESTARTED. Its next pass plans from B's OWN token, so it takes no boundary, and judges by the one its record
+    /// holds: the older write of document 7, below it and older than the newer write B stores, is passed over. PREMISES:
+    /// the cut, on the wire; the pass was recorded (B's belief names its own token). CLAIMS, WITH THE WITNESS:
+    /// [`the_older_write_was_never_applied_and_the_next_is`].
     #[tokio::test]
     async fn a_takeover_cut_short_then_restarted_still_passes_the_older_write_over() {
         let world = a_takeover_cut_short("wh_n2_27a", 64).await;
@@ -6365,15 +6348,15 @@ pub(crate) mod tests {
         the_older_write_was_never_applied_and_the_next_is(&b, &world.receiver).await;
     }
 
-    /// WH-27, leg (b) (WH plan, draft 7n, 7.4, draft 4 M4): the member is STOPPED after the receiver accepts and before
-    /// the pass records (the seam `Backoff::with_stop_after_accept`), then RESTARTED. B takes over from A's token, its
-    /// batch cut short; the receiver accepts (it holds B's `to`, to1) and B stops with nothing recorded. Restarted, B's
-    /// belief still names A's token: it plans from another member's token again, takes a fresh boundary and records it
-    /// before it sends; the receiver refuses the send `412`, naming to1, and B's belief write records to1. Its next pass
-    /// plans from to1, B's OWN token, and judges by the boundary its record holds: the older write of document 7 is
-    /// passed over. A refused send is not a delivery. PREMISES: the stop after the accept, and the cut, on the wire;
-    /// the delivery not recorded (B's belief still names A's token); the `412` naming to1, on the wire, and the belief written.
-    /// CLAIMS, WITH THE WITNESS: [`the_older_write_was_never_applied_and_the_next_is`].
+    /// WH-27, leg (b): the member is STOPPED after the receiver accepts and before the pass records (the seam
+    /// `Backoff::with_stop_after_accept`), then RESTARTED. B takes over from A's token, its batch cut short; the receiver
+    /// accepts (it holds B's `to`, to1) and B stops with nothing recorded. Restarted, B's belief still names A's token: it
+    /// plans from another member's token again, takes a fresh boundary and records it before it sends; the receiver refuses the
+    /// send `412`, naming to1, and B's belief write records to1. Its next pass plans from to1, B's OWN token, and judges by the
+    /// boundary its record holds: the older write of document 7 is passed over. A refused send is not a delivery. PREMISES: the
+    /// stop after the accept, and the cut, on the wire; the delivery not recorded (B's belief still names A's token); the `412`
+    /// naming to1, on the wire, and the belief written. CLAIMS, WITH THE WITNESS:
+    /// [`the_older_write_was_never_applied_and_the_next_is`].
     #[tokio::test]
     async fn a_takeover_stopped_before_its_record_then_restarted_still_passes_the_older_write_over()
     {
@@ -6424,9 +6407,8 @@ pub(crate) mod tests {
         the_older_write_was_never_applied_and_the_next_is(&b, &world.receiver).await;
     }
 
-    /// WH-27, the S4 leg (WH plan, draft 7n, 7.4, draft 4 S4: "a heartbeat, belief or coverage write between the cut
-    /// batch and the next pass"). The write is the BELIEF write (W15): in 1b a keeping subscription's record is written
-    /// only after an accepted delivery and on a `412`; the heartbeat and coverage write none until 1c. B takes over from
+    /// WH-27, the leg of a write in between (a heartbeat, belief or coverage write between the cut batch and the next
+    /// pass). The write is the BELIEF write, made on a `412`; the coverage write has a row of its own. B takes over from
     /// A's token with 128 inserts ahead of document 7, so two batches pass before it: pass 1, whole and recorded (to1);
     /// pass 2, from to1, which the receiver applies (it holds to2) and whose answer is lost on the way back (WH-20); its
     /// retry, the backoff made ready as WH-20's is, still from to1, refused `412` naming to2, B's own, and B's belief write
@@ -6487,16 +6469,15 @@ pub(crate) mod tests {
         the_older_write_was_never_applied_and_the_next_is(&b, &world.receiver).await;
     }
 
-    /// WH-28 (WH plan, draft 7n, 7.4; [MINE 17]: the one read). A member that takes over from another member's token reads
-    /// the boundary (the next arrival position) and its witnessed vector in ONE read. Here an OLDER and then a NEWER
-    /// write of document 7 (an insert, `v` "older", then a replace, `v` "newer": neither a delete, and neither in A's H)
-    /// are brought to B at the seam BEFORE that read (`Backoff::with_before_read_hook`), on B's takeover pass alone: both
-    /// arrive below the boundary and inside the witnessed vector, and the newer stands live. The older is passed over;
-    /// the newer is sent. Read in two transactions, with the seam between them, both would stand above the boundary and
-    /// inside the vector, and nothing would be passed over. PREMISES: the seam ran; B served (its wait ended): a request
-    /// of B's was accepted with events, on the wire. CLAIMS, WITH THE WITNESS:
-    /// [`the_older_write_was_never_applied_and_the_next_is`]. The planted bug, the boundary read in an earlier
-    /// transaction, moves the seam to between the two reads.
+    /// WH-28 (the one read). A member that takes over from another member's token reads the boundary (the next arrival
+    /// position) and its witnessed vector in ONE read. Here an OLDER and then a NEWER write of document 7 (an insert, `v`
+    /// "older", then a replace, `v` "newer": neither a delete, and neither in A's H) are brought to B at the seam BEFORE
+    /// that read (`Backoff::with_before_read_hook`), on B's takeover pass alone: both arrive below the boundary and inside
+    /// the witnessed vector, and the newer stands live. The older is passed over; the newer is sent. Read in two
+    /// transactions, with the seam between them, both would stand above the boundary and inside the vector, and nothing
+    /// would be passed over. PREMISES: the seam ran; B served (its wait ended): a request of B's was accepted with events,
+    /// on the wire. CLAIMS, WITH THE WITNESS: [`the_older_write_was_never_applied_and_the_next_is`]. The planted bug, the
+    /// boundary read in an earlier transaction, moves the seam to between the two reads.
     #[tokio::test]
     async fn the_writes_brought_before_the_one_read_of_a_takeover_send_nothing_older() {
         let world = a_takeover("wh_n2_28", |_| {}).await;
@@ -6538,13 +6519,13 @@ pub(crate) mod tests {
         the_older_write_was_never_applied_and_the_next_is(&world.b, &world.receiver).await;
     }
 
-    // --- Unit WH, pair 3 (WH plan, draft 7n, 2, 3, 3.1; 7.4 WH-34, 7.5 WH-52 (d); the WH 3 brief, revision 4) ------------
+    // --- A drop told in order (WH-34, WH-52 (d)) -------------------------------------------------------------------------
     //
     // A drop's `invalidate`: `reason` `CollectionDropped`, `clusterTime` T (the drop's own `Hlc`, written as `Hlc`'s
-    // `Display`, `{wall}.{counter}`), and W6's id, `invalidate-<collection id, 16 hex>-<T>-<point>`, `<point>` the first
-    // 16 hex of the SHA-256 of the `from` token as it was sent in the body (a keeping receiver). Labels (u07): a
-    // `premise:` asserts only what the test itself set up (its own steps, hold (a), `state_held`, a seam's own state);
-    // every assert on what the product answers, sends or stores is a `CLAIM`.
+    // `Display`, `{wall}.{counter}`), and the `invalidate` id, `invalidate-<collection id, 16 hex>-<T>-<point>`,
+    // `<point>` the first 16 hex of the SHA-256 of the `from` token as it was sent in the body (a keeping receiver).
+    // Labels: a `premise:` asserts only what the test itself set up (its own steps, hold (a), `state_held`, a seam's
+    // own state); every assert on what the product answers, sends or stores is a `CLAIM`.
 
     /// The events `receiver` applied from the `at`-th on, by what each is: `"inv"` for an `invalidate`, else its
     /// document's `_id` as text. "Before the `invalidate`" is then one comparison of two indexes.
@@ -6564,16 +6545,16 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// W6's id of a drop's `invalidate` (the WH 3 brief, (a) 5): `invalidate-<collection id, 16 hex>-<T>-<point>`, T
-    /// written as the HLC (`{wall}.{counter}`), `<point>` the first 16 hex characters of the SHA-256 of the `from` token
-    /// as it was sent in the body ([`token_digest`]).
+    /// The id of a drop's `invalidate`: `invalidate-<collection id, 16 hex>-<T>-<point>`, T written as the HLC
+    /// (`{wall}.{counter}`), `<point>` the first 16 hex characters of the SHA-256 of the `from` token as it was sent in
+    /// the body ([`token_digest`]).
     fn a_drops_event_id(collection: kimmy_core::CollectionId, t: Hlc, from: &str) -> String {
         format!("invalidate-{:016x}-{t}-{}", collection.0, token_digest(from))
     }
 
-    /// The M3 witness rule for the drop of `shop.orders`, on the first accepted request that carried an `invalidate`:
-    /// its `reason` (`CollectionDropped`), its `clusterTime` (T, in the id's own text) and its `eventId` (W6's, `<point>`
-    /// from that request's `from` as sent). Each is a CLAIM: it reads what was sent.
+    /// The witness rule for the drop of `shop.orders`, on the first accepted request that carried an `invalidate`: its
+    /// `reason` (`CollectionDropped`), its `clusterTime` (T, in the id's own text) and its `eventId` (`<point>` from that
+    /// request's `from` as sent). Each is a CLAIM: it reads what was sent.
     fn assert_the_drops_invalidate(receiver: &KeepingReceiver, t: Hlc, leg: &str) {
         let heard = receiver.heard();
         let Some(request) = heard.iter().find(|h| {
@@ -6617,17 +6598,15 @@ pub(crate) mod tests {
             .hlc
     }
 
-    /// WH-34 (WH plan, draft 7n, 7.4, draft 5 M1 and draft 6b S3; the WH 3 brief, (b), Q-R2): T and the window, a
-    /// keeping receiver. S makes `shop.orders`, writes document 1 and delivers it, so the receiver holds S's token. S then
-    /// writes u (document 3), wanted: the subscription is BEHIND when the pass starts, by construction (u is written after
-    /// the last accepted delivery), with no assert. On that pass the seam just AFTER the window read
-    /// (`Backoff::with_after_window_hook`, run once) applies e (document 5), an entry of the life, and then the drop of
-    /// `shop.orders`, and finishes its purge, so the removal is complete. The window holds u and neither of those, by
-    /// construction (both are made at the seam, after the window was read to the log's end). Three more passes follow.
-    /// PREMISE: the seam ran (its own flag). RED CLAIM: over that pass and the ones after it the receiver applies u, then
-    /// e, then the `invalidate`; then that `invalidate`'s `reason`, `clusterTime` T and id (M3), T the drop's own stamp.
-    /// The planted patch (`wh3-t-read-after-the-window`) moves T's read past the seam: that pass then reads T, and the
-    /// `invalidate` goes before e.
+    /// WH-34: T and the window, a keeping receiver. S makes `shop.orders`, writes document 1 and delivers it, so the
+    /// receiver holds S's token. S then writes u (document 3), wanted: the subscription is BEHIND when the pass starts, by
+    /// construction (u is written after the last accepted delivery), with no assert. On that pass the seam just AFTER the
+    /// window read (`Backoff::with_after_window_hook`, run once) applies e (document 5), an entry of the life, and then
+    /// the drop of `shop.orders`, and finishes its purge, so the removal is complete. The window holds u and neither of
+    /// those, by construction (both are made at the seam, after the window was read to the log's end). Three more passes
+    /// follow. PREMISE: the seam ran (its own flag). RED CLAIM: over that pass and the ones after it the receiver applies
+    /// u, then e, then the `invalidate`; then that `invalidate`'s `reason`, `clusterTime` T and id, T the drop's own
+    /// stamp. The planted bug moves T's read past the seam: that pass then reads T, and the `invalidate` goes before e.
     #[tokio::test]
     async fn a_change_and_a_drop_applied_just_after_the_window_read_send_u_then_e_then_the_invalidate()
      {
@@ -6678,25 +6657,24 @@ pub(crate) mod tests {
         assert_the_drops_invalidate(&receiver, t, "the invalidate");
     }
 
-    /// WH-34b (the WH 3 brief, revision 7; the manager's ruling on the plant `wh3-t-read-after-the-window`): T and
-    /// the window, with NOTHING wanted in the window, a keeping receiver. S makes `shop.orders` and `shop.other`,
-    /// writes document 1 of `shop.orders` and delivers it, so the receiver holds S's token. S then writes x, an insert
-    /// into `shop.other`, which the subscription does not take: the subscription is BEHIND when the pass starts, by
-    /// construction (x is written after the last accepted delivery), with no assert, and the pass's batch is empty. On
-    /// that pass the seam just AFTER the window read (`Backoff::with_after_window_hook`, run once) applies e (document
-    /// 5), an entry of the life, and then the drop of `shop.orders` (no re-creation), and finishes its purge, so the
-    /// removal is complete. The window holds x and neither of those, by construction (both are made at the seam, after
-    /// the window was read to the log's end). Three more passes follow. PREMISE: the seam ran (its own flag). RED
-    /// CLAIM: over that pass and the ones after it the receiver applies e, then the `invalidate`, and nothing else;
-    /// then that `invalidate`'s `reason`, `clusterTime` T and id (M3), T the drop's own stamp. CLAIM (setup read):
-    /// the first delivery was accepted.
+    /// WH-34b (it catches T read after the window): T and the window, with NOTHING wanted in the window, a keeping
+    /// receiver. S makes `shop.orders` and `shop.other`, writes document 1 of `shop.orders` and delivers it, so the
+    /// receiver holds S's token. S then writes x, an insert into `shop.other`, which the subscription does not take:
+    /// the subscription is BEHIND when the pass starts, by construction (x is written after the last accepted
+    /// delivery), with no assert, and the pass's batch is empty. On that pass the seam just AFTER the window read
+    /// (`Backoff::with_after_window_hook`, run once) applies e (document 5), an entry of the life, and then the drop
+    /// of `shop.orders` (no re-creation), and finishes its purge, so the removal is complete. The window holds x and
+    /// neither of those, by construction (both are made at the seam, after the window was read to the log's end).
+    /// Three more passes follow. PREMISE: the seam ran (its own flag). RED CLAIM: over that pass and the ones after it
+    /// the receiver applies e, then the `invalidate`, and nothing else; then that `invalidate`'s `reason`,
+    /// `clusterTime` T and id, T the drop's own stamp. CLAIM (setup read): the first delivery was accepted.
     ///
-    /// **The plant it separates:** `wh3-t-read-after-the-window`, which reads T past the seam. That pass then holds
-    /// T complete, its batch is empty, nothing at or below T is held, and the window reached the log's end: the
-    /// `invalidate` goes in that very pass, before e, and e, at or below the `told` T, is never sent. WH-34's world
-    /// cannot show it: there u, wanted, is that pass's batch, so the `invalidate` waits for it under the plant too,
-    /// and u, e, then the `invalidate` holds in both builds (the coder's and the tester's analyses, 7:40 PM). At
-    /// 0f94b262 no `invalidate` tells a drop with no row (as in WH-3n): e is applied alone, and the CLAIM fails.
+    /// **The plant it separates** reads T past the seam. That pass then holds T complete, its batch is empty,
+    /// nothing at or below T is held, and the window reached the log's end: the `invalidate` goes in that very
+    /// pass, before e, and e, at or below the `told` T, is never sent. WH-34's world cannot show it: there u,
+    /// wanted, is that pass's batch, so the `invalidate` waits for it under the plant too, and u, e, then the
+    /// `invalidate` holds in both builds. At 0f94b262 no `invalidate` tells a drop with no row (as in WH-3n): e is
+    /// applied alone, and the CLAIM fails.
     #[tokio::test]
     async fn a_change_and_a_drop_applied_just_after_a_window_read_with_nothing_wanted_send_e_then_the_invalidate()
      {
@@ -6748,7 +6726,7 @@ pub(crate) mod tests {
         assert_the_drops_invalidate(&receiver, t, "WH-34b, the invalidate");
     }
 
-    // --- Unit WH, pair 1c, step 1c-1 (WH plan 1c, revision 6, 20bcbbf0: the cap, V1 and V1-W) -----------------------------
+    // --- The cap, V1 and V1-W ---------------------------------------------------------------------------------------------
     //
     // The cap is the witnessed vector of the pass's one read. V1: a keeping subscription plans from its token's vector
     // lowered, origin by origin, to the cap, and `to` takes its cap only from that lowering. V1-W: a member raises its place
@@ -7043,13 +7021,13 @@ pub(crate) mod tests {
 
     // -- WH-46 and WH-47 (a), (b): a keeping receiver, a takeover by a member that lacks a covered change -------------
 
-    /// The world WH-46 (a), (b) and (c) and WH-47 (a) and (b) share (7n's row WH-46, its route hand-driven; revision 6's
-    /// world fix). W makes `shop.orders` under `policy` and writes e (document 5), of origin o. A takes them, so A holds e
-    /// BEFORE the KEEPING subscription is registered there, and the registration's seed covers e. A writes document 1
-    /// and delivers it from nothing, so the receiver holds A's token: its delivered vector covers e (the seed), and its H
-    /// does not name e. B takes the collection's creation and A's own entries (the registration, the seed, document 1
-    /// and A's record), and not e. PREMISES: A's token covers e and its H does not name e; B's belief names A's token;
-    /// B's witnessed vector lacks e; B holds H, so N1 lets it serve.
+    /// The world WH-46 (a), (b) and (c) and WH-47 (a) and (b) share (WH-46, its route hand-driven). W makes `shop.orders`
+    /// under `policy` and writes e (document 5), of origin o. A takes them, so A holds e BEFORE the KEEPING subscription
+    /// is registered there, and the registration's seed covers e. A writes document 1 and delivers it from nothing, so the
+    /// receiver holds A's token: its delivered vector covers e (the seed), and its H does not name e. B takes the
+    /// collection's creation and A's own entries (the registration, the seed, document 1 and A's record), and not e.
+    /// PREMISES: A's token covers e and its H does not name e; B's belief names A's token; B's witnessed vector lacks e; B
+    /// holds H, so N1 lets it serve.
     struct Lacking {
         _dirs: [tempfile::TempDir; 3],
         /// The writer of e.
@@ -7132,10 +7110,10 @@ pub(crate) mod tests {
         Lacking { _dirs: dirs, w, a, b, receiver, e, subscription }
     }
 
-    /// The world fix's step (revision 6, "The keeping rows' world fix"): B writes u (document 3), of B's origin, another
-    /// than e's, under its cap and the live write of its document (N2: a boundary does not pass it over). N1, a PREMISE,
-    /// asserted before u is sent: u's stamp is above the receiver's token and above every member's record, at u's origin.
-    /// Then B passes, with `backoff`. Answers u's entry and the requests of that pass.
+    /// The step the keeping rows' worlds share: B writes u (document 3), of B's origin, another than e's, under its cap
+    /// and the live write of its document (so a boundary does not pass it over). A PREMISE, asserted before u is sent:
+    /// u's stamp is above the receiver's token and above every member's record, at u's origin. Then B passes, with
+    /// `backoff`. Answers u's entry and the requests of that pass.
     async fn b_sends_u(
         b: &SharedState,
         receiver: &KeepingReceiver,
@@ -7203,11 +7181,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-46 (a), the `document` leg (7n :1228; revision 6). B takes over from A's token, which covers e, lacking e. B
-    /// delivers u, accepted, before e reaches it. On efbbf62b u was planned from the token's vector unlowered, so the
-    /// `to` the receiver holds covers e. PREMISES: [`a_takeover_lacking_e`]'s, N1 in [`b_sends_u`], and e wins on B as it
-    /// arrives. FIRST CLAIM: u is accepted, and the receiver holds a token B issued. CLAIM: when e reaches B, IT IS
-    /// DELIVERED.
+    /// WH-46 (a), the `document` leg. B takes over from A's token, which covers e, lacking e. B delivers u, accepted,
+    /// before e reaches it. On efbbf62b u was planned from the token's vector unlowered, so the `to` the receiver holds
+    /// covers e. PREMISES: [`a_takeover_lacking_e`]'s, the one in [`b_sends_u`], and e wins on B as it arrives. FIRST
+    /// CLAIM: u is accepted, and the receiver holds a token B issued. CLAIM: when e reaches B, IT IS DELIVERED.
     #[tokio::test]
     async fn a_takeover_lacking_a_change_its_token_covers_delivers_it_when_it_arrives_document() {
         let world = a_takeover_lacking_e("wh_1c_46a", kimmy_core::MergePolicy::Document).await;
@@ -7229,11 +7206,11 @@ pub(crate) mod tests {
         e_is_delivered(&world.b, &world.receiver, &world.e).await;
     }
 
-    /// WH-46 (c), the one read (7n :1228; revision 6). (a)'s world; e arrives at the NEW seam just after B's one read
+    /// WH-46 (c), the one read. (a)'s world; e arrives at the seam just after B's one read
     /// (`Backoff::with_after_read_hook`), on B's takeover pass, which is the pass that sends u (the SEAM pass). The cap is
     /// the vector that read witnessed, which lacks e. PREMISES: (a)'s; the seam ran; e won on B as it arrived. FIRST
     /// CLAIM: u is accepted, and the receiver holds a token B issued. CLAIM: e, which reached B in that pass, IS
-    /// DELIVERED. The planted bug (wh46c) takes the cap from a witnessed vector read after the one read.
+    /// DELIVERED. The planted bug takes the cap from a witnessed vector read after the one read.
     #[tokio::test]
     async fn a_change_that_arrives_just_after_the_one_read_of_a_takeover_is_delivered() {
         let world = a_takeover_lacking_e("wh_1c_46c", kimmy_core::MergePolicy::Document).await;
@@ -7255,13 +7232,12 @@ pub(crate) mod tests {
         e_is_delivered(&world.b, &world.receiver, &world.e).await;
     }
 
-    /// WH-46 (s), the seed of the first delivery (Q9; revision 6). W writes e; A takes it, and the KEEPING subscription is
-    /// registered on A after, so A's seed covers e. NO delivery is made before B's first. B takes the collection's
-    /// creation and A's own entries (the registration and A's seed), and not e. PREMISES: B's witnessed vector lacks e;
-    /// B's records include A's seed, which covers e; B has no own record; B's records name no belief or place; the
-    /// receiver holds no token; N1. B's FIRST
-    /// delivery is u, accepted, before e reaches B by a pull. FIRST CLAIM: u is accepted, and the receiver holds a token
-    /// B issued. CLAIM: when e reaches B, IT IS DELIVERED.
+    /// WH-46 (s), the seed of the first delivery. W writes e; A takes it, and the KEEPING subscription is registered on A
+    /// after, so A's seed covers e. NO delivery is made before B's first. B takes the collection's creation and A's own
+    /// entries (the registration and A's seed), and not e. PREMISES: B's witnessed vector lacks e; B's records include A's
+    /// seed, which covers e; B has no own record; B's records name no belief or place; the receiver holds no token; the
+    /// one in [`b_sends_u`]. B's FIRST delivery is u, accepted, before e reaches B by a pull. FIRST CLAIM: u is accepted,
+    /// and the receiver holds a token B issued. CLAIM: when e reaches B, IT IS DELIVERED.
     #[tokio::test]
     async fn a_first_delivery_from_a_seed_that_covers_a_change_it_lacks_delivers_it_when_it_arrives()
      {
@@ -7311,14 +7287,14 @@ pub(crate) mod tests {
         e_is_delivered(&b, &receiver, &e).await;
     }
 
-    /// WH-46 (o), V1's lowering for the member's OWN token (revision 6; the manager's rule (b)). HAND-BUILT: no product
-    /// route builds an own token above the cap (7n 6.4, ST 3.5.8). B's progress record names, as belief and place, a token
-    /// ISSUED BY B whose delivered vector at o is above B's witnessed vector there, covering e, which B lacks; its H is
-    /// empty, at or below B's witnessed vector, so N1 does not wait; a keeping receiver holds it; no retention has run.
-    /// PREMISES (before u): the token decodes with `issued.by` B's origin; its delivered vector at o is above B's
-    /// witnessed vector and at or above e; B lacks e; H is at or below B's witnessed vector; the horizon is ZERO; N1; N2
-    /// (u is the live write of its document, and B's own token takes no boundary). FIRST CLAIM: u is accepted, and the
-    /// receiver holds u's `to` (not the hand-built token). CLAIM: when e reaches B, IT IS DELIVERED.
+    /// WH-46 (o), V1's lowering for the member's OWN token. HAND-BUILT: no product route builds an own token above the
+    /// cap. B's progress record names, as belief and place, a token ISSUED BY B whose delivered vector at o is above B's
+    /// witnessed vector there, covering e, which B lacks; its H is empty, at or below B's witnessed vector, so N1 does not
+    /// wait; a keeping receiver holds it; no retention has run. PREMISES (before u): the token decodes with `issued.by`
+    /// B's origin; its delivered vector at o is above B's witnessed vector and at or above e; B lacks e; H is at or below
+    /// B's witnessed vector; the horizon is ZERO; the one in [`b_sends_u`] (u is the live write of its document, and B's
+    /// own token takes no boundary). FIRST CLAIM: u is accepted, and the receiver holds u's `to` (not the hand-built
+    /// token). CLAIM: when e reaches B, IT IS DELIVERED.
     #[tokio::test]
     async fn an_own_token_above_the_cap_is_lowered_so_a_change_it_covers_is_delivered_when_it_arrives()
      {
@@ -7393,10 +7369,10 @@ pub(crate) mod tests {
         e_is_delivered(&b, &receiver, &e).await;
     }
 
-    /// WH-47 (a) and (b) (7n :1229): WH-46's world; B delivers u, accepted, and the receiver returns to A, which holds e,
-    /// before e reaches B. PREMISES: [`a_takeover_lacking_e`]'s; N1; u accepted, and the receiver holds a token B
-    /// issued; A takes B's own entries, and the token A plans from was issued by B; A holds e. CLAIM: A DELIVERS e
-    /// (within two passes).
+    /// WH-47 (a) and (b): WH-46's world; B delivers u, accepted, and the receiver returns to A, which holds e, before e
+    /// reaches B. PREMISES: [`a_takeover_lacking_e`]'s; the one in [`b_sends_u`]; u accepted, and the receiver holds a
+    /// token B issued; A takes B's own entries, and the token A plans from was issued by B; A holds e. CLAIM: A DELIVERS
+    /// e (within two passes).
     async fn the_token_handed_on_lets_the_next_deliver_e(
         subscription: &'static str,
         policy: kimmy_core::MergePolicy,
@@ -7450,13 +7426,13 @@ pub(crate) mod tests {
 
     // -- WH-47 (d), WH-52 (a) and (b), WH-47 (f): an entry held above the cap ------------------------------------------
 
-    /// The held world WH-47 (d) and (f) and WH-52 (a) and (b) share (7n :1229, (d), S1; :1234). W makes `shop.orders`
-    /// and B takes its creation; the subscription is registered on B with its seed (`keeping` or not). W then writes w0
-    /// (document 10), e (document 7's insert, `v` "e") and f (document 7's replace, `v` "f"), all of origin o: w0 older
-    /// than e, e than f. B takes W's entries through w0 in position, and document 7 by a ONE-COLLECTION page of
-    /// `shop.orders`, so it holds f under `Hold` and never sees e. PREMISES: B's witnessed vector lacks e, and f stands
-    /// above it; B's log holds f; f is IN THE PASS's WINDOW: B's own record at o is below w0, so the subscription is
-    /// behind at o below f, with w0 wanted and under the cap.
+    /// The held world WH-47 (d) and (f) and WH-52 (a) and (b) share. W makes `shop.orders` and B takes its creation;
+    /// the subscription is registered on B with its seed (`keeping` or not). W then writes w0 (document 10), e
+    /// (document 7's insert, `v` "e") and f (document 7's replace, `v` "f"), all of origin o: w0 older than e, e than
+    /// f. B takes W's entries through w0 in position, and document 7 by a ONE-COLLECTION page of `shop.orders`, so it
+    /// holds f under `Hold` and never sees e. PREMISES: B's witnessed vector lacks e, and f stands above it; B's log
+    /// holds f; f is IN THE PASS's WINDOW: B's own record at o is below w0, so the subscription is behind at o below f,
+    /// with w0 wanted and under the cap.
     struct HeldAbove {
         _dirs: [tempfile::TempDir; 2],
         w: SharedState,
@@ -7511,11 +7487,11 @@ pub(crate) mod tests {
         HeldAbove { _dirs: dirs, w, b, e, f }
     }
 
-    /// WH-47 (d), the `to` side, a healthy world with no race (7n :1229, draft 7b M1, 7c, 7d S1). [`a_change_held_above_the_cap`]
-    /// for a KEEPING receiver, whose first delivery is B's. B writes u (document 3, of B's origin, under its cap) and
-    /// passes. A holds e (W's entries through e: it is the live write of document 7 there) and takes B's own entries, so
-    /// the receiver moves to A. FIRST CLAIM: B does NOT send f. PREMISES after it: u is accepted, and the receiver holds a
-    /// token B issued; the token A plans from was issued by B; A holds e. CLAIM: A DELIVERS e.
+    /// WH-47 (d), the `to` side, a healthy world with no race. [`a_change_held_above_the_cap`] for a KEEPING receiver, whose
+    /// first delivery is B's. B writes u (document 3, of B's origin, under its cap) and passes. A holds e (W's entries through e:
+    /// it is the live write of document 7 there) and takes B's own entries, so the receiver moves to A. FIRST CLAIM: B does NOT
+    /// send f. PREMISES after it: u is accepted, and the receiver holds a token B issued; the token A plans from was issued by B;
+    /// A holds e. CLAIM: A DELIVERS e.
     #[tokio::test]
     async fn a_change_held_above_the_cap_is_not_sent_and_the_token_handed_on_lets_the_next_deliver_the_one_below_it()
      {
@@ -7567,9 +7543,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-52 (a), nothing above the cap (7n :1234, ruled). [`a_change_held_above_the_cap`] for a keeping receiver; B
-    /// writes u and passes. FIRST CLAIM: the pass's bodies carry u and NOT f. Then a pull raises B's vector past f
-    /// (asserted), and B passes twice more. CLAIM: over that pass and the ones after it, EXACTLY ONE body carries f.
+    /// WH-52 (a), nothing above the cap. [`a_change_held_above_the_cap`] for a keeping receiver; B writes u and
+    /// passes. FIRST CLAIM: the pass's bodies carry u and NOT f. Then a pull raises B's vector past f (asserted),
+    /// and B passes twice more. CLAIM: over that pass and the ones after it, EXACTLY ONE body carries f.
     #[tokio::test]
     async fn a_change_above_the_cap_is_sent_once_after_a_pull_covers_it() {
         let subscription = "wh_1c_52a";
@@ -7604,10 +7580,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-52 (b), the count (7n :1234; a PIN on efbbf62b). [`a_change_held_above_the_cap`] for a keeping receiver; B
-    /// writes u, then takes v, an entry of a THIRD origin (Q's) in another collection, not wanted and under the cap, stamped
-    /// after u. PREMISES: v stands in the window after u; the window reaches the log's end. CLAIM: the pass's `to`
-    /// reaches v.
+    /// WH-52 (b), the count (a PIN on efbbf62b). [`a_change_held_above_the_cap`] for a keeping receiver; B writes u, then
+    /// takes v, an entry of a THIRD origin (Q's) in another collection, not wanted and under the cap, stamped after u.
+    /// PREMISES: v stands in the window after u; the window reaches the log's end. CLAIM: the pass's `to` reaches v.
     #[tokio::test]
     async fn the_to_of_a_pass_with_a_change_above_the_cap_reaches_the_windows_end() {
         let subscription = "wh_1c_52b";
@@ -7653,20 +7628,19 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-52 (d), hold (a) (WH plan, draft 7n, 7.5, :1234, draft 7d S1; the WH 3 brief, (b), S5; pair 3). The world of
-    /// (a) and (b), [`a_change_held_above_the_cap`], for a keeping receiver: g is f, document 7's replace of origin o, held
-    /// by B under `Hold` above its cap, and B's place at o is below w0, so the window starts below g. **S5:** the world's
-    /// page is of a `document` collection (`create_collection` makes one), so it applies no `field` state; PREMISE: B's
-    /// `state_held` is not above the position. CLAIM (the position part): B's place at g's origin is below g. Then B drops
-    /// `shop.orders` and finishes its purge, so a drop's `invalidate` is owed, with T the drop's own stamp; g is at or below
-    /// T and still above B's cap (read: CLAIMs). B passes. CLAIM: NO `invalidate` that pass (vacuous on 0f94b262). Then the
-    /// cover: B pulls W's whole log, which raises its vector past g (read: a CLAIM); PREMISE (hold (a), by the test's
-    /// steps): every write of the dropped collection the test made was made on W and handed to B by the cover, so nothing
-    /// wanted at or below T stands above the next pass's cap. Three more passes. RED CLAIM: after the cover, g, then the
-    /// `invalidate`; then that `invalidate`'s `reason`, `clusterTime` T and id (M3). The pass before the cover carries
-    /// w0 (wanted, at or below T, under the cap), so its batch is not empty and hold (a)'s search does not run on it:
-    /// this row does not reach the hold. WH-52e (w0 written elsewhere) reaches it, and WH-52f asks the same order with one
-    /// more pass before the cover.
+    /// WH-52 (d), hold (a). The world of (a) and (b), [`a_change_held_above_the_cap`], for a keeping receiver: g is f,
+    /// document 7's replace of origin o, held by B under `Hold` above its cap, and B's place at o is below w0, so the window
+    /// starts below g. The world's page is of a `document` collection (`create_collection` makes one), so it applies no
+    /// `field` state; PREMISE: B's `state_held` is not above the position. CLAIM (the position part): B's place at g's
+    /// origin is below g. Then B drops `shop.orders` and finishes its purge, so a drop's `invalidate` is owed, with T the
+    /// drop's own stamp; g is at or below T and still above B's cap (read: CLAIMs). B passes. CLAIM: NO `invalidate` that
+    /// pass (vacuous on 0f94b262). Then the cover: B pulls W's whole log, which raises its vector past g (read: a CLAIM);
+    /// PREMISE (hold (a), by the test's steps): every write of the dropped collection the test made was made on W and handed
+    /// to B by the cover, so nothing wanted at or below T stands above the next pass's cap. Three more passes. RED CLAIM:
+    /// after the cover, g, then the `invalidate`; then that `invalidate`'s `reason`, `clusterTime` T and id. The pass before
+    /// the cover carries w0 (wanted, at or below T, under the cap), so its batch is not empty and hold (a)'s search does not
+    /// run on it: this row does not reach the hold. WH-52e (w0 written elsewhere) reaches it, and WH-52f asks the same order
+    /// with one more pass before the cover.
     #[tokio::test]
     async fn a_drops_invalidate_waits_while_a_change_below_t_is_held_above_the_cap_and_follows_it_after_the_cover()
      {
@@ -7808,17 +7782,16 @@ pub(crate) mod tests {
             .unwrap_or_else(|| panic!("CLAIM (setup read): the subscription is listed: {all}"))
     }
 
-    /// WH-52e, hold (a) REACHED (the WH 3 planted run's survivor `wh3-the-drops-search-asked-with-the-cap`; the
-    /// manager's ruling of 2026-12-07). WH-52 (d)'s world with w0 written ELSEWHERE
-    /// ([`a_change_held_above_the_cap_w0_elsewhere`]), for a keeping receiver: g is f, held by B under `Hold` above its
-    /// cap, B's place at o is below w0, so the window starts below g, and nothing the subscription wants at or below T
-    /// is under the cap. PREMISE (S5): B's `state_held` is not above the position. CLAIM (the position part): B's place
-    /// at g's origin is below g. B drops `shop.orders` and finishes its purge (T, the drop's own stamp); g is at or below
-    /// T and still above B's cap (setup reads). B passes: its batch is EMPTY, so hold (a)'s search runs. CLAIMS: NO
-    /// `invalidate` that pass; and the subscription as the API lists it carries `dropNoticeHeld`, naming g's `eventId`
-    /// (the rule that a held drop notice is shown). Then the cover, as WH-52 (d)'s (a CLAIM that it raises B's vector
-    /// past g), and three passes. CLAIMS: g, then the `invalidate`; its `reason`, `clusterTime` T and id. At 0f94b262 no
-    /// `dropNoticeHeld` is listed: RED at that CLAIM.
+    /// WH-52e, hold (a) REACHED (it catches a search for the drop that is asked with the cap). WH-52 (d)'s world with w0
+    /// written ELSEWHERE ([`a_change_held_above_the_cap_w0_elsewhere`]), for a keeping receiver: g is f, held by B under
+    /// `Hold` above its cap, B's place at o is below w0, so the window starts below g, and nothing the subscription wants
+    /// at or below T is under the cap. PREMISE: B's `state_held` is not above the position. CLAIM (the position part):
+    /// B's place at g's origin is below g. B drops `shop.orders` and finishes its purge (T, the drop's own stamp); g is
+    /// at or below T and still above B's cap (setup reads). B passes: its batch is EMPTY, so hold (a)'s search runs.
+    /// CLAIMS: NO `invalidate` that pass; and the subscription as the API lists it carries `dropNoticeHeld`, naming g's
+    /// `eventId` (the rule that a held drop notice is shown). Then the cover, as WH-52 (d)'s (a CLAIM that it raises B's
+    /// vector past g), and three passes. CLAIMS: g, then the `invalidate`; its `reason`, `clusterTime` T and id. At
+    /// 0f94b262 no `dropNoticeHeld` is listed: RED at that CLAIM.
     #[tokio::test]
     async fn a_drops_invalidate_held_by_a_change_above_the_cap_with_nothing_else_owed_waits_and_is_listed_as_held()
      {
@@ -7897,16 +7870,14 @@ pub(crate) mod tests {
         assert_the_drops_invalidate(&receiver, t, "WH-52e");
     }
 
-    /// WH-52f, an F1 PROBE (the WH 3 survivors analyses' F-1 and F1; the manager's rulings of 2026-12-07: data loss is
-    /// shown RED first, and F1 is closed in cure rev 4). WH-52 (d) exactly, with ONE more keeping pass of B before the
-    /// cover. The first pass delivers w0 and sends no `invalidate` (CLAIM, as WH-52 (d)'s). CLAIM (setup read): the
-    /// second pass's window starts ABOVE g (the token's vector met with B's cap, asked `behind` of the cap: B's own
-    /// origin, whose place holds the drop's entry, is the only one behind). The second pass finds w0 delivered and g
-    /// still above the cap. CLAIMS: no `invalidate`, `CollectionDropped`, in that pass (on cure rev 3 this is where F1
-    /// shows); the subscription as listed carries `dropNoticeHeld` naming g's `eventId` (at 0f94b262 none is listed:
-    /// RED at that CLAIM); from the second pass on, through the cover and three passes, the receiver applies g, and then
-    /// ONE `invalidate`, after it; that `invalidate`'s `reason`, `clusterTime` T and id; and once it is sent, no
-    /// `dropNoticeHeld` is listed.
+    /// WH-52f. WH-52 (d) exactly, with ONE more keeping pass of B before the cover. The first pass delivers w0 and sends
+    /// no `invalidate` (CLAIM, as WH-52 (d)'s). CLAIM (setup read): the second pass's window starts ABOVE g (the token's
+    /// vector met with B's cap, asked `behind` of the cap: B's own origin, whose place holds the drop's entry, is the
+    /// only one behind). The second pass finds w0 delivered and g still above the cap. CLAIMS: no `invalidate`,
+    /// `CollectionDropped`, in that pass (a build whose caught-up pass asks no hold fails here); the subscription as
+    /// listed carries `dropNoticeHeld` naming g's `eventId` (at 0f94b262 none is listed: RED at that CLAIM); from the
+    /// second pass on, through the cover and three passes, the receiver applies g, and then ONE `invalidate`, after it;
+    /// that `invalidate`'s `reason`, `clusterTime` T and id; and once it is sent, no `dropNoticeHeld` is listed.
     #[tokio::test]
     async fn a_drops_invalidate_waits_for_a_change_held_above_the_cap_after_a_pass_that_delivered_below_t()
      {
@@ -8055,9 +8026,8 @@ pub(crate) mod tests {
         t_of_the_drop(state)
     }
 
-    /// WH-52g, the cover lands INSIDE the pass (hardproblems' F1 analysis, 4962eec4, section 6 R-1, path 3; the
-    /// manager's ruling of 2026-12-07). WH-52f's world and steps, with the cover moved INTO the second pass: it runs
-    /// from the seam just after the keeping pass's one read (`Backoff::with_after_read_hook`, once), so after the
+    /// WH-52g, the cover lands INSIDE the pass. WH-52f's world and steps, with the cover moved INTO the second pass: it
+    /// runs from the seam just after the keeping pass's one read (`Backoff::with_after_read_hook`, once), so after the
     /// pass's cap is read. The first pass delivers w0 and sends no `invalidate` (CLAIM). CLAIM (setup read): the second
     /// pass's window starts above g. CLAIM (setup read): the cover landed inside the second pass: the seam ran, and B's
     /// vector has passed g. CLAIMS: no `invalidate`, `CollectionDropped`, in that pass (a list of held changes read
@@ -8149,14 +8119,13 @@ pub(crate) mod tests {
         assert_the_drops_invalidate(&receiver, t, leg);
     }
 
-    /// WH-52h, the held list is asked BY COLLECTION (hardproblems' F1 analysis, 4962eec4, section 6 R-2; the manager's
-    /// ruling of 2026-12-07). W makes `shop.orders` and `shop.other`; B takes both creations, and the subscription is
-    /// registered on B with its seed, for a keeping receiver. W writes document 7 of `shop.other` (e) and replaces it (g);
-    /// B takes `shop.other` by a one-collection page, so it holds g under `Hold` above its cap. B writes 1 into
-    /// `shop.orders` and passes: 1 is delivered (CLAIM (setup read)). B drops `shop.orders` (T). CLAIM (setup read): g,
-    /// of `shop.other`, is at or below T, B's log holds it, and it stands above B's cap. Three passes, with NO cover.
-    /// CLAIMS: the receiver applies the drop's ONE `invalidate`, `CollectionDropped` (a change of another collection
-    /// does not hold it); its `reason`, `clusterTime` T and id; no `dropNoticeHeld` is listed. At 0f94b262 no
+    /// WH-52h, the held list is asked BY COLLECTION. W makes `shop.orders` and `shop.other`; B takes both creations, and
+    /// the subscription is registered on B with its seed, for a keeping receiver. W writes document 7 of `shop.other` (e)
+    /// and replaces it (g); B takes `shop.other` by a one-collection page, so it holds g under `Hold` above its cap. B
+    /// writes 1 into `shop.orders` and passes: 1 is delivered (CLAIM (setup read)). B drops `shop.orders` (T). CLAIM
+    /// (setup read): g, of `shop.other`, is at or below T, B's log holds it, and it stands above B's cap. Three passes,
+    /// with NO cover. CLAIMS: the receiver applies the drop's ONE `invalidate`, `CollectionDropped` (a change of another
+    /// collection does not hold it); its `reason`, `clusterTime` T and id; no `dropNoticeHeld` is listed. At 0f94b262 no
     /// `CollectionDropped` `invalidate` is sent: RED at the first.
     #[tokio::test]
     async fn a_change_of_another_collection_held_above_the_cap_does_not_hold_a_drops_invalidate() {
@@ -8220,14 +8189,14 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-52t, WH-52f for a receiver with NO token (hardproblems' F1 analysis, 4962eec4, section 6 R-3; the manager's
-    /// ruling of 2026-12-07). [`a_change_held_above_the_cap`] for a TELLING receiver (the subscription registered on B
-    /// with its seed). B drops `shop.orders` (T); g is at or below T and above B's cap (CLAIM (setup read)). The first
-    /// pass delivers w0; the second finds g still above the cap. CLAIMS: no `invalidate`, `CollectionDropped`, in either
-    /// pass; the subscription as listed carries `dropNoticeHeld` naming g's `eventId` (at 0f94b262 none is listed: RED
-    /// at that CLAIM); after the cover and three passes, g, then ONE `invalidate`, `CollectionDropped`, after it, with
-    /// `clusterTime` T and an `eventId` of W6's form for `shop.orders` and T (its `<point>`, of the stored union, is
-    /// claimed by n2's tokenless rows); once it is sent, no `dropNoticeHeld` is listed.
+    /// WH-52t, WH-52f for a receiver with NO token. [`a_change_held_above_the_cap`] for a TELLING receiver (the
+    /// subscription registered on B with its seed). B drops `shop.orders` (T); g is at or below T and above B's cap
+    /// (CLAIM (setup read)). The first pass delivers w0; the second finds g still above the cap. CLAIMS: no
+    /// `invalidate`, `CollectionDropped`, in either pass; the subscription as listed carries `dropNoticeHeld` naming g's
+    /// `eventId` (at 0f94b262 none is listed: RED at that CLAIM); after the cover and three passes, g, then ONE
+    /// `invalidate`, `CollectionDropped`, after it, with `clusterTime` T and an `eventId` of the `invalidate` form for
+    /// `shop.orders` and T (its `<point>`, of the stored union, is claimed by n2's tokenless rows); once it is sent, no
+    /// `dropNoticeHeld` is listed.
     #[tokio::test]
     async fn a_drops_invalidate_waits_for_a_change_held_above_the_cap_for_a_receiver_with_no_token()
     {
@@ -8295,17 +8264,15 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-52i, the held list is judged against `told` (hardproblems' F1 analysis, 4962eec4, section 6 R-4; the
-    /// manager's ruling of 2026-12-07). W makes `shop.orders`; B takes its creation. W writes document 7 (e) and
-    /// replaces it (g); B takes `shop.orders` by a one-collection page, so it holds g under `Hold` above its cap. B drops
-    /// `shop.orders` (T1). CLAIM (setup read): g is at or below T1, B's log holds it, and it stands above B's cap. B
-    /// makes the name again, and the subscription is registered on B through the API (`webhooks::register`, for a
-    /// keeping receiver), so its baseline is T1 ([MINE W5]). B writes 1, of the new life, and passes: 1 is delivered
-    /// (CLAIM (setup read)), and the receiver's `to` carries the baseline. B drops the name again (T2). CLAIM (setup
-    /// read): T2 is above T1, and B still holds g above its cap. Three passes, with NO cover. CLAIMS: the receiver
-    /// applies the T2 drop's ONE `invalidate`, `CollectionDropped` (a held change at or below what was told does not
-    /// hold it); its `reason`, `clusterTime` T2 and id. At 0f94b262 no `CollectionDropped` `invalidate` is sent: RED
-    /// at the first.
+    /// WH-52i, the held list is judged against `told`. W makes `shop.orders`; B takes its creation. W writes document 7
+    /// (e) and replaces it (g); B takes `shop.orders` by a one-collection page, so it holds g under `Hold` above its cap.
+    /// B drops `shop.orders` (T1). CLAIM (setup read): g is at or below T1, B's log holds it, and it stands above B's
+    /// cap. B makes the name again, and the subscription is registered on B through the API (`webhooks::register`, for a
+    /// keeping receiver), so its baseline is T1. B writes 1, of the new life, and passes: 1 is delivered (CLAIM (setup
+    /// read)), and the receiver's `to` carries the baseline. B drops the name again (T2). CLAIM (setup read): T2 is above
+    /// T1, and B still holds g above its cap. Three passes, with NO cover. CLAIMS: the receiver applies the T2 drop's ONE
+    /// `invalidate`, `CollectionDropped` (a held change at or below what was told does not hold it); its `reason`,
+    /// `clusterTime` T2 and id. At 0f94b262 no `CollectionDropped` `invalidate` is sent: RED at the first.
     #[tokio::test]
     async fn a_change_held_at_or_below_what_was_told_does_not_hold_a_later_drops_invalidate() {
         let leg = "WH-52i";
@@ -8388,8 +8355,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-52j, the held list ends at T (hardproblems' F1 analysis, 4962eec4, section 6 R-5; plan 7n :454–459; the
-    /// manager's ruling of 2026-12-07). W makes `shop.orders`; B takes its creation, and the subscription is registered
+    /// WH-52j, the held list ends at T. W makes `shop.orders`; B takes its creation, and the subscription is registered
     /// on B with its seed, for a keeping receiver. Then W writes 1 (so it is above the seed), B takes W's log, and B
     /// delivers 1 (CLAIM (setup read)). W drops the name (T), finishes its purge, makes the name again, and writes h,
     /// document 7 of the new life. B takes W's log through the drop and finishes its purge, then through the new life's
@@ -8485,15 +8451,14 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-52k, the held list is judged against the place (hardproblems' F1 analysis, 4962eec4, section 6 R-6; the
-    /// manager's ruling of 2026-12-07). [`a_change_held_above_the_cap`] for a keeping receiver (g is f, held by B under
-    /// `Hold` above its cap). W writes x (document 8); B takes a window of W's that carries e and x and OMITS g, with W's
-    /// witnessed vector (held_gap_tests.rs's covered mark that is not superseded). CLAIM (setup read): B's version
-    /// vector has passed g, and g's held mark stands (`held_marks_covered_by` names it). B passes. CLAIM (setup read): the
-    /// receiver's token has passed g at g's origin (the place is above g). B drops `shop.orders` (T). CLAIM (setup
-    /// read): g is at or below T and its mark still stands. Three passes, with NO cover. CLAIMS: the receiver applies
-    /// the drop's ONE `invalidate`, `CollectionDropped` (a held change at or below the place does not hold it); its
-    /// `reason`, `clusterTime` T and id. At 0f94b262 no `CollectionDropped` `invalidate` is sent: RED at the first.
+    /// WH-52k, the held list is judged against the place. [`a_change_held_above_the_cap`] for a keeping receiver (g is f,
+    /// held by B under `Hold` above its cap). W writes x (document 8); B takes a window of W's that carries e and x and
+    /// OMITS g, with W's witnessed vector (held_gap_tests.rs's covered mark that is not superseded). CLAIM (setup read):
+    /// B's version vector has passed g, and g's held mark stands (`held_marks_covered_by` names it). B passes. CLAIM
+    /// (setup read): the receiver's token has passed g at g's origin (the place is above g). B drops `shop.orders` (T).
+    /// CLAIM (setup read): g is at or below T and its mark still stands. Three passes, with NO cover. CLAIMS: the receiver
+    /// applies the drop's ONE `invalidate`, `CollectionDropped` (a held change at or below the place does not hold it);
+    /// its `reason`, `clusterTime` T and id. At 0f94b262 no `CollectionDropped` `invalidate` is sent: RED at the first.
     #[tokio::test]
     async fn a_change_held_at_or_below_the_place_does_not_hold_the_drops_invalidate() {
         let leg = "WH-52k";
@@ -8580,11 +8545,11 @@ pub(crate) mod tests {
         (world, addr, receiver)
     }
 
-    /// WH-52m, the status ends with the ownership (the tester's pre-read of cure rev 4, MUST 1; the manager's ruling of
-    /// 2026-12-07). [`a_listed_hold`]; a moment later B passes again, and holds it still. CLAIM: `since` is as the first
-    /// pass left it, and g is still named. Then B passes with another member live that owns the subscription. PREMISE: B
-    /// does not own it in that view. CLAIM (setup read): the pass skips it as not B's. CLAIM: no `dropNoticeHeld` is
-    /// listed on B, which holds back nothing it does not deliver. At 0f94b262 RED at "the hold is listed".
+    /// WH-52m, the status ends with the ownership. [`a_listed_hold`]; a moment later B passes again, and holds it still.
+    /// CLAIM: `since` is as the first pass left it, and g is still named. Then B passes with another member live that
+    /// owns the subscription. PREMISE: B does not own it in that view. CLAIM (setup read): the pass skips it as not B's.
+    /// CLAIM: no `dropNoticeHeld` is listed on B, which holds back nothing it does not deliver. At 0f94b262 RED at "the
+    /// hold is listed".
     #[tokio::test]
     async fn a_member_that_no_longer_delivers_a_subscription_lists_no_drop_notice_held() {
         let leg = "WH-52m";
@@ -8628,10 +8593,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-52n, the status ends with its subscription (the tester's pre-read of cure rev 4, MUST 1; the manager's ruling of
-    /// 2026-12-07). [`a_listed_hold`]; then the subscription's registry document is removed (CLAIM (setup read): the
-    /// removal answers that it removed it), B passes, and the same id is registered again. CLAIM: no `dropNoticeHeld` is
-    /// listed, before any further pass. Read off the API's listing. At 0f94b262 RED at "the hold is listed".
+    /// WH-52n, the status ends with its subscription. [`a_listed_hold`]; then the subscription's registry document is
+    /// removed (CLAIM (setup read): the removal answers that it removed it), B passes, and the same id is registered
+    /// again. CLAIM: no `dropNoticeHeld` is listed, before any further pass. Read off the API's listing. At 0f94b262 RED
+    /// at "the hold is listed".
     #[tokio::test]
     async fn a_subscription_removed_and_registered_again_lists_no_drop_notice_held_of_the_first() {
         let leg = "WH-52n";
@@ -8652,13 +8617,12 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-52p, the status ends when its change can be sent (the tester's pre-read of cure rev 4, SHOULD 1; the manager's
-    /// ruling of 2026-12-07, as amended). [`a_listed_hold`]; then the cover, as a batch with NO window (`apply_batch`),
-    /// which raises B's vector past g and leaves g's held mark. CLAIMS (setup read): B's witnessed vector has passed g,
-    /// and g's mark still stands (`held_marks_covered_by` names it). Then one pass whose answer is lost, so B's place
-    /// does not move. CLAIMS (setup read): that pass sent ONE request, it carried g, and its answer was lost; and it sent
-    /// no `invalidate`, `CollectionDropped`. CLAIM: no `dropNoticeHeld` is listed, although the drop's event has not gone:
-    /// nothing at or below T stands above the cap. At 0f94b262 RED at "the hold is listed".
+    /// WH-52p, the status ends when its change can be sent. [`a_listed_hold`]; then the cover, as a batch with NO window
+    /// (`apply_batch`), which raises B's vector past g and leaves g's held mark. CLAIMS (setup read): B's witnessed vector
+    /// has passed g, and g's mark still stands (`held_marks_covered_by` names it). Then one pass whose answer is lost, so
+    /// B's place does not move. CLAIMS (setup read): that pass sent ONE request, it carried g, and its answer was lost;
+    /// and it sent no `invalidate`, `CollectionDropped`. CLAIM: no `dropNoticeHeld` is listed, although the drop's event
+    /// has not gone: nothing at or below T stands above the cap. At 0f94b262 RED at "the hold is listed".
     #[tokio::test]
     async fn a_drop_notice_is_not_listed_as_held_once_its_change_is_covered_though_it_has_not_gone()
     {
@@ -8736,13 +8700,12 @@ pub(crate) mod tests {
         (world, receiver, t)
     }
 
-    /// WH-52q, the held read FAILS (the tester's pre-read of the rev 11 papers, SHOULD 1; the manager's ruling of
-    /// 2026-12-07). [`a_listed_hold_below_the_window`]; then one pass in which the read of the held changes fails
-    /// (`FailPoint::HeldStampsRead`, once), as T's own failed read does. CLAIM: nothing is sent for the subscription in
-    /// that pass: a failure taken as "nothing held" would tell the drop past g, which would never be sent. CLAIM (setup
-    /// read): a read of that pass failed (it wrote no backlog). Then a pass without the failure. CLAIMS: still no
-    /// `invalidate`, `CollectionDropped`, and the hold still names g; CLAIM (setup read): g is still above B's cap. At
-    /// 0f94b262 RED at "the hold is listed".
+    /// WH-52q, the held read FAILS. [`a_listed_hold_below_the_window`]; then one pass in which the read of the held
+    /// changes fails (`FailPoint::HeldStampsRead`, once), as T's own failed read does. CLAIM: nothing is sent for the
+    /// subscription in that pass: a failure taken as "nothing held" would tell the drop past g, which would never be
+    /// sent. CLAIM (setup read): a read of that pass failed (it wrote no backlog). Then a pass without the failure.
+    /// CLAIMS: still no `invalidate`, `CollectionDropped`, and the hold still names g; CLAIM (setup read): g is still
+    /// above B's cap. At 0f94b262 RED at "the hold is listed".
     #[tokio::test]
     async fn a_failed_read_of_the_changes_held_below_a_drop_sends_nothing_that_pass() {
         let leg = "WH-52q";
@@ -8787,12 +8750,12 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-52r, the hold ENDS BY RETENTION (docs/webhooks.md; the tester's pre-read of the rev 11 papers, SHOULD 1 (b); the
-    /// manager's ruling of 2026-12-07). [`a_listed_hold_below_the_window`]; then retention on B removes every entry older
-    /// than just above g, g and its mark with them, as WH-48 does it. B's place covers w0, so what retention took below
-    /// the cap is not owed, and no read-again is due. CLAIM (setup read): g is out of B's log, and B's cap has still not
-    /// passed it. Three passes. CLAIMS: ONE `invalidate` is applied, `CollectionDropped`, with its `clusterTime` T and
-    /// its id, and no other `invalidate`; no `dropNoticeHeld` is listed. At 0f94b262 RED at "the hold is listed".
+    /// WH-52r, the hold ENDS BY RETENTION (docs/webhooks.md). [`a_listed_hold_below_the_window`]; then retention on B
+    /// removes every entry older than just above g, g and its mark with them, as WH-48 does it. B's place covers w0, so
+    /// what retention took below the cap is not owed, and no read-again is due. CLAIM (setup read): g is out of B's log,
+    /// and B's cap has still not passed it. Three passes. CLAIMS: ONE `invalidate` is applied, `CollectionDropped`, with
+    /// its `clusterTime` T and its id, and no other `invalidate`; no `dropNoticeHeld` is listed. At 0f94b262 RED at "the
+    /// hold is listed".
     #[tokio::test]
     async fn a_drops_invalidate_is_sent_once_retention_takes_the_change_it_waits_for() {
         let leg = "WH-52r";
@@ -8834,11 +8797,11 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-47 (f), REBUILT (F5; revision 6): [`a_change_held_above_the_cap`] for a TOKENLESS receiver (h is the held
-    /// replace, f's place), so the subscription is registered on B and A has no own record. A holds e (W's entries
-    /// through e). B passes; then A takes B's own entries (the registration, the seed and B's record). PREMISES: B's
-    /// witnessed vector lacks e, and h is above it; h is in B's window; A holds e; A has no own progress record (so it
-    /// adopts B's). CLAIM: when A plans, A DELIVERS e (within two passes).
+    /// WH-47 (f): [`a_change_held_above_the_cap`] for a TOKENLESS receiver (h is the held replace, f's place), so the
+    /// subscription is registered on B and A has no own record. A holds e (W's entries through e). B passes; then A
+    /// takes B's own entries (the registration, the seed and B's record). PREMISES: B's witnessed vector lacks e, and
+    /// h is above it; h is in B's window; A holds e; A has no own progress record (so it adopts B's). CLAIM: when A
+    /// plans, A DELIVERS e (within two passes).
     #[tokio::test]
     async fn a_record_is_not_raised_above_the_cap_so_the_next_member_tells_what_it_lacked() {
         let subscription = "wh_1c_47f";
@@ -8865,20 +8828,18 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-47 (r), the read-again's `to` under the cap (revision 6; the manager's rule (a)): a PIN. 1b's takeover. The world
-    /// for o (the manager's ruling on red-1, route (i); `WH-1c-1-red-r-world-coder-1.md`): P makes a `field` collection,
-    /// `shop.notes`, with a unique index on `email`, so that P's LAST entry is an observation of its own (a
-    /// `UniqueViolation`, which no window carries), as WH-53's world makes N's; B pulls P's window, so B's witnessed vector
-    /// at o stands above its version vector. Then P makes a LATER write of document 1, and B takes `shop.notes` by a
-    /// one-collection page, which carries that row strictly newer than what B holds, so it holds a span of o as state
-    /// (`state_held`), above A's token (`WH-1c-1-red-r-world-coder-2.md`). B then makes more than `BATCH * 4` ordinary
-    /// writes of its own to ANOTHER collection, before the takeover. **Changed in WH 4b:** the takeover sends the notice
-    /// (`StateApplied`), which the receiver applies, and whose `to` stops where its window stopped (there is no refusal and no
-    /// cap-high `to` any more); then B writes w (document 9) to the subscription's collection. PREMISES: version(B)[o] <
-    /// witnessed(B)[o], before and after P's later write and the page; state_held(B)[o] above A's token at o; the unwanted
-    /// entries are B's own, in another collection, each above version(B)[o], more than `BATCH * 4`; the horizon is ZERO.
-    /// CLAIMS: (1) the receiver applies ONE notice (`StateApplied`); (2) w is the NEXT body, within three passes after the
-    /// accept (the filler sends no body); (3) ONE `StateApplied` goes in all.
+    /// WH-47 (r), the read-again's `to` under the cap: a PIN. A takeover. The world for o: P makes a `field` collection,
+    /// `shop.notes`, with a unique index on `email`, so that P's LAST entry is an observation of its own (a `UniqueViolation`,
+    /// which no window carries), as WH-53's world makes N's; B pulls P's window, so B's witnessed vector at o stands above its
+    /// version vector. Then P makes a LATER write of document 1, and B takes `shop.notes` by a one-collection page, which
+    /// carries that row strictly newer than what B holds, so it holds a span of o as state (`state_held`), above A's token. B
+    /// then makes more than `BATCH * 4` ordinary writes of its own to ANOTHER collection, before the takeover. The takeover
+    /// sends the notice (`StateApplied`), which the receiver applies, and whose `to` stops where its window stopped (there is
+    /// no refusal and no cap-high `to` any more); then B writes w (document 9) to the subscription's collection. PREMISES:
+    /// version(B)[o] < witnessed(B)[o], before and after P's later write and the page; state_held(B)[o] above A's token at o;
+    /// the unwanted entries are B's own, in another collection, each above version(B)[o], more than `BATCH * 4`; the horizon
+    /// is ZERO. CLAIMS: (1) the receiver applies ONE notice (`StateApplied`); (2) w is the NEXT body, within three passes
+    /// after the accept (the filler sends no body); (3) ONE `StateApplied` goes in all.
     #[tokio::test]
     async fn a_read_again_after_a_held_span_does_not_stall_the_next_wanted_write() {
         let world = a_takeover("wh_1c_47r", |_| {}).await;
@@ -8973,10 +8934,10 @@ pub(crate) mod tests {
             "CLAIM (WH-47 (r), 1): the receiver applies one notice (`StateApplied`): {:?}",
             summary(&world.receiver.heard()[at..])
         );
-        // WH 4b (plan 2, section 5): the read-again's `to` is no longer the cap. The notice's `to` stops where the window
-        // stopped, and this world's filler (more than `BATCH * 4` entries) lies beyond one window, so the place may be
-        // short of the newest unwanted entry. What the row claims is that the stall does not come back: the passes that
-        // follow walk the rest, and w is the first document sent. Read the window's end as the place's.
+        // The read-again's `to` is not the cap. The notice's `to` stops where the window stopped, and this world's filler
+        // (more than `BATCH * 4` entries) lies beyond one window, so the place may be short of the newest unwanted entry.
+        // What the row claims is that the stall does not come back: the passes that follow walk the rest, and w is the
+        // first document sent. Read the window's end as the place's.
         let to = held_vector(&world.receiver, world.subscription).unwrap_or_default();
 
         let w = write_of(&world.b, W, "w");
@@ -9004,7 +8965,7 @@ pub(crate) mod tests {
         );
     }
 
-    // -- WH-50: a receiver with no token, under V1-W's rule as ruled (F6; hardproblems §4.4) ---------------------------
+    // -- WH-50: a receiver with no token, under V1-W's rule ------------------------------------------------------------
 
     /// The world WH-50 (a), (c) and (d) share, and (b)'s start. W makes `shop.orders` and A takes its creation; the
     /// TOKENLESS subscription is registered on A with its seed. W writes e (document 5), of origin o; A takes it and
@@ -9063,7 +9024,7 @@ pub(crate) mod tests {
         Told { _dirs: dirs, w, a, b, receiver, e, subscription }
     }
 
-    /// B writes u (document 3), a wanted change of B's origin, another than e's, under its cap. N1, a PREMISE, asserted
+    /// B writes u (document 3), a wanted change of B's origin, another than e's, under its cap. A PREMISE, asserted
     /// before u is sent: u's stamp is above every member's record at u's origin.
     fn b_writes_u_uncovered(world: &Told) -> OplogEntry {
         let u = write_of(&world.b, U, "u");
@@ -9075,9 +9036,10 @@ pub(crate) mod tests {
         u
     }
 
-    /// The PREMISES of WH-50 (a), (c) and (d), read from storage after B's own write, and F8's CLAIM, read at the same
-    /// moment, ahead of the main claim. PREMISES: B's own record stands; A's record does NOT cover its stamp (A's record,
-    /// at the origin of the stamp of B's own record, is below that stamp). CLAIM (F8): B's own record is below e at o.
+    /// The PREMISES of WH-50 (a), (c) and (d), read from storage after B's own write, and the CLAIM on B's own record,
+    /// read at the same moment, ahead of the main claim. PREMISES: B's own record stands; A's record does NOT cover its
+    /// stamp (A's record, at the origin of the stamp of B's own record, is below that stamp). CLAIM: B's own record is
+    /// below e at o.
     fn b_wrote_its_own_record_below_e(world: &Told) {
         let own = record_of(&world.b, world.subscription, &world.b);
         let stamp = own_record_stamp(&world.b, world.subscription);
@@ -9114,9 +9076,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-50 (a), by a telling (7n :1232; revision 6, F8). [`a_told_change_and_a_takeover_lacking_it`]; B tells u, so B's
-    /// own record is written; then e reaches B. CLAIMS, in order: (1) u is told by B; (2) (F8) B's own record is below e
-    /// at o, with its premises ([`b_wrote_its_own_record_below_e`]); (3) when e reaches B, THE RECEIVER IS TOLD OF IT.
+    /// WH-50 (a), by a telling. [`a_told_change_and_a_takeover_lacking_it`]; B tells u, so B's own record is written;
+    /// then e reaches B. CLAIMS, in order: (1) u is told by B; (2) B's own record is below e at o, with its premises
+    /// ([`b_wrote_its_own_record_below_e`]); (3) when e reaches B, THE RECEIVER IS TOLD OF IT.
     #[tokio::test]
     async fn a_tokenless_takeover_tells_a_change_it_lacked_after_telling_another() {
         let world = a_told_change_and_a_takeover_lacking_it("wh_1c_50a").await;
@@ -9132,10 +9094,10 @@ pub(crate) mod tests {
         when_e_reaches_b_the_receiver_is_told(&world, false).await;
     }
 
-    /// WH-50 (c), by the heartbeat (7n :1232; revision 6, F8). As (a), but B tells nothing: an unwanted entry of B's own
-    /// (another collection) leaves B behind, and the progress heartbeat is set so that the pass RECORDS: B's own record
-    /// is written by the carry-forward. PREMISE: the pass told nothing. CLAIMS, in order: (1) (F8) B's own record is below
-    /// e at o, with its premises; (2) when e reaches B, the receiver is told of it.
+    /// WH-50 (c), by the heartbeat. As (a), but B tells nothing: an unwanted entry of B's own (another collection) leaves
+    /// B behind, and the progress heartbeat is set so that the pass RECORDS: B's own record is written by the
+    /// carry-forward. PREMISE: the pass told nothing. CLAIMS, in order: (1) B's own record is below e at o, with its
+    /// premises; (2) when e reaches B, the receiver is told of it.
     #[tokio::test]
     async fn a_tokenless_takeover_tells_a_change_it_lacked_after_a_heartbeat_record() {
         let world = a_told_change_and_a_takeover_lacking_it("wh_1c_50c").await;
@@ -9148,11 +9110,11 @@ pub(crate) mod tests {
         when_e_reaches_b_the_receiver_is_told(&world, false).await;
     }
 
-    /// WH-50 (d), the seam (7n :1232; revision 6, F8). (a)'s world; e arrives at the NEW seam just after the position is
-    /// read before the window (`Backoff::with_after_cap_read_hook`, where 1c-1 reads the cap), in the pass that tells
-    /// u and so writes B's own record (the SEAM pass). The premises and F8's claim are asserted AFTER the seam pass.
-    /// CLAIMS, in order: (1) u is told by B; (2) (F8) after the seam pass, B's own record is below e at o; (3) the
-    /// receiver is told of e. The planted bug (wh50d) takes the cap that lowers A's record from a later read.
+    /// WH-50 (d), the seam. (a)'s world; e arrives at the seam just after the position is read before the window
+    /// (`Backoff::with_after_cap_read_hook`, where the cap is read), in the pass that tells u and so writes B's own
+    /// record (the SEAM pass). The premises and the claim on B's own record are asserted AFTER the seam pass. CLAIMS, in
+    /// order: (1) u is told by B; (2) after the seam pass, B's own record is below e at o; (3) the receiver is told of
+    /// e. The planted bug takes the cap that lowers A's record from a later read.
     #[tokio::test]
     async fn a_change_that_arrives_after_the_cap_read_of_a_tokenless_takeover_is_told() {
         let world = a_told_change_and_a_takeover_lacking_it("wh_1c_50d").await;
@@ -9178,9 +9140,9 @@ pub(crate) mod tests {
         when_e_reaches_b_the_receiver_is_told(&world, true).await;
     }
 
-    /// WH-50 (b), the guard (7n :1232; revision 6): a change BOTH held and A told is not told again. Its world, stated: B
-    /// has no own record. A tells e (its record covers it); B takes A's own entries and W's whole log, so it holds e, and
-    /// writes w. PREMISES: B holds e; B has no own record. CLAIM: e is not told again: the witness, w is the next body.
+    /// WH-50 (b), the guard: a change BOTH held and A told is not told again. Its world, stated: B has no own record. A
+    /// tells e (its record covers it); B takes A's own entries and W's whole log, so it holds e, and writes w. PREMISES:
+    /// B holds e; B has no own record. CLAIM: e is not told again: the witness, w is the next body.
     #[tokio::test]
     async fn a_tokenless_takeover_does_not_tell_again_a_change_both_held_and_the_other_told() {
         let world = a_told_change_and_a_takeover_lacking_it("wh_1c_50b").await;
@@ -9204,12 +9166,12 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-50 (e), taking turns (a NEW guard; revision 6, N3 and N4). The TOKENLESS subscription is registered on B, so A
-    /// has no own record before its turn (N3). B tells document 1, so it has its own record, r_B. W writes c (document 2).
-    /// Delivery moves to A, which takes W's log and B's own entries, and tells c: A's record covers c and r_B's stamp.
-    /// Delivery moves back to B, which takes c and A's own entries, and B writes w. PREMISES: (N3) A had no own record
-    /// before its turn; B's own record stands and is below c at c's origin; A's record covers r_B's stamp at that stamp's
-    /// origin; A's record covers c; B holds c. CLAIM: c is NOT TOLD AGAIN: the witness, w is the next body from B.
+    /// WH-50 (e), taking turns (a guard). The TOKENLESS subscription is registered on B, so A has no own record before its
+    /// turn. B tells document 1, so it has its own record, r_B. W writes c (document 2). Delivery moves to A, which takes
+    /// W's log and B's own entries, and tells c: A's record covers c and r_B's stamp. Delivery moves back to B, which
+    /// takes c and A's own entries, and B writes w. PREMISES: A had no own record before its turn; B's own record stands
+    /// and is below c at c's origin; A's record covers r_B's stamp at that stamp's origin; A's record covers c; B holds c.
+    /// CLAIM: c is NOT TOLD AGAIN: the witness, w is the next body from B.
     #[tokio::test]
     async fn members_that_take_turns_do_not_tell_again_what_the_other_told_and_covered() {
         let subscription = "wh_1c_50e";
@@ -9283,13 +9245,12 @@ pub(crate) mod tests {
 
     // -- WH-51, WH-53: pins -------------------------------------------------------------------------------------------
 
-    /// WH-51, a marked entry in the count (7n :1233; a PIN). The TOKENLESS subscription is registered on B with its seed,
-    /// and B writes x (document 1), wanted. Q writes m (document 7); P takes it and deletes document 7; B takes
-    /// `shop.orders` by a one-collection page of P's, so it holds document 7's tombstone, with no entry, and then takes m,
-    /// which loses to the tombstone and is kept MARKED as never applied (ADR-275). PREMISES: m is in B's log and not
-    /// applied; B's delivery window passes it over, and it is LAST in the window; nothing else wanted is left
-    /// undelivered (x is the one wanted entry). CLAIM: the position reaches the window's END in that pass: B's record
-    /// covers m at m's origin.
+    /// WH-51, a marked entry in the count (a PIN). The TOKENLESS subscription is registered on B with its seed, and B
+    /// writes x (document 1), wanted. Q writes m (document 7); P takes it and deletes document 7; B takes `shop.orders` by
+    /// a one-collection page of P's, so it holds document 7's tombstone, with no entry, and then takes m, which loses to
+    /// the tombstone and is kept MARKED as never applied (ADR-275). PREMISES: m is in B's log and not applied; B's
+    /// delivery window passes it over, and it is LAST in the window; nothing else wanted is left undelivered (x is the one
+    /// wanted entry). CLAIM: the position reaches the window's END in that pass: B's record covers m at m's origin.
     #[tokio::test]
     async fn a_marked_last_entry_lets_the_position_reach_the_windows_end() {
         let subscription = "wh_1c_51";
@@ -9357,13 +9318,12 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-53, one vector (7n :1235; the tester's row; a PIN). N makes `shop.people` (`field`) with a unique index on
-    /// `email`; N's LAST entry is an observation (a `UniqueViolation` of its own, which no window carries), and O pulls N
-    /// to its end. The TOKENLESS subscription is registered on O after the pull; then O makes more than `BATCH * 4`
-    /// writes of its own to another collection, stamped after N's, and a wanted one past them. N writes nothing more; the
-    /// progress heartbeat is set so that every pass records its position. PREMISES: version(O)[N] < witnessed(O)[N];
-    /// the wanted entry is past the first `BATCH * 4` of the window. CLAIM: the wanted entry is delivered within three
-    /// passes.
+    /// WH-53, one vector (a PIN). N makes `shop.people` (`field`) with a unique index on `email`; N's LAST entry is an
+    /// observation (a `UniqueViolation` of its own, which no window carries), and O pulls N to its end. The TOKENLESS
+    /// subscription is registered on O after the pull; then O makes more than `BATCH * 4` writes of its own to another
+    /// collection, stamped after N's, and a wanted one past them. N writes nothing more; the progress heartbeat is set so
+    /// that every pass records its position. PREMISES: version(O)[N] < witnessed(O)[N]; the wanted entry is past the
+    /// first `BATCH * 4` of the window. CLAIM: the wanted entry is delivered within three passes.
     #[tokio::test]
     async fn a_position_behind_only_an_observation_does_not_stall_delivery() {
         let subscription = "wh_1c_53";
@@ -9441,12 +9401,12 @@ pub(crate) mod tests {
         );
     }
 
-    // -- Unit WH, pair 1c, step 1c-2: E1 and E3's first test (WH-33 (a), (b); WH-48) ----------------------------------
+    // -- E1 and E3's first test (WH-33 (a), (b); WH-48) ---------------------------------------------------------------
 
-    /// WH-33's seam (7n :1215, draft 5 S1): this member writes document 2 and then document 3, 2 the older. The next
-    /// pass's `before_scan` hook, which stands after the subscription's read and AHEAD OF THE WINDOW, runs a retention
-    /// pass by hand, once: it removes every entry older than 3 (2 among them, wanted and never sent) and keeps 3.
-    /// PREMISE here: before it nothing is collected, so the subscription is not behind retention.
+    /// WH-33's seam: this member writes document 2 and then document 3, 2 the older. The next pass's `before_scan`
+    /// hook, which stands after the subscription's read and AHEAD OF THE WINDOW, runs a retention pass by hand, once:
+    /// it removes every entry older than 3 (2 among them, wanted and never sent) and keeps 3. PREMISE here: before it
+    /// nothing is collected, so the subscription is not behind retention.
     fn a_removal_at_the_seam(
         state: &SharedState,
     ) -> (OplogEntry, OplogEntry, Backoff, Arc<std::sync::atomic::AtomicBool>) {
@@ -9494,9 +9454,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-33 (a), a KEEPING receiver (7n :1215; revision 6, 1c-2). The subscription delivers document 1, so the receiver
-    /// holds a token; then [`a_removal_at_the_seam`]. CLAIMS: the position does not pass 2 in silence: (1) the receiver
-    /// applies ONE `invalidate`, `EventsNotRetained`; (2) delivery goes on: document 4, written after, is applied.
+    /// WH-33 (a), a KEEPING receiver. The subscription delivers document 1, so the receiver holds a token; then
+    /// [`a_removal_at_the_seam`]. CLAIMS: the position does not pass 2 in silence: (1) the receiver applies ONE
+    /// `invalidate`, `EventsNotRetained`; (2) delivery goes on: document 4, written after, is applied.
     #[tokio::test]
     async fn a_removal_between_retentions_read_and_the_window_is_told_to_a_keeping_receiver() {
         let dir = tempfile::tempdir().unwrap();
@@ -9536,9 +9496,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-33 (b), a subscription with NO `receiverToken` (7n :1215, M2), at the same seam. CLAIMS: (1) the first body
-    /// after the seam is ONE bare `invalidate`, `EventsNotRetained`, alone; (2) delivery goes on: document 4, written
-    /// after, is sent.
+    /// WH-33 (b), a subscription with NO `receiverToken`, at the same seam. CLAIMS: (1) the first body after the seam
+    /// is ONE bare `invalidate`, `EventsNotRetained`, alone; (2) delivery goes on: document 4, written after, is
+    /// sent.
     #[tokio::test]
     async fn a_removal_between_retentions_read_and_the_window_is_told_to_a_receiver_with_no_token()
     {
@@ -9586,9 +9546,9 @@ pub(crate) mod tests {
     /// fails leaves the same state. The process goes on, with what it holds in memory. Document 4 is written, and three
     /// passes run with no seam. PREMISES: 2's entry is gone and 3's stands; the seam ran. CLAIMS (WH5-w): (setup read)
     /// document 1 is delivered; the stopped pass recorded nothing; (1) `EventsNotRetained` is sent twice, with ONE id: the
-    /// receiver that has acted on it can drop the second; (2) document 4 is sent. RED before this unit's cure at 2: the
-    /// second send has the first one's id, and its acceptance moves the record over document 4. Plant: the place let go at
-    /// the answer, not where the record is written (1).
+    /// receiver that has acted on it can drop the second; (2) document 4 is sent. RED before the fix at 2: the second send
+    /// has the first one's id, and its acceptance moves the record over document 4. Plant: the place let go at the answer,
+    /// not where the record is written (1).
     #[tokio::test]
     async fn a_read_again_accepted_and_not_recorded_keeps_its_id_and_a_later_write_is_sent() {
         let (leg, subscription) = ("WH5-w", "wh5_5w");
@@ -9657,8 +9617,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-48, its first plant (7n :1230, W30, draft 7h; revision 6's premises (i) to (iii)): retention removes an entry
-    /// f that B holds under `Hold` ABOVE its witnessed vector, and the position B plans from is lowered below it.
+    /// WH-48, its first plant: retention removes an entry f that B holds under `Hold` ABOVE its witnessed vector, and
+    /// the position B plans from is lowered below it.
     ///
     /// W makes `shop.orders`; B takes its creation, and the KEEPING subscription, for inserts, is registered on B with
     /// its seed. W writes e (document 7's insert), w0 (document 10's insert) and f (document 7's replace, not wanted),
@@ -9669,7 +9629,7 @@ pub(crate) mod tests {
     ///
     /// PREMISES: (i) f is the HIGHEST stamp retention removes, so `oplog_collected_through() == f`; (ii) the next wanted
     /// entry's origin, A's, has `token[A] < f`; (iii) at every origin q other than o, `min(collected[q],
-    /// witnessed[q]) <= token[q]`; (7h) `token[o] >= f`. CLAIM: NO `EventsNotRetained` is sent, and 11 arrives.
+    /// witnessed[q]) <= token[q]`; (iv) `token[o] >= f`. CLAIM: NO `EventsNotRetained` is sent, and 11 arrives.
     ///
     /// Retention's removal of f is told once, all the same: B held f as state, never sent it, and the removal raises the
     /// collection's webhook time (`webhooks.md`). B sends ONE `invalidate`, `StateApplied`, ahead of 11, though the token
@@ -9784,7 +9744,7 @@ pub(crate) mod tests {
         );
     }
 
-    // -- Unit WH, 4d: retention takes a change that B held as state and never sent (WH-57b) ---------------------------
+    // -- Retention takes a change that B held as state and never sent (WH-57b) ----------------------------------------
     //
     // WH-48 asks that the removal is not told as `EventsNotRetained`. These rows ask what is told: the receiver reads again,
     // once, for each removal. An `a_moment()` stands between the steps, so the stamps of one step are below those of the next.
@@ -9916,7 +9876,7 @@ pub(crate) mod tests {
     /// `EventsNotRetained`, and g never as an event; (2) three more passes send nothing, and a later insert on B (document
     /// 12) is the next body; (3) W writes g2 (document 8); B takes it by a page, writes document 13 and delivers it;
     /// retention takes g2 (setup reads (ii) and (iii) again): ONE more `StateApplied`, alone, and no `EventsNotRetained` in
-    /// all. RED today at 1: y arrives alone.
+    /// all. RED before the fix at 1: y arrives alone.
     async fn a_change_retention_takes_before_it_was_sent(subscription: &str, keeping: bool) {
         let leg = if keeping { "WH-57b" } else { "WH-57bn" };
         let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
@@ -10062,10 +10022,9 @@ pub(crate) mod tests {
         a_change_retention_takes_before_it_was_sent("wh4d_57bn", false).await;
     }
 
-    // ---- WH 1c-2, WH-35 (d) and (e): the read after a rewind (Chris's ruling of 2026-12-03, "after a rewind, read
-    // again"; hardproblems WH-1c-2-35c-hardproblems-1.md §5; delta 3 and 3a). HAND-BUILT tokens, as WH-46 (o)'s: a
-    // token whose own entry the rewind kept while its H names a write the rewind discarded (d), and a token whose H also
-    // names another node's write that no rewind discarded (e). "Discarded" is read from the engine (has_oplog_entry
+    // ---- WH-35 (d) and (e): the read after a rewind ("after a rewind, read again"). HAND-BUILT tokens, as WH-46 (o)'s:
+    // a token whose own entry the rewind kept while its H names a write the rewind discarded (d), and a token whose H
+    // also names another node's write that no rewind discarded (e). "Discarded" is read from the engine (has_oplog_entry
     // before and after the rewind, and the stamp against the target), since the rewind's record is storage's own.
 
     /// Document 21: x, A's write above the rewind's target, which the rewind discards.
@@ -10187,13 +10146,12 @@ pub(crate) mod tests {
         })
     }
 
-    /// WH-35 (d), the stamp survives (NEW, red revision 3; delta 3, 3a §1b). HAND-BUILT. [`a_rewound_member`] with y:
-    /// the token's stamp is y's (kept by the rewind), and its delivered vector and H are {A_old: x, peer: y} (H names
-    /// x, which the rewind discarded). PREMISES, from the engine, after the reopen: (d-p1) the stamp was kept; (d-p2)
-    /// the H component was discarded; (d-p3) A is below H at A_old; (d-p3b) A holds y, so the rewind's lack at A_old is
-    /// the ONLY lack; (d-p4) nothing is collected; (d-p5) the receiver holds the token and A's record names it.
-    /// CLAIMS: (d1) ONE read-again (`invalidate`, `EventsNotRetained`), from the token; (d2) then delivery goes on:
-    /// z is applied after it.
+    /// WH-35 (d), the stamp survives. HAND-BUILT. [`a_rewound_member`] with y: the token's stamp is y's (kept by the
+    /// rewind), and its delivered vector and H are {A_old: x, peer: y} (H names x, which the rewind discarded).
+    /// PREMISES, from the engine, after the reopen: (d-p1) the stamp was kept; (d-p2) the H component was discarded;
+    /// (d-p3) A is below H at A_old; (d-p3b) A holds y, so the rewind's lack at A_old is the ONLY lack; (d-p4) nothing
+    /// is collected; (d-p5) the receiver holds the token and A's record names it. CLAIMS: (d1) ONE read-again
+    /// (`invalidate`, `EventsNotRetained`), from the token; (d2) then delivery goes on: z is applied after it.
     #[tokio::test]
     async fn a_token_whose_h_names_a_write_a_rewind_discarded_is_told_to_read_again_then_delivery_goes_on()
      {
@@ -10348,10 +10306,10 @@ pub(crate) mod tests {
         );
     }
 
-    // -- WH 1c-3: coverage (7n 6.3 W18) and E2, the empty delivery (7n 6.6) ------------------------------------------
+    // -- Coverage and E2, the empty delivery -------------------------------------------------------------------------
     //
-    // Every margin and threshold a premise reads is computed HERE, from the `Limits` fields the test set (the tester's
-    // F6): a premise never calls the product's margin or threshold.
+    // Every margin and threshold a premise reads is computed HERE, from the `Limits` fields the test set: a premise
+    // never calls the product's margin or threshold.
 
     const SECOND_MS: u64 = 1_000;
     const HOUR_MS: u64 = 60 * 60 * SECOND_MS;
@@ -10363,16 +10321,16 @@ pub(crate) mod tests {
         node(0x77)
     }
 
-    /// The digest a record's coverage names the token it was scanned from by (1c-3, as ruled): the first 8 bytes of
-    /// the SHA-256 of the token as the receiver holds it, in lower-case hex.
+    /// The digest a record's coverage names the token it was scanned from by: the first 8 bytes of the SHA-256 of
+    /// the token as the receiver holds it, in lower-case hex.
     fn token_digest(token: &str) -> String {
         use sha2::{Digest, Sha256};
         Sha256::digest(token.as_bytes())[..8].iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// The coverage `member`'s progress record of `subscription` holds, as `state` holds that record (7n 6.3 W18;
-    /// 1c-3's field, as ruled: `coverage: { of, through }`, `through` written as `delivered` is): the digest of the token
-    /// it was scanned from, and its vector. `None` where the record, or the field, is not there.
+    /// The coverage `member`'s progress record of `subscription` holds, as `state` holds that record (`coverage: { of,
+    /// through }`, `through` written as `delivered` is): the digest of the token it was scanned from, and its vector.
+    /// `None` where the record, or the field, is not there.
     fn coverage_in(
         state: &SharedState,
         subscription: &str,
@@ -10394,7 +10352,7 @@ pub(crate) mod tests {
     }
 
     /// E2's margin, by the test's own arithmetic over `limits`: the heartbeat, the pass, one retry and the clock
-    /// difference, and 1 s over (as ruled).
+    /// difference, and 1 s over.
     fn margin_of(limits: &Limits) -> Duration {
         limits.progress_heartbeat
             + limits.dispatcher_pass
@@ -10552,15 +10510,14 @@ pub(crate) mod tests {
         token
     }
 
-    /// WH-37 (b) (7n :1219, draft 6b M2 and 6c; N2; the tester's F3 (a)). One member, A, a quiet subscription: A
-    /// delivers document 1 (T1); a second later A writes `x` to ANOTHER collection and passes under a heartbeat of 0.
-    /// CLAIM 1 (N2): A's own record holds coverage under T1's digest, at or below A's witnessed vector, and the
-    /// subscription is caught up as the cure makes it: the coverage covers every entry at or below the cap of the pass
-    /// that wrote it (at or above the witnessed vector read just before that pass), and no wanted entry is owed above
-    /// the token joined with it. Then the limits are set, in the test, so that E2's threshold is a fixed stamp between
-    /// T1's component and the coverage's. PREMISES: the token's component is older than the threshold, and the
-    /// coverage's is not. CLAIM: THE RUNNING DISPATCHER makes the empty delivery: one request with no events, from T1,
-    /// accepted, and the receiver holds its `to`.
+    /// WH-37 (b). One member, A, a quiet subscription: A delivers document 1 (T1); a second later A writes `x` to
+    /// ANOTHER collection and passes under a heartbeat of 0. CLAIM 1: A's own record holds coverage under T1's digest,
+    /// at or below A's witnessed vector, and the subscription is caught up as the cure makes it: the coverage covers
+    /// every entry at or below the cap of the pass that wrote it (at or above the witnessed vector read just before
+    /// that pass), and no wanted entry is owed above the token joined with it. Then the limits are set, in the test,
+    /// so that E2's threshold is a fixed stamp between T1's component and the coverage's. PREMISES: the token's
+    /// component is older than the threshold, and the coverage's is not. CLAIM: THE RUNNING DISPATCHER makes the empty
+    /// delivery: one request with no events, from T1, accepted, and the receiver holds its `to`.
     #[tokio::test]
     async fn a_quiet_subscriptions_running_dispatcher_moves_the_token_by_an_empty_delivery() {
         let subscription = "wh_1c_37b";
@@ -10620,18 +10577,17 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-37 (b), the early-`continue` leg (the tester's F3 (b), on the manager's order: a world that reaches the early
-    /// `continue` with E2 due). M, another member, is made first, and B takes M's own entries (its start-up writes)
-    /// before it writes, so the token B issues names M's origin (PREMISE: T names M's origin; a token that named
-    /// nothing for M would make an empty delivery due on M's own first pass, which records no coverage). B delivers
-    /// document 1 from nothing (T, B's OWN token); the record write that follows is B's last entry. M takes B's own
-    /// entries, and passes under a heartbeat of 0: its first pass, from T (a token M did not issue), finds nothing
-    /// wanted. CLAIM 1 (N2): M's own record holds coverage under
-    /// T's digest, and it covers B's record write. B then takes M's progress records by a ONE-COLLECTION page, so B holds
-    /// M's record as state and its witnessed vector does not hold M's write of it. PREMISES: B holds M's coverage; T
-    /// joined with it covers B's witnessed vector (B's next pass is caught up at its cap: the early `continue`); T's
-    /// component at B is older than the threshold under the limits set; the coverage is above it there. CLAIM: B's
-    /// pass sends the empty delivery, from T, accepted, and the receiver holds its `to`.
+    /// WH-37 (b), the early-`continue` leg (a world that reaches the early `continue` with E2 due). M, another member, is
+    /// made first, and B takes M's own entries (its start-up writes) before it writes, so the token B issues names M's
+    /// origin (PREMISE: T names M's origin; a token that named nothing for M would make an empty delivery due on M's own
+    /// first pass, which records no coverage). B delivers document 1 from nothing (T, B's OWN token); the record write
+    /// that follows is B's last entry. M takes B's own entries, and passes under a heartbeat of 0: its first pass, from T
+    /// (a token M did not issue), finds nothing wanted. CLAIM 1: M's own record holds coverage under T's digest, and it
+    /// covers B's record write. B then takes M's progress records by a ONE-COLLECTION page, so B holds M's record as
+    /// state and its witnessed vector does not hold M's write of it. PREMISES: B holds M's coverage; T joined with it
+    /// covers B's witnessed vector (B's next pass is caught up at its cap: the early `continue`); T's component at B is
+    /// older than the threshold under the limits set; the coverage is above it there. CLAIM: B's pass sends the empty
+    /// delivery, from T, accepted, and the receiver holds its `to`.
     #[tokio::test]
     async fn a_caught_up_subscription_whose_token_is_old_is_sent_the_empty_delivery_at_the_early_continue()
      {
@@ -10706,13 +10662,13 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-37 (a) (7n :1219, draft 7f; F3), a GREEN pin. A delivers document 1 (T1); B takes A's own entries as they
-    /// stand then. A delivers document 2 (T2), the NEWER token; B takes only document 2's entry, and holds none of
-    /// A's later records. B's retention removes every entry older than B's own start-up writes, which T2 does not name
-    /// (no member of B's origin reached A). PREMISES: B has collected past T1's vector;
-    /// (F3) at every origin, B's collected record, capped at B's witnessed vector, is at or below T2's vector. B passes,
-    /// three times. CLAIMS: no `EventsNotRetained` is applied (one refused `412` from T1 is allowed), and the newer
-    /// token is planned from; then B writes document 3, and it is the next body applied.
+    /// WH-37 (a), a GREEN pin. A delivers document 1 (T1); B takes A's own entries as they stand then. A delivers
+    /// document 2 (T2), the NEWER token; B takes only document 2's entry, and holds none of A's later records. B's
+    /// retention removes every entry older than B's own start-up writes, which T2 does not name (no member of B's origin
+    /// reached A). PREMISES: B has collected past T1's vector; at every origin, B's collected record, capped at B's
+    /// witnessed vector, is at or below T2's vector. B passes, three times. CLAIMS: no `EventsNotRetained` is applied
+    /// (one refused `412` from T1 is allowed), and the newer token is planned from; then B writes document 3, and it is
+    /// the next body applied.
     #[tokio::test]
     async fn a_member_that_never_heard_of_the_newer_token_gives_the_receiver_no_read_again_it_accepts()
      {
@@ -10796,11 +10752,11 @@ pub(crate) mod tests {
         decode_token(subscription, token).and_then(|t| t.issued).map(|i| i.delivered)
     }
 
-    /// WH-37 (c)'s and (e)'s second half (7n :1219, draft 7 S1 and 7f): B takes `b_takes` (A's own entries from before
-    /// E2) and `quiet` (the quiet origin's entries, u among them), then a NEWER entry of the quiet origin. One retention
-    /// pass, by hand, on B: it removes every entry older than B's own start-up writes, which the token does not name (no
-    /// member of B's origin reached A). PREMISES: it removed u, and nothing of B's origin. B passes three times. CLAIM:
-    /// the receiver ACCEPTS no `EventsNotRetained` (one refused `412` is allowed).
+    /// WH-37 (c)'s and (e)'s second half: B takes `b_takes` (A's own entries from before E2) and `quiet` (the quiet
+    /// origin's entries, u among them), then a NEWER entry of the quiet origin. One retention pass, by hand, on B: it
+    /// removes every entry older than B's own start-up writes, which the token does not name (no member of B's origin
+    /// reached A). PREMISES: it removed u, and nothing of B's origin. B passes three times. CLAIM: the receiver ACCEPTS
+    /// no `EventsNotRetained` (one refused `412` is allowed).
     async fn b_removes_u_and_takes_over(
         receiver: &KeepingReceiver,
         b_takes: &[OplogEntry],
@@ -10840,14 +10796,13 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-37 (c), THE QUIET ORIGIN (7n :1219, draft 6c M1, 7 S1, 7f; N-b). W's write T (wanted, stamped an hour ago) is
-    /// delivered: the token's component for W is T. A then takes W's earlier write, stamped a day and an hour ago, and a
-    /// retention pass (2 h) removes it, so the record of what was removed for W stands a day below T. W then writes u,
-    /// wanted by no subscription, stamped now. PREMISES: the record removed for W
-    /// stands a day below T; (N-b, storage) u is in A's oplog, above the token's component, at or below A's witnessed
-    /// vector; under the limits set (retention 600 s, margin 1 s) T is older than the threshold and u is not older than
-    /// `now − retention`. A passes. CLAIM: THE EMPTY DELIVERY IS ACCEPTED BEFORE the retention pass on B. Then
-    /// [`b_removes_u_and_takes_over`].
+    /// WH-37 (c), THE QUIET ORIGIN. W's write T (wanted, stamped an hour ago) is delivered: the token's component for W
+    /// is T. A then takes W's earlier write, stamped a day and an hour ago, and a retention pass (2 h) removes it, so
+    /// the record of what was removed for W stands a day below T. W then writes u, wanted by no subscription, stamped
+    /// now. PREMISES: the record removed for W stands a day below T; (storage) u is in A's oplog, above the token's
+    /// component, at or below A's witnessed vector; under the limits set (retention 600 s, margin 1 s) T is older than
+    /// the threshold and u is not older than `now − retention`. A passes. CLAIM: THE EMPTY DELIVERY IS ACCEPTED BEFORE
+    /// the retention pass on B. Then [`b_removes_u_and_takes_over`].
     #[tokio::test]
     async fn a_quiet_origins_token_component_is_moved_before_a_takeover_removes_what_it_scanned() {
         let subscription = "wh_1c_37c";
@@ -10919,12 +10874,12 @@ pub(crate) mod tests {
         .await;
     }
 
-    /// WH-37 (d), THE MARGIN's TERMS, a leg at the threshold (7n :1219, draft 6d; N-b). The limits set the pass, the
-    /// retry and the clock difference to 60 s each (far above the test's run), the heartbeat to 0, and keep the default
-    /// retention of 24 h: the margin is 181 s. W's write T, wanted, is hand-stamped 30 s past the threshold, and
-    /// delivered; then W writes u, wanted by none, stamped now. PREMISES, asserted: the three terms; the margin; T's age
-    /// (past the threshold by less than the smallest of the three terms); (N-b) u is in A's oplog, above the token's
-    /// component, at or below A's witnessed vector. CLAIM: THIS PASS SENDS THE EMPTY DELIVERY.
+    /// WH-37 (d), THE MARGIN's TERMS, a leg at the threshold. The limits set the pass, the retry and the clock
+    /// difference to 60 s each (far above the test's run), the heartbeat to 0, and keep the default retention of 24 h:
+    /// the margin is 181 s. W's write T, wanted, is hand-stamped 30 s past the threshold, and delivered; then W writes
+    /// u, wanted by none, stamped now. PREMISES, asserted: the three terms; the margin; T's age (past the threshold by
+    /// less than the smallest of the three terms); u is in A's oplog, above the token's component, at or below A's
+    /// witnessed vector. CLAIM: THIS PASS SENDS THE EMPTY DELIVERY.
     #[tokio::test]
     async fn a_token_component_just_past_the_threshold_is_moved_by_an_empty_delivery() {
         let subscription = "wh_1c_37d";
@@ -10974,12 +10929,12 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-37 (e), A NEW ORIGIN (7n :1219, draft 7 M1, 7f; N-b): "a token with no component for an origin counts as older
-    /// than any threshold". A delivers document 1 from its seed: the token names A's origin alone. W, new to the token,
-    /// writes u, wanted by no subscription, stamped now. PREMISES: the token names no component for W; every component
-    /// it does name is younger than the threshold under the default limits; (N-b) u is in A's oplog, the token has no
-    /// component for W, and u is at or below A's witnessed vector. A passes under the default limits. CLAIM: THE EMPTY
-    /// DELIVERY IS ACCEPTED BEFORE u IS REMOVED. Then [`b_removes_u_and_takes_over`], B lacking A's coverage records.
+    /// WH-37 (e), A NEW ORIGIN: "a token with no component for an origin counts as older than any threshold". A delivers
+    /// document 1 from its seed: the token names A's origin alone. W, new to the token, writes u, wanted by no
+    /// subscription, stamped now. PREMISES: the token names no component for W; every component it does name is younger
+    /// than the threshold under the default limits; u is in A's oplog, the token has no component for W, and u is at or
+    /// below A's witnessed vector. A passes under the default limits. CLAIM: THE EMPTY DELIVERY IS ACCEPTED BEFORE u IS
+    /// REMOVED. Then [`b_removes_u_and_takes_over`], B lacking A's coverage records.
     #[tokio::test]
     async fn a_new_origins_first_write_moves_the_token_by_an_empty_delivery() {
         let subscription = "wh_1c_37e";
@@ -11028,18 +10983,17 @@ pub(crate) mod tests {
         }
     }
 
-    /// WH-38, E2's guard (7n :1220, drafts 6b and 6c; revision 6, "WH-38's world"), a GREEN guard. One member, A, a quiet
-    /// subscription. W's write T, wanted, stamped an hour ago, is delivered; W then writes u, wanted by none, stamped
-    /// just above T (red rev 6: OLD, so an empty delivery's `to` leaves W's component old). First, three passes under a
-    /// heartbeat of 0 and the default limits, A writing elsewhere before each. PREMISES: the margin is below the
-    /// retention; every component with something to move is younger than the threshold. Then four passes under
-    /// [`wh38_limits`], with one backoff, a pass interval ([`TICK`]) apart, A writing elsewhere and W one more unwanted
-    /// entry, stamped just above its last (W's backlog arriving late), before each. PREMISES: the margin is below the
-    /// retention; T is older than the threshold, and the scan (u) is above it; before each later pass, W's new entry is
-    /// older than the threshold and the newest at W, as A holds it (so E2 is due at every later pass, and only the period
-    /// holds it to one). PREMISE, at the start and at the end: no boundary is in A's record. CLAIMS, counting EVERY
-    /// request with no events: none in the first passes; at most ONE in the later passes (a period is the margin); and H
-    /// is unmoved by it.
+    /// WH-38, E2's guard, a GREEN guard. One member, A, a quiet subscription. W's write T, wanted, stamped an hour ago,
+    /// is delivered; W then writes u, wanted by none, stamped just above T (OLD, so an empty delivery's `to` leaves W's
+    /// component old). First, three passes under a heartbeat of 0 and the default limits, A writing elsewhere before
+    /// each. PREMISES: the margin is below the retention; every component with something to move is younger than the
+    /// threshold. Then four passes under [`wh38_limits`], with one backoff, a pass interval ([`TICK`]) apart, A writing
+    /// elsewhere and W one more unwanted entry, stamped just above its last (W's backlog arriving late), before each.
+    /// PREMISES: the margin is below the retention; T is older than the threshold, and the scan (u) is above it; before
+    /// each later pass, W's new entry is older than the threshold and the newest at W, as A holds it (so E2 is due at
+    /// every later pass, and only the period holds it to one). PREMISE, at the start and at the end: no boundary is in
+    /// A's record. CLAIMS, counting EVERY request with no events: none in the first passes; at most ONE in the later
+    /// passes (a period is the margin); and H is unmoved by it.
     #[tokio::test]
     async fn a_quiet_subscription_is_sent_at_most_one_empty_delivery_a_period_and_never_while_young()
      {
@@ -11131,11 +11085,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-38's leg, AN IDLE ORIGIN (7n :1220, drafts 6b S1 and 6c), a GREEN guard. One member, A. W's write T, wanted,
-    /// stamped an hour ago, is delivered, and W writes nothing more. Four passes under [`wh38_limits`], A writing
-    /// elsewhere before each. PREMISES: T is older than the threshold, and the scan is not above it (A's witnessed
-    /// vector at W is T's); every other component is younger; no boundary at the start or the end. CLAIM: NO REQUEST over
-    /// those passes.
+    /// WH-38's leg, AN IDLE ORIGIN, a GREEN guard. One member, A. W's write T, wanted, stamped an hour ago, is delivered,
+    /// and W writes nothing more. Four passes under [`wh38_limits`], A writing elsewhere before each. PREMISES: T is
+    /// older than the threshold, and the scan is not above it (A's witnessed vector at W is T's); every other component
+    /// is younger; no boundary at the start or the end. CLAIM: NO REQUEST over those passes.
     #[tokio::test]
     async fn an_idle_origin_past_the_threshold_with_nothing_to_move_is_sent_nothing() {
         let subscription = "wh_1c_38i";
@@ -11178,11 +11131,11 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-47 (c) (7n :1229; N2): the token B hands on is E2's. [`a_takeover_lacking_e`]; B writes `x` to ANOTHER
-    /// collection (B's origin, of which A's token names nothing), and passes under a heartbeat of 0, with nothing
-    /// wanted. PREMISES: A's token names no component for B's origin; (storage) x is in B's oplog, at or below B's
-    /// witnessed vector. CLAIM 1 (N2): the receiver ACCEPTS an empty delivery from B, and holds a `to` B issued. Then A
-    /// takes B's own entries. PREMISES: the token A plans from was issued by B; A holds e. CLAIM: A DELIVERS e.
+    /// WH-47 (c): the token B hands on is E2's. [`a_takeover_lacking_e`]; B writes `x` to ANOTHER collection (B's
+    /// origin, of which A's token names nothing), and passes under a heartbeat of 0, with nothing wanted. PREMISES: A's
+    /// token names no component for B's origin; (storage) x is in B's oplog, at or below B's witnessed vector. CLAIM 1:
+    /// the receiver ACCEPTS an empty delivery from B, and holds a `to` B issued. Then A takes B's own entries.
+    /// PREMISES: the token A plans from was issued by B; A holds e. CLAIM: A DELIVERS e.
     #[tokio::test]
     async fn the_token_an_empty_delivery_hands_on_lets_the_next_deliver_what_its_maker_lacked() {
         let world = a_takeover_lacking_e("wh_1c_47c", kimmy_core::MergePolicy::Document).await;
@@ -11231,16 +11184,15 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-47 (e) (7n :1229; N2; the tester's F7): the same for a pass that records COVERAGE and delivers nothing, A
-    /// planning with it. [`a_takeover_lacking_e`]; B sends u, accepted ([`b_sends_u`]). W then replaces e with f, and B
-    /// takes `shop.orders` by a one-collection page, so it holds f under `Hold`, above its witnessed vector, and its log
-    /// holds f and not e (survivor wh47e; WH-52 (e)'s held construction). B writes `x` to ANOTHER collection and passes
-    /// under a heartbeat of 0. PREMISES: u accepted, and the receiver holds a token B issued; every component of it is
-    /// younger than the threshold under the default limits (no E2 is due); B holds f above its witnessed vector, and
-    /// its log holds f and not e; the window starts at or below f; the pass sends nothing. CLAIM 1 (N2): B's own record
-    /// holds coverage under the digest of the receiver's token, at or below B's witnessed vector at every origin. Then A
-    /// takes B's own entries. PREMISES: the token A plans from was issued by B; A holds e. CLAIM: A, PLANNING WITH IT,
-    /// DELIVERS e.
+    /// WH-47 (e): the same for a pass that records COVERAGE and delivers nothing, A planning with it.
+    /// [`a_takeover_lacking_e`]; B sends u, accepted ([`b_sends_u`]). W then replaces e with f, and B takes
+    /// `shop.orders` by a one-collection page, so it holds f under `Hold`, above its witnessed vector, and its log holds
+    /// f and not e (WH-52 (e)'s held construction). B writes `x` to ANOTHER collection and passes under a heartbeat of 0.
+    /// PREMISES: u accepted, and the receiver holds a token B issued; every component of it is younger than the
+    /// threshold under the default limits (no E2 is due); B holds f above its witnessed vector, and its log holds f and
+    /// not e; the window starts at or below f; the pass sends nothing. CLAIM 1: B's own record holds coverage under the
+    /// digest of the receiver's token, at or below B's witnessed vector at every origin. Then A takes B's own entries.
+    /// PREMISES: the token A plans from was issued by B; A holds e. CLAIM: A, PLANNING WITH IT, DELIVERS e.
     #[tokio::test]
     async fn the_coverage_a_member_lacking_a_change_records_lets_the_next_deliver_it() {
         let world = a_takeover_lacking_e("wh_1c_47e", kimmy_core::MergePolicy::Document).await;
@@ -11332,17 +11284,16 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-52 (e) (7n :1234, (e), draft 7d S1 and S3; NIT 4), a GREEN pin. The held world of
-    /// [`a_change_held_above_the_cap`], built with a GAP so that the token's components can stand on either side of a
-    /// threshold: W makes `shop.orders`; B takes its creation, and the keeping subscription is registered on B; W
-    /// writes w0 (document 10), which B takes. Two seconds later B writes u (document 3, B's origin) and delivers w0 and
-    /// u from nothing. Then W writes e (document 7) and f (its replace), and B takes document 7 by a ONE-COLLECTION page,
-    /// so it holds f under `Hold`, above its cap, and never sees e. The limits set the threshold at a fixed stamp half a
-    /// second after w0 (see [`limits_with_threshold_at`]). PREMISES: B holds f above its witnessed vector, and its log
-    /// holds f and not e; the window starts at or below f (the token's component at B's origin, below f, is behind B's
-    /// witnessed vector); the HELD ORIGIN's token component is PAST the threshold (NIT 4), and B's is YOUNGER. CLAIM: NO
-    /// EMPTY DELIVERY over three passes. Witness, in the same test: B writes document 9 (B's origin, under its cap), and
-    /// it is the next body.
+    /// WH-52 (e), a GREEN pin. The held world of [`a_change_held_above_the_cap`], built with a GAP so that the token's
+    /// components can stand on either side of a threshold: W makes `shop.orders`; B takes its creation, and the keeping
+    /// subscription is registered on B; W writes w0 (document 10), which B takes. Two seconds later B writes u (document
+    /// 3, B's origin) and delivers w0 and u from nothing. Then W writes e (document 7) and f (its replace), and B takes
+    /// document 7 by a ONE-COLLECTION page, so it holds f under `Hold`, above its cap, and never sees e. The limits set
+    /// the threshold at a fixed stamp half a second after w0 (see [`limits_with_threshold_at`]). PREMISES: B holds f
+    /// above its witnessed vector, and its log holds f and not e; the window starts at or below f (the token's component
+    /// at B's origin, below f, is behind B's witnessed vector); the HELD ORIGIN's token component is PAST the threshold,
+    /// and B's is YOUNGER. CLAIM: NO EMPTY DELIVERY over three passes. Witness, in the same test: B writes document 9
+    /// (B's origin, under its cap), and it is the next body.
     #[tokio::test]
     async fn an_entry_held_above_the_cap_at_an_old_component_moves_no_token() {
         let subscription = "wh_1c_52e";
@@ -11429,22 +11380,20 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-52 (h) (7n :1234; survivor wh52e; the tester's world, 2720ac8c §3): the cap of the pass that reads no window,
-    /// where the scan is the token's coverage. W makes `shop.orders`, and B takes its creation only; W writes e
-    /// (document 5), which A takes. Two seconds later B writes `b0` to ANOTHER collection, which A takes, so the token
-    /// names B's origin. A registers the keeping subscription with its seed, writes document 1 and delivers it: the
-    /// receiver holds T, A's. W writes `e2` to a third collection, which A takes, and A passes under a heartbeat of 0.
-    /// PREMISES: T is A's, at or above e at o (W's origin) and at or above b0 at B's; every component of T is younger
-    /// than the threshold, and T names every origin A has witnessed (no E2 is due on A); A's pass sends nothing. CLAIM 1
-    /// (N2): A's own record holds coverage under T's digest, at or above e2 at o, above T there. Then B takes A's own
-    /// entries up to T's component at A's origin (not A's record writes after the delivery), and the progress
-    /// collection by a ONE-COLLECTION page, so it holds A's record (its coverage of T) as state, under `Hold`, with no
-    /// grant. PREMISES: B holds A's record as A does (the page of a system collection is taken); B's belief names T; B's
-    /// witnessed vector at o is below e, and B holds T's H; nothing is behind (T is at or above B's witnessed vector at
-    /// every origin). The limits set the threshold at a fixed stamp half a second after T's component at o (see
-    /// [`limits_with_threshold_at`]). PREMISE: T's component at o is past the threshold, and every other is younger.
-    /// B passes once.
-    /// CLAIM 2: NO EMPTY DELIVERY is made from the coverage held above B's cap.
+    /// WH-52 (h): the cap of the pass that reads no window, where the scan is the token's coverage. W makes
+    /// `shop.orders`, and B takes its creation only; W writes e (document 5), which A takes. Two seconds later B writes
+    /// `b0` to ANOTHER collection, which A takes, so the token names B's origin. A registers the keeping subscription
+    /// with its seed, writes document 1 and delivers it: the receiver holds T, A's. W writes `e2` to a third collection,
+    /// which A takes, and A passes under a heartbeat of 0. PREMISES: T is A's, at or above e at o (W's origin) and at or
+    /// above b0 at B's; every component of T is younger than the threshold, and T names every origin A has witnessed (no
+    /// E2 is due on A); A's pass sends nothing. CLAIM 1: A's own record holds coverage under T's digest, at or above e2
+    /// at o, above T there. Then B takes A's own entries up to T's component at A's origin (not A's record writes after
+    /// the delivery), and the progress collection by a ONE-COLLECTION page, so it holds A's record (its coverage of T)
+    /// as state, under `Hold`, with no grant. PREMISES: B holds A's record as A does (the page of a system collection is
+    /// taken); B's belief names T; B's witnessed vector at o is below e, and B holds T's H; nothing is behind (T is at
+    /// or above B's witnessed vector at every origin). The limits set the threshold at a fixed stamp half a second after
+    /// T's component at o (see [`limits_with_threshold_at`]). PREMISE: T's component at o is past the threshold, and
+    /// every other is younger. B passes once. CLAIM 2: NO EMPTY DELIVERY is made from the coverage held above B's cap.
     #[tokio::test]
     async fn a_coverage_held_above_the_cap_at_an_old_component_moves_no_token() {
         let subscription = "wh_1c_52h";
@@ -11570,15 +11519,15 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-27 S4, THE COVERAGE HALF (7n 7.4; Q8; N2; the tester's F4), beside the belief half. [`a_takeover`] with, on W
-    /// after document 1: 64 wanted inserts (documents 100 on), then 600 writes to ANOTHER collection (more than two whole
-    /// windows, `BATCH * 4` = 256, of nothing wanted: the cut pass's window ends some 190 into them, and to1 is carried to
-    /// its end), then the older and the newer write of document 7. B writes one entry to the other collection before its
-    /// takeover pass, so its cap holds its own origin and to1 names it (a token that lacks an origin is moved by E2 at
-    /// once, which this row is not about). B's takeover pass is cut short and accepted (to1). PREMISES: the cut, on the
-    /// wire; to1 names B's origin; B's belief names to1; B's record holds a boundary. B's next pass runs under a heartbeat
-    /// of 0: its window holds nothing wanted. PREMISE: it sends nothing. CLAIMS: (1, N2) a heartbeat writes coverage into
-    /// B's record, under to1's digest; (2) that write keeps the boundary. Then B is RESTARTED, and
+    /// WH-27, a write in between, THE COVERAGE HALF, beside the belief half. [`a_takeover`] with, on W after document 1:
+    /// 64 wanted inserts (documents 100 on), then 600 writes to ANOTHER collection (more than two whole windows, `BATCH *
+    /// 4` = 256, of nothing wanted: the cut pass's window ends some 190 into them, and to1 is carried to its end), then
+    /// the older and the newer write of document 7. B writes one entry to the other collection before its takeover pass,
+    /// so its cap holds its own origin and to1 names it (a token that lacks an origin is moved by E2 at once, which this
+    /// row is not about). B's takeover pass is cut short and accepted (to1). PREMISES: the cut, on the wire; to1 names B's
+    /// origin; B's belief names to1; B's record holds a boundary. B's next pass runs under a heartbeat of 0: its window
+    /// holds nothing wanted. PREMISE: it sends nothing. CLAIMS: (1) a heartbeat writes coverage into B's record, under
+    /// to1's digest; (2) that write keeps the boundary. Then B is RESTARTED, and
     /// [`the_older_write_was_never_applied_and_the_next_is`].
     #[tokio::test]
     async fn a_coverage_write_between_the_cut_batch_and_a_restart_keeps_the_boundary() {
@@ -11639,13 +11588,12 @@ pub(crate) mod tests {
         the_older_write_was_never_applied_and_the_next_is(&b, &world.receiver).await;
     }
 
-    /// W18-walk (plan -5; 7n 6.3 W18): a pass whose window stopped short of the cap is coverage-stale whatever the
-    /// member last wrote, so it records coverage that pass; only a window that reached the cap waits for the heartbeat.
-    /// One member, A, a quiet keeping subscription, at the DEFAULT limits: A delivers document 1 (T1), then writes 1,000
-    /// entries to ANOTHER collection, then document 2. PREMISES: the unwanted run is more than three windows (`BATCH * 4`
-    /// = 256 each); the heartbeat is the default 60 s; the receiver holds T1. A passes six times, one backoff, well
-    /// inside a heartbeat. CLAIM: document 2 is the next body applied: the run is walked a window a pass, not a window a
-    /// heartbeat.
+    /// W18-walk: a pass whose window stopped short of the cap is coverage-stale whatever the member last wrote, so it
+    /// records coverage that pass; only a window that reached the cap waits for the heartbeat. One member, A, a quiet
+    /// keeping subscription, at the DEFAULT limits: A delivers document 1 (T1), then writes 1,000 entries to ANOTHER
+    /// collection, then document 2. PREMISES: the unwanted run is more than three windows (`BATCH * 4` = 256 each); the
+    /// heartbeat is the default 60 s; the receiver holds T1. A passes six times, one backoff, well inside a heartbeat.
+    /// CLAIM: document 2 is the next body applied: the run is walked a window a pass, not a window a heartbeat.
     #[tokio::test]
     async fn a_quiet_subscription_behind_a_long_unwanted_run_delivers_within_a_few_passes_at_the_default_heartbeat()
      {
@@ -11936,7 +11884,7 @@ pub(crate) mod tests {
         );
     }
 
-    // -- WH 4b, part 2: WH-12 (the read order) and 4.11 (a page that lands while the delivery is open) ------------------------
+    // -- State held above the place, part 2: WH-12 (the read order) and 4.11 (a page that lands while the delivery is open) ---
     //
     // These rows need a seam in the pass, which only this module can name (`Backoff`'s hooks are `#[cfg(test)]` and
     // `pub(crate)`), so they live here and not in n2. Every row claims what the receiver is SENT. A `premise` reads the
@@ -12014,9 +11962,9 @@ pub(crate) mod tests {
     /// witnessed vector to S's top and B's `state_held` with it. PREMISES: the seam ran in that pass; B's witnessed vector
     /// covers the top and `state_held` holds it. CLAIM (setup read): that pass delivers document 1. CLAIM (WH-12, 1): the
     /// receiver applies ONE `invalidate`, `StateApplied`, in this pass or the next: `state_held` is read AFTER the cap, so the
-    /// grant is read with it. RED today at 1: nothing tells the receiver. Plants: the tops read ahead of the seam, which
-    /// puts the place over the top with nothing told. (The mark read early is no plant: it is compared with the time told, so
-    /// reading it early only delays the notice to the next pass, which the claim allows.)
+    /// grant is read with it. RED before the fix at 1: nothing tells the receiver. Plants: the tops read ahead of the seam,
+    /// which puts the place over the top with nothing told. (The mark read early is no plant: it is compared with the time
+    /// told, so reading it early only delays the notice to the next pass, which the claim allows.)
     #[tokio::test]
     async fn a_whole_pages_grant_that_lands_just_ahead_of_the_read_is_told_to_a_keeping_receiver() {
         let (leg, subscription) = ("WH-12", "wh4b_12");
@@ -12053,7 +12001,7 @@ pub(crate) mod tests {
 
     /// WH-12n: WH-12 for a receiver with NO token. The seam is `before_cap_read`, the new test seam just ahead of the cap's
     /// read in the tokenless arm (the one product change of part 2). The premises and claims are WH-12's, on the bodies the
-    /// telling receiver kept. RED today at 1.
+    /// telling receiver kept. RED before the fix at 1.
     #[tokio::test]
     async fn a_whole_pages_grant_that_lands_just_ahead_of_the_read_is_told_to_a_receiver_with_no_token()
      {
@@ -12095,9 +12043,9 @@ pub(crate) mod tests {
     /// `stop_after_accept` runs after the receiver accepts and before the pass records: S writes document 2 of `notes`,
     /// B takes `notes` again by a page (a second, higher top), and the seam answers "go on". PREMISES: the seam ran; the
     /// second top is above the first. CLAIMS (4.11): (1) the first pass sends ONE `StateApplied`; (2) the next pass sends
-    /// ONE more, for the top the page raised while the delivery was open; (3) the pass after it sends none. RED today at 1.
-    /// Plant: the tops recorded as told are read at the acceptance (2). No keeping leg: a keeping receiver's `to` is built
-    /// before the send, so that fault has no place to be.
+    /// ONE more, for the top the page raised while the delivery was open; (3) the pass after it sends none. RED before the
+    /// fix at 1. Plant: the tops recorded as told are read at the acceptance (2). No keeping leg: a keeping receiver's `to`
+    /// is built before the send, so that fault has no place to be.
     #[tokio::test]
     async fn a_page_that_lands_while_the_delivery_is_open_is_told_by_the_next_pass_to_a_receiver_with_no_token()
      {

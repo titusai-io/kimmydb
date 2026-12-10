@@ -114,21 +114,21 @@ pub struct AppState {
     /// than tombstone retention (ADR-085), for `/v1/topology`.
     pub(crate) stale_peers:
         parking_lot::Mutex<std::collections::BTreeMap<kimmy_core::NodeId, StalePeer>>,
-    /// What each keeping webhook subscription this member delivers is waiting for (unit WH, N1's wait, [MINE W16]):
-    /// the nodes it lacks writes of and since when, by subscription id. Read by the subscription's status in the API.
-    /// In memory: a wait is this member's, now, and a restart judges it again at its first pass.
+    /// What each keeping webhook subscription this member delivers is waiting for (N1's wait): the nodes it lacks
+    /// writes of and since when, by subscription id. Read by the subscription's status in the API. In memory: a wait
+    /// is this member's, now, and a restart judges it again at its first pass.
     pub(crate) webhook_waits:
         parking_lot::Mutex<std::collections::BTreeMap<String, crate::dispatch::Wait>>,
-    /// Each webhook subscription this member delivers whose receiver it cannot reach now (unit WH 1c-2, Q6): since
-    /// when, the last answer, and what it owes, by subscription id. Written on a failed delivery, cleared when one lands
-    /// or is answered. Read by the subscription's status in the API (`unreachable`). In memory, as `webhook_waits` is.
+    /// Each webhook subscription this member delivers whose receiver it cannot reach now: since when, the last answer,
+    /// and what it owes, by subscription id. Written on a failed delivery, cleared when one lands or is answered. Read
+    /// by the subscription's status in the API (`unreachable`). In memory, as `webhook_waits` is.
     pub(crate) webhook_unreachable:
         parking_lot::Mutex<std::collections::BTreeMap<String, crate::dispatch::Unreachable>>,
     /// Each webhook subscription this member delivers whose drop `invalidate` waits for a change held above the cap
-    /// (unit WH, pair 3, hold (a)): the change, and since when, by subscription id. Cleared by a pass in which no change
-    /// the `invalidate` waits for stands above the cap (no drop owed included), where this member does not own the
-    /// subscription, and where the subscription is gone. Read by the subscription's status in the API
-    /// (`dropNoticeHeld`). In memory, as `webhook_waits` is.
+    /// (hold (a)): the change, and since when, by subscription id. Cleared by a pass in which no change the `invalidate`
+    /// waits for stands above the cap (no drop owed included), where this member does not own the subscription, and
+    /// where the subscription is gone. Read by the subscription's status in the API (`dropNoticeHeld`). In memory, as
+    /// `webhook_waits` is.
     pub(crate) webhook_drop_holds:
         parking_lot::Mutex<std::collections::BTreeMap<String, crate::dispatch::DropHold>>,
     /// The place that an `EventsNotRetained` event to a receiver with no token stands for, by subscription id, from the

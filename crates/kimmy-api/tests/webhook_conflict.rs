@@ -32,8 +32,7 @@ async fn register(
     state: &kimmy_api::SharedState,
     operations: Option<Vec<&str>>,
 ) -> Result<serde_json::Value, kimmy_api::error::ApiError> {
-    // Unit WH, pair 2: the request from the body a caller sends (decoded as the API decodes it), whatever fields the
-    // request has.
+    // The request from the body a caller sends (decoded as the API decodes it), whatever fields the request has.
     let mut body = serde_json::json!({ "url": "http://127.0.0.1:9/hook" });
     if let Some(names) = operations {
         body["operations"] = serde_json::json!(names);
@@ -124,8 +123,8 @@ struct Received {
 }
 
 /// A receiver that records what arrives and answers 200. To a keeping subscription's request (one that carries `to`) it
-/// answers as a keeping receiver that applied it: with `X-Kimmy-Token: <to>` (unit WH, pair 2: the re-pinned rows keep a
-/// token, 7n section 10).
+/// answers as a keeping receiver that applied it: with `X-Kimmy-Token: <to>` (the rows that read a document keep a
+/// token).
 async fn receiver() -> (std::net::SocketAddr, Arc<Mutex<Vec<Received>>>) {
     let seen: Arc<Mutex<Vec<Received>>> = Arc::default();
     let hits = Arc::new(AtomicUsize::new(0));
@@ -191,8 +190,8 @@ fn subscribe(state: &kimmy_api::SharedState, url: &str, operations: &[&str]) -> 
     subscribe_as(state, url, operations, false)
 }
 
-/// The same, for a receiver that keeps a token (`receiverToken: true`; unit WH, pair 2: W14 sends a receiver that keeps
-/// none no value of either write, so a row that reads the values keeps a token, 7n section 10).
+/// The same, for a receiver that keeps a token (`receiverToken: true`: a receiver that keeps none is sent no value of
+/// either write, so a row that reads the values keeps a token).
 fn subscribe_keeping(state: &kimmy_api::SharedState, url: &str, operations: &[&str]) -> String {
     subscribe_as(state, url, operations, true)
 }
@@ -654,14 +653,14 @@ async fn a_conflict_event_whose_winner_exceeds_the_cap_is_delivered_without_its_
     );
     // And the subscription advances rather than wedging on the event.
     assert_eq!(pass_under(&state, &mut backoff, limits).await.delivered, 0);
-    // Unit WH, pair 2 (the manager's Q4): the reason is a token, as `historyEntry` is.
+    // The reason is a token, as `historyEntry` is.
     assert!(
         told.iter().all(|e| e["winner"]["omittedReason"] == "payloadTooLarge"),
         "CLAIM: the winner says why its value is left out with the token `payloadTooLarge`: {told:#?}"
     );
 }
 
-// ---- Unit WH, pair 2: a receiver that keeps no token is sent no value of either write (W14; 7n 6.5 and 7.5) -------------
+// ---- A receiver that keeps no token is sent no value of either write ----------------------------------------------------
 
 /// WH-30c's marked texts: the clashing writes' values, a winner's sub-document, a winner standing at the path, a lost
 /// path, and a counter's total.
@@ -718,7 +717,7 @@ fn a_relayed_loss(owner: &Engine, value: LossValue) -> (Engine, tempfile::TempDi
 }
 
 /// Whether `text` holds `mark`. A mark of digits alone (the counter's total) counts only as a whole number, with no digit
-/// or `.` on either side, so the digits of an HLC or a stamp cannot hold it (the tester's N7 on rev 2).
+/// or `.` on either side, so the digits of an HLC or a stamp cannot hold it.
 fn holds_mark(text: &str, mark: &str) -> bool {
     if !mark.bytes().all(|b| b.is_ascii_digit()) {
         return text.contains(mark);
@@ -730,11 +729,11 @@ fn holds_mark(text: &str, mark: &str) -> bool {
     })
 }
 
-/// WH-30c (draft 4, M1; turned over; 7n 6.5 and 7.5): `conflictResolved` to a receiver with no token, a leg each for a
-/// scalar clash (leg 0), a sub-document or array winner (1), a counter's total (2), and a record whose loser is a list of
-/// paths (3); one test a leg (the tester's SHOULD 1 on rev 2, so each leg is shown red at base on its own). CLAIMS: neither
-/// `winner.value` nor `loser.value` nor any text of either is in the body; both say `valueOmitted` and `noReceiverToken`
-/// (a `null` winner stays `null`), the loser with no `truncated`; `path`, `kind`, the stamps and the ids stay.
+/// WH-30c: `conflictResolved` to a receiver with no token, a leg each for a scalar clash (leg 0), a sub-document or array
+/// winner (1), a counter's total (2), and a record whose loser is a list of paths (3); one test a leg (so each leg is shown
+/// red at base on its own). CLAIMS: neither `winner.value` nor `loser.value` nor any text of either is in the body; both
+/// say `valueOmitted` and `noReceiverToken` (a `null` winner stays `null`), the loser with no `truncated`; `path`, `kind`,
+/// the stamps and the ids stay.
 async fn wh30c(n: usize, leg: &str) {
     use kimmy_core::merge_state::Num;
     {

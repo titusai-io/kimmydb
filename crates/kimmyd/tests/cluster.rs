@@ -6308,7 +6308,7 @@ fn delivered_ids(webhooks: &Requests) -> std::collections::BTreeSet<i64> {
         .collect()
 }
 
-/// How many `invalidate` events a webhook receiver has been sent (unit WH, 1d).
+/// How many `invalidate` events a webhook receiver has been sent.
 fn invalidates_sent(webhooks: &Requests) -> usize {
     webhooks
         .lock()
@@ -6758,10 +6758,10 @@ async fn a_marked_restore_held_by_its_guard_does_no_owner_work() {
 /// position in the history is as old as its backup, and a pass during the hold, or straight after
 /// it, would remove what lies beyond that position, and its receiver would be told to read again.
 ///
-/// Re-pinned by unit WH, 1d (7n §6.6, E1): no member stops a subscription, so the old check for
-/// a stop could never fail. The wait ends on the owed events delivered, or on any `invalidate`
-/// sent, so that a needless read-again fails at a CLAIM and not at the wait's deadline. CLAIMS:
-/// no `invalidate` is sent; documents 1 and 2 are delivered; the listing holds the subscription.
+/// E1: no member stops a subscription, so the old check for a stop could never fail. The wait
+/// ends on the owed events delivered, or on any `invalidate` sent, so that a needless read-again
+/// fails at a CLAIM and not at the wait's deadline. CLAIMS: no `invalidate` is sent; documents 1
+/// and 2 are delivered; the listing holds the subscription.
 #[tokio::test]
 #[ignore = "boots real nodes and waits a minute; run with --ignored"]
 async fn a_restore_held_longer_than_its_retention_still_delivers_what_it_owes() {

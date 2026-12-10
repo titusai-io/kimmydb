@@ -117,9 +117,9 @@ fn every_file_that_writes_a_document_record_is_a_route_the_audit_names() {
     let known: std::collections::BTreeSet<&str> = [
         // A test seam only (`test-hooks`, which only `[dev-dependencies]` turn on), never a product route: a live record
         // over a live one under the document's own stored stamp; no remote stamp or state, the count unmoved.
-        // Unit WH, pair 3's four test seams (`test-hooks` only) WRITE NOTHING, and so add no file here: S-db in
-        // engine.rs, S-floor in docs.rs, S-sweep and S-shadow in late_drop.rs, all four held in lib.rs (`drop_seams`),
-        // which builds no document record and is not named.
+        // The four drop seams (`test-hooks` only) WRITE NOTHING, and so add no file here: S-db in engine.rs, S-floor in
+        // docs.rs, S-sweep and S-shadow in late_drop.rs, all four held in lib.rs (`drop_seams`), which builds no
+        // document record and is not named.
         "engine.rs",
         "docs.rs", // local writes, the document policy's apply, and the field apply behind the choke point
         "late_drop.rs", // a drop's bare tombstones, stamped by the (collection-level) drop entry

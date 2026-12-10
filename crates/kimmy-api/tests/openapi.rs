@@ -487,12 +487,12 @@ fn every_versioned_route_carries_the_protocol_major() {
     );
 }
 
-/// Unit WH, 1d, R4 (ii) (tracker item 10): the listing's two status fields are in the spec.
-/// `waitingOn` (N1's wait) is in every listed subscription; `unreachable` (1c-2) only while its
-/// receiver cannot be reached. The listing has no `state` field, so the spec gains none.
-/// CLAIMS: (1) `waitingOn` is declared and required, each item `{ node, since, listed }`;
-/// (2) `unreachable` is declared and not required, with `since`, `lastAnswer` and `owes`
-/// `{ events, readAgain }`, `readAgain` one of the two read-again reasons, or null.
+/// The listing's two status fields are in the spec. `waitingOn` (N1's wait) is in every listed
+/// subscription; `unreachable` only while its receiver cannot be reached. The listing has no
+/// `state` field, so the spec gains none. CLAIMS: (1) `waitingOn` is declared and required,
+/// each item `{ node, since, listed }`; (2) `unreachable` is declared and not required, with
+/// `since`, `lastAnswer` and `owes` `{ events, readAgain }`, `readAgain` one of the two
+/// read-again reasons, or null.
 #[test]
 fn the_webhook_schema_declares_unreachable_and_waiting_on() {
     let webhook = &spec()["components"]["schemas"]["Webhook"];
@@ -2025,8 +2025,8 @@ async fn every_documented_operation_answers_as_the_specification_says() {
         .await;
     let hook_id = registered["id"].as_str().expect("a subscription id").to_string();
     let listing = c.check("GET", hooks_t, hooks, Some(&root), None, 200).await;
-    // Unit WH, 1d, R4 (i) (tracker item 10): a response schema is open (above), so a listed field
-    // the spec never declared passes the validation; this says every one is declared.
+    // A response schema is open (above), so a listed field the spec never declared passes the
+    // validation; this says every one is declared.
     let declared = &spec()["components"]["schemas"]["Webhook"]["properties"];
     let listed = listing["webhooks"].as_array().cloned().unwrap_or_default();
     let undeclared: Vec<String> = listed
@@ -2984,10 +2984,10 @@ async fn readyz_while_catching_up_matches_its_documented_responses() {
     assert_eq!(body["unknown_because"], "no_counting_peer", "{body}");
 }
 
-/// OA-3 (unit WH, pair 3; WH plan, draft 7n, 3.1): a webhook is now sent an `invalidate` for a dropped collection too,
-/// with an id and a time, and that event is in the spec. CLAIMS: (1) the `invalidate` branch of `ChangeEvent` declares
-/// `eventId` and `clusterTime`; (2) its `reason` names `CollectionDropped`; (3) no list of operations a webhook
-/// registers or is listed with offers `invalidate`, which is sent whatever the list says.
+/// OA-3: a webhook is now sent an `invalidate` for a dropped collection too, with an id and a time, and that event is
+/// in the spec. CLAIMS: (1) the `invalidate` branch of `ChangeEvent` declares `eventId` and `clusterTime`; (2) its
+/// `reason` names `CollectionDropped`; (3) no list of operations a webhook registers or is listed with offers
+/// `invalidate`, which is sent whatever the list says.
 #[test]
 fn the_webhook_schema_declares_the_invalidates_id_and_a_drop() {
     let branches = spec()["components"]["schemas"]["ChangeEvent"]["oneOf"]

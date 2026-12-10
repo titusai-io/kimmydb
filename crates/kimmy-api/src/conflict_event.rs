@@ -112,10 +112,10 @@ fn loser_value_json(value: &LossValue) -> Value {
 }
 
 /// Why a webhook event leaves a value or a document out because it alone exceeds `webhooks.max_payload_bytes`: a token,
-/// as `historyEntry` is (unit WH, pair 2). The same for a `conflictResolved`'s winner and a document event's document.
+/// as `historyEntry` is. The same for a `conflictResolved`'s winner and a document event's document.
 pub const PAYLOAD_TOO_LARGE: &str = "payloadTooLarge";
 
-/// Why a webhook's `conflictResolved` leaves both values out: its receiver keeps no token (unit WH, pair 2; W14).
+/// Why a webhook's `conflictResolved` leaves both values out: its receiver keeps no token.
 const NO_RECEIVER_TOKEN: &str = "noReceiverToken";
 
 /// The winner with its value left out for `reason`: its stamp stays, so a receiver still knows which write won.
@@ -213,11 +213,11 @@ pub fn body(
     }))
 }
 
-/// [`body`] for a webhook receiver that keeps NO token (unit WH, pair 2; plan draft 7n, 6.5, and Chris's W14): no value of
-/// either write. `winner` is `{"stamp": …, "valueOmitted": true, "omittedReason": "noReceiverToken"}` (a winner read for its
-/// stamp is not a document sent; a `null` winner stays `null`), and `loser` is the same with the lost write's stamp, its
-/// value and `truncated` (which describes the value) left out. `path`, `kind`, `documentKey` and the ids stay. A report
-/// of an ended life is [`body_reported`]'s, whose `historyEntry` is kept over this reason.
+/// [`body`] for a webhook receiver that keeps NO token: no value of either write. `winner` is `{"stamp": …, "valueOmitted":
+/// true, "omittedReason": "noReceiverToken"}` (a winner read for its stamp is not a document sent; a `null` winner stays
+/// `null`), and `loser` is the same with the lost write's stamp, its value and `truncated` (which describes the value) left
+/// out. `path`, `kind`, `documentKey` and the ids stay. A report of an ended life is [`body_reported`]'s, whose
+/// `historyEntry` is kept over this reason.
 pub fn body_without_values(entry: &OplogEntry, winner: Option<ConflictWinner>) -> Option<Value> {
     let mut event = body(entry, None, false)?;
     let (key, _) =

@@ -272,9 +272,9 @@ enum Told {
     PassedOver,
 }
 
-/// The count of S2's reads of a stored document record (unit WH, pair 2; FS-9 and WH-30 read it from the dispatcher's
-/// tests): how many reads of a stored document, on this thread, made an event. Test builds and `test-hooks` only, and it
-/// changes nothing it counts: a build without them has no counter and no bump.
+/// The count of S2's reads of a stored document record (FS-9 and WH-30 read it from the dispatcher's tests): how many
+/// reads of a stored document, on this thread, made an event. Test builds and `test-hooks` only, and it changes nothing
+/// it counts: a build without them has no counter and no bump.
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod document_read_seam {
     thread_local! {
@@ -359,8 +359,8 @@ impl InvalidateReason {
     }
 }
 
-/// Why a token cannot be resumed from on this member (unit WH, 1a): [`Engine::resume_verdict`]'s refusals, which a
-/// stream's resume answers as an expired token.
+/// Why a token cannot be resumed from on this member: [`Engine::resume_verdict`]'s refusals, which a stream's
+/// resume answers as an expired token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResumeRefusal {
     /// A rewind discarded the token's entry.
@@ -404,13 +404,13 @@ pub struct ShownForDelivery {
     pub oldest: Option<Hlc>,
     /// For a loss entry: what its `conflictResolved` reports. `None` for any other, or one that cannot be told.
     pub report: Option<crate::conflict_winner::ConflictReport>,
-    /// **S2 in the webhook's render** (unit WH, pair 2; plan draft 7n, 4): for a document entry, what the event shows,
-    /// from the same read as `h_term`: the name and the document a SHOWN stream sends for it (bare, under its own name,
-    /// for an entry that is history here or whose collection has no row; a `document` standing life's own image; a
-    /// `field` entry's member document where it stands, `delete` where it does not). `None` for any other entry.
+    /// **S2 in the webhook's render**: for a document entry, what the event shows, from the same read as `h_term`: the
+    /// name and the document a SHOWN stream sends for it (bare, under its own name, for an entry that is history here
+    /// or whose collection has no row; a `document` standing life's own image; a `field` entry's member document where
+    /// it stands, `delete` where it does not). `None` for any other entry.
     pub shown: Option<Shown>,
-    /// **N2-D** (unit WH, pair 1b): the entry arrived below the boundary it was judged by, and the stored record says
-    /// the receiver must not be sent it. No event is sent for it, and it is covered as an entry that is not wanted is.
+    /// **N2-D**: the entry arrived below the boundary it was judged by, and the stored record says the receiver must
+    /// not be sent it. No event is sent for it, and it is covered as an entry that is not wanted is.
     pub passed_over: bool,
 }
 
@@ -420,9 +420,8 @@ fn below_the_floor(token: Hlc, lowest: Option<Hlc>, floor: Option<Hlc>) -> bool 
     floor.is_some_and(|floor| token <= floor || lowest.is_some_and(|lowest| lowest <= floor))
 }
 
-/// N1's test (unit ST, plan 3.5.1): the members at whose origins `witnessed` is below the token's H, or its delivered
-/// vector where it carries none ([MINE 21]). Private: a caller reaches it only through a verdict that has made every
-/// refusal first.
+/// N1's test: the members at whose origins `witnessed` is below the token's H, or its delivered vector where it
+/// carries none. Private: a caller reaches it only through a verdict that has made every refusal first.
 fn behind_h(issued: &kimmy_core::Issued, witnessed: &VersionVector) -> Vec<kimmy_core::NodeId> {
     let h = issued.h.as_ref().unwrap_or(&issued.delivered);
     let behind: std::collections::BTreeSet<kimmy_core::NodeId> = h
@@ -433,12 +432,11 @@ fn behind_h(issued: &kimmy_core::Issued, witnessed: &VersionVector) -> Vec<kimmy
     behind.into_iter().collect()
 }
 
-/// **N1's lacks, sorted by cause** (unit WH, 1c-2; the rule "after a rewind, read again"): each origin at which
-/// `witnessed` is below the token's H (its delivered vector where it carries none) is the REWIND'S where a recorded
-/// rewind of this member discarded the stamp `(o, H[o])` ([`crate::rewind::Rewound::discarded`]), and a MEMBER'S
-/// otherwise. A member cannot know that no member holds a write; it can know that it discarded it. The verdict waits
-/// for the members' lacks alone, and refuses a token whose only lacks are the rewind's. A stream's resume can ask the
-/// same sort.
+/// **N1's lacks, sorted by cause** (the rule "after a rewind, read again"): each origin at which `witnessed` is below
+/// the token's H (its delivered vector where it carries none) is the REWIND'S where a recorded rewind of this member
+/// discarded the stamp `(o, H[o])` ([`crate::rewind::Rewound::discarded`]), and a MEMBER'S otherwise. A member cannot
+/// know that no member holds a write; it can know that it discarded it. The verdict waits for the members' lacks
+/// alone, and refuses a token whose only lacks are the rewind's. A stream's resume can ask the same sort.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Lacks {
     /// The members whose writes this member lacks and no rewind of its own discarded: N1 waits for these alone.
@@ -730,7 +728,7 @@ impl Engine {
         let floor_in_force = standing.as_ref().and_then(|live| live.floor_in_force());
         // **R3 (unit ST, plan 2): a token whose chain delivered something at or below the floor in force is refused**,
         // this member's or another's, by `Hlc`, a tie the floor's: what it delivered may be what that floor took away.
-        // Both in [`below_the_floor`], which a keeping webhook's verdict reads too (unit WH, 1a).
+        // Both in [`below_the_floor`], which a keeping webhook's verdict reads too.
         let lowest = chain.as_ref().and_then(|chain| chain.lowest);
         if let Some(token) = &options.resume_after
             && below_the_floor(token.to_stamp().hlc, lowest, floor_in_force)
@@ -1081,7 +1079,7 @@ impl Engine {
                 // among them, are not here to send, and nothing says the client was sent
                 // them. Only what the client's own vector covers is safe.
                 //
-                // Both in [`Self::refuses_a_foreign_vector`], which a keeping webhook's verdict reads too (unit WH, 1a).
+                // Both in [`Self::refuses_a_foreign_vector`], which a keeping webhook's verdict reads too.
                 if self.refuses_a_foreign_vector(&issued.delivered)?.is_some() {
                     return Err(expired());
                 }
@@ -1137,8 +1135,8 @@ impl Engine {
     }
 
     /// The next arrival position and this member's witnessed vector, read in one transaction: a tail's start and what
-    /// it claims, and a resume's one read (unit ST, [MINE 17]). Public for a keeping webhook's pass (unit WH, 1a), and
-    /// still ONE read transaction returning both.
+    /// it claims, and a resume's one read (unit ST, [MINE 17]). Public for a keeping webhook's pass, and still ONE
+    /// read transaction returning both.
     pub fn position_and_witnessed(&self) -> Result<(u64, VersionVector)> {
         let txn = self.db().begin_read()?;
         let start = {
@@ -2798,9 +2796,9 @@ impl Engine {
 
     /// A token another member issued, refused by what this member's log no longer holds for it (ADR-173, ADR-224): an
     /// origin retention collected past the token's vector (the record capped at the witnessed vector), or a span held
-    /// only as state above it. The stream's resume reads both; a keeping webhook's verdict (unit WH, 1a) reads the first
-    /// alone ([`Self::collected_past`]), because a webhook is told of a span by a notice ahead of its changes and not
-    /// refused for it.
+    /// only as state above it. The stream's resume reads both; a keeping webhook's verdict reads the first alone
+    /// ([`Self::collected_past`]), because a webhook is told of a span by a notice ahead of its changes and not refused
+    /// for it.
     fn refuses_a_foreign_vector(&self, delivered: &VersionVector) -> Result<Option<ResumeRefusal>> {
         if self.collected_past(delivered)? {
             return Ok(Some(ResumeRefusal::Collected));
@@ -2821,23 +2819,23 @@ impl Engine {
             .any(|(origin, hlc)| hlc.min(witnessed.get(origin)) > delivered.get(origin)))
     }
 
-    /// **The verdict on a keeping webhook's token** (unit WH, pair 1a; plan draft 7n, section 10): ONE function, in the
-    /// stream's order. First the ONE read ([`Self::position_and_witnessed`]); then the refusals a stream's resume makes
-    /// (a rewind that discarded the token's entry; for another member's token, an origin collected past its vector;
-    /// then ADR-278's floor: the token's entry, or the lowest stamp its chain delivered, at or below the collection's
-    /// floor in force); then N1's test on the one read's witnessed vector. **A span held only as state above the
-    /// token's vector is not a refusal here**: a stream cannot be served it, but a webhook is told of it by a notice,
-    /// which the dispatcher asks of [`Self::state_held`] and the token, and the floor is judged in the same pass.
+    /// **The verdict on a keeping webhook's token**: ONE function, in the stream's order. First the ONE read
+    /// ([`Self::position_and_witnessed`]); then the refusals a stream's resume makes (a rewind that discarded the
+    /// token's entry; for another member's token, an origin collected past its vector; then ADR-278's floor: the
+    /// token's entry, or the lowest stamp its chain delivered, at or below the collection's floor in force); then N1's
+    /// test on the one read's witnessed vector. **A span held only as state above the token's vector is not a refusal
+    /// here**: a stream cannot be served it, but a webhook is told of it by a notice, which the dispatcher asks of
+    /// [`Self::state_held`] and the token, and the floor is judged in the same pass.
     ///
     /// Every refusal is read after the one read (ADR-279), and the verdict says both what refuses and what N1 lacks: the
     /// caller answers N1's wait first (E4), then a refusal. N1's test itself stays private: a caller cannot ask it
     /// alone. Unlike a stream, a member tests its OWN token too: after a restore it may not hold the H of its own.
     ///
-    /// **After a rewind, read again** (unit WH, 1c-2): N1's lacks are sorted by cause ([`Lacks`]). A lack a recorded
-    /// rewind of this member discarded is not waited for: no member may ever send it back (a rewound database runs
-    /// alone or seeds a new cluster, ADR-044). So `behind` names only the members whose writes this member lacks and
-    /// did not discard; where it lacks nothing else and some lack is the rewind's, the token is refused `Rewound`, and
-    /// the receiver is told to read again. Where it lacks nothing, the refusals stand in their order.
+    /// **After a rewind, read again**: N1's lacks are sorted by cause ([`Lacks`]). A lack a recorded rewind of this
+    /// member discarded is not waited for: no member may ever send it back (a rewound database runs alone or seeds a
+    /// new cluster, ADR-044). So `behind` names only the members whose writes this member lacks and did not discard;
+    /// where it lacks nothing else and some lack is the rewind's, the token is refused `Rewound`, and the receiver is
+    /// told to read again. Where it lacks nothing, the refusals stand in their order.
     ///
     /// **A token that does not know of a rewind is not waited for at all.** `rewinds` is the origin of each rewind the
     /// caller asks for, and a token knows one that its mark times told name: its receiver has read since. Where it does
@@ -2845,7 +2843,7 @@ impl Engine {
     /// read-again in any case. So any lack refuses it `Rewound`, whoever wrote what is lacked: the receiver is told at
     /// once, and a write that a member still holds is sent when it comes. `not_waited_for` names those members.
     ///
-    /// The collection's mark (T) is not judged here yet: that is pair 3's.
+    /// The collection's mark (T) is not judged here: the dispatcher judges it.
     pub fn resume_verdict(
         &self,
         collection: CollectionId,
@@ -2898,16 +2896,15 @@ impl Engine {
         Ok(None)
     }
 
-    /// **What a keeping webhook's event shows, from S2's one read** (unit WH, pair 1a): the read a SHOWN stream makes for
-    /// the same entry ([`Self::told`] for a document entry, [`Self::told_report`] for a loss entry), so that the
-    /// dispatcher and the stream take H, `lowest`, a `conflictResolved` report and (unit WH, pair 2) the event a document
-    /// entry shows from the same function. Read where the pass plans, one entry at a time, as the stream reads them. The
-    /// mark is not judged here yet (pair 3).
+    /// **What a keeping webhook's event shows, from S2's one read**: the read a SHOWN stream makes for the same entry
+    /// ([`Self::told`] for a document entry, [`Self::told_report`] for a loss entry), so that the dispatcher and the
+    /// stream take H, `lowest`, a `conflictResolved` report and the event a document entry shows from the same function.
+    /// Read where the pass plans, one entry at a time, as the stream reads them. The mark is not judged here.
     ///
-    /// **N2-D** (unit WH, pair 1b; plan draft 7n, 6.4): `judged_below` is the arrival boundary the member's progress
-    /// record holds, if any. An entry that arrived below it is judged as a SHOWN stream judges one below its resume's
-    /// boundary (N1-D, in [`Self::told`]): where the stored record says the receiver must not be sent it, the answer is
-    /// `passed_over`, and the dispatcher covers it without an event. A `field` collection's entry is never passed over.
+    /// **N2-D**: `judged_below` is the arrival boundary the member's progress record holds, if any. An entry that
+    /// arrived below it is judged as a SHOWN stream judges one below its resume's boundary (N1-D, in [`Self::told`]):
+    /// where the stored record says the receiver must not be sent it, the answer is `passed_over`, and the dispatcher
+    /// covers it without an event. A `field` collection's entry is never passed over.
     pub fn shown_for_delivery(
         &self,
         entry: &OplogEntry,
@@ -2928,8 +2925,8 @@ impl Engine {
         if !entry.kind.is_document() {
             return Ok(ShownForDelivery::default());
         }
-        // Arrival positions are never reused (7n, 6.4's premise; fault 18), so the entry's position read here is the one
-        // it arrived at, whatever read comes after it.
+        // Arrival positions are never reused, so the entry's position read here is the one it arrived at, whatever read
+        // comes after it.
         let judged = match judged_below {
             Some(boundary) => self.arrival_of(&entry.stamp)?.is_some_and(|at| at < boundary),
             None => false,

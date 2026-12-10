@@ -1261,10 +1261,10 @@ impl Engine {
     /// below `t` by `Hlc`, that a consumer is handed ([`Self::entries_for_delivery`]'s rule) and `takes` accepts, in stamp
     /// order.
     ///
-    /// **What it is for** (unit WH, pair 3): by invariant I (`OPLOG_VERSIONS`) every entry above the version vector has a
-    /// mark, so this is the part of the log at or below `t` that a delivery planned under a cap cannot see. A drop's
-    /// `invalidate` waits for what it answers. The dispatcher reads it after the removal's time and BEFORE its cap: an
-    /// entry not marked here is already at or below the version vector, so at or below a cap read later.
+    /// **What it is for**: by invariant I (`OPLOG_VERSIONS`) every entry above the version vector has a mark, so this is
+    /// the part of the log at or below `t` that a delivery planned under a cap cannot see. A drop's `invalidate` waits
+    /// for what it answers. The dispatcher reads it after the removal's time and BEFORE its cap: an entry not marked here
+    /// is already at or below the version vector, so at or below a cap read later.
     ///
     /// `takes` is asked inside the read transaction, so it must be pure: a test of the entry alone, which calls no engine
     /// function and takes no lock.

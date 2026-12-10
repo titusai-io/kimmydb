@@ -251,10 +251,9 @@ pub async fn register(
     // failure in it was logged and answered `200`, leaving a subscription
     // that replayed history.
     //
-    // **The baseline** (unit WH, pair 3; [MINE W5]): the seed also stores `endedThrough`, the removal time T of the
-    // collection as this member reads it, where that removal is complete, and nothing where it is pending: the
-    // subscription is told of no removal it was registered after, and of every one it was not. A receiver that keeps a
-    // token takes it into its first `to`.
+    // **The baseline**: the seed also stores `endedThrough`, the removal time T of the collection as this member reads
+    // it, where that removal is complete, and nothing where it is pending: the subscription is told of no removal it
+    // was registered after, and of every one it was not. A receiver that keeps a token takes it into its first `to`.
     state.engine.write_batch(kimmy_storage::WriterHolder::Write, |scope| {
         let now = state.engine.version_vector()?;
         let baseline = match state.engine.removal_time(db, coll)? {
@@ -302,16 +301,16 @@ pub fn list(state: &SharedState, auth: &Auth, db: &str, coll: &str) -> Result<Va
                 && document.get_str("collection").is_ok_and(|c| c == coll);
             if matches {
                 let mut listed = Subscription::to_json(&document);
-                // N1's wait (unit WH, [MINE W16]): the nodes this member waits for, since when, and whether the
-                // member list holds them. Empty where it waits for nothing.
+                // N1's wait: the nodes this member waits for, since when, and whether the member list holds
+                // them. Empty where it waits for nothing.
                 listed["waitingOn"] = crate::dispatch::waiting_on(state, &listed["id"]);
-                // Unit WH 1c-2 (Q6): why a subscription whose receiver this member cannot reach now is waiting, present
-                // only while it is: since when, the last answer, and what it owes.
+                // Why a subscription whose receiver this member cannot reach now is waiting, present only while it is:
+                // since when, the last answer, and what it owes.
                 if let Some(unreachable) = crate::dispatch::unreachable_of(state, &listed["id"]) {
                     listed["unreachable"] = unreachable;
                 }
-                // Unit WH, pair 3 (hold (a)): why a drop's `invalidate` waits, present only while it does: the change
-                // held above this member's cap that it waits for, and since when.
+                // Hold (a): why a drop's `invalidate` waits, present only while it does: the change held above this
+                // member's cap that it waits for, and since when.
                 if let Some(held) = crate::dispatch::drop_notice_held_of(state, &listed["id"]) {
                     listed["dropNoticeHeld"] = held;
                 }

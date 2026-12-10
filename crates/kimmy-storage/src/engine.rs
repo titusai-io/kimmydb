@@ -109,7 +109,7 @@ pub enum FailPoint {
     MetPeerWrite,
     /// [`Engine::own_parked_events`]: the read of this member's own parked stamps.
     ParkedStampsRead,
-    /// The read of a collection's changes held under a mark, at or below its removal's time (unit WH, pair 3).
+    /// The read of a collection's changes held under a mark, at or below its removal's time.
     HeldStampsRead,
 }
 
@@ -3353,10 +3353,10 @@ impl Engine {
         self.clock_offset_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Make document `id`'s stored record unreadable, as a damaged store holds one (unit WH, pair 2, WH-17; the write of
-    /// unit ST's FS-10): a live record under the document's own stamp whose header decodes and whose body is not a BSON
-    /// document. Answers the record it replaced, for [`Self::put_record_back_for_tests`]; `None`, writing nothing, where
-    /// no live document stands. Test builds and `test-hooks` only: no product path reaches it.
+    /// Make document `id`'s stored record unreadable, as a damaged store holds one (WH-17; the write of FS-10): a live
+    /// record under the document's own stamp whose header decodes and whose body is not a BSON document. Answers the
+    /// record it replaced, for [`Self::put_record_back_for_tests`]; `None`, writing nothing, where no live document
+    /// stands. Test builds and `test-hooks` only: no product path reaches it.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn make_record_unreadable_for_tests(
         &self,
@@ -6006,8 +6006,8 @@ impl Engine {
         } else {
             false
         };
-        // S-db (unit WH, pair 3): a stop a test armed lands here, the record committed and nothing buried, answered as a
-        // stop at the first burial's writer would be.
+        // S-db: a stop a test armed lands here, the record committed and nothing buried, answered as a stop at the first
+        // burial's writer would be.
         #[cfg(any(test, feature = "test-hooks"))]
         if head_landed && crate::drop_seams::the_database_drop_stops_here() {
             return Err(Self::partly_dropped(

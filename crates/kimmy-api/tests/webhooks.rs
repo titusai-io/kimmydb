@@ -29,7 +29,7 @@ struct Received {
     event_id: String,
 }
 
-/// Unit WH, 1c-2's guards: the bodies of `seen` that hold an `invalidate` event (a NEEDLESS `EventsNotRetained`, where
+/// The guards' read: the bodies of `seen` that hold an `invalidate` event (a NEEDLESS `EventsNotRetained`, where
 /// nothing this subscription wanted was collected).
 fn invalidates_in(seen: &[Received]) -> Vec<String> {
     seen.iter()
@@ -43,8 +43,8 @@ fn invalidates_in(seen: &[Received]) -> Vec<String> {
         .collect()
 }
 
-/// Unit WH, 1d (7n §6.6, E1): whether the registry still holds subscription `id`. No member stops a subscription, and
-/// the stopped state is gone, so a stop could now only be a delete: "still registered" is what each guard pins.
+/// E1: whether the registry still holds subscription `id`. No member stops a subscription, and the stopped state is
+/// gone, so a stop could now only be a delete: "still registered" is what each guard pins.
 fn registered(state: &kimmy_api::SharedState, id: &str) -> bool {
     state.engine.get_collection("__kimmy", "__webhooks").is_ok_and(|meta| {
         state.engine.get(&meta, &kimmy_core::DocId::String(id.to_string())).unwrap().is_some()
@@ -113,7 +113,7 @@ async fn receiver_taking(
                                     .unwrap_or_default()
                             };
                             // A keeping subscription's request carries `to`: a 2xx echoes it, as a keeping receiver
-                            // that applied it does (unit WH, pair 2: the re-pinned rows keep a token, 7n section 10).
+                            // that applied it does (the rows that read a document keep a token).
                             if (200..300).contains(&status)
                                 && let Some(to) =
                                     serde_json::from_str::<serde_json::Value>(body).ok().and_then(
@@ -198,8 +198,8 @@ fn register_as(state: &kimmy_api::SharedState, id: &str, url: &str, ops: Vec<&st
     id
 }
 
-/// Register a subscription whose receiver keeps a token (`receiverToken: true`). Unit WH, pair 2: W14 sends a receiver
-/// that keeps none no document, so a row that reads a document keeps a token (7n section 10).
+/// Register a subscription whose receiver keeps a token (`receiverToken: true`). A receiver that keeps none is sent no
+/// document, so a row that reads a document keeps a token.
 fn register_keeping(state: &kimmy_api::SharedState, url: &str, ops: Vec<&str>) -> String {
     let meta = state
         .engine
@@ -227,8 +227,8 @@ fn register_keeping(state: &kimmy_api::SharedState, url: &str, ops: Vec<&str>) -
 }
 
 /// A registration's body decoded as the API decodes it (`routes.rs`, `JsonBody<RegisterRequest>`: serde, an unknown
-/// field refused, which the API answers with a 422, `WrongShape`). Unit WH, pair 2: a pushed row builds its request
-/// from the body a caller sends, not from the struct's fields, so it reads the same however many fields it has.
+/// field refused, which the API answers with a 422, `WrongShape`). A row builds its request from the body a caller
+/// sends, not from the struct's fields, so it reads the same however many fields it has.
 fn registration(body: serde_json::Value) -> Result<kimmy_api::webhooks::RegisterRequest, String> {
     serde_json::from_value(body).map_err(|e| e.to_string())
 }
@@ -379,7 +379,7 @@ async fn a_write_is_delivered_and_the_signature_verifies() {
     let dir = tempfile::tempdir().unwrap();
     let state = state_for(&dir);
     let (addr, seen, _) = receiver(200).await;
-    // Unit WH, pair 2: a receiver that keeps a token, as this row reads the document (W14).
+    // A receiver that keeps a token, as this row reads the document.
     register_keeping(&state, &format!("http://{addr}/hook"), vec![]);
 
     let coll = state.engine.create_collection("shop", "orders").unwrap();
@@ -724,8 +724,8 @@ async fn a_new_subscription_does_not_replay_history() {
         state.engine.insert(&coll, doc! { "_id": i, "when": "before" }).unwrap();
     }
 
-    // Registered through the real path, so the seeding runs. Unit WH, pair 2: with a token kept (`receiverToken:
-    // true`), since W14 sends a receiver that keeps none no document, and this row reads the document.
+    // Registered through the real path, so the seeding runs. With a token kept (`receiverToken: true`), since a
+    // receiver that keeps none is sent no document, and this row reads the document.
     let request = registration(
         serde_json::json!({ "url": format!("http://{addr}/hook"), "receiverToken": true }),
     )
@@ -774,7 +774,7 @@ async fn a_caught_up_subscription_survives_garbage_collection() {
         .unwrap();
 
     pass(&state).await;
-    // Unit WH, 1c-2: nothing it wanted was collected, so no member tells its receiver to read again.
+    // Nothing it wanted was collected, so no member tells its receiver to read again.
     assert!(
         invalidates_in(&seen.lock()).is_empty(),
         "CLAIM: no body sent holds an `invalidate`: {:?}",
@@ -824,7 +824,7 @@ async fn a_webhook_on_a_quiet_collection_does_not_fall_past_retention() {
 
     let mut backoff = dispatch::Backoff::default();
     let outcome = pass_under(&state, &mut backoff, beating()).await;
-    // Unit WH, 1c-2: nothing was collected, so no member tells its receiver to read again.
+    // Nothing was collected, so no member tells its receiver to read again.
     assert!(
         invalidates_in(&seen.lock()).is_empty(),
         "CLAIM: no body sent holds an `invalidate`: {:?}",
@@ -958,7 +958,7 @@ async fn removing_a_subscription_stops_delivery_and_clears_its_progress() {
         &auth,
         "shop",
         "orders",
-        // Unit WH, pair 2: the request from the body a caller sends, whatever fields the request has.
+        // The request from the body a caller sends, whatever fields the request has.
         &registration(serde_json::json!({ "url": format!("http://{addr}/hook") }))
             .expect("CLAIM: a registration of a url alone is taken"),
         &EgressPolicy::new(WEBHOOKS, vec!["127.0.0.1".into()]),
@@ -1237,7 +1237,7 @@ async fn progress_from_a_peer_that_is_ahead_does_not_invalidate_this_node() {
         .unwrap();
 
     pass(&state).await;
-    // Unit WH, 1c-2: caught up, it has missed nothing, so its receiver is not told to read again.
+    // Caught up, it has missed nothing, so its receiver is not told to read again.
     assert!(
         invalidates_in(&seen.lock()).is_empty(),
         "CLAIM: no body sent holds an `invalidate`: {:?}",
@@ -1290,7 +1290,7 @@ async fn a_stop_while_planning_invalidates_no_subscription() {
     state.engine.stop_walks_after_rows(registry + progress + 1);
     pass(&state).await;
     assert!(state.engine.walks_stopping(), "the stop came during the pass");
-    // Unit WH, 1c-2: a stop while planning tells no receiver to read again.
+    // A stop while planning tells no receiver to read again.
     assert!(
         invalidates_in(&seen.lock()).is_empty(),
         "CLAIM: no body sent holds an `invalidate`: {:?}",
@@ -1655,10 +1655,10 @@ fn listed(state: &kimmy_api::SharedState, id: &str) -> serde_json::Value {
         .expect("CLAIM: the subscription is listed")
 }
 
-/// API-1 (unit WH, pair 2, the manager's ruling C): a caller registers a receiver that keeps a token. Through the real
-/// path: the body decoded as the API decodes it, then `webhooks::register`. CLAIMS: the registration is taken (at
-/// a8da0d2a the request refuses the field, and the API answers 422, `WrongShape`); the receiver is sent the document
-/// it was registered to be sent; the listing says it keeps a token.
+/// API-1: a caller registers a receiver that keeps a token. Through the real path: the body decoded as the API decodes
+/// it, then `webhooks::register`. CLAIMS: the registration is taken (at a8da0d2a the request refuses the field, and
+/// the API answers 422, `WrongShape`); the receiver is sent the document it was registered to be sent; the listing
+/// says it keeps a token.
 #[tokio::test]
 async fn a_registration_that_carries_receiver_token_is_sent_the_document() {
     let dir = tempfile::tempdir().unwrap();
@@ -1688,9 +1688,9 @@ async fn a_registration_that_carries_receiver_token_is_sent_the_document() {
     );
 }
 
-/// API-1g, a GUARD (unit WH, pair 2): a registration that does not carry `receiverToken` keeps no token. CLAIMS: the
-/// stored subscription reads as keeping none (what the dispatcher reads, a missing field as `false`), and the listing
-/// does not say it keeps one.
+/// API-1g, a GUARD: a registration that does not carry `receiverToken` keeps no token. CLAIMS: the stored
+/// subscription reads as keeping none (what the dispatcher reads, a missing field as `false`), and the listing does
+/// not say it keeps one.
 #[tokio::test]
 async fn a_registration_without_receiver_token_keeps_none() {
     let dir = tempfile::tempdir().unwrap();
@@ -1719,9 +1719,9 @@ async fn a_registration_without_receiver_token_keeps_none() {
     );
 }
 
-/// WH-7's refusal leg (unit WH, pair 3; WH plan, draft 7n, 3.1), a GUARD: an `invalidate` is sent whatever `operations`
-/// lists, so a registration may not name it. It is refused as an unknown operation, at the decode or at the
-/// registration. CLAIMS: the registration is refused, and no subscription is stored.
+/// WH-7's refusal leg, a GUARD: an `invalidate` is sent whatever `operations` lists, so a registration may not name it.
+/// It is refused as an unknown operation, at the decode or at the registration. CLAIMS: the registration is refused,
+/// and no subscription is stored.
 #[tokio::test]
 async fn a_registration_naming_invalidate_is_refused() {
     let dir = tempfile::tempdir().unwrap();

@@ -273,19 +273,19 @@ pub(crate) fn owes_a_sweep(standing: &CollectionMeta, dropped: Hlc) -> bool {
     dropped < standing.created && standing.incarnation_floor.is_none_or(|floor| floor < dropped)
 }
 
-/// **The records a sweep still owes** (unit WH, pair 3; plan draft 7n, 2.1, ruled (a)): `standing`'s record of a sweep
-/// it owes where that record is ABOVE the row's floor (or no floor is taken), so records of the life the drop ended are
-/// still to be removed. It is the exact complement, over `sweep_owed`, of [`the_pass_still_owed`], and is read through
-/// it: the record wherever that function does not keep it. That function keeps the record after the floor is taken up
-/// to it until the pass over the vector shadow's rows is done: that pass removes vectors, which no webhook carries, so
-/// it holds nothing back here. The row's own floor is read there alone, as the audit of direct floor reads lists it. A
-/// probe that holds until the shadow pass is done asks the record whole, and is not this.
+/// **The records a sweep still owes**: `standing`'s record of a sweep it owes where that record is ABOVE the row's
+/// floor (or no floor is taken), so records of the life the drop ended are still to be removed. It is the exact
+/// complement, over `sweep_owed`, of [`the_pass_still_owed`], and is read through it: the record wherever that function
+/// does not keep it. That function keeps the record after the floor is taken up to it until the pass over the vector
+/// shadow's rows is done: that pass removes vectors, which no webhook carries, so it holds nothing back here. The row's
+/// own floor is read there alone, as the audit of direct floor reads lists it. A probe that holds until the shadow pass
+/// is done asks the record whole, and is not this.
 fn the_records_still_owed(standing: &CollectionMeta) -> Option<Stamp> {
     standing.sweep_owed.filter(|_| the_pass_still_owed(standing).is_none())
 }
 
-/// What a webhook is told of a collection's removals (unit WH, pair 3; plan draft 7n, 2.1): T, the time of the latest
-/// removal, once that removal is complete here, or why no new time is told yet. [`Engine::removal_time`] reads it.
+/// What a webhook is told of a collection's removals: T, the time of the latest removal, once that removal is
+/// complete here, or why no new time is told yet. [`Engine::removal_time`] reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemovalTime {
     /// No removal of the collection is held here: no drop record of it or of its database, and no floor.
@@ -325,9 +325,9 @@ pub enum RemovalPending {
 }
 
 impl Engine {
-    /// **T, and whether it is complete** (unit WH, pair 3; plan draft 7n, 2.1), for the collection `db.name`: ONE
-    /// function, in ONE read transaction. It reads the standing row (its floor, `created` and the sweep it owes) and
-    /// the drop records of the collection (D1) and of its database (D2).
+    /// **T, and whether it is complete**, for the collection `db.name`: ONE function, in ONE read transaction. It
+    /// reads the standing row (its floor, `created` and the sweep it owes) and the drop records of the collection
+    /// (D1) and of its database (D2).
     ///
     /// - **No row stands:** T is the later of D1 and D2, complete.
     /// - **A row stands:** the removal is complete where, for each of D1 and D2 held, the row's life began after it and
@@ -455,7 +455,7 @@ impl Engine {
         let mut kept_after = false;
         loop {
             stop()?;
-            // S-sweep (unit WH, pair 3): a stop a test armed lands here, as the node's stop does.
+            // S-sweep: a stop a test armed lands here, as the node's stop does.
             #[cfg(any(test, feature = "test-hooks"))]
             crate::drop_seams::stop_the_sweep_if_armed()?;
             if !started {
@@ -1651,7 +1651,7 @@ impl Engine {
         };
         let shadow_name = kimmy_core::vector_meta::shadow_name(name);
         let removed = self.walk_the_shadows_sources(db, &shadow_name, owed, stop)?;
-        // S-shadow (unit WH, pair 3): a stop a test armed lands here, the rows walked and the record not yet cleared.
+        // S-shadow: a stop a test armed lands here, the rows walked and the record not yet cleared.
         #[cfg(any(test, feature = "test-hooks"))]
         crate::drop_seams::stop_the_shadow_pass_if_armed()?;
         let txn = self.begin_write(WriterHolder::Drop)?;

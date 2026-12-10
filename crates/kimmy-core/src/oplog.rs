@@ -235,9 +235,9 @@ pub struct Issued {
     /// answers "not yet" until then. `None` on the WAKE-UP reader's token; empty on a SHOWN chain that showed nothing,
     /// which asks for nothing. A token with none is judged by its delivered vector.
     pub h: Option<VersionVector>,
-    /// **`endedThrough`** (unit WH, pair 3; plan draft 7n, 2.2 and 6.3, [MINE W11]): on a keeping webhook's token, the
-    /// latest removal time T its receiver was told of, by a collection's `invalidate` it accepted. Its member sends no
-    /// entry of the collection stamped at or below it. `None`: nothing told, and on every stream's token.
+    /// **`endedThrough`**: on a keeping webhook's token, the latest removal time T its receiver was told of, by a
+    /// collection's `invalidate` it accepted. Its member sends no entry of the collection stamped at or below it.
+    /// `None`: nothing told, and on every stream's token.
     pub ended_through: Option<Hlc>,
     /// **`heldTold`**: on a keeping webhook's token, per origin, the highest write held as state (and not as an entry)
     /// that an `invalidate` its receiver accepted told of. A member plans a notice only for state above this and above
@@ -265,9 +265,9 @@ const SINGLE_STAMP_LEN: usize = Stamp::KEY_LEN;
 /// unit ST fields it names. One version is read at a time.
 const ISSUED_VERSION: u8 = 5;
 
-/// The flag byte's bits: which of the unit ST fields follow, in this order, then unit WH's `endedThrough`, then the
-/// vector of what was told of state held (`heldTold`) and the vector of mark times told, each a count and its origins as
-/// `h` is. [`HAS_AGAIN`] has no field after it: the bit is the whole of "tell the drop again".
+/// The flag byte's bits: which of the unit ST fields follow, in this order, then `endedThrough`, then the vector of what
+/// was told of state held (`heldTold`) and the vector of mark times told, each a count and its origins as `h` is.
+/// [`HAS_AGAIN`] has no field after it: the bit is the whole of "tell the drop again".
 const HAS_OPENED: u8 = 1;
 const HAS_LOWEST: u8 = 2;
 const HAS_H: u8 = 4;
@@ -338,8 +338,7 @@ impl ResumeToken {
         self
     }
 
-    /// This token with the removal time its receiver was told of (unit WH, pair 3). A token with no issuer is returned
-    /// as it is.
+    /// This token with the removal time its receiver was told of. A token with no issuer is returned as it is.
     pub fn in_ended_through(mut self, ended_through: Option<Hlc>) -> Self {
         if let Some(issued) = &mut self.issued {
             issued.ended_through = ended_through;
@@ -903,10 +902,10 @@ mod tests {
         );
     }
 
-    /// Unit WH (white-box, with the cure): the span's two vectors, `heldTold` and the mark times told, round-trip each alone,
-    /// both and neither, with the chain's `opened` and `lowest`, `endedThrough` and H beside them; so does the mark "tell
-    /// the drop again", alone and beside the two vectors, the one flag with no field after it; a count of zero, a vector
-    /// cut short, a byte after the mark and a bit nobody sets are malformed.
+    /// White-box: the span's two vectors, `heldTold` and the mark times told, round-trip each alone, both and neither, with
+    /// the chain's `opened` and `lowest`, `endedThrough` and H beside them; so does the mark "tell the drop again", alone and
+    /// beside the two vectors, the one flag with no field after it; a count of zero, a vector cut short, a byte after the
+    /// mark and a bit nobody sets are malformed.
     #[test]
     fn a_tokens_span_fields_round_trip_beside_the_chain_the_removal_time_and_h() {
         let at = |named: &[(Origin, Hlc)]| {
