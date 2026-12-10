@@ -622,17 +622,10 @@ curl -XDELETE localhost:7878/v1/db/shop -H "$A"           # every collection in 
 set the collection's validator ([Validators](validation.md)); a schema that does
 not parse is `400` and creates nothing.
 
-**What a client sees of a replacing `$out`.** A replacing `$out` builds its output in a hidden
-staging collection, whose name carries the reserved mark `.__stg.`, and the swap makes that collection
-the one the target's name answers from ([ADR-272](decisions.md), decision 15). A staging collection is
-**never listed**: `GET /v1/db/{db}/collections` does not return it, in flight or left behind by a failed
-`$out`, under a wildcard grant or any other. A data request addressed to a stage's name (find, count,
-insert, update, delete, a read by id) answers **`404 not_found`**, exactly as for a collection that does
-not exist, whether or not this member holds the stage; a schema change addressed to it answers
-`400 stage_collection`. A swapped name is listed **once, under its own name**, whichever physical
-collection the register makes visible for it; a client never meets a physical name. A name dropped after
-a swap is not listed, and a name recreated after one is listed once under its own name, as a new
-collection.
+**Names with the mark `.__stg.`** are reserved for the hidden staging collection of a replacing
+`$out` ([ADR-272](decisions.md)), which 0.62.0 does not make. A schema change addressed to such a name answers
+`400 stage_collection`, on the name alone; a data request to it answers `404 not_found`, as for a collection
+that does not exist.
 
 `mergePolicy` is `document` or `field`, chosen here and never changed; any other
 value is `400`. A request that names none gets **`field`**; the same goes for a collection a `$out` or `$merge` stage creates.
@@ -1507,7 +1500,7 @@ curl localhost:7878/v1/version
 
 ```json
 { "protocol": "v1",
-  "version": "0.61.0",
+  "version": "0.62.0",
   "commit": "9f1c2ab",
   "node": "3e98120f-66df-4cf0-9fa0-690e3d57fcea",
   "capabilities": ["aggregation", "bulk-insert", "backup", "change-streams",
@@ -1568,7 +1561,7 @@ and `verify` today, and a client treats a class it does not know as `no`.
 | Status | `error` | `retry` | Cause |
 |---|---|---|---|
 | 400 | `bad_request` | no | Malformed filter, update, projection, or Extended JSON; a bulk batch over 1000 documents; a query parameter the route does not define, or one it cannot parse or honour — `?sample=0` on `describe` ([ADR-121](decisions.md)); an `if_stamp` that is not a stamp the server issued; a `vector_search` or `hybrid_search` on a collection with **no vector configuration**, where the message names the `POST …/vector` route that enables it; **a key `$unwind`'s document form, `$lookup`, or `$replaceRoot` does not define, or a document whose `$unwind` path crosses an array** ([ADR-129](decisions.md), [ADR-130](decisions.md)) |
-| 400 | `stage_collection` | no | A schema change (creating or dropping a collection, creating or dropping an index, setting a validator, configuring vectors) addressed to a **hidden staging copy** of a replacing `$out` ([ADR-272](decisions.md)), whose name carries the reserved mark `.__stg.`. Refused on the name alone, before any lookup, so the answer is the same on every member whether or not the stage exists there, for clients and for operators. Nothing was written; the message names the collection and the three ways the stage is removed. |
+| 400 | `stage_collection` | no | A schema change (creating or dropping a collection, creating or dropping an index, setting a validator, configuring vectors) addressed to a name that carries the reserved mark `.__stg.`, kept for the **hidden staging copy** of a replacing `$out` ([ADR-272](decisions.md)), which 0.62.0 does not make. Refused on the name alone, before any lookup, so the answer is the same on every member. Nothing was written; the message names the collection. |
 | 422 | `bad_request` | no | A body that is valid JSON but the wrong shape — an object where `/bulk` wants an array, a required field missing, a field the route does not define, or an explicit `null` on a declared *optional* field that does not accept one; the message names it ([ADR-121](decisions.md), [ADR-128](decisions.md)). A `null` sent for a *required* field is refused too, but by that field's own type — see [The JSON boundary](#the-json-boundary) — and is not always this status. **Not** a pipeline stage operand's unknown key, which is untyped JSON at this layer and is refused `400` once `kimmy-query` parses it (ADR-129) |
 | 401 | `unauthorized` | no | Missing, malformed, invalid, or expired token; bad credentials; a token whose account was deleted, disabled, or had its password or grants changed ([ADR-052](decisions.md)) |
 | 403 | `forbidden` | no | Denied by RBAC |
@@ -1578,7 +1571,7 @@ and `verify` today, and a client treats a class it does not know as `no`.
 | 409 | `unique_violation` | no | A unique index would be violated |
 | 409 | `stale` | no | A conditional write's `if_stamp` did not match: the document is at another version, or is gone. Nothing was written — re-read, decide again, and send a new request with the current stamp ([conditional writes](#get-replace-delete-by-id)) |
 | 503 | `collection_purging` | wait | Creating a collection, or enabling vectors, under a name whose earlier collection's drop is still being removed on this node. Nothing was written, and that removal was moved to the front. Carries `Retry-After` in seconds; the retry succeeds once the removal is done ([ADR-189](decisions.md)) |
-| 503 | `swap_in_progress` | wait | A **write to a name** whose replacement this member knows of and cannot yet make visible ([ADR-272](decisions.md), decision 7): a replacing `$out`'s binding it holds in effect whose stage it cannot serve, or one it learned ahead of its position, or a newer drop or recreate of the name. Nothing was written. The refusal ends by itself when the member makes the newer event visible (the next sync round, or the end of a join); reads are not refused. Carries `Retry-After: 2` (seconds): a hint, since no timer decides when the member makes the event visible, and a client retries until it does. A name this member sees absent answers `404 not_found` as for any absent collection. |
+| 503 | `swap_in_progress` | wait | **0.62.0 never answers it**: it writes no binding of a replacing `$out`, and the code is kept for the release that does. A **write to a name** whose replacement this member knows of and cannot yet make visible ([ADR-272](decisions.md), decision 7): a replacing `$out`'s binding it holds in effect whose stage it cannot serve, or one it learned ahead of its position, or a newer drop or recreate of the name. Nothing was written. The refusal ends by itself when the member makes the newer event visible (the next sync round, or the end of a join); reads are not refused. Carries `Retry-After: 2` (seconds): a hint, since no timer decides when the member makes the event visible, and a client retries until it does. A name this member sees absent answers `404 not_found` as for any absent collection. |
 | 503 | `vectors_settling` | wait | A vector collection (`<collection>.__vectors`) addressed by its name **while this member is making its collection over vectors it already held, or raising the floor that collection is made with over them, and has not yet checked them, or while the vector collection stands here without its collection** ([ADR-231](decisions.md)). It refuses reads and writes of its documents, and subscriptions: nothing is read or written. It does not refuse a schema change addressed to that name, dropping it among them, which is the way out where its collection never arrives, since nothing bounds how long that lasts. A search and a document's vectors read are answered meanwhile. Carries `Retry-After: 2` (seconds), a hint. |
 | 503 | `clock_ahead` | elsewhere | A schema change (creating or dropping a database, a collection or an index, setting a validator, configuring vectors) was refused before anything was written because this member's own changes would be held back by the rest of the cluster until they are due: its logical clock is ahead of its system clock by more than `storage.max_clock_skew_secs` ("this member's logical clock is N s ahead of its system clock, more than the M s the cluster allows, …"), or a peer is refusing its entries because this member's logical clock is ahead of the peer's system clock ("member X is refusing this member's changes because this member's logical clock is ahead of member X's system clock, for about N s more, …"). The message names which, and for how long. Retry on another member, and fix this member's clock ([Operations](operations.md)). Ordinary writes are not refused |
 | 503 | `resolver_busy` | wait | A host the request had to resolve — a webhook's on registration, an embedding provider's on configuration or for a search's `query` — was not looked up, because the lookups this node allows at once were all waiting on a resolver that has not answered ([Operations](operations.md#discovery-formats)). Nothing was done. Carries `Retry-After` in seconds, how long a failed lookup's answer is kept. A host that does not resolve is a `400` on registration and configuration, and a `502 provider_error` on a search |

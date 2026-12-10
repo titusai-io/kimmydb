@@ -304,6 +304,9 @@ A replacing `$out` writes into a hidden physical collection and binds the logica
 between members. Each names its target by name, and the body is BSON; a field or a tag is the stored and wire format,
 so a rename, a reorder or a renumbering is a format change (storage schema 12), never an edit.
 
+**0.62.0 carries these kinds, the stage's creation and the register in its format, and writes none of them:**
+its `$out` writes only into a new or empty collection. A later release's replacing `$out` writes them.
+
 | Kind (tag) | Body | Decided by |
 |---|---|---|
 | `BindCollection` (15) | `{ db, name, physical }`: the logical `name` is bound to the physical collection | the schema-change dispatch, as a schema change |

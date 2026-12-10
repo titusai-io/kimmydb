@@ -117,7 +117,7 @@ Every row was applied to a `git archive` export of the merged head, run against 
 | `dec-marker-moved` | a decimal id's wire marker moved (0xFF to 0xFE) | KILLED | `mixed_roll_tests::a_decimal_id_travels_marked_and_lands_on_its_own_document`<br>`mixed_roll_tests::a_decimal_ids_wire_form_and_digest_term_are_pinned` |
 | `dec-stored-form-moved` | the number encoder's inexact terminator moved: a decimal id's stored key, and so its wire form and term | KILLED | `mixed_roll_tests::a_decimal_ids_wire_form_and_digest_term_are_pinned` |
 
-*Note (ADR-272, unit P).* The model test `residual_4_is_closed_by_the_document_repair`, which killed `fold-write-hashes-stored` and `model-consistent-stored-digest`, is retired: the remake closes the residual it drove, so its premise is gone (decisions.md, ADR-237 and ADR-272 decision 16). It is removed from both rows. `fold-write-hashes-stored` keeps its other killers, and `model-consistent-stored-digest` keeps the other test in its row.
+*Note (ADR-272).* The model test `residual_4_is_closed_by_the_document_repair`, which killed `fold-write-hashes-stored` and `model-consistent-stored-digest`, is retired: the remake closes the residual it drove, so its premise is gone (decisions.md, ADR-237 and ADR-272 decision 16). It is removed from both rows. `fold-write-hashes-stored` keeps its other killers, and `model-consistent-stored-digest` keeps the other test in its row.
 
 ## The gate
 

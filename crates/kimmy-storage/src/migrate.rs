@@ -88,7 +88,7 @@ pub(crate) fn no_upgrade_for(reserved: &[String]) -> String {
     };
     format!(
         "{} This store also holds {} collection(s) whose names this build reserves ({listed}{more}): a name that contains `.__stg.` or \
-         `.__rc.` is the hidden collection of a replacing `$out` in {}, and a client cannot make one, so the reseed would refuse it. 0.61.0 \
+         `.__rc.` is reserved in {} for a hidden collection the server makes, and a client cannot make one, so the reseed would refuse it. 0.61.0 \
          has no rename: copy each collection to a new name and drop the original on 0.61.0 before you wipe.",
         no_upgrade(),
         reserved.len(),

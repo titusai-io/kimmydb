@@ -731,6 +731,9 @@ list entry whose message is an error text rather than an assertion is the sign o
 
 ### What a lab can observe of a replacing `$out` (ADR-272)
 
+**None of these moves in 0.62.0**: it carries the swap's stored forms and none of its writers, and its
+`$out` writes only into a new or empty collection. They are listed for the release that ships the replacing `$out`.
+
 These are the observables that exist, read from the code, for a lab that has no access
 to the engine.
 
@@ -747,7 +750,7 @@ to the engine.
   physical's rows are left for `server.request_timeout_secs` on that member's clock, so
   the end line comes no earlier than the burial plus that window.
 - **A late delete held only as snapshot state** cannot be reached before the snapshot
-  carries the register's events (Q6.6). Until then a snapshot page carries a delete as the
+  carries the register's events. Until then a snapshot page carries a delete as the
   bare tombstone of ADR-228, with no `_id`, and a member restored by snapshot reports
   `kimmy_register_carried_drop_deferred_total` for a drop of a swapped name it did not
   apply.
