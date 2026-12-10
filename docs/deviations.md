@@ -511,7 +511,7 @@ Where these differ from the reference (MongoDB 6.0), they differ on purpose:
   ([Webhooks](webhooks.md#when-the-collection-is-dropped-invalidate)).
 - **A late change from before the drop is not sent.** With no leader, a change stamped before the drop can reach the
   delivering node after the receiver was told. It cannot be put ahead of the event any more, and sent after it, it would
-  put a removed document back into a copy just read again, so it is not sent: the one exception to at-least-once
+  put a removed document back into a copy just read again, so it is not sent, to either kind of receiver
   ([Webhooks](webhooks.md#delivery-is-at-least-once)).
 
 **To close:** none planned.

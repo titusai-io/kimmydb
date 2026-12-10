@@ -20,7 +20,7 @@ curl -X POST https://node:7878/v1/db/shop/coll/orders/webhooks \
 never implied: name it to be told of [lost writes](#lost-writes-conflictresolved).
 
 `receiverToken` is optional. `true` registers a receiver that keeps a token: every
-delivery names where the receiver stands ([In a cluster](#in-a-cluster)), and it
+delivery names where the receiver stands ([Keeping a token](#keeping-a-token)), and it
 is sent documents and the values of a lost write ([What an event
 shows](#what-an-event-shows)). Absent or `false`, the receiver keeps no token and
 is sent neither. The listing shows it as registered. New in 0.62.0: before it, a
@@ -39,7 +39,7 @@ Every request carries three headers:
 
 | Header | |
 |---|---|
-| `X-Kimmy-Event-Id` | Stable, globally unique id of the first event in the batch |
+| `X-Kimmy-Event-Id` | The `eventId` of the **first** event in the batch; empty on a delivery with no events. Never drop a whole request by it ([below](#delivery-is-at-least-once)) |
 | `X-Kimmy-Timestamp` | Milliseconds since the epoch |
 | `X-Kimmy-Signature` | `HMAC-SHA256(secret, timestamp + "." + body)`, hex |
 
@@ -53,12 +53,12 @@ The timestamp is **inside** the signature. Signing the body alone would leave it
 free to change, so a captured delivery could be replayed later with a fresh
 timestamp and still verify.
 
-The body is a batch. To a receiver that keeps a token (`receiverToken: true`, [In a
-cluster](#in-a-cluster)) an event carries the document, and the body also carries the
+The body is a batch. To a receiver that keeps a token (`receiverToken: true`, [Keeping
+a token](#keeping-a-token)) an event carries the document, and the body also carries the
 `from` and `to` tokens:
 
 ```json
-{ "subscription": "wh_…",
+{ "subscription": "wh_…", "from": "<the token you hold>", "to": "<the next one>",
   "events": [ { "eventId": "1786…-ec4c…-0000…", "operationType": "insert",
                 "database": "shop", "collection": "orders",
                 "clusterTime": "1786…", "documentKey": {"_id": 1},
@@ -81,9 +81,17 @@ subscriptions routes on the body rather than on which URL was called.
 
 ## Delivery is at-least-once
 
-**Deduplicate on `eventId`.** Exactly-once is not achievable over a network by
-any design, so the id is stable across redeliveries and identical on every node
-— a set-membership test is all a receiver needs.
+**Deduplicate on `eventId`, unless the receiver keeps a token.** Exactly-once is
+not achievable over a network by any design, so the id is stable across
+redeliveries and identical on every node — a set-membership test is all a
+receiver needs. A receiver that keeps a token judges each delivery by the token
+instead, and must not drop events by their id ahead of it ([Keeping a
+token](#keeping-a-token)).
+
+**Drop events one by one, never a whole request by its header.**
+`X-Kimmy-Event-Id` names the first event alone. A request that is sent again can
+open with the same event and carry more behind it, so a receiver that drops the
+request by its header can lose what follows.
 
 The id is the change's stamp, `{hlc}-{node}-{epoch}`: the HLC as
 `<wall ms>.<counter>`, the node id as its hyphenated UUID, and the epoch as 36
@@ -107,16 +115,45 @@ delivered; answer anything else, or time out, and it is retried.
 **Ordering holds per subscription per origin node.** There is no total order
 across nodes, which is what the leaderless design says everywhere else.
 
-**The one exception: a late change of a dropped collection is not sent.** Once
-a receiver has been told a collection was dropped (an `invalidate`, reason
-`CollectionDropped`, [below](#when-the-collection-is-dropped-invalidate)), a
-change stamped at or before that drop that reaches the delivering node only
-afterwards is never sent to it. Sent, it would put a removed document back into
-a copy the receiver has just read again.
+**A change is sent at least once, or the receiver is told to read the collection
+again, and the read shows that document at least as new.** The limits of that are
+[below](#what-a-webhook-does-not-promise). Where a change is not sent:
+
+- **After an `invalidate`, whatever its reason, a receiver that keeps a token is
+  not sent a change the node already held if the node holds a newer version of
+  that document** (`document` collections). Sent, it would put an older document
+  on top of the one the receiver has just read. Where the node holds no document,
+  its deletes are sent and its other changes are not. So a receiver that records
+  every change, or that lists only some `operations`, can miss an event.
+- **The same holds when delivery moves to another node, with no read.** An older
+  change is not sent where the new node holds a newer version. The receiver has
+  been shown that version, or will be sent it.
+- **A late change of a dropped collection is not sent,** to either kind of
+  receiver. Once a receiver has been told a collection was dropped (an
+  `invalidate`, reason `CollectionDropped`,
+  [below](#when-the-collection-is-dropped-invalidate)), a change stamped at or
+  before that drop that reaches the delivering node only afterwards is never sent
+  to it. Sent, it would put a removed document back into a copy the receiver has
+  just read again.
+- **A write that had already lost when it reached the delivering node is not
+  sent,** to either kind of receiver (`document` collections): the node held a
+  newer version of the document, and nothing changed there. The newer version is
+  sent, or the receiver is told to read again. This happens in ordinary running,
+  where two nodes write the same document, so a receiver that records every
+  version can miss this one.
 
 **A new subscription starts from now.** Registering does not replay history —
 otherwise a webhook on a busy collection would be answered with up to a whole
-`oplog_retention_secs` of events nobody asked for.
+`oplog_retention_secs` of events nobody asked for. It can be sent one
+`invalidate`, reason `StateApplied`, at its first delivery, for state the node
+took in before the subscription was registered
+([below](#when-a-node-holds-state-without-its-changes-stateapplied)), and on a
+database that was ever rewound it is told once to read again
+([In a cluster](#in-a-cluster)).
+
+**To keep a copy, register first, then read the collection,** and apply the
+events on top of what was read. Read first, and a change made after the read and
+before the registration is never sent.
 
 ---
 
@@ -157,6 +194,44 @@ the token `payloadTooLarge`.
 
 ---
 
+## Keeping a token
+
+A receiver that keeps a copy of a collection registers with `"receiverToken":
+true` and stores one string, the **token**, beside that copy. Every delivery then
+says which token it starts `from` and which one it leads `to`, both inside the
+signed body. Treat a token as opaque.
+
+**On each delivery, in one transaction of its own, the receiver:**
+
+1. compares `from` with the token it holds. The first delivery of a subscription
+   has an empty `from`, and a receiver that holds no token yet matches that;
+2. where they are the same, applies the events in order and stores `to`;
+3. answers `2xx` with the header `X-Kimmy-Token: <to>`.
+
+**Where they differ, it applies nothing** and answers `412` with the token it
+holds in `X-Kimmy-Token`, or `none` if it holds none. The node goes on from the
+token named, at its next pass. After `none` the receiver is told to read the
+collection again, and the delivery that tells it has an empty `from`.
+
+- **A `2xx` that does not echo `to` is a failed delivery,** and is tried again. So
+  is a `412` that names no token, or one that cannot be read or belongs to another
+  subscription.
+- **A token belongs to one subscription.** A receiver that is registered again has to
+  forget the token it holds first. While it holds it, it refuses every delivery of the
+  new subscription, and each one is a failed delivery.
+- **Do not drop events by `eventId` ahead of the token.** A receiver restored from a
+  backup holds an old token, and is sent what came after it once more. With a newer
+  set of ids it would drop events it has to apply again.
+- **A delivery can have no events** (`events: []`). It only moves the token
+  ([In a cluster](#in-a-cluster)), and is accepted like any other.
+- **A token can be several KB.** It names every node whose writes the delivering node
+  has looked through, in any collection, up to four times over: about 7 KB with 30 of
+  them, for a receiver of one quiet collection too. A node that was
+  restored counts again. The token comes back in a **response header**, so the
+  receiver's server, and any proxy in front of it, must allow a header that long.
+
+---
+
 ## In a cluster
 
 One node delivers each subscription. It is chosen by hashing the subscription id
@@ -164,8 +239,10 @@ over the **node ids** in the live SWIM member set — a pure function every node
 computes independently, so there is no leader, no election, and no coordination.
 
 **When that node dies, another takes over** and resumes from replicated
-progress, so nothing is lost and nothing is sent five times.
-[ADR-045](decisions.md) has the reasoning.
+progress, so a change that can no longer be sent is told, and nothing is sent
+five times. What is not sent, and what the receiver is told instead, is under
+[Delivery is at-least-once](#delivery-is-at-least-once). [ADR-045](decisions.md)
+has the reasoning.
 
 **A takeover can send again what an earlier node sent.** The node that takes
 over plans from what it holds itself: it reads another node's progress, or
@@ -174,23 +251,64 @@ it has received. A change the
 earlier node sent and the new one has not yet received is therefore sent again
 once it arrives, rather than passed over. The same holds for a subscription's
 first delivery, which starts from the progress recorded when it was registered.
-That is a repeat, which `eventId` deduplicates, never a loss.
+That is a repeat, never a loss: a receiver with no token knows it by its `eventId`,
+and one that keeps a token applies it. The receiver can also be told to read again
+once more: a node that has itself taken state into the collection tells a receiver of
+it once, even where the earlier node had told it of its own ([below](#when-a-node-holds-state-without-its-changes-stateapplied)).
 
 **A node waits for a write the receiver was shown and the node lacks.** A
 receiver that keeps a token has been shown the writes its token names. A node
 that lacks one of them sends that subscription nothing until it holds it, and
 the listing names the nodes it waits for in `waitingOn` (each
-`{ node, since, listed }`).
+`{ node, since, listed }`). The wait has no time limit: where the node that made the
+write is gone for good, see [below](#what-a-webhook-does-not-promise).
 
-**After a rewind** (`kimmyd restore --until`), a write the rewind discarded is
-not waited for: a rewound database runs alone or seeds a new cluster, and no
-node will send that write back to it. Where that is all a node lacks, the
-receiver is told to read again (one `invalidate`, `EventsNotRetained`, as
-below), and delivery goes on. Where the node also lacks another node's write, it
-still waits, and names that node only. A rewound node put back into a cluster
-that still holds the discarded writes ([ADR-044](decisions.md) says it must not
-be) can therefore tell a receiver to read again while the node holding them is
-down.
+**After a rewind** (`kimmyd restore --until`), **every receiver is told once to
+read the collection again,** with a token or without, whatever `operations`
+lists: one `invalidate`, `StateApplied`, or `EventsNotRetained` where its token
+cannot be continued. The node that delivers the subscription sends it at its
+first pass, also where there is no change to send, so the receivers of a rewound
+database all read at about the same time. A receiver that has accepted it is
+marked as told of that rewind, in its token, or in the progress records where it
+keeps none, and no node tells it of the same rewind again. Where two nodes were
+rewound and each told a receiver of its own rewind before either had heard of
+the other's, it is told once more.
+
+- **Until it is told, nothing is waited for.** A node that lacks a write the
+  receiver was shown does not wait for it while the receiver has not been told of
+  a rewind of the database: the receiver is told as soon as the node that
+  delivers to it does webhook work again, and delivery goes on. If a write the
+  receiver was shown is then held only by a node that is down, the copy it reads
+  lacks that write until that node is back, however short the outage. Then the
+  write is sent. A rewound node delivers nothing while it is catching up
+  ([operations](operations.md#a-member-that-is-catching-up)); a node that was not
+  rewound tells at its next pass once it has the rewind's document. Where every
+  node was restored, the receivers are told when you delete `kimmy.catching-up` on
+  one of them: bring every node up, let them catch up with each other, then
+  delete it ([operations](operations.md#two-hosts-of-one-node-and-the-host-that-halts)).
+  A node that lacks such a write logs it at `INFO`, naming the nodes whose
+  writes it lacks. Once the receiver has been told, a node waits as above.
+- **A write the rewind discarded is never waited for:** a rewound database runs
+  alone or seeds a new cluster, and no node will send that write back to it. A
+  rewound node put back into a cluster that still holds the discarded writes
+  ([ADR-044](decisions.md) says it must not be) can therefore tell a receiver to
+  read again while the node holding them is down.
+- **The other nodes learn of the rewind** from a document the rewound node leaves
+  in `__webhook_progress` (below). A node that joins it later, or that takes a
+  subscription over from it, tells the receiver too. The rewound node writes the
+  document at its start and at each pass of its dispatcher, once a webhook has
+  been registered: it does not make the collection. While it cannot write it, its
+  own dispatcher sends nothing, and the log says why
+  ([operations](operations.md#point-in-time-restore)); the other nodes deliver as
+  if there had been no rewind ([below](#what-a-webhook-does-not-promise)).
+- **A webhook registered after a rewind is told once too,** at its first pass,
+  however long after the rewind it is registered: one read it may not need. A
+  webhook registered between the rewind's target and the rewind is undone with
+  the rest of the database: register it again, and its receiver is told to read.
+- **A rewind that discarded nothing** can rejoin its cluster
+  ([operations](operations.md#point-in-time-restore)). Every subscription of that
+  cluster is then told once: no node can tell that rewind apart from one that took
+  something away.
 
 **A receiver with no token can be told a change again after delivery moves.**
 If the new node has delivered or recorded progress since it took over, a change
@@ -232,7 +350,10 @@ also records, after a quiet pass, `coverage`: `{ of, through }`, where `of`
 is the first 8 bytes of the SHA-256 of the token the receiver holds, in hex,
 and `through` is how far the node looked from it, keyed as `delivered` is.
 Every node's coverage of the token a receiver holds counts; a coverage of any
-other token is ignored.
+other token is ignored. The collection also holds one document for each rewind of
+a node, `_id` `rewind:<origin>`, with no other field, where `<origin>` is the origin
+the rewound database writes under, keyed as `delivered` is. It is never replaced,
+and removing a subscription leaves it: about 80 bytes for each rewind, for good.
 
 **Moving a node does not move its subscriptions.** Ownership follows the node
 id, which lives in the database file — so a pod rescheduled onto a new IP, a
@@ -242,9 +363,11 @@ the address was the hash input, and re-addressing one node of three moved
 because it counted as a departure *and* an arrival at once
 ([ADR-051](decisions.md)).
 
-The only way an event is never delivered is if the write never replicated off
-the node that accepted it — in which case the data is gone from the database
-too, and webhooks are not what failed.
+**Outside the cases [below](#what-a-webhook-does-not-promise), no change is skipped in
+silence.** Where one cannot be sent, because retention has collected it or the node
+holds it only as state, the receiver is told to read the collection again instead. A
+write that never replicated off the node that accepted it is never sent if that node
+is lost: the data is gone from the database too, and webhooks are not what failed.
 
 ---
 
@@ -252,7 +375,9 @@ too, and webhooks are not what failed.
 
 **Backoff is per subscription**, doubling to a five-minute ceiling. One dead
 endpoint delays only its own deliveries; every other subscription on the node
-keeps its cadence.
+keeps its cadence. An `invalidate` waits for it as a change does: a subscription
+whose last delivery failed is sent nothing, a read-again included, until its
+backoff has run out, and the first pass after that sends what is owed then.
 
 **While its endpoint cannot be reached, a subscription waits and stays
 active.** Its place does not move, and a listing says why, for as long as it
@@ -272,26 +397,35 @@ read-again it carries, alone or ahead of its events, else `null`; that reason
 is `EventsNotRetained` or `StateApplied`. `events` counts the change events
 in the delivery that failed (an `invalidate` is not one), not the backlog
 behind it. The field goes once a delivery lands or the receiver names the
-token it holds, or `none`.
+token it holds, or `none`. Between two attempts `lastAnswer` and `owes` stay as
+the last attempt left them, so `owes` can name a change while a read-again is
+owed by now. The next attempt brings them up to date.
 
 **No subscription is stopped for falling behind retention.** If events it still
 owes have been collected under `storage.oplog_retention_secs`, they no longer
 exist anywhere, so resuming from whatever is left would silently skip them, a
 gap the receiver could never detect. Instead the receiver is told to **read
-again**: it is sent one delivery carrying one `invalidate` event, reason
-`EventsNotRetained`, alone, and nothing else is sent before it.
+again**: once its backoff, if its last delivery failed, has run out, it is sent
+one delivery carrying one `invalidate` event, reason `EventsNotRetained`, alone,
+and nothing else is sent before it.
 
 - A receiver that keeps a token (`receiverToken: true`) gets it as a
   conditional delivery, `from` the token it holds, like any other: it applies
   it only where `from` is the token it holds, and otherwise answers `412`,
   naming that token.
-- A receiver with no token gets one bare `invalidate`.
+- A receiver with no token gets one bare `invalidate`. It stands for what the node
+  held when it was **first** sent, and every retry of it stands for the same. A
+  change that lands later is sent after it. If retention takes that one too
+  before the receiver answers, a second `invalidate` follows, with its own id.
 
-The receiver reads the collection again, and delivery goes on from there: what
-the read covers is not sent. A node decides this per origin, and only where
-something was collected above the place the subscription has reached and at or
-below what the node holds, so a subscription that has missed nothing is never
-told to read again.
+The receiver reads the collection again, and delivery goes on from the place the
+event stands for: what the node held there is not sent, and what came later is. A
+receiver that reads late is therefore also sent changes its read already showed,
+and applies them on top. A node decides this per origin, and only where something
+was collected above the place the subscription has reached and at or below what
+the node holds. What was collected need not have been a change the subscription
+wanted, so a receiver can be told to read again when it missed nothing: one read
+more, never a change fewer.
 
 A receiver that keeps a token on a quiet subscription is spared this by the
 delivery with no events (above), provided the margin, the progress heartbeat,
@@ -301,6 +435,47 @@ and **every node keeps the same oplog retention**: a node that takes over
 with a shorter one can have collected what the token still needs. A node
 whose margin is not below its retention says so at start
 ([operations](operations.md#configuration)).
+
+---
+
+## When a node holds state without its changes: `StateApplied`
+
+A node can come to hold a write with no change left to send for it:
+
+- a snapshot page from another node brought a document of a `field` collection,
+  or a **delete in a collection of any policy**, as it stands;
+- a repair gave the node back a write it had counted as received and did not
+  have, so the receiver's place was already past it;
+- retention removed a change that a page had brought and that the node could not
+  send yet;
+- a change the node already held was delivered to it again, after the record of a
+  drop had moved, and changed a document (`field` collections).
+
+The documents hold the write, and no event will ever show it. So the receiver, with
+a token or without, is sent **one `invalidate`, reason `StateApplied`: read the
+collection again.** It comes **ahead of** the changes in the same delivery, or alone
+where there are none, and delivery goes on behind it: apply the events that follow
+it on top of what was read. Where the drop of the collection or a read-again for
+collected events is owed as well, that one event tells both. A receiver that has
+answered `none` ([Keeping a token](#keeping-a-token)) is told with the same reason.
+
+**What was told is kept** in the receiver's token, or in the progress records for a
+receiver with no token, once it has accepted the event. A restart does not tell it
+again. These cost a read that the receiver may not have needed:
+
+- **A page of another collection.** A node keeps the newest such write for each
+  node that wrote one, not for each collection.
+- **A new subscription,** once, for state the node took in before it was registered.
+- **A change of the delivering node,** once for each node that took state into the
+  collection itself and has not told the receiver yet.
+- **Retention.** Each batch of up to 1,000 entries it removes can cost one, where the
+  batch has a change that a page had brought and the node never sent. It goes to
+  every subscription of that collection, whatever `operations` lists, and also to a
+  receiver that another node has already sent the change to. If the collection was
+  dropped and made again, a change from before the drop can cost one too. An
+  `EventsNotRetained` can follow for the same change.
+
+Each is one read more, never a change fewer.
 
 ---
 
@@ -325,6 +500,12 @@ complete on the delivering node: while the node is still removing the dropped
 documents, no `invalidate` is sent, and the subscription's other changes still
 go. A subscription registered after the removal was complete is not told it.
 
+**A receiver that keeps a token can be told of one drop twice,** with the same
+`clusterTime` and another `eventId`. After it was told, delivery can move to a node
+that has not removed the collection yet, and a read-again sent by that node has the
+receiver read the dropped documents back in. The drop is then told once more by a
+node that has finished the removal. **Read again both times.**
+
 **The receiver's part is the same for every reason** (`CollectionDropped`, and
 the read-again reasons `EventsNotRetained` and `StateApplied`): read the
 collection again, replace its copy with what it reads, and apply the events
@@ -332,22 +513,49 @@ that follow on top. The reason only says why. `CollectionDropped` does not mean
 "delete your copy and wait": the read may find a new collection of the same
 name.
 
+**Answer first, then read.** A delivery that is not answered within ten seconds has
+failed, and reading a large collection can take longer. Record that a read is due,
+in the same transaction as the token where the receiver keeps one, answer, and then
+read. Apply the events behind the `invalidate`, in the same delivery and in later
+ones, only after the read.
+
 **The id and `clusterTime`.** Every `invalidate` a webhook is sent carries an
 `eventId` and a `clusterTime`. `<B>` is an HLC, written as `clusterTime` is on
-every event: for a drop, the drop's time; for a read-again, the place the
-delivery continues from. `<point>` names where the delivery continues from: the
-first 16 hex characters of a SHA-256 of the `from` token sent, or, to a receiver
-with no token, of the progress every node has recorded for the subscription,
-merged (the highest each node's record reached, origin by origin). A retry
-repeats the id, and so does another node that takes the subscription over from
-the same token. A receiver that has acted on an id can drop it when it arrives
-again.
+every event:
 
-**While a change from before the drop is held back, so is the event.** A node
-can hold a change of the dropped collection that it cannot send yet (a change
-it received only as a page of another node's state, until a pull brings the
-entry that covers it). The `invalidate` waits for that change, and nothing
-after the drop is sent meanwhile. A listing says so for as long as it lasts:
+| The event | `<B>` |
+|---|---|
+| a drop | the drop's time |
+| a read-again that tells of state held without its changes, or of a rewind | the time of the newest such write; else the time the node took the state in, where no such write is owed; else the time the newest rewind the receiver was not told of began |
+| any other read-again | the newest position the delivery continues from: in the last token the receiver accepted or named, or, where there is none, in the recorded progress |
+
+`<point>` names what the delivery continues from. It is the first 16 hex characters
+of a SHA-256:
+
+- **to a receiver that keeps a token,** of the `from` token sent. A retry repeats the
+  id while what it tells is the same, and so does another node that takes the
+  subscription over from the same token and has the same to tell;
+- **to a receiver with no token,** of the progress every node has recorded for the
+  subscription, merged (the highest each node's record reached, origin by origin);
+  then of the state the event tells of, where it tells of any; and, for
+  `EventsNotRetained`, of the place the event stands for. A retry repeats the id
+  while these are the same and the node runs. State that lands between two sends
+  gives a new id. So can another node that takes over, a restart, or progress of
+  another node that arrives before the retry, and the receiver then reads once more.
+
+**With no token, dropping an `invalidate` you have already acted on never loses a
+change:** an event that tells more than the last one has another id. A receiver that
+keeps a token goes by `from` instead, which already says whether it has accepted the
+delivery.
+
+**While a change from before the drop is held back, so is the event.** In a
+`document` collection a node can hold a change of the dropped collection that it
+cannot send yet (a change it received only as a page of another node's state, until
+a pull brings the entry that covers it). The `invalidate` waits for that change, and
+nothing after the drop is sent meanwhile. In a `field` collection a page brings
+documents and no changes, so there is nothing to wait for: what the node held only as
+a page's state is never sent, and the drop alone is told. A listing shows a wait for
+as long as it lasts:
 
 ```json
 { "id": "wh_…",
@@ -363,10 +571,74 @@ the field goes.
 A drop's `invalidate` is not a read-again: in `unreachable.owes`, a delivery
 that carries one says `readAgain: null`.
 
+**A drop and state held without its changes** are told by one event, the drop's: no
+`StateApplied` goes beside it.
+
 **Not told yet: a name replaced in one step.** A collection replaced under its
 name in one step ([ADR-272](decisions.md)'s replacing `$out`) is to be told with
 its own reason when that writer comes. Until it comes, `$out` writes only into a
 new or empty collection, and nothing replaces a name that way.
+
+---
+
+## What a webhook does not promise
+
+- **The read has an ordinary read's guarantees.** It shows what the node that serves
+  it holds. Read from the node that sent the `invalidate`, or from one at least as
+  far on, it shows every document at least as new as the changes that are not sent. A
+  node that lags can show an older document, and the receiver is not told again for
+  that. The same holds for the read of one document that a receiver with no token
+  makes for an event.
+- **After the read a receiver can be sent a version older than the one it read.** It
+  read late, or from a node that is further on. The newer version follows once the
+  delivering node holds it and can send it, or the receiver is told to read again.
+- **A node that dies for good can leave a subscription waiting.** If a receiver that
+  keeps a token was shown a write that had not replicated, and the node holding it
+  never comes back, every other node waits for that write and sends the receiver
+  nothing. `waitingOn` in the listing names the node. Remove the subscription, have
+  the receiver forget its token, register again, and read the collection.
+- **A node that dies for good can take a drop with it.** If the delivering node holds
+  a drop that has not replicated, and never comes back, no other node knows of it. A
+  receiver that was already told has read an empty collection, and is told nothing
+  more. One that was not told yet can miss a write which that node held only as state.
+- **A receiver that moved away before a repair.** When a node is given back a write it
+  had counted and did not have, it tells its own receivers. A receiver that has
+  already moved to another node, one that held that write all along, is not told, and
+  keeps the older document until that document is next written.
+- **With no token, a drop is told once.** If delivery then moves to a node that has
+  not removed the collection yet, and that node sends a read-again, the receiver can
+  read the dropped documents back in and keep them. A receiver that keeps a token is
+  told the drop again.
+- **A rewound node that leaves for good before a webhook is registered** leaves no
+  document of its rewind, so no other node learns of it. A receiver that still holds a
+  copy from before the rewind, and that is registered on another node, is not told.
+  Read the collection again after a rewind.
+- **A rewound node that cannot leave its document** leaves the other nodes as if there
+  had been no rewind until it can: they do not tell the receivers they deliver. If it
+  stops for good before it can, they never do. Its log says so, at the start and at
+  each pass.
+- **With cluster membership off, a second rewind of one node may not be told by the
+  other nodes.** The other nodes count the rewind whose epoch is the newest. A second rewind
+  from a backup older than the first, on a host whose clock is behind, can have the
+  older epoch, and then the other nodes do not tell it. The rewound node always tells
+  its own. With membership on, such a host halts ([ADR-274](decisions.md)).
+- **A repair of `__webhook_progress` itself** can bring a node a record that names a
+  rewind before the rewind's document, where the collection holds more records than
+  one snapshot page does. Until the document arrives, that node can plan a delivery
+  from a record made before the rewind, and a change that wins only because of the
+  rewind can go unsent.
+- **A drop can wait for a held change until retention takes that change,** up to about
+  `oplog_retention_secs` ([above](#when-the-collection-is-dropped-invalidate)). The drop
+  is then told, and that one change is not sent. After a rewind the notice of the
+  rewind waits with it.
+- **An endpoint that is down for longer than tombstones are kept** can miss a drop, if the
+  name was not made again: the record of the drop is gone before it was told. The record
+  is kept for longer while the node's log still holds a change of that collection. Where
+  retention has also passed the receiver's place, it is told to read again.
+- **There is no one order across nodes** ([above](#delivery-is-at-least-once)).
+
+Only a receiver that keeps a token can keep a copy that ends right, within these
+limits.
 
 ---
 

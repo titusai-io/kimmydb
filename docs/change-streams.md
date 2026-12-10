@@ -647,8 +647,10 @@ In a `document` collection, a row a repair writes that this member's vector did
 not already cover is published as a `replace`, whether it is a newer version of a
 document the member held or a young lost insert (a snapshot page builds every
 document as a replace); one its vector covered ends the streams instead (above). In
-a `field` collection a repair's rows are state a page applies, which ends the
-collection's streams (`StateApplied`) rather than being published.
+a `field` collection the rows a repair brings **by page** are state, which ends the
+collection's streams (`StateApplied`) rather than being published. An entry that a
+repair replays and that this member's log did not hold is handed to the streams as any
+entry is: its event carries the document as this member holds it, so the stream goes on.
 
 **How long a resume takes to answer.** On the member that issued the token,
 finding the start is one lookup. On any other member, two searches race and the

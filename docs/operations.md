@@ -2654,6 +2654,17 @@ token would resume exactly). A change stream or a consumer that resumes with suc
 served at-least-once: events it had already seen may arrive again. The same holds for a token
 issued before a restore.
 
+**Every webhook receiver of a rewound database is told once to read again**, at the first pass,
+with a token or without ([Webhooks](webhooks.md#in-a-cluster)). A webhook registered between
+the rewind's target and the rewind is undone with the rest of the database: register it again,
+and its receiver is told to read. The rewound node leaves the other members a document of its
+rewind in `__webhook_progress`, at its start and at each pass of the webhook dispatcher, once a
+webhook has been registered. Where it cannot, the start logs a `WARN`, `could not leave the
+other members the document of this database's rewind; the webhook dispatcher tries again at
+each pass, and sends nothing until it can`, and each pass that cannot logs a `WARN`, `could not
+leave the other members the document of this database's rewind; nothing was dispatched`, with
+the cause. The pass after the cause is gone sends as usual.
+
 **When one member refuses during an every-member rewind**, bring up none of the
 rewound members: a cluster's rewind is all or none, and a member that was not
 rewound sends the undone writes back to the others. Either pick a target every
@@ -2664,7 +2675,8 @@ from its backup to that target, or restore every member from its backup without
 
 A rewind that discarded nothing (the command reports `0 oplog entries
 discarded`) undid no writes, so this rule does not apply to it: the member
-rejoins its cluster as any restored member does. A rewind keeps what the member
+rejoins its cluster as any restored member does. Every webhook subscription of the
+cluster is then told once to read again, as after any rewind. A rewind keeps what the member
 covers at or below the target, lowers it to the target above it, and lowers it
 further only below a document it put back to an earlier value or removed, so
 that the member asks its peers again for writes of that document it had judged
@@ -2733,7 +2745,7 @@ If the guard has let it in and the catching-up marker cannot be written, the nod
 
 **To give `--replace` to a node that is already waiting:** it is a flag of the restore, and a restore refuses an existing store, so you stop the node, delete the store and restore again. **Stop the node first. If it may have served a client since the restore, keep a copy of its data directory before you delete anything.** It can have: one that was let in without `--replace`, completed no handshake with any member, served as `unknown` once its wait had run out, and was then restarted, is guarded again, and its store holds writes that the backup does not. A waiting node refuses `/v1/admin/backup` with every other request, and there is no offline backup command. **The new restore does not bring those writes back; the copy only keeps them.** Then delete the store file, **keep `kimmy.containment`**, and run `kimmyd restore --replace` from the backup again, **with the same `--until` if you used one**. **Deleting `kimmy.catching-up` does not end the wait**: the guard holds the node whatever the marker says, and a pass that is not alone writes the marker again.
 
-**After restoring every member**, each stays marked until you delete `kimmy.catching-up` on each, as before ([The operator's clear](#a-member-that-is-catching-up)).
+**After restoring every member**, every member stays marked until you delete `kimmy.catching-up` on one of them; the others then clear against it ([The operator's clear](#a-member-that-is-catching-up)). Marked members pull from each other, but the member you clear starts its owner work at once, webhooks included, from what it holds by then, and that is when every webhook receiver of a rewound database is told to read again: **bring every member up, let them catch up with each other, then delete the marker.** A write waits longer where two backups already disagreed on it from before `storage.oplog_retention_secs` and the member that lacks it counts it as held: only a divergence repair brings it, and repairs wait until the markers are gone (a member that is simply further behind than retention takes a whole-database pull, which the marker does not hold off).
 
 **A new member is not guarded.** A node that creates its store is the only host its node id has ever had, and joins as soon as it is up. With `cluster.membership = false` no node is guarded.
 

@@ -87,7 +87,7 @@ graph LR
 | **Another member** | Everything: the full oplog, and writes that any node will apply | — A member is inside the trust boundary, not at it |
 | **Identity provider** | Asserting *who* a caller is | Asserting `admin` (unless `auth.oidc.allow_federated_admin`), and anything about *what* they may do, which the role mappings decide |
 | **Embedding provider** | The text of the fields it is configured to embed, and every search query | The rest of the document; any credential but its own key |
-| **Webhook receiver** | Every event on the subscribed collection, post-image included | Anything it was not subscribed to; it never talks back except with a status code |
+| **Webhook receiver** | Every event on the subscribed collection; the document with it only where the subscription was registered with `receiverToken: true` | Anything it was not subscribed to; it never talks back except with a status code and, if it keeps a token, the token it holds |
 | **Operator** | The host, the environment, the data directory, the logs | — The operator is the root of trust; nothing below defends against one |
 
 The unit of trust is the cluster. Every member holds the same signing secret,
@@ -240,9 +240,11 @@ The node originates HTTP requests to addresses a principal supplied
 (`kimmy-api/src/webhooks.rs`, `egress.rs`, delivery in `dispatch.rs`).
 
 **What is sent.** A batch of events for one subscription: operation type,
-database and collection name, `documentKey`, `clusterTime`, and the full
-post-image unless it alone exceeds `webhooks.max_payload_bytes`, in which case
-the event says so and omits it. Three headers: `X-Kimmy-Event-Id`,
+database and collection name, `documentKey` and `clusterTime`. A receiver that
+keeps a token (`receiverToken: true`) is also sent the document, unless it alone
+exceeds `webhooks.max_payload_bytes`, in which case the event says so and omits
+it, and the body carries the two tokens `from` and `to`. One that keeps no token
+is sent no document and no value of a lost write. Three headers: `X-Kimmy-Event-Id`,
 `X-Kimmy-Timestamp`, and `X-Kimmy-Signature`, an HMAC-SHA256 over
 `timestamp.body` under the subscription's secret. A `traceparent` header,
 unsigned, when a trace context is available to inject.
@@ -253,7 +255,8 @@ unsigned, when a trace context is available to inject.
 | Filling the node's DNS lookups so other tenants' deliveries and embeddings cannot resolve | A lookup that does not answer holds a blocking thread until the resolver gives up, so the lookups are bounded: one per host at a time, a failed one reused for 5 s, at most 16 at once for deliveries and provider calls and **4 of their own for registration and configuration**, so registering names that never answer fills only those 4 and is answered `503 resolver_busy`. A delivery refused for busy lookups does not count against its subscription's backoff, so another tenant's names never back a subscription off. **Residual, accepted:** a `webhook` holder whose names resolve at registration and then stop answering (a DNS server they control) can hold delivery-path slots. Each such subscription starts at most one lookup per backoff period, which doubles to 300 s, and the dispatcher at most `max_concurrent_deliveries` per pass, so once their backoff has grown, holding all 16 against a 30 s resolver timeout takes on the order of 160 such subscriptions (16 × 300 s ÷ 30 s); while it lasts, other deliveries and embedding calls on that node fail as busy and are retried each pass. Remove the subscriptions; a per-principal subscription quota is not built. **Residual, accepted, the embedding side:** a `ddl` holder can point collections at hosts that resolve at configure time and then hang. The embedding worker is one task per node, and it holds a failing collection's batch and backs that collection off alone (5 s doubling to 300 s) instead of retrying it in place, so only that collection's documents wait while its host hangs; every other collection on the node embeds. Each retry joins the lookup already running for that host, so the worker alone holds at most one slot, and the doubling means it starts a lookup for that host once per backoff period, not every 5 s. Every other slot is held by *query* embedding: a search on a collection whose host hangs starts a lookup for it, one per host. So about 16 collections, each with its own hanging host, searched at least once per resolver timeout, hold all 16 delivery-path slots; the bound is the number of distinct hosts, 16, and a per-principal limit on collections or on providers is not built. While it lasts, deliveries and other provider calls on that node fail as busy and are retried. This is strictly better than before the lookups left the runtime: those lookups blocked runtime workers, and now they hold only their own pool's threads | `kimmy-egress/src/lib.rs`, `MAX_LOOKUPS_IN_FLIGHT`; `dispatch.rs`, `Failure::lookups_busy`; `kimmy-vector/src/provider.rs`, `check_destination`; `worker.rs`, `RETRY_DELAY` |
 | A forged delivery at the receiver | The per-subscription secret, generated from the CSPRNG and shown once; the timestamp inside the signature so a capture cannot be replayed with a fresh one | `webhooks.rs`, `new_secret` |
 | Handing out an egress path with a read grant | `webhook` is its own action; `watch` does not imply it and only `admin` does | `kimmy-auth/src/rbac.rs` |
-| One dead endpoint starving the rest | Bounded concurrency (`max_concurrent_deliveries`), a 10 s delivery timeout, per-subscription backoff to five minutes, invalidation when the owed events have been collected | `dispatch.rs` |
+| One dead endpoint starving the rest | Bounded concurrency (`max_concurrent_deliveries`), a 10 s delivery timeout, per-subscription backoff to five minutes, which a read-again waits for too. A subscription behind retention is not stopped: its receiver is told to read again | `dispatch.rs` |
+| A receiver that answers with a token that is not its own | The node takes back only `none`, or a token that decodes and names this subscription; any other is a failed delivery, under backoff. A token chooses only where this subscription's deliveries continue from. It is not signed, so it is not a credential and grants no access | `dispatch.rs`, `decode_token` |
 | A subscription that outlives the token that made it | By design — that is the feature. Registering and removing one is written to the audit log so the grant of egress is on record | `webhooks.rs` |
 
 A receiver is trusted with the data by definition; the registrant chose it. A

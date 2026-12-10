@@ -1528,6 +1528,19 @@ it.
 > `EventsNotRetained`), and delivery goes on ([Webhooks](webhooks.md)). The heartbeat's "was
 > invalidated for falling behind" below is the history it fixed, and the gap "invalidation exists
 > to avoid" is the one the read-again now avoids.
+>
+> **Amended 2026-12-08, by [ADR-285](#adr-285--a-webhook-receiver-keeps-its-own-place-and-is-told-to-read-again-where-a-change-cannot-be-sent).**
+> Three sentences below are narrower now:
+> - **"Resumes from the union of progress."** For a receiver that keeps a token the place is the token it
+>   holds. For one that does not, a node starts from its own record, raised by another node's only where
+>   that one is the later, and lowered to what it has itself received, so a change it lacks is sent when
+>   it arrives and not passed over.
+> - **"The only way an event is never delivered …"** is not the only one. A change can also be collected,
+>   be held as state with no change to send, have lost to a newer version before it arrived, be older
+>   than what the receiver has read or been shown, or be a late change of a dropped collection.
+>   [Webhooks](webhooks.md#delivery-is-at-least-once) says what the receiver is sent or told in each case.
+> - **"Deduplicating is a set-membership test"** is for a receiver with no token, and on each event's own
+>   `eventId`: `X-Kimmy-Event-Id` names the first event of the request alone.
 
 **Decision.** Each subscription is delivered by exactly one node, chosen by
 rendezvous hashing over the live SWIM member set. Every node records what it has
@@ -12344,6 +12357,10 @@ the two comparisons to one ordering.
 > now a holder the write path declares. The hold itself is a histogram beside
 > the maximum, `kimmy_write_lock_held_seconds{holder}`.
 
+> **Amended by the addendum below.** "`parking_lot`'s mutex, which has … eventual
+> fairness" was true up to 0.59.0. The fairness was the library's and went with
+> the version 0.60.0 moved to. Since 0.62.0 it is the gate's own rule.
+
 **Decision.** A retention pass holds the single writer only to remove what it
 has already found, never to look for it. Expired oplog entries are read as a
 key range — the oplog is keyed by stamp, so the expired prefix ends at the
@@ -12446,6 +12463,61 @@ summaries are bridged. *A configuration knob for the scan budget or the chunk
 size* was not added: the numbers bound a hold and a pass to what a member can
 carry at any size, and a knob set before anyone has measured a case the
 defaults do not fit is a knob that is wrong for that case.
+
+**Addendum, 2026-12 (0.62.0): the hand-over is the gate's own rule.** The
+eventual fairness this record relied on was `parking_lot`'s. It was never
+documented there, and `parking_lot` 0.13 removed it: a release frees the mutex
+and wakes one waiter, which must then race the releasing thread for it. 0.60.0
+and 0.61.0 shipped with 0.13. In them a path that takes the writer in a loop
+could pass a waiting write over for as long as it kept winning that race.
+Measured on 2026-12-08, one build with each library and nothing else changed,
+against a thread that held the writer for 4 ms at a time and took it again at
+once: with 0.13 a waiting write went to sleep up to 3,581 times and waited
+up to 15.7 s; with 0.12 it slept once and waited at most 24 ms. Beside a TTL pass
+of 1,000 documents an insert took up to 0.29 s against 0.045 s. No write failed.
+
+The gate now hands over by a rule of its own. A release gives the writer straight
+to the thread at the head of the queue when 1 ms or more has passed since the last
+hand-over that a thread took, and frees it as before otherwise. An offer that finds
+no thread parked is not counted: the gate counts how often the writer is taken, and
+a release whose offer nobody took puts the time back. So a hold of 1 ms or longer
+always ends in a hand-over when a thread is parked for the writer, and shorter holds
+hand over at most once a millisecond. `parking_lot` 0.12 did the same with a period
+drawn at random between 0 and 1 ms. The rule is in the release of the gate's guard,
+which is the only way the gate is let go, so no path can leave it out. It is not
+first come, first served: inside the millisecond a woken waiter races as before.
+
+*Cost.* Measured on 2026-12-09 on a laptop with 16 hardware threads, on mains power:
+the gate with this rule, the gate without it, and a second copy of the build without
+it, to show the noise of the method. Inserts by one, two and four writers were timed
+under `durable` and under `coalesced` (`commit_coalesce_ms` 5). The builds took turns
+within seconds of each other: 60 rounds on a store in memory where each sync is a
+sleep of 3 ms (a disk of constant speed), and 120 rounds on the laptop's own disk.
+Each figure is the median change in inserts per second, with its interval (about 97%
+on the disk of constant speed, about 96.5% on the laptop's disk). No row lost more
+than 5%, and in every row the interval of the copy against the build without the
+rule held 0.
+
+| Class, writers | Disk of constant speed | The laptop's own disk |
+|---|---|---|
+| `durable`, 1 | a loss under 5%: -0.17% (-0.30% to -0.02%), which can be chance | "no loss over 5%" |
+| `durable`, 2 | a loss under 5%: -3.16% (-3.37% to -2.78%) | a loss under 5%: -3.88% (-4.74% to -2.49%) |
+| `durable`, 4 | a loss under 5%: -3.69% (-3.87% to -3.45%) | a loss under 5%: -4.12% (-4.52% to -3.51%) |
+| `coalesced`, 1 | "no loss over 5%" | a loss under 5%: -0.36% (-0.57% to -0.02%), which can be chance |
+| `coalesced`, 2 | "no loss over 5%" | a loss under 5%: -0.16% (-0.28% to -0.05%), which can be chance |
+| `coalesced`, 4 | "no loss over 5%" | "no loss over 5%" |
+
+The number of syncs per document did not change in any row, so the loss is time
+spent waiting, not more work. Beside it, under `durable` the longest single insert
+in a run fell, at the median of the runs, from 47.8 to 11.9 ms with two writers and
+from 127.2 to 20.5 ms with four on the disk of constant speed, and from 47.6 to
+14.2 ms and from 124.7 to 22.8 ms on the laptop's own disk.
+
+*Alternatives.* *A fair release every time* is the plainest promise and stricter
+than any release shipped: where holds are short, as under `coalesced`, every commit
+would wait for a wake-up. *Pinning `parking_lot` to 0.12* keeps a behaviour its
+authors never promised, on a version they have left. *A knob for the period* was not
+added, for this record's own reason.
 
 ---
 
@@ -32317,6 +32389,7 @@ The alternatives were **(a)** for `document` collections only, carry the late wr
      - **The existence half does not plan a `doomed` stage's return.** It joins the physicals the register says are bound out, orphan-buried or not yet in effect (decision 13).
      - **What it removes, and what it does not.** Any orphan of a name that is later replaced, dropped or recreated with a stamp above the orphan's deadline: running the `$out` again, or dropping the collection, removes it. A fast retry that binds before the old deadline does not remove it; the next one does. A name that is never replaced or dropped again keeps its orphan (decision 15).
 10. **Streams, webhooks, cursors, TTL, rewind.** Staging traffic is never delivered. A stream bound to the old id ends when the flip buries its physical, with **`Invalidate{collectionReplaced}`**; a stream opened on a bound physical is clamped at the binding's stamp. Webhooks filter the new physical's entries stamped at or below the flip, and one `collectionReplaced` event goes to subscriptions that list it in `operations` (Q12's opt-in). Events render the logical name through the register, never `L.__stg.…`. A paged cursor is bound to the visible binding's stamp, and a page across a flip is refused. TTL work on the old physical stops when it is bound out and the new physical's cursor starts fresh. `BindCollection` takes `rewind.rs`'s schema-change arm, and the local tombstone already refuses a rewind across the flip.
+    - **Amended 2026-12-08: a replaced name is to be told to every webhook, not only to those that list it.** Since [ADR-285](#adr-285--a-webhook-receiver-keeps-its-own-place-and-is-told-to-read-again-where-a-change-cannot-be-sent) a webhook is told that its collection went by one `invalidate`, whatever its `operations` lists, and `invalidate` cannot be listed. A flip takes the same form: one `invalidate` with the replace's own reason, `collectionReplaced`, at the first flip of a name too, and the new contents are not sent as events. **Not built:** nothing flips a name yet. It is owed by the change that brings the replacing `$out`'s writer, as is the delivery of `outReplaced` to webhooks (decision 8).
 11. **The self-read refusal of ADR-255 is lifted for a replacing `$out`** and kept for `$merge` and for the insert-only `$out` (into a new or empty target). A replacing `$out` reads the bound physical and writes only the hidden stage, so it never re-reads its own output, and the replacement is one register entry after the last staging write. An aggregation request does **not** run on one read snapshot: each stage reads storage when it runs, `$lookup` and the sinks are barriers after the source scan, and an indexed source opens a read transaction per fetched document. The rules are therefore:
     1. **Resolve once per request:** every read target is resolved once, at the start, through the register, with one memo shared by all stages, `$facet` branches and sub-pipelines (so a self-read and a `$lookup` of the same name see the same physical).
     2. **One end check:** after the last read and before the first staging write, check that no memoized physical has been buried since the request began; if one has, answer the retryable `503` with nothing written. Burial is monotone, so unburied at the end means unburied throughout.
@@ -32744,4 +32817,103 @@ mutants on the apply, the hold and the burial (each of the model's mutants has a
 - **(NIT B) The mark on a covered apply is `document`-only, and the `field` arm loses nothing by it.** A `field` entry the
   member's own vector covered is joined into the stored state, and a stream resumed from a covering token is sent the
   `field` document at or after the resume's start by S3 (ADR-277), whatever the vector says; a `field` page's state
-  already raises the mark (ADR-276).
+  already raises the mark (ADR-276). **A webhook is another matter:** it reads its window in stamp order, from a place
+  that already covers the entry, so S3 does not serve it and the entry would never be sent. For a covered `field` entry
+  the collection's record therefore keeps a time of its own, which only webhooks read, and the receiver is told to read
+  again ([ADR-285](#adr-285--a-webhook-receiver-keeps-its-own-place-and-is-told-to-read-again-where-a-change-cannot-be-sent)).
+
+## ADR-285 — A webhook receiver keeps its own place, and is told to read again where a change cannot be sent
+
+**Status:** accepted, for 0.62.0. Amends [ADR-045](#adr-045--webhook-delivery-is-owned-by-a-derived-node-over-replicated-progress) and [ADR-272](#adr-272--an-out-that-replaces-a-populated-collection-is-atomic-on-each-member-and-a-write-that-races-it-is-lost-and-reported) decision 10. What a receiver sees and has to do is in [Webhooks](webhooks.md).
+
+**The case.** A webhook receiver that keeps a copy of a collection could end with a copy no member held, and was not told:
+- **A member's progress record is what the member knows of the receiver, not what the receiver has.** Two members that
+  deliver at once, a lost answer, or a member that takes over while it is behind could send an older document after a
+  newer one.
+- **A member holds writes it has no change to send for.** A snapshot page brings state. Delivery that moved to such a
+  member passed over the earlier changes in that span, in 0.61.0 too.
+- **A drop removes documents with no event of each,** and a webhook was told nothing of it.
+- **A subscription behind retention was stopped,** and its receiver was not told that either.
+- **A `field` event carried the writer's copy of the document,** which under concurrent writes is not what any member
+  holds.
+- **A rewind took documents away with no event,** and a receiver kept them. A member that had not been rewound, or
+  that joined the rewound one later, could not know of the rewind at all.
+
+**Decision.**
+1. **The receiver can keep its place** (`receiverToken: true`). Each delivery carries `from` and `to` in its signed body.
+   The receiver applies it only where `from` is the token it holds, stores `to` with what it applied, and names the token
+   it holds in its answer. The member's record is then a belief, which the receiver's answer corrects.
+2. **A token is judged by the tests of a change stream's resume, from one read**
+   ([ADR-279](#adr-279--a-resume-elsewhere-waits-until-the-member-holds-what-its-client-was-shown)): a token that cannot
+   be continued is answered with a read-again, and a member that lacks a write the receiver was shown waits for it, with
+   no time limit. Four things differ from a stream. The wait comes before a refusal, not after it. A member tests its own
+   token too. A token that was not told of a rewind of the database (11) is not waited for at all, and neither is a write
+   that the member's own rewind discarded: the receiver is told to read again. And a webhook is not refused for state it
+   was not told of (6), nor for a drop (7): it is told.
+3. **A pass plans only up to what the member had received when the pass read it.** Another member's record or token is
+   lowered to that, so a change the member lacks is sent when it arrives.
+4. **An older version is passed over, for a receiver that keeps a token.** After a takeover, and after any `invalidate`, a
+   `document` change that had already arrived is not sent where the member holds a newer version. Where it holds no
+   document, only deletes are sent.
+5. **No subscription is stopped.** Where retention has removed something above the receiver's place, the receiver is sent
+   one `invalidate`, `EventsNotRetained`, and delivery goes on. To a receiver with no token the event stands for what the
+   member held when it was first planned, and a retry stands for the same, so a change that lands between two attempts
+   is still sent. That place is in memory only: after a restart or on another member the event is planned anew. A quiet
+   receiver's token is moved by a delivery with no events before retention reaches it.
+6. **State held without its changes is told,** by one `invalidate`, `StateApplied`, ahead of the pass's changes. What is
+   owed is read from what the member keeps already (the newest such write for each origin, and the collection's mark),
+   and from a time that a covered `field` entry leaves. Retention leaves such a time too, where it removes a change that
+   came by a page and that the member never sent. What was told is in the token or the progress records.
+7. **A drop is told in order, and the subscription goes on:** the dropped collection's changes, then one `invalidate`,
+   `CollectionDropped`, then what follows. A change stamped at or before the drop that arrives later is not sent. The
+   token records which drop was told. A read-again sent by a member that has not finished that removal marks the token, and
+   the next member that has finished it tells the drop again.
+8. **An `invalidate` has an id a receiver can drop it by.** The id has the collection, the time of what is told, and a hash
+   of what the delivery continues from. With no token the hash also has what the event tells and, for
+   `EventsNotRetained`, the place it stands for, so two events that tell different things have two ids.
+9. **A document is sent only to a receiver that keeps a token,** and for a `field` collection it is the document the member
+   holds. Without a token there is nothing to keep an older document from arriving last, so such a receiver is told which
+   document changed, and reads it.
+10. **A read-again waits for the backoff,** as a change does.
+11. **A rewind is told once to every receiver.** A rewind leaves the store one fact, its key: the origin the store writes
+    under after it. Every `invalidate` names every key the member knows in what it tells, so a receiver
+    knows a rewind when its token, or its progress record where it keeps no token, names the key. One that does not is
+    owed one `invalidate`, also where there is no change to send, and nothing it lacks is waited for until it has
+    accepted one. A progress record that does not name the keys is from before the rewind: where a record names them
+    all, only such records are used; where none does, all are used, lowered to what the member holds. The key travels to
+    the other members in one document of the progress collection for each rewind, `rewind:<origin>`, which the rewound
+    member writes at its start and at each pass, never replaced and never making the collection. Of each other member
+    the newest epoch counts; the member's own key always counts. A pass that cannot write the document sends nothing.
+
+**Alternatives rejected.** *Telling a rewind only where the receiver could have been shown what it took away:* a
+receiver with no token, or one that read before the rewind, shows nothing of that, and a member that did not make
+the rewind cannot judge it. *Waiting for what a receiver lacks after a rewind:* a write that only a member that is down
+holds would hold the receiver up until that member is back, and the receiver's copy still holds what the rewind undid.
+*Seeding a new registration with the keys:* a webhook registered again after the rewind's target was lost with it,
+and its receiver still holds a copy from before the rewind; with the keys in the seed nobody would tell it.
+*Going on with documents to a receiver with no token:* nothing on the receiver's side can tell
+an older document from a newer one, so its copy can end wrong with every delivery accepted. *Telling a drop in place of
+the dropped collection's last changes:* a receiver that records changes would lose ones the member still holds. *Stopping
+a subscription behind retention:* the receiver is the one that has to act, and it was never told.
+
+**Costs.**
+- **Read-agains a receiver did not need.** The newest held write is kept for each origin and not for each collection, so a
+  page of one collection can have the receivers of another read again. A retention transaction (up to 1,000 entries) that
+  removes a change of a page the member never sent costs one for every subscription of that collection. A member that takes
+  over tells again what it has not told itself. Each is one read more, never a change fewer.
+- **A second read after a long outage.** An endpoint that is down for longer than the retention is told to read again, and
+  where retention takes more before it answers, a receiver with no token is told once more (5).
+- **A receiver that records every change does not get every version,** after a takeover or a read-again (4).
+- **A token grows with the number of origins,** to about 7 KB at 30, and comes back in a response header.
+- **A rewind is told to every receiver, once,** with no change behind it, also a receiver that missed nothing, a
+  webhook registered long after the rewind, and every subscription of a cluster that a member rejoins after a rewind
+  that discarded nothing. Nothing is waited for before that notice, so a receiver's copy can lack a write that only a
+  member which is down holds; the write is sent when that member is back. A member that was not rewound tells with no
+  wait. One document for each rewind stays in the progress collection, about 80 bytes.
+- **A wait can have no end.** If the member that alone holds a write the receiver was shown never comes back, every other
+  member waits, and says for whom. Starting over after a time limit was considered and not taken. The way out is to remove
+  the subscription, have the receiver forget its token, register again, and read the collection.
+- **What stays open** is listed in [What a webhook does not promise](webhooks.md#what-a-webhook-does-not-promise): that
+  wait, a drop that is lost with its member, a receiver that had moved before a repair, a drop with no token, a rewound
+  member that leaves or stops before the others learn of its rewind, two rewinds of one node with cluster membership
+  off, a repair of the progress collection itself, and a read from a member that lags.

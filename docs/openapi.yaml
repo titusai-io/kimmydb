@@ -5044,7 +5044,9 @@ components:
             Present only while the answering node cannot reach the
             subscription's endpoint. The subscription waits, and stays
             registered; the field goes once a delivery lands or the receiver
-            names the token it holds, or `none`.
+            names the token it holds, or `none`. Between two attempts it stays
+            as the last one left it, so `owes` can be out of date until the
+            backoff has run out and the next attempt is made.
           required: [since, lastAnswer, owes]
           properties:
             since:
@@ -5283,36 +5285,46 @@ components:
             **A webhook** is sent this event too, in a delivery's `events`,
             whatever its `operations` list. There it does not end the
             subscription: the receiver reads the collection again, replaces
-            its copy, and applies the events after it, for every reason. A
-            webhook's `invalidate` carries `eventId` and `clusterTime`; a
-            stream's frame carries neither.
+            its copy, and applies the events after it, for every reason.
+            `StateApplied` comes ahead of the changes of its delivery, or
+            alone; the others come alone. A webhook's `invalidate` carries
+            `eventId` and `clusterTime`; a stream's frame carries neither.
           required: [operationType, reason]
           properties:
             eventId:
               type: string
               description: |
-                Webhooks only. The same for every send of this `invalidate`:
-                a retry, and another member that takes the subscription over
-                from the same token, send the same id. A receiver that has
-                already acted on an id can drop it.
+                Webhooks only. To a receiver that keeps a token, a retry, and
+                another member that takes the subscription over from the same
+                token, send the same id while they tell the same. To a receiver
+                with no token a retry from a member that has not restarted
+                repeats the id while what it tells is the same; another member,
+                a restart, or state that landed in between can give a new one.
+                A receiver with no token that has already acted on an id can
+                drop it. One that keeps a token goes by `from` instead.
             operationType:
               const: invalidate
             clusterTime:
               type: string
               description: |
-                Webhooks only. The HLC the receiver reads again from, in the
-                form every event's `clusterTime` has; for a dropped collection,
-                the time of the drop.
+                Webhooks only. An HLC, in the form every event's `clusterTime`
+                has. For a dropped collection, the time of the drop. For a
+                read-again that tells of state the member holds without its
+                changes, or of a rewind, the time of the newest such write;
+                else the time the member took the state in, where no such write
+                is owed; else the time the newest rewind the receiver was not
+                told of began. Otherwise the newest position the delivery
+                continues from.
             reason:
               type: string
               description: |
                 | Value | Meaning |
                 |---|---|
-                | `CollectionDropped` | The collection being watched was dropped, or a sweep of a drop changed it under the stream. Only streams scoped to it end; a node that learns of the drop by replication ends its streams too. A webhook is sent it once, after the dropped collection's last changes, and its subscription goes on |
-                | `EventsNotRetained` | Webhooks only. The events after the receiver's token can no longer be read |
+                | `CollectionDropped` | The collection being watched was dropped, or a sweep of a drop changed it under the stream. Only streams scoped to it end; a node that learns of the drop by replication ends its streams too. A webhook is sent it after the dropped collection's last changes, and its subscription goes on. A receiver that keeps a token can be sent it a second time for one drop, with the same `clusterTime` and another `eventId`, and reads again both times |
+                | `EventsNotRetained` | Webhooks only. The events after the receiver's place can no longer be read |
                 | `ConsumerLagged` | Retention collected the range this stream was about to read |
                 | `ResumeTokenExpired` | The resume point has been collected from the oplog |
-                | `StateApplied` | A snapshot page, or a change delivered again, changed the collection with no event this stream was handed |
+                | `StateApplied` | A snapshot page, or a change delivered again, changed the collection with no event this stream was handed. To a webhook: the member holds a write as state, with no change to send for it (a page, a repair, a change delivered again, or a change retention removed before it could be sent), a receiver that keeps a token has lost it, or the receiver was not told yet of a rewind of the database (`kimmyd restore --until`) |
 
                 Treat an unrecognized value as "this stream is over", which is
                 what every value means. New ones are additive.
