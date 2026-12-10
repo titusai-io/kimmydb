@@ -876,6 +876,35 @@ pub(crate) fn parked_around_under_writer(
     Ok(around)
 }
 
+/// The oplog keys of the events held parked: the entries a release will read, which retention does not collect while the row is there
+/// (`gc.rs`). A row's key is its name's id and then its stamp, and the stamp's bytes are the entry's key.
+pub(crate) fn parked_oplog_keys(
+    txn: &redb::ReadTransaction,
+) -> Result<std::collections::HashSet<Vec<u8>>> {
+    oplog_keys_of(&txn.open_table(tables::REGISTER_INFO)?)
+}
+
+/// [`parked_oplog_keys`] under the writer, for a caller that removes entries in the transaction it asks in.
+pub(crate) fn parked_oplog_keys_under_writer(
+    txn: &redb::WriteTransaction,
+) -> Result<std::collections::HashSet<Vec<u8>>> {
+    oplog_keys_of(&txn.open_table(tables::REGISTER_INFO)?)
+}
+
+fn oplog_keys_of(
+    info: &impl ReadableTable<&'static [u8], &'static [u8]>,
+) -> Result<std::collections::HashSet<Vec<u8>>> {
+    let mut keys = std::collections::HashSet::new();
+    for row in info.iter()? {
+        let (key, _) = row?;
+        // a key too short to hold a stamp names no entry
+        if let Some(stamp) = key.value().get(8..) {
+            keys.insert(stamp.to_vec());
+        }
+    }
+    Ok(keys)
+}
+
 /// The stamps of the events of `origin` this member holds parked, in stamp order.
 pub(crate) fn parked_stamps_of(
     txn: &redb::ReadTransaction,

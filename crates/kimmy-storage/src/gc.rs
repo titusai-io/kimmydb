@@ -181,7 +181,11 @@ impl Engine {
         Ok(removed)
     }
 
-    /// Drop oplog entries older than `cutoff`, **except the newest**.
+    /// Drop oplog entries older than `cutoff`, **except the newest** and **except an event held parked**.
+    ///
+    /// An entry whose stamp has a row in REGISTER_INFO is the entry of an event that reached this member ahead of its position: when a
+    /// grant covers it, the release reads the entry and the event takes effect, so the entry stays, with its held mark, until the
+    /// release has taken the row away. After that it is an entry like any other and the next pass collects it.
     ///
     /// The oplog is keyed by stamp, so the expired prefix is a key range and
     /// nothing past it is read. It is scanned under a read transaction and
@@ -204,10 +208,17 @@ impl Engine {
                 // Retention serves no client: its scans end at the signal, and
                 // the next pass finds the same garbage.
                 let oplog = open_walk_table(&txn, tables::OPLOG, self.walk(WalkScope::Background))?;
+                // The entries of the events held parked (REGISTER_INFO), read in the transaction that scans: an event parked
+                // ahead of its position is released from its entry when coverage reaches it, however long that takes, so
+                // its entry is not aged out while its row is there.
+                let parked = crate::register::parked_oplog_keys(&txn)?;
                 let mut keys: Vec<Vec<u8>> = Vec::new();
                 for row in oplog.range::<&[u8]>(..bound.as_slice())? {
                     let (key, _) = row?;
                     let key = key.value();
+                    if parked.contains(key) {
+                        continue;
+                    }
                     // not a row: the row's key, kept when it will not decode.
                     let Ok(stamp) = codec::decode_oplog_key(key) else {
                         // An entry whose key will not decode cannot be aged,
@@ -341,7 +352,12 @@ impl Engine {
             // This member's witnessed vector as this transaction found it, read at the first held entry removed and
             // not before: a pass that removes none reads nothing, and one that removes many reads it once.
             let mut witnessed: Option<kimmy_core::VersionVector> = None;
+            // The entries of the events held parked, read again under the writer: one parked since the scan is spared too.
+            let parked = crate::register::parked_oplog_keys_under_writer(&txn)?;
             for key in keys {
+                if parked.contains(key.as_slice()) {
+                    continue;
+                }
                 // Collected in one transaction with the entries themselves,
                 // so the arrival index can never point at something that is
                 // gone. A stream reading it mid-collection sees either state,

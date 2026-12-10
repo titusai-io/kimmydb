@@ -146,6 +146,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "the information table of the register: the events known ahead of their position, which a window or a grant puts in effect and removes, so it is empty or a handful of rows; read whole inside the write transaction of a release, which asks it what is parked at and below the entry released (ADR-148, amended)",
     ),
     (
+        "register::oplog_keys_of",
+        "the information table of the register: the events known ahead of their position, which a window or a grant puts in effect and removes, so it is empty or a handful of rows; read whole by a retention pass in the read transaction of each scan and again in the write transaction that removes, to leave those entries in the log",
+    ),
+    (
         "register::parked_among",
         "the information table of the register: the events known ahead of their position, which a window or a grant puts in effect and removes, so it is empty or a handful of rows; read inside the write transaction of the release (ADR-272)",
     ),
