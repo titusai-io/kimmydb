@@ -16095,11 +16095,21 @@ async fn a_drop_that_comes_back_and_is_still_swept_is_told_again_to_a_keeping_re
 /// every origin to what its log holds, so of P to nothing. P then sends its writes again, in two steps. After the first M
 /// holds P's 9, and the receiver is told to read again, and reads it. After the second M has deleted 9.
 ///
+/// With `at_once` (a keeping receiver only) the second step comes right after the first pass, before any other delivery
+/// the receiver accepts: the place that the read-again carries into the receiver's token is then all that stands between
+/// the deletion and the receiver, so it has to be lowered as the record is.
+///
 /// PREMISES: M covers the deletion, with no entry of it, when the receiver registers; the deletion is below the target; P's
 /// insert is taken, and then its deletion. CLAIMS (setup read): the rewound store does not hold 9; when M holds P's 9 again,
-/// its coverage of P is below the deletion, and the receiver's record is not. CLAIMS: (`leg`, the write sent again) the
-/// receiver applies the deletion; (`leg`, told once) it applies ONE `invalidate`; [`goes_on`].
-async fn a_peers_write_that_the_rewind_makes_the_member_take_again(leg: &str, keeping: bool) {
+/// its coverage of P is below the deletion, and the receiver's record is not. With `at_once`, CLAIMS: (`leg`, told) after
+/// ONE pass the receiver has applied ONE `invalidate`, in the only request since the rewind; (`leg`, the place told) the
+/// token it holds does not cover the deletion. CLAIMS: (`leg`, the write sent again) the receiver applies the deletion;
+/// (`leg`, told once) it applies ONE `invalidate`; [`goes_on`].
+async fn a_peers_write_that_the_rewind_makes_the_member_take_again(
+    leg: &str,
+    keeping: bool,
+    at_once: bool,
+) {
     let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
     let (m, p) = (state_for(&dirs[0]), state_for(&dirs[1]));
     let nodes = [("this member", m.engine.node_id()), ("the peer", p.engine.node_id())];
@@ -16139,8 +16149,24 @@ async fn a_peers_write_that_the_rewind_makes_the_member_take_again(leg: &str, ke
          is not: covered {covered:?}, recorded {recorded:?}, the deletion {at_hlc:?}"
     );
     let at = keeper.seen().len();
-    for _ in 0..4 {
+    if at_once {
         fresh_pass(&m, node(0xAA)).await;
+        assert!(
+            keeper.seen().len() == at + 1 && invalidates_applied(&keeper) == 1,
+            "CLAIM ({leg}, told): after one pass the receiver has applied ONE `invalidate`, in the only request since the \
+             rewind: {}",
+            what_was_sent(&m, &keeper, at, &nodes)
+        );
+        let told = keeper.held().map(|token| delivered_of(&token).get(from_p));
+        assert!(
+            told.is_some_and(|told| told < at_hlc),
+            "CLAIM ({leg}, the place told): the token the receiver holds does not cover the deletion at P: it is delivered \
+             through {told:?} there, the deletion {at_hlc:?}"
+        );
+    } else {
+        for _ in 0..4 {
+            fresh_pass(&m, node(0xAA)).await;
+        }
     }
     takes_what_it_lacks_of(&m, &p, &deletion.stamp, leg);
     assert!(!holds(&m.engine, 9), "premise ({leg}): M has deleted 9 again");
@@ -16165,7 +16191,7 @@ async fn a_peers_write_that_the_rewind_makes_the_member_take_again(leg: &str, ke
 #[tokio::test]
 async fn a_peers_write_taken_again_after_a_rewind_is_sent_to_a_receiver_with_no_token() {
     let leg = "taken again, no token";
-    a_peers_write_that_the_rewind_makes_the_member_take_again(leg, false).await;
+    a_peers_write_that_the_rewind_makes_the_member_take_again(leg, false, false).await;
 }
 
 /// A receiver that keeps a token and has accepted none yet: [`a_peers_write_that_the_rewind_makes_the_member_take_again`].
@@ -16173,7 +16199,16 @@ async fn a_peers_write_taken_again_after_a_rewind_is_sent_to_a_receiver_with_no_
 async fn a_peers_write_taken_again_after_a_rewind_is_sent_to_a_keeping_receiver_that_has_accepted_nothing()
  {
     let leg = "taken again, nothing accepted yet";
-    a_peers_write_that_the_rewind_makes_the_member_take_again(leg, true).await;
+    a_peers_write_that_the_rewind_makes_the_member_take_again(leg, true, false).await;
+}
+
+/// A receiver that keeps a token and has accepted none yet, and the deletion comes right after the first pass:
+/// [`a_peers_write_that_the_rewind_makes_the_member_take_again`] with `at_once`.
+#[tokio::test]
+async fn a_peers_write_taken_again_after_a_rewind_is_sent_to_a_keeping_receiver_when_it_comes_at_once()
+ {
+    let leg = "the write comes at once";
+    a_peers_write_that_the_rewind_makes_the_member_take_again(leg, true, true).await;
 }
 
 // -- One `invalidate` pays for the rewind, whatever its reason ----------------------------------------------------------
