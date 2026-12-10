@@ -65,7 +65,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bson::{Document, doc};
-use kimmy_core::{Hlc, NodeId, OpKind, OplogEntry, ResumeToken, Stamp, VersionVector};
+use kimmy_core::{
+    Hlc, MAX_TOKEN_ORIGINS, NodeId, OpKind, OplogEntry, Origin, ResumeToken, Stamp, VersionVector,
+};
 use kimmy_storage::sync::{WindowEnd, coverage_up_to};
 use kimmy_storage::{ConflictReport, ResumeRefusal, ShownForDelivery};
 use serde_json::{Value, json};
@@ -417,11 +419,21 @@ pub fn union_progress(
     state: &SharedState,
     subscription: &str,
 ) -> kimmy_storage::Result<VersionVector> {
-    Ok(progress_records(state, subscription)?.union())
+    Ok(progress_records(state, subscription, &[])?.union)
 }
 
 /// Every member's progress record of one subscription, as a pass plans from them (unit WH, pair 1c-1; plan draft 7n,
 /// 6.5 V1-W): this member's own, with the stamp of the stored document, apart from the others.
+///
+/// **A record that does not name every rewind asked for is from before one of them.** What it says was delivered, and
+/// what it says was told of a drop, is of a store that is gone: a write the rewind took away can come back from another
+/// member at a stamp the record covers, and it would never be sent. So where some record names them all, only the records
+/// that do are used. Where none does, all are used, the place is lowered to the cap, this member's own record's too, and
+/// the receiver is owed an `invalidate` ([`Self::before_a_rewind`]). A record names them once its receiver has accepted an
+/// `invalidate` since. What it costs to leave a record out is a repeat, until its member writes it again.
+///
+/// **One record has to name them all, and not several together.** Two members that were both rewound can each have told
+/// the receiver of their own rewind alone. Nobody has then read under both.
 #[derive(Debug, Default)]
 struct ProgressRecords {
     /// This member's own record: its delivered vector, and the stamp of the stored document (`None`: it cannot be
@@ -430,24 +442,20 @@ struct ProgressRecords {
     /// Every other member's record's delivered vector.
     others: Vec<VersionVector>,
     /// **`told`** for a subscription with no token (unit WH, pair 3; plan draft 7n, 2.2): the latest `endedThrough` of
-    /// every record, the registration's seed (the baseline, W5) among them, merged by maximum as `delivered` is.
+    /// the records used, the registration's seed (the baseline, W5) among them, merged by maximum as `delivered` is.
     /// `None`: no record says the receiver was told of a removal.
     ended_through: Option<Hlc>,
     /// What the records say a notice told a receiver with no token of the span ([`SpanTold`]): `heldTold` and `markTold`
-    /// of every record, each merged by maximum as `delivered` is. Never `drop_again`: a record has no such mark.
+    /// of every record, used or not, each merged by maximum as `delivered` is. Where no record names every rewind asked
+    /// for, none of them is in it. Never `drop_again`: a record has no such mark.
     span: SpanTold,
+    /// The maximum of every record, used or not: what [`union_progress`] answers, and what an `invalidate`'s id names.
+    union: VersionVector,
+    /// A rewind is asked for, and no record names every one that is.
+    before_a_rewind: bool,
 }
 
 impl ProgressRecords {
-    /// The maximum of every record: what [`union_progress`] answers.
-    fn union(&self) -> VersionVector {
-        let mut union = self.own.as_ref().map(|(own, _)| own.clone()).unwrap_or_default();
-        for other in &self.others {
-            union.merge(other);
-        }
-        union
-    }
-
     /// **V1-W's adopt test** (plan draft 7n, 6.5, as corrected; hardproblems §4.2): another member's record is adopted
     /// only where this member has no record of its own, or that record covers the stamp of this member's own record,
     /// at that stamp's origin. Two stamps are two members' clocks, so the test compares this member's own stamp with a
@@ -463,9 +471,14 @@ impl ProgressRecords {
 
     /// **V1-W:** where a pass with no token to plan from starts, under `cap`, the witnessed vector of its one read.
     /// This member's own record, raised by each record [`Self::adopts`] takes, lowered origin by origin to the cap.
-    /// The own record is never lowered: every place this member writes is under a cap it read.
+    /// The own record is not lowered: every place this member writes is under a cap it read. Only one from before a
+    /// rewind is, which took away what that cap stood for.
     fn place(&self, cap: &VersionVector) -> VersionVector {
-        let mut place = self.own.as_ref().map(|(own, _)| own.clone()).unwrap_or_default();
+        let mut place = match &self.own {
+            Some((own, _)) if self.before_a_rewind => own.meet(cap),
+            Some((own, _)) => own.clone(),
+            None => VersionVector::new(),
+        };
         for other in &self.others {
             if self.adopts(other) {
                 place.merge(&other.meet(cap));
@@ -475,14 +488,28 @@ impl ProgressRecords {
     }
 }
 
+/// One progress record as [`progress_records`] reads it.
+#[derive(Default)]
+struct ProgressRecord {
+    /// This member's own.
+    own: bool,
+    delivered: VersionVector,
+    ended_through: Option<Hlc>,
+    /// Its `markTold`, which names the rewinds its receiver was told of.
+    marks: VersionVector,
+}
+
 /// Read every member's progress record of `subscription` (a walk: the dispatcher calls it inside the plan's
 /// `blocking`, ADR-199), and the stamp of this member's own (one point read, `document_stamp`). An entry of a record
-/// that cannot be read counts as nothing delivered, as [`union_progress`] says.
+/// that cannot be read counts as nothing delivered, as [`union_progress`] says. `rewinds` are the rewinds a record has to
+/// name to be used beside one that does ([`ProgressRecords`]); with none, every record is used.
 fn progress_records(
     state: &SharedState,
     subscription: &str,
+    rewinds: &[Origin],
 ) -> kimmy_storage::Result<ProgressRecords> {
-    let mut records = ProgressRecords::default();
+    let mut records =
+        ProgressRecords { before_a_rewind: !rewinds.is_empty(), ..ProgressRecords::default() };
     let meta = match state.engine.get_collection(WEBHOOKS_DB, PROGRESS_COLLECTION) {
         Ok(meta) => meta,
         // Created on first use: no progress recorded anywhere yet.
@@ -495,32 +522,52 @@ fn progress_records(
     };
     let own_key = progress_record_id(state.engine.node_id(), subscription);
     let prefix = format!("{subscription}:");
-    let mut own = None;
+    let mut read: Vec<ProgressRecord> = Vec::new();
     state.engine.for_each_doc(&meta, kimmy_storage::WalkScope::Background, |_id, document| {
         if let Ok(record) = document.get_str("_id")
             && record.starts_with(&prefix)
         {
-            let mut delivered = VersionVector::new();
+            let mut one = ProgressRecord {
+                own: record == own_key,
+                ended_through: ended_through_of(&document),
+                ..ProgressRecord::default()
+            };
             if let Ok(vector) = document.get_document("delivered") {
-                read_delivered(subscription, record, vector, &mut delivered);
-            }
-            if let Some(ended) = ended_through_of(&document) {
-                records.ended_through = records.ended_through.max(Some(ended));
+                read_delivered(subscription, record, vector, &mut one.delivered);
             }
             if let Ok(held) = document.get_document(HELD_TOLD_FIELD) {
                 read_delivered(subscription, record, held, &mut records.span.held);
             }
             if let Ok(marks) = document.get_document(MARK_TOLD_FIELD) {
-                read_delivered(subscription, record, marks, &mut records.span.marks);
+                read_delivered(subscription, record, marks, &mut one.marks);
             }
-            if record == own_key {
-                own = Some(delivered);
-            } else {
-                records.others.push(delivered);
-            }
+            read.push(one);
         }
         Ok(true)
     })?;
+    // With no rewind asked for, every record names them all.
+    let knows = |record: &ProgressRecord| names_every(&record.marks, rewinds);
+    records.before_a_rewind &= !read.iter().any(knows);
+    let mut own = None;
+    for record in read {
+        records.union.merge(&record.delivered);
+        records.span.marks.merge(&record.marks);
+        if !records.before_a_rewind && !knows(&record) {
+            continue;
+        }
+        records.ended_through = records.ended_through.max(record.ended_through);
+        if record.own {
+            own = Some(record.delivered);
+        } else {
+            records.others.push(record.delivered);
+        }
+    }
+    // Several records can name between them what none of them names alone. Carried into one record, that would say that
+    // the receiver was told of them all.
+    if records.before_a_rewind {
+        records.span.marks =
+            records.span.marks.iter().filter(|(origin, _)| !rewinds.contains(origin)).collect();
+    }
     if let Some(own) = own {
         let stamp =
             state.engine.document_stamp(&meta, &kimmy_core::DocId::String(own_key.clone()))?;
@@ -1320,8 +1367,9 @@ impl FromToken {
 enum KeepingStart {
     /// N1's wait: this member does not hold the token's H, and sends nothing (E4).
     Waits,
-    /// The token is refused here: the receiver is told to read again.
-    Refused(ResumeRefusal, FromToken),
+    /// The token is refused here: the receiver is told to read again. The nodes are those whose writes this member lacks
+    /// and does not wait for, because the token does not know of a rewind.
+    Refused(ResumeRefusal, FromToken, Vec<NodeId>),
     /// Plan from the token.
     Plan(FromToken),
 }
@@ -1342,7 +1390,17 @@ enum KeepingStart {
 /// another ORIGIN (node and epoch), as `resume_verdict`'s refusals judge it: this node's own token from an earlier
 /// epoch (before a restore or a rewind minted the present one) is another member's, and the pass takes a fresh boundary
 /// rather than trust a record the restore or rewind may have taken back.
-fn start_from_token(state: &SharedState, job: &Job) -> kimmy_storage::Result<KeepingStart> {
+///
+/// `removal` is this member's own removal of the collection, and `rewinds` the rewinds the receiver has to have been told
+/// of ([`rewinds_to_tell`]): where the token does not name them all, it is not waited for
+/// ([`kimmy_storage::Engine::resume_verdict`]), and what it was told of a drop starts again ([`told_since_a_rewind`]). A
+/// first delivery has no token, so it knows of none.
+fn start_from_token(
+    state: &SharedState,
+    job: &Job,
+    removal: &kimmy_storage::RemovalTime,
+    rewinds: &[Origin],
+) -> kimmy_storage::Result<KeepingStart> {
     let belief = read_belief(state, &job.id)?.unwrap_or_default();
     let recorded = read_boundary(state, &job.id)?;
     let place = match belief.place.as_str() {
@@ -1365,7 +1423,7 @@ fn start_from_token(state: &SharedState, job: &Job) -> kimmy_storage::Result<Kee
         end_wait(state, &job.id);
         // The first delivery (Q9) starts as a tokenless pass does: V1-W's place, under the cap this read takes. With
         // no record of its own, this member adopts another's, lowered; from its first accepted send the token rules.
-        let records = progress_records(state, &job.id)?;
+        let records = progress_records(state, &job.id, rewinds)?;
         // The position and the cap are ONE read: a read-again of the first delivery takes its boundary from the same
         // position as it takes its cap.
         let (position, cap) = state.engine.position_and_witnessed()?;
@@ -1380,15 +1438,18 @@ fn start_from_token(state: &SharedState, job: &Job) -> kimmy_storage::Result<Kee
             boundary: recorded,
             coverage: VersionVector::new(),
             rewrote_record: false,
-            told: records.ended_through,
+            told: told_since_a_rewind(records.ended_through, removal, rewinds.is_empty()),
             below_the_floor: false,
-            union: records.union(),
+            union: records.union,
             position,
             span: SpanTold::default(),
         }));
     };
-    let verdict =
-        state.engine.resume_verdict(kimmy_core::CollectionId(job.collection_id), &token)?;
+    let verdict = state.engine.resume_verdict(
+        kimmy_core::CollectionId(job.collection_id),
+        &token,
+        rewinds,
+    )?;
     if !verdict.behind.is_empty() {
         begin_wait(state, &job.id, verdict.behind);
         return Ok(KeepingStart::Waits);
@@ -1407,7 +1468,11 @@ fn start_from_token(state: &SharedState, job: &Job) -> kimmy_storage::Result<Kee
         boundary: recorded,
         coverage: read_coverage(state, &job.id, &belief_place)?,
         rewrote_record: false,
-        told: issued.ended_through,
+        told: told_since_a_rewind(
+            issued.ended_through,
+            removal,
+            names_every(&issued.mark_told, rewinds),
+        ),
         below_the_floor: false,
         union: VersionVector::new(),
         position: verdict.position,
@@ -1432,7 +1497,7 @@ fn start_from_token(state: &SharedState, job: &Job) -> kimmy_storage::Result<Kee
         refused => refused,
     };
     Ok(match refused {
-        Some(refused) => KeepingStart::Refused(refused, from),
+        Some(refused) => KeepingStart::Refused(refused, from, verdict.not_waited_for),
         None => {
             if another_members {
                 take_boundary(state, job, &mut from)?;
@@ -1568,6 +1633,72 @@ fn behind_a_told_drop(removal: &kimmy_storage::RemovalTime, told: Option<Hlc>) -
     )
 }
 
+// --- A rewind --------------------------------------------------------------------------------------------------------
+//
+// After a point-in-time rewind a receiver's copy can hold what the rewind took away, and no change says so. So every
+// receiver is told once to read again, at every rewind that succeeded. The rewind is named by the origin that the store got
+// from it, which an `invalidate` adds to the mark times it tells (`markTold`, [`SpanTold::marks`]): a receiver whose token
+// or record names it has read since.
+
+/// The rewinds a receiver has to have been told of, each by its origin: this store's own.
+fn rewinds_to_tell(state: &SharedState) -> kimmy_storage::Result<Vec<Origin>> {
+    Ok(state.engine.rewind_origin()?.into_iter().collect())
+}
+
+/// Whether the mark times told, `marks`, name every one of `rewinds`. No times are compared: an origin is there only
+/// because its receiver accepted an `invalidate` that named it.
+fn names_every(marks: &VersionVector, rewinds: &[Origin]) -> bool {
+    rewinds.iter().all(|rewind| marks.names(*rewind))
+}
+
+/// **`told` starts again after a rewind.** What the receiver was told of a drop can name a drop that the rewound store
+/// never had, and everything at or below it would never be sent. So where the receiver does not know of a rewind
+/// (`knows` is `false`), it is the lower of what was told and this member's own removal, and nothing where this member has
+/// none. A drop that comes back later is above it, and is told again.
+///
+/// **A removal that is still under way counts as told only where what was told is below it.** The receiver is about to
+/// read, and it can read what is still to be removed. So a drop that came back, and whose removal is not complete yet, is
+/// told again when it is.
+///
+/// Asked wherever `told` is first set, ahead of every way out of the pass: a read-again carries `told` into the token or
+/// the record that also names the rewind, and from then on the receiver knows of it.
+fn told_since_a_rewind(
+    told: Option<Hlc>,
+    removal: &kimmy_storage::RemovalTime,
+    knows: bool,
+) -> Option<Hlc> {
+    if knows {
+        return told;
+    }
+    let removed = removal.at();
+    match removal {
+        kimmy_storage::RemovalTime::Pending(_) => told.filter(|told| Some(*told) < removed),
+        // `None` is the lowest of the two, which is "nothing was told".
+        kimmy_storage::RemovalTime::Nothing | kimmy_storage::RemovalTime::Complete(_) => {
+            told.min(removed)
+        }
+    }
+}
+
+/// `marks` as a token can hold them, at most [`MAX_TOKEN_ORIGINS`]: above that the oldest times go, and never `member`'s
+/// own or one of `rewinds`. A token left to cut them itself keeps the lowest origins, which can leave a rewind out: the
+/// receiver would then be told of it at every pass. An entry that goes costs one more notice from its member.
+fn marks_for_a_token(marks: VersionVector, member: Origin, rewinds: &[Origin]) -> VersionVector {
+    let over = marks.len().saturating_sub(MAX_TOKEN_ORIGINS);
+    if over == 0 {
+        return marks;
+    }
+    let mut oldest: Vec<(Hlc, Origin)> = marks
+        .iter()
+        .filter(|(origin, _)| *origin != member && !rewinds.contains(origin))
+        .map(|(origin, time)| (time, origin))
+        .collect();
+    oldest.sort_unstable();
+    oldest.truncate(over);
+    let gone: BTreeSet<Origin> = oldest.into_iter().map(|(_, origin)| origin).collect();
+    marks.iter().filter(|(origin, _)| !gone.contains(origin)).collect()
+}
+
 // --- The span: state this member holds with no change of its own -----------------------------------------------------
 //
 // A write can reach this member as state only: a snapshot page's document, a delete a page carried, a write its own
@@ -1583,7 +1714,8 @@ struct SpanTold {
     /// Per origin, the highest write held as state that an accepted `invalidate` told of.
     held: VersionVector,
     /// Per member, the time of its own mark of the collection that an accepted `invalidate` told of. A member's times
-    /// are its own clock's, so each is compared only with the same member's.
+    /// are its own clock's, so each is compared only with the same member's. A rewind the receiver was told of is here
+    /// too, under its origin, at the start of that origin's epoch.
     marks: VersionVector,
     /// The token says the drop is to be told again ([`owes_the_drop`]). Only a keeping receiver's token carries it.
     drop_again: bool,
@@ -1596,18 +1728,24 @@ struct SpanDue {
     /// Per origin, the writes held as state above both the place the receiver stands at and what it was told.
     tops: VersionVector,
     /// This member's mark time of the collection, where it is above the one told for this member, with the member.
-    mark: Option<(kimmy_core::Origin, Hlc)>,
+    mark: Option<(Origin, Hlc)>,
+    /// The rewinds the receiver was not told of.
+    rewinds: Vec<Origin>,
 }
 
 impl SpanDue {
     /// Nothing is owed.
     fn is_empty(&self) -> bool {
-        self.tops.is_empty() && self.mark.is_none()
+        self.tops.is_empty() && self.mark.is_none() && self.rewinds.is_empty()
     }
 
-    /// **`B` of an `invalidate` that pays this:** the owed top, else the time of the mark that is owed.
+    /// **`B` of an `invalidate` that pays this:** the owed top, else the time of the mark that is owed, else the latest
+    /// start of an epoch that an untold rewind gave.
     fn b(&self) -> Option<Hlc> {
-        top_of(&self.tops).map(|top| top.hlc).or(self.mark.map(|(_, time)| time))
+        top_of(&self.tops)
+            .map(|top| top.hlc)
+            .or(self.mark.map(|(_, time)| time))
+            .or_else(|| self.rewinds.iter().map(|rewind| rewind.epoch.start_hlc()).max())
     }
 }
 
@@ -1630,12 +1768,18 @@ struct Pays {
 ///
 /// Read after the cap, so a state applied after the cap's read is told by this pass or the next and never skipped: it is
 /// above the cap, and a place never passes the cap.
+///
+/// **Every `invalidate` tells every one of `rewinds`,** whatever it is sent for and whether or not the collection has a
+/// row or a mark. One that `was` does not name is owed, and is told by the pass's `invalidate` or by a notice. Its time is
+/// the start of its epoch, which is above every mark this member held at the rewind and below every later one. So a mark
+/// from before the rewind is paid with it, and a later one is not.
 fn pays_of(
     state: &SharedState,
     job: &Job,
     standing: &VersionVector,
     was: &SpanTold,
     behind_a_drop: bool,
+    rewinds: &[Origin],
 ) -> kimmy_storage::Result<Pays> {
     let tops = state.engine.state_held()?;
     let mark = match state.engine.get_collection(&job.database, &job.collection) {
@@ -1662,6 +1806,9 @@ fn pays_of(
         read.insert(member, time);
         told.marks.merge(&read);
     }
+    due.rewinds = rewinds.iter().copied().filter(|rewind| !was.marks.names(*rewind)).collect();
+    told.marks.merge(&rewinds.iter().map(|rewind| (*rewind, rewind.epoch.start_hlc())).collect());
+    told.marks = marks_for_a_token(told.marks, member, rewinds);
     told.drop_again = behind_a_drop;
     Ok(Pays { due, told })
 }
@@ -1683,8 +1830,9 @@ fn point_of_from(from: &str) -> String {
 /// `<point>` for a receiver with no token (W6; the byte form ruled, Q-R3): the first 16 hex characters of the SHA-256
 /// of the stored union's BSON bytes, the vector written as a progress record writes `delivered`
 /// ([`delivered_document`]). **An `invalidate` that pays a top or a mark time hashes what it pays after the union**
-/// (`pays`: the owed tops, and this member's mark time with the member): two events of one union that tell different
-/// things have two ids, so a receiver that drops an id it has acted on never drops one that tells it more.
+/// (`pays`: the owed tops, this member's mark time with the member, and the rewinds it tells of): two events of one union
+/// that tell different things have two ids, so a receiver that drops an id it has acted on never drops one that tells it
+/// more.
 ///
 /// **`EventsNotRetained` hashes its place last** (`place`, [`ReadAgainPlace`]): its record moves over changes that were
 /// never sent, so its id says how far. The place alone, without what is paid. `None` for the span's notice and the drop's
@@ -1697,6 +1845,10 @@ fn point_of_union(union: &VersionVector, pays: &SpanDue, place: Option<&VersionV
         let mut paid = doc! { "held": delivered_document(&pays.tops) };
         if let Some((member, time)) = pays.mark {
             paid.insert("mark", doc! { "member": member.to_string(), "time": hlc_binary(time) });
+        }
+        if !pays.rewinds.is_empty() {
+            let rewinds: Vec<String> = pays.rewinds.iter().map(Origin::to_string).collect();
+            paid.insert("rewinds", rewinds);
         }
         bytes.extend(bson::serialize_to_vec(&paid).unwrap_or_default());
     }
@@ -2922,10 +3074,10 @@ pub async fn dispatch_once_owned(
         let loaded = if class_step::test_fail_step(class_step::Class::Webhooks) {
             Err(kimmy_storage::StorageError::Transaction("test fail step".into()))
         } else {
-            load_jobs(state)
+            load_jobs(state).and_then(|jobs| Ok((jobs, rewinds_to_tell(state)?)))
         };
-        let jobs = match loaded {
-            Ok(jobs) => jobs,
+        let (jobs, rewinds) = match loaded {
+            Ok(loaded) => loaded,
             Err(kimmy_storage::StorageError::Stopping(reason)) => {
                 debug!(%reason, "webhook dispatch ended: this node is shutting down");
                 return true;
@@ -2936,7 +3088,10 @@ pub async fn dispatch_once_owned(
                 // registry again. A bad cycle: no owner check ran, so `owned`
                 // keeps its last value and the pass counts as a local failure
                 // with no success.
-                warn!(error = %e, "could not read the webhook registry; nothing was dispatched");
+                warn!(
+                    error = %e,
+                    "could not read the webhook registry, or whether this database was rewound; nothing was dispatched"
+                );
                 class_step::local_fault();
                 class_step::cycle(true);
                 return true;
@@ -3051,9 +3206,9 @@ pub async fn dispatch_once_owned(
                 if let Some(hook) = &backoff.before_read {
                     hook();
                 }
-                match start_from_token(state, &job) {
+                match start_from_token(state, &job, &removal, &rewinds) {
                     Ok(KeepingStart::Waits) => continue,
-                    Ok(KeepingStart::Refused(refused, mut from)) => {
+                    Ok(KeepingStart::Refused(refused, mut from, not_waited_for)) => {
                         // The read-again is a delivery to the receiver, so it waits for the subscription's backoff as
                         // a change does: a receiver that does not answer is not dialled again at every pass. Nothing
                         // is recorded and the verdict is read afresh each pass, so the refusal stands and the
@@ -3088,7 +3243,8 @@ pub async fn dispatch_once_owned(
                                 &job,
                                 &from.delivered,
                                 &from.span,
-                                behind_a_told_drop(&removal, from.told)
+                                behind_a_told_drop(&removal, from.told),
+                                &rewinds
                             ),
                             "could not read the state this member holds without its changes"
                         );
@@ -3097,6 +3253,16 @@ pub async fn dispatch_once_owned(
                             take_boundary(state, &job, &mut from),
                             "could not record a webhook's arrival boundary"
                         );
+                        // Nothing waits, so the subscription's status names nobody: this line alone says whose writes
+                        // the receiver's new copy may lack.
+                        if !not_waited_for.is_empty() {
+                            info!(
+                                subscription = %job.id,
+                                lacks = %named(&not_waited_for),
+                                "a webhook's receiver was not told of a rewind yet, so it is told to read again now, while \
+                                 this member lacks writes of these nodes; a write of theirs that comes later is sent"
+                            );
+                        }
                         planned.push(read_again(state, job, &from, present, reason, &pays));
                         continue;
                     }
@@ -3159,7 +3325,7 @@ pub async fn dispatch_once_owned(
                     from.span.clone(),
                 ),
                 None => {
-                    let records = match progress_records(state, &job.id) {
+                    let records = match progress_records(state, &job.id, &rewinds) {
                         Ok(records) => records,
                         // The node is stopping: the pass ends quietly, planning nothing from records it did not
                         // finish reading.
@@ -3198,7 +3364,13 @@ pub async fn dispatch_once_owned(
                     // cap only where it has none, or that record covers its own record's stamp. `told` is the
                     // records' (unit WH, pair 3), and the id of a read-again or a drop's `invalidate` names the stored
                     // union. So is what the receiver was told of the span.
-                    (records.place(&cap), cap, records.ended_through, records.union(), records.span)
+                    let place = records.place(&cap);
+                    let told = told_since_a_rewind(
+                        records.ended_through,
+                        &removal,
+                        !records.before_a_rewind,
+                    );
+                    (place, cap, told, records.union, records.span)
                 }
             };
             // **The span, read AFTER the cap** (see [`pays_of`]): what this pass owes the receiver of the state this
@@ -3213,7 +3385,8 @@ pub async fn dispatch_once_owned(
                     &job,
                     &progress,
                     &span,
-                    keeping.is_some() && behind_a_told_drop(&removal, told)
+                    keeping.is_some() && behind_a_told_drop(&removal, told),
+                    &rewinds
                 ),
                 "could not read the state this member holds without its changes"
             );
@@ -4596,6 +4769,42 @@ pub(crate) mod tests {
         }
     }
 
+    /// **What was told of a drop, after a rewind.** A receiver that knows of the rewind has it as it was. For one that does
+    /// not, it is never above a removal that is complete here, and a removal still under way at or below it leaves nothing.
+    #[test]
+    fn what_was_told_of_a_drop_starts_again_at_a_rewind_the_receiver_does_not_know_of() {
+        use kimmy_storage::RemovalPending::{NotBuried, RecordsOwed, SweepOwed};
+        use kimmy_storage::RemovalTime::{Complete, Nothing, Pending};
+        let at = |ms| Hlc::new(ms, 0);
+        let told = Some(at(1_000));
+        let cases = [
+            ("none held", Nothing, None),
+            ("complete, at what was told", Complete(at(1_000)), told),
+            ("complete, below it", Complete(at(999)), Some(at(999))),
+            ("complete, above it", Complete(at(2_000)), told),
+            ("pending, at what was told", Pending(SweepOwed(at(1_000))), None),
+            ("pending, below it", Pending(NotBuried(at(999))), None),
+            ("pending, above it", Pending(RecordsOwed(at(2_000))), told),
+        ];
+        for (what, removal, starts_at) in &cases {
+            assert_eq!(
+                told_since_a_rewind(told, removal, false),
+                *starts_at,
+                "CLAIM: the receiver does not know of the rewind, and the removal is {what}"
+            );
+            assert_eq!(
+                told_since_a_rewind(told, removal, true),
+                told,
+                "CLAIM: the receiver knows of the rewind, and the removal is {what}"
+            );
+            assert_eq!(
+                told_since_a_rewind(None, removal, false),
+                None,
+                "CLAIM: nothing was told of a drop, and the removal is {what}"
+            );
+        }
+    }
+
     /// An origin is raised to the lower of its position and the window's end, and an
     /// origin already further on is left where it is: progress only moves forward.
     #[test]
@@ -5359,6 +5568,66 @@ pub(crate) mod tests {
         });
         assert_eq!(read, written, "every origin comes back with its own position");
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// **The mark times told, cut to what a token holds, keep a rewind and this member's own.** Both have the oldest times
+    /// and the highest origins here: a cut by time alone, or the token's own cut, leaves them out, and the receiver would be
+    /// told of the rewind at every pass. The oldest of the others go, and no more than have to.
+    #[test]
+    fn mark_times_over_a_tokens_limit_keep_the_rewind_and_the_members_own() {
+        let of = |n: u64, node| Origin::new(node, Epoch::new(Hlc::new(n, 0), [0; 8]));
+        let (member, rewind) = (of(1, node(0xFE)), of(2, node(0xFF)));
+        let others: Vec<(Origin, Hlc)> = (0..MAX_TOKEN_ORIGINS as u64 + 3)
+            .map(|n| (of(100 + n, node(1)), Hlc::new(10_000 - n, 0)))
+            .collect();
+        let told = [(member, Hlc::new(1, 0)), (rewind, rewind.epoch.start_hlc())];
+        let marks: VersionVector = others.iter().copied().chain(told).collect();
+
+        let cut = marks_for_a_token(marks, member, &[rewind]);
+        // Five too many: the five oldest of the others, which are the last five of the list.
+        let kept = others.len() - 5;
+        let wanted: VersionVector = others[..kept].iter().copied().chain(told).collect();
+        assert_eq!(wanted.len(), MAX_TOKEN_ORIGINS, "premise: the limit is reached and not passed");
+        assert_eq!(cut, wanted, "the rewind and the member's own stay, and the oldest others go");
+
+        let token = ResumeToken::issued(
+            Stamp::new(Hlc::new(1, 0), member.node, member.epoch),
+            member,
+            VersionVector::new(),
+        )
+        .in_span_told(VersionVector::new(), cut.clone(), false);
+        let read =
+            decode_token("wh_cut", &encode_token("wh_cut", &token)).expect("the token reads");
+        let marks = read.issued.expect("an issued token").mark_told;
+        assert!(names_every(&marks, &[rewind, member]), "the token itself cuts nothing more");
+
+        assert_eq!(
+            marks_for_a_token(cut.clone(), member, &[rewind]),
+            cut,
+            "at the limit, all stay"
+        );
+    }
+
+    /// **An `invalidate` that tells of a rewind says which.** A receiver drops an id that it has acted on, so two rewinds told
+    /// over the same stored records have two ids, and neither is the id of an event that tells of none. Its `B` is the start of
+    /// the latest rewind's epoch where nothing else is owed, and what else is owed goes before it.
+    #[test]
+    fn two_rewinds_told_over_the_same_records_have_two_ids() {
+        let of = |n: u64| Origin::new(node(1), Epoch::new(Hlc::new(n, 0), [0; 8]));
+        let telling =
+            |rewinds: &[Origin]| SpanDue { rewinds: rewinds.to_vec(), ..SpanDue::default() };
+        let union: VersionVector = [(of(1), Hlc::new(5, 0))].into_iter().collect();
+        let ids: BTreeSet<String> = [vec![], vec![of(10)], vec![of(20)], vec![of(10), of(20)]]
+            .iter()
+            .map(|rewinds| point_of_union(&union, &telling(rewinds), None))
+            .collect();
+        assert_eq!(ids.len(), 4, "each has its own id: {ids:?}");
+
+        let mut due = telling(&[of(10), of(20)]);
+        assert!(!due.is_empty() && telling(&[]).is_empty(), "a rewind that was not told is owed");
+        assert_eq!(due.b(), Some(Hlc::new(20, 0)), "the latest rewind's start");
+        due.mark = Some((of(10), Hlc::new(15, 0)));
+        assert_eq!(due.b(), Some(Hlc::new(15, 0)), "a mark that is owed goes before it");
     }
 
     /// Each unusable shape is reported at `warn` once across two reads of the record, counts
@@ -9852,17 +10121,16 @@ pub(crate) mod tests {
         );
     }
 
-    /// WH-35 (e), the guard for E4 (NEW, red revision 3; delta 3). HAND-BUILT. [`a_rewound_member`] without y; after
-    /// the target the peer writes w, which A never takes. The token's stamp is x's (discarded, as T1's is in WH-35 (c)),
-    /// and its delivered vector and H are {A_old: x, peer: w}. PREMISES, from the engine: (e-p1) the stamp was
-    /// discarded; (e-p2) A held nothing of the peer's origin before the rewind, so no rewind of A discarded w; (e-p3) A
-    /// is below H at both origins, and lacks w; (e-p4) nothing is collected; (e-p5) the receiver holds the token and A's
-    /// record names it. The window of claim (1) starts when the belief names the token: here at the first pass (no
-    /// first send from `""`). CLAIMS: (e1a) nothing is sent; (e1b) `waitingOn` names the peer's node and NOT A's. Then A
-    /// applies w; PREMISE (e-p6) A holds w. CLAIMS: (e2) ONE read-again (`invalidate`, `EventsNotRetained`), from the
-    /// token; (e3) then delivery goes on: z is applied after it.
+    /// A rewound member that lacks another node's write too: nothing is waited for until the receiver was told of the
+    /// rewind. HAND-BUILT. [`a_rewound_member`] without y; after the target the peer writes w, which A does not take. The
+    /// token's stamp is x's (discarded), and its delivered vector and H are {A_old: x, peer: w}. PREMISES, from the engine:
+    /// (p1) the stamp was discarded; (p2) A held nothing of the peer's origin before the rewind, so no rewind of A
+    /// discarded w; (p3) A is below H at both origins, and lacks w; (p4) nothing is collected; (p5) the receiver holds the
+    /// token and A's record names it. CLAIMS: (1) while A lacks w, ONE `invalidate`, `EventsNotRetained`, from the token,
+    /// and `waitingOn` names nobody. Then A applies w; PREMISE (p6) A holds w. CLAIMS: (2) w is applied, after the
+    /// `invalidate`, and no second `invalidate` is; (3) then delivery goes on: z is applied after it.
     #[tokio::test]
-    async fn a_rewound_member_lacking_another_nodes_write_waits_for_it_then_tells_the_receiver_to_read_again()
+    async fn a_rewound_member_lacking_another_nodes_write_tells_the_receiver_at_once_and_sends_the_write_when_it_comes()
      {
         let subscription = "wh_1c_35e";
         let world = a_rewound_member(subscription, false).await;
@@ -9878,61 +10146,61 @@ pub(crate) mod tests {
         let witnessed = a.engine.witnessed_vector().unwrap();
         assert!(
             !a.engine.has_oplog_entry(&world.x.stamp).unwrap() && world.x.stamp.hlc > world.until,
-            "premise (e-p1): the token's stamp was discarded: A held x before the rewind and not after, above the target"
+            "premise (p1): the token's stamp was discarded: A held x before the rewind and not after, above the target"
         );
         assert_eq!(
             world.before.get(peer_origin),
             Hlc::ZERO,
-            "premise (e-p2): A held nothing of the peer's origin before the rewind, so no rewind of A discarded w"
+            "premise (p2): A held nothing of the peer's origin before the rewind, so no rewind of A discarded w"
         );
         assert!(
             witnessed.get(world.a_old) < world.x.stamp.hlc
                 && witnessed.get(peer_origin) < lacked.stamp.hlc
                 && !a.engine.has_oplog_entry(&lacked.stamp).unwrap(),
-            "premise (e-p3): A is below H at A_old and at the peer's origin, and lacks w: {witnessed:?}"
+            "premise (p3): A is below H at A_old and at the peer's origin, and lacks w: {witnessed:?}"
         );
         assert_eq!(
             a.engine.oplog_collected_through().unwrap(),
             Hlc::ZERO,
-            "premise (e-p4): nothing is collected"
+            "premise (p4): nothing is collected"
         );
         assert!(
             world.receiver.held().as_deref() == Some(built.as_str())
                 && place_of(a, subscription).as_deref() == Some(built.as_str()),
-            "premise (e-p5): the receiver holds the token, and A's record names it"
+            "premise (p5): the receiver holds the token, and A's record names it"
         );
-        let at = world.receiver.heard().len();
 
         for _ in 0..3 {
             a_keeping_pass(a, node(0xAA), &mut Backoff::default()).await;
         }
 
-        let sent = world.receiver.heard().get(at..).unwrap_or_default().to_vec();
-        assert!(sent.is_empty(), "CLAIM (e1a): nothing is sent: {:?}", summary(&sent));
+        let told = || {
+            let applied = world.receiver.applied();
+            applied.iter().filter(|e| e["operationType"] == "invalidate").count()
+        };
         let waiting = waiting_on(a, &json!(subscription));
-        let nodes: Vec<&str> = waiting
-            .as_array()
-            .map(|w| w.iter().filter_map(|n| n["node"].as_str()).collect())
-            .unwrap_or_default();
-        let (peer_node, own_node) =
-            (peer_origin.node.to_string(), a.engine.origin().node.to_string());
         assert!(
-            nodes.contains(&peer_node.as_str()) && !nodes.contains(&own_node.as_str()),
-            "CLAIM (e1b): waitingOn names the peer's node and NOT A's: {waiting}"
+            told() == 1
+                && read_agains_applied(&world.receiver) == 1
+                && read_again_from(&world.receiver, &built)
+                && waiting == json!([]),
+            "CLAIM (1): while A lacks w, ONE `invalidate`, `EventsNotRetained`, from the token, and nobody is waited for: \
+             {:?}, waiting on {waiting}",
+            summary(&world.receiver.heard())
         );
 
         a.engine.apply_batch(std::slice::from_ref(&lacked)).unwrap();
         assert!(
             a.engine.has_oplog_entry(&lacked.stamp).unwrap()
                 && a.engine.witnessed_vector().unwrap().get(peer_origin) >= lacked.stamp.hlc,
-            "premise (e-p6): A holds w"
+            "premise (p6): A holds w"
         );
         for _ in 0..3 {
             a_keeping_pass(a, node(0xAA), &mut Backoff::default()).await;
         }
         assert!(
-            read_agains_applied(&world.receiver) == 1 && read_again_from(&world.receiver, &built),
-            "CLAIM (e2): ONE read-again (`invalidate`, `EventsNotRetained`), from the token: {:?}",
+            applied_after_the_read_again(&world.receiver, LACKED_W) && told() == 1,
+            "CLAIM (2): given w, w is applied after the `invalidate`, and no second `invalidate` is: {:?}",
             summary(&world.receiver.heard())
         );
         write_of(a, AFTER_Z, "z");
@@ -9941,7 +10209,7 @@ pub(crate) mod tests {
         }
         assert!(
             applied_after_the_read_again(&world.receiver, AFTER_Z),
-            "CLAIM (e3): then delivery goes on: z is applied after the read-again: {:?}",
+            "CLAIM (3): then delivery goes on: z is applied after the read-again: {:?}",
             summary(&world.receiver.heard())
         );
     }

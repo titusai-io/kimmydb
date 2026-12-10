@@ -76,6 +76,11 @@ impl VersionVector {
         self.0.get(&origin).copied().unwrap_or(Hlc::ZERO)
     }
 
+    /// Whether this vector has an entry for `origin`, whatever its time.
+    pub fn names(&self, origin: Origin) -> bool {
+        self.0.contains_key(&origin)
+    }
+
     /// Record that `stamp` is held. Keeps the maximum per origin.
     pub fn observe(&mut self, stamp: Stamp) {
         let slot = self.0.entry(stamp.origin()).or_insert(Hlc::ZERO);
@@ -120,7 +125,7 @@ impl VersionVector {
     /// An origin this vector has never witnessed contributes the start HLC of its epoch
     /// to the threshold instead of zero: no entry of an epoch is older than its start,
     /// so a fresh epoch anywhere would otherwise drag the threshold to zero and make the
-    /// next window the whole oplog. This is the **only** place the start HLC is read. A
+    /// next window the whole oplog. This is the **only** place a vector reads the start HLC. A
     /// coverage claim ([`Self::get`], [`Self::observe`], [`Self::covers`], `merge`, `meet`,
     /// and `coverage_up_to` in storage) never reads it, so it cannot raise coverage:
     /// with the rule off the same entries are applied and the same vectors result, only

@@ -3150,6 +3150,15 @@ async fn a_rewind_between_the_told_place_and_the_told_cap_tells_the_receiver_to_
         "CLAIM ({leg}, after the rewind): the receiver applies ONE `invalidate`, `EventsNotRetained`: {:?}",
         keeper.seen().iter().map(|s| (s.status, events_of(s))).collect::<Vec<_>>()
     );
+    for _ in 0..3 {
+        fresh_pass(&state, node(0xAA)).await;
+    }
+    assert_eq!(
+        collection_dropped_applied(&keeper),
+        1,
+        "CLAIM ({leg}, the drop once): the rewound store still has the drop that was told, so it is not told again: {:?}",
+        keeper.seen().iter().map(|s| (s.status, events_of(s))).collect::<Vec<_>>()
+    );
 }
 
 /// WH-35h (the WH 3 planted run's survivor `wh3-the-told-tokens-stamp-from-its-place`; the manager's ruling of
@@ -3248,6 +3257,15 @@ async fn a_rewind_above_the_told_place_and_below_the_told_cap_tells_the_receiver
         read_agains_applied(&keeper),
         1,
         "CLAIM ({leg}, after the rewind): the receiver applies ONE `invalidate`, `EventsNotRetained`: {:?}",
+        keeper.seen().iter().map(|s| (s.status, events_of(s))).collect::<Vec<_>>()
+    );
+    for _ in 0..3 {
+        fresh_pass(&state, node(0xAA)).await;
+    }
+    assert_eq!(
+        collection_dropped_applied(&keeper),
+        1,
+        "CLAIM ({leg}, the drop once): the rewound store still has the drop that was told, so it is not told again: {:?}",
         keeper.seen().iter().map(|s| (s.status, events_of(s))).collect::<Vec<_>>()
     );
 }
@@ -9686,8 +9704,8 @@ enum TheSend {
 /// member no longer holds 7. CLAIM (`leg`, after the rewind): the receiver applies ONE `invalidate`, `EventsNotRetained`,
 /// because the rewind discarded what its read was under. For `TwoAlone`, in place of the read-again: CLAIM (setup read):
 /// the pass sent 2 alone from the receiver's token and the receiver applied it. CLAIM (`leg`, after the rewind): the
-/// receiver applies NO `EventsNotRetained`, and is sent no `invalidate` of any reason: the token of 2 is stamped at 2,
-/// which the rewind kept, not at the top of the cap, which it discarded.
+/// receiver applies NO `EventsNotRetained`: the token of 2 is stamped at 2, which the rewind kept, not at the top of the
+/// cap, which it discarded. It applies ONE `invalidate`, `StateApplied`, which tells of the rewind itself.
 async fn a_lost_read_again_then_a_rewind(id: &str, leg: &str, send: TheSend) {
     let frame = send != TheSend::ReadAgainAlone;
     let lost = send != TheSend::TwoAlone;
@@ -9834,8 +9852,8 @@ async fn a_lost_read_again_then_a_rewind(id: &str, leg: &str, send: TheSend) {
             keeper.seen().iter().map(|s| (s.status, events_of(s))).collect::<Vec<_>>()
         );
         assert!(
-            invalidates_sent(&keeper).is_empty(),
-            "CLAIM ({leg}, after the rewind): and no `invalidate` of any reason is sent: {:?}",
+            invalidates_applied(&keeper) == 1 && state_applied_applied(&keeper) == 1,
+            "CLAIM ({leg}, after the rewind): the rewind itself is told, by ONE `invalidate`, `StateApplied`: {:?}",
             keeper.seen().iter().map(|s| (s.status, events_of(s))).collect::<Vec<_>>()
         );
         return;
@@ -9872,13 +9890,12 @@ async fn a_rewind_of_what_a_lost_read_again_in_a_frame_was_read_under_tells_the_
 /// An ordinary delivery, stamped at its last event, then a rewind: the guard of the two rows above. See
 /// [`a_lost_read_again_then_a_rewind`]. 1 is delivered and the receiver keeps its token; 2 is written, then the filler,
 /// the rewind's target and 7; ONE pass sends 2 alone from that token (no read-again in the envelope), its window cut in
-/// the filler; a rewind to the target discards 7. CLAIM (WH-35k, after the rewind): the receiver applies no
-/// `EventsNotRetained`, and is sent no `invalidate` of any reason: 2's token is stamped at 2, below the target, which
-/// the rewind kept. GREEN on the current dispatcher, and GREEN with the fix, which stamps from the top of the cap only a
-/// frame that opens with a read-again. It dies at that CLAIM if every keeping frame is stamped at the cap's top (7's
-/// stamp, which the rewind discards), as the rewind then judges the token of 2 rewound.
+/// the filler; a rewind to the target discards 7. CLAIMS (WH-35k, after the rewind): the receiver applies no
+/// `EventsNotRetained`, because 2's token is stamped at 2, below the target, which the rewind kept; and it applies ONE
+/// `invalidate`, `StateApplied`, which tells of the rewind itself. The first CLAIM dies if every keeping frame is stamped
+/// at the cap's top (7's stamp, which the rewind discards), as the rewind then judges the token of 2 rewound.
 #[tokio::test]
-async fn a_rewind_of_what_an_ordinary_delivery_never_showed_does_not_tell_the_receiver_to_read_again()
+async fn a_rewind_of_what_an_ordinary_delivery_never_showed_is_told_once_and_does_not_refuse_the_token()
  {
     a_lost_read_again_then_a_rewind("wh4a_35k", "WH-35k", TheSend::TwoAlone).await;
 }
@@ -14785,5 +14802,2072 @@ async fn a_member_that_refuses_the_receivers_token_tells_the_drop_again_when_it_
         one_drop_notice_for_t_and_it_is_the_last(&keeper, &told, t.hlc),
         "CLAIM ({leg}, 1): B, whose removal is complete, tells the drop once more, and it is the last `invalidate`: {:?}",
         order_world_requests(&keeper)
+    );
+}
+
+// -- After a rewind, every receiver is told once to read again ----------------------------------------------------------
+//
+// `kimmyd restore --until` restores a backup, rewinds it to a time and starts it under the same node. What a receiver of
+// that store was shown, or read, can then be in it no longer. So every receiver is told ONE `invalidate` after a rewind,
+// whatever its token or its progress record names, and delivery goes on after it.
+//
+// Labels as everywhere here: a `premise` reads the test's own steps and what storage answers to them; a `CLAIM (.., setup
+// read)` reads what the dispatcher sent or recorded on the way to the row's own claims.
+
+/// The token the receiver holds, decoded.
+fn token_the_receiver_holds(keeper: &Keeper, leg: &str) -> kimmy_core::ResumeToken {
+    let text = keeper
+        .held()
+        .unwrap_or_else(|| panic!("CLAIM ({leg}, setup read): the receiver holds a token"));
+    read_token(&text)
+        .unwrap_or_else(|| panic!("CLAIM ({leg}, setup read): the receiver's token is not empty"))
+}
+
+/// A target for a rewind: above everything written so far, and below whatever is written next.
+fn a_target_now() -> Hlc {
+    later();
+    let until = Hlc::new(kimmy_storage::physical_now_ms(), 0);
+    later();
+    until
+}
+
+/// `backup` restored in `dir`, opened and not rewound yet.
+fn restored_engine(backup: &[u8], dir: &tempfile::TempDir) -> Engine {
+    let path = dir.path().join("kimmy.redb");
+    let mut input = backup;
+    kimmy_storage::backup::restore(&path, &mut input).unwrap();
+    Engine::open(&path).unwrap()
+}
+
+/// `engine` rewound to `until` and closed, and the store in `dir` opened again: the last steps of `kimmyd restore --until`.
+/// Answers the store and how many entries the rewind discarded. CLAIM (setup read): the rewind is not refused.
+fn rewind_and_open(
+    engine: Engine,
+    dir: &tempfile::TempDir,
+    until: Hlc,
+    leg: &str,
+) -> (kimmy_api::SharedState, usize) {
+    let outcome = engine
+        .rewind_to(until)
+        .unwrap_or_else(|e| panic!("CLAIM ({leg}, setup read): the rewind is not refused: {e:?}"));
+    engine.close().map_err(|e| format!("{e:?}")).unwrap();
+    later();
+    (state_for(dir), outcome.oplog_discarded)
+}
+
+/// The store of `state`, in `dir`, rewound in place. PREMISE: nothing else holds its engine. CLAIM (setup read): the
+/// rewind discarded entries.
+fn rewound_in_place(
+    state: kimmy_api::SharedState,
+    dir: &tempfile::TempDir,
+    until: Hlc,
+    leg: &str,
+) -> kimmy_api::SharedState {
+    let engine = Arc::clone(&state.engine);
+    drop(state);
+    let engine = Arc::try_unwrap(engine).unwrap_or_else(|_| {
+        panic!("premise ({leg}): nothing else holds the engine for the rewind")
+    });
+    let (state, discarded) = rewind_and_open(engine, dir, until, leg);
+    assert!(discarded >= 1, "CLAIM ({leg}, setup read): the rewind discarded entries");
+    state
+}
+
+/// What `state` and its receiver did since request `at`: what the listing says the subscription waits on, the nodes by
+/// name, and for every request the status, whether `from` was empty, what the receiver named, and the events.
+fn what_was_sent(
+    state: &kimmy_api::SharedState,
+    keeper: &Keeper,
+    at: usize,
+    nodes: &[(&str, NodeId)],
+) -> String {
+    let waiting = kimmy_api::webhooks::list(state, &root(), "shop", "orders")
+        .map(|all| all["webhooks"][0]["waitingOn"].to_string())
+        .unwrap_or_else(|e| format!("{e:?}"));
+    let nodes: Vec<String> = nodes.iter().map(|(name, node)| format!("{name} is {node}")).collect();
+    let requests: Vec<_> = keeper
+        .seen()
+        .iter()
+        .skip(at)
+        .map(|s| (s.status, from_of(s) == Some(""), s.token.clone(), events_of(s)))
+        .collect();
+    format!(
+        "Listed as waiting on: {waiting} ({}). The requests (status, `from` empty, named, events): {requests:?}",
+        nodes.join(", ")
+    )
+}
+
+/// `state` writes document 4 and passes ten times. CLAIM (`leg`, told): the receiver applies an `invalidate`, of whatever
+/// reason: it has `what`, which the store no longer holds, so it has to read again.
+async fn is_told(
+    state: &kimmy_api::SharedState,
+    keeper: &Keeper,
+    leg: &str,
+    what: &str,
+    nodes: &[(&str, NodeId)],
+) {
+    let (at, before) = (keeper.seen().len(), invalidates_applied(keeper));
+    insert(state, 4);
+    for _ in 0..10 {
+        fresh_pass(state, node(0xAA)).await;
+    }
+    assert!(
+        invalidates_applied(keeper) > before,
+        "CLAIM ({leg}, told): the receiver is told to read again: it has {what}, which the store no longer holds. {}",
+        what_was_sent(state, keeper, at, nodes)
+    );
+}
+
+/// `state` writes document 5 and passes five times. CLAIM (`leg`, delivery goes on): the receiver applies document 5.
+async fn goes_on(
+    state: &kimmy_api::SharedState,
+    keeper: &Keeper,
+    leg: &str,
+    nodes: &[(&str, NodeId)],
+) {
+    let at = keeper.seen().len();
+    insert(state, 5);
+    for _ in 0..5 {
+        fresh_pass(state, node(0xAA)).await;
+    }
+    assert!(
+        keeper.applied_ids().contains(&"5".to_string()),
+        "CLAIM ({leg}, delivery goes on): the receiver is sent document 5: {}",
+        what_was_sent(state, keeper, at, nodes)
+    );
+}
+
+/// [`is_told`], then [`goes_on`]. A read-again covers document 4 where it was written before it, so the change that shows
+/// that delivery goes on is one written after the receiver was told.
+async fn is_told_and_delivery_goes_on(
+    state: &kimmy_api::SharedState,
+    keeper: &Keeper,
+    leg: &str,
+    what: &str,
+    nodes: &[(&str, NodeId)],
+) {
+    is_told(state, keeper, leg, what, nodes).await;
+    goes_on(state, keeper, leg, nodes).await;
+}
+
+/// `state` passes four times with nothing new to send, then writes document `next` and passes four times more. CLAIMS:
+/// (`leg`, told once) in the first four the receiver applies ONE `invalidate`, of whatever reason; (`leg`, and then no
+/// more) it then applies `next`, and no other `invalidate`.
+async fn is_told_once(
+    state: &kimmy_api::SharedState,
+    keeper: &Keeper,
+    leg: &str,
+    next: i64,
+    nodes: &[(&str, NodeId)],
+) {
+    let (at, before) = (keeper.seen().len(), invalidates_applied(keeper));
+    for _ in 0..4 {
+        fresh_pass(state, node(0xAA)).await;
+    }
+    assert_eq!(
+        invalidates_applied(keeper),
+        before + 1,
+        "CLAIM ({leg}, told once): the receiver is told ONE `invalidate`, with nothing new to send: {}",
+        what_was_sent(state, keeper, at, nodes)
+    );
+    insert(state, next);
+    for _ in 0..4 {
+        fresh_pass(state, node(0xAA)).await;
+    }
+    assert!(
+        keeper.applied_ids().contains(&next.to_string())
+            && invalidates_applied(keeper) == before + 1,
+        "CLAIM ({leg}, and then no more): the receiver is sent document {next}, and no second `invalidate`: {}",
+        what_was_sent(state, keeper, at, nodes)
+    );
+}
+
+/// `state` passes three times, each pass with its heartbeat due, so that what was told is written again where the pass
+/// writes a record. CLAIM (`leg`, `when`, no more): the receiver is sent no `invalidate`, applied or not.
+async fn nothing_more_is_told(
+    state: &kimmy_api::SharedState,
+    keeper: &Keeper,
+    leg: &str,
+    when: &str,
+) {
+    let at = keeper.seen().len();
+    for _ in 0..3 {
+        pass_under(state, node(0xAA), every_pass_records()).await;
+    }
+    let sent: Vec<Value> = keeper.seen().iter().skip(at).flat_map(events_of).collect();
+    assert!(
+        invalidates_in(&sent).is_empty(),
+        "CLAIM ({leg}, {when}, no more): no `invalidate` is sent: {sent:?}"
+    );
+}
+
+/// M before its rewind, with a receiver that has what the rewind will take away.
+struct BeforeARewind {
+    dir: tempfile::TempDir,
+    m: kimmy_api::SharedState,
+    keeper: Arc<Keeper>,
+    until: Hlc,
+}
+
+/// M delivers document 1, the rewind's target is taken, and M writes document 7. With `shown` M also delivers 7; without,
+/// no pass runs, so nothing that the receiver was sent is above the target, and only the rewind itself says that it has to
+/// read again. The receiver keeps a token, or with `keeping` false has none.
+///
+/// PREMISE: 7 is above the target. CLAIMS (setup read): 1 is applied, and 7 only with `shown`, where the token of a
+/// receiver that keeps one records 7 as shown.
+async fn a_receiver_before_a_rewind(
+    id: &str,
+    leg: &str,
+    keeping: bool,
+    shown: bool,
+) -> BeforeARewind {
+    let dir = tempfile::tempdir().unwrap();
+    let m = state_for(&dir);
+    document_orders(&m);
+    m.engine.create_system_collection("__kimmy", "__webhook_progress").unwrap();
+    let keeper = if keeping {
+        keeping_receiver(&m, id, &[]).await
+    } else {
+        tokenless_receiver(&m, id, &[]).await
+    };
+    later();
+    drop_world_insert(&m, 1);
+    fresh_pass(&m, node(0xAA)).await;
+    let until = a_target_now();
+    let seven = drop_world_insert(&m, 7);
+    if shown {
+        fresh_pass(&m, node(0xAA)).await;
+    }
+    later();
+    assert!(until < seven.hlc, "premise ({leg}): 7 is above the rewind's target");
+    assert_eq!(
+        keeper.applied_ids(),
+        order_world_order(if shown { &["1", "7"] } else { &["1"] }),
+        "CLAIM ({leg}, setup read): 1 is delivered, and 7 only where the row asks for it"
+    );
+    if keeping && shown {
+        let shown = h_of(Some(&token_the_receiver_holds(&keeper, leg)));
+        assert!(
+            shown.get(seven.origin()) >= seven.hlc,
+            "CLAIM ({leg}, setup read): the receiver's token records 7 as shown: {shown:?}, 7 {seven:?}"
+        );
+    }
+    BeforeARewind { dir, m, keeper, until }
+}
+
+/// `world`'s M rewound in place. CLAIM (setup read): it holds 1 and no longer 7.
+fn rewound_without_seven(
+    world: BeforeARewind,
+    leg: &str,
+) -> (tempfile::TempDir, kimmy_api::SharedState, Arc<Keeper>) {
+    let BeforeARewind { dir, m, keeper, until } = world;
+    let m = rewound_in_place(m, &dir, until, leg);
+    assert!(
+        holds(&m.engine, 1) && !holds(&m.engine, 7),
+        "CLAIM ({leg}, setup read): the rewound store holds 1 and no longer 7"
+    );
+    (dir, m, keeper)
+}
+
+// -- What the receiver read, and its token does not name ----------------------------------------------------------------
+//
+// A read-again has the receiver read the collection as the member holds it, and adds nothing to what its token records as
+// shown. So for what that read showed, the token's STAMP alone can tell of a later rewind, and the next delivery replaces
+// it.
+
+/// **A change that arrives late, after a read-again.** `shop.orders` is a `document` collection. A writes 2 and 8, and
+/// retention takes 2. P, which has the collection's creation, writes 5. The target is taken. A writes 7. A's first pass
+/// sends `EventsNotRetained`, alone, whose place is the cap: 7 is under it, so the receiver reads 7 and it is never an
+/// event. With `late`, A then takes 5 and sends it: the token is now stamped at 5, below the target. A is rewound to the
+/// target, which takes 7 away.
+///
+/// CLAIMS (setup read): the read-again is sent alone and applied, and its token is stamped above the target; A held 7
+/// then. With `late`: 5 is sent alone and applied, its token is stamped below the target, and does not record 7 as shown.
+/// The rewound store has no 7. CLAIMS: [`is_told_and_delivery_goes_on`].
+async fn a_read_again_for_collected_events_then_a_rewind(id: &str, leg: &str, late: bool) {
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (a, p) = (state_for(&dirs[0]), state_for(&dirs[1]));
+    let nodes = [("this member", a.engine.node_id()), ("the peer", p.engine.node_id())];
+    document_orders(&a);
+    p.engine.apply_batch(&creation(&a.engine)).unwrap();
+    a.engine.create_system_collection("__kimmy", "__webhook_progress").unwrap();
+    let keeper = keeping_receiver(&a, id, &[]).await;
+    later();
+    let gone = drop_world_insert(&a, 2);
+    later();
+    let newest = drop_world_insert(&a, 8);
+    later();
+    retention_takes(&a, &gone, &newest, leg);
+    let five = drop_world_insert(&p, 5);
+    let until = a_target_now();
+    let seven = drop_world_insert(&a, 7);
+    assert!(
+        five.hlc < until && until < seven.hlc,
+        "premise ({leg}): 5 is below the rewind's target and 7 above it: {five:?}, {until:?}, {seven:?}"
+    );
+    fresh_pass(&a, node(0xAA)).await;
+    let sent = keeper.seen();
+    assert!(
+        sent.len() == 1
+            && sent[0].status == 200
+            && a_read_again_alone(&sent[0])
+            && holds(&a.engine, 7),
+        "CLAIM ({leg}, setup read): A sends `EventsNotRetained`, alone, the receiver applies it, and A holds 7 then: {:?}",
+        id_world_summary(&keeper, 0)
+    );
+    let told = token_the_receiver_holds(&keeper, leg);
+    assert!(
+        told.hlc >= seven.hlc,
+        "CLAIM ({leg}, setup read): the read-again's token is stamped at or above 7: {told:?}"
+    );
+    if late {
+        a.engine.apply_batch(&the_insert(&p.engine, 5)).unwrap();
+        assert!(
+            a.engine.witnessed_vector().unwrap().get(five.origin()) >= five.hlc,
+            "premise ({leg}): A has taken 5 by a batch"
+        );
+        let at = keeper.seen().len();
+        fresh_pass(&a, node(0xAA)).await;
+        let sent: Vec<Seen> = keeper.seen().into_iter().skip(at).collect();
+        assert!(
+            sent.len() == 1 && sent[0].status == 200 && ids_in(&sent[0]) == ["5"],
+            "CLAIM ({leg}, setup read): A sends 5, alone, and the receiver applies it: {:?}",
+            id_world_summary(&keeper, at)
+        );
+        let token = token_the_receiver_holds(&keeper, leg);
+        assert!(
+            token.hlc < until && h_of(Some(&token)).get(seven.origin()) < seven.hlc,
+            "CLAIM ({leg}, setup read): the token of 5 is stamped below the target, and does not record 7 as shown: {token:?}"
+        );
+    }
+
+    let a = rewound_in_place(a, &dirs[0], until, leg);
+    assert!(
+        !holds(&a.engine, 7) && holds(&a.engine, 8),
+        "CLAIM ({leg}, setup read): the rewound store no longer holds 7, and holds 8"
+    );
+    is_told(&a, &keeper, leg, "document 7", &nodes).await;
+    // 5 is the late change's id here, so another document shows that delivery goes on.
+    let at = keeper.seen().len();
+    insert(&a, 6);
+    for _ in 0..5 {
+        fresh_pass(&a, node(0xAA)).await;
+    }
+    assert!(
+        keeper.applied_ids().contains(&"6".to_string()),
+        "CLAIM ({leg}, delivery goes on): the receiver is sent document 6: {}",
+        what_was_sent(&a, &keeper, at, &nodes)
+    );
+}
+
+/// [`a_read_again_for_collected_events_then_a_rewind`], with the late change.
+#[tokio::test]
+async fn a_rewind_after_a_late_change_followed_a_read_again_tells_the_receiver_to_read_again() {
+    a_read_again_for_collected_events_then_a_rewind("rewind_late", "late change", true).await;
+}
+
+/// Its control: no late change, so the receiver still holds the read-again's own token.
+#[tokio::test]
+async fn a_rewind_straight_after_a_read_again_for_collected_events_tells_the_receiver_to_read_again()
+ {
+    a_read_again_for_collected_events_then_a_rewind("rewind_late0", "no late change", false).await;
+}
+
+/// **The next delivery, after the read-again of a receiver that lost its token.** The world is
+/// [`a_lost_read_again_then_a_rewind`]'s with one wanted document more, 3, between two runs of filler: 1 (and, with
+/// `frame`, 2), 600 entries of `shop.filler`, 3, 600 entries more, the rewind's target, 7. The read-again, alone or with
+/// `frame` ahead of 2, is stamped at the top of the cap, above the target, and the receiver reads 1, 2, 3 and 7. The
+/// passes after it send 3, whose window is cut in the second filler: the receiver then holds a token stamped at 3, below
+/// the target. The store is rewound to the target, which takes 7 away.
+///
+/// CLAIMS (setup read): the read-again is sent from empty and applied, and its token is stamped above the target; the
+/// store held 7 then; 3 is applied and 7 is not; the token of 3 is stamped below the target, and does not record 7 as
+/// shown; the rewound store has no 7. CLAIMS: [`is_told_and_delivery_goes_on`].
+async fn a_lost_read_again_the_next_delivery_then_a_rewind(id: &str, leg: &str, frame: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    let nodes = [("this member", state.engine.node_id())];
+    document_orders(&state);
+    state.engine.create_system_collection("__kimmy", "__webhook_progress").unwrap();
+    let keeper = keeping_receiver(&state, id, &[]).await;
+    later();
+    drop_world_insert(&state, 1);
+    if frame {
+        fresh_pass(&state, node(0xAA)).await;
+        assert_eq!(
+            keeper.applied_ids(),
+            vec!["1".to_string()],
+            "CLAIM ({leg}, setup read): 1 is delivered"
+        );
+        keeper.forget();
+        later();
+        drop_world_insert(&state, 2);
+        let at = keeper.seen().len();
+        fresh_pass(&state, node(0xAA)).await;
+        assert!(
+            keeper
+                .seen()
+                .get(at)
+                .is_some_and(|s| s.status == 412 && s.token.as_deref() == Some("none")),
+            "CLAIM ({leg}, setup read): the send of 2 is refused `412` naming `none`: {:?}",
+            id_world_summary(&keeper, at)
+        );
+    }
+    order_world_filler(&state, CUT_WINDOW_FILLER);
+    let three = drop_world_insert(&state, 3);
+    let filler = state.engine.get_collection("shop", "filler").unwrap();
+    for n in CUT_WINDOW_FILLER..2 * CUT_WINDOW_FILLER {
+        state.engine.insert(&filler, doc! { "_id": n }).unwrap();
+    }
+    let until = a_target_now();
+    let seven = drop_world_insert(&state, 7);
+    assert!(
+        three.hlc < until && until < seven.hlc,
+        "premise ({leg}): 3 is below the rewind's target and 7 above it: {three:?}, {until:?}, {seven:?}"
+    );
+    if !frame {
+        fresh_pass(&state, node(0xAA)).await;
+        assert_eq!(
+            keeper.applied_ids(),
+            vec!["1".to_string()],
+            "CLAIM ({leg}, setup read): 1 is delivered, and the window stops in the filler"
+        );
+        keeper.forget();
+        let at = keeper.seen().len();
+        let retention_of_zero = dispatch::Limits {
+            oplog_retention: std::time::Duration::ZERO,
+            ..dispatch::Limits::default()
+        };
+        pass_under(&state, node(0xAA), retention_of_zero).await;
+        assert!(
+            keeper.seen().get(at).is_some_and(|s| s.status == 412
+                && s.token.as_deref() == Some("none")
+                && events_of(s).is_empty()),
+            "CLAIM ({leg}, setup read): the empty delivery is refused `412` naming `none`: {:?}",
+            id_world_summary(&keeper, at)
+        );
+    }
+    let at = keeper.seen().len();
+    fresh_pass(&state, node(0xAA)).await;
+    let sent = keeper.seen().get(at).cloned().unwrap_or_else(|| {
+        panic!("CLAIM ({leg}, setup read): the pass sends: {:?}", id_world_summary(&keeper, at))
+    });
+    let events = events_of(&sent);
+    assert!(
+        sent.status == 200
+            && from_of(&sent) == Some("")
+            && events.len() == if frame { 2 } else { 1 }
+            && events[0]["operationType"] == "invalidate"
+            && events[0]["reason"] == "StateApplied"
+            && holds(&state.engine, 7),
+        "CLAIM ({leg}, setup read): the read-again is sent from empty{}, the receiver applies it, and the store holds 7 \
+         then: {:?}",
+        if frame { ", ahead of 2" } else { ", alone" },
+        id_world_summary(&keeper, at)
+    );
+    let told = token_the_receiver_holds(&keeper, leg);
+    assert!(
+        told.hlc >= seven.hlc,
+        "CLAIM ({leg}, setup read): the read-again's token is stamped at or above 7: {told:?}"
+    );
+    // The windows between hold filler alone, and send no event.
+    for _ in 0..8 {
+        if keeper.applied_ids().contains(&"3".to_string()) {
+            break;
+        }
+        fresh_pass(&state, node(0xAA)).await;
+    }
+    let (applied, token) = (keeper.applied_ids(), token_the_receiver_holds(&keeper, leg));
+    assert!(
+        applied.last() == Some(&"3".to_string()) && !applied.contains(&"7".to_string()),
+        "CLAIM ({leg}, setup read): 3 is the last event applied, and 7 is not sent: {applied:?}"
+    );
+    assert!(
+        token.hlc < until && h_of(Some(&token)).get(seven.origin()) < seven.hlc,
+        "CLAIM ({leg}, setup read): the token of 3 is stamped below the target, and does not record 7 as shown: {token:?}"
+    );
+
+    let state = rewound_in_place(state, &dir, until, leg);
+    assert!(
+        !holds(&state.engine, 7) && holds(&state.engine, 3),
+        "CLAIM ({leg}, setup read): the rewound store no longer holds 7, and holds 3"
+    );
+    is_told_and_delivery_goes_on(&state, &keeper, leg, "document 7", &nodes).await;
+}
+
+/// The read-again sent ALONE: [`a_lost_read_again_the_next_delivery_then_a_rewind`].
+#[tokio::test]
+async fn a_rewind_after_the_delivery_that_followed_a_lost_read_again_tells_the_receiver_to_read_again()
+ {
+    let leg = "after a read-again alone";
+    a_lost_read_again_the_next_delivery_then_a_rewind("rewind_lost", leg, false).await;
+}
+
+/// The read-again AHEAD OF CHANGES: [`a_lost_read_again_the_next_delivery_then_a_rewind`].
+#[tokio::test]
+async fn a_rewind_after_the_delivery_that_followed_a_frames_lost_read_again_tells_the_receiver_to_read_again()
+ {
+    let leg = "after a read-again ahead of changes";
+    a_lost_read_again_the_next_delivery_then_a_rewind("rewind_frame", leg, true).await;
+}
+
+/// **A read-again while the member holds a change above its cap.** `shop.orders` is a `document` collection. A delivers 1
+/// and 7; the receiver forgets its token, and the send of 2 is refused `412` naming `none`. W takes everything A has. The
+/// rewind's target is taken. Then document 7 is replaced as g (`v: "g"`): with `held`, by W, and A takes it by a
+/// one-collection PAGE, so A stores g, has its entry in the log, and cannot send it yet; without, by A itself. A's pass
+/// sends the read-again ahead of what it can send. A is rewound to the target, which puts 7 back to its first version.
+/// (7 has an entry below the target because a page logs a document as a `replace`: for a document with no earlier entry
+/// the rewind refuses to run.)
+///
+/// CLAIMS (setup read): the read-again is sent from empty and applied, and A stored g then; with `held`, g is not an
+/// event, the token is stamped at or below the target, and does not record g as shown; the rewound store has the first
+/// version. CLAIMS: [`is_told_and_delivery_goes_on`].
+async fn a_read_again_over_a_change_above_the_cap_then_a_rewind(id: &str, leg: &str, held: bool) {
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (a, w) = (state_for(&dirs[0]), state_for(&dirs[1]));
+    let nodes = [("this member", a.engine.node_id()), ("the peer", w.engine.node_id())];
+    let seven = kimmy_core::DocId::Int64(7);
+    document_orders(&a);
+    a.engine.create_system_collection("__kimmy", "__webhook_progress").unwrap();
+    let keeper = keeping_receiver(&a, id, &[]).await;
+    later();
+    drop_world_insert(&a, 1);
+    drop_world_insert(&a, 7);
+    fresh_pass(&a, node(0xAA)).await;
+    assert_eq!(
+        keeper.applied_ids(),
+        vec!["1".to_string(), "7".to_string()],
+        "CLAIM ({leg}, setup read): 1 and 7 are delivered"
+    );
+    keeper.forget();
+    later();
+    drop_world_insert(&a, 2);
+    let at = keeper.seen().len();
+    fresh_pass(&a, node(0xAA)).await;
+    assert!(
+        keeper
+            .seen()
+            .get(at)
+            .is_some_and(|s| s.status == 412 && s.token.as_deref() == Some("none")),
+        "CLAIM ({leg}, setup read): the send of 2 is refused `412` naming `none`: {:?}",
+        id_world_summary(&keeper, at)
+    );
+    replicate(&w, &a);
+    let until = a_target_now();
+    let writer = if held { &w } else { &a };
+    let on_writer = writer.engine.get_collection("shop", "orders").unwrap();
+    writer.engine.replace(&on_writer, &seven, doc! { "_id": 7_i64, "v": "g" }, false).unwrap();
+    let g = stamp_of(&writer.engine, kimmy_core::OpKind::Replace, 7);
+    if held {
+        by_pages(&a.engine, &w.engine, orders_id());
+    }
+    let witnessed = a.engine.witnessed_vector().unwrap();
+    assert!(
+        until < g.hlc
+            && a.engine.has_oplog_entry(&g).unwrap()
+            && stored_of(&a, 7).is_some_and(|d| d["v"] == "g")
+            && (witnessed.get(g.origin()) < g.hlc) == held,
+        "premise ({leg}): g is above the target, in A's log and stored by A, and above A's cap only where a page brought \
+         it: witnessed {witnessed:?}, g {g:?}, target {until:?}"
+    );
+    let at = keeper.seen().len();
+    fresh_pass(&a, node(0xAA)).await;
+    let sent = keeper.seen().get(at).cloned().unwrap_or_else(|| {
+        panic!("CLAIM ({leg}, setup read): the pass sends: {:?}", id_world_summary(&keeper, at))
+    });
+    let events = events_of(&sent);
+    assert!(
+        sent.status == 200
+            && from_of(&sent) == Some("")
+            && events.first().is_some_and(|e| {
+                e["operationType"] == "invalidate" && e["reason"] == "StateApplied"
+            })
+            && ids_in(&sent).contains(&"7".to_string()) != held
+            && stored_of(&a, 7).is_some_and(|d| d["v"] == "g"),
+        "CLAIM ({leg}, setup read): the read-again goes first, from empty, and is applied; g is an event of it only where A \
+         can send it; A still stores g: {:?}",
+        id_world_summary(&keeper, at)
+    );
+    let token = token_the_receiver_holds(&keeper, leg);
+    if held {
+        assert!(
+            token.hlc <= until && h_of(Some(&token)).get(g.origin()) < g.hlc,
+            "CLAIM ({leg}, setup read): the token is stamped at or below the target, and does not record g as shown: {token:?}"
+        );
+    }
+
+    let a = rewound_in_place(a, &dirs[0], until, leg);
+    assert!(
+        !a.engine.has_oplog_entry(&g).unwrap() && stored_of(&a, 7).is_some_and(|d| d["v"] == 7),
+        "CLAIM ({leg}, setup read): the rewound store has no g, and has 7's first version: {:?}",
+        stored_of(&a, 7)
+    );
+    is_told_and_delivery_goes_on(&a, &keeper, leg, "document 7 as g", &nodes).await;
+}
+
+/// g came by a page, above the cap: [`a_read_again_over_a_change_above_the_cap_then_a_rewind`].
+#[tokio::test]
+async fn a_rewind_of_a_change_held_above_the_cap_of_a_read_again_tells_the_receiver_to_read_again()
+{
+    let leg = "a change above the cap";
+    a_read_again_over_a_change_above_the_cap_then_a_rewind("rewind_held", leg, true).await;
+}
+
+/// Its control: g is A's own write, under its cap.
+#[tokio::test]
+async fn a_rewind_of_a_change_under_the_cap_of_a_read_again_tells_the_receiver_to_read_again() {
+    let leg = "a change under the cap";
+    a_read_again_over_a_change_above_the_cap_then_a_rewind("rewind_held0", leg, false).await;
+}
+
+/// **A read-again stamped at a write that the member has no entry of.** `shop.orders` is a `document` collection; W has
+/// its creation. A delivers 1, then writes 600 entries of `shop.filler`. The rewind's target is taken. W writes 7, which A
+/// takes by a batch, then writes 9 and deletes it; A takes W's whole database by pages, so its cap is at W's delete, which
+/// it holds as a tombstone with no entry. A's pass owes the receiver the notice of that state, alone: its window is cut in
+/// the filler, and 7 is beyond it. The token is stamped at W's delete. A is rewound to the target. What a rewind records
+/// for an origin is the newest ENTRY it removed, which is 7 for W: the stamp is above it.
+///
+/// PREMISES: 7 and the delete are above the target, in that order; A's cap is at the delete, A holds it as state, and has
+/// no entry of it. CLAIMS (setup read): the notice is sent alone and applied, A held 7 then, and its token is stamped at
+/// the delete and does not record 7 as shown; the rewound store has no 7. CLAIMS: [`is_told_and_delivery_goes_on`].
+#[tokio::test]
+async fn a_rewind_below_a_read_again_stamped_at_a_write_held_only_as_state_tells_the_receiver_to_read_again()
+ {
+    let (leg, id) = ("a stamp with no entry", "rewind_state");
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (a, w) = (state_for(&dirs[0]), state_for(&dirs[1]));
+    let nodes = [("this member", a.engine.node_id()), ("the peer", w.engine.node_id())];
+    document_orders(&a);
+    w.engine.apply_batch(&creation(&a.engine)).unwrap();
+    a.engine.create_system_collection("__kimmy", "__webhook_progress").unwrap();
+    let keeper = keeping_receiver(&a, id, &[]).await;
+    later();
+    drop_world_insert(&a, 1);
+    fresh_pass(&a, node(0xAA)).await;
+    assert_eq!(
+        keeper.applied_ids(),
+        vec!["1".to_string()],
+        "CLAIM ({leg}, setup read): 1 is delivered"
+    );
+    order_world_filler(&a, CUT_WINDOW_FILLER);
+    let until = a_target_now();
+    let seven = drop_world_insert(&w, 7);
+    a.engine.apply_batch(&the_insert(&w.engine, 7)).unwrap();
+    later();
+    drop_world_insert(&w, 9);
+    let on_w = w.engine.get_collection("shop", "orders").unwrap();
+    w.engine.delete(&on_w, &kimmy_core::DocId::Int64(9)).unwrap();
+    let deleted = stamp_of(&w.engine, kimmy_core::OpKind::Delete, 9);
+    by_whole_pages(&a.engine, &w.engine);
+    let witnessed = a.engine.witnessed_vector().unwrap();
+    assert!(
+        until < seven.hlc
+            && seven < deleted
+            && a.engine.has_oplog_entry(&seven).unwrap()
+            && !a.engine.has_oplog_entry(&deleted).unwrap()
+            && witnessed.get(deleted.origin()) >= deleted.hlc
+            && a.engine.state_held().unwrap().get(deleted.origin()) >= deleted.hlc,
+        "premise ({leg}): 7 and the delete are above the target; A has 7's entry and none of the delete, which is under its \
+         cap and held as state: witnessed {witnessed:?}, 7 {seven:?}, the delete {deleted:?}, target {until:?}"
+    );
+    let at = keeper.seen().len();
+    fresh_pass(&a, node(0xAA)).await;
+    let sent: Vec<Seen> = keeper.seen().into_iter().skip(at).collect();
+    assert!(
+        sent.len() == 1
+            && sent[0].status == 200
+            && events_of(&sent[0]).len() == 1
+            && state_applied_applied(&keeper) == 1
+            && holds(&a.engine, 7),
+        "CLAIM ({leg}, setup read): the notice, `StateApplied`, is sent alone and applied, and A holds 7 then: {:?}",
+        id_world_summary(&keeper, at)
+    );
+    let token = token_the_receiver_holds(&keeper, leg);
+    assert!(
+        token.hlc == deleted.hlc && h_of(Some(&token)).get(seven.origin()) < seven.hlc,
+        "CLAIM ({leg}, setup read): the token is stamped at the delete, and does not record 7 as shown: {token:?}"
+    );
+
+    let a = rewound_in_place(a, &dirs[0], until, leg);
+    assert!(
+        !holds(&a.engine, 7) && holds(&a.engine, 1),
+        "CLAIM ({leg}, setup read): the rewound store no longer holds 7, and holds 1"
+    );
+    is_told_and_delivery_goes_on(&a, &keeper, leg, "document 7", &nodes).await;
+}
+
+/// **The receiver READ document 7 and was never shown it.** M delivers 1; the receiver forgets its token, and the send of 2
+/// is refused `412` naming `none`; the next pass sends the read-again ahead of 2, from empty, and it is applied. With
+/// `after_the_cap` the rewind's target and then document 7 come AFTER that pass took its cap, and the receiver reads the
+/// collection after them: 7 is in what it read, above everything its token names. (No pass runs between: the receiver
+/// reads while the member is between two passes.) Without, the target and 7 come before that pass, so 7 is an event of it.
+///
+/// CLAIMS (setup read): the read-again is sent first, from empty, with 2 behind it, and applied; 7 is an event of it only
+/// without `after_the_cap`. PREMISE: M holds 7 when the receiver reads, above the target. With `after_the_cap`, CLAIM
+/// (setup read): the token is stamped at or below the target and does not record 7 as shown.
+async fn a_receiver_that_read_document_seven(
+    id: &str,
+    leg: &str,
+    after_the_cap: bool,
+) -> BeforeARewind {
+    let dir = tempfile::tempdir().unwrap();
+    let m = state_for(&dir);
+    document_orders(&m);
+    m.engine.create_system_collection("__kimmy", "__webhook_progress").unwrap();
+    let keeper = keeping_receiver(&m, id, &[]).await;
+    later();
+    drop_world_insert(&m, 1);
+    fresh_pass(&m, node(0xAA)).await;
+    assert_eq!(
+        keeper.applied_ids(),
+        vec!["1".to_string()],
+        "CLAIM ({leg}, setup read): 1 is delivered"
+    );
+    keeper.forget();
+    later();
+    drop_world_insert(&m, 2);
+    let at = keeper.seen().len();
+    fresh_pass(&m, node(0xAA)).await;
+    assert!(
+        keeper
+            .seen()
+            .get(at)
+            .is_some_and(|s| s.status == 412 && s.token.as_deref() == Some("none")),
+        "CLAIM ({leg}, setup read): the send of 2 is refused `412` naming `none`: {:?}",
+        id_world_summary(&keeper, at)
+    );
+    let before = (!after_the_cap).then(|| (a_target_now(), drop_world_insert(&m, 7)));
+    let at = keeper.seen().len();
+    fresh_pass(&m, node(0xAA)).await;
+    let (until, seven) = before.unwrap_or_else(|| (a_target_now(), drop_world_insert(&m, 7)));
+    let sent: Vec<Seen> = keeper.seen().into_iter().skip(at).collect();
+    assert!(
+        sent.len() == 1
+            && sent[0].status == 200
+            && from_of(&sent[0]) == Some("")
+            && events_of(&sent[0]).first().is_some_and(|e| e["operationType"] == "invalidate")
+            && ids_in(&sent[0]).contains(&"2".to_string())
+            && ids_in(&sent[0]).contains(&"7".to_string()) != after_the_cap,
+        "CLAIM ({leg}, setup read): the read-again goes first, from empty, with 2 behind it, and is applied; 7 is an event of \
+         it only where it was written before: {:?}",
+        id_world_summary(&keeper, at)
+    );
+    let token = token_the_receiver_holds(&keeper, leg);
+    assert!(
+        until < seven.hlc && holds(&m.engine, 7),
+        "premise ({leg}): 7 is above the rewind's target, and M holds it when the receiver reads: {until:?}, {seven:?}"
+    );
+    if after_the_cap {
+        assert!(
+            token.hlc <= until && h_of(Some(&token)).get(seven.origin()) < seven.hlc,
+            "CLAIM ({leg}, setup read): the token is stamped at or below the target, and does not record 7 as shown: \
+             {token:?}, target {until:?}, 7 {seven:?}"
+        );
+    }
+    BeforeARewind { dir, m, keeper, until }
+}
+
+/// The receiver reads after the read-again's cap was taken, and the rewind's target lies between the two:
+/// [`a_receiver_that_read_document_seven`].
+#[tokio::test]
+async fn a_rewound_store_tells_a_receiver_that_read_after_the_cap_of_its_read_again_to_read_again()
+{
+    let leg = "read after the cap";
+    let world = a_receiver_that_read_document_seven("read_late", leg, true).await;
+    let (_dir, m, keeper) = rewound_without_seven(world, leg);
+    let nodes = [("this member", m.engine.node_id())];
+    is_told_and_delivery_goes_on(&m, &keeper, leg, "document 7", &nodes).await;
+}
+
+/// Its control: 7 is under the read-again's cap.
+#[tokio::test]
+async fn a_rewound_store_tells_a_receiver_that_read_under_the_cap_of_its_read_again_to_read_again()
+{
+    let leg = "read under the cap";
+    let world = a_receiver_that_read_document_seven("read_late0", leg, false).await;
+    let (_dir, m, keeper) = rewound_without_seven(world, leg);
+    let nodes = [("this member", m.engine.node_id())];
+    is_told_and_delivery_goes_on(&m, &keeper, leg, "document 7", &nodes).await;
+}
+
+// -- The notice is owed by the rewind itself ----------------------------------------------------------------------------
+
+/// **The way back from a dropped collection.** M delivers 1. Without `discards` the BACKUP is taken, then the rewind's
+/// target. With `discards` the target is taken, M writes and delivers 2, and then the backup is taken. Then
+/// `shop.orders` is dropped, and the receiver is told `CollectionDropped`: its copy is empty. The backup is restored and
+/// rewound to the target, which is below the drop (a rewind refuses to go back over a drop the store holds). The store has
+/// `shop.orders` again, with document 1. Without `discards`, the backup holds nothing above the target, so the rewind
+/// discards nothing.
+///
+/// CLAIMS (setup read): what was written is applied, then the drop is told once; the rewind discards entries only with
+/// `discards`; the rewound store holds 1 and not 2, and reaches everything that the receiver was shown without `discards`.
+/// PREMISE: the target is below the drop. CLAIMS: [`is_told_and_delivery_goes_on`].
+async fn a_dropped_collection_comes_back(id: &str, leg: &str, discards: bool) {
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let m = state_for(&dirs[0]);
+    let nodes = [("this member", m.engine.node_id())];
+    document_orders(&m);
+    m.engine.create_system_collection("__kimmy", "__webhook_progress").unwrap();
+    let keeper = keeping_receiver(&m, id, &[]).await;
+    later();
+    drop_world_insert(&m, 1);
+    fresh_pass(&m, node(0xAA)).await;
+    let (backup, until) = a_backup_and_a_target(&m, discards).await;
+    assert_eq!(
+        keeper.applied_ids(),
+        order_world_order(if discards { &["1", "2"] } else { &["1"] }),
+        "CLAIM ({leg}, setup read): what was written is delivered"
+    );
+    let dropped = drop_orders(&m);
+    assert!(until < dropped.hlc, "premise ({leg}): the rewind's target is below the drop");
+    fresh_pass(&m, node(0xAA)).await;
+    assert!(
+        collection_dropped_applied(&keeper) == 1 && invalidates_applied(&keeper) == 1,
+        "CLAIM ({leg}, setup read): the receiver is told the drop, once, and nothing else: {:?}",
+        id_world_summary(&keeper, 0)
+    );
+    drop(m);
+
+    let (m, discarded) = rewind_and_open(restored_engine(&backup, &dirs[1]), &dirs[1], until, leg);
+    let (shown, witnessed) =
+        (h_of(Some(&token_the_receiver_holds(&keeper, leg))), m.engine.witnessed_vector().unwrap());
+    assert!(
+        (discarded > 0) == discards
+            && holds(&m.engine, 1)
+            && !holds(&m.engine, 2)
+            && witnessed.covers(&shown) != discards,
+        "CLAIM ({leg}, setup read): the rewind discards entries only where the target is below 2 ({discarded}); the store \
+         holds 1 and not 2, and reaches everything that was shown only where nothing was discarded: shown {shown:?}, held \
+         {witnessed:?}"
+    );
+    let what = "the empty copy that the drop left it";
+    is_told_and_delivery_goes_on(&m, &keeper, leg, what, &nodes).await;
+}
+
+/// A backup of `m` and a target for the rewind of it. Without `discards` the target is above all that the backup holds.
+/// With it the target is taken first, and `m` writes and delivers document 2 before the backup, so the rewind discards 2.
+async fn a_backup_and_a_target(m: &kimmy_api::SharedState, discards: bool) -> (Vec<u8>, Hlc) {
+    let mut backup = Vec::new();
+    if discards {
+        let until = a_target_now();
+        drop_world_insert(m, 2);
+        fresh_pass(m, node(0xAA)).await;
+        later();
+        m.engine.backup_to(&mut backup, WalkScope::Request).unwrap();
+        later();
+        return (backup, until);
+    }
+    later();
+    m.engine.backup_to(&mut backup, WalkScope::Request).unwrap();
+    let until = a_target_now();
+    (backup, until)
+}
+
+/// Nothing was discarded: [`a_dropped_collection_comes_back`].
+#[tokio::test]
+async fn told_of_the_rewind_where_the_collection_was_dropped_after_the_backup_and_nothing_was_discarded()
+ {
+    a_dropped_collection_comes_back("drop_back", "nothing discarded", false).await;
+}
+
+/// Its control: the rewind discards a write that was shown.
+#[tokio::test]
+async fn told_of_the_rewind_where_the_collection_was_dropped_after_the_backup_and_a_shown_write_was_discarded()
+ {
+    a_dropped_collection_comes_back("drop_back0", "a shown write discarded", true).await;
+}
+
+/// **A receiver with no token is told once of a rewind, and then no more:** not by a heartbeat's record, and not after a
+/// restart. The world is [`a_receiver_before_a_rewind`]'s, with document 7 shown.
+#[tokio::test]
+async fn a_receiver_with_no_token_is_told_once_of_a_rewind_and_then_no_more() {
+    let leg = "no token";
+    let world = a_receiver_before_a_rewind("rewind_none", leg, false, true).await;
+    let (dir, m, keeper) = rewound_without_seven(world, leg);
+    let nodes = [("this member", m.engine.node_id())];
+    is_told_once(&m, &keeper, leg, 4, &nodes).await;
+    nothing_more_is_told(&m, &keeper, leg, "with the heartbeat due").await;
+    let m = order_world_restart(m, &dir);
+    nothing_more_is_told(&m, &keeper, leg, "after a restart").await;
+}
+
+/// **Two rewinds of one store, with a restart after each:** the receiver is told of each, once. Neither rewind discards
+/// anything that the receiver was sent ([`a_receiver_before_a_rewind`] without `shown`; document 8 for the second), so only
+/// the rewinds themselves say that it has to read again.
+async fn two_rewinds_of_one_store(id: &str, leg: &str, keeping: bool) {
+    let world = a_receiver_before_a_rewind(id, leg, keeping, false).await;
+    let (dir, m, keeper) = rewound_without_seven(world, leg);
+    let nodes = [("this member", m.engine.node_id())];
+    is_told_once(&m, &keeper, &format!("{leg}, the first rewind"), 4, &nodes).await;
+    let m = order_world_restart(m, &dir);
+    nothing_more_is_told(&m, &keeper, leg, "after the first rewind and a restart").await;
+
+    let until = a_target_now();
+    drop_world_insert(&m, 8);
+    let m = rewound_in_place(m, &dir, until, leg);
+    assert!(
+        holds(&m.engine, 4) && !holds(&m.engine, 8),
+        "CLAIM ({leg}, setup read): the store rewound a second time holds 4 and no longer 8"
+    );
+    is_told_once(&m, &keeper, &format!("{leg}, the second rewind"), 5, &nodes).await;
+    let m = order_world_restart(m, &dir);
+    nothing_more_is_told(&m, &keeper, leg, "after the second rewind and a restart").await;
+}
+
+/// A receiver that keeps a token: [`two_rewinds_of_one_store`].
+#[tokio::test]
+async fn a_keeping_receiver_is_told_once_of_each_of_two_rewinds() {
+    two_rewinds_of_one_store("rewind_two", "two rewinds", true).await;
+}
+
+/// A receiver with no token: [`two_rewinds_of_one_store`].
+#[tokio::test]
+async fn a_receiver_with_no_token_is_told_once_of_each_of_two_rewinds() {
+    two_rewinds_of_one_store("rewind_two_none", "two rewinds, no token", false).await;
+}
+
+/// **The webhook is gone after the rewind, and its receiver registers again.** M has document 1 and both webhook
+/// collections. The rewind's target is taken. The receiver registers, and M writes and delivers 7. M is rewound to the
+/// target, which takes 7 and the registration away. The receiver, which still has 7, registers again: one that keeps a
+/// token starts with none, because its token was another subscription's.
+///
+/// CLAIMS (setup read): 7 is delivered; the rewound store holds 1 and not 7, and lists no webhook. CLAIMS:
+/// [`is_told_once`] of the new subscription, at its first passes and with no change to send.
+async fn the_receiver_registers_again_after_the_rewind(leg: &str, keeping: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let m = state_for(&dir);
+    let nodes = [("this member", m.engine.node_id())];
+    document_orders(&m);
+    m.engine.create_system_collection("__kimmy", "__webhooks").unwrap();
+    m.engine.create_system_collection("__kimmy", "__webhook_progress").unwrap();
+    later();
+    drop_world_insert(&m, 1);
+    let until = a_target_now();
+    let keeper = Arc::new(Keeper::default());
+    *keeper.accepts_all.lock() = !keeping;
+    let addr = serve(Arc::clone(&keeper)).await;
+    order_world_registered_at(&m, addr, keeping).await;
+    later();
+    drop_world_insert(&m, 7);
+    for _ in 0..2 {
+        fresh_pass(&m, node(0xAA)).await;
+    }
+    assert_eq!(
+        keeper.applied_ids(),
+        vec!["7".to_string()],
+        "CLAIM ({leg}, setup read): 7 is delivered, and nothing from before the registration"
+    );
+    let m = rewound_in_place(m, &dir, until, leg);
+    let left = kimmy_api::webhooks::list(&m, &root(), "shop", "orders")
+        .map(|all| all["webhooks"].as_array().map_or(0, Vec::len))
+        .expect("CLAIM (setup read): the API lists");
+    assert!(
+        holds(&m.engine, 1) && !holds(&m.engine, 7) && left == 0,
+        "CLAIM ({leg}, setup read): the rewound store holds 1 and not 7, and lists no webhook ({left})"
+    );
+    keeper.forget();
+    order_world_registered_at(&m, addr, keeping).await;
+    later();
+    is_told_once(&m, &keeper, leg, 4, &nodes).await;
+}
+
+/// A receiver that keeps a token: [`the_receiver_registers_again_after_the_rewind`].
+#[tokio::test]
+async fn a_keeping_receiver_registered_again_after_a_rewind_is_told_once() {
+    the_receiver_registers_again_after_the_rewind("registered again", true).await;
+}
+
+/// A receiver with no token: [`the_receiver_registers_again_after_the_rewind`].
+#[tokio::test]
+async fn a_receiver_with_no_token_registered_again_after_a_rewind_is_told_once() {
+    the_receiver_registers_again_after_the_rewind("registered again, no token", false).await;
+}
+
+// -- What the receiver was told of a drop that the restored store never had ---------------------------------------------
+
+/// Where the first pass after the restore finds the removal time that the receiver was told of.
+#[derive(Clone, Copy, PartialEq)]
+enum ToldOfTheDrop {
+    /// In the receiver's token, which the store accepts: the rewind discards nothing.
+    Token,
+    /// In a token that the store refuses, because it also records a write that the rewind discards.
+    RefusedToken,
+    /// In the progress record of a receiver with no token. A peer has the record by a page, and not the drop, and gives it
+    /// back to the restored store.
+    Record,
+    /// As [`Self::Record`], and it is the record of another member, which told the drop: the restored store's own record
+    /// does not replace it, however often that store writes its own.
+    OthersRecord,
+}
+
+/// The whole of the system collection `name` of `from`, taken by `to` by a page: the collection, and nothing else.
+fn a_page_of_the_system_collection(
+    to: &kimmy_api::SharedState,
+    from: &kimmy_api::SharedState,
+    name: &str,
+) {
+    let id = from.engine.get_collection("__kimmy", name).expect("premise: it stands").id;
+    by_pages(&to.engine, &from.engine, id);
+}
+
+/// `m`, restored and rewound, writes document 4 and passes four times; then P's write of document 9, w, reaches it by a
+/// batch, and it passes four times more. w is stamped below the drop that the receiver was told of, and the store never
+/// had that drop. (Document 4 has the store speak to the receiver, whatever it owes it: after a rewind its own record can
+/// name an older token than the receiver holds.)
+///
+/// PREMISES: w is below what the receiver was told of; the store holds no removal of the collection; w is taken. CLAIMS:
+/// (`leg`, the write below the drop) the receiver applies w; (`leg`, told once) it applies ONE `invalidate` since `before`.
+async fn a_write_below_the_drop_is_sent(
+    m: &kimmy_api::SharedState,
+    p: &kimmy_api::SharedState,
+    keeper: &Keeper,
+    told: Option<Hlc>,
+    before: usize,
+    leg: &str,
+) {
+    let w = stamp_of(&p.engine, kimmy_core::OpKind::Insert, 9);
+    assert!(
+        told.is_some_and(|told| told > w.hlc)
+            && matches!(
+                m.engine.removal_time("shop", "orders"),
+                Ok(kimmy_storage::RemovalTime::Nothing)
+            ),
+        "premise ({leg}): the receiver was told of a drop above w, and the store holds no removal: {told:?}, w {w:?}"
+    );
+    let nodes = [("this member", m.engine.node_id()), ("the peer", p.engine.node_id())];
+    let at = keeper.seen().len();
+    insert(m, 4);
+    for _ in 0..4 {
+        fresh_pass(m, node(0xAA)).await;
+    }
+    m.engine.apply_batch(&the_insert(&p.engine, 9)).unwrap();
+    assert!(
+        holds(&m.engine, 9) && m.engine.witnessed_vector().unwrap().get(w.origin()) >= w.hlc,
+        "premise ({leg}): the store has taken w"
+    );
+    for _ in 0..4 {
+        fresh_pass(m, node(0xAA)).await;
+    }
+    assert!(
+        keeper.applied_ids().contains(&"9".to_string()),
+        "CLAIM ({leg}, the write below the drop): the receiver is sent w, which came after it was told to read again: {}",
+        what_was_sent(m, keeper, at, &nodes)
+    );
+    assert_eq!(
+        invalidates_applied(keeper),
+        before + 1,
+        "CLAIM ({leg}, told once): the receiver is told ONE `invalidate` after the rewind: {}",
+        what_was_sent(m, keeper, at, &nodes)
+    );
+    goes_on(m, keeper, leg, &nodes).await;
+}
+
+/// **A drop that the restored store never had, and a peer's write below it.** M delivers 1; the backup and the rewind's
+/// target are taken ([`a_backup_and_a_target`]). P, which has the collection's creation, writes w (document 9), and M does
+/// not take it. M drops `shop.orders`, and the receiver is told `CollectionDropped`, by M or by N, which took the drop from M:
+/// nothing at or below that drop is sent to it from then on. The backup is restored and rewound. `told` says where the first
+/// pass finds the time of that drop.
+///
+/// CLAIM (setup read): the drop is told once. Then [`a_write_below_the_drop_is_sent`].
+async fn a_peers_write_below_a_drop_the_store_never_had(id: &str, leg: &str, told: ToldOfTheDrop) {
+    let by_page = matches!(told, ToldOfTheDrop::Record | ToldOfTheDrop::OthersRecord);
+    let keeping = !by_page;
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (m, p, n) = (state_for(&dirs[0]), state_for(&dirs[1]), state_for(&dirs[3]));
+    document_orders(&m);
+    m.engine.create_system_collection("__kimmy", "__webhook_progress").unwrap();
+    p.engine.apply_batch(&creation(&m.engine)).unwrap();
+    let keeper = if keeping {
+        keeping_receiver(&m, id, &[]).await
+    } else {
+        tokenless_receiver(&m, id, &[]).await
+    };
+    later();
+    drop_world_insert(&m, 1);
+    fresh_pass(&m, node(0xAA)).await;
+    let (backup, until) = a_backup_and_a_target(&m, told == ToldOfTheDrop::RefusedToken).await;
+    drop_world_insert(&p, 9);
+    later();
+    let teller = if told == ToldOfTheDrop::OthersRecord { &n } else { &m };
+    if told == ToldOfTheDrop::OthersRecord {
+        replicate(&n, &m);
+    }
+    drop_orders(&m);
+    if told == ToldOfTheDrop::OthersRecord {
+        replicate(&n, &m);
+        n.engine.finish_purges_now().unwrap();
+    }
+    for _ in 0..2 {
+        fresh_pass(teller, node(0xAA)).await;
+    }
+    assert!(
+        collection_dropped_applied(&keeper) == 1 && invalidates_applied(&keeper) == 1,
+        "CLAIM ({leg}, setup read): the receiver is told the drop, once, and nothing else: {:?}",
+        id_world_summary(&keeper, 0)
+    );
+    if by_page {
+        a_page_of_the_system_collection(&p, teller, "__webhook_progress");
+    }
+    drop(m);
+
+    let (m, discarded) = rewind_and_open(restored_engine(&backup, &dirs[2]), &dirs[2], until, leg);
+    if by_page {
+        a_page_of_the_system_collection(&m, &p, "__webhook_progress");
+    }
+    assert!(
+        holds(&m.engine, 1) && (discarded > 0) == (told == ToldOfTheDrop::RefusedToken),
+        "CLAIM ({leg}, setup read): the store has the collection again with 1, and the rewind discarded entries only where \
+         the token is to be refused ({discarded})"
+    );
+    if told == ToldOfTheDrop::OthersRecord {
+        let progress = m.engine.get_collection("__kimmy", "__webhook_progress").unwrap();
+        let own = kimmy_core::DocId::String(format!("{id}:{}", m.engine.node_id()));
+        let own = m.engine.get(&progress, &own).unwrap();
+        assert!(
+            own.as_ref().is_some_and(|record| !record.contains_key("endedThrough")),
+            "CLAIM ({leg}, setup read): the store's own record names no drop, so another member's does: {own:?}"
+        );
+    }
+    let time = ended_through_of_the_receiver(&m, id, &keeper, keeping);
+    a_write_below_the_drop_is_sent(&m, &p, &keeper, time, 1, leg).await;
+}
+
+/// The token is accepted: [`a_peers_write_below_a_drop_the_store_never_had`].
+#[tokio::test]
+async fn a_peers_write_below_a_drop_the_restored_store_never_had_is_sent() {
+    let leg = "a drop in the token";
+    a_peers_write_below_a_drop_the_store_never_had("below_drop", leg, ToldOfTheDrop::Token).await;
+}
+
+/// The token is refused: [`a_peers_write_below_a_drop_the_store_never_had`].
+#[tokio::test]
+async fn a_peers_write_below_a_drop_the_restored_store_never_had_is_sent_where_the_token_is_refused()
+ {
+    let (leg, told) = ("a drop in a refused token", ToldOfTheDrop::RefusedToken);
+    a_peers_write_below_a_drop_the_store_never_had("below_drop_refused", leg, told).await;
+}
+
+/// The receiver has no token: [`a_peers_write_below_a_drop_the_store_never_had`].
+#[tokio::test]
+async fn a_peers_write_below_a_drop_the_restored_store_never_had_is_sent_to_a_receiver_with_no_token()
+ {
+    let (leg, told) = ("a drop in the record", ToldOfTheDrop::Record);
+    a_peers_write_below_a_drop_the_store_never_had("below_drop_none", leg, told).await;
+}
+
+/// The receiver has no token, and another member told the drop: [`a_peers_write_below_a_drop_the_store_never_had`].
+#[tokio::test]
+async fn a_peers_write_below_a_drop_the_restored_store_never_had_is_sent_where_another_members_record_names_it()
+ {
+    let (leg, told) = ("a drop in another member's record", ToldOfTheDrop::OthersRecord);
+    a_peers_write_below_a_drop_the_store_never_had("below_drop_other", leg, told).await;
+}
+
+/// The same for a receiver that keeps a token and has accepted none yet, so that the registration's record says what it was
+/// told of. M has document 1 and both webhook collections, and its backup and the target are taken. P writes w (document
+/// 9). M drops `shop.orders` and makes it again, and the receiver registers: its record says that it is told of every drop
+/// up to that one. P takes both webhook collections by pages, and not the drop. The backup is restored and rewound, and the
+/// store takes both from P. CLAIM (setup read): the store lists the webhook, and nothing was sent. Then
+/// [`a_write_below_the_drop_is_sent`].
+#[tokio::test]
+async fn a_peers_write_below_a_drop_the_restored_store_never_had_is_sent_to_a_receiver_that_has_accepted_nothing()
+ {
+    let leg = "a drop in the registration's record";
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (m, p) = (state_for(&dirs[0]), state_for(&dirs[1]));
+    document_orders(&m);
+    m.engine.create_system_collection("__kimmy", "__webhooks").unwrap();
+    m.engine.create_system_collection("__kimmy", "__webhook_progress").unwrap();
+    p.engine.apply_batch(&creation(&m.engine)).unwrap();
+    later();
+    drop_world_insert(&m, 1);
+    let (backup, until) = a_backup_and_a_target(&m, false).await;
+    drop_world_insert(&p, 9);
+    later();
+    drop_orders(&m);
+    later();
+    document_orders(&m);
+    let (keeper, id) = order_world_registered_through_the_api(&m, true).await;
+    for name in ["__webhooks", "__webhook_progress"] {
+        a_page_of_the_system_collection(&p, &m, name);
+    }
+    drop(m);
+
+    let (m, _) = rewind_and_open(restored_engine(&backup, &dirs[2]), &dirs[2], until, leg);
+    for name in ["__webhooks", "__webhook_progress"] {
+        a_page_of_the_system_collection(&m, &p, name);
+    }
+    listed(&m, &id);
+    assert!(
+        holds(&m.engine, 1) && keeper.seen().is_empty(),
+        "CLAIM ({leg}, setup read): the store has the collection again with 1, and nothing was sent"
+    );
+    // The receiver holds no token, so what it was told of is read from the records.
+    let time = ended_through_of_the_receiver(&m, &id, &keeper, false);
+    a_write_below_the_drop_is_sent(&m, &p, &keeper, time, 0, leg).await;
+}
+
+/// **A drop that comes back, and whose sweep still runs when the receiver is told of the rewind.** M delivers 1; the backup
+/// and the rewind's target are taken. P, which has the collection's creation, drops `shop.orders` (T). M takes the drop, and
+/// the receiver is told `CollectionDropped`. The backup is restored and rewound: the store has 1 again and no drop. It writes
+/// 4, above T, and P gives it the drop again, whose sweep is stopped before its first chunk. The receiver is told of the
+/// rewind now, and reads 1, which is still there. Then the sweep runs to its end.
+///
+/// PREMISES: the target is below T, and 4 above it; the sweep is stopped, and the removal is still under way at T; at the
+/// end it is complete at T. CLAIMS (setup read): the drop is told once before the restore; the rewind discards nothing, and
+/// the store holds 1; the receiver was told of T. CLAIMS: (`leg`, told) while the sweep is owed the receiver is told ONE
+/// `invalidate`, and it is not the drop's; (`leg`, the drop again) when the sweep is done it is told the drop, once; then
+/// [`nothing_more_is_told`] and [`goes_on`].
+async fn a_drop_that_comes_back_while_the_receiver_reads(id: &str, leg: &str, keeping: bool) {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (m, p) = (state_for(&dirs[0]), state_for(&dirs[1]));
+    document_orders(&m);
+    m.engine.create_system_collection("__kimmy", "__webhook_progress").unwrap();
+    p.engine.apply_batch(&creation(&m.engine)).unwrap();
+    let keeper = if keeping {
+        keeping_receiver(&m, id, &[]).await
+    } else {
+        tokenless_receiver(&m, id, &[]).await
+    };
+    later();
+    drop_world_insert(&m, 1);
+    fresh_pass(&m, node(0xAA)).await;
+    let (backup, until) = a_backup_and_a_target(&m, false).await;
+    let (t, drop_entry) = drop_world_drop_on(&p);
+    assert!(until < t.hlc, "premise ({leg}): the rewind's target is below the drop");
+    the_drop_is_given_to(&m, &drop_entry, &t, leg, "M");
+    for _ in 0..2 {
+        fresh_pass(&m, node(0xAA)).await;
+    }
+    assert!(
+        collection_dropped_applied(&keeper) == 1 && invalidates_applied(&keeper) == 1,
+        "CLAIM ({leg}, setup read): the receiver is told the drop, once, and nothing else: {:?}",
+        id_world_summary(&keeper, 0)
+    );
+    if !keeping {
+        a_page_of_the_system_collection(&p, &m, "__webhook_progress");
+    }
+    drop(m);
+
+    let (m, discarded) = rewind_and_open(restored_engine(&backup, &dirs[2]), &dirs[2], until, leg);
+    if !keeping {
+        a_page_of_the_system_collection(&m, &p, "__webhook_progress");
+    }
+    let nodes = [("this member", m.engine.node_id()), ("the peer", p.engine.node_id())];
+    let time = ended_through_of_the_receiver(&m, id, &keeper, keeping);
+    assert!(
+        holds(&m.engine, 1) && discarded == 0 && time == Some(t.hlc),
+        "CLAIM ({leg}, setup read): the store has the collection again with 1, the rewind discarded nothing \
+         ({discarded}), and the receiver was told of T ({t:?}): {time:?}"
+    );
+    let four = drop_world_insert(&m, 4);
+    assert!(four.hlc > t.hlc, "premise ({leg}): 4 is written above T: {four:?}, T {t:?}");
+    kimmy_storage::drop_seams::stop_the_sweep_after_chunks_for_tests(0);
+    let stopped = m.engine.apply_batch(std::slice::from_ref(&drop_entry));
+    assert!(
+        stopped.is_err() && the_removal_is_under_way_at(&m, t.hlc),
+        "premise ({leg}): the sweep is stopped before its first chunk, and the removal is under way at T: {stopped:?}, \
+         {:?}",
+        m.engine.removal_time("shop", "orders")
+    );
+
+    let at = keeper.seen().len();
+    for _ in 0..4 {
+        fresh_pass(&m, node(0xAA)).await;
+    }
+    assert!(
+        the_removal_is_under_way_at(&m, t.hlc) && holds(&m.engine, 1),
+        "premise ({leg}): the removal is still under way, and 1 is still there"
+    );
+    assert!(
+        invalidates_applied(&keeper) == 2 && collection_dropped_applied(&keeper) == 1,
+        "CLAIM ({leg}, told): the receiver is told of the rewind while the sweep is owed, once, and not of the drop: {}",
+        what_was_sent(&m, &keeper, at, &nodes)
+    );
+
+    m.engine.reconcile_late_drops().unwrap();
+    assert!(
+        matches!(
+            m.engine.removal_time("shop", "orders"),
+            Ok(kimmy_storage::RemovalTime::Complete(complete)) if complete == t.hlc
+        ) && !holds(&m.engine, 1),
+        "premise ({leg}): the sweep ran to its end, and 1 is gone: {:?}",
+        m.engine.removal_time("shop", "orders")
+    );
+    let at = keeper.seen().len();
+    for _ in 0..3 {
+        fresh_pass(&m, node(0xAA)).await;
+    }
+    let told = collection_dropped_since(&keeper, at);
+    assert!(
+        one_drop_notice_for_t_and_it_is_the_last(&keeper, &told, t.hlc),
+        "CLAIM ({leg}, the drop again): the receiver read 1 while the sweep was owed, so it is told the drop when the sweep \
+         is done, once: {}",
+        what_was_sent(&m, &keeper, at, &nodes)
+    );
+    nothing_more_is_told(&m, &keeper, leg, "with the heartbeat due").await;
+    goes_on(&m, &keeper, leg, &nodes).await;
+}
+
+/// Whether `state`'s removal of `shop.orders` is at `t`, and not complete yet.
+fn the_removal_is_under_way_at(state: &kimmy_api::SharedState, t: Hlc) -> bool {
+    state.engine.removal_time("shop", "orders").is_ok_and(|removal| {
+        matches!(removal, kimmy_storage::RemovalTime::Pending(_)) && removal.at() == Some(t)
+    })
+}
+
+/// The receiver has no token: [`a_drop_that_comes_back_while_the_receiver_reads`].
+#[tokio::test]
+async fn a_drop_that_comes_back_and_is_still_swept_is_told_again_to_a_receiver_with_no_token() {
+    let leg = "a drop still swept, no token";
+    a_drop_that_comes_back_while_the_receiver_reads("swept_none", leg, false).await;
+}
+
+/// The receiver keeps a token: [`a_drop_that_comes_back_while_the_receiver_reads`].
+#[tokio::test]
+async fn a_drop_that_comes_back_and_is_still_swept_is_told_again_to_a_keeping_receiver() {
+    let leg = "a drop still swept";
+    a_drop_that_comes_back_while_the_receiver_reads("swept", leg, true).await;
+}
+
+// -- A write that the peer sends again ----------------------------------------------------------------------------------
+
+/// **The rewind lowers what the member covers of a peer, and the receiver's record does not go down with it.**
+/// `shop.orders` is a `document` collection. M writes 1; P, which has the collection's creation, writes 9 and deletes it. M,
+/// which never had 9, takes the whole of P by a snapshot's pages: they leave M the deletion and P's coverage, and no entry of
+/// either write. The receiver registers: its record says that everything M covers, the deletion too, needs no sending. The
+/// rewind's target is taken. M writes a 9 of its own. M is rewound to the target: it removes 9, and lowers its coverage of
+/// every origin to what its log holds, so of P to nothing. P then sends its writes again, in two steps. After the first M
+/// holds P's 9, and the receiver is told to read again, and reads it. After the second M has deleted 9.
+///
+/// PREMISES: M covers the deletion, with no entry of it, when the receiver registers; the deletion is below the target; P's
+/// insert is taken, and then its deletion. CLAIMS (setup read): the rewound store does not hold 9; when M holds P's 9 again,
+/// its coverage of P is below the deletion, and the receiver's record is not. CLAIMS: (`leg`, the write sent again) the
+/// receiver applies the deletion; (`leg`, told once) it applies ONE `invalidate`; [`goes_on`].
+async fn a_peers_write_that_the_rewind_makes_the_member_take_again(leg: &str, keeping: bool) {
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (m, p) = (state_for(&dirs[0]), state_for(&dirs[1]));
+    let nodes = [("this member", m.engine.node_id()), ("the peer", p.engine.node_id())];
+    document_orders(&m);
+    p.engine.apply_batch(&creation(&m.engine)).unwrap();
+    drop_world_insert(&m, 1);
+    drop_world_insert(&p, 9);
+    let on_p = p.engine.get_collection("shop", "orders").unwrap();
+    p.engine.delete(&on_p, &kimmy_core::DocId::Int64(9)).unwrap();
+    let deletion = own_entry(&p.engine, kimmy_core::OpKind::Delete, 9);
+    let (from_p, at_hlc) = (deletion.stamp.origin(), deletion.stamp.hlc);
+    by_whole_pages(&m.engine, &p.engine);
+    assert!(
+        !holds(&m.engine, 9)
+            && !m.engine.has_oplog_entry(&deletion.stamp).unwrap()
+            && m.engine.witnessed_vector().unwrap().get(from_p) >= at_hlc,
+        "premise ({leg}): M has the deletion from a page, covers it, and has no entry of it"
+    );
+    let (keeper, id) = order_world_registered_through_the_api(&m, keeping).await;
+    let until = a_target_now();
+    drop_world_insert(&m, 9);
+    assert!(at_hlc < until, "premise ({leg}): the deletion is below the rewind's target");
+
+    let m = rewound_in_place(m, &dirs[0], until, leg);
+    assert!(
+        holds(&m.engine, 1) && !holds(&m.engine, 9),
+        "CLAIM ({leg}, setup read): the rewound store holds 1, and not 9"
+    );
+    m.engine.apply_batch(&the_insert(&p.engine, 9)).unwrap();
+    let (recorded, covered) = (
+        stored_union(&m.engine, &id).get(from_p),
+        m.engine.witnessed_vector().unwrap().get(from_p),
+    );
+    assert!(
+        holds(&m.engine, 9) && covered < at_hlc && recorded >= at_hlc,
+        "CLAIM ({leg}, setup read): M holds P's 9 again, its coverage of P is below the deletion, and the receiver's record \
+         is not: covered {covered:?}, recorded {recorded:?}, the deletion {at_hlc:?}"
+    );
+    let at = keeper.seen().len();
+    for _ in 0..4 {
+        fresh_pass(&m, node(0xAA)).await;
+    }
+    takes_what_it_lacks_of(&m, &p, &deletion.stamp, leg);
+    assert!(!holds(&m.engine, 9), "premise ({leg}): M has deleted 9 again");
+    for _ in 0..4 {
+        fresh_pass(&m, node(0xAA)).await;
+    }
+    assert!(
+        carries(&applied_events(&keeper), &deletion),
+        "CLAIM ({leg}, the write sent again): the receiver, which read 9 after the rewind, is sent its deletion: {}",
+        what_was_sent(&m, &keeper, at, &nodes)
+    );
+    assert_eq!(
+        invalidates_applied(&keeper),
+        1,
+        "CLAIM ({leg}, told once): the receiver is told ONE `invalidate` after the rewind: {}",
+        what_was_sent(&m, &keeper, at, &nodes)
+    );
+    goes_on(&m, &keeper, leg, &nodes).await;
+}
+
+/// A receiver with no token: [`a_peers_write_that_the_rewind_makes_the_member_take_again`].
+#[tokio::test]
+async fn a_peers_write_taken_again_after_a_rewind_is_sent_to_a_receiver_with_no_token() {
+    let leg = "taken again, no token";
+    a_peers_write_that_the_rewind_makes_the_member_take_again(leg, false).await;
+}
+
+/// A receiver that keeps a token and has accepted none yet: [`a_peers_write_that_the_rewind_makes_the_member_take_again`].
+#[tokio::test]
+async fn a_peers_write_taken_again_after_a_rewind_is_sent_to_a_keeping_receiver_that_has_accepted_nothing()
+ {
+    let leg = "taken again, nothing accepted yet";
+    a_peers_write_that_the_rewind_makes_the_member_take_again(leg, true).await;
+}
+
+// -- One `invalidate` pays for the rewind, whatever its reason ----------------------------------------------------------
+
+/// **A lag behind a live peer, once the receiver was told of the rewind.** P, a new member, takes everything M holds by
+/// entries (with `purged` the log has a drop in it) and delivers its own document 6. M, which lacks 6, then has document 5
+/// to send.
+///
+/// CLAIMS: (setup read) P delivers 6 with no `invalidate`; (`leg`, waits) M's one request is refused `412`, and M then waits
+/// and names P: no 5, and no `invalidate`; (`leg`, and goes on) given 6, M sends 5, and no `invalidate`.
+async fn a_lag_behind_a_live_peer_waits(
+    m: &kimmy_api::SharedState,
+    keeper: &Keeper,
+    id: &str,
+    leg: &str,
+    purged: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let p = state_for(&dir);
+    if purged {
+        replicate_through_the_purge(&p, m, leg);
+    } else {
+        replicate(&p, m);
+    }
+    let nodes = [("this member", m.engine.node_id()), ("the peer", p.engine.node_id())];
+    let told = invalidates_applied(keeper);
+    later();
+    let six = drop_world_insert(&p, 6);
+    for _ in 0..3 {
+        fresh_pass(&p, node(0xBB)).await;
+    }
+    assert!(
+        keeper.applied_ids().last() == Some(&"6".to_string())
+            && invalidates_applied(keeper) == told,
+        "CLAIM ({leg}, setup read): the peer delivers 6, with no `invalidate`: {:?}",
+        id_world_summary(keeper, 0)
+    );
+    let at = keeper.seen().len();
+    insert(m, 5);
+    for _ in 0..5 {
+        fresh_pass(m, node(0xAA)).await;
+    }
+    let sent: Vec<Seen> = keeper.seen().into_iter().skip(at).collect();
+    let waiting = listed(m, id)["waitingOn"].to_string();
+    assert!(
+        sent.len() == 1
+            && sent[0].status == 412
+            && invalidates_in(&events_of(&sent[0])).is_empty()
+            && waiting.contains(&p.engine.node_id().to_string()),
+        "CLAIM ({leg}, waits): M is refused once, and then waits for the peer and tells nobody: {}",
+        what_was_sent(m, keeper, at, &nodes)
+    );
+    takes_what_it_lacks_of(m, &p, &six, leg);
+    for _ in 0..4 {
+        fresh_pass(m, node(0xAA)).await;
+    }
+    assert!(
+        keeper.applied_ids().contains(&"5".to_string()) && invalidates_applied(keeper) == told,
+        "CLAIM ({leg}, and goes on): given 6, M sends 5, and no `invalidate`: {}",
+        what_was_sent(m, keeper, at, &nodes)
+    );
+}
+
+/// The receiver was shown 7 and told of the rewind: [`a_lag_behind_a_live_peer_waits`].
+#[tokio::test]
+async fn a_lag_behind_a_live_peer_waits_once_the_receiver_was_told_of_the_rewind() {
+    let (leg, id) = ("a lag after the rewind", "rewind_lag");
+    let world = a_receiver_before_a_rewind(id, leg, true, true).await;
+    let (_dir, m, keeper) = rewound_without_seven(world, leg);
+    let nodes = [("this member", m.engine.node_id())];
+    is_told(&m, &keeper, leg, "document 7", &nodes).await;
+    a_lag_behind_a_live_peer_waits(&m, &keeper, id, leg, false).await;
+}
+
+/// **The collection is dropped and made again after the rewind, before the first pass,** so its row is new and has nothing
+/// to say of the rewind. Nothing that the receiver was sent was discarded. CLAIMS: [`is_told_once`], and it is the drop's
+/// `invalidate`; then [`a_lag_behind_a_live_peer_waits`]: that one event told of the rewind too.
+#[tokio::test]
+async fn a_collection_dropped_and_made_again_after_a_rewind_is_told_once() {
+    let (leg, id) = ("made again after the rewind", "rewind_remade");
+    let world = a_receiver_before_a_rewind(id, leg, true, false).await;
+    let (_dir, m, keeper) = rewound_without_seven(world, leg);
+    let nodes = [("this member", m.engine.node_id())];
+    drop_orders(&m);
+    later();
+    document_orders(&m);
+    is_told_once(&m, &keeper, leg, 4, &nodes).await;
+    assert_eq!(
+        collection_dropped_applied(&keeper),
+        1,
+        "CLAIM ({leg}, setup read): the one `invalidate` is the drop's: {:?}",
+        invalidates(&keeper)
+    );
+    a_lag_behind_a_live_peer_waits(&m, &keeper, id, leg, true).await;
+}
+
+/// **A drop that is owed in the same pass as the rewind.** The collection is dropped after the rewind, before the first
+/// pass. CLAIM (`leg`, one event): in five passes the receiver applies ONE `invalidate`, the drop's. Then
+/// [`nothing_more_is_told`].
+async fn a_drop_after_the_rewind(id: &str, leg: &str, keeping: bool) {
+    let world = a_receiver_before_a_rewind(id, leg, keeping, false).await;
+    let (_dir, m, keeper) = rewound_without_seven(world, leg);
+    drop_orders(&m);
+    for _ in 0..5 {
+        fresh_pass(&m, node(0xAA)).await;
+    }
+    assert!(
+        invalidates_applied(&keeper) == 1 && collection_dropped_applied(&keeper) == 1,
+        "CLAIM ({leg}, one event): the receiver is told the drop, and nothing else: {:?}",
+        invalidates(&keeper)
+    );
+    nothing_more_is_told(&m, &keeper, leg, "with the heartbeat due").await;
+}
+
+/// A receiver that keeps a token: [`a_drop_after_the_rewind`].
+#[tokio::test]
+async fn a_drop_owed_with_a_rewind_is_the_one_event_a_keeping_receiver_is_told() {
+    a_drop_after_the_rewind("rewind_drop", "a drop after the rewind", true).await;
+}
+
+/// A receiver with no token: [`a_drop_after_the_rewind`].
+#[tokio::test]
+async fn a_drop_owed_with_a_rewind_is_the_one_event_a_receiver_with_no_token_is_told() {
+    a_drop_after_the_rewind("rewind_drop_none", "a drop after the rewind, no token", false).await;
+}
+
+/// **The receiver has lost its token by the first pass after the rewind.** It answers the first request `412` naming
+/// `none`, and is owed a read-again for that, too. CLAIM (`leg`, one event): in five passes it applies ONE `invalidate`.
+/// Then [`nothing_more_is_told`].
+#[tokio::test]
+async fn a_receiver_that_lost_its_token_after_a_rewind_is_told_once() {
+    let leg = "a lost token after the rewind";
+    let world = a_receiver_before_a_rewind("rewind_lost_token", leg, true, false).await;
+    let (_dir, m, keeper) = rewound_without_seven(world, leg);
+    keeper.forget();
+    let at = keeper.seen().len();
+    insert(&m, 4);
+    for _ in 0..5 {
+        fresh_pass(&m, node(0xAA)).await;
+    }
+    assert!(
+        keeper
+            .seen()
+            .get(at)
+            .is_some_and(|s| s.status == 412 && s.token.as_deref() == Some("none")),
+        "CLAIM ({leg}, setup read): the first request is refused `412` naming `none`: {:?}",
+        id_world_summary(&keeper, at)
+    );
+    assert_eq!(
+        invalidates_applied(&keeper),
+        1,
+        "CLAIM ({leg}, one event): the receiver is told ONE `invalidate`: {:?}",
+        id_world_summary(&keeper, at)
+    );
+    nothing_more_is_told(&m, &keeper, leg, "with the heartbeat due").await;
+}
+
+/// **A plain restore after the rewind starts a new epoch, and it is not a second rewind.** The receiver was told of the
+/// rewind ([`is_told`]). Then a backup of the rewound store is taken and restored with no target.
+///
+/// PREMISE: the restored store has the same node and another epoch. CLAIMS: [`nothing_more_is_told`], then [`goes_on`], and
+/// no `invalidate` after it.
+#[tokio::test]
+async fn a_plain_restore_of_a_rewound_store_does_not_tell_the_receiver_again() {
+    let leg = "a later epoch";
+    let world = a_receiver_before_a_rewind("rewind_epoch", leg, true, true).await;
+    let (_dir, m, keeper) = rewound_without_seven(world, leg);
+    let nodes = [("this member", m.engine.node_id())];
+    is_told(&m, &keeper, leg, "document 7", &nodes).await;
+    let (before, told) = (m.engine.origin(), invalidates_applied(&keeper));
+    later();
+    let mut backup = Vec::new();
+    m.engine.backup_to(&mut backup, WalkScope::Request).unwrap();
+    drop(m);
+
+    let dir = tempfile::tempdir().unwrap();
+    drop(restored_engine(&backup, &dir));
+    let m = state_for(&dir);
+    assert!(
+        m.engine.origin().node == before.node && m.engine.origin() != before,
+        "premise ({leg}): the restored store has the same node and another epoch: {before:?}, {:?}",
+        m.engine.origin()
+    );
+    nothing_more_is_told(&m, &keeper, leg, "after the plain restore").await;
+    goes_on(&m, &keeper, leg, &nodes).await;
+    assert_eq!(
+        invalidates_applied(&keeper),
+        told,
+        "CLAIM ({leg}, no more): document 5 comes with no `invalidate`: {:?}",
+        invalidates(&keeper)
+    );
+}
+
+// -- What a rewound store lacks is not waited for -----------------------------------------------------------------------
+//
+// A member that lacks what its receiver was shown waits for it. A rewound store lacks writes that no member may ever send
+// it again, and it cannot tell them from a lag. So until the receiver was told of the rewind nothing is waited for: it is
+// told at once, and what comes later is sent.
+
+/// M restored from a backup and rewound, its peer P, which does not run, and M's receiver.
+struct AfterTheRestore {
+    _dirs: Vec<tempfile::TempDir>,
+    m: kimmy_api::SharedState,
+    p: kimmy_api::SharedState,
+    keeper: Arc<Keeper>,
+    nodes: [(&'static str, NodeId); 2],
+}
+
+/// **A change shown after the backup was taken.** M holds `shop.orders` (a `document` collection); P, another node, has its
+/// creation. M delivers 1. The rewind's target is taken. M writes and delivers 2. The BACKUP of M is taken. Then 3 is
+/// written, by P with `peers` (M takes it by a batch) and by M without (P takes it by a batch), and M delivers it. M stops.
+/// The backup is restored in a new directory and rewound to the target, as `kimmyd restore --until` does, and runs alone. 3
+/// is in what the receiver was shown and never was in the restored store. Without `after_the_backup` the backup is taken once
+/// 3 is delivered: the restored store held 3, and the rewind discarded it.
+///
+/// CLAIMS (setup read): 1, 2 and 3 are applied, in that order; the receiver's token records 3 as shown, above what the
+/// rewound store holds at 3's origin; that store holds 1 and neither 2 nor 3. PREMISES: 2 and 3 are above the target; the
+/// restored store holds 2, and 3 only where the backup came after it.
+async fn a_change_shown_around_the_backup(
+    id: &str,
+    leg: &str,
+    peers: bool,
+    after_the_backup: bool,
+) -> AfterTheRestore {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (m, p) = (state_for(&dirs[0]), state_for(&dirs[1]));
+    let nodes = [("this member", m.engine.node_id()), ("the peer", p.engine.node_id())];
+    document_orders(&m);
+    p.engine.apply_batch(&creation(&m.engine)).unwrap();
+    m.engine.create_system_collection("__kimmy", "__webhook_progress").unwrap();
+    let keeper = keeping_receiver(&m, id, &[]).await;
+    later();
+    drop_world_insert(&m, 1);
+    fresh_pass(&m, node(0xAA)).await;
+    let until = a_target_now();
+    let two = drop_world_insert(&m, 2);
+    fresh_pass(&m, node(0xAA)).await;
+    later();
+    let mut backup = Vec::new();
+    if after_the_backup {
+        m.engine.backup_to(&mut backup, WalkScope::Request).unwrap();
+        later();
+    }
+    let (writer, taker) = if peers { (&p, &m) } else { (&m, &p) };
+    let three = drop_world_insert(writer, 3);
+    taker.engine.apply_batch(&the_insert(&writer.engine, 3)).unwrap();
+    fresh_pass(&m, node(0xAA)).await;
+    later();
+    if !after_the_backup {
+        m.engine.backup_to(&mut backup, WalkScope::Request).unwrap();
+    }
+    assert!(
+        until < two.hlc && two.hlc < three.hlc,
+        "premise ({leg}): 2 and 3 are above the rewind's target: {until:?}, {two:?}, {three:?}"
+    );
+    assert_eq!(
+        keeper.applied_ids(),
+        vec!["1".to_string(), "2".to_string(), "3".to_string()],
+        "CLAIM ({leg}, setup read): 1, 2 and 3 are delivered"
+    );
+    drop(m);
+
+    let engine = restored_engine(&backup, &dirs[2]);
+    assert!(
+        holds(&engine, 1) && holds(&engine, 2) && holds(&engine, 3) != after_the_backup,
+        "premise ({leg}): the restored store holds 1 and 2, and 3 only where the backup was taken after it"
+    );
+    let (m, discarded) = rewind_and_open(engine, &dirs[2], until, leg);
+    let (shown, witnessed) =
+        (h_of(Some(&token_the_receiver_holds(&keeper, leg))), m.engine.witnessed_vector().unwrap());
+    assert!(
+        discarded >= 1
+            && m.engine.node_id() == nodes[0].1
+            && holds(&m.engine, 1)
+            && !holds(&m.engine, 2)
+            && !holds(&m.engine, 3)
+            && shown.get(three.origin()) >= three.hlc
+            && witnessed.get(three.origin()) < three.hlc,
+        "CLAIM ({leg}, setup read): the rewound store is the same node's and holds 1, and neither 2 nor 3; the receiver's \
+         token records 3 as shown, and the store does not reach it: shown {shown:?}, held {witnessed:?}, 3 {three:?}"
+    );
+    AfterTheRestore { _dirs: dirs, m, p, keeper, nodes }
+}
+
+/// [`a_change_shown_around_the_backup`], then [`is_told_and_delivery_goes_on`].
+async fn told_of_a_change_shown_around_the_backup(id: &str, leg: &str, peers: bool, after: bool) {
+    let world = a_change_shown_around_the_backup(id, leg, peers, after).await;
+    let AfterTheRestore { m, keeper, nodes, .. } = &world;
+    is_told_and_delivery_goes_on(m, keeper, leg, "documents 2 and 3", nodes).await;
+}
+
+/// This node's own write, shown after the backup: [`told_of_a_change_shown_around_the_backup`].
+#[tokio::test]
+async fn a_rewound_store_tells_a_receiver_that_was_shown_a_write_after_the_backup_to_read_again() {
+    let leg = "an own write after the backup";
+    told_of_a_change_shown_around_the_backup("gap_own", leg, false, true).await;
+}
+
+/// Its control: the backup is taken after the write was shown.
+#[tokio::test]
+async fn a_rewound_store_tells_a_receiver_that_was_shown_a_write_before_the_backup_to_read_again() {
+    let leg = "an own write before the backup";
+    told_of_a_change_shown_around_the_backup("gap_own0", leg, false, false).await;
+}
+
+/// A peer's write, shown after the backup: [`told_of_a_change_shown_around_the_backup`].
+#[tokio::test]
+async fn a_rewound_store_tells_a_receiver_that_was_shown_a_peers_write_after_the_backup_to_read_again()
+ {
+    let leg = "a peer's write after the backup";
+    told_of_a_change_shown_around_the_backup("gap_peer", leg, true, true).await;
+}
+
+/// Its control: the backup is taken after the peer's write was shown.
+#[tokio::test]
+async fn a_rewound_store_tells_a_receiver_that_was_shown_a_peers_write_before_the_backup_to_read_again()
+ {
+    let leg = "a peer's write before the backup";
+    told_of_a_change_shown_around_the_backup("gap_peer0", leg, true, false).await;
+}
+
+/// **This node's own old write, which only a peer that is down still has.** [`a_change_shown_around_the_backup`], with M's
+/// own write after the backup. CLAIMS: [`is_told`] while the peer is down; then the peer is back and M takes 3 from it:
+/// (`leg`, sent when it comes) the receiver applies 3 again, after the `invalidate`, and no second `invalidate`.
+#[tokio::test]
+async fn an_own_write_that_only_a_down_peer_holds_is_sent_when_the_peer_is_back() {
+    let leg = "an own write that comes back";
+    let world = a_change_shown_around_the_backup("own_back", leg, false, true).await;
+    let AfterTheRestore { m, p, keeper, nodes, .. } = &world;
+    is_told(m, keeper, leg, "documents 2 and 3", nodes).await;
+    let (at, applied) = (keeper.seen().len(), keeper.applied_ids().len());
+    m.engine.apply_batch(&the_insert(&p.engine, 3)).unwrap();
+    assert!(holds(&m.engine, 3), "premise ({leg}): M has taken 3 from the peer");
+    for _ in 0..4 {
+        fresh_pass(m, node(0xAA)).await;
+    }
+    assert!(
+        keeper.applied_ids()[applied..].contains(&"3".to_string())
+            && invalidates_applied(keeper) == 1,
+        "CLAIM ({leg}, sent when it comes): the receiver is sent 3, and no second `invalidate`: {}",
+        what_was_sent(m, keeper, at, nodes)
+    );
+}
+
+/// **One backup restored twice.** M delivers 1; target T0; M delivers 2; target T1; M delivers 3; the BACKUP is taken. It is
+/// restored and rewound to T1, and the receiver is told to read again. With `shown_between`, document 6 is then written and
+/// delivered. The SAME backup is restored again, in another directory, and rewound to T0. Document 6 was written under an
+/// epoch that began after everything the backup holds, and that the second store never had.
+///
+/// CLAIMS (setup read): 1, 2 and 3 are delivered; the first store holds 1 and 2, tells the receiver (its claim is marked
+/// "the first restore") and delivers 6 where it is written; the second store holds 1 alone; with `shown_between` the
+/// receiver's token records 6 as shown. CLAIMS: [`is_told_and_delivery_goes_on`] on the second store.
+async fn one_backup_restored_twice(id: &str, leg: &str, shown_between: bool) {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let m = state_for(&dirs[0]);
+    let nodes = [("this member", m.engine.node_id())];
+    document_orders(&m);
+    m.engine.create_system_collection("__kimmy", "__webhook_progress").unwrap();
+    let keeper = keeping_receiver(&m, id, &[]).await;
+    later();
+    drop_world_insert(&m, 1);
+    fresh_pass(&m, node(0xAA)).await;
+    let first_target = a_target_now();
+    drop_world_insert(&m, 2);
+    fresh_pass(&m, node(0xAA)).await;
+    let second_target = a_target_now();
+    drop_world_insert(&m, 3);
+    fresh_pass(&m, node(0xAA)).await;
+    later();
+    let mut backup = Vec::new();
+    m.engine.backup_to(&mut backup, WalkScope::Request).unwrap();
+    assert_eq!(
+        keeper.applied_ids(),
+        vec!["1".to_string(), "2".to_string(), "3".to_string()],
+        "CLAIM ({leg}, setup read): 1, 2 and 3 are delivered"
+    );
+    drop(m);
+
+    let (m, discarded) =
+        rewind_and_open(restored_engine(&backup, &dirs[1]), &dirs[1], second_target, leg);
+    assert!(
+        discarded > 0 && holds(&m.engine, 1) && holds(&m.engine, 2) && !holds(&m.engine, 3),
+        "CLAIM ({leg}, setup read): the first store holds 1 and 2, and no longer 3 ({discarded} discarded)"
+    );
+    is_told(&m, &keeper, &format!("{leg}, the first restore"), "document 3", &nodes).await;
+    let between = shown_between.then(|| drop_world_insert(&m, 6));
+    if let Some(six) = between {
+        for _ in 0..3 {
+            fresh_pass(&m, node(0xAA)).await;
+        }
+        let shown = h_of(Some(&token_the_receiver_holds(&keeper, leg)));
+        assert!(
+            keeper.applied_ids().contains(&"6".to_string())
+                && shown.get(six.origin()) >= six.hlc
+                && six.origin() == m.engine.origin(),
+            "CLAIM ({leg}, setup read): 6, written under the first store's own epoch, is delivered, and the token records it \
+             as shown: {shown:?}, 6 {six:?}"
+        );
+    }
+    let (between_epoch, held_by_the_first) = (m.engine.origin(), keeper.held());
+    drop(m);
+    later();
+
+    let (m, discarded) =
+        rewind_and_open(restored_engine(&backup, &dirs[2]), &dirs[2], first_target, leg);
+    let witnessed = m.engine.witnessed_vector().unwrap();
+    assert!(
+        discarded > 0
+            && holds(&m.engine, 1)
+            && [2, 3, 4, 6].iter().all(|id| !holds(&m.engine, *id))
+            && m.engine.origin() != between_epoch
+            && witnessed.get(between_epoch) == Hlc::ZERO
+            && keeper.held() == held_by_the_first,
+        "CLAIM ({leg}, setup read): the second store holds 1 alone and nothing of the first store's epoch {between_epoch:?}, \
+         and the receiver holds what the first store left it: {witnessed:?} ({discarded} discarded)"
+    );
+    let what = if shown_between { "documents 2 and 6" } else { "document 2" };
+    is_told_and_delivery_goes_on(&m, &keeper, leg, what, &nodes).await;
+}
+
+/// A write was shown between the two restores: [`one_backup_restored_twice`].
+#[tokio::test]
+async fn told_of_the_rewind_where_one_backup_was_restored_twice_and_a_write_was_shown_between() {
+    one_backup_restored_twice("twice", "restored twice", true).await;
+}
+
+/// Its control: nothing was shown between the two restores.
+#[tokio::test]
+async fn told_of_the_rewind_where_one_backup_was_restored_twice_and_nothing_was_shown_between() {
+    one_backup_restored_twice("twice0", "restored twice, nothing between", false).await;
+}
+
+/// **A peer's state that the rewind stops covering, in place, with no backup.** `shop.orders` is a `field` collection. P
+/// writes document 1. M, an empty member, takes the whole of P by a snapshot's pages, which leave M the document and P's
+/// coverage and no entry of P; then P is gone. M writes document 1 again and delivers it, so the receiver's token records
+/// P's write as shown, with M's. The rewind's target is taken. M writes and delivers 7. With `removes`, M also
+/// writes a new document in `shop.filler`, a `document` collection that stood before the target. M is rewound in place.
+/// Where a rewind removes a document of a `document` collection, it lowers M's coverage of every origin to the newest
+/// entry that M keeps of it, and of P M keeps none.
+///
+/// PREMISES: P's write and M's second are below the target, 7 above it; M has no entry of P's origin. CLAIMS (setup read): 1
+/// and 7 are delivered; the token records P's write as shown; before the rewind M covers it; after the rewind M holds 1 and
+/// not 7, and covers P's write only without `removes`. CLAIMS: [`is_told_and_delivery_goes_on`].
+async fn a_gone_peers_state_under_a_rewind(id: &str, leg: &str, removes: bool) {
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (p, m) = (state_for(&dirs[0]), state_for(&dirs[1]));
+    let nodes =
+        [("this member", m.engine.node_id()), ("the peer that is gone", p.engine.node_id())];
+    field_orders(&p);
+    let of_p = drop_world_insert(&p, 1);
+    by_whole_pages(&m.engine, &p.engine);
+    drop(p);
+    later();
+    m.engine.create_system_collection("__kimmy", "__webhook_progress").unwrap();
+    let filler = m
+        .engine
+        .create_collection_with_policy("shop", "filler", kimmy_core::MergePolicy::Document, None)
+        .unwrap();
+    let keeper = keeping_receiver(&m, id, &[]).await;
+    let on_m = m.engine.get_collection("shop", "orders").unwrap();
+    let one = kimmy_core::DocId::Int64(1);
+    m.engine.replace(&on_m, &one, doc! { "_id": 1_i64, "v": 1_i64, "w": "m" }, false).unwrap();
+    for _ in 0..2 {
+        fresh_pass(&m, node(0xAA)).await;
+    }
+    let until = a_target_now();
+    let seven = drop_world_insert(&m, 7);
+    if removes {
+        m.engine.insert(&filler, doc! { "_id": 1_i64 }).unwrap();
+    }
+    fresh_pass(&m, node(0xAA)).await;
+    later();
+    let (shown, before) =
+        (h_of(Some(&token_the_receiver_holds(&keeper, leg))), m.engine.witnessed_vector().unwrap());
+    assert!(
+        of_p.hlc < until
+            && until < seven.hlc
+            && everything(&m.engine).iter().all(|e| e.stamp.origin() != of_p.origin()),
+        "premise ({leg}): P's write is below the target and 7 above it, and M has no entry of P's"
+    );
+    assert!(
+        keeper.applied_ids().contains(&"1".to_string())
+            && keeper.applied_ids().last() == Some(&"7".to_string())
+            && shown.get(of_p.origin()) >= of_p.hlc
+            && before.get(of_p.origin()) >= shown.get(of_p.origin()),
+        "CLAIM ({leg}, setup read): 1 and 7 are delivered, the token records P's write as shown, and M covers it: shown \
+         {shown:?}, held {before:?}, P's write {of_p:?}: {:?}",
+        id_world_summary(&keeper, 0)
+    );
+
+    let m = rewound_in_place(m, &dirs[1], until, leg);
+    let after = m.engine.witnessed_vector().unwrap();
+    assert!(
+        holds(&m.engine, 1)
+            && !holds(&m.engine, 7)
+            && (after.get(of_p.origin()) < shown.get(of_p.origin())) == removes,
+        "CLAIM ({leg}, setup read): the rewound store holds 1 and not 7, and no longer covers P's write only where the rewind \
+         removed a document of a `document` collection: shown {shown:?}, held {after:?}"
+    );
+    is_told_and_delivery_goes_on(&m, &keeper, leg, "document 7", &nodes).await;
+}
+
+/// The rewind lowers the coverage of the peer's state: [`a_gone_peers_state_under_a_rewind`].
+#[tokio::test]
+async fn told_of_the_rewind_where_a_gone_peers_state_lost_its_coverage() {
+    a_gone_peers_state_under_a_rewind("peer_state", "a gone peer's state", true).await;
+}
+
+/// Its control: the rewind removes no document of a `document` collection, and the coverage stays.
+#[tokio::test]
+async fn told_of_the_rewind_where_a_gone_peers_state_kept_its_coverage() {
+    a_gone_peers_state_under_a_rewind("peer_state0", "a gone peer's state, covered", false).await;
+}
+
+/// **A rewound member that still catches up tells nobody.** [`a_change_shown_around_the_backup`] with the peer's write, and
+/// the mark that a restored member carries until it holds what its peers hold. M has document 4 to send. CLAIMS: (`leg`,
+/// while it catches up) four passes send nothing; (`leg`, told once) once the mark is cleared, four passes tell ONE
+/// `invalidate`, though the peer is still silent; then [`goes_on`].
+#[tokio::test]
+async fn a_rewound_member_that_catches_up_tells_the_receiver_once_it_is_done() {
+    let leg = "still catching up";
+    let world = a_change_shown_around_the_backup("rewind_gate", leg, true, true).await;
+    let AfterTheRestore { m, keeper, nodes, .. } = &world;
+    let marks = tempfile::tempdir().unwrap();
+    let catch_up =
+        kimmy_cluster::catchup::CatchUp::open(marks.path(), std::time::Duration::from_secs(120));
+    catch_up.mark(kimmy_cluster::CatchUpReason::Restored).unwrap();
+    let owners =
+        kimmy_api::ownership::Owners::over(node(0xAA), None).gated_by(Some(Arc::clone(&catch_up)));
+    let client =
+        reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let policy = EgressPolicy::new(WEBHOOKS, vec!["127.0.0.1".into()]);
+    let at = keeper.seen().len();
+    insert(m, 4);
+    for done in [false, true] {
+        if done {
+            assert_eq!(
+                keeper.seen().len(),
+                at,
+                "CLAIM ({leg}, while it catches up): nothing is sent: {}",
+                what_was_sent(m, keeper, at, nodes)
+            );
+            catch_up.clear("the test");
+        }
+        for _ in 0..4 {
+            let mut backoff = dispatch::Backoff::default();
+            let limits = dispatch::Limits::default();
+            dispatch::dispatch_once_owned(m, &client, &policy, &owners, &mut backoff, limits).await;
+        }
+    }
+    assert_eq!(
+        invalidates_applied(keeper),
+        1,
+        "CLAIM ({leg}, told once): once it is done, the receiver is told ONE `invalidate`: {}",
+        what_was_sent(m, keeper, at, nodes)
+    );
+    goes_on(m, keeper, leg, nodes).await;
+}
+
+/// **The log says whose writes the receiver's copy can miss.** [`a_change_shown_around_the_backup`] with the peer's write:
+/// M has document 4 to send, the receiver is told to read again while M lacks 3, and `waitingOn` is empty then. CLAIMS:
+/// (`leg`, the log) in six passes ONE `INFO` line names the subscription and the peer and says "read again"; (`leg`, the
+/// status) the subscription is listed as waiting on nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_log_names_the_node_whose_write_a_rewound_store_lacks_when_it_tells_the_receiver() {
+    logs();
+    let (leg, id) = ("the log line", "rewind_log_line");
+    let world = a_change_shown_around_the_backup(id, leg, true, true).await;
+    let AfterTheRestore { m, p, keeper, nodes, .. } = &world;
+    let at = keeper.seen().len();
+    insert(m, 4);
+    for _ in 0..6 {
+        fresh_pass(m, node(0xAA)).await;
+    }
+    let peer = p.engine.node_id().to_string();
+    let lines = info_lines_naming(&[id, &peer, "read again"]);
+    assert_eq!(
+        lines.len(),
+        1,
+        "CLAIM ({leg}, the log): one line says that the receiver is told to read again, and names the peer: {lines:?}. Every \
+         line of the subscription: {:?}. {}",
+        info_lines_naming(&[id]),
+        what_was_sent(m, keeper, at, nodes)
+    );
+    assert_eq!(
+        listed(m, id)["waitingOn"],
+        serde_json::json!([]),
+        "CLAIM ({leg}, the status): the subscription waits for nobody"
+    );
+}
+
+/// **A plain restore, with no rewind, still waits for its own lost writes.** M delivers 1; the backup is taken; M writes 3,
+/// which P takes by a batch, and delivers it. The backup is restored with no target. The store lacks 3, and P can give it
+/// back. CLAIMS: (`leg`, waits) with 4 written, M is refused once and then sends nothing, names itself, and tells nobody;
+/// (`leg`, and goes on) given 3, M sends 4, and no `invalidate`.
+#[tokio::test]
+async fn a_plain_restore_with_no_rewind_still_waits_for_its_own_lost_writes() {
+    let (leg, id) = ("a plain restore", "plain_restore");
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (m, p) = (state_for(&dirs[0]), state_for(&dirs[1]));
+    let nodes = [("this member", m.engine.node_id()), ("the peer", p.engine.node_id())];
+    document_orders(&m);
+    p.engine.apply_batch(&creation(&m.engine)).unwrap();
+    let keeper = keeping_receiver(&m, id, &[]).await;
+    later();
+    drop_world_insert(&m, 1);
+    fresh_pass(&m, node(0xAA)).await;
+    later();
+    let mut backup = Vec::new();
+    m.engine.backup_to(&mut backup, WalkScope::Request).unwrap();
+    later();
+    drop_world_insert(&m, 3);
+    p.engine.apply_batch(&the_insert(&m.engine, 3)).unwrap();
+    fresh_pass(&m, node(0xAA)).await;
+    assert_eq!(
+        keeper.applied_ids(),
+        vec!["1".to_string(), "3".to_string()],
+        "CLAIM ({leg}, setup read): 1 and 3 are delivered"
+    );
+    drop(m);
+
+    drop(restored_engine(&backup, &dirs[2]));
+    let m = state_for(&dirs[2]);
+    assert!(
+        holds(&m.engine, 1) && !holds(&m.engine, 3),
+        "premise ({leg}): the restored store holds 1, and not 3"
+    );
+    let at = keeper.seen().len();
+    insert(&m, 4);
+    for _ in 0..5 {
+        fresh_pass(&m, node(0xAA)).await;
+    }
+    let sent: Vec<Seen> = keeper.seen().into_iter().skip(at).collect();
+    let waiting = listed(&m, id)["waitingOn"].to_string();
+    assert!(
+        sent.len() == 1
+            && sent[0].status == 412
+            && waiting.contains(&m.engine.node_id().to_string())
+            && invalidates_sent(&keeper).is_empty(),
+        "CLAIM ({leg}, waits): M is refused once, then waits for its own write and tells nobody: {}",
+        what_was_sent(&m, &keeper, at, &nodes)
+    );
+    m.engine.apply_batch(&the_insert(&p.engine, 3)).unwrap();
+    for _ in 0..4 {
+        fresh_pass(&m, node(0xAA)).await;
+    }
+    assert!(
+        keeper.applied_ids().contains(&"4".to_string()) && invalidates_sent(&keeper).is_empty(),
+        "CLAIM ({leg}, and goes on): given 3, M sends 4, and no `invalidate`: {}",
+        what_was_sent(&m, &keeper, at, &nodes)
     );
 }

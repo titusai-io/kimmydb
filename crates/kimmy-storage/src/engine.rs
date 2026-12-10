@@ -3641,6 +3641,13 @@ impl Engine {
             if generated && minted {
                 meta.insert(tables::META_FOUNDING_EPOCH, epoch.0.as_slice())?;
             }
+            // A rewind left its row empty, because only this open knows the origin the store goes on
+            // under. It is written where the row is there and empty, whether or not this open minted
+            // the epoch, and never again: a later epoch is not a rewind.
+            if meta.get(tables::META_REWIND_ORIGIN)?.is_some_and(|row| row.value().is_empty()) {
+                let origin = Origin::new(node_id, epoch);
+                meta.insert(tables::META_REWIND_ORIGIN, origin.to_bytes().as_slice())?;
+            }
             let founding_epoch = meta
                 .get(tables::META_FOUNDING_EPOCH)?
                 .is_some_and(|row| row.value() == epoch.0.as_slice());

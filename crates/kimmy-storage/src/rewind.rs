@@ -764,8 +764,14 @@ impl Engine {
         Engine::lower_vectors_in(&txn, schema, until, floor)?;
         // The writes above the target are gone: whatever this member wrote under its epoch may
         // be among them, so the next open mints a new one, as after a restore. In this
-        // transaction, so a rewind that failed leaves the epoch as it was.
-        txn.open_table(tables::META)?.remove(tables::META_EPOCH)?;
+        // transaction, so a rewind that failed leaves the epoch as it was. And this store has been
+        // rewound, whether or not anything was discarded: the open that mints that epoch writes
+        // under which origin (`Engine::load_identity`).
+        {
+            let mut meta = txn.open_table(tables::META)?;
+            meta.remove(tables::META_EPOCH)?;
+            meta.insert(tables::META_REWIND_ORIGIN, b"".as_slice())?;
+        }
         // After the log lost everything above the target, so these survive it,
         // and in the transaction that filed the documents.
         let unkeyed_entries = self.append_unkeyed(&txn, unkeyed)?;
@@ -976,6 +982,25 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// The origin this store got from the last rewind it has taken, `None` for a store that was never
+    /// rewound. `None` too between a rewind and the next open, which is what gives the origin.
+    ///
+    /// It names the rewind for a webhook's receiver: one that was told of this origin has read the
+    /// store as the rewind left it, or later.
+    pub fn rewind_origin(&self) -> Result<Option<kimmy_core::Origin>> {
+        let txn = self.db().begin_read()?;
+        let meta = txn.open_table(tables::META)?;
+        let Some(row) = meta.get(tables::META_REWIND_ORIGIN)? else {
+            return Ok(None);
+        };
+        if row.value().is_empty() {
+            return Ok(None);
+        }
+        let bytes = <[u8; kimmy_core::Origin::LEN]>::try_from(row.value())
+            .map_err(|_| StorageError::Corrupt("the rewind's origin is not 34 bytes".into()))?;
+        Ok(Some(kimmy_core::Origin::from_bytes(bytes)))
     }
 
     /// Every rewind this database has taken, oldest first.

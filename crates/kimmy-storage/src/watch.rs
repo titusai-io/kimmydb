@@ -383,11 +383,14 @@ pub struct ResumeVerdict {
     /// The one read's witnessed vector: N1's test reads it, and nothing above it is planned.
     pub witnessed: VersionVector,
     /// The first refusal, in the stream's order; `None`: none. `Rewound` too where the only H components this member
-    /// lacks are ones its own rewind discarded.
+    /// lacks are ones its own rewind discarded, and where the token does not know of a rewind and lacks anything.
     pub refused: Option<ResumeRefusal>,
     /// **N1:** the members at whose origins the witnessed vector is below the token's H (its delivered vector where it
-    /// carries none), leaving out what a rewind of this member discarded. Empty: nothing else is lacked.
+    /// carries none), leaving out what a rewind of this member discarded. Empty: nothing else is lacked, or the token
+    /// does not know of a rewind.
     pub behind: Vec<kimmy_core::NodeId>,
+    /// The members `behind` would name, where the token does not know of a rewind: nothing of them is waited for.
+    pub not_waited_for: Vec<kimmy_core::NodeId>,
 }
 
 /// [`Engine::shown_for_delivery`]'s answer for one entry.
@@ -2836,25 +2839,37 @@ impl Engine {
     /// did not discard; where it lacks nothing else and some lack is the rewind's, the token is refused `Rewound`, and
     /// the receiver is told to read again. Where it lacks nothing, the refusals stand in their order.
     ///
+    /// **A token that does not know of a rewind is not waited for at all.** `rewinds` is the origin of each rewind the
+    /// caller asks for, and a token knows one that its mark times told name: its receiver has read since. Where it does
+    /// not know them all, what it lacks may be a write that no member holds any more, and the receiver is owed a
+    /// read-again in any case. So any lack refuses it `Rewound`, whoever wrote what is lacked: the receiver is told at
+    /// once, and a write that a member still holds is sent when it comes. `not_waited_for` names those members.
+    ///
     /// The collection's mark (T) is not judged here yet: that is pair 3's.
     pub fn resume_verdict(
         &self,
         collection: CollectionId,
         token: &ResumeToken,
+        rewinds: &[kimmy_core::Origin],
     ) -> Result<ResumeVerdict> {
         let (position, witnessed) = self.position_and_witnessed()?;
         let mut refused = self.refusal_of(collection, token)?;
-        let behind = match &token.issued {
-            Some(issued) => {
-                let lacks = lacks_by_cause(issued, &witnessed, &self.rewinds()?);
+        let (mut behind, mut not_waited_for) = (Vec::new(), Vec::new());
+        if let Some(issued) = &token.issued {
+            let lacks = lacks_by_cause(issued, &witnessed, &self.rewinds()?);
+            if rewinds.iter().all(|rewind| issued.mark_told.names(*rewind)) {
                 if lacks.members.is_empty() && lacks.rewound {
                     refused = Some(ResumeRefusal::Rewound);
                 }
-                lacks.members
+                behind = lacks.members;
+            } else {
+                if lacks.rewound || !lacks.members.is_empty() {
+                    refused = Some(ResumeRefusal::Rewound);
+                }
+                not_waited_for = lacks.members;
             }
-            None => Vec::new(),
-        };
-        Ok(ResumeVerdict { position, witnessed, refused, behind })
+        }
+        Ok(ResumeVerdict { position, witnessed, refused, behind, not_waited_for })
     }
 
     /// [`Self::resume_verdict`]'s refusals, in order.

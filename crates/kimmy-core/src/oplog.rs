@@ -246,7 +246,9 @@ pub struct Issued {
     pub held_told: VersionVector,
     /// **The mark times told**: on a keeping webhook's token, per member (the origin it writes under), the time of that
     /// member's own mark of the collection that an `invalidate` its receiver accepted told of. A member's times are its
-    /// own clock's, so each is compared only with the same member's. Empty: none told, and on every stream's token.
+    /// own clock's, so each is compared only with the same member's. A point-in-time rewind its receiver was told of is
+    /// named here too, by the origin the rewound store got, at the start of that origin's epoch. Empty: none told, and on
+    /// every stream's token.
     pub mark_told: VersionVector,
     /// **Tell the drop again**: on a keeping webhook's token, a read-again was built by a member whose own removal of the
     /// collection was not yet through the removal time the receiver had been told of. The member that completes that

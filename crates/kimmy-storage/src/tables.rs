@@ -497,6 +497,18 @@ pub const META_TOMBSTONE_HORIZON: &str = "gc:tombstone_horizon";
 /// rewind is a few dozen bytes.
 pub const META_REWOUND: &str = "rewound";
 
+/// `META`: the origin this store got from the last point-in-time rewind (`Engine::rewind_origin`), 34
+/// bytes (`kimmy_core::Origin`), or an empty value between the rewind and the next open.
+///
+/// `rewind_to` writes it empty in its own transaction, at every rewind that succeeds, one that
+/// discarded nothing too, and the next open writes the origin it runs under into it. A later epoch
+/// finds it written and leaves it: it names the rewind, not the member. A later rewind replaces it.
+///
+/// A webhook's receiver that was told of this origin has read the rewound store; one that was not is
+/// told once to read again. A backup carries the row, and a restore keeps it: the restored store is
+/// still one that was rewound.
+pub const META_REWIND_ORIGIN: &str = "rewind_origin";
+
 /// `origin (node id 16 bytes || epoch 18 bytes) -> highest Hlc retention has removed from that
 /// origin`.
 ///

@@ -297,6 +297,21 @@ pub enum RemovalTime {
     Pending(RemovalPending),
 }
 
+impl RemovalTime {
+    /// The time of the removal this member holds, complete or still under way; `None` where it holds none.
+    pub fn at(&self) -> Option<Hlc> {
+        match *self {
+            Self::Nothing => None,
+            Self::Complete(at)
+            | Self::Pending(
+                RemovalPending::NotBuried(at)
+                | RemovalPending::SweepOwed(at)
+                | RemovalPending::RecordsOwed(at),
+            ) => Some(at),
+        }
+    }
+}
+
 /// Why a removal is not yet complete here ([`RemovalTime::Pending`]), with the time it is of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemovalPending {

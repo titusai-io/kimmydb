@@ -61,8 +61,9 @@ impl Epoch {
     /// older (a restore mints its epoch at the HLC of the restore's open). An epoch built from
     /// an integer ([`Epoch::from_u64`]) or [`Epoch::ZERO`] starts at [`Hlc::ZERO`].
     ///
-    /// Read in one place only: the threshold of `VersionVector::behind`, as an optimisation
-    /// (see there). A coverage claim never reads it.
+    /// Read in two places: the threshold of `VersionVector::behind`, as an optimisation (see
+    /// there), and the time a webhook's receiver is told of a rewind under (`dispatch.rs`,
+    /// `pays_of`). A coverage claim never reads it.
     pub fn start_hlc(self) -> Hlc {
         let mut bytes = [0u8; 10];
         bytes.copy_from_slice(&self.0[..10]);
