@@ -6783,6 +6783,14 @@ async fn a_restore_held_longer_than_its_retention_still_delivers_what_it_owes() 
         run.node.log()
     );
     assert_eq!(delivered_ids(&run.webhooks), owed, "CLAIM: documents 1 and 2 are delivered");
+    // The listing is the restore's, so it is read once the restore serves. The owed events can be
+    // delivered before that: while its catching-up marker is set the restore owns no subscription
+    // (ADR-202), and the member that delivers them is one that has caught up.
+    eventually("the restore to serve once it has caught up", || {
+        let ready = client.get(run.node.url("/readyz"));
+        async move { answered(ready).await.0 == "200 -" }
+    })
+    .await;
     let hooks = client.get(run.node.url("/v1/db/shop/coll/orders/webhooks"));
     let (status, hooks) = answered(hooks.bearer_auth(&run.token)).await;
     assert_eq!(status, "200 -", "{hooks}");

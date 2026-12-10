@@ -270,6 +270,26 @@ jwt_secret = "{JWT_SECRET}"
         }
     }
 
+    /// [`Run::wait_live`], and then until the node's own router answers: `/healthz` answers 200
+    /// while the store is still opening (ADR-198), and until the router is installed `/readyz`
+    /// answers the open's `starting`, which says nothing yet of how the node started. Fails at once,
+    /// with its log, if the node exits first.
+    async fn wait_opened(&self, client: &reqwest::Client) {
+        self.wait_live(client).await;
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let (_, _, body) = readyz(self, client).await;
+            if body["error"] != "starting" {
+                return;
+            }
+            if let Ok(Some(status)) = self.child.lock().unwrap().try_wait() {
+                panic!("exited ({status}) before its store was open; log: {}", self.log());
+            }
+            assert!(Instant::now() < deadline, "its store never opened; log: {}", self.log());
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
     fn signal(&self, sig: &str) {
         let status =
             Command::new("kill").arg(format!("-{sig}")).arg(self.pid.to_string()).status().unwrap();
@@ -3015,7 +3035,7 @@ async fn a_store_halted_by_a_newer_epoch_starts_halted_and_stays_up() {
         .unwrap();
     let client = reqwest::Client::new();
     let mut run = Run::spawn(dir.path(), "halted");
-    run.wait_live(&client).await;
+    run.wait_opened(&client).await;
 
     let (status, ready) = get_json(&client, &run, "/readyz").await;
     assert_eq!(status, 503, "{ready}");
@@ -3061,7 +3081,7 @@ async fn a_store_below_the_floor_of_the_containment_file_starts_halted() {
     .unwrap();
     let client = reqwest::Client::new();
     let mut run = Run::spawn(dir.path(), "below-floor");
-    run.wait_live(&client).await;
+    run.wait_opened(&client).await;
     let (status, ready) = get_json(&client, &run, "/readyz").await;
     assert_eq!((status, &ready["error"]), (503, &serde_json::json!("halted")), "{ready}");
     run.signal("TERM");
