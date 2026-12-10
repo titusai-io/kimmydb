@@ -101,17 +101,20 @@ impl TokenIssuer {
         if secret.len() < MIN_SECRET_LEN {
             return Err(AuthError::WeakSecret { min: MIN_SECRET_LEN });
         }
+        // jsonwebtoken refuses only an empty HMAC key, and the floor above
+        // refuses every key that short, so this is the same answer again.
+        let weak = |_: jsonwebtoken::errors::Error| AuthError::WeakSecret { min: MIN_SECRET_LEN };
         let previous = match previous {
             None => None,
             Some(prev) if prev.len() < MIN_SECRET_LEN => {
                 return Err(AuthError::WeakSecret { min: MIN_SECRET_LEN });
             }
             Some(prev) if prev == secret => return Err(AuthError::PreviousSecretIsCurrent),
-            Some(prev) => Some(DecodingKey::from_secret(prev.as_bytes())),
+            Some(prev) => Some(DecodingKey::from_secret(prev.as_bytes()).map_err(weak)?),
         };
         Ok(Self {
-            encoding: EncodingKey::from_secret(secret.as_bytes()),
-            decoding: DecodingKey::from_secret(secret.as_bytes()),
+            encoding: EncodingKey::from_secret(secret.as_bytes()).map_err(weak)?,
+            decoding: DecodingKey::from_secret(secret.as_bytes()).map_err(weak)?,
             previous,
             ttl_secs,
         })
@@ -315,6 +318,48 @@ mod tests {
         for token in ["", "not.a.token", "a.b", "....", "eyJhbGciOiJIUzI1NiJ9"] {
             assert!(issuer.verify(token).is_err(), "{token:?} should be rejected");
         }
+    }
+
+    /// Claims this issuer could have signed, as JSON, so that a test can add to them.
+    fn local_claims() -> serde_json::Value {
+        let now = now_secs();
+        serde_json::to_value(Claims {
+            roles: Vec::new(),
+            sub: "analyst".into(),
+            iat: now,
+            exp: now + 600,
+            grants: vec![Grant::new("sales", "orders*", vec![Action::Read])],
+            tv: 0,
+        })
+        .unwrap()
+    }
+
+    /// A token signed with the cluster secret whose `aud` cannot be read is refused. This
+    /// verifier asks for no audience. Before jsonwebtoken 12 an `aud` the library could not
+    /// parse passed when none was asked for; a readable one was refused already. Only a
+    /// holder of the cluster secret can mint such a token.
+    #[test]
+    fn a_local_token_with_an_unreadable_audience_is_refused() {
+        let issuer = issuer();
+        let header = Header::new(Algorithm::HS256);
+        let plain = jsonwebtoken::encode(&header, &local_claims(), &issuer.encoding).unwrap();
+        assert!(issuer.verify(&plain).is_ok(), "premise: the claims verify without `aud`");
+
+        let mut claims = local_claims();
+        claims["aud"] = serde_json::json!(1234);
+        let token = jsonwebtoken::encode(&header, &claims, &issuer.encoding).unwrap();
+        assert!(matches!(issuer.verify(&token), Err(AuthError::InvalidToken)));
+    }
+
+    /// A token signed with the cluster secret whose header marks an extension critical is
+    /// refused, as on the federated path. Before jsonwebtoken 12 it was verified.
+    #[test]
+    fn a_local_token_with_a_critical_header_extension_is_refused() {
+        let issuer = issuer();
+        let mut header = Header::new(Algorithm::HS256);
+        header.crit = Some(vec!["exp".to_string()]);
+        let token = jsonwebtoken::encode(&header, &local_claims(), &issuer.encoding).unwrap();
+        assert!(matches!(issuer.verify(&token), Err(AuthError::InvalidToken)));
     }
 
     #[test]

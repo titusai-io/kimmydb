@@ -718,13 +718,120 @@ mod tests {
         // Algorithm confusion, the direction that matters most: the provider's
         // *public* key is public, so an HS256 token accepted here would be one
         // anybody could mint from published material.
-        let secret = jsonwebtoken::EncodingKey::from_secret(b"a-sufficiently-long-secret");
+        let secret = jsonwebtoken::EncodingKey::from_secret(b"a-sufficiently-long-secret").unwrap();
         let mut header = Header::new(Algorithm::HS256);
         header.kid = Some(KID.to_string());
         let token =
             jsonwebtoken::encode(&header, &claims(json!(["kimmydb-analyst"])), &secret).unwrap();
 
         assert!(matches!(verifier(Algorithm::RS256).verify(&token), Err(AuthError::InvalidToken)));
+    }
+
+    /// A header that marks an extension critical (RFC 7515 §4.1.11) is refused, since this
+    /// verifier understands none: a `crit` that names anything but `b64`, and an unencoded
+    /// payload (`b64: false`). Before jsonwebtoken 12 both were verified as if the header
+    /// said nothing more.
+    #[test]
+    fn a_token_with_a_critical_header_extension_is_refused() {
+        for alg in OIDC_ALGORITHMS {
+            let mut header = Header::new(alg);
+            header.kid = Some(KID.to_string());
+            let signed = |header: &Header| {
+                let claims = claims(json!(["kimmydb-analyst"]));
+                jsonwebtoken::encode(header, &claims, &signing_key(alg)).expect("signed")
+            };
+            assert!(verifier(alg).verify(&signed(&header)).is_ok(), "{alg:?}: premise");
+
+            let mut critical = header.clone();
+            critical.crit = Some(vec!["exp".to_string()]);
+            let mut unencoded = header.clone();
+            unencoded.extras.insert("b64", false);
+            for (what, header) in [("crit", critical), ("b64", unencoded)] {
+                assert!(
+                    matches!(verifier(alg).verify(&signed(&header)), Err(AuthError::InvalidToken)),
+                    "{alg:?}: {what}"
+                );
+            }
+        }
+    }
+
+    /// A provider's RSA key outside 1024 to 8192 bits, and a token it signed (`sub`, `iss`,
+    /// `aud` and `roles` as `claims` makes them, `exp` in 2100). Made offline with openssl:
+    /// the RSA library will not load a private key below 1024 bits, so no test could sign
+    /// with one. The provider's token lifetime is not examined (ADR-112).
+    const RSA_512_N: &str = concat!(
+        "7c1R5fXkjK7E4iMngy6RSuRK2GaoxMP5v05BBfG7yY49HNlDxOZBK5swrFFtsDdOXq_QP-TAbBEQLrQ9S6RS",
+        "Pw",
+    );
+    const RSA_512_TOKEN: &str = concat!(
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiIsImtpZCI6InNtYWxsLWtleS0xIn0.eyJzdWIiOiJhZGFAZXhh",
+        "bXBsZS5jb20iLCJpc3MiOiJodHRwczovL2F1dGguZXhhbXBsZS5jb20iLCJhdWQiOiJraW1teWRiIiwiZXhw",
+        "Ijo0MTAyNDQ0ODAwLCJpYXQiOjE3NjUwMDAwMDAsInJvbGVzIjpbImtpbW15ZGItYW5hbHlzdCJdfQ.XFgbq",
+        "T9ZkFKIKfrfvx0T7kttjWqY1tPL8faRfufVOcw4NbIu0kr8XQROLNjay083wDYoiYpSBUmRVwqtnOXhbw",
+    );
+    const RSA_6144_N: &str = concat!(
+        "muhC6GLSPXrACnwfbfx2BzlcIbx5eZU-YQ0PUzYt1Yj4k91agIi-C4m8kES9xZMNAv_qSd9N6neucZwQZzG3",
+        "pdTmgrkJwFtuI0CRMBl4FwKQBIvwEuiYfm_1w8Fz6wg-pZUvRYtQpZAvyKhg9a__RxCi_cE9JgfevsSYWJra",
+        "Qy5fHjZAf4qCxSx_py4FZLz_x06c9InZyvY7GeOJfwiXeY019mSaRxpD3mSw7dwdFCTJbVQ0D9uSM87IWxNP",
+        "y7pNlXHHrfL-FF8JxFFnHunrdhFXGYUoPiPPiVWOG2d0mxbxddWT7thyBRnx7twuVP4M09De5MEzU6bEcuCg",
+        "UPQbzuPVFNVIHaaMGQRSts7-SIWgjZOE1I4w2inDriyGu1DWSvUC2wjRsMOn4A-hEyEudx_RHWyWdAR9zOMC",
+        "WoP2fhywWFXrzmvEznoQvW20PLYUMzHESsqfvhNsP6S3CejTHnWCyQLw508_9994cl2vhFINQvAs54NLpkdW",
+        "VmFfyaZnNvgTTIeOYBVAcpL4-7HDKlKrne7Nu7Y9K9ggVCO-2PLc1A_YwxJbkfMO45O7NN1ICOmQF9e_4jf_",
+        "UMleUN4IARDg0kfs-LE8LoRzhE-O0Z7aLrq8Q82wRk1HOA2y-4lwWYmfXzb9ohaDT5mLqP8H0PgDwrlVJ7M2",
+        "IpaJI2723YoLlTZHBnD2oV7jlGxKGXNz0dPs8x1jKKWBj0YOYx6YQ2W1vhCe5dZwtL5qUbQlFN1Mx_bAyNV_",
+        "UMTl_u_CBv7lTlubbmd4pn7YrnRwhzJmFEB2LG_pGenj95AEmidK-49Pex2hJmyyj3ObwO9j0OSq0cHun_Sb",
+        "yRxOu-zrjLOkhwFTb_Eow6bAUW3BQysHSM90l34b2fxLkQn2l6aLdRajbe0EBXD_DFK4zlClaRiAZXDsgiUX",
+        "WYGn_iDgSqP3PXnulmz1fo84zu8FStGTntuRvSQUHbsGDfYiK7au_1B0GP39mlCI0RyeZ-FA3aYeYtRUB_2U",
+        "TPujqH0e4eCKwMi5",
+    );
+    const RSA_6144_TOKEN: &str = concat!(
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiIsImtpZCI6ImxhcmdlLWtleS0xIn0.eyJzdWIiOiJhZGFAZXhh",
+        "bXBsZS5jb20iLCJpc3MiOiJodHRwczovL2F1dGguZXhhbXBsZS5jb20iLCJhdWQiOiJraW1teWRiIiwiZXhw",
+        "Ijo0MTAyNDQ0ODAwLCJpYXQiOjE3NjUwMDAwMDAsInJvbGVzIjpbImtpbW15ZGItYW5hbHlzdCJdfQ.JpYFi",
+        "WPDIzUj3Lpix7zpJJTwSbVs_YZHASSo3vKShucfUqwc52fP2C5E9a-IHRGcVwPhcdDKe9neH0s8C7T3lzUyI",
+        "mOMmiq7yyzTeDq8Cz5Czc8dGuvCXMWGwAqP8R3XW-4kA5w1XI3MiQduwCF5gAM89dxqFoMbcxp9X3kGJX6fD",
+        "df1LBrwzH3fSiv4gdvDGQLl6lpBsZiQu5mbFsKgbHVVbm9HilbyFkvm--kaDcfPJag91Mz8yoar-IV1j-7sn",
+        "kq_tbM-6h599WA_O_nfkSeSvNmknxRD-Ur1H75HUv_PQao3KmsT_77j_GqfSZgaXU-WgcUGxuA_4dX6L9Md2",
+        "mEDMNf4eJzc7flVIpfGVYNzPGnhk2LzQF6nNd3Vaqiqvph-bkdiWdlyJnbx2AwyiBPqkFlCo-_K1E3bx5Bfb",
+        "K0-Nb05_CK0hCg0xmksIMSiForIo_FePvRlxlh2eXXyhHTjHN6rwPN_J0_5uXJXM7J9km-PoFO9u4iGWSi2I",
+        "UQlAA6eHJ-R5bvwCAIAF4awH4chxnKmb2-JBGCeU7P3b0bGv0BFSAooXRjjnA7XRDjwWHJG5j0GB1x7CeQPb",
+        "N_4Xpmn6TtA45tcMgQ8rgz-ToZcr5PWvMfCbtwm2f6ztbVeRT1-Ic_NjaiceiTfoFKwYoVXvS-LpNNobSeYj",
+        "B6XrpAqxUAl1Zb-7U29gerir-4WdIFIVIWfh5wxa3P4Cmi8Gb3_uFdKkt52PWCZgKR1_R8zvQiZ01di6GKAr",
+        "FjG2BAzpIUjUMJkCqSwu-XjeZtZrfmbhXDZheF-q4Z1ZVmxHBtYXmLfTDfPMMMzWeYaT48JCGWZH4oxQBoc6",
+        "Bk2onlHDO-CDHIcVZMzA8EFTlhrU8SlhPSneZdculAJ7y4Ie8OyuchwDSrkdHXG1O7GuLZ_GJbXFbC4SQt3E",
+        "3E_85814nMwOpefC0ir076wv6zKZ4ev0ZXzwQTN2VKaJY866Ny9SKzhobQ81UR3P_tZJZfF6wTiNmrmnJS1G",
+        "2mQpwDfBsk1",
+    );
+
+    /// The key set a provider publishing one RSA key would serve.
+    fn rsa_jwks(kid: &str, n: &str) -> JwkSet {
+        let jwk = serde_json::from_value::<Jwk>(json!({
+            "kty": "RSA", "use": "sig", "alg": "RS256", "kid": kid, "n": n, "e": "AQAB",
+        }))
+        .expect("an RSA JWK");
+        JwkSet { keys: vec![jwk] }
+    }
+
+    /// An RSA key below 1024 bits is refused, whatever it signed: a modulus that small
+    /// can be factored, so a provider that publishes one has published its private key.
+    /// Before jsonwebtoken 12 (rsa 0.10) any size was verified. The 6144-bit row below
+    /// carries the same claims and is accepted, so the size is what is refused.
+    #[test]
+    fn a_token_signed_with_an_rsa_key_below_1024_bits_is_refused() {
+        let verifier =
+            OidcVerifier::new(settings()).unwrap().with_keys(rsa_jwks("small-key-1", RSA_512_N));
+        assert!(matches!(verifier.verify(RSA_512_TOKEN), Err(AuthError::InvalidToken)));
+    }
+
+    /// An RSA key of more than 4096 bits, up to 8192, is accepted. Before jsonwebtoken 12
+    /// (rsa 0.10) a key above 4096 bits was refused.
+    #[test]
+    fn a_token_signed_with_a_6144_bit_rsa_key_is_accepted() {
+        let verifier =
+            OidcVerifier::new(settings()).unwrap().with_keys(rsa_jwks("large-key-1", RSA_6144_N));
+        let principal = verifier.verify(RSA_6144_TOKEN).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(principal.user, "ada@example.com");
+        assert!(principal.can(Action::Read, "sales", Some("orders")));
     }
 
     #[test]
@@ -1048,7 +1155,7 @@ mod tests {
         let local = jsonwebtoken::encode(
             &Header::new(Algorithm::HS256),
             &json!({ "sub": "root", "exp": now() + 60 }),
-            &EncodingKey::from_secret(b"a-sufficiently-long-secret"),
+            &EncodingKey::from_secret(b"a-sufficiently-long-secret").unwrap(),
         )
         .unwrap();
         assert_eq!(claimed_issuer(&local), None);

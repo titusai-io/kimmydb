@@ -1,18 +1,18 @@
-//! The justification for ignoring RUSTSEC-2026-0387 and RUSTSEC-2026-0620 in
-//! `deny.toml`.
+//! The server signs nothing with an EC or RSA key, and computes on no Edwards
+//! point.
 //!
-//! `crypto-bigint` 0.5.5 (through `jsonwebtoken`'s `rust_crypto` backend) has
-//! non-constant-time arithmetic. That is harmless while the server only
-//! *verifies* EC and RSA signatures, whose operands are all public. The first
-//! test fails the day production code builds an EC or RSA **signing** key,
-//! which is when that ignore stops being true and `deny.toml` must be revisited.
+//! Its own tokens are HS256. It only *verifies* EC and RSA signatures, against
+//! an identity provider's public keys, so every operand is public. What
+//! `docs/decisions.md` says of its RSA exposure rests on that. The first test
+//! fails the day production code builds an EC or RSA **signing** key, which is
+//! when that must be revisited, with what `cargo deny` reports of the RSA and
+//! EC crates then.
 //!
-//! `curve25519-dalek` 4.1.3 (through the same backend's `ed25519-dalek`) can
-//! compute a wrong scalar multiplication in its AVX-512 backend. That is
-//! harmless while the server never computes on an Edwards point: it neither
-//! verifies EdDSA nor builds an Ed25519 key. The second test fails the day
-//! production code names EdDSA or builds an Ed25519 key, which is when that
-//! ignore stops being true.
+//! It verifies no EdDSA signature: a federated token whose `alg` is not RS256
+//! or ES256 (`OIDC_ALGORITHMS`) is refused before any Ed25519 verification. The
+//! second test fails the day production code names EdDSA or builds an Ed25519
+//! key, which is when the server's exposure through the Ed25519 crates
+//! (`ed25519-dalek`, `curve25519-dalek`) must be looked at again.
 //!
 //! Test code and the fuzz harness may build such keys: they are fixtures.
 
@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 #[path = "../../kimmy-api/tests/source/mod.rs"]
 mod source;
 
-/// Constructors of a private signing key for an algorithm that uses `crypto-bigint`.
+/// Constructors of an EC or RSA private signing key.
 /// `from_secret` (HMAC) is not among them, and neither is `DecodingKey`.
 const SIGNING_KEY_CONSTRUCTORS: [&str; 5] = [
     "EncodingKey::from_ec_der",
@@ -121,8 +121,8 @@ fn no_production_code_builds_an_ec_or_rsa_signing_key() {
     let found = found_in_production(&SIGNING_KEY_CONSTRUCTORS);
     assert!(
         found.is_empty(),
-        "production code builds an EC or RSA signing key, so the RUSTSEC-2026-0387 ignore in \
-         deny.toml no longer holds (the server was verify-only): {found:#?}"
+        "production code builds an EC or RSA signing key, so the server is no longer \
+         verify-only, and what docs/decisions.md says of it must be revisited: {found:#?}"
     );
 }
 
@@ -131,8 +131,9 @@ fn no_production_code_uses_eddsa_or_an_ed25519_key() {
     let found = found_in_production(&ED25519_USES);
     assert!(
         found.is_empty(),
-        "production code names EdDSA or an Ed25519 key, so the RUSTSEC-2026-0620 ignore in \
-         deny.toml no longer holds (the server never computed on an Edwards point): {found:#?}"
+        "production code names EdDSA or an Ed25519 key, so the server may now compute on an \
+         Edwards point, and its exposure through the Ed25519 crates must be looked at again: \
+         {found:#?}"
     );
 }
 

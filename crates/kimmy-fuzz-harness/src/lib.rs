@@ -479,7 +479,7 @@ pub fn jwt_local_verify(data: &[u8]) {
     // here by accident (invariant #10 in docs/testing.md).
     let mut u = Unstructured::new(data);
     let claims = arb::claims(&mut u, OIDC_ISSUER, None);
-    let key = EncodingKey::from_secret(LOCAL_SECRET.as_bytes());
+    let key = EncodingKey::from_secret(LOCAL_SECRET.as_bytes()).expect("the fixture secret");
     let Ok(token) = jsonwebtoken::encode(&Header::new(Algorithm::HS256), &claims, &key) else {
         return;
     };
@@ -767,7 +767,7 @@ mod tests {
             "grants": [{ "db": "sales", "collection": "orders*", "actions": ["read"] }],
         });
 
-        let key = EncodingKey::from_secret(LOCAL_SECRET.as_bytes());
+        let key = EncodingKey::from_secret(LOCAL_SECRET.as_bytes()).unwrap();
         let header = Header::new(Algorithm::HS256);
         let local = jsonwebtoken::encode(&header, &local_claims, &key).unwrap();
         let principal = LOCAL_ISSUER.verify(&local).unwrap();

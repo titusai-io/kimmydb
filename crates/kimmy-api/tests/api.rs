@@ -12703,8 +12703,8 @@ mod oidc {
     pub fn hmac_token(alg: Algorithm, claims: Value, secret: &str) -> String {
         let mut header = Header::new(alg);
         header.kid = Some(KID.to_string());
-        jsonwebtoken::encode(&header, &claims, &EncodingKey::from_secret(secret.as_bytes()))
-            .unwrap()
+        let key = EncodingKey::from_secret(secret.as_bytes()).unwrap();
+        jsonwebtoken::encode(&header, &claims, &key).unwrap()
     }
 
     /// A syntactically valid token with an RS256 header and a signature that

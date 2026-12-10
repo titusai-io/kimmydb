@@ -1049,7 +1049,9 @@ pub fn untag_datagram<'a>(secret: &str, datagram: &'a [u8]) -> Option<&'a [u8]> 
     mac.update(payload);
     let expected = mac.finalize().into_bytes();
 
-    bool::from(expected.ct_eq(tag)).then_some(payload)
+    // As slices: where `subtle` is implemented for the digest's array type, the array's own
+    // `ct_eq` is found first and wants another array.
+    bool::from(expected.as_slice().ct_eq(tag)).then_some(payload)
 }
 
 #[cfg(test)]

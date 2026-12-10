@@ -170,7 +170,7 @@ argon2 = { version = "0.5", features = ["std"] }
 # and assembly (ADR-016 records the correction). The rule that survives is to
 # not add a *second* native crypto stack: `ring` is already paid for, and
 # aws_lc_rs would add CMake for the same primitives.
-jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 rand = "0.10"
 
 # The global allocator for `kimmyd`, and the second native library in the
