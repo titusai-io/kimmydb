@@ -206,9 +206,6 @@ struct Unfinished {
     delete: Stamp,
     token: ResumeToken,
     shown_delete: ResumeToken,
-    /// How many worlds were made to build this one: 1, but for (e)'s, which is made again until two writes take
-    /// consecutive ticks.
-    tries: u32,
 }
 
 impl Unfinished {
@@ -261,7 +258,7 @@ async fn a_document_shown_on_m0_then_deleted() -> Unfinished {
     drop(stream);
     assert!(covers(&shown_delete, &delete.stamp), "premise: the later token covers the delete");
     assert!(!live(m1) && !claims(m1, &insert.stamp), "premise: M1 holds nothing of document 1");
-    Unfinished { m, _dirs: dirs, insert, delete: delete.stamp, token, shown_delete, tries: 1 }
+    Unfinished { m, _dirs: dirs, insert, delete: delete.stamp, token, shown_delete }
 }
 
 /// M1 takes ONE page of M0's whole snapshot (handed over here, said to be: a snapshot that stopped between two pages),
@@ -378,71 +375,73 @@ async fn a_client_shown_the_delete_resumes_over_its_bare_tombstone_and_waits() {
 }
 
 /// NR-26 (e)'s world: as NR-26's, but M0 inserts document 1 and deletes it at the NEXT tick of its clock: both in one
-/// write scope (`write_batch`, the bulk path), whose stamps are minted under one writer, and two in one millisecond take
-/// consecutive logical ticks (`HlcClock::tick`); the world is made again until they do. M2 takes the
-/// insert and not the delete. A client's tail stream on M2 is shown the insert, and then a later write of M2's own, so the
+/// write scope (`write_batch`, the bulk path), whose stamps are minted under one writer. `HlcClock::tick` gives the
+/// successor of its last stamp while the wall has not passed that stamp, so M0's clock is first led a minute ahead of the
+/// wall (`advance_clock_past`, as a replay of its own origin does), well inside the five-minute bound, and the two
+/// stamps are consecutive however slowly the machine runs: no try depends on two writes falling in one millisecond. M2
+/// takes the insert and not the delete. A client's tail stream on M2 is shown the insert, and then a later write of M2's
+/// own, which M2's clock, led past the delete in the same way, stamps above it, as it would stand in time; so the
 /// client's token covers the insert and not the delete: its delivered vector at M0 is exactly ONE TICK below the delete.
 async fn a_client_one_tick_below_the_delete() -> Unfinished {
-    for attempt in 1..=50 {
-        let (m, dirs) = engines(3);
-        let (m0, m1, m2) = (&m[0], &m[1], &m[2]);
-        m0.create_collection_with_policy("shop", "orders", MergePolicy::Document, None).unwrap();
-        for id in 2..=(SNAPSHOT_PAGE as i64 + 40) {
-            m0.insert(&orders(m0), doc! { "_id": id }).unwrap();
-        }
-        let rows = served(m0);
-        m1.apply_batch(&rows).unwrap();
-        m2.apply_batch(&rows).unwrap();
-        let coll = orders(m0);
-        m0.write_batch(crate::engine::WriterHolder::Bulk, |scope| {
-            scope.insert(&coll, doc! { "_id": 1i64, "v": "shown" })?;
-            assert!(scope.delete(&coll, &one())?, "premise: M0 deletes document 1");
-            Ok(())
-        })
-        .unwrap();
-        let mut mine = own(m0);
-        let delete = mine.pop().unwrap();
-        let insert = mine.pop().unwrap();
-        assert!(
-            insert.kind == OpKind::Insert && delete.kind == OpKind::Delete,
-            "premise: M0's last two entries are the insert and the delete"
-        );
-        if delete.stamp.origin() != insert.stamp.origin()
-            || delete.stamp.hlc != insert.stamp.hlc.successor()
-        {
-            continue;
-        }
-        let mut stream = open(m2, None).expect("premise: the client's tail stream opens on M2");
-        m2.apply_batch(std::slice::from_ref(&insert)).unwrap();
-        let shown = drain(&mut stream, m2).await;
-        assert!(
-            sends(&shown, &insert.stamp),
-            "premise: the client is shown the insert on M2: {shown:?}"
-        );
-        later();
-        m2.insert(&orders(m2), doc! { "_id": SNAPSHOT_PAGE as i64 + 2_000 }).unwrap();
-        let later_write = own(m2).pop().unwrap();
-        let token = token_of(&drain(&mut stream, m2).await, &later_write.stamp);
-        drop(stream);
-        assert_eq!(
-            token.issued.as_ref().map(|issued| issued.delivered.get(delete.stamp.origin())),
-            Some(insert.stamp.hlc),
-            "premise: the client's token covers the insert, one tick below the delete, and not the delete"
-        );
-        assert!(!live(m1) && !claims(m1, &insert.stamp), "premise: M1 holds nothing of document 1");
-        return Unfinished {
-            m,
-            _dirs: dirs,
-            insert,
-            delete: delete.stamp,
-            shown_delete: token.clone(),
-            token,
-            tries: attempt,
-        };
+    const AHEAD_MS: u64 = 60_000;
+    let (m, dirs) = engines(3);
+    let (m0, m1, m2) = (&m[0], &m[1], &m[2]);
+    m0.create_collection_with_policy("shop", "orders", MergePolicy::Document, None).unwrap();
+    for id in 2..=(SNAPSHOT_PAGE as i64 + 40) {
+        m0.insert(&orders(m0), doc! { "_id": id }).unwrap();
     }
-    panic!(
-        "premise: M0's insert and delete took consecutive ticks of its clock in one of 50 worlds"
+    let rows = served(m0);
+    m1.apply_batch(&rows).unwrap();
+    m2.apply_batch(&rows).unwrap();
+    let coll = orders(m0);
+    let ahead = Hlc::new(crate::engine::physical_now_ms() + AHEAD_MS, 0);
+    m0.advance_clock_past(&Stamp::new(ahead, m0.node_id(), m0.epoch()));
+    m0.write_batch(crate::engine::WriterHolder::Bulk, |scope| {
+        scope.insert(&coll, doc! { "_id": 1i64, "v": "shown" })?;
+        assert!(scope.delete(&coll, &one())?, "premise: M0 deletes document 1");
+        Ok(())
+    })
+    .unwrap();
+    let mut mine = own(m0);
+    let delete = mine.pop().unwrap();
+    let insert = mine.pop().unwrap();
+    assert!(
+        insert.kind == OpKind::Insert && delete.kind == OpKind::Delete,
+        "premise: M0's last two entries are the insert and the delete"
     );
+    assert!(
+        delete.stamp.origin() == insert.stamp.origin()
+            && insert.stamp.hlc.wall_ms == ahead.wall_ms
+            && delete.stamp.hlc == insert.stamp.hlc.successor(),
+        "premise: M0's insert and delete took consecutive ticks of its led clock: {:?}, then {:?}",
+        insert.stamp,
+        delete.stamp
+    );
+    let mut stream = open(m2, None).expect("premise: the client's tail stream opens on M2");
+    m2.apply_batch(std::slice::from_ref(&insert)).unwrap();
+    let shown = drain(&mut stream, m2).await;
+    assert!(
+        sends(&shown, &insert.stamp),
+        "premise: the client is shown the insert on M2: {shown:?}"
+    );
+    later();
+    let past_the_delete = Hlc::new(delete.stamp.hlc.wall_ms + 5, 0);
+    m2.advance_clock_past(&Stamp::new(past_the_delete, m2.node_id(), m2.epoch()));
+    m2.insert(&orders(m2), doc! { "_id": SNAPSHOT_PAGE as i64 + 2_000 }).unwrap();
+    let later_write = own(m2).pop().unwrap();
+    assert!(
+        later_write.stamp.hlc > delete.stamp.hlc,
+        "premise: M2's later write is stamped above the delete"
+    );
+    let token = token_of(&drain(&mut stream, m2).await, &later_write.stamp);
+    drop(stream);
+    assert_eq!(
+        token.issued.as_ref().map(|issued| issued.delivered.get(delete.stamp.origin())),
+        Some(insert.stamp.hlc),
+        "premise: the client's token covers the insert, one tick below the delete, and not the delete"
+    );
+    assert!(!live(m1) && !claims(m1, &insert.stamp), "premise: M1 holds nothing of document 1");
+    Unfinished { m, _dirs: dirs, insert, delete: delete.stamp, shown_delete: token.clone(), token }
 }
 
 /// NR-26 (e): the client of (e)'s world, its token one tick below the delete, resumes on M1 after the page and the kept
@@ -456,10 +455,8 @@ async fn a_resume_one_tick_below_a_bare_tombstone_is_refused() {
 
     assert!(
         expired(&resumed),
-        "CLAIM: the resume one tick below the bare tombstone is refused, 410: {} (the world took consecutive ticks at \
-         try {} of 50)",
-        describe(&resumed),
-        w.tries
+        "CLAIM: the resume one tick below the bare tombstone is refused, 410: {}",
+        describe(&resumed)
     );
 }
 
