@@ -319,6 +319,23 @@ mod carried_drop_tests;
 mod resolve_row_property_tests;
 
 #[cfg(test)]
+mod adopted_creation_tests;
+
+#[cfg(test)]
+mod creation_check_guard_tests;
+
+#[cfg(test)]
+mod gone_arm_guard_tests;
+
+#[cfg(test)]
+mod register_guard_tests;
+
+#[cfg(test)]
+mod swap_database_drop_rows_tests;
+
+#[cfg(test)]
+mod shadow_sweep_marker_guard_tests;
+#[cfg(test)]
 mod swap_routes_tests;
 
 #[cfg(test)]

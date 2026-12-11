@@ -27,6 +27,9 @@ use crate::UnknownCollection;
 use super::super::Member;
 use super::*;
 
+#[path = "eq_f2_rows_tests.rs"]
+mod f2_rows;
+
 const STAGE: &str = "orders.__stg.a1";
 /// The member that makes what is lost, and the member it reads it back from.
 const CREATOR: usize = B as usize;
