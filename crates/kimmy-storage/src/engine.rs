@@ -1487,6 +1487,8 @@ impl WriteTxn<'_> {
         // inside it (ADR-174's addendum). Before the inner commit, so this is
         // the same commit as the records that moved them and a failure here
         // fails the write rather than leaving a landed batch miscounted.
+        // The swapped names this transaction touched are settled in it: the register's mark of each, written with the rows it reads
+        crate::ended_marks::run_pass(&txn)?;
         crate::containment::flush_pending_epochs(self.engine, &txn)?;
         crate::live_count::flush(&txn, &self.live_counts.lock())?;
         self.counted_at = Some(std::time::Instant::now());
@@ -2033,6 +2035,7 @@ impl Engine {
             let _ = txn.open_table(tables::OPLOG_WITNESSED)?;
             let _ = txn.open_table(tables::OPLOG_FIGURE)?;
             let _ = txn.open_table(tables::COLLECTIONS_DROPPED)?;
+            crate::ended_marks::open_tables(&txn)?;
             let _ = txn.open_table(tables::INDEXES_DROPPED)?;
             let _ = txn.open_table(tables::OPLOG_COLLECTED)?;
             let _ = txn.open_table(tables::OPLOG_HELD)?;
@@ -4558,6 +4561,17 @@ impl Engine {
 
     /// Record that a collection was dropped at `stamp`, if that is newer.
     pub(crate) fn record_collection_drop(&self, id: CollectionId, stamp: Stamp) -> Result<()> {
+        self.record_collection_drop_as(id, stamp, crate::ended_marks::Cause::Drop, None)
+    }
+
+    /// [`Self::record_collection_drop`] for a `cause`, with the names of the collection (and so of its shadow) where the caller has them.
+    pub(crate) fn record_collection_drop_as(
+        &self,
+        id: CollectionId,
+        stamp: Stamp,
+        cause: crate::ended_marks::Cause,
+        names: Option<(&str, &str)>,
+    ) -> Result<()> {
         // Read first, outside the writer. A tombstone this node already holds
         // at or above `stamp` is the common case on the route ADR-162 added --
         // a whole-database snapshot replays the sender's whole tombstone list
@@ -4586,6 +4600,15 @@ impl Engine {
             }
             newer
         };
+        if wrote {
+            crate::ended_marks::record_collection_drop_in(
+                &txn,
+                crate::ended_marks::cause_of_id(cause, id, names),
+                id,
+                crate::ended_marks::names_of_id(id, names),
+                &stamp,
+            )?;
+        }
         // Nothing written, nothing committed -- the same rule the snapshot
         // page itself follows.
         if wrote {
@@ -4609,6 +4632,17 @@ impl Engine {
     /// than what is held; this re-establishes it under the writer, as the
     /// single version does, because that check was made outside it.
     pub(crate) fn record_collection_drops(&self, stamps: &[(CollectionId, Stamp)]) -> Result<()> {
+        self.record_collection_drops_as(stamps, crate::ended_marks::Cause::Drop, None)
+    }
+
+    /// [`Self::record_collection_drops`] for a `cause`; `names` are the database and collection of the first id of the batch, when the
+    /// batch is a collection and its vector shadow.
+    pub(crate) fn record_collection_drops_as(
+        &self,
+        stamps: &[(CollectionId, Stamp)],
+        cause: crate::ended_marks::Cause,
+        names: Option<(&str, &str)>,
+    ) -> Result<()> {
         if stamps.is_empty() {
             return Ok(());
         }
@@ -4623,6 +4657,13 @@ impl Engine {
                 };
                 if newer {
                     dropped.insert(id.0, codec::oplog_key(stamp).as_slice())?;
+                    crate::ended_marks::record_collection_drop_in(
+                        &txn,
+                        crate::ended_marks::cause_of_id(cause, *id, names),
+                        *id,
+                        crate::ended_marks::names_of_id(*id, names),
+                        stamp,
+                    )?;
                     wrote = true;
                 }
             }
@@ -5673,6 +5714,7 @@ impl Engine {
         self.writer_hold.publish(holder);
         // a writer begins with no life burial noted: one a transaction that did not commit left is not this one's
         crate::register::forget_life_burials();
+        crate::ended_marks::forget_noted();
         Ok(WriteTxn {
             txn: Some(txn),
             engine: self,
@@ -6870,6 +6912,13 @@ impl Engine {
                     };
                     if newer {
                         tombstones.insert(id.0, codec::oplog_key(&at).as_slice())?;
+                        crate::ended_marks::record_collection_drop_in(
+                            txn,
+                            crate::ended_marks::Cause::Database,
+                            id,
+                            None,
+                            &at,
+                        )?;
                     }
                 }
             }
@@ -7229,6 +7278,7 @@ impl Engine {
                 meta,
                 shadow,
                 Some(burial.at),
+                crate::ended_marks::Cause::Register,
             )?;
             // The purger leaves its rows alone for the requests that resolved the name before the burial (decision 5); a client's own
             // drop is not deferred, and neither is a burial on a member configured with no deferral
@@ -7404,6 +7454,13 @@ impl Engine {
             {
                 let mut table = txn.open_table(tables::COLLECTIONS_DROPPED)?;
                 table.insert(id.0, codec::oplog_key(&dropped).as_slice())?;
+                crate::ended_marks::record_collection_drop_in(
+                    txn,
+                    crate::ended_marks::Cause::Database,
+                    id,
+                    None,
+                    &dropped,
+                )?;
                 out.refused.push(id);
                 continue;
             }
@@ -7716,7 +7773,27 @@ impl Engine {
         name: &str,
         replicated: Option<Stamp>,
     ) -> Result<bool> {
-        Ok(self.bury_collection(db, name, replicated)?.is_some())
+        self.drop_collection_inner_as(db, name, replicated, crate::ended_marks::Cause::Drop)
+    }
+
+    /// [`Self::drop_collection_inner`] for a `cause`: what the drop is, to the marks it writes.
+    pub(crate) fn drop_collection_inner_as(
+        &self,
+        db: &str,
+        name: &str,
+        replicated: Option<Stamp>,
+        cause: crate::ended_marks::Cause,
+    ) -> Result<bool> {
+        Ok(self
+            .bury_collection_for(
+                db,
+                name,
+                replicated,
+                Continuing::No,
+                crate::database_tombstone::Notify::Each,
+                cause,
+            )?
+            .is_some())
     }
 
     /// The first transaction of a drop: the definition goes, the tombstone is
@@ -7769,6 +7846,26 @@ impl Engine {
         continuing: Continuing,
         notify: crate::database_tombstone::Notify<'_>,
     ) -> Result<Option<Vec<CollectionId>>> {
+        self.bury_collection_for(
+            db,
+            name,
+            replicated,
+            continuing,
+            notify,
+            crate::ended_marks::Cause::Drop,
+        )
+    }
+
+    /// [`Self::bury_collection_as`] for a `cause`: what the drop is, to the marks it writes.
+    pub(crate) fn bury_collection_for(
+        &self,
+        db: &str,
+        name: &str,
+        replicated: Option<Stamp>,
+        continuing: Continuing,
+        notify: crate::database_tombstone::Notify<'_>,
+        cause: crate::ended_marks::Cause,
+    ) -> Result<Option<Vec<CollectionId>>> {
         // Nothing to bury, answered without taking the writer. Only that: what
         // is buried is read again under the writer below.
         match self.get_collection(db, name) {
@@ -7802,7 +7899,7 @@ impl Engine {
         // drop would put an O(1) transaction in the row an operator reads to
         // find out what is churning through the writer.
         let txn = self.begin_write_as(WriterHolder::Ddl, continuing)?;
-        let Some(burial) = self.bury_in_txn(&txn, db, name, replicated)? else {
+        let Some(burial) = self.bury_in_txn(&txn, db, name, replicated, cause)? else {
             txn.abort()?;
             debug!(
                 db,
@@ -7842,6 +7939,7 @@ impl Engine {
         db: &str,
         name: &str,
         replicated: Option<Stamp>,
+        cause: crate::ended_marks::Cause,
     ) -> Result<Option<Burial>> {
         // What is buried is what stands under the name **now**, read under the
         // writer, and not what the read above found. Between the two, another
@@ -7881,7 +7979,7 @@ impl Engine {
         let Some((meta, shadow)) = standing else {
             return Ok(None);
         };
-        self.bury_standing_in_txn(txn, db, name, meta, shadow, replicated).map(Some)
+        self.bury_standing_in_txn(txn, db, name, meta, shadow, replicated, cause).map(Some)
     }
 
     /// [`Self::bury_in_txn`] for a collection (and its shadow) the caller has
@@ -7889,6 +7987,7 @@ impl Engine {
     /// after that judgement. A life re-dated above its drop is buried through
     /// here when the sweep leaves it empty, since the incarnation rule would
     /// turn the same drop away from it.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn bury_standing_in_txn(
         &self,
         txn: &WriteTxn<'_>,
@@ -7897,6 +7996,7 @@ impl Engine {
         meta: CollectionMeta,
         shadow: Option<CollectionMeta>,
         replicated: Option<Stamp>,
+        cause: crate::ended_marks::Cause,
     ) -> Result<Burial> {
         let log = replicated.is_none();
         // Under the writer, as `create_collection_inner` mints (ADR-148), and a
@@ -7971,6 +8071,13 @@ impl Engine {
                 };
                 if newer {
                     dropped.insert(id.0, codec::oplog_key(&stamp).as_slice())?;
+                    crate::ended_marks::record_collection_drop_in(
+                        txn,
+                        crate::ended_marks::cause_of_id(cause, id, Some((db, name))),
+                        id,
+                        crate::ended_marks::names_of_id(id, Some((db, name))),
+                        &stamp,
+                    )?;
                 }
             }
             [Some(meta.id), shadow.as_ref().map(|s| s.id)].into_iter().flatten().collect()

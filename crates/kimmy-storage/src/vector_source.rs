@@ -450,10 +450,19 @@ impl Engine {
                 .filter(|record| record.hlc == floor)
                 .unwrap_or_else(|| Stamp::new(floor, NodeId::from_bytes([0; 16]), Epoch::ZERO))
         });
-        let made_it_history =
-            [record, self.database_dropped_at(db)?, by_floor].into_iter().flatten().max();
+        let database_drop = self.database_dropped_at(db)?;
+        let made_it_history = [record, database_drop, by_floor].into_iter().flatten().max();
         match made_it_history.filter(|at| created <= at.hlc) {
-            Some(at) => self.record_ids_at(&[CollectionId::derive(db, shadow)], at),
+            Some(at) => {
+                // a stamp built from the parent's floor is a floor's; the parent's drop and the database's are drops
+                let cause =
+                    if Some(at) == by_floor && Some(at) != record && Some(at) != database_drop {
+                        crate::ended_marks::Cause::Floor
+                    } else {
+                        crate::ended_marks::Cause::Parent
+                    };
+                self.record_ids_at(&[CollectionId::derive(db, shadow)], at, cause, None)
+            }
             None => Ok(()),
         }
     }

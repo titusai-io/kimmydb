@@ -509,7 +509,11 @@ impl crate::Engine {
                 None => false,
             }
         };
-        let burial = if off { self.bury_in_txn(&txn, db, &shadow, None) } else { Ok(None) };
+        let burial = if off {
+            self.bury_in_txn(&txn, db, &shadow, None, crate::ended_marks::Cause::Drop)
+        } else {
+            Ok(None)
+        };
         let burial = match burial {
             Ok(Some(burial)) => burial,
             Ok(None) => {
@@ -625,8 +629,13 @@ impl crate::Engine {
             // answered an error for a configuration change that had landed
             // (ADR-192).
             let shadow = if drop_vectors && !already_off {
-                let burial =
-                    self.bury_in_txn(&txn, db, &vector_meta::shadow_name(collection), None);
+                let burial = self.bury_in_txn(
+                    &txn,
+                    db,
+                    &vector_meta::shadow_name(collection),
+                    None,
+                    crate::ended_marks::Cause::Drop,
+                );
                 match burial {
                     Ok(burial) => burial,
                     Err(e) => {

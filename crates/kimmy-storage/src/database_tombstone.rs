@@ -34,6 +34,7 @@ use redb::ReadableTable;
 use tracing::{debug, info};
 
 use crate::codec;
+use crate::ended_marks::Cause;
 use crate::engine::{Engine, WriterHolder, append_oplog, ddl_entry};
 use crate::error::{Result, StorageError};
 use crate::meta::CollectionMeta;
@@ -124,7 +125,7 @@ impl Engine {
         let Some(dropped) = self.database_refusal(db, created)? else {
             return Ok(());
         };
-        self.record_tombstones_at(db, name, dropped)
+        self.record_tombstones_at(db, name, dropped, Cause::Database)
     }
 
     /// Record `db`'s tombstone at `stamp` where none that new is held, and move
@@ -141,7 +142,7 @@ impl Engine {
     /// collection's own drop is a stamp of its own); it follows the database's
     /// tombstone up, as an expansion under the later drop would have been made.
     pub(crate) fn record_database_tombstone(&self, db: &str, stamp: Stamp) -> Result<()> {
-        self.record_database_tombstone_by_id(database_drop_id(db), stamp)
+        self.record_database_tombstone_named(database_drop_id(db), Some(db), stamp)
     }
 
     /// [`Self::record_database_tombstone`] for the id a database's tombstone is filed
@@ -151,11 +152,21 @@ impl Engine {
         id: CollectionId,
         stamp: Stamp,
     ) -> Result<()> {
+        self.record_database_tombstone_named(id, None, stamp)
+    }
+
+    /// [`Self::record_database_tombstone_by_id`], with the database's name where the caller has it.
+    fn record_database_tombstone_named(
+        &self,
+        id: CollectionId,
+        db: Option<&str>,
+        stamp: Stamp,
+    ) -> Result<()> {
         if self.collection_dropped_at(id)?.is_some_and(|held| held >= stamp) {
             return Ok(());
         }
         let txn = self.begin_write(WriterHolder::Ddl)?;
-        Self::record_database_tombstone_in(&txn, id, stamp)?;
+        Self::record_database_tombstone_in(&txn, id, db, stamp)?;
         txn.commit()?;
         Ok(())
     }
@@ -164,6 +175,7 @@ impl Engine {
     pub(crate) fn record_database_tombstone_in(
         txn: &redb::WriteTransaction,
         id: CollectionId,
+        db: Option<&str>,
         stamp: Stamp,
     ) -> Result<()> {
         let mut dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
@@ -171,6 +183,8 @@ impl Engine {
             Some(held) => Some(codec::decode_oplog_key(held.value())?),
             None => None,
         };
+        // the drop is a fact of the database whether or not a newer one is held
+        crate::ended_marks::record_database_drop_in(txn, id, db, previous.as_ref(), &stamp)?;
         if previous.is_some_and(|held| held >= stamp) {
             return Ok(());
         }
@@ -191,24 +205,30 @@ impl Engine {
 
     /// Tombstones for `db.name` and its shadow at `at`, where none that new is
     /// held. Read first: a page that is already held must cost no writer.
-    fn record_tombstones_at(&self, db: &str, name: &str, at: Stamp) -> Result<()> {
+    fn record_tombstones_at(&self, db: &str, name: &str, at: Stamp, cause: Cause) -> Result<()> {
         let mut ids = vec![CollectionId::derive(db, name)];
         if !vector_meta::is_shadow(name) {
             ids.push(CollectionId::derive(db, &vector_meta::shadow_name(name)));
         }
-        self.record_ids_at(&ids, at)
+        self.record_ids_at(&ids, at, cause, Some((db, name)))
     }
 
     /// Tombstones for `ids` at `at`, in one commit, for those that hold none that
     /// new. Read first: nothing newer to write takes no writer.
-    pub(crate) fn record_ids_at(&self, ids: &[CollectionId], at: Stamp) -> Result<()> {
+    pub(crate) fn record_ids_at(
+        &self,
+        ids: &[CollectionId],
+        at: Stamp,
+        cause: Cause,
+        names: Option<(&str, &str)>,
+    ) -> Result<()> {
         let mut batch = Vec::new();
         for id in ids {
             if self.collection_dropped_at(*id)?.is_none_or(|held| held < at) {
                 batch.push((*id, at));
             }
         }
-        self.record_collection_drops(&batch)
+        self.record_collection_drops_as(&batch, cause, names)
     }
 
     /// Announce collections buried without an entry. Nobody listening is not an
@@ -233,7 +253,7 @@ impl Engine {
         let txn = self.begin_write(WriterHolder::Ddl)?;
         let stamp = self.next_stamp();
         let id = database_drop_id(db);
-        Self::record_database_tombstone_in(&txn, id, stamp)?;
+        Self::record_database_tombstone_in(&txn, id, Some(db), stamp)?;
         let entry = ddl_entry(
             stamp,
             OpKind::DropCollection,
@@ -400,12 +420,13 @@ impl Engine {
             // stamp, and the count half's replay and a page bring it to the rest.
             // A life re-dated by a collection's drop is judged by its `created`
             // like any other, so what it kept is kept here too.
-            match self.drop_keeping_later_writes(
+            match self.drop_keeping_later_writes_as(
                 db,
                 &collection.name,
                 dropped,
                 checkpoint,
                 Notify::Collect(notice),
+                Cause::Database,
             )? {
                 crate::late_drop::Dropped::Kept => {
                     swept.kept += 1;
@@ -417,7 +438,7 @@ impl Engine {
                 crate::late_drop::Dropped::Buried(false) => {}
             }
         } else {
-            self.record_tombstones_at(db, &collection.name, dropped)?;
+            self.record_tombstones_at(db, &collection.name, dropped, Cause::Database)?;
             // A survivor is a life created after the drop; what it took in of
             // the life before, before it learned of the drop, goes (ADR-231).
             self.sweep_late_drop_until(db, &collection.name, dropped, checkpoint)?;

@@ -40,6 +40,7 @@ mod collection_mark;
 #[cfg(test)]
 mod conflict_event_tests;
 mod conflict_winner;
+mod ended_marks;
 mod field_write;
 pub mod health;
 pub mod hold_meter;
@@ -330,6 +331,9 @@ mod gone_arm_guard_tests;
 
 #[cfg(test)]
 mod register_guard_tests;
+
+#[cfg(test)]
+mod ended_marks_tests;
 
 #[cfg(test)]
 mod swap_database_drop_rows_tests;

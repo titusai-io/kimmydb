@@ -156,6 +156,42 @@ pub const OPLOG_ARRIVAL_SEQ: TableDefinition<&[u8], u64> =
 pub const COLLECTIONS_DROPPED: TableDefinition<u64, &[u8]> =
     TableDefinition::new("collections_dropped");
 
+/// `scope id (8) || the drop's full stamp key (44) -> database length (u16 big-endian) || database || collection name`: the drops
+/// this member has seen, one row for each (scope, stamp), whatever the collection's id holds in `COLLECTIONS_DROPPED` now.
+///
+/// The scope is the id the drop was recorded under: the collection's own, or the database's (`database_drop_id`, with the name
+/// `DATABASE_DROP_NAME`). The key holds the whole stamp, because two origins can drop at one `Hlc` and both are facts. The value
+/// holds the database and the collection as the entry wrote them, so that a drop can be listed by database; a drop that reached this
+/// member by an id and a stamp alone (a snapshot page's list) holds an empty value, and no row's value decides anything. **A drop
+/// held ahead of its position is not a fact.** Written and read only by `crate::ended_marks`; nothing reads it yet, and
+/// `COLLECTIONS_DROPPED` still decides.
+///
+/// Collected with `COLLECTIONS_DROPPED`, by age, and not while its id has rows left to purge.
+pub const DROP_FACTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("drop_facts");
+
+/// `collection id (8) -> flags (1) || the stamps the flags name, 44 bytes each, in the order register, database, parent, floor`:
+/// what ended the id, **each cause under its own value**.
+///
+/// - `by_register`: the function over the name's register (`kimmy_core::register_function::fold`): for a stage or a recreation the
+///   stamp it ends at, for the identity the stamp above which a write to it is late. Written only by the pass that settles a
+///   touched name, **overwritten**, for every physical the register names, held or not, and under the id of each one's vector
+///   shadow too, in the same transaction.
+/// - `by_database`: the newest drop of the id's database that reached the id. Keeps the greater.
+/// - `by_parent`: the drop of a collection, recorded under its vector shadow's id. Derived; never a drop of the shadow itself.
+///   Keeps the greater.
+/// - `by_floor`: the floor a snapshot page carried for a life that began above a drop, where the page's life stands and the member
+///   holds the collection. Keeps the greater.
+///
+/// Written and read only by `crate::ended_marks`; nothing reads it yet. A mark of `by_register` is collected with nothing while the
+/// register names the physical; the others go with the id's tombstone, by age.
+pub const ENDED_MARKS: TableDefinition<u64, &[u8]> = TableDefinition::new("ended_marks");
+
+/// `logical collection id (8) || the drop's full stamp key (44) -> kind (1)`: `1` a drop of the collection, `2` a drop of the
+/// database: the drops the function names as events of a swapped name's register, written by the pass that settles the name and
+/// never collected, so that the register's answer does not depend on how long a drop fact outlives its retention. Written and read
+/// only by `crate::ended_marks`.
+pub const REGISTER_DROPS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("register_drops");
+
 /// `(collection id, index id) -> the Stamp of the drop that removed the index`.
 ///
 /// The index equivalent of [`COLLECTIONS_DROPPED`], and it exists because the

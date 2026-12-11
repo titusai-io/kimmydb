@@ -1363,7 +1363,7 @@ impl Engine {
             if !owned {
                 let shadow =
                     CollectionId::derive(&db, &kimmy_core::vector_meta::shadow_name(&name));
-                self.record_ids_at(&[shadow], stamp)?;
+                self.record_ids_at(&[shadow], stamp, crate::ended_marks::Cause::Parent, None)?;
             }
         }
         Ok(())
@@ -3798,7 +3798,7 @@ impl Engine {
     /// node serves carries on, so a member that took the drop this way and one
     /// that took it as an entry end with the same table.
     fn restore_collection_drop(&self, id: CollectionId, dropped: Stamp) -> Result<()> {
-        self.restore_collection_drop_with(id, dropped, false)
+        self.restore_collection_drop_with(id, dropped, false, crate::ended_marks::Cause::Drop)
     }
 
     /// [`Self::restore_collection_drop`] with the page's decision (P10b): see [`Engine::drop_keeping_later_writes_with`].
@@ -3807,10 +3807,13 @@ impl Engine {
         id: CollectionId,
         dropped: Stamp,
         kept_by_the_page: bool,
+        cause: crate::ended_marks::Cause,
     ) -> Result<()> {
         // What the drop is recorded under (ADR-231): the shadow's id too, where this member can say the name.
         let mut recorded = vec![id];
+        let mut named: Option<(String, String)> = None;
         if let Some(current) = self.collection_by_id(id)? {
+            named = Some((current.db.clone(), current.name.clone()));
             recorded =
                 crate::vector_source::ids_a_drop_is_recorded_under(&current.db, &current.name, id);
             // The burial of a swapped name, or of one of its stages, is the register's to judge (ADR-272, decisions 5 and 6; Q6.4
@@ -3834,7 +3837,12 @@ impl Engine {
                 debug!(collection = %id, "a snapshot carried a drop of a life of this collection that has already ended; ignored, its tombstone recorded");
                 // Recorded first, as the entries arm does, so a straggler that
                 // arrives while the sweep runs is refused as history.
-                self.record_ids_at(&recorded, dropped)?;
+                self.record_ids_at(
+                    &recorded,
+                    dropped,
+                    cause,
+                    named.as_ref().map(|(db, name)| (db.as_str(), name.as_str())),
+                )?;
                 // The life standing here may hold what the one before put in it
                 // (ADR-231).
                 return self.sweep_after_an_ignored_drop(&current, dropped);
@@ -3858,9 +3866,15 @@ impl Engine {
                 &|| self.check_walk(crate::WalkScope::Background),
                 crate::database_tombstone::Notify::Each,
                 kept_by_the_page,
+                cause,
             )? {
                 crate::late_drop::Dropped::Kept => {
-                    return self.record_ids_at(&recorded, dropped);
+                    return self.record_ids_at(
+                        &recorded,
+                        dropped,
+                        cause,
+                        named.as_ref().map(|(db, name)| (db.as_str(), name.as_str())),
+                    );
                 }
                 crate::late_drop::Dropped::Buried(buried) => {
                     if buried {
@@ -3900,7 +3914,12 @@ impl Engine {
         // drop arm writes, for its reasons.
         // A collection not held is recorded by its id alone here, since an id does not give a name. The scoped route
         // names it from the page's rows (`record_the_shadow_a_page_names`); the whole-database list carries ids only.
-        self.record_ids_at(&recorded, dropped)
+        self.record_ids_at(
+            &recorded,
+            dropped,
+            cause,
+            named.as_ref().map(|(db, name)| (db.as_str(), name.as_str())),
+        )
     }
 
     /// Whether the register owns `id` although this member holds no collection under it, in which case the carried burial is NOT recorded:
@@ -4194,6 +4213,7 @@ impl Engine {
             CollectionId::derive(&state.db, &state.name),
             stamp,
             state.created > floor,
+            crate::ended_marks::Cause::Floor,
         )
     }
 

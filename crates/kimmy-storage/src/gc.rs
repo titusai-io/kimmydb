@@ -796,6 +796,8 @@ impl Engine {
                 let unchanged = dropped.get(*key)?.is_some_and(|v| v.value() == seen);
                 if unchanged && dropped.remove(*key)?.is_some() {
                     removed += 1;
+                    // what was kept beside the tombstone goes with it, by the same age
+                    crate::ended_marks::collect_id(&txn, CollectionId(*key), Some(cutoff))?;
                 }
             }
         }

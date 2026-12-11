@@ -65,6 +65,10 @@ use crate::tables;
 /// stamp. A document that has no vectors holds an empty set, a live row with an empty vector at chunk 0's key, and a
 /// removal of rows leaves no tombstone. An older store holds none of it, and nothing builds it from one: this build
 /// refuses a schema-12 store and backup by name. 0.63.0 is a wipe release.
+///
+/// The same schema holds the stored forms of what ended a collection: the drop facts, the ended marks and the register's drop rows
+/// (`drop_facts`, `ended_marks` and `register_drops`). They are written beside the tombstones and carried by a backup, and no
+/// schema number of their own follows.
 pub const SCHEMA_VERSION: u8 = 13;
 
 /// What a refusal of a store or backup of an older schema tells the operator.

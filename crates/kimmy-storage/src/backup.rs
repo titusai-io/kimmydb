@@ -107,6 +107,11 @@ const T_OPLOG_UNAPPLIED: u8 = 19;
 // the vector keeps their stamps, so a restored member reads it here. It changes the backup's format; 0.62.0 is a wipe
 // release, so no older backup is read.
 const T_OPLOG_FIGURE: u8 = 20;
+// What ended a collection (the drop facts, the ended marks and the register's drop rows), copied as stored and checked together at the
+// restore: the register's mark is recomputed from the rows the backup carries and compared, and no other mark is.
+const T_DROP_FACTS: u8 = 21;
+const T_ENDED_MARKS: u8 = 22;
+const T_REGISTER_DROPS: u8 = 23;
 
 /// What a backup or restore moved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -236,6 +241,17 @@ impl Engine {
             (T_COLLECTION_BASE_OPTIONS, crate::register::Carried::Options),
         ] {
             for (key, value) in crate::register::carried_rows(&txn, which)? {
+                bytes += write_record(out, tag, &key, &value)?;
+                records += 1;
+            }
+        }
+
+        for (tag, which) in [
+            (T_DROP_FACTS, crate::ended_marks::Carried::Facts),
+            (T_ENDED_MARKS, crate::ended_marks::Carried::Marks),
+            (T_REGISTER_DROPS, crate::ended_marks::Carried::RegisterDrops),
+        ] {
+            for (key, value) in crate::ended_marks::carried_rows(&txn, which)? {
                 bytes += write_record(out, tag, &key, &value)?;
                 records += 1;
             }
@@ -495,6 +511,7 @@ fn restore_to_temp(
             let mut missing = txn.open_table(tables::MISSING_THROUGH)?;
             let mut unapplied = txn.open_table(tables::OPLOG_UNAPPLIED)?;
             crate::register::open_tables(&txn)?;
+            crate::ended_marks::open_tables(&txn)?;
 
             loop {
                 let (tag, key, value) = match pending.pop_front() {
@@ -632,6 +649,24 @@ fn restore_to_temp(
                         &key,
                         &value,
                     )?,
+                    T_DROP_FACTS => crate::ended_marks::restore_row(
+                        &txn,
+                        crate::ended_marks::Carried::Facts,
+                        &key,
+                        &value,
+                    )?,
+                    T_ENDED_MARKS => crate::ended_marks::restore_row(
+                        &txn,
+                        crate::ended_marks::Carried::Marks,
+                        &key,
+                        &value,
+                    )?,
+                    T_REGISTER_DROPS => crate::ended_marks::restore_row(
+                        &txn,
+                        crate::ended_marks::Carried::RegisterDrops,
+                        &key,
+                        &value,
+                    )?,
                     T_COLLECTION_BASE_OPTIONS => crate::register::restore_row(
                         &txn,
                         crate::register::Carried::Options,
@@ -705,6 +740,7 @@ fn restore_to_temp(
         // own message, and the temporary file the caller removes is the only thing that was written. The restore itself runs
         // no settle pass and sets no purge deferral: it transcribes.
         crate::register::check_restored(&txn)?;
+        crate::ended_marks::check_restored(&txn)?;
         txn.commit()?;
     }
     // The sidecar is regenerated, never carried: this build's redb wrote the
@@ -811,6 +847,9 @@ mod tests {
         "COLLECTION_BASE_OPTIONS",
         "OPLOG_UNAPPLIED",
         "OPLOG_FIGURE",
+        "DROP_FACTS",
+        "ENDED_MARKS",
+        "REGISTER_DROPS",
     ];
 
     /// The tables it does not, and why. Each is node-local or derived; the doc
@@ -910,11 +949,30 @@ mod tests {
                 "backup_to does not write the register's Carried::{variant}"
             );
         }
+        // The three tables of what ended a collection are read by `ended_marks::carried_rows`, the one module that opens them: the write side
+        // must name each of its variants, and the tables that function opens are counted as read.
+        let ended = include_str!("ended_marks.rs");
+        let from = ended.find("pub(crate) fn carried_rows(").unwrap();
+        let ended_reads =
+            &ended[from..from + ended[from..].find("/// One row of a backup").unwrap()];
+        for variant in ["Facts", "Marks", "RegisterDrops"] {
+            assert!(
+                write_side.contains(&format!("ended_marks::Carried::{variant}),")),
+                "backup_to does not write the ended marks' Carried::{variant}"
+            );
+        }
+        let opened = |text: &str, name: &str| {
+            text.match_indices(&format!("tables::{name}")).any(|(at, found)| {
+                !text[at + found.len()..]
+                    .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            })
+        };
         let mut read: Vec<&str> = declared_tables(include_str!("tables.rs"))
             .into_iter()
             .filter(|name| {
                 write_side.contains(&format!("tables::{name},"))
                     || carried_reads.contains(&format!("tables::{name},"))
+                    || opened(ended_reads, name)
             })
             .collect();
         read.sort();
@@ -972,14 +1030,16 @@ mod tests {
         // The register's five tags (its four tables and the names table) are written only for a member that holds register rows, which
         // this engine does not: the register tests (`backup_register_tests`) read each of them from the backup of a swapped name. The
         // base options are different: every creation writes one, so a populated engine's backup carries that tag; and the figure's
-        // row, which the observation above gives.
+        // row, which the observation above gives. The drop facts and the ended marks are written by every drop, which this engine made;
+        // the register's drop rows only for a swapped name.
         let register_tags = T_REGISTER..=T_REGISTER_NAMES;
-        let expected: Vec<u8> =
-            (1..=CARRIED.len() as u8).filter(|tag| !register_tags.contains(tag)).collect();
+        let expected: Vec<u8> = (1..=CARRIED.len() as u8)
+            .filter(|tag| !register_tags.contains(tag) && *tag != T_REGISTER_DROPS)
+            .collect();
         assert_eq!(
             tags.into_iter().collect::<Vec<u8>>(),
             expected,
-            "a populated engine's backup carries one tag per carried table but the register's"
+            "a populated engine's backup carries one tag per carried table but the register's and its drop rows'"
         );
         // And the restore reads the figure's rows back: the restored member's figure is the source's.
         let restored_dir = tempfile::tempdir().unwrap();

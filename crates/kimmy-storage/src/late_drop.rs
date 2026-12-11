@@ -1169,7 +1169,27 @@ impl Engine {
         stop: StopCheck<'_>,
         notify: crate::database_tombstone::Notify<'_>,
     ) -> Result<Dropped> {
-        self.drop_keeping_later_writes_with(db, name, dropped, stop, notify, false)
+        self.drop_keeping_later_writes_as(
+            db,
+            name,
+            dropped,
+            stop,
+            notify,
+            crate::ended_marks::Cause::Drop,
+        )
+    }
+
+    /// [`Self::drop_keeping_later_writes`] for a `cause`: what the drop is, to the marks it writes.
+    pub(crate) fn drop_keeping_later_writes_as(
+        &self,
+        db: &str,
+        name: &str,
+        dropped: Stamp,
+        stop: StopCheck<'_>,
+        notify: crate::database_tombstone::Notify<'_>,
+        cause: crate::ended_marks::Cause,
+    ) -> Result<Dropped> {
+        self.drop_keeping_later_writes_with(db, name, dropped, stop, notify, false, cause)
     }
 
     /// [`Self::drop_keeping_later_writes`] with the decision of a page (P10b): `kept_by_the_page` says the page that carried the drop's floor
@@ -1177,6 +1197,7 @@ impl Engine {
     /// it is above the drop is KEPT instead: re-dated to the drop's successor with the marker, its rows at or below the floor swept in place. The
     /// end state is the burial's and the page's restore, but the member is never without the collection and owes no purge. The options row still
     /// decides first (a creation above the drop is the creation's life), and a stage is always buried.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn drop_keeping_later_writes_with(
         &self,
         db: &str,
@@ -1185,13 +1206,25 @@ impl Engine {
         stop: StopCheck<'_>,
         notify: crate::database_tombstone::Notify<'_>,
         kept_by_the_page: bool,
+        cause: crate::ended_marks::Cause,
     ) -> Result<Dropped> {
         let shadow_name = kimmy_core::vector_meta::shadow_name(name);
         if kimmy_core::vector_meta::is_shadow(name) {
-            if let Some(kept) = self.judge_a_shadows_drop_by_its_parent(db, name, dropped, stop)? {
+            if let Some(kept) = self.judge_a_shadows_drop_by_its_parent(
+                db,
+                name,
+                dropped,
+                stop,
+                crate::ended_marks::cause_for_the_shadow(cause),
+            )? {
                 return Ok(kept);
             }
-            return Ok(Dropped::Buried(self.drop_collection_inner(db, name, Some(dropped))?));
+            return Ok(Dropped::Buried(self.drop_collection_inner_as(
+                db,
+                name,
+                Some(dropped),
+                cause,
+            )?));
         }
         // Nothing to bury, answered without taking the writer. Only that: what is
         // buried is read again under the writer below.
@@ -1232,7 +1265,8 @@ impl Engine {
         };
         if meta.stage.is_some() || kept == Kept::Nothing {
             let a_stage = meta.stage.is_some();
-            let burial = self.bury_standing_in_txn(&txn, db, name, meta, shadow, Some(dropped))?;
+            let burial =
+                self.bury_standing_in_txn(&txn, db, name, meta, shadow, Some(dropped), cause)?;
             #[cfg(test)]
             crate::sync::race_hooks::before_stage_burial_commit()?;
             txn.commit()?;
@@ -1255,6 +1289,13 @@ impl Engine {
                 };
                 if newer {
                     tombstones.insert(id.0, codec::oplog_key(&dropped).as_slice())?;
+                    crate::ended_marks::record_collection_drop_in(
+                        &txn,
+                        crate::ended_marks::cause_of_id(cause, *id, Some((db, name))),
+                        *id,
+                        crate::ended_marks::names_of_id(*id, Some((db, name))),
+                        &dropped,
+                    )?;
                 }
             }
         }
@@ -1396,6 +1437,7 @@ impl Engine {
             standing.clone(),
             shadow,
             Some(dropped),
+            crate::ended_marks::Cause::Drop,
         )
     }
 
@@ -1517,6 +1559,7 @@ impl Engine {
         name: &str,
         dropped: Stamp,
         stop: StopCheck<'_>,
+        cause: crate::ended_marks::Cause,
     ) -> Result<Option<Dropped>> {
         let Some(base) = kimmy_core::vector_meta::base_name(name) else {
             return Ok(None);
@@ -1539,6 +1582,9 @@ impl Engine {
             };
             if newer {
                 tombstones.insert(shadow.id.0, codec::oplog_key(&dropped).as_slice())?;
+                crate::ended_marks::record_collection_drop_in(
+                    &txn, cause, shadow.id, None, &dropped,
+                )?;
             }
         }
         if shadow.created <= dropped.hlc {

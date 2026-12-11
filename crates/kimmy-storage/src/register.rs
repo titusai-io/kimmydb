@@ -453,6 +453,7 @@ pub(crate) fn write_stage_row(
     if let Some(logical) = kimmy_core::swap::logical_of_stage(physical) {
         note_names(txn, db, logical, physical)?;
         note_names(txn, db, logical, logical)?;
+        crate::ended_marks::note_name(db, logical);
     }
     Ok(())
 }
@@ -805,6 +806,8 @@ fn store(
         txn.open_table(table)?.insert(key.as_slice(), event.encode().as_slice())?;
         // the name's first register row of any kind, in effect or parked, names its identity and a recreation's physical
         note_event_names(txn, db, logical, &event)?;
+        // what the function answers for the name may have changed: its marks are settled when the transaction commits
+        crate::ended_marks::note_name(db, logical);
     }
     Ok(put)
 }
@@ -2076,6 +2079,7 @@ fn seed_by_id_above_the_grant(
             let key = row_key(CollectionId(id), &stamp);
             let row = RegisterEvent::LogicalDrop.encode();
             txn.open_table(tables::REGISTER)?.insert(key.as_slice(), row.as_slice())?;
+            crate::ended_marks::note_id(CollectionId(id));
             Ok(true)
         }
         _ => Ok(false),
@@ -2172,6 +2176,7 @@ pub(crate) fn apply_carried(
                 }
                 wrote |= note_names(txn, &db, logical, &physical)?;
                 wrote |= note_names(txn, &db, logical, logical)?;
+                crate::ended_marks::note_name(&db, logical);
                 names.insert(id, (db, logical.to_string()));
             }
         }
@@ -2221,10 +2226,12 @@ pub(crate) fn apply_carried(
                     wrote = true;
                 }
             }
+            crate::ended_marks::note_id(CollectionId(id));
             continue;
         };
         // the name is known here, so its identity is nameable from now on
         wrote |= note_names(txn, db, logical, logical)?;
+        crate::ended_marks::note_name(db, logical);
         let seeded = seed_above_the_grant(txn, db, logical, granted)?;
         wrote |= seeded;
         let mut timeline = timeline_of(txn, tables::REGISTER, db, logical)?;
@@ -2401,6 +2408,80 @@ pub(crate) fn held_stage_deadline_inside(
     Ok(latest)
 }
 
+/// What the function over a name's register is fed from the register's own tables: the creation of every stage of the name this
+/// member has met, and the events in effect.
+pub(crate) struct NameInputs {
+    pub(crate) stages: Vec<StageRow>,
+    pub(crate) events: Vec<(Stamp, RegisterEvent)>,
+}
+
+/// The register's inputs for `logical` in `db`, read in the writer's transaction. The stage rows are the creations of the stages whose
+/// name (`{logical}.__stg.…`) is the logical name's, in `db`: a scan of the stage table, which holds a row for each stage a swapped
+/// name has ever made and nothing for any other collection.
+pub(crate) fn name_inputs(
+    txn: &redb::WriteTransaction,
+    db: &str,
+    logical: &str,
+) -> Result<NameInputs> {
+    let mut stages = Vec::new();
+    {
+        let table = txn.open_table(tables::REGISTER_STAGES)?;
+        for row in table.iter()? {
+            let (key, _) = row?;
+            let id = CollectionId(u64::from_be_bytes(
+                key.value()
+                    .try_into()
+                    .map_err(|_| corrupt("a stage row key of the wrong length"))?,
+            ));
+            let Some(named) = named_in(&table, id)? else { continue };
+            if named.db == db
+                && kimmy_core::swap::logical_of_stage(&named.physical) == Some(logical)
+            {
+                stages.push(named);
+            }
+        }
+    }
+    let events = rows_in(&txn.open_table(tables::REGISTER)?, CollectionId::derive(db, logical))?;
+    Ok(NameInputs { stages, events })
+}
+
+/// Whether the names table exists in this transaction: it is created by its first write, and a read must not create it.
+fn names_table_exists(txn: &redb::WriteTransaction) -> Result<bool> {
+    use redb::TableHandle as _;
+    let name = tables::REGISTER_NAMES.name();
+    Ok(txn.list_tables()?.any(|held| held.name() == name))
+}
+
+/// The (database, logical) of the swapped name whose identity has the id `id`, if the names table says so.
+pub(crate) fn identity_named_by(
+    txn: &redb::WriteTransaction,
+    id: CollectionId,
+) -> Result<Option<(String, String)>> {
+    if !names_table_exists(txn)? {
+        return Ok(None);
+    }
+    let table = txn.open_table(tables::REGISTER_NAMES)?;
+    let key = id.0.to_be_bytes();
+    let Some(raw) = table.get(key.as_slice())? else { return Ok(None) };
+    match names_of(&key, raw.value()) {
+        Ok((db, logical, physical)) if physical == logical => Ok(Some((db, logical))),
+        _ => Ok(None),
+    }
+}
+
+/// Every swapped name this member can name, as (database, logical): the identity rows of the names table.
+pub(crate) fn identity_names(txn: &redb::WriteTransaction) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for (key, value) in raw_rows(txn, Carried::Names)? {
+        if let Ok((db, logical, physical)) = names_of(&key, &value)
+            && physical == logical
+        {
+            out.push((db, logical));
+        }
+    }
+    Ok(out)
+}
+
 /// Whether the name has a register event in effect on this member: not the events known ahead of their position.
 pub(crate) fn has_events_in_effect(
     txn: &redb::ReadTransaction,
@@ -2511,6 +2592,32 @@ pub(crate) fn remove_stage_row_for_test(engine: &crate::Engine, physical: Collec
         .remove(physical.0.to_be_bytes().as_slice())
         .unwrap();
     txn.commit().unwrap();
+}
+
+/// Test only: remove every event row of `REGISTER` whose stored value is `value`, as a backup that lost a row would hold the register; how
+/// many went.
+#[cfg(test)]
+pub(crate) fn remove_event_rows_valued_for_test(engine: &crate::Engine, value: &[u8]) -> usize {
+    let txn = engine.begin_write(crate::WriterHolder::Ddl).unwrap();
+    let doomed = {
+        let table = txn.open_table(tables::REGISTER).unwrap();
+        let mut doomed = Vec::new();
+        for row in table.iter().unwrap() {
+            let (key, held) = row.unwrap();
+            if held.value() == value {
+                doomed.push(key.value().to_vec());
+            }
+        }
+        doomed
+    };
+    {
+        let mut table = txn.open_table(tables::REGISTER).unwrap();
+        for key in &doomed {
+            table.remove(key.as_slice()).unwrap();
+        }
+    }
+    txn.commit().unwrap();
+    doomed.len()
 }
 
 /// Test only: write a stage row in the form before the row named its stage (the creation's stamp key and the deadline only), as a development store of

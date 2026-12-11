@@ -3386,6 +3386,8 @@ impl Engine {
                                     entry.collection,
                                 ),
                                 entry.stamp,
+                                crate::ended_marks::Cause::Drop,
+                                Some((&target.db, &target.name)),
                             )?;
                             // And what the life standing here took in of the one
                             // that drop ended, before the drop was known (ADR-231).
@@ -3429,12 +3431,13 @@ impl Engine {
                 // it, which is nearly every drop, is the burial it always was.
                 // Decided in the transaction that buries.
                 let buried = matches!(
-                    self.drop_keeping_later_writes(
+                    self.drop_keeping_later_writes_as(
                         &target.db,
                         &target.name,
                         entry.stamp,
                         &|| self.check_walk(crate::WalkScope::Background),
                         crate::database_tombstone::Notify::Each,
+                        crate::ended_marks::Cause::Drop,
                     )?,
                     crate::late_drop::Dropped::Buried(true)
                 );
@@ -4041,6 +4044,12 @@ impl Engine {
                 owed.push((*id, *stamp));
             }
         }
+        // The names of the dropped collection, from the entry that drops it: the drop is recorded under them, and under its shadow's
+        let named: Option<kimmy_core::CollectionRef> = (entry.kind == OpKind::DropCollection)
+            .then_some(entry.body.as_deref())
+            .flatten()
+            .and_then(|body| bson::deserialize_from_slice(body).ok());
+        let names = named.as_ref().map(|target| (target.db.as_str(), target.name.as_str()));
         let key = crate::codec::oplog_key(&entry.stamp);
         let sent = crate::codec::encode_oplog_entry(entry);
         let (held, marked) = {
@@ -4062,7 +4071,7 @@ impl Engine {
             (held, marked)
         };
         let outcome = if held {
-            self.record_collection_drops(&owed)?;
+            self.record_collection_drops_as(&owed, crate::ended_marks::Cause::Drop, names)?;
             if let Some(window) = marked {
                 self.release_ddl_mark_with_effect(entry, &window)?;
             }
@@ -4075,7 +4084,7 @@ impl Engine {
                 txn.abort()?;
                 #[cfg(test)]
                 race_hooks::absorbed(race_hooks::Race::DdlAppend);
-                self.record_collection_drops(&owed)?;
+                self.record_collection_drops_as(&owed, crate::ended_marks::Cause::Drop, names)?;
                 if let crate::engine::Position::InWindow(window) = position {
                     self.release_ddl_mark_with_effect(entry, &window)?;
                 }
@@ -4100,6 +4109,17 @@ impl Engine {
                         };
                         if newer {
                             dropped.insert(id.0, crate::codec::oplog_key(stamp).as_slice())?;
+                            crate::ended_marks::record_collection_drop_in(
+                                &txn,
+                                crate::ended_marks::cause_of_id(
+                                    crate::ended_marks::Cause::Drop,
+                                    *id,
+                                    names,
+                                ),
+                                *id,
+                                crate::ended_marks::names_of_id(*id, names),
+                                stamp,
+                            )?;
                         }
                     }
                 }
