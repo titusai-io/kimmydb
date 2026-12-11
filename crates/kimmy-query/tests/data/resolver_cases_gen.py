@@ -13,7 +13,7 @@ R=os.environ['KIMMY_REFERENCE'].rstrip('/')+'/'
 # a fixture that both lists use is written once (a second `fn docs_<hash>` is E0428).
 _DOCS_WRITTEN = set()
 
-# The cases whose reference output differs between two identical runs (the tester's unstable.tsv:
+# The cases whose reference output differs between two identical runs (the reference harness's unstable.tsv:
 # case, set, kind, what, two proofs). A table must not assert the order of the UNSTABLE part.
 # Falls back to the one case this repository knew before the file existed, and says so.
 def unstable():
