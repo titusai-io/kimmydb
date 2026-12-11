@@ -1,10 +1,12 @@
 //! The change-stream WebSocket endpoint.
 
+use std::collections::HashMap;
+
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::response::Response;
-use kimmy_auth::Action;
-use kimmy_core::{Hlc, ResumeToken};
+use kimmy_auth::{Action, Principal};
+use kimmy_core::{CollectionId, Hlc, ResumeToken};
 use kimmy_storage::{ChangeEvent, WatchOptions, WatchScope};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -25,6 +27,17 @@ pub struct WatchQuery {
     pub full_document: bool,
 }
 
+/// How an open change stream attaches namespace metadata and filters system collections.
+enum StreamScope {
+    /// A single collection stream (`/v1/db/{db}/coll/{coll}/watch`).
+    Collection,
+    /// A database-wide stream (`/v1/db/{db}/watch`).
+    Database { db: String },
+    /// A cluster-wide stream (`/v1/watch`). System-database events are delivered only
+    /// when `principal` is authorized to watch them (ADR-079).
+    Cluster { principal: Principal },
+}
+
 pub async fn watch_collection(
     State(state): State<SharedState>,
     auth: Auth,
@@ -42,7 +55,49 @@ pub async fn watch_collection(
     // to report and easy to get wrong.
     auth.require(Action::Watch, &db, Some(&coll))?;
     let meta = crate::exec::collection(&state, &db, &coll)?;
+    open_watch(state, upgrade, WatchScope::Collection(meta.id), q, StreamScope::Collection)
+}
 
+pub async fn watch_database(
+    State(state): State<SharedState>,
+    auth: Auth,
+    Path(db): Path<String>,
+    QueryParams(q): QueryParams<WatchQuery>,
+    upgrade: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+) -> Result<Response, ApiError> {
+    let upgrade = upgrade?;
+    // Database-wide watch requires a grant covering `db.*` (`collection: None` in RBAC),
+    // and `__kimmy` never matches a wildcard (ADR-079).
+    auth.require(Action::Watch, &db, None)?;
+    open_watch(state, upgrade, WatchScope::Database(db.clone()), q, StreamScope::Database { db })
+}
+
+pub async fn watch_cluster(
+    State(state): State<SharedState>,
+    auth: Auth,
+    QueryParams(q): QueryParams<WatchQuery>,
+    upgrade: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+) -> Result<Response, ApiError> {
+    let upgrade = upgrade?;
+    // Cluster-wide watch requires `watch` over `*.*` (or `admin`). Events from the
+    // system database (`__kimmy`) are additionally gated per ADR-079 inside `pump`.
+    auth.require(Action::Watch, "*", None)?;
+    open_watch(
+        state,
+        upgrade,
+        WatchScope::Cluster,
+        q,
+        StreamScope::Cluster { principal: auth.principal().clone() },
+    )
+}
+
+fn open_watch(
+    state: SharedState,
+    upgrade: WebSocketUpgrade,
+    scope: WatchScope,
+    q: WatchQuery,
+    stream_scope: StreamScope,
+) -> Result<Response, ApiError> {
     let options = WatchOptions {
         resume_after: match &q.resume_after {
             Some(raw) => Some(ResumeToken::decode_client(raw).map_err(|e| match e {
@@ -58,7 +113,7 @@ pub async fn watch_collection(
     // Opening the stream here rather than inside the upgrade callback means an
     // expired resume token is reported as a 410 rather than as an immediate,
     // unexplained socket close.
-    let stream = state.engine.watch(WatchScope::Collection(meta.id), options).map_err(|e| {
+    let stream = state.engine.watch(scope, options).map_err(|e| {
         // "Not yet" names the members it waits for, and whether this member's list has each: a client is
         // told whom it waits for, and an operator can see that one is down. The member itself counts as listed.
         if let kimmy_storage::StorageError::Core(kimmy_core::Error::ResumeNotYet { behind }) = &e {
@@ -76,7 +131,7 @@ pub async fn watch_collection(
     // The pump's task is not waited for at the stop: after its storage step,
     // `ChangeStream::next`'s read, it receives and sends and never polls a
     // timer, so none can outlive the runtime's shutdown (0.40.2).
-    Ok(upgrade.on_upgrade(move |socket| pump(socket, state, stream, q.full_document)))
+    Ok(upgrade.on_upgrade(move |socket| pump(socket, state, stream, q.full_document, stream_scope)))
 }
 
 async fn pump(
@@ -84,7 +139,11 @@ async fn pump(
     state: SharedState,
     mut stream: kimmy_storage::ChangeStream,
     full_document: bool,
+    stream_scope: StreamScope,
 ) {
+    let mut namespaces: HashMap<CollectionId, (String, String)> = HashMap::new();
+    let users_id = CollectionId::derive(kimmy_auth::SYSTEM_DB, kimmy_auth::USERS_COLLECTION);
+    let roles_id = CollectionId::derive(kimmy_auth::SYSTEM_DB, kimmy_auth::ROLES_COLLECTION);
     // Woken when this member may have started refusing requests (ADR-202): a
     // stream that stayed open would go on delivering from a store that is now
     // known to be behind. No timer: the pump polls none (0.40.2).
@@ -141,6 +200,55 @@ async fn pump(
             }
             event = stream.next(&state.engine) => {
                 let Some(event) = event else { break };
+                // Resolve namespace for multi-collection scopes before rendering, and enforce
+                // ADR-079 system-database isolation on cluster streams.
+                let namespace = match (&stream_scope, &event) {
+                    (StreamScope::Collection, _) | (_, ChangeEvent::Invalidate { .. }) => None,
+                    (
+                        StreamScope::Database { db },
+                        ChangeEvent::Change { entry, .. },
+                    ) => {
+                        let resolved = resolve_namespace(
+                            &state.engine,
+                            &mut namespaces,
+                            entry.collection,
+                        );
+                        match resolved {
+                            Some((resolved_db, coll)) => Some((resolved_db, Some(coll))),
+                            None => Some((db.clone(), None)),
+                        }
+                    }
+                    (
+                        StreamScope::Cluster { principal },
+                        ChangeEvent::Change { entry, .. },
+                    ) => {
+                        let resolved = resolve_namespace(
+                            &state.engine,
+                            &mut namespaces,
+                            entry.collection,
+                        );
+                        match resolved {
+                            Some((db, coll)) => {
+                                if db == kimmy_auth::SYSTEM_DB
+                                    && !principal.can(Action::Watch, &db, Some(&coll))
+                                {
+                                    continue;
+                                }
+                                Some((db, Some(coll)))
+                            }
+                            None => {
+                                let is_known_system =
+                                    entry.collection == users_id || entry.collection == roles_id;
+                                if is_known_system
+                                    && !principal.can(Action::Watch, kimmy_auth::SYSTEM_DB, None)
+                                {
+                                    continue;
+                                }
+                                None
+                            }
+                        }
+                    }
+                };
                 // A loss entry of this member's own is an event of its own kind: the stream read what it reports with it
                 // and the render prints that.
                 let rendered = match &event {
@@ -152,10 +260,16 @@ async fn pump(
                     ChangeEvent::Change { entry, .. } if entry.kind.is_loss_record() => None,
                     _ => render(&event, full_document),
                 };
-                let payload = match rendered {
+                let mut payload = match rendered {
                     Some(p) => p,
                     None => continue,
                 };
+                if let Some((db, coll)) = namespace {
+                    payload["database"] = json!(db);
+                    if let Some(coll) = coll {
+                        payload["collection"] = json!(coll);
+                    }
+                }
                 if socket.send(Message::Text(payload.to_string().into())).await.is_err() {
                     break;
                 }
@@ -166,6 +280,20 @@ async fn pump(
         }
     }
     debug!("change stream socket closed");
+}
+
+fn resolve_namespace(
+    engine: &kimmy_storage::Engine,
+    cache: &mut HashMap<CollectionId, (String, String)>,
+    id: CollectionId,
+) -> Option<(String, String)> {
+    if let Some(found) = cache.get(&id) {
+        return Some(found.clone());
+    }
+    let meta = engine.collection_by_id(id).ok().flatten()?;
+    let pair = (meta.db, meta.name);
+    cache.insert(id, pair.clone());
+    Some(pair)
 }
 
 /// Going away, and another member serves: the close a client reads as
