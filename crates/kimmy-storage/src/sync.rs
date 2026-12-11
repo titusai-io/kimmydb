@@ -8640,6 +8640,9 @@ mod tests {
                 source: source.clone(),
                 chunk: 0,
                 source_hlc: Hlc::new(1, 0),
+                source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+                source_epoch: kimmy_core::Epoch::ZERO,
+                set: Hlc::new(1, 0),
                 source_oldest: None,
                 vector: vec![1.0, 0.0, 0.0, 0.0],
                 text: "t".into(),
@@ -8672,8 +8675,9 @@ mod tests {
 
         // A replicated delete is a tombstone into the shadow collection. It
         // removes a chunk from what a search can find, so it has to count
-        // exactly as a local `delete_vectors` does.
-        assert_eq!(a.delete_vectors(&shadow_a, &source).unwrap(), 1);
+        // exactly as a local removal of the chunk by its name does.
+        let chunk = kimmy_core::VectorRecord::id(&kimmy_core::ChunkSource::from(&source), 0);
+        assert!(a.delete(&shadow_a, &chunk).unwrap());
         sync(&a, &b);
         assert_eq!(
             b.count(&shadow_b, crate::WalkScope::Request).unwrap(),

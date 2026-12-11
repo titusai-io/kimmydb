@@ -130,6 +130,16 @@ pub enum StorageError {
     )]
     SwapInFlight { db: String, logical: String, deadline: kimmy_core::Hlc },
 
+    /// A client's put or delete of the vectors of a document was refused because this member does not have the
+    /// version of the document that the vectors it holds came from: it holds a set made from a version of the document
+    /// above the one it stores (the vectors came before the document), or it holds no record of the document at all.
+    /// Nothing was changed. The cause is the same in both: this member does not have that version yet, and the
+    /// request can be tried again, here or on another member, once it has.
+    #[error(
+        "this member does not have the document `{id}` of `{db}`.`{collection}` at the version its vectors were made from yet;          nothing was changed: retry after it has"
+    )]
+    DocumentNotHere { db: String, collection: String, id: String },
+
     /// A replicated entry or state of a `field` collection whose clock is more than the allowed
     /// skew ahead of this member's physical clock (U1). Nothing was written and nothing was
     /// witnessed: it applies once it is due. Not a fault of the peer or of this node, and never

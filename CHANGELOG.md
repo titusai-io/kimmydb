@@ -10,6 +10,18 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
+## Unreleased
+
+**Read before upgrading**
+
+- **0.63.0 is a wipe release.** Stop every member, wipe each member's data directory (move it aside), start every member on 0.63.0 on an empty one, then reseed from your source of truth. The storage schema is 13 and the cluster protocol is 5: 0.63.0 refuses, by name, a data directory or a backup written by 0.62 or older, and writes nothing to it, and it refuses a peer that speaks protocol 4. A cluster runs one release (ADR-127): there is no mixed-version cluster. Rolling back is one step: restore an older backup on the older binary (or start it on the data directories you moved aside). See [Upgrades](docs/operations.md#upgrades).
+
+### Changed
+
+- **A member holds one set of a document's vectors.** Every vector record carries the id of the write that made it, and the sets of a document are ordered by the version of the document they were made from and then by that id. A set that arrives from another member, by an entry, a snapshot page or a converge, that is lower than the one held is refused, and a higher one takes every record of the document with it. A write that makes fewer chunks no longer sends a delete for each chunk that goes. A document whose vectors are deleted, or put as none, keeps an empty set that no read of vectors shows, which says this version has none.
+- **The cleanup after a delete removes only the vectors of the versions at or below that delete.** A vector record carries the whole stamp of the version it was made from, and the cleanup compares whole stamps: two members that mint one Hlc are ordered by node, and a write that wins that tie keeps its vectors. A member's own removal of a document's vectors (a shorter set, a cleanup, a client's `DELETE`) is a delete of each row, so a restore can put a removed chunk back and a watcher of the vector collection is told of it.
+- **A client's put or delete of a document's vectors that this member cannot take yet is answered `503 document_not_here`, retry class `wait`,** where the member holds a set made from a version of the document above the one it stores, or, for a delete, holds no record of the document. Nothing is written.
+
 ## 0.62.0 - 2026-12-10
 
 0.62.0 gives a webhook receiver a token of its own and tells it to read again where a change cannot be sent, makes a change stream's resume on another member wait until that member holds what the client was shown, halts a host whose node has been restored elsewhere, judges a vector by what it was made from, and fixes a set of faults that left members holding different data. Its storage schema and cluster protocol change, so it is a `0.MINOR` bump and a wipe release.

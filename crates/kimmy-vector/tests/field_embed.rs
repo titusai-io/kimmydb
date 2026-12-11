@@ -595,6 +595,9 @@ async fn an_older_delete_that_leaves_the_document_alive_removes_no_client_vector
         source: one(),
         chunk: 0,
         source_hlc: stored_stamp(&world.a),
+        source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+        source_epoch: kimmy_core::Epoch::ZERO,
+        set: stored_stamp(&world.a),
         source_oldest: Some(stored_stamp(&world.a)),
         vector: vec![1.0, 0.0, 0.0, 0.0],
         text: "the client's".into(),
@@ -1276,7 +1279,9 @@ async fn a_mark_written_behind_a_running_scan_is_scanned_for_again() {
             let shadow = behind
                 .get_collection("shop", &kimmy_core::vector_meta::shadow_name("orders"))
                 .unwrap();
-            let removed = behind.delete_vectors(&shadow, &DocId::Int64(1)).unwrap();
+            let parent = behind.get_collection("shop", "orders").unwrap();
+            let removed =
+                behind.delete_vectors_of_a_client(&parent, &shadow, &DocId::Int64(1)).unwrap();
             behind.put_vector_rescan(orders_id(), false).unwrap();
             seen.store(removed == 1, std::sync::atomic::Ordering::SeqCst);
             false
@@ -1413,6 +1418,9 @@ fn the_client_puts_a_vector(m: &Engine) {
         source: one(),
         chunk: 0,
         source_hlc: stored_stamp(m),
+        source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+        source_epoch: kimmy_core::Epoch::ZERO,
+        set: m.new_vector_set(),
         source_oldest: None,
         vector: vec![1.0, 0.0, 0.0, 0.0],
         text: "the client's".to_string(),
@@ -1868,9 +1876,9 @@ async fn a_lagging_members_removal_reaches_the_owner(route: Route) {
     ls_worker.stop().await;
     let removals: Vec<OplogEntry> = own_vector_writes(&three.l)
         .into_iter()
-        .filter(|entry| entry.kind == OpKind::Delete)
+        .filter(|entry| text_written(entry).as_deref() == Some(""))
         .collect();
-    assert_eq!(removals.len(), 1, "premise: one removal of L's: {removals:?}");
+    assert_eq!(removals.len(), 1, "premise: one removal of L's, its empty set: {removals:?}");
     claim_os_vector_ends_of_its_text(&three, worker, route, &removals).await;
 }
 
@@ -1899,10 +1907,15 @@ fn stores_a_mixed_set(a: &Engine) {
         .expect("premise: a shadow");
     let record = stored_stamp(a);
     let config = orders_of(a).vector.expect("premise: configured").fingerprint();
+    // One set, minted now, so that it replaces the set the worker made.
+    let set = a.new_vector_set();
     let chunk = |chunk: u32, text: &str| VectorRecord {
         source: one(),
         chunk,
         source_hlc: record,
+        source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+        source_epoch: kimmy_core::Epoch::ZERO,
+        set,
         source_oldest: Some(record),
         vector: vec![1.0, 0.0, 0.0, 0.0],
         text: text.into(),
@@ -2149,6 +2162,9 @@ fn stores_a_current_set(a: &Engine) {
         source: one(),
         chunk,
         source_hlc: record,
+        source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+        source_epoch: kimmy_core::Epoch::ZERO,
+        set: record,
         source_oldest: Some(record),
         vector: vec![1.0, 0.0, 0.0, 0.0],
         text: format!("chunk {chunk}"),
@@ -2255,7 +2271,21 @@ fn removals_that_leave_no_set_beside_no_text_store_no_mark() {
     let shadow = a
         .get_collection("shop", &kimmy_core::vector_meta::shadow_name("orders"))
         .expect("premise: a shadow");
-    assert_eq!(a.delete_vectors(&shadow, &one()).unwrap(), 2, "premise: A removes both");
+    // The owner's own "no vectors" for a document with no text: it replaces both chunks with the empty set of this
+    // version, made against the text and the configuration it holds.
+    let config = orders_of(&a).vector.expect("premise: a configuration").fingerprint();
+    assert!(
+        a.put_an_empty_set_of_the_owner(
+            &shadow,
+            &one(),
+            a.document_stamp(&orders_of(&a), &one()).unwrap().expect("premise: document 1"),
+            config,
+            kimmy_storage::text_fingerprint("")
+        )
+        .unwrap(),
+        "premise: A writes its empty set"
+    );
+    assert_eq!(records_of(&a, "orders", &one()).len(), 0, "premise: A holds no chunk");
     let marks = b.vector_rescan_sequence().unwrap();
     b.apply_batch(&vector_rows_after(&a, held)).unwrap();
     assert_eq!(records_of(&b, "orders", &one()).len(), 0, "premise: no chunk is left");
@@ -2349,6 +2379,9 @@ async fn a_client_vector_and_a_stopped_worker()
         source: one(),
         chunk: 0,
         source_hlc: source,
+        source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+        source_epoch: kimmy_core::Epoch::ZERO,
+        set: source,
         source_oldest: Some(source),
         vector: vec![1.0, 0.0, 0.0, 0.0],
         text: "the client's".into(),

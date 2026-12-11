@@ -1416,12 +1416,10 @@ fn load_record(
     let Some(doc) = engine.get(shadow, &id)? else {
         return Ok(None);
     };
-    Ok(Some(
-        bson::deserialize_from_document(doc).map_err(|e| VectorError::MalformedResponse {
-            provider: "hnsw",
-            detail: e.to_string(),
-        })?,
-    ))
+    let record: VectorRecord = bson::deserialize_from_document(doc)
+        .map_err(|e| VectorError::MalformedResponse { provider: "hnsw", detail: e.to_string() })?;
+    // An empty set stands for a document with no vectors and has none to walk: no reader of vectors shows it.
+    Ok(Some(record).filter(|record| !record.is_empty_set()))
 }
 
 #[cfg(test)]
@@ -1466,6 +1464,9 @@ mod tests {
                 source: source.clone(),
                 chunk: 0,
                 source_hlc: Hlc::new(1, 0),
+                source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+                source_epoch: kimmy_core::Epoch::ZERO,
+                set: Hlc::new(1, 0),
                 source_oldest: None,
                 vector: pseudo_random(i as u64 + 1, dim),
                 text: format!("document {i}"),
@@ -1526,6 +1527,9 @@ mod tests {
                             source: source.clone(),
                             chunk: 0,
                             source_hlc: Hlc::new(1, 0),
+                            source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+                            source_epoch: kimmy_core::Epoch::ZERO,
+                            set: Hlc::new(1, 0),
                             source_oldest: None,
                             vector: vector(i),
                             text: format!("document {i}"),
@@ -2627,6 +2631,9 @@ mod tests {
                         source: source.clone(),
                         chunk: 0,
                         source_hlc: Hlc::new(1, 0),
+                        source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+                        source_epoch: kimmy_core::Epoch::ZERO,
+                        set: Hlc::new(1, 0),
                         source_oldest: None,
                         vector: vec![1.0, 0.0, 0.0, 0.0],
                         text: "the same".into(),
@@ -2723,6 +2730,9 @@ mod tests {
                             source: source.clone(),
                             chunk: 0,
                             source_hlc: Hlc::new(1, 0),
+                            source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+                            source_epoch: kimmy_core::Epoch::ZERO,
+                            set: Hlc::new(1, 0),
                             source_oldest: None,
                             vector: vector(i),
                             text: String::new(),
@@ -3226,6 +3236,9 @@ mod tests {
             source: id.clone(),
             chunk: 0,
             source_hlc: Hlc::new(1, 0),
+            source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+            source_epoch: kimmy_core::Epoch::ZERO,
+            set: Hlc::new(1, 0),
             source_oldest: None,
             vector,
             text: text.into(),
@@ -3274,6 +3287,9 @@ mod tests {
             source: ids[39].clone(),
             chunk: 1,
             source_hlc: Hlc::new(1, 0),
+            source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+            source_epoch: kimmy_core::Epoch::ZERO,
+            set: Hlc::new(1, 0),
             source_oldest: None,
             vector: vec![1.0, 0.0],
             text: "debris".into(),
@@ -3339,6 +3355,9 @@ mod tests {
                 source: tilde.clone(),
                 chunk: 0,
                 source_hlc: Hlc::new(1, 0),
+                source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+                source_epoch: kimmy_core::Epoch::ZERO,
+                set: Hlc::new(1, 0),
                 source_oldest: None,
                 vector: vec![0.999, 0.04],
                 text: "old tilde".into(),

@@ -92,6 +92,9 @@ fn chunk_of(source: i64, at: Hlc) -> VectorRecord {
         source: DocId::Int64(source),
         chunk: 0,
         source_hlc: at,
+        source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+        source_epoch: kimmy_core::Epoch::ZERO,
+        set: at,
         source_oldest: None,
         vector: vec![0.1, 0.2, 0.3, 0.4],
         text: "t".into(),
@@ -758,7 +761,9 @@ fn a_shadow_whose_parent_lost_its_configuration_goes_whatever_tombstones_it_hold
     let (_, kept) = d.insert_stamped(&on_d, doc! { "_id": 5i64 }).unwrap();
     let shadow = d.get_collection("shop", &kimmy_core::vector_meta::shadow_name("orders")).unwrap();
     d.put_vectors(&shadow, &DocId::Int64(5), &[chunk_of(5, kept.hlc)]).unwrap();
-    assert!(d.delete_vectors(&shadow, &DocId::Int64(5)).unwrap() > 0, "premise: a chunk removed");
+    // The chunk is removed by its name, which leaves the tombstone this test is about.
+    let chunk = kimmy_core::VectorRecord::id(&kimmy_core::ChunkSource::from(&DocId::Int64(5)), 0);
+    assert!(d.delete(&shadow, &chunk).unwrap(), "premise: a chunk removed");
     quiesce(&[&a, &d]);
     let parent = d.get_collection("shop", "orders").expect("the parent keeps its write");
     assert!(parent.vector.is_none(), "premise: its configuration was of the life before");

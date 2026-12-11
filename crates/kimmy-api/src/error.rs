@@ -115,6 +115,10 @@ pub enum ErrorCode {
     /// made the collection, or while that collection does not stand here (ADR-231): `503`, nothing read or written, retry.
     /// A late drop's sweep on a collection that stands does not set it off.
     VectorsSettling,
+    /// A client's put or delete of a document's vectors that this member cannot take yet: it holds a set made from a
+    /// version of the document above the one it stores, or no record of the document at all. `503`, nothing written,
+    /// retry: the member does not have that version yet.
+    DocumentNotHere,
     /// A schema change was addressed to a hidden staging copy of a replacing `$out` (ADR-272, decision 15): `400`, refused on the
     /// name mark before any lookup. Nothing was written, and no retry changes the answer.
     StageCollection,
@@ -240,7 +244,7 @@ impl fmt::Display for LogLevel {
 
 impl ErrorCode {
     /// Every variant, for the tests that hold the specification to this set.
-    pub const ALL: [ErrorCode; 36] = [
+    pub const ALL: [ErrorCode; 37] = [
         Self::BadRequest,
         Self::PayloadTooLarge,
         Self::DocumentTooLarge,
@@ -268,6 +272,7 @@ impl ErrorCode {
         Self::CollectionPurging,
         Self::SwapInProgress,
         Self::VectorsSettling,
+        Self::DocumentNotHere,
         Self::ClockAhead,
         Self::StageCollection,
         Self::OutcomeUnknown,
@@ -309,6 +314,7 @@ impl ErrorCode {
             Self::CollectionPurging => "collection_purging",
             Self::SwapInProgress => "swap_in_progress",
             Self::VectorsSettling => "vectors_settling",
+            Self::DocumentNotHere => "document_not_here",
             Self::ClockAhead => "clock_ahead",
             Self::StageCollection => "stage_collection",
             Self::OutcomeUnknown => "outcome_unknown",
@@ -382,6 +388,9 @@ impl ErrorCode {
             // The check ends by itself on this member, and a vector collection that arrived ahead of its own is usually
             // followed by it in a sync round. Wait; where its collection never arrives, dropping it is the way out.
             Self::VectorsSettling => Retry::Wait,
+            // This member has not yet taken the version of the document the vectors were made from; replication
+            // brings it, and another member that has it answers now. Wait.
+            Self::DocumentNotHere => Retry::Wait,
             // Replication brings this member what the client was shown, and the same token is then served. Another
             // member that holds it serves it now, but which one is not known here: the body names whom this one waits
             // for. Wait.
@@ -474,6 +483,8 @@ impl ErrorCode {
             | Self::SwapInProgress
             // Expected, and explained by the response itself.
             | Self::VectorsSettling
+            // Expected while replication has brought a set and not yet its document; the response explains itself.
+            | Self::DocumentNotHere
             // Expected while a client moves between members; the body names whom the member waits for.
             | Self::ResumeNotYet => None,
 
@@ -739,6 +750,16 @@ impl ApiError {
                      Nothing was read or written; retry. If its collection never arrives, drop it by this name"
                 ),
             )
+        }
+    }
+
+    /// A client's put or delete of the vectors of a document refused because this member does not have the version of
+    /// the document that the vectors it holds were made from yet, or no record of the document at all. Nothing was
+    /// written.
+    pub fn document_not_here(message: impl Into<String>) -> Self {
+        Self {
+            retry_after_secs: Some(VECTORS_SETTLING_RETRY_AFTER_SECS),
+            ..Self::new(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::DocumentNotHere, message)
         }
     }
 
@@ -1306,6 +1327,8 @@ impl From<StorageError> for ApiError {
             }
             // A vector configuration of a name that has a replacing `$out` in flight here: retryable, counted as `swap_in_progress`.
             e @ StorageError::SwapInFlight { .. } => ApiError::swap_in_progress(e.to_string()),
+            // A client's put or delete of vectors that this member cannot take until it has the document's version.
+            e @ StorageError::DocumentNotHere { .. } => ApiError::document_not_here(e.to_string()),
             // This member's own stamps would be refused by every other member until due: nothing was written, and
             // another member's clock is the one to use.
             StorageError::OwnStampsRefused(refusal) => ApiError::clock_ahead(&refusal),
@@ -1566,7 +1589,7 @@ mod tests {
         // Each level is a claim about what an alert on it would mean, and
         // ADR-136 argues them one at a time; this is that argument's fixture.
         use ErrorCode::*;
-        let expected: [(ErrorCode, Option<LogLevel>); 36] = [
+        let expected: [(ErrorCode, Option<LogLevel>); 37] = [
             // The caller's, every one, and answered in full by the response.
             (BadRequest, None),
             (PayloadTooLarge, None),
@@ -1588,6 +1611,7 @@ mod tests {
             (CollectionPurging, None),
             (SwapInProgress, None),
             (VectorsSettling, None),
+            (DocumentNotHere, None),
             (ResumeNotYet, None),
             (StageCollection, None),
             (ClockAhead, Some(LogLevel::Warn)),

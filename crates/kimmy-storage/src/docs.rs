@@ -272,6 +272,17 @@ impl WriteScope<'_> {
         Ok(())
     }
 
+    /// This scope's transaction, for the reads and removals the rules of one set of vectors make under the writer.
+    pub(crate) fn txn(&self) -> &WriteTxn<'_> {
+        &self.txn
+    }
+
+    /// Note that this scope wrote into its transaction without an entry (a row removed by the rules of one set), so
+    /// that it commits.
+    pub(crate) fn note_written(&mut self) {
+        self.wrote = true;
+    }
+
     /// Note that this scope changed a shadow collection's vectors, so
     /// `write_batch` bumps its generation once the commit has landed.
     pub(crate) fn touch_vector_generation(&mut self, shadow: CollectionId) {
@@ -1739,6 +1750,22 @@ impl Engine {
             None => DocRecord::tombstone(entry.stamp),
         };
 
+        // **One set of a document's vectors (`vector_set`).** A row of a vector collection is asked against the set this
+        // member holds of its document, here, in the transaction and before the row stamps are compared, by whatever
+        // brought it (an entry, a page's row, a converge's): the entry door's own test reads committed state and would
+        // not see the earlier rows of the run. A lower set is refused, and a higher one has taken every record of the
+        // document with it, and is stored whatever its key holds.
+        let (set_forced, set_refused, set_removed) = match Self::vector_record_of(coll, entry) {
+            Some(record) => {
+                let (door, removed) = self.ask_the_set_door(txn, coll, &record, &key)?;
+                match door {
+                    crate::vector_set::Door::Open { forced } => (forced, false, removed),
+                    crate::vector_set::Door::Shut => (false, true, removed),
+                }
+            }
+            None => (false, false, false),
+        };
+
         let (violations, filings, moved) = {
             let mut docs = txn.open_table(tables::DOCS)?;
             let existing = match docs.get((coll.id.0, key.as_slice()))? {
@@ -1750,9 +1777,15 @@ impl Engine {
             // have already applied this exact write — peers resend overlapping
             // ranges routinely — and treating that as a win would re-publish a
             // duplicate change-stream event.
-            let wins = match &existing {
-                Some(current) => incoming.stamp.wins_over(&current.stamp),
-                None => true,
+            let wins = if set_refused {
+                false
+            } else if set_forced {
+                true
+            } else {
+                match &existing {
+                    Some(current) => incoming.stamp.wins_over(&current.stamp),
+                    None => true,
+                }
             };
 
             if !wins {
@@ -1809,7 +1842,10 @@ impl Engine {
                     crate::engine::keep_unapplied(txn, entry, position)?
                 };
                 self.witness(&entry.stamp);
-                return Ok(RemoteApplied::not_applied(kept));
+                let applied = RemoteApplied::not_applied(kept);
+                // A set the arrival removed first (a held set that is history) is a write: an answer of "nothing was
+                // written" would roll it back with the page it came in.
+                return Ok(if set_removed { applied.written_all_the_same() } else { applied });
             }
 
             // The previous image is needed to remove the index entries it
@@ -1820,8 +1856,8 @@ impl Engine {
             };
 
             let winner = match existing {
-                Some(current) => current.merge(incoming.clone()),
-                None => incoming.clone(),
+                Some(current) if !set_forced => current.merge(incoming.clone()),
+                _ => incoming.clone(),
             };
             debug_assert_eq!(winner.stamp, incoming.stamp, "merge disagreed with wins_over");
 
@@ -2687,6 +2723,14 @@ pub(crate) enum RemoteApplied {
 }
 
 impl RemoteApplied {
+    /// An answer of "superseded" for an arrival that nevertheless wrote into the transaction.
+    fn written_all_the_same(self) -> Self {
+        match self {
+            Self::Superseded { released } => Self::Written { released },
+            other => other,
+        }
+    }
+
     /// What became of an entry taken and not applied.
     fn not_applied(kept: crate::engine::Kept) -> Self {
         if kept.appended {

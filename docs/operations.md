@@ -758,10 +758,10 @@ kept. They are `bad_request`, `payload_too_large`, `document_too_large`,
 `answer_too_large`, `id_too_large`, `validation_failed`, `unsupported_media_type`,
 `unauthorized`, `forbidden`, `not_found`, `conflict`, `duplicate_key`,
 `unique_violation`, `stage_collection`, `no_vectors`, `resume_token_expired`, `resume_not_yet`, `rate_limited`,
-`stale`, `collection_purging`, `swap_in_progress` and `vectors_settling`. Count them with `kimmy_responses_total{class="4xx"}`,
-except four that are `503`s: `collection_purging`, which the drop purger's own log lines already
+`stale`, `collection_purging`, `swap_in_progress`, `vectors_settling` and `document_not_here`. Count them with `kimmy_responses_total{class="4xx"}`,
+except five that are `503`s: `collection_purging`, which the drop purger's own log lines already
 account for; `vectors_settling`, which a member answers for a vector collection that cannot yet be read
-by its name; `resume_not_yet`, which a member answers to a change stream resumed from another member's token while it
+by its name; `document_not_here`, which a member answers to a client's put or delete of a document's vectors while it does not yet hold the version of the document those vectors were made from; `resume_not_yet`, which a member answers to a change stream resumed from another member's token while it
 lacks writes that client was shown (the body's `behind` names whom it waits for); and `swap_in_progress`, which a member answers while it holds a swap's
 binding it cannot yet make visible (`kimmy_register_waiting_for_stage` and its
 sync logs say why; 0.62.0 writes no such binding, so it never answers it). `swap_in_progress` is also counted by code, in
@@ -2964,12 +2964,12 @@ and the CLI it installed is not currently distributed ([ADR-193](decisions.md)).
 ## Upgrades
 
 KimmyDB runs one version in a cluster, and an upgrade that changes data wipes the
-data. The on-disk **storage schema** is checked on open, and 0.62.0 and later open only
-schema **12** (0.61.x opens only schema 11; 0.58.0 to 0.60.x open only schema 7):
+data. The on-disk **storage schema** is checked on open, and 0.63.0 and later open only
+schema **13** (0.62.x opens only schema 12; 0.61.x opens only schema 11; 0.58.0 to 0.60.x open only schema 7):
 
 | Stored version | Behaviour |
 |---|---|
-| Older than this build | **Refused to start**, by name: the message names the build that wrote the store and says `0.62.0 does not upgrade stores; stop every member, wipe this data directory, start on an empty one and reseed.` If the store holds collections under names 0.62 reserves (a name that contains `.__stg.` or `.__rc.`, which 0.61 let a client make), the message also **lists them** (twenty, then how many more) and says what to do: 0.61.0 has no rename, so copy each collection to a new name and drop the original **on 0.61.0, before you wipe**, or the reseed will refuse the name. The list is read from the store without writing to it; a store that cannot be opened read-only (it needs repair) gets the message without the list, and the refusal of an older **backup** cannot list names at all. A store of this schema is never scanned: its stages and recreations hold such names legitimately. Nothing is written to the store |
+| Older than this build | **Refused to start**, by name: the message names the build that wrote the store and says `0.63.0 does not upgrade stores; stop every member, wipe this data directory, start on an empty one and reseed.` If the store holds collections under names 0.62 reserves (a name that contains `.__stg.` or `.__rc.`, which 0.61 let a client make), the message also **lists them** (twenty, then how many more) and says what to do: 0.61.0 has no rename, so copy each collection to a new name and drop the original **on 0.61.0, before you wipe**, or the reseed will refuse the name. The list is read from the store without writing to it; a store that cannot be opened read-only (it needs repair) gets the message without the list, and the refusal of an older **backup** cannot list names at all. A store of this schema is never scanned: its stages and recreations hold such names legitimately. Nothing is written to the store |
 | Equal | Opens normally |
 | Newer | **Refuses to start** |
 
@@ -2997,6 +2997,11 @@ Every member must run one release.
 protocol 3 did one that spoke 2. The `Pushed` reply carries how long a peer will refuse an entry for
 its clock, and the handshake carries each member's epoch: a peer that names protocol 4 and no epoch
 is refused by name too. Every member must run one release.
+
+**Cluster protocol 5.** 0.63.0 speaks 5, and refuses a peer that speaks 4 at the handshake as
+protocol 4 did one that spoke 3. A vector record carries the id of its set, `set`, and the whole stamp of the version of the document it
+was made from (`source_hlc`, `source_node`, `source_epoch`), in the rows that travel in entries and in snapshot
+pages, and a record without them does not decode. Every member must run one release.
 
 **Upgrading from 0.52.x or older to 0.53.0: stop all, wipe, start all, reseed.**
 1. Stop every member.
@@ -3075,6 +3080,18 @@ The stamps and the resume tokens that clients hold change with it: a stamp (`if_
 0.60 is refused as malformed, naming what was sent. A client that keeps a stamp or a token
 across the upgrade must discard it. **Rolling back:** stop every member, then start 0.60.x on
 the data directories moved aside at the upgrade.
+
+**Upgrading from 0.62.x to 0.63.0: stop all, wipe, start all, reseed.** **The storage schema is 13
+and the cluster protocol is 5, so 0.63.0 refuses a 0.62 store and a 0.62 backup by name, and writes
+nothing to them: wipe first.** There is no migration code, and (ADR-127) no mixed-version cluster:
+stop every member before starting any on 0.63.0. A vector record carries the id of its set, so the
+vectors of 0.62 are not read. Rolling back: stop every member, then start 0.62.x on the data
+directories moved aside at the upgrade.
+1. Stop every member.
+2. Move each data directory aside (it is the rollback) and create an empty one
+   with the same owner.
+3. Start every member on 0.63.0, check `/readyz` on each and that `/v1/topology`
+   lists every member live, then reseed from your source of truth.
 
 **Upgrading from 0.61.x to 0.62.0: stop all, wipe, start all, reseed.** **The storage schema is 12
 and the cluster protocol is 4, so 0.62.0 refuses a 0.61 store and a 0.61 backup by name, and writes

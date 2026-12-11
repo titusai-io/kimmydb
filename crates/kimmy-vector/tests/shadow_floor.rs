@@ -79,6 +79,9 @@ fn chunk(id: i64, source_hlc: Hlc, vector: [f32; 4], text: &str) -> VectorRecord
         source: DocId::Int64(id),
         chunk: 0,
         source_hlc,
+        source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+        source_epoch: kimmy_core::Epoch::ZERO,
+        set: source_hlc,
         source_oldest: Some(source_hlc),
         vector: vector.to_vec(),
         text: text.into(),
@@ -399,7 +402,8 @@ fn dropped_where_one_member_has_not_heard() -> Unheard {
 /// W writes one chunk for a document, as made from the version `source_hlc`.
 fn written_unheard(w: &Engine, id: i64, source_hlc: Hlc, vector: [f32; 4], text: &str) {
     let shadow = shadow_of(w).expect("premise: W holds the shadow");
-    let record = chunk(id, source_hlc, vector, text);
+    let mut record = chunk(id, source_hlc, vector, text);
+    record.set = w.new_vector_set();
     w.put_vectors(&shadow, &DocId::Int64(id), &[record]).unwrap();
 }
 
@@ -1093,7 +1097,10 @@ fn dropped_by_its_entry() -> GoneShadow {
         x.insert(&orders, doc! { "_id": id, "text": "old" }).unwrap();
     }
     x.configure_vectors("shop", "orders", config()).unwrap();
-    put(&x, 1, [1.0, 0.0, 0.0, 0.0], OLD_TEXT);
+    // Made from the version of document 1 itself, so that a later vector made from it is not below this one.
+    let made = made_from_on(&x, 1);
+    let first = chunk(1, made, [1.0, 0.0, 0.0, 0.0], OLD_TEXT);
+    x.put_vectors(&shadow_of(&x).expect("premise: a shadow"), &DocId::Int64(1), &[first]).unwrap();
     w.apply_batch(&entries(&x)).unwrap();
     m.apply_batch(&entries(&x)).unwrap();
     later();

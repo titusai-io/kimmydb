@@ -37,6 +37,11 @@ pub const SCHEMA_8_RELEASE: &str = "0.61.0";
 /// peer of an earlier release is refused at the handshake, by this name.
 pub const PROTOCOL_4_RELEASE: &str = "0.62.0";
 
+/// The release that introduced cluster protocol 5: a stored vector row carries the id of its set (`set`), and a member
+/// takes a row by the order of the sets it belongs to, so a peer that writes or reads a row without it cannot share a
+/// document's vectors with this one. A peer of an earlier release is refused at the handshake, by this name.
+pub const PROTOCOL_5_RELEASE: &str = "0.63.0";
+
 /// The release that introduced storage schema 10, and with it the refusal of a
 /// store or backup an older build wrote. Schema 10 changes how an index keys a
 /// path through arrays (a missing field, a scalar element and an empty array
@@ -57,6 +62,12 @@ pub const SCHEMA_11_RELEASE: &str = "0.61.0";
 /// and is refused, by this name, with the upgrade stop all, wipe, start all, reseed. The one place the storage
 /// refusals name it.
 pub const SCHEMA_12_RELEASE: &str = "0.62.0";
+
+/// The release that introduced storage schema 13 and its wipe: a stored vector row carries the id of its set (`set`), a
+/// document's vectors are one set at a time, an empty set is a live row, and a removal of rows is no tombstone. A store
+/// or backup of an older schema holds none of it and is refused, by this name, with the upgrade stop all, wipe, start
+/// all, reseed. The one place the storage refusals name it.
+pub const SCHEMA_13_RELEASE: &str = "0.63.0";
 
 /// Short commit hash, with no decoration; `unknown` without git.
 pub const COMMIT: &str = env!("KIMMY_BUILD_COMMIT");

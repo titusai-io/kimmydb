@@ -377,6 +377,15 @@ members at once are concurrent writes, and the newest stamp wins: a `DELETE`
 served by a member that has not yet received a newer `PUT`, and whose clock is
 behind, loses to it, and the newer set stands.
 
+**A document's vectors are one set at a time on every member.** Each `PUT` makes one set, with an id of its own,
+and a set is ordered by the version of the document it was made from and then by that id. A member that holds a
+set refuses a lower one that arrives from another member, and a higher one replaces it whole, so a later `PUT` of
+fewer chunks leaves no chunk of the longer set behind on any member. A `DELETE`, or a `PUT` of no chunks, leaves an
+empty set in the first chunk's place that says this version of the document has none; a read of the vectors never
+shows it. A `PUT` or a `DELETE` that would be lower than the set a member holds, because the vectors came before the
+document, is answered `503 document_not_here` (retry class `wait`) and changes nothing, and so is a `DELETE` through a
+member that holds no record of the document at all.
+
 Requires `write` on the collection — this is derived data about a document you
 can already write, not an administrative act. The document must exist (there is
 no HLC to attach otherwise, so a missing one is `404`), and every vector must

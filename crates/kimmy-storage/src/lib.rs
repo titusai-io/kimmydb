@@ -77,6 +77,7 @@ pub mod tables;
 pub mod test_pull;
 mod tombstone_horizon;
 pub mod validator;
+mod vector_set;
 mod vector_source;
 pub mod vectors;
 pub mod verified;

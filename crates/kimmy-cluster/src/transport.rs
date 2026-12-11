@@ -1002,6 +1002,9 @@ fn is_local_failure(e: &kimmy_storage::StorageError) -> bool {
         // nobody's failure, and never an apply's.
         | E::SwappedNameKeepsNoVectors { .. }
         | E::SwapInFlight { .. }
+        // A client's vector put or delete refused because this member lacks the version of the document its vectors
+        // were made from: nobody's failure, and never an apply's.
+        | E::DocumentNotHere { .. }
         // Placed, but never asked: a clock refusal is answered as `ProtocolError::ClockStop` by the
         // callers (`from_storage`, the push receiver) before this is, and it is nobody's failure.
         | E::ClockRefused(_) => false,
@@ -13258,7 +13261,7 @@ mod tests {
         };
         assert_eq!(
             reason,
-            "this member speaks cluster protocol 4 (KimmyDB 0.62.0); the peer speaks none \
+            "this member speaks cluster protocol 5 (KimmyDB 0.63.0); the peer speaks none \
              (0.52.x or older); every member must run one release"
         );
         assert_eq!(answer, Message::Fault(reason));
@@ -13292,7 +13295,7 @@ mod tests {
         let (refused, answer) = tokio::join!(refusing, asking);
         assert!(matches!(refused, Err(ProtocolError::Release(_))), "{refused:?}");
         let Message::Fault(reason) = answer else { panic!("expected a Fault, got {answer:?}") };
-        assert!(reason.contains("protocol 4") && reason.contains("cluster protocol 2"), "{reason}");
+        assert!(reason.contains("protocol 5") && reason.contains("cluster protocol 2"), "{reason}");
     }
 
     /// A `Welcome` that names no protocol is refused by the initiator, which
