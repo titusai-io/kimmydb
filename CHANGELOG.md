@@ -19,6 +19,7 @@ breaking changes and says so here; a `0.x.PATCH` bump never does.
 ### Added
 
 - **A pipeline on the database that starts from `$documents`: `POST /v1/db/{db}/aggregate`.** Its first stage is `$documents`, an array of documents or an expression that gives one, and the rest is any pipeline the collection route takes: a `$lookup` or `$unionWith` reads collections of the database, and a `$merge` or `$out` writes. It needs `read` on the database, and the documents count against the pipeline's document and memory limits. `$unionWith` takes its pipeline-only form, with no `coll`, when that pipeline begins with `$documents`. `$documents` is refused anywhere else, inside a `$facet` and a `$lookup` sub-pipeline included, and a `$lookup` without `from` stays refused. See [`$documents`](docs/aggregation.md#documents).
+- **Change streams over a whole database and over every database: `GET /v1/db/{db}/watch` and `GET /v1/watch`.** Both are WebSocket streams that take the query parameters and resume tokens of the collection stream and answer its refusals. Their events carry `database` and `collection`, and dropping one collection does not end them. The database stream needs `watch` over the whole database, and the stream over every database needs `watch` over every database (or `admin`); it leaves out the events of the system database unless the caller may watch it (ADR-079). See [Change streams](docs/change-streams.md).
 
 ## 0.63.1 - 2026-12-14
 
