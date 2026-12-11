@@ -430,6 +430,39 @@ mod tests {
     }
 
     #[test]
+    fn min_and_max_ms_round_trip_through_timestamp_from_millisecond() {
+        // `offset_at` clamps to `[min_ms(), max_ms()]` and falls back to 0 if
+        // `Timestamp::from_millisecond` refuses the clamped instant. Pin that
+        // both bounds round-trip so a tz crate bump cannot silently drop
+        // far-past or far-future lookups into the `Err(_) => 0` fallback.
+        let min = min_ms();
+        let max = max_ms();
+        for edge in [min, min + 1, max - 1, max] {
+            let ts = Timestamp::from_millisecond(edge).unwrap_or_else(|e| {
+                panic!("edge {edge} refused by Timestamp::from_millisecond: {e}")
+            });
+            assert_eq!(ts.as_millisecond(), edge, "edge {edge} did not round-trip");
+        }
+
+        // Far-future lookups must read each zone's current rule rather than
+        // falling back to 0, and far-past lookups must match `min_ms()`.
+        let year_2100_end = 4_133_980_799_999; // 2100-12-31T23:59:59.999Z
+        let mut non_zero_zones = 0_usize;
+        for name in ZONES {
+            let zone = Zone::parse(name).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let current = zone.offset_at(year_2100_end);
+            if current != 0 {
+                non_zero_zones += 1;
+            }
+            assert_eq!(zone.offset_at(max), current, "{name} at max_ms");
+            assert_eq!(zone.offset_at(max - 1), current, "{name} at max_ms-1");
+            assert_eq!(zone.offset_at(i64::MAX), current, "{name} at i64::MAX");
+            assert_eq!(zone.offset_at(i64::MIN), zone.offset_at(min), "{name} at i64::MIN");
+        }
+        assert!(non_zero_zones >= 10, "expected non-UTC zones to guard against the 0 fallback");
+    }
+
+    #[test]
     fn tz_golden_the_offsets_the_bounds_and_the_accepted_names_are_what_the_file_pins() {
         let got = golden_text();
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/expr/tz_golden.txt");
