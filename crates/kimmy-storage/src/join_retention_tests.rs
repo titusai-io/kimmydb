@@ -130,7 +130,7 @@ fn the_horizon_of_a_collection_uses_its_own_join_retention() {
         let writer = a.field_writer(coll).unwrap();
         assert_eq!(writer.retention_ms, expected, "the writer carries the collection's R");
         let raw = {
-            use redb::ReadableDatabase;
+            use redb::{ReadableDatabase, ReadableTable};
             let txn = a.db().begin_read().unwrap();
             let docs = txn.open_table(crate::tables::DOCS).unwrap();
             let key = crate::docs::doc_key(&id).unwrap();

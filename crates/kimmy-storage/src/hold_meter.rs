@@ -235,11 +235,11 @@ thread_local! {
 }
 
 /// Run one backend call, metering it if this thread has a meter installed.
-pub(crate) fn io<T>(
+pub(crate) fn io<T, E>(
     kind: Io,
     bytes: usize,
-    call: impl FnOnce() -> std::io::Result<T>,
-) -> std::io::Result<T> {
+    call: impl FnOnce() -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
     let Some((cpu, write_calls)) =
         METER.with(|m| m.borrow().as_ref().map(|m| (m.cpu, m.write_calls)))
     else {
@@ -771,27 +771,30 @@ impl MeteredBackend {
     fn checked<T>(
         &self,
         name: &'static str,
-        call: impl FnOnce() -> std::io::Result<T>,
-    ) -> std::io::Result<T> {
+        call: impl FnOnce() -> std::result::Result<T, redb::BackendError>,
+    ) -> std::result::Result<T, redb::BackendError> {
         let result = match self.health.injected(name) {
-            Some(error) => Err(error),
+            Some(error) => Err(redb::BackendError::Io(error)),
             None => call(),
         };
         if let Err(error) = &result {
-            self.health.record(name, error);
+            match error {
+                redb::BackendError::Io(io_err) => self.health.record(name, io_err),
+                other => self.health.record(name, &std::io::Error::other(other.to_string())),
+            }
         }
         result
     }
 }
 
 impl redb::StorageBackend for MeteredBackend {
-    fn len(&self) -> std::result::Result<u64, std::io::Error> {
+    fn len(&self) -> std::result::Result<u64, redb::BackendError> {
         #[cfg(test)]
         test_hooks::backend_call(Io::Len);
         self.checked("len", || io(Io::Len, 0, || self.inner.len()))
     }
 
-    fn read(&self, offset: u64, out: &mut [u8]) -> std::result::Result<(), std::io::Error> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> std::result::Result<(), redb::BackendError> {
         let bytes = out.len();
         #[cfg(test)]
         test_hooks::backend_call(Io::Read);
@@ -803,7 +806,7 @@ impl redb::StorageBackend for MeteredBackend {
         })
     }
 
-    fn set_len(&self, len: u64) -> std::result::Result<(), std::io::Error> {
+    fn set_len(&self, len: u64) -> std::result::Result<(), redb::BackendError> {
         #[cfg(test)]
         test_hooks::backend_call(Io::SetLen);
         #[cfg(test)]
@@ -818,7 +821,7 @@ impl redb::StorageBackend for MeteredBackend {
         self.checked("set_len", || io(Io::SetLen, 0, || self.inner.set_len(len)))
     }
 
-    fn sync_data(&self) -> std::result::Result<(), std::io::Error> {
+    fn sync_data(&self) -> std::result::Result<(), redb::BackendError> {
         #[cfg(test)]
         test_hooks::backend_call(Io::Sync);
         // Before the call: a commit that attempted a sync and then failed,
@@ -830,7 +833,7 @@ impl redb::StorageBackend for MeteredBackend {
         synced
     }
 
-    fn write(&self, offset: u64, data: &[u8]) -> std::result::Result<(), std::io::Error> {
+    fn write(&self, offset: u64, data: &[u8]) -> std::result::Result<(), redb::BackendError> {
         #[cfg(test)]
         test_hooks::backend_call(Io::Write);
         #[cfg(test)]
@@ -838,7 +841,7 @@ impl redb::StorageBackend for MeteredBackend {
         self.checked("write", || io(Io::Write, data.len(), || self.inner.write(offset, data)))
     }
 
-    fn close(&self) -> std::result::Result<(), std::io::Error> {
+    fn close(&self) -> std::result::Result<(), redb::BackendError> {
         let closed = self.inner.close();
         self.lock.release();
         closed
@@ -1739,7 +1742,7 @@ mod tests {
     fn hold_of_writes(writes: u64, spin: Duration, sleep_from: Option<(u64, Duration)>) -> Meter {
         let scope = Scope::hold();
         for i in 0..writes {
-            let _ = io(Io::Write, 4_096, || {
+            let _ = io(Io::Write, 4_096, || -> Result<(), ()> {
                 match sleep_from {
                     Some((from, d)) if i >= from => std::thread::sleep(d),
                     _ => test_hooks::spin(spin),
@@ -1957,7 +1960,7 @@ mod tests {
             .open(&path)
             .unwrap();
         let shared = file.try_clone().unwrap();
-        let inner = redb::backends::FileBackend::new(file).unwrap();
+        let inner = redb::backends::FileBackend::new(file);
         let lock = crate::store_lock::StoreLock::take(&shared, &inner).unwrap();
         let backend = MeteredBackend::new(inner, lock, Default::default());
         let other = std::fs::File::open(&path).unwrap();
@@ -2066,9 +2069,9 @@ mod tests {
     #[test]
     fn a_cpu_clock_that_fails_mid_hold_records_no_cpu() {
         let scope = Scope::hold();
-        let _ = io(Io::Write, 4_096, || Ok(()));
+        let _ = io(Io::Write, 4_096, || -> Result<(), ()> { Ok(()) });
         test_hooks::CPU_CLOCK_FAILS.with(|f| f.set(true));
-        let _ = io(Io::Write, 4_096, || Ok(()));
+        let _ = io(Io::Write, 4_096, || -> Result<(), ()> { Ok(()) });
         test_hooks::CPU_CLOCK_FAILS.with(|f| f.set(false));
         let (meter, cpu) = scope.finish();
         test_hooks::reset();

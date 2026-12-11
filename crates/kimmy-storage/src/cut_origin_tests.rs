@@ -12,7 +12,7 @@ use kimmy_core::{
     CollectionId, DocId, Epoch, Hlc, NodeId, OpKind, OplogEntry, Origin, ProviderConfig, Stamp,
     ValidatorSpec, VectorConfig,
 };
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 
 use crate::{
     Defer, DefinitionAsk, DefinitionOutcome, DigestOutcome, Engine, IndexField, RetentionPolicy,
@@ -499,7 +499,7 @@ fn oplog_bytes_from(e: &Engine, from: Hlc) -> u64 {
     let oplog = txn.open_table(tables::OPLOG).unwrap();
     let start = codec::oplog_key_lower_bound(from);
     oplog
-        .range::<&[u8]>(start.as_slice()..)
+        .range(start.as_slice()..)
         .unwrap()
         .map(|row| {
             let (key, value) = row.unwrap();

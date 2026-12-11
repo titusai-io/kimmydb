@@ -10,7 +10,7 @@ use kimmy_core::merge_state::{
     LossKey, LossKind, LossValue, MStamp, MergeState, Path, Value, WriterId,
 };
 use kimmy_core::{CollectionId, DocId, Hlc, MergePolicy, OpKind, OplogEntry, Stamp, VersionVector};
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 
 use crate::{Engine, PeerWindow, SyncOutcome, WalkScope, physical_now_ms};
 

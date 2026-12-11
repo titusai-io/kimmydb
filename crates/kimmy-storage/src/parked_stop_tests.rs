@@ -15,7 +15,7 @@ use kimmy_core::{
     ValidatorSpec, VersionVector, database_drop_id,
 };
 
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 
 use crate::register::{Carried, carried_rows};
 use crate::{

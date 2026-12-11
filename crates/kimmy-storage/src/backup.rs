@@ -1072,6 +1072,7 @@ mod tests {
         // The state after the data commit and before the sidecar: no sidecar.
         std::fs::remove_file(crate::format::sidecar_path(&path)).unwrap();
         {
+            use redb::ReadableTable as _;
             let db = redb::Builder::new().open_read_only(&path).unwrap();
             let txn = db.begin_read().unwrap();
             let meta = txn.open_table(tables::META).unwrap();

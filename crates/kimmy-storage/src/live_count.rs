@@ -1830,8 +1830,8 @@ mod tests {
         txn.commit().unwrap();
         let db = engine.db();
         let r = db.begin_read().unwrap();
-        let stored =
-            r.open_table(tables::LIVE_COUNTS_THROUGH).unwrap().get(THROUGH).unwrap().unwrap();
+        let table = r.open_table(tables::LIVE_COUNTS_THROUGH).unwrap();
+        let stored = table.get(THROUGH).unwrap().unwrap();
         assert_ne!(stored.value(), b"a-forged-mark", "the carry survived the flush");
     }
 

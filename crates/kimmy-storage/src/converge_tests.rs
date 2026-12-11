@@ -46,7 +46,7 @@ fn value(e: &Engine, id: i64) -> Option<i32> {
 }
 
 fn held_row(e: &Engine, id: i64) -> bool {
-    use redb::ReadableDatabase;
+    use redb::{ReadableDatabase, ReadableTable};
     let key = crate::docs::doc_key(&DocId::Int64(id)).unwrap();
     let txn = e.db().begin_read().unwrap();
     let table = txn.open_table(crate::tables::DOCS).unwrap();
@@ -844,7 +844,7 @@ fn a_newer_tombstone_over_a_held_older_tombstone_replaces_it() {
     later();
     a.delete(&ca, &DocId::Int64(1)).unwrap();
     let raw = |e: &Engine| {
-        use redb::ReadableDatabase;
+        use redb::{ReadableDatabase, ReadableTable};
         let key = crate::docs::doc_key(&DocId::Int64(1)).unwrap();
         let txn = e.db().begin_read().unwrap();
         let table = txn.open_table(crate::tables::DOCS).unwrap();

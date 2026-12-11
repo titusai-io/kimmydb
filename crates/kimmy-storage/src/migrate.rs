@@ -10,7 +10,7 @@
 //! because this build does not upgrade stores, a newer one because a newer
 //! build wrote it.
 
-use redb::{Database, ReadableDatabase};
+use redb::{Database, ReadableDatabase, ReadableTable};
 
 use crate::error::{RefusedKind, Result, StorageError};
 use crate::tables;

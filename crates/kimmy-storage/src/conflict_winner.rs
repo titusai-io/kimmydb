@@ -10,7 +10,7 @@ use kimmy_core::merge_state::{LossAt, MStamp, Value};
 
 use crate::engine::Engine;
 use crate::error::Result;
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 
 use crate::{codec, tables};
 

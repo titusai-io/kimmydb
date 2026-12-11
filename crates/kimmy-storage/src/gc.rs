@@ -205,7 +205,7 @@ impl Engine {
                 // the next pass finds the same garbage.
                 let oplog = open_walk_table(&txn, tables::OPLOG, self.walk(WalkScope::Background))?;
                 let mut keys: Vec<Vec<u8>> = Vec::new();
-                for row in oplog.range::<&[u8]>(..bound.as_slice())? {
+                for row in oplog.range(..bound.as_slice())? {
                     let (key, _) = row?;
                     let key = key.value();
                     // not a row: the row's key, kept when it will not decode.
@@ -509,7 +509,7 @@ impl Engine {
                 let mut last = None;
                 let mut seen = 0usize;
                 let mut exhausted = true;
-                for row in docs.range::<(u64, &[u8])>((start, std::ops::Bound::Unbounded))? {
+                for row in docs.range((start, std::ops::Bound::Unbounded))? {
                     let (key, value) = row?;
                     let (collection, doc_key) = key.value();
                     last = Some((collection, doc_key.to_vec()));

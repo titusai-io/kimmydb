@@ -17,7 +17,7 @@
 //! build's restore still does -- never carries the record, whichever build
 //! restores it.
 
-use redb::{ReadTransaction, ReadableDatabase, WriteTransaction};
+use redb::{ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
 
 use tracing::warn;
 

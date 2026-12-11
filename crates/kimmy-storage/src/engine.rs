@@ -1884,7 +1884,7 @@ impl Engine {
             redb::DatabaseError::DatabaseAlreadyOpen => crate::format::in_use(path),
             e => e.into(),
         };
-        let inner = redb::backends::FileBackend::new(file).map_err(already_open)?;
+        let inner = redb::backends::FileBackend::new(file);
         let lock = crate::store_lock::StoreLock::take(&locked, &inner).map_err(already_open)?;
         let grant = lock.grant();
         let backend =
@@ -5103,7 +5103,7 @@ impl Engine {
                     Some(key) => Bound::Excluded(key.as_slice()),
                     None => Bound::Unbounded,
                 };
-                for row in held.range::<&[u8]>((from, Bound::Unbounded))? {
+                for row in held.range((from, Bound::Unbounded))? {
                     let (key, _) = row?;
                     let key = key.value();
                     last = Some(key.to_vec());
@@ -9174,15 +9174,17 @@ pub(crate) fn collection_stands_under(
     Ok(false)
 }
 
+pub(crate) type DocKeyRange<'a> =
+    (std::ops::Bound<(u64, &'a [u8])>, std::ops::Bound<(u64, &'a [u8])>);
+pub(crate) type IndexKeyRange =
+    (std::ops::Bound<tables::IndexKey<'static>>, std::ops::Bound<tables::IndexKey<'static>>);
+
 /// Key range covering every document in a collection.
 /// [`doc_range`], starting strictly after `after` when one is given.
 ///
 /// Exclusive on purpose: a cursor names the last row already delivered, so
 /// including it would hand the caller a duplicate at every page boundary.
-pub(crate) fn doc_range_after(
-    id: CollectionId,
-    after: Option<&[u8]>,
-) -> impl std::ops::RangeBounds<(u64, &[u8])> {
+pub(crate) fn doc_range_after(id: CollectionId, after: Option<&[u8]>) -> DocKeyRange<'_> {
     use std::ops::Bound;
     let start = match after {
         Some(key) => Bound::Excluded((id.0, key)),
@@ -9195,7 +9197,7 @@ pub(crate) fn doc_range_after(
     (start, end)
 }
 
-pub(crate) fn doc_range(id: CollectionId) -> impl std::ops::RangeBounds<(u64, &'static [u8])> {
+pub(crate) fn doc_range(id: CollectionId) -> DocKeyRange<'static> {
     use std::ops::Bound;
     let start = Bound::Included((id.0, [].as_slice()));
     let end = match id.0.checked_add(1) {
@@ -9206,9 +9208,7 @@ pub(crate) fn doc_range(id: CollectionId) -> impl std::ops::RangeBounds<(u64, &'
 }
 
 /// Key range covering every index entry in a collection.
-pub(crate) fn index_range(
-    id: CollectionId,
-) -> impl std::ops::RangeBounds<(u64, u32, &'static [u8], &'static [u8])> + Clone + 'static {
+pub(crate) fn index_range(id: CollectionId) -> IndexKeyRange {
     use std::ops::Bound;
     let start = Bound::Included((id.0, 0u32, [].as_slice(), [].as_slice()));
     let end = match id.0.checked_add(1) {
@@ -9330,20 +9330,20 @@ mod tests {
     }
 
     impl redb::StorageBackend for CountingBackend {
-        fn len(&self) -> std::result::Result<u64, std::io::Error> {
+        fn len(&self) -> std::result::Result<u64, redb::BackendError> {
             self.inner.len()
         }
-        fn read(&self, offset: u64, out: &mut [u8]) -> std::result::Result<(), std::io::Error> {
+        fn read(&self, offset: u64, out: &mut [u8]) -> std::result::Result<(), redb::BackendError> {
             self.read.fetch_add(out.len() as u64, std::sync::atomic::Ordering::Relaxed);
             self.inner.read(offset, out)
         }
-        fn set_len(&self, len: u64) -> std::result::Result<(), std::io::Error> {
+        fn set_len(&self, len: u64) -> std::result::Result<(), redb::BackendError> {
             self.inner.set_len(len)
         }
-        fn sync_data(&self) -> std::result::Result<(), std::io::Error> {
+        fn sync_data(&self) -> std::result::Result<(), redb::BackendError> {
             self.inner.sync_data()
         }
-        fn write(&self, offset: u64, data: &[u8]) -> std::result::Result<(), std::io::Error> {
+        fn write(&self, offset: u64, data: &[u8]) -> std::result::Result<(), redb::BackendError> {
             self.inner.write(offset, data)
         }
     }
@@ -9398,7 +9398,7 @@ mod tests {
         let read = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
         let backend = CountingBackend {
-            inner: redb::backends::FileBackend::new(file).unwrap(),
+            inner: redb::backends::FileBackend::new(file),
             read: std::sync::Arc::clone(&read),
         };
         let db = Database::builder().set_cache_size(1 << 20).create_with_backend(backend).unwrap();

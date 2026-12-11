@@ -36,7 +36,6 @@
 //! bounded read with its reason, and a listed walk opens its tables here.
 
 use std::borrow::Borrow;
-use std::ops::RangeBounds;
 
 use redb::{AccessGuard, Key, ReadableTable, TableDefinition, Value};
 
@@ -175,13 +174,12 @@ impl<K: Key + 'static, V: Value + 'static> TableTypes for redb::Table<'_, K, V> 
 
 impl<'e, T> WalkTable<'e, T> {
     /// The table's rows in `range`, checking the stop before each.
-    pub(crate) fn range<'a, KR>(
+    pub(crate) fn range(
         &self,
-        range: impl RangeBounds<KR> + 'a,
+        range: impl redb::KeyRange<T::K>,
     ) -> Result<Rows<'e, redb::Range<'_, T::K, T::V>>>
     where
         T: TableTypes + ReadableTable<T::K, T::V>,
-        KR: Borrow<<T::K as Value>::SelfType<'a>> + 'a,
     {
         self.walk.check()?;
         Ok(Rows { rows: self.table.range(range)?, walk: self.walk, stopped: false })

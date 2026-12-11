@@ -1265,7 +1265,7 @@ fn take_carry_stage(
     let mut table = txn.open_table(tables::SNAPSHOT_CARRY_STAGE)?;
     let bounds = (Bound::Included(prefix.as_slice()), Bound::Excluded(end.as_slice()));
     let mut taken = Vec::new();
-    for row in table.range::<&[u8]>(bounds)? {
+    for row in table.range(bounds)? {
         let (key, value) = row?;
         let key = key.value();
         let Some(&tag) = key.get(prefix.len()) else {
@@ -1385,7 +1385,7 @@ impl Engine {
         let prefix = carry_stage_prefix(peer, scope);
         let end = carry_stage_end(&prefix);
         let bounds = (Bound::Included(prefix.as_slice()), Bound::Excluded(end.as_slice()));
-        let mut rows = table.range::<&[u8]>(bounds)?;
+        let mut rows = table.range(bounds)?;
         Ok(rows.next().transpose()?.is_some())
     }
 
@@ -1399,7 +1399,7 @@ impl Engine {
         let end = carry_stage_end(&prefix);
         let bounds = (Bound::Included(prefix.as_slice()), Bound::Excluded(end.as_slice()));
         let mut staged = Vec::new();
-        for row in table.range::<&[u8]>(bounds).unwrap() {
+        for row in table.range(bounds).unwrap() {
             let (key, value) = row.unwrap();
             let key = key.value();
             let tag = key[prefix.len()];
@@ -1916,8 +1916,7 @@ impl Engine {
                     Some(next) => Bound::Excluded((next, [].as_slice())),
                     None => Bound::Unbounded,
                 };
-                let mut rows =
-                    docs.range::<(u64, &[u8])>((Bound::Included((id.0, [].as_slice())), end))?;
+                let mut rows = docs.range((Bound::Included((id.0, [].as_slice())), end))?;
                 if let Some(row) = rows.next_back() {
                     Some(row?.0.value().1.to_vec())
                 } else {
@@ -1970,7 +1969,7 @@ impl Engine {
                     Some(next) => Bound::Excluded((next, [].as_slice())),
                     None => Bound::Unbounded,
                 };
-                for row in docs.range::<(u64, &[u8])>((start, end))? {
+                for row in docs.range((start, end))? {
                     let (key, value) = row?;
                     let (collection, doc_key) = key.value();
                     // A scoped snapshot ends at the last key it had when it began.
