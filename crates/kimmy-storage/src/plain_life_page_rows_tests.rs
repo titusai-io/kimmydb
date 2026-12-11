@@ -44,7 +44,7 @@ use kimmy_core::{
     CollectionBind, CollectionCreate, CollectionId, CollectionRef, DocId, Hlc, IndexField,
     IndexMeta, LossLimits, MergePolicy, OpKind, OplogEntry, Stamp, VersionVector,
 };
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 
 use crate::register::{BaseOptions, Carried};
 use crate::{Engine, PeerWindow, SnapshotProgress, SyncOutcome, WalkScope, physical_now_ms};

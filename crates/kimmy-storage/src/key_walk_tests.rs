@@ -9,6 +9,7 @@
 
 use kimmy_core::Epoch;
 use kimmy_core::Origin;
+use redb::ReadableTable;
 use std::cell::Cell;
 use std::time::Duration;
 

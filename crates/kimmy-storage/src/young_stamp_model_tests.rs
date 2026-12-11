@@ -646,7 +646,7 @@ fn rows(e: &Engine, id: CollectionId) -> Rows {
     let empty: &[u8] = &[];
     let mut out = Rows::new();
     for row in docs
-        .range::<(u64, &[u8])>((
+        .range((
             std::ops::Bound::Included((id.0, empty)),
             std::ops::Bound::Excluded((id.0 + 1, empty)),
         ))

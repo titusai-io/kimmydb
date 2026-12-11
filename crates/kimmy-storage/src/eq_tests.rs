@@ -53,7 +53,7 @@ use kimmy_core::{
     CollectionId, DocId, Hlc, OpKind, OplogEntry, Origin, RegisterEvent, Stamp, VersionVector,
     database_drop_id,
 };
-use redb::{ReadableDatabase, ReadableTableMetadata};
+use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata};
 
 use super::{
     A, B, C, Cluster, DB, LETTERS, NAMES, Op, Res, Route, Step, Track, base, env_u64, err,

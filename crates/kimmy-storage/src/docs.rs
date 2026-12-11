@@ -2855,7 +2855,7 @@ impl Engine {
                     None => Bound::Included(first.as_slice()),
                 };
                 let range = (lower, Bound::Included(last_possible.as_slice()));
-                for row in table.range::<&[u8]>(range)? {
+                for row in table.range(range)? {
                     let (row_key, _) = row?;
                     rows += 1;
                     last = Some(row_key.value().to_vec());

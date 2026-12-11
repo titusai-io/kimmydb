@@ -429,7 +429,7 @@ fn a_page_without_a_horizon_and_a_scoped_snapshot_adopt_nothing() {
 // -- The 0.49 line is not this build (review revA M1) ------------------------------------------
 
 fn held_row(e: &Engine, id: i64) -> bool {
-    use redb::ReadableDatabase;
+    use redb::{ReadableDatabase, ReadableTable};
     let key = crate::docs::doc_key(&kimmy_core::DocId::Int64(id)).unwrap();
     let txn = e.db().begin_read().unwrap();
     let table = txn.open_table(crate::tables::DOCS).unwrap();

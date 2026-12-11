@@ -182,7 +182,7 @@ impl crate::Engine {
     /// row at the same or a newer stamp already supersedes does not. Anything this cannot read
     /// counts as a write. Only for the lab's hook.
     pub(crate) fn lab_hook_entry_would_write(&self, entry: &OplogEntry) -> bool {
-        use redb::ReadableDatabase;
+        use redb::{ReadableDatabase, ReadableTable};
         let Some(id) = &entry.doc_id else {
             return true;
         };

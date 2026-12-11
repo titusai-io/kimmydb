@@ -14,7 +14,7 @@ use bson::doc;
 use kimmy_core::{
     DocId, Hlc, MergePolicy, NodeId, OpKind, OplogEntry, ResumeToken, Stamp, VersionVector,
 };
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 
 use crate::snapshot::{SNAPSHOT_PAGE, SnapshotProgress};
 use crate::sync::{PeerWindow, SyncOutcome};

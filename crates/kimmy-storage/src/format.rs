@@ -40,7 +40,7 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
@@ -48,11 +48,11 @@ use crate::error::{RefusedKind, Result, StorageError};
 use crate::tables;
 
 /// The redb major.minor this build is compiled against. `Cargo.toml` pins redb
-/// to `~4.6`, so a patch release is the only kind that can arrive unnoticed; a
+/// to `~5.0`, so a patch release is the only kind that can arrive unnoticed; a
 /// test holds this constant to `Cargo.lock`.
-pub const REDB_MAJOR_MINOR: (u64, u64) = (4, 6);
+pub const REDB_MAJOR_MINOR: (u64, u64) = (5, 0);
 
-/// The file-format byte redb 4.6 writes in each commit slot, the same as 4.1's.
+/// The file-format byte redb 5.0 writes in each commit slot, the same as 4.1's.
 /// A test creates a store and reads it back.
 pub const REDB_FILE_FORMAT: u8 = 3;
 
@@ -1241,6 +1241,21 @@ mod tests {
         assert_refused_untouched(&copy, &BuildVersions::ours(), "the next start");
     }
 
+    /// An older redb major.minor than this build's (stepping down to the
+    /// previous major when this build sits on `.0`).
+    fn older_redb_minor() -> (u64, u64) {
+        if REDB_MAJOR_MINOR.1 > 0 {
+            (REDB_MAJOR_MINOR.0, REDB_MAJOR_MINOR.1 - 1)
+        } else {
+            (REDB_MAJOR_MINOR.0 - 1, 9)
+        }
+    }
+
+    fn older_redb_string() -> String {
+        let (major, minor) = older_redb_minor();
+        format!("{major}.{minor}")
+    }
+
     /// The mirror of the newer-redb tests: this build's redb does not open a
     /// store another minor wrote, in either direction (the 0.54.0 move from
     /// redb 4.3 to 4.4 is a wipe release). Refused by name, before anything is
@@ -1248,7 +1263,7 @@ mod tests {
     #[test]
     fn an_older_redb_minor_in_the_sidecar_is_refused_untouched_with_the_way_out() {
         let (_dir, path) = a_store();
-        let older = format!("{}.{}", REDB_MAJOR_MINOR.0, REDB_MAJOR_MINOR.1 - 1);
+        let older = older_redb_string();
         with_sidecar(&path, |s| s.redb_version = older.clone());
         assert_refused_untouched(&path, &BuildVersions::ours(), "redb minor");
         match Engine::open(&path) {
@@ -1270,7 +1285,7 @@ mod tests {
     /// records it on every open): damaged, never stamped.
     #[test]
     fn with_no_sidecar_an_older_or_missing_redb_in_meta_is_refused_untouched() {
-        let older = format!("{}.{}", REDB_MAJOR_MINOR.0, REDB_MAJOR_MINOR.1 - 1);
+        let older = older_redb_string();
         for (what, edit) in [
             ("older redb", Some(older.as_bytes().to_vec())),
             ("unreadable redb", Some(b"four".to_vec())),
@@ -1305,7 +1320,7 @@ mod tests {
     fn a_dirty_store_an_older_redb_wrote_with_no_sidecar_stops_and_is_not_restamped() {
         let (dir, live) = a_store();
         std::fs::remove_file(sidecar_path(&live)).unwrap();
-        let older = format!("{}.{}", REDB_MAJOR_MINOR.0, REDB_MAJOR_MINOR.1 - 1);
+        let older = older_redb_string();
         let copy = dir.path().join("copy.redb");
         {
             let db = redb::Database::create(&live).unwrap();
@@ -1387,7 +1402,7 @@ mod tests {
             check(&db),
             Err(StorageError::RefusedStore { kind: RefusedKind::Damaged, .. })
         ));
-        record(&db, Some(&format!("{major}.{}", minor - 1)));
+        record(&db, Some(&older_redb_string()));
         match check(&db) {
             Err(StorageError::RefusedStore { kind: RefusedKind::Older, why }) => {
                 assert!(why.contains("stop every member"), "{why}")
@@ -1426,10 +1441,7 @@ mod tests {
         assert_eq!(recorded(&db), ours);
         // This build's: untouched. A patch is not a boundary, and is not rewritten.
         crate::migrate::record_redb_version(&db, &build, &path).unwrap();
-        for other in [
-            format!("{}.{}", build.redb.0, build.redb.1 - 1),
-            format!("{}.{}", build.redb.0, build.redb.1 + 1),
-        ] {
+        for other in [older_redb_string(), format!("{}.{}", build.redb.0, build.redb.1 + 1)] {
             let txn = db.begin_write().unwrap();
             txn.open_table(tables::META)
                 .unwrap()
@@ -1580,7 +1592,7 @@ mod tests {
     #[test]
     fn the_older_minor_message_is_the_one_the_documentation_quotes() {
         let (_dir, path) = a_store();
-        let older = format!("{}.{}", REDB_MAJOR_MINOR.0, REDB_MAJOR_MINOR.1 - 1);
+        let older = older_redb_string();
         with_sidecar(&path, |s| s.redb_version = older.clone());
         let written_by = read_sidecar(&path).unwrap().written_by;
         let expected = format!(
@@ -2081,10 +2093,7 @@ mod tests {
         engine.backup_to(&mut backup, crate::WalkScope::Request).unwrap();
         drop(engine);
 
-        let older_redb = BuildVersions {
-            redb: (REDB_MAJOR_MINOR.0, REDB_MAJOR_MINOR.1 - 1),
-            ..BuildVersions::ours()
-        };
+        let older_redb = BuildVersions { redb: older_redb_minor(), ..BuildVersions::ours() };
         let dir = tempfile::tempdir().unwrap();
         let restored = dir.path().join("kimmy.redb");
         crate::backup::restore_with(&restored, &mut backup.as_slice(), &older_redb).unwrap();
@@ -3035,7 +3044,7 @@ mod tests {
         let (_dir, path) = a_store();
         let engine = Engine::open(&path).unwrap();
         let other = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
-        let backend = redb::backends::FileBackend::new(other).unwrap();
+        let backend = redb::backends::FileBackend::new(other);
         assert!(matches!(
             backend.try_lock_range(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded),
             Ok(false)
@@ -3085,7 +3094,7 @@ mod tests {
             *p.borrow_mut() = Some(Box::new(move |path: &Path| {
                 let other = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
                 let flock = other.try_lock();
-                let backend = redb::backends::FileBackend::new(other).unwrap();
+                let backend = redb::backends::FileBackend::new(other);
                 let range =
                     backend.try_lock_range(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded);
                 *record.borrow_mut() = Some((

@@ -898,7 +898,7 @@ impl Engine {
         let oplog = open_walk_table(txn, tables::OPLOG, self.walk(WalkScope::Background))?;
         let start = codec::oplog_key_lower_bound(from);
         let mut found: BTreeMap<CollectionId, BTreeSet<Vec<u8>>> = BTreeMap::new();
-        for row in oplog.range::<&[u8]>(start.as_slice()..)? {
+        for row in oplog.range(start.as_slice()..)? {
             let (key, value) = row?;
             let (key, value) = (key.value(), value.value());
             if !spend.charge((key.len() + value.len()) as u64) {

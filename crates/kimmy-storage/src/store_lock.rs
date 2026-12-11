@@ -201,7 +201,7 @@ impl StoreLock {
     ) -> Result<(Relocked, std::fs::File), redb::DatabaseError> {
         let file = std::fs::OpenOptions::new().read(true).write(true).open(database)?;
         let clone = file.try_clone()?;
-        let backend = redb::backends::FileBackend::new(file)?;
+        let backend = redb::backends::FileBackend::new(file);
         let lock = StoreLock::take(&clone, &backend)?;
         Ok((Relocked { backend, lock }, clone))
     }
@@ -300,7 +300,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = std::fs::File::create(dir.path().join("kimmy.redb")).unwrap();
         let clone = file.try_clone().unwrap();
-        let backend = redb::backends::FileBackend::new(file).unwrap();
+        let backend = redb::backends::FileBackend::new(file);
         let lock = StoreLock::take(&clone, &backend).unwrap();
         (dir, backend, lock)
     }

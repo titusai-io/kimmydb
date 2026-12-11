@@ -4,7 +4,7 @@
 
 use bson::doc;
 use kimmy_core::{DocId, DocRecord, Hlc, MergePolicy, OplogEntry};
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 
 use crate::{CollectionMeta, Engine, SnapshotProgress, WalkScope, tables};
 

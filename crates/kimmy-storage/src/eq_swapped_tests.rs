@@ -21,6 +21,7 @@
 //! ([`World::end_with_the_creators_joiner_stopped`]), and the ends of the worlds a scoped pull builds.
 
 use kimmy_core::{CollectionBind, Epoch, MergePolicy, Origin};
+use redb::ReadableTable;
 
 use crate::UnknownCollection;
 

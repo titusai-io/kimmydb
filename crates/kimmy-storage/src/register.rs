@@ -1982,7 +1982,7 @@ pub(crate) fn carry_rows(
             Err(e) => return Err(e.into()),
         };
         let start = from.map_or(Bound::Unbounded, Bound::Excluded);
-        for row in table.range::<&[u8]>((start, Bound::Unbounded))? {
+        for row in table.range((start, Bound::Unbounded))? {
             let (key, value) = row?;
             let cost = key.value().len() + value.value().len() + crate::snapshot::CARRIED_ROW_FRAME;
             if !rows.is_empty() && used + cost > room {

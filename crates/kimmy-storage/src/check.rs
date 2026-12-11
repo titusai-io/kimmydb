@@ -614,11 +614,11 @@ impl CowBackend {
 }
 
 impl redb::StorageBackend for CowBackend {
-    fn len(&self) -> std::result::Result<u64, std::io::Error> {
+    fn len(&self) -> std::result::Result<u64, redb::BackendError> {
         Ok(self.overlay().len)
     }
 
-    fn read(&self, offset: u64, out: &mut [u8]) -> std::result::Result<(), std::io::Error> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> std::result::Result<(), redb::BackendError> {
         let overlay = self.overlay();
         let end = offset.checked_add(out.len() as u64).filter(|&end| end <= overlay.len);
         let Some(end) = end else {
@@ -628,14 +628,14 @@ impl redb::StorageBackend for CowBackend {
                 overlay.len
             );
             self.tally.passed_end(why.clone());
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, why));
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, why).into());
         };
         // Most reads touch nothing redb wrote: one read of the file.
         let first = offset / BLOCK;
         let last = end.saturating_sub(1) / BLOCK;
         let untouched = !(first..=last).any(|b| overlay.blocks.contains_key(&b));
         if untouched && end <= overlay.base_limit {
-            return self.read_file(offset, out);
+            return Ok(self.read_file(offset, out)?);
         }
         let mut done = 0usize;
         while done < out.len() {
@@ -658,7 +658,7 @@ impl redb::StorageBackend for CowBackend {
         Ok(())
     }
 
-    fn set_len(&self, len: u64) -> std::result::Result<(), std::io::Error> {
+    fn set_len(&self, len: u64) -> std::result::Result<(), redb::BackendError> {
         let mut overlay = self.overlay();
         if len < overlay.len {
             overlay.base_limit = overlay.base_limit.min(len);
@@ -674,11 +674,11 @@ impl redb::StorageBackend for CowBackend {
         Ok(())
     }
 
-    fn sync_data(&self) -> std::result::Result<(), std::io::Error> {
+    fn sync_data(&self) -> std::result::Result<(), redb::BackendError> {
         Ok(())
     }
 
-    fn write(&self, offset: u64, data: &[u8]) -> std::result::Result<(), std::io::Error> {
+    fn write(&self, offset: u64, data: &[u8]) -> std::result::Result<(), redb::BackendError> {
         let mut overlay = self.overlay();
         let mut done = 0usize;
         while done < data.len() {
@@ -694,7 +694,7 @@ impl redb::StorageBackend for CowBackend {
                         OVERLAY_CAP_BYTES >> 20
                     );
                     self.tally.fail(why.clone());
-                    return Err(std::io::Error::other(why));
+                    return Err(std::io::Error::other(why).into());
                 }
                 let bytes = self.file_block(block, overlay.base_limit)?;
                 overlay.blocks.insert(block, bytes);
@@ -710,7 +710,7 @@ impl redb::StorageBackend for CowBackend {
 
     /// Nothing to release: the store's lock is held on another descriptor,
     /// released by the check once redb has closed, and never by this.
-    fn close(&self) -> std::result::Result<(), std::io::Error> {
+    fn close(&self) -> std::result::Result<(), redb::BackendError> {
         Ok(())
     }
 

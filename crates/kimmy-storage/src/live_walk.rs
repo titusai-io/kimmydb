@@ -307,11 +307,10 @@ pub(crate) fn run(db: &Database, forced: Option<&'static str>) -> Result<Option<
         {
             let docs = txn.open_table(tables::DOCS)?;
             let range = match &cursor.after {
-                Some((collection, key)) => docs.range::<(u64, &[u8])>((
-                    Bound::Excluded((*collection, key.as_slice())),
-                    Bound::Unbounded,
-                ))?,
-                None => docs.range::<(u64, &[u8])>(..)?,
+                Some((collection, key)) => {
+                    docs.range((Bound::Excluded((*collection, key.as_slice())), Bound::Unbounded))?
+                }
+                None => docs.range(..)?,
             };
             for row in range {
                 if chunk_rows % stop_every() == 0 || since_look >= stop_every_bytes() {

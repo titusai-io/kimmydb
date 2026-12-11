@@ -24,7 +24,7 @@ use std::sync::Arc;
 use kimmy_core::{
     CollectionId, DocId, Hlc, NodeId, OpKind, OplogEntry, Origin, Stamp, VersionVector,
 };
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
