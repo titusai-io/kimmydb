@@ -66,6 +66,9 @@ pub mod open_progress;
 pub mod purge;
 pub mod refusal_hint;
 mod register;
+mod register_carry;
+#[cfg(test)]
+mod register_carry_tests;
 mod remake;
 mod retention_record;
 pub mod rewind;
@@ -549,6 +552,7 @@ pub use open_progress::{
 pub use own_clock::OwnStampRefusal;
 pub use purge::PurgeCounters;
 pub use refusal_hint::{HintKind, RefusalHint};
+pub use register_carry::register_limit;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use snapshot::SnapshotReaderHook;
 pub use snapshot::{

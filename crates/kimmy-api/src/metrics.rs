@@ -464,7 +464,7 @@ pub struct MetricsSnapshot {
     /// Documents a snapshot page carried that this member skipped, in the order of `kimmy_storage::SNAPSHOT_SKIP_LABELS`: the series
     /// `kimmy_snapshot_documents_skipped_total{within_grant}`.
     pub snapshot_documents_skipped: [u64; kimmy_storage::SNAPSHOT_SKIP_LABELS.len()],
-    /// The size of the register carry last built for a snapshot's last page: the gauge `kimmy_snapshot_register_carry_bytes`.
+    /// The size of this member's swap register carry, computed directly from the register tables: the gauge `kimmy_snapshot_register_carry_bytes`.
     pub snapshot_register_carry_bytes: u64,
     pub commits: u64,
     pub fsyncs: u64,
@@ -2277,7 +2277,7 @@ impl Metrics {
              # HELP kimmy_snapshot_documents_skipped_total Documents a snapshot page carried that this member skipped because it holds no collection for them and has no tombstone to say the collection is gone, by `within_grant`: `true` when the document's stamp is at or below the snapshot's grant (nothing will serve it again: a physical of a swapped name this member never held, or a vector shadow whose parent was buried, are the known cases), `false` when it is above the grant (the entries route serves it). The page still applies. Expected to read 0 on a join; a value that rises names a snapshot whose documents arrived without their collection. This member's own count. Not part of any state, and not replicated.\n\
              # TYPE kimmy_snapshot_documents_skipped_total counter\n\
              {snapshot_skip_lines}\
-             # HELP kimmy_snapshot_register_carry_bytes The size, in bytes, of the register carry this member last built for the last page of a snapshot it served: the sender's events in effect, its stage rows and its post-drop rows. The carry rides one page whole, and a page holds 63 MiB, which is about 180,000 swaps cluster-wide at about 365 bytes each: past that a snapshot cannot be served, and the answer is an error naming the size. A warning at half of that is logged at most once an hour. 0 on a member that has served no snapshot. This member's own measure, not part of any state and not replicated.\n\
+             # HELP kimmy_snapshot_register_carry_bytes The size, in bytes, of this member's swap register carry, computed directly from its register tables (events in effect, stage rows, post-drop rows, and their names rows) on every member without waiting for a snapshot. The named budget is 63 MiB (about 180,000 swaps cluster-wide at about 365 bytes each). Warnings at a quarter and at half of that budget are each logged at most once an hour. This member's own measure, not part of any state and not replicated.\n\
              # TYPE kimmy_snapshot_register_carry_bytes gauge\n\
              kimmy_snapshot_register_carry_bytes {snapshot_register_carry_bytes}\n\
              # HELP kimmy_clock_hlc_lead_seconds How far this member's logical clock leads its own physical clock, in whole seconds rounded up; 0 when it does not. A gauge, read at scrape. Replication cannot push it past max_clock_skew_secs, so a value above that is a member whose own clock ran ahead: every other member holds back its entries, and its schema changes and replacing $out requests are refused with 503 clock_ahead, until the lead is gone. Fix the clock; if the lead is long, wipe the member and rejoin it.\n\
@@ -4528,7 +4528,7 @@ kimmy_sync_reserved_names_refused_total 8266
 # TYPE kimmy_snapshot_documents_skipped_total counter
 kimmy_snapshot_documents_skipped_total{within_grant=\"true\"} 8241
 kimmy_snapshot_documents_skipped_total{within_grant=\"false\"} 8242
-# HELP kimmy_snapshot_register_carry_bytes The size, in bytes, of the register carry this member last built for the last page of a snapshot it served: the sender's events in effect, its stage rows and its post-drop rows. The carry rides one page whole, and a page holds 63 MiB, which is about 180,000 swaps cluster-wide at about 365 bytes each: past that a snapshot cannot be served, and the answer is an error naming the size. A warning at half of that is logged at most once an hour. 0 on a member that has served no snapshot. This member's own measure, not part of any state and not replicated.
+# HELP kimmy_snapshot_register_carry_bytes The size, in bytes, of this member's swap register carry, computed directly from its register tables (events in effect, stage rows, post-drop rows, and their names rows) on every member without waiting for a snapshot. The named budget is 63 MiB (about 180,000 swaps cluster-wide at about 365 bytes each). Warnings at a quarter and at half of that budget are each logged at most once an hour. This member's own measure, not part of any state and not replicated.
 # TYPE kimmy_snapshot_register_carry_bytes gauge
 kimmy_snapshot_register_carry_bytes 8251
 # HELP kimmy_clock_hlc_lead_seconds How far this member's logical clock leads its own physical clock, in whole seconds rounded up; 0 when it does not. A gauge, read at scrape. Replication cannot push it past max_clock_skew_secs, so a value above that is a member whose own clock ran ahead: every other member holds back its entries, and its schema changes and replacing $out requests are refused with 503 clock_ahead, until the lead is gone. Fix the clock; if the lead is long, wipe the member and rejoin it.

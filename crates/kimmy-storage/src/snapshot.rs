@@ -733,17 +733,15 @@ pub struct RegisterCarry {
 
 /// What a row of the carry costs on the wire besides its key and value: the array that holds the pair and the two binary headers. A bound,
 /// as [`DOCUMENT_OVERHEAD`] is for a document.
-const CARRY_ROW_FRAME: usize = 32;
+pub(crate) const CARRY_ROW_FRAME: usize = 32;
 /// What a row of the names and options carry (a [`CarriedRow`]) costs on the wire besides its key and value, a bound the sender counts
 /// its page against. Its own, and not [`CARRY_ROW_FRAME`], which was sized for the register carry's bare pairs: a `CarriedRow` is a
 /// three-field struct in an array, so it also costs its index as text in the array (up to 6 digits in a page of at most 64 MiB), the
 /// document's frame, and the name, type and length of its three fields. Measured against the real encoding at the widest index by
 /// `the_carried_row_overhead_bounds_the_encoding`.
 pub(crate) const CARRIED_ROW_FRAME: usize = 64;
-/// How often the warning that the carry is over half a page may be logged: an hour.
-const REGISTER_CARRY_WARN_EVERY_MS: u64 = 60 * 60 * 1000;
 /// What the carry costs besides its rows: its three lists and the field that holds it.
-const CARRY_FRAME: usize = 64;
+pub(crate) const CARRY_FRAME: usize = 64;
 
 impl RegisterCarry {
     /// The bytes the carry takes on a page, as the sender measures it: the length of every key and value, a frame for each row and one
@@ -1709,29 +1707,16 @@ impl Engine {
         SNAPSHOT_PAGE_BYTES
     }
 
-    /// The carry's size is the gauge `kimmy_snapshot_register_carry_bytes`, set each time a carry is built; and at half of what a page can
-    /// hold it is a warning, once an hour, that names what the register has grown to and that its compaction is due.
+    /// Record the carry's size in `kimmy_snapshot_register_carry_bytes` and
+    /// evaluate the quarter and half warnings against [`Engine::register_carry_limit`].
     fn note_register_carry(&self, carry: &RegisterCarry, names_bytes: usize) {
-        use std::sync::atomic::Ordering::Relaxed;
         let bytes = carry.encoded_len() + names_bytes;
-        self.snapshot_register_carry_bytes.store(bytes as u64, Relaxed);
-        let cap = self.snapshot_carry_cap();
-        if bytes.saturating_mul(2) < cap {
-            return;
-        }
-        let now = crate::physical_now_ms();
-        let last = self.register_carry_warned_ms.load(Relaxed);
-        if last != 0 && now.saturating_sub(last) < REGISTER_CARRY_WARN_EVERY_MS {
-            return;
-        }
-        self.register_carry_warned_ms.store(now, Relaxed);
-        self.register_carry_warnings.fetch_add(1, Relaxed);
-        warn!(
+        self.register_carry_state.record(
             bytes,
-            cap,
-            stage_rows = carry.stages.len(),
-            events = carry.events.len(),
-            "the register a snapshot carries is over half of what a page can hold: its compaction is due in the next release"
+            carry.stages.len(),
+            carry.events.len(),
+            self.register_carry_limit(),
+            crate::physical_now_ms(),
         );
     }
 
