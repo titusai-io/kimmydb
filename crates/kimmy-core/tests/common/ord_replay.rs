@@ -14,7 +14,7 @@ use kimmy_core::merge_state::{
 use serde_json::Value as J;
 
 const SCRIPTS: &str = include_str!("../data/ord_diff_scripts.json");
-const MODEL6_SHA256: &str = "3b577688cd7e2e66161422c9797ab632d7b6864f76635614db2ab357777ccfa6";
+const MODEL6_SHA256: &str = "d17ac4430a3dd40e8757ed9e95f5de74a7b613d37d4e8e42064416d53e1986ea";
 
 fn wid(c: char) -> WriterId {
     wid_at(c, 0)

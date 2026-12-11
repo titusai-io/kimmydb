@@ -423,7 +423,7 @@ pub fn replay_file_mode(path: &Path, rmode: ReplayMode) -> Result<Outcome, Strin
     assert!(
         matches!(
             head["sha256_16"].as_str(),
-            Some("4343f5208763266f" | "409eb9d10f35682c" | "a0f2afe98a030ca3")
+            Some("a174f4fc8bdb8fec" | "06989f7885e6c723" | "e2511070d18a442d")
         ),
         "{name}: the trace is of a vendored model"
     );

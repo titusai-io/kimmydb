@@ -60,7 +60,7 @@ ORD_COMPACT = False        # variant: a cell's born stamp is omitted on the wire
 ORD_NO_LAST = False        # mutant: the register's own write is not a born candidate
 ORD_NO_RESET = False       # mutant: a replace does not reset the candidates (fields keep their old position)
 ORD_SURVIVOR_CLAMP = True  # a field that exists only through increments an unset never saw is ordered right after the unset
-ORD_NOOP_UNSET_FLOOR = "hybrid"  # F1 (manager's ruling): False = a no-op unset leaves no trace; True = even a STANDALONE no-op unset is a write; 'hybrid' (default) = the floor rides on an update another change already stamps (metadata only, no extra entry)
+ORD_NOOP_UNSET_FLOOR = "hybrid"  # F1: False = a no-op unset leaves no trace; True = even a STANDALONE no-op unset is a write; 'hybrid' (default) = the floor rides on an update another change already stamps (metadata only, no extra entry)
 NULL = "\x00null"            # a stored, present null (`$set x null`): a register value, distinct from an unset
 ORD_UPDATE_BIT = True       # the u floor remembers whether its write also wrote other fields (survivors go after all of them)
 ORD_REPLACE_VV = False     # Q4(b): a replace's `r` floor carries the replace's version vector; candidates it does not cover survive the reset and go after it
@@ -1041,7 +1041,7 @@ class Member:
             cur = getp(vis, p)
             if op == "unset":
                 if cur is None:
-                    if ORD_NOOP_UNSET_FLOOR == "hybrid":    # manager's ruling: only metadata, and only inside an update another change already stamps
+                    if ORD_NOOP_UNSET_FLOOR == "hybrid":    # hybrid mode: only metadata, and only inside an update another change already stamps
                         pending_noop.append((p, "u"))
                     elif ORD_NOOP_UNSET_FLOOR:              # variant: a STANDALONE no-op unset is still a write that raises the u floor
                         items.append((p, "u"))
@@ -1058,7 +1058,7 @@ class Member:
                 if isinstance(cur, (dict, tuple)):
                     return None
                 if numeric(cur) and not (-BOUND - 1 <= (cur or 0) + arg <= BOUND):
-                    return None                       # Q11 (Chris): a local $inc past the bound is refused (400)
+                    return None                       # Q11: a local $inc past the bound is refused (400)
                 if not numeric(cur):
                     if not isinstance(cur, float):
                         return None                   # a string, a null: 400

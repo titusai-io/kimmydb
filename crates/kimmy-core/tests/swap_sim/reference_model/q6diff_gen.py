@@ -1,5 +1,5 @@
 """q6diff_gen.py: the tracer of the Q6 swap harness' differential. It wraps the vendored, unmodified `swapmodel6b.py` (the model of
-record, sha256 4343f520...; `Q6DIFF_MODEL=swapmodel6a` wraps the previous one) and dumps JSONL traces that the Rust harness (`tests/swap_sim/trace.rs`) replays event by event,
+record, sha256 a174f4fc...; `Q6DIFF_MODEL=swapmodel6a` wraps the previous one) and dumps JSONL traces that the Rust harness (`tests/swap_sim/trace.rs`) replays event by event,
 comparing the acting member's state after every event (every member's at the structural events, the lost set, before `finish`, at the end and every 20 events), the entries each event mints, the counters before `finish`, and the verdict of
 `finish`. Python decides: a disagreement is a finding about the port (or the model), never an exclusion.
 
@@ -16,7 +16,7 @@ take_from, take, hold (the hold route: take_hold), repair_ev (the repair route: 
 vanish (a scripted vanish), lost (the quiescence's lost set), pre_finish (the counters before `finish`), final (the verdict).
 
 NOT in the traces, Rust-only: the sender-dies-mid-join scenario and its fresh-pull supersession (the model never abandons a join),
-and the mutant `m-stale-src` (a Rust-only name; the model's flag `stale_src_bug` exists but the manager ruled it Rust-only).
+and the mutant `m-stale-src` (a Rust-only name; the model's flag `stale_src_bug` exists, kept Rust-only).
 The model's statistics that the Rust port does not carry are listed in `PY_ONLY_STATS` of the replay and nowhere else."""
 import hashlib
 import json

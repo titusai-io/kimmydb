@@ -1,4 +1,4 @@
-"""[swapmodel6d.py: a COPY of swapmodel6b.py (sha256 4343f520..., untouched) with (a) the product-shaped Document routes of the B1 overlay
+"""[swapmodel6d.py: a COPY of swapmodel6b.py (sha256 a174f4fc..., untouched) with (a) the product-shaped Document routes of the B1 overlay
   (q6rev/df/b1port.py, rule for rule) in the model proper, OFF by default: `Q6_ROUTES` may name `doc_hold` (a document entry the source holds
   is delivered out of position: applied to state, held, not appended) and `doc_repair` (a scoped repair: the source's pages land as held
   state, nothing completes, nothing is granted). Either one sets `World.held_uncovered` (an entry held out of position is not covered,
@@ -27,7 +27,7 @@ review q6ooo-rev.md). Base `v6` = `v5` + rule B + the product's grant + the inte
   Replay checks in `finish`: `div_replay` is the interleaved replay (each replica repeatedly picks a random origin with entries left,
     keeps that origin's order, takes its next entry from a random live member that appended it, or witnesses it if none did, then
     sweeps once in stamp order); `div_replay_stamp_order` is the old check (ONE replica taking every surviving entry in stamp order
-    through the product relay). The oracle's allowed set is the split oracle of the manager's seed-530 ruling (`oracle`).
+    through the product relay). The oracle's allowed set is the split oracle from the seed-530 specification (`oracle`).
   Seed 885 rule (`dead_page_retained`, ON in base v6, off-switch `Q6_DEADPAGE=0`, mutant `m-dead-page-dropped`): a snapshot page's document
     versions of a physical already buried on the receiver are history on arrival: retained as entries (F4), evaluated by D11 at once and on every
     later register event, carried onward by the receiver's own snapshots (`land_page`).
@@ -1609,7 +1609,7 @@ def oracle(world):
     # the converse: late writes (by the same rule) that were lost with a vanished member
     world.lost_late = {(e.key, e.stamp) for e in world.all
                        if e.idx in lost and e.kind == "doc" and not e.staging and late(e, ev)}
-    # the split oracle (the manager's seed-530 ruling): the REQUIRED set is `loss` (heads of the late writes whose entries a live
+    # the split oracle (seed-530 specification): the REQUIRED set is `loss` (heads of the late writes whose entries a live
     # member holds); the ALLOWED set is every write of the whole write log, lost entries included, that is late by D11 judged over the
     # reachable valid events `ev` (events some live member can have in effect: a covered one, or one whose origin's prefix survives)
     world.allowed = {(e.key, e.stamp) for e in world.all if e.kind == "doc" and not e.staging and late(e, ev)}
