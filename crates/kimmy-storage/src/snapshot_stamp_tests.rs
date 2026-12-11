@@ -64,12 +64,18 @@ fn field(path: &str) -> Vec<IndexField> {
     vec![IndexField::ascending(path)]
 }
 
-/// An engine whose clock runs a minute ahead of this host's, as a peer's can: inside the clock bound, which a peer
+/// How far ahead of the host's clock the sender runs: 4 minutes, well inside
+/// the 5-minute clock bound (`DEFAULT_MAX_CLOCK_SKEW_MS = 300_000`) so pages
+/// are still accepted, while leaving plenty of headroom against wall-clock
+/// stalls under heavy test load.
+const AHEAD_MS: u64 = 240_000;
+
+/// An engine whose clock runs ahead of this host's, as a peer's can: inside the clock bound, which a peer
 /// a further way ahead is held to (the frame check), so what a page carries of it is still taken in.
 fn engine_a_minute_ahead() -> (Engine, tempfile::TempDir, Hlc) {
     let (a, dir) = engine();
     let ahead = Stamp::new(
-        Hlc::new(crate::physical_now_ms() + 60_000, 0),
+        Hlc::new(crate::physical_now_ms() + AHEAD_MS, 0),
         NodeId::from_bytes([9; 16]),
         Epoch::ZERO,
     );
@@ -241,7 +247,7 @@ fn a_scoped_drop_or_a_creation_the_senders_coverage_does_not_name_moves_nothing(
     let (b, _db) = engine();
     let orders = a.create_collection("shop", "orders").unwrap();
     transfer(&b, &a);
-    let far = Hlc::new(crate::physical_now_ms() + 60_000, 0);
+    let far = Hlc::new(crate::physical_now_ms() + AHEAD_MS, 0);
     let mut page = a.snapshot_page(None, Some(orders.id)).unwrap();
     page.dropped = Some(Stamp::new(far, a.node_id(), a.epoch()));
     for state in &mut page.collections {
@@ -260,7 +266,7 @@ fn a_stamp_the_senders_coverage_does_not_name_moves_nothing() {
     let (b, _db) = engine();
     a.create_collection("shop", "orders").unwrap();
     transfer(&b, &a);
-    let far = Stamp::new(Hlc::new(crate::physical_now_ms() + 60_000, 0), a.node_id(), a.epoch());
+    let far = Stamp::new(Hlc::new(crate::physical_now_ms() + AHEAD_MS, 0), a.node_id(), a.epoch());
     let mut page = a.snapshot_page(None, None).unwrap();
     page.dropped_collections.push((CollectionId::derive("shop", "other"), far));
     page.dropped_indexes.push((CollectionId::derive("shop", "orders"), 7, far));
@@ -275,9 +281,11 @@ fn a_stamp_the_senders_coverage_does_not_name_moves_nothing() {
 /// that ended before it: the acknowledged drop was undone everywhere.
 #[test]
 fn a_local_drop_is_minted_above_a_creation_the_clock_never_witnessed() {
-    let (a, _da, _) = engine_a_minute_ahead();
+    // Open the relay and receiver before advancing `a`'s clock so a slow open
+    // under load cannot initialize `c`'s clock past `orders.created`.
     let (relay, _dr) = engine();
     let (c, _dc) = engine();
+    let (a, _da, _) = engine_a_minute_ahead();
     let orders = a.create_collection("shop", "orders").unwrap();
     transfer_under(&relay, &a, SnapshotProgress::of_collection(orders.id));
     transfer_under(&c, &relay, SnapshotProgress::of_collection(orders.id));
