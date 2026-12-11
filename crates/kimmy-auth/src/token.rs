@@ -8,6 +8,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +27,15 @@ use crate::rbac::{Grant, Principal};
 ///
 /// Was 16 up to 0.16.x (ADR-093).
 pub const MIN_SECRET_LEN: usize = 32;
+
+/// Maximum JSON object/array nesting depth accepted in a local JWT's header or
+/// claims payload.
+///
+/// Genuine local [`Claims`] nest at most four levels deep (`{}` -> `grants` ->
+/// `Grant` -> `actions`). Bounding nesting iteratively before `serde_json`
+/// deserializes prevents deeply nested unknown fields or headers from driving
+/// deep recursion during token verification.
+pub const MAX_TOKEN_JSON_DEPTH: usize = 16;
 
 /// The claims KimmyDB puts in a token.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +193,8 @@ impl TokenIssuer {
 
 /// Decode and validate a token against one key.
 fn decode_with(key: &DecodingKey, token: &str) -> Result<Claims> {
+    check_token_json_depth(token, MAX_TOKEN_JSON_DEPTH)?;
+
     let mut validation = Validation::new(Algorithm::HS256);
     validation.validate_exp = true;
     // No clock skew allowance: nodes in a cluster are expected to be
@@ -195,6 +207,62 @@ fn decode_with(key: &DecodingKey, token: &str) -> Result<Claims> {
             _ => AuthError::InvalidToken,
         }
     })
+}
+
+/// Reject a JWT whose base64url-encoded header or payload nests JSON deeper
+/// than `max_depth`.
+fn check_token_json_depth(token: &str, max_depth: usize) -> Result<()> {
+    let mut parts = token.split('.');
+    let (Some(header), Some(payload), Some(_sig), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(AuthError::InvalidToken);
+    };
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    for part in [header, payload] {
+        let raw = b64.decode(part).map_err(|_| AuthError::InvalidToken)?;
+        if !json_depth_within(&raw, max_depth) {
+            return Err(AuthError::InvalidToken);
+        }
+    }
+    Ok(())
+}
+
+/// Whether `bytes` never nests JSON objects or arrays deeper than `max_depth`.
+///
+/// Iterative, so an adversarial payload cannot overflow the stack before the
+/// check refuses it. Braces and brackets inside JSON string literals are
+/// ignored, respecting backslash escapes.
+fn json_depth_within(bytes: &[u8], max_depth: usize) -> bool {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > max_depth {
+                    return false;
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 fn now_secs() -> u64 {
@@ -360,6 +428,34 @@ mod tests {
         header.crit = Some(vec!["exp".to_string()]);
         let token = jsonwebtoken::encode(&header, &local_claims(), &issuer.encoding).unwrap();
         assert!(matches!(issuer.verify(&token), Err(AuthError::InvalidToken)));
+    }
+
+    /// A local token whose JSON payload exceeds the nesting depth limit is refused,
+    /// even when validly signed with the cluster secret, so deeply nested unknown
+    /// claims cannot drive recursive JSON deserialization.
+    #[test]
+    fn a_local_token_with_deeply_nested_claims_is_refused() {
+        let issuer = issuer();
+        let header = Header::new(Algorithm::HS256);
+        let mut nested = serde_json::json!(1);
+        for _ in 0..MAX_TOKEN_JSON_DEPTH {
+            nested = serde_json::json!([nested]);
+        }
+        let mut claims = local_claims();
+        claims["extra"] = nested;
+        let token = jsonwebtoken::encode(&header, &claims, &issuer.encoding).unwrap();
+        assert!(matches!(issuer.verify(&token), Err(AuthError::InvalidToken)));
+
+        // Braces inside string values (including escaped quotes) do not count as nesting.
+        let mut claims_with_string = local_claims();
+        claims_with_string["sub"] = serde_json::json!(format!(
+            "user-{}\\\"{}",
+            "[".repeat(MAX_TOKEN_JSON_DEPTH + 4),
+            "]".repeat(MAX_TOKEN_JSON_DEPTH + 4)
+        ));
+        let ok_token =
+            jsonwebtoken::encode(&header, &claims_with_string, &issuer.encoding).unwrap();
+        assert!(issuer.verify(&ok_token).is_ok());
     }
 
     #[test]
