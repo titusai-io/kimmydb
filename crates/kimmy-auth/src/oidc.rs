@@ -376,6 +376,15 @@ impl OidcVerifier {
             })?
             .claims;
 
+        // `jsonwebtoken` accepts a JSON array for `iss` whenever one element
+        // matches. RFC 7519 §4.1.1 defines `iss` as a single StringOrURI, and
+        // `docs/security.md` requires an exact string match against
+        // `auth.oidc.issuer`.
+        match claims.get("iss").and_then(Value::as_str) {
+            Some(iss) if iss == self.settings.issuer => {}
+            _ => return Err(AuthError::InvalidToken),
+        }
+
         let subject = claims.get("sub").and_then(Value::as_str).ok_or(AuthError::InvalidToken)?;
         // The inline grants are final; the role *names* are not resolved here,
         // because resolving them needs the storage engine and this function has
@@ -676,6 +685,26 @@ mod tests {
         // ...and it is not even offered to this verifier, because routing reads
         // the same claim.
         assert!(!verifier(Algorithm::RS256).claims_this_issuer(&token));
+    }
+
+    /// `docs/security.md` requires `iss` to equal `auth.oidc.issuer` exactly, and
+    /// RFC 7519 §4.1.1 defines `iss` as a single string. `jsonwebtoken` accepts a
+    /// JSON array of strings as long as one element matches, so an explicit string
+    /// check is required.
+    #[test]
+    fn a_token_with_an_issuer_list_is_rejected() {
+        for alg in OIDC_ALGORITHMS {
+            for iss_val in [json!([ISSUER]), json!(["https://other.example.com", ISSUER])] {
+                let mut list_iss = claims(json!(["kimmydb-analyst"]));
+                list_iss["iss"] = iss_val;
+                let token = sign(alg, Some(KID), list_iss);
+                assert!(
+                    matches!(verifier(alg).verify(&token), Err(AuthError::InvalidToken)),
+                    "{alg:?}: list `iss` must be refused"
+                );
+                assert!(!verifier(alg).claims_this_issuer(&token));
+            }
+        }
     }
 
     #[test]
