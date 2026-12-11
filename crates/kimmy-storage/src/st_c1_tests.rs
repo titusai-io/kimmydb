@@ -207,6 +207,10 @@ fn a_whole_snapshot_whose_delete_its_sender_does_not_cover_leaves_no_false_claim
 
 // -- C1-2, C1-2b: the clock bound --------------------------------------------------------------------------------------------
 
+/// Extra margin past `SKEW_MS` so slow setup under heavy load cannot let the
+/// wall clock catch up to the delete before `apply_snapshot_page` runs.
+const PAST_BOUND_MARGIN_MS: i64 = 3_600_000;
+
 /// C1-2: a receiver that never held the document takes a last page whose delete is past its clock bound (its clock moved
 /// back: the stamp is beyond the bound, and above the page's coverage, which is clamped to the bound). CLAIMS: the page is
 /// refused whole (the refusal reported, the snapshot not moved, nothing recorded, no coverage of A granted); once due, the
@@ -215,7 +219,7 @@ fn a_whole_snapshot_whose_delete_its_sender_does_not_cover_leaves_no_false_claim
 fn an_uncovered_delete_past_the_clock_bound_stops_the_page() {
     let ((a, _da), (b, _db)) = (engine(), engine());
     let (page, deleted) = one_page_with_a_delete(&a, MergePolicy::Document);
-    b.set_clock_offset_for_tests(-(SKEW_MS + 10_000));
+    b.set_clock_offset_for_tests(-(SKEW_MS + PAST_BOUND_MARGIN_MS));
     let mut progress = SnapshotProgress::whole_database();
 
     let applied = b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
@@ -258,7 +262,7 @@ fn an_uncovered_delete_past_the_clock_bound_over_a_live_document_stops_the_page(
     b.apply_batch(&held).unwrap();
     assert!(live(&b), "premise: the receiver holds the document live");
     let before = b.witnessed_vector().unwrap().get(a.origin());
-    b.set_clock_offset_for_tests(-(SKEW_MS + 10_000));
+    b.set_clock_offset_for_tests(-(SKEW_MS + PAST_BOUND_MARGIN_MS));
     let mut progress = SnapshotProgress::whole_database();
 
     let applied = b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
