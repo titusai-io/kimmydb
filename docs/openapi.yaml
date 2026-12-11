@@ -3542,6 +3542,128 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
 
+  /v1/db/{db}/watch:
+    parameters:
+      - $ref: "#/components/parameters/Db"
+    get:
+      tags: [streaming]
+      operationId: watchDatabase
+      summary: Open a database-scoped change stream (WebSocket).
+      description: |
+        A WebSocket upgrade streaming changes across every collection in `db`.
+        Each change frame carries `database` and `collection` alongside the
+        fields of a collection-scoped stream.
+
+        Requires `watch` over `db.*` (`collection: "*"`), or `admin`. A grant
+        scoped to individual collections is refused `403`. The system database
+        `__kimmy` never matches a wildcard grant (ADR-079).
+      x-kimmy-action: watch over `db.*`
+      parameters:
+        - name: resume_after
+          in: query
+          required: false
+          schema: { type: string }
+          description: Resume immediately after this token.
+        - name: from_start
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
+          description: Replay from the beginning of the retained oplog for collections in this database.
+        - name: full_document
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
+          description: Include the full post-image on every event.
+      responses:
+        "101":
+          description: Upgraded. Frames from here on are `ChangeEvent` objects as JSON text.
+        "400":
+          description: A malformed resume token, unknown query parameter, or a request that is not a WebSocket upgrade.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "426":
+          description: The connection cannot be upgraded to WebSocket.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "410":
+          description: The resume point has been collected by retention.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "503":
+          description: "`resume_not_yet` (ADR-279): the token references writes this member does not hold yet."
+          headers:
+            Retry-After:
+              schema: { type: integer }
+              description: Seconds to wait before retrying the same token.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /v1/watch:
+    get:
+      tags: [streaming]
+      operationId: watchCluster
+      summary: Open a cluster-scoped change stream (WebSocket).
+      description: |
+        A WebSocket upgrade streaming changes across every database and
+        collection on this node. Each change frame carries `database` and
+        `collection` alongside the fields of a collection-scoped stream.
+
+        Requires `watch` over `*.*`, or `admin`. Events from the system database
+        `__kimmy` are omitted unless the caller is authorized to watch `__kimmy`
+        (ADR-079).
+      x-kimmy-action: watch over `*`
+      parameters:
+        - name: resume_after
+          in: query
+          required: false
+          schema: { type: string }
+          description: Resume immediately after this token.
+        - name: from_start
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
+          description: Replay from the beginning of the retained oplog.
+        - name: full_document
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
+          description: Include the full post-image on every event.
+      responses:
+        "101":
+          description: Upgraded. Frames from here on are `ChangeEvent` objects as JSON text.
+        "400":
+          description: A malformed resume token, unknown query parameter, or a request that is not a WebSocket upgrade.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "426":
+          description: The connection cannot be upgraded to WebSocket.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "410":
+          description: The resume point has been collected by retention.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "503":
+          description: "`resume_not_yet` (ADR-279): the token references writes this member does not hold yet."
+          headers:
+            Retry-After:
+              schema: { type: integer }
+              description: Seconds to wait before retrying the same token.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
   /v1/admin/backup:
     get:
       tags: [admin]
@@ -5125,6 +5247,12 @@ components:
               description: |
                 Only when `full_document` was requested. Dropped from an
                 oversized event — the event still goes.
+            database:
+              type: string
+              description: Present on database- and cluster-scoped streams.
+            collection:
+              type: string
+              description: Present on database- and cluster-scoped streams when the collection is known.
         - type: object
           title: uniqueViolation
           description: |

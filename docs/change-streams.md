@@ -15,9 +15,26 @@ Implemented in `kimmy-storage/src/watch.rs` and `kimmy-api/src/watch.rs`.
 ## Using them
 
 ```bash
+# One collection
 websocat "ws://localhost:7878/v1/db/shop/coll/orders/watch?full_document=true" \
   -H "Authorization: Bearer $TOKEN"
+
+# Every collection in one database
+websocat "ws://localhost:7878/v1/db/shop/watch?full_document=true" \
+  -H "Authorization: Bearer $TOKEN"
+
+# Every database on the node
+websocat "ws://localhost:7878/v1/watch?full_document=true" \
+  -H "Authorization: Bearer $TOKEN"
 ```
+
+Database- and cluster-scoped streams include `"database"` and `"collection"` on
+each change event so the consumer knows which collection changed. Dropping a
+single collection does not invalidate a database- or cluster-scoped stream.
+Database scope requires `watch` over `db.*` (`collection: "*"`), and cluster
+scope requires `watch` over `*.*` (or `admin`). On cluster scope, events from
+the system database `__kimmy` are omitted unless the caller is authorized to
+watch `__kimmy` ([ADR-079](decisions.md)).
 
 Each event is one JSON text frame:
 
@@ -475,12 +492,11 @@ floor, and shows a relayed creation as any entry of its collection.
 
 | Scope | Status | Notes |
 |---|---|---|
-| `Collection(id)` | ✅ Exposed over HTTP | The only scope with a route today |
-| `Database(name)` | ✅ Implemented | Resolves collection→database with a cache; no route yet |
-| `Cluster` | ✅ Implemented | Every change on the node; no route yet |
+| `Collection(id)` | ✅ Exposed over HTTP | `GET /v1/db/{db}/coll/{coll}/watch` |
+| `Database(name)` | ✅ Exposed over HTTP | `GET /v1/db/{db}/watch` (requires `watch` over `db.*`) |
+| `Cluster` | ✅ Exposed over HTTP | `GET /v1/watch` (requires `watch` over `*.*`; `__kimmy` gated per ADR-079) |
 
-Database and cluster scopes work at the storage layer and are covered by tests;
-they simply have no endpoint yet. **Every scope a client could be given is SHOWN:** its `field` events are what the
+**Every scope a client is given is SHOWN:** its `field` events are what the
 member holds, as above. The one reader that is not is the embedding worker's (WAKE-UP), which acts on each entry and is
 shown no document.
 

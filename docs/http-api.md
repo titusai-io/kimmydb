@@ -77,6 +77,8 @@ has been incomplete before.
 | `PUT` `DELETE` | `/v1/db/{db}/coll/{coll}/validator` | `ddl` — set, replace or remove the collection's `$jsonSchema` validator ([Validators](validation.md)) |
 | `GET` | `/v1/db/{db}/coll/{coll}/validator/violations` | `read` — the documents that fail the current validator, found by a scan, paged ([Validators](validation.md#finding-the-documents-that-fail-it)) |
 | `GET` | `/v1/db/{db}/coll/{coll}/watch` | `watch` (WebSocket) |
+| `GET` | `/v1/db/{db}/watch` | `watch` over `db.*` (WebSocket) |
+| `GET` | `/v1/watch` | `watch` over `*.*` (WebSocket) |
 | `GET` | `/v1/admin/backup` | `admin` over `*` — see [Backup](#backup) |
 | `POST` | `/mcp` | authenticated; per-tool ([MCP](mcp.md)) |
 
@@ -1001,6 +1003,8 @@ stamp, refuses `409 stale` on.
 
 ```
 GET /v1/db/{db}/coll/{coll}/watch      (WebSocket upgrade)
+GET /v1/db/{db}/watch                  (WebSocket upgrade, database scope)
+GET /v1/watch                          (WebSocket upgrade, cluster scope)
     ?resume_after=<token>
     &from_start=true
     &full_document=true
@@ -1630,7 +1634,6 @@ the property above removes.
 
 | | |
 |---|---|
-| Database- and cluster-scoped watch routes | Implemented in storage, no route yet |
 | Client certificates (mTLS) | Not planned — the server proves itself, clients authenticate with a bearer token |
 
 ---
