@@ -63,6 +63,8 @@ pub(crate) struct RegisterCarryMeasure {
 #[derive(Debug)]
 pub(crate) struct RegisterCarryState {
     bytes: AtomicU64,
+    /// Full measurements of the register tables taken since start.
+    measurements: AtomicU64,
     warnings_total: AtomicU64,
     quarter_warnings: AtomicU64,
     half_warnings: AtomicU64,
@@ -80,6 +82,7 @@ impl RegisterCarryState {
     pub(crate) const fn new() -> Self {
         Self {
             bytes: AtomicU64::new(0),
+            measurements: AtomicU64::new(0),
             warnings_total: AtomicU64::new(0),
             quarter_warnings: AtomicU64::new(0),
             half_warnings: AtomicU64::new(0),
@@ -90,6 +93,14 @@ impl RegisterCarryState {
 
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes.load(Relaxed)
+    }
+
+    pub(crate) fn measurements(&self) -> u64 {
+        self.measurements.load(Relaxed)
+    }
+
+    pub(crate) fn note_measured(&self) {
+        self.measurements.fetch_add(1, Relaxed);
     }
 
     pub(crate) fn warnings_total(&self) -> u64 {
