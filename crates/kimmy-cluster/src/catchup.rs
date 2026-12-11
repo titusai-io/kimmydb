@@ -1111,6 +1111,12 @@ impl CatchUp {
         self.own_flag.load(Relaxed)
     }
 
+    /// The marker file's path, for test failure hooks.
+    #[cfg(test)]
+    pub(crate) fn marker_path(&self) -> &Path {
+        &self.path
+    }
+
     /// Raise the flag, under the state guard. The answer is whether a member that was serving is
     /// gated by it, which the caller wakes what waits on the gate for: **the one place the flag
     /// rises**, since a mark made after it reads the member as gated already and wakes nothing.
@@ -1287,6 +1293,11 @@ impl CatchUp {
     /// Write the marker file with `text`, under the state guard, noting whether the
     /// write failed.
     fn write_under(&self, state: &mut State, text: &str) -> std::io::Result<()> {
+        #[cfg(test)]
+        if hooks::take_write_failure(&self.path) {
+            state.write_failed = true;
+            return Err(std::io::Error::other("a marker write made to fail"));
+        }
         let written = kimmy_storage::blocking(|| write_atomic(&self.path, text));
         state.write_failed = written.is_err();
         written
@@ -2690,6 +2701,8 @@ pub fn write_marker(data_dir: &Path, reason: CatchUpReason) -> std::io::Result<(
 #[cfg(test)]
 pub(crate) mod hooks {
     use std::cell::{Cell, RefCell};
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Point {
@@ -2712,19 +2725,29 @@ pub(crate) mod hooks {
         static FAIL_SYNC: Cell<bool> = const { Cell::new(false) };
     }
 
-    /// Takes back, when dropped, whatever this thread armed and did not reach.
-    pub(crate) struct Armed;
+    static FAIL_NEXT_WRITE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    /// Takes back, when dropped, whatever this guard armed and did not reach.
+    pub(crate) struct Armed {
+        fail_write: Option<PathBuf>,
+    }
 
     impl Drop for Armed {
         fn drop(&mut self) {
             drop(ARMED.take());
             FAIL_SYNC.set(false);
+            if let Some(path) = self.fail_write.take() {
+                let mut armed = FAIL_NEXT_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(idx) = armed.iter().position(|p| *p == path) {
+                    armed.remove(idx);
+                }
+            }
         }
     }
 
     pub(crate) fn arm(point: Point, run: impl FnOnce() + 'static) -> Armed {
         ARMED.with_borrow_mut(|armed| armed.push((point, Box::new(run))));
-        Armed
+        Armed { fail_write: None }
     }
 
     pub(crate) fn at(point: Point) {
@@ -2740,11 +2763,29 @@ pub(crate) mod hooks {
     /// as though the directory sync had.
     pub(crate) fn fail_next_directory_sync() -> Armed {
         FAIL_SYNC.set(true);
-        Armed
+        Armed { fail_write: None }
     }
 
     pub(crate) fn take_sync_failure() -> bool {
         FAIL_SYNC.replace(false)
+    }
+
+    /// Fails the next marker write for `path` before touching disk. Keyed by path so parallel
+    /// tests and multi-threaded runtimes do not interfere with each other.
+    pub(crate) fn fail_next_write(path: &Path) -> Armed {
+        let owned = path.to_path_buf();
+        FAIL_NEXT_WRITE.lock().unwrap_or_else(|e| e.into_inner()).push(owned.clone());
+        Armed { fail_write: Some(owned) }
+    }
+
+    pub(crate) fn take_write_failure(path: &Path) -> bool {
+        let mut armed = FAIL_NEXT_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(idx) = armed.iter().position(|p| p == path) {
+            armed.remove(idx);
+            true
+        } else {
+            false
+        }
     }
 }
 

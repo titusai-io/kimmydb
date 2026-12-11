@@ -876,30 +876,84 @@ fn in_the_way_of_marker_writes(w: &World) -> std::path::PathBuf {
     in_the_way
 }
 
-/// A pull that begins with the marker's write failing, and the writes then whole again.
-async fn a_begin_whose_mark_fails(w: &mut World) {
-    let in_the_way = in_the_way_of_marker_writes(w);
-    w.a_failed_round().await;
-    std::fs::remove_dir(&in_the_way).unwrap();
+/// A held pull whose second page arrives while the marker is deleted and the marker write fails,
+/// leaving the pull held at one page with an unwritten marker failure recorded.
+async fn a_held_page_whose_mark_fails(w: &mut World) {
+    w.one_page().await;
+    w.operator_deletes_the_marker();
+    let _fail = crate::catchup::hooks::fail_next_write(w.catch_up.marker_path());
+    let applied = Rc::new(Cell::new(false));
+    let _apply_hook = {
+        let applied = Rc::clone(&applied);
+        test_hooks::before_a_page_is_applied(move || applied.set(true))
+    };
+    let result = w.round(Says::Behind, &[Ask::Page]).await;
+    assert!(
+        matches!(result, Err(ProtocolError::Local(_))),
+        "marker write failure at page arrival must fail the join locally: {result:?}"
+    );
+    assert!(!applied.get(), "a page whose marker write fails must not be applied");
     assert_eq!(
         (w.catch_up.is_set(), w.pages()),
-        (false, Some(0)),
-        "premise: begun, and the member is not marked"
+        (false, Some(1)),
+        "premise: pull stays at page 1 and the member is not marked"
     );
 }
 
 #[tokio::test]
-async fn a_begins_mark_that_failed_is_made_at_the_pulls_next_ask() {
+async fn a_pull_whose_begins_mark_fails_fails_the_join_without_asking_for_a_page() {
     let mut w = World::listed();
-    a_begin_whose_mark_fails(&mut w).await;
+    let _fail = crate::catchup::hooks::fail_next_write(w.catch_up.marker_path());
+    let result = w.round(Says::Behind, &[Ask::Page]).await;
+    assert!(
+        matches!(result, Err(ProtocolError::Local(_))),
+        "marker write failure at pull begin must fail the join locally: {result:?}"
+    );
+    assert!(!w.catch_up.is_set(), "failed marker write must not mark in memory");
+    assert!(!w.asked.contains(&"snapshot"), "must fail before asking for a snapshot page");
+    assert_eq!(w.pages(), None, "no snapshot progress should be recorded");
+    assert!(w.stalls.holds.is_empty(), "a failed begin must not record a pull hold");
+    assert!(
+        w.j.get_collection("shop", "orders").is_err(),
+        "no snapshot data may be applied while unmarked"
+    );
+    // Once marker writes recover, the next round begins normally, marks, and lands a page.
+    drop(_fail);
+    w.one_page().await;
+    assert_eq!(w.catch_up.reason(), Some(CatchUpReason::Snapshot));
+    assert_eq!(w.pages(), Some(1));
+}
+
+#[tokio::test]
+async fn a_page_whose_mark_fails_fails_the_join_without_applying_the_page() {
+    let mut w = World::listed();
+    a_held_page_whose_mark_fails(&mut w).await;
+    // A subsequent ask while marker writes still fail also fails before requesting a page.
+    let _fail_again = crate::catchup::hooks::fail_next_write(w.catch_up.marker_path());
+    let result = w.round(Says::Behind, &[Ask::Page]).await;
+    assert!(
+        matches!(result, Err(ProtocolError::Local(_))),
+        "unwritten marker retry failure must fail the join locally: {result:?}"
+    );
+    assert!(
+        !w.asked.contains(&"snapshot"),
+        "must fail before asking for a snapshot page when retry mark fails"
+    );
+    assert_eq!(w.pages(), Some(1), "progress must stay at page 1");
+}
+
+#[tokio::test]
+async fn a_held_pulls_failed_mark_is_made_at_the_pulls_next_ask() {
+    let mut w = World::listed();
+    a_held_page_whose_mark_fails(&mut w).await;
     w.a_failed_round().await;
     assert_eq!(w.catch_up.reason(), Some(CatchUpReason::Snapshot));
 }
 
 #[tokio::test]
-async fn a_begins_mark_that_failed_is_made_at_a_tick_with_no_ask_after_it() {
+async fn a_held_pulls_failed_mark_is_made_at_a_tick_with_no_ask_after_it() {
     let mut w = World::listed();
-    a_begin_whose_mark_fails(&mut w).await;
+    a_held_page_whose_mark_fails(&mut w).await;
     let now = Clock::now();
     // The tick that marks reads nothing newer than the mark, so no rule of its own clears it.
     let decision = w.judge(now);

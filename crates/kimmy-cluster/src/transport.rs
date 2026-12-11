@@ -4288,20 +4288,15 @@ where
             // holds, and until it has arrived the member is stale: it says so
             // (ADR-202). Only a scope of `None` marks: a repair's snapshot of one
             // collection is the ordinary machinery on a member that is current.
-            if scope.is_none() {
-                stalls.whole_database_takes_over(their_node);
-            }
+            //
             // Marked at the ask only as the pull begins; one already held marks when a
             // page of it arrives (`pull_snapshot`), so that an operator's delete of the
             // marker stands through attempts that bring nothing. A mark that could not
-            // be written at the begin is made again at a later ask. The begin makes the
-            // pull's record and is this round's movement.
+            // be written fails the join before any snapshot page is requested or applied,
+            // so a member never pulls snapshot state while unmarked and reachable by
+            // clients. The begin makes the pull's record and is this round's movement.
             if scope.is_none() {
                 let begins = stalls.whole_pull_would_begin(their_node);
-                if begins {
-                    stalls.hold_begins(their_node);
-                    stalls.hold_moved(their_node);
-                }
                 if let Some(catch_up) = &stalls.catch_up {
                     let now = std::time::Instant::now();
                     let marked = if begins {
@@ -4310,8 +4305,19 @@ where
                         catch_up.mark_again_if_unwritten(now)
                     };
                     if let Err(e) = marked {
-                        warn!(error = %e, "could not write the catching-up marker for a snapshot");
+                        warn!(
+                            error = %e,
+                            "could not write the catching-up marker for a snapshot; failing the join"
+                        );
+                        return Err(ProtocolError::Local(format!(
+                            "could not write the catching-up marker for a snapshot: {e}"
+                        )));
                     }
+                }
+                stalls.whole_database_takes_over(their_node);
+                if begins {
+                    stalls.hold_begins(their_node);
+                    stalls.hold_moved(their_node);
                 }
             }
             let pulled = pull_snapshot(
@@ -7940,15 +7946,27 @@ where
         }
         // A page of a whole-database pull is applied by a member that is marked and not
         // serving through the stall latch: the first of two steps, the second once it is
-        // known what became of the page, with no await between them.
+        // known what became of the page, with no await between them. If the marker cannot
+        // be written, refuse the page and fail the join before applying anything.
         let catch_up = stalls.catch_up.clone().filter(|_| scope.is_none());
-        let arriving = catch_up.as_ref().map(|catch_up| {
-            let (arriving, marked) = catch_up.page_arrives(std::time::Instant::now());
-            if let Err(e) = marked {
-                warn!(error = %e, "could not write the catching-up marker for a snapshot page");
+        let arriving = match catch_up.as_ref() {
+            Some(catch_up) => {
+                let (mut arriving, marked) = catch_up.page_arrives(std::time::Instant::now());
+                if let Err(e) = marked {
+                    arriving.end(PageEnd::FailedHere);
+                    drop(arriving);
+                    warn!(
+                        error = %e,
+                        "could not write the catching-up marker for a snapshot page; failing the join"
+                    );
+                    return Err(ProtocolError::Local(format!(
+                        "could not write the catching-up marker for a snapshot page: {e}"
+                    )));
+                }
+                Some(arriving)
             }
-            arriving
-        });
+            None => None,
+        };
         // Applied, and the progress moved, before anything else is awaited:
         // this is the point a cancelled round resumes from.
         let progress = stalls.snapshot_progress(node, scope, policy);
