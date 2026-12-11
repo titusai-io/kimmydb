@@ -2319,8 +2319,12 @@ impl Engine {
         }
 
         // Populate the swap register carry gauge at startup and warn immediately
-        // if the opened store is already past the quarter or half threshold.
-        let _ = engine.refresh_register_carry_at(physical_now_ms());
+        // if the opened store is already past the quarter or half threshold. A store
+        // that cannot be measured still opens; the gauge reads 0 until a later
+        // retention pass or snapshot measures it.
+        if let Err(error) = engine.refresh_register_carry_at(physical_now_ms()) {
+            warn!(%error, "could not measure the swap register at open; its size reads 0 until the next retention pass");
+        }
 
         // Last, so that the open's own transactions above (the rebuild of the loss records goes
         // through `begin_write`) are not refused by a halt that was in force when the store was
@@ -2393,6 +2397,7 @@ impl Engine {
     pub fn refresh_register_carry_at(&self, now_ms: u64) -> Result<u64> {
         let txn = self.db().begin_read()?;
         let measure = crate::register_carry::measure_register_carry_in(&txn)?;
+        self.register_carry_state.note_measured();
         self.register_carry_state.record(
             measure.bytes,
             measure.stage_rows,
@@ -2403,11 +2408,21 @@ impl Engine {
         Ok(measure.bytes as u64)
     }
 
-    /// The size, in bytes, of this member's swap register carry, computed
-    /// directly from the register tables (`kimmy_snapshot_register_carry_bytes`).
+    /// The size, in bytes, of this member's swap register carry as last measured
+    /// (`kimmy_snapshot_register_carry_bytes`). It reads the stored value and
+    /// never measures: a measurement walks the whole register, which only grows,
+    /// so a scrape must not pay for it. The value is refreshed when the store is
+    /// opened, on every retention pass and whenever a snapshot is built; use
+    /// [`Self::refresh_register_carry_at`] to measure now.
     pub fn snapshot_register_carry_bytes(&self) -> u64 {
-        self.refresh_register_carry_at(physical_now_ms())
-            .unwrap_or_else(|_| self.register_carry_state.bytes())
+        self.register_carry_state.bytes()
+    }
+
+    /// How many times the register's tables have been measured in full since
+    /// start: at open, on retention passes and on a direct refresh, never on a
+    /// scrape or a read of [`Self::snapshot_register_carry_bytes`].
+    pub fn register_carry_measurements(&self) -> u64 {
+        self.register_carry_state.measurements()
     }
 
     /// Resolutions of a swapped name since start that found the stored visibility row stale and answered from the register's events

@@ -235,11 +235,13 @@ fn only_this_module_opens_the_register_tables() {
     for file in files {
         let name = file.file_name().unwrap().to_string_lossy().into_owned();
         // `register_growth_bench.rs` is an ignored, test-only bench that opens the tables to report their row counts; it writes
-        // through the register's own door
+        // through the register's own door. `register_carry.rs` only reads them, in one read transaction, to size the carry the
+        // register would hand a joining member; it has no write path to walk around the door by.
         if name == "register.rs"
             || name == "tables.rs"
             || name == "register_tests.rs"
             || name == "register_growth_bench.rs"
+            || name == "register_carry.rs"
         {
             continue;
         }

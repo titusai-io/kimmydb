@@ -141,8 +141,12 @@ impl Engine {
 
         // Refresh the swap register carry gauge and evaluate quarter/half growth
         // warnings on the retention cadence so members that never serve a snapshot
-        // or receive a scrape still warn when the register grows (ADR-272).
-        let _ = self.refresh_register_carry_at(now_ms);
+        // or receive a scrape still warn when the register grows (ADR-272). A scrape
+        // reads this value and does not measure, so this pass is what keeps it fresh.
+        // A register that cannot be measured does not fail the pass.
+        if let Err(error) = self.refresh_register_carry_at(now_ms) {
+            warn!(%error, "could not measure the swap register in the retention pass; its size is not refreshed");
+        }
 
         // Always, not only when something was removed: a pass that collects
         // nothing still reads, and how long it took is the one thing an

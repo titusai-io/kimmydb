@@ -175,7 +175,7 @@ const BOUNDED_READS: &[(&str, &str)] = &[
     ),
     (
         "register_carry::measure_register_carry_in",
-        "the register's tables of ONE member (register, stages, post), measured in place without copying row bytes to populate kimmy_snapshot_register_carry_bytes and its quarter/half warnings; O(1) when the register is empty and otherwise bounded by the member's own register (ADR-272)",
+        "the register's tables of ONE member (register, stages, post), measured in place without copying row bytes, at open and in each retention pass, to refresh the stored value that kimmy_snapshot_register_carry_bytes reads and to evaluate its quarter/half warnings (a metrics scrape reads the stored value and does not measure); O(1) when the register is empty and otherwise bounded by the member's own register (ADR-272)",
     ),
     (
         "register::name_from_held_collections",

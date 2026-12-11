@@ -12,7 +12,7 @@ use crate::register_carry::{
     register_limit, warning_message,
 };
 use crate::snapshot::{CARRIED_ROW_FRAME, SNAPSHOT_PAGE_BYTES};
-use crate::{Engine, PeerWindow, SyncOutcome, WalkScope, physical_now_ms};
+use crate::{Engine, PeerWindow, SyncOutcome, WalkScope, WriterHolder, physical_now_ms};
 
 const DB: &str = "app";
 const COLL: &str = "orders";
@@ -149,8 +149,8 @@ fn the_gauge_measures_the_register_directly_without_serving_a_snapshot() {
     member.apply_batch(std::slice::from_ref(&creation)).unwrap();
     apply_window(&member, std::slice::from_ref(&bind));
 
-    // Read the gauge BEFORE `member` has ever served a snapshot.
-    let before_snapshot = member.snapshot_register_carry_bytes() as usize;
+    // Measure the register BEFORE `member` has ever served a snapshot.
+    let before_snapshot = member.refresh_register_carry_at(physical_now_ms()).unwrap() as usize;
     assert!(before_snapshot > empty_before, "swapped register is larger than an empty one");
     let built = snapshot_carry_encoded_bytes(&member);
     assert_eq!(
@@ -202,7 +202,7 @@ fn the_zero_copy_measure_matches_the_built_carry_across_every_row_kind() {
     member.create_collection(DB, COLL).unwrap();
     // 4. Add a non-empty `REGISTER_POST` row so the post-drop table is covered too.
     {
-        let txn = member.db().begin_write().unwrap();
+        let txn = member.begin_write(WriterHolder::Ddl).unwrap();
         let post = crate::register::PostRow {
             validator_changed: Some(Stamp::new(
                 Hlc::new(base + 20, 0),
@@ -253,7 +253,7 @@ fn reopening_a_store_populates_the_gauge_at_open() {
         let bind = bind_of(&origin, stg, wall);
         member.apply_batch(std::slice::from_ref(&creation)).unwrap();
         apply_window(&member, std::slice::from_ref(&bind));
-        expected = member.snapshot_register_carry_bytes();
+        expected = member.refresh_register_carry_at(physical_now_ms()).unwrap();
     }
 
     let reopened = open_at(dir.path());
@@ -371,4 +371,41 @@ fn the_warning_messages_match_the_ruled_wording_and_never_say_cannot_be_served()
     );
     assert!(!q.contains("cannot be served"));
     assert!(!h.contains("cannot be served"));
+}
+
+#[test]
+fn a_scrape_reads_the_stored_size_and_the_retention_pass_refreshes_it() {
+    let (origin, _da) = new_engine();
+    let deadline = Hlc::new(physical_now_ms() + 60_000, 0);
+    origin.create_stage(DB, STAGE1, MergePolicy::Document, deadline).unwrap();
+    let creation = creation_of(&origin, STAGE1);
+
+    let (member, _dm) = new_engine();
+    let orders = member.create_collection(DB, COLL).unwrap();
+    let wall = orders.created.wall_ms.max(creation.stamp.hlc.wall_ms).max(physical_now_ms()) + 10;
+    let at_open = member.snapshot_register_carry_bytes();
+    let measured = member.register_carry_measurements();
+    assert!(measured >= 1, "premise: opening the store measured the register");
+
+    // The register grows, and no pass, open or snapshot has measured it since.
+    member.apply_batch(std::slice::from_ref(&creation)).unwrap();
+    apply_window(&member, std::slice::from_ref(&bind_of(&origin, STAGE1, wall)));
+    let grown = measure_register_carry_in(&member.db().begin_read().unwrap()).unwrap().bytes as u64;
+    assert!(grown > at_open, "premise: the swap made the register larger");
+
+    // A scrape reads the stored value: the old size, and not one more measurement.
+    assert_eq!(member.snapshot_register_carry_bytes(), at_open);
+    assert_eq!(member.snapshot_register_carry_bytes(), at_open);
+    assert_eq!(member.register_carry_measurements(), measured, "a scrape measured the register");
+
+    // The next retention pass measures it, and the scrape then reads the new size.
+    let policy = RetentionPolicy { oplog_secs: 86_400, tombstone_secs: 86_400 };
+    member.collect_garbage_at(wall + 100, policy).unwrap();
+    assert_eq!(member.register_carry_measurements(), measured + 1);
+    assert_eq!(member.snapshot_register_carry_bytes(), grown);
+    assert_eq!(
+        member.register_carry_measurements(),
+        measured + 1,
+        "and reading it measured nothing"
+    );
 }
