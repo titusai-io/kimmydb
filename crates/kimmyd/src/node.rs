@@ -2132,7 +2132,7 @@ async fn load_tls(config: &Config) -> Result<Option<RustlsConfig>> {
     //
     // An error means one is already installed, which is the desired end state,
     // so it is not a failure.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    kimmy_cluster::tls::install_provider();
 
     let tls = RustlsConfig::from_pem_file(cert, key).await.with_context(|| {
         format!("loading the TLS certificate {} and key {}", cert.display(), key.display())
@@ -4663,7 +4663,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_reload_swaps_the_certificate_the_next_handshake_gets() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        kimmy_cluster::tls::install_provider();
         let (_dir, cert, key, first_der) = self_signed();
 
         let tls = RustlsConfig::from_pem_file(&cert, &key).await.unwrap();
@@ -4698,7 +4698,7 @@ mod tests {
         // certificate is fatal because there is nothing to fall back to; at
         // reload there is, and taking the node down instead would turn a
         // botched rotation into an outage. See ADR-039 and ADR-049.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        kimmy_cluster::tls::install_provider();
         let (_dir, cert, key, der) = self_signed();
 
         let tls = RustlsConfig::from_pem_file(&cert, &key).await.unwrap();
@@ -4724,7 +4724,7 @@ mod tests {
         // the pair does not match. The window is absorbed, not closed: the
         // mismatch fails to parse and the old pair keeps serving until the
         // next attempt finds both halves.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        kimmy_cluster::tls::install_provider();
         let (_dir, cert, key, der) = self_signed();
 
         let tls = RustlsConfig::from_pem_file(&cert, &key).await.unwrap();
@@ -5282,7 +5282,7 @@ mod tests {
         // loud. Losing `ConnectInfo` does not: requests keep succeeding, and
         // the only symptom is that every caller shares one rate-limit bucket,
         // which nothing in a response would reveal.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        kimmy_cluster::tls::install_provider();
         let (_dir, cert, key, der) = self_signed();
 
         let tls = RustlsConfig::from_pem_file(&cert, &key).await.expect("load the test cert");
@@ -5317,7 +5317,7 @@ mod tests {
     async fn a_plaintext_client_is_refused_by_a_tls_listener() {
         // Otherwise a misconfigured client could silently fall back to sending
         // credentials in the clear against a port believed to be encrypted.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        kimmy_cluster::tls::install_provider();
         let (_dir, cert, key, _der) = self_signed();
 
         let tls = RustlsConfig::from_pem_file(&cert, &key).await.unwrap();
