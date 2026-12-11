@@ -2046,6 +2046,24 @@ async fn every_documented_operation_answers_as_the_specification_says() {
     validate_response("GET", "/v1/db/{db}/coll/{coll}/watch", 101, &Value::Null);
     c.covered.insert(("GET".into(), "/v1/db/{db}/coll/{coll}/watch".into()));
 
+    let upgraded_db = c.server.handshake("/v1/db/shop/watch", &root).await;
+    assert_eq!(
+        upgraded_db.status, 101,
+        "the database watch route must upgrade: {}",
+        upgraded_db.head
+    );
+    validate_response("GET", "/v1/db/{db}/watch", 101, &Value::Null);
+    c.covered.insert(("GET".into(), "/v1/db/{db}/watch".into()));
+
+    let upgraded_cluster = c.server.handshake("/v1/watch", &root).await;
+    assert_eq!(
+        upgraded_cluster.status, 101,
+        "the cluster watch route must upgrade: {}",
+        upgraded_cluster.head
+    );
+    validate_response("GET", "/v1/watch", 101, &Value::Null);
+    c.covered.insert(("GET".into(), "/v1/watch".into()));
+
     // -- backup ------------------------------------------------------------
     let backup = c.server.request("GET", "/v1/admin/backup", Some(&root), None).await;
     assert_eq!(backup.status, 200);
@@ -2674,6 +2692,13 @@ async fn documented_refusals_use_the_documented_envelope() {
         .await;
     assert_eq!(not_upgraded["error"], "bad_request");
     assert_eq!(not_upgraded["retry"], "no");
+
+    for (template, path) in [("/v1/db/{db}/watch", "/v1/db/shop/watch"), ("/v1/watch", "/v1/watch")]
+    {
+        let refused = c.check("GET", template, path, Some(&root), None, 400).await;
+        assert_eq!(refused["error"], "bad_request");
+        assert_eq!(refused["retry"], "no");
+    }
 }
 
 /// A 429 carries `Retry-After`, and the spec says so.

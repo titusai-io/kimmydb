@@ -204,6 +204,8 @@ fn routes(state: SharedState, limits: RequestLimits) -> Router {
 /// would answer every real backup `503 timeout` at 30 s (ADR-170).
 fn streaming_routes() -> Router<SharedState> {
     Router::new()
+        .route("/v1/watch", get(watch::watch_cluster))
+        .route("/v1/db/{db}/watch", get(watch::watch_database))
         .route("/v1/db/{db}/coll/{coll}/watch", get(watch::watch_collection))
         .route("/v1/admin/backup", get(backup))
 }
@@ -320,7 +322,7 @@ fn timed_routes() -> Router<SharedState> {
 /// `docs/openapi.yaml` gives a query parameter, so a parameter documented on a
 /// route this table does not open, or opened here and documented nowhere, is
 /// a failing test rather than a route that quietly behaves otherwise.
-pub const QUERY_STRING_ROUTES: [(&str, &str); 10] = [
+pub const QUERY_STRING_ROUTES: [(&str, &str); 12] = [
     ("GET", "/v1/db/{db}/coll/{coll}/docs"),
     ("GET", "/v1/db/{db}/coll/{coll}/docs/{id}"),
     ("PUT", "/v1/db/{db}/coll/{coll}/docs/{id}"),
@@ -331,6 +333,8 @@ pub const QUERY_STRING_ROUTES: [(&str, &str); 10] = [
     ("GET", "/v1/db/{db}/coll/{coll}/indexes/{name}/unkeyed"),
     ("DELETE", "/v1/db/{db}/coll/{coll}/vector"),
     ("GET", "/v1/db/{db}/coll/{coll}/watch"),
+    ("GET", "/v1/db/{db}/watch"),
+    ("GET", "/v1/watch"),
 ];
 
 /// Refuse a query string on a route that does not read one.
