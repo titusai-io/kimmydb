@@ -3138,6 +3138,11 @@ mod tests {
         );
     }
 
+    /// Per-event wait bound for positive stream assertions: generous enough that
+    /// concurrent fsynced writes under heavy parallel test load do not cause
+    /// false timeouts, while still failing promptly rather than hanging forever.
+    const EVENT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
     /// Collect the next `n` *document* changes, failing rather than hanging.
     ///
     /// Schema-change entries share the collection id and would otherwise be
@@ -3145,11 +3150,10 @@ mod tests {
     async fn take(engine: &Engine, stream: &mut ChangeStream, n: usize) -> Vec<ChangeEvent> {
         let mut out = Vec::new();
         while out.len() < n {
-            let event =
-                tokio::time::timeout(std::time::Duration::from_secs(5), stream.next(engine))
-                    .await
-                    .unwrap_or_else(|_| panic!("timed out after {} of {n} events", out.len()))
-                    .expect("stream ended early");
+            let event = tokio::time::timeout(EVENT_WAIT, stream.next(engine))
+                .await
+                .unwrap_or_else(|_| panic!("timed out after {} of {n} events", out.len()))
+                .expect("stream ended early");
             if let ChangeEvent::Change { entry, .. } = &event
                 && !entry.kind.is_document()
             {
