@@ -1837,36 +1837,49 @@ fn a_carry_that_does_not_fit_a_page_of_its_own_is_refused_not_cut() {
 }
 
 #[test]
-fn the_gauge_reads_the_size_of_the_carry_last_built_and_zero_before_any() {
+fn the_gauge_reads_the_size_of_the_register_directly_without_a_snapshot() {
     let (e, _d) = engine();
-    assert_eq!(e.snapshot_register_carry_bytes(), 0, "premise: nothing built a carry yet");
+    let empty_direct = e.snapshot_register_carry_bytes() as usize;
     let page = e.snapshot_page(None, None).unwrap();
     let empty = page.register.expect("the last page carries the register").encoded_len();
-    assert_eq!(e.snapshot_register_carry_bytes() as usize, empty, "an empty register has a size");
+    assert_eq!(empty_direct, empty, "an empty register has a size before any snapshot is served");
+    assert_eq!(e.snapshot_register_carry_bytes() as usize, empty, "and the same size after");
     let (s, size, _) = a_sender_and_the_size_of_its_carry();
     assert_eq!(s.sender.snapshot_register_carry_bytes() as usize, size, "the measure of the swaps");
     assert!(size > empty, "premise: a swap makes the carry larger");
 }
 
 #[test]
-fn the_warning_fires_at_half_the_cap_and_at_most_once_an_hour() {
+fn the_warnings_fire_at_a_quarter_and_half_of_the_limit_with_independent_hourly_rates() {
     // no document on the sender: with a cap this small a row would end the first page before the carry is reached
     let s = swap(&[]);
     let whole = s.sender.snapshot_page(None, None).unwrap();
     assert!(whole.documents.is_empty(), "premise: the sender has no row to send");
-    let size = whole.register.expect("premise: the page carries the register").encoded_len();
+    let size = s.sender.snapshot_register_carry_bytes() as usize;
+    assert!(size > 0, "premise: the sender measures its carry");
     assert_eq!(s.sender.register_carry_warnings(), 0, "premise: no warning so far");
-    // a cap four times the carry: half of it is twice the carry
-    s.sender.set_snapshot_page_bytes_for_test(Some(4 * size));
+    // a cap five times the carry: below a quarter of the limit
+    s.sender.set_snapshot_page_bytes_for_test(Some(5 * size));
     assert!(s.sender.snapshot_page(None, None).is_ok(), "premise: the page is served");
-    assert_eq!(s.sender.register_carry_warnings(), 0, "below half the cap: no warning");
-    // a cap just above the carry: the carry is more than half of it
+    assert_eq!(s.sender.register_carry_warnings(), 0, "below a quarter of the limit: no warning");
+    // a cap three times the carry: above a quarter and below half
+    s.sender.set_snapshot_page_bytes_for_test(Some(3 * size));
+    let _ = pages_to_the_end(&s.sender);
+    assert_eq!(s.sender.register_carry_quarter_warnings(), 1, "at a quarter: one quarter warning");
+    assert_eq!(s.sender.register_carry_half_warnings(), 0, "below half: no half warning");
+    let _ = pages_to_the_end(&s.sender);
+    assert_eq!(s.sender.register_carry_quarter_warnings(), 1, "and not again within the hour");
+    // a cap just above the carry: the carry is more than half of it; half fires immediately on its own timer
     s.sender.set_snapshot_page_bytes_for_test(Some(size + 1));
-    // the carry is measured on the page that ends the walk, which the names and the options precede
     let _ = pages_to_the_end(&s.sender);
-    assert_eq!(s.sender.register_carry_warnings(), 1, "at half the cap or more: one warning");
+    assert_eq!(
+        s.sender.register_carry_half_warnings(),
+        1,
+        "at half the limit or more: one half warning"
+    );
     let _ = pages_to_the_end(&s.sender);
-    assert_eq!(s.sender.register_carry_warnings(), 1, "and not again within the hour");
+    assert_eq!(s.sender.register_carry_half_warnings(), 1, "and not again within the hour");
+    assert_eq!(s.sender.register_carry_warnings(), 2, "one quarter warning plus one half warning");
 }
 
 // -- The resolve row: what the settle pass decided is kept, and a resolution reads it (ADR-272; Q6.6) --------------------------------------

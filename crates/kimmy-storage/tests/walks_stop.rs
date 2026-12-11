@@ -174,6 +174,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "the stage rows of ONE member, read whole in the same read transaction as the carry's tables, in a whole-database snapshot's last page: one row per stage the member has met, bounded by its own register, which the carry measures too (ADR-272; Q6.6, unit D)",
     ),
     (
+        "register_carry::measure_register_carry_in",
+        "the register's tables of ONE member (register, stages, post), measured in place without copying row bytes to populate kimmy_snapshot_register_carry_bytes and its quarter/half warnings; O(1) when the register is empty and otherwise bounded by the member's own register (ADR-272)",
+    ),
+    (
         "register::name_from_held_collections",
         "the member's own collections table, read whole in the write transaction of a snapshot's last page and only when the carry has an event no stage row names: one row per collection of the member, bounded by its catalogue, the scan `check_restored` makes of the same table (ADR-272; Q6.6, unit C2e)",
     ),

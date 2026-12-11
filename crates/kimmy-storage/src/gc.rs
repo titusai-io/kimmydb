@@ -139,6 +139,11 @@ impl Engine {
         // (ADR-188), has not kept this pass from its collection.
         self.advance_violations_through()?;
 
+        // Refresh the swap register carry gauge and evaluate quarter/half growth
+        // warnings on the retention cadence so members that never serve a snapshot
+        // or receive a scrape still warn when the register grows (ADR-272).
+        let _ = self.refresh_register_carry_at(now_ms);
+
         // Always, not only when something was removed: a pass that collects
         // nothing still reads, and how long it took is the one thing an
         // operator reading the log for a slow member needs to see.

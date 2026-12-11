@@ -1327,7 +1327,7 @@ pub(crate) struct CarriedName {
 }
 
 /// The names and the key of a stage row as a page carries it: the same shape check a restore makes, so a damaged carry is refused by name.
-fn stage_row_names(
+pub(crate) fn stage_row_names(
     key: &[u8],
     value: &[u8],
 ) -> std::result::Result<(String, String), &'static str> {
@@ -1366,7 +1366,7 @@ fn names_value(db: &str, logical: &str, physical: &str) -> Vec<u8> {
 
 /// The database, logical name and physical a names row holds, or why the row is damaged: of the wrong shape, a name that is not text, or
 /// names that derive another key than the row's own.
-fn names_of(
+pub(crate) fn names_of(
     key: &[u8],
     value: &[u8],
 ) -> std::result::Result<(String, String, String), &'static str> {

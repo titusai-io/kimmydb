@@ -466,16 +466,12 @@ pub struct Engine {
     /// in (`kimmy_snapshot_documents_skipped_total{within_grant}`, [`SNAPSHOT_SKIP_LABELS`]). Per
     /// member, since start.
     snapshot_documents_skipped: [std::sync::atomic::AtomicU64; 2],
-    /// The size of the register carry this member last built for a snapshot's last page, in bytes
-    /// (`kimmy_snapshot_register_carry_bytes`): 0 on a member that has served no snapshot.
-    pub(crate) snapshot_register_carry_bytes: std::sync::atomic::AtomicU64,
-    /// Warnings the carry's size has raised (half the page's cap, at most one an hour).
-    pub(crate) register_carry_warnings: std::sync::atomic::AtomicU64,
+    /// Size of the swap register carry and independent hourly warning trackers
+    /// (`kimmy_snapshot_register_carry_bytes`, quarter and half of [`crate::register_limit()`]).
+    pub(crate) register_carry_state: crate::register_carry::RegisterCarryState,
     /// Resolutions of a swapped name that found the stored visibility row stale and computed the answer from the events
     /// (`kimmy_register_resolve_fallback_total`). Expected 0.
     pub(crate) register_resolve_fallbacks: std::sync::atomic::AtomicU64,
-    /// When the warning last fired (wall clock, ms; 0 before the first): at most one an hour.
-    pub(crate) register_carry_warned_ms: std::sync::atomic::AtomicU64,
     /// The longest any one transaction has held the writer, since start.
     writer_hold_max_us: std::sync::atomic::AtomicU64,
     /// How long the writer was held, as a histogram over
@@ -2281,8 +2277,7 @@ impl Engine {
             marked: broadcast::channel(EVENT_BUFFER).0,
             register_carried_drops_deferred: std::sync::atomic::AtomicU64::new(0),
             snapshot_documents_skipped: Default::default(),
-            snapshot_register_carry_bytes: std::sync::atomic::AtomicU64::new(0),
-            register_carry_warnings: std::sync::atomic::AtomicU64::new(0),
+            register_carry_state: crate::register_carry::RegisterCarryState::new(),
             register_resolve_fallbacks: std::sync::atomic::AtomicU64::new(0),
             snapshot_restarted: Mutex::new(std::collections::HashMap::new()),
             pulls_in_flight: Mutex::new(std::collections::HashSet::new()),
@@ -2292,7 +2287,6 @@ impl Engine {
             register_life_burials: Default::default(),
             sync_reserved_names_refused: std::sync::atomic::AtomicU64::new(0),
             register_hidden_creations: std::sync::atomic::AtomicU64::new(0),
-            register_carry_warned_ms: std::sync::atomic::AtomicU64::new(0),
             writer_hold_max_us: std::sync::atomic::AtomicU64::new(0),
             writer_hold_buckets: std::array::from_fn(|_| {
                 std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0))
@@ -2323,6 +2317,10 @@ impl Engine {
         if Self::decide_violations_ready(engine.db())? {
             engine.violations.set_ready();
         }
+
+        // Populate the swap register carry gauge at startup and warn immediately
+        // if the opened store is already past the quarter or half threshold.
+        let _ = engine.refresh_register_carry_at(physical_now_ms());
 
         // Last, so that the open's own transactions above (the rebuild of the loss records goes
         // through `begin_write`) are not refused by a halt that was in force when the store was
@@ -2376,10 +2374,40 @@ impl Engine {
             .collect()
     }
 
-    /// The size, in bytes, of the register carry this member last built for a snapshot page
-    /// (`kimmy_snapshot_register_carry_bytes`).
+    /// The budget the swap register's carry is warned against: [`crate::register_limit()`],
+    /// or a test's page-budget override when set.
+    pub(crate) fn register_carry_limit(&self) -> usize {
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            let set = self.snapshot_page_bytes_for_test.load(std::sync::atomic::Ordering::Relaxed);
+            if set != 0 {
+                return set;
+            }
+        }
+        crate::register_carry::register_limit()
+    }
+
+    /// Re-measure the swap register carry directly from storage without copying
+    /// row bytes, update `kimmy_snapshot_register_carry_bytes`, and evaluate the
+    /// quarter and half warnings as of `now_ms`.
+    pub fn refresh_register_carry_at(&self, now_ms: u64) -> Result<u64> {
+        let txn = self.db().begin_read()?;
+        let measure = crate::register_carry::measure_register_carry_in(&txn)?;
+        self.register_carry_state.record(
+            measure.bytes,
+            measure.stage_rows,
+            measure.events,
+            self.register_carry_limit(),
+            now_ms,
+        );
+        Ok(measure.bytes as u64)
+    }
+
+    /// The size, in bytes, of this member's swap register carry, computed
+    /// directly from the register tables (`kimmy_snapshot_register_carry_bytes`).
     pub fn snapshot_register_carry_bytes(&self) -> u64 {
-        self.snapshot_register_carry_bytes.load(std::sync::atomic::Ordering::Relaxed)
+        self.refresh_register_carry_at(physical_now_ms())
+            .unwrap_or_else(|_| self.register_carry_state.bytes())
     }
 
     /// Resolutions of a swapped name since start that found the stored visibility row stale and answered from the register's events
@@ -2493,9 +2521,20 @@ impl Engine {
         }
     }
 
-    /// The warnings the carry's size has raised since start: one when it reaches half of what a page can hold, then one at most an hour.
+    /// Total warnings the swap register carry's size has raised since start
+    /// (quarter and half of [`crate::register_limit()`], each at most once an hour).
     pub fn register_carry_warnings(&self) -> u64 {
-        self.register_carry_warnings.load(std::sync::atomic::Ordering::Relaxed)
+        self.register_carry_state.warnings_total()
+    }
+
+    /// Quarter-threshold warnings raised by the swap register carry since start.
+    pub fn register_carry_quarter_warnings(&self) -> u64 {
+        self.register_carry_state.quarter_warnings()
+    }
+
+    /// Half-threshold warnings raised by the swap register carry since start.
+    pub fn register_carry_half_warnings(&self) -> u64 {
+        self.register_carry_state.half_warnings()
     }
 
     /// Count one page document skipped for want of a collection ([`Self::snapshot_documents_skipped`]).
