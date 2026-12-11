@@ -579,6 +579,9 @@ fn timeline_from(
         let stage = stage_for(&event)?;
         match timeline.insert(stamp, event, stage.as_ref().map(|s| (&s.created, &s.info))) {
             Put::Stored => {}
+            // a store written before one binding per stage (REG-1b) may hold a second binding of a stage as a row: it is history, and
+            // not an event. The rows are read oldest first, so an earlier one is never displaced; a binding that is, is no event either.
+            Put::History | Put::Displaced(_) => {}
             other => return Err(corrupt(&format!("a stored event is now {other:?}"))),
         }
     }
@@ -759,8 +762,15 @@ pub(crate) fn park_seeding(
         return Ok((refused, false));
     }
     let seeded = seed_for_event(txn, db, logical, &event)?;
-    if timeline(txn, db, logical)?.events().iter().any(|(held, _)| *held == stamp) {
+    let in_effect = timeline(txn, db, logical)?;
+    if in_effect.events().iter().any(|(held, _)| *held == stamp) {
         return Ok((Put::Duplicate, seeded));
+    }
+    // a binding of a stage that an earlier binding already names in effect is history, and is not parked either (REG-1b)
+    if let RegisterEvent::Bind { physical } = &event
+        && in_effect.earliest_binding_of(physical).is_some_and(|earliest| earliest < stamp)
+    {
+        return Ok((Put::History, seeded));
     }
     Ok((store(txn, tables::REGISTER_INFO, db, logical, stamp, event)?, seeded))
 }
@@ -801,9 +811,16 @@ fn store(
     let mut timeline = timeline_of(txn, table, db, logical)?;
     let stage = stage_of(txn, db, &event)?;
     let put = timeline.insert(stamp, event.clone(), stage.as_ref().map(|s| (&s.created, &s.info)));
-    if put == Put::Stored {
-        let key = row_key(CollectionId::derive(db, logical), &stamp);
-        txn.open_table(table)?.insert(key.as_slice(), event.encode().as_slice())?;
+    if put.took_effect() {
+        let id = CollectionId::derive(db, logical);
+        let key = row_key(id, &stamp);
+        let mut rows = txn.open_table(table)?;
+        // an earlier binding of a stage that a later one named takes the event from it: the later binding's row goes (REG-1b)
+        if let Put::Displaced(displaced) = put {
+            rows.remove(row_key(id, &displaced).as_slice())?;
+        }
+        rows.insert(key.as_slice(), event.encode().as_slice())?;
+        drop(rows);
         // the name's first register row of any kind, in effect or parked, names its identity and a recreation's physical
         note_event_names(txn, db, logical, &event)?;
         // what the function answers for the name may have changed: its marks are settled when the transaction commits
@@ -2241,7 +2258,11 @@ pub(crate) fn apply_carried(
             let stage = stage_of(txn, db, event)?;
             let stage = stage.as_ref().map(|s| (&s.created, &s.info));
             match timeline.insert(*stamp, event.clone(), stage) {
-                Put::Stored => {
+                put @ (Put::Stored | Put::Displaced(_)) => {
+                    // an earlier binding of a stage that a later one named takes the event from it: the later binding's row goes (REG-1b)
+                    if let Put::Displaced(displaced) = put {
+                        table.remove(row_key(CollectionId(id), &displaced).as_slice())?;
+                    }
                     table.insert(*key, *value)?;
                     stored.push(*stamp);
                     wrote = true;
@@ -2250,7 +2271,7 @@ pub(crate) fn apply_carried(
                         note_drop_burial(txn, db, logical, *stamp)?;
                     }
                 }
-                Put::Duplicate => {}
+                Put::Duplicate | Put::History => {}
                 Put::UnknownStage => {
                     let what = format!("a binding of a stage with no row: {event:?}");
                     return Err(damaged(&what));
@@ -2618,6 +2639,46 @@ pub(crate) fn remove_event_rows_valued_for_test(engine: &crate::Engine, value: &
     }
     txn.commit().unwrap();
     doomed.len()
+}
+
+/// Test only: the stamps of the raw rows of `REGISTER` under the name `logical`, as a store holds them, whatever the door would have said of
+/// them now.
+#[cfg(test)]
+pub(crate) fn event_row_stamps_for_test(
+    engine: &crate::Engine,
+    db: &str,
+    logical: &str,
+) -> Vec<Stamp> {
+    use redb::ReadableDatabase as _;
+    let txn = engine.db().begin_read().unwrap();
+    let table = txn.open_table(tables::REGISTER).unwrap();
+    rows_in(&table, CollectionId::derive(db, logical))
+        .unwrap()
+        .into_iter()
+        .map(|(stamp, _)| stamp)
+        .collect()
+}
+
+/// Test only: write an event row into `REGISTER` with no door, as a store written by a build that stored a second binding of a stage holds
+/// it, and note the name so that the pass that settles it runs at the commit.
+#[cfg(test)]
+pub(crate) fn write_event_row_for_test(
+    engine: &crate::Engine,
+    db: &str,
+    logical: &str,
+    stamp: Stamp,
+    event: &RegisterEvent,
+) {
+    let txn = engine.begin_write(crate::WriterHolder::Ddl).unwrap();
+    {
+        let key = row_key(CollectionId::derive(db, logical), &stamp);
+        txn.open_table(tables::REGISTER)
+            .unwrap()
+            .insert(key.as_slice(), event.encode().as_slice())
+            .unwrap();
+    }
+    crate::ended_marks::note_name(db, logical);
+    txn.commit().unwrap();
 }
 
 /// Test only: write a stage row in the form before the row named its stage (the creation's stamp key and the deadline only), as a development store of

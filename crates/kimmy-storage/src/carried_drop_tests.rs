@@ -2028,13 +2028,17 @@ fn a_name_bound_to_a_stage_the_member_no_longer_holds_answers_not_found_from_its
     let (a, _da) = engine();
     let deadline = Hlc::new(physical_now_ms() + 60_000, 0);
     a.create_stage(DB, STAGE1, MergePolicy::Document, deadline).unwrap();
+    // the second binding is of a stage of its own: of one stage only the earliest binding is an event (REG-1b)
+    a.create_stage(DB, STAGE2, MergePolicy::Document, deadline).unwrap();
     let creation = creation_of(&a, STAGE1);
     let (m, _dm) = engine();
     m.apply_batch(std::slice::from_ref(&creation)).unwrap();
+    m.apply_batch(std::slice::from_ref(&creation_of(&a, STAGE2))).unwrap();
+    m.forget_collection_leaving_rows(DB, STAGE2).unwrap();
     let wall = physical_now_ms() + 5_000;
     window(&m, std::slice::from_ref(&bind_of(&a, STAGE1, wall)));
     m.forget_collection_leaving_rows(DB, STAGE1).unwrap();
-    let second = bind_of(&a, STAGE1, wall + 2);
+    let second = bind_of(&a, STAGE2, wall + 2);
     window(&m, std::slice::from_ref(&second));
     assert!(m.get_collection(DB, STAGE1).is_err(), "premise: the member no longer holds the stage");
     assert!(m.get_collection(DB, "orders").is_err(), "premise: and it holds no identity");

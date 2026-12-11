@@ -151,6 +151,7 @@ pub fn fold(identity: &str, facts: &[FoldFact]) -> Answer {
         invalid: BTreeSet::new(),
         register: BTreeMap::new(),
         ended_when_named: BTreeMap::new(),
+        bound_once: BTreeSet::new(),
     };
     for fact in in_order {
         match &fact.kind {
@@ -194,6 +195,8 @@ struct Name<'a> {
     /// The physicals a database drop had ended when a binding or a recreation named them, each with that event's stamp: a write to one
     /// above it is late, and layer 2, which was given a logical drop there, cannot say so.
     ended_when_named: BTreeMap<String, Stamp>,
+    /// The stages a valid binding has named, whether it is an event or a drop at its own stamp (REG-1b): a later binding of one is history.
+    bound_once: BTreeSet<String>,
 }
 
 impl Name<'_> {
@@ -270,19 +273,26 @@ impl Name<'_> {
     }
 
     /// A binding, valid or not: layer 2's one door judges it against its stage's creation. A valid one of a stage that a drop of the
-    /// database ended, the drop below it, is a drop at its own stamp.
+    /// database ended, the drop below it, is a drop at its own stamp. **Of a stage's valid bindings only the earliest is an event**
+    /// (REG-1b), and the facts are applied in stamp order: a later binding is history, which layer 2's door says ([`Put::History`]) of
+    /// every binding it is given. The binding that is a drop at its own stamp is not given to it, so this module remembers the
+    /// stages a valid binding has named and answers a later one of them itself.
     fn bound(&mut self, physical: &str, stamp: Stamp) {
         let stage = self.stages.get(physical).copied();
+        let valid = stage.is_some_and(|stage| valid_binding(&stamp, &stage.created, &stage.info));
+        let first = !valid || self.bound_once.insert(physical.to_string());
         let label = FoldEvent::Bind { physical: physical.to_string() };
         let dead = stage.is_some_and(|stage| {
-            valid_binding(&stamp, &stage.created, &stage.info)
+            valid
                 && self
                     .database_drops
                     .iter()
                     .any(|drop| ends(drop, &stage.created) && *drop < stamp)
         });
         if dead {
-            self.enter_as_a_drop(physical, stamp, label);
+            if first {
+                self.enter_as_a_drop(physical, stamp, label);
+            }
         } else {
             self.enter(stamp, RegisterEvent::Bind { physical: physical.to_string() }, stage, label);
         }
@@ -325,6 +335,14 @@ impl Name<'_> {
             }
             Put::InvalidBinding => {
                 self.invalid.insert(stamp);
+            }
+            // a later binding of a stage is history (REG-1b): no event, and nothing changes
+            Put::History => {}
+            // the facts are in stamp order, so layer 2 is never given a binding earlier than one it holds; were it, the earlier takes the event
+            Put::Displaced(displaced) => {
+                self.register.remove(&displaced);
+                self.register.insert(stamp, label);
+                self.settle();
             }
             // only on a set no cluster can write: a binding of a stage that is not among the facts, or two facts under one stamp
             Put::UnknownStage | Put::Duplicate => {}

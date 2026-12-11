@@ -4203,14 +4203,12 @@ impl Engine {
                     // A binding that took effect buries the physicals it binds out, in this transaction (Q6.4 item 1). So does a seed: the
                     // drop it put in effect ends the remains of the identity now, whatever became of the event that brought it (a first event
                     // that is only parked included), and not at the next settle. A binding the door refuses brings no seed.
-                    if seeded
-                        || (put == kimmy_core::register_state::Put::Stored
-                            && apply.mode == RegisterMode::Effect)
-                    {
+                    // An earlier binding of a stage that a later one already named takes the event from it (REG-1b): it took effect, and
+                    // the name is settled from the events it now holds.
+                    if seeded || (put.took_effect() && apply.mode == RegisterMode::Effect) {
                         // The event that took effect in this transaction is the one a swap is counted for: not a seed's drop, and
                         // not an event that was only parked
-                        let took_effect = (put == kimmy_core::register_state::Put::Stored
-                            && apply.mode == RegisterMode::Effect)
+                        let took_effect = (put.took_effect() && apply.mode == RegisterMode::Effect)
                             .then_some(entry.stamp);
                         Engine::settle_register_in_txn(
                             &txn,

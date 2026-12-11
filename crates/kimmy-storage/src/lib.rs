@@ -270,6 +270,9 @@ mod register_tests;
 mod rule_b_tests;
 
 #[cfg(test)]
+mod one_binding_tests;
+
+#[cfg(test)]
 mod release_effect_tests;
 
 #[cfg(test)]
