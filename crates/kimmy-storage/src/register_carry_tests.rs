@@ -409,3 +409,38 @@ fn a_scrape_reads_the_stored_size_and_the_retention_pass_refreshes_it() {
         "and reading it measured nothing"
     );
 }
+
+/// A pass that stops at an earlier step still refreshes the carry: otherwise a pass that keeps failing freezes the gauge and its
+/// warnings at the last pass that got as far as the end.
+#[test]
+fn a_retention_pass_that_fails_at_an_earlier_step_still_refreshes_the_register_carry() {
+    let (origin, _da) = new_engine();
+    let deadline = Hlc::new(physical_now_ms() + 60_000, 0);
+    origin.create_stage(DB, STAGE1, MergePolicy::Document, deadline).unwrap();
+    let creation = creation_of(&origin, STAGE1);
+
+    let (member, _dm) = new_engine();
+    let orders = member.create_collection(DB, COLL).unwrap();
+    let wall = orders.created.wall_ms.max(creation.stamp.hlc.wall_ms).max(physical_now_ms()) + 10;
+    let at_open = member.snapshot_register_carry_bytes();
+    let measured = member.register_carry_measurements();
+
+    member.apply_batch(std::slice::from_ref(&creation)).unwrap();
+    apply_window(&member, std::slice::from_ref(&bind_of(&origin, STAGE1, wall)));
+    let grown = measure_register_carry_in(&member.db().begin_read().unwrap()).unwrap().bytes as u64;
+    assert!(grown > at_open, "premise: the swap made the register larger");
+    assert_eq!(member.snapshot_register_carry_bytes(), at_open, "premise: nothing has measured it");
+
+    // The stop signal has arrived, so the pass's first scan, of the oplog, ends with an error.
+    // Every oplog entry is older than the cutoff, so the scan has a row to stop at.
+    member.stop_walks();
+    let policy = RetentionPolicy { oplog_secs: 0, tombstone_secs: 86_400 };
+    let failed = member.collect_garbage_at(wall + 100, policy);
+    assert!(
+        matches!(failed, Err(crate::StorageError::Stopping(_))),
+        "premise: the pass fails at its oplog scan: {failed:?}"
+    );
+
+    assert_eq!(member.register_carry_measurements(), measured + 1, "the failed pass measured");
+    assert_eq!(member.snapshot_register_carry_bytes(), grown, "and stored the size it found");
+}

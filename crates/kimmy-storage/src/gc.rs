@@ -111,6 +111,18 @@ impl Engine {
         let _span = tracing::info_span!("storage.retention").entered();
         let started = std::time::Instant::now();
         let tombstone_cutoff = cutoff(now_ms, policy.tombstone_secs);
+        // Refresh the swap register carry gauge and evaluate quarter/half growth
+        // warnings on the retention cadence so members that never serve a snapshot
+        // or receive a scrape still warn when the register grows (ADR-272). A scrape
+        // reads this value and does not measure, so this pass is what keeps it fresh.
+        // First, ahead of every step that can fail the pass: a pass that keeps failing
+        // would otherwise freeze the gauge and its warnings at the last pass that got
+        // this far. None of the steps below writes what the carry measures, so the
+        // figure is the same read before them as after. A register that cannot be
+        // measured does not fail the pass.
+        if let Err(error) = self.refresh_register_carry_at(now_ms) {
+            warn!(%error, "could not measure the swap register in the retention pass; its size is not refreshed");
+        }
         // What a drop left is the drop purger's to remove, never this pass's:
         // a pass that removed it too could meet a purge in progress and report
         // it as rows left behind (ADR-189). The pass asks the purger to look,
@@ -138,15 +150,6 @@ impl Engine {
         // failure of it, which like any storage error here stops the node
         // (ADR-188), has not kept this pass from its collection.
         self.advance_violations_through()?;
-
-        // Refresh the swap register carry gauge and evaluate quarter/half growth
-        // warnings on the retention cadence so members that never serve a snapshot
-        // or receive a scrape still warn when the register grows (ADR-272). A scrape
-        // reads this value and does not measure, so this pass is what keeps it fresh.
-        // A register that cannot be measured does not fail the pass.
-        if let Err(error) = self.refresh_register_carry_at(now_ms) {
-            warn!(%error, "could not measure the swap register in the retention pass; its size is not refreshed");
-        }
 
         // Always, not only when something was removed: a pass that collects
         // nothing still reads, and how long it took is the one thing an
