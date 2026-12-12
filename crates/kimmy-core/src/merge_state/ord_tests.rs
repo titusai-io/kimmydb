@@ -25,7 +25,7 @@ const JOIN_LAWS: &str = include_str!("../../tests/data/ord_join_laws.json");
 const RANDOM_STATES: &str = include_str!("../../tests/data/ord_random_states.json");
 
 /// The `sha256` of `model6.py` (the reviewed A2.3 tree) that the fixtures were made from.
-const MODEL6_SHA256: &str = "3b577688cd7e2e66161422c9797ab632d7b6864f76635614db2ab357777ccfa6";
+const MODEL6_SHA256: &str = "d17ac4430a3dd40e8757ed9e95f5de74a7b613d37d4e8e42064416d53e1986ea";
 
 // ---- the fixtures ---------------------------------------------------------------------
 

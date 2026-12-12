@@ -6,7 +6,7 @@ use std::path::Path;
 
 use bson::doc;
 use kimmy_core::{Epoch, Hlc, Origin, VersionVector};
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 
 use crate::backup::restore;
 use crate::{Engine, WalkScope, tables};

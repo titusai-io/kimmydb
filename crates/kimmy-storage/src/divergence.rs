@@ -55,13 +55,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use kimmy_core::{CollectionId, Hlc, NodeId};
-use redb::{ReadableDatabase, ReadableTable};
-use tracing::warn;
+use redb::ReadableDatabase;
 
-use crate::codec;
 use crate::engine::{Engine, PairedShadows};
 use crate::error::Result;
-use crate::tables;
 
 impl Engine {
     /// Every collection id this node holds, across every database — **less
@@ -134,23 +131,9 @@ impl Engine {
     /// bug this reading exists to prevent. What the collector has removed is
     /// gone from here too, which is what `tombstone_retention_secs` means.
     pub fn collection_tombstones(&self) -> Result<BTreeMap<CollectionId, Hlc>> {
-        let txn = self.db().begin_read()?;
-        let dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-        let mut out = BTreeMap::new();
-        for row in dropped.iter()? {
-            let (id, stamp) = row?;
-            // Warned and stepped over, as the collector steps over it: one
-            // unreadable row must not be able to fail every divergence check
-            // this node makes, for ever, against every peer. The id it names
-            // is then simply not known to have been dropped, which is the
-            // same position a collected tombstone leaves this node in.
-            let Ok(stamp) = codec::decode_oplog_key(stamp.value()) else {
-                warn!("undecodable collection tombstone skipped by the divergence check");
-                continue;
-            };
-            out.insert(CollectionId(id.value()), stamp.hlc);
-        }
-        Ok(out)
+        // The derived answers, not the old table: for an id the register decides, two members that met the same drops in two orders
+        // hold two tombstones for good, and a check that compared them would report a divergence that is not one (F2-b-div).
+        Ok(self.ended_ids()?.into_iter().map(|(id, stamp)| (id, stamp.hlc)).collect())
     }
 
     /// The live document count of collection `id`, or `None` if this node
@@ -739,6 +722,8 @@ impl DivergenceTracker {
 
 #[cfg(test)]
 mod tests {
+    use redb::ReadableTable;
+
     use super::*;
 
     /// An engine holding `app.docs` and, optionally, its shadow — the two

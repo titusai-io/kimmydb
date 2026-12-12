@@ -733,17 +733,15 @@ pub struct RegisterCarry {
 
 /// What a row of the carry costs on the wire besides its key and value: the array that holds the pair and the two binary headers. A bound,
 /// as [`DOCUMENT_OVERHEAD`] is for a document.
-const CARRY_ROW_FRAME: usize = 32;
+pub(crate) const CARRY_ROW_FRAME: usize = 32;
 /// What a row of the names and options carry (a [`CarriedRow`]) costs on the wire besides its key and value, a bound the sender counts
 /// its page against. Its own, and not [`CARRY_ROW_FRAME`], which was sized for the register carry's bare pairs: a `CarriedRow` is a
 /// three-field struct in an array, so it also costs its index as text in the array (up to 6 digits in a page of at most 64 MiB), the
 /// document's frame, and the name, type and length of its three fields. Measured against the real encoding at the widest index by
 /// `the_carried_row_overhead_bounds_the_encoding`.
 pub(crate) const CARRIED_ROW_FRAME: usize = 64;
-/// How often the warning that the carry is over half a page may be logged: an hour.
-const REGISTER_CARRY_WARN_EVERY_MS: u64 = 60 * 60 * 1000;
 /// What the carry costs besides its rows: its three lists and the field that holds it.
-const CARRY_FRAME: usize = 64;
+pub(crate) const CARRY_FRAME: usize = 64;
 
 impl RegisterCarry {
     /// The bytes the carry takes on a page, as the sender measures it: the length of every key and value, a frame for each row and one
@@ -1265,7 +1263,7 @@ fn take_carry_stage(
     let mut table = txn.open_table(tables::SNAPSHOT_CARRY_STAGE)?;
     let bounds = (Bound::Included(prefix.as_slice()), Bound::Excluded(end.as_slice()));
     let mut taken = Vec::new();
-    for row in table.range::<&[u8]>(bounds)? {
+    for row in table.range(bounds)? {
         let (key, value) = row?;
         let key = key.value();
         let Some(&tag) = key.get(prefix.len()) else {
@@ -1363,7 +1361,7 @@ impl Engine {
             if !owned {
                 let shadow =
                     CollectionId::derive(&db, &kimmy_core::vector_meta::shadow_name(&name));
-                self.record_ids_at(&[shadow], stamp)?;
+                self.record_ids_at(&[shadow], stamp, crate::ended_marks::Cause::Parent, None)?;
             }
         }
         Ok(())
@@ -1385,7 +1383,7 @@ impl Engine {
         let prefix = carry_stage_prefix(peer, scope);
         let end = carry_stage_end(&prefix);
         let bounds = (Bound::Included(prefix.as_slice()), Bound::Excluded(end.as_slice()));
-        let mut rows = table.range::<&[u8]>(bounds)?;
+        let mut rows = table.range(bounds)?;
         Ok(rows.next().transpose()?.is_some())
     }
 
@@ -1399,7 +1397,7 @@ impl Engine {
         let end = carry_stage_end(&prefix);
         let bounds = (Bound::Included(prefix.as_slice()), Bound::Excluded(end.as_slice()));
         let mut staged = Vec::new();
-        for row in table.range::<&[u8]>(bounds).unwrap() {
+        for row in table.range(bounds).unwrap() {
             let (key, value) = row.unwrap();
             let key = key.value();
             let tag = key[prefix.len()];
@@ -1709,29 +1707,16 @@ impl Engine {
         SNAPSHOT_PAGE_BYTES
     }
 
-    /// The carry's size is the gauge `kimmy_snapshot_register_carry_bytes`, set each time a carry is built; and at half of what a page can
-    /// hold it is a warning, once an hour, that names what the register has grown to and that its compaction is due.
+    /// Record the carry's size in `kimmy_snapshot_register_carry_bytes` and
+    /// evaluate the quarter and half warnings against [`Engine::register_carry_limit`].
     fn note_register_carry(&self, carry: &RegisterCarry, names_bytes: usize) {
-        use std::sync::atomic::Ordering::Relaxed;
         let bytes = carry.encoded_len() + names_bytes;
-        self.snapshot_register_carry_bytes.store(bytes as u64, Relaxed);
-        let cap = self.snapshot_carry_cap();
-        if bytes.saturating_mul(2) < cap {
-            return;
-        }
-        let now = crate::physical_now_ms();
-        let last = self.register_carry_warned_ms.load(Relaxed);
-        if last != 0 && now.saturating_sub(last) < REGISTER_CARRY_WARN_EVERY_MS {
-            return;
-        }
-        self.register_carry_warned_ms.store(now, Relaxed);
-        self.register_carry_warnings.fetch_add(1, Relaxed);
-        warn!(
+        self.register_carry_state.record(
             bytes,
-            cap,
-            stage_rows = carry.stages.len(),
-            events = carry.events.len(),
-            "the register a snapshot carries is over half of what a page can hold: its compaction is due in the next release"
+            carry.stages.len(),
+            carry.events.len(),
+            self.register_carry_limit(),
+            crate::physical_now_ms(),
         );
     }
 
@@ -1916,8 +1901,7 @@ impl Engine {
                     Some(next) => Bound::Excluded((next, [].as_slice())),
                     None => Bound::Unbounded,
                 };
-                let mut rows =
-                    docs.range::<(u64, &[u8])>((Bound::Included((id.0, [].as_slice())), end))?;
+                let mut rows = docs.range((Bound::Included((id.0, [].as_slice())), end))?;
                 if let Some(row) = rows.next_back() {
                     Some(row?.0.value().1.to_vec())
                 } else {
@@ -1970,7 +1954,7 @@ impl Engine {
                     Some(next) => Bound::Excluded((next, [].as_slice())),
                     None => Bound::Unbounded,
                 };
-                for row in docs.range::<(u64, &[u8])>((start, end))? {
+                for row in docs.range((start, end))? {
                     let (key, value) = row?;
                     let (collection, doc_key) = key.value();
                     // A scoped snapshot ends at the last key it had when it began.
@@ -3080,7 +3064,7 @@ impl Engine {
             return Ok(None);
         };
         if let Some(floor) = Self::floor_of(txn, collection)? {
-            state.drop_at_or_below(floor);
+            state.drop_at_or_below(floor.cut());
         }
         Ok(Some(state))
     }
@@ -3799,7 +3783,7 @@ impl Engine {
     /// node serves carries on, so a member that took the drop this way and one
     /// that took it as an entry end with the same table.
     fn restore_collection_drop(&self, id: CollectionId, dropped: Stamp) -> Result<()> {
-        self.restore_collection_drop_with(id, dropped, false)
+        self.restore_collection_drop_with(id, dropped, false, crate::ended_marks::Cause::Drop)
     }
 
     /// [`Self::restore_collection_drop`] with the page's decision (P10b): see [`Engine::drop_keeping_later_writes_with`].
@@ -3808,10 +3792,13 @@ impl Engine {
         id: CollectionId,
         dropped: Stamp,
         kept_by_the_page: bool,
+        cause: crate::ended_marks::Cause,
     ) -> Result<()> {
         // What the drop is recorded under (ADR-231): the shadow's id too, where this member can say the name.
         let mut recorded = vec![id];
+        let mut named: Option<(String, String)> = None;
         if let Some(current) = self.collection_by_id(id)? {
+            named = Some((current.db.clone(), current.name.clone()));
             recorded =
                 crate::vector_source::ids_a_drop_is_recorded_under(&current.db, &current.name, id);
             // The burial of a swapped name, or of one of its stages, is the register's to judge (ADR-272, decisions 5 and 6; Q6.4
@@ -3835,7 +3822,12 @@ impl Engine {
                 debug!(collection = %id, "a snapshot carried a drop of a life of this collection that has already ended; ignored, its tombstone recorded");
                 // Recorded first, as the entries arm does, so a straggler that
                 // arrives while the sweep runs is refused as history.
-                self.record_ids_at(&recorded, dropped)?;
+                self.record_ids_at(
+                    &recorded,
+                    dropped,
+                    cause,
+                    named.as_ref().map(|(db, name)| (db.as_str(), name.as_str())),
+                )?;
                 // The life standing here may hold what the one before put in it
                 // (ADR-231).
                 return self.sweep_after_an_ignored_drop(&current, dropped);
@@ -3859,9 +3851,15 @@ impl Engine {
                 &|| self.check_walk(crate::WalkScope::Background),
                 crate::database_tombstone::Notify::Each,
                 kept_by_the_page,
+                cause,
             )? {
                 crate::late_drop::Dropped::Kept => {
-                    return self.record_ids_at(&recorded, dropped);
+                    return self.record_ids_at(
+                        &recorded,
+                        dropped,
+                        cause,
+                        named.as_ref().map(|(db, name)| (db.as_str(), name.as_str())),
+                    );
                 }
                 crate::late_drop::Dropped::Buried(buried) => {
                     if buried {
@@ -3901,7 +3899,12 @@ impl Engine {
         // drop arm writes, for its reasons.
         // A collection not held is recorded by its id alone here, since an id does not give a name. The scoped route
         // names it from the page's rows (`record_the_shadow_a_page_names`); the whole-database list carries ids only.
-        self.record_ids_at(&recorded, dropped)
+        self.record_ids_at(
+            &recorded,
+            dropped,
+            cause,
+            named.as_ref().map(|(db, name)| (db.as_str(), name.as_str())),
+        )
     }
 
     /// Whether the register owns `id` although this member holds no collection under it, in which case the carried burial is NOT recorded:
@@ -4195,6 +4198,7 @@ impl Engine {
             CollectionId::derive(&state.db, &state.name),
             stamp,
             state.created > floor,
+            crate::ended_marks::Cause::Floor,
         )
     }
 
@@ -11116,6 +11120,9 @@ mod tests {
                 source: kimmy_core::DocId::Int64(1),
                 chunk: 0,
                 source_hlc: Hlc::new(1, 0),
+                source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+                source_epoch: kimmy_core::Epoch::ZERO,
+                set: Hlc::new(1, 0),
                 source_oldest: None,
                 vector: vec![0.5; 8],
                 text: "eight".into(),

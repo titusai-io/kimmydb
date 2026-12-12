@@ -276,6 +276,8 @@ struct Job {
     /// provider call: a document that moved meanwhile has its own entry
     /// behind this one, and a deleted one has nothing to store vectors for.
     hlc: Hlc,
+    /// The whole stamp of that version: the chunks carry it as the stamp of the version they were made from.
+    stamp: kimmy_core::Stamp,
     /// The fingerprint of the text the chunks were cut from, as they will
     /// carry it. Compared with the stored document's after the provider call
     /// too: under merge policy `field` the text can change and the stamp stay.
@@ -1776,14 +1778,18 @@ impl EmbeddingWorker {
         // can have been inserted again before this is read. So what it ends is
         // asked of the stored record, under the writer that removes: every
         // chunk where nothing live stands, and otherwise the chunks made from a
-        // version older than the delete. The document is then judged as for
+        // version at or below the delete. The document is then judged as for
         // any other entry.
         if entry.kind == OpKind::Delete {
-            let removed = self.engine.delete_vectors_a_delete_ends(
+            // Where the document is gone, the stored record says which delete it was: under merge policy `field` the
+            // tombstone takes the stamp of the newest write merged into it, which can be above this entry's.
+            let mut removed =
+                self.engine.delete_vectors_of_a_gone_document(&collection, &shadow, &source)?;
+            removed += self.engine.delete_vectors_a_delete_ends(
                 &collection,
                 &shadow,
                 &source,
-                entry.stamp.hlc,
+                entry.stamp,
             )?;
             debug!(chunks = removed, "removed the vectors a delete ended");
         }
@@ -1805,7 +1811,8 @@ impl EmbeddingWorker {
         // are all of that one read.
         let Some((read, document)) = self.read_live(&collection, &source, &config)? else {
             // With nothing there to remove, any other entry of a document that has since gone is passed over.
-            let removed = self.engine.delete_vectors(&shadow, &source)?;
+            let removed =
+                self.engine.delete_vectors_of_a_gone_document(&collection, &shadow, &source)?;
             return Ok(Prepared::Done(match entry.kind {
                 OpKind::Delete => Outcome::Removed,
                 _ if removed > 0 => Outcome::Removed,
@@ -2262,7 +2269,15 @@ impl EmbeddingWorker {
         let text_fp = text_fingerprint(&text);
         let chunks = config.chunk.split(&text);
         if chunks.is_empty() {
-            self.engine.delete_vectors(shadow, &source)?;
+            // A document with no text has no vectors: the server's empty set says so for this version, text and
+            // configuration, and is not written again over itself.
+            self.engine.put_an_empty_set_of_the_owner(
+                shadow,
+                &source,
+                read.stamp,
+                config.fingerprint(),
+                text_fp,
+            )?;
             return Ok(None);
         }
         let inputs = prefixed(config, &chunks);
@@ -2273,6 +2288,7 @@ impl EmbeddingWorker {
             source,
             chunk_source,
             hlc,
+            stamp: read.stamp,
             text_fp,
             oldest,
             chunks,
@@ -2471,6 +2487,8 @@ impl EmbeddingWorker {
         for job in jobs {
             let own: Vec<Vec<f32>> = vectors.by_ref().take(job.chunks.len()).collect();
             let count = job.chunks.len();
+            // One id for the whole put: every chunk of the document's set carries it.
+            let set = self.engine.new_vector_set();
             let records: Vec<VectorRecord> = job
                 .chunks
                 .into_iter()
@@ -2480,6 +2498,9 @@ impl EmbeddingWorker {
                     source: job.source.clone(),
                     chunk: i as u32,
                     source_hlc: job.hlc,
+                    source_node: job.stamp.node,
+                    source_epoch: job.stamp.epoch,
+                    set,
                     source_oldest: job.oldest,
                     vector,
                     text,
@@ -3143,10 +3164,12 @@ impl EmbeddingWorker {
         job: &Job,
     ) {
         let removed = kimmy_storage::blocking(|| {
-            self.engine.delete_vectors_made_under_another(
+            self.engine.replace_vectors_made_under_another(
                 shadow,
                 &job.source,
+                job.stamp,
                 config.fingerprint(),
+                job.text_fp,
                 job.unstamped,
             )
         });
@@ -3929,6 +3952,9 @@ pub(crate) mod tests {
                     source: id.clone(),
                     chunk: 0,
                     source_hlc: stamp.hlc,
+                    source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+                    source_epoch: kimmy_core::Epoch::ZERO,
+                    set: stamp.hlc,
                     source_oldest: None,
                     vector: vec![1.0, 0.0, 0.0, 0.0],
                     text: "text".into(),
@@ -5588,6 +5614,11 @@ pub(crate) mod tests {
             source: kimmy_core::DocId::Int64(1),
             chunk_source: ChunkSource::Int64(1),
             hlc: Hlc::ZERO,
+            stamp: kimmy_core::Stamp::new(
+                Hlc::ZERO,
+                kimmy_core::NodeId::from_bytes([0; 16]),
+                kimmy_core::Epoch::ZERO,
+            ),
             text_fp: [0; 16],
             oldest: None,
             chunks: vec!["hello".into()],
@@ -6864,6 +6895,9 @@ pub(crate) mod tests {
                     source: kimmy_core::DocId::String("a".into()),
                     chunk: 0,
                     source_hlc: stamp.hlc,
+                    source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+                    source_epoch: kimmy_core::Epoch::ZERO,
+                    set: stamp.hlc,
                     source_oldest: None,
                     vector: vec![0.1; 4],
                     text: "hello".into(),
@@ -7530,6 +7564,9 @@ pub(crate) mod tests {
                 source: id.clone(),
                 chunk: 0,
                 source_hlc: stamp.hlc,
+                source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+                source_epoch: kimmy_core::Epoch::ZERO,
+                set: stamp.hlc,
                 source_oldest: None,
                 vector: vec![1.0, 0.0, 0.0, 0.0],
                 text: "client".into(),
@@ -8739,7 +8776,9 @@ pub(crate) mod tests {
 
         engine.delete(&coll, &ids[1]).unwrap();
         assert_eq!(worker.process(&last_entry(&engine)).await.unwrap(), Outcome::Removed);
-        assert_eq!(shadow_ids(&engine, &shadow).len(), 3, "deleting one leaves three");
+        // The deleted document's one row is now the empty set that says it was deleted; no reader shows it.
+        assert_eq!(shadow_ids(&engine, &shadow).len(), 4, "three chunk sets and the empty set");
+        assert!(texts(&engine, &shadow, &ids[1]).is_empty(), "deleting one leaves three");
         for i in [0, 2, 3] {
             assert_eq!(texts(&engine, &shadow, &ids[i]), [FOUR[i].2]);
         }
@@ -8778,7 +8817,8 @@ pub(crate) mod tests {
             "document 1 kept its own"
         );
         assert!(texts(&engine, &shadow, &ids[1]).is_empty());
-        assert_eq!(shadow_ids(&engine, &shadow).len(), 3);
+        // Three chunk sets, and the deleted document's empty set.
+        assert_eq!(shadow_ids(&engine, &shadow).len(), 4);
     }
 
     /// V5 inverted, through the worker: the Int64 7 and the String `"7"`, an

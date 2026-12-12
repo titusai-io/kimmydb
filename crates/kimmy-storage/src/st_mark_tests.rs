@@ -1707,6 +1707,9 @@ const WRITERS: &[(&str, Told)] = &[
     ("gc.rs::remove_tombstones", Told::NoRead),
     ("engine.rs::purge_chunk", Told::Burial),
     ("rewind.rs::rewind_to", Told::Stopped),
+    // A row removed by the rules of one set of a document's vectors: no entry stands for it. The stream on a vector
+    // collection is told of such a removal in the commit that makes it (a later step); until then none is.
+    ("vector_set.rs::remove_vector_rows_in", Told::NoRead),
     ("engine.rs::put_raw_record_for_tests", Told::TestSeam),
     // The drop seams (`test-hooks` only, in `lib.rs::drop_seams`) WRITE NOTHING, so none is listed: an entry here
     // would be a writer that no longer writes, and fail the guard below. S-floor (at `docs.rs::floor_in`), S-sweep

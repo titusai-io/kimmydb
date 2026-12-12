@@ -798,7 +798,7 @@ impl Engine {
         options: &WatchOptions,
         walked: &mut Walked,
     ) -> Result<(u64, Option<(CollectionId, Stamp)>)> {
-        let Some(dropped_at) = self.collection_dropped_at(id)? else {
+        let Some(dropped_at) = self.ended_at(id)? else {
             return Ok((start, None));
         };
         // A token another member issued starts from its vector, and this
@@ -2698,8 +2698,8 @@ impl Engine {
             return Ok((Told::Ended(reason), found));
         }
         // An event sent bare shows no document: it adds nothing to H (plan 3.5.2).
-        let floor = Engine::floor_in(&txn.open_table(tables::COLLECTIONS_DROPPED)?, &row)?;
-        if floor.is_some_and(|floor| entry.stamp.hlc <= floor) {
+        let floor = crate::ended_marks::floor_for(&txn, &row)?;
+        if floor.is_some_and(|floor| floor.covers(entry.stamp.hlc)) {
             return Ok((Told::Shown(Shown::bare(entry), None, None), found));
         }
         // **The term where no record stands (H-R, A1): the member's version vector, with each of its
@@ -3138,6 +3138,11 @@ mod tests {
         );
     }
 
+    /// Per-event wait bound for positive stream assertions: generous enough that
+    /// concurrent fsynced writes under heavy parallel test load do not cause
+    /// false timeouts, while still failing promptly rather than hanging forever.
+    const EVENT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
     /// Collect the next `n` *document* changes, failing rather than hanging.
     ///
     /// Schema-change entries share the collection id and would otherwise be
@@ -3145,11 +3150,10 @@ mod tests {
     async fn take(engine: &Engine, stream: &mut ChangeStream, n: usize) -> Vec<ChangeEvent> {
         let mut out = Vec::new();
         while out.len() < n {
-            let event =
-                tokio::time::timeout(std::time::Duration::from_secs(5), stream.next(engine))
-                    .await
-                    .unwrap_or_else(|_| panic!("timed out after {} of {n} events", out.len()))
-                    .expect("stream ended early");
+            let event = tokio::time::timeout(EVENT_WAIT, stream.next(engine))
+                .await
+                .unwrap_or_else(|_| panic!("timed out after {} of {n} events", out.len()))
+                .expect("stream ended early");
             if let ChangeEvent::Change { entry, .. } = &event
                 && !entry.kind.is_document()
             {

@@ -303,7 +303,7 @@ impl Engine {
             let mut above = None;
             let list = definition_list(meta);
             let digest = crate::definition_digest::digest_of_list(&list);
-            let dropped = Self::collection_dropped_at_in(txn, meta.id)?;
+            let dropped = crate::ended_marks::ended_at(txn, meta.id)?;
             let deferred = if horizon {
                 Some(DefinitionDefer::Horizon)
             } else if drop_defers(dropped, meta.created, cut)
@@ -319,7 +319,7 @@ impl Engine {
                 match tombstoned.get(&meta.db) {
                     Some(known) => *known,
                     None => {
-                        let held = Self::collection_dropped_at_in(
+                        let held = crate::ended_marks::ended_at(
                             txn,
                             kimmy_core::database_drop_id(&meta.db),
                         )?;

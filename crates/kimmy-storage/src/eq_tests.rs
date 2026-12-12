@@ -53,7 +53,7 @@ use kimmy_core::{
     CollectionId, DocId, Hlc, OpKind, OplogEntry, Origin, RegisterEvent, Stamp, VersionVector,
     database_drop_id,
 };
-use redb::{ReadableDatabase, ReadableTableMetadata};
+use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata};
 
 use super::{
     A, B, C, Cluster, DB, LETTERS, NAMES, Op, Res, Route, Step, Track, base, env_u64, err,
@@ -128,6 +128,10 @@ enum Change {
     Readers,
     /// A scoped pull makes no stage and no recreation.
     NoScopedStage,
+    /// The carried burial of the vector shadow of an id the register owns is deferred, as the id's own is (M3's part in the files VS M2
+    /// changes: `defers_a_carried_burial_the_register_owns`, snapshot.rs). Until then a member that took the burial as a page holds a
+    /// fact under the shadow where the dropper holds the register's mark alone, so [`Column::EndedShadow`] is not compared.
+    ShadowDeferral,
 }
 
 /// The changes that are in. None yet; a commit that lands one adds it here, as [`CONVERTED`] takes a kind.
@@ -529,6 +533,13 @@ struct View {
     tombstones: BTreeMap<i64, Stamp>,
     own_tombstone: Option<Stamp>,
     database_tombstone: Option<Stamp>,
+    /// For the identity, the database's drop and every physical the facts name, each with its vector shadow: the DERIVED answers of the
+    /// id ([`EndedAnswer`]: `ended_through`, the finite floor, and whether the register has put a mark under it). **Never the facts or the
+    /// marks as stored**: two members that met the same drops in two orders, or one that made a drop before the swap and one that took
+    /// it after, hold different facts, and the readers are never told so. An id that nothing ended is not listed.
+    ended: BTreeMap<String, EndedAnswer>,
+    /// [`Self::ended`] for the vector shadows of the same ids.
+    ended_shadows: BTreeMap<String, EndedAnswer>,
     options: Option<Vec<u8>>,
     names: Option<Vec<u8>>,
     /// What the member holds of each physical the facts name.
@@ -733,6 +744,7 @@ fn held_by(e: &Engine, name: &str, want: &Expected) -> Res<View> {
         let held = Physical { rows, tombstones, options, names, collection_tombstone };
         physicals.insert(physical.clone(), held);
     }
+    let (ended, ended_shadows) = ended_of(&txn, name, want)?;
     Ok(View {
         seat: Seat::Member,
         level: JoinerLevel::default(),
@@ -746,10 +758,63 @@ fn held_by(e: &Engine, name: &str, want: &Expected) -> Res<View> {
         tombstones,
         own_tombstone,
         database_tombstone,
+        ended,
+        ended_shadows,
         options: register_row(&txn, Carried::Options, id)?,
         names: register_row(&txn, Carried::Names, id)?,
         physicals,
     })
+}
+
+/// What is compared of an id that something ended: the derived end ([`crate::ended_marks::ended_through`]: for an id the register owns,
+/// its value alone), the finite floor ([`crate::ended_marks::derived_floor`]: the register's stamp for an owned id, which is also what
+/// `removal_time` tells, and the drop floor for another) and whether the register has put its mark under the id.
+type EndedAnswer = (Option<Stamp>, Option<Hlc>, bool);
+
+/// What ended each id of a name, as every reader is told: [`View::ended`] for the ids, and [`View::ended_shadows`] for their shadows.
+fn ended_of(
+    txn: &redb::ReadTransaction,
+    name: &str,
+    want: &Expected,
+) -> Res<(BTreeMap<String, EndedAnswer>, BTreeMap<String, EndedAnswer>)> {
+    let mut labelled: Vec<(String, CollectionId)> = vec![
+        (name.to_string(), CollectionId::derive(DB, name)),
+        ("the database".to_string(), kimmy_core::database_drop_id(DB)),
+    ];
+    for physical in want.physicals.keys() {
+        labelled.push((physical.clone(), CollectionId::derive(DB, physical)));
+    }
+    let shadows: Vec<(String, CollectionId)> = labelled
+        .iter()
+        .filter(|(label, _)| label != "the database")
+        .map(|(label, _)| {
+            let shadow = kimmy_core::vector_meta::shadow_name(label);
+            (shadow.clone(), CollectionId::derive(DB, &shadow))
+        })
+        .collect();
+    let answer = |id: CollectionId| -> Res<EndedAnswer> {
+        Ok((
+            crate::ended_marks::ended_through(txn, id).map_err(|e| err("ended_through", e))?,
+            crate::ended_marks::derived_floor(txn, id).map_err(|e| err("derived_floor", e))?,
+            crate::ended_marks::register_mark_present(txn, id)
+                .map_err(|e| err("register_mark_present", e))?,
+        ))
+    };
+    let mut ended = BTreeMap::new();
+    for (label, id) in labelled {
+        let answer = answer(id)?;
+        if answer != (None, None, false) {
+            ended.insert(label, answer);
+        }
+    }
+    let mut ended_shadows = BTreeMap::new();
+    for (label, id) in shadows {
+        let answer = answer(id)?;
+        if answer != (None, None, false) {
+            ended_shadows.insert(label, answer);
+        }
+    }
+    Ok((ended, ended_shadows))
 }
 
 /// What no member may still hold at quiescence, and what it must not hold at all: a purge hold, a staged carry row, a pull stored
@@ -823,6 +888,10 @@ enum Column {
     EffectiveFloor,
     Options,
     Names,
+    // of the ids of a name, against the first member: what ended each, as the readers are told it ([`ended_of`]); and of the vector
+    // shadows of the ids, which is compared once [`Change::ShadowDeferral`] has landed
+    Ended,
+    EndedShadow,
     // of the physicals, against the first member
     PhysicalRows,
     PhysicalTombstones,
@@ -852,6 +921,8 @@ fn columns(swapped: bool) -> Vec<Column> {
         OwnTombstone,
         DatabaseTombstone,
         EffectiveFloor,
+        Ended,
+        EndedShadow,
         Options,
         Names,
         PhysicalRows,
@@ -864,6 +935,7 @@ fn columns(swapped: bool) -> Vec<Column> {
     all.into_iter()
         .filter(|c| !(swapped && matches!(c, Floor | Documents | OwnTombstone | EffectiveFloor)))
         .filter(|c| swapped || *c != Presence)
+        .filter(|c| *c != EndedShadow || LANDED.contains(&Change::ShadowDeferral))
         .collect()
 }
 
@@ -973,6 +1045,12 @@ fn compare(want: &Expected, views: &[View]) -> Vec<Difference> {
                 v.effective_floor(),
                 first.effective_floor()
             )
+        });
+        check(Column::Ended, v.ended == first.ended, &|| {
+            format!("ended {:?}, the first {:?}", v.ended, first.ended)
+        });
+        check(Column::EndedShadow, v.ended_shadows == first.ended_shadows, &|| {
+            format!("ended (shadows) {:?}, the first {:?}", v.ended_shadows, first.ended_shadows)
         });
         check(Column::Options, v.options == first.options, &|| {
             format!("options {}, the first {}", as_text(&v.options), as_text(&first.options))
@@ -1938,7 +2016,7 @@ fn each_column_changed_on_one_member_is_reported() {
     assert!(found.is_empty(), "premise: the members agree with the physical held: {found:?}");
     type Change<'a> = Box<dyn Fn(&mut View) + 'a>;
     // an array with its type written out, so that each box and each list is coerced where it stands
-    let changes: [(&str, Change<'_>, &[Column]); 19] = [
+    let changes: [(&str, Change<'_>, &[Column]); 20] = [
         (
             "a joiner behind a member",
             Box::new(|v: &mut View| {
@@ -2001,6 +2079,13 @@ fn each_column_changed_on_one_member_is_reported() {
             "the database tombstone alone",
             Box::new(move |v: &mut View| v.database_tombstone = Some(below)),
             &[Column::DatabaseTombstone],
+        ),
+        (
+            "what ended an id",
+            Box::new(move |v: &mut View| {
+                v.ended.insert("orders".into(), (Some(above), Some(above.hlc), true));
+            }),
+            &[Column::Ended],
         ),
         ("the options row", Box::new(|v: &mut View| v.options = Some(vec![0])), &[Column::Options]),
         ("a names row", Box::new(|v: &mut View| v.names = Some(vec![0])), &[Column::Names]),
@@ -2551,6 +2636,7 @@ const MEASURED: &[(&[Kind], usize, usize, &[Column])] = &[
         136,
         0,
         &[
+            Column::Ended,
             Column::Serves,
             Column::Identity,
             Column::Floor,
@@ -2567,6 +2653,7 @@ const MEASURED: &[(&[Kind], usize, usize, &[Column])] = &[
         78,
         0,
         &[
+            Column::Ended,
             Column::Floor,
             Column::Documents,
             Column::LiveRows,
@@ -2579,7 +2666,13 @@ const MEASURED: &[(&[Kind], usize, usize, &[Column])] = &[
         &[Kind::Create, Kind::Touch],
         82,
         0,
-        &[Column::Floor, Column::OwnTombstone, Column::DatabaseTombstone, Column::EffectiveFloor],
+        &[
+            Column::Ended,
+            Column::Floor,
+            Column::OwnTombstone,
+            Column::DatabaseTombstone,
+            Column::EffectiveFloor,
+        ],
     ),
     (
         &[Kind::Create, Kind::Drop],
@@ -2660,6 +2753,8 @@ fn shows(column: Column, want: &Expected, v: &View, first: &View) -> bool {
         Column::EffectiveFloor => {
             v.effective_floor().is_some() || first.effective_floor().is_some()
         }
+        Column::Ended => !v.ended.is_empty() || !first.ended.is_empty(),
+        Column::EndedShadow => !v.ended_shadows.is_empty() || !first.ended_shadows.is_empty(),
         Column::Options => v.options.is_some() || first.options.is_some(),
         Column::Names => v.names.is_some() || first.names.is_some(),
         Column::PhysicalRows => [v, first].into_iter().any(|v| of_any(v, |p| !p.rows.is_empty())),
@@ -2715,6 +2810,8 @@ fn a_column_holds_something_where_either_side_does() {
         tombstones: BTreeMap::new(),
         own_tombstone: None,
         database_tombstone: None,
+        ended: BTreeMap::new(),
+        ended_shadows: BTreeMap::new(),
         options: None,
         names: None,
         physicals: BTreeMap::new(),
@@ -2748,6 +2845,14 @@ fn a_column_holds_something_where_either_side_does() {
             }
             Tombstones => {
                 member.tombstones.insert(1, stamp);
+            }
+            Ended => {
+                member.ended.insert("orders".into(), (Some(stamp), Some(stamp.hlc), true));
+            }
+            EndedShadow => {
+                member
+                    .ended_shadows
+                    .insert("orders.__vectors".into(), (Some(stamp), Some(stamp.hlc), true));
             }
             Options => member.options = Some(vec![0]),
             Names => member.names = Some(vec![0]),

@@ -515,6 +515,7 @@ const T_REGISTER: u8 = 13;
 const T_REGISTER_INFO: u8 = 14;
 const T_REGISTER_STAGES: u8 = 15;
 const T_REGISTER_POST: u8 = 16;
+const T_ENDED_MARKS: u8 = 22;
 const T_OPLOG: u8 = 6;
 const T_OPLOG_VERSIONS: u8 = 10;
 
@@ -1065,7 +1066,8 @@ fn a_hidden_recreation_with_no_create_event_restores_when_the_carried_vector_doe
     // does not hold its event yet and the event will arrive by a window. The check that every
     // hidden collection is known to the register must not refuse it.
     let (bytes, mut records, recreation, created) = a_backup_with_a_recreation();
-    records.retain(|(tag, _, _)| *tag != T_REGISTER);
+    // the event rows are gone, and so is the mark that counted them: a carried register mark that its rows do not derive is refused
+    records.retain(|(tag, _, _)| *tag != T_REGISTER && *tag != T_ENDED_MARKS);
     with_the_version_of(&mut records, created.origin(), created.hlc.predecessor());
     let (r, _dr) = restored(&rebuilt(&bytes, &records));
     assert!(

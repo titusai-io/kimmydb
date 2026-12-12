@@ -466,16 +466,12 @@ pub struct Engine {
     /// in (`kimmy_snapshot_documents_skipped_total{within_grant}`, [`SNAPSHOT_SKIP_LABELS`]). Per
     /// member, since start.
     snapshot_documents_skipped: [std::sync::atomic::AtomicU64; 2],
-    /// The size of the register carry this member last built for a snapshot's last page, in bytes
-    /// (`kimmy_snapshot_register_carry_bytes`): 0 on a member that has served no snapshot.
-    pub(crate) snapshot_register_carry_bytes: std::sync::atomic::AtomicU64,
-    /// Warnings the carry's size has raised (half the page's cap, at most one an hour).
-    pub(crate) register_carry_warnings: std::sync::atomic::AtomicU64,
+    /// Size of the swap register carry and independent hourly warning trackers
+    /// (`kimmy_snapshot_register_carry_bytes`, quarter and half of [`crate::register_limit()`]).
+    pub(crate) register_carry_state: crate::register_carry::RegisterCarryState,
     /// Resolutions of a swapped name that found the stored visibility row stale and computed the answer from the events
     /// (`kimmy_register_resolve_fallback_total`). Expected 0.
     pub(crate) register_resolve_fallbacks: std::sync::atomic::AtomicU64,
-    /// When the warning last fired (wall clock, ms; 0 before the first): at most one an hour.
-    pub(crate) register_carry_warned_ms: std::sync::atomic::AtomicU64,
     /// The longest any one transaction has held the writer, since start.
     writer_hold_max_us: std::sync::atomic::AtomicU64,
     /// How long the writer was held, as a histogram over
@@ -1487,6 +1483,8 @@ impl WriteTxn<'_> {
         // inside it (ADR-174's addendum). Before the inner commit, so this is
         // the same commit as the records that moved them and a failure here
         // fails the write rather than leaving a landed batch miscounted.
+        // The swapped names this transaction touched are settled in it: the register's mark of each, written with the rows it reads
+        crate::ended_marks::run_pass(&txn)?;
         crate::containment::flush_pending_epochs(self.engine, &txn)?;
         crate::live_count::flush(&txn, &self.live_counts.lock())?;
         self.counted_at = Some(std::time::Instant::now());
@@ -1884,7 +1882,7 @@ impl Engine {
             redb::DatabaseError::DatabaseAlreadyOpen => crate::format::in_use(path),
             e => e.into(),
         };
-        let inner = redb::backends::FileBackend::new(file).map_err(already_open)?;
+        let inner = redb::backends::FileBackend::new(file);
         let lock = crate::store_lock::StoreLock::take(&locked, &inner).map_err(already_open)?;
         let grant = lock.grant();
         let backend =
@@ -2033,6 +2031,7 @@ impl Engine {
             let _ = txn.open_table(tables::OPLOG_WITNESSED)?;
             let _ = txn.open_table(tables::OPLOG_FIGURE)?;
             let _ = txn.open_table(tables::COLLECTIONS_DROPPED)?;
+            crate::ended_marks::open_tables(&txn)?;
             let _ = txn.open_table(tables::INDEXES_DROPPED)?;
             let _ = txn.open_table(tables::OPLOG_COLLECTED)?;
             let _ = txn.open_table(tables::OPLOG_HELD)?;
@@ -2278,8 +2277,7 @@ impl Engine {
             marked: broadcast::channel(EVENT_BUFFER).0,
             register_carried_drops_deferred: std::sync::atomic::AtomicU64::new(0),
             snapshot_documents_skipped: Default::default(),
-            snapshot_register_carry_bytes: std::sync::atomic::AtomicU64::new(0),
-            register_carry_warnings: std::sync::atomic::AtomicU64::new(0),
+            register_carry_state: crate::register_carry::RegisterCarryState::new(),
             register_resolve_fallbacks: std::sync::atomic::AtomicU64::new(0),
             snapshot_restarted: Mutex::new(std::collections::HashMap::new()),
             pulls_in_flight: Mutex::new(std::collections::HashSet::new()),
@@ -2289,7 +2287,6 @@ impl Engine {
             register_life_burials: Default::default(),
             sync_reserved_names_refused: std::sync::atomic::AtomicU64::new(0),
             register_hidden_creations: std::sync::atomic::AtomicU64::new(0),
-            register_carry_warned_ms: std::sync::atomic::AtomicU64::new(0),
             writer_hold_max_us: std::sync::atomic::AtomicU64::new(0),
             writer_hold_buckets: std::array::from_fn(|_| {
                 std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0))
@@ -2319,6 +2316,14 @@ impl Engine {
         // the tail it is compared with includes them (ADR-200).
         if Self::decide_violations_ready(engine.db())? {
             engine.violations.set_ready();
+        }
+
+        // Populate the swap register carry gauge at startup and warn immediately
+        // if the opened store is already past the quarter or half threshold. A store
+        // that cannot be measured still opens; the gauge reads 0 until a later
+        // retention pass or snapshot measures it.
+        if let Err(error) = engine.refresh_register_carry_at(physical_now_ms()) {
+            warn!(%error, "could not measure the swap register at open; its size reads 0 until the next retention pass");
         }
 
         // Last, so that the open's own transactions above (the rebuild of the loss records goes
@@ -2373,10 +2378,51 @@ impl Engine {
             .collect()
     }
 
-    /// The size, in bytes, of the register carry this member last built for a snapshot page
-    /// (`kimmy_snapshot_register_carry_bytes`).
+    /// The budget the swap register's carry is warned against: [`crate::register_limit()`],
+    /// or a test's page-budget override when set.
+    pub(crate) fn register_carry_limit(&self) -> usize {
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            let set = self.snapshot_page_bytes_for_test.load(std::sync::atomic::Ordering::Relaxed);
+            if set != 0 {
+                return set;
+            }
+        }
+        crate::register_carry::register_limit()
+    }
+
+    /// Re-measure the swap register carry directly from storage without copying
+    /// row bytes, update `kimmy_snapshot_register_carry_bytes`, and evaluate the
+    /// quarter and half warnings as of `now_ms`.
+    pub fn refresh_register_carry_at(&self, now_ms: u64) -> Result<u64> {
+        let txn = self.db().begin_read()?;
+        let measure = crate::register_carry::measure_register_carry_in(&txn)?;
+        self.register_carry_state.note_measured();
+        self.register_carry_state.record(
+            measure.bytes,
+            measure.stage_rows,
+            measure.events,
+            self.register_carry_limit(),
+            now_ms,
+        );
+        Ok(measure.bytes as u64)
+    }
+
+    /// The size, in bytes, of this member's swap register carry as last measured
+    /// (`kimmy_snapshot_register_carry_bytes`). It reads the stored value and
+    /// never measures: a measurement walks the whole register, which only grows,
+    /// so a scrape must not pay for it. The value is refreshed when the store is
+    /// opened, on every retention pass and whenever a snapshot is built; use
+    /// [`Self::refresh_register_carry_at`] to measure now.
     pub fn snapshot_register_carry_bytes(&self) -> u64 {
-        self.snapshot_register_carry_bytes.load(std::sync::atomic::Ordering::Relaxed)
+        self.register_carry_state.bytes()
+    }
+
+    /// How many times the register's tables have been measured in full since
+    /// start: at open, on retention passes and on a direct refresh, never on a
+    /// scrape or a read of [`Self::snapshot_register_carry_bytes`].
+    pub fn register_carry_measurements(&self) -> u64 {
+        self.register_carry_state.measurements()
     }
 
     /// Resolutions of a swapped name since start that found the stored visibility row stale and answered from the register's events
@@ -2490,9 +2536,20 @@ impl Engine {
         }
     }
 
-    /// The warnings the carry's size has raised since start: one when it reaches half of what a page can hold, then one at most an hour.
+    /// Total warnings the swap register carry's size has raised since start
+    /// (quarter and half of [`crate::register_limit()`], each at most once an hour).
     pub fn register_carry_warnings(&self) -> u64 {
-        self.register_carry_warnings.load(std::sync::atomic::Ordering::Relaxed)
+        self.register_carry_state.warnings_total()
+    }
+
+    /// Quarter-threshold warnings raised by the swap register carry since start.
+    pub fn register_carry_quarter_warnings(&self) -> u64 {
+        self.register_carry_state.quarter_warnings()
+    }
+
+    /// Half-threshold warnings raised by the swap register carry since start.
+    pub fn register_carry_half_warnings(&self) -> u64 {
+        self.register_carry_state.half_warnings()
     }
 
     /// Count one page document skipped for want of a collection ([`Self::snapshot_documents_skipped`]).
@@ -4502,6 +4559,31 @@ impl Engine {
         Self::collection_dropped_at_in(&txn, id)
     }
 
+    /// When `id` was ended, as a reader of "is this ended" asks it (F2 M3, route 2): the derived answer
+    /// ([`crate::ended_marks::ended_through`]) for an id the register decides, and the tombstone for every other. The raw
+    /// [`Self::collection_dropped_at`] stays for the writers' own pre-checks (the dual-write), and a source guard keeps it there.
+    pub fn ended_at(&self, id: CollectionId) -> Result<Option<Stamp>> {
+        let txn = self.db.begin_read()?;
+        crate::ended_marks::ended_at(&txn, id)
+    }
+
+    /// The floor of `id` as a reader asks it: [`crate::ended_marks::drops_floor`] for an id the register decides, and the tombstone's
+    /// `hlc` for every other.
+    pub(crate) fn floor_of_id(
+        &self,
+        id: CollectionId,
+    ) -> Result<Option<crate::ended_marks::Floor>> {
+        let txn = self.db.begin_read()?;
+        crate::ended_marks::floor_at(&txn, id)
+    }
+
+    /// Every id this member holds an end for: [`crate::ended_marks::ended_ids`], the reader that replaces `collections_dropped`
+    /// wherever the answer is compared or acted on and not carried on a page.
+    pub(crate) fn ended_ids(&self) -> Result<Vec<(CollectionId, Stamp)>> {
+        let txn = self.db.begin_read()?;
+        crate::ended_marks::ended_ids(&txn)
+    }
+
     /// [`Self::collection_dropped_at`] in a read transaction the caller holds.
     pub(crate) fn collection_dropped_at_in(
         txn: &redb::ReadTransaction,
@@ -4558,6 +4640,17 @@ impl Engine {
 
     /// Record that a collection was dropped at `stamp`, if that is newer.
     pub(crate) fn record_collection_drop(&self, id: CollectionId, stamp: Stamp) -> Result<()> {
+        self.record_collection_drop_as(id, stamp, crate::ended_marks::Cause::Drop, None)
+    }
+
+    /// [`Self::record_collection_drop`] for a `cause`, with the names of the collection (and so of its shadow) where the caller has them.
+    pub(crate) fn record_collection_drop_as(
+        &self,
+        id: CollectionId,
+        stamp: Stamp,
+        cause: crate::ended_marks::Cause,
+        names: Option<(&str, &str)>,
+    ) -> Result<()> {
         // Read first, outside the writer. A tombstone this node already holds
         // at or above `stamp` is the common case on the route ADR-162 added --
         // a whole-database snapshot replays the sender's whole tombstone list
@@ -4586,6 +4679,15 @@ impl Engine {
             }
             newer
         };
+        if wrote {
+            crate::ended_marks::record_collection_drop_in(
+                &txn,
+                crate::ended_marks::cause_of_id(cause, id, names),
+                id,
+                crate::ended_marks::names_of_id(id, names),
+                &stamp,
+            )?;
+        }
         // Nothing written, nothing committed -- the same rule the snapshot
         // page itself follows.
         if wrote {
@@ -4609,6 +4711,17 @@ impl Engine {
     /// than what is held; this re-establishes it under the writer, as the
     /// single version does, because that check was made outside it.
     pub(crate) fn record_collection_drops(&self, stamps: &[(CollectionId, Stamp)]) -> Result<()> {
+        self.record_collection_drops_as(stamps, crate::ended_marks::Cause::Drop, None)
+    }
+
+    /// [`Self::record_collection_drops`] for a `cause`; `names` are the database and collection of the first id of the batch, when the
+    /// batch is a collection and its vector shadow.
+    pub(crate) fn record_collection_drops_as(
+        &self,
+        stamps: &[(CollectionId, Stamp)],
+        cause: crate::ended_marks::Cause,
+        names: Option<(&str, &str)>,
+    ) -> Result<()> {
         if stamps.is_empty() {
             return Ok(());
         }
@@ -4623,6 +4736,13 @@ impl Engine {
                 };
                 if newer {
                     dropped.insert(id.0, codec::oplog_key(stamp).as_slice())?;
+                    crate::ended_marks::record_collection_drop_in(
+                        &txn,
+                        crate::ended_marks::cause_of_id(cause, *id, names),
+                        *id,
+                        crate::ended_marks::names_of_id(*id, names),
+                        stamp,
+                    )?;
                     wrote = true;
                 }
             }
@@ -5103,7 +5223,7 @@ impl Engine {
                     Some(key) => Bound::Excluded(key.as_slice()),
                     None => Bound::Unbounded,
                 };
-                for row in held.range::<&[u8]>((from, Bound::Unbounded))? {
+                for row in held.range((from, Bound::Unbounded))? {
                     let (key, _) = row?;
                     let key = key.value();
                     last = Some(key.to_vec());
@@ -5673,6 +5793,7 @@ impl Engine {
         self.writer_hold.publish(holder);
         // a writer begins with no life burial noted: one a transaction that did not commit left is not this one's
         crate::register::forget_life_burials();
+        crate::ended_marks::forget_noted();
         Ok(WriteTxn {
             txn: Some(txn),
             engine: self,
@@ -6666,6 +6787,10 @@ impl Engine {
             // is normal convergence, not reincarnation, and flooring there
             // would make whichever node created second silently discard the
             // first one's documents.
+            // The creation arm: still the tombstone (F2 M3 left it: for a name the register owns, the creation is made and the register's
+            // pass buries it in the same commit, which writes the tombstone every member is expected to hold; asking `ended_at` here
+            // refuses the creation as history and no tombstone is written, as the EQ presence pins show). It is the register's to
+            // judge, with `Change::CreationArm`.
             let dropped = self.collection_dropped_at(id)?;
             if dropped.is_some_and(history) {
                 return Ok(InTxn::History);
@@ -6718,14 +6843,11 @@ impl Engine {
                 && let Some(created) = origin
                 && let Some(base) = kimmy_core::vector_meta::base_name(name)
                 && collections.get((db, base))?.is_none()
+                && let Some(buried) =
+                    crate::ended_marks::ended_at(txn, CollectionId::derive(db, base))?
+                && created <= buried.hlc
             {
-                let tombstones = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-                if let Some(raw) = tombstones.get(CollectionId::derive(db, base).0)? {
-                    let buried = codec::decode_oplog_key(raw.value())?;
-                    if created <= buried.hlc {
-                        return Ok(InTxn::History);
-                    }
-                }
+                return Ok(InTxn::History);
             }
 
             // And one whose parent's NAME is swapped here: the swap discarded the parent's vector configuration, so the shadow has no
@@ -6870,6 +6992,13 @@ impl Engine {
                     };
                     if newer {
                         tombstones.insert(id.0, codec::oplog_key(&at).as_slice())?;
+                        crate::ended_marks::record_collection_drop_in(
+                            txn,
+                            crate::ended_marks::Cause::Database,
+                            id,
+                            None,
+                            &at,
+                        )?;
                     }
                 }
             }
@@ -7229,6 +7358,7 @@ impl Engine {
                 meta,
                 shadow,
                 Some(burial.at),
+                crate::ended_marks::Cause::Register,
             )?;
             // The purger leaves its rows alone for the requests that resolved the name before the burial (decision 5); a client's own
             // drop is not deferred, and neither is a burial on a member configured with no deferral
@@ -7404,6 +7534,13 @@ impl Engine {
             {
                 let mut table = txn.open_table(tables::COLLECTIONS_DROPPED)?;
                 table.insert(id.0, codec::oplog_key(&dropped).as_slice())?;
+                crate::ended_marks::record_collection_drop_in(
+                    txn,
+                    crate::ended_marks::Cause::Database,
+                    id,
+                    None,
+                    &dropped,
+                )?;
                 out.refused.push(id);
                 continue;
             }
@@ -7716,7 +7853,27 @@ impl Engine {
         name: &str,
         replicated: Option<Stamp>,
     ) -> Result<bool> {
-        Ok(self.bury_collection(db, name, replicated)?.is_some())
+        self.drop_collection_inner_as(db, name, replicated, crate::ended_marks::Cause::Drop)
+    }
+
+    /// [`Self::drop_collection_inner`] for a `cause`: what the drop is, to the marks it writes.
+    pub(crate) fn drop_collection_inner_as(
+        &self,
+        db: &str,
+        name: &str,
+        replicated: Option<Stamp>,
+        cause: crate::ended_marks::Cause,
+    ) -> Result<bool> {
+        Ok(self
+            .bury_collection_for(
+                db,
+                name,
+                replicated,
+                Continuing::No,
+                crate::database_tombstone::Notify::Each,
+                cause,
+            )?
+            .is_some())
     }
 
     /// The first transaction of a drop: the definition goes, the tombstone is
@@ -7769,6 +7926,26 @@ impl Engine {
         continuing: Continuing,
         notify: crate::database_tombstone::Notify<'_>,
     ) -> Result<Option<Vec<CollectionId>>> {
+        self.bury_collection_for(
+            db,
+            name,
+            replicated,
+            continuing,
+            notify,
+            crate::ended_marks::Cause::Drop,
+        )
+    }
+
+    /// [`Self::bury_collection_as`] for a `cause`: what the drop is, to the marks it writes.
+    pub(crate) fn bury_collection_for(
+        &self,
+        db: &str,
+        name: &str,
+        replicated: Option<Stamp>,
+        continuing: Continuing,
+        notify: crate::database_tombstone::Notify<'_>,
+        cause: crate::ended_marks::Cause,
+    ) -> Result<Option<Vec<CollectionId>>> {
         // Nothing to bury, answered without taking the writer. Only that: what
         // is buried is read again under the writer below.
         match self.get_collection(db, name) {
@@ -7802,7 +7979,7 @@ impl Engine {
         // drop would put an O(1) transaction in the row an operator reads to
         // find out what is churning through the writer.
         let txn = self.begin_write_as(WriterHolder::Ddl, continuing)?;
-        let Some(burial) = self.bury_in_txn(&txn, db, name, replicated)? else {
+        let Some(burial) = self.bury_in_txn(&txn, db, name, replicated, cause)? else {
             txn.abort()?;
             debug!(
                 db,
@@ -7842,6 +8019,7 @@ impl Engine {
         db: &str,
         name: &str,
         replicated: Option<Stamp>,
+        cause: crate::ended_marks::Cause,
     ) -> Result<Option<Burial>> {
         // What is buried is what stands under the name **now**, read under the
         // writer, and not what the read above found. Between the two, another
@@ -7881,7 +8059,7 @@ impl Engine {
         let Some((meta, shadow)) = standing else {
             return Ok(None);
         };
-        self.bury_standing_in_txn(txn, db, name, meta, shadow, replicated).map(Some)
+        self.bury_standing_in_txn(txn, db, name, meta, shadow, replicated, cause).map(Some)
     }
 
     /// [`Self::bury_in_txn`] for a collection (and its shadow) the caller has
@@ -7889,6 +8067,7 @@ impl Engine {
     /// after that judgement. A life re-dated above its drop is buried through
     /// here when the sweep leaves it empty, since the incarnation rule would
     /// turn the same drop away from it.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn bury_standing_in_txn(
         &self,
         txn: &WriteTxn<'_>,
@@ -7897,6 +8076,7 @@ impl Engine {
         meta: CollectionMeta,
         shadow: Option<CollectionMeta>,
         replicated: Option<Stamp>,
+        cause: crate::ended_marks::Cause,
     ) -> Result<Burial> {
         let log = replicated.is_none();
         // Under the writer, as `create_collection_inner` mints (ADR-148), and a
@@ -7971,6 +8151,13 @@ impl Engine {
                 };
                 if newer {
                     dropped.insert(id.0, codec::oplog_key(&stamp).as_slice())?;
+                    crate::ended_marks::record_collection_drop_in(
+                        txn,
+                        crate::ended_marks::cause_of_id(cause, id, Some((db, name))),
+                        id,
+                        crate::ended_marks::names_of_id(id, Some((db, name))),
+                        &stamp,
+                    )?;
                 }
             }
             [Some(meta.id), shadow.as_ref().map(|s| s.id)].into_iter().flatten().collect()
@@ -8203,11 +8390,11 @@ impl Engine {
                 )?;
                 // The loss records parked for its documents (`loss_pending.rs`), those of the entries stamped at or
                 // below the drop: what is parked after it belongs to a collection created again under the name.
-                if let Some(dropped) = self.collection_dropped_at(id)? {
+                if let Some(dropped) = self.floor_of_id(id)? {
                     removed += crate::loss_pending::remove_collection_chunk(
                         &txn,
                         id.0,
-                        dropped.hlc,
+                        dropped,
                         DROP_PURGE_CHUNK.saturating_sub(removed),
                     )?;
                 }
@@ -9174,15 +9361,17 @@ pub(crate) fn collection_stands_under(
     Ok(false)
 }
 
+pub(crate) type DocKeyRange<'a> =
+    (std::ops::Bound<(u64, &'a [u8])>, std::ops::Bound<(u64, &'a [u8])>);
+pub(crate) type IndexKeyRange =
+    (std::ops::Bound<tables::IndexKey<'static>>, std::ops::Bound<tables::IndexKey<'static>>);
+
 /// Key range covering every document in a collection.
 /// [`doc_range`], starting strictly after `after` when one is given.
 ///
 /// Exclusive on purpose: a cursor names the last row already delivered, so
 /// including it would hand the caller a duplicate at every page boundary.
-pub(crate) fn doc_range_after(
-    id: CollectionId,
-    after: Option<&[u8]>,
-) -> impl std::ops::RangeBounds<(u64, &[u8])> {
+pub(crate) fn doc_range_after(id: CollectionId, after: Option<&[u8]>) -> DocKeyRange<'_> {
     use std::ops::Bound;
     let start = match after {
         Some(key) => Bound::Excluded((id.0, key)),
@@ -9195,7 +9384,7 @@ pub(crate) fn doc_range_after(
     (start, end)
 }
 
-pub(crate) fn doc_range(id: CollectionId) -> impl std::ops::RangeBounds<(u64, &'static [u8])> {
+pub(crate) fn doc_range(id: CollectionId) -> DocKeyRange<'static> {
     use std::ops::Bound;
     let start = Bound::Included((id.0, [].as_slice()));
     let end = match id.0.checked_add(1) {
@@ -9206,9 +9395,7 @@ pub(crate) fn doc_range(id: CollectionId) -> impl std::ops::RangeBounds<(u64, &'
 }
 
 /// Key range covering every index entry in a collection.
-pub(crate) fn index_range(
-    id: CollectionId,
-) -> impl std::ops::RangeBounds<(u64, u32, &'static [u8], &'static [u8])> + Clone + 'static {
+pub(crate) fn index_range(id: CollectionId) -> IndexKeyRange {
     use std::ops::Bound;
     let start = Bound::Included((id.0, 0u32, [].as_slice(), [].as_slice()));
     let end = match id.0.checked_add(1) {
@@ -9330,20 +9517,20 @@ mod tests {
     }
 
     impl redb::StorageBackend for CountingBackend {
-        fn len(&self) -> std::result::Result<u64, std::io::Error> {
+        fn len(&self) -> std::result::Result<u64, redb::BackendError> {
             self.inner.len()
         }
-        fn read(&self, offset: u64, out: &mut [u8]) -> std::result::Result<(), std::io::Error> {
+        fn read(&self, offset: u64, out: &mut [u8]) -> std::result::Result<(), redb::BackendError> {
             self.read.fetch_add(out.len() as u64, std::sync::atomic::Ordering::Relaxed);
             self.inner.read(offset, out)
         }
-        fn set_len(&self, len: u64) -> std::result::Result<(), std::io::Error> {
+        fn set_len(&self, len: u64) -> std::result::Result<(), redb::BackendError> {
             self.inner.set_len(len)
         }
-        fn sync_data(&self) -> std::result::Result<(), std::io::Error> {
+        fn sync_data(&self) -> std::result::Result<(), redb::BackendError> {
             self.inner.sync_data()
         }
-        fn write(&self, offset: u64, data: &[u8]) -> std::result::Result<(), std::io::Error> {
+        fn write(&self, offset: u64, data: &[u8]) -> std::result::Result<(), redb::BackendError> {
             self.inner.write(offset, data)
         }
     }
@@ -9398,7 +9585,7 @@ mod tests {
         let read = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
         let backend = CountingBackend {
-            inner: redb::backends::FileBackend::new(file).unwrap(),
+            inner: redb::backends::FileBackend::new(file),
             read: std::sync::Arc::clone(&read),
         };
         let db = Database::builder().set_cache_size(1 << 20).create_with_backend(backend).unwrap();

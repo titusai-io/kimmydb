@@ -272,6 +272,17 @@ impl WriteScope<'_> {
         Ok(())
     }
 
+    /// This scope's transaction, for the reads and removals the rules of one set of vectors make under the writer.
+    pub(crate) fn txn(&self) -> &WriteTxn<'_> {
+        &self.txn
+    }
+
+    /// Note that this scope wrote into its transaction without an entry (a row removed by the rules of one set), so
+    /// that it commits.
+    pub(crate) fn note_written(&mut self) {
+        self.wrote = true;
+    }
+
     /// Note that this scope changed a shadow collection's vectors, so
     /// `write_batch` bumps its generation once the commit has landed.
     pub(crate) fn touch_vector_generation(&mut self, shadow: CollectionId) {
@@ -1739,6 +1750,22 @@ impl Engine {
             None => DocRecord::tombstone(entry.stamp),
         };
 
+        // **One set of a document's vectors (`vector_set`).** A row of a vector collection is asked against the set this
+        // member holds of its document, here, in the transaction and before the row stamps are compared, by whatever
+        // brought it (an entry, a page's row, a converge's): the entry door's own test reads committed state and would
+        // not see the earlier rows of the run. A lower set is refused, and a higher one has taken every record of the
+        // document with it, and is stored whatever its key holds.
+        let (set_forced, set_refused, set_removed) = match Self::vector_record_of(coll, entry) {
+            Some(record) => {
+                let (door, removed) = self.ask_the_set_door(txn, coll, &record, &key)?;
+                match door {
+                    crate::vector_set::Door::Open { forced } => (forced, false, removed),
+                    crate::vector_set::Door::Shut => (false, true, removed),
+                }
+            }
+            None => (false, false, false),
+        };
+
         let (violations, filings, moved) = {
             let mut docs = txn.open_table(tables::DOCS)?;
             let existing = match docs.get((coll.id.0, key.as_slice()))? {
@@ -1750,9 +1777,15 @@ impl Engine {
             // have already applied this exact write — peers resend overlapping
             // ranges routinely — and treating that as a win would re-publish a
             // duplicate change-stream event.
-            let wins = match &existing {
-                Some(current) => incoming.stamp.wins_over(&current.stamp),
-                None => true,
+            let wins = if set_refused {
+                false
+            } else if set_forced {
+                true
+            } else {
+                match &existing {
+                    Some(current) => incoming.stamp.wins_over(&current.stamp),
+                    None => true,
+                }
             };
 
             if !wins {
@@ -1809,7 +1842,10 @@ impl Engine {
                     crate::engine::keep_unapplied(txn, entry, position)?
                 };
                 self.witness(&entry.stamp);
-                return Ok(RemoteApplied::not_applied(kept));
+                let applied = RemoteApplied::not_applied(kept);
+                // A set the arrival removed first (a held set that is history) is a write: an answer of "nothing was
+                // written" would roll it back with the page it came in.
+                return Ok(if set_removed { applied.written_all_the_same() } else { applied });
             }
 
             // The previous image is needed to remove the index entries it
@@ -1820,8 +1856,8 @@ impl Engine {
             };
 
             let winner = match existing {
-                Some(current) => current.merge(incoming.clone()),
-                None => incoming.clone(),
+                Some(current) if !set_forced => current.merge(incoming.clone()),
+                _ => incoming.clone(),
             };
             debug_assert_eq!(winner.stamp, incoming.stamp, "merge disagreed with wins_over");
 
@@ -1976,7 +2012,7 @@ impl Engine {
             key,
             &mut state,
             &options,
-            floor,
+            floor.map(crate::ended_marks::Floor::cut),
             self.clock_bound_now_ms(),
             &mut refused,
         )?;
@@ -2098,8 +2134,12 @@ impl Engine {
         };
         let floor = Self::floor_of(txn, coll)?;
         let mut refused = crate::loss_pending::Refusals::default();
-        let (outcome, evicted) =
-            state.receive_loss_floored(record.clone(), value.clone(), floor, &options);
+        let (outcome, evicted) = state.receive_loss_floored(
+            record.clone(),
+            value.clone(),
+            floor.map(crate::ended_marks::Floor::cut),
+            &options,
+        );
         refused.note_receive(outcome, evicted);
         self.count_loss_refusals(&refused);
         if outcome != kimmy_core::merge_state::LossReceive::Added {
@@ -2248,15 +2288,19 @@ impl Engine {
     /// when the collection is created over a tombstone), so a state that arrives while the sweep is still
     /// under way would otherwise be taken in with the cells of the life the drop ended. A tombstone is
     /// not strict, as the floor is not: a tie goes to the drop (ADR-236).
+    ///
+    /// **Read from the derived answers, presence first** ([`crate::ended_marks::floor_for`]): for an id the register has put a mark
+    /// under, the id is ended by the register and the old tombstone, which never converges by pages for such an id, is not read.
     pub(crate) fn floor_of(
         txn: &WriteTxn<'_>,
         coll: &CollectionMeta,
-    ) -> Result<Option<kimmy_core::Hlc>> {
-        Self::floor_in(&txn.open_table(tables::COLLECTIONS_DROPPED)?, coll)
+    ) -> Result<Option<crate::ended_marks::Floor>> {
+        crate::ended_marks::floor_for(txn, coll)
     }
 
-    /// [`Self::floor_of`] over the drop tombstones as a table, so a read transaction (the rewind's plan) judges a
-    /// state by the same floor and no second copy of the rule exists.
+    /// [`Self::floor_of`] over the drop tombstones as a table: the rule as it was before the readers were re-pointed, kept for the rows
+    /// that measure the old table against the derived answers. No reader of the product asks it.
+    #[cfg(test)]
     pub(crate) fn floor_in(
         dropped: &impl redb::ReadableTable<u64, &'static [u8]>,
         coll: &CollectionMeta,
@@ -2294,7 +2338,7 @@ impl Engine {
         // drop that is still held must not take part in the concurrent-first-insert rule against a life
         // with a write after the drop, or it would win it and the write would be lost.
         let floor = Self::floor_of(txn, coll)?;
-        if floor.is_some_and(|floor| other.drop_at_or_below(floor)) && other.is_bare() {
+        if floor.is_some_and(|floor| other.drop_at_or_below(floor.cut())) && other.is_bare() {
             return self.field_entry_kept(txn, entry, position, false);
         }
         // What was parked for this document, for want of a row, is folded in by the write that gives it one
@@ -2309,7 +2353,7 @@ impl Engine {
                 &key,
                 &mut other,
                 &options,
-                floor,
+                floor.map(crate::ended_marks::Floor::cut),
                 self.clock_bound_now_ms(),
                 &mut refused,
             )?;
@@ -2347,7 +2391,7 @@ impl Engine {
             };
             // What thinning the held state drops is written back even where the join moves nothing.
             let prior_thinned = match (prior.as_mut(), floor) {
-                (Some(prior), Some(floor)) => prior.drop_at_or_below(floor),
+                (Some(prior), Some(floor)) => prior.drop_at_or_below(floor.cut()),
                 _ => false,
             };
             let joined = field_write::join(self.field_writer(coll)?, prior, &other)?;
@@ -2687,6 +2731,14 @@ pub(crate) enum RemoteApplied {
 }
 
 impl RemoteApplied {
+    /// An answer of "superseded" for an arrival that nevertheless wrote into the transaction.
+    fn written_all_the_same(self) -> Self {
+        match self {
+            Self::Superseded { released } => Self::Written { released },
+            other => other,
+        }
+    }
+
     /// What became of an entry taken and not applied.
     fn not_applied(kept: crate::engine::Kept) -> Self {
         if kept.appended {
@@ -2811,7 +2863,7 @@ impl Engine {
                     None => Bound::Included(first.as_slice()),
                 };
                 let range = (lower, Bound::Included(last_possible.as_slice()));
-                for row in table.range::<&[u8]>(range)? {
+                for row in table.range(range)? {
                     let (row_key, _) = row?;
                     rows += 1;
                     last = Some(row_key.value().to_vec());

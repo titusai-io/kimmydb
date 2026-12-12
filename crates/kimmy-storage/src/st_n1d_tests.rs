@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use bson::doc;
 use kimmy_core::{CollectionId, DocId, Hlc, MergePolicy, NodeId, OplogEntry, ResumeToken, Stamp};
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 
 use crate::watch::{ChangeEvent, ChangeStream, WatchOptions, WatchScope};
 use crate::{Engine, RetentionPolicy, SnapshotProgress, WalkScope};

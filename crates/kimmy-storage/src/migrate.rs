@@ -10,7 +10,7 @@
 //! because this build does not upgrade stores, a newer one because a newer
 //! build wrote it.
 
-use redb::{Database, ReadableDatabase};
+use redb::{Database, ReadableDatabase, ReadableTable};
 
 use crate::error::{RefusedKind, Result, StorageError};
 use crate::tables;
@@ -58,14 +58,25 @@ use crate::tables;
 /// a logical name and what hangs on it (the bound-out list, the retained late entries, the snapshot deletes that carry
 /// their `_id`), which later commits of the same release add under this number. An older store holds none of them, and
 /// nothing builds them from it: this build refuses a schema-11 store and backup by name. 0.62.0 is a wipe release.
-pub const SCHEMA_VERSION: u8 = 12;
+///
+/// **13 makes a document's vectors one set at a time.** Every stored vector row carries `set`, the id of the write it
+/// belongs to, and a row without it does not decode. A set is judged by the version of the document it was made from
+/// and then by its id, so a member holds one set of a document and takes a row by that order, not by the row's own
+/// stamp. A document that has no vectors holds an empty set, a live row with an empty vector at chunk 0's key, and a
+/// removal of rows leaves no tombstone. An older store holds none of it, and nothing builds it from one: this build
+/// refuses a schema-12 store and backup by name. 0.63.0 is a wipe release.
+///
+/// The same schema holds the stored forms of what ended a collection: the drop facts, the ended marks and the register's drop rows
+/// (`drop_facts`, `ended_marks` and `register_drops`). They are written beside the tombstones and carried by a backup, and no
+/// schema number of their own follows.
+pub const SCHEMA_VERSION: u8 = 13;
 
 /// What a refusal of a store or backup of an older schema tells the operator.
 pub(crate) fn no_upgrade() -> String {
     format!(
         "{} does not upgrade stores; stop every member, wipe this data directory, start on an \
          empty one and reseed.",
-        kimmy_core::build::SCHEMA_12_RELEASE
+        kimmy_core::build::SCHEMA_13_RELEASE
     )
 }
 
@@ -92,7 +103,7 @@ pub(crate) fn no_upgrade_for(reserved: &[String]) -> String {
          has no rename: copy each collection to a new name and drop the original on 0.61.0 before you wipe.",
         no_upgrade(),
         reserved.len(),
-        kimmy_core::build::SCHEMA_12_RELEASE
+        kimmy_core::build::SCHEMA_13_RELEASE
     )
 }
 
@@ -399,7 +410,7 @@ mod tests {
             Err(StorageError::RefusedStore { kind: RefusedKind::Older, why }) => {
                 assert!(why.contains("0.57.0"), "{why}");
                 assert!(why.contains("storage schema 6"), "{why}");
-                assert!(why.contains("0.62.0 does not upgrade stores"), "{why}");
+                assert!(why.contains("0.63.0 does not upgrade stores"), "{why}");
             }
             Err(other) => panic!("refused with the wrong error: {other}"),
             Ok(_) => panic!("opened a schema 6 store"),
@@ -425,7 +436,7 @@ mod tests {
             Err(StorageError::RefusedStore { kind: RefusedKind::Older, why }) => {
                 assert!(why.contains("0.60.0"), "{why}");
                 assert!(why.contains("storage schema 7"), "{why}");
-                assert!(why.contains("0.62.0 does not upgrade stores"), "{why}");
+                assert!(why.contains("0.63.0 does not upgrade stores"), "{why}");
             }
             Err(other) => panic!("refused with the wrong error: {other}"),
             Ok(_) => panic!("opened a schema 7 store"),
@@ -451,7 +462,7 @@ mod tests {
             Err(StorageError::RefusedStore { kind: RefusedKind::Older, why }) => {
                 assert!(why.contains("0.61.0"), "{why}");
                 assert!(why.contains(&format!("storage schema {n}")), "{why}");
-                assert!(why.contains("0.62.0 does not upgrade stores"), "{why}");
+                assert!(why.contains("0.63.0 does not upgrade stores"), "{why}");
             }
             Err(other) => panic!("refused with the wrong error: {other}"),
             Ok(_) => panic!("opened a schema {n} store"),
@@ -529,7 +540,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("kimmy.redb");
         drop(Engine::open(&path).unwrap());
-        assert_eq!(SCHEMA_VERSION, 12);
+        assert_eq!(SCHEMA_VERSION, 13);
         let db = Database::create(&path).unwrap();
         assert_eq!(stored_version(&db).unwrap(), Some(SCHEMA_VERSION));
     }

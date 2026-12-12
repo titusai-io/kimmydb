@@ -40,6 +40,7 @@ mod collection_mark;
 #[cfg(test)]
 mod conflict_event_tests;
 mod conflict_winner;
+mod ended_marks;
 mod field_write;
 pub mod health;
 pub mod hold_meter;
@@ -65,6 +66,9 @@ pub mod open_progress;
 pub mod purge;
 pub mod refusal_hint;
 mod register;
+mod register_carry;
+#[cfg(test)]
+mod register_carry_tests;
 mod remake;
 mod retention_record;
 pub mod rewind;
@@ -77,6 +81,7 @@ pub mod tables;
 pub mod test_pull;
 mod tombstone_horizon;
 pub mod validator;
+mod vector_set;
 mod vector_source;
 pub mod vectors;
 pub mod verified;
@@ -268,6 +273,9 @@ mod register_tests;
 mod rule_b_tests;
 
 #[cfg(test)]
+mod one_binding_tests;
+
+#[cfg(test)]
 mod release_effect_tests;
 
 #[cfg(test)]
@@ -319,10 +327,33 @@ mod carried_drop_tests;
 mod resolve_row_property_tests;
 
 #[cfg(test)]
+mod adopted_creation_tests;
+
+#[cfg(test)]
+mod creation_check_guard_tests;
+
+#[cfg(test)]
+mod gone_arm_guard_tests;
+
+#[cfg(test)]
+mod register_guard_tests;
+
+#[cfg(test)]
+mod ended_marks_tests;
+
+#[cfg(test)]
+mod swap_database_drop_rows_tests;
+
+#[cfg(test)]
+mod shadow_sweep_marker_guard_tests;
+#[cfg(test)]
 mod swap_routes_tests;
 
 #[cfg(test)]
 mod backup_register_tests;
+
+#[cfg(test)]
+mod register_retention_tests;
 
 #[cfg(test)]
 mod names_and_options_tests;
@@ -521,6 +552,7 @@ pub use open_progress::{
 pub use own_clock::OwnStampRefusal;
 pub use purge::PurgeCounters;
 pub use refusal_hint::{HintKind, RefusalHint};
+pub use register_carry::register_limit;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use snapshot::SnapshotReaderHook;
 pub use snapshot::{

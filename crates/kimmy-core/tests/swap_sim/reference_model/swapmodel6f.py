@@ -1,9 +1,9 @@
-"""[swapmodel6e.py: a COPY of swapmodel6d.py (sha256[:16] 409eb9d10f35682c, untouched) with exactly two changes, no draw added or moved on any existing
+"""[swapmodel6e.py: a COPY of swapmodel6d.py (sha256[:16] 06989f7885e6c723, untouched) with exactly two changes, no draw added or moved on any existing
   path. (1) Build item (a): a released held entry (the release path of `take_from`) takes effect (`settle`) in the same step it becomes covered and served
   (the 6d-delta reviewer's swapmodel6dps2.py, `Q6_PS_RELEASE_SETTLE=1`); the DEFAULT here, off-switch `Q6_RELEASE_SETTLE=0` (bridge/mutant rows only). The release
   path only exists when `World.held_uncovered` is set (the doc routes, or `Q6_PS=1` = product semantics on the model's own routes, as in swapmodel6dps.py:
   held entry not covered, FIX-1, release rules, no witness of a held entry at quiescence or in replay, no held entry in a snapshot's held set).
-  (2) O8, D9's orphan AGE fallback (manager's ruling 2026-11-12): a member whose own clock (the wall component of its HLC: world clock + skew) >= the stage's DEADLINE stamp + `Q6_AGE` buries an UNBOUND
+  (2) O8, D9's orphan AGE fallback (2026-11-12): a member whose own clock (the wall component of its HLC: world clock + skew) >= the stage's DEADLINE stamp + `Q6_AGE` buries an UNBOUND
   stage by age, only at a member with NO valid binding for it, in effect or known (events, parked information, held out of position); abandon and the
   coverage safety net act first. `Q6_AGE` is the named parameter, in model clock units = steps (1 step = 1 clock unit); the model has no tombstone retention,
   so it is STATED here: the model's retention R is 300 clock units (= half of the longest run, the 600-step heavy rows; the model claims convergence only
@@ -13,7 +13,7 @@
   Q6_AGE=0 turns the fallback off. Mutants: `m-age-ignores-binding` (buries by age even where a valid binding is known or in effect),
   `m-age-ignores-held-binding` (ignores only a binding known but not in effect). The oracle is age-aware for lingering stages only (see `finish`).]
 
-[swapmodel6d.py: a COPY of swapmodel6b.py (sha256 4343f520..., untouched) with (a) the product-shaped Document routes of the B1 overlay
+[swapmodel6d.py: a COPY of swapmodel6b.py (sha256 a174f4fc..., untouched) with (a) the product-shaped Document routes of the B1 overlay
   (q6rev/df/b1port.py, rule for rule) in the model proper, OFF by default: `Q6_ROUTES` may name `doc_hold` (a document entry the source holds
   is delivered out of position: applied to state, held, not appended) and `doc_repair` (a scoped repair: the source's pages land as held
   state, nothing completes, nothing is granted). Either one sets `World.held_uncovered` (an entry held out of position is not covered,
@@ -42,7 +42,7 @@ review q6ooo-rev.md). Base `v6` = `v5` + rule B + the product's grant + the inte
   Replay checks in `finish`: `div_replay` is the interleaved replay (each replica repeatedly picks a random origin with entries left,
     keeps that origin's order, takes its next entry from a random live member that appended it, or witnesses it if none did, then
     sweeps once in stamp order); `div_replay_stamp_order` is the old check (ONE replica taking every surviving entry in stamp order
-    through the product relay). The oracle's allowed set is the split oracle of the manager's seed-530 ruling (`oracle`).
+    through the product relay). The oracle's allowed set is the split oracle from the seed-530 specification (`oracle`).
   Seed 885 rule (`dead_page_retained`, ON in base v6, off-switch `Q6_DEADPAGE=0`, mutant `m-dead-page-dropped`): a snapshot page's document
     versions of a physical already buried on the receiver are history on arrival: retained as entries (F4), evaluated by D11 at once and on every
     later register event, carried onward by the receiver's own snapshots (`land_page`).
@@ -400,7 +400,7 @@ class World:
             self.rec_index[(e.phys, e.key, e.stamp)] = e
 
     def bd_scan(self, final=False):
-        """6e (manager's ruling A): the BINDING DELAY. Records, read-only and draw-free, the first moment each live member knows each valid binding. Delay = that moment's wall clock minus the stage's deadline."""
+        """6e (rule A): the BINDING DELAY. Records, read-only and draw-free, the first moment each live member knows each valid binding. Delay = that moment's wall clock minus the stage's deadline."""
         for blist in self.binds.values():
             for b in blist:
                 if not self.valid(b):
@@ -1607,7 +1607,7 @@ class Member:
             if f.snap_no_orphan_burials and pd["orphan"]:
                 continue  # MUTANT: the pages do not carry the sender's orphan burials
             if not pd["alive"] and name not in self.phys and pd["age"] and pd["orphan"] and f.age_tomb:
-                # 6f (manager's ruling): an AGE tombstone is a local decision; a receiver that does not know the stage makes no stub (its own rule decides if the create reaches it later)
+                # 6f: an AGE tombstone is a local decision; a receiver that does not know the stage makes no stub (its own rule decides if the create reaches it later)
                 self.w.stats["age_tomb_ignored_unknown_stage"] += 1
                 continue
             if not pd["alive"] and name not in self.phys:
@@ -1620,7 +1620,7 @@ class Member:
                 # the sender's orphan burial is honoured
                 p = self.phys[name]
                 if pd["age"] and f.age_tomb:
-                    # 6f (manager's ruling): an AGE tombstone is applied only if the receiver's OWN age rule would bury the stage now: WHEN (its own wall clock >= deadline + age)
+                    # 6f: an AGE tombstone is applied only if the receiver's OWN age rule would bury the stage now: WHEN (its own wall clock >= deadline + age)
                     # and WHERE (no valid binding known in any form, none in effect); otherwise it is ignored and the receiver buries later, by its own rule, or never
                     cr = self.creates.get(name)
                     if cr is None or not self.age_due(cr):
@@ -1769,11 +1769,11 @@ def oracle(world):
     # the converse: late writes (by the same rule) that were lost with a vanished member
     world.lost_late = {(e.key, e.stamp) for e in world.all
                        if e.idx in slost and e.kind == "doc" and not e.staging and late(e, ev)}
-    # the split oracle (the manager's seed-530 ruling): the REQUIRED set is `loss` (heads of the late writes whose entries a live
+    # the split oracle (seed-530 specification): the REQUIRED set is `loss` (heads of the late writes whose entries a live
     # member holds); the ALLOWED set is every write of the whole write log, lost entries included, that is late by D11 judged over the
     # reachable valid events `ev` (events some live member can have in effect: a covered one, or one whose origin's prefix survives)
     world.allowed = {(e.key, e.stamp) for e in world.all if e.kind == "doc" and not e.staging and late(e, ev)}
-    # 6e: "writes lost with their only holders" (manager's seed-858 addendum): late writes (D11, over the reachable valid events) that no live member applied or holds
+    # 6e: "writes lost with their only holders" (seed-858 addendum): late writes (D11, over the reachable valid events) that no live member applied or holds
     # out of position. Split: (a) a vanished member OTHER than the origin had applied it (replicated, then every holder vanished); (b) only the origin ever held it;
     # (c) of (a)+(b), the ones the 6d oracle counted as held by a live member because it had only WITNESSED them (the ones the structural rule moves).
     _ll = [e for e in world.all if e.idx in slost and e.kind == "doc" and not e.staging and late(e, ev)]
@@ -1976,11 +1976,11 @@ def run(mode, seed, nmembers=4, nkeys=4, outs=2, steps=None, base="v3", trace=Fa
         while m.join is not None:
             m.land_page()
     w.lost = {e.idx for e in w.all if not any(e.idx in m.held for m in live)}
-    # 6e (manager, seed 858): the ORACLE's lost set is structural: an entry counts as held by a live member only if that member APPLIED it (it is in `appended`) or holds
+    # 6e (seed 858): the ORACLE's lost set is structural: an entry counts as held by a live member only if that member APPLIED it (it is in `appended`) or holds
     # it out of position (`held_oop`), never if it is only WITNESSED (`take_from` adds omitted earlier entries to `held` without receiving them). `w.lost` (the
-    # trajectory: which entries the end-of-run delivery moves, the replicas' input) is unchanged. Q6_LOSTSTRUCT=1 is the DEFAULT (manager's ruling: the 6d oracle counted a witnessed-only member as a holder; in order it moves 4 late writes in 4 runs, seeds 147 (4/3/4, 4/3/5) and 1320 (3/2/3, 3/3/3), no state or failure column moves: REPORT9 'oracle corrections'); =0 is 6d's oracle (bridge rows), =2 is a misreading (appended or held_oop only: breaks 37 in-order runs).
+    # trajectory: which entries the end-of-run delivery moves, the replicas' input) is unchanged. Q6_LOSTSTRUCT=1 is the DEFAULT (the 6d oracle counted a witnessed-only member as a holder; in order it moves 4 late writes in 4 runs, seeds 147 (4/3/4, 4/3/5) and 1320 (3/2/3, 3/3/3), no state or failure column moves: REPORT9 'oracle corrections'); =0 is 6d's oracle (bridge rows), =2 is a misreading (appended or held_oop only: breaks 37 in-order runs).
     # Q6_LOSTSTRUCT=1 (applied or held out of position): `appended`, `held_oop` or `recv_entry` (a document entry the member took as an entry and applied, even when it
-    # lost last-writer-wins on arrival and was not kept); =2 (the manager's wording literally): `appended` or `held_oop` only; =0: 6d's oracle (`held`).
+    # lost last-writer-wins on arrival and was not kept); =2 (literal wording): `appended` or `held_oop` only; =0: 6d's oracle (`held`).
     _ls = os.environ.get("Q6_LOSTSTRUCT", "1")
     if _ls == "0":
         w.lost_struct = set(w.lost)
@@ -2240,7 +2240,7 @@ def finish(w, names):
     if st_run["page_above_coverage"] and not w.held_uncovered:
         inv["page_above_coverage"] = 1  # invariant (i): a page names an entry above its sender's coverage (6e: an invariant only WITHOUT held_uncovered, as in 6d)
     if w.held_uncovered:
-        # 6e (manager's ruling): under product semantics a snapshot page may legitimately carry state its sender holds above its vector
+        # 6e: under product semantics a snapshot page may legitimately carry state its sender holds above its vector
         # (docs/operations.md:1423; the Rust harness counts it as cnt_page_carries_held_state): INFORMATION, counted, not an invariant, not in first_bad_seed
         res["cnt_page_carries_held_state"] = st_run["page_above_coverage"]
         res["nzrun_page_carries_held_state"] = int(st_run["page_above_coverage"] > 0)

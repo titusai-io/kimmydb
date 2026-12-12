@@ -48,6 +48,7 @@
 use std::sync::Arc;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{
     ClientConfig, DigitallySignedStruct, Error as TlsError, ServerConfig, SignatureScheme,
@@ -95,9 +96,12 @@ impl ClusterTls {
             .with_single_cert(vec![cert], key)
             .map_err(|e| format!("building the cluster TLS server config: {e}"))?;
 
+        let algs = CryptoProvider::get_default()
+            .expect("install_provider installed the process crypto provider")
+            .signature_verification_algorithms;
         let client = ClientConfig::builder()
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnyCertificate))
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCertificate { algs }))
             .with_no_client_auth();
 
         Ok(Self {
@@ -120,14 +124,16 @@ impl ClusterTls {
     }
 }
 
-/// Install `ring` as the process crypto provider, if nothing has yet.
+/// Install the workspace's `ring` crypto provider as the process default, if
+/// nothing has yet.
 ///
-/// Explicit rather than left to feature unification, for the reason recorded in
-/// ADR-039: `ring` is already in the build, and the alternative would add CMake
-/// for the same primitives. An error means a provider is already installed,
-/// which is the desired end state.
+/// The workspace enables only `ring` on `rustls` (ADR-016, ADR-039: `ring` is
+/// already in the build via `reqwest`, and `aws-lc-rs` would add CMake for the
+/// same primitives). Calling [`ClientConfig::builder`] triggers rustls's
+/// unambiguous crate-feature provider installation without naming the
+/// deprecated `ring::default_provider` constructor directly.
 pub fn install_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = ClientConfig::builder();
 }
 
 /// Pull the channel binding out of a live session.
@@ -149,7 +155,9 @@ pub fn binding<D>(conn: &rustls::ConnectionCommon<D>) -> Result<Vec<u8>, String>
 /// stack trace through here should immediately ask why, and find the module
 /// documentation.
 #[derive(Debug)]
-struct AcceptAnyCertificate;
+struct AcceptAnyCertificate {
+    algs: WebPkiSupportedAlgorithms,
+}
 
 impl ServerCertVerifier for AcceptAnyCertificate {
     fn verify_server_cert(
@@ -174,12 +182,7 @@ impl ServerCertVerifier for AcceptAnyCertificate {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
     }
 
     fn verify_tls13_signature(
@@ -188,18 +191,11 @@ impl ServerCertVerifier for AcceptAnyCertificate {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        self.algs.supported_schemes()
     }
 }
 

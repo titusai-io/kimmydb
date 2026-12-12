@@ -194,14 +194,12 @@ impl Engine {
 
         {
             let txn = self.db().begin_read()?;
-            let dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-            for row in dropped.iter()? {
-                let (_, raw) = row?;
-                if codec::decode_oplog_key(raw.value())?.hlc > until {
-                    schema_changes.push(OpKind::DropCollection);
-                    break;
-                }
+            if crate::ended_marks::ended_ids(&txn)?.iter().any(|(_, stamp)| stamp.hlc > until) {
+                schema_changes.push(OpKind::DropCollection);
             }
+            // Handed to `chunk_source_is_history` below, which reads a shadow's parent's bound from the table (vector_source.rs, to
+            // be re-pointed with `bound_in` after VS M2).
+            let dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
             let oplog = txn.open_table(tables::OPLOG)?;
             let unapplied = txn.open_table(tables::OPLOG_UNAPPLIED)?;
             let stored = txn.open_table(tables::COLLECTIONS)?;
@@ -860,7 +858,6 @@ impl Engine {
             }
         }
 
-        let dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
         let docs = txn.open_table(tables::DOCS)?;
         let missing_rows = txn.open_table(tables::MISSING_THROUGH)?;
         let stored_state = |key: &DocKey| -> Result<Option<MergeState>> {
@@ -881,7 +878,7 @@ impl Engine {
             let name =
                 earliest_after.doc_id.as_ref().map_or_else(String::new, |id| format!("{id:?}"));
             let writer = self.field_writer(meta)?;
-            let floor = Self::floor_in(&dropped, meta)?;
+            let floor = crate::ended_marks::floor_for(&txn, meta)?;
             let entries = held.remove(&key).unwrap_or_default();
             // The collection's own options, the ones the live apply folds with: the loss cap and cut change which
             // records a state holds.
@@ -894,7 +891,7 @@ impl Engine {
                     (crate::field_write::m_stamp(*stamp), entry)
                 }),
                 until,
-                floor,
+                floor.map(crate::ended_marks::Floor::cut),
                 &writer.options(),
             );
             // Loss entries alone are no state: a document none of whose writes is held here is judged as one

@@ -236,7 +236,7 @@ fn live_stamp_in(
 /// **The end of the document's run is judged by the key and never by the record:** a removed chunk's record holds no
 /// document, and a scan that looked for one would run on through every removed chunk after this run, under the
 /// writer.
-fn visit_run_records(
+pub(crate) fn visit_run_records(
     docs: &impl ReadableTable<(u64, &'static [u8]), &'static [u8]>,
     shadow: CollectionId,
     source: &DocId,
@@ -450,10 +450,19 @@ impl Engine {
                 .filter(|record| record.hlc == floor)
                 .unwrap_or_else(|| Stamp::new(floor, NodeId::from_bytes([0; 16]), Epoch::ZERO))
         });
-        let made_it_history =
-            [record, self.database_dropped_at(db)?, by_floor].into_iter().flatten().max();
+        let database_drop = self.database_dropped_at(db)?;
+        let made_it_history = [record, database_drop, by_floor].into_iter().flatten().max();
         match made_it_history.filter(|at| created <= at.hlc) {
-            Some(at) => self.record_ids_at(&[CollectionId::derive(db, shadow)], at),
+            Some(at) => {
+                // a stamp built from the parent's floor is a floor's; the parent's drop and the database's are drops
+                let cause =
+                    if Some(at) == by_floor && Some(at) != record && Some(at) != database_drop {
+                        crate::ended_marks::Cause::Floor
+                    } else {
+                        crate::ended_marks::Cause::Parent
+                    };
+                self.record_ids_at(&[CollectionId::derive(db, shadow)], at, cause, None)
+            }
             None => Ok(()),
         }
     }
@@ -511,6 +520,9 @@ impl Engine {
             chunk.source_hlc == version.stamp
                 && chunk.may_be_of(version.text)
                 && chunk.config.is_none_or(|config| config == fingerprint)
+                // An empty set is the set only where the server made it, for this text and configuration: one with
+                // no fingerprint is the client's wish to have no vectors, and the server makes them again.
+                && (!chunk.is_empty_set() || chunk.is_the_owners_empty_set(version.text, fingerprint))
         })
     }
 

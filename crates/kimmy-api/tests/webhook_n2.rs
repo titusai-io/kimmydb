@@ -17584,3 +17584,173 @@ async fn a_pass_that_cannot_write_the_rewind_sends_nothing_and_the_next_one_tell
         "CLAIM ({leg}, written): the next pass has written the document"
     );
 }
+
+// -- M3 R3: the removal time of a swapped name's buried identity ----------------------------------------------------------------
+//
+// A swapped name's identity is buried by the register: at a binding (a stage becomes the name's physical) or at a drop. Its removal time
+// T is the newest time the identity's life ended, its burial or a later drop of the name (`removal_floor_at`), a finite stamp. A T that
+// stopped at the burial would never be above what a receiver was told, and a later drop would never be told.
+
+/// A stage of `shop.orders` and a binding of the name to it, both made on `state`, with the binding stamped `bind_ahead_ms` above the
+/// stage's. The binding buries the identity. Answers (the stage's entry, the binding's).
+fn swap_orders(
+    state: &kimmy_api::SharedState,
+    bind_ahead_ms: u64,
+) -> (kimmy_core::OplogEntry, kimmy_core::OplogEntry) {
+    use kimmy_core::{CollectionBind, MergePolicy, OpKind, OplogEntry, Stamp};
+    let physical = "orders.__stg.a1";
+    let deadline = Hlc::new(kimmy_storage::physical_now_ms() + 600_000, 0);
+    let stage =
+        state.engine.create_stage("shop", physical, MergePolicy::Document, deadline).unwrap();
+    let stage_entry = own_entries(&state.engine)
+        .into_iter()
+        .find(|e| e.kind == OpKind::CreateCollection && e.collection == stage.id)
+        .expect("CLAIM (setup read): the stage's creation is logged");
+    let stamp = Stamp::new(
+        Hlc::new(stage_entry.stamp.hlc.wall_ms + bind_ahead_ms, 0),
+        stage_entry.stamp.node,
+        stage_entry.stamp.epoch,
+    );
+    let body =
+        CollectionBind { db: "shop".into(), name: "orders".into(), physical: physical.into() };
+    let bind = OplogEntry {
+        stamp,
+        kind: OpKind::BindCollection,
+        collection: orders_id(),
+        doc_id: None,
+        body: Some(bson::serialize_to_vec(&body).unwrap()),
+        meta: None,
+    };
+    state.engine.apply_batch(std::slice::from_ref(&bind)).unwrap();
+    state.engine.advance_clock_past(&bind.stamp);
+    (stage_entry, bind)
+}
+
+/// The drop entry of the name that `state` made last.
+fn the_last_drop_of_orders(state: &kimmy_api::SharedState) -> kimmy_core::OplogEntry {
+    own_entries(&state.engine)
+        .into_iter()
+        .filter(|e| e.kind == kimmy_core::OpKind::DropCollection && e.collection == orders_id())
+        .max_by_key(|e| e.stamp)
+        .expect("CLAIM (setup read): the member logged a drop of the name")
+}
+
+/// R3 (2): a receiver told of the first drop of a swapped name is told of its later drop. The identity is buried by the binding (at 150); a
+/// keeping subscription is registered; the name is dropped (T, 200) and the receiver is told ONE `invalidate` at the drop's time, not at the
+/// burial's; the name is made again and dropped once more (300): ONE more, at the later drop's time. T is the newest time the identity's
+/// life ended, its burial or a later drop of the name: a T read from the burial alone stays at 150, tells the first drop at the burial's time
+/// and tells the second never (it is not above what the receiver was told).
+#[tokio::test]
+async fn a_receiver_told_of_a_swapped_names_drop_is_told_of_its_later_drop() {
+    let leg = "R3 (2)";
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    document_orders(&state);
+    later();
+    let (_stage, bind) = swap_orders(&state, 5);
+    later();
+    let (keeper, _id) = order_world_registered_through_the_api(&state, true).await;
+    for _ in 0..2 {
+        fresh_pass(&state, node(0xAA)).await;
+    }
+    assert!(
+        invalidates(&keeper).is_empty(),
+        "premise ({leg}): nothing is told while the name is served"
+    );
+    later();
+    assert!(
+        state.engine.drop_collection("shop", "orders").unwrap(),
+        "setup ({leg}): the name is dropped"
+    );
+    state.engine.finish_purges_now().unwrap();
+    let first = the_last_drop_of_orders(&state);
+    assert!(first.stamp.hlc > bind.stamp.hlc, "premise ({leg}): the drop is above the burial");
+    assert_eq!(
+        state.engine.removal_time("shop", "orders").unwrap(),
+        kimmy_storage::RemovalTime::Complete(first.stamp.hlc),
+        "premise ({leg}): T is the drop's time, above the burial's"
+    );
+    for _ in 0..3 {
+        fresh_pass(&state, node(0xAA)).await;
+    }
+    let told = invalidates(&keeper);
+    assert_eq!(
+        told.len(),
+        1,
+        "CLAIM ({leg}, 1): ONE `invalidate` for the first drop: {:?}",
+        order_world_requests(&keeper)
+    );
+    assert_eq!(told[0]["reason"], "CollectionDropped", "CLAIM ({leg}, 1): {}", told[0]);
+    assert_eq!(
+        told[0]["clusterTime"].as_str(),
+        Some(first.stamp.hlc.to_string().as_str()),
+        "CLAIM ({leg}, 1): told at the drop's time, not the burial's: {}",
+        told[0]
+    );
+    later();
+    document_orders(&state);
+    later();
+    assert!(
+        state.engine.drop_collection("shop", "orders").unwrap(),
+        "setup ({leg}): the name made again is dropped"
+    );
+    state.engine.finish_purges_now().unwrap();
+    let second = the_last_drop_of_orders(&state);
+    assert!(
+        second.stamp.hlc > first.stamp.hlc,
+        "premise ({leg}): the second drop is above the first"
+    );
+    for _ in 0..3 {
+        fresh_pass(&state, node(0xAA)).await;
+    }
+    let told = invalidates(&keeper);
+    assert_eq!(
+        told.len(),
+        2,
+        "CLAIM ({leg}, 2): ONE more, for the later drop: {:?}",
+        order_world_requests(&keeper)
+    );
+    assert_eq!(
+        told[1]["clusterTime"].as_str(),
+        Some(second.stamp.hlc.to_string().as_str()),
+        "CLAIM ({leg}, 2): told at the later drop's time: {}",
+        told[1]
+    );
+}
+
+/// R3 (3): a subscription registered AFTER the drop of a swapped name (and the name made again, which registration needs) takes the drop's
+/// time as its baseline, as it did at f87131ba: it was registered after the removal and is told of nothing.
+#[tokio::test]
+async fn a_registration_after_the_drop_of_a_swapped_name_takes_the_drops_time_as_its_baseline() {
+    let leg = "R3 (3)";
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    document_orders(&state);
+    later();
+    let (_stage, bind) = swap_orders(&state, 5);
+    later();
+    assert!(
+        state.engine.drop_collection("shop", "orders").unwrap(),
+        "setup ({leg}): the name is dropped"
+    );
+    state.engine.finish_purges_now().unwrap();
+    let drop = the_last_drop_of_orders(&state);
+    assert!(drop.stamp.hlc > bind.stamp.hlc, "premise ({leg}): the drop is above the burial");
+    later();
+    document_orders(&state);
+    later();
+    let (keeper, id) = order_world_registered_through_the_api(&state, false).await;
+    assert_eq!(
+        ended_through_of_the_receiver(&state, &id, &keeper, false),
+        Some(drop.stamp.hlc),
+        "CLAIM ({leg}): the baseline is the drop's time, not the burial's"
+    );
+    for _ in 0..2 {
+        fresh_pass(&state, node(0xAA)).await;
+    }
+    assert!(
+        invalidates_sent(&keeper).is_empty(),
+        "CLAIM ({leg}): a removal the subscription was registered after is not told: {:?}",
+        order_world_requests(&keeper)
+    );
+}

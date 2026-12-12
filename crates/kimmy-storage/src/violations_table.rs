@@ -221,11 +221,9 @@ impl Engine {
         let from = table.get(SENTINEL)?.map(|v| v.value().to_vec());
         let started = Instant::now();
         let range = match &from {
-            Some(from) => oplog.range::<&[u8]>((
-                std::ops::Bound::Excluded(from.as_slice()),
-                std::ops::Bound::Unbounded,
-            ))?,
-            None => oplog.range::<&[u8]>(..)?,
+            Some(from) => oplog
+                .range((std::ops::Bound::Excluded(from.as_slice()), std::ops::Bound::Unbounded))?,
+            None => oplog.range(..)?,
         };
         for row in range {
             let (key, value) = row?;

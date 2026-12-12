@@ -794,7 +794,7 @@ impl Engine {
         let mut facets = BTreeMap::new();
         for meta in &metas {
             let row = live_digest::kept_row(&rows, meta.id.0)?.unwrap_or_default();
-            let dropped = Self::collection_dropped_at_in(txn, meta.id)?;
+            let dropped = crate::ended_marks::ended_at(txn, meta.id)?;
             let quiet =
                 row.maxw.iter().all(|(origin, hlc)| above_cut(cut, *origin, *hlc).is_none());
             let bare =
@@ -817,7 +817,7 @@ impl Engine {
                 match tombstoned.get(&meta.db) {
                     Some(known) => *known,
                     None => {
-                        let held = Self::collection_dropped_at_in(
+                        let held = crate::ended_marks::ended_at(
                             txn,
                             kimmy_core::database_drop_id(&meta.db),
                         )?;
@@ -898,7 +898,7 @@ impl Engine {
         let oplog = open_walk_table(txn, tables::OPLOG, self.walk(WalkScope::Background))?;
         let start = codec::oplog_key_lower_bound(from);
         let mut found: BTreeMap<CollectionId, BTreeSet<Vec<u8>>> = BTreeMap::new();
-        for row in oplog.range::<&[u8]>(start.as_slice()..)? {
+        for row in oplog.range(start.as_slice()..)? {
             let (key, value) = row?;
             let (key, value) = (key.value(), value.value());
             if !spend.charge((key.len() + value.len()) as u64) {

@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bson::doc;
 use kimmy_core::{CollectionId, DocId, Hlc, OpKind, OplogEntry, Stamp};
+use redb::ReadableTable;
 
 use crate::gc::RetentionPolicy;
 use crate::{Engine, IndexField, SnapshotApplied, SnapshotProgress, WalkScope};
@@ -63,7 +64,7 @@ fn rows_of(e: &Engine, id: CollectionId) -> BTreeMap<Vec<u8>, (Stamp, bool)> {
     let table = txn.open_table(crate::tables::DOCS).unwrap();
     let mut out = BTreeMap::new();
     let lo: &[u8] = &[];
-    for row in table.range::<(u64, &[u8])>((id.0, lo)..(id.0 + 1, lo)).unwrap() {
+    for row in table.range((id.0, lo)..(id.0 + 1, lo)).unwrap() {
         let (k, v) = row.unwrap();
         let record = crate::codec::decode_doc_record(v.value()).unwrap();
         out.insert(k.value().1.to_vec(), (record.stamp, record.is_live()));

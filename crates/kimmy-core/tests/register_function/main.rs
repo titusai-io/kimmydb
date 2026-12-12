@@ -1,6 +1,8 @@
 //! The register of a logical name as a function of its facts: `kimmy_core::register_function`.
 //!
-//! `table.rs` holds the definition's answers for sets of facts (named rows, drawn sets and a constructed family of the dead binding;
+//! `table.rs` holds the definition's answers for sets of facts (named rows, drawn sets, and three constructed families: of the dead binding,
+//! of the second binding of a stage (REG-1b: of a stage's valid bindings only the earliest is an event), and of an unbound stage whose
+//! deadline falls between a stage's two bindings;
 //! generated from `u14_fold.py`, its sha in the table's header), so that the product's function and the definition cannot drift. Every
 //! case is in exactly one of three groups by the facts it holds, one test each: no stage fact (`plain`), stage facts and no database drop
 //! (`staged`), and both (`dbdrop`). The named rows are a second look at cases that are already in those groups. The rest: a database
@@ -172,7 +174,7 @@ fn is_dbdrop(case: &Case) -> bool {
 
 #[test]
 fn the_partition_covers_every_case_once() {
-    assert_eq!(MODEL_SHA, "1017347f61df4ce5", "the definition the table was generated from");
+    assert_eq!(MODEL_SHA, "dd821284ee315720", "the definition the table was generated from");
     let mut counts = [0usize; 3];
     for (i, case) in CASES.iter().enumerate() {
         let of = [is_plain(case), is_staged(case), is_dbdrop(case)];
@@ -224,6 +226,48 @@ fn a_db_entry_fact_changes_nothing() {
         );
     }
     assert!(compared >= 100, "{compared} cases hold a database drop's own entry");
+}
+
+/// The valid bindings of a stage in `case` that are not its earliest valid one (the table's `invalid` says which bindings are valid): history by
+/// REG-1b, and in no column of the answer.
+fn later_bindings(case: &Case) -> Vec<&Fact> {
+    let mut bound: Vec<&Fact> = case
+        .facts
+        .iter()
+        .enumerate()
+        .filter(|(i, f)| f.kind == Kind::Bind && !case.invalid.contains(i))
+        .map(|(_, f)| f)
+        .collect();
+    bound.sort_by_key(|f| f.hlc);
+    let mut seen = BTreeSet::new();
+    bound.into_iter().filter(|f| !seen.insert(f.name)).collect()
+}
+
+/// A later binding of a stage changes nothing: the function over a case's facts answers as it does over the case without them (REG-1b), in
+/// every column, the `invalid` one included (a later binding is valid and is not listed there).
+#[test]
+fn a_later_binding_of_a_stage_changes_nothing() {
+    let mut compared = 0;
+    for (i, case) in CASES.iter().enumerate() {
+        let later = later_bindings(case);
+        if later.is_empty() {
+            continue;
+        }
+        compared += 1;
+        let without: Vec<FoldFact> = case
+            .facts
+            .iter()
+            .filter(|f| !later.iter().any(|l| std::ptr::eq(*l, *f)))
+            .map(fact)
+            .collect();
+        assert_eq!(
+            fold(IDENTITY, &facts_of(case)),
+            fold(IDENTITY, &without),
+            "case {i} {:?}: with and without the later bindings of a stage",
+            case.tag
+        );
+    }
+    assert!(compared >= 80, "{compared} cases hold a later binding of a stage");
 }
 
 /// A small deterministic generator.
@@ -353,6 +397,54 @@ fn the_function_table_exercises_every_branch_it_is_meant_to() {
     );
     at_least("two database drops", 100, &|c| database_drops(c).count() >= 2);
     at_least("more than one stage", 360, &|c| stages(c).count() >= 2);
+    // REG-1b: a later binding of a stage, and one with each of the four events between the two bindings (a binding alone is not enough)
+    at_least("a later binding of a stage", 70, &|c| !later_bindings(c).is_empty());
+    for (what, of) in [
+        ("a drop", Kind::Drop),
+        ("a recreation", Kind::Recreate),
+        ("a database drop", Kind::DbDrop),
+        ("another stage's binding", Kind::Bind),
+    ] {
+        at_least(&format!("a later binding of a stage with {what} between the two"), 17, &|c| {
+            later_bindings(c).into_iter().any(|later| {
+                let first = c
+                    .facts
+                    .iter()
+                    .filter(|f| f.kind == Kind::Bind && f.name == later.name && f.hlc < later.hlc)
+                    .map(|f| f.hlc)
+                    .min()
+                    .unwrap_or(later.hlc);
+                c.facts.iter().any(|f| {
+                    f.kind == of
+                        && f.db_entry.is_none()
+                        && first < f.hlc
+                        && f.hlc < later.hlc
+                        && (of != Kind::Bind || f.name != later.name)
+                })
+            })
+        });
+    }
+    // the constructed family of an unbound stage whose deadline falls strictly between a stage's first two valid bindings (41 cases)
+    at_least("an unbound stage whose deadline falls between a stage's two bindings", 32, &|c| {
+        let bound: BTreeSet<&str> =
+            c.facts.iter().filter(|f| f.kind == Kind::Bind).map(|f| f.name).collect();
+        let mut valid: Vec<&Fact> = c
+            .facts
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| f.kind == Kind::Bind && !c.invalid.contains(i))
+            .map(|(_, f)| f)
+            .collect();
+        valid.sort_by_key(|f| f.hlc);
+        valid.iter().any(|first| {
+            let mut ours = valid.iter().filter(|f| f.name == first.name);
+            match (ours.next(), ours.next()) {
+                (Some(lo), Some(hi)) => stages(c)
+                    .any(|s| !bound.contains(s.name) && lo.hlc < s.deadline && s.deadline < hi.hlc),
+                _ => false,
+            }
+        })
+    });
     at_least("a case that begins with no collection", 120, &|c| {
         !c.facts.iter().any(|f| f.kind == Kind::Create && f.hlc == 0)
     });

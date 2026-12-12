@@ -453,6 +453,7 @@ pub(crate) fn write_stage_row(
     if let Some(logical) = kimmy_core::swap::logical_of_stage(physical) {
         note_names(txn, db, logical, physical)?;
         note_names(txn, db, logical, logical)?;
+        crate::ended_marks::note_name(db, logical);
     }
     Ok(())
 }
@@ -578,6 +579,9 @@ fn timeline_from(
         let stage = stage_for(&event)?;
         match timeline.insert(stamp, event, stage.as_ref().map(|s| (&s.created, &s.info))) {
             Put::Stored => {}
+            // a store written before one binding per stage (REG-1b) may hold a second binding of a stage as a row: it is history, and
+            // not an event. The rows are read oldest first, so an earlier one is never displaced; a binding that is, is no event either.
+            Put::History | Put::Displaced(_) => {}
             other => return Err(corrupt(&format!("a stored event is now {other:?}"))),
         }
     }
@@ -758,8 +762,15 @@ pub(crate) fn park_seeding(
         return Ok((refused, false));
     }
     let seeded = seed_for_event(txn, db, logical, &event)?;
-    if timeline(txn, db, logical)?.events().iter().any(|(held, _)| *held == stamp) {
+    let in_effect = timeline(txn, db, logical)?;
+    if in_effect.events().iter().any(|(held, _)| *held == stamp) {
         return Ok((Put::Duplicate, seeded));
+    }
+    // a binding of a stage that an earlier binding already names in effect is history, and is not parked either (REG-1b)
+    if let RegisterEvent::Bind { physical } = &event
+        && in_effect.earliest_binding_of(physical).is_some_and(|earliest| earliest < stamp)
+    {
+        return Ok((Put::History, seeded));
     }
     Ok((store(txn, tables::REGISTER_INFO, db, logical, stamp, event)?, seeded))
 }
@@ -800,11 +811,20 @@ fn store(
     let mut timeline = timeline_of(txn, table, db, logical)?;
     let stage = stage_of(txn, db, &event)?;
     let put = timeline.insert(stamp, event.clone(), stage.as_ref().map(|s| (&s.created, &s.info)));
-    if put == Put::Stored {
-        let key = row_key(CollectionId::derive(db, logical), &stamp);
-        txn.open_table(table)?.insert(key.as_slice(), event.encode().as_slice())?;
+    if put.took_effect() {
+        let id = CollectionId::derive(db, logical);
+        let key = row_key(id, &stamp);
+        let mut rows = txn.open_table(table)?;
+        // an earlier binding of a stage that a later one named takes the event from it: the later binding's row goes (REG-1b)
+        if let Put::Displaced(displaced) = put {
+            rows.remove(row_key(id, &displaced).as_slice())?;
+        }
+        rows.insert(key.as_slice(), event.encode().as_slice())?;
+        drop(rows);
         // the name's first register row of any kind, in effect or parked, names its identity and a recreation's physical
         note_event_names(txn, db, logical, &event)?;
+        // what the function answers for the name may have changed: its marks are settled when the transaction commits
+        crate::ended_marks::note_name(db, logical);
     }
     Ok(put)
 }
@@ -874,6 +894,35 @@ pub(crate) fn parked_around_under_writer(
         around.itself |= held == *stamp;
     }
     Ok(around)
+}
+
+/// The oplog keys of the events held parked: the entries a release will read, which retention does not collect while the row is there
+/// (`gc.rs`). A row's key is its name's id and then its stamp, and the stamp's bytes are the entry's key.
+pub(crate) fn parked_oplog_keys(
+    txn: &redb::ReadTransaction,
+) -> Result<std::collections::HashSet<Vec<u8>>> {
+    oplog_keys_of(&txn.open_table(tables::REGISTER_INFO)?)
+}
+
+/// [`parked_oplog_keys`] under the writer, for a caller that removes entries in the transaction it asks in.
+pub(crate) fn parked_oplog_keys_under_writer(
+    txn: &redb::WriteTransaction,
+) -> Result<std::collections::HashSet<Vec<u8>>> {
+    oplog_keys_of(&txn.open_table(tables::REGISTER_INFO)?)
+}
+
+fn oplog_keys_of(
+    info: &impl ReadableTable<&'static [u8], &'static [u8]>,
+) -> Result<std::collections::HashSet<Vec<u8>>> {
+    let mut keys = std::collections::HashSet::new();
+    for row in info.iter()? {
+        let (key, _) = row?;
+        // a key too short to hold a stamp names no entry
+        if let Some(stamp) = key.value().get(8..) {
+            keys.insert(stamp.to_vec());
+        }
+    }
+    Ok(keys)
 }
 
 /// The stamps of the events of `origin` this member holds parked, in stamp order.
@@ -1214,6 +1263,16 @@ pub(crate) fn owns_id(txn: &redb::ReadTransaction, id: CollectionId) -> Result<b
     Ok(!(events.is_empty() && parked.is_empty()))
 }
 
+/// [`owns_id`] in a write transaction: a reader that runs inside a writer's transaction asks the same question of the same rows.
+pub(crate) fn owns_id_in_write(txn: &redb::WriteTransaction, id: CollectionId) -> Result<bool> {
+    if txn.open_table(tables::REGISTER_STAGES)?.get(id.0.to_be_bytes().as_slice())?.is_some() {
+        return Ok(true);
+    }
+    let events = rows_in(&txn.open_table(tables::REGISTER)?, id)?;
+    let parked = rows_in(&txn.open_table(tables::REGISTER_INFO)?, id)?;
+    Ok(!(events.is_empty() && parked.is_empty()))
+}
+
 /// The collection ids the register owns, for the drops a sender carries on a whole-database page (ADR-272, decisions 4 and 6; Q6.6, unit
 /// C3): the id of every stage row (a stage whose creation this member has, alive or buried), the identity's id of every name that has a row
 /// in REGISTER (an event in effect, a binding or a drop: the burial of the identity is the register's to decide, and the events carry it),
@@ -1278,7 +1337,7 @@ pub(crate) struct CarriedName {
 }
 
 /// The names and the key of a stage row as a page carries it: the same shape check a restore makes, so a damaged carry is refused by name.
-fn stage_row_names(
+pub(crate) fn stage_row_names(
     key: &[u8],
     value: &[u8],
 ) -> std::result::Result<(String, String), &'static str> {
@@ -1317,7 +1376,7 @@ fn names_value(db: &str, logical: &str, physical: &str) -> Vec<u8> {
 
 /// The database, logical name and physical a names row holds, or why the row is damaged: of the wrong shape, a name that is not text, or
 /// names that derive another key than the row's own.
-fn names_of(
+pub(crate) fn names_of(
     key: &[u8],
     value: &[u8],
 ) -> std::result::Result<(String, String, String), &'static str> {
@@ -1953,7 +2012,7 @@ pub(crate) fn carry_rows(
             Err(e) => return Err(e.into()),
         };
         let start = from.map_or(Bound::Unbounded, Bound::Excluded);
-        for row in table.range::<&[u8]>((start, Bound::Unbounded))? {
+        for row in table.range((start, Bound::Unbounded))? {
             let (key, value) = row?;
             let cost = key.value().len() + value.value().len() + crate::snapshot::CARRIED_ROW_FRAME;
             if !rows.is_empty() && used + cost > room {
@@ -2047,6 +2106,7 @@ fn seed_by_id_above_the_grant(
             let key = row_key(CollectionId(id), &stamp);
             let row = RegisterEvent::LogicalDrop.encode();
             txn.open_table(tables::REGISTER)?.insert(key.as_slice(), row.as_slice())?;
+            crate::ended_marks::note_id(CollectionId(id));
             Ok(true)
         }
         _ => Ok(false),
@@ -2143,6 +2203,7 @@ pub(crate) fn apply_carried(
                 }
                 wrote |= note_names(txn, &db, logical, &physical)?;
                 wrote |= note_names(txn, &db, logical, logical)?;
+                crate::ended_marks::note_name(&db, logical);
                 names.insert(id, (db, logical.to_string()));
             }
         }
@@ -2192,10 +2253,12 @@ pub(crate) fn apply_carried(
                     wrote = true;
                 }
             }
+            crate::ended_marks::note_id(CollectionId(id));
             continue;
         };
         // the name is known here, so its identity is nameable from now on
         wrote |= note_names(txn, db, logical, logical)?;
+        crate::ended_marks::note_name(db, logical);
         let seeded = seed_above_the_grant(txn, db, logical, granted)?;
         wrote |= seeded;
         let mut timeline = timeline_of(txn, tables::REGISTER, db, logical)?;
@@ -2205,7 +2268,11 @@ pub(crate) fn apply_carried(
             let stage = stage_of(txn, db, event)?;
             let stage = stage.as_ref().map(|s| (&s.created, &s.info));
             match timeline.insert(*stamp, event.clone(), stage) {
-                Put::Stored => {
+                put @ (Put::Stored | Put::Displaced(_)) => {
+                    // an earlier binding of a stage that a later one named takes the event from it: the later binding's row goes (REG-1b)
+                    if let Put::Displaced(displaced) = put {
+                        table.remove(row_key(CollectionId(id), &displaced).as_slice())?;
+                    }
                     table.insert(*key, *value)?;
                     stored.push(*stamp);
                     wrote = true;
@@ -2214,7 +2281,7 @@ pub(crate) fn apply_carried(
                         note_drop_burial(txn, db, logical, *stamp)?;
                     }
                 }
-                Put::Duplicate => {}
+                Put::Duplicate | Put::History => {}
                 Put::UnknownStage => {
                     let what = format!("a binding of a stage with no row: {event:?}");
                     return Err(damaged(&what));
@@ -2372,6 +2439,80 @@ pub(crate) fn held_stage_deadline_inside(
     Ok(latest)
 }
 
+/// What the function over a name's register is fed from the register's own tables: the creation of every stage of the name this
+/// member has met, and the events in effect.
+pub(crate) struct NameInputs {
+    pub(crate) stages: Vec<StageRow>,
+    pub(crate) events: Vec<(Stamp, RegisterEvent)>,
+}
+
+/// The register's inputs for `logical` in `db`, read in the writer's transaction. The stage rows are the creations of the stages whose
+/// name (`{logical}.__stg.…`) is the logical name's, in `db`: a scan of the stage table, which holds a row for each stage a swapped
+/// name has ever made and nothing for any other collection.
+pub(crate) fn name_inputs(
+    txn: &redb::WriteTransaction,
+    db: &str,
+    logical: &str,
+) -> Result<NameInputs> {
+    let mut stages = Vec::new();
+    {
+        let table = txn.open_table(tables::REGISTER_STAGES)?;
+        for row in table.iter()? {
+            let (key, _) = row?;
+            let id = CollectionId(u64::from_be_bytes(
+                key.value()
+                    .try_into()
+                    .map_err(|_| corrupt("a stage row key of the wrong length"))?,
+            ));
+            let Some(named) = named_in(&table, id)? else { continue };
+            if named.db == db
+                && kimmy_core::swap::logical_of_stage(&named.physical) == Some(logical)
+            {
+                stages.push(named);
+            }
+        }
+    }
+    let events = rows_in(&txn.open_table(tables::REGISTER)?, CollectionId::derive(db, logical))?;
+    Ok(NameInputs { stages, events })
+}
+
+/// Whether the names table exists in this transaction: it is created by its first write, and a read must not create it.
+fn names_table_exists(txn: &redb::WriteTransaction) -> Result<bool> {
+    use redb::TableHandle as _;
+    let name = tables::REGISTER_NAMES.name();
+    Ok(txn.list_tables()?.any(|held| held.name() == name))
+}
+
+/// The (database, logical) of the swapped name whose identity has the id `id`, if the names table says so.
+pub(crate) fn identity_named_by(
+    txn: &redb::WriteTransaction,
+    id: CollectionId,
+) -> Result<Option<(String, String)>> {
+    if !names_table_exists(txn)? {
+        return Ok(None);
+    }
+    let table = txn.open_table(tables::REGISTER_NAMES)?;
+    let key = id.0.to_be_bytes();
+    let Some(raw) = table.get(key.as_slice())? else { return Ok(None) };
+    match names_of(&key, raw.value()) {
+        Ok((db, logical, physical)) if physical == logical => Ok(Some((db, logical))),
+        _ => Ok(None),
+    }
+}
+
+/// Every swapped name this member can name, as (database, logical): the identity rows of the names table.
+pub(crate) fn identity_names(txn: &redb::WriteTransaction) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for (key, value) in raw_rows(txn, Carried::Names)? {
+        if let Ok((db, logical, physical)) = names_of(&key, &value)
+            && physical == logical
+        {
+            out.push((db, logical));
+        }
+    }
+    Ok(out)
+}
+
 /// Whether the name has a register event in effect on this member: not the events known ahead of their position.
 pub(crate) fn has_events_in_effect(
     txn: &redb::ReadTransaction,
@@ -2481,6 +2622,72 @@ pub(crate) fn remove_stage_row_for_test(engine: &crate::Engine, physical: Collec
         .unwrap()
         .remove(physical.0.to_be_bytes().as_slice())
         .unwrap();
+    txn.commit().unwrap();
+}
+
+/// Test only: remove every event row of `REGISTER` whose stored value is `value`, as a backup that lost a row would hold the register; how
+/// many went.
+#[cfg(test)]
+pub(crate) fn remove_event_rows_valued_for_test(engine: &crate::Engine, value: &[u8]) -> usize {
+    let txn = engine.begin_write(crate::WriterHolder::Ddl).unwrap();
+    let doomed = {
+        let table = txn.open_table(tables::REGISTER).unwrap();
+        let mut doomed = Vec::new();
+        for row in table.iter().unwrap() {
+            let (key, held) = row.unwrap();
+            if held.value() == value {
+                doomed.push(key.value().to_vec());
+            }
+        }
+        doomed
+    };
+    {
+        let mut table = txn.open_table(tables::REGISTER).unwrap();
+        for key in &doomed {
+            table.remove(key.as_slice()).unwrap();
+        }
+    }
+    txn.commit().unwrap();
+    doomed.len()
+}
+
+/// Test only: the stamps of the raw rows of `REGISTER` under the name `logical`, as a store holds them, whatever the door would have said of
+/// them now.
+#[cfg(test)]
+pub(crate) fn event_row_stamps_for_test(
+    engine: &crate::Engine,
+    db: &str,
+    logical: &str,
+) -> Vec<Stamp> {
+    use redb::ReadableDatabase as _;
+    let txn = engine.db().begin_read().unwrap();
+    let table = txn.open_table(tables::REGISTER).unwrap();
+    rows_in(&table, CollectionId::derive(db, logical))
+        .unwrap()
+        .into_iter()
+        .map(|(stamp, _)| stamp)
+        .collect()
+}
+
+/// Test only: write an event row into `REGISTER` with no door, as a store written by a build that stored a second binding of a stage holds
+/// it, and note the name so that the pass that settles it runs at the commit.
+#[cfg(test)]
+pub(crate) fn write_event_row_for_test(
+    engine: &crate::Engine,
+    db: &str,
+    logical: &str,
+    stamp: Stamp,
+    event: &RegisterEvent,
+) {
+    let txn = engine.begin_write(crate::WriterHolder::Ddl).unwrap();
+    {
+        let key = row_key(CollectionId::derive(db, logical), &stamp);
+        txn.open_table(tables::REGISTER)
+            .unwrap()
+            .insert(key.as_slice(), event.encode().as_slice())
+            .unwrap();
+    }
+    crate::ended_marks::note_name(db, logical);
     txn.commit().unwrap();
 }
 

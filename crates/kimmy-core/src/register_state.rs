@@ -155,6 +155,19 @@ pub enum Put {
     /// A binding of a stage whose creation the caller does not know: never stored. On every route the stage's creation
     /// comes before the binding that names it.
     UnknownStage,
+    /// A later binding of a stage that an earlier valid binding already names (REG-1b): of a stage's valid bindings only the earliest is
+    /// a register event. The later is history on every member, kept as an entry and never an event, and changes nothing. Never stored.
+    History,
+    /// An earlier binding of a stage that a later one already named: the earlier takes the event, and the later, the stamp this carries, is
+    /// history from now on and is no longer an event. The caller that keeps the events in a table takes the later one's row out.
+    Displaced(Stamp),
+}
+
+impl Put {
+    /// Whether the event is now in effect: [`Put::Stored`], and [`Put::Displaced`], which takes the event of the binding it displaces.
+    pub fn took_effect(self) -> bool {
+        matches!(self, Self::Stored | Self::Displaced(_))
+    }
 }
 
 /// The register events of one logical name that are in effect on a member, with the identity physical.
@@ -183,6 +196,11 @@ impl Timeline {
     /// creation or above the stage's deadline it is [`Put::InvalidBinding`], and neither is stored. `stage` is not read for a
     /// recreation or a logical drop. Idempotent:
     /// an event under a stamp already held changes nothing and is [`Put::Duplicate`].
+    ///
+    /// **One binding per stage (REG-1b).** Of a stage's valid bindings only the EARLIEST is an event, whatever the order they come
+    /// in. A binding of a stage that an earlier binding already names is [`Put::History`] and changes nothing. One that arrives after
+    /// a later binding of its stage takes the event from it: it is [`Put::Displaced`], and the later binding is no event from then on.
+    /// The events are so a function of the set of bindings that were offered, and not of the order.
     pub fn insert(
         &mut self,
         stamp: Stamp,
@@ -198,13 +216,32 @@ impl Timeline {
                 Some(_) => {}
             }
         }
-        match self.events.binary_search_by(|(held, _)| held.cmp(&stamp)) {
-            Ok(_) => Put::Duplicate,
-            Err(at) => {
-                self.events.insert(at, (stamp, event));
-                Put::Stored
+        let Err(at) = self.events.binary_search_by(|(held, _)| held.cmp(&stamp)) else {
+            return Put::Duplicate;
+        };
+        if let RegisterEvent::Bind { physical } = &event
+            && let Some(bound) = self.events.iter().position(
+                |(_, held)| matches!(held, RegisterEvent::Bind { physical: held } if held == physical),
+            )
+        {
+            if self.events[bound].0 < stamp {
+                return Put::History;
             }
+            let (displaced, _) = self.events.remove(bound);
+            let at = self.events.binary_search_by(|(held, _)| held.cmp(&stamp)).unwrap_or_else(|at| at);
+            self.events.insert(at, (stamp, event));
+            return Put::Displaced(displaced);
         }
+        self.events.insert(at, (stamp, event));
+        Put::Stored
+    }
+
+    /// The stamp of the earliest binding of the stage `physical` in effect, if there is one: the one event a stage has (REG-1b).
+    pub fn earliest_binding_of(&self, physical: &str) -> Option<Stamp> {
+        self.events
+            .iter()
+            .find(|(_, event)| matches!(event, RegisterEvent::Bind { physical: held } if held == physical))
+            .map(|(stamp, _)| *stamp)
     }
 
     /// The events, oldest first.

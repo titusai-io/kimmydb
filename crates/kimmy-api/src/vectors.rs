@@ -712,19 +712,30 @@ pub async fn put_document_vectors(
     // none, and are judged by their version as before: kept until the document
     // changes or a configuration change's backfill forces them.
     let made_under = (!config.provider.embeds_server_side()).then(|| config.fingerprint());
-    let records: Vec<kimmy_core::VectorRecord> = body
-        .into_iter()
-        .map(|c| kimmy_core::VectorRecord {
-            source: doc_id.clone(),
-            chunk: c.chunk,
-            source_hlc: read.stamp.hlc,
-            source_oldest: read.oldest,
-            vector: c.vector,
-            text: c.text,
-            config: made_under,
-            text_fp: made_of,
-        })
-        .collect();
+    // One id for the whole put, minted here: every record of the set carries it, and a set is ordered by the version of
+    // the document it was made from and then by this id.
+    let set = state.engine.new_vector_set();
+    let records: Vec<kimmy_core::VectorRecord> = if body.is_empty() {
+        // A put of no chunks says this version of the document has none: the client's empty set, which carries no
+        // fingerprint, so a collection the server embeds makes the vectors again.
+        vec![kimmy_core::VectorRecord::empty_set(doc_id.clone(), read.stamp, set, None, None, None)]
+    } else {
+        body.into_iter()
+            .map(|c| kimmy_core::VectorRecord {
+                source: doc_id.clone(),
+                chunk: c.chunk,
+                source_hlc: read.stamp.hlc,
+                source_node: read.stamp.node,
+                source_epoch: read.stamp.epoch,
+                set,
+                source_oldest: read.oldest,
+                vector: c.vector,
+                text: c.text,
+                config: made_under,
+                text_fp: made_of,
+            })
+            .collect()
+    };
 
     // No cache invalidation: `put_vectors` bumps the collection's vector
     // generation, which is what the search path reads to notice a write, and
@@ -739,6 +750,8 @@ pub async fn put_document_vectors(
     #[cfg(test)]
     tests::the_puts_document_is_read();
     let stored = state.engine.put_vectors_of_a_client(&meta, &shadow, &doc_id, &records)?;
+    // The client's empty set is not a chunk: a put of none stored none.
+    let stored = if records.iter().all(|record| record.is_empty_set()) { 0 } else { stored };
 
     Ok(Json(json!({ "stored": stored, "_id": id })))
 }
@@ -1663,6 +1676,9 @@ mod tests {
                 source: DocId::Int64(i),
                 chunk: 0,
                 source_hlc: kimmy_core::Hlc::new(1, 0),
+                source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+                source_epoch: kimmy_core::Epoch::ZERO,
+                set: kimmy_core::Hlc::new(1, 0),
                 source_oldest: None,
                 vector: vec![(i as f32 * 0.37).cos(), (i as f32 * 0.37).sin()],
                 text: format!("d{i}c0"),
@@ -2045,6 +2061,9 @@ mod tests {
                         source: DocId::Int64(i),
                         chunk,
                         source_hlc: kimmy_core::Hlc::new(1, 0),
+                        source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+                        source_epoch: kimmy_core::Epoch::ZERO,
+                        set: kimmy_core::Hlc::new(1, 0),
                         source_oldest: None,
                         vector: vec![angle.cos(), angle.sin()],
                         text: format!("d{i}c{chunk}"),
@@ -2527,6 +2546,9 @@ mod tests {
             source: DocId::Int64(0),
             chunk: 0,
             source_hlc: kimmy_core::Hlc::new(1, 0),
+            source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+            source_epoch: kimmy_core::Epoch::ZERO,
+            set: kimmy_core::Hlc::new(1, 0),
             source_oldest: None,
             vector: vec![1.0, 0.0],
             text: "d0".into(),
@@ -2829,6 +2851,9 @@ mod tests {
             source: id.clone(),
             chunk: 0,
             source_hlc: kimmy_core::Hlc::new(1, 0),
+            source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+            source_epoch: kimmy_core::Epoch::ZERO,
+            set: kimmy_core::Hlc::new(1, 0),
             source_oldest: None,
             vector: vec![angle.cos(), angle.sin()],
             text: text.into(),
@@ -3063,6 +3088,9 @@ mod tests {
             source: DocId::Int64(source),
             chunk: 0,
             source_hlc: from,
+            source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+            source_epoch: kimmy_core::Epoch::ZERO,
+            set: from,
             source_oldest: Some(from),
             vector: vec![1.0, 0.0],
             text: text.into(),
@@ -3288,6 +3316,9 @@ mod tests {
                     source: one.clone(),
                     chunk: 0,
                     source_hlc: stamp,
+                    source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+                    source_epoch: kimmy_core::Epoch::ZERO,
+                    set: stamp,
                     source_oldest: Some(stamp),
                     vector: vec![1.0, 0.0],
                     text: NEW.into(),
@@ -3350,6 +3381,9 @@ mod tests {
             source: one.clone(),
             chunk: 0,
             source_hlc: stamp,
+            source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+            source_epoch: kimmy_core::Epoch::ZERO,
+            set: stamp,
             source_oldest: Some(stamp),
             vector: vec![1.0, 0.0],
             text: "original text".into(),

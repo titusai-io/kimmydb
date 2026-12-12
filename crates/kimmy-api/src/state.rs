@@ -853,6 +853,29 @@ pub(crate) mod tests {
         assert_eq!(state.metrics.snapshot_with(&readings).register_carried_drop_deferred, 2);
     }
 
+    /// A scrape reads the register carry's stored size and does not measure the register: a measurement walks every row of a register
+    /// that never shrinks, which a scrape must not pay for.
+    #[test]
+    fn a_scrape_does_not_measure_the_swap_register() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = a_state(&dir);
+        let measured = state.engine.register_carry_measurements();
+        assert!(measured >= 1, "premise: opening the store measured the register");
+        let readings = state.storage_readings().unwrap();
+        state.storage_readings().unwrap();
+        let out = state.metrics.render_with(&readings);
+        assert!(out.contains("\nkimmy_snapshot_register_carry_bytes 64\n"), "{out}");
+        assert_eq!(
+            state.engine.register_carry_measurements(),
+            measured,
+            "two scrapes measured the register again"
+        );
+        assert_eq!(
+            readings.snapshot_register_carry_bytes,
+            state.engine.snapshot_register_carry_bytes()
+        );
+    }
+
     /// `kimmy_epoch_origins` is the length of the member's own version vector at
     /// the read: a restore gives the node a new epoch, so the restored member's
     /// first write adds one origin to the one the backup carried.

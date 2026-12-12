@@ -146,6 +146,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "the information table of the register: the events known ahead of their position, which a window or a grant puts in effect and removes, so it is empty or a handful of rows; read whole inside the write transaction of a release, which asks it what is parked at and below the entry released (ADR-148, amended)",
     ),
     (
+        "register::oplog_keys_of",
+        "the information table of the register: the events known ahead of their position, which a window or a grant puts in effect and removes, so it is empty or a handful of rows; read whole by a retention pass in the read transaction of each scan and again in the write transaction that removes, to leave those entries in the log",
+    ),
+    (
         "register::parked_among",
         "the information table of the register: the events known ahead of their position, which a window or a grant puts in effect and removes, so it is empty or a handful of rows; read inside the write transaction of the release (ADR-272)",
     ),
@@ -168,6 +172,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
     (
         "register::not_alive_stage_ids",
         "the stage rows of ONE member, read whole in the same read transaction as the carry's tables, in a whole-database snapshot's last page: one row per stage the member has met, bounded by its own register, which the carry measures too (ADR-272; Q6.6, unit D)",
+    ),
+    (
+        "register_carry::measure_register_carry_in",
+        "the register's tables of ONE member (register, stages, post), measured in place without copying row bytes, at open and in each retention pass, to refresh the stored value that kimmy_snapshot_register_carry_bytes reads and to evaluate its quarter/half warnings (a metrics scrape reads the stored value and does not measure); O(1) when the register is empty and otherwise bounded by the member's own register (ADR-272)",
     ),
     (
         "register::name_from_held_collections",
@@ -214,6 +222,42 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "a register table, the names table or the base options of the temporary store a restore has just written, which no node has opened: one row per event, per stage, per named physical and per collection of the backup, read inside the restore's own write transaction (ADR-272; Q6.6, unit A; unit N)",
     ),
     (
+        "register::name_inputs",
+        "the stage table read whole inside the writer's transaction that settles a swapped name at its commit: one row for each stage a swapped name of this member has ever made, and nothing for any other collection, the table the register already reads whole in `any_parked` and `stage_of_the_name_is_held`; bounded by the swapped names' own history, with no client waiting on a stop",
+    ),
+    (
+        "ended_marks::facts_in",
+        "the drop facts of ONE scope id, a prefix range of the 8-byte id: the drops seen for one collection, or for one database, inside tombstone retention, read in the writer's transaction that settles the name or in a read for a test",
+    ),
+    (
+        "ended_marks::register_drops_in",
+        "the register's drop rows of ONE logical name, a prefix range of the 8-byte id: the drops the function named as events of one swapped name, read in the writer's transaction that settles it at its commit, in a read for a floor or a removal time, and in a test",
+    ),
+    (
+        "ended_marks::ended_ids",
+        "the ends this member holds, for the divergence check and tests: the tombstone table read whole (a plain read, as `collection_tombstones` read it before) and the ended marks table read whole, one row per drop seen inside retention, with no client waiting on a stop and the cost the collector already bounds",
+    ),
+    (
+        "ended_marks::fold_of_what_is_held",
+        "the register's drop rows of ONE logical name and the drop facts of the name and of its database, prefix ranges of the 8-byte id, read in the writer's transaction that settles the name at its commit (`settle`), and in a read for a test",
+    ),
+    (
+        "ended_marks::collect_id",
+        "the drop facts of ONE collection id below a cutoff, a prefix range, read in the retention pass's write transaction as the id's tombstone is removed: one id's drops, which that pass removes with the tombstone",
+    ),
+    (
+        "ended_marks::move_database_marks",
+        "the ended marks table read whole inside the writer's transaction that records a newer drop of a database, to move the marks that carried the previous one; one row per collection a drop has ended inside retention, the same order as the whole tombstone table that `record_database_tombstone_in` already reads in that transaction for the same purpose",
+    ),
+    (
+        "ended_marks::carried_rows",
+        "the three tables of what ended a collection, read whole in the read transaction of a backup (`kimmyd backup`, which serves no client): one row for each drop seen and each id ended inside retention, and for each drop of a swapped name, bounded by the member's own tombstones and register",
+    ),
+    (
+        "ended_marks::check_restored",
+        "the consistency check of a restore, inside its write transaction on a temporary store no node has opened: reads the three tables and the tombstones once, bounded by the backup's own contents, with nothing waiting on it",
+    ),
+    (
         "register::check_restored",
         "the consistency check of a restore, inside its write transaction on a temporary store no node has opened: reads the carried version vector, the register's tables and the collections table once, bounded by the backup's own contents, with nothing waiting on it (ADR-272; Q6.6, unit A)",
     ),
@@ -232,10 +276,6 @@ const BOUNDED_READS: &[(&str, &str)] = &[
     (
         "watch::Engine::creation_arrival",
         "the entries stamped at one instant, one per node that stamped there: a seek, not a walk",
-    ),
-    (
-        "divergence::Engine::collection_tombstones",
-        "the dropped-collection registry: one row per drop",
     ),
     (
         "faults::Engine::corrupt_oplog_for_test",

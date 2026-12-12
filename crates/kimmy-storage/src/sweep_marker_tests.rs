@@ -524,6 +524,9 @@ fn chunks_of(source: i64, n: usize) -> Vec<VectorRecord> {
             source: DocId::Int64(source),
             chunk: u32::try_from(chunk).unwrap(),
             source_hlc: Hlc::new(1, 0),
+            source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+            source_epoch: kimmy_core::Epoch::ZERO,
+            set: Hlc::new(1, 0),
             source_oldest: Some(Hlc::new(1, 0)),
             vector: vec![1.0, 0.0, 0.0, 0.0],
             text: "old".into(),
@@ -1582,7 +1585,9 @@ fn the_look_for_a_current_chunk_ends_with_the_documents_own_run() {
         assert_eq!(e.put_vectors(&standing, &DocId::Int64(id), &chunk).unwrap(), 1);
     }
     for id in 2..=DOCUMENTS {
-        assert_eq!(e.delete_vectors(&standing, &DocId::Int64(id)).unwrap(), 1, "premise: removed");
+        let chunk =
+            kimmy_core::VectorRecord::id(&kimmy_core::ChunkSource::from(&DocId::Int64(id)), 0);
+        assert!(e.delete(&standing, &chunk).unwrap(), "premise: removed");
     }
     assert_eq!(records(&e, &shadow), 1, "premise: document 1's chunk is the one left");
     let parent = e.get_collection("shop", "orders").unwrap();
@@ -1904,6 +1909,8 @@ fn a_vectors_source_is_judged_only_where_the_list_says() {
         // The local write of a chunk set, and the test it asks.
         ("docs.rs", "Ok(crate::vector_source::source_is_history(oldest, bound))"),
         ("vectors.rs", "if self.chunks_made_from_history(shadow, oldest)? {"),
+        // A held set that is history by the bound is removed first, wherever the order of the sets is asked.
+        ("vector_set.rs", "crate::vector_source::source_is_history(record.source_oldest, bound)"),
         // A rewind's fold, over a vector row never applied here: one made from removed text is not put back.
         ("rewind.rs", "&& crate::vector_source::chunk_source_is_history("),
         // A replicated entry into a standing vector collection.

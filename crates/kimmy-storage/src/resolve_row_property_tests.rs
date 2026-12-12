@@ -262,12 +262,14 @@ impl World {
                 let wall = self.next_wall();
                 let bind = bind_of(&self.author, &self.stages[k].name, wall);
                 let before = self.newest();
-                let ran = window(&self.member, std::slice::from_ref(&bind))
+                let taken = window(&self.member, std::slice::from_ref(&bind))
                     .is_some_and(|outcome| !outcome.stopped());
-                if self.newest() != before {
+                let stored = self.newest() != before;
+                if stored {
                     self.took("bind");
                 }
-                (format!("bind {} at {wall}", self.stages[k].name), ran)
+                // a later binding of a stage that is already bound is history (REG-1b): taken, no event, and no pass is run for it
+                (format!("bind {} at {wall}", self.stages[k].name), taken && stored)
             }
             5 => {
                 // a logical drop is an event only for a name that was swapped: it needs a stage of the name

@@ -24,7 +24,7 @@ use std::sync::Arc;
 use kimmy_core::{
     CollectionId, DocId, Hlc, NodeId, OpKind, OplogEntry, Origin, Stamp, VersionVector,
 };
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
@@ -1864,6 +1864,13 @@ impl Engine {
         Ok(found)
     }
 
+    /// Whether the register has put a mark under `id` ([`crate::ended_marks::register_mark_present`]): the presence of the mark and never
+    /// its value.
+    fn the_register_marks(&self, id: CollectionId) -> Result<bool> {
+        let txn = self.db().begin_read()?;
+        crate::ended_marks::register_mark_present(&txn, id)
+    }
+
     /// [`Self::memo_dropped_at`] for a database's drop, read once per database in a batch or a page.
     pub(crate) fn memo_database_dropped_at(
         &self,
@@ -2503,6 +2510,18 @@ impl Engine {
             // before hearing the drop. Waiting for that collection would be
             // waiting for something that is never coming, which is ADR-123's
             // case and must not stop the batch.
+            //
+            // **G-d1, leg one: the register's mark first.** Where the register has put a mark under the id (`by_register`), the id is
+            // the identity of a name that was swapped, or a stage or recreation it ended, and that collection is never made again,
+            // so an entry addressed to it is history at ANY stamp, with no tombstone to find. A member that joined by snapshot after
+            // the swap holds the mark and no tombstone (a page leaves out the tombstones of the ids the register owns, and the
+            // member's carried burial of one is deferred), and without this it stops here for good, with everything behind the entry.
+            // **Presence, never the mark's value**: the value is this member's own answer and may be lowered by a later fact, which
+            // flips no verdict. A vector chunk is left to its own rule above.
+            if !chunk && self.the_register_marks(entry.collection)? {
+                outcome.superseded += 1;
+                return Ok(Judged::History);
+            }
             if !chunk && self.memo_dropped_at(memo, entry.collection)?.is_some() {
                 outcome.superseded += 1;
                 return Ok(Judged::History);
@@ -3386,6 +3405,8 @@ impl Engine {
                                     entry.collection,
                                 ),
                                 entry.stamp,
+                                crate::ended_marks::Cause::Drop,
+                                Some((&target.db, &target.name)),
                             )?;
                             // And what the life standing here took in of the one
                             // that drop ended, before the drop was known (ADR-231).
@@ -3429,12 +3450,13 @@ impl Engine {
                 // it, which is nearly every drop, is the burial it always was.
                 // Decided in the transaction that buries.
                 let buried = matches!(
-                    self.drop_keeping_later_writes(
+                    self.drop_keeping_later_writes_as(
                         &target.db,
                         &target.name,
                         entry.stamp,
                         &|| self.check_walk(crate::WalkScope::Background),
                         crate::database_tombstone::Notify::Each,
+                        crate::ended_marks::Cause::Drop,
                     )?,
                     crate::late_drop::Dropped::Buried(true)
                 );
@@ -4041,6 +4063,12 @@ impl Engine {
                 owed.push((*id, *stamp));
             }
         }
+        // The names of the dropped collection, from the entry that drops it: the drop is recorded under them, and under its shadow's
+        let named: Option<kimmy_core::CollectionRef> = (entry.kind == OpKind::DropCollection)
+            .then_some(entry.body.as_deref())
+            .flatten()
+            .and_then(|body| bson::deserialize_from_slice(body).ok());
+        let names = named.as_ref().map(|target| (target.db.as_str(), target.name.as_str()));
         let key = crate::codec::oplog_key(&entry.stamp);
         let sent = crate::codec::encode_oplog_entry(entry);
         let (held, marked) = {
@@ -4062,7 +4090,7 @@ impl Engine {
             (held, marked)
         };
         let outcome = if held {
-            self.record_collection_drops(&owed)?;
+            self.record_collection_drops_as(&owed, crate::ended_marks::Cause::Drop, names)?;
             if let Some(window) = marked {
                 self.release_ddl_mark_with_effect(entry, &window)?;
             }
@@ -4075,7 +4103,7 @@ impl Engine {
                 txn.abort()?;
                 #[cfg(test)]
                 race_hooks::absorbed(race_hooks::Race::DdlAppend);
-                self.record_collection_drops(&owed)?;
+                self.record_collection_drops_as(&owed, crate::ended_marks::Cause::Drop, names)?;
                 if let crate::engine::Position::InWindow(window) = position {
                     self.release_ddl_mark_with_effect(entry, &window)?;
                 }
@@ -4100,6 +4128,17 @@ impl Engine {
                         };
                         if newer {
                             dropped.insert(id.0, crate::codec::oplog_key(stamp).as_slice())?;
+                            crate::ended_marks::record_collection_drop_in(
+                                &txn,
+                                crate::ended_marks::cause_of_id(
+                                    crate::ended_marks::Cause::Drop,
+                                    *id,
+                                    names,
+                                ),
+                                *id,
+                                crate::ended_marks::names_of_id(*id, names),
+                                stamp,
+                            )?;
                         }
                     }
                 }
@@ -4183,14 +4222,12 @@ impl Engine {
                     // A binding that took effect buries the physicals it binds out, in this transaction (Q6.4 item 1). So does a seed: the
                     // drop it put in effect ends the remains of the identity now, whatever became of the event that brought it (a first event
                     // that is only parked included), and not at the next settle. A binding the door refuses brings no seed.
-                    if seeded
-                        || (put == kimmy_core::register_state::Put::Stored
-                            && apply.mode == RegisterMode::Effect)
-                    {
+                    // An earlier binding of a stage that a later one already named takes the event from it (REG-1b): it took effect, and
+                    // the name is settled from the events it now holds.
+                    if seeded || (put.took_effect() && apply.mode == RegisterMode::Effect) {
                         // The event that took effect in this transaction is the one a swap is counted for: not a seed's drop, and
                         // not an event that was only parked
-                        let took_effect = (put == kimmy_core::register_state::Put::Stored
-                            && apply.mode == RegisterMode::Effect)
+                        let took_effect = (put.took_effect() && apply.mode == RegisterMode::Effect)
                             .then_some(entry.stamp);
                         Engine::settle_register_in_txn(
                             &txn,
@@ -8640,6 +8677,9 @@ mod tests {
                 source: source.clone(),
                 chunk: 0,
                 source_hlc: Hlc::new(1, 0),
+                source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+                source_epoch: kimmy_core::Epoch::ZERO,
+                set: Hlc::new(1, 0),
                 source_oldest: None,
                 vector: vec![1.0, 0.0, 0.0, 0.0],
                 text: "t".into(),
@@ -8672,8 +8712,9 @@ mod tests {
 
         // A replicated delete is a tombstone into the shadow collection. It
         // removes a chunk from what a search can find, so it has to count
-        // exactly as a local `delete_vectors` does.
-        assert_eq!(a.delete_vectors(&shadow_a, &source).unwrap(), 1);
+        // exactly as a local removal of the chunk by its name does.
+        let chunk = kimmy_core::VectorRecord::id(&kimmy_core::ChunkSource::from(&source), 0);
+        assert!(a.delete(&shadow_a, &chunk).unwrap());
         sync(&a, &b);
         assert_eq!(
             b.count(&shadow_b, crate::WalkScope::Request).unwrap(),

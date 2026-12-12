@@ -112,6 +112,7 @@ impl Engine {
     pub fn forget_collection_drop_for_test(&self, id: kimmy_core::CollectionId) -> Result<()> {
         let txn = self.begin_write(crate::engine::WriterHolder::Ddl)?;
         txn.open_table(tables::COLLECTIONS_DROPPED)?.remove(id.0)?;
+        crate::ended_marks::forget_id_for_test(&txn, id)?;
         txn.commit()?;
         Ok(())
     }

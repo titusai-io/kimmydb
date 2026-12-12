@@ -12,7 +12,7 @@ use kimmy_core::{
     Stamp, VersionVector,
 };
 
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 
 use crate::{Engine, PeerWindow, SyncOutcome, WalkScope, physical_now_ms};
 

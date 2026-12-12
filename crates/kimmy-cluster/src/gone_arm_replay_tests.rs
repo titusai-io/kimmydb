@@ -86,6 +86,7 @@ fn taken_whole(e: &Engine, history: &[OplogEntry]) {
 fn put(e: &Engine, id: i64, texts: &[&str]) {
     let source = DocId::Int64(id);
     let version = e.document_stamp(&orders_of(e), &source).unwrap().expect("premise: the document");
+    let set = e.new_vector_set();
     let records: Vec<VectorRecord> = texts
         .iter()
         .enumerate()
@@ -93,6 +94,9 @@ fn put(e: &Engine, id: i64, texts: &[&str]) {
             source: source.clone(),
             chunk: u32::try_from(chunk).unwrap(),
             source_hlc: version.hlc,
+            source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+            source_epoch: kimmy_core::Epoch::ZERO,
+            set,
             source_oldest: Some(version.hlc),
             vector: vec![1.0, 0.0, 0.0, 0.0],
             text: (*text).to_string(),
@@ -323,7 +327,10 @@ fn a_replayed_delete_of_a_chunk_waits_and_then_removes_it() {
         |x| put(x, 1, &["X's one"]),
         |m| {
             let shadow = shadow_of(m).expect("premise: a shadow");
-            assert_eq!(m.delete_vectors(&shadow, &DocId::Int64(1)).unwrap(), 1, "premise");
+            // The chunk is removed by its name, which is the delete entry this test replays.
+            let chunk =
+                kimmy_core::VectorRecord::id(&kimmy_core::ChunkSource::from(&DocId::Int64(1)), 0);
+            assert!(m.delete(&shadow, &chunk).unwrap(), "premise");
         },
         1,
     );

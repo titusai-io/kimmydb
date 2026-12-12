@@ -111,6 +111,18 @@ impl Engine {
         let _span = tracing::info_span!("storage.retention").entered();
         let started = std::time::Instant::now();
         let tombstone_cutoff = cutoff(now_ms, policy.tombstone_secs);
+        // Refresh the swap register carry gauge and evaluate quarter/half growth
+        // warnings on the retention cadence so members that never serve a snapshot
+        // or receive a scrape still warn when the register grows (ADR-272). A scrape
+        // reads this value and does not measure, so this pass is what keeps it fresh.
+        // First, ahead of every step that can fail the pass: a pass that keeps failing
+        // would otherwise freeze the gauge and its warnings at the last pass that got
+        // this far. None of the steps below writes what the carry measures, so the
+        // figure is the same read before them as after. A register that cannot be
+        // measured does not fail the pass.
+        if let Err(error) = self.refresh_register_carry_at(now_ms) {
+            warn!(%error, "could not measure the swap register in the retention pass; its size is not refreshed");
+        }
         // What a drop left is the drop purger's to remove, never this pass's:
         // a pass that removed it too could meet a purge in progress and report
         // it as rows left behind (ADR-189). The pass asks the purger to look,
@@ -181,7 +193,11 @@ impl Engine {
         Ok(removed)
     }
 
-    /// Drop oplog entries older than `cutoff`, **except the newest**.
+    /// Drop oplog entries older than `cutoff`, **except the newest** and **except an event held parked**.
+    ///
+    /// An entry whose stamp has a row in REGISTER_INFO is the entry of an event that reached this member ahead of its position: when a
+    /// grant covers it, the release reads the entry and the event takes effect, so the entry stays, with its held mark, until the
+    /// release has taken the row away. After that it is an entry like any other and the next pass collects it.
     ///
     /// The oplog is keyed by stamp, so the expired prefix is a key range and
     /// nothing past it is read. It is scanned under a read transaction and
@@ -204,10 +220,17 @@ impl Engine {
                 // Retention serves no client: its scans end at the signal, and
                 // the next pass finds the same garbage.
                 let oplog = open_walk_table(&txn, tables::OPLOG, self.walk(WalkScope::Background))?;
+                // The entries of the events held parked (REGISTER_INFO), read in the transaction that scans: an event parked
+                // ahead of its position is released from its entry when coverage reaches it, however long that takes, so
+                // its entry is not aged out while its row is there.
+                let parked = crate::register::parked_oplog_keys(&txn)?;
                 let mut keys: Vec<Vec<u8>> = Vec::new();
-                for row in oplog.range::<&[u8]>(..bound.as_slice())? {
+                for row in oplog.range(..bound.as_slice())? {
                     let (key, _) = row?;
                     let key = key.value();
+                    if parked.contains(key) {
+                        continue;
+                    }
                     // not a row: the row's key, kept when it will not decode.
                     let Ok(stamp) = codec::decode_oplog_key(key) else {
                         // An entry whose key will not decode cannot be aged,
@@ -341,7 +364,12 @@ impl Engine {
             // This member's witnessed vector as this transaction found it, read at the first held entry removed and
             // not before: a pass that removes none reads nothing, and one that removes many reads it once.
             let mut witnessed: Option<kimmy_core::VersionVector> = None;
+            // The entries of the events held parked, read again under the writer: one parked since the scan is spared too.
+            let parked = crate::register::parked_oplog_keys_under_writer(&txn)?;
             for key in keys {
+                if parked.contains(key.as_slice()) {
+                    continue;
+                }
                 // Collected in one transaction with the entries themselves,
                 // so the arrival index can never point at something that is
                 // gone. A stream reading it mid-collection sees either state,
@@ -509,7 +537,7 @@ impl Engine {
                 let mut last = None;
                 let mut seen = 0usize;
                 let mut exhausted = true;
-                for row in docs.range::<(u64, &[u8])>((start, std::ops::Bound::Unbounded))? {
+                for row in docs.range((start, std::ops::Bound::Unbounded))? {
                     let (key, value) = row?;
                     let (collection, doc_key) = key.value();
                     last = Some((collection, doc_key.to_vec()));
@@ -780,6 +808,8 @@ impl Engine {
                 let unchanged = dropped.get(*key)?.is_some_and(|v| v.value() == seen);
                 if unchanged && dropped.remove(*key)?.is_some() {
                     removed += 1;
+                    // what was kept beside the tombstone goes with it, by the same age
+                    crate::ended_marks::collect_id(&txn, CollectionId(*key), Some(cutoff))?;
                 }
             }
         }

@@ -235,11 +235,12 @@ pub(crate) fn remove_above(txn: &redb::WriteTransaction, until: Hlc) -> Result<u
 
 /// The purge of a dropped collection: delete up to `limit` of its parked records whose entry was stamped at or below
 /// the drop's `dropped` (a collection created again under the name has the same id, and what is parked after the drop
-/// belongs to the new incarnation, which the fold's floor check judges). Returns how many.
+/// belongs to the new incarnation, which the fold's floor check judges), or all of them where the register has buried the id
+/// ([`crate::ended_marks::Floor::Ended`]). Returns how many.
 pub(crate) fn remove_collection_chunk(
     txn: &redb::WriteTransaction,
     collection: u64,
-    dropped: Hlc,
+    dropped: crate::ended_marks::Floor,
     limit: usize,
 ) -> Result<usize> {
     if limit == 0 {
@@ -253,7 +254,7 @@ pub(crate) fn remove_collection_chunk(
         if c != collection || gone.len() >= limit {
             break;
         }
-        if crate::codec::decode_oplog_key(e)?.hlc <= dropped {
+        if dropped.covers(crate::codec::decode_oplog_key(e)?.hlc) {
             gone.push((d.to_vec(), e.to_vec()));
         }
     }

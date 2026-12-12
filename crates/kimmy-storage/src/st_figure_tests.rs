@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use bson::doc;
 use kimmy_core::{CollectionId, DocId, Hlc, MergePolicy, NodeId, OpKind, OplogEntry, ResumeToken};
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 
 use crate::watch::{ChangeEvent, ChangeStream, WatchOptions, WatchScope};
 use crate::{Engine, RetentionPolicy, SnapshotProgress, WalkScope};
@@ -786,11 +786,8 @@ async fn a_delete_over_a_record_whose_state_names_no_writer_waits_for_it() {
     planted.meta = Some(kimmy_core::merge_state::MergeState::default().encode_compact());
     m1.store_doc_record_for_test(&orders(m1), &x(), &planted);
     let txn = m1.db().begin_read().unwrap();
-    let raw = txn
-        .open_table(crate::tables::DOCS)
-        .unwrap()
-        .get((orders(m1).id.0, key.as_slice()))
-        .unwrap();
+    let docs = txn.open_table(crate::tables::DOCS).unwrap();
+    let raw = docs.get((orders(m1).id.0, key.as_slice())).unwrap();
     let record =
         crate::codec::decode_doc_record_with_meta(raw.expect("premise: a record stands").value())
             .unwrap();

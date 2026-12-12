@@ -1482,23 +1482,23 @@ mod tests {
         use sha2::{Digest, Sha256};
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/swap_sim/reference_model");
-        let want = "40a44c8838f55988cda48c7f296edb13a759803d1790d812888126275d948084";
+        let want = "da7cdb34ea2e08eb168bf8ff5746067137a45b05550b135e5dde369b0860ba51";
         let bytes = std::fs::read(dir.join("swapmodel6a.py")).unwrap();
         let got: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(got, want, "swapmodel6a.py");
-        let record = "4343f5208763266f091c7f607335820bff22baea94110cf2d9c8f5fb727a07e2";
+        let record = "a174f4fc8bdb8fec248148720662098d389dafb66125e913aa78151749f6a881";
         let bytes = std::fs::read(dir.join("swapmodel6b.py")).unwrap();
         let got6b: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(got6b, record, "swapmodel6b.py");
-        let tracer = "8e14c855223d22585d094ba6da56af9e4166a04647a7ce9a0b8cf2a15c3e6cc2";
+        let tracer = "0ba5a62ec0c1ec5bf20f8d3b4b5a46fb1303d479d011265bafc2f11344304a4a";
         let bytes = std::fs::read(dir.join("q6diff_gen.py")).unwrap();
         let got: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(got, tracer, "q6diff_gen.py");
-        let m6d = "409eb9d10f35682c3857b4e9e8adad32caa343576425a8a192f02c799a7db6fe";
+        let m6d = "06989f7885e6c723790bf57bb00641a3654960995d82e4a44652717eb838daee";
         let bytes = std::fs::read(dir.join("swapmodel6d.py")).unwrap();
         let got6d: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(got6d, m6d, "swapmodel6d.py");
-        let m6f = "a0f2afe98a030ca32c97c5627acd03d6e5c143439cc9fa90736e6b08b53f51ba";
+        let m6f = "e2511070d18a442dcb71b28ae012cc2e8ca923b12198b693b477df5281f22d9b";
         let bytes = std::fs::read(dir.join("swapmodel6f.py")).unwrap();
         let got6f: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(got6f, m6f, "swapmodel6f.py");
@@ -1508,6 +1508,7 @@ mod tests {
                 && recorded.contains(tracer)
                 && recorded.contains(record)
                 && recorded.contains(m6d)
+                && recorded.contains(m6f)
         );
     }
 

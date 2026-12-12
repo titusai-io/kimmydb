@@ -965,7 +965,7 @@ where
     let end = Bound::Unbounded;
 
     let mut out = Vec::new();
-    for entry in table.range::<tables::IndexKey<'_>>((start, end))? {
+    for entry in table.range((start, end))? {
         let (found, _) = entry?;
         let (c, i, k, doc_key) = found.value();
         // The range is open-ended, so stop as soon as we leave this exact key.
@@ -1078,7 +1078,7 @@ where
 
     let start = Bound::Included((coll.0, index_id, lower, [].as_slice()));
     let mut out = Vec::new();
-    for entry in table.range::<tables::IndexKey<'_>>((start, Bound::Unbounded))? {
+    for entry in table.range((start, Bound::Unbounded))? {
         let (found, _) = entry?;
         let (c, i, k, doc_key) = found.value();
         if c != coll.0 || i != index_id {
@@ -1124,7 +1124,7 @@ where
 {
     use std::ops::Bound;
     let start = Bound::Included((coll.0, index_id, key, [].as_slice()));
-    let mut range = table.range::<tables::IndexKey<'_>>((start, Bound::Unbounded))?;
+    let mut range = table.range((start, Bound::Unbounded))?;
     Ok(match range.next().transpose()? {
         Some((found, _)) => {
             let (c, i, k, _) = found.value();
@@ -2264,7 +2264,7 @@ impl crate::Engine {
             None => Bound::Included((coll.id.0, index_id, lower, [].as_slice())),
         };
         let mut out = Vec::new();
-        for entry in table.range::<tables::IndexKey<'_>>((start, Bound::Unbounded))? {
+        for entry in table.range((start, Bound::Unbounded))? {
             let (found, _) = entry?;
             let (c, i, key, doc_key) = found.value();
             if c != coll.id.0 || i != index_id || key > upper {
@@ -2327,7 +2327,7 @@ impl crate::Engine {
         };
         let mut page = UnkeyedPage::default();
         let mut last: Option<Vec<u8>> = None;
-        for entry in entries.range::<tables::IndexKey<'_>>((start, Bound::Unbounded))? {
+        for entry in entries.range((start, Bound::Unbounded))? {
             let (found, _) = entry?;
             let (c, i, k, doc_key) = found.value();
             if c != coll.id.0 || i != index.id || k != UNKEYED {
@@ -2636,7 +2636,7 @@ where
         for (lower, upper) in self.ranges {
             let start =
                 Bound::Included((self.coll.0, self.index.id, lower.as_slice(), [].as_slice()));
-            for entry in self.entries.range::<tables::IndexKey<'_>>((start, Bound::Unbounded))? {
+            for entry in self.entries.range((start, Bound::Unbounded))? {
                 let (found, _) = entry?;
                 let (c, i, k, doc_key) = found.value();
                 if c != self.coll.0 || i != self.index.id || k > upper.as_slice() {
@@ -2669,7 +2669,7 @@ where
             Some(bound) => Bound::Excluded((self.coll.0, self.index.id, lower.as_slice(), bound)),
             None => Bound::Included((self.coll.0, self.index.id, lower.as_slice(), [].as_slice())),
         };
-        for entry in self.entries.range::<tables::IndexKey<'_>>((start, Bound::Unbounded))? {
+        for entry in self.entries.range((start, Bound::Unbounded))? {
             let (found, _) = entry?;
             let (c, i, k, doc_key) = found.value();
             if c != self.coll.0 || i != self.index.id || k > upper.as_slice() {
@@ -2703,7 +2703,7 @@ where
                 Some(bound) => Bound::Excluded((coll, index_id, lower.as_slice(), bound)),
                 None => Bound::Included((coll, index_id, lower.as_slice(), [].as_slice())),
             };
-            runs.push(self.entries.range::<tables::IndexKey<'_>>((start, Bound::Unbounded))?);
+            runs.push(self.entries.range((start, Bound::Unbounded))?);
         }
 
         // The next document key of run `i`, or `None` once it has left its
@@ -2784,9 +2784,7 @@ where
             for (lower, upper) in self.ranges {
                 let start =
                     Bound::Included((self.coll.0, self.index.id, lower.as_slice(), [].as_slice()));
-                for entry in
-                    self.entries.range::<tables::IndexKey<'_>>((start, Bound::Unbounded))?
-                {
+                for entry in self.entries.range((start, Bound::Unbounded))? {
                     let (found, _) = entry?;
                     let (c, i, k, doc_key) = found.value();
                     if c != self.coll.0 || i != self.index.id || k > upper.as_slice() {
@@ -3069,7 +3067,7 @@ pub(crate) mod clear_hooks {
 /// `retain_in`).
 pub(crate) fn clear_index_entries(
     entries: &mut WalkTable<'_, redb::Table<'_, tables::IndexKey<'static>, ()>>,
-    range: impl std::ops::RangeBounds<tables::IndexKey<'static>> + Clone + 'static,
+    range: impl redb::KeyRange<tables::IndexKey<'static>> + Clone + 'static,
 ) -> Result<usize> {
     clear_index_entries_upto(entries, range, usize::MAX).map(|(removed, _)| removed)
 }
@@ -3081,7 +3079,7 @@ pub(crate) fn clear_index_entries(
 /// whether the range is now empty, which the caller commits with the last part.
 pub(crate) fn clear_index_entries_upto(
     entries: &mut WalkTable<'_, redb::Table<'_, tables::IndexKey<'static>, ()>>,
-    range: impl std::ops::RangeBounds<tables::IndexKey<'static>> + Clone + 'static,
+    range: impl redb::KeyRange<tables::IndexKey<'static>> + Clone + 'static,
     budget: usize,
 ) -> Result<(usize, bool)> {
     let (mut removed, mut bytes) = (0, 0usize);
@@ -3119,10 +3117,7 @@ pub(crate) fn clear_index_entries_upto(
 }
 
 /// Key range covering every entry belonging to one index.
-pub(crate) fn index_id_range(
-    coll: CollectionId,
-    index_id: u32,
-) -> impl std::ops::RangeBounds<tables::IndexKey<'static>> + Clone + 'static {
+pub(crate) fn index_id_range(coll: CollectionId, index_id: u32) -> crate::engine::IndexKeyRange {
     use std::ops::Bound;
     let start = Bound::Included((coll.0, index_id, [].as_slice(), [].as_slice()));
     let end = match index_id.checked_add(1) {

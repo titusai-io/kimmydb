@@ -7,7 +7,7 @@
 use bson::doc;
 use kimmy_core::{CollectionId, DocId, Hlc, MergePolicy, OpKind, OplogEntry, VersionVector};
 
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 
 use crate::{Engine, PeerWindow, SnapshotProgress, SyncOutcome, WalkScope};
 

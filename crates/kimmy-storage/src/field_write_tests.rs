@@ -4,7 +4,7 @@
 use bson::{Document, doc};
 use kimmy_core::merge_state::MergeState;
 use kimmy_core::{DocId, Hlc, MergePolicy, OpKind, OplogEntry};
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 
 use crate::meta::CollectionMeta;
 use crate::{Engine, WalkScope};

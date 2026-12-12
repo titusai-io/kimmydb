@@ -34,8 +34,9 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
-use crate::hlc::Hlc;
-use crate::ids::DocId;
+use crate::hlc::{Hlc, Stamp};
+use crate::ids::{DocId, NodeId};
+use crate::origin::Epoch;
 
 /// What a chunk id names as its source: the `_id` value as the document key
 /// identifies it, and a binary's subtype (ADR-239). Two sources that differ
@@ -231,6 +232,18 @@ pub struct VectorRecord {
     ///
     /// Compared against the document's current stamp to detect staleness.
     pub source_hlc: Hlc,
+    /// The node of the stamp of that version: with `source_hlc` and `source_epoch` the **whole stamp** of the version
+    /// of the document this was made from. A record that lacks it does not decode. Two members can mint one `Hlc`, and
+    /// then only the node says which of two versions won, and so whether the document a record was made from is the
+    /// one that was deleted.
+    pub source_node: NodeId,
+    /// The epoch of the stamp of that version ([`Self::source_node`]).
+    pub source_epoch: Epoch,
+    /// The id of the write this record belongs to: one stamp minted for the write, the same on every record of it
+    /// (a set of chunks), and never reused. A document's sets are ordered by `(source_hlc, set)`: the version of the
+    /// document a set was made from, then its id, and a member holds the records of one set of a document at a time.
+    /// A record that lacks it does not decode.
+    pub set: Hlc,
     /// The embedding itself.
     pub vector: Vec<f32>,
     /// The text that produced it, kept for hybrid search and for showing a
@@ -366,9 +379,69 @@ impl VectorRecord {
     /// `unstamped` says. One made from a stamp **above** `current` is left,
     /// whatever its text: this member lags the one that made it.
     pub fn is_stale(&self, current: SourceVersion, config: u64, unstamped: Unstamped) -> bool {
+        // An empty set says "this version has no vectors" and is believed only when the server made it: with the
+        // fingerprints of the stored document's text and of this configuration. A client's, which carries neither,
+        // is the client's wish to have none, and the server makes the vectors again. One from above the stored
+        // version is left: this member lags the one that wrote it.
+        if self.is_empty_set() {
+            return match self.source_hlc.cmp(&current.stamp) {
+                std::cmp::Ordering::Greater => false,
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Equal => !self.is_the_owners_empty_set(current.text, config),
+            };
+        }
         self.source_hlc < current.stamp
             || (self.source_hlc == current.stamp && !self.may_be_of(current.text))
             || self.made_under_another(config, unstamped)
+    }
+
+    /// The order of this record's set among a document's sets: the version it was made from, then its id.
+    pub fn order(&self) -> (Hlc, Hlc) {
+        (self.source_hlc, self.set)
+    }
+
+    /// The whole stamp of the version this record was made from.
+    pub fn source_stamp(&self) -> Stamp {
+        Stamp::new(self.source_hlc, self.source_node, self.source_epoch)
+    }
+
+    /// Whether this record is an empty set: the one live record, with an empty vector, that stands for a document with
+    /// no vectors. It names the document and carries its version and the id of its set like any chunk, and no reader
+    /// of vectors shows it.
+    pub fn is_empty_set(&self) -> bool {
+        self.vector.is_empty()
+    }
+
+    /// An empty set of the version `source_hlc` and the id `set`, at chunk 0. The server's own carries the
+    /// fingerprints of the configuration and of the text it was made against ([`Self::is_the_owners_empty_set`]); a
+    /// client's and a cleanup's carry neither.
+    pub fn empty_set(
+        source: DocId,
+        source_stamp: Stamp,
+        set: Hlc,
+        source_oldest: Option<Hlc>,
+        config: Option<u64>,
+        text_fp: Option<[u8; 16]>,
+    ) -> Self {
+        Self {
+            source,
+            chunk: 0,
+            source_hlc: source_stamp.hlc,
+            source_node: source_stamp.node,
+            source_epoch: source_stamp.epoch,
+            set,
+            vector: Vec::new(),
+            text: String::new(),
+            config,
+            source_oldest,
+            text_fp,
+        }
+    }
+
+    /// Whether this is an empty set that carries both fingerprints and they are those given: made by the server for
+    /// this text under this configuration.
+    pub fn is_the_owners_empty_set(&self, text: [u8; 16], config: u64) -> bool {
+        self.is_empty_set() && self.config == Some(config) && self.text_fp == Some(text)
     }
 
     /// Whether this record can be of the text fingerprinted `text`: it says it is, or says nothing.
@@ -513,6 +586,9 @@ mod tests {
             source: DocId::Int64(7),
             chunk,
             source_hlc: Hlc::new(hlc_ms, 0),
+            source_node: crate::NodeId::from_bytes([0; 16]),
+            source_epoch: crate::Epoch::ZERO,
+            set: Hlc::new(hlc_ms, 1),
             source_oldest: None,
             vector: vec![1.0, 0.0],
             text: "hello".into(),
@@ -1057,6 +1133,43 @@ mod tests {
         let r = record(0, 100);
         assert!(!r.is_stale(version(Hlc::new(100, 0)), 7, Unstamped::ByVersion));
         assert!(r.is_stale(version(Hlc::new(101, 0)), 7, Unstamped::ByVersion));
+    }
+
+    /// An empty set is believed only with both fingerprints of the stored document, and left where it is from above.
+    #[test]
+    fn an_empty_set_is_current_only_with_both_fingerprints() {
+        let at = Hlc::new(100, 0);
+        let set = |config, text_fp, from: u64| {
+            VectorRecord::empty_set(
+                DocId::Int64(7),
+                Stamp::new(Hlc::new(from, 0), NodeId::from_bytes([0; 16]), Epoch::ZERO),
+                Hlc::new(from, 1),
+                None,
+                config,
+                text_fp,
+            )
+        };
+        for unstamped in [Unstamped::ByVersion, Unstamped::Stale] {
+            let stale = |r: &VectorRecord| r.is_stale(version(at), 7, unstamped);
+            assert!(!stale(&set(Some(7), Some([1; 16]), 100)), "the owner's own is current");
+            assert!(stale(&set(None, None, 100)), "a client's is not");
+            assert!(stale(&set(Some(7), None, 100)), "one with no text fingerprint is not");
+            assert!(stale(&set(None, Some([1; 16]), 100)), "one with no configuration is not");
+            assert!(stale(&set(Some(8), Some([1; 16]), 100)), "another configuration's is not");
+            assert!(stale(&set(Some(7), Some([2; 16]), 100)), "another text's is not");
+            assert!(stale(&set(Some(7), Some([1; 16]), 50)), "one from below is stale");
+            assert!(!stale(&set(None, None, 150)), "one from above is left");
+        }
+    }
+
+    /// The order of the sets: the version of the document first, then the id.
+    #[test]
+    fn the_sets_of_a_document_are_ordered_by_version_then_id() {
+        let (a, b) = (record(0, 100), record(0, 200));
+        assert!(a.order() < b.order());
+        let later_id = VectorRecord { set: Hlc::new(100, 9), ..record(0, 100) };
+        assert!(a.order() < later_id.order() && later_id.order() < b.order());
+        assert!(!a.is_empty_set() && VectorRecord { vector: vec![], ..a }.is_empty_set());
     }
 
     /// The stored form: sixteen bytes of binary or a null, under a key that is always there. A record that lacks the
