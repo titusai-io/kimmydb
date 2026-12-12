@@ -960,6 +960,166 @@ async fn a_held_pulls_failed_mark_is_made_at_a_tick_with_no_ask_after_it() {
     assert_eq!((decision, w.catch_up.reason()), (Decision::Kept, Some(CatchUpReason::Snapshot)));
 }
 
+/// What a round that failed on the marker must have left alone: no page asked for or applied, no
+/// pull held beyond `pages`, and the marker as it was held, the member still gated.
+fn assert_the_failed_round_changed_nothing(
+    w: &World,
+    result: &Result<SyncOutcome, ProtocolError>,
+    applied: &Cell<bool>,
+    pages: Option<usize>,
+    held: CatchUpReason,
+) {
+    assert!(
+        matches!(result, Err(ProtocolError::Local(_))),
+        "the round must fail locally, not end having landed nothing: {result:?}"
+    );
+    assert!(!applied.get(), "no page may be applied after the marker could not be kept");
+    assert_eq!(w.pages(), pages, "the pull must not move");
+    assert_eq!(w.stalls.holds.is_empty(), pages.is_none(), "no pull hold may be recorded");
+    assert_eq!(w.catch_up.reason(), Some(held), "the held marker is as it was");
+    assert_eq!(w.state(Clock::now()), GATED, "the member stays gated");
+}
+
+/// The held `restored` marker's file is gone and a mark that would put it back fails to write it,
+/// then a file is there again (a rename that failed to report itself): the marker is held, its
+/// file is there, and the last write of it failed.
+fn the_last_write_of_a_held_restored_marker_failed(w: &mut World) {
+    std::fs::remove_file(w.marker_dir.path().join(FILE)).unwrap();
+    {
+        let _fail = crate::catchup::hooks::fail_next_write(w.catch_up.marker_path());
+        let again = w.catch_up.mark(CatchUpReason::Restored);
+        assert!(again.is_err(), "premise: the write of the marker fails");
+    }
+    crate::catchup::write_marker(w.marker_dir.path(), CatchUpReason::Restored).unwrap();
+    assert!(w.marker_dir.path().join(FILE).exists(), "premise: the file is there");
+}
+
+/// A member holds a `restored` marker, the first snapshot mark is yet to come, and the file is
+/// gone or the last write of it failed. The mark must keep the marker on disk, and cannot.
+async fn a_first_snapshot_mark_that_cannot_keep_the_marker_on_disk(
+    w: &mut World,
+    file_is_gone: bool,
+) -> (Result<SyncOutcome, ProtocolError>, Rc<Cell<bool>>) {
+    w.catch_up.mark(CatchUpReason::Restored).unwrap();
+    if file_is_gone {
+        // Deleted and not yet read by a refresh: the marker is still held in memory.
+        std::fs::remove_file(w.marker_dir.path().join(FILE)).unwrap();
+    } else {
+        the_last_write_of_a_held_restored_marker_failed(w);
+    }
+    assert_eq!(w.catch_up.reason(), Some(CatchUpReason::Restored), "premise: held in memory");
+    let _fail = crate::catchup::hooks::fail_next_write(w.catch_up.marker_path());
+    let applied = Rc::new(Cell::new(false));
+    let _apply_hook = {
+        let applied = Rc::clone(&applied);
+        test_hooks::before_a_page_is_applied(move || applied.set(true))
+    };
+    let result = w.round(Says::Behind, &[Ask::Page]).await;
+    assert!(!w.asked.contains(&"snapshot"), "must fail before asking for a snapshot page");
+    (result, applied)
+}
+
+#[tokio::test]
+async fn a_begin_whose_held_marker_file_is_gone_fails_the_join_and_applies_nothing() {
+    let mut w = World::listed();
+    let (result, applied) =
+        a_first_snapshot_mark_that_cannot_keep_the_marker_on_disk(&mut w, true).await;
+    assert_the_failed_round_changed_nothing(&w, &result, &applied, None, CatchUpReason::Restored);
+}
+
+#[tokio::test]
+async fn a_begin_whose_held_marker_failed_its_last_write_fails_the_join_and_applies_nothing() {
+    let mut w = World::listed();
+    let (result, applied) =
+        a_first_snapshot_mark_that_cannot_keep_the_marker_on_disk(&mut w, false).await;
+    assert_the_failed_round_changed_nothing(&w, &result, &applied, None, CatchUpReason::Restored);
+}
+
+/// A held pull whose marker the operator deleted, and which a `restored` mark has since put
+/// back: a snapshot has not been counted since, so the next page's mark is the first.
+async fn a_held_pull_with_a_restored_marker_and_no_snapshot_counted(w: &mut World) {
+    w.one_page().await;
+    w.operator_deletes_the_marker();
+    w.catch_up.mark(CatchUpReason::Restored).unwrap();
+    assert_eq!(w.pages(), Some(1), "premise: the pull is held at one page");
+}
+
+#[tokio::test]
+async fn a_page_whose_held_marker_file_is_gone_fails_the_join_and_applies_nothing() {
+    let mut w = World::listed();
+    a_held_pull_with_a_restored_marker_and_no_snapshot_counted(&mut w).await;
+    std::fs::remove_file(w.marker_dir.path().join(FILE)).unwrap();
+    let _fail = crate::catchup::hooks::fail_next_write(w.catch_up.marker_path());
+    let applied = Rc::new(Cell::new(false));
+    let _apply_hook = {
+        let applied = Rc::clone(&applied);
+        test_hooks::before_a_page_is_applied(move || applied.set(true))
+    };
+    let result = w.round(Says::Behind, &[Ask::Page]).await;
+    assert_the_failed_round_changed_nothing(
+        &w,
+        &result,
+        &applied,
+        Some(1),
+        CatchUpReason::Restored,
+    );
+}
+
+#[tokio::test]
+async fn a_page_whose_held_marker_failed_its_last_write_fails_the_join_and_applies_nothing() {
+    let mut w = World::listed();
+    a_held_pull_with_a_restored_marker_and_no_snapshot_counted(&mut w).await;
+    the_last_write_of_a_held_restored_marker_failed(&mut w);
+    let _fail = crate::catchup::hooks::fail_next_write(w.catch_up.marker_path());
+    let applied = Rc::new(Cell::new(false));
+    let _apply_hook = {
+        let applied = Rc::clone(&applied);
+        test_hooks::before_a_page_is_applied(move || applied.set(true))
+    };
+    let result = w.round(Says::Behind, &[Ask::Page]).await;
+    assert_the_failed_round_changed_nothing(
+        &w,
+        &result,
+        &applied,
+        Some(1),
+        CatchUpReason::Restored,
+    );
+}
+
+/// A page that fails the join on its marker is a fault of this member's own, not a page that
+/// landed nothing: a member serving through the stall latch is gated by it, and stays so.
+#[tokio::test]
+async fn a_page_whose_mark_fails_closes_the_stall_latch_and_leaves_it_closed() {
+    let mut w = World::listed();
+    w.one_page().await;
+    // A member that holds the weakest marker over a pull that has since stalled.
+    crate::catchup::write_marker(w.marker_dir.path(), CatchUpReason::SeededEmpty).unwrap();
+    w.catch_up = CatchUp::open(w.marker_dir.path(), WAIT);
+    w.stalls.set_catch_up(Some(Arc::clone(&w.catch_up)));
+    w.a_failed_round().await;
+    let late = Clock::now() + PAST_THE_WAIT;
+    w.a_rule_would_hold(late);
+    w.judge(late);
+    assert_eq!(w.state(late), STALLED, "premise: the stall latch is open");
+    let _fail = crate::catchup::hooks::fail_next_write(w.catch_up.marker_path());
+    let applied = Rc::new(Cell::new(false));
+    let _apply_hook = {
+        let applied = Rc::clone(&applied);
+        test_hooks::before_a_page_is_applied(move || applied.set(true))
+    };
+    let result = w.round(Says::Behind, &[Ask::Page]).await;
+    assert!(
+        matches!(result, Err(ProtocolError::Local(_))),
+        "the round must fail locally: {result:?}"
+    );
+    assert!(!applied.get(), "no page may be applied after the marker could not be written");
+    assert_eq!(
+        (w.pages(), w.catch_up.reason(), w.state(late)),
+        (Some(1), Some(CatchUpReason::SeededEmpty), GATED),
+        "(pages; the held marker, unchanged; gated, and not through the latch)"
+    );
+}
+
 /// A write that failed while a marker was held is forgotten with the marker: after the
 /// operator's delete neither an ask nor a tick marks again.
 #[tokio::test]
