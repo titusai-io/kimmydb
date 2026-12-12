@@ -8,7 +8,7 @@ use kimmy_core::{
     CollectionId, Epoch, Hlc, MergePolicy, NodeId, OpKind, RegisterEvent, StageInfo, Stamp,
     database_drop_id, vector_meta,
 };
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 
 use crate::ended_marks::{self, Marks};
 use crate::{Engine, RemovalTime, SnapshotProgress, WalkScope, WriterHolder, physical_now_ms};
@@ -691,7 +691,7 @@ fn the_restore_refuses_a_carried_register_mark_under_an_id_whose_rows_derive_non
     assert!(said.contains("differs from the one its rows derive"), "{said}");
 }
 
-/// A probe of F2 M2's world: the register lost its binding row, and the carried mark is the only witness that it was there.
+/// The register lost its binding row, and the carried mark is the only witness that it was there.
 #[test]
 fn the_restore_refuses_a_backup_whose_register_lost_an_event_the_carried_mark_still_counts() {
     let (swapped, _right) = a_register_that_ends_something();
@@ -826,8 +826,7 @@ fn world_two_ids() -> [(&'static str, CollectionId); 2] {
     [("its shadow", shadow("orders")), ("the database's drop", database_drop_id(DB))]
 }
 
-/// F2-b-2: the refusal and the sweep answer alike. A guard at M2 (neither mark was read for the floor); it holds that the floor, which
-/// now reads both, still says one thing.
+/// The refusal and the sweep answer alike: the floor reads both `by_parent` and `by_database` and says one thing.
 #[test]
 fn a_shadow_refused_by_a_database_drop_and_one_swept_by_it_answer_the_same_end_and_floor() {
     let world = a_shadow_refused_by_a_database_drop_and_one_swept_by_it();
@@ -871,9 +870,9 @@ fn the_members_of_each_f2b_world_answer_alike_after_a_backup_and_restore_of_each
     assert_alike("shadow, after restore", &world_two_ids(), ("P", &p), ("Q", &q));
 }
 
-/// F2-a-byid: two concurrent ordinary drops of `orders` (D1 < D2) reach X as D2 then D1 and Y as D1 then D2, with `orders` not swapped.
+/// Two concurrent ordinary drops of `orders` (D1 < D2) reach X as D2 then D1 and Y as D1 then D2, with `orders` not swapped.
 /// A tombstone that does not rise writes no fact, so X holds [D2] and Y [D1, D2]. The name then becomes swapped (the same stage and the
-/// same binding on both), and the settle pass reads the drops seen. **Restated at M3:** the two members answer
+/// same binding on both), and the settle pass reads the drops seen. The two members answer
 /// alike through the derived answers, which a missing lower fact cannot move: `ended_through` and `drops_floor` of every id of the name,
 /// the PRESENCE of `by_register`, the physical the name serves and the collections held. It does not claim equal raw facts or equal
 /// `by_register` values (an accepted difference, with no row).
@@ -1058,9 +1057,9 @@ fn what_the_readers_say(e: &Engine, ids: &[(&str, CollectionId)]) -> Vec<String>
     said
 }
 
-/// F2-b-5: the old tombstone table keeps the first tombstone a member took for an id the register owns, and pages do not move it, so
+/// The old tombstone table keeps the first tombstone a member took for an id the register owns, and pages do not move it, so
 /// two members that met the same two drops in two orders held different tombstones through every reader of a dropped collection.
-/// **Restated at M3:** every reader that asks whether an id is ended, or for its floor, answers alike on all four members, because none
+/// Every reader that asks whether an id is ended, or for its floor, answers alike on all four members, because none
 /// reads the old table for an id the register decides. (The old tombstones may differ for good: an accepted difference, with no row.)
 #[test]
 fn two_drops_met_in_either_order_by_pages_are_read_alike_by_every_reader() {
@@ -1102,13 +1101,13 @@ fn the_shadows_of_orders() -> [(&'static str, CollectionId); 2] {
     [("orders' shadow", shadow("orders")), ("the stage's shadow", shadow(STAGE))]
 }
 
-/// F2-b-5, the shadow leg. The dropper of D2 (B) holds the register's burial under the shadow and no fact (`record_collection_drop_in`
+/// The shadow leg: the dropper of D2 (B) holds the register's burial under the shadow and no fact (`record_collection_drop_in`
 /// writes nothing for `Cause::Register`), and a member that took B's page holds a fact under the shadow (the page's tombstone for the
 /// shadow is recorded: `defers_a_carried_burial_the_register_owns` asks `owns_id(shadow)`, which is false), so the shadow's per-id answers
-/// differ. The cure is to defer the carried burial of the shadow of an id the register owns (a parent test), after which every member holds
-/// `by_register` alone under the shadow (VS part: snapshot.rs).
+/// differ. Deferring the carried burial of the shadow of an id the register owns (a parent test) leaves every member holding
+/// `by_register` alone under the shadow.
 #[test]
-#[ignore = "red until M3's VS part: shadow deferral"]
+#[ignore = "snapshot page does not yet defer carried burial of a swapped name's vector shadow"]
 fn the_shadows_of_the_name_are_read_alike_by_every_reader_when_the_drops_were_met_by_pages() {
     let world = two_drops_met_by_pages_in_either_order();
     let ids = the_shadows_of_orders();
@@ -1131,8 +1130,8 @@ fn the_shadows_of_the_name_are_read_alike_by_every_reader_when_the_drops_were_me
     }
 }
 
-/// F2-b-6: in that world, a write stamped between D1 and D2 reaches X and Y. Whether it is kept or refused, and what the collection
-/// then lists, must not depend on the order the pages came in. **Widened at M3:** and every re-pointed reader of the floor (the floor
+/// In that world, a write stamped between D1 and D2 reaches X and Y. Whether it is kept or refused, and what the collection
+/// then lists, must not depend on the order the pages came in. Every re-pointed reader of the floor (the floor
 /// of an id, a state's floor taken from a collection row) answers the same on all four members: the register has buried the identity,
 /// so the write is HISTORY at every reader whatever its stamp (it is above D1 and below D2, and a floor that stopped at either would
 /// call it history on one reading and not on the other), and `removal_time` is a finite stamp (the burial or the newest drop of the name), the same on all four.
@@ -1161,7 +1160,7 @@ fn a_write_between_two_drops_is_judged_alike_by_members_that_met_the_drops_in_ei
     };
     let wanted = floors(a);
     let write = world.insert.stamp.hlc;
-    // decided by presence (M3 R2): the identity has the register's mark on every member, so every reader of history answers `Ended`, and
+    // decided by presence: the identity has the register's mark on every member, so every reader of history answers `Ended`, and
     // the write between the drops is history at each of them
     assert_eq!(
         wanted.0,
@@ -1181,7 +1180,7 @@ fn a_write_between_two_drops_is_judged_alike_by_members_that_met_the_drops_in_ei
         wanted.1.is_some_and(|floor| floor.covers(write)),
         "the write between the drops is history at floor_for"
     );
-    // R3: the removal time is a finite stamp, never a maximum: the newer of the burial and the newest drop row of the name
+    // the removal time is a finite stamp, never a maximum: the newer of the burial and the newest drop row of the name
     let time_of_the_end = {
         use ended_marks::EndedReads;
         let txn = a.db().begin_read().unwrap();
@@ -1202,8 +1201,19 @@ fn a_write_between_two_drops_is_judged_alike_by_members_that_met_the_drops_in_ei
         assert_eq!(floors(e), wanted, "{name}: the floor every reader gives");
     }
     let verdict = |e: &Engine| {
-        e.apply_batch(std::slice::from_ref(&world.insert)).unwrap();
+        let outcome = e.apply_batch(std::slice::from_ref(&world.insert)).unwrap();
+        let unapplied = e
+            .db()
+            .begin_read()
+            .unwrap()
+            .open_table(crate::tables::OPLOG_UNAPPLIED)
+            .unwrap()
+            .get(crate::codec::oplog_key(&world.insert.stamp).as_slice())
+            .unwrap()
+            .is_some();
         (
+            outcome.applied > 0 || !unapplied,
+            outcome.superseded,
             everything(e).iter().any(|held| held.stamp == world.insert.stamp),
             e.list_collections(DB).unwrap().into_iter().map(|c| c.name).collect::<Vec<_>>(),
             floors(e),
@@ -1211,9 +1221,13 @@ fn a_write_between_two_drops_is_judged_alike_by_members_that_met_the_drops_in_ei
     };
     let (vx, vy) = (verdict(x), verdict(y));
     eprintln!("X (B's page first): {vx:?}\nY (A's page first): {vy:?}");
+    assert!(!vx.0, "refused as history");
     assert_eq!(vx.0, vy.0, "kept or refused");
-    assert_eq!(vx.1, vy.1, "what is listed");
-    assert_eq!(vx.2, vy.2, "the floors, after the write");
+    assert_eq!(vx.1, 1, "counted as superseded");
+    assert_eq!(vx.1, vy.1, "superseded count");
+    assert_eq!(vx.2, vy.2, "kept in the log for peers");
+    assert_eq!(vx.3, vy.3, "what is listed");
+    assert_eq!(vx.4, vy.4, "the floors, after the write");
 }
 
 /// F2-b-div: the divergence check is quiet in that world. Its local state reads the ends this member holds: for two members that met the
@@ -1253,10 +1267,9 @@ fn the_divergence_check_is_quiet_between_members_that_met_the_drops_in_either_or
     }
 }
 
-/// F2-b-div, the shadow leg: the ends the divergence check compares for the shadows of the name are one answer on every member. Red for
-/// the reason of the shadow leg of F2-b-5.
+/// The divergence check shadow leg: the ends the divergence check compares for the shadows of the name are one answer on every member.
 #[test]
-#[ignore = "red until M3's VS part: shadow deferral"]
+#[ignore = "snapshot page does not yet defer carried burial of a swapped name's vector shadow"]
 fn the_divergence_check_compares_one_end_for_the_shadows_of_the_name() {
     let world = two_drops_met_by_pages_in_either_order();
     let [a, b, x, y] = &world.members;
@@ -1374,8 +1387,8 @@ fn the_definition_floor_of_an_owned_id_leaves_the_facts_out_and_keeps_the_rows_a
     );
 }
 
-/// U-presence: a reader asks whether the register has marked an id. Once it has, the id is the register's: the old tombstone is not read,
-/// and (M3 R1) neither are the facts under it, whatever the member holds, so the answer is the mark's value alone.
+/// A reader asks whether the register has marked an id. Once it has, the id is the register's: the old tombstone is not read,
+/// and neither are the facts under it, whatever the member holds, so the answer is the mark's value alone.
 #[test]
 fn a_reader_asks_for_the_presence_of_the_register_mark_and_never_its_value() {
     let (e, _dir) = engine();
@@ -1399,7 +1412,7 @@ fn a_reader_asks_for_the_presence_of_the_register_mark_and_never_its_value() {
         Some(st(100, 1)),
         "a mark: the derived answer, not the tombstone, whatever the value"
     );
-    // a fact above the mark is NOT read (M3 R1): a fact is where THIS member recorded a drop, and a member that took the same drop after
+    // a fact above the mark is NOT read: a fact is where THIS member recorded a drop, and a member that took the same drop after
     // the swap holds none, so counting it would give two answers for one ended id
     in_txn(&e, |txn| {
         ended_marks::set_fact_for_test(txn, which, &st(7_000, 2), None).unwrap();
@@ -1727,8 +1740,8 @@ const OLD_TABLE_SITES: &[(&str, &str)] = &[
 ];
 
 /// The sites that still read the table for a reader's question, because the function they hand the table to (`bound_in`,
-/// `chunk_source_is_history`, `Engine::floor_in`) or the arm they sit in is in a file VS M2 changes (sync.rs, vector_source.rs, docs.rs,
-/// snapshot.rs, vectors.rs). Each is re-pointed by the colliding-file part of M3, after VS M2; the list is empty when that part lands.
+/// `chunk_source_is_history`, `Engine::floor_in`) or the arm they sit in is in a file awaiting re-pointing (`sync.rs`,
+/// `vector_source.rs`, `docs.rs`, `snapshot.rs`, `vectors.rs`). The list is empty once those sites are re-pointed.
 const OLD_TABLE_READERS_AWAITING_VS: &[(&str, &str)] = &[
     ("late_drop::remove_stragglers", "hands the table to vector_source::bound_in"),
     ("rewind::rewind_to", "hands the table to vector_source::chunk_source_is_history"),

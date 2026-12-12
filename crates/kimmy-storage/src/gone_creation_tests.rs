@@ -96,7 +96,7 @@ struct World {
 }
 
 /// X makes the first life and B takes it, as `held` says. A, which never heard of it, makes `shop.orders` with a
-/// validator (or with `with`) under `policy` and writes document `2`. With `a_ahead`, A's clock is three seconds ahead,
+/// validator (or with `with`) under `policy` and writes document `2`. With `a_ahead`, A's clock is sixty seconds ahead,
 /// so that a drop B stamps afterwards is stamped below A's creation.
 fn world_of(held: Held, a_ahead: bool, policy: MergePolicy, with: Option<ValidatorSpec>) -> World {
     let (x, dx) = engine();
@@ -113,7 +113,7 @@ fn world_of(held: Held, a_ahead: bool, policy: MergePolicy, with: Option<Validat
         later();
     }
     if a_ahead {
-        a.witness_hlc(Hlc::new(crate::engine::physical_now_ms() + 3_000, 0));
+        a.witness_hlc(Hlc::new(crate::engine::physical_now_ms() + 60_000, 0));
     }
     a.create_collection_with_policy("shop", "orders", policy, with.clone()).unwrap();
     let on_a = orders(&a).unwrap();
@@ -720,7 +720,7 @@ fn a_recreation_whose_own_append_rewrites_its_row_is_taken_when_its_creation_com
     b.create_index("shop", "orders", vec![on_item], false, Some("by_item".into())).unwrap();
     // The creation of a recreation of the name, as the member that recreates it mints it.
     let stamp =
-        Stamp::new(Hlc::new(crate::engine::physical_now_ms() + 3_000, 0), a.node_id(), a.epoch());
+        Stamp::new(Hlc::new(crate::engine::physical_now_ms() + 60_000, 0), a.node_id(), a.epoch());
     let physical = kimmy_core::recreation_name("orders", &stamp);
     let creation = crate::engine::ddl_entry(
         stamp,
@@ -1141,7 +1141,7 @@ fn a_product_drop_inside_a_page(drop: TheDrop, whole: bool) {
         found
     });
     if drop != TheDrop::ReplicatedTakenByA {
-        a.witness_hlc(Hlc::new(crate::engine::physical_now_ms() + 3_000, 0));
+        a.witness_hlc(Hlc::new(crate::engine::physical_now_ms() + 60_000, 0));
     }
     a.create_collection_with_policy("shop", "orders", MergePolicy::Document, Some(spec())).unwrap();
     let on_a = orders(&a).unwrap();

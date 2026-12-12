@@ -17754,3 +17754,385 @@ async fn a_registration_after_the_drop_of_a_swapped_name_takes_the_drops_time_as
         order_world_requests(&keeper)
     );
 }
+
+/// Ordinary peer-window replication from `from` into `to` until `to` has witnessed everything `from` serves.
+fn sync_windows(to: &kimmy_api::SharedState, from: &kimmy_api::SharedState) {
+    for _ in 0..16 {
+        let theirs = from.engine.version_vector().unwrap();
+        let mine = to.engine.witnessed_vector().unwrap();
+        let Some(start) = mine.behind(&theirs) else {
+            return;
+        };
+        let window = from
+            .engine
+            .entries_for_peer_marked(start, 1024, Some(&mine), &[], WalkScope::Background)
+            .unwrap();
+        let mut outcome = kimmy_storage::SyncOutcome::default();
+        to.engine
+            .apply_peer_window_into(
+                &theirs,
+                Some(&mine),
+                &window.entries,
+                kimmy_storage::PeerWindow {
+                    scanned_to: window.scanned_to,
+                    exhausted: window.exhausted,
+                    passed_through: None,
+                    asked_partial: false,
+                },
+                &mut outcome,
+            )
+            .unwrap();
+        to.engine.finish_purges_now().unwrap();
+    }
+    let theirs = from.engine.version_vector().unwrap();
+    let mine = to.engine.witnessed_vector().unwrap();
+    assert!(
+        mine.behind(&theirs).is_none(),
+        "premise: peer-window sync converged: mine={mine:?}, theirs={theirs:?}"
+    );
+}
+
+/// Create a stage of `shop.orders` named `physical` on `state` and return its creation entry.
+fn create_stage_of_orders(
+    state: &kimmy_api::SharedState,
+    physical: &str,
+) -> kimmy_core::OplogEntry {
+    use kimmy_core::{MergePolicy, OpKind};
+    let deadline = Hlc::new(kimmy_storage::physical_now_ms() + 600_000, 0);
+    let stage =
+        state.engine.create_stage("shop", physical, MergePolicy::Document, deadline).unwrap();
+    own_entries(&state.engine)
+        .into_iter()
+        .find(|e| e.kind == OpKind::CreateCollection && e.collection == stage.id)
+        .expect("premise: the stage's creation is logged")
+}
+
+/// Bind `shop.orders` to `physical` on `state` (its creator) at `bind_ahead_ms` above `stage_entry`, applied in a window
+/// so the binding takes effect in position and replicates as an ordinary entry.
+fn bind_stage_of_orders(
+    state: &kimmy_api::SharedState,
+    physical: &str,
+    stage_entry: &kimmy_core::OplogEntry,
+    bind_ahead_ms: u64,
+) -> kimmy_core::OplogEntry {
+    use kimmy_core::{CollectionBind, OpKind, OplogEntry, Stamp, VersionVector};
+    let stamp = Stamp::new(
+        Hlc::new(stage_entry.stamp.hlc.wall_ms + bind_ahead_ms, 0),
+        stage_entry.stamp.node,
+        stage_entry.stamp.epoch,
+    );
+    let body =
+        CollectionBind { db: "shop".into(), name: "orders".into(), physical: physical.into() };
+    let bind = OplogEntry {
+        stamp,
+        kind: OpKind::BindCollection,
+        collection: orders_id(),
+        doc_id: None,
+        body: Some(bson::serialize_to_vec(&body).unwrap()),
+        meta: None,
+    };
+    let mut theirs = VersionVector::default();
+    theirs.observe(bind.stamp);
+    let mine = state.engine.witnessed_vector().unwrap();
+    let mut outcome = kimmy_storage::SyncOutcome::default();
+    state
+        .engine
+        .apply_peer_window_into(
+            &theirs,
+            Some(&mine),
+            std::slice::from_ref(&bind),
+            kimmy_storage::PeerWindow {
+                scanned_to: bind.stamp.hlc,
+                exhausted: true,
+                passed_through: None,
+                asked_partial: false,
+            },
+            &mut outcome,
+        )
+        .unwrap();
+    state.engine.advance_clock_past(&bind.stamp);
+    state.engine.finish_purges_now().unwrap();
+    bind
+}
+
+/// End-to-end webhook lag row: a swapped name's removal time T is told to a keeping receiver at `t_high`, then a late
+/// earlier binding arrives via ordinary peer-window replication and lowers T to `t_low < t_high` on every member (leaving
+/// every member permanently behind the told drop).
+///
+/// CLAIMS:
+/// 1. The receiver is told at `t_high`, then ordinary replication lowers `removal_time` to `t_low` on all members.
+/// 2. Over several dispatch rounds on both members (both before and after a read-again that stamps `drop_again = true`
+///    into the receiver's token), there is no repeated `invalidate` and no read-again loop.
+/// 3. A write to a live collection (`shop.items`) in the meantime is delivered.
+/// 4. A later drop above `t_high` is told exactly once, at its own time, clearing `drop_again`.
+#[tokio::test]
+async fn a_lowered_removal_time_after_being_told_does_not_loop_and_still_tells_a_later_drop_and_delivers_live_writes()
+ {
+    let leg = "lowered removal time";
+    let (da, db, dc) =
+        (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b, c) = (state_for(&da), state_for(&db), state_for(&dc));
+    document_orders(&a);
+    insert(&a, 1);
+    insert_in(&a, "items", 1);
+    let keeper = keeping_receiver(&a, "wh_lowered_t_orders", &[]).await;
+    let items = order_world_receiver_on(&a, "wh_lowered_t_items", "items", true).await;
+    fresh_pass(&a, node(0xAA)).await;
+    assert!(
+        keeper.applied_ids() == vec!["1".to_string()]
+            && items.applied_ids() == vec!["1".to_string()]
+            && invalidates(&keeper).is_empty()
+            && invalidates(&items).is_empty(),
+        "premise ({leg}): initial writes delivered with no invalidate"
+    );
+    sync_windows(&b, &a);
+
+    // B creates stage S1 and replicates it to A; B then binds S1 at t_low without replicating to A yet.
+    later();
+    let s1 = create_stage_of_orders(&b, "orders.__stg.a1");
+    sync_windows(&a, &b);
+    later();
+    let bind_low = bind_stage_of_orders(&b, "orders.__stg.a1", &s1, 5);
+    let t_low = bind_low.stamp.hlc;
+
+    // A creates stage S2 and binds S2 at t_high > t_low (having not yet seen bind_low).
+    later();
+    let s2 = create_stage_of_orders(&a, "orders.__stg.b2");
+    let bind_high = bind_stage_of_orders(&a, "orders.__stg.b2", &s2, 25);
+    let t_high = bind_high.stamp.hlc;
+    assert!(t_low < t_high, "premise ({leg}): t_low ({t_low}) < t_high ({t_high})");
+    assert_eq!(
+        a.engine.removal_time("shop", "orders").unwrap(),
+        kimmy_storage::RemovalTime::Complete(t_high),
+        "premise ({leg}): A's removal_time starts at t_high"
+    );
+    assert_eq!(
+        b.engine.removal_time("shop", "orders").unwrap(),
+        kimmy_storage::RemovalTime::Complete(t_low),
+        "premise ({leg}): B's removal_time is at t_low"
+    );
+
+    // 1. Tell the receiver at t_high.
+    for _ in 0..3 {
+        fresh_pass(&a, node(0xAA)).await;
+    }
+    let drop_invalidates = |k: &Keeper| -> Vec<Value> {
+        invalidates(k).into_iter().filter(|e| e["reason"] == "CollectionDropped").collect()
+    };
+    let told = drop_invalidates(&keeper);
+    assert_eq!(
+        told.len(),
+        1,
+        "CLAIM ({leg}, 1): ONE CollectionDropped invalidate at t_high: {:?}",
+        order_world_requests(&keeper)
+    );
+    assert_eq!(
+        told[0]["clusterTime"].as_str(),
+        Some(t_high.to_string().as_str()),
+        "CLAIM ({leg}, 1): told at t_high: {}",
+        told[0]
+    );
+    let token_at_high = read_token(keeper.held().as_deref().unwrap_or_default())
+        .expect("premise: receiver holds a token")
+        .issued
+        .expect("premise: issued token");
+    assert_eq!(token_at_high.ended_through, Some(t_high), "premise ({leg}): token records t_high");
+    assert!(!token_at_high.drop_again, "premise ({leg}): drop_again is clear");
+
+    // 2. Ordinary replication brings bind_low to A and S2/bind_high + progress to B, lowering T to t_low on all members.
+    sync_windows(&a, &b);
+    sync_windows(&b, &a);
+    assert_eq!(
+        a.engine.removal_time("shop", "orders").unwrap(),
+        kimmy_storage::RemovalTime::Complete(t_low),
+        "CLAIM ({leg}, 1): A's removal_time lowered to t_low"
+    );
+    assert_eq!(
+        b.engine.removal_time("shop", "orders").unwrap(),
+        kimmy_storage::RemovalTime::Complete(t_low),
+        "CLAIM ({leg}, 1): B's removal_time is t_low"
+    );
+
+    // 3a. Several dispatch rounds on both members: no repeated invalidate and no read-again loop.
+    let seen_before_rounds = keeper.seen().len();
+    for _ in 0..4 {
+        fresh_pass(&a, node(0xAA)).await;
+    }
+    sync_windows(&b, &a);
+    for _ in 0..4 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    sync_windows(&a, &b);
+    for _ in 0..2 {
+        fresh_pass(&a, node(0xAA)).await;
+    }
+    assert_eq!(
+        keeper.seen().len(),
+        seen_before_rounds,
+        "CLAIM ({leg}, 2): no repeated invalidate or read-again loop over dispatch rounds: {:?}",
+        order_world_requests(&keeper)
+    );
+    assert_eq!(
+        invalidates_sent(&keeper).len(),
+        1,
+        "CLAIM ({leg}, 2): still only the one invalidate: {:?}",
+        order_world_requests(&keeper)
+    );
+
+    // 3c. Meanwhile, a write to a live collection is delivered with no invalidate.
+    later();
+    insert_in(&a, "items", 2);
+    sync_windows(&b, &a);
+    fresh_pass(&a, node(0xAA)).await;
+    sync_windows(&b, &a);
+    fresh_pass(&b, node(0xBB)).await;
+    assert_eq!(
+        items.applied_ids(),
+        vec!["1".to_string(), "2".to_string()],
+        "CLAIM ({leg}, 3): live collection write delivered while orders is at lowered T: {:?}",
+        order_world_requests(&items)
+    );
+    assert!(
+        invalidates_sent(&items).is_empty(),
+        "CLAIM ({leg}, 3): live collection received no invalidate: {:?}",
+        order_world_requests(&items)
+    );
+    assert_eq!(
+        keeper.seen().len(),
+        seen_before_rounds,
+        "CLAIM ({leg}, 2): orders subscription stayed quiet during live write delivery"
+    );
+
+    // 3a'. Exercise the behind_a_told_drop -> drop_again = true path while T = t_low < t_high:
+    // a snapshot page of an unrelated field collection advances state_held, triggering one StateApplied read-again
+    // whose token carries drop_again = true. Over several further rounds on both members, it must not loop or re-tell.
+    let notes = c
+        .engine
+        .create_collection_with_policy("shop", "notes", kimmy_core::MergePolicy::Field, None)
+        .unwrap();
+    c.engine.insert(&notes, doc! { "_id": 1_i64, "n": 1_i64 }).unwrap();
+    let notes_written = own_entries(&c.engine)
+        .into_iter()
+        .filter(|e| e.collection == notes.id && e.kind == kimmy_core::OpKind::Insert)
+        .map(|e| e.stamp)
+        .max()
+        .expect("premise: notes write logged");
+    by_pages(&a.engine, &c.engine, notes.id);
+    by_pages(&b.engine, &c.engine, notes.id);
+    assert!(
+        a.engine.state_held().unwrap().get(notes_written.origin()) >= notes_written.hlc,
+        "premise ({leg}): A holds C's write as state, from the page"
+    );
+    fresh_pass(&a, node(0xAA)).await;
+    let token_while_lowered = read_token(keeper.held().as_deref().unwrap_or_default())
+        .expect("premise: receiver holds a token after read-again")
+        .issued
+        .expect("premise: issued token");
+    assert_eq!(
+        token_while_lowered.ended_through,
+        Some(t_high),
+        "premise ({leg}): read-again keeps told = t_high"
+    );
+    assert!(
+        token_while_lowered.drop_again,
+        "premise ({leg}): read-again built while T < told marks drop_again = true"
+    );
+    let seen_after_read_again = keeper.seen().len();
+    let invs_after_read_again = invalidates_sent(&keeper).len();
+    assert_eq!(
+        invs_after_read_again, 2,
+        "premise ({leg}): one CollectionDropped + one StateApplied"
+    );
+    sync_windows(&b, &a);
+    for _ in 0..4 {
+        fresh_pass(&a, node(0xAA)).await;
+    }
+    sync_windows(&b, &a);
+    for _ in 0..4 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    sync_windows(&a, &b);
+    assert_eq!(
+        keeper.seen().len(),
+        seen_after_read_again,
+        "CLAIM ({leg}, 2): drop_again = true with T < told does not loop or re-tell: {:?}",
+        order_world_requests(&keeper)
+    );
+    assert_eq!(
+        invalidates_sent(&keeper).len(),
+        invs_after_read_again,
+        "CLAIM ({leg}, 2): no additional invalidate after drop_again = true: {:?}",
+        order_world_requests(&keeper)
+    );
+
+    // Another live write while drop_again = true is still delivered.
+    later();
+    insert_in(&a, "items", 3);
+    sync_windows(&b, &a);
+    fresh_pass(&a, node(0xAA)).await;
+    let items_docs: Vec<String> = applied_events(&items)
+        .into_iter()
+        .filter(|e| e["operationType"] != "invalidate")
+        .map(|e| e["documentKey"]["_id"].to_string())
+        .collect();
+    assert_eq!(
+        items_docs,
+        vec!["1".to_string(), "2".to_string(), "3".to_string()],
+        "CLAIM ({leg}, 3): live collection write delivered with drop_again = true: {:?}",
+        order_world_requests(&items)
+    );
+
+    // 3b. A later drop above t_high is told exactly once, at its own time, clearing drop_again.
+    later();
+    assert!(
+        a.engine.drop_collection("shop", "orders").unwrap(),
+        "setup ({leg}): later drop of shop.orders"
+    );
+    a.engine.finish_purges_now().unwrap();
+    sync_windows(&b, &a);
+    let t_later = the_last_drop_of_orders(&a).stamp.hlc;
+    assert!(t_later > t_high, "premise ({leg}): later drop ({t_later}) > t_high ({t_high})");
+    assert_eq!(
+        a.engine.removal_time("shop", "orders").unwrap(),
+        kimmy_storage::RemovalTime::Complete(t_later),
+        "premise ({leg}): A's removal_time rose to t_later"
+    );
+    assert_eq!(
+        b.engine.removal_time("shop", "orders").unwrap(),
+        kimmy_storage::RemovalTime::Complete(t_later),
+        "premise ({leg}): B's removal_time rose to t_later"
+    );
+    for _ in 0..3 {
+        fresh_pass(&a, node(0xAA)).await;
+    }
+    sync_windows(&b, &a);
+    for _ in 0..3 {
+        fresh_pass(&b, node(0xBB)).await;
+    }
+    let told = drop_invalidates(&keeper);
+    assert_eq!(
+        told.len(),
+        2,
+        "CLAIM ({leg}, 4): later drop above t_high told exactly once (2 total): {:?}",
+        order_world_requests(&keeper)
+    );
+    assert_eq!(
+        told[1]["clusterTime"].as_str(),
+        Some(t_later.to_string().as_str()),
+        "CLAIM ({leg}, 4): later drop told at t_later: {}",
+        told[1]
+    );
+    let token_at_later = read_token(keeper.held().as_deref().unwrap_or_default())
+        .expect("premise: receiver holds a token after later drop")
+        .issued
+        .expect("premise: issued token");
+    assert_eq!(
+        token_at_later.ended_through,
+        Some(t_later),
+        "CLAIM ({leg}, 4): token ended_through advanced to t_later"
+    );
+    assert!(
+        !token_at_later.drop_again,
+        "CLAIM ({leg}, 4): drop_again cleared once T rose above told"
+    );
+}
