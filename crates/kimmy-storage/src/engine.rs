@@ -4559,6 +4559,31 @@ impl Engine {
         Self::collection_dropped_at_in(&txn, id)
     }
 
+    /// When `id` was ended, as a reader of "is this ended" asks it (F2 M3, route 2): the derived answer
+    /// ([`crate::ended_marks::ended_through`]) for an id the register decides, and the tombstone for every other. The raw
+    /// [`Self::collection_dropped_at`] stays for the writers' own pre-checks (the dual-write), and a source guard keeps it there.
+    pub fn ended_at(&self, id: CollectionId) -> Result<Option<Stamp>> {
+        let txn = self.db.begin_read()?;
+        crate::ended_marks::ended_at(&txn, id)
+    }
+
+    /// The floor of `id` as a reader asks it: [`crate::ended_marks::drops_floor`] for an id the register decides, and the tombstone's
+    /// `hlc` for every other.
+    pub(crate) fn floor_of_id(
+        &self,
+        id: CollectionId,
+    ) -> Result<Option<crate::ended_marks::Floor>> {
+        let txn = self.db.begin_read()?;
+        crate::ended_marks::floor_at(&txn, id)
+    }
+
+    /// Every id this member holds an end for: [`crate::ended_marks::ended_ids`], the reader that replaces `collections_dropped`
+    /// wherever the answer is compared or acted on and not carried on a page.
+    pub(crate) fn ended_ids(&self) -> Result<Vec<(CollectionId, Stamp)>> {
+        let txn = self.db.begin_read()?;
+        crate::ended_marks::ended_ids(&txn)
+    }
+
     /// [`Self::collection_dropped_at`] in a read transaction the caller holds.
     pub(crate) fn collection_dropped_at_in(
         txn: &redb::ReadTransaction,
@@ -6762,6 +6787,10 @@ impl Engine {
             // is normal convergence, not reincarnation, and flooring there
             // would make whichever node created second silently discard the
             // first one's documents.
+            // The creation arm: still the tombstone (F2 M3 left it: for a name the register owns, the creation is made and the register's
+            // pass buries it in the same commit, which writes the tombstone every member is expected to hold; asking `ended_at` here
+            // refuses the creation as history and no tombstone is written, as the EQ presence pins show). It is the register's to
+            // judge, with `Change::CreationArm`.
             let dropped = self.collection_dropped_at(id)?;
             if dropped.is_some_and(history) {
                 return Ok(InTxn::History);
@@ -6814,14 +6843,11 @@ impl Engine {
                 && let Some(created) = origin
                 && let Some(base) = kimmy_core::vector_meta::base_name(name)
                 && collections.get((db, base))?.is_none()
+                && let Some(buried) =
+                    crate::ended_marks::ended_at(txn, CollectionId::derive(db, base))?
+                && created <= buried.hlc
             {
-                let tombstones = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-                if let Some(raw) = tombstones.get(CollectionId::derive(db, base).0)? {
-                    let buried = codec::decode_oplog_key(raw.value())?;
-                    if created <= buried.hlc {
-                        return Ok(InTxn::History);
-                    }
-                }
+                return Ok(InTxn::History);
             }
 
             // And one whose parent's NAME is swapped here: the swap discarded the parent's vector configuration, so the shadow has no
@@ -8364,11 +8390,11 @@ impl Engine {
                 )?;
                 // The loss records parked for its documents (`loss_pending.rs`), those of the entries stamped at or
                 // below the drop: what is parked after it belongs to a collection created again under the name.
-                if let Some(dropped) = self.collection_dropped_at(id)? {
+                if let Some(dropped) = self.floor_of_id(id)? {
                     removed += crate::loss_pending::remove_collection_chunk(
                         &txn,
                         id.0,
-                        dropped.hlc,
+                        dropped,
                         DROP_PURGE_CHUNK.saturating_sub(removed),
                     )?;
                 }

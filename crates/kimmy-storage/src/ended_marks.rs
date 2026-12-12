@@ -12,8 +12,24 @@
 //! The register's mark (`by_register`) is written by the pass alone ([`run_pass`]), at the commit of a transaction that touched a
 //! swapped name, as an overwrite: it is the function's answer for the name, and is never raised by a drop.
 //!
-//! Nothing reads these tables yet to decide anything: `COLLECTIONS_DROPPED` still does. The reads here ([`marks_of`], [`drop_facts_of`],
-//! [`ended_through`], [`drops_floor`]) are what a test and the restore's check compare.
+//! **What the readers ask** (the derived answers, read here and by nothing else):
+//!
+//! - [`register_mark_present`]: whether the register has put a mark under an id. **Presence decides**; the mark's value is never what a
+//!   reader of "is this write history" asks, because two members that met the same drops in different orders may hold different values.
+//! - [`ended_through`]: when an id was ended. For an id the register owns (its mark is present) it is the register's value alone: the drop
+//!   facts and the other marks under such an id are where and when THIS member recorded a drop, so they are not read. For every other id it
+//!   is the newest over its facts and its marks.
+//! - [`floor_at`] and [`floor_for`]: what a reader of history is told, as a [`Floor`]: a stamp at or below which a write is history, or
+//!   `Ended` for an id the register has buried (every write to it is history, whatever its stamp). `Ended` is never a stamp: it has no
+//!   `hlc`, and the type has no way to store or report one.
+//! - [`removal_floor_at`] and [`removal_floor_for`]: the FINITE time an id's life ended, as a removal's time T is told and stored (a
+//!   webhook's baseline): the newest of the register's burial stamp and its drop rows for the name, or [`drops_floor_at`] where no mark is
+//!   present.
+//! - [`drops_floor_at`] and [`definition_floor_at`]: the floors that are persisted (a sweep's owed time, a definition's floor), which only
+//!   ever hold a drop's time; the second leaves the drop facts of an owned id out because a definition floor rides a page.
+//!
+//! `COLLECTIONS_DROPPED` still answers for every id the register does not decide; the readers above read it there. The reads
+//! ([`marks_of`], [`drop_facts_of`], [`ended_through`], [`drops_floor`]) are also what a test and the restore's check compare.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -396,38 +412,34 @@ pub(crate) fn move_database_marks(
     Ok(())
 }
 
-// -- The newest stamp that ended an id ---------------------------------------------------------------------------------------
+// -- What a reader asks ------------------------------------------------------------------------------------------------------
 
-/// The newest stamp that ended `id`: the newest of its own drop facts and its four marks.
-pub(crate) fn ended_through(
-    txn: &redb::ReadTransaction,
+/// Read access to what ended an id, from a read transaction or from the transaction of a writer. The derived answers below are
+/// functions of it.
+pub(crate) trait EndedReads {
+    /// The newest tombstone `COLLECTIONS_DROPPED` holds for `id`.
+    fn old_tombstone(&self, id: CollectionId) -> Result<Option<Stamp>>;
+    /// The facts recorded under `id`, oldest first.
+    fn facts_under(&self, id: CollectionId) -> Result<Vec<DropFact>>;
+    /// The marks of `id`.
+    fn marks_under(&self, id: CollectionId) -> Result<Marks>;
+    /// The register's drop rows of the name whose identity has `id`, with their kind byte, oldest first.
+    fn register_drop_rows(&self, id: CollectionId) -> Result<Vec<(Stamp, u8)>>;
+    /// Whether the register owns `id` (`register::owns_id`).
+    fn register_owns(&self, id: CollectionId) -> Result<bool>;
+}
+
+fn old_tombstone_in(
+    table: &impl ReadableTable<u64, &'static [u8]>,
     id: CollectionId,
 ) -> Result<Option<Stamp>> {
-    let facts = drop_facts_of(txn, id)?.into_iter().map(|fact| fact.stamp).max();
-    Ok(facts.into_iter().chain(marks_of(txn, id)?.newest()).max())
+    table.get(id.0)?.map(|raw| crate::codec::decode_oplog_key(raw.value())).transpose()
 }
 
-/// The floor of `id`: the newest drop that reaches it, the facts and the register's drop rows together. A floor is only ever the
-/// `hlc` of a drop, never of a write.
-pub(crate) fn drops_floor(
-    txn: &redb::ReadTransaction,
-    id: CollectionId,
-) -> Result<Option<kimmy_core::Hlc>> {
-    let facts = drop_facts_of(txn, id)?.into_iter().map(|fact| fact.stamp);
-    let register = register_drops_of(txn, id)?.into_iter().map(|(stamp, _)| stamp);
-    Ok(facts.chain(register).map(|stamp| stamp.hlc).max())
-}
-
-/// The drops the register named as events of the name whose identity has `id`, with their kind byte, oldest first.
-pub(crate) fn register_drops_of(
-    txn: &redb::ReadTransaction,
+fn register_drops_in(
+    table: &impl ReadableTable<&'static [u8], &'static [u8]>,
     id: CollectionId,
 ) -> Result<Vec<(Stamp, u8)>> {
-    let table = match txn.open_table(tables::REGISTER_DROPS) {
-        Ok(table) => table,
-        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
-    };
     let lo = fact_key(id, &Stamp::from_key_bytes([0; Stamp::KEY_LEN]));
     let hi = fact_key(id, &Stamp::from_key_bytes([0xFF; Stamp::KEY_LEN]));
     let mut out = Vec::new();
@@ -437,6 +449,351 @@ pub(crate) fn register_drops_of(
         out.push((stamp, value.value().first().copied().unwrap_or(0)));
     }
     Ok(out)
+}
+
+impl EndedReads for redb::ReadTransaction {
+    fn old_tombstone(&self, id: CollectionId) -> Result<Option<Stamp>> {
+        match self.open_table(tables::COLLECTIONS_DROPPED) {
+            Ok(table) => old_tombstone_in(&table, id),
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn facts_under(&self, id: CollectionId) -> Result<Vec<DropFact>> {
+        drop_facts_of(self, id)
+    }
+
+    fn marks_under(&self, id: CollectionId) -> Result<Marks> {
+        marks_of(self, id)
+    }
+
+    fn register_drop_rows(&self, id: CollectionId) -> Result<Vec<(Stamp, u8)>> {
+        register_drops_of(self, id)
+    }
+
+    fn register_owns(&self, id: CollectionId) -> Result<bool> {
+        crate::register::owns_id(self, id)
+    }
+}
+
+impl EndedReads for redb::WriteTransaction {
+    fn old_tombstone(&self, id: CollectionId) -> Result<Option<Stamp>> {
+        old_tombstone_in(&self.open_table(tables::COLLECTIONS_DROPPED)?, id)
+    }
+
+    fn facts_under(&self, id: CollectionId) -> Result<Vec<DropFact>> {
+        facts_in(&self.open_table(tables::DROP_FACTS)?, id)
+    }
+
+    fn marks_under(&self, id: CollectionId) -> Result<Marks> {
+        marks_in(&self.open_table(tables::ENDED_MARKS)?, id)
+    }
+
+    fn register_drop_rows(&self, id: CollectionId) -> Result<Vec<(Stamp, u8)>> {
+        register_drops_in(&self.open_table(tables::REGISTER_DROPS)?, id)
+    }
+
+    fn register_owns(&self, id: CollectionId) -> Result<bool> {
+        crate::register::owns_id_in_write(self, id)
+    }
+}
+
+impl EndedReads for crate::engine::WriteTxn<'_> {
+    fn old_tombstone(&self, id: CollectionId) -> Result<Option<Stamp>> {
+        EndedReads::old_tombstone(&**self, id)
+    }
+
+    fn facts_under(&self, id: CollectionId) -> Result<Vec<DropFact>> {
+        EndedReads::facts_under(&**self, id)
+    }
+
+    fn marks_under(&self, id: CollectionId) -> Result<Marks> {
+        EndedReads::marks_under(&**self, id)
+    }
+
+    fn register_drop_rows(&self, id: CollectionId) -> Result<Vec<(Stamp, u8)>> {
+        EndedReads::register_drop_rows(&**self, id)
+    }
+
+    fn register_owns(&self, id: CollectionId) -> Result<bool> {
+        EndedReads::register_owns(&**self, id)
+    }
+}
+
+// -- The derived answers ----------------------------------------------------------------------------------------------------------
+
+/// The newest stamp that ended `id`. **For an id the register owns (its mark is present) it is the register's value, and nothing else:**
+/// the drop facts and the other marks under such an id are where and when THIS member recorded a drop (a member that made a drop before
+/// the swap holds a fact, one that took it after holds none, and no entry carries a fact), so reading them would give two answers for one
+/// ended id. For every other id: the newest over its own drop facts and every one of its marks. A MAX: a lower fact a member never held
+/// cannot move it, which is what makes two members that met the same drops in different orders answer alike.
+pub(crate) fn ended_through(txn: &impl EndedReads, id: CollectionId) -> Result<Option<Stamp>> {
+    let marks = txn.marks_under(id)?;
+    if let Some(by_register) = marks.by_register {
+        return Ok(Some(by_register));
+    }
+    let facts = txn.facts_under(id)?.into_iter().map(|fact| fact.stamp).max();
+    Ok(facts.into_iter().chain(marks.newest()).max())
+}
+
+/// What a reader of "is this write history" is told of an id: a floor to compare against, or that the id is ended for all time. A
+/// two-case type and not a stamp: "ended for all time" has no `hlc`, and a stamp that stood for it (a maximum) could be stored or reported
+/// by a caller that took it for a time. There is no conversion to a stamp but [`Floor::cut`], which the readers that only COMPARE or TRIM
+/// call (a source guard names them), and [`Floor::at`], which says nothing for `Ended`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Floor {
+    /// What is stamped at or below this `hlc` is history.
+    At(kimmy_core::Hlc),
+    /// The register has put a mark under the id: it is buried, and every write to it is history, whatever its stamp.
+    Ended,
+}
+
+impl Floor {
+    /// Whether a write stamped `hlc` is history under this floor.
+    pub(crate) fn covers(self, hlc: kimmy_core::Hlc) -> bool {
+        match self {
+            Floor::At(floor) => hlc <= floor,
+            Floor::Ended => true,
+        }
+    }
+
+    /// The later of two floors: `Ended` is later than any stamp.
+    pub(crate) fn later(self, other: Floor) -> Floor {
+        match (self, other) {
+            (Floor::At(a), Floor::At(b)) => Floor::At(a.max(b)),
+            _ => Floor::Ended,
+        }
+    }
+
+    /// The stamp of a floor that is one; none for `Ended`. For a reader that takes the LOWEST of several starting points, which an
+    /// ended id never is.
+    pub(crate) fn at(self) -> Option<kimmy_core::Hlc> {
+        match self {
+            Floor::At(floor) => Some(floor),
+            Floor::Ended => None,
+        }
+    }
+
+    /// The cut an API that takes a stamp is called with, where the API only compares or discards (a state trimmed in memory, a record
+    /// refused, a parked record deleted): `Ended` cuts at everything. **Never stored, never reported**: a source guard lists the
+    /// call sites, and each hands the cut to a comparison.
+    pub(crate) fn cut(self) -> kimmy_core::Hlc {
+        match self {
+            Floor::At(floor) => floor,
+            Floor::Ended => kimmy_core::Hlc::MAX,
+        }
+    }
+}
+
+/// The later of two optional floors.
+pub(crate) fn later_floor(a: Option<Floor>, b: Option<Floor>) -> Option<Floor> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.later(b)),
+        (a, None) => a,
+        (None, b) => b,
+    }
+}
+
+/// The floor of `id`: the newest `hlc` over its drop facts, the register's drop rows, and the drops that reached it as a parent's
+/// (`by_parent`) or a database's (`by_database`). A floor is only ever the `hlc` of a drop, never of a write, so `by_register` (a
+/// burial's stamp, which may be a binding's) and `by_floor` (a page's floor, which is carried with a fact) do not count.
+pub(crate) fn drops_floor(
+    txn: &impl EndedReads,
+    id: CollectionId,
+) -> Result<Option<kimmy_core::Hlc>> {
+    let facts = txn.facts_under(id)?.into_iter().map(|fact| fact.stamp);
+    let register = txn.register_drop_rows(id)?.into_iter().map(|(stamp, _)| stamp);
+    let marks = txn.marks_under(id)?;
+    Ok(facts
+        .chain(register)
+        .chain(marks.by_parent)
+        .chain(marks.by_database)
+        .map(|stamp| stamp.hlc)
+        .max())
+}
+
+/// Whether the register has put a mark under `id`. **Presence, never the value:** the value is the function's answer for the name as
+/// THIS member's facts give it, and two members that met drops in different orders may hold different values under one identity.
+pub(crate) fn register_mark_present(txn: &impl EndedReads, id: CollectionId) -> Result<bool> {
+    Ok(txn.marks_under(id)?.by_register.is_some())
+}
+
+/// Whether `id` is one the register decides: the identity of a swapped name, a stage, or a physical or shadow the function has marked.
+/// For such an id the old tombstone is NOT read (it never converges by pages, ADR-272 decision 6); the derived answers are.
+pub(crate) fn decided_by_the_register(txn: &impl EndedReads, id: CollectionId) -> Result<bool> {
+    Ok(txn.register_owns(id)? || register_mark_present(txn, id)?)
+}
+
+/// When `id` was ended, as a reader asks it: the derived answer ([`ended_through`]) for an id the register decides, and the tombstone for
+/// every other. This is the reader that replaces `collection_dropped_at` wherever it answers "is this ended".
+pub(crate) fn ended_at(txn: &impl EndedReads, id: CollectionId) -> Result<Option<Stamp>> {
+    if decided_by_the_register(txn, id)? {
+        return ended_through(txn, id);
+    }
+    txn.old_tombstone(id)
+}
+
+/// The floor of `id` as a READER of "is this write history" asks it, **decided by presence**: where the register has put a mark under `id`
+/// ([`register_mark_present`]) the id is ended by the register and the answer is [`Floor::Ended`], whatever the mark's value or the
+/// facts the member holds; [`drops_floor`] is never consulted. Where no mark is present: [`drops_floor`] for an id the register decides,
+/// and the tombstone's `hlc` for every other.
+pub(crate) fn floor_at(txn: &impl EndedReads, id: CollectionId) -> Result<Option<Floor>> {
+    if register_mark_present(txn, id)? {
+        return Ok(Some(Floor::Ended));
+    }
+    Ok(drops_floor_at(txn, id)?.map(Floor::At))
+}
+
+/// The FINITE floor of `id`, for what is compared between members and for no reader of history: [`removal_floor_at`] where the register has
+/// put a mark under `id`, and [`drops_floor`] where it has not.
+pub(crate) fn derived_floor(
+    txn: &impl EndedReads,
+    id: CollectionId,
+) -> Result<Option<kimmy_core::Hlc>> {
+    if register_mark_present(txn, id)? {
+        return removal_floor_at(txn, id);
+    }
+    drops_floor(txn, id)
+}
+
+/// When the life of `id` ended, as a removal's time T is told: where the register has put a mark under `id`, **the newest time the
+/// identity's life ended: its burial or a later drop of the name** (the later of the mark's own stamp and the newest of the register's drop
+/// rows for the name). A finite stamp, never [`Floor::Ended`]: it is stored as a webhook's baseline and told in tokens, and a time that
+/// stopped at the burial would never be above what a receiver was told, so a later drop would never be told again. It does not read the
+/// facts under the id (a fact is where THIS member recorded a drop), so it is the same on every member that holds the mark and the rows.
+/// Where the register has put no mark: [`drops_floor_at`].
+pub(crate) fn removal_floor_at(
+    txn: &impl EndedReads,
+    id: CollectionId,
+) -> Result<Option<kimmy_core::Hlc>> {
+    if let Some(by_register) = txn.marks_under(id)?.by_register {
+        let rows = txn.register_drop_rows(id)?.into_iter().map(|(stamp, _)| stamp.hlc).max();
+        return Ok(Some(rows.map_or(by_register.hlc, |rows| rows.max(by_register.hlc))));
+    }
+    drops_floor_at(txn, id)
+}
+
+/// [`floor_at`] without the presence test: the newest DROP's `hlc` of an id the register decides ([`drops_floor`]), and the tombstone's
+/// `hlc` for every other. For the writers that persist a floor (a definition's floor, a sweep's owed time), which only ever hold a drop's
+/// time and never a burial's.
+pub(crate) fn drops_floor_at(
+    txn: &impl EndedReads,
+    id: CollectionId,
+) -> Result<Option<kimmy_core::Hlc>> {
+    if decided_by_the_register(txn, id)? {
+        return drops_floor(txn, id);
+    }
+    Ok(txn.old_tombstone(id)?.map(|stamp| stamp.hlc))
+}
+
+/// The drop floor that feeds a definition floor ([`crate::meta::CollectionMeta::definition_floor`], which rides a page and decides which
+/// definitions a physical takes): for an id the register has put a mark under, the newest `hlc` over the register's drop rows and the drops that reached
+/// it as a parent's or a database's, **without the drop facts** (a fact is where THIS member recorded a drop: one that made the drop before
+/// the swap holds it and one that took it after holds none, so the floor, which every member must give alike, cannot count it). The
+/// register's burial stamp is not counted either: it is a binding's as often as a drop's, and not a boundary of the life. For every other
+/// id, and for one the register decides but has not yet marked: [`drops_floor_at`].
+pub(crate) fn definition_floor_at(
+    txn: &impl EndedReads,
+    id: CollectionId,
+) -> Result<Option<kimmy_core::Hlc>> {
+    // the register's mark is present: before it is (a definition floor read at the burial, when the member still holds what it recorded
+    // for the id) the drops this member holds count, as they always did
+    if !register_mark_present(txn, id)? {
+        return drops_floor_at(txn, id);
+    }
+    let marks = txn.marks_under(id)?;
+    Ok(txn
+        .register_drop_rows(id)?
+        .into_iter()
+        .map(|(stamp, _)| stamp)
+        .chain(marks.by_parent)
+        .chain(marks.by_database)
+        .map(|stamp| stamp.hlc)
+        .max())
+}
+
+/// The floor a state taken into `coll` is held to: the later of the collection's incarnation floor and what ended its id and its
+/// database, by [`floor_at`] (`Ended` where the register has buried the id). The rule of `Engine::floor_in`, read from the derived answers.
+pub(crate) fn floor_for(
+    txn: &impl EndedReads,
+    coll: &crate::meta::CollectionMeta,
+) -> Result<Option<Floor>> {
+    // S-floor: a read a test armed for this collection fails here, as a full disk would.
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::drop_seams::fail_the_floor_read_if_armed(coll.id)?;
+    let mut floor = coll.floor_in_force().map(Floor::At);
+    for id in [coll.id, database_drop_id(&coll.db)] {
+        floor = later_floor(floor, floor_at(txn, id)?);
+    }
+    Ok(floor)
+}
+
+/// The time the life of `coll` ended, as a removal's time T is told ([`crate::Engine::removal_time`]): the later of the collection's
+/// incarnation floor and [`removal_floor_at`] of its id and of its database. A finite stamp, never [`Floor::Ended`].
+pub(crate) fn removal_floor_for(
+    txn: &impl EndedReads,
+    coll: &crate::meta::CollectionMeta,
+) -> Result<Option<kimmy_core::Hlc>> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::drop_seams::fail_the_floor_read_if_armed(coll.id)?;
+    let mut floor = coll.floor_in_force();
+    for id in [coll.id, database_drop_id(&coll.db)] {
+        if let Some(at) = removal_floor_at(txn, id)? {
+            floor = Some(floor.map_or(at, |floor| floor.max(at)));
+        }
+    }
+    Ok(floor)
+}
+
+/// Every id this member holds an end for, and when it was ended: the tombstones of the ids the register does not decide, and the derived
+/// answer of every id it does. What `collections_dropped` answered, for a reader that compares members.
+pub(crate) fn ended_ids(txn: &redb::ReadTransaction) -> Result<Vec<(CollectionId, Stamp)>> {
+    let owned = crate::register::owned_ids(txn)?;
+    let mut out = BTreeMap::new();
+    if let Ok(table) = txn.open_table(tables::COLLECTIONS_DROPPED) {
+        for row in table.iter()? {
+            let (id, raw) = row?;
+            let id = CollectionId(id.value());
+            if !owned.contains(&id) && !register_mark_present(txn, id)? {
+                // Warned and stepped over, as the collector steps over it: one unreadable row must not be able to fail every divergence
+                // check this node makes, for ever, against every peer. The id is then simply not known to have been dropped, which is
+                // the position a collected tombstone leaves this node in.
+                let Ok(stamp) = crate::codec::decode_oplog_key(raw.value()) else {
+                    tracing::warn!("undecodable collection tombstone skipped");
+                    continue;
+                };
+                out.insert(id, stamp);
+            }
+        }
+    }
+    let mut decided: BTreeSet<CollectionId> = owned.into_iter().collect();
+    if let Ok(table) = txn.open_table(tables::ENDED_MARKS) {
+        for row in table.iter()? {
+            let (id, raw) = row?;
+            if Marks::decode(raw.value())?.by_register.is_some() {
+                decided.insert(CollectionId(id.value()));
+            }
+        }
+    }
+    for id in decided {
+        if let Some(stamp) = ended_through(txn, id)? {
+            out.insert(id, stamp);
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
+/// The drops the register named as events of the name whose identity has `id`, with their kind byte, oldest first.
+pub(crate) fn register_drops_of(
+    txn: &redb::ReadTransaction,
+    id: CollectionId,
+) -> Result<Vec<(Stamp, u8)>> {
+    match txn.open_table(tables::REGISTER_DROPS) {
+        Ok(table) => register_drops_in(&table, id),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 // -- The pass that settles a touched name ------------------------------------------------------------------------------------
@@ -512,6 +869,29 @@ pub(crate) struct Settled {
 /// The function's answer for the swapped name `logical` of `db`, from what this member holds: the stage rows, the register's events and
 /// the drops it has seen (the drop facts under the identity's id and the database's).
 pub(crate) fn settle(txn: &redb::WriteTransaction, db: &str, logical: &str) -> Result<Settled> {
+    let (answer, physicals) = fold_of_what_is_held(txn, db, logical)?;
+    let mut ids = BTreeMap::new();
+    for physical in &physicals {
+        let stamp = if physical == logical {
+            answer.superseded.get(physical).copied().flatten()
+        } else {
+            answer.dead.get(physical).copied()
+        };
+        ids.insert(CollectionId::derive(db, physical), stamp);
+        if let Some(shadow) = shadow_id(db, physical) {
+            ids.insert(shadow, stamp);
+        }
+    }
+    Ok(Settled { ids, drops: answer.register })
+}
+
+/// The whole answer of the function over what this member holds of the name, and the physicals the facts name. [`settle`] keeps what it
+/// writes of it: `superseded`, `dead` and `register`; the rest (`serves`, `floor`, `alive`) is read by no caller.
+pub(crate) fn fold_of_what_is_held(
+    txn: &redb::WriteTransaction,
+    db: &str,
+    logical: &str,
+) -> Result<(kimmy_core::register_function::Answer, BTreeSet<String>)> {
     let inputs = crate::register::name_inputs(txn, db, logical)?;
     let mut facts: BTreeMap<Stamp, FoldKind> = BTreeMap::new();
     let mut physicals: BTreeSet<String> = BTreeSet::new();
@@ -565,21 +945,7 @@ pub(crate) fn settle(txn: &redb::WriteTransaction, db: &str, logical: &str) -> R
     }
     let facts: Vec<FoldFact> =
         facts.into_iter().map(|(stamp, kind)| FoldFact { stamp, kind }).collect();
-    let answer = fold(logical, &facts);
-
-    let mut ids = BTreeMap::new();
-    for physical in &physicals {
-        let stamp = if physical == logical {
-            answer.superseded.get(physical).copied().flatten()
-        } else {
-            answer.dead.get(physical).copied()
-        };
-        ids.insert(CollectionId::derive(db, physical), stamp);
-        if let Some(shadow) = shadow_id(db, physical) {
-            ids.insert(shadow, stamp);
-        }
-    }
-    Ok(Settled { ids, drops: answer.register })
+    Ok((fold(logical, &facts), physicals))
 }
 
 /// Settle every swapped name the writers noted since the transaction began: write the register's mark under every id it names (an
@@ -881,6 +1247,20 @@ pub(crate) fn set_fact_for_test(
 ) -> Result<()> {
     txn.open_table(tables::DROP_FACTS)?
         .insert(fact_key(scope, stamp).as_slice(), fact_value(names).as_slice())?;
+    Ok(())
+}
+
+/// Write a register drop row as it is, with nothing noted: the row the pass would write for a drop the function names.
+#[cfg(test)]
+pub(crate) fn set_register_drop_for_test(
+    txn: &redb::WriteTransaction,
+    logical: CollectionId,
+    stamp: &Stamp,
+    database_drop: bool,
+) -> Result<()> {
+    let kind = if database_drop { KIND_DATABASE_DROP } else { KIND_DROP };
+    txn.open_table(tables::REGISTER_DROPS)?
+        .insert(fact_key(logical, stamp).as_slice(), [kind].as_slice())?;
     Ok(())
 }
 

@@ -1,7 +1,8 @@
 //! The register of a logical name as a function of its facts: `kimmy_core::register_function`.
 //!
-//! `table.rs` holds the definition's answers for sets of facts (named rows, drawn sets, a constructed family of the dead binding and one of
-//! the second binding of a stage (REG-1b: of a stage's valid bindings only the earliest is an event);
+//! `table.rs` holds the definition's answers for sets of facts (named rows, drawn sets, and three constructed families: of the dead binding,
+//! of the second binding of a stage (REG-1b: of a stage's valid bindings only the earliest is an event), and of an unbound stage whose
+//! deadline falls between a stage's two bindings;
 //! generated from `u14_fold.py`, its sha in the table's header), so that the product's function and the definition cannot drift. Every
 //! case is in exactly one of three groups by the facts it holds, one test each: no stage fact (`plain`), stage facts and no database drop
 //! (`staged`), and both (`dbdrop`). The named rows are a second look at cases that are already in those groups. The rest: a database
@@ -423,6 +424,27 @@ fn the_function_table_exercises_every_branch_it_is_meant_to() {
             })
         });
     }
+    // the constructed family of an unbound stage whose deadline falls strictly between a stage's first two valid bindings (41 cases)
+    at_least("an unbound stage whose deadline falls between a stage's two bindings", 32, &|c| {
+        let bound: BTreeSet<&str> =
+            c.facts.iter().filter(|f| f.kind == Kind::Bind).map(|f| f.name).collect();
+        let mut valid: Vec<&Fact> = c
+            .facts
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| f.kind == Kind::Bind && !c.invalid.contains(i))
+            .map(|(_, f)| f)
+            .collect();
+        valid.sort_by_key(|f| f.hlc);
+        valid.iter().any(|first| {
+            let mut ours = valid.iter().filter(|f| f.name == first.name);
+            match (ours.next(), ours.next()) {
+                (Some(lo), Some(hi)) => stages(c)
+                    .any(|s| !bound.contains(s.name) && lo.hlc < s.deadline && s.deadline < hi.hlc),
+                _ => false,
+            }
+        })
+    });
     at_least("a case that begins with no collection", 120, &|c| {
         !c.facts.iter().any(|f| f.kind == Kind::Create && f.hlc == 0)
     });

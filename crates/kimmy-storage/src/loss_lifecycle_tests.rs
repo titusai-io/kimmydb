@@ -147,6 +147,51 @@ fn the_purge_of_a_dropped_collection_removes_the_records_parked_from_entries_at_
     );
 }
 
+/// **M3 R2.** The purge of a collection whose id the register has buried (its mark is present) removes EVERY record parked for it,
+/// whatever the stamp of the entry it came from: the id is ended for all time, and a record parked above the drop's stamp is not a later
+/// life's (the register's identity never lives again). Its control is the row above, where no mark is present and the one parked from an
+/// entry stamped far above the drop stays.
+#[test]
+fn the_purge_of_a_collection_the_register_has_buried_removes_every_record_parked_for_it() {
+    let (a, b, coll, _d) = pair();
+    let now = crate::physical_now_ms();
+    b.apply_batch(&[loss_entry(&a, &coll, now)]).unwrap();
+    let later = loss_entry(&a, &coll, now + 1_000_000_000);
+    {
+        let txn = b.begin_write(crate::engine::WriterHolder::Write).unwrap();
+        crate::loss_pending::park(
+            &txn,
+            coll.id.0,
+            b"other",
+            &crate::codec::oplog_key(&later.stamp),
+            later.body.as_deref().unwrap(),
+            1_000_000_000,
+            now,
+        )
+        .unwrap();
+        txn.commit().unwrap();
+    }
+    assert_eq!(parked_rows(&b), 2, "premise");
+    {
+        let txn = b.begin_write(crate::engine::WriterHolder::Ddl).unwrap();
+        crate::ended_marks::set_marks_for_test(&txn, coll.id, |marks| {
+            marks.by_register = Some(Stamp::new(Hlc::new(now, 5), a.node_id(), a.epoch()));
+        })
+        .unwrap();
+        txn.commit().unwrap();
+    }
+    b.insert(&b.get_collection("shop", "orders").unwrap(), doc! { "_id": 2 }).unwrap();
+
+    b.drop_collection("shop", "orders").unwrap();
+    b.finish_purges_now().unwrap();
+
+    assert_eq!(
+        parked_rows(&b),
+        0,
+        "both went: the mark is present, and a buried id has no later life"
+    );
+}
+
 #[test]
 fn a_restored_store_parks_again_what_its_backup_carries_as_entries() {
     let (a, b, coll, _d) = pair();

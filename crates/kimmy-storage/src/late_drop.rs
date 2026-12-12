@@ -336,16 +336,16 @@ impl Engine {
     ///   rule. Otherwise it is pending, with the reason.
     ///
     /// A webhook's dispatcher reads it first in a subscription's pass, ahead of the window, and a registration reads it
-    /// for the subscription's baseline. Only drops set a floor or a record, so T is a drop's time.
+    /// for the subscription's baseline. **T is the time the life of the collection ended**: the time of the drop that ended it, or, where
+    /// the register has buried the collection's identity (a swapped name), the newest time the identity's life ended: its burial or a later
+    /// drop of the name ([`crate::ended_marks::removal_floor_at`]). It is always a finite stamp, the same on every member that holds the
+    /// register's mark and rows, and it is stored in a subscription's baseline and told in tokens: never a maximum standing for "ended for
+    /// all time" (that is [`crate::ended_marks::Floor`], which only the readers that compare a write ask).
     pub fn removal_time(&self, db: &str, name: &str) -> Result<RemovalTime> {
         let txn = self.db().begin_read()?;
         let collections = txn.open_table(tables::COLLECTIONS)?;
-        let dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
         let record = |id: CollectionId| -> Result<Option<Hlc>> {
-            match dropped.get(id.0)? {
-                Some(raw) => Ok(Some(codec::decode_oplog_key(raw.value())?.hlc)),
-                None => Ok(None),
-            }
+            crate::ended_marks::removal_floor_at(&txn, id)
         };
         let database = record(kimmy_core::database_drop_id(db))?;
         let row: Option<CollectionMeta> = match collections.get((db, name))? {
@@ -369,7 +369,8 @@ impl Engine {
         if let Some(owed) = the_records_still_owed(&row) {
             return Ok(RemovalTime::Pending(RemovalPending::RecordsOwed(owed.hlc)));
         }
-        Ok(Self::floor_in(&dropped, &row)?.map_or(RemovalTime::Nothing, RemovalTime::Complete))
+        Ok(crate::ended_marks::removal_floor_for(&txn, &row)?
+            .map_or(RemovalTime::Nothing, RemovalTime::Complete))
     }
 }
 
@@ -1454,7 +1455,8 @@ impl Engine {
     /// below the floor or the tombstone is refused as history on the way, so
     /// starting lower costs entries read and returns nothing of a life before.
     pub fn count_repair_replay_from(&self, standing: &CollectionMeta) -> Result<Hlc> {
-        let tombstone = self.collection_dropped_at(standing.id)?.map(|stamp| stamp.hlc);
+        // an id the register has buried is no starting point: the replay starts at the lowest of the others
+        let tombstone = self.floor_of_id(standing.id)?.and_then(crate::ended_marks::Floor::at);
         Ok([Some(standing.created), standing.incarnation_floor, tombstone]
             .into_iter()
             .flatten()
@@ -1491,8 +1493,7 @@ impl Engine {
     pub fn reconcile_late_drops(&self) -> Result<usize> {
         use crate::open_progress::{OpenPhase, open_stop_requested, set_open_phase};
 
-        let tombstones: std::collections::HashMap<_, _> =
-            self.collections_dropped()?.into_iter().collect();
+        let tombstones: std::collections::HashMap<_, _> = self.ended_ids()?.into_iter().collect();
         let owed: Vec<(CollectionMeta, Stamp)> = self
             .all_collections()?
             .into_iter()
@@ -1544,8 +1545,7 @@ impl Engine {
     /// Whether a drop that ends the earlier life of `parent` stands at or above `at`: the parent's record, its
     /// database's, or a sweep its row says it owes.
     fn the_parents_life_is_ended_at(&self, parent: &CollectionMeta, at: Hlc) -> Result<bool> {
-        let records =
-            [self.collection_dropped_at(parent.id)?, self.database_dropped_at(&parent.db)?];
+        let records = [self.ended_at(parent.id)?, self.database_dropped_at(&parent.db)?];
         Ok(records.into_iter().flatten().chain(parent.sweep_owed).any(|drop| drop.hlc >= at))
     }
 
@@ -1620,14 +1620,11 @@ impl Engine {
             return Ok(());
         };
         let (record, database) = {
-            let tombstones = txn.open_table(tables::COLLECTIONS_DROPPED)?;
             let mut held = [None, None];
             for (slot, id) in
                 held.iter_mut().zip([parent.id, kimmy_core::database_drop_id(&parent.db)])
             {
-                if let Some(raw) = tombstones.get(id.0)? {
-                    *slot = Some(codec::decode_oplog_key(raw.value())?);
-                }
+                *slot = crate::ended_marks::ended_at(txn, id)?;
             }
             (held[0], held[1])
         };
@@ -1868,11 +1865,7 @@ fn what_a_shadow_owes(
     txn: &crate::engine::WriteTxn<'_>,
     shadow: &CollectionMeta,
 ) -> Result<Option<Hlc>> {
-    let tombstones = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-    let record = match tombstones.get(shadow.id.0)? {
-        Some(raw) => Some(codec::decode_oplog_key(raw.value())?.hlc),
-        None => None,
-    };
+    let record = crate::ended_marks::drops_floor_at(txn, shadow.id)?;
     Ok(record.max(shadow.sweep_owed.map(|owed| owed.hlc)))
 }
 

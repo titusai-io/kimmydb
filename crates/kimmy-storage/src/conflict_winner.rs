@@ -114,8 +114,8 @@ impl Engine {
         let Some(row) = row else { return Ok(Some((ConflictReport::EndedLife, None))) };
         // The predicate of history is S2-H's, the life's floor in force: the entry's own stamp, or its lost
         // write's, at or below it.
-        let floor = Engine::floor_in(&txn.open_table(tables::COLLECTIONS_DROPPED)?, row)?;
-        let history = |hlc: kimmy_core::Hlc| floor.is_some_and(|floor| hlc <= floor);
+        let floor = crate::ended_marks::floor_for(txn, row)?;
+        let history = |hlc: kimmy_core::Hlc| floor.is_some_and(|floor| floor.covers(hlc));
         if history(entry.stamp.hlc) || history(key.stamp.hlc) {
             return Ok(Some((ConflictReport::EndedLife, None)));
         }

@@ -4520,6 +4520,45 @@ pub(crate) mod tests {
         NodeId::from_bytes([byte; 16])
     }
 
+    /// **M3 R3, under lag: a removal time that goes DOWN after it was told.** A swapped name's removal time T is the newest time its
+    /// identity's life ended (its burial or a later drop), and a member that learns a lower event after a higher one lowers it (the register's
+    /// value moves down when an earlier drop arrives). Told at `high`, T lowered to `low`: no `invalidate` is owed (what was told is above
+    /// it, and the member is "behind" the told drop, so a read-again it builds says "tell the drop again"); a later drop above `high` is
+    /// owed, at its own time, and is not silenced; and once T is back at or above `high` the drop-again mark is owed. A write stamped
+    /// between `low` and `high` is not what T decides: the window carries it (it is above T), and nothing here refuses it.
+    #[test]
+    fn a_removal_time_that_goes_down_after_it_was_told_loses_no_later_invalidate() {
+        use kimmy_storage::RemovalTime::{Complete, Nothing};
+        let (low, high, later) = (Hlc::new(130, 0), Hlc::new(150, 0), Hlc::new(200, 0));
+        // told at high, T lowered to low: nothing owed, behind the told drop
+        assert_eq!(
+            owes_the_drop(&Complete(low), Some(high), None),
+            None,
+            "nothing is owed below what was told"
+        );
+        assert!(
+            behind_a_told_drop(&Complete(low), Some(high)),
+            "the member is behind the told drop"
+        );
+        // the lowered T and a receiver told of nothing: owed, at the lowered time (the first drop it hears)
+        assert_eq!(owes_the_drop(&Complete(low), None, None), Some(low));
+        // a later drop: T rises above what was told, so it is owed at its own time, and the member is no longer behind
+        assert_eq!(
+            owes_the_drop(&Complete(later), Some(high), None),
+            Some(later),
+            "a later drop is told"
+        );
+        assert!(!behind_a_told_drop(&Complete(later), Some(high)));
+        // T back at what was told: not owed by `told`, and not behind
+        assert_eq!(owes_the_drop(&Complete(high), Some(high), None), None);
+        assert!(!behind_a_told_drop(&Complete(high), Some(high)));
+        // a removal that is not known here at all is behind a told one
+        assert!(behind_a_told_drop(&Nothing, Some(high)));
+        // after a rewind the receiver does not know of, `told` starts again at the lower of what was told and this member's removal
+        assert_eq!(told_since_a_rewind(Some(high), &Complete(low), false), Some(low));
+        assert_eq!(told_since_a_rewind(Some(high), &Complete(low), true), Some(high));
+    }
+
     /// **The position is read before the window is scanned.** An entry that lands
     /// after the scan, older than the window's end but above this node's position for
     /// its origin as the pass read it, was never looked at, so it must not be covered:

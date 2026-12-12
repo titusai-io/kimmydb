@@ -17,16 +17,15 @@
 //! receivers' stores show, and one test holds every cell of that table to a row, to the one that only a seed fills, or to the
 //! reason nothing reaches it.
 //!
-//! **Pins of single rows** are here, each beside its row: a joiner that stops at a late write
-//! ([`World::end_with_the_creators_joiner_stopped`]), and the ends of the worlds a scoped pull builds.
+//! **Pins of single rows** are here, each beside its row: the ends of the worlds a scoped pull builds. A joiner that joins before a
+//! late write is taken by the creator ([`World::end_with_the_creators_early_joiner`]) takes the write as history and is level.
 
 use kimmy_core::{CollectionBind, Epoch, MergePolicy, Origin};
 use redb::ReadableTable;
 
-use crate::UnknownCollection;
-
 use super::super::Member;
 use super::*;
+use crate::RemovalTime;
 
 #[path = "eq_f2_rows_tests.rs"]
 mod f2_rows;
@@ -654,19 +653,15 @@ impl World {
     /// it: that joiner never pulls it, and it agrees with the members in every column, level included. The member that joins
     /// from A does too.
     ///
-    /// **(ii) A PIN of today's behaviour: `early` stops at the write for good.** Its sender's grant did not reach the write;
-    /// a whole page leaves out the tombstones of the ids the register owns, so it holds neither the identity nor a tombstone
-    /// of it; the history test asks tombstones and not the register; and the collection's own pull carries the identity's
-    /// tombstone, which it declines because the register owns the id. Every member that took the write keeps it, so it is
-    /// behind every one of them.
+    /// **(ii) `early`, which joined before the creator took the write, takes it as history and is level.** Its sender's grant did not
+    /// reach the write, and a whole page leaves out the tombstones of the ids the register owns, so it holds neither the
+    /// identity nor a tombstone of it. The gone arm asks the register as well (G-d1, leg one): the register's mark under the id says
+    /// the identity is ended, and the write is history at any stamp, as it is on every member that held the identity when the
+    /// event took effect. It stopped at the write for good before that, and with it everything behind the write from every origin.
     ///
-    /// **The pin goes with the change that gives every member the identity's burial mark from the facts, held or not, and has
-    /// the history test read it.** A collection's own pull that says the name is swapped, with that answer read where an entry
-    /// finds no collection, would end it as well, and is not what this pin waits for.
-    ///
-    /// `late` is the write, and `behind` the members `early` stays behind: exactly those that hold it. The checks quiescence
-    /// makes of what is left over are made here for `early`, since its catch-up fails before them.
-    fn end_with_the_creators_joiner_stopped(
+    /// `late` is the write, and `behind` the members `early` is behind before it pulls: exactly those that hold it. The checks
+    /// quiescence makes of what is left over are made here for `early` as well.
+    fn end_with_the_creators_early_joiner(
         &mut self,
         early: &Joiner,
         late: &OplogEntry,
@@ -691,35 +686,13 @@ impl World {
         self.agrees(&from_a, "joined from A");
         let from_b = self.joined(CREATOR);
         self.agrees(&from_b, "CLAIM (i): joined from B after it took the write");
-        let stopped = UnknownCollection {
-            id: CollectionId::derive(DB, "orders"),
-            name: None,
-            stamp: late.stamp,
-        };
+        let behind_of: Vec<usize> =
+            early.level(&self.cluster).unwrap().behind.iter().map(|(n, _)| *n).collect();
         assert_eq!(
-            early.catch_up(&self.cluster, Route::Entries),
-            Err(format!("stuck at an entry of an unknown collection: {stopped:?}")),
-            "PIN (ii): the joiner from the creator, joined before it took the write, stops at it"
+            behind_of, behind,
+            "(ii): before it pulls, it is behind those that hold the write"
         );
-        // of every column, and of every physical's two rows, that join reads as the others do, but for how far it stands
-        for name in NAMES {
-            let want = self.ledger.expected(name);
-            let mut views: Vec<View> = (0..3)
-                .map(|m| view(Reader::Member(&self.cluster, m), name, &want).unwrap())
-                .collect();
-            views.push(view(Reader::Joiner(&self.cluster, early), name, &want).unwrap());
-            let found: Vec<(char, Column)> = compare(&want, &views)
-                .iter()
-                .map(|d| (member_letter(d.member), d.column))
-                .collect();
-            assert_eq!(found, vec![('J', Column::Level)], "{name}");
-            let behind_of: Vec<usize> = views[3].level.behind.iter().map(|(m, _)| *m).collect();
-            assert_eq!(
-                behind_of, behind,
-                "PIN (ii), {name}: it is behind those that hold the write"
-            );
-            assert_eq!(rows_missing(name, &want, &views), Vec::<String>::new());
-        }
+        self.agrees(early, "(ii): the joiner from the creator, joined before it took the write, takes it as history");
         let members = [self.cluster.e(0), self.cluster.e(1), self.cluster.e(2), &early.engine];
         assert_eq!(self.ledger.unknown_to_it(&members).unwrap(), Vec::<String>::new());
         let expected: Vec<(&str, Expected)> =
@@ -731,9 +704,6 @@ impl World {
         }
     }
 }
-
-/// The key of the pin of [`World::end_with_the_creators_joiner_stopped`].
-const THE_STOPPED_JOINER_PIN: Key = Key::on(Lifts::All(&[Change::FirstRow, Change::Readers]));
 
 /// Every member holds, of `physical`, the live document and the tombstone [`World::write_what_is_served`] left.
 fn assert_rows_to_compare(run: &Quiet, physical: &str) {
@@ -1224,9 +1194,9 @@ fn a_member_takes_a_re_creation_before_the_drop_its_author_had_taken() {
 
 /// B makes a stage and binds it. A, having heard of neither, writes into `orders`, stamped between the two or above the
 /// binding, and then takes both. C takes the three from A in the three orders that keep B's own. A member then joins from B,
-/// before B has taken the write. Six runs, each ending in [`World::end_with_the_creators_joiner_stopped`]: the member that
-/// joins from B once B has taken the write agrees in every column (i), and the one that joined before stops at the write, the
-/// pin (ii). Where C takes the write last it judges it history and keeps it, marked (ADR-275), so every member holds the
+/// before B has taken the write. Six runs, each ending in [`World::end_with_the_creators_early_joiner`]: the member that
+/// joins from B once B has taken the write agrees in every column (i), and the one that joined before takes it as history and is
+/// level (ii). Where C takes the write last it judges it history and keeps it, marked (ADR-275), so every member holds the
 /// write and the early joiner is behind all three.
 ///
 /// **Its control, for a STAGE's id,** stops nobody: A writes into the stage B's drop has not yet reached, and B takes the write
@@ -1290,7 +1260,7 @@ fn a_stage_and_binding_with_no_drop_agree_in_every_order_and_by_a_join() {
             );
             // joined from B now, before B takes the write; not counted: the row's arrivals are those of its end
             let early = Joiner::join(world.cluster.base, world.cluster.e(CREATOR)).unwrap();
-            world.end_with_the_creators_joiner_stopped(&early, &write, &[0, 1, 2]);
+            world.end_with_the_creators_early_joiner(&early, &write, &[0, 1, 2]);
             assert!(
                 world.position(CREATOR, a) >= write.stamp.hlc
                     && marked(world.cluster.e(CREATOR), &write.stamp),
@@ -2314,6 +2284,24 @@ fn held_value(labels: &Labels, view: &View, column: Column) -> String {
                 .chain(view.physicals.iter().map(|(of, p)| (of.clone(), p.collection_tombstone)))
                 .collect(),
         ),
+        // what ended the id, as (through, floor): the floor is a clock reading, spelled as the entry that made it
+        Column::Ended => view
+            .ended
+            .iter()
+            .map(|(of, (through, floor, _owned))| {
+                let floor = floor.map_or_else(
+                    || "none".to_string(),
+                    |hlc| {
+                        labels
+                            .iter()
+                            .find(|(_, s)| s.hlc == hlc)
+                            .map_or_else(|| format!("{hlc:?}"), |(name, _)| (*name).to_string())
+                    },
+                );
+                format!("{of}=({}, {floor})", label(labels, *through))
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
         other => panic!("no pinned value is spelled for {other:?}"),
     }
 }
@@ -2592,8 +2580,9 @@ fn pin_one_history_in_every_causal_order_and_a_joiner_from_each() {
 }
 
 /// `view` with `column` made to agree with the function.
-fn made_to_agree(want: &Expected, mut view: View, column: Column) -> View {
+fn made_to_agree(want: &Expected, mut view: View, column: Column, first: &View) -> View {
     match column {
+        Column::Ended => view.ended = first.ended.clone(),
         Column::Register => view.register = as_stored(&want.answer.register),
         Column::Superseded => view.superseded = want.answer.superseded.clone(),
         Column::Identity => view.identity_stands = want.answer.identity_stands,
@@ -2614,6 +2603,12 @@ fn made_otherwise(labels: &Labels, mut view: View, column: Column) -> Option<Vie
             view.superseded.insert("orders".into(), Some(at("C2")?));
         }
         Column::Presence => view.own_tombstone = Some(at("D")?),
+        Column::Ended => {
+            let floor = Some(labels.iter().find(|(n, _)| *n == "C2")?.1.hlc);
+            for (_, at_floor, _) in view.ended.values_mut() {
+                *at_floor = floor;
+            }
+        }
         Column::Identity => return None,
         other => panic!("no line is of {other:?}"),
     }
@@ -2645,8 +2640,10 @@ fn a_member_made_to_agree_or_to_differ_otherwise_misses_its_pin() {
             |missed: &[String], with: &str| missed.len() == 1 && missed[0].starts_with(with);
         for line in history_lines(shape) {
             let view = &views[line.seat];
-            let missed =
-                missed_with(line.seat, made_to_agree(&history.want, view.clone(), line.column));
+            let missed = missed_with(
+                line.seat,
+                made_to_agree(&history.want, view.clone(), line.column, &views[MEMBER]),
+            );
             assert!(starts(&missed, "no difference:"), "{order} {line:?}: {missed:?}");
             agreed += 1;
             if let Some(view) = made_otherwise(&history.labels, view.clone(), line.column) {
@@ -2663,7 +2660,7 @@ fn a_member_made_to_agree_or_to_differ_otherwise_misses_its_pin() {
             unnamed += 1;
         }
     }
-    // three orders of four lines and three of six; of those six, one is of a column that has two values
+    // three orders of four lines, three of seven and four of one; of those seven, one is of a column that has two values
     assert_eq!(
         (agreed, otherwise, unnamed),
         (30, 27, 20),
@@ -2692,14 +2689,686 @@ fn a_lifted_line_is_ignored_and_its_difference_reported() {
         assert_eq!(of_all, lines.len(), "{order}: every line is lifted, each difference reported");
         lifted_all += of_all;
         if shape == Shape::SeededThenMade {
-            // the seed's change alone: the four lines it keys lift, the two others are held
+            // the seed's change alone: the four lines it keys lift, the others are held
             let of_some = reported(&missed(&[Change::NoSeed], HISTORY_KINDS));
             assert_eq!(of_some, 4, "{order}: the register and superseded lines alone");
             lifted_some += of_some;
         }
     }
-    // three orders of four lines and three of six; the three of six again with the four of the seed's
+    // three orders of four lines, three of seven and four of one; the three of seven again with the four of the seed's
     assert_eq!((lifted_all, lifted_some), (30, 12), "premise: every line was lifted");
+}
+
+// -- Floor readers (presence first): does any reader see the floor a page joiner lacks? ---------------------------------------------------
+
+/// One entry of `member`'s own that `step` appends.
+fn new_of(world: &mut World, member: u8, step: &str) -> OplogEntry {
+    let before: BTreeSet<Stamp> =
+        own_entries(world.cluster.e(member as usize)).unwrap().keys().copied().collect();
+    world.steps(step);
+    let mut new: Vec<OplogEntry> = own_entries(world.cluster.e(member as usize))
+        .unwrap()
+        .into_values()
+        .filter(|entry| !before.contains(&entry.stamp))
+        .collect();
+    assert_eq!(new.len(), 1, "premise: {step} appends one entry: {new:?}");
+    new.remove(0)
+}
+
+/// The history of the drop `D` of the identity, met as an entry before the name is swapped, with four writes of B's to the identity:
+/// two below `D` (B's) and two above it (C's), a write and a delete each, all made by members that never met `D`.
+struct FloorWorld {
+    world: World,
+    /// The entries a member takes before a probe: the creation, two documents, `D`, the recreation, the stage and (if bound) the binding.
+    history: Vec<OplogEntry>,
+    /// The probes, by name.
+    probes: Vec<(&'static str, OplogEntry)>,
+    d: Stamp,
+}
+
+impl FloorWorld {
+    fn new(bound: bool) -> FloorWorld {
+        let mut world = World::empty();
+        let create = world.made("A.create(orders)@110");
+        let one = new_of(&mut world, A, "A.write(orders/1)@111");
+        let four = new_of(&mut world, A, "A.write(orders/4)@112");
+        world.steps("B<-A entries; C<-A entries");
+        let below_write = new_of(&mut world, B, "B.write(orders/2)@115");
+        let below_delete = new_of(&mut world, B, "B.delete(orders/1)@116");
+        let d = world.made("A.drop(orders)@120");
+        let above_write = new_of(&mut world, C, "C.write(orders/3)@125");
+        let above_delete = new_of(&mut world, C, "C.delete(orders/4)@126");
+        world.steps("B<-A entries");
+        let c2 = world.made("B.create(orders)@130");
+        let s = world.stage_by(C as usize, 140);
+        let mut history = vec![create, one, four, d.clone(), c2, s.clone()];
+        if bound {
+            history.push(world.bind_by(C as usize, 150, &s));
+        }
+        assert!(
+            below_delete.stamp.hlc < d.stamp.hlc && d.stamp.hlc < above_write.stamp.hlc,
+            "premise: two probes below D and two above"
+        );
+        FloorWorld {
+            d: d.stamp,
+            world,
+            history,
+            probes: vec![
+                ("write below D", below_write),
+                ("delete below D", below_delete),
+                ("write above D", above_write),
+                ("delete above D", above_delete),
+            ],
+        }
+    }
+
+    /// A member that took the history as entries, and the joiner that took its pages, both then given `probe` (none: neither).
+    fn pair(&self, probe: Option<&OplogEntry>) -> (Engine, tempfile::TempDir, Joiner, [String; 2]) {
+        let (member, dir) = fresh_member(self.world.cluster.base);
+        for entry in &self.history {
+            deliver(&member, entry).unwrap();
+        }
+        let joiner = Joiner::join(self.world.cluster.base, &member).unwrap();
+        let mut delivered = [String::new(), String::new()];
+        if let Some(probe) = probe {
+            for (at, e) in [&member, &joiner.engine].into_iter().enumerate() {
+                delivered[at] = match deliver(e, probe) {
+                    Ok(()) => "taken".to_string(),
+                    Err(stopped) => format!("stopped: {}", stopped.split(':').next().unwrap_or("")),
+                };
+                e.finish_purges_now().unwrap();
+            }
+        }
+        (member, dir, joiner, delivered)
+    }
+}
+
+impl FloorWorld {
+    /// [`Self::pair`], with `probe` given to the member alone: the joiner has not met it, and is behind the member by it.
+    fn pair_member_only(
+        &self,
+        probe: &OplogEntry,
+    ) -> (Engine, tempfile::TempDir, Joiner, [String; 2]) {
+        let (member, dir, joiner, _) = self.pair(None);
+        let taken = match deliver(&member, probe) {
+            Ok(()) => "taken".to_string(),
+            Err(stopped) => format!("stopped: {stopped}"),
+        };
+        member.finish_purges_now().unwrap();
+        (member, dir, joiner, [taken, "not delivered".to_string()])
+    }
+}
+
+/// What the readers of the identity answer on `e`: the floor docs' `floor_of` asks, presence first, the
+/// floor the other readers ask (`floor_of_id`, `floor_for` as conflict_winner asks it), the late drop's `removal_time`, the
+/// end the gone arm asks (`ended_at`), and the identity's documents 1 to 4 as held (the stamp, and whether it is a delete).
+fn what_the_readers_of_the_identity_say(e: &Engine) -> Vec<String> {
+    let identity = CollectionId::derive(DB, "orders");
+    let mut row = e.get_collection(DB, STAGE).unwrap();
+    row.id = identity;
+    row.name = "orders".into();
+    let docs_floor = {
+        let txn = e.begin_write(WriterHolder::Ddl).unwrap();
+        let floor = Engine::floor_of(&txn, &row).unwrap();
+        drop(txn);
+        floor
+    };
+    let txn = e.db().begin_read().unwrap();
+    let mut said = vec![
+        format!("docs floor_of (presence first): {docs_floor:?}"),
+        format!("floor_of_id: {:?}", e.floor_of_id(identity).unwrap()),
+        format!(
+            "floor_for (conflict_winner, docs re-pointed): {:?}",
+            crate::ended_marks::floor_for(&txn, &row).unwrap()
+        ),
+        format!("removal_time (late_drop): {:?}", e.removal_time(DB, "orders").unwrap()),
+        format!("ended_at (the gone arm re-pointed): {:?}", e.ended_at(identity).unwrap()),
+    ];
+    let docs = txn.open_table(tables::DOCS).unwrap();
+    for n in 1..=4i64 {
+        let key = crate::docs::doc_key(&DocId::Int64(n)).unwrap();
+        let held = docs.get((identity.0, key.as_slice())).unwrap().map(|raw| {
+            let record = codec::decode_doc_record(raw.value()).unwrap();
+            (record.stamp.hlc, record.deleted)
+        });
+        said.push(format!("document {n}: {held:?}"));
+    }
+    said
+}
+
+/// The function's whole answer over what `e` holds of the name, each column spelled.
+fn the_fold_of(e: &Engine) -> Vec<String> {
+    let txn = e.begin_write(WriterHolder::Ddl).unwrap();
+    let (answer, physicals) = crate::ended_marks::fold_of_what_is_held(&txn, DB, "orders").unwrap();
+    drop(txn);
+    let register: Vec<String> =
+        answer.register.iter().map(|(stamp, ev)| format!("{:?}:{ev:?}", stamp.hlc)).collect();
+    vec![
+        format!("serves: {:?}", answer.serves),
+        format!("floor (the life): {:?}", answer.floor.map(|s| s.hlc)),
+        format!("identity_stands: {}", answer.identity_stands),
+        format!("alive: {:?}", answer.alive),
+        format!(
+            "dead: {:?}",
+            answer.dead.iter().map(|(k, v)| (k.clone(), v.hlc)).collect::<Vec<_>>()
+        ),
+        format!("register: {register:?}"),
+        format!(
+            "superseded: {:?}",
+            answer
+                .superseded
+                .iter()
+                .map(|(k, v)| (k.clone(), v.map(|s| s.hlc)))
+                .collect::<Vec<_>>()
+        ),
+        format!("invalid: {:?}", answer.invalid.iter().map(|s| s.hlc).collect::<Vec<_>>()),
+        format!("physicals: {physicals:?}"),
+    ]
+}
+
+/// The cells where the member that met `D` as an entry and the joiner that took its pages answer differently, for the identity `served` (a
+/// stage made, not bound) or buried (bound), with nothing delivered after and with each of four writes to the identity delivered (a write
+/// and a delete, stamped just below `D` and just above it). Each is "case | what | member | joiner".
+fn where_the_pair_differs(bound: bool) -> Vec<String> {
+    let w = FloorWorld::new(bound);
+    let mut cases: Vec<(&str, Option<&OplogEntry>)> = vec![("no probe", None)];
+    cases.extend(w.probes.iter().map(|(name, entry)| (*name, Some(entry))));
+    let mut differs = Vec::new();
+    for (case, probe) in cases {
+        let (member, _dir, joiner, delivered) = w.pair(probe);
+        let mut readers = what_the_readers_of_the_identity_say(&member);
+        let mut theirs = what_the_readers_of_the_identity_say(&joiner.engine);
+        readers.push(format!("the probe: {}", delivered[0]));
+        theirs.push(format!("the probe: {}", delivered[1]));
+        readers.extend(the_fold_of(&member));
+        theirs.extend(the_fold_of(&joiner.engine));
+        assert_eq!(readers.len(), theirs.len(), "premise: the same cells");
+        for (x, y) in readers.iter().zip(&theirs) {
+            if x != y {
+                differs.push(format!("{case} | member {x} | joiner {y}"));
+            }
+        }
+    }
+    differs
+}
+
+/// What of the pair's answers is a floor of the identity, or follows from the joiner's not holding the hidden identity at all: the four
+/// floor readers, the write a member takes and a joiner stopped at, and the function's own `floor` (a column no caller reads).
+fn is_of_the_floor(cell: &str) -> bool {
+    is_a_floor_reader(cell) || cell.contains("member floor (the life)")
+}
+
+/// What of the pair's answers is a reader of the floor, or the probe a joiner meets.
+fn is_a_floor_reader(cell: &str) -> bool {
+    ["docs floor_of", "floor_of_id", "floor_for", "removal_time", "the probe"]
+        .iter()
+        .any(|reader| cell.contains(&format!("member {reader}")))
+}
+
+/// **PageFloor, measured (M3), the identity served.** A member that met `D`, a drop of the identity, as an entry before the name was
+/// swapped holds it as a fact; the joiner that took its pages does not (the page's burial of an id the register owns is deferred). With
+/// the identity served (a stage made and not bound) every reader of it, the function's whole answer and the documents each of four writes
+/// to the identity leaves are the same on both.
+#[test]
+fn the_readers_of_a_served_identity_agree_whether_the_pre_swap_drop_came_as_an_entry_or_a_page() {
+    assert_eq!(where_the_pair_differs(false), Vec::<String>::new());
+}
+
+/// **PageFloor, measured (M3), the identity buried (bound).** What the pair still agrees on: the end the gone arm asks, the documents each
+/// of the four writes leaves, and every column of the function's answer but its floor: `serves`, `identity_stands`, `alive`, `dead`,
+/// `register`, `superseded` and `invalid`. The function's own `floor` is the one column that differs (the member's facts hold `D` and the
+/// joiner's do not), and no caller reads it: the readers of a floor are presence first, and agree (the next row).
+#[test]
+fn the_function_and_the_documents_of_a_buried_identity_agree_between_the_entry_member_and_the_page_joiner()
+ {
+    let differs: Vec<String> =
+        where_the_pair_differs(true).into_iter().filter(|cell| !is_of_the_floor(cell)).collect();
+    assert_eq!(differs, Vec::<String>::new());
+}
+
+/// **PageFloor, cured by (β), the identity buried (bound).** The floor readers of the identity (`floor_of_id`, `floor_for` as
+/// conflict_winner asks it, `removal_time` as late_drop asks it, and docs' `floor_of`) and a write to the identity agree between the entry
+/// member and the page joiner, with a write below `D` and above it, and a delete. They were RED before the readers asked the register's
+/// mark first: the member answered `D` and the joiner none.
+#[test]
+fn the_floor_readers_of_a_buried_identity_agree_between_the_entry_member_and_the_page_joiner() {
+    let differs: Vec<String> =
+        where_the_pair_differs(true).into_iter().filter(|cell| is_a_floor_reader(cell)).collect();
+    assert_eq!(differs, Vec::<String>::new());
+}
+
+/// **U-presence-floor.** Where the register has put a mark under the identity, each floor reader answers the same on two members whose
+/// drop floors differ, and none of them asks the drop floor. The pair is FloorWorld's: M took `D`, a drop of the identity before the swap, as
+/// an entry (its drop floor is `D`), and J took M's pages (it holds no drop of the identity, so its drop floor is none), and both hold the
+/// register's mark of the identity. One leg for each reader; a reader that consults the drop floor under presence fails its own leg.
+#[test]
+fn u_presence_floor_each_floor_reader_answers_alike_where_the_drop_floors_of_the_pair_differ() {
+    let w = FloorWorld::new(true);
+    let (member, _dir, joiner, _) = w.pair(None);
+    let identity = CollectionId::derive(DB, "orders");
+    let drops_floor = |e: &Engine| {
+        crate::ended_marks::drops_floor(&e.db().begin_read().unwrap(), identity).unwrap()
+    };
+    let by_register = |e: &Engine| {
+        crate::ended_marks::marks_of(&e.db().begin_read().unwrap(), identity).unwrap().by_register
+    };
+    assert!(
+        by_register(&member).is_some() && by_register(&joiner.engine).is_some(),
+        "premise: the register's mark is present on both"
+    );
+    assert_eq!(drops_floor(&member), Some(w.d.hlc), "premise: M's drop floor is D");
+    assert_eq!(drops_floor(&joiner.engine), None, "premise: J's drop floor is none");
+    let said = |e: &Engine| {
+        let mut row = e.get_collection(DB, STAGE).unwrap();
+        row.id = identity;
+        row.name = "orders".into();
+        let docs = {
+            let txn = e.begin_write(WriterHolder::Ddl).unwrap();
+            let floor = Engine::floor_of(&txn, &row).unwrap();
+            drop(txn);
+            floor
+        };
+        let txn = e.db().begin_read().unwrap();
+        [
+            ("floor_of_id", format!("{:?}", e.floor_of_id(identity).unwrap())),
+            (
+                "conflict_winner's floor_for",
+                format!("{:?}", crate::ended_marks::floor_for(&txn, &row).unwrap()),
+            ),
+            ("late_drop's removal_time", format!("{:?}", e.removal_time(DB, "orders").unwrap())),
+            ("docs' floor_of", format!("{docs:?}")),
+        ]
+    };
+    let differs: Vec<String> = said(&member)
+        .into_iter()
+        .zip(said(&joiner.engine))
+        .filter(|((_, m), (_, j))| m != j)
+        .map(|((leg, m), (_, j))| format!("leg {leg}: M {m}, J {j}"))
+        .collect();
+    assert_eq!(
+        differs,
+        Vec::<String>::new(),
+        "M and J answer alike under the register's mark, leg by leg"
+    );
+}
+
+/// **R1: a dropper before the swap and a receiver after it derive the same end.** The world is the join's first race without the joiner: B
+/// makes a stage of `orders` at 120, A, which has not met the stage, drops `orders` at 130, makes it again at 135 and drops it at 140, and
+/// B and C then take A's drops as entries. The three members hold the same register rows and the same register mark under the identity,
+/// but A recorded its own two drops as FACTS (it did not own the id when it made them), and B and C, which took them once the id was owned,
+/// recorded none. A fact is bookkeeping of where a drop was recorded and no entry carries it, so an answer that counts the facts of an
+/// owned id differs between A and the two: the derived end of an owned id is the register's value, and facts under it are not read.
+#[test]
+fn a_dropper_before_the_swap_and_a_receiver_after_it_derive_the_same_end() {
+    let mut world = World::new();
+    world.stage(120);
+    world.made("A.drop(orders)@130");
+    world.made("A.create(orders)@135");
+    world.made("A.drop(orders)@140");
+    world.steps("A<-B entries; C<-B entries; C<-A entries");
+    assert!(world.cluster.quiesce(Route::Entries).unwrap(), "premise: the members quiesce");
+    let identity = CollectionId::derive(DB, "orders");
+    let members = [
+        ("A", world.cluster.e(A as usize)),
+        ("B", world.cluster.e(B as usize)),
+        ("C", world.cluster.e(C as usize)),
+    ];
+    let facts = |e: &Engine| {
+        crate::ended_marks::drop_facts_of(&e.db().begin_read().unwrap(), identity).unwrap().len()
+    };
+    let mark = |e: &Engine| {
+        crate::ended_marks::marks_of(&e.db().begin_read().unwrap(), identity).unwrap().by_register
+    };
+    for (name, e) in members {
+        assert!(mark(e).is_some(), "premise: {name} holds the register's mark of the identity");
+    }
+    assert!(facts(members[0].1) > 0, "premise: A recorded its own drops as facts");
+    assert_eq!(
+        facts(members[1].1) + facts(members[2].1),
+        0,
+        "premise: B and C recorded none (the id was owned when they took the drops)"
+    );
+    let said = |e: &Engine| {
+        let txn = e.db().begin_read().unwrap();
+        [
+            (
+                "ended_through",
+                format!("{:?}", crate::ended_marks::ended_through(&txn, identity).unwrap()),
+            ),
+            (
+                "derived floor",
+                format!("{:?}", crate::ended_marks::derived_floor(&txn, identity).unwrap()),
+            ),
+            ("floor_of_id", format!("{:?}", e.floor_of_id(identity).unwrap())),
+            ("removal_time", format!("{:?}", e.removal_time(DB, "orders").unwrap())),
+        ]
+    };
+    let of_a = said(members[0].1);
+    let mut differs = Vec::new();
+    for (name, e) in &members[1..] {
+        for ((what, a), (_, theirs)) in of_a.iter().zip(said(e)) {
+            if *a != theirs {
+                differs.push(format!("{what}: A {a}, {name} {theirs}"));
+            }
+        }
+    }
+    assert_eq!(differs, Vec::<String>::new(), "A, B and C derive one end for the identity");
+}
+
+/// **R1': the definition floor of the physical that takes the identity's definitions is one on every member.** The W3 world (stage@120 by
+/// B, A.drop@130, A.create@135, A.drop@140, entries to B and C) and a binding of the stage at 150, so that the stage takes what the
+/// identity held. The floor the taking physical gets (`CollectionMeta::definition_floor`) rides a page and decides which definitions are
+/// carried, so it must be one answer: A, which recorded its two drops as facts, B and C, which took them as register rows only, and a joiner
+/// from each (a page carries the floor), hold the same floor and the same definitions. A floor that counted the facts of the owned id would
+/// give A the newer drop and the others less.
+#[test]
+#[ignore = "red until M4: definition_floor converges"]
+fn the_definition_floor_of_the_physical_that_takes_a_buried_identity_is_one_answer_on_every_member()
+{
+    let mut world = World::new();
+    let stage = world.stage(120);
+    world.made("A.drop(orders)@130");
+    world.made("A.create(orders)@135");
+    world.made("A.drop(orders)@140");
+    world.steps("A<-B entries; C<-B entries; C<-A entries");
+    world.bind_by(CREATOR, 150, &stage);
+    world.steps(
+        "A<-B entries; C<-B entries; C<-A entries; B<-A entries; B<-C entries; A<-C entries",
+    );
+    assert!(world.cluster.quiesce(Route::Entries).unwrap(), "premise: the members quiesce");
+    let from_a = world.joined(HOLDER);
+    let from_b = world.joined(CREATOR);
+    for j in [&from_a, &from_b] {
+        j.catch_up(&world.cluster, Route::Entries).unwrap();
+    }
+    let said = |e: &Engine| {
+        let row = e.get_collection(DB, STAGE).expect("the stage is held");
+        format!(
+            "definition_floor {:?}, indexes {:?}",
+            row.definition_floor,
+            row.indexes.iter().map(|i| (i.id, i.name.clone())).collect::<Vec<_>>(),
+        )
+    };
+    let of_a = said(world.cluster.e(A as usize));
+    let mut differs = Vec::new();
+    for (who, e) in [
+        ("B", world.cluster.e(B as usize)),
+        ("C", world.cluster.e(C as usize)),
+        ("joiner from A", &from_a.engine),
+        ("joiner from B", &from_b.engine),
+    ] {
+        let theirs = said(e);
+        if theirs != of_a {
+            differs.push(format!("{who}: {theirs}, A: {of_a}"));
+        }
+    }
+    assert_eq!(
+        differs,
+        Vec::<String>::new(),
+        "the taking physical's floor and definitions on every member"
+    );
+}
+
+/// **R3: the removal time of a buried identity is a finite stamp, the burial's, on every member.** The PageFloor world with the identity
+/// bound (buried at the binding, 150): the member that took the history as entries and the joiner that took its pages tell the same
+/// `removal_time`, `Complete` at the binding's stamp, and never a maximum.
+#[test]
+fn the_removal_time_of_a_buried_identity_is_the_finite_burial_stamp_on_every_member() {
+    let w = FloorWorld::new(true);
+    let (member, _dir, joiner, _) = w.pair(None);
+    let identity = CollectionId::derive(DB, "orders");
+    let burial = |e: &Engine| {
+        crate::ended_marks::marks_of(&e.db().begin_read().unwrap(), identity)
+            .unwrap()
+            .by_register
+            .expect("the register's mark")
+            .hlc
+    };
+    let at = member.get_collection(DB, STAGE).map(|_| ()).is_ok();
+    assert!(at, "premise: the stage is held");
+    assert_eq!(burial(&member), burial(&joiner.engine), "premise: the same burial on both");
+    for (who, e) in [("member", &member), ("joiner", &joiner.engine)] {
+        assert_eq!(
+            e.removal_time(DB, "orders").unwrap(),
+            RemovalTime::Complete(burial(e)),
+            "{who}: T is the burial stamp, finite"
+        );
+        assert_ne!(
+            e.removal_time(DB, "orders").unwrap(),
+            RemovalTime::Complete(Hlc::MAX),
+            "{who}: never a maximum"
+        );
+    }
+}
+
+/// **R3: a later drop of a buried name moves the removal time.** The same world, then a drop of the name at 200 delivered to both: T is
+/// the drop's time on both, as it was at f87131ba (it read the tombstone). A time that stopped at the burial would never be above what a
+/// receiver was told, and the later drop would never be told.
+#[test]
+fn the_removal_time_of_a_buried_name_follows_a_later_drop_on_every_member() {
+    let mut w = FloorWorld::new(true);
+    let (member, _dir, joiner, _) = w.pair(None);
+    let late = w.world.made("B.drop(orders)@200");
+    for (who, e) in [("member", &member), ("joiner", &joiner.engine)] {
+        let before = e.removal_time(DB, "orders").unwrap();
+        deliver(e, &late).unwrap();
+        let after = e.removal_time(DB, "orders").unwrap();
+        assert_ne!(before, after, "{who}: the drop moved T");
+        assert_eq!(
+            after,
+            RemovalTime::Complete(late.stamp.hlc),
+            "{who}: T is the time of the later drop"
+        );
+    }
+}
+
+/// What `e` holds of the identity's drops, as provenance: the facts' hlcs, the register's drop rows' hlcs, the registers' events and
+/// the marks' `by_register`.
+fn the_provenance_of_the_identity(e: &Engine) -> String {
+    use crate::ended_marks::EndedReads;
+    let identity = CollectionId::derive(DB, "orders");
+    let txn = e.db().begin_read().unwrap();
+    let facts: Vec<Hlc> = txn.facts_under(identity).unwrap().iter().map(|f| f.stamp.hlc).collect();
+    let rows: Vec<Hlc> =
+        txn.register_drop_rows(identity).unwrap().iter().map(|(s, _)| s.hlc).collect();
+    let marks = txn.marks_under(identity).unwrap();
+    format!(
+        "facts {facts:?}, register drop rows {rows:?}, by_register {:?}",
+        marks.by_register.map(|s| s.hlc)
+    )
+}
+
+/// **D4-2, measured.** A drop of the identity met before the name was swapped is a drop FACT and never one of the register's own
+/// drop rows: the pass writes a row only for a drop the function names as an event of the register, and the register of
+/// this world holds none. Nor does the page carry it as a register event. With the identity served the page's burial is recorded (the
+/// register owns nothing under the id yet), so both hold the fact; buried, the page's burial is deferred and the joiner holds no fact, so
+/// nothing in its register or its marks stands for `D`. What the two share is `by_register`, the binding's stamp.
+#[test]
+fn a_pre_swap_drop_is_a_fact_and_no_register_drop_row_and_the_page_joiner_is_given_none_once_the_identity_is_owned()
+ {
+    for bound in [false, true] {
+        let w = FloorWorld::new(bound);
+        let (member, _dir, joiner, _) = w.pair(None);
+        let (m, j) = (
+            the_provenance_of_the_identity(&member),
+            the_provenance_of_the_identity(&joiner.engine),
+        );
+        let d = w.d.hlc;
+        let by_register = if bound { "Some(Hlc(".to_string() } else { "None".to_string() };
+        assert!(
+            m.starts_with(&format!(
+                "facts [{d:?}], register drop rows [], by_register {by_register}"
+            )),
+            "bound {bound}, member: {m}"
+        );
+        let facts = if bound { "facts []".to_string() } else { format!("facts [{d:?}]") };
+        assert!(
+            j.starts_with(&format!("{facts}, register drop rows [], by_register {by_register}")),
+            "bound {bound}, joiner: {j}"
+        );
+        assert_eq!(
+            m.split("by_register").last(),
+            j.split("by_register").last(),
+            "bound {bound}: the binding's stamp is the same on both"
+        );
+    }
+}
+
+/// One full round of J's pull from M ([`entries_bringing`], which itself takes a scoped page where it stops at an entry of a collection
+/// J lacks): what it answered, the pages it took, and where J stands after it.
+struct Round {
+    result: Res<()>,
+    scoped_pages: u32,
+    whole_pages: u32,
+    /// Where J is behind M from, if it is.
+    behind: Option<Hlc>,
+    documents_equal: bool,
+    /// The position J witnesses for each origin M holds, and M's own (the inbound window from the one peer there is).
+    positions: Vec<(Origin, Hlc, Hlc)>,
+}
+
+/// The positions of `joiner` against `member`'s, for every origin `member` holds.
+fn the_positions(joiner: &Engine, member: &Engine) -> Vec<(Origin, Hlc, Hlc)> {
+    let theirs = member.version_vector().unwrap();
+    let mine = joiner.witnessed_vector().unwrap();
+    theirs.iter().map(|(origin, held)| (origin, mine.get(origin), held)).collect()
+}
+
+/// What [`the_rounds_after_the_stop`] answers: what the delivery said, J's positions before the first round, the positions it was taken
+/// from, and each round.
+type AfterTheStop = ([String; 2], Option<Hlc>, Vec<(Origin, Hlc, Hlc)>, Vec<Round>);
+
+/// What J does after the stop, round by round, pulling from M by the transport's route ([`entries_bringing`]), with the probe delivered
+/// to both first. Answers what the delivery said, J's positions before the first round, and each round.
+fn the_rounds_after_the_stop(
+    bound: bool,
+    probe: impl FnOnce(&mut FloorWorld) -> OplogEntry,
+    to_the_joiner: bool,
+    rounds: usize,
+) -> AfterTheStop {
+    let mut w = FloorWorld::new(bound);
+    let entry = probe(&mut w);
+    let (member, _dir, joiner, delivered) =
+        if to_the_joiner { w.pair(Some(&entry)) } else { w.pair_member_only(&entry) };
+    let behind_before = joiner.behind(&member).unwrap();
+    let positions_before = the_positions(&joiner.engine, &member);
+    let documents = |e: &Engine| {
+        what_the_readers_of_the_identity_say(e)
+            .into_iter()
+            .filter(|cell| cell.starts_with("document"))
+            .collect::<Vec<_>>()
+    };
+    let mut level = JoinerLevel::default();
+    let mut out = Vec::new();
+    for _ in 0..rounds {
+        let result = entries_bringing(&joiner.engine, &member, &mut level, &mut Brought::default());
+        out.push(Round {
+            result,
+            scoped_pages: level.scoped_pages,
+            whole_pages: level.whole_pages,
+            behind: joiner.behind(&member).unwrap(),
+            documents_equal: documents(&member) == documents(&joiner.engine),
+            positions: the_positions(&joiner.engine, &member),
+        });
+    }
+    (delivered, behind_before, positions_before, out)
+}
+
+/// **PageFloor, liveness (M3), the identity buried (bound).** A page joiner J that meets a write to the buried identity (a
+/// collection it holds no row of, its burial deferred by the page, and the register's mark its only word on it: G-d1 leg one) is not stuck: within three full rounds of [`entries_bringing`] its round
+/// answers `Ok` and not the stop at an entry of an unknown collection, J is level with M (behind nowhere), the identity's documents are
+/// equal, and J's position for every origin M holds has reached M's and never moved back between rounds. The write is below `D`, above
+/// it, or a delete above it.
+///
+/// **One peer.** FloorWorld has one source, M; J pulls from nothing else, so "the inbound windows from every peer" is the one window from
+/// M: J's witnessed position for each origin M holds, which is what a window from M advances.
+///
+/// **Two kinds of probe.** The probes FloorWorld holds (`FloorWorld::probes`) were written by origins whose later entries are in the
+/// history J took as pages, so each is BELOW J's position for its origin: after the stop J is already level with M and no window of
+/// M's carries the entry again, so those rounds are vacuous (the row says so, and asserts it: J is level before the first round, and
+/// stays so), and J is given them as well and takes them as history. The fresh probes are written by B after J joined, above J's
+/// position for B, and given to M alone, so J is behind M and its pull is what brings them: a write and a delete above `D`.
+#[test]
+fn a_page_joiner_gets_past_a_write_to_the_buried_identity_within_three_rounds() {
+    type Probe = Box<dyn FnOnce(&mut FloorWorld) -> OplogEntry>;
+    let held = |name: &'static str| -> (&'static str, bool, Probe) {
+        (
+            name,
+            false,
+            Box::new(move |w: &mut FloorWorld| {
+                w.probes.iter().find(|(n, _)| *n == name).expect("a probe").1.clone()
+            }),
+        )
+    };
+    let fresh = |name: &'static str, step: &'static str| -> (&'static str, bool, Probe) {
+        (name, true, Box::new(move |w: &mut FloorWorld| new_of(&mut w.world, B, step)))
+    };
+    let cases = [
+        held("write below D"),
+        held("write above D"),
+        held("delete above D"),
+        fresh("fresh write above D", "B.write(orders/5)@160"),
+        // B holds none of the documents of the identity (it made the name afresh at 130), so it writes one and deletes it; the write is
+        // not given to anyone, and the delete is the probe
+        (
+            "fresh delete above D",
+            true,
+            Box::new(|w: &mut FloorWorld| {
+                w.world.steps("B.write(orders/6)@159");
+                new_of(&mut w.world, B, "B.delete(orders/6)@161")
+            }),
+        ),
+    ];
+    for (probe, behind_expected, make) in cases {
+        let (delivered, behind_before, before, rounds) =
+            the_rounds_after_the_stop(true, make, !behind_expected, 3);
+        assert!(delivered[0] == "taken", "{probe}: premise: M took it: {delivered:?}");
+        // a held probe is given to J as well, which takes it as history (G-d1 leg one); a fresh one is for J's pull alone to bring
+        let given = if behind_expected { "not delivered" } else { "taken" };
+        assert_eq!(delivered[1], given, "{probe}: premise: what J was given: {delivered:?}");
+        let level = |positions: &[(Origin, Hlc, Hlc)]| positions.iter().all(|(_, j, m)| j >= m);
+        assert_eq!(
+            (behind_before.is_some(), !level(&before)),
+            (behind_expected, behind_expected),
+            "{probe}: premise: J is behind M after the stop only for a fresh probe: {behind_before:?} at {before:?}"
+        );
+        let mut last = before;
+        for (at, round) in rounds.iter().enumerate() {
+            for ((origin, then, _), (_, now, _)) in last.iter().zip(&round.positions) {
+                assert!(
+                    now >= then,
+                    "{probe}, round {}: J's position for {origin:?} moved back",
+                    at + 1
+                );
+            }
+            last = round.positions.clone();
+        }
+        let done = rounds.iter().position(|round| round.result.is_ok() && round.behind.is_none());
+        let done = done.unwrap_or_else(|| {
+            panic!(
+                "{probe}: J is not level in three rounds: {:?}",
+                rounds
+                    .iter()
+                    .map(|r| (&r.result, r.behind, r.scoped_pages, r.whole_pages))
+                    .collect::<Vec<_>>()
+            )
+        });
+        let round = &rounds[done];
+        assert!(
+            !round.result.as_ref().is_err_and(|stop| stop.contains("unknown collection")),
+            "{probe}: still stopped at an entry of an unknown collection"
+        );
+        assert!(
+            round.documents_equal,
+            "{probe}: the identity's documents differ after round {}",
+            done + 1
+        );
+        assert!(
+            level(&round.positions),
+            "{probe}: a window from M did not carry J past M's position: {:?}",
+            round.positions
+        );
+    }
 }
 
 // -- A parked binding above a drop and a write, released ------------------------------------------------------------
@@ -2810,7 +3479,7 @@ fn a_pin_lifts_by_its_changes_and_its_kinds() {
     // The one history's lines with the four kinds they name PASSED AS CONVERTED (the tree has converted none) and one
     // change in: exactly these lift
     let lifted_by = |change: Change| -> Vec<(Shape, usize, Column)> {
-        [Shape::DropAfterBinding, Shape::SeededThenMade]
+        [Shape::DropAfterBinding, Shape::SeededThenMade, Shape::Equal]
             .into_iter()
             .flat_map(|shape| history_lines(shape).iter().map(move |line| (shape, line)))
             .filter(|(_, line)| line.key.lifted(&[change], HISTORY_KINDS))
@@ -2859,7 +3528,6 @@ fn pins_lifted(landed: &[Change], converted: &[Kind]) -> Vec<&'static str> {
         ("the stamp pin", STAMP_PIN),
         ("the creator's hidden identity", THE_HIDDEN_IDENTITY_PIN),
         ("the joiner that lacks the identity's tombstone", THE_LACKING_JOINER_PIN),
-        ("the stopped joiner", THE_STOPPED_JOINER_PIN),
         ("R1 not enforced", R1_NOT_ENFORCED_PIN),
     ];
     let of_lines = DROP_AFTER_BINDING
@@ -2901,13 +3569,7 @@ fn the_guard_names_what_each_change_lifts() {
         (&[Readers], vec![]),
         (
             &[FirstRow, Readers],
-            vec![
-                "PIN P",
-                "the stamp pin",
-                "the joiner that lacks the identity's tombstone",
-                "the stopped joiner",
-                line1,
-            ],
+            vec!["PIN P", "the stamp pin", "the joiner that lacks the identity's tombstone", line1],
         ),
         (&[NoScopedStage], vec!["R1 not enforced"]),
     ];
@@ -2926,7 +3588,6 @@ fn a_kind_not_converted_keeps_every_line_that_names_it() {
         "the stamp pin",
         "the creator's hidden identity",
         "the joiner that lacks the identity's tombstone",
-        "the stopped joiner",
         "R1 not enforced",
     ];
     assert_eq!(pins_lifted(&EVERY_CHANGE, &[]), single_rows, "no kind converted");
@@ -2944,7 +3605,7 @@ fn a_kind_not_converted_keeps_every_line_that_names_it() {
 // -- The pins the comparison consults -------------------------------------------------------------------------------
 
 /// Every change.
-const EVERY_CHANGE: [Change; 7] = [
+const EVERY_CHANGE: [Change; 8] = [
     Change::NoSeed,
     Change::DropRule,
     Change::DatabaseBurials,
@@ -2952,6 +3613,7 @@ const EVERY_CHANGE: [Change; 7] = [
     Change::FirstRow,
     Change::Readers,
     Change::NoScopedStage,
+    Change::ShadowDeferral,
 ];
 
 /// Every kind of fact.

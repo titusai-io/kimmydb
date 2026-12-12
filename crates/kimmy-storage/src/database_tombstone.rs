@@ -97,9 +97,10 @@ impl Notify<'_> {
 }
 
 impl Engine {
-    /// When `db`'s drop was recorded, if a tombstone still records it.
+    /// When `db`'s drop was recorded, if a tombstone still records it. A reader: the database's id is never one the register decides,
+    /// so this is the tombstone, asked through [`Self::ended_at`] with the rest.
     pub fn database_dropped_at(&self, db: &str) -> Result<Option<Stamp>> {
-        self.collection_dropped_at(database_drop_id(db))
+        self.ended_at(database_drop_id(db))
     }
 
     /// The stamp of the drop that makes a creation history, if there is one: a

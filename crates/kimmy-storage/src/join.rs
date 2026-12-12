@@ -71,13 +71,7 @@ impl Engine {
     pub(crate) fn read_held(txn: &WriteTxn<'_>, meta: CollectionMeta) -> Result<Held> {
         let tombstones = Self::tombstones_of(txn, meta.id)?;
         // The tombstone the id holds NOW: the burial that follows moves it to the binding's stamp, which is not a boundary of the life
-        let dropped = {
-            let table = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-            match table.get(meta.id.0)? {
-                Some(raw) => Some(crate::codec::decode_oplog_key(raw.value())?.hlc),
-                None => None,
-            }
-        };
+        let dropped = crate::ended_marks::definition_floor_at(txn, meta.id)?;
         let definition_floor =
             [meta.floor_in_force(), meta.definition_floor, dropped].into_iter().flatten().max();
         Ok(Held {

@@ -794,7 +794,7 @@ impl Engine {
         let mut facets = BTreeMap::new();
         for meta in &metas {
             let row = live_digest::kept_row(&rows, meta.id.0)?.unwrap_or_default();
-            let dropped = Self::collection_dropped_at_in(txn, meta.id)?;
+            let dropped = crate::ended_marks::ended_at(txn, meta.id)?;
             let quiet =
                 row.maxw.iter().all(|(origin, hlc)| above_cut(cut, *origin, *hlc).is_none());
             let bare =
@@ -817,7 +817,7 @@ impl Engine {
                 match tombstoned.get(&meta.db) {
                     Some(known) => *known,
                     None => {
-                        let held = Self::collection_dropped_at_in(
+                        let held = crate::ended_marks::ended_at(
                             txn,
                             kimmy_core::database_drop_id(&meta.db),
                         )?;

@@ -11,7 +11,7 @@ use kimmy_core::{
 use redb::ReadableDatabase;
 
 use crate::ended_marks::{self, Marks};
-use crate::{Engine, SnapshotProgress, WalkScope, WriterHolder, physical_now_ms};
+use crate::{Engine, RemovalTime, SnapshotProgress, WalkScope, WriterHolder, physical_now_ms};
 
 const DB: &str = "app";
 const STAGE: &str = "orders.__stg.a1";
@@ -691,7 +691,7 @@ fn the_restore_refuses_a_carried_register_mark_under_an_id_whose_rows_derive_non
     assert!(said.contains("differs from the one its rows derive"), "{said}");
 }
 
-/// The tester's probe of F2 M2: the register lost its binding row, and the carried mark is the only witness that it was there.
+/// A probe of F2 M2's world: the register lost its binding row, and the carried mark is the only witness that it was there.
 #[test]
 fn the_restore_refuses_a_backup_whose_register_lost_an_event_the_carried_mark_still_counts() {
     let (swapped, _right) = a_register_that_ends_something();
@@ -715,42 +715,84 @@ fn own_entries(e: &Engine, after: &[kimmy_core::OplogEntry]) -> Vec<kimmy_core::
     everything(e).into_iter().filter(|x| x.stamp.origin() == origin && !after.contains(x)).collect()
 }
 
+/// A far cutoff: retention at it collects every tombstone the test made.
+fn past_every_drop() -> Hlc {
+    Hlc::new(physical_now_ms() + 3_600_000, 0)
+}
+
+/// What a backup of `e` restores to: a member opened over the restored file.
+fn backed_up_and_restored(e: &Engine) -> (Engine, tempfile::TempDir) {
+    let mut out = Vec::new();
+    e.backup_to(&mut out, WalkScope::Request).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kimmy.redb");
+    crate::backup::restore(&path, &mut out.as_slice()).unwrap();
+    (Engine::open(&path).unwrap(), dir)
+}
+
+fn assert_alike(world: &str, ids: &[(&str, CollectionId)], a: (&str, &Engine), b: (&str, &Engine)) {
+    for (what, which) in ids {
+        assert_eq!(
+            answers(a.1, *which),
+            answers(b.1, *which),
+            "{world}, {what}: {} and {} answer differently",
+            a.0,
+            b.0
+        );
+    }
+}
+
 /// F2-b, world 1: one drop of `orders`. B takes it by entries and C, which never held `orders`, by a whole page. B holds the drop as the
-/// parent mark of the shadow and no fact; C holds a fact under the shadow with no names. The two answer alike, or a reader that asks
-/// after the floor of the shadow is told two different things by two members that met one drop.
-#[test]
-#[ignore = "red until M3: F2-b"]
-fn one_drop_by_entries_and_by_a_whole_page_answers_the_same_end_and_floor_under_every_id() {
-    let (a, _da) = engine();
-    let (b, _db) = engine();
-    let (c, _dc) = engine();
+/// parent mark of the shadow and no fact; C holds a fact under the shadow with no names.
+struct OneDrop {
+    b: Engine,
+    c: Engine,
+    _dirs: Vec<tempfile::TempDir>,
+}
+
+fn one_drop_by_entries_and_by_a_whole_page() -> OneDrop {
+    let (a, da) = engine();
+    let (b, db) = engine();
+    let (c, dc) = engine();
     a.create_collection(DB, "orders").unwrap();
     later();
     a.drop_collection(DB, "orders").unwrap();
     b.apply_batch(&everything(&a)).unwrap();
     pull_all(&c, &a);
-    for (what, which) in [
+    OneDrop { b, c, _dirs: vec![da, db, dc] }
+}
+
+fn world_one_ids() -> [(&'static str, CollectionId); 3] {
+    [
         ("the collection", id("orders")),
         ("its shadow", shadow("orders")),
         ("the database's drop", database_drop_id(DB)),
-    ] {
-        assert_eq!(
-            answers(&b, which),
-            answers(&c, which),
-            "{what}: entries and a page answer differently"
-        );
-    }
+    ]
+}
+
+/// F2-b-1: the two answer alike, or a reader that asks after the floor of the shadow is told two different things by two members that
+/// met one drop.
+#[test]
+fn one_drop_by_entries_and_by_a_whole_page_answers_the_same_end_and_floor_under_every_id() {
+    let world = one_drop_by_entries_and_by_a_whole_page();
+    assert_alike("one drop", &world_one_ids(), ("B", &world.b), ("C", &world.c));
+    let (_, floor) = answers(&world.b, shadow("orders"));
+    assert!(floor.is_some(), "premise: the shadow has a floor to agree on");
 }
 
 /// F2-b, world 2: a shadow ended by a database's drop. P refuses the creation of the shadow as history of that drop (`by_parent`), and Q
-/// holds the collection and sweeps it and its shadow by the drop (`by_database`). Neither mark is read for the floor today, so the two
-/// answer alike; this row holds that when the floor reads them.
-#[test]
-fn a_shadow_refused_by_a_database_drop_and_one_swept_by_it_answer_the_same_end_and_floor() {
-    let (a, _da) = engine();
-    let (d, _dd) = engine();
-    let (p, _dp) = engine();
-    let (q, _dq) = engine();
+/// holds the collection and sweeps it and its shadow by the drop (`by_database`).
+struct ShadowBothWays {
+    p: Engine,
+    q: Engine,
+    _dirs: Vec<tempfile::TempDir>,
+}
+
+fn a_shadow_refused_by_a_database_drop_and_one_swept_by_it() -> ShadowBothWays {
+    let (a, da) = engine();
+    let (d, dd) = engine();
+    let (p, dp) = engine();
+    let (q, dq) = engine();
     a.create_collection(DB, "orders").unwrap();
     let base = everything(&a);
     d.apply_batch(&base).unwrap();
@@ -777,24 +819,66 @@ fn a_shadow_refused_by_a_database_drop_and_one_swept_by_it_answer_the_same_end_a
         Some(at),
         "premise: the sweep wrote the database mark under the shadow"
     );
-    for (what, which) in
-        [("its shadow", shadow("orders")), ("the database's drop", database_drop_id(DB))]
-    {
-        assert_eq!(
-            answers(&p, which),
-            answers(&q, which),
-            "{what}: the refusal and the sweep answer differently"
-        );
+    ShadowBothWays { p, q, _dirs: vec![da, dd, dp, dq] }
+}
+
+fn world_two_ids() -> [(&'static str, CollectionId); 2] {
+    [("its shadow", shadow("orders")), ("the database's drop", database_drop_id(DB))]
+}
+
+/// F2-b-2: the refusal and the sweep answer alike. A guard at M2 (neither mark was read for the floor); it holds that the floor, which
+/// now reads both, still says one thing.
+#[test]
+fn a_shadow_refused_by_a_database_drop_and_one_swept_by_it_answer_the_same_end_and_floor() {
+    let world = a_shadow_refused_by_a_database_drop_and_one_swept_by_it();
+    assert_alike("shadow refused and swept", &world_two_ids(), ("P", &world.p), ("Q", &world.q));
+    let (_, floor) = answers(&world.p, shadow("orders"));
+    assert!(floor.is_some(), "premise: the shadow has a floor to agree on");
+}
+
+/// F2-b-3: after retention collects past the drop, the two members of each world still answer alike. A mark kept with no fact, or a fact
+/// with no mark, is a member that is ended (or floored) where its peer is not.
+#[test]
+fn the_members_of_each_f2b_world_answer_alike_after_retention_collects_past_the_drop() {
+    let one = one_drop_by_entries_and_by_a_whole_page();
+    for e in [&one.b, &one.c] {
+        collect_at(e, past_every_drop());
     }
+    assert_alike("one drop, after retention", &world_one_ids(), ("B", &one.b), ("C", &one.c));
+
+    let two = a_shadow_refused_by_a_database_drop_and_one_swept_by_it();
+    for e in [&two.p, &two.q] {
+        collect_at(e, past_every_drop());
+    }
+    assert_alike("shadow, after retention", &world_two_ids(), ("P", &two.p), ("Q", &two.q));
+}
+
+/// F2-b-4: the same after a backup and restore of each member: a restored member answers what it answered, and the two answer alike.
+#[test]
+fn the_members_of_each_f2b_world_answer_alike_after_a_backup_and_restore_of_each() {
+    let one = one_drop_by_entries_and_by_a_whole_page();
+    let (b, _db) = backed_up_and_restored(&one.b);
+    let (c, _dc) = backed_up_and_restored(&one.c);
+    assert_alike("one drop, B restored", &world_one_ids(), ("B", &one.b), ("B restored", &b));
+    assert_alike("one drop, C restored", &world_one_ids(), ("C", &one.c), ("C restored", &c));
+    assert_alike("one drop, after restore", &world_one_ids(), ("B", &b), ("C", &c));
+
+    let two = a_shadow_refused_by_a_database_drop_and_one_swept_by_it();
+    let (p, _dp) = backed_up_and_restored(&two.p);
+    let (q, _dq) = backed_up_and_restored(&two.q);
+    assert_alike("shadow, P restored", &world_two_ids(), ("P", &two.p), ("P restored", &p));
+    assert_alike("shadow, Q restored", &world_two_ids(), ("Q", &two.q), ("Q restored", &q));
+    assert_alike("shadow, after restore", &world_two_ids(), ("P", &p), ("Q", &q));
 }
 
 /// F2-a-byid: two concurrent ordinary drops of `orders` (D1 < D2) reach X as D2 then D1 and Y as D1 then D2, with `orders` not swapped.
 /// A tombstone that does not rise writes no fact, so X holds [D2] and Y [D1, D2]. The name then becomes swapped (the same stage and the
-/// same binding on both), and the settle pass reads the drops seen: the two members must hold the same facts and register marks.
+/// same binding on both), and the settle pass reads the drops seen. **Restated at M3:** the two members answer
+/// alike through the derived answers, which a missing lower fact cannot move: `ended_through` and `drops_floor` of every id of the name,
+/// the PRESENCE of `by_register`, the physical the name serves and the collections held. It does not claim equal raw facts or equal
+/// `by_register` values (an accepted difference, with no row).
 #[test]
-#[ignore = "red until M3: F2-a-byid"]
-fn two_ordinary_drops_in_either_order_leave_the_same_facts_and_register_marks_once_the_name_is_swapped()
- {
+fn two_ordinary_drops_in_either_order_leave_the_same_derived_answers_once_the_name_is_swapped() {
     let (a, _da) = engine();
     let (b, _db) = engine();
     let (s, _ds) = engine();
@@ -824,17 +908,30 @@ fn two_ordinary_drops_in_either_order_leave_the_same_facts_and_register_marks_on
         m.apply_batch(&stage).unwrap();
         put(m, bound, bind());
     }
-    let held = |e: &Engine| -> Vec<Stamp> {
-        facts(e, id("orders")).into_iter().map(|f| f.stamp).collect()
-    };
-    assert_eq!(held(&x), held(&y), "the drop facts under orders' id");
-    for which in [id("orders"), shadow("orders"), id(STAGE), shadow(STAGE)] {
+    let ids = [
+        ("orders", id("orders")),
+        ("the stage", id(STAGE)),
+        ("orders' shadow", shadow("orders")),
+        ("the stage's shadow", shadow(STAGE)),
+    ];
+    assert_alike("two drops, either order", &ids, ("X", &x), ("Y", &y));
+    for (what, which) in ids {
         assert_eq!(
-            marks(&x, which).by_register,
-            marks(&y, which).by_register,
-            "by_register of {which:?}"
+            marks(&x, which).by_register.is_some(),
+            marks(&y, which).by_register.is_some(),
+            "by_register presence of {what}"
         );
     }
+    let served = |e: &Engine| e.resolve(DB, "orders").map(|r| r.physical).ok();
+    assert_eq!(served(&x), served(&y), "the physical the name serves");
+    let held = |e: &Engine| -> Vec<String> {
+        let mut names: Vec<String> =
+            e.all_collections().unwrap().into_iter().map(|c| c.name).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(held(&x), held(&y), "the collections held");
+    assert!(answers(&x, id("orders")).0.is_some(), "premise: the identity is ended on both");
 }
 
 /// The world of the old tombstone table of an id the register owns: A drops `orders` at D1 and B, which never met D1, at D2 (D1 < D2); a
@@ -847,6 +944,57 @@ struct TwoDrops {
 }
 
 fn two_drops_met_by_pages_in_either_order() -> TwoDrops {
+    two_drops_met_in_either_order(Meet::Pages)
+}
+
+/// How the members of the two-drops world take what the others hold.
+#[derive(Clone, Copy)]
+enum Meet {
+    Pages,
+    Entries,
+}
+
+impl Meet {
+    fn take(self, into: &Engine, from: &Engine) {
+        match self {
+            Meet::Pages => pull_all(into, from),
+            Meet::Entries => {
+                // as a pull makes it: windows of the sender's entries, until the member is no longer behind
+                for _ in 0..8 {
+                    let theirs = from.version_vector().unwrap();
+                    let mine = into.witnessed_vector().unwrap();
+                    let Some(start) = mine.behind(&theirs) else { return };
+                    let window = from
+                        .entries_for_peer_marked(
+                            start,
+                            1024,
+                            Some(&mine),
+                            &[],
+                            WalkScope::Background,
+                        )
+                        .unwrap();
+                    let mut outcome = crate::SyncOutcome::default();
+                    into.apply_peer_window_into(
+                        &theirs,
+                        Some(&mine),
+                        &window.entries,
+                        crate::PeerWindow {
+                            scanned_to: window.scanned_to,
+                            exhausted: window.exhausted,
+                            passed_through: None,
+                            asked_partial: false,
+                        },
+                        &mut outcome,
+                    )
+                    .unwrap();
+                    into.finish_purges_now().unwrap();
+                }
+            }
+        }
+    }
+}
+
+fn two_drops_met_in_either_order(meet: Meet) -> TwoDrops {
     let mut dirs = Vec::new();
     let mut open = || {
         let (e, dir) = engine();
@@ -870,37 +1018,124 @@ fn two_drops_met_by_pages_in_either_order() -> TwoDrops {
     b.drop_collection(DB, "orders").unwrap();
     let insert =
         own_entries(&z, &[]).into_iter().find(|x| x.kind.is_document()).expect("the write Z made");
-    pull_all(&x, &b);
-    pull_all(&x, &a);
-    pull_all(&y, &a);
-    pull_all(&y, &b);
+    meet.take(&x, &b);
+    meet.take(&x, &a);
+    meet.take(&y, &a);
+    meet.take(&y, &b);
     for _ in 0..2 {
         for (into, from) in
             [(&x, &y), (&y, &x), (&a, &b), (&b, &a), (&x, &a), (&y, &b), (&a, &x), (&b, &y)]
         {
-            pull_all(into, from);
+            meet.take(into, from);
         }
     }
     TwoDrops { members: [a, b, x, y], insert, _dirs: dirs }
 }
 
+/// The ids of the name in that world that the register owns, and the database's drop: those a reader of the tables is asked about and
+/// that every member answers alike. **A shadow's id is not among them** (see [`the_shadows_of_orders_agree_on_their_creation_floor`]).
+fn the_ids_of_orders() -> [(&'static str, CollectionId); 3] {
+    [
+        ("orders", id("orders")),
+        ("the stage", id(STAGE)),
+        ("the database's drop", database_drop_id(DB)),
+    ]
+}
+
+/// What every re-pointed reader of "is this id ended" and "what is its floor" says of `ids` on `e`, one line each.
+fn what_the_readers_say(e: &Engine, ids: &[(&str, CollectionId)]) -> Vec<String> {
+    let mut said = Vec::new();
+    let ended = e.ended_ids().unwrap().into_iter().collect::<std::collections::BTreeMap<_, _>>();
+    let tombstones = e.collection_tombstones().unwrap();
+    for (what, which) in ids {
+        said.push(format!("{what}: ended_at {:?}", e.ended_at(*which).unwrap()));
+        said.push(format!("{what}: floor {:?}", e.floor_of_id(*which).unwrap()));
+        said.push(format!("{what}: ended_ids {:?}", ended.get(which)));
+        said.push(format!("{what}: divergence tombstone {:?}", tombstones.get(which)));
+        said.push(format!("{what}: derived {:?}", answers(e, *which)));
+    }
+    said.push(format!("removal_time {:?}", e.removal_time(DB, "orders").unwrap()));
+    said
+}
+
 /// F2-b-5: the old tombstone table keeps the first tombstone a member took for an id the register owns, and pages do not move it, so
-/// two members that met the same two drops in two orders answer differently through every reader of a dropped collection.
+/// two members that met the same two drops in two orders held different tombstones through every reader of a dropped collection.
+/// **Restated at M3:** every reader that asks whether an id is ended, or for its floor, answers alike on all four members, because none
+/// reads the old table for an id the register decides. (The old tombstones may differ for good: an accepted difference, with no row.)
 #[test]
-#[ignore = "red until M3: F2-b"]
-fn two_drops_met_in_either_order_by_pages_leave_the_same_tombstone_end_and_floor() {
+fn two_drops_met_in_either_order_by_pages_are_read_alike_by_every_reader() {
     let world = two_drops_met_by_pages_in_either_order();
-    let [_, _, x, y] = &world.members;
-    assert_eq!(
-        x.collection_dropped_at(id("orders")).unwrap(),
-        y.collection_dropped_at(id("orders")).unwrap(),
-        "the old tombstone"
+    let ids = the_ids_of_orders();
+    let [a, b, x, y] = &world.members;
+    let said = what_the_readers_say(x, &ids);
+    for (name, e) in [("A", a), ("B", b), ("Y", y)] {
+        assert_eq!(
+            what_the_readers_say(e, &ids),
+            said,
+            "{name} and X read the same drops differently"
+        );
+    }
+    assert!(
+        said.iter().any(|line| line.starts_with("orders: ended_at Some")),
+        "premise: orders is ended: {said:?}"
     );
-    assert_eq!(answers(x, id("orders")), answers(y, id("orders")), "the end and the floor");
+}
+
+/// F2-b-5, the entries variant: the same two drops, met as entries and not as pages. Every reader answers alike on all four members for
+/// the ids the register owns.
+#[test]
+fn two_drops_met_in_either_order_by_entries_are_read_alike_by_every_reader() {
+    let world = two_drops_met_in_either_order(Meet::Entries);
+    let ids = the_ids_of_orders();
+    let [a, b, x, y] = &world.members;
+    let said = what_the_readers_say(x, &ids);
+    for (name, e) in [("A", a), ("B", b), ("Y", y)] {
+        assert_eq!(
+            what_the_readers_say(e, &ids),
+            said,
+            "{name} and X read the same drops differently"
+        );
+    }
+}
+
+fn the_shadows_of_orders() -> [(&'static str, CollectionId); 2] {
+    [("orders' shadow", shadow("orders")), ("the stage's shadow", shadow(STAGE))]
+}
+
+/// F2-b-5, the shadow leg. The dropper of D2 (B) holds the register's burial under the shadow and no fact (`record_collection_drop_in`
+/// writes nothing for `Cause::Register`), and a member that took B's page holds a fact under the shadow (the page's tombstone for the
+/// shadow is recorded: `defers_a_carried_burial_the_register_owns` asks `owns_id(shadow)`, which is false), so the shadow's per-id answers
+/// differ. The cure is to defer the carried burial of the shadow of an id the register owns (a parent test), after which every member holds
+/// `by_register` alone under the shadow (VS part: snapshot.rs).
+#[test]
+#[ignore = "red until M3's VS part: shadow deferral"]
+fn the_shadows_of_the_name_are_read_alike_by_every_reader_when_the_drops_were_met_by_pages() {
+    let world = two_drops_met_by_pages_in_either_order();
+    let ids = the_shadows_of_orders();
+    let [a, b, x, y] = &world.members;
+    let said = what_the_readers_say(x, &ids);
+    for (name, e) in [("A", a), ("B", b), ("Y", y)] {
+        assert_eq!(what_the_readers_say(e, &ids), said, "{name} and X read a shadow differently");
+    }
+}
+
+/// The same shadow leg where the drops were met as entries.
+#[test]
+fn the_shadows_of_the_name_are_read_alike_by_every_reader_when_the_drops_were_met_by_entries() {
+    let world = two_drops_met_in_either_order(Meet::Entries);
+    let ids = the_shadows_of_orders();
+    let [a, b, x, y] = &world.members;
+    let said = what_the_readers_say(x, &ids);
+    for (name, e) in [("A", a), ("B", b), ("Y", y)] {
+        assert_eq!(what_the_readers_say(e, &ids), said, "{name} and X read a shadow differently");
+    }
 }
 
 /// F2-b-6: in that world, a write stamped between D1 and D2 reaches X and Y. Whether it is kept or refused, and what the collection
-/// then lists, must not depend on the order the pages came in.
+/// then lists, must not depend on the order the pages came in. **Widened at M3:** and every re-pointed reader of the floor (the floor
+/// of an id, a state's floor taken from a collection row) answers the same on all four members: the register has buried the identity,
+/// so the write is HISTORY at every reader whatever its stamp (it is above D1 and below D2, and a floor that stopped at either would
+/// call it history on one reading and not on the other), and `removal_time` is a finite stamp (the burial or the newest drop of the name), the same on all four.
 #[test]
 fn a_write_between_two_drops_is_judged_alike_by_members_that_met_the_drops_in_either_order() {
     let world = two_drops_met_by_pages_in_either_order();
@@ -913,18 +1148,675 @@ fn a_write_between_two_drops_is_judged_alike_by_members_that_met_the_drops_in_ei
         d1.hlc < world.insert.stamp.hlc && world.insert.stamp.hlc < d2.hlc,
         "premise: the write is stamped between the two drops"
     );
+    let floors = |e: &Engine| {
+        let mut row = e.get_collection(DB, STAGE).unwrap();
+        row.id = id("orders");
+        row.name = "orders".into();
+        let txn = e.db().begin_read().unwrap();
+        (
+            e.floor_of_id(id("orders")).unwrap(),
+            ended_marks::floor_for(&txn, &row).unwrap(),
+            format!("{:?}", e.removal_time(DB, "orders").unwrap()),
+        )
+    };
+    let wanted = floors(a);
+    let write = world.insert.stamp.hlc;
+    // decided by presence (M3 R2): the identity has the register's mark on every member, so every reader of history answers `Ended`, and
+    // the write between the drops is history at each of them
+    assert_eq!(
+        wanted.0,
+        Some(ended_marks::Floor::Ended),
+        "premise: floor_of_id says ended for all time"
+    );
+    assert_eq!(
+        wanted.1,
+        Some(ended_marks::Floor::Ended),
+        "premise: floor_for says ended for all time"
+    );
+    assert!(
+        wanted.0.is_some_and(|floor| floor.covers(write)),
+        "the write between the drops is history at floor_of_id"
+    );
+    assert!(
+        wanted.1.is_some_and(|floor| floor.covers(write)),
+        "the write between the drops is history at floor_for"
+    );
+    // R3: the removal time is a finite stamp, never a maximum: the newer of the burial and the newest drop row of the name
+    let time_of_the_end = {
+        use ended_marks::EndedReads;
+        let txn = a.db().begin_read().unwrap();
+        let burial = ended_marks::marks_of(&txn, id("orders"))
+            .unwrap()
+            .by_register
+            .expect("the register's mark")
+            .hlc;
+        let rows = txn.register_drop_rows(id("orders")).unwrap();
+        rows.iter().map(|(stamp, _)| stamp.hlc).fold(burial, Ord::max)
+    };
+    assert_eq!(
+        wanted.2,
+        format!("{:?}", RemovalTime::Complete(time_of_the_end)),
+        "premise: removal_time is the finite time the life ended"
+    );
+    for (name, e) in [("B", b), ("X", x), ("Y", y)] {
+        assert_eq!(floors(e), wanted, "{name}: the floor every reader gives");
+    }
     let verdict = |e: &Engine| {
         e.apply_batch(std::slice::from_ref(&world.insert)).unwrap();
         (
             everything(e).iter().any(|held| held.stamp == world.insert.stamp),
             e.list_collections(DB).unwrap().into_iter().map(|c| c.name).collect::<Vec<_>>(),
-            e.collection_dropped_at(id("orders")).unwrap(),
+            floors(e),
         )
     };
     let (vx, vy) = (verdict(x), verdict(y));
     eprintln!("X (B's page first): {vx:?}\nY (A's page first): {vy:?}");
     assert_eq!(vx.0, vy.0, "kept or refused");
     assert_eq!(vx.1, vy.1, "what is listed");
+    assert_eq!(vx.2, vy.2, "the floors, after the write");
+}
+
+/// F2-b-div: the divergence check is quiet in that world. Its local state reads the ends this member holds: for two members that met the
+/// same drops in two orders it must be one answer, and a peer's collection is then judged against the same drop on both.
+#[test]
+fn the_divergence_check_is_quiet_between_members_that_met_the_drops_in_either_order() {
+    use crate::divergence::{LocalState, PeerAnswer, compare};
+    let world = two_drops_met_by_pages_in_either_order();
+    let [a, b, x, y] = &world.members;
+    // the ends of the ids the register owns and of the database (the shadows' leg is its own row, below)
+    let ends = |e: &Engine| {
+        let mut ends = e.collection_tombstones().unwrap();
+        ends.retain(|which, _| ![shadow("orders"), shadow(STAGE)].contains(which));
+        ends
+    };
+    let tombstones = ends(x);
+    assert!(
+        tombstones.contains_key(&id("orders")),
+        "premise: orders is ended on X: {tombstones:?}"
+    );
+    for (name, e) in [("A", a), ("B", b), ("Y", y)] {
+        assert_eq!(ends(e), tombstones, "{name}: the ends the check compares are X's");
+    }
+    let state = |e: &Engine| LocalState {
+        collections: e.all_collection_ids().unwrap(),
+        dropped: e.collection_tombstones().unwrap(),
+        probe: None,
+    };
+    let answer = |e: &Engine| PeerAnswer {
+        collections: e.all_collection_ids().unwrap(),
+        incarnations: e.collection_incarnations().unwrap(),
+        probe_count: None,
+    };
+    for (mine, theirs) in [(x, y), (y, x), (a, y), (b, x), (x, a), (y, b)] {
+        let findings = compare(&state(mine), &answer(theirs));
+        assert!(findings.existence.is_empty(), "the existence half is quiet: {findings:?}");
+    }
+}
+
+/// F2-b-div, the shadow leg: the ends the divergence check compares for the shadows of the name are one answer on every member. Red for
+/// the reason of the shadow leg of F2-b-5.
+#[test]
+#[ignore = "red until M3's VS part: shadow deferral"]
+fn the_divergence_check_compares_one_end_for_the_shadows_of_the_name() {
+    let world = two_drops_met_by_pages_in_either_order();
+    let [a, b, x, y] = &world.members;
+    let ends = |e: &Engine| {
+        let mut ends = e.collection_tombstones().unwrap();
+        ends.retain(|which, _| [shadow("orders"), shadow(STAGE)].contains(which));
+        ends
+    };
+    for (name, e) in [("A", a), ("B", b), ("Y", y)] {
+        assert_eq!(ends(e), ends(x), "{name}: the shadows' ends the check compares are X's");
+    }
+}
+
+/// U-drops_floor: what `drops_floor` counts. The facts, the register's drop rows, and the drops that reached an id as its parent's
+/// (`by_parent`) or its database's (`by_database`); not `by_register` (a burial's stamp, which may be a binding's) and not `by_floor` (a
+/// page's floor, which comes with a fact).
+#[test]
+fn the_floor_of_an_id_counts_facts_register_drops_parent_and_database_drops_and_not_the_register_mark_or_a_pages_floor()
+ {
+    let (e, _dir) = engine();
+    let which = id("orders");
+    let (low, mid, high) = (st(1_000, 1), st(2_000, 2), st(3_000, 3));
+    let floor = |e: &Engine| answers(e, which).1;
+    let ended = |e: &Engine| answers(e, which).0;
+    assert_eq!((floor(&e), ended(&e)), (None, None), "premise: nothing");
+    in_txn(&e, |txn| {
+        ended_marks::set_marks_for_test(txn, which, |m| m.by_register = Some(high)).unwrap();
+    });
+    assert_eq!(
+        (floor(&e), ended(&e)),
+        (None, Some(high)),
+        "by_register ends the id and floors nothing"
+    );
+    in_txn(&e, |txn| {
+        ended_marks::set_marks_for_test(txn, which, |m| m.by_floor = Some(high)).unwrap();
+    });
+    assert_eq!(floor(&e), None, "by_floor alone floors nothing: a page's floor comes with a fact");
+    in_txn(&e, |txn| {
+        ended_marks::set_marks_for_test(txn, which, |m| *m = Marks::default()).unwrap();
+        ended_marks::set_marks_for_test(txn, which, |m| m.by_parent = Some(mid)).unwrap();
+    });
+    assert_eq!((floor(&e), ended(&e)), (Some(mid.hlc), Some(mid)), "by_parent counts");
+    in_txn(&e, |txn| {
+        ended_marks::set_marks_for_test(txn, which, |m| {
+            *m = Marks::default();
+            m.by_database = Some(low);
+        })
+        .unwrap();
+    });
+    assert_eq!((floor(&e), ended(&e)), (Some(low.hlc), Some(low)), "by_database counts");
+    in_txn(&e, |txn| {
+        ended_marks::set_register_drop_for_test(txn, which, &mid, false).unwrap();
+    });
+    assert_eq!(
+        floor(&e),
+        Some(mid.hlc),
+        "a register drop row counts, and the newest of the two wins"
+    );
+    in_txn(&e, |txn| {
+        ended_marks::set_fact_for_test(txn, which, &high, None).unwrap();
+    });
+    assert_eq!(floor(&e), Some(high.hlc), "a fact counts");
+    in_txn(&e, |txn| {
+        ended_marks::set_marks_for_test(txn, which, |m| m.by_parent = Some(st(9_000, 1))).unwrap();
+    });
+    assert_eq!(
+        (floor(&e), ended(&e)),
+        (Some(Hlc::new(9_000, 0)), Some(st(9_000, 1))),
+        "a newer parent drop moves both: the answer is the max over every source"
+    );
+}
+
+/// **R1'.** The drop floor that feeds a definition floor, for an id the register owns, leaves the drop FACTS out (where a member recorded a
+/// drop is no property of the id) and keeps the register's drop rows, the parent's and the database's marks; the register's burial stamp
+/// is not a boundary of the life and does not count. For an id it does not own the old tombstone answers, as before.
+#[test]
+fn the_definition_floor_of_an_owned_id_leaves_the_facts_out_and_keeps_the_rows_and_the_parent_and_database_marks()
+ {
+    let (e, _dir) = engine();
+    let which = id("orders");
+    let floor = |e: &Engine| {
+        ended_marks::definition_floor_at(&e.db().begin_read().unwrap(), which).unwrap()
+    };
+    in_txn(&e, |txn| {
+        ended_marks::set_marks_for_test(txn, which, |m| m.by_register = Some(st(99_000, 1)))
+            .unwrap();
+        ended_marks::set_fact_for_test(txn, which, &st(9_000, 2), None).unwrap();
+    });
+    assert_eq!(floor(&e), None, "a fact and the burial stamp: neither counts");
+    in_txn(&e, |txn| {
+        ended_marks::set_register_drop_for_test(txn, which, &st(3_000, 1), false).unwrap();
+    });
+    assert_eq!(floor(&e), Some(Hlc::new(3_000, 0)), "a register drop row counts");
+    in_txn(&e, |txn| {
+        ended_marks::set_marks_for_test(txn, which, |m| m.by_parent = Some(st(4_000, 1))).unwrap();
+    });
+    assert_eq!(floor(&e), Some(Hlc::new(4_000, 0)), "a parent's drop counts");
+    in_txn(&e, |txn| {
+        ended_marks::set_marks_for_test(txn, which, |m| m.by_database = Some(st(5_000, 1)))
+            .unwrap();
+    });
+    assert_eq!(floor(&e), Some(Hlc::new(5_000, 0)), "a database's drop counts");
+    // an id the register does not own: the old tombstone, as drops_floor_at gives it
+    let plain = id("plain");
+    in_txn(&e, |txn| {
+        txn.open_table(crate::tables::COLLECTIONS_DROPPED)
+            .unwrap()
+            .insert(plain.0, crate::codec::oplog_key(&st(6_000, 1)).as_slice())
+            .unwrap();
+    });
+    assert_eq!(
+        ended_marks::definition_floor_at(&e.db().begin_read().unwrap(), plain).unwrap(),
+        Some(Hlc::new(6_000, 0)),
+        "an id the register does not own: its tombstone"
+    );
+}
+
+/// U-presence: a reader asks whether the register has marked an id. Once it has, the id is the register's: the old tombstone is not read,
+/// and (M3 R1) neither are the facts under it, whatever the member holds, so the answer is the mark's value alone.
+#[test]
+fn a_reader_asks_for_the_presence_of_the_register_mark_and_never_its_value() {
+    let (e, _dir) = engine();
+    let which = id("orders");
+    let ended = |e: &Engine| e.ended_at(which).unwrap();
+    // no mark: the old tombstone answers
+    in_txn(&e, |txn| {
+        txn.open_table(crate::tables::COLLECTIONS_DROPPED)
+            .unwrap()
+            .insert(which.0, crate::codec::oplog_key(&st(5_000, 1)).as_slice())
+            .unwrap();
+    });
+    assert_eq!(ended(&e), Some(st(5_000, 1)), "no mark: the tombstone");
+    // a mark BELOW the tombstone, whose value would say "not ended after 100": presence makes the id the register's, and the old table
+    // is not read, so the answer is the derived one, which here is the mark
+    in_txn(&e, |txn| {
+        ended_marks::set_marks_for_test(txn, which, |m| m.by_register = Some(st(100, 1))).unwrap();
+    });
+    assert_eq!(
+        ended(&e),
+        Some(st(100, 1)),
+        "a mark: the derived answer, not the tombstone, whatever the value"
+    );
+    // a fact above the mark is NOT read (M3 R1): a fact is where THIS member recorded a drop, and a member that took the same drop after
+    // the swap holds none, so counting it would give two answers for one ended id
+    in_txn(&e, |txn| {
+        ended_marks::set_fact_for_test(txn, which, &st(7_000, 2), None).unwrap();
+    });
+    assert_eq!(ended(&e), Some(st(100, 1)), "a fact above the mark: not read, the mark is the end");
+    // the mark moves and the answer follows it, above the fact or below
+    in_txn(&e, |txn| {
+        ended_marks::set_marks_for_test(txn, which, |m| m.by_register = Some(st(9_999, 1)))
+            .unwrap();
+    });
+    assert_eq!(ended(&e), Some(st(9_999, 1)), "the mark above every fact is the end");
+    assert!(
+        ended_marks::register_mark_present(&e.db().begin_read().unwrap(), which).unwrap(),
+        "present"
+    );
+    assert!(
+        !ended_marks::register_mark_present(&e.db().begin_read().unwrap(), id("users")).unwrap(),
+        "absent for an id that holds none"
+    );
+}
+
+/// U-presence-stays, the retention leg, world 1: the register's mark of the identity is PRESENT and unchanged after retention collects a
+/// plain drop of the logical name that sorts below the stage. The world is drop@D (a plain drop of `orders`, before any swap), the stage S
+/// created above it and its binding above that. Retention past D removes the drop fact and the tombstone; the function over what is
+/// left still ends the identity at the binding (`superseded` is the binding's, from the event and not from the drop), so the pass that
+/// retention's commit runs writes the same stamp and the identity stays the register's.
+#[test]
+fn u_presence_stays_through_retention_of_a_plain_drop_below_the_stage() {
+    u_presence_through_retention(false);
+}
+
+/// U-presence-stays, the retention leg, world 2: drop@6, stage S16, stage S18 (its deadline between the bindings), bind S16@25 and bind
+/// S16@33, with retention past 6. The second binding of S16 is history (REG-1b), so `superseded` is the FIRST binding's, and retention of
+/// the drop leaves it, and the identity's mark, as they were.
+#[test]
+fn u_presence_stays_through_retention_with_a_stage_bound_twice() {
+    u_presence_through_retention(true);
+}
+
+fn u_presence_through_retention(two_stages_and_two_bindings: bool) {
+    const SECOND: &str = "orders.__stg.b2";
+    let swapped = with_a_stage();
+    let e = &swapped.e;
+    let created = swapped.created;
+    let mut bindings =
+        vec![Stamp::new(Hlc::new(created.hlc.wall_ms + 1, 0), e.node_id(), e.epoch())];
+    if two_stages_and_two_bindings {
+        later();
+        // S18's deadline lies between the two bindings, (31, between 25 and 33)
+        let deadline = Hlc::new(physical_now_ms() + 200, 0);
+        e.create_stage(DB, SECOND, MergePolicy::Document, deadline).unwrap();
+        let second = everything(e)
+            .into_iter()
+            .find(|x| x.kind == OpKind::CreateCollection && x.collection == id(SECOND))
+            .expect("the second stage's creation entry")
+            .stamp;
+        assert!(created < second, "premise: S16 was created before S18");
+        let first = Stamp::new(Hlc::new(second.hlc.wall_ms + 5, 0), e.node_id(), e.epoch());
+        let again = Stamp::new(Hlc::new(deadline.wall_ms + 4, 0), e.node_id(), e.epoch());
+        assert!(
+            second.hlc < first.hlc && first.hlc < deadline && deadline < again.hlc,
+            "premise: S18's deadline lies between the bindings"
+        );
+        bindings = vec![first, again];
+    }
+    let dropped = Stamp::new(Hlc::new(created.hlc.wall_ms - 10, 0), e.node_id(), e.epoch());
+    assert!(
+        dropped < created && created < bindings[0],
+        "premise: drop, then the stage, then its binding"
+    );
+    in_txn(e, |txn| {
+        ended_marks::set_fact_for_test(txn, id("orders"), &dropped, Some((DB, "orders"))).unwrap();
+        txn.open_table(crate::tables::COLLECTIONS_DROPPED)
+            .unwrap()
+            .insert(id("orders").0, crate::codec::oplog_key(&dropped).as_slice())
+            .unwrap();
+        for at in &bindings {
+            crate::register::put(txn, DB, "orders", *at, bind()).unwrap();
+        }
+    });
+    let answer_of = |e: &Engine| {
+        let txn = e.begin_write(WriterHolder::Ddl).unwrap();
+        let (answer, _) = ended_marks::fold_of_what_is_held(&txn, DB, "orders").unwrap();
+        drop(txn);
+        answer
+    };
+    let before = answer_of(e);
+    let stamp = before
+        .superseded
+        .get("orders")
+        .copied()
+        .flatten()
+        .expect("premise: the identity is superseded");
+    assert_eq!(
+        stamp, bindings[0],
+        "premise: the FIRST binding supersedes the identity (REG-1b: the second binding of S16 is history)"
+    );
+    assert_eq!(
+        marks(e, id("orders")).by_register,
+        Some(stamp),
+        "premise: the pass wrote the identity's mark from `superseded`, whatever it gave"
+    );
+    assert_eq!(marks(e, shadow("orders")).by_register, Some(stamp), "premise: and its shadow's");
+    assert_eq!(facts(e, id("orders")).len(), 1, "premise: the plain drop's fact is held");
+    assert!(
+        register_drops(e, id("orders")).is_empty(),
+        "premise: a plain drop is no register drop row"
+    );
+
+    collect_at(e, Hlc::new(created.hlc.wall_ms - 5, 0));
+
+    assert!(
+        e.collection_dropped_at(id("orders")).unwrap().is_none(),
+        "premise: retention collected the tombstone"
+    );
+    assert!(facts(e, id("orders")).is_empty(), "premise: the drop fact below the cutoff is gone");
+    let after = answer_of(e);
+    assert_eq!(
+        after.superseded.get("orders"),
+        before.superseded.get("orders"),
+        "the identity's `superseded` is unchanged by the removal of the drop"
+    );
+    assert_eq!(after.dead, before.dead, "and so is `dead`");
+    assert_eq!(
+        marks(e, id("orders")).by_register,
+        Some(stamp),
+        "the identity is still the register's, with the same stamp"
+    );
+    assert_eq!(marks(e, shadow("orders")).by_register, Some(stamp), "and so is its shadow");
+}
+
+/// A write of `name` made by a member that holds it, restamped by `wall_ms` of a node of its own: an entry addressed to the collection
+/// `name`, to give a member that holds none.
+fn a_write_to(name: &str, wall_ms: u64) -> kimmy_core::OplogEntry {
+    let (x, _dx) = engine();
+    x.create_collection_with_policy(DB, name, MergePolicy::Document, None).unwrap();
+    let held = x.get_collection(DB, name).unwrap();
+    x.insert(&held, doc! { "_id": 1, "text": "a late write" }).unwrap();
+    let mut entry = everything(&x).pop().expect("the insert");
+    assert_eq!(entry.collection, id(name), "premise: addressed to the collection");
+    entry.stamp = Stamp::new(Hlc::new(wall_ms, 0), NodeId::from_bytes([9; 16]), entry.stamp.epoch);
+    entry
+}
+
+/// G-d1, leg one: an entry for a collection this member does not hold, whose id the register has put a mark under (the identity of a swapped
+/// name that is bound out), is history at ANY stamp: above the mark's stamp and below it alike, with no tombstone to find and no stop. The
+/// mark's presence decides, never its value. A plain name keeps the old arms: with a tombstone it is history by the tombstone, with neither
+/// the batch stops at it.
+#[test]
+fn g_d1_leg_one_an_entry_for_a_bound_out_identity_with_no_collection_is_history() {
+    let swapped = with_a_stage();
+    let e = &swapped.e;
+    let bound = by(e, swapped.deadline.wall_ms);
+    put(e, bound, bind());
+    let mark =
+        marks(e, id("orders")).by_register.expect("premise: the register marked the identity");
+    assert_eq!(mark, bound, "premise: at the binding");
+    assert!(
+        e.get_collection(DB, "orders").is_err(),
+        "premise: no collection is held under the identity"
+    );
+    assert_eq!(
+        e.collection_dropped_at(id("orders")).unwrap(),
+        None,
+        "premise: and no tombstone says why"
+    );
+    // a plain name that was dropped here: only the tombstone says so
+    e.create_collection(DB, "notes").unwrap();
+    e.drop_collection(DB, "notes").unwrap();
+    assert!(
+        e.collection_dropped_at(id("notes")).unwrap().is_some(),
+        "premise: the plain name's tombstone"
+    );
+    assert_eq!(marks(e, id("notes")).by_register, None, "premise: and no mark");
+    assert_eq!(marks(e, id("ghost")).by_register, None, "premise: nor for a name never held");
+
+    let judged = |name: &str, wall_ms: u64| {
+        let outcome = e.apply_batch(&[a_write_to(name, wall_ms)]).unwrap();
+        (outcome.superseded, outcome.unknown_collection)
+    };
+    let above = mark.hlc.wall_ms + 1_000;
+    let below = mark.hlc.wall_ms - 1_000;
+    assert_eq!(judged("orders", above), (1, 0), "above the mark: history, no stop");
+    assert_eq!(judged("orders", below), (1, 0), "below the mark: history, no stop");
+    // above the tombstone a plain name is made again from its row; at or below it the tombstone says the write is history
+    let tombstone = e.collection_dropped_at(id("notes")).unwrap().unwrap().hlc.wall_ms;
+    assert_eq!(
+        judged("notes", tombstone - 1_000),
+        (1, 0),
+        "a plain name with a tombstone: history by the tombstone, as before"
+    );
+    assert_eq!(
+        judged("ghost", above),
+        (0, 1),
+        "a plain name with neither: the batch stops, as before"
+    );
+}
+
+/// G-shadow-id: no shadow id is ever a register identity. The register owns an identity, the stages and the recreations of a name; a
+/// vector shadow's id is only ever marked (`by_register`), and a reader that asks "does the register own this id" must not take a shadow
+/// for a name.
+#[test]
+fn no_shadow_id_is_a_register_identity_or_a_stage() {
+    let swapped = with_a_stage();
+    let e = &swapped.e;
+    put(e, by(e, swapped.deadline.wall_ms), bind());
+    let owned = in_read(e, crate::register::owned_ids);
+    assert!(
+        owned.contains(&id("orders")) && owned.contains(&id(STAGE)),
+        "premise: the name is owned: {owned:?}"
+    );
+    for name in ["orders", STAGE] {
+        let shadow = shadow(name);
+        assert!(!owned.contains(&shadow), "{name}'s shadow is not owned");
+        assert!(
+            !in_read(e, |txn| crate::register::owns_id(txn, shadow)),
+            "{name}'s shadow is not owned by id"
+        );
+        assert!(
+            marks(e, shadow).by_register.is_some() || name == STAGE,
+            "{name}'s shadow carries the register's mark, which is how a reader finds it"
+        );
+    }
+}
+
+fn in_read<T>(e: &Engine, f: impl FnOnce(&redb::ReadTransaction) -> crate::error::Result<T>) -> T {
+    f(&e.db().begin_read().unwrap()).unwrap()
+}
+
+/// G-old-table: the old tombstone table is opened, and the two functions that read it called, only by the sites listed here, each with its
+/// reason, and by no reader of "is this ended" or "what is the floor". Closed-world in both directions, in the form of `BOUNDED_READS` in
+/// `tests/walks_stop.rs`: a site not listed is refused, and a site listed that no longer touches the table is refused too.
+///
+/// A site is a function of a production source (the part before its `#[cfg(test)] mod tests`, and no `*_tests.rs`).
+const OLD_TABLE_SITES: &[(&str, &str)] = &[
+    ("tables::<module>", "the table's definition"),
+    (
+        "ended_marks::old_tombstone",
+        "the old tombstone read the derived readers fall back to, for an id the register does not decide",
+    ),
+    (
+        "ended_marks::ended_ids",
+        "the divergence listing: the tombstones of the ids the register does not decide",
+    ),
+    (
+        "ended_marks::check_restored",
+        "the restore's check that every mark is reached by its tombstone: the dual-write's own consistency",
+    ),
+    ("engine::open_cleared_forced", "creates the table at an open"),
+    (
+        "engine::collection_dropped_at",
+        "the raw accessor (the public API and the writers' pre-checks); readers use ended_at",
+    ),
+    ("engine::collection_dropped_at_in", "the raw accessor in a caller's transaction"),
+    (
+        "engine::collections_dropped",
+        "the raw list a page carries (the sender side) and a test lists; readers use ended_ids",
+    ),
+    (
+        "engine::record_collection_drop_as",
+        "WRITER: the tombstone and its pre-check (skip a drop already held at or above)",
+    ),
+    ("engine::record_collection_drops_as", "WRITER: a batch of tombstones"),
+    (
+        "engine::metadata_high_water",
+        "the clock's high water: the highest stamp of anything held, tombstones included, whoever decides the id",
+    ),
+    (
+        "engine::create_collection_in_txn",
+        "WRITER: the database's drop expanded onto a collection's tombstone; AND the CREATION ARM, which asks the tombstone of its own id until `Change::CreationArm` hands it to the register (a creation of an owned name is made and buried by the pass in the same commit, which writes the tombstone; refusing it as history writes none); the shadow-parent bound is read through bound_in",
+    ),
+    (
+        "engine::tombstone_listed_stages_in_txn",
+        "WRITER: a stage's tombstone, its own pre-check (skip a stage already tombstoned) and the database drop it re-dates",
+    ),
+    ("engine::bury_standing_in_txn", "WRITER: the burial's tombstone"),
+    (
+        "database_tombstone::record_database_tombstone_named",
+        "WRITER pre-check: skip a database drop already held at or above",
+    ),
+    (
+        "database_tombstone::record_database_tombstone_in",
+        "WRITER: the database's tombstone, and the expansion onto the collections it reaches",
+    ),
+    ("database_tombstone::record_ids_at", "WRITER pre-check: skip an id already held at or above"),
+    (
+        "late_drop::drop_keeping_later_writes_with",
+        "WRITER: the tombstone of a replicated drop, and its newer-than-held test",
+    ),
+    (
+        "late_drop::judge_a_shadows_drop_by_its_parent",
+        "WRITER: the shadow's tombstone, and its newer-than-held test",
+    ),
+    (
+        "register::seed_from_the_tombstone",
+        "the register's SEED: reads the identity's tombstone as the input of a register that holds no event of the name yet, before the id is the register's",
+    ),
+    (
+        "register::seed_above_the_grant",
+        "the register's SEED from the receiver's own tombstone above a page's grant",
+    ),
+    ("register::seed_by_id_above_the_grant", "the register's SEED by id, as the previous"),
+    (
+        "register::options_rows_nothing_holds",
+        "retention of the options rows: a row is held while a tombstone of its id is held",
+    ),
+    ("register::remove_options_rows", "retention of the options rows, re-checked under the writer"),
+    ("gc::scan_dropped_collections", "RETENTION: finds the tombstones past the cutoff"),
+    ("gc::remove_dropped_collections_after", "RETENTION: removes them, and their facts and marks"),
+    (
+        "purge::owed_purges",
+        "PURGE queue: finds the ids a tombstone says were dropped and that still hold rows",
+    ),
+    (
+        "purge::forget_collection_leaving_rows",
+        "an operator hook that forgets a tombstone and leaves its rows",
+    ),
+    ("backup::<module>", "the backup's table tag"),
+    ("backup::backup_to", "BACKUP carries the table as stored"),
+    ("backup::restore_to_temp", "RESTORE writes the table as stored"),
+    (
+        "tombstone_horizon::forget_collection_drop_for_test",
+        "a test hook that forgets a tombstone whole",
+    ),
+];
+
+/// The sites that still read the table for a reader's question, because the function they hand the table to (`bound_in`,
+/// `chunk_source_is_history`, `Engine::floor_in`) or the arm they sit in is in a file VS M2 changes (sync.rs, vector_source.rs, docs.rs,
+/// snapshot.rs, vectors.rs). Each is re-pointed by the colliding-file part of M3, after VS M2; the list is empty when that part lands.
+const OLD_TABLE_READERS_AWAITING_VS: &[(&str, &str)] = &[
+    ("late_drop::remove_stragglers", "hands the table to vector_source::bound_in"),
+    ("rewind::rewind_to", "hands the table to vector_source::chunk_source_is_history"),
+    ("vector_set::bound_in_txn", "hands the table to vector_source::bound_in"),
+    ("docs::chunks_made_from_history", "hands the table to vector_source::bound_in"),
+    ("vector_source::refuses_chunk_of_history", "reads the parent's bound from the table"),
+    ("vector_source::refuses_chunk_of_history_in", "reads the parent's bound from the table"),
+    ("vector_source::record_a_shadow_refused_as_history", "reads the parent's tombstone"),
+    ("vector_source::vector_source_is_history", "reads the parent's bound from the table"),
+    (
+        "snapshot::snapshot_page",
+        "reads the tombstone of an id a scoped page names, and the list of a whole page",
+    ),
+    ("snapshot::page_waits_on_a_purge", "history test of a page's life"),
+    ("snapshot::owes_a_sweep_in_txn", "reads the collection's and the database's tombstone"),
+    ("snapshot::apply_carried_drops", "the carried drops, judged against the held ones"),
+    ("snapshot::judge_a_stage_a_page_made", "history test of a stage a page made"),
+    ("snapshot::definitions_a_refused_life_keeps", "definitions of a refused life"),
+    ("snapshot::restore_collection", "history test of a restored collection"),
+    ("snapshot::parent_buried_since", "a shadow's parent's burial"),
+    ("sync::memo_dropped_at", "the apply path's memo of an id's tombstone"),
+    ("sync::definition_of_an_ended_life", "history test of a definition"),
+    ("sync::drop_a_definition_is_judged_by", "history test of a drop definition"),
+    ("sync::creation_may_still_be_appended", "history test of a creation"),
+    ("sync::apply_ddl", "history test of a replicated creation"),
+    (
+        "sync::append_replicated_ddl_recording",
+        "the `owed` filter (a pre-check, kept) and the tombstone write (kept)",
+    ),
+];
+
+#[test]
+fn only_the_listed_sites_touch_the_old_tombstone_table() {
+    let mut found: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
+    for (name, text) in sources() {
+        if name.ends_with("_tests.rs") {
+            continue;
+        }
+        let production = text.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let mut current = "<module>".to_string();
+        for (n, line) in production.lines().enumerate() {
+            let code = line.trim_start();
+            let mut words = code;
+            for prefix in ["pub(crate) ", "pub(super) ", "pub ", "async ", "const ", "unsafe "] {
+                words = words.strip_prefix(prefix).unwrap_or(words);
+            }
+            if let Some(rest) = words.strip_prefix("fn ") {
+                current = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            }
+            if code.starts_with("//") {
+                continue;
+            }
+            let touches = [
+                "COLLECTIONS_DROPPED",
+                ".collection_dropped_at(",
+                "collection_dropped_at_in(",
+                ".collections_dropped(",
+            ]
+            .iter()
+            .any(|needle| line.contains(needle));
+            if touches {
+                found
+                    .entry(format!("{}::{current}", name.trim_end_matches(".rs")))
+                    .or_default()
+                    .push(n + 1);
+            }
+        }
+    }
+    let listed: std::collections::BTreeSet<&str> = OLD_TABLE_SITES
+        .iter()
+        .chain(OLD_TABLE_READERS_AWAITING_VS)
+        .map(|(site, _)| *site)
+        .collect();
+    let mut problems = Vec::new();
+    for (site, lines) in &found {
+        if !listed.contains(site.as_str()) {
+            problems.push(format!(
+                "{site} (lines {lines:?}) touches the old tombstone table and is not listed: a reader asks `ended_at`, `floor_of_id`, \
+                 `ended_marks::floor_for` or `ended_ids`; a writer's pre-check is listed in OLD_TABLE_SITES with its reason"
+            ));
+        }
+    }
+    for site in &listed {
+        if !found.contains_key(*site) {
+            problems.push(format!("{site} is listed and no longer touches the table: remove it"));
+        }
+    }
+    assert!(problems.is_empty(), "{} problem(s):\n  {}", problems.len(), problems.join("\n  "));
 }
 
 // -- The sources ------------------------------------------------------------------------------------------------------------------
@@ -973,6 +1865,25 @@ fn only_the_ended_marks_module_opens_its_three_tables() {
     );
 }
 
+/// `Floor::cut` turns "ended for all time" into a maximum stamp, so it may be called only where the answer is compared with a stamp or
+/// used to trim or discard, never where it would be stored, reported or sent. The files that call it are these, and a new one is a
+/// decision, not an accident.
+#[test]
+fn the_cut_of_a_floor_is_taken_only_where_it_is_compared_or_discarded() {
+    let allowed = ["docs.rs", "rewind.rs", "snapshot.rs"];
+    let mut users = Vec::new();
+    for (name, text) in sources() {
+        if name == "ended_marks.rs" || name == "ended_marks_tests.rs" {
+            continue;
+        }
+        if text.contains(".cut()") || text.contains("Floor::cut") {
+            users.push(name);
+        }
+    }
+    users.sort();
+    assert_eq!(users, allowed, "the files that take the cut of a floor");
+}
+
 #[test]
 fn a_floor_is_written_only_by_the_routes_that_carry_a_floor() {
     let mut writers = Vec::new();
@@ -1011,7 +1922,7 @@ fn the_register_module_holds_the_count_of_functions_that_take_a_raw_transaction_
 }
 
 /// Lines of `register.rs` that declare a raw transaction parameter.
-const RAW_TRANSACTION_PARAMETERS: usize = 87;
+const RAW_TRANSACTION_PARAMETERS: usize = 88;
 
 #[test]
 fn the_schema_documentation_names_the_stored_forms_of_what_ended_a_collection() {

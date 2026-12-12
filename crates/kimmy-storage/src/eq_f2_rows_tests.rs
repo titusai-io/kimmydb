@@ -90,6 +90,31 @@ fn drop_stage_bind_and_a_creation_above() -> World {
     world
 }
 
+/// **EQ-derived (M3).** Two members drop the name, each meeting the other's drop after its own, then a stage above both is bound: the
+/// members meet the two drops in different orders, so what their raw marks and facts hold differs (the first drop met), and what ended the
+/// id, derived (the newest of what each holds), does not. No member may differ in [`Column::Ended`], whichever of the seed's lines are
+/// still pinned: a view built on the raw marks or the raw facts reports one at once.
+#[test]
+fn two_drops_met_in_different_orders_end_the_name_alike_for_every_member() {
+    let mut world = World::new();
+    let first = world.made("A.drop(orders)@125");
+    let second = world.made("B.drop(orders)@130");
+    let stage = world.stage(140);
+    let bind = world.bind(150, &stage);
+    assert!(
+        first.stamp < second.stamp && second.stamp < stage.stamp && stage.stamp < bind.stamp,
+        "premise: D1, D2, S, B in order"
+    );
+    let found = end_differences(&mut world);
+    // every member, the joiner by a page included: the readers of a floor ask the register's mark first, so a member that holds the drop as
+    // a fact and one that took it by a page answer alike
+    let ended: Vec<&String> = found.iter().filter(|line| line.ends_with(" Ended")).collect();
+    assert!(
+        ended.is_empty(),
+        "what ended the name differs among the members: {ended:?} (all: {found:?})"
+    );
+}
+
 const REGISTER_AND_SUPERSEDED: [&str; 8] = [
     "orders A Register",
     "orders A Superseded",
@@ -230,6 +255,7 @@ fn pin_a_stage_below_two_drops_arriving_late_at_a_joiner() {
         &[
             "orders A Register",
             "orders A Superseded",
+            "orders J Ended",
             "orders J Presence",
             "orders J Register",
             "orders J Superseded",

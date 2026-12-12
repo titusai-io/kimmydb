@@ -1263,6 +1263,16 @@ pub(crate) fn owns_id(txn: &redb::ReadTransaction, id: CollectionId) -> Result<b
     Ok(!(events.is_empty() && parked.is_empty()))
 }
 
+/// [`owns_id`] in a write transaction: a reader that runs inside a writer's transaction asks the same question of the same rows.
+pub(crate) fn owns_id_in_write(txn: &redb::WriteTransaction, id: CollectionId) -> Result<bool> {
+    if txn.open_table(tables::REGISTER_STAGES)?.get(id.0.to_be_bytes().as_slice())?.is_some() {
+        return Ok(true);
+    }
+    let events = rows_in(&txn.open_table(tables::REGISTER)?, id)?;
+    let parked = rows_in(&txn.open_table(tables::REGISTER_INFO)?, id)?;
+    Ok(!(events.is_empty() && parked.is_empty()))
+}
+
 /// The collection ids the register owns, for the drops a sender carries on a whole-database page (ADR-272, decisions 4 and 6; Q6.6, unit
 /// C3): the id of every stage row (a stage whose creation this member has, alive or buried), the identity's id of every name that has a row
 /// in REGISTER (an event in effect, a binding or a drop: the burial of the identity is the register's to decide, and the events carry it),

@@ -2012,7 +2012,7 @@ impl Engine {
             key,
             &mut state,
             &options,
-            floor,
+            floor.map(crate::ended_marks::Floor::cut),
             self.clock_bound_now_ms(),
             &mut refused,
         )?;
@@ -2134,8 +2134,12 @@ impl Engine {
         };
         let floor = Self::floor_of(txn, coll)?;
         let mut refused = crate::loss_pending::Refusals::default();
-        let (outcome, evicted) =
-            state.receive_loss_floored(record.clone(), value.clone(), floor, &options);
+        let (outcome, evicted) = state.receive_loss_floored(
+            record.clone(),
+            value.clone(),
+            floor.map(crate::ended_marks::Floor::cut),
+            &options,
+        );
         refused.note_receive(outcome, evicted);
         self.count_loss_refusals(&refused);
         if outcome != kimmy_core::merge_state::LossReceive::Added {
@@ -2284,15 +2288,19 @@ impl Engine {
     /// when the collection is created over a tombstone), so a state that arrives while the sweep is still
     /// under way would otherwise be taken in with the cells of the life the drop ended. A tombstone is
     /// not strict, as the floor is not: a tie goes to the drop (ADR-236).
+    ///
+    /// **Read from the derived answers, presence first** ([`crate::ended_marks::floor_for`]): for an id the register has put a mark
+    /// under, the id is ended by the register and the old tombstone, which never converges by pages for such an id, is not read.
     pub(crate) fn floor_of(
         txn: &WriteTxn<'_>,
         coll: &CollectionMeta,
-    ) -> Result<Option<kimmy_core::Hlc>> {
-        Self::floor_in(&txn.open_table(tables::COLLECTIONS_DROPPED)?, coll)
+    ) -> Result<Option<crate::ended_marks::Floor>> {
+        crate::ended_marks::floor_for(txn, coll)
     }
 
-    /// [`Self::floor_of`] over the drop tombstones as a table, so a read transaction (the rewind's plan) judges a
-    /// state by the same floor and no second copy of the rule exists.
+    /// [`Self::floor_of`] over the drop tombstones as a table: the rule as it was before the readers were re-pointed, kept for the rows
+    /// that measure the old table against the derived answers. No reader of the product asks it.
+    #[cfg(test)]
     pub(crate) fn floor_in(
         dropped: &impl redb::ReadableTable<u64, &'static [u8]>,
         coll: &CollectionMeta,
@@ -2330,7 +2338,7 @@ impl Engine {
         // drop that is still held must not take part in the concurrent-first-insert rule against a life
         // with a write after the drop, or it would win it and the write would be lost.
         let floor = Self::floor_of(txn, coll)?;
-        if floor.is_some_and(|floor| other.drop_at_or_below(floor)) && other.is_bare() {
+        if floor.is_some_and(|floor| other.drop_at_or_below(floor.cut())) && other.is_bare() {
             return self.field_entry_kept(txn, entry, position, false);
         }
         // What was parked for this document, for want of a row, is folded in by the write that gives it one
@@ -2345,7 +2353,7 @@ impl Engine {
                 &key,
                 &mut other,
                 &options,
-                floor,
+                floor.map(crate::ended_marks::Floor::cut),
                 self.clock_bound_now_ms(),
                 &mut refused,
             )?;
@@ -2383,7 +2391,7 @@ impl Engine {
             };
             // What thinning the held state drops is written back even where the join moves nothing.
             let prior_thinned = match (prior.as_mut(), floor) {
-                (Some(prior), Some(floor)) => prior.drop_at_or_below(floor),
+                (Some(prior), Some(floor)) => prior.drop_at_or_below(floor.cut()),
                 _ => false,
             };
             let joined = field_write::join(self.field_writer(coll)?, prior, &other)?;

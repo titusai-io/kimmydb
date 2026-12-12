@@ -230,12 +230,16 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "the drop facts of ONE scope id, a prefix range of the 8-byte id: the drops seen for one collection, or for one database, inside tombstone retention, read in the writer's transaction that settles the name or in a read for a test",
     ),
     (
-        "ended_marks::settle",
-        "the register's drop rows of ONE logical name, a prefix range of the 8-byte id: the drops the function named as events of one swapped name, read in the writer's transaction that settles it at its commit",
+        "ended_marks::register_drops_in",
+        "the register's drop rows of ONE logical name, a prefix range of the 8-byte id: the drops the function named as events of one swapped name, read in the writer's transaction that settles it at its commit, in a read for a floor or a removal time, and in a test",
     ),
     (
-        "ended_marks::register_drops_of",
-        "the register's drop rows of ONE logical name, a prefix range of the 8-byte id, read in a read transaction for a floor or a test; nothing in the product reads it yet",
+        "ended_marks::ended_ids",
+        "the ends this member holds, for the divergence check and tests: the tombstone table read whole (a plain read, as `collection_tombstones` read it before) and the ended marks table read whole, one row per drop seen inside retention, with no client waiting on a stop and the cost the collector already bounds",
+    ),
+    (
+        "ended_marks::fold_of_what_is_held",
+        "the register's drop rows of ONE logical name and the drop facts of the name and of its database, prefix ranges of the 8-byte id, read in the writer's transaction that settles the name at its commit (`settle`), and in a read for a test",
     ),
     (
         "ended_marks::collect_id",
@@ -272,10 +276,6 @@ const BOUNDED_READS: &[(&str, &str)] = &[
     (
         "watch::Engine::creation_arrival",
         "the entries stamped at one instant, one per node that stamped there: a seek, not a walk",
-    ),
-    (
-        "divergence::Engine::collection_tombstones",
-        "the dropped-collection registry: one row per drop",
     ),
     (
         "faults::Engine::corrupt_oplog_for_test",

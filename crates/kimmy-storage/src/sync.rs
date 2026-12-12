@@ -1864,6 +1864,13 @@ impl Engine {
         Ok(found)
     }
 
+    /// Whether the register has put a mark under `id` ([`crate::ended_marks::register_mark_present`]): the presence of the mark and never
+    /// its value.
+    fn the_register_marks(&self, id: CollectionId) -> Result<bool> {
+        let txn = self.db().begin_read()?;
+        crate::ended_marks::register_mark_present(&txn, id)
+    }
+
     /// [`Self::memo_dropped_at`] for a database's drop, read once per database in a batch or a page.
     pub(crate) fn memo_database_dropped_at(
         &self,
@@ -2503,6 +2510,18 @@ impl Engine {
             // before hearing the drop. Waiting for that collection would be
             // waiting for something that is never coming, which is ADR-123's
             // case and must not stop the batch.
+            //
+            // **G-d1, leg one: the register's mark first.** Where the register has put a mark under the id (`by_register`), the id is
+            // the identity of a name that was swapped, or a stage or recreation it ended, and that collection is never made again,
+            // so an entry addressed to it is history at ANY stamp, with no tombstone to find. A member that joined by snapshot after
+            // the swap holds the mark and no tombstone (a page leaves out the tombstones of the ids the register owns, and the
+            // member's carried burial of one is deferred), and without this it stops here for good, with everything behind the entry.
+            // **Presence, never the mark's value**: the value is this member's own answer and may be lowered by a later fact, which
+            // flips no verdict. A vector chunk is left to its own rule above.
+            if !chunk && self.the_register_marks(entry.collection)? {
+                outcome.superseded += 1;
+                return Ok(Judged::History);
+            }
             if !chunk && self.memo_dropped_at(memo, entry.collection)?.is_some() {
                 outcome.superseded += 1;
                 return Ok(Judged::History);

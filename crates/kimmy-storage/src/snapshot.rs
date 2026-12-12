@@ -3064,7 +3064,7 @@ impl Engine {
             return Ok(None);
         };
         if let Some(floor) = Self::floor_of(txn, collection)? {
-            state.drop_at_or_below(floor);
+            state.drop_at_or_below(floor.cut());
         }
         Ok(Some(state))
     }

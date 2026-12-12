@@ -2054,6 +2054,11 @@ fn a_name_bound_to_a_stage_the_member_no_longer_holds_answers_not_found_from_its
     let second = bind_of(&a, STAGE2, wall + 2);
     window(&m, std::slice::from_ref(&second));
     assert!(m.get_collection(DB, STAGE1).is_err(), "premise: the member no longer holds the stage");
+    // the newest event binds STAGE2: that is the stage whose absence the answer rests on
+    assert!(
+        m.get_collection(DB, STAGE2).is_err(),
+        "premise: nor the stage the newest binding names"
+    );
     assert!(m.get_collection(DB, "orders").is_err(), "premise: and it holds no identity");
     assert_eq!(the_events_of_orders(&m).len(), 2, "premise: both bindings are in effect");
     assert_eq!(

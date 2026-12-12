@@ -125,7 +125,7 @@ fn is_remakable(row: &BaseOptions) -> bool {
 impl Engine {
     /// The floor of a gone collection: the later of its own tombstone and its database's, or `None` when this member holds neither.
     fn floor_of_a_gone_name(&self, id: CollectionId, db: &str) -> Result<Option<Stamp>> {
-        let own = self.collection_dropped_at(id)?;
+        let own = self.ended_at(id)?;
         let database = self.database_dropped_at(db)?;
         Ok([own, database].into_iter().flatten().max())
     }

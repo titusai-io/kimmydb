@@ -798,7 +798,7 @@ impl Engine {
         options: &WatchOptions,
         walked: &mut Walked,
     ) -> Result<(u64, Option<(CollectionId, Stamp)>)> {
-        let Some(dropped_at) = self.collection_dropped_at(id)? else {
+        let Some(dropped_at) = self.ended_at(id)? else {
             return Ok((start, None));
         };
         // A token another member issued starts from its vector, and this
@@ -2698,8 +2698,8 @@ impl Engine {
             return Ok((Told::Ended(reason), found));
         }
         // An event sent bare shows no document: it adds nothing to H (plan 3.5.2).
-        let floor = Engine::floor_in(&txn.open_table(tables::COLLECTIONS_DROPPED)?, &row)?;
-        if floor.is_some_and(|floor| entry.stamp.hlc <= floor) {
+        let floor = crate::ended_marks::floor_for(&txn, &row)?;
+        if floor.is_some_and(|floor| floor.covers(entry.stamp.hlc)) {
             return Ok((Told::Shown(Shown::bare(entry), None, None), found));
         }
         // **The term where no record stands (H-R, A1): the member's version vector, with each of its
