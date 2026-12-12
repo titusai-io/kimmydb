@@ -232,20 +232,31 @@ fn only_this_module_opens_the_register_tables() {
     walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
     assert!(files.len() > 50, "premise: the sources were found");
     let mut offenders = Vec::new();
+    let mut carry_scanned = false;
     for file in files {
         let name = file.file_name().unwrap().to_string_lossy().into_owned();
         // `register_growth_bench.rs` is an ignored, test-only bench that opens the tables to report their row counts; it writes
-        // through the register's own door. `register_carry.rs` only reads them, in one read transaction, to size the carry the
-        // register would hand a joining member; it has no write path to walk around the door by.
+        // through the register's own door.
         if name == "register.rs"
             || name == "tables.rs"
             || name == "register_tests.rs"
             || name == "register_growth_bench.rs"
-            || name == "register_carry.rs"
         {
             continue;
         }
         let text = std::fs::read_to_string(&file).unwrap();
+        // `register_carry.rs` opens the tables to read them, in one read transaction, to size the carry the register would hand a
+        // joining member. It is still scanned, and it may not open a write transaction at all: a write path in it would be a way
+        // around the door that this guard's table-name scan, skipped for it, would not see.
+        if name == "register_carry.rs" {
+            carry_scanned = true;
+            for write in ["WriteTransaction", "begin_write", "WriteTxn"] {
+                if text.contains(write) {
+                    offenders.push(format!("{name}: {write}"));
+                }
+            }
+            continue;
+        }
         for table in [
             "tables::REGISTER_STAGES",
             "tables::REGISTER_POST",
@@ -262,9 +273,10 @@ fn only_this_module_opens_the_register_tables() {
             }
         }
     }
+    assert!(carry_scanned, "premise: register_carry.rs was found and scanned");
     assert!(
         offenders.is_empty(),
-        "the register tables are opened outside register.rs: {offenders:?}"
+        "the register tables are opened outside register.rs, or register_carry.rs opens a write transaction: {offenders:?}"
     );
 }
 
