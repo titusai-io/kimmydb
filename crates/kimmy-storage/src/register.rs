@@ -3414,3 +3414,92 @@ pub(crate) fn check_restored(txn: &redb::WriteTransaction) -> Result<()> {
     }
     Ok(())
 }
+
+/// Read-only snapshot of the register tables for the register divergence detector, read inside
+/// the caller's single [`redb::ReadTransaction`].
+pub(crate) struct DetectorRegisterSnapshot {
+    /// Every stage creation row in `REGISTER_STAGES`.
+    pub(crate) stages: Vec<StageRow>,
+    /// Every register event in `REGISTER` (`parked = false`) and `REGISTER_INFO` (`parked = true`).
+    pub(crate) events: Vec<(CollectionId, Stamp, RegisterEvent, bool)>,
+    /// Every `(id, db, logical)` mapping in `REGISTER_NAMES`.
+    pub(crate) names: Vec<(CollectionId, String, String)>,
+    /// Every `(id, db)` mapping in `COLLECTION_BASE_OPTIONS`.
+    pub(crate) options_dbs: Vec<(CollectionId, String)>,
+}
+
+/// Read all register tables needed by the register detector in the caller's single read transaction.
+pub(crate) fn detector_read_snapshot(
+    txn: &redb::ReadTransaction,
+) -> Result<DetectorRegisterSnapshot> {
+    let mut stages = Vec::new();
+    match txn.open_table(tables::REGISTER_STAGES) {
+        Ok(table) => {
+            for row in table.iter()? {
+                let (key, value) = row?;
+                stages.push(stage_row_meta(key.value(), value.value()).map_err(corrupt)?);
+            }
+        }
+        Err(redb::TableError::TableDoesNotExist(_)) => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    let mut events = Vec::new();
+    for (definition, parked) in [(tables::REGISTER, false), (tables::REGISTER_INFO, true)] {
+        match txn.open_table(definition) {
+            Ok(table) => {
+                for row in table.iter()? {
+                    let (key, value) = row?;
+                    let key = key.value();
+                    if key.len() != ROW_KEY_LEN {
+                        return Err(corrupt("a register row key of the wrong length"));
+                    }
+                    let id =
+                        CollectionId(u64::from_be_bytes(key[..8].try_into().expect("8 bytes")));
+                    let stamp = crate::codec::decode_oplog_key(&key[8..])?;
+                    let event = RegisterEvent::decode(value.value())
+                        .map_err(|e| corrupt(&e.to_string()))?;
+                    events.push((id, stamp, event, parked));
+                }
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    let mut names = Vec::new();
+    match txn.open_table(tables::REGISTER_NAMES) {
+        Ok(table) => {
+            for row in table.iter()? {
+                let (key, value) = row?;
+                let (db, logical, _) = names_of(key.value(), value.value()).map_err(corrupt)?;
+                let id =
+                    CollectionId(u64::from_be_bytes(key.value()[..8].try_into().expect("8 bytes")));
+                names.push((id, db, logical));
+            }
+        }
+        Err(redb::TableError::TableDoesNotExist(_)) => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    let mut options_dbs = Vec::new();
+    match txn.open_table(tables::COLLECTION_BASE_OPTIONS) {
+        Ok(table) => {
+            for row in table.iter()? {
+                let (key, value) = row?;
+                let key = key.value();
+                if key.len() != 8 {
+                    continue;
+                }
+                let id = CollectionId(u64::from_be_bytes(key.try_into().expect("8 bytes")));
+                if let Ok(opts) = serde_json::from_slice::<BaseOptions>(value.value()) {
+                    options_dbs.push((id, opts.db));
+                }
+            }
+        }
+        Err(redb::TableError::TableDoesNotExist(_)) => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    Ok(DetectorRegisterSnapshot { stages, events, names, options_dbs })
+}

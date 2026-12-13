@@ -1,0 +1,1009 @@
+//! Storage-layer read-only register divergence detector.
+//!
+//! Computes the covered register fact sets and per-database hashes at a cut and drop bound,
+//! answers per-fact status queries (with the serving-vector coverage gate for drops), and
+//! classifies what the asker lacks given a responder's reply and per-peer passed-mark state.
+//!
+//! Every public read entry point runs inside a single [`redb::ReadTransaction`] and never reads
+//! ended marks (`by_register`, `by_database`, `by_parent`, `by_floor`): ended marks are derived
+//! member-local state, never recorded facts.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use kimmy_core::{CollectionId, Hlc, RegisterEvent, Stamp, VersionVector, database_drop_id};
+use redb::{ReadableDatabase, ReadableTable};
+use serde::{Deserialize, Serialize};
+
+use crate::ended_marks::{self, DropFact};
+use crate::engine::Engine;
+use crate::error::Result;
+use crate::register::{self, DetectorRegisterSnapshot};
+use crate::tables;
+
+/// The empty-set hash for a database's uncollected or drops part.
+pub const EMPTY_FACT_HASH: [u8; 16] = [
+    0x6b, 0x69, 0x6d, 0x6d, 0x79, 0x2d, 0x65, 0x6d, 0x70, 0x74, 0x79, 0x2d, 0x66, 0x61, 0x63, 0x74,
+];
+
+const HASH_DOMAIN_UNCOLLECTED: &[u8] = b"kimmy-register-facts-v1\0uncollected\0";
+const HASH_DOMAIN_DROPS: &[u8] = b"kimmy-register-facts-v1\0drops\0";
+
+/// Which kind of drop a register drop row represents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum RegisterDropKind {
+    /// A collection drop that is a register event for a swapped name.
+    Drop,
+    /// A database drop that is a register event for a swapped name.
+    DatabaseDrop,
+}
+
+/// The kind of a covered register fact, chosen strictly by the fact's own kind as written
+/// (never by what the register function made of it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum RegisterFactKind {
+    /// A stage binding (`RegisterEvent::Bind`) under its logical collection id.
+    Binding,
+    /// A recreation (`RegisterEvent::Create`) under its logical collection id.
+    Recreation,
+    /// A stage creation (`REGISTER_STAGES`) under the stage physical's collection id.
+    StageCreation,
+    /// A register drop row (`REGISTER_DROPS`, uncollected) under its logical collection id.
+    RegisterDrop(RegisterDropKind),
+    /// A collected drop fact (`DROP_FACTS` or a logical collection drop) under the collection
+    /// or database-drop id.
+    CollectionDrop,
+}
+
+impl RegisterFactKind {
+    /// Whether this kind is subject to the tombstone-horizon drop bound.
+    pub fn is_collected(self) -> bool {
+        matches!(self, Self::CollectionDrop)
+    }
+
+    /// Whether this kind is uncollected (compared at any age regardless of the drop bound).
+    pub fn is_uncollected(self) -> bool {
+        !self.is_collected()
+    }
+
+    fn hash_tag(self) -> u8 {
+        match self {
+            Self::Binding => 1,
+            Self::Recreation => 2,
+            Self::StageCreation => 3,
+            Self::RegisterDrop(RegisterDropKind::Drop) => 4,
+            Self::RegisterDrop(RegisterDropKind::DatabaseDrop) => 5,
+            Self::CollectionDrop => 6,
+        }
+    }
+}
+
+/// Canonical identity of one covered register fact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct RegisterFact {
+    /// Logical collection id (for `Binding`, `Recreation`, `RegisterDrop`), stage physical id
+    /// (for `StageCreation`), or collection / database-drop id (for `CollectionDrop`).
+    pub name_id: CollectionId,
+    /// The fact's stamp as written.
+    pub stamp: Stamp,
+    /// The fact's own kind as written.
+    pub kind: RegisterFactKind,
+}
+
+/// One fact returned in a responder's differing-database list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ListedRegisterFact {
+    /// Canonical identity of the fact.
+    pub fact: RegisterFact,
+    /// True when the responder holds this fact parked in `REGISTER_INFO`.
+    pub parked: bool,
+    /// For a `Binding`, the bound stage's creation stamp when the responder holds its stage row.
+    pub stage_created: Option<Stamp>,
+}
+
+/// Per-fact status answered by a peer in the same read transaction as its fact hashes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RegisterFactAnswer {
+    /// Recorded unparked on the peer (and, for a `CollectionDrop`, covered by the peer's serving
+    /// vector so its pages can bring it).
+    RecordedUnparked,
+    /// Recorded parked in `REGISTER_INFO` on the peer.
+    RecordedParked,
+    /// Not recorded on the peer, or (for a `CollectionDrop`) not covered by its serving vector.
+    NotRecorded,
+}
+
+/// Two fact hashes per database: uncollected kinds and collected drops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbFactHashes {
+    /// Hash of all uncollected facts (`Binding`, `Recreation`, `StageCreation`, `RegisterDrop`)
+    /// at or below the cut.
+    pub uncollected: [u8; 16],
+    /// Hash of all collected drop facts (`CollectionDrop`) strictly above the drop bound and
+    /// at or below the cut.
+    pub drops: [u8; 16],
+}
+
+impl Default for DbFactHashes {
+    fn default() -> Self {
+        Self { uncollected: EMPTY_FACT_HASH, drops: EMPTY_FACT_HASH }
+    }
+}
+
+/// Snapshot produced by the asker in one read transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegisterDetectorAsk {
+    /// Per-origin minimum of asker's and peer's witnessed vectors.
+    pub cut: VersionVector,
+    /// Drop comparison bound: `max(asker_horizon, known_peer_horizon)`.
+    pub drop_bound: Option<Hlc>,
+    /// True when the asker's own witnessed vector read in this transaction equals `cut`.
+    pub witnessed_equals_cut: bool,
+    /// Per-database hashes for every database holding at least one fact in range.
+    pub hashes: BTreeMap<String, DbFactHashes>,
+}
+
+/// Drop-part outcome of a responder's comparison (answered separately from the uncollected part).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DropCompareReply {
+    /// Responder's horizon was at or below `drop_bound`; drops were compared.
+    Compared {
+        /// Differing databases and their drop facts (strictly above `drop_bound` and `<= cut`),
+        /// in deterministic sorted order for paging.
+        differing: BTreeMap<String, Vec<ListedRegisterFact>>,
+    },
+    /// Responder's horizon was strictly above `drop_bound`; drop part was not compared.
+    NotCompared {
+        /// Responder's tombstone horizon read in the same transaction.
+        peer_horizon: Hlc,
+    },
+}
+
+/// Complete reply produced by the responder in one read transaction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterDetectorReply {
+    /// Uncollected part (always compared): differing databases and their uncollected facts at `cut`,
+    /// sorted deterministically for paging.
+    pub uncollected_differing: BTreeMap<String, Vec<ListedRegisterFact>>,
+    /// Drop part (answered separately so a moved horizon never blocks uncollected comparison).
+    pub drops: DropCompareReply,
+    /// Per-fact answers for every asked fact, in the exact order of `asked_facts`.
+    pub fact_answers: Vec<RegisterFactAnswer>,
+}
+
+/// Per-peer passed-mark state handed by the transport to the asker's finding read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PassedMarks {
+    /// Per-origin HLC through which the asker's mark ask has walked past at this peer.
+    pub walked_past: VersionVector,
+    /// Exact stamps withheld from this peer for want of a vouch or whose release was declined
+    /// at apply for want of a vouch.
+    pub withheld_or_declined: BTreeSet<Stamp>,
+}
+
+impl PassedMarks {
+    /// Whether the bounded parked excuse has ended for `stamp` at this peer.
+    pub fn excuse_ended(&self, stamp: &Stamp) -> bool {
+        stamp.hlc <= self.walked_past.get(stamp.origin())
+            || self.withheld_or_declined.contains(stamp)
+    }
+}
+
+/// One fact the peer holds that this member lacks (or holds only parked past `PassedMarks`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MissingRegisterFact {
+    /// Canonical identity of the missing fact.
+    pub fact: RegisterFact,
+    /// True when the peer holds the fact parked (cannot be pulled from this peer, still confirms
+    /// state-held rows).
+    pub parked_on_peer: bool,
+    /// For a `Binding`, the bound stage's creation stamp when the peer reported it.
+    pub stage_created: Option<Stamp>,
+    /// True when the asker actually holds the fact parked and counted it missing only because
+    /// the bounded parked excuse ended at this peer.
+    pub parked_excuse_ended: bool,
+}
+
+/// Classification produced by the asker in one read transaction from a responder's reply.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RegisterDetectorFinding {
+    /// Facts the asker lacks (drops counted lacking only strictly above `drop_bound`; uncollected
+    /// kinds counted lacking at any stamp).
+    pub asker_lacks: Vec<MissingRegisterFact>,
+    /// True when uncollected hashes differed yet the asker lacks no uncollected fact.
+    pub peer_lacks_uncollected: bool,
+    /// True when drop hashes differed (while drops were compared) yet the asker lacks no drop fact.
+    pub peer_lacks_drops: bool,
+    /// Set when the peer answered `DropCompareReply::NotCompared`.
+    pub peer_horizon_not_compared: Option<Hlc>,
+}
+
+/// Whether `serving` (a peer's serving vector `OPLOG_VERSIONS`, carried as `page.versions`)
+/// names `stamp`.
+///
+/// One shared coverage-gate predicate used by the register detector's per-fact drop answer,
+/// peer repair-record eligibility check, and snapshot page drop gate.
+pub fn drop_covered_by_serving_vector(stamp: &Stamp, serving: &VersionVector) -> bool {
+    stamp.hlc <= serving.get(stamp.origin())
+}
+
+/// Whether a fact answered or listed by a peer is eligible to be placed in a repair record
+/// against that peer.
+///
+/// Requires the peer to hold the fact recorded and unparked, and for `CollectionDrop`, requires
+/// the peer's serving vector (`version_vector()`) to cover the drop's stamp.
+pub fn fact_eligible_for_peer_record(
+    fact: &RegisterFact,
+    parked: bool,
+    peer_serving_vector: &VersionVector,
+) -> bool {
+    if parked {
+        return false;
+    }
+    if fact.kind == RegisterFactKind::CollectionDrop {
+        return drop_covered_by_serving_vector(&fact.stamp, peer_serving_vector);
+    }
+    true
+}
+
+/// Whether `stamp` falls at or below `cut`.
+fn covered_by_cut(stamp: &Stamp, cut: &VersionVector) -> bool {
+    stamp.hlc <= cut.get(stamp.origin())
+}
+
+/// Canonical 128-bit hash of a sorted, deduplicated slice of facts for one part.
+fn hash_fact_set(domain: &[u8], facts: &[ListedRegisterFact]) -> [u8; 16] {
+    if facts.is_empty() {
+        return EMPTY_FACT_HASH;
+    }
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    hasher.update(domain);
+    for item in facts {
+        hasher.update(&[item.fact.kind.hash_tag()]);
+        hasher.update(&item.fact.name_id.0.to_be_bytes());
+        hasher.update(&item.fact.stamp.to_key_bytes());
+    }
+    hasher.digest128().to_be_bytes()
+}
+
+/// Everything the detector reads from one `redb::ReadTransaction`.
+struct StoreSnapshot {
+    witnessed: VersionVector,
+    serving: VersionVector,
+    horizon: Option<Hlc>,
+    register: DetectorRegisterSnapshot,
+    drop_facts: Vec<DropFact>,
+    register_drops: Vec<(CollectionId, Stamp, u8)>,
+    id_to_db: BTreeMap<CollectionId, String>,
+    db_drop_fact_stamps: BTreeSet<(CollectionId, Stamp)>,
+    stages_by_logical: BTreeMap<CollectionId, Vec<Stamp>>,
+    stage_created_by_db_physical: BTreeMap<(String, String), Stamp>,
+}
+
+/// Read the tombstone horizon inside a read transaction.
+fn read_horizon_in(txn: &redb::ReadTransaction) -> Result<Option<Hlc>> {
+    let meta = match txn.open_table(tables::META) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let Some(raw) = meta.get(tables::META_TOMBSTONE_HORIZON)? else {
+        return Ok(None);
+    };
+    let Ok(bytes) = <[u8; kimmy_core::HLC_ENCODED_LEN]>::try_from(raw.value()) else {
+        return Ok(None);
+    };
+    Ok(Some(Hlc::from_bytes(bytes)))
+}
+
+/// Read all tables needed by the register detector in one `redb::ReadTransaction`.
+/// Never opens `ENDED_MARKS`.
+fn read_store_snapshot(txn: &redb::ReadTransaction) -> Result<StoreSnapshot> {
+    let witnessed = Engine::read_versions_in(txn, tables::OPLOG_WITNESSED)?;
+    let serving = Engine::read_versions_in(txn, tables::OPLOG_VERSIONS)?;
+    let horizon = read_horizon_in(txn)?;
+    let register = register::detector_read_snapshot(txn)?;
+    let drop_facts = ended_marks::all_drop_facts_read(txn)?;
+    let register_drops = ended_marks::all_register_drops_read(txn)?;
+
+    let mut id_to_db: BTreeMap<CollectionId, String> = BTreeMap::new();
+    let mut record_db = |id: CollectionId, db: &str| {
+        id_to_db.entry(id).or_insert_with(|| db.to_string());
+        id_to_db.entry(database_drop_id(db)).or_insert_with(|| db.to_string());
+    };
+
+    if let Ok(collections) = txn.open_table(tables::COLLECTIONS) {
+        for row in collections.iter()? {
+            let (key, _) = row?;
+            let (db, name) = key.value();
+            record_db(CollectionId::derive(db, name), db);
+        }
+    }
+    for (id, db, logical) in &register.names {
+        record_db(*id, db);
+        record_db(CollectionId::derive(db, logical), db);
+    }
+    for (id, db) in &register.options_dbs {
+        record_db(*id, db);
+    }
+
+    let mut stages_by_logical: BTreeMap<CollectionId, Vec<Stamp>> = BTreeMap::new();
+    let mut stage_created_by_db_physical: BTreeMap<(String, String), Stamp> = BTreeMap::new();
+    for stage in &register.stages {
+        let stage_id = CollectionId::derive(&stage.db, &stage.physical);
+        record_db(stage_id, &stage.db);
+        stage_created_by_db_physical
+            .insert((stage.db.clone(), stage.physical.clone()), stage.meta.created);
+        if let Some(logical) = kimmy_core::swap::logical_of_stage(&stage.physical) {
+            let logical_id = CollectionId::derive(&stage.db, logical);
+            record_db(logical_id, &stage.db);
+            stages_by_logical.entry(logical_id).or_default().push(stage.meta.created);
+        }
+    }
+    for stamps in stages_by_logical.values_mut() {
+        stamps.sort_unstable();
+        stamps.dedup();
+    }
+
+    let mut db_drop_fact_stamps: BTreeSet<(CollectionId, Stamp)> = BTreeSet::new();
+    for fact in &drop_facts {
+        if let Some((db, name)) = &fact.names {
+            record_db(fact.scope, db);
+            if name == kimmy_core::DATABASE_DROP_NAME {
+                db_drop_fact_stamps.insert((fact.scope, fact.stamp));
+            }
+        }
+    }
+    // Also record any bare database-drop fact whose scope matches a known `database_drop_id(db)`.
+    let known_db_drop_ids: BTreeSet<CollectionId> =
+        id_to_db.values().map(|db| database_drop_id(db)).collect();
+    for fact in &drop_facts {
+        if known_db_drop_ids.contains(&fact.scope) {
+            db_drop_fact_stamps.insert((fact.scope, fact.stamp));
+        }
+    }
+
+    Ok(StoreSnapshot {
+        witnessed,
+        serving,
+        horizon,
+        register,
+        drop_facts,
+        register_drops,
+        id_to_db,
+        db_drop_fact_stamps,
+        stages_by_logical,
+        stage_created_by_db_physical,
+    })
+}
+
+/// Local recording state of a single fact (independent of `cut`, `drop_bound`, or serving vector).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalRecorded {
+    Unparked,
+    Parked,
+    Absent,
+}
+
+impl StoreSnapshot {
+    fn db_for(&self, id: CollectionId) -> String {
+        self.id_to_db.get(&id).cloned().unwrap_or_default()
+    }
+
+    /// Whether `(db_drop_id, stamp)` is recorded in `DROP_FACTS` for `logical_id`'s database.
+    fn is_database_drop_for(&self, logical_id: CollectionId, stamp: Stamp) -> bool {
+        let Some(db) = self.id_to_db.get(&logical_id) else {
+            return false;
+        };
+        self.db_drop_fact_stamps.contains(&(database_drop_id(db), stamp))
+    }
+
+    /// Collect all uncollected facts at or below `cut`, grouped by database and sorted.
+    ///
+    /// When `passed_marks` is `Some` (asker side), parked-only facts whose bounded parked excuse
+    /// has ended (`pm.excuse_ended(&stamp)`) are omitted so the asker's hash differs from a peer
+    /// that holds the fact unparked or parked. When `None` (responder side), all parked facts are
+    /// kept in the hash and reply.
+    fn uncollected_at_cut(
+        &self,
+        cut: &VersionVector,
+        passed_marks: Option<&PassedMarks>,
+    ) -> BTreeMap<String, Vec<ListedRegisterFact>> {
+        // Keyed by `(db, fact)` -> `(parked, stage_created)` so unparked wins over parked.
+        let mut by_key: BTreeMap<(String, RegisterFact), (bool, Option<Stamp>)> = BTreeMap::new();
+        let mut insert_fact =
+            |db: String, fact: RegisterFact, parked: bool, stage_created: Option<Stamp>| {
+                by_key
+                    .entry((db, fact))
+                    .and_modify(|(existing_parked, existing_stage)| {
+                        if !parked {
+                            *existing_parked = false;
+                        }
+                        if existing_stage.is_none() {
+                            *existing_stage = stage_created;
+                        }
+                    })
+                    .or_insert((parked, stage_created));
+            };
+
+        // 1. Stage creations (`REGISTER_STAGES`, never parked).
+        for stage in &self.register.stages {
+            if !covered_by_cut(&stage.meta.created, cut) {
+                continue;
+            }
+            let fact = RegisterFact {
+                name_id: CollectionId::derive(&stage.db, &stage.physical),
+                stamp: stage.meta.created,
+                kind: RegisterFactKind::StageCreation,
+            };
+            insert_fact(stage.db.clone(), fact, false, None);
+        }
+
+        // 2. Bindings and recreations (`REGISTER` unparked + `REGISTER_INFO` parked).
+        //    Also gather parked `LogicalDrop` rows as parked `RegisterDrop` candidates.
+        let mut reg_drops: BTreeMap<(CollectionId, Stamp, RegisterDropKind), (String, bool)> =
+            BTreeMap::new();
+        for (logical_id, stamp, event, parked) in &self.register.events {
+            let db = self.db_for(*logical_id);
+            match event {
+                RegisterEvent::Bind { physical } => {
+                    if !covered_by_cut(stamp, cut) {
+                        continue;
+                    }
+                    let stage_created = self
+                        .stage_created_by_db_physical
+                        .get(&(db.clone(), physical.clone()))
+                        .copied();
+                    let fact = RegisterFact {
+                        name_id: *logical_id,
+                        stamp: *stamp,
+                        kind: RegisterFactKind::Binding,
+                    };
+                    insert_fact(db, fact, *parked, stage_created);
+                }
+                RegisterEvent::Create { .. } => {
+                    if !covered_by_cut(stamp, cut) {
+                        continue;
+                    }
+                    let fact = RegisterFact {
+                        name_id: *logical_id,
+                        stamp: *stamp,
+                        kind: RegisterFactKind::Recreation,
+                    };
+                    insert_fact(db, fact, *parked, None);
+                }
+                RegisterEvent::LogicalDrop => {
+                    if *parked {
+                        let drop_kind = if self.is_database_drop_for(*logical_id, *stamp) {
+                            RegisterDropKind::DatabaseDrop
+                        } else {
+                            RegisterDropKind::Drop
+                        };
+                        reg_drops.entry((*logical_id, *stamp, drop_kind)).or_insert((db, true));
+                    }
+                }
+            }
+        }
+
+        // 3. Unparked register drop rows (`REGISTER_DROPS`). Unparked overrides parked.
+        for (logical_id, stamp, kind_byte) in &self.register_drops {
+            let drop_kind = match *kind_byte {
+                ended_marks::KIND_DROP => RegisterDropKind::Drop,
+                ended_marks::KIND_DATABASE_DROP => RegisterDropKind::DatabaseDrop,
+                _ => continue,
+            };
+            let db = self.db_for(*logical_id);
+            reg_drops.insert((*logical_id, *stamp, drop_kind), (db, false));
+        }
+
+        // 4. Filter register drop rows at `cut`:
+        //    - `DatabaseDrop` at `d`: `d <= cut` AND some stage of `logical_id` has
+        //      `stage.created <= cut` AND `stage.created.hlc <= d.hlc`.
+        //    - `Drop` at `d`: `d <= cut` AND EITHER:
+        //      (a) some stage of `logical_id` has `stage.created <= cut` AND `stage.created < d`,
+        //      OR
+        //      (b) a qualifying `DatabaseDrop` of `logical_id` at `db_d <= cut` has `db_d < d`
+        //          (the same-HLC tie where a database drop at `d.hlc` made `d` a register event).
+        let mut qualified_db_drops: BTreeMap<CollectionId, Vec<Stamp>> = BTreeMap::new();
+        for (logical_id, stamp, drop_kind) in reg_drops.keys() {
+            if *drop_kind != RegisterDropKind::DatabaseDrop || !covered_by_cut(stamp, cut) {
+                continue;
+            }
+            let has_stage = self.stages_by_logical.get(logical_id).is_some_and(|stamps| {
+                stamps.iter().any(|s| covered_by_cut(s, cut) && s.hlc <= stamp.hlc)
+            });
+            if has_stage {
+                qualified_db_drops.entry(*logical_id).or_default().push(*stamp);
+            }
+        }
+
+        for ((logical_id, stamp, drop_kind), (db, parked)) in reg_drops {
+            if !covered_by_cut(&stamp, cut) {
+                continue;
+            }
+            let qualifies = match drop_kind {
+                RegisterDropKind::DatabaseDrop => {
+                    qualified_db_drops.get(&logical_id).is_some_and(|list| list.contains(&stamp))
+                }
+                RegisterDropKind::Drop => {
+                    let by_stage = self.stages_by_logical.get(&logical_id).is_some_and(|stamps| {
+                        stamps.iter().any(|s| covered_by_cut(s, cut) && *s < stamp)
+                    });
+                    let by_tie = qualified_db_drops
+                        .get(&logical_id)
+                        .is_some_and(|list| list.iter().any(|db_d| *db_d < stamp));
+                    by_stage || by_tie
+                }
+            };
+            if qualifies {
+                let fact = RegisterFact {
+                    name_id: logical_id,
+                    stamp,
+                    kind: RegisterFactKind::RegisterDrop(drop_kind),
+                };
+                insert_fact(db, fact, parked, None);
+            }
+        }
+
+        let mut by_db: BTreeMap<String, Vec<ListedRegisterFact>> = BTreeMap::new();
+        for ((db, fact), (parked, stage_created)) in by_key {
+            if parked && passed_marks.is_some_and(|pm| pm.excuse_ended(&fact.stamp)) {
+                continue;
+            }
+            by_db.entry(db).or_default().push(ListedRegisterFact { fact, parked, stage_created });
+        }
+        by_db
+    }
+
+    /// Collect all drop facts strictly above `drop_bound` and at or below `cut`, grouped by
+    /// database and sorted.
+    ///
+    /// Includes plain/database drops in `DROP_FACTS`, logical collection drops in
+    /// `REGISTER_DROPS` (`KIND_DROP`), and parked logical collection drops in `REGISTER_INFO`
+    /// so a drop that arrived as logical on one member and plain on another produces the same
+    /// drop hash regardless of whether the stage creation has arrived. When `passed_marks` is
+    /// `Some` (asker side), parked-only drops whose excuse has ended are omitted.
+    fn drops_in_range(
+        &self,
+        cut: &VersionVector,
+        drop_bound: Option<Hlc>,
+        passed_marks: Option<&PassedMarks>,
+    ) -> BTreeMap<String, Vec<ListedRegisterFact>> {
+        let in_range =
+            |stamp: &Stamp| covered_by_cut(stamp, cut) && drop_bound.is_none_or(|b| stamp.hlc > b);
+        // Keyed by `(db, scope, stamp)` -> `parked` (unparked `false` wins over parked `true`).
+        let mut by_key: BTreeMap<(String, CollectionId, Stamp), bool> = BTreeMap::new();
+        let mut insert_drop = |db: String, scope: CollectionId, stamp: Stamp, parked: bool| {
+            by_key
+                .entry((db, scope, stamp))
+                .and_modify(|existing_parked| {
+                    if !parked {
+                        *existing_parked = false;
+                    }
+                })
+                .or_insert(parked);
+        };
+
+        // 1. All recorded drop facts (`DROP_FACTS`, never parked).
+        for fact in &self.drop_facts {
+            if !in_range(&fact.stamp) {
+                continue;
+            }
+            let db = fact
+                .names
+                .as_ref()
+                .map(|(db, _)| db.clone())
+                .unwrap_or_else(|| self.db_for(fact.scope));
+            insert_drop(db, fact.scope, fact.stamp, false);
+        }
+
+        // 2. Logical collection drops recorded in `REGISTER_DROPS` (`KIND_DROP`, never parked).
+        //    Database drops (`KIND_DATABASE_DROP`) already have their drop fact under
+        //    `database_drop_id(db)` in `DROP_FACTS`.
+        for (logical_id, stamp, kind_byte) in &self.register_drops {
+            if *kind_byte != ended_marks::KIND_DROP || !in_range(stamp) {
+                continue;
+            }
+            let db = self.db_for(*logical_id);
+            insert_drop(db, *logical_id, *stamp, false);
+        }
+
+        // 3. Parked logical collection drops in `REGISTER_INFO` (excluding parked database drops,
+        //    whose drop fact is already recorded under `database_drop_id(db)` in `DROP_FACTS`).
+        for (logical_id, stamp, event, parked) in &self.register.events {
+            if !*parked || !matches!(event, RegisterEvent::LogicalDrop) || !in_range(stamp) {
+                continue;
+            }
+            if self.is_database_drop_for(*logical_id, *stamp) {
+                continue;
+            }
+            let db = self.db_for(*logical_id);
+            insert_drop(db, *logical_id, *stamp, true);
+        }
+
+        let mut by_db: BTreeMap<String, Vec<ListedRegisterFact>> = BTreeMap::new();
+        for ((db, scope, stamp), parked) in by_key {
+            if parked && passed_marks.is_some_and(|pm| pm.excuse_ended(&stamp)) {
+                continue;
+            }
+            let fact =
+                RegisterFact { name_id: scope, stamp, kind: RegisterFactKind::CollectionDrop };
+            by_db.entry(db).or_default().push(ListedRegisterFact {
+                fact,
+                parked,
+                stage_created: None,
+            });
+        }
+        by_db
+    }
+
+    /// Whether this member locally records `fact` (unparked, parked, or absent), independent of
+    /// `cut`, `drop_bound`, and the serving-vector coverage gate. Never reads `ENDED_MARKS`.
+    fn local_recorded(&self, fact: &RegisterFact) -> LocalRecorded {
+        match fact.kind {
+            RegisterFactKind::Binding => {
+                let mut saw_parked = false;
+                for (id, stamp, event, parked) in &self.register.events {
+                    if *id == fact.name_id
+                        && *stamp == fact.stamp
+                        && matches!(event, RegisterEvent::Bind { .. })
+                    {
+                        if !*parked {
+                            return LocalRecorded::Unparked;
+                        }
+                        saw_parked = true;
+                    }
+                }
+                if saw_parked { LocalRecorded::Parked } else { LocalRecorded::Absent }
+            }
+            RegisterFactKind::Recreation => {
+                let mut saw_parked = false;
+                for (id, stamp, event, parked) in &self.register.events {
+                    if *id == fact.name_id
+                        && *stamp == fact.stamp
+                        && matches!(event, RegisterEvent::Create { .. })
+                    {
+                        if !*parked {
+                            return LocalRecorded::Unparked;
+                        }
+                        saw_parked = true;
+                    }
+                }
+                if saw_parked { LocalRecorded::Parked } else { LocalRecorded::Absent }
+            }
+            RegisterFactKind::StageCreation => {
+                let found = self.register.stages.iter().any(|stage| {
+                    CollectionId::derive(&stage.db, &stage.physical) == fact.name_id
+                        && stage.meta.created == fact.stamp
+                });
+                if found { LocalRecorded::Unparked } else { LocalRecorded::Absent }
+            }
+            RegisterFactKind::RegisterDrop(want_kind) => {
+                let want_byte = match want_kind {
+                    RegisterDropKind::Drop => ended_marks::KIND_DROP,
+                    RegisterDropKind::DatabaseDrop => ended_marks::KIND_DATABASE_DROP,
+                };
+                if self.register_drops.iter().any(|(id, stamp, kind)| {
+                    *id == fact.name_id && *stamp == fact.stamp && *kind == want_byte
+                }) {
+                    return LocalRecorded::Unparked;
+                }
+                let parked_match = self.register.events.iter().any(|(id, stamp, event, parked)| {
+                    if !*parked
+                        || *id != fact.name_id
+                        || *stamp != fact.stamp
+                        || !matches!(event, RegisterEvent::LogicalDrop)
+                    {
+                        return false;
+                    }
+                    let actual_kind = if self.is_database_drop_for(*id, *stamp) {
+                        RegisterDropKind::DatabaseDrop
+                    } else {
+                        RegisterDropKind::Drop
+                    };
+                    actual_kind == want_kind
+                });
+                if parked_match { LocalRecorded::Parked } else { LocalRecorded::Absent }
+            }
+            RegisterFactKind::CollectionDrop => {
+                if self
+                    .drop_facts
+                    .iter()
+                    .any(|df| df.scope == fact.name_id && df.stamp == fact.stamp)
+                {
+                    return LocalRecorded::Unparked;
+                }
+                if self.register_drops.iter().any(|(id, stamp, kind)| {
+                    *id == fact.name_id && *stamp == fact.stamp && *kind == ended_marks::KIND_DROP
+                }) {
+                    return LocalRecorded::Unparked;
+                }
+                let parked_drop = self.register.events.iter().any(|(id, stamp, event, parked)| {
+                    *parked
+                        && *id == fact.name_id
+                        && *stamp == fact.stamp
+                        && matches!(event, RegisterEvent::LogicalDrop)
+                        && !self.is_database_drop_for(*id, *stamp)
+                });
+                if parked_drop { LocalRecorded::Parked } else { LocalRecorded::Absent }
+            }
+        }
+    }
+
+    /// Answer a peer's per-fact query from this snapshot.
+    ///
+    /// For a `CollectionDrop`, answers `RecordedUnparked` only when recorded unparked AND named
+    /// by this member's serving vector (`version_vector()`, read in the same transaction);
+    /// otherwise `NotRecorded`.
+    fn answer_fact(&self, fact: &RegisterFact) -> RegisterFactAnswer {
+        match self.local_recorded(fact) {
+            LocalRecorded::Absent => RegisterFactAnswer::NotRecorded,
+            LocalRecorded::Parked => RegisterFactAnswer::RecordedParked,
+            LocalRecorded::Unparked => {
+                if fact.kind == RegisterFactKind::CollectionDrop
+                    && !drop_covered_by_serving_vector(&fact.stamp, &self.serving)
+                {
+                    RegisterFactAnswer::NotRecorded
+                } else {
+                    RegisterFactAnswer::RecordedUnparked
+                }
+            }
+        }
+    }
+
+    /// Build per-database `(uncollected_hash, drops_hash)` maps for every database with at least
+    /// one fact in range.
+    fn hashes_for(
+        uncollected: &BTreeMap<String, Vec<ListedRegisterFact>>,
+        drops: &BTreeMap<String, Vec<ListedRegisterFact>>,
+    ) -> BTreeMap<String, DbFactHashes> {
+        let mut dbs: BTreeSet<&String> = BTreeSet::new();
+        dbs.extend(uncollected.keys());
+        dbs.extend(drops.keys());
+        let mut out = BTreeMap::new();
+        for db in dbs {
+            let u_facts = uncollected.get(db).map(Vec::as_slice).unwrap_or(&[]);
+            let d_facts = drops.get(db).map(Vec::as_slice).unwrap_or(&[]);
+            if u_facts.is_empty() && d_facts.is_empty() {
+                continue;
+            }
+            out.insert(
+                db.clone(),
+                DbFactHashes {
+                    uncollected: hash_fact_set(HASH_DOMAIN_UNCOLLECTED, u_facts),
+                    drops: hash_fact_set(HASH_DOMAIN_DROPS, d_facts),
+                },
+            );
+        }
+        out
+    }
+}
+
+impl Engine {
+    /// Build the asker's register-detector ask in **one** read transaction.
+    ///
+    /// Reads this member's witnessed vector, tombstone horizon, and covered facts from a single
+    /// snapshot, computing:
+    /// - `cut = witnessed.meet(peer_witnessed)`
+    /// - `drop_bound = max(own_horizon, known_peer_horizon)`
+    /// - `witnessed_equals_cut`
+    /// - per-database `(uncollected_hash, drops_hash)` (omitting parked-only facts whose bounded
+    ///   parked excuse has ended in `passed_marks` so a holder's hash differs)
+    pub fn register_detector_ask(
+        &self,
+        peer_witnessed: &VersionVector,
+        known_peer_horizon: Option<Hlc>,
+        passed_marks: &PassedMarks,
+    ) -> Result<RegisterDetectorAsk> {
+        let txn = self.db().begin_read()?;
+        let snap = read_store_snapshot(&txn)?;
+        let cut = snap.witnessed.meet(peer_witnessed);
+        let witnessed_equals_cut = snap.witnessed.covers(&cut) && cut.covers(&snap.witnessed);
+        let drop_bound = match (snap.horizon, known_peer_horizon) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let uncollected = snap.uncollected_at_cut(&cut, Some(passed_marks));
+        let drops = snap.drops_in_range(&cut, drop_bound, Some(passed_marks));
+        let hashes = StoreSnapshot::hashes_for(&uncollected, &drops);
+        Ok(RegisterDetectorAsk { cut, drop_bound, witnessed_equals_cut, hashes })
+    }
+
+    /// Answer a peer's register-detector ask in **one** read transaction.
+    ///
+    /// - Always compares the uncollected part at `cut`.
+    /// - Compares the drop part at `(cut, drop_bound)` only when this member's own horizon (read
+    ///   in the same transaction) is at or below `drop_bound`; otherwise answers
+    ///   [`DropCompareReply::NotCompared`] with this member's horizon while still answering the
+    ///   uncollected part.
+    /// - Answers every fact in `asked_facts` from the same read transaction, ignoring `cut` and
+    ///   `drop_bound` and gating `CollectionDrop` by this member's serving vector
+    ///   (`OPLOG_VERSIONS`).
+    pub fn register_detector_reply(
+        &self,
+        cut: &VersionVector,
+        drop_bound: Option<Hlc>,
+        asker_hashes: &BTreeMap<String, DbFactHashes>,
+        asked_facts: &[RegisterFact],
+    ) -> Result<RegisterDetectorReply> {
+        let txn = self.db().begin_read()?;
+        let snap = read_store_snapshot(&txn)?;
+
+        // 1. Uncollected part: always compared at `cut`.
+        let own_uncollected = snap.uncollected_at_cut(cut, None);
+        let mut all_dbs: BTreeSet<String> = BTreeSet::new();
+        all_dbs.extend(asker_hashes.keys().cloned());
+        all_dbs.extend(own_uncollected.keys().cloned());
+
+        let mut uncollected_differing: BTreeMap<String, Vec<ListedRegisterFact>> = BTreeMap::new();
+        for db in &all_dbs {
+            let asker_hash = asker_hashes.get(db).map_or(EMPTY_FACT_HASH, |h| h.uncollected);
+            let own_facts = own_uncollected.get(db).map(Vec::as_slice).unwrap_or(&[]);
+            let own_hash = hash_fact_set(HASH_DOMAIN_UNCOLLECTED, own_facts);
+            if own_hash != asker_hash {
+                uncollected_differing.insert(db.clone(), own_facts.to_vec());
+            }
+        }
+
+        // 2. Drop part: compared only if peer's own horizon <= drop_bound.
+        let horizon_above_bound = match (snap.horizon, drop_bound) {
+            (Some(peer_h), Some(bound)) => peer_h > bound,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        let drops = if horizon_above_bound {
+            DropCompareReply::NotCompared {
+                peer_horizon: snap.horizon.expect("checked Some above"),
+            }
+        } else {
+            let own_drops = snap.drops_in_range(cut, drop_bound, None);
+            let mut drop_dbs: BTreeSet<String> = BTreeSet::new();
+            drop_dbs.extend(asker_hashes.keys().cloned());
+            drop_dbs.extend(own_drops.keys().cloned());
+            let mut differing: BTreeMap<String, Vec<ListedRegisterFact>> = BTreeMap::new();
+            for db in &drop_dbs {
+                let asker_hash = asker_hashes.get(db).map_or(EMPTY_FACT_HASH, |h| h.drops);
+                let own_facts = own_drops.get(db).map(Vec::as_slice).unwrap_or(&[]);
+                let own_hash = hash_fact_set(HASH_DOMAIN_DROPS, own_facts);
+                if own_hash != asker_hash {
+                    differing.insert(db.clone(), own_facts.to_vec());
+                }
+            }
+            DropCompareReply::Compared { differing }
+        };
+
+        // 3. Per-fact answers from the same read transaction.
+        let fact_answers = asked_facts.iter().map(|fact| snap.answer_fact(fact)).collect();
+
+        Ok(RegisterDetectorReply { uncollected_differing, drops, fact_answers })
+    }
+
+    /// Classify a responder's reply into what this member lacks vs what the peer lacks, in
+    /// **one** read transaction.
+    ///
+    /// - A parked fact on this member is excused unless `passed_marks.excuse_ended(&stamp)` is true.
+    /// - A drop fact is counted lacking only strictly above `drop_bound`.
+    /// - Uncollected facts (`Binding`, `Recreation`, `StageCreation`, `RegisterDrop`) are counted
+    ///   lacking at any stamp.
+    /// - `peer_lacks_uncollected` and `peer_lacks_drops` are computed by set difference across the
+    ///   differing databases (matching by canonical `(kind, name_id, stamp)` regardless of DB
+    ///   bucket so a nameless drop fact bucketed under `""` never produces a false `peer_lacks`).
+    pub fn register_detector_finding(
+        &self,
+        cut: &VersionVector,
+        drop_bound: Option<Hlc>,
+        reply: &RegisterDetectorReply,
+        passed_marks: &PassedMarks,
+    ) -> Result<RegisterDetectorFinding> {
+        let txn = self.db().begin_read()?;
+        let snap = read_store_snapshot(&txn)?;
+
+        let mut finding = RegisterDetectorFinding::default();
+
+        // 1. Uncollected differing DBs.
+        if !reply.uncollected_differing.is_empty() {
+            let mut peer_uncollected: BTreeSet<RegisterFact> = BTreeSet::new();
+            for peer_facts in reply.uncollected_differing.values() {
+                for listed in peer_facts {
+                    if !listed.fact.kind.is_uncollected() {
+                        continue;
+                    }
+                    peer_uncollected.insert(listed.fact);
+                    match snap.local_recorded(&listed.fact) {
+                        LocalRecorded::Unparked => {}
+                        LocalRecorded::Parked => {
+                            if passed_marks.excuse_ended(&listed.fact.stamp) {
+                                finding.asker_lacks.push(MissingRegisterFact {
+                                    fact: listed.fact,
+                                    parked_on_peer: listed.parked,
+                                    stage_created: listed.stage_created,
+                                    parked_excuse_ended: true,
+                                });
+                            }
+                        }
+                        LocalRecorded::Absent => {
+                            finding.asker_lacks.push(MissingRegisterFact {
+                                fact: listed.fact,
+                                parked_on_peer: listed.parked,
+                                stage_created: listed.stage_created,
+                                parked_excuse_ended: false,
+                            });
+                        }
+                    }
+                }
+            }
+            let own_uncollected = snap.uncollected_at_cut(cut, Some(passed_marks));
+            finding.peer_lacks_uncollected = reply.uncollected_differing.keys().any(|db| {
+                own_uncollected.get(db).is_some_and(|list| {
+                    list.iter().any(|item| !peer_uncollected.contains(&item.fact))
+                })
+            });
+        }
+
+        // 2. Drops part.
+        match &reply.drops {
+            DropCompareReply::NotCompared { peer_horizon } => {
+                finding.peer_horizon_not_compared = Some(*peer_horizon);
+            }
+            DropCompareReply::Compared { differing } => {
+                if !differing.is_empty() {
+                    let mut peer_drops: BTreeSet<RegisterFact> = BTreeSet::new();
+                    for peer_facts in differing.values() {
+                        for listed in peer_facts {
+                            if listed.fact.kind != RegisterFactKind::CollectionDrop {
+                                continue;
+                            }
+                            peer_drops.insert(listed.fact);
+                            if drop_bound.is_some_and(|b| listed.fact.stamp.hlc <= b) {
+                                continue;
+                            }
+                            match snap.local_recorded(&listed.fact) {
+                                LocalRecorded::Unparked => {}
+                                LocalRecorded::Parked => {
+                                    if passed_marks.excuse_ended(&listed.fact.stamp) {
+                                        finding.asker_lacks.push(MissingRegisterFact {
+                                            fact: listed.fact,
+                                            parked_on_peer: listed.parked,
+                                            stage_created: None,
+                                            parked_excuse_ended: true,
+                                        });
+                                    }
+                                }
+                                LocalRecorded::Absent => {
+                                    finding.asker_lacks.push(MissingRegisterFact {
+                                        fact: listed.fact,
+                                        parked_on_peer: listed.parked,
+                                        stage_created: None,
+                                        parked_excuse_ended: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    let own_drops = snap.drops_in_range(cut, drop_bound, Some(passed_marks));
+                    finding.peer_lacks_drops = differing.keys().any(|db| {
+                        own_drops.get(db).is_some_and(|list| {
+                            list.iter().any(|item| !peer_drops.contains(&item.fact))
+                        })
+                    });
+                }
+            }
+        }
+
+        finding.asker_lacks.sort();
+        finding.asker_lacks.dedup();
+        Ok(finding)
+    }
+
+    /// Answer per-fact queries alone in **one** read transaction (convenience entry point for
+    /// tests and callers that do not need hash comparison).
+    pub fn register_detector_answer_facts(
+        &self,
+        asked_facts: &[RegisterFact],
+    ) -> Result<Vec<RegisterFactAnswer>> {
+        let txn = self.db().begin_read()?;
+        let snap = read_store_snapshot(&txn)?;
+        Ok(asked_facts.iter().map(|fact| snap.answer_fact(fact)).collect())
+    }
+}

@@ -44,9 +44,9 @@ use crate::tables;
 const KEY_LEN: usize = 8 + Stamp::KEY_LEN;
 
 /// The kind byte of a register drop row: a drop of the collection.
-const KIND_DROP: u8 = 1;
+pub(crate) const KIND_DROP: u8 = 1;
 /// The kind byte of a register drop row: a drop of the collection's database.
-const KIND_DATABASE_DROP: u8 = 2;
+pub(crate) const KIND_DATABASE_DROP: u8 = 2;
 
 fn corrupt(what: &str) -> StorageError {
     StorageError::Corrupt(what.to_string())
@@ -1654,6 +1654,59 @@ pub(crate) fn check_restored(txn: &redb::WriteTransaction) -> Result<()> {
     Ok(())
 }
 
+/// Every drop fact currently recorded in `DROP_FACTS`, read in the caller's read transaction.
+/// Never reads `ENDED_MARKS`.
+pub(crate) fn all_drop_facts_read(txn: &redb::ReadTransaction) -> Result<Vec<DropFact>> {
+    let table = match txn.open_table(tables::DROP_FACTS) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut out = Vec::new();
+    for row in table.iter()? {
+        let (key, value) = row?;
+        let key = key.value();
+        if key.len() != KEY_LEN {
+            return Err(corrupt("a drop fact key of the wrong length"));
+        }
+        let scope = CollectionId(u64::from_be_bytes(key[..8].try_into().expect("8 bytes")));
+        let stamp = crate::codec::decode_oplog_key(&key[8..])?;
+        let names = fact_names(value.value())?;
+        out.push(DropFact { scope, stamp, names });
+    }
+    Ok(out)
+}
+
+/// Every register drop row currently recorded in `REGISTER_DROPS`, read in the caller's read
+/// transaction as `(logical_id, stamp, kind_byte)`. Never reads `ENDED_MARKS`.
+pub(crate) fn all_register_drops_read(
+    txn: &redb::ReadTransaction,
+) -> Result<Vec<(CollectionId, Stamp, u8)>> {
+    let table = match txn.open_table(tables::REGISTER_DROPS) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut out = Vec::new();
+    for row in table.iter()? {
+        let (key, value) = row?;
+        let key = key.value();
+        if key.len() != KEY_LEN {
+            return Err(corrupt("a register drop row key of the wrong length"));
+        }
+        let logical = CollectionId(u64::from_be_bytes(key[..8].try_into().expect("8 bytes")));
+        let stamp = crate::codec::decode_oplog_key(&key[8..])?;
+        let Some(&kind) = value.value().first() else {
+            return Err(corrupt("a register drop row with no kind byte"));
+        };
+        if kind != KIND_DROP && kind != KIND_DATABASE_DROP {
+            return Err(corrupt("a register drop row of a kind that is not one"));
+        }
+        out.push((logical, stamp, kind));
+    }
+    Ok(out)
+}
+
 // -- What a test sets by hand --------------------------------------------------------------------------------------------------
 
 /// Change the marks of `id` as `f` says, with nothing noted: a test's way to hold a store another build, or damage, could leave.
@@ -1700,4 +1753,17 @@ pub(crate) fn set_register_drop_for_test(
 #[cfg(test)]
 pub(crate) fn marks_in_txn(txn: &redb::WriteTransaction, id: CollectionId) -> Result<Marks> {
     marks_in(&txn.open_table(tables::ENDED_MARKS)?, id)
+}
+
+/// Remove a single `REGISTER_DROPS` row by hand, simulating a member missing a register drop row.
+#[cfg(test)]
+pub(crate) fn remove_register_drop_for_test(
+    txn: &redb::WriteTransaction,
+    logical: CollectionId,
+    stamp: &Stamp,
+) -> Result<bool> {
+    Ok(txn
+        .open_table(tables::REGISTER_DROPS)?
+        .remove(fact_key(logical, stamp).as_slice())?
+        .is_some())
 }

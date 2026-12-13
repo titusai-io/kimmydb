@@ -71,6 +71,9 @@ mod register;
 mod register_carry;
 #[cfg(test)]
 mod register_carry_tests;
+pub mod register_detector;
+#[cfg(test)]
+mod register_detector_tests;
 mod remake;
 mod retention_record;
 pub mod rewind;
@@ -561,6 +564,12 @@ pub use own_clock::OwnStampRefusal;
 pub use purge::PurgeCounters;
 pub use refusal_hint::{HintKind, RefusalHint};
 pub use register_carry::register_limit;
+pub use register_detector::{
+    DbFactHashes, DropCompareReply, EMPTY_FACT_HASH, ListedRegisterFact, MissingRegisterFact,
+    PassedMarks, RegisterDetectorAsk, RegisterDetectorFinding, RegisterDetectorReply,
+    RegisterDropKind, RegisterFact, RegisterFactAnswer, RegisterFactKind,
+    drop_covered_by_serving_vector, fact_eligible_for_peer_record,
+};
 #[cfg(any(test, feature = "test-hooks"))]
 pub use snapshot::SnapshotReaderHook;
 pub use snapshot::{

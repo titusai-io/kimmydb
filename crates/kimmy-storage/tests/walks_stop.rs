@@ -323,6 +323,22 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "reads the drop-facts registry once per whole-database snapshot page: one row per dropped collection",
     ),
     (
+        "ended_marks::all_drop_facts_read",
+        "reads the drop-facts registry once inside the register detector's read transaction: bounded by collection drop facts within tombstone retention",
+    ),
+    (
+        "ended_marks::all_register_drops_read",
+        "reads the register-drops registry once inside the register detector's read transaction: bounded by swapped-name drop events",
+    ),
+    (
+        "register::detector_read_snapshot",
+        "reads the register metadata tables once inside the register detector's read transaction: bounded by catalogue and swap-register size, never documents or oplog",
+    ),
+    (
+        "register_detector::read_store_snapshot",
+        "reads the collections catalogue once inside the register detector's read transaction to resolve database names: bounded by the collection count",
+    ),
+    (
         "snapshot::read_register_stage",
         "reads the staged register carry rows once at the last page of a whole-database pull, before applying them in bounded chunks",
     ),
