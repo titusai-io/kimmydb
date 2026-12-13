@@ -92,7 +92,7 @@ fn case() -> Case {
 }
 
 fn is_buried(b: &Engine, id: CollectionId) -> bool {
-    b.collection_dropped_at(id).unwrap().is_some()
+    b.collection_by_id(id).unwrap().is_none() && b.collection_dropped_at(id).unwrap().is_some()
 }
 
 #[test]

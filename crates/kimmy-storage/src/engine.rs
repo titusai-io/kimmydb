@@ -7880,6 +7880,27 @@ impl Engine {
         Ok(self.gone_plan(id, None)?.is_history_by_the_database(created.hlc))
     }
 
+    /// Whether this member holds a record of physical collection `id` for a hidden-physical stop.
+    ///
+    /// When `is_loss_record` is `true`, a lower tombstone with no base-options row does not count
+    /// as a record: only a standing collection in `COLLECTIONS` or a `COLLECTION_BASE_OPTIONS`
+    /// row counts. When `is_loss_record` is `false`, delegates to [`Self::has_record_of_physical`].
+    pub fn has_record_of_physical_for_stop(
+        &self,
+        id: CollectionId,
+        created: Stamp,
+        is_loss_record: bool,
+    ) -> Result<bool> {
+        if is_loss_record {
+            if self.collection_by_id(id)?.is_some() {
+                return Ok(true);
+            }
+            let txn = self.db().begin_read()?;
+            return Ok(crate::register::base_options_of(&txn, id)?.is_some());
+        }
+        self.has_record_of_physical(id, created)
+    }
+
     /// Test hook: set the chunk size (rows per write transaction) for chunked register carry apply.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn set_register_apply_chunk_for_test(&self, chunk: Option<usize>) {
@@ -8026,7 +8047,12 @@ impl Engine {
     /// row): the physical it names is alive and the newest event of the name is the one the row was decided against. Anything else is a
     /// stale row, or a name with events and no row, and is answered by the computation from the events, which is always right, and
     /// counted (`kimmy_register_resolve_fallback_total`, expected 0). A name with no event has no row and is not a fallback.
-    fn resolve_in(&self, txn: &redb::ReadTransaction, db: &str, name: &str) -> Result<Resolved> {
+    pub(crate) fn resolve_in(
+        &self,
+        txn: &redb::ReadTransaction,
+        db: &str,
+        name: &str,
+    ) -> Result<Resolved> {
         use crate::register::VisibleKind;
         let newest = crate::register::newest_stored_event_read(txn, db, name)?;
         // No event is in effect for the name: the timeline is empty and shows the identity (`Timeline::visible`), so the identity

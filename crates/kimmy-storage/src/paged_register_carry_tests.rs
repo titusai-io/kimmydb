@@ -1440,7 +1440,11 @@ mod inner {
         let scoped = half_joiner.snapshot_page(None, Some(rec.id)).unwrap();
         assert_eq!(
             scoped.register_answer,
-            Some(ScopedRegisterAnswer::Physical { created: expected_stamp, parked: false }),
+            Some(ScopedRegisterAnswer::Physical {
+                created: expected_stamp,
+                parked: false,
+                recreation_logical: Some(CollectionId::derive(DB, "orders")),
+            }),
             "half-joined standing recreation must answer with the real decoded author stamp"
         );
     }

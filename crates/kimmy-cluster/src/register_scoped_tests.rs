@@ -519,7 +519,11 @@ async fn unknown_stop_route_three_rounds_binding_identity_and_gauge_lifecycle() 
         apply_window(&m7.engine, &[cover]);
 
         let mut stalls = PeerStalls::new();
-        let ans = ScopedRegisterAnswer::Physical { created: c_stage.stamp, parked: false };
+        let ans = ScopedRegisterAnswer::Physical {
+            created: c_stage.stamp,
+            parked: false,
+            recreation_logical: None,
+        };
         stalls.note_register_scoped_answer(
             &m7.engine,
             peer1,

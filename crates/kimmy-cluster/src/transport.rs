@@ -6729,7 +6729,7 @@ impl PeerStalls {
         origin: SnapshotOrigin,
         answer: &kimmy_storage::ScopedRegisterAnswer,
     ) {
-        let kimmy_storage::ScopedRegisterAnswer::Physical { created, parked } = *answer else {
+        let kimmy_storage::ScopedRegisterAnswer::Physical { created, parked, .. } = *answer else {
             return;
         };
         let Ok(witnessed) = engine.witnessed_vector() else { return };

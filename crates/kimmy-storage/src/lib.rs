@@ -570,8 +570,9 @@ pub use register_carry::register_limit;
 pub use register_detector::{
     DbFactHashes, DropCompareReply, EMPTY_FACT_HASH, ListedRegisterFact, MissingRegisterFact,
     PassedMarks, RegisterDetectorAsk, RegisterDetectorFinding, RegisterDetectorReply,
-    RegisterDropKind, RegisterFact, RegisterFactAnswer, RegisterFactKind,
-    drop_covered_by_serving_vector, fact_eligible_for_peer_record,
+    RegisterDetectorReplyWithState, RegisterDropKind, RegisterFact, RegisterFactAnswer,
+    RegisterFactKind, RegisterStateComparison, RegisterStateDbHash, RegisterStateReply,
+    compare_state_hashes, drop_covered_by_serving_vector, fact_eligible_for_peer_record,
 };
 pub use register_repair::{
     MAX_ASK_FACTS, PendingRegisterRepairRecord, RegisterConfirmationOutcome, RegisterGrantDischarge,

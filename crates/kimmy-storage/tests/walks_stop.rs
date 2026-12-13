@@ -335,6 +335,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "reads the register metadata tables once inside the register detector's read transaction: bounded by catalogue and swap-register size, never documents or oplog",
     ),
     (
+        "register_detector::read_standing_collections_by_db",
+        "reads the small COLLECTIONS metadata table once inside the register state-hash read transaction when both sides are at the cut",
+    ),
+    (
         "register_detector::read_store_snapshot",
         "reads the collections catalogue once inside the register detector's read transaction to resolve database names: bounded by the collection count",
     ),

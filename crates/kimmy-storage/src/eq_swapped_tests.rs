@@ -1586,9 +1586,15 @@ fn pulled_by_scope_refused(
     assert_eq!(world.tombstone_on(THIRD, "orders"), Some(tombstone), "premise: the drop");
     let id = CollectionId::derive(DB, physical);
     let page = world.cluster.e(CREATOR).snapshot_page(None, Some(id)).unwrap();
+    let expected_recreation_logical = kimmy_core::logical_of_recreation(physical)
+        .map(|logical| CollectionId::derive(DB, logical));
     assert_eq!(
         page.register_answer,
-        Some(crate::ScopedRegisterAnswer::Physical { created: expected_created, parked: false }),
+        Some(crate::ScopedRegisterAnswer::Physical {
+            created: expected_created,
+            parked: false,
+            recreation_logical: expected_recreation_logical,
+        }),
         "sender answers a scoped ask for {physical} with Physical"
     );
     assert!(page.collections.is_empty() && page.documents.is_empty() && page.dropped.is_none());

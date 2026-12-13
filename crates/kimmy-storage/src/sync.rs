@@ -528,6 +528,9 @@ pub struct UnknownCollection {
     pub name: Option<String>,
     /// The entry the batch stopped at.
     pub stamp: Stamp,
+    /// True when the stopping entry was a field-policy loss record (whose record test checks
+    /// `COLLECTIONS` or `COLLECTION_BASE_OPTIONS`, not a bare lower tombstone).
+    pub is_loss_record: bool,
 }
 
 /// What a peer said when it introduced a window: the vector it advertised
@@ -1580,9 +1583,10 @@ impl Engine {
             match step {
                 Step::Taken => witnessed.observe(entry.stamp),
                 Step::Held => {}
-                Step::Unknown { id, name } => {
+                Step::Unknown { id, name, is_loss_record } => {
                     outcome.unknown_collection += 1;
-                    outcome.unknown = Some(UnknownCollection { id, name, stamp: entry.stamp });
+                    outcome.unknown =
+                        Some(UnknownCollection { id, name, stamp: entry.stamp, is_loss_record });
                     stopped_at = Some(entry.stamp);
                     break;
                 }
@@ -2443,6 +2447,7 @@ enum Step {
     Unknown {
         id: CollectionId,
         name: Option<String>,
+        is_loss_record: bool,
     },
     /// Left, because it creates a collection whose drop is still being
     /// purged here (ADR-189); `db.name`.
@@ -2503,6 +2508,7 @@ impl Engine {
                         return Ok(Judged::Decided(Step::Unknown {
                             id: entry.collection,
                             name: None,
+                            is_loss_record: true,
                         }));
                     }
                     crate::remake::GoneLoss::Purging(name) => {
@@ -2560,7 +2566,11 @@ impl Engine {
                 outcome.superseded += 1;
                 return Ok(Judged::History);
             }
-            return Ok(Judged::Decided(Step::Unknown { id: entry.collection, name: None }));
+            return Ok(Judged::Decided(Step::Unknown {
+                id: entry.collection,
+                name: None,
+                is_loss_record: false,
+            }));
         };
         // A vector chunk made from what its parent's bound has ended is
         // history, whatever its own stamp says (ADR-231, `vector_source`).
@@ -2802,7 +2812,11 @@ impl Engine {
                             outcome.superseded += 1;
                         }
                         _ => {
-                            return Ok(Step::Unknown { id: entry.collection, name: Some(name) });
+                            return Ok(Step::Unknown {
+                                id: entry.collection,
+                                name: Some(name),
+                                is_loss_record: false,
+                            });
                         }
                     }
                 }
@@ -2823,7 +2837,11 @@ impl Engine {
                     // The wait is counted by origin (`kimmy_register_waiting_for_stage`): the stage's creation comes first on
                     // every route, so it ends with the next window that carries the creation.
                     self.count_register_waiting(&entry.stamp.origin());
-                    return Ok(Step::Unknown { id: stage_id, name: Some(name) });
+                    return Ok(Step::Unknown {
+                        id: stage_id,
+                        name: Some(name),
+                        is_loss_record: false,
+                    });
                 }
             }
             return Ok(Step::Taken);

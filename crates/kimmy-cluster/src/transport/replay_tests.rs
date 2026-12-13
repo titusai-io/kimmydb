@@ -3327,6 +3327,7 @@ fn two_passes_join_field_by_field() {
         id: kimmy_core::CollectionId::derive("shop", "theirs"),
         name: None,
         stamp: at(ms),
+        is_loss_record: false,
     };
     let first = SyncOutcome {
         applied: 1,

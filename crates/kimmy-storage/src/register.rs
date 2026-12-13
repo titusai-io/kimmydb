@@ -1457,13 +1457,21 @@ pub(crate) fn scoped_register_answer(
     if let Ok(stages) = txn.open_table(tables::REGISTER_STAGES)
         && let Some(meta) = stage_in(&stages, id)?
     {
-        return Ok(Some(ScopedRegisterAnswer::Physical { created: meta.created, parked: false }));
+        return Ok(Some(ScopedRegisterAnswer::Physical {
+            created: meta.created,
+            parked: false,
+            recreation_logical: None,
+        }));
     }
     // 2. Standing stage collection (defence in case the stage row is absent).
     if let Some(meta) = standing
         && let Some(stage) = meta.stage
     {
-        return Ok(Some(ScopedRegisterAnswer::Physical { created: stage.created, parked: false }));
+        return Ok(Some(ScopedRegisterAnswer::Physical {
+            created: stage.created,
+            parked: false,
+            recreation_logical: None,
+        }));
     }
     // 3. Recreation physical named in REGISTER_NAMES or standing in COLLECTIONS.
     let recreation_lookup =
@@ -1475,6 +1483,7 @@ pub(crate) fn scoped_register_answer(
                         return Ok(Some(ScopedRegisterAnswer::Physical {
                             created: stamp,
                             parked: false,
+                            recreation_logical: Some(logical_id),
                         }));
                     }
                 }
@@ -1485,6 +1494,7 @@ pub(crate) fn scoped_register_answer(
                         return Ok(Some(ScopedRegisterAnswer::Physical {
                             created: stamp,
                             parked: true,
+                            recreation_logical: Some(logical_id),
                         }));
                     }
                 }
@@ -1507,6 +1517,7 @@ pub(crate) fn scoped_register_answer(
         if let Some(answer) = recreation_lookup(&meta.db, logical, &meta.name)? {
             return Ok(Some(answer));
         }
+        let logical_id = CollectionId::derive(&meta.db, logical);
         let created = kimmy_core::recreation_stamp(&meta.name).unwrap_or_else(|| {
             Stamp::new(
                 meta.created,
@@ -1514,7 +1525,11 @@ pub(crate) fn scoped_register_answer(
                 kimmy_core::Epoch::ZERO,
             )
         });
-        return Ok(Some(ScopedRegisterAnswer::Physical { created, parked: false }));
+        return Ok(Some(ScopedRegisterAnswer::Physical {
+            created,
+            parked: false,
+            recreation_logical: Some(logical_id),
+        }));
     }
     // 4. Swapped identity: has events in REGISTER or REGISTER_INFO, or a by_register mark.
     if owns_id(txn, id)? || crate::ended_marks::register_mark_present(txn, id)? {

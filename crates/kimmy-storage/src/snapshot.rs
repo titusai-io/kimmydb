@@ -381,6 +381,9 @@ pub enum ScopedRegisterAnswer {
         created: Stamp,
         /// Whether the sender holds that event parked (`false` for stages).
         parked: bool,
+        /// For a recreation physical, its logical collection id; `None` for a stage physical.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recreation_logical: Option<CollectionId>,
     },
 }
 

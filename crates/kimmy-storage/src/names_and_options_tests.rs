@@ -1300,6 +1300,7 @@ fn a_scoped_page_of_a_stage_answers_physical_with_no_names_row() {
         Some(crate::ScopedRegisterAnswer::Physical {
             created: stage.stage.unwrap().created,
             parked: false,
+            recreation_logical: None,
         })
     );
 }

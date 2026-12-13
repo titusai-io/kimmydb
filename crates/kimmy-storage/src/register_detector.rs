@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ended_marks::{self, DropFact};
 use crate::engine::Engine;
-use crate::error::Result;
+use crate::error::{Result, StorageError};
+use crate::meta::CollectionMeta;
 use crate::register::{self, DetectorRegisterSnapshot};
 use crate::tables;
 
@@ -27,6 +28,7 @@ pub const EMPTY_FACT_HASH: [u8; 16] = [
 
 const HASH_DOMAIN_UNCOLLECTED: &[u8] = b"kimmy-register-facts-v1\0uncollected\0";
 const HASH_DOMAIN_DROPS: &[u8] = b"kimmy-register-facts-v1\0drops\0";
+const HASH_DOMAIN_STATE: &[u8] = b"kimmy-register-state-v1\0";
 
 /// Which kind of drop a register drop row represents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -129,6 +131,38 @@ impl Default for DbFactHashes {
     }
 }
 
+/// Per-database applied state hash for the observe-only state detector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RegisterStateDbHash {
+    /// Every standing collection in this database owes no sweep; 16-byte hash of the database's
+    /// seat-independent applied name answers.
+    Hash([u8; 16]),
+    /// At least one standing collection in this database currently owes a sweep (`sweep_owed`,
+    /// `source_walk_owed`, or `owes_a_sweep`); this database is not compared.
+    OwedSweep,
+}
+
+/// Summary of a peer-to-peer observe-only applied state comparison when both sides are at `cut`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterStateComparison {
+    /// Number of databases whose applied state hashes were compared (both sides settled).
+    pub compared: u64,
+    /// Number of databases skipped because at least one side owed a sweep.
+    pub skipped_owed_sweep: u64,
+    /// Databases whose applied state hashes differed (observe-only; plans no repair).
+    pub differs: Vec<String>,
+}
+
+/// Result of comparing applied state hashes on the responder.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RegisterStateReply {
+    /// Either the asker or the responder was not exactly at `cut`; no state comparison ran.
+    #[default]
+    NotAtCut,
+    /// Both sides were exactly at `cut`; state hashes were compared per settled database.
+    Compared(RegisterStateComparison),
+}
+
 /// Snapshot produced by the asker in one read transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegisterDetectorAsk {
@@ -140,6 +174,19 @@ pub struct RegisterDetectorAsk {
     pub witnessed_equals_cut: bool,
     /// Per-database hashes for every database holding at least one fact in range.
     pub hashes: BTreeMap<String, DbFactHashes>,
+    /// Per-database applied state hashes (or `OwedSweep`), populated only when
+    /// `witnessed_equals_cut` is true.
+    pub state_by_db: Option<BTreeMap<String, RegisterStateDbHash>>,
+}
+
+/// Combined reply carrying both the fact-hash comparison / per-fact answers and the observe-only
+/// applied state comparison, all read from a single read transaction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterDetectorReplyWithState {
+    /// Fact-hash comparison and per-fact answers.
+    pub facts: RegisterDetectorReply,
+    /// Observe-only applied state comparison (computed only when both sides are exactly at `cut`).
+    pub state: RegisterStateReply,
 }
 
 /// Drop-part outcome of a responder's comparison (answered separately from the uncollected part).
@@ -778,6 +825,306 @@ impl StoreSnapshot {
     }
 }
 
+/// Read all standing collections grouped by database inside `txn`.
+fn read_standing_collections_by_db(
+    txn: &redb::ReadTransaction,
+) -> Result<BTreeMap<String, BTreeMap<String, CollectionMeta>>> {
+    let mut by_db: BTreeMap<String, BTreeMap<String, CollectionMeta>> = BTreeMap::new();
+    let Ok(collections) = txn.open_table(tables::COLLECTIONS) else {
+        return Ok(by_db);
+    };
+    for row in collections.iter()? {
+        let (_, value) = row?;
+        let meta: CollectionMeta = serde_json::from_slice(value.value())?;
+        by_db.entry(meta.db.clone()).or_default().insert(meta.name.clone(), meta);
+    }
+    Ok(by_db)
+}
+
+/// Whether `collection` currently owes a sweep inside `txn`:
+/// - `collection.sweep_owed.is_some()` or `collection.source_walk_owed.is_some()`, OR
+/// - any finite drop floor (`drops_floor_at`, never `by_register` or raw `by_floor`) for
+///   `collection.id`, `database_drop_id(&collection.db)`, or (for a vector shadow) its parent
+///   satisfies `late_drop::owes_a_sweep(collection, dropped)`.
+fn collection_owes_sweep_read(
+    txn: &redb::ReadTransaction,
+    collection: &CollectionMeta,
+) -> Result<bool> {
+    if collection.sweep_owed.is_some() || collection.source_walk_owed.is_some() {
+        return Ok(true);
+    }
+    let mut ids = vec![collection.id, database_drop_id(&collection.db)];
+    if let Some(parent) = kimmy_core::vector_meta::base_name(&collection.name) {
+        ids.push(CollectionId::derive(&collection.db, parent));
+    }
+    for id in ids {
+        if let Some(dropped) = ended_marks::drops_floor_at(txn, id)?
+            && crate::late_drop::owes_a_sweep(collection, dropped)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn hash_str(hasher: &mut xxhash_rust::xxh3::Xxh3, s: &str) {
+    hasher.update(&(s.len() as u32).to_be_bytes());
+    hasher.update(s.as_bytes());
+}
+
+fn hash_opt_hlc(hasher: &mut xxhash_rust::xxh3::Xxh3, hlc: Option<Hlc>) {
+    match hlc {
+        Some(h) => {
+            hasher.update(&[1]);
+            hasher.update(&h.to_bytes());
+        }
+        None => hasher.update(&[0]),
+    }
+}
+
+/// Hash the seat-independent, uncollected, clock-independent applied name answers of one
+/// database `db` inside `txn`.
+///
+/// Never reads member-local fields (`created`, `redated`, `sweep_owed`, `source_walk_owed`,
+/// `incarnation_floor`, `mark`, `index_id_counter`), retention-collected drop state
+/// (`DROP_FACTS`, `by_database`, `by_parent`), raw `by_floor`, or `by_register`'s value.
+fn hash_db_state(
+    engine: &Engine,
+    txn: &redb::ReadTransaction,
+    snap: &StoreSnapshot,
+    db: &str,
+    standing: Option<&BTreeMap<String, CollectionMeta>>,
+) -> Result<[u8; 16]> {
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    hasher.update(HASH_DOMAIN_STATE);
+    hash_str(&mut hasher, db);
+
+    // 1. Standing collections and vector shadows (seat-independent fields only, using canonical
+    //    `definition_digest` for indexes, vector config, and validator).
+    hasher.update(&[0x01]);
+    if let Some(colls) = standing {
+        hasher.update(&(colls.len() as u32).to_be_bytes());
+        for (name, meta) in colls {
+            hash_str(&mut hasher, name);
+            match meta.stage {
+                Some(stage) => {
+                    hasher.update(&[1]);
+                    hasher.update(&stage.created.to_key_bytes());
+                    hasher.update(&stage.info.deadline.to_bytes());
+                }
+                None => hasher.update(&[0]),
+            }
+            hash_str(&mut hasher, meta.merge_policy.as_str());
+            hash_opt_hlc(&mut hasher, meta.definition_floor);
+            hasher.update(&crate::definition_digest::definition_digest(meta).to_be_bytes());
+        }
+    } else {
+        hasher.update(&0u32.to_be_bytes());
+    }
+
+    // 2. Logical names known in `db` from permanent, uncollected state (`COLLECTIONS`,
+    //    `REGISTER_NAMES`, `REGISTER_STAGES` — never retention-collected `DROP_FACTS`):
+    //    resolution (`Serves`), in-effect register timeline, and permanent register-ended state
+    //    (`register_mark_present` + max HLC in `REGISTER_DROPS` when owned).
+    let mut logical_names: BTreeSet<String> = BTreeSet::new();
+    let is_plain_logical = |name: &str| {
+        !name.is_empty()
+            && name != kimmy_core::DATABASE_DROP_NAME
+            && !kimmy_core::swap::is_stage_name(name)
+            && !kimmy_core::swap::is_recreation_name(name)
+            && !kimmy_core::vector_meta::is_shadow(name)
+    };
+    if let Some(colls) = standing {
+        for name in colls.keys() {
+            if is_plain_logical(name) {
+                logical_names.insert(name.clone());
+            } else if let Some(logical) = kimmy_core::swap::logical_of_stage(name) {
+                logical_names.insert(logical.to_string());
+            } else if let Some(logical) = kimmy_core::swap::logical_of_recreation(name) {
+                logical_names.insert(logical.to_string());
+            }
+        }
+    }
+    for (_, name_db, logical) in &snap.register.names {
+        if name_db == db && is_plain_logical(logical) {
+            logical_names.insert(logical.clone());
+        }
+    }
+    for stage in &snap.register.stages {
+        if stage.db == db
+            && let Some(logical) = kimmy_core::swap::logical_of_stage(&stage.physical)
+        {
+            logical_names.insert(logical.to_string());
+        }
+    }
+
+    hasher.update(&[0x02]);
+    hasher.update(&(logical_names.len() as u32).to_be_bytes());
+    for logical in &logical_names {
+        hash_str(&mut hasher, logical);
+
+        let timeline = register::timeline_read(txn, db, logical)?;
+        match engine.resolve_in(txn, db, logical) {
+            Err(StorageError::Core(kimmy_core::Error::CollectionNotFound { .. })) => {
+                hasher.update(&[0]);
+            }
+            Err(e) => return Err(e),
+            Ok(resolved) => {
+                if resolved.physical == *logical {
+                    hasher.update(&[1]);
+                } else {
+                    let by = timeline.events().iter().find(|(s, _)| Some(*s) == resolved.visible);
+                    match by {
+                        Some((_, RegisterEvent::Create { .. })) => hasher.update(&[2]),
+                        _ => hasher.update(&[3]),
+                    }
+                    hash_str(&mut hasher, &resolved.physical);
+                }
+            }
+        }
+
+        // In-effect register timeline events.
+        let events = timeline.events();
+        hasher.update(&(events.len() as u32).to_be_bytes());
+        let mut physicals: BTreeSet<String> = BTreeSet::new();
+        for (stamp, event) in events {
+            hasher.update(&stamp.to_key_bytes());
+            match event {
+                RegisterEvent::Bind { physical } => {
+                    hasher.update(&[1]);
+                    hash_str(&mut hasher, physical);
+                    physicals.insert(physical.clone());
+                }
+                RegisterEvent::Create { physical } => {
+                    hasher.update(&[2]);
+                    hash_str(&mut hasher, physical);
+                    physicals.insert(physical.clone());
+                }
+                RegisterEvent::LogicalDrop => {
+                    hasher.update(&[3]);
+                }
+            }
+        }
+
+        // Include any stage physicals recorded for this logical name.
+        for stage in &snap.register.stages {
+            if stage.db == db
+                && kimmy_core::swap::logical_of_stage(&stage.physical) == Some(logical.as_str())
+            {
+                physicals.insert(stage.physical.clone());
+            }
+        }
+
+        // Permanent, uncollected register-ended state for logical name, physicals, and their
+        // vector shadows (`register_mark_present` + max HLC from `REGISTER_DROPS` alone).
+        let mut ended_labels: BTreeSet<String> = BTreeSet::new();
+        ended_labels.insert(logical.clone());
+        ended_labels.insert(kimmy_core::vector_meta::shadow_name(logical));
+        for phys in &physicals {
+            ended_labels.insert(phys.clone());
+            ended_labels.insert(kimmy_core::vector_meta::shadow_name(phys));
+        }
+        hasher.update(&(ended_labels.len() as u32).to_be_bytes());
+        for label in &ended_labels {
+            let id = CollectionId::derive(db, label);
+            let by_reg = ended_marks::register_mark_present(txn, id)?;
+            let reg_drop_floor = if by_reg {
+                snap.register_drops
+                    .iter()
+                    .filter(|(row_id, _, _)| *row_id == id)
+                    .map(|(_, stamp, _)| stamp.hlc)
+                    .max()
+            } else {
+                None
+            };
+            hash_str(&mut hasher, label);
+            hasher.update(&[u8::from(by_reg)]);
+            hash_opt_hlc(&mut hasher, reg_drop_floor);
+        }
+    }
+
+    Ok(hasher.digest128().to_be_bytes())
+}
+
+/// Compute per-database applied state hashes (or `OwedSweep` for any database holding a standing
+/// collection that owes a sweep) inside `txn`.
+fn compute_state_by_db(
+    engine: &Engine,
+    txn: &redb::ReadTransaction,
+    snap: &StoreSnapshot,
+) -> Result<BTreeMap<String, RegisterStateDbHash>> {
+    let standing_by_db = read_standing_collections_by_db(txn)?;
+    let mut all_dbs: BTreeSet<String> = BTreeSet::new();
+    all_dbs.extend(standing_by_db.keys().cloned());
+    for (_, db, _) in &snap.register.names {
+        if !db.is_empty() {
+            all_dbs.insert(db.clone());
+        }
+    }
+    for stage in &snap.register.stages {
+        if !stage.db.is_empty() {
+            all_dbs.insert(stage.db.clone());
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    for db in all_dbs {
+        let standing = standing_by_db.get(&db);
+        let mut owes = false;
+        if let Some(colls) = standing {
+            for meta in colls.values() {
+                if collection_owes_sweep_read(txn, meta)? {
+                    owes = true;
+                    break;
+                }
+            }
+        }
+        if owes {
+            out.insert(db, RegisterStateDbHash::OwedSweep);
+        } else {
+            let digest = hash_db_state(engine, txn, snap, &db, standing)?;
+            out.insert(db, RegisterStateDbHash::Hash(digest));
+        }
+    }
+    Ok(out)
+}
+
+/// Compare two per-database applied state maps when both sides are at exact `cut`.
+///
+/// Any database where either side reports [`RegisterStateDbHash::OwedSweep`] is skipped (neither
+/// counted in `compared` nor reported in `differs`).
+pub fn compare_state_hashes(
+    asker: &BTreeMap<String, RegisterStateDbHash>,
+    responder: &BTreeMap<String, RegisterStateDbHash>,
+) -> RegisterStateComparison {
+    let mut all_dbs: BTreeSet<&String> = BTreeSet::new();
+    all_dbs.extend(asker.keys());
+    all_dbs.extend(responder.keys());
+
+    let mut result = RegisterStateComparison::default();
+    for db in all_dbs {
+        match (asker.get(db), responder.get(db)) {
+            (Some(RegisterStateDbHash::OwedSweep), _)
+            | (_, Some(RegisterStateDbHash::OwedSweep)) => {
+                result.skipped_owed_sweep += 1;
+            }
+            (Some(RegisterStateDbHash::Hash(a)), Some(RegisterStateDbHash::Hash(b))) => {
+                result.compared += 1;
+                if a != b {
+                    result.differs.push(db.clone());
+                }
+            }
+            (Some(RegisterStateDbHash::Hash(_)), None)
+            | (None, Some(RegisterStateDbHash::Hash(_))) => {
+                result.compared += 1;
+                result.differs.push(db.clone());
+            }
+            (None, None) => {}
+        }
+    }
+    result
+}
+
 impl Engine {
     /// Build the asker's register-detector ask in **one** read transaction.
     ///
@@ -807,10 +1154,33 @@ impl Engine {
         let uncollected = snap.uncollected_at_cut(&cut, Some(passed_marks));
         let drops = snap.drops_in_range(&cut, drop_bound, Some(passed_marks));
         let hashes = StoreSnapshot::hashes_for(&uncollected, &drops);
-        Ok(RegisterDetectorAsk { cut, drop_bound, witnessed_equals_cut, hashes })
+        let state_by_db =
+            if witnessed_equals_cut { Some(compute_state_by_db(self, &txn, &snap)?) } else { None };
+        Ok(RegisterDetectorAsk { cut, drop_bound, witnessed_equals_cut, hashes, state_by_db })
     }
 
-    /// Answer a peer's register-detector ask in **one** read transaction.
+    /// Answer a peer's register-detector ask in **one** read transaction (facts only).
+    pub fn register_detector_reply(
+        &self,
+        cut: &VersionVector,
+        drop_bound: Option<Hlc>,
+        asker_hashes: &BTreeMap<String, DbFactHashes>,
+        asked_facts: &[RegisterFact],
+    ) -> Result<RegisterDetectorReply> {
+        Ok(self
+            .register_detector_reply_with_state(
+                cut,
+                drop_bound,
+                asker_hashes,
+                asked_facts,
+                false,
+                None,
+            )?
+            .facts)
+    }
+
+    /// Answer a peer's register-detector ask in **one** read transaction, including the
+    /// observe-only applied state comparison when BOTH sides are exactly at `cut`.
     ///
     /// - Always compares the uncollected part at `cut`.
     /// - Compares the drop part at `(cut, drop_bound)` only when this member's own horizon (read
@@ -820,13 +1190,18 @@ impl Engine {
     /// - Answers every fact in `asked_facts` from the same read transaction, ignoring `cut` and
     ///   `drop_bound` and gating `CollectionDrop` by this member's serving vector
     ///   (`OPLOG_VERSIONS`).
-    pub fn register_detector_reply(
+    /// - Compares applied state hashes only when `asker_witnessed_equals_cut` is true AND this
+    ///   member's own witnessed vector read in the same transaction equals `cut`; any database
+    ///   where either side owes a sweep answers `OwedSweep` and is skipped.
+    pub fn register_detector_reply_with_state(
         &self,
         cut: &VersionVector,
         drop_bound: Option<Hlc>,
         asker_hashes: &BTreeMap<String, DbFactHashes>,
         asked_facts: &[RegisterFact],
-    ) -> Result<RegisterDetectorReply> {
+        asker_witnessed_equals_cut: bool,
+        asker_state_by_db: Option<&BTreeMap<String, RegisterStateDbHash>>,
+    ) -> Result<RegisterDetectorReplyWithState> {
         let txn = self.db().begin_read()?;
         let snap = read_store_snapshot(&txn)?;
 
@@ -876,7 +1251,24 @@ impl Engine {
         // 3. Per-fact answers from the same read transaction.
         let fact_answers = asked_facts.iter().map(|fact| snap.answer_fact(fact)).collect();
 
-        Ok(RegisterDetectorReply { uncollected_differing, drops, fact_answers })
+        // 4. Observe-only applied state hash comparison: gated strictly on BOTH sides being at
+        //    exact `cut` (equal coverage, read in this same transaction).
+        let peer_witnessed_equals_cut = snap.witnessed.covers(cut) && cut.covers(&snap.witnessed);
+        let state = if asker_witnessed_equals_cut && peer_witnessed_equals_cut {
+            if let Some(asker_state) = asker_state_by_db {
+                let own_state = compute_state_by_db(self, &txn, &snap)?;
+                RegisterStateReply::Compared(compare_state_hashes(asker_state, &own_state))
+            } else {
+                RegisterStateReply::NotAtCut
+            }
+        } else {
+            RegisterStateReply::NotAtCut
+        };
+
+        Ok(RegisterDetectorReplyWithState {
+            facts: RegisterDetectorReply { uncollected_differing, drops, fact_answers },
+            state,
+        })
     }
 
     /// Classify a responder's reply into what this member lacks vs what the peer lacks, in
@@ -1005,5 +1397,15 @@ impl Engine {
         let txn = self.db().begin_read()?;
         let snap = read_store_snapshot(&txn)?;
         Ok(asked_facts.iter().map(|fact| snap.answer_fact(fact)).collect())
+    }
+
+    /// Compute the raw applied state hash for `db` ignoring the owed-sweep gate (test-only helper
+    /// used to assert the premise that two members with a stopped sweep differ in a hashed field).
+    #[cfg(test)]
+    pub(crate) fn register_state_hash_ignoring_sweep_for_test(&self, db: &str) -> Result<[u8; 16]> {
+        let txn = self.db().begin_read()?;
+        let snap = read_store_snapshot(&txn)?;
+        let standing_by_db = read_standing_collections_by_db(&txn)?;
+        hash_db_state(self, &txn, &snap, db, standing_by_db.get(db))
     }
 }

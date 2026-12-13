@@ -10,15 +10,16 @@ mod tests {
         CollectionBind, CollectionCreate, CollectionId, CollectionRef, Epoch, Hlc, MergePolicy,
         NodeId, OpKind, OplogEntry, StageInfo, Stamp, VersionVector, database_drop_id,
     };
-    use redb::ReadableDatabase;
+    use redb::{ReadableDatabase, ReadableTable};
 
     use crate::ended_marks;
     use crate::engine::{Engine, WriterHolder};
     use crate::format::BuildVersions;
     use crate::register;
     use crate::register_detector::{
-        DropCompareReply, PassedMarks, RegisterDropKind, RegisterFact, RegisterFactAnswer,
-        RegisterFactKind, drop_covered_by_serving_vector, fact_eligible_for_peer_record,
+        DropCompareReply, PassedMarks, RegisterDetectorAsk, RegisterDetectorReplyWithState,
+        RegisterDropKind, RegisterFact, RegisterFactAnswer, RegisterFactKind, RegisterStateDbHash,
+        RegisterStateReply, drop_covered_by_serving_vector, fact_eligible_for_peer_record,
     };
     use crate::snapshot::SnapshotProgress;
     use crate::sync::{PeerWindow, SyncOutcome};
@@ -1515,5 +1516,666 @@ mod tests {
             finding_m.peer_lacks_drops,
             "control: genuinely missing drop on peer must set peer_lacks_drops = true"
         );
+    }
+
+    fn exchange_with_state(
+        asker: &Engine,
+        peer: &Engine,
+    ) -> (RegisterDetectorAsk, RegisterDetectorReplyWithState) {
+        let peer_vv = peer.witnessed_vector().unwrap();
+        let peer_horizon = peer.tombstone_horizon().unwrap();
+        let ask =
+            asker.register_detector_ask(&peer_vv, peer_horizon, &PassedMarks::default()).unwrap();
+        let reply = peer
+            .register_detector_reply_with_state(
+                &ask.cut,
+                ask.drop_bound,
+                &ask.hashes,
+                &[],
+                ask.witnessed_equals_cut,
+                ask.state_by_db.as_ref(),
+            )
+            .unwrap();
+        (ask, reply)
+    }
+
+    /// D16 (core legs):
+    /// - Equal cut, healthy plain + swapped pair: `compared > 0`, `differs` empty (and member-local
+    ///   raw `by_floor` does not affect the state hash).
+    /// - Equal cut, equal facts, hand-made different applied state: `compared > 0`, `differs == [DB]`.
+    /// - Database drop on one side (ahead of cut), in-flight stage creation on one side (ahead of
+    ///   cut), and plain collection creation with ZERO covered register facts above cut on either
+    ///   asker or peer: ALL answer `RegisterStateReply::NotAtCut` (`compared == 0`, nothing
+    ///   counted).
+    /// - Responder checks BOTH `asker_witnessed_equals_cut` AND its own `witnessed == cut`.
+    #[test]
+    fn d16_state_hash_equal_cut_differing_state_and_ahead_gates() {
+        let (a, _da) = open_engine();
+        let (b, _db) = open_engine();
+
+        // Build plain + swapped collection on `a` and replicate cleanly to `b`.
+        let orders = a.create_collection(DB, ORDERS).unwrap();
+        a.insert(&orders, doc! { "_id": 1 }).unwrap();
+        let _stage = a.create_stage(DB, STAGE, MergePolicy::Document, future_deadline()).unwrap();
+        let _bind = bind_stage(&a, DB, ORDERS, STAGE);
+        let entries = all_entries(&a);
+        let vv = a.version_vector().unwrap();
+        apply_in_window(&b, &entries, &vv);
+
+        // Leg 1: Healthy equal-cut pair -> compared > 0, differs empty.
+        let (ask_eq, rep_eq) = exchange_with_state(&a, &b);
+        assert!(ask_eq.witnessed_equals_cut, "D16 premise: equal cut");
+        assert!(ask_eq.state_by_db.is_some());
+        match &rep_eq.state {
+            RegisterStateReply::Compared(cmp) => {
+                assert!(cmp.compared > 0, "D16: healthy equal-cut pair must compare > 0 DBs");
+                assert_eq!(cmp.skipped_owed_sweep, 0);
+                assert!(cmp.differs.is_empty(), "D16: healthy pair must have 0 differs");
+            }
+            other => panic!("D16: expected Compared, got {other:?}"),
+        }
+
+        // Control: raw `by_floor` (member-local) set ONLY on `b` must NEVER change the state hash.
+        {
+            let txn = b.begin_write(WriterHolder::Ddl).unwrap();
+            ended_marks::set_marks_for_test(&txn, CollectionId::derive(DB, ORDERS), |m| {
+                m.by_floor = Some(Stamp::new(Hlc::new(999_999, 0), b.node_id(), b.epoch()));
+            })
+            .unwrap();
+            txn.commit().unwrap();
+        }
+        let (_ask_bf, rep_bf) = exchange_with_state(&a, &b);
+        match &rep_bf.state {
+            RegisterStateReply::Compared(cmp) => {
+                assert!(cmp.compared > 0);
+                assert!(cmp.differs.is_empty(), "D16: raw by_floor must never be hashed");
+            }
+            other => panic!("D16: expected Compared after by_floor, got {other:?}"),
+        }
+
+        // Leg 2: Hand-made different applied answer with EQUAL facts and BOTH at exact cut.
+        {
+            let (m1, _d1) = open_engine();
+            let (m2, _d2) = open_engine();
+            apply_in_window(&m1, &entries, &vv);
+            apply_in_window(&m2, &entries, &vv);
+            // Corrupt m2's applied collection metadata (change `definition_floor` on standing
+            // stage row) WITHOUT changing any register fact, drop fact, or witnessed vector!
+            {
+                let txn = m2.begin_write(WriterHolder::Ddl).unwrap();
+                let mut colls = txn.open_table(crate::tables::COLLECTIONS).unwrap();
+                let raw = colls.get((DB, STAGE)).unwrap().unwrap().value().to_vec();
+                let mut meta: crate::meta::CollectionMeta = serde_json::from_slice(&raw).unwrap();
+                meta.definition_floor = Some(Hlc::new(777_777, 0));
+                let updated = serde_json::to_vec(&meta).unwrap();
+                colls.insert((DB, STAGE), updated.as_slice()).unwrap();
+                drop(colls);
+                txn.commit().unwrap();
+            }
+            let (ask_diff, rep_diff) = exchange_with_state(&m1, &m2);
+            assert!(ask_diff.witnessed_equals_cut);
+            assert!(
+                rep_diff.facts.uncollected_differing.is_empty(),
+                "D16 leg 2 premise: uncollected facts are equal"
+            );
+            assert!(
+                matches!(&rep_diff.facts.drops, DropCompareReply::Compared { differing } if differing.is_empty()),
+                "D16 leg 2 premise: drop facts are equal"
+            );
+            match &rep_diff.state {
+                RegisterStateReply::Compared(cmp) => {
+                    assert!(cmp.compared > 0, "D16 leg 2: compared > 0");
+                    assert_eq!(
+                        cmp.differs,
+                        vec![DB.to_string()],
+                        "D16 leg 2: hand-made differing applied state counted"
+                    );
+                }
+                other => panic!("D16 leg 2: expected Compared with differs, got {other:?}"),
+            }
+        }
+
+        // Leg 3: Plain collection creation on `ahead` -> ZERO covered register facts above cut,
+        // yet applied state differs AND `ahead.witnessed > cut`!
+        // Kills M1 ("no covered fact above cut"), M2 (ignore asker flag), and M3 (skip peer cut check).
+        {
+            let (ahead, _d1) = open_engine();
+            let (behind, _d2) = open_engine();
+            apply_in_window(&ahead, &entries, &vv);
+            apply_in_window(&behind, &entries, &vv);
+            let _extra = ahead.create_collection(DB, "plain_ahead_only").unwrap();
+            assert_ne!(
+                ahead.register_state_hash_ignoring_sweep_for_test(DB).unwrap(),
+                behind.register_state_hash_ignoring_sweep_for_test(DB).unwrap(),
+                "D16 leg 3 premise: applied state actually differs"
+            );
+            // Asker ahead of cut:
+            let (ask_a, rep_a) = exchange_with_state(&ahead, &behind);
+            assert!(!ask_a.witnessed_equals_cut, "D16 leg 3: asker is ahead of cut");
+            assert!(ask_a.state_by_db.is_none());
+            assert_eq!(rep_a.state, RegisterStateReply::NotAtCut);
+
+            // Direct responder check for M2 (flag = false even if a state map is passed):
+            let fake_state = behind
+                .register_detector_ask(
+                    &behind.witnessed_vector().unwrap(),
+                    None,
+                    &PassedMarks::default(),
+                )
+                .unwrap()
+                .state_by_db
+                .unwrap();
+            let rep_flag_false = behind
+                .register_detector_reply_with_state(
+                    &ask_a.cut,
+                    ask_a.drop_bound,
+                    &ask_a.hashes,
+                    &[],
+                    false,
+                    Some(&fake_state),
+                )
+                .unwrap();
+            assert_eq!(
+                rep_flag_false.state,
+                RegisterStateReply::NotAtCut,
+                "D16: responder must honour asker_witnessed_equals_cut == false"
+            );
+
+            // Peer ahead of cut (`behind` asks `ahead`: behind.witnessed == cut, ahead > cut):
+            let (ask_p, rep_p) = exchange_with_state(&behind, &ahead);
+            assert!(
+                ask_p.witnessed_equals_cut,
+                "D16 leg 3 premise: asker (behind) is at cut, peer (ahead) is not"
+            );
+            assert!(ask_p.state_by_db.is_some());
+            assert_eq!(
+                rep_p.state,
+                RegisterStateReply::NotAtCut,
+                "D16: peer ahead of cut must answer NotAtCut"
+            );
+        }
+
+        // Leg 4: Database drop on one side (both directions) -> NotAtCut.
+        {
+            let (dropped_side, _d1) = open_engine();
+            let (other, _d2) = open_engine();
+            apply_in_window(&dropped_side, &entries, &vv);
+            apply_in_window(&other, &entries, &vv);
+            assert!(dropped_side.drop_database(DB).unwrap());
+            let (ask1, rep1) = exchange_with_state(&dropped_side, &other);
+            assert!(!ask1.witnessed_equals_cut);
+            assert_eq!(rep1.state, RegisterStateReply::NotAtCut);
+            let (ask2, rep2) = exchange_with_state(&other, &dropped_side);
+            assert!(ask2.witnessed_equals_cut);
+            assert_eq!(rep2.state, RegisterStateReply::NotAtCut);
+        }
+
+        // Leg 5: In-flight stage creation on one side (both directions) -> NotAtCut.
+        {
+            let (stage_side, _d1) = open_engine();
+            let (other, _d2) = open_engine();
+            apply_in_window(&stage_side, &entries, &vv);
+            apply_in_window(&other, &entries, &vv);
+            let _s2 = stage_side
+                .create_stage(DB, "orders.__stg.inflight", MergePolicy::Document, future_deadline())
+                .unwrap();
+            let (ask1, rep1) = exchange_with_state(&stage_side, &other);
+            assert!(!ask1.witnessed_equals_cut);
+            assert_eq!(rep1.state, RegisterStateReply::NotAtCut);
+            let (ask2, rep2) = exchange_with_state(&other, &stage_side);
+            assert!(ask2.witnessed_equals_cut);
+            assert_eq!(rep2.state, RegisterStateReply::NotAtCut);
+        }
+    }
+
+    /// D16 (owed-sweep legs, both asker and peer):
+    /// Two healthy members at the EXACT SAME witnessed vector (`witnessed == cut`) where one
+    /// member stopped mid-sweep (leaving a vector shadow still standing with `sweep_owed` set)
+    /// while the other completed the sweep (burying the vector shadow under Rule 2):
+    /// - Premise asserted: the two read DIFFERENT in a hashed field (the standing vector shadow).
+    /// - Stopped sweep on ASKER: DB answers `OwedSweep` -> `compared == 0`, `skipped_owed_sweep == 1`,
+    ///   `differs` empty.
+    /// - Stopped sweep on PEER: DB answers `OwedSweep` -> `compared == 0`, `skipped_owed_sweep == 1`,
+    ///   `differs` empty.
+    /// - Once `reconcile_late_drops()` finishes on the stopped member: both hash identically and
+    ///   `compared == 1`, `skipped_owed_sweep == 0`, `differs` empty!
+    #[test]
+    fn d16_state_hash_owed_sweep_on_asker_and_peer_answers_not_compared() {
+        let (author, _da) = open_engine();
+        let (other, _do) = open_engine();
+        let (stopped, _ds) = open_engine();
+        let (settled, _dt) = open_engine();
+
+        // `author` creates `orders`, configures BYO vectors (creating shadow `orders.__vectors`),
+        // inserts a doc, then drops `orders` at D.
+        let orders = author.create_collection(DB, ORDERS).unwrap();
+        let vcfg = kimmy_core::VectorConfig {
+            fields: vec!["title".into()],
+            provider: kimmy_core::ProviderConfig::Byo {},
+            dim: 4,
+            metric: Default::default(),
+            document_prefix: None,
+            query_prefix: None,
+            chunk: Default::default(),
+        };
+        author.configure_vectors(DB, ORDERS, vcfg).unwrap();
+        author.insert(&orders, doc! { "_id": 1, "title": "old" }).unwrap();
+        assert!(author.drop_collection(DB, ORDERS).unwrap());
+        // One ordinary entry from `author` after the drop so both members reach the exact same
+        // witnessed vector even though `stopped`'s sweep stopped mid-way on `orders`.
+        let _ping = author.create_collection(DB, "ping").unwrap();
+
+        // `other` creates a newer life of `orders` (strictly after the drop, WITHOUT vectors) and
+        // inserts a doc so the drop re-dates the standing life and sweeps + buries the old shadow.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let newer = other.create_collection(DB, ORDERS).unwrap();
+        other.insert(&newer, doc! { "_id": 2, "title": "new" }).unwrap();
+
+        let author_entries = all_entries(&author);
+        let drop_entry = author_entries
+            .iter()
+            .find(|e| e.kind == OpKind::DropCollection)
+            .cloned()
+            .expect("premise: drop entry exists");
+        let ping_entry = author_entries
+            .iter()
+            .find(|e| {
+                e.kind == OpKind::CreateCollection
+                    && e.collection == CollectionId::derive(DB, "ping")
+            })
+            .cloned()
+            .expect("premise: ping entry exists");
+        let pre_drop: Vec<OplogEntry> = author_entries
+            .iter()
+            .filter(|e| e.stamp != drop_entry.stamp && e.stamp != ping_entry.stamp)
+            .cloned()
+            .collect();
+        let other_entries = all_entries(&other);
+
+        // Apply pre-drop entries + newer life to BOTH `settled` and `stopped`.
+        let mut combined_vv = author.version_vector().unwrap();
+        combined_vv.merge(&other.version_vector().unwrap());
+        settled.apply_batch(&pre_drop).unwrap();
+        settled.apply_batch(&other_entries).unwrap();
+        stopped.apply_batch(&pre_drop).unwrap();
+        stopped.apply_batch(&other_entries).unwrap();
+
+        let shadow_name = kimmy_core::vector_meta::shadow_name(ORDERS);
+        assert!(
+            settled.get_collection(DB, &shadow_name).is_ok()
+                && stopped.get_collection(DB, &shadow_name).is_ok(),
+            "D16 sweep premise: shadow stands on both before drop arrives"
+        );
+
+        // `settled` applies the late drop and ping to completion -> shadow is buried!
+        settled.apply_batch(std::slice::from_ref(&drop_entry)).unwrap();
+        settled.apply_batch(std::slice::from_ref(&ping_entry)).unwrap();
+        settled.reconcile_late_drops().unwrap();
+        assert!(
+            settled.get_collection(DB, &shadow_name).is_err(),
+            "D16 sweep premise: settled member buried the vector shadow"
+        );
+
+        // `stopped` applies the SAME late drop with a stop hook right after the `sweep_owed`
+        // marker commit -> drop & marker committed, sweep stopped before burying the shadow!
+        crate::late_drop::hooks::run_after_the_next_marker_commit(|| {
+            Err(crate::StorageError::Stopping(crate::StopReason::Shutdown))
+        });
+        let stop_res = stopped.apply_batch(std::slice::from_ref(&drop_entry));
+        assert!(
+            matches!(stop_res, Err(crate::StorageError::Stopping(_))),
+            "D16 sweep premise: sweep stopped mid-way, got {stop_res:?}"
+        );
+        // Apply the later unrelated `ping` entry so both members stand at the exact same witnessed
+        // vector (`witnessed == cut`) while `orders` still owes its stopped sweep on `stopped`.
+        stopped.apply_batch(std::slice::from_ref(&ping_entry)).unwrap();
+        // Ensure both hold the exact same witnessed vector (the drop entry committed before sweep).
+        assert_eq!(
+            stopped.witnessed_vector().unwrap(),
+            settled.witnessed_vector().unwrap(),
+            "D16 sweep premise: both members are at exact cut"
+        );
+        assert!(
+            stopped.get_collection(DB, &shadow_name).is_ok(),
+            "D16 sweep premise: stopped member still holds standing shadow"
+        );
+        assert!(
+            stopped.get_collection(DB, ORDERS).unwrap().sweep_owed.is_some()
+                || stopped.get_collection(DB, &shadow_name).unwrap().sweep_owed.is_some(),
+            "D16 sweep premise: sweep_owed marker is set on stopped member"
+        );
+
+        // Key draft-22 premise: if the owed-sweep gate were bypassed, the two WOULD hash
+        // differently in a hashed field!
+        let raw_stopped = stopped.register_state_hash_ignoring_sweep_for_test(DB).unwrap();
+        let raw_settled = settled.register_state_hash_ignoring_sweep_for_test(DB).unwrap();
+        assert_ne!(
+            raw_stopped, raw_settled,
+            "D16 sweep premise: stopped and settled members genuinely differ in a hashed field"
+        );
+
+        // Leg A: Stopped sweep on ASKER (`stopped -> settled`).
+        let (ask_a, rep_a) = exchange_with_state(&stopped, &settled);
+        assert!(ask_a.witnessed_equals_cut);
+        assert_eq!(
+            ask_a.state_by_db.as_ref().and_then(|m| m.get(DB)),
+            Some(&RegisterStateDbHash::OwedSweep),
+            "D16: asker reports OwedSweep for DB with stopped sweep"
+        );
+        match &rep_a.state {
+            RegisterStateReply::Compared(cmp) => {
+                assert_eq!(cmp.compared, 0, "D16 asker sweep: DB must not be compared");
+                assert_eq!(cmp.skipped_owed_sweep, 1);
+                assert!(cmp.differs.is_empty(), "D16 asker sweep: nothing counted as differing");
+            }
+            other => panic!("D16 asker sweep: expected Compared(skipped=1), got {other:?}"),
+        }
+
+        // Leg B: Stopped sweep on PEER (`settled -> stopped`).
+        let (ask_p, rep_p) = exchange_with_state(&settled, &stopped);
+        assert!(ask_p.witnessed_equals_cut);
+        assert!(
+            matches!(
+                ask_p.state_by_db.as_ref().and_then(|m| m.get(DB)),
+                Some(RegisterStateDbHash::Hash(_))
+            ),
+            "D16: settled asker hashes DB normally"
+        );
+        match &rep_p.state {
+            RegisterStateReply::Compared(cmp) => {
+                assert_eq!(cmp.compared, 0, "D16 peer sweep: DB must not be compared");
+                assert_eq!(cmp.skipped_owed_sweep, 1);
+                assert!(cmp.differs.is_empty(), "D16 peer sweep: nothing counted as differing");
+            }
+            other => panic!("D16 peer sweep: expected Compared(skipped=1), got {other:?}"),
+        }
+
+        // Finish the owed sweep on `stopped` -> both converge and compare cleanly!
+        stopped.reconcile_late_drops().unwrap();
+        assert!(stopped.get_collection(DB, &shadow_name).is_err());
+        assert_eq!(
+            stopped.register_state_hash_ignoring_sweep_for_test(DB).unwrap(),
+            settled.register_state_hash_ignoring_sweep_for_test(DB).unwrap(),
+            "D16 post-sweep: raw state hashes now match"
+        );
+        for (lhs, rhs, label) in
+            [(&stopped, &settled, "stopped->settled"), (&settled, &stopped, "settled->stopped")]
+        {
+            let (_ask, rep) = exchange_with_state(lhs, rhs);
+            match &rep.state {
+                RegisterStateReply::Compared(cmp) => {
+                    assert_eq!(cmp.compared, 1, "{label}: post-sweep compared == 1");
+                    assert_eq!(cmp.skipped_owed_sweep, 0);
+                    assert!(cmp.differs.is_empty(), "{label}: post-sweep differs empty");
+                }
+                other => panic!("{label}: expected Compared(1, 0, []), got {other:?}"),
+            }
+        }
+    }
+
+    /// Storage helpers for hidden-physical stops:
+    /// - `ScopedRegisterAnswer::Physical` carries `recreation_logical: Some(logical_id)` for a
+    ///   recreation physical and `None` for a stage physical.
+    /// - `Engine::has_record_of_physical_for_stop` ignores a bare tombstone without a
+    ///   `COLLECTION_BASE_OPTIONS` row when `is_loss_record == true`, returns `true` once a base
+    ///   options row exists, and keeps the existing tombstone check when `is_loss_record == false`.
+    #[test]
+    fn scoped_physical_recreation_logical_and_loss_record_stop_check() {
+        // 1. ScopedRegisterAnswer::Physical: stage -> None, recreation -> Some(logical_id).
+        let (eng, _de) = open_engine();
+        let orders = eng.create_collection(DB, ORDERS).unwrap();
+        eng.insert(&orders, doc! { "_id": 1 }).unwrap();
+        let stage = eng.create_stage(DB, STAGE, MergePolicy::Document, future_deadline()).unwrap();
+        let _bind = bind_stage(&eng, DB, ORDERS, STAGE);
+        assert!(eng.drop_collection(DB, ORDERS).unwrap());
+        let rec = eng.create_collection(DB, ORDERS).unwrap();
+        assert!(kimmy_core::logical_of_recreation(&rec.name).is_some());
+
+        let stage_page = eng.snapshot_page(None, Some(stage.id)).unwrap();
+        assert_eq!(
+            stage_page.register_answer,
+            Some(crate::ScopedRegisterAnswer::Physical {
+                created: stage.stage.unwrap().created,
+                parked: false,
+                recreation_logical: None,
+            }),
+            "stage scoped answer must carry recreation_logical: None"
+        );
+        let rec_page = eng.snapshot_page(None, Some(rec.id)).unwrap();
+        let rec_stamp = kimmy_core::recreation_stamp(&rec.name).unwrap();
+        assert_eq!(
+            rec_page.register_answer,
+            Some(crate::ScopedRegisterAnswer::Physical {
+                created: rec_stamp,
+                parked: false,
+                recreation_logical: Some(CollectionId::derive(DB, ORDERS)),
+            }),
+            "recreation scoped answer must carry recreation_logical: Some(logical_id)"
+        );
+
+        // 2. has_record_of_physical_for_stop: bare tombstone without base-options row is FALSE for
+        //    is_loss_record == true (and TRUE for is_loss_record == false), then becomes TRUE once
+        //    a base-options row is recorded.
+        let (member, _dm) = open_engine();
+        let phys_id = CollectionId::derive(DB, "orders.__stg.loss_phys");
+        let drop_stamp =
+            Stamp::new(Hlc::new(10_000, 0), NodeId::from_bytes([0x77; 16]), Epoch::ZERO);
+        let created = Stamp::new(Hlc::new(20_000, 0), NodeId::from_bytes([0x77; 16]), Epoch::ZERO);
+        {
+            let txn = member.begin_write(WriterHolder::Ddl).unwrap();
+            ended_marks::set_fact_for_test(&txn, phys_id, &drop_stamp, None).unwrap();
+            txn.commit().unwrap();
+        }
+        assert!(
+            member.has_record_of_physical_for_stop(phys_id, created, false).unwrap(),
+            "non-loss-record stop counts existing tombstone as a record"
+        );
+        assert!(
+            !member.has_record_of_physical_for_stop(phys_id, created, true).unwrap(),
+            "loss-record stop must NOT count bare tombstone without base-options row as a record"
+        );
+
+        // Record a base-options row for `phys_id` -> now loss-record stop counts it as a record!
+        {
+            let txn = member.begin_write(WriterHolder::Ddl).unwrap();
+            let opts = register::BaseOptions {
+                db: DB.to_string(),
+                name: "orders.__stg.loss_phys".to_string(),
+                at: created.hlc,
+                merge_policy: MergePolicy::Field,
+                join_retention_ms: None,
+                loss_limits: None,
+                stage: Some(StageInfo { deadline: future_deadline() }),
+            };
+            register::note_base_options(&txn, &opts).unwrap();
+            txn.commit().unwrap();
+        }
+        assert!(
+            member.has_record_of_physical_for_stop(phys_id, created, true).unwrap(),
+            "loss-record stop counts COLLECTION_BASE_OPTIONS row as a record"
+        );
+    }
+
+    /// D16 (GC clock-skew regression):
+    /// Two healthy members at exact equal `witnessed == cut` with identical history where only one
+    /// member has run tombstone GC (collecting `DROP_FACTS` and `by_database`/`by_parent` marks)
+    /// MUST still compare cleanly with `compared > 0` and `differs.is_empty()`.
+    #[test]
+    fn d16_state_hash_ignores_gc_clock_skew_and_collected_marks() {
+        // Leg 1: Plain `create(orders) -> drop(orders) -> create(orders)`, one side collects DROP_FACTS.
+        let (author, _da) = open_engine();
+        let (m_gc, _dg) = open_engine();
+        let (m_uncollected, _du) = open_engine();
+
+        let _c1 = author.create_collection(DB, ORDERS).unwrap();
+        assert!(author.drop_collection(DB, ORDERS).unwrap());
+        let drop_stamp = all_entries(&author)
+            .into_iter()
+            .find(|e| e.kind == OpKind::DropCollection)
+            .unwrap()
+            .stamp;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let _c2 = author.create_collection(DB, ORDERS).unwrap();
+
+        let entries = all_entries(&author);
+        let vv = author.version_vector().unwrap();
+        apply_in_window(&m_gc, &entries, &vv);
+        apply_in_window(&m_uncollected, &entries, &vv);
+
+        let orders_id = CollectionId::derive(DB, ORDERS);
+        let cutoff = Hlc::new(drop_stamp.hlc.wall_ms + 50_000, 0);
+        collect_drops_below(&m_gc, orders_id, cutoff);
+
+        // Premise: `m_gc` has `drops_floor == None`, `m_uncollected` has `drops_floor == Some(...)`.
+        {
+            let tg = m_gc.db().begin_read().unwrap();
+            let tu = m_uncollected.db().begin_read().unwrap();
+            assert_eq!(
+                ended_marks::drops_floor(&tg, orders_id).unwrap(),
+                None,
+                "1A premise: GC collected DROP_FACTS on m_gc"
+            );
+            assert_eq!(
+                ended_marks::drops_floor(&tu, orders_id).unwrap(),
+                Some(drop_stamp.hlc),
+                "1A premise: m_uncollected still holds DROP_FACTS"
+            );
+        }
+        assert_eq!(
+            m_gc.witnessed_vector().unwrap(),
+            m_uncollected.witnessed_vector().unwrap(),
+            "1A premise: exact equal witnessed vectors"
+        );
+
+        for (lhs, rhs, label) in
+            [(&m_gc, &m_uncollected, "gc->uncollected"), (&m_uncollected, &m_gc, "uncollected->gc")]
+        {
+            let (ask, rep) = exchange_with_state(lhs, rhs);
+            assert!(ask.witnessed_equals_cut, "{label}: equal cut");
+            match &rep.state {
+                RegisterStateReply::Compared(cmp) => {
+                    assert!(cmp.compared > 0, "{label}: compared > 0");
+                    assert!(
+                        cmp.differs.is_empty(),
+                        "{label}: GC clock skew on DROP_FACTS must NOT report differs: {:?}",
+                        cmp.differs
+                    );
+                }
+                other => panic!("{label}: expected Compared, got {other:?}"),
+            }
+        }
+
+        // Leg 2: Swapped name where `by_database` and `by_parent` marks exist on one member only
+        // (simulating retention collecting those marks on one member's clock first).
+        let (sw_a, _dsa) = open_engine();
+        let (sw_b, _dsb) = open_engine();
+        let (sw_author, _dsauth) = open_engine();
+        let c = sw_author.create_collection(DB, ORDERS).unwrap();
+        sw_author.insert(&c, doc! { "_id": 1 }).unwrap();
+        let _s =
+            sw_author.create_stage(DB, STAGE, MergePolicy::Document, future_deadline()).unwrap();
+        let _b = bind_stage(&sw_author, DB, ORDERS, STAGE);
+        let sw_entries = all_entries(&sw_author);
+        let sw_vv = sw_author.version_vector().unwrap();
+        apply_in_window(&sw_a, &sw_entries, &sw_vv);
+        apply_in_window(&sw_b, &sw_entries, &sw_vv);
+        {
+            let txn = sw_b.begin_write(WriterHolder::Ddl).unwrap();
+            let mark_stamp = Stamp::new(Hlc::new(5_000, 0), sw_b.node_id(), sw_b.epoch());
+            ended_marks::set_marks_for_test(&txn, CollectionId::derive(DB, ORDERS), |m| {
+                m.by_database = Some(mark_stamp);
+            })
+            .unwrap();
+            let shadow_id = CollectionId::derive(DB, &kimmy_core::vector_meta::shadow_name(ORDERS));
+            ended_marks::set_marks_for_test(&txn, shadow_id, |m| {
+                m.by_parent = Some(mark_stamp);
+            })
+            .unwrap();
+            txn.commit().unwrap();
+        }
+        let (_ask_sw, rep_sw) = exchange_with_state(&sw_a, &sw_b);
+        match &rep_sw.state {
+            RegisterStateReply::Compared(cmp) => {
+                assert!(cmp.compared > 0);
+                assert!(
+                    cmp.differs.is_empty(),
+                    "1A leg 2: collected by_database/by_parent marks must NOT cause differs: {:?}",
+                    cmp.differs
+                );
+            }
+            other => panic!("1A leg 2: expected Compared, got {other:?}"),
+        }
+    }
+
+    /// D16 (nameless `DROP_FACTS` regression, zero GC):
+    /// `m_live` applies `create(orders) + create(gone) + drop(gone)` live (storing `DROP_FACTS`
+    /// with `names: Some((DB, "gone"))`). `m_scoped` applies `create(orders)`, takes `gone`'s drop
+    /// via a scoped snapshot page (`snapshot_page(None, Some(gone_id))`, storing `DROP_FACTS` with
+    /// `names: None`), and reaches the exact same witnessed vector with ZERO GC. Both are healthy
+    /// at exact cut and MUST compare with `compared > 0` and `differs.is_empty()`.
+    #[test]
+    fn d16_state_hash_ignores_nameless_drop_facts_from_scoped_snapshot() {
+        let (author, _da) = open_engine();
+        let (m_live, _dl) = open_engine();
+        let (m_scoped, _ds) = open_engine();
+
+        let _orders = author.create_collection(DB, ORDERS).unwrap();
+        let _gone = author.create_collection(DB, "gone").unwrap();
+        assert!(author.drop_collection(DB, "gone").unwrap());
+
+        let entries = all_entries(&author);
+        let vv = author.version_vector().unwrap();
+        let gone_id = CollectionId::derive(DB, "gone");
+
+        // `m_live` takes every entry live -> DROP_FACTS(gone_id) carries `names: Some((DB, "gone"))`.
+        apply_in_window(&m_live, &entries, &vv);
+
+        // `m_scoped` takes `orders` live, receives `gone`'s drop via a scoped snapshot page (which
+        // stores `names: None`), and advances its witnessed vector to `vv` (zero GC!).
+        let orders_only: Vec<OplogEntry> =
+            entries.iter().filter(|e| e.collection != gone_id).cloned().collect();
+        apply_in_window(&m_scoped, &orders_only, &vv);
+        let scoped_page = author.snapshot_page(None, Some(gone_id)).unwrap();
+        let mut sp = SnapshotProgress::of_collection(gone_id);
+        m_scoped.apply_snapshot_page(author.node_id(), &mut sp, &scoped_page).unwrap();
+
+        // Premises: identical witnessed vector, zero GC, and `names: Some` vs `names: None` in DROP_FACTS.
+        assert_eq!(
+            m_live.witnessed_vector().unwrap(),
+            m_scoped.witnessed_vector().unwrap(),
+            "1B premise: identical witnessed vectors"
+        );
+        {
+            let tl = m_live.db().begin_read().unwrap();
+            let ts = m_scoped.db().begin_read().unwrap();
+            let live_facts = ended_marks::all_drop_facts_read(&tl).unwrap();
+            let scoped_facts = ended_marks::all_drop_facts_read(&ts).unwrap();
+            assert!(
+                live_facts.iter().any(|f| f.scope == gone_id && f.names.is_some()),
+                "1B premise: m_live holds named DROP_FACTS row for gone"
+            );
+            assert!(
+                scoped_facts.iter().any(|f| f.scope == gone_id && f.names.is_none()),
+                "1B premise: m_scoped holds nameless DROP_FACTS row for gone"
+            );
+        }
+
+        for (lhs, rhs, label) in
+            [(&m_live, &m_scoped, "live->scoped"), (&m_scoped, &m_live, "scoped->live")]
+        {
+            let (ask, rep) = exchange_with_state(lhs, rhs);
+            assert!(ask.witnessed_equals_cut, "{label}: equal cut");
+            match &rep.state {
+                RegisterStateReply::Compared(cmp) => {
+                    assert!(cmp.compared > 0, "{label}: compared > 0");
+                    assert!(
+                        cmp.differs.is_empty(),
+                        "{label}: nameless DROP_FACTS from scoped snapshot must NOT cause differs: {:?}",
+                        cmp.differs
+                    );
+                }
+                other => panic!("{label}: expected Compared, got {other:?}"),
+            }
+        }
     }
 }
