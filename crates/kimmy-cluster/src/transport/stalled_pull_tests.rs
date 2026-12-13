@@ -136,8 +136,19 @@ async fn scripted(
                 }
                 Some(Ask::BadPage) => {
                     let mut page = sender.snapshot_page(after, collection).unwrap();
-                    let document = page.documents.first_mut().expect("the page has a document");
-                    assert!(document.meta.take().is_some(), "a field document has merge state");
+                    if let Some(document) = page.documents.first_mut() {
+                        assert!(document.meta.take().is_some(), "a field document has merge state");
+                    } else {
+                        let mut document = sender
+                            .snapshot_page(page.next.clone(), collection)
+                            .unwrap()
+                            .documents
+                            .into_iter()
+                            .next()
+                            .expect("the next page has a document");
+                        assert!(document.meta.take().is_some(), "a field document has merge state");
+                        page.documents.push(document);
+                    }
                     Message::Snapshot(Box::new(page))
                 }
                 Some(Ask::ButNotTheLast) => {
@@ -351,10 +362,14 @@ struct World {
 impl World {
     /// A listed in the members, or not, or no membership at all.
     fn new(members: Option<&[&str]>) -> Self {
+        Self::new_with_wait(members, WAIT)
+    }
+
+    fn new_with_wait(members: Option<&[&str]>, wait: Duration) -> Self {
         let (j, j_dir) = open_engine();
         let (a, a_dir) = a_sender("orders");
         let marker_dir = tempfile::tempdir().unwrap();
-        let catch_up = CatchUp::open(marker_dir.path(), WAIT);
+        let catch_up = CatchUp::open(marker_dir.path(), wait);
         let mut stalls = PeerStalls::new();
         stalls.set_catch_up(Some(Arc::clone(&catch_up)));
         let members = members.map(|listed| {
@@ -1956,4 +1971,276 @@ async fn a_member_with_its_own_event_parked_stays_gated_past_a_stalled_pull() {
         ((true, true, None), true, (false, false, true), (true, true)),
         "((marked, gated, why unknown), the line names the pull, (marked, owner work held, parked), (marked, gated))"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Gating while a whole-database pull is moving (`page_moving`)
+// ---------------------------------------------------------------------------
+
+const OWED: State = (true, false, Some(UnknownCause::OwedReplay));
+const NO_COUNTING_PEER: State = (true, false, Some(UnknownCause::NoCountingPeer));
+
+/// J marked `Restored`, its first `snapshot` mark already spent, with a third
+/// listed member C owing the replay past its hold so J serves as
+/// `unknown (owed_replay)` even across rounds with A.
+fn owed_with_snapshot_mark_spent(w: &mut World) -> Clock {
+    let c = NodeId::from_bytes([3; 16]);
+    w.members.as_ref().unwrap().insert_for_test(c_at(), c);
+    let begun = Clock::now();
+    w.catch_up.mark_at(CatchUpReason::Restored, begun).unwrap();
+    w.catch_up.mark_at(CatchUpReason::Snapshot, begun).unwrap();
+    w.catch_up.arm_replay_at(Hlc::new(50, 0), None, begun).unwrap();
+    w.catch_up.replay_finished(b());
+    w.catch_up.replay_finished(w.a.node_id());
+    w.judge(begun);
+    let late = begun + PAST_THE_WAIT;
+    w.a_rule_would_hold(late);
+    w.judge(late);
+    // Verify the first `snapshot` mark is spent: another `Snapshot` mark is not
+    // new evidence and leaves the member serving under the owed latch.
+    w.catch_up.mark_at(CatchUpReason::Snapshot, late).unwrap();
+    assert_eq!(
+        w.state(late),
+        OWED,
+        "premise: serving as unknown (owed_replay), snapshot mark spent"
+    );
+    assert!(!w.catch_up.page_moving_raised(), "premise: page_moving is down");
+    late
+}
+
+/// Begin alone leaves an `unknown (owed_replay)` member serving; the first page
+/// gates it before apply and closes open streams.
+#[tokio::test]
+async fn a_pull_begun_while_owed_serves_until_its_first_page_arrives_and_gates_before_apply() {
+    let mut w = World::listed();
+    let late = owed_with_snapshot_mark_spent(&mut w);
+    let changes = watching(&w.catch_up);
+    // Begin alone (the peer cuts before sending any page): still serving, no stream closed.
+    let begun = w.round(Says::Behind, &[Ask::Cut]).await;
+    assert!(begun.is_err(), "premise: peer cut before sending a page: {begun:?}");
+    assert!(w.asked.contains(&"snapshot"), "premise: pull began");
+    assert_eq!(w.state(late), OWED, "begin alone must keep the member serving");
+    assert!(!w.catch_up.page_moving_raised(), "begin alone must not raise page_moving");
+    assert!(!woken_since(&changes), "begin alone must close no stream");
+
+    // Start fresh with a peer that sends page 1: must be gated BEFORE apply and wake streams.
+    let mut w = World::listed();
+    let late = owed_with_snapshot_mark_spent(&mut w);
+    let changes = watching(&w.catch_up);
+    let during = Rc::new(Cell::new(None));
+    let _hook = {
+        let (during, catch_up) = (Rc::clone(&during), Arc::clone(&w.catch_up));
+        test_hooks::before_a_page_is_applied(move || {
+            during.set(Some((
+                catch_up.gated(late),
+                catch_up.unknown_because(late),
+                catch_up.page_moving_raised(),
+            )));
+        })
+    };
+    w.one_page().await;
+    assert_eq!(
+        during.get(),
+        Some((true, None, true)),
+        "first page must gate the member before apply"
+    );
+    assert_eq!(w.state(late), GATED, "gated after first page landed");
+    assert!(w.catch_up.page_moving_raised(), "page_moving stays up while pull moves");
+    assert!(woken_since(&changes), "open streams must be closed");
+}
+
+/// A held pull that stalled and then resumes gates the member when its next page lands.
+#[tokio::test]
+async fn a_resumed_pull_gates_when_its_next_page_lands() {
+    let mut w = World::listed();
+    let late = owed_with_snapshot_mark_spent(&mut w);
+    w.one_page().await;
+    assert_eq!(w.state(late), GATED, "premise: gated after page 1");
+    w.a_failed_round().await;
+    let stalled_at = Clock::now() + PAST_THE_WAIT;
+    w.a_rule_would_hold(stalled_at);
+    w.judge(stalled_at);
+    assert_eq!(w.state(stalled_at), OWED, "premise: back to owed_replay after stall");
+    assert!(!w.catch_up.page_moving_raised(), "premise: page_moving lowered when stalled");
+
+    let changes = watching(&w.catch_up);
+    w.one_page().await;
+    assert_eq!(w.pages(), Some(2), "premise: resumed pull landed its second page");
+    assert_eq!(w.state(stalled_at), GATED, "resumed landing page must gate");
+    assert!(w.catch_up.page_moving_raised(), "page_moving raised by resumed page");
+    assert!(woken_since(&changes), "open streams must be closed");
+}
+
+/// Under `unknown (no_counting_peer)`, a pull from a non-counting peer stays gated
+/// even when pages arrive further apart than `catch_up_wait_secs`.
+#[tokio::test]
+async fn a_pull_from_a_non_counting_peer_gates_past_the_wait_between_pages() {
+    let wait = Duration::from_millis(50);
+    let mut w = World::new_with_wait(Some(&["a", "b"]), wait);
+    let t0 = Clock::now();
+    w.catch_up.mark_at(CatchUpReason::Restored, t0).unwrap();
+    w.catch_up.mark_at(CatchUpReason::Snapshot, t0).unwrap();
+    w.catch_up.first_tick(t0);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let past = Clock::now();
+    w.catch_up.mark_at(CatchUpReason::Snapshot, past).unwrap();
+    assert_eq!(
+        w.state(past),
+        NO_COUNTING_PEER,
+        "premise: serving as unknown (no_counting_peer), snapshot mark spent"
+    );
+
+    let changes = watching(&w.catch_up);
+    w.one_page().await;
+    assert_eq!(w.state(Clock::now()), GATED, "gated once page 1 lands");
+    assert!(woken_since(&changes), "open streams closed when page 1 lands");
+
+    // Sender A is catching up itself, so reaching A does not count as a counting peer.
+    let non_counting_a = [Reached {
+        node: w.a.node_id(),
+        servable: VersionVector::new(),
+        witnessed: VersionVector::new(),
+        facts: Some(Arc::new(crate::facts::Facts { catching_up: true, ..Default::default() })),
+    }];
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let between = Clock::now();
+    w.judge_with(between, w.catch_up.marks_seen(), &non_counting_a);
+    assert_eq!(w.state(between), GATED, "stays gated past a full wait between pages");
+    assert!(w.catch_up.page_moving_raised(), "page_moving remains up while pull moves");
+
+    w.one_page().await;
+    assert_eq!(w.pages(), Some(2), "premise: page 2 landed");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let after = Clock::now();
+    w.judge_with(after, w.catch_up.marks_seen(), &non_counting_a);
+    assert_eq!(w.state(after), GATED, "stays gated after page 2 past another wait");
+}
+
+/// A begin, a resume, and a begin after a moot forget that each bring a page
+/// landing nothing keep the member serving and close no stream.
+#[tokio::test]
+async fn a_pull_that_brings_no_page_keeps_serving_and_closes_no_stream() {
+    let mut w = World::with_field_merges();
+    let late = owed_with_snapshot_mark_spent(&mut w);
+
+    // Leg 1: begin bringing a page that lands nothing (sender's fault).
+    let changes = watching(&w.catch_up);
+    let res = w.round(Says::Behind, &[Ask::BadPage]).await;
+    assert!(res.is_err(), "premise: bad page refused: {res:?}");
+    assert!(w.asked.contains(&"snapshot"), "premise: snapshot asked");
+    assert_eq!(w.pages(), Some(0), "premise: begun with zero pages landed");
+    assert_eq!(w.state(late), OWED, "begin landing nothing stays serving");
+    assert!(!w.catch_up.page_moving_raised(), "page_moving lowered by page_ended");
+    assert!(!woken_since(&changes), "begin landing nothing closes no stream");
+
+    // Leg 2: resume bringing a page that lands nothing.
+    w.one_page().await;
+    w.a_failed_round().await;
+    let stalled_at = Clock::now() + PAST_THE_WAIT;
+    w.a_rule_would_hold(stalled_at);
+    w.judge(stalled_at);
+    assert_eq!(w.state(stalled_at), OWED, "premise: stalled pull back to owed_replay");
+    assert_eq!(w.pages(), Some(1), "premise: one page held");
+
+    let changes = watching(&w.catch_up);
+    let res = w.round(Says::Behind, &[Ask::BadPage]).await;
+    assert!(res.is_err(), "premise: bad page refused on resume: {res:?}");
+    assert_eq!(w.pages(), Some(1), "premise: still at one page");
+    assert_eq!(w.state(stalled_at), OWED, "resume landing nothing stays serving");
+    assert!(!w.catch_up.page_moving_raised(), "page_moving lowered by page_ended on resume");
+    assert!(!woken_since(&changes), "resume landing nothing closes no stream");
+
+    // Leg 3: begin after a moot forget bringing a page that lands nothing.
+    w.round(Says::Nothing, &[]).await.unwrap();
+    assert_eq!(w.pages(), None, "premise: cursor forgotten as moot");
+    assert_eq!(w.state(stalled_at), OWED, "premise: still serving as owed_replay");
+
+    let changes = watching(&w.catch_up);
+    let res = w.round(Says::Behind, &[Ask::BadPage]).await;
+    assert!(res.is_err(), "premise: bad page refused after moot forget: {res:?}");
+    assert!(w.asked.contains(&"snapshot"), "premise: fresh pull asked for snapshot");
+    assert_eq!(w.pages(), Some(0), "premise: begun anew with zero pages landed");
+    assert_eq!(w.state(stalled_at), OWED, "begin after moot forget landing nothing stays serving");
+    assert!(!w.catch_up.page_moving_raised(), "page_moving lowered after moot forget");
+    assert!(!woken_since(&changes), "begin after moot forget landing nothing closes no stream");
+}
+
+/// After a moving pull stalls or completes, the next tick with no clear rule
+/// lowers `page_moving` and returns the member to `unknown` by its previous cause.
+#[tokio::test]
+async fn when_a_moving_pull_stalls_or_completes_the_next_tick_with_no_clear_rule_returns_to_unknown()
+ {
+    // Leg A: stall returns to `unknown (owed_replay)` when no clear rule holds.
+    let mut w = World::listed();
+    let late = owed_with_snapshot_mark_spent(&mut w);
+    w.one_page().await;
+    assert_eq!(w.state(late), GATED, "premise: gated while pull moves");
+    w.a_failed_round().await;
+    let after_stall = Clock::now() + PAST_THE_WAIT;
+    assert_eq!(
+        w.without_the_pulls(after_stall, &ahead()),
+        Decision::Kept,
+        "premise: no clear rule holds when B is ahead"
+    );
+    let decision = w.judge_with(after_stall, w.catch_up.marks_seen(), &ahead());
+    assert_eq!(decision, Decision::Kept);
+    assert!(!w.catch_up.page_moving_raised(), "page_moving lowered once pull stalled");
+    assert_eq!(w.state(after_stall), OWED, "back to owed_replay after stall");
+
+    // Leg B: completion (grant) returns to `unknown (owed_replay)` when no clear rule holds.
+    let mut w = World::listed();
+    let late = owed_with_snapshot_mark_spent(&mut w);
+    w.round(Says::Behind, &EVERY_PAGE).await.unwrap();
+    assert_eq!(w.pages(), None, "premise: pull completed");
+    assert_eq!(w.state(late), GATED, "premise: gated until next judgement tick");
+    let after_grant = late + Duration::from_secs(5);
+    assert_eq!(
+        w.without_the_pulls(after_grant, &ahead()),
+        Decision::Kept,
+        "premise: no clear rule holds when B is ahead"
+    );
+    let decision = w.judge_with(after_grant, w.catch_up.marks_seen(), &ahead());
+    assert_eq!(decision, Decision::Kept);
+    assert!(!w.catch_up.page_moving_raised(), "page_moving lowered once pull completed");
+    assert_eq!(w.state(after_grant), OWED, "back to owed_replay after grant");
+
+    // Leg C: stall returns to `unknown (no_counting_peer)` when no clear rule holds.
+    let mut w = World::listed();
+    let t0 = Clock::now();
+    w.catch_up.mark_at(CatchUpReason::Restored, t0).unwrap();
+    w.catch_up.mark_at(CatchUpReason::Snapshot, t0).unwrap();
+    w.catch_up.first_tick(t0);
+    let past = t0 + PAST_THE_WAIT;
+    assert_eq!(w.state(past), NO_COUNTING_PEER, "premise: no_counting_peer");
+    w.one_page().await;
+    assert_eq!(w.state(past), GATED, "premise: gated while pull moves");
+    w.a_failed_round().await;
+    let after_stall = Clock::now() + PAST_THE_WAIT;
+    assert_eq!(
+        w.without_the_pulls(after_stall, &[]),
+        Decision::Kept,
+        "premise: no clear rule holds with nobody reached"
+    );
+    let decision = w.judge_with(after_stall, w.catch_up.marks_seen(), &[]);
+    assert_eq!(decision, Decision::Kept);
+    assert!(!w.catch_up.page_moving_raised(), "page_moving lowered once pull stalled");
+    assert_eq!(w.state(after_stall), NO_COUNTING_PEER, "back to no_counting_peer after stall");
+}
+
+/// A page whose apply fails on this member's own storage keeps the member gated
+/// with `page_moving` up and closes open streams.
+#[tokio::test]
+async fn a_page_whose_apply_fails_locally_keeps_the_member_gated_with_page_moving_up() {
+    let mut w = World::listed();
+    let late = owed_with_snapshot_mark_spent(&mut w);
+    let changes = watching(&w.catch_up);
+    w.j.fail_next_for_test(FailPoint::SnapshotPageApply, 1);
+    let result = w.round(Says::Behind, &[Ask::Page]).await;
+    assert!(
+        format!("{result:?}").contains(ARMED_FAULT),
+        "premise: apply failed locally: {result:?}"
+    );
+    assert_eq!(w.state(late), GATED, "local apply failure must keep the member gated");
+    assert!(w.catch_up.page_moving_raised(), "page_moving must stay up after a local apply fault");
+    assert!(woken_since(&changes), "open streams must be closed");
 }

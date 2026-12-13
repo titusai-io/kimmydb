@@ -641,6 +641,10 @@ pub struct ReplicationConfig {
     /// `cluster.repair_max_index_documents`: a collection with more live documents than this
     /// is not given a repaired index (counted `too_large` in the definition series).
     pub repair_max_index_documents: u64,
+    /// `cluster.register_repair_cooldown_secs`: how long a whole-database repair pull waits
+    /// before it is tried again with that peer after failing or being released for not moving,
+    /// and how long a peer's answer that it holds a fact parked is remembered.
+    pub register_repair_cooldown: Duration,
 }
 
 /// Each peer's last advertised vector, kept for the replication lag gauge,
@@ -739,6 +743,7 @@ impl ReplicationConfig {
             divergence_repair: true,
             repair_max_documents: 2_000_000,
             repair_max_index_documents: 250_000,
+            register_repair_cooldown: Duration::from_secs(600),
         }
     }
 }

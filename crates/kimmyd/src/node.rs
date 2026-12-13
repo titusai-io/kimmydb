@@ -3230,6 +3230,9 @@ async fn spawn_cluster(
             divergence_repair: config.cluster.divergence_repair,
             repair_max_documents: config.cluster.repair_max_documents,
             repair_max_index_documents: config.cluster.repair_max_index_documents,
+            register_repair_cooldown: Duration::from_secs(
+                config.cluster.register_repair_cooldown_secs,
+            ),
         },
     );
     let replicating = kimmy_task::supervise("replication", shutdown.clone(), {

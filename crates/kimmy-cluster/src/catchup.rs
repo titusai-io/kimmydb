@@ -271,6 +271,8 @@ pub(crate) struct ArrivingPage {
     was_open: bool,
     /// The first step closed the stall latch.
     closed_latch: bool,
+    /// The first step raised `page_moving`.
+    raised_page_moving: bool,
     /// The marks that were evidence, as of the first step.
     marks: u64,
     end: PageEnd,
@@ -380,6 +382,10 @@ pub struct CatchUp {
     /// A `snapshot` mark has gated the member since the marker was set: a
     /// snapshot that resumes does not gate it again.
     snapshot_marked: AtomicBool,
+    /// A page of a whole-database pull has landed and a held pull is still
+    /// moving: while it is up the member is gated (`unknown` is false and
+    /// `unknown_because` is none), whatever it was serving as.
+    page_moving: AtomicBool,
     /// A write of this member's own is not in effect: held parked, or released with what was kept
     /// behind it not yet applied (ADR-212, amended). While it is up the member is gated, no rule
     /// clears it and the replay does not settle. Written only under the state guard.
@@ -689,6 +695,7 @@ impl CatchUp {
             stall_open: AtomicBool::new(false),
             latched_stalled: Mutex::new(Vec::new()),
             snapshot_marked: AtomicBool::new(false),
+            page_moving: AtomicBool::new(false),
             own_flag: AtomicBool::new(false),
             behind: BehindPark::default(),
         });
@@ -754,6 +761,7 @@ impl CatchUp {
     pub fn unknown(&self, now: Instant) -> bool {
         self.is_set()
             && !self.own_flag.load(Relaxed)
+            && !self.page_moving.load(Relaxed)
             && (self.owed_open.load(Relaxed)
                 || self.stall_open.load(Relaxed)
                 || self.no_counting_peer(now))
@@ -878,7 +886,7 @@ impl CatchUp {
     /// When more than one cause holds it is the owed replay, then the stalled
     /// pull: under either latch a peer that is ahead does not gate it again.
     pub fn unknown_because(&self, now: Instant) -> Option<UnknownCause> {
-        if !self.is_set() || self.own_flag.load(Relaxed) {
+        if !self.is_set() || self.own_flag.load(Relaxed) || self.page_moving.load(Relaxed) {
             None
         } else if self.owed_open.load(Relaxed) {
             Some(UnknownCause::OwedReplay)
@@ -1111,6 +1119,12 @@ impl CatchUp {
         self.own_flag.load(Relaxed)
     }
 
+    /// Whether `page_moving` is up, for a row's premise.
+    #[cfg(test)]
+    pub(crate) fn page_moving_raised(&self) -> bool {
+        self.page_moving.load(Relaxed)
+    }
+
     /// The marker file's path, for test failure hooks.
     #[cfg(test)]
     pub(crate) fn marker_path(&self) -> &Path {
@@ -1233,11 +1247,11 @@ impl CatchUp {
     }
 
     /// A page of a whole-database pull has arrived and is about to be applied: the
-    /// `snapshot` mark, and the gate closed against the stall latch, with nothing
-    /// said of the latch yet. What it gives back takes the second step when it is
-    /// dropped, with what [`ArrivingPage::end`] was told, so that no way out of
-    /// the apply leaves the step out. The caller applies the page with no await
-    /// between the two.
+    /// `snapshot` mark, the gate closed against the stall latch, and `page_moving`
+    /// raised so the member is gated whatever it was serving as. What it gives back
+    /// takes the second step when it is dropped, with what [`ArrivingPage::end`] was
+    /// told, so that no way out of the apply leaves the step out. The caller applies
+    /// the page with no await between the two.
     pub(crate) fn page_arrives(
         self: &Arc<Self>,
         now: Instant,
@@ -1246,6 +1260,7 @@ impl CatchUp {
         let marked = self.mark_at(CatchUpReason::Snapshot, now);
         let state = self.state.lock();
         let closed_latch = self.stall_open.swap(false, Relaxed);
+        let raised_page_moving = state.marker.is_some() && !self.page_moving.swap(true, Relaxed);
         let marks = state.marks;
         drop(state);
         let arriving = ArrivingPage {
@@ -1253,6 +1268,7 @@ impl CatchUp {
             now,
             was_open,
             closed_latch,
+            raised_page_moving,
             marks,
             end: PageEnd::LandedNothing,
         };
@@ -1265,11 +1281,15 @@ impl CatchUp {
         // Put back only for a page that landed nothing for a reason not this
         // member's own, and only where no mark that was evidence came between.
         if arrived.end == PageEnd::LandedNothing
-            && arrived.closed_latch
             && state.marks == arrived.marks
             && state.marker.is_some()
         {
-            self.stall_open.store(true, Relaxed);
+            if arrived.closed_latch {
+                self.stall_open.store(true, Relaxed);
+            }
+            if arrived.raised_page_moving {
+                self.page_moving.store(false, Relaxed);
+            }
         }
         drop(state);
         // Said by the two ends: a member that served before the page and does not
@@ -1436,10 +1456,11 @@ impl CatchUp {
         self.set.store(false, Relaxed);
         self.reason.store(0, Relaxed);
         // By any rule, the operator's included: a later mark must not inherit an
-        // open latch, nor a snapshot already counted.
+        // open latch, nor a snapshot already counted, nor a moving-page hold.
         self.owed_open.store(false, Relaxed);
         self.stall_open.store(false, Relaxed);
         self.snapshot_marked.store(false, Relaxed);
+        self.page_moving.store(false, Relaxed);
         drop(state);
         info!(how, "the catching-up marker was cleared");
     }
@@ -2191,6 +2212,13 @@ impl CatchUp {
             if was_open && !self.unknown(tick.now) {
                 self.changes.send_modify(|n| *n += 1);
             }
+        }
+        // A whole-database pull that had landed a page is no longer moving once no
+        // held pull is pending. Lowered here, ahead of every way out below, after
+        // `counting_ms` is updated so a counting peer reached on this tick does not
+        // briefly expose `unknown` or wake streams that were already closed.
+        if self.page_moving.load(Relaxed) && !tick.snapshot_pending {
+            self.page_moving.store(false, Relaxed);
         }
         // While a write of this member's own holds it, a line every `WARN_EVERY`: ahead of every
         // way out below, since the world it is for, a holder that is gone, leaves at the first.
@@ -5893,6 +5921,79 @@ mod tests {
         f.catchup.own_park_read(reading, Some(parked), now);
         assert!(!f.catchup.own_flag_raised(), "premise: the flag has fallen");
         assert!(f.catchup.gated(now), "still gated");
+    }
+
+    /// With an own-parked write holding the gate, the member stays gated throughout
+    /// page arrival, landing, landing-nothing, and judgements. And when a park is
+    /// made between `page_arrives` and `page_ended` for a page that lands nothing,
+    /// `page_ended` does not lower `page_moving` (under the marks test), so once the
+    /// own-park flag falls while another pull moves, the member remains gated past
+    /// a full wait with no counting peer.
+    #[test]
+    fn own_park_keeps_member_gated_and_marks_test_guards_page_moving() {
+        let (engine, _store) = an_engine();
+
+        // Part 1: own_flag up through begin, page arrival, landing nothing, landing,
+        // and a judgement with no pull moving: gated throughout.
+        let f = marked(CatchUpReason::Restored);
+        let now = Instant::now();
+        f.catchup.first_tick(now);
+        f.catchup.mark_at(CatchUpReason::Snapshot, now).unwrap();
+        f.catchup.park_made(now).unwrap();
+        let past = now + Duration::from_secs(180);
+        assert!(f.catchup.own_flag_raised(), "premise: own_flag up");
+        assert!(f.catchup.gated(past), "gated after park_made");
+        f.catchup.pull_begins(past).unwrap();
+        assert!(f.catchup.gated(past), "gated after pull_begins");
+        let (arriving, marked_page) = f.catchup.page_arrives(past);
+        marked_page.unwrap();
+        assert!(f.catchup.gated(past), "gated at page_arrives");
+        drop(arriving);
+        assert!(f.catchup.gated(past), "gated after landing nothing");
+        let (mut arriving, marked_page) = f.catchup.page_arrives(past);
+        marked_page.unwrap();
+        arriving.end(PageEnd::MovedThePull);
+        drop(arriving);
+        assert!(f.catchup.gated(past), "gated after landing a page");
+        let mine = vector(&[(9, 5)]);
+        f.catchup.evaluate(&Tick {
+            snapshot_pending: false,
+            ..tick(&f.catchup, &[], &mine, None, past)
+        });
+        assert!(f.catchup.gated(past), "gated after judgement while own_flag is up");
+
+        // Part 2: park made between `page_arrives` and `page_ended`, page landing
+        // nothing, `page_moving` down before this arrival, then own_flag lowered
+        // past a full wait with no counting peer while another pull moves: still gated.
+        let f = marked(CatchUpReason::Restored);
+        let now = Instant::now();
+        f.catchup.first_tick(now);
+        f.catchup.mark_at(CatchUpReason::Snapshot, now).unwrap();
+        assert!(!f.catchup.page_moving_raised(), "premise: page_moving is down before arrival");
+        let (arriving, marked_page) = f.catchup.page_arrives(now);
+        marked_page.unwrap();
+        assert!(arriving.raised_page_moving, "premise: this arrival raised page_moving");
+        f.catchup.park_made(now).unwrap();
+        drop(arriving);
+
+        let past = now + Duration::from_secs(180);
+        let reading = f.catchup.own_park_reading();
+        let parked = engine.own_parked_events().unwrap();
+        assert!(parked.is_empty(), "premise: nothing parked at the read");
+        f.catchup.own_park_read(reading, Some(parked), past);
+        assert!(!f.catchup.own_flag_raised(), "premise: own_flag has fallen");
+        let mine = vector(&[(9, 5)]);
+        f.catchup
+            .evaluate(&Tick { snapshot_pending: true, ..tick(&f.catchup, &[], &mine, None, past) });
+        assert!(
+            f.catchup.page_moving_raised(),
+            "page_moving must stay up because park_made incremented marks before page_ended"
+        );
+        assert_eq!(
+            (f.catchup.gated(past), f.catchup.unknown_because(past)),
+            (true, None),
+            "still gated past a full wait with no counting peer while another pull moves"
+        );
     }
 
     /// No latch opens while a write of the member's own is not in effect. A rule that holds but for a stalled pull opens

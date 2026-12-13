@@ -1052,6 +1052,11 @@ pub struct ClusterConfig {
     /// (ADR-220 does not judge an index build), so this bounds the hold, and it is
     /// lower than `repair_max_documents` for that reason. Greater than zero.
     pub repair_max_index_documents: u64,
+    /// How long a repair that pulls a whole database waits before it is tried again
+    /// with that peer, after the pull failed or was released for not moving; and how
+    /// long a peer's answer that it holds a fact parked is remembered. With clustering
+    /// on it must be at least `cluster.catch_up_wait_secs`.
+    pub register_repair_cooldown_secs: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1438,6 +1443,7 @@ impl Default for ClusterConfig {
             divergence_repair: true,
             repair_max_documents: 2_000_000,
             repair_max_index_documents: 250_000,
+            register_repair_cooldown_secs: 600,
         }
     }
 }
@@ -1665,6 +1671,18 @@ impl Config {
                 "cluster.repair_max_index_documents must be greater than zero; a gate that admits \
                  no collection would turn the definition repair off without saying so (set \
                  cluster.divergence_repair = false for that)"
+            );
+        }
+        if self.cluster.enabled
+            && self.cluster.register_repair_cooldown_secs < self.cluster.catch_up_wait_secs
+        {
+            let cooldown = self.cluster.register_repair_cooldown_secs;
+            let wait = self.cluster.catch_up_wait_secs;
+            anyhow::bail!(
+                "cluster.register_repair_cooldown_secs ({cooldown}) is below \
+                 cluster.catch_up_wait_secs ({wait}): a repair released for not moving would be \
+                 due again within the wait that released it, and clients would be refused again \
+                 and again. Raise it to at least {wait}."
             );
         }
         if self.cluster.enabled && self.cluster.discovery_interval_secs == 0 {
@@ -2914,6 +2932,43 @@ api_key_env = "KIMMY_PROVIDER_HOSTED"
         cfg.cluster.repair_max_index_documents = 0;
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("repair_max_index_documents"), "unhelpful error: {err}");
+    }
+
+    /// `cluster.register_repair_cooldown_secs` defaults to 600, parses from TOML,
+    /// and is refused below `cluster.catch_up_wait_secs` when clustering is on,
+    /// accepted when equal, and accepted when clustering is off.
+    #[test]
+    fn register_repair_cooldown_must_be_at_least_catch_up_wait_when_clustered() {
+        let cfg = Config::default();
+        assert_eq!(cfg.cluster.register_repair_cooldown_secs, 600);
+
+        let parsed: Config =
+            toml::from_str("[cluster]\nregister_repair_cooldown_secs = 900\n").unwrap();
+        assert_eq!(parsed.cluster.register_repair_cooldown_secs, 900);
+
+        let mut cfg = valid();
+        cfg.cluster.enabled = true;
+        cfg.cluster.seeds = vec!["dns:seeds.internal".parse().unwrap()];
+        cfg.cluster.cluster_secret = Some("shared".into());
+        cfg.cluster.catch_up_wait_secs = 120;
+
+        cfg.cluster.register_repair_cooldown_secs = 119;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "cluster.register_repair_cooldown_secs (119) is below cluster.catch_up_wait_secs \
+             (120): a repair released for not moving would be due again within the wait that \
+             released it, and clients would be refused again and again. Raise it to at least 120."
+        );
+
+        // Equal to the wait is accepted.
+        cfg.cluster.register_repair_cooldown_secs = 120;
+        cfg.validate().unwrap();
+
+        // Below the wait is accepted when clustering is off.
+        cfg.cluster.enabled = false;
+        cfg.cluster.register_repair_cooldown_secs = 30;
+        cfg.validate().unwrap();
     }
 
     /// `cluster.decimal128` no longer exists: a config naming it, at either value,

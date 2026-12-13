@@ -629,6 +629,12 @@ catch_up_wait_secs = 120
 # index in it. The build holds the single writer for its whole length. Greater than zero.
 # repair_max_index_documents = 250000
 
+# How long a repair that pulls a whole database waits before it is tried again with that
+# peer, after the pull failed or was released for not moving; and how long a peer's answer
+# that it holds a fact parked is remembered. With clustering on it must be at least
+# `cluster.catch_up_wait_secs`.
+# register_repair_cooldown_secs = 600
+
 [webhooks]
 # Hosts a webhook may target beyond the public internet.
 #
