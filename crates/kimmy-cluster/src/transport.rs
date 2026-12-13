@@ -3862,13 +3862,16 @@ where
         clock.heard_now();
         stalls.record_ask(their_node, asked.as_ref());
         stalls.note_digest(their_node, digest.as_ref());
-        if let (Some((detector_ask, wire_ask)), Some(reply)) = (reg_prepared, reg_reply) {
+        if let (Some((detector_ask, wire_ask)), Some((reply, state_reply))) =
+            (reg_prepared, reg_reply)
+        {
             stalls.process_register_reply(
                 engine,
                 their_node,
                 &theirs,
                 &detector_ask,
                 &reply,
+                state_reply.as_ref(),
                 &wire_ask.asked_facts,
             );
         }
@@ -4665,13 +4668,16 @@ where
         clock.heard_now();
         stalls.record_ask(their_node, asked.as_ref());
         stalls.note_digest(their_node, digest.as_ref());
-        if let (Some((detector_ask, wire_ask)), Some(reply)) = (reg_prepared, reg_reply) {
+        if let (Some((detector_ask, wire_ask)), Some((reply, state_reply))) =
+            (reg_prepared, reg_reply)
+        {
             stalls.process_register_reply(
                 engine,
                 their_node,
                 &theirs,
                 &detector_ask,
                 &reply,
+                state_reply.as_ref(),
                 &wire_ask.asked_facts,
             );
         }
@@ -6837,6 +6843,7 @@ impl PeerStalls {
     }
 
     /// Fold a complete register divergence reply from `peer` into confirmation state and planner.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn process_register_reply(
         &mut self,
         engine: &Engine,
@@ -6844,6 +6851,7 @@ impl PeerStalls {
         peer_serving_vector: &VersionVector,
         ask: &kimmy_storage::register_detector::RegisterDetectorAsk,
         reply: &kimmy_storage::register_detector::RegisterDetectorReply,
+        state_reply: Option<&kimmy_storage::register_detector::RegisterStateReply>,
         asked_facts: &[kimmy_storage::register_detector::RegisterFact],
     ) {
         let passed = self.passed_marks_for(peer);
@@ -6856,6 +6864,7 @@ impl PeerStalls {
             peer_serving_vector,
             ask,
             reply,
+            state_reply,
             asked_facts,
             &passed,
             listed.as_ref(),
@@ -8697,7 +8706,10 @@ async fn ask_divergence<S>(
         // The digest ask sent, for the round report's record; `None` where none was sent.
         Option<kimmy_storage::DigestAsk>,
         // Complete register divergence reply after merging all continuation pages.
-        Option<kimmy_storage::register_detector::RegisterDetectorReply>,
+        Option<(
+            kimmy_storage::register_detector::RegisterDetectorReply,
+            Option<kimmy_storage::register_detector::RegisterStateReply>,
+        )>,
     ),
     ProtocolError,
 >
@@ -8847,6 +8859,7 @@ where
             };
             let fact_answers: Vec<kimmy_storage::register_detector::RegisterFactAnswer> =
                 first.fact_answers.into_iter().map(|(_, ans)| ans).collect();
+            let state_reply = first.state_reply;
 
             let mut page_count = 1usize;
             while (uncollected_next.is_some() || drops_next.is_some())
@@ -8854,6 +8867,7 @@ where
             {
                 let mut next_ask = base_ask.clone();
                 next_ask.asked_facts.clear();
+                next_ask.state_by_db = None;
                 next_ask.uncollected_after = uncollected_next.clone();
                 next_ask.drops_after = drops_next.clone();
                 let want_uncollected = uncollected_next.is_some();
@@ -8903,11 +8917,14 @@ where
                 Some(peer_horizon) => DropCompareReply::NotCompared { peer_horizon },
                 None => DropCompareReply::Compared { differing: drops_all },
             };
-            Some(RegisterDetectorReply {
-                uncollected_differing: uncollected_all,
-                drops,
-                fact_answers,
-            })
+            Some((
+                RegisterDetectorReply {
+                    uncollected_differing: uncollected_all,
+                    drops,
+                    fact_answers,
+                },
+                state_reply,
+            ))
         }
         _ => None,
     };

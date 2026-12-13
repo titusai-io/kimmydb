@@ -3034,7 +3034,11 @@ fn the_page_that_restarts_the_join_commits_nothing_of_its_carry_and_grants_nothi
     let w = a_sender_that_swaps_again_during_the_join(1);
     let (j, _dj) = engine();
     let progress = join_until_it_restarts(&j, &w.sender);
-    assert_eq!(progress, SnapshotProgress::whole_database(), "the progress is back at page one");
+    let begin_ms =
+        progress.begin_ms().expect("a restarted whole-database join keeps its original begin_ms");
+    let mut expected = SnapshotProgress::whole_database();
+    expected.set_begin_ms(begin_ms);
+    assert_eq!(progress, expected, "the progress is back at page one with only begin_ms kept");
     assert_eq!(
         j.snapshot_restarted_for_test(w.sender.node_id()),
         vec![CollectionId::derive(DB, F[0])],
@@ -3077,12 +3081,12 @@ fn the_progress_a_restart_leaves_is_the_progress_a_superseding_pull_starts_from(
             break;
         }
     }
-    // the same fields as a fresh progress, which is what the puller replaces a superseded one with
-    assert_eq!(
-        progress,
-        SnapshotProgress::whole_database(),
-        "the restart's reset is the supersede's"
-    );
+    // the same fields as a fresh progress (with only begin_ms kept across join restarts so pull age does not reset)
+    let begin_ms =
+        progress.begin_ms().expect("a restarted whole-database join keeps its original begin_ms");
+    let mut expected = SnapshotProgress::whole_database();
+    expected.set_begin_ms(begin_ms);
+    assert_eq!(progress, expected, "the restart's reset is the supersede's (keeping begin_ms)");
     assert!(
         !j.snapshot_progress_recorded(peer, None).unwrap(),
         "and the cursor the earlier pages persisted is gone with it"

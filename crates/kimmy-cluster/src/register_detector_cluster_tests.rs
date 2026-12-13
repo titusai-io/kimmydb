@@ -2262,3 +2262,118 @@ async fn d39b_recreation_door_and_d39c_g_loss_record_stop() {
         }
     }
 }
+
+/// D16 (cluster wire end-to-end):
+/// - Healthy equal-cut contact via `sync_once_with` increments `state_compared > 0` and leaves
+///   `state_differs == 0` with zero repairs planned.
+/// - Contact when asker is ahead of cut (`witnessed_equals_cut == false`) leaves `state_compared`
+///   unchanged (`NotAtCut`).
+/// - Differing applied state at exact cut over the wire (`AskDivergence` -> `Divergence`) returns
+///   `RegisterStateReply::Compared { compared > 0, differs: [DB] }`, increments `state_compared`
+///   and `state_differs`, and is strictly observe-only (zero findings, zero pending records, zero
+///   repairs planned).
+#[tokio::test]
+async fn d16_cluster_wire_state_hash_observe_only_counts_and_plans_nothing() {
+    let sender = start_node().await;
+    let member = start_node().await;
+    let sender_id = sender.engine.node_id();
+
+    let orders = sender.engine.create_collection(DB, "d16_orders").unwrap();
+    sender.engine.insert(&orders, doc! { "_id": 1 }).unwrap();
+
+    let mut stalls = PeerStalls::new();
+    // Round 1 brings `member` level with `sender` (`witnessed == cut`) and runs divergence check.
+    let o1 = sync_once_with(&member.engine, sender.addr, SECRET, None, &mut stalls).await.unwrap();
+    assert!(o1.exhausted, "D16 premise: member caught up to tail");
+    let c1 = stalls.register_detector_counts();
+    assert!(
+        c1.state_compared >= 1,
+        "D16: healthy equal-cut wire contact must increment state_compared (got {c1:?})"
+    );
+    assert_eq!(c1.state_differs, 0, "D16: healthy equal-cut contact must have 0 state_differs");
+    assert_eq!(c1.findings, 0);
+    assert!(member.engine.pending_register_repair_records().unwrap().is_empty());
+    assert_eq!(stalls.repair_due(sender_id, false), None);
+
+    // Differing applied state at exact cut over TCP wire -> observe-only: counts state_differs,
+    // plans NOTHING!
+    let peer_vv = sender.engine.witnessed_vector().unwrap();
+    let (detector_ask, mut wire_ask) =
+        stalls.prepare_register_ask(&member.engine, sender_id, &peer_vv).unwrap();
+    assert!(wire_ask.witnessed_equals_cut, "D16 premise: both at exact cut");
+    let mut bad_state = wire_ask.state_by_db.clone().expect("state_by_db populated at cut");
+    bad_state.insert(
+        DB.to_string(),
+        kimmy_storage::register_detector::RegisterStateDbHash::Hash([0xEE; 16]),
+    );
+    wire_ask.state_by_db = Some(bad_state);
+
+    let (mut stream, _) =
+        crate::transport::dial(&member.engine, sender.addr, SECRET, None).await.unwrap();
+    write_frame(
+        &mut stream,
+        &Message::AskDivergence {
+            probe: None,
+            digest: None,
+            definitions: None,
+            register: Some(wire_ask.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    let reg_reply = match read_frame(&mut stream).await.unwrap() {
+        Message::Divergence { register: Some(r), .. } => r,
+        other => panic!("expected Divergence with register reply, got {other:?}"),
+    };
+    assert!(
+        matches!(
+            &reg_reply.state_reply,
+            Some(kimmy_storage::register_detector::RegisterStateReply::Compared(cmp))
+                if cmp.compared >= 1 && cmp.differs == vec![DB.to_string()]
+        ),
+        "D16: wire responder must report differing state hash at exact cut, got {:?}",
+        reg_reply.state_reply
+    );
+
+    let facts_reply = kimmy_storage::register_detector::RegisterDetectorReply {
+        uncollected_differing: BTreeMap::new(),
+        drops: kimmy_storage::register_detector::DropCompareReply::Compared {
+            differing: BTreeMap::new(),
+        },
+        fact_answers: Vec::new(),
+    };
+    stalls.process_register_reply(
+        &member.engine,
+        sender_id,
+        &peer_vv,
+        &detector_ask,
+        &facts_reply,
+        reg_reply.state_reply.as_ref(),
+        &wire_ask.asked_facts,
+    );
+    let c2 = stalls.register_detector_counts();
+    assert!(c2.state_compared > c1.state_compared, "D16: state_compared incremented");
+    assert_eq!(c2.state_differs, 1, "D16: state_differs incremented for differing DB");
+    assert_eq!(c2.findings, 0, "D16: observe-only state diff must not confirm a finding");
+    assert!(
+        member.engine.pending_register_repair_records().unwrap().is_empty(),
+        "D16: observe-only state diff must not write any pending repair record"
+    );
+    assert_eq!(
+        stalls.repair_due(sender_id, false),
+        None,
+        "D16: observe-only state diff must plan no repair"
+    );
+
+    // Asker ahead of cut -> `state_compared` must NOT increment.
+    let _local_only = member.engine.create_collection(DB, "local_ahead_d16").unwrap();
+    let o_ahead =
+        sync_once_with(&member.engine, sender.addr, SECRET, None, &mut stalls).await.unwrap();
+    assert!(o_ahead.exhausted);
+    let c3 = stalls.register_detector_counts();
+    assert_eq!(
+        c3.state_compared, c2.state_compared,
+        "D16: asker ahead of cut must not compare state hashes"
+    );
+    assert_eq!(c3.state_differs, c2.state_differs);
+}

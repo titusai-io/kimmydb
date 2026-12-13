@@ -154,6 +154,8 @@ pub struct RoundReport {
     pub register_answer_above_vector: usize,
     /// Count-repair fallbacks on a held hidden physical refused without a scoped snapshot (counter).
     pub count_repair_hidden_refused: usize,
+    /// Register divergence detector counters accumulated during this tick.
+    pub register_detector: crate::register_repair::RegisterDetectorCounts,
     /// Checked contacts in this tick in which the count half of the check
     /// compared the probed collection's count against the peer's
     /// (ADR-145). A counter. `divergence_checks` says the check ran;
@@ -2124,6 +2126,7 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                 let (above_vec, hidden_refused) = stalls.take_register_counts();
                 report.register_answer_above_vector = above_vec;
                 report.count_repair_hidden_refused = hidden_refused;
+                report.register_detector = stalls.take_register_detector_counts();
                 // And when that reading was last re-examined (ADR-145): the
                 // tracker keeps its last value through any number of ticks
                 // in which no check ran, and this is what lets the reader

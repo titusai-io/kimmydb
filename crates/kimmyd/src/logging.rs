@@ -2452,6 +2452,13 @@ impl TelemetryGuard {
             "Size of this member's swap register carry, computed directly from its register tables (events in effect, stage rows, post-drop rows, and their names rows). Warned at a quarter and half of the 63 MiB budget (about 180,000 swaps cluster-wide).",
             |s| s.snapshot_register_carry_bytes
         );
+        observe!(
+            u64_observable_gauge,
+            "kimmy.snapshot.pull_age",
+            "s",
+            "Maximum age in seconds across held whole-database snapshot pulls, from the commit of each pull's first page; 0 when no whole-database pull is held.",
+            |s| s.snapshot_pull_max_age_secs
+        );
         // Resolutions of a swapped name that found the stored visibility row stale and computed the answer (ADR-272; Q6.6, the resolve row).
         observe!(
             u64_observable_counter,
@@ -2575,6 +2582,48 @@ impl TelemetryGuard {
             "{answer}",
             "Scoped register physical answers whose creation stamp sat above this member's witnessed vector.",
             sync_register_answer_above_vector
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.register.findings",
+            "{finding}",
+            "Confirmed register divergences found by the register detector, including confirmations that record state-held rows without queuing a repair.",
+            register_findings
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.register.repair_failed",
+            "{repair}",
+            "Pending register repairs that did not discharge on a whole-database pull, including the non-fault race where a collection is dropped between confirmation and the pull.",
+            register_repair_failed
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.register.peer_lacks",
+            "{exchange}",
+            "Register detector exchanges where the peer lacked a covered register fact that this member held.",
+            register_peer_lacks
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.register.not_compared",
+            "{exchange}",
+            "Register detector exchanges whose drop part was not compared because the peer's tombstone horizon sat above the asked drop bound.",
+            register_not_compared
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.register.state_compared",
+            "{database}",
+            "Databases whose applied register state hash was compared at an equal cut by the observe-only state check.",
+            register_state_compared
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.register.state_differs",
+            "{database}",
+            "Databases whose applied register state hash differed at an equal cut in the observe-only state check. Expected 0; plans no repair.",
+            register_state_differs
         );
         observe!(
             u64_observable_counter,

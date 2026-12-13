@@ -34,7 +34,8 @@ use std::io;
 
 use kimmy_core::{CollectionId, Hlc, NodeId, OplogEntry, VersionVector};
 use kimmy_storage::register_detector::{
-    DbFactHashes, ListedRegisterFact, RegisterFact, RegisterFactAnswer,
+    DbFactHashes, ListedRegisterFact, RegisterFact, RegisterFactAnswer, RegisterStateDbHash,
+    RegisterStateReply,
 };
 use kimmy_storage::{SnapshotCursor, SnapshotPage};
 use serde::{Deserialize, Serialize};
@@ -147,9 +148,10 @@ pub struct RegisterAsk {
     /// Per-database uncollected and drops fact hashes at `cut` and `drop_bound`.
     #[serde(default)]
     pub hashes: BTreeMap<String, DbFactHashes>,
-    /// Optional per-database observe-only state hashes (absent when unused).
+    /// Optional per-database observe-only applied state hashes (populated only when
+    /// `witnessed_equals_cut` is true; absent when unused).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state_by_db: Option<BTreeMap<String, [u8; 16]>>,
+    pub state_by_db: Option<BTreeMap<String, RegisterStateDbHash>>,
     /// Specific facts named by pending repair records (empty in health; bounded
     /// by [`MAX_REGISTER_ASK_FACTS`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -172,9 +174,10 @@ pub struct RegisterReply {
     /// Per-fact status answers corresponding to `asked_facts` in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fact_answers: Vec<(RegisterFact, RegisterFactAnswer)>,
-    /// Optional per-database observe-only state reply (absent when unused).
+    /// Optional observe-only applied state comparison (populated on the first page when
+    /// both sides are checked; absent on continuation pages).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state_reply: Option<BTreeMap<String, [u8; 16]>>,
+    pub state_reply: Option<RegisterStateReply>,
 }
 
 /// What a member holds of the sender's block (ADR-213): the sender's boot id and
@@ -2688,7 +2691,8 @@ mod tests {
             DbFactHashes { uncollected: [0x11; 16], drops: [0x22; 16] },
         );
         let mut state_by_db = BTreeMap::new();
-        state_by_db.insert("shop".to_string(), [0x33; 16]);
+        state_by_db.insert("shop".to_string(), RegisterStateDbHash::Hash([0x33; 16]));
+        state_by_db.insert("sweeping".to_string(), RegisterStateDbHash::OwedSweep);
 
         let ask = RegisterAsk {
             cut: cut.clone(),
@@ -2760,7 +2764,13 @@ mod tests {
                     (f_rec, RegisterFactAnswer::RecordedParked),
                     (f_cdrop, RegisterFactAnswer::NotRecorded),
                 ],
-                state_reply: Some(state_by_db),
+                state_reply: Some(RegisterStateReply::Compared(
+                    kimmy_storage::register_detector::RegisterStateComparison {
+                        compared: 1,
+                        skipped_owed_sweep: 1,
+                        differs: vec!["shop".to_string()],
+                    },
+                )),
             }),
         };
         let mut wire = Vec::new();

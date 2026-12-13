@@ -223,6 +223,10 @@ pub struct StorageReadings {
     /// The size of this member's swap register carry as last measured, read from the stored value and not measured by the scrape
     /// (`Engine::snapshot_register_carry_bytes`): the gauge `kimmy_snapshot_register_carry_bytes`.
     pub snapshot_register_carry_bytes: u64,
+    /// Ages in milliseconds of held whole-database snapshot pulls, keyed by peer node id: rendered
+    /// in seconds as the gauge `kimmy_snapshot_pull_age_seconds{peer}` (no sample lines when none
+    /// is held).
+    pub snapshot_pull_ages_ms: Vec<(String, u64)>,
     /// Registered webhook subscriptions by state, counted from the registry
     /// at the read (ADR-187). They were set by the dispatcher at the end of
     /// each pass, so a dispatcher that had stopped left them at whatever it
@@ -463,6 +467,8 @@ pub struct MetricsSnapshot {
     pub snapshot_documents_skipped: [u64; kimmy_storage::SNAPSHOT_SKIP_LABELS.len()],
     /// The size of this member's swap register carry, computed directly from the register tables: the gauge `kimmy_snapshot_register_carry_bytes`.
     pub snapshot_register_carry_bytes: u64,
+    /// Maximum age in whole seconds across held whole-database snapshot pulls (0 when none is held).
+    pub snapshot_pull_max_age_secs: u64,
     pub commits: u64,
     pub fsyncs: u64,
     pub commits_grouped: u64,
@@ -714,6 +720,18 @@ pub struct MetricsSnapshot {
     /// Scoped register physical answers whose creation stamp sat above this member's witnessed
     /// vector.
     pub sync_register_answer_above_vector: u64,
+    /// Confirmed register divergences found by the register detector.
+    pub register_findings: u64,
+    /// Pending register repairs that did not discharge on a whole-database pull.
+    pub register_repair_failed: u64,
+    /// Register detector exchanges where the peer lacked a covered fact this member held.
+    pub register_peer_lacks: u64,
+    /// Register detector exchanges whose drop part was not compared because the peer's horizon sat above the asked bound.
+    pub register_not_compared: u64,
+    /// Databases whose applied register state hash was compared at an equal cut.
+    pub register_state_compared: u64,
+    /// Databases whose applied register state hash differed at an equal cut (observe-only).
+    pub register_state_differs: u64,
     /// Count-repair fallbacks on a held hidden physical refused without a scoped snapshot.
     pub sync_count_repair_hidden_refused: u64,
     /// Sync ticks scheduled by a reset rather than by `sync_interval_secs`
@@ -855,6 +873,12 @@ pub struct Metrics {
     sync_register_holes: AtomicU64,
     sync_register_stops: AtomicU64,
     sync_register_answer_above_vector: AtomicU64,
+    register_findings: AtomicU64,
+    register_repair_failed: AtomicU64,
+    register_peer_lacks: AtomicU64,
+    register_not_compared: AtomicU64,
+    register_state_compared: AtomicU64,
+    register_state_differs: AtomicU64,
     sync_count_repair_hidden_refused: AtomicU64,
     sync_reset_ticks: AtomicU64,
     /// The worst scheduling delay the runtime probe saw since the last
@@ -982,6 +1006,12 @@ impl Default for Metrics {
             sync_register_holes: AtomicU64::new(0),
             sync_register_stops: AtomicU64::new(0),
             sync_register_answer_above_vector: AtomicU64::new(0),
+            register_findings: AtomicU64::new(0),
+            register_repair_failed: AtomicU64::new(0),
+            register_peer_lacks: AtomicU64::new(0),
+            register_not_compared: AtomicU64::new(0),
+            register_state_compared: AtomicU64::new(0),
+            register_state_differs: AtomicU64::new(0),
             sync_count_repair_hidden_refused: AtomicU64::new(0),
             sync_reset_ticks: AtomicU64::new(0),
             runtime_stall_us: AtomicU64::new(0),
@@ -1269,6 +1299,18 @@ impl Metrics {
         self.sync_register_stops.store(round.register_stops as u64, Ordering::Relaxed);
         self.sync_register_answer_above_vector
             .fetch_add(round.register_answer_above_vector as u64, Ordering::Relaxed);
+        self.register_findings
+            .fetch_add(round.register_detector.findings as u64, Ordering::Relaxed);
+        self.register_repair_failed
+            .fetch_add(round.register_detector.repair_failed as u64, Ordering::Relaxed);
+        self.register_peer_lacks
+            .fetch_add(round.register_detector.peer_lacks as u64, Ordering::Relaxed);
+        self.register_not_compared
+            .fetch_add(round.register_detector.not_compared as u64, Ordering::Relaxed);
+        self.register_state_compared
+            .fetch_add(round.register_detector.state_compared as u64, Ordering::Relaxed);
+        self.register_state_differs
+            .fetch_add(round.register_detector.state_differs as u64, Ordering::Relaxed);
         self.sync_count_repair_hidden_refused
             .fetch_add(round.count_repair_hidden_refused as u64, Ordering::Relaxed);
         self.sync_reset_ticks.fetch_add(u64::from(round.reset), Ordering::Relaxed);
@@ -1637,6 +1679,12 @@ impl Metrics {
                 &readings.snapshot_documents_skipped,
             ),
             snapshot_register_carry_bytes: readings.snapshot_register_carry_bytes,
+            snapshot_pull_max_age_secs: readings
+                .snapshot_pull_ages_ms
+                .iter()
+                .map(|(_, ms)| *ms / 1000)
+                .max()
+                .unwrap_or(0),
             conflicts_resolved: {
                 let mut made = [0u64; 6];
                 for (label, n) in &readings.conflicts_resolved {
@@ -1791,6 +1839,12 @@ impl Metrics {
             sync_register_holes: self.get(&self.sync_register_holes),
             sync_register_stops: self.get(&self.sync_register_stops),
             sync_register_answer_above_vector: self.get(&self.sync_register_answer_above_vector),
+            register_findings: self.get(&self.register_findings),
+            register_repair_failed: self.get(&self.register_repair_failed),
+            register_peer_lacks: self.get(&self.register_peer_lacks),
+            register_not_compared: self.get(&self.register_not_compared),
+            register_state_compared: self.get(&self.register_state_compared),
+            register_state_differs: self.get(&self.register_state_differs),
             sync_count_repair_hidden_refused: self.get(&self.sync_count_repair_hidden_refused),
             sync_reset_ticks: self.get(&self.sync_reset_ticks),
             sync_pulls: *self.sync_pulls.lock(),
@@ -2300,6 +2354,9 @@ impl Metrics {
              # HELP kimmy_snapshot_register_carry_bytes The size, in bytes, of this member's swap register carry, computed directly from its register tables (events in effect, stage rows, post-drop rows, and their names rows) on every member without waiting for a snapshot, and refreshed at start, on each retention pass and when a snapshot is built (a scrape reads the value last measured). The named budget is 63 MiB (about 180,000 swaps cluster-wide at about 365 bytes each). Warnings at a quarter and at half of that budget are each logged at most once an hour. A member cannot join by snapshot while the swap register's carry exceeds one page (63 MiB): the join is refused until the register is paged. This member's own measure, not part of any state and not replicated.\n\
              # TYPE kimmy_snapshot_register_carry_bytes gauge\n\
              kimmy_snapshot_register_carry_bytes {snapshot_register_carry_bytes}\n\
+             # HELP kimmy_snapshot_pull_age_seconds Age in seconds of each held whole-database snapshot pull, from the commit of its first page, by peer. Present only while a whole-database pull is held; survives restart. An old pull whose age keeps rising is landing pages without completing.\n\
+             # TYPE kimmy_snapshot_pull_age_seconds gauge\n\
+             {snapshot_pull_age_lines}\
              # HELP kimmy_clock_hlc_lead_seconds How far this member's logical clock leads its own physical clock, in whole seconds rounded up; 0 when it does not. A gauge, read at scrape. Replication cannot push it past max_clock_skew_secs, so a value above that is a member whose own clock ran ahead: every other member holds back its entries, and its schema changes and replacing $out requests are refused with 503 clock_ahead, until the lead is gone. Fix the clock; if the lead is long, wipe the member and rejoin it.\n\
              # TYPE kimmy_clock_hlc_lead_seconds gauge\n\
              kimmy_clock_hlc_lead_seconds {clock_hlc_lead_seconds}\n\
@@ -2327,6 +2384,24 @@ impl Metrics {
              # HELP kimmy_sync_register_answer_above_vector_total Scoped register physical answers whose creation stamp sat above this member's witnessed vector; counted apart and not remembered as a hole.\n\
              # TYPE kimmy_sync_register_answer_above_vector_total counter\n\
              kimmy_sync_register_answer_above_vector_total {sync_register_answer_above_vector}\n\
+             # HELP kimmy_register_findings_total Confirmed register divergences found by the register detector, including confirmations that record state-held rows without queuing a repair because the peer held the fact parked.\n\
+             # TYPE kimmy_register_findings_total counter\n\
+             kimmy_register_findings_total {register_findings}\n\
+             # HELP kimmy_register_repair_failed_total Pending register repairs that did not discharge on a whole-database pull, including the non-fault race where a collection is dropped between confirmation and the pull.\n\
+             # TYPE kimmy_register_repair_failed_total counter\n\
+             kimmy_register_repair_failed_total {register_repair_failed}\n\
+             # HELP kimmy_register_peer_lacks_total Register detector exchanges where the peer lacked a covered register fact that this member held; the peer runs its own detector.\n\
+             # TYPE kimmy_register_peer_lacks_total counter\n\
+             kimmy_register_peer_lacks_total {register_peer_lacks}\n\
+             # HELP kimmy_register_not_compared_total Register detector exchanges whose drop part was not compared because the peer's tombstone horizon sat above the asked drop bound.\n\
+             # TYPE kimmy_register_not_compared_total counter\n\
+             kimmy_register_not_compared_total {register_not_compared}\n\
+             # HELP kimmy_register_state_compared_total Databases whose applied register state hash was compared at an equal cut by the observe-only state check.\n\
+             # TYPE kimmy_register_state_compared_total counter\n\
+             kimmy_register_state_compared_total {register_state_compared}\n\
+             # HELP kimmy_register_state_differs_total Databases whose applied register state hash differed at an equal cut in the observe-only state check. Expected 0; plans no repair.\n\
+             # TYPE kimmy_register_state_differs_total counter\n\
+             kimmy_register_state_differs_total {register_state_differs}\n\
              # HELP kimmy_sync_reset_ticks_total Sync ticks scheduled by a reset rather than by cluster.sync_interval_secs: the previous tick ended a peer's contact still draining and this one resumed it at once instead of waiting out the rest of the interval. Rising steadily, tick after tick, is a peer with a backlog deep enough to fill every tick's budget; it stops once that peer catches up or the contact instead hits the pull ceiling, which is never resumed this way.\n\
              # TYPE kimmy_sync_reset_ticks_total counter\n\
              kimmy_sync_reset_ticks_total {sync_reset_ticks}\n\
@@ -2614,6 +2689,16 @@ impl Metrics {
                 })
                 .collect::<String>(),
             snapshot_register_carry_bytes = readings.snapshot_register_carry_bytes,
+            snapshot_pull_age_lines = readings
+                .snapshot_pull_ages_ms
+                .iter()
+                .map(|(peer, ms)| {
+                    let escaped =
+                        peer.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+                    let age = *ms as f64 / 1000.0;
+                    format!("kimmy_snapshot_pull_age_seconds{{peer=\"{escaped}\"}} {age}\n")
+                })
+                .collect::<String>(),
             snapshot_skip_lines = kimmy_storage::SNAPSHOT_SKIP_LABELS
                 .iter()
                 .map(|label| {
@@ -2671,6 +2756,12 @@ impl Metrics {
             sync_register_holes = self.get(&self.sync_register_holes),
             sync_register_stops = self.get(&self.sync_register_stops),
             sync_register_answer_above_vector = self.get(&self.sync_register_answer_above_vector),
+            register_findings = self.get(&self.register_findings),
+            register_repair_failed = self.get(&self.register_repair_failed),
+            register_peer_lacks = self.get(&self.register_peer_lacks),
+            register_not_compared = self.get(&self.register_not_compared),
+            register_state_compared = self.get(&self.register_state_compared),
+            register_state_differs = self.get(&self.register_state_differs),
             sync_reset_ticks = self.get(&self.sync_reset_ticks),
             sync_pulled_entries = pulls.entries,
             sync_entry_wait_ahead = pulls.entry_wait_ahead,
@@ -3458,6 +3549,14 @@ mod tests {
             register_stops: 20,
             register_answer_above_vector: 79,
             count_repair_hidden_refused: 78,
+            register_detector: kimmy_cluster::register_repair::RegisterDetectorCounts {
+                findings: 801,
+                repair_failed: 802,
+                peer_lacks: 803,
+                not_compared: 804,
+                state_compared: 805,
+                state_differs: 806,
+            },
         });
         m.record_sync_round(&kimmy_cluster::RoundReport {
             digest_asks: Vec::new(),
@@ -3515,6 +3614,14 @@ mod tests {
             register_stops: 21,
             register_answer_above_vector: 3,
             count_repair_hidden_refused: 2,
+            register_detector: kimmy_cluster::register_repair::RegisterDetectorCounts {
+                findings: 10,
+                repair_failed: 20,
+                peer_lacks: 30,
+                not_compared: 40,
+                state_compared: 50,
+                state_differs: 60,
+            },
         });
         // The pushed applies, on the series the pulled ones share: a push
         // recorded under `via="pull"` would read 186 there.
@@ -3737,6 +3844,7 @@ mod tests {
             out_vector_config_discarded: 8_231,
             snapshot_documents_skipped: vec![("true", 8_241), ("false", 8_242)],
             snapshot_register_carry_bytes: 8_251,
+            snapshot_pull_ages_ms: Vec::new(),
             ownership: OwnershipReading {
                 peers: [1_501, 1_502, 1_503, 1_504, 1_505],
                 unconfirmed: [1_511, 1_512, 1_513],
@@ -4572,6 +4680,8 @@ kimmy_snapshot_documents_skipped_total{within_grant=\"false\"} 8242
 # HELP kimmy_snapshot_register_carry_bytes The size, in bytes, of this member's swap register carry, computed directly from its register tables (events in effect, stage rows, post-drop rows, and their names rows) on every member without waiting for a snapshot, and refreshed at start, on each retention pass and when a snapshot is built (a scrape reads the value last measured). The named budget is 63 MiB (about 180,000 swaps cluster-wide at about 365 bytes each). Warnings at a quarter and at half of that budget are each logged at most once an hour. A member cannot join by snapshot while the swap register's carry exceeds one page (63 MiB): the join is refused until the register is paged. This member's own measure, not part of any state and not replicated.
 # TYPE kimmy_snapshot_register_carry_bytes gauge
 kimmy_snapshot_register_carry_bytes 8251
+# HELP kimmy_snapshot_pull_age_seconds Age in seconds of each held whole-database snapshot pull, from the commit of its first page, by peer. Present only while a whole-database pull is held; survives restart. An old pull whose age keeps rising is landing pages without completing.
+# TYPE kimmy_snapshot_pull_age_seconds gauge
 # HELP kimmy_clock_hlc_lead_seconds How far this member's logical clock leads its own physical clock, in whole seconds rounded up; 0 when it does not. A gauge, read at scrape. Replication cannot push it past max_clock_skew_secs, so a value above that is a member whose own clock ran ahead: every other member holds back its entries, and its schema changes and replacing $out requests are refused with 503 clock_ahead, until the lead is gone. Fix the clock; if the lead is long, wipe the member and rejoin it.
 # TYPE kimmy_clock_hlc_lead_seconds gauge
 kimmy_clock_hlc_lead_seconds 7001
@@ -4599,6 +4709,24 @@ kimmy_sync_register_stops 21
 # HELP kimmy_sync_register_answer_above_vector_total Scoped register physical answers whose creation stamp sat above this member's witnessed vector; counted apart and not remembered as a hole.
 # TYPE kimmy_sync_register_answer_above_vector_total counter
 kimmy_sync_register_answer_above_vector_total 82
+# HELP kimmy_register_findings_total Confirmed register divergences found by the register detector, including confirmations that record state-held rows without queuing a repair because the peer held the fact parked.
+# TYPE kimmy_register_findings_total counter
+kimmy_register_findings_total 811
+# HELP kimmy_register_repair_failed_total Pending register repairs that did not discharge on a whole-database pull, including the non-fault race where a collection is dropped between confirmation and the pull.
+# TYPE kimmy_register_repair_failed_total counter
+kimmy_register_repair_failed_total 822
+# HELP kimmy_register_peer_lacks_total Register detector exchanges where the peer lacked a covered register fact that this member held; the peer runs its own detector.
+# TYPE kimmy_register_peer_lacks_total counter
+kimmy_register_peer_lacks_total 833
+# HELP kimmy_register_not_compared_total Register detector exchanges whose drop part was not compared because the peer's tombstone horizon sat above the asked drop bound.
+# TYPE kimmy_register_not_compared_total counter
+kimmy_register_not_compared_total 844
+# HELP kimmy_register_state_compared_total Databases whose applied register state hash was compared at an equal cut by the observe-only state check.
+# TYPE kimmy_register_state_compared_total counter
+kimmy_register_state_compared_total 855
+# HELP kimmy_register_state_differs_total Databases whose applied register state hash differed at an equal cut in the observe-only state check. Expected 0; plans no repair.
+# TYPE kimmy_register_state_differs_total counter
+kimmy_register_state_differs_total 866
 # HELP kimmy_sync_reset_ticks_total Sync ticks scheduled by a reset rather than by cluster.sync_interval_secs: the previous tick ended a peer's contact still draining and this one resumed it at once instead of waiting out the rest of the interval. Rising steadily, tick after tick, is a peer with a backlog deep enough to fill every tick's budget; it stops once that peer catches up or the contact instead hits the pull ceiling, which is never resumed this way.
 # TYPE kimmy_sync_reset_ticks_total counter
 kimmy_sync_reset_ticks_total 1
@@ -5349,6 +5477,12 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             "kimmy_sync_register_answer_above_vector_total {}\n",
             s.sync_register_answer_above_vector
         ));
+        expect(&format!("kimmy_register_findings_total {}\n", s.register_findings));
+        expect(&format!("kimmy_register_repair_failed_total {}\n", s.register_repair_failed));
+        expect(&format!("kimmy_register_peer_lacks_total {}\n", s.register_peer_lacks));
+        expect(&format!("kimmy_register_not_compared_total {}\n", s.register_not_compared));
+        expect(&format!("kimmy_register_state_compared_total {}\n", s.register_state_compared));
+        expect(&format!("kimmy_register_state_differs_total {}\n", s.register_state_differs));
         expect(&format!("kimmy_sync_reset_ticks_total {}\n", s.sync_reset_ticks));
         expect(&format!("kimmy_sync_pulled_entries_total {}\n", s.sync_pulls.entries));
         expect(&format!("kimmy_sync_entry_wait_ahead_total {}\n", s.sync_pulls.entry_wait_ahead));
@@ -5705,6 +5839,11 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             // `kimmy_sync_register_answer_above_vector_total`, and
             // `kimmy_sync_count_repair_outcomes_total{result="hidden_physical_refused"}`.
             + 4
+            // Register detector counters (`kimmy_register_findings_total`,
+            // `kimmy_register_repair_failed_total`, `kimmy_register_peer_lacks_total`,
+            // `kimmy_register_not_compared_total`, `kimmy_register_state_compared_total`,
+            // `kimmy_register_state_differs_total`).
+            + 6
             // Since ADR-272, the one `origin="other"` sample of `kimmy_register_waiting_for_stage`.
             + 1
             // Since ADR-272 (Q6.6, the resolve row), the scalar `kimmy_register_resolve_fallback_total`.
@@ -6193,6 +6332,7 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             register_stops: 0,
             register_answer_above_vector: 0,
             count_repair_hidden_refused: 0,
+            register_detector: Default::default(),
         });
         m.record_sync_round(&kimmy_cluster::RoundReport {
             digest_asks: Vec::new(),
@@ -6240,6 +6380,7 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             register_stops: 0,
             register_answer_above_vector: 0,
             count_repair_hidden_refused: 0,
+            register_detector: Default::default(),
         });
         m.record_ddl_applied_push(11);
         m.record_tls_reload(true);
@@ -6484,6 +6625,7 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             register_stops: 0,
             register_answer_above_vector: 0,
             count_repair_hidden_refused: 0,
+            register_detector: Default::default(),
         };
         let age_in = |out: &str| -> u64 {
             out.lines()
@@ -6706,5 +6848,29 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             [0; REFUSED_CODES.len()],
             "a code outside the three (a 503 `writer_busy`, a 400 `bad_request`, ...) moves none of them"
         );
+    }
+
+    #[test]
+    fn snapshot_pull_age_renders_only_when_held_and_bridges_max() {
+        let m = Metrics::default();
+        let empty = m.render_with(&StorageReadings::default());
+        assert!(empty.contains("# TYPE kimmy_snapshot_pull_age_seconds gauge\n"));
+        assert!(
+            !empty.contains("kimmy_snapshot_pull_age_seconds{"),
+            "no sample line when no whole-database pull is held: {empty}"
+        );
+        assert_eq!(m.snapshot_with(&StorageReadings::default()).snapshot_pull_max_age_secs, 0);
+
+        let readings = StorageReadings {
+            snapshot_pull_ages_ms: vec![
+                ("peer-a".to_string(), 12_500),
+                ("peer-b".to_string(), 47_900),
+            ],
+            ..Default::default()
+        };
+        let rendered = m.render_with(&readings);
+        assert!(rendered.contains("kimmy_snapshot_pull_age_seconds{peer=\"peer-a\"} 12.5\n"));
+        assert!(rendered.contains("kimmy_snapshot_pull_age_seconds{peer=\"peer-b\"} 47.9\n"));
+        assert_eq!(m.snapshot_with(&readings).snapshot_pull_max_age_secs, 47);
     }
 }

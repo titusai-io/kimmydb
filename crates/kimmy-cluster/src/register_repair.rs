@@ -9,7 +9,7 @@ use kimmy_storage::Engine;
 use kimmy_storage::register_detector::{
     DropCompareReply, ListedRegisterFact, MissingRegisterFact, PassedMarks, RegisterDetectorAsk,
     RegisterDetectorFinding, RegisterDetectorReply, RegisterFact, RegisterFactAnswer,
-    RegisterFactKind, fact_eligible_for_peer_record,
+    RegisterFactKind, RegisterStateReply, fact_eligible_for_peer_record,
 };
 use kimmy_storage::register_repair::PendingRegisterRepairRecord;
 use tracing::{info, warn};
@@ -35,6 +35,10 @@ pub struct RegisterDetectorCounts {
     pub peer_lacks: usize,
     /// Checked contacts where the peer's drop part answered `NotCompared` (horizon above bound).
     pub not_compared: usize,
+    /// Databases whose applied register state hashes were compared at exact equal cut.
+    pub state_compared: usize,
+    /// Databases whose applied register state hashes differed at exact equal cut (observe-only).
+    pub state_differs: usize,
 }
 
 impl RegisterDetectorCounts {
@@ -43,6 +47,8 @@ impl RegisterDetectorCounts {
         self.repair_failed += other.repair_failed;
         self.peer_lacks += other.peer_lacks;
         self.not_compared += other.not_compared;
+        self.state_compared += other.state_compared;
+        self.state_differs += other.state_differs;
     }
 }
 
@@ -319,7 +325,7 @@ impl RegisterDivergenceState {
             drop_bound: detector_ask.drop_bound,
             witnessed_equals_cut: detector_ask.witnessed_equals_cut,
             hashes: detector_ask.hashes.clone(),
-            state_by_db: None,
+            state_by_db: detector_ask.state_by_db.clone(),
             asked_facts,
             uncollected_after: None,
             drops_after: None,
@@ -339,12 +345,27 @@ impl RegisterDivergenceState {
         peer_serving_vector: &VersionVector,
         ask: &RegisterDetectorAsk,
         reply: &RegisterDetectorReply,
+        state_reply: Option<&RegisterStateReply>,
         asked_facts: &[RegisterFact],
         passed_marks: &PassedMarks,
         listed_live: Option<&BTreeSet<NodeId>>,
         now: Instant,
     ) -> kimmy_storage::Result<RegisterDetectorFinding> {
         gate.record_peer_answered(peer);
+
+        // Observe-only applied state hash counts (never plans a repair).
+        if let Some(RegisterStateReply::Compared(cmp)) = state_reply {
+            self.counts.state_compared += cmp.compared as usize;
+            self.counts.state_differs += cmp.differs.len();
+            if !cmp.differs.is_empty() {
+                warn!(
+                    %peer,
+                    databases = ?cmp.differs,
+                    compared = cmp.compared,
+                    "register applied state hash differs at equal cut (observe-only; no repair planned)"
+                );
+            }
+        }
 
         let mut explicitly_answered: HashSet<RegisterFact> = HashSet::new();
         for (fact, answer) in asked_facts.iter().zip(reply.fact_answers.iter()) {
@@ -1043,8 +1064,16 @@ pub(crate) fn answer_register_ask(
         );
         return Ok(None);
     }
-    let full =
-        engine.register_detector_reply(&ask.cut, ask.drop_bound, &ask.hashes, &ask.asked_facts)?;
+    let is_first_page = ask.uncollected_after.is_none() && ask.drops_after.is_none();
+    let full_with_state = engine.register_detector_reply_with_state(
+        &ask.cut,
+        ask.drop_bound,
+        &ask.hashes,
+        &ask.asked_facts,
+        is_first_page && ask.witnessed_equals_cut,
+        if is_first_page { ask.state_by_db.as_ref() } else { None },
+    )?;
+    let full = full_with_state.facts;
     let uncollected =
         paginate_fact_map(&full.uncollected_differing, ask.uncollected_after.as_ref(), page_limit);
     let drops = match full.drops {
@@ -1056,7 +1085,8 @@ pub(crate) fn answer_register_ask(
         }
     };
     let fact_answers = ask.asked_facts.iter().copied().zip(full.fact_answers).collect();
-    Ok(Some(RegisterReply { uncollected, drops, fact_answers, state_reply: None }))
+    let state_reply = is_first_page.then_some(full_with_state.state);
+    Ok(Some(RegisterReply { uncollected, drops, fact_answers, state_reply }))
 }
 
 /// Tick sweep of stored whole-database snapshot cursors: forgets every stored whole-database

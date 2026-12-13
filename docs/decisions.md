@@ -23028,9 +23028,12 @@ reproduced through the real replication loop.
   and is after. So no page of a whole-database pull is applied by a member that
   is unmarked or serving through this latch, unless the marker cannot be written
   (the failure is warned of and the page applied), and an operator's delete
-  stands through attempts that bring nothing. It does not cover a member serving as
-  `owed_replay` or `no_counting_peer`, which takes pages without gating again
-  once its first `snapshot` mark is spent.
+  stands through attempts that bring nothing. From the first page of a
+  whole-database pull that arrives until no held pull is moving, the member is
+  gated (`503`) regardless of whether it was serving as `owed_replay`,
+  `no_counting_peer`, or `stalled_snapshot`, without closing the latches or
+  resetting the wait (a page that lands nothing lowers the moving flag under the
+  marks test).
 - **A mark that could not be written at a begin** with no marker held is made
   again at the pull's later asks and at each tick. Any clear drops the failed
   write, the operator's among them, so the retry never undoes one. **A limit:** a
@@ -23114,6 +23117,50 @@ in the rotation, so another peer's refusal could be set aside to ask it first. I
 no longer counts there, and such a tick can take that second snapshot at once,
 where it would have waited one tick. That costs a round of pages only where the
 held pull would have completed in that very round.
+
+### Addendum, 0.63.0: replay `BeyondHorizon` pulls state, whole-pull gating, and live cursor reasons
+
+The original rule gave up on a peer that answered `BeyondHorizon` to an
+own-origin replay for `cluster.catch_up_wait_secs` running without taking a
+snapshot, because `BeyondHorizon` originally meant oplog retention alone. Since
+[ADR-224](#adr-224--a-member-does-not-serve-a-window-across-history-it-holds-only-as-a-snapshots-state)
+and the register detector's state-held rows, a peer that refuses a replay can
+hold this member's origin above the floor as state or collected history.
+
+- **State pull on sustained replay `BeyondHorizon`.** When a peer has answered
+  `BeyondHorizon` to the replay for `cluster.catch_up_wait_secs` running (an
+  answer in between restarts the count), the peer stays owing and a
+  whole-database pull from it is planned through the one-at-a-time repair gate
+  (policy All, no scope, not disabled by `cluster.divergence_repair`, writing no
+  repair record or confirmation row of its own). Completing a whole-database
+  pull from that peer whose first page was asked after the wait ran out answers
+  the replay (`replay_finished`).
+- **Bounds and fallbacks.** Three remote pull failures in one armed episode
+  (excluding this member's own storage failures, gate releases, join restarts,
+  or restarts; kept in memory — a stated limit is that restarting before every
+  third failure resets the count) give up on the peer with a `WARN` naming the
+  peer and last cause. If the refusal arrived on an inbound connection from a
+  peer this member cannot dial, and no dialled round starts its pull within one
+  catch-up wait of its falling due (counting only time the gate allows it to
+  start, accumulated across pauses), the peer is given up on with a `WARN`
+  naming the residual. Pulling from a catching-up peer is permitted so mutually
+  refusing members can recover, with a stated limit: the grant carries the
+  sender's vector for its own origin, which can cover the taker past writes the
+  sender itself lost (the register detector sees a lost register fact so
+  inherited, not a lost document).
+- **Whole-pull gating across `unknown`.** From the first page of a
+  whole-database pull that arrives until no held pull is moving, `page_moving`
+  gates the member (`503`, closing open change streams) regardless of whether it
+  was serving as `owed_replay`, `no_counting_peer`, or `stalled_snapshot`,
+  without closing the latches or resetting the wait. A begin or resume that
+  lands no page lowers `page_moving` under the marks test and leaves the member
+  serving as before.
+- **Cursor live reasons.** Each peer has one stored whole-database cursor row
+  carrying its live reasons (wire horizon refusal, planned register record ids,
+  hidden-physical count repair, or an owing replay) and its `begin_ms`
+  timestamp (`kimmy_snapshot_pull_age_seconds{peer}`). When no reason remains
+  live, the sync tick forgets the cursor row (and its staged carry) so dead
+  planned pulls cannot keep the member `unknown` or pin retention indefinitely.
 
 A round with a held pull's pages makes the tick longer than the sync interval,
 so the overrun warning (ADR-154) is logged for it.
@@ -32527,6 +32574,16 @@ The existence half was traced read-only on the design's base:
 Unit P (decision 16) is tested in `remake_page_tests`, `remake_loss_tests`, `keep_by_row_tests`, `keep_by_page_tests`, `purge_remake_tests`, `plain_life_n_rows_tests`, `names_and_options_tests`, `life_supersession_tests` and `convergence_model_tests` (kimmy-storage), and for the forgetting of a pull in `transport.rs`, `peers.rs` and `tests/replication.rs` (kimmy-cluster).
 
 mutants on the apply, the hold and the burial (each of the model's mutants has a Rust counterpart; the harness vendors `swapmodel6b.py` with a hash test); the labs L-Q6-1 to L-Q6-15, among them L-Q6-8 (TTL), L-Q6-10 (the resolution cost) and L-Q6-15 (a replacing `$out` into its own source via `$lookup`, `$unionWith`, `$graphLookup`, `$facet`, an indexed source and a `$lookup` racing the purge, with another member's swap of the same name becoming visible mid-aggregation); two independent reviews (the apply core, and the snapshot and drop routes). The testkit row `query059.union-with.reads-what-out-writes` is re-aimed: on a replacing `$out` into a collection with live documents it expects success and the replaced content; on `$merge` and on an `$out` into a new or empty target that the pipeline reads, it expects the unchanged `400`. Docs: `aggregation.md`, `deviations.md` (the late-write rule and background notes 1, 2 and 5), `time-and-conflicts.md`, the CHANGELOG and the compatibility tracker.
+
+### Addendum, 0.63.0: register divergence detector, hidden-physical door, and observe-only state hash
+
+To detect and repair missing swap-register facts on a member whose witnessed vector already covers them (for example after a kept-epoch rollback or crash under `coalesced` durability) without relying on oplog windows that would skip past them:
+
+- **Per-database covered register fact hash.** On settled peer contacts, the divergence check exchanges two per-database hashes computed in one read transaction: an **uncollected fact hash** covering bindings, recreations, stage creations, and register drop rows at any age, and a **drop-fact hash** bounded by the tombstone horizon (skipped on the peer when its own horizon exceeds the asked bound while still comparing the uncollected part). Parked facts are included in the hash with a bounded parked excuse on the asker (`PassedMarks`). Per-fact answers apply a single shared serving-vector coverage gate to drop facts (`RecordedUnparked` only when recorded unparked and covered by `version_vector()`, never `witnessed_vector()`).
+- **Observe-only applied state hash.** When both sides sit at equal coverage (`witnessed == cut`, read in the same read transaction), they also exchange a per-database hash of seat-independent, uncollected applied register state (excluding databases where any collection owes a sweep, and excluding clock-dependent or joiner-local fields such as retention-collected drop floors). Under steady writes members are rarely at one position, so comparisons happen in quiet moments. The check is strictly observe-only (`kimmy_register_state_compared_total`, `kimmy_register_state_differs_total`) and plans no repair.
+- **Confirmation and durable pending repair records.** Confirming missing register facts commits in one write transaction: rise-only state-held rows for every confirmed fact's origin (foreign origins at this member's witnessed position; own origin at the highest confirmed lost stamp of own origin, raised at every whole-pull grant while an own-origin record pends) plus durable pending repair records (sliced deterministically at 256 facts per record, exact-set deduplicated per peer) only for confirmed facts the peer holds unparked and serving-vector covered. A confirmation where every listing peer holds the fact parked writes the state-held rows and no repair record, counts `kimmy_register_findings_total`, and logs a `WARN`. Backups carry the pending repair records table, and `backup_to` refuses with a retryable error while any parked register event sits at or below this member's witnessed vector (a parked event above the vector backs up and restores normally).
+- **Ways into whole-database repair and discharge.** Register repair uses whole-database pulls (rung 1 oplog replay is deferred), entered by: (1) confirmed register findings, (2) the hidden-physical stop door (a second stop at the same entry with a remembered peer answer — three rounds; parked answers lapse after `cluster.register_repair_cooldown_secs`; loss-record stops check base-options rows without exempting lower tombstones), (3) existence-half hole escalation, (4) hidden-physical count repairs whose replay falls past horizon, and (5) sustained own-origin replay `BeyondHorizon` ([ADR-202](#adr-202--a-member-that-knows-it-is-behind-says-so-refuses-requests-and-does-no-owner-work-until-it-has-caught-up), 0.63.0 addendum). Pulls run one at a time across peers, are not disabled by `cluster.divergence_repair`, use a time cool-down (`cluster.register_repair_cooldown_secs`, default 600, at least `cluster.catch_up_wait_secs`), reserve one fanout slot against sustained drains once per reservation period, and discharge a pending record at a completed whole-pull grant only when the pull's per-pull carry notes record every named fact unparked (including stage creations from either carry stage rows or collection definitions) and this member records each fact after carry apply.
+- **Scope and client-visible limits.** The register detector detects and repairs missing register facts only (not lost documents outside register facts) and does not detect drop facts older than either member's tombstone horizon; pending records after a restart are planned only after a settled contact confirms a candidate. State-held rows are rise-only and refuse: (1) client change-stream resumes with a token issued by another member — or a bare-stamp token — below any row (`410 resume_token_expired`), (2) count-repair replays below the highest row of any origin (becoming a scoped snapshot), (3) cut and definition digests for peers behind the row, (4) own-origin replays below the row, (5) schema-change confirmation pushes to peers behind the row, and (6) ordinary pulls behind the row (escalating to a whole-database snapshot).
 
 
 ## ADR-273 — An origin is a node and an epoch, and a stamp carries both

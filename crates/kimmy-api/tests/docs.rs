@@ -565,6 +565,7 @@ fn nothing_the_endpoint_exposes_depends_on_the_engine_readings() {
         out_vector_config_discarded: 0,
         snapshot_documents_skipped: Vec::new(),
         snapshot_register_carry_bytes: 0,
+        snapshot_pull_ages_ms: vec![("peer".to_string(), 12_500)],
         databases: 1,
         collections: 2,
         unique_violations: 3,
@@ -636,9 +637,13 @@ fn operations_lists_every_series_the_metrics_endpoint_exposes() {
     // not need to be one: a series that could be absent from this render is a
     // series an operator's dashboard can lose, which is a defect in the
     // exposition rather than an exception for this test to carry.
-    use kimmy_api::metrics::Metrics;
+    use kimmy_api::metrics::{Metrics, StorageReadings};
 
-    let exposed = exposed_series(&Metrics::default().render());
+    let sample_readings = StorageReadings {
+        snapshot_pull_ages_ms: vec![("peer".to_string(), 1_000)],
+        ..Default::default()
+    };
+    let exposed = exposed_series(&Metrics::default().render_with(&sample_readings));
     let section = section(OPERATIONS, METRICS_SECTION);
     assert!(
         !section.is_empty(),

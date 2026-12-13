@@ -4703,3 +4703,112 @@ fn a_snapshot_settle_that_raises_definition_floor_bumps_collections_generation()
         "collections_generation must bump when snapshot settle raises definition_floor (before={gen_before}, after={gen_after})"
     );
 }
+
+/// D12 (late write after F2's first row):
+/// C writes a late document into the bound-out identity `orders` after B created and bound
+/// `orders` to a stage (and A received it) while C had not yet learned of the binding; then C
+/// and B are repaired via whole-database pulls and the cluster quiesces.
+/// - C's late write is served NOWHERE and stored live NOWHERE on any member or joiner.
+/// - 0 differences under `compare` across all members and joiners.
+/// - Every joiner (joined from A, B, C, and an early joiner before the late write reached A/B) is
+///   LEVEL with ZERO page fallbacks (`JoinerLevel::default()`).
+#[test]
+fn d12_late_write_into_bound_out_identity_repaired_converges_level_with_no_page_fallback() {
+    let mut world = World::new();
+    // CREATOR (B) creates stage, inserts doc `_id: 1` into stage, binds `orders -> STAGE`, and
+    // spreads to HOLDER (A). THIRD (C) has NOT yet learned of the binding.
+    let stage = world.stage(120);
+    world.cluster.clock(CREATOR, 125);
+    world.does(CREATOR, |b| {
+        let s = b.get_collection(DB, STAGE).map_err(|e| err("get stage", e))?;
+        b.insert(&s, bson::doc! { "_id": 1_i64, "from": "stage" })
+            .map(drop)
+            .map_err(|e| err("insert stage", e))
+    });
+    let _bind = world.bind(130, &stage);
+    world.pull(HOLDER, CREATOR);
+
+    // An early joiner joins from HOLDER (A) before C's late write reaches A or B.
+    let early = world.joined(HOLDER);
+
+    // C has not learned of the binding yet and writes a late document (`_id: 99`) directly into
+    // the bound-out identity `orders` at 140 (> binding at 130).
+    let late_doc_id = 99_i64;
+    world.cluster.clock(THIRD, 140);
+    let late_entries = world.does(THIRD, |c| {
+        let orders = c.resolve(DB, "orders").map_err(|e| err("resolve orders on C", e))?;
+        assert_eq!(orders.physical, "orders", "D12 premise: C still resolves orders to identity");
+        c.insert(&orders.meta, bson::doc! { "_id": late_doc_id, "from": "late_c" })
+            .map(drop)
+            .map_err(|e| err("late write on C", e))
+    });
+    let late_write = the_one(late_entries, OpKind::Insert);
+    assert!(
+        world
+            .cluster
+            .e(THIRD)
+            .get(
+                &world.cluster.e(THIRD).resolve(DB, "orders").unwrap().meta,
+                &DocId::Int64(late_doc_id)
+            )
+            .unwrap()
+            .is_some(),
+        "D12 premise: C locally holds its late write before repair"
+    );
+
+    // Repair C and B via whole-database pulls from HOLDER (A), then quiesce entries across all 3.
+    world.paged(THIRD, HOLDER, None);
+    world.paged(CREATOR, HOLDER, None);
+    assert!(world.cluster.quiesce(Route::Entries).unwrap(), "D12 premise: cluster quiesces");
+    world.assert_level();
+
+    let orders_id = CollectionId::derive(DB, "orders");
+    let stage_id = CollectionId::derive(DB, STAGE);
+    let late_key = crate::docs::doc_key(&DocId::Int64(late_doc_id)).unwrap();
+    let assert_late_nowhere = |e: &Engine, label: &str| {
+        let resolved = e.resolve(DB, "orders").unwrap();
+        assert_eq!(resolved.physical, STAGE, "{label}: orders resolves to stage");
+        assert!(
+            e.get(&resolved.meta, &DocId::Int64(late_doc_id)).unwrap().is_none(),
+            "{label}: late write must not be served"
+        );
+        let txn = e.db().begin_read().unwrap();
+        let docs = txn.open_table(crate::tables::DOCS).unwrap();
+        for (coll_id, coll_label) in [(orders_id, "identity"), (stage_id, "stage")] {
+            if let Some(raw) = docs.get((coll_id.0, late_key.as_slice())).unwrap() {
+                let rec = crate::codec::decode_doc_record(raw.value()).unwrap();
+                assert!(
+                    rec.deleted,
+                    "{label}: late write must not be stored live under {coll_label}"
+                );
+            }
+        }
+    };
+
+    for m in 0..3 {
+        assert_late_nowhere(world.cluster.e(m), &format!("member {}", member_letter(m)));
+    }
+
+    // Check every joiner (from A, B, C, and the early joiner): 0 differences under `compare`,
+    // every joiner LEVEL, ZERO page fallbacks, and late write served/stored live nowhere!
+    let from_a = world.joined(HOLDER);
+    let from_b = world.joined(CREATOR);
+    let from_c = world.joined(THIRD);
+    for (joiner, label) in [
+        (&from_a, "joined from A"),
+        (&from_b, "joined from B"),
+        (&from_c, "joined from C"),
+        (&early, "early joiner from A"),
+    ] {
+        let run = world.agrees(joiner, label);
+        let (_, _, views) =
+            run.names.iter().find(|(n, _, _)| *n == "orders").expect("orders compared");
+        assert_eq!(
+            views[3].level,
+            JoinerLevel::default(),
+            "D12 ({label}): joiner must be LEVEL with zero page fallbacks"
+        );
+        assert_late_nowhere(&joiner.engine, label);
+    }
+    let _ = late_write;
+}
