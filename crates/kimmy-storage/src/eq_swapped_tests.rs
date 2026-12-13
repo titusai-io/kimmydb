@@ -2839,7 +2839,8 @@ fn what_the_readers_of_the_identity_say(e: &Engine) -> Vec<String> {
 /// The function's whole answer over what `e` holds of the name, each column spelled.
 fn the_fold_of(e: &Engine) -> Vec<String> {
     let txn = e.begin_write(WriterHolder::Ddl).unwrap();
-    let (answer, physicals) = crate::ended_marks::fold_of_what_is_held(&txn, DB, "orders").unwrap();
+    let (answer, physicals, _) =
+        crate::ended_marks::fold_of_what_is_held(&txn, DB, "orders").unwrap();
     drop(txn);
     let register: Vec<String> =
         answer.register.iter().map(|(stamp, ev)| format!("{:?}:{ev:?}", stamp.hlc)).collect();
@@ -3055,14 +3056,11 @@ fn a_dropper_before_the_swap_and_a_receiver_after_it_derive_the_same_end() {
     assert_eq!(differs, Vec::<String>::new(), "A, B and C derive one end for the identity");
 }
 
-/// **R1': the definition floor of the physical that takes the identity's definitions is one on every member.** The W3 world (stage@120 by
-/// B, A.drop@130, A.create@135, A.drop@140, entries to B and C) and a binding of the stage at 150, so that the stage takes what the
-/// identity held. The floor the taking physical gets (`CollectionMeta::definition_floor`) rides a page and decides which definitions are
-/// carried, so it must be one answer: A, which recorded its two drops as facts, B and C, which took them as register rows only, and a joiner
-/// from each (a page carries the floor), hold the same floor and the same definitions. A floor that counted the facts of the owned id would
-/// give A the newer drop and the others less.
+/// The definition floor of the physical that takes the identity's definitions is one on every member: stage@120 by B,
+/// A.drop@130, A.create@135, A.drop@140, entries to B and C, and a binding of the stage at 150. The floor the taking physical
+/// gets (`CollectionMeta::definition_floor`) rides a page and decides which definitions are carried, so A, B, C and a joiner
+/// from each hold the same floor and the same definitions.
 #[test]
-#[ignore = "red until M4: definition_floor converges"]
 fn the_definition_floor_of_the_physical_that_takes_a_buried_identity_is_one_answer_on_every_member()
 {
     let mut world = World::new();
@@ -3106,6 +3104,640 @@ fn the_definition_floor_of_the_physical_that_takes_a_buried_identity_is_one_answ
         differs,
         Vec::<String>::new(),
         "the taking physical's floor and definitions on every member"
+    );
+}
+
+/// A validator spec for definition-floor convergence tests.
+fn floor_test_validator(title: &str) -> kimmy_core::ValidatorSpec {
+    kimmy_core::ValidatorSpec {
+        schema: bson::doc! { "title": title, "bsonType": "object" },
+        action: kimmy_core::ValidationAction::Error,
+        level: kimmy_core::ValidationLevel::Strict,
+    }
+}
+
+/// The served physical, its definition floor, its indexes, its validator, and its index tombstones for a logical name.
+#[derive(Debug, PartialEq, Eq)]
+struct ServedDefinitions {
+    physical: String,
+    definition_floor: Option<Hlc>,
+    indexes: Vec<String>,
+    validator: Option<kimmy_core::ValidatorSpec>,
+    tombstones: Vec<(u32, Stamp)>,
+}
+
+fn served_definitions_of(e: &Engine, logical: &str) -> ServedDefinitions {
+    let resolved = e.resolve(DB, logical).expect("the name resolves");
+    let mut indexes: Vec<String> = resolved.meta.indexes.iter().map(|i| i.name.clone()).collect();
+    indexes.sort();
+    let tombstones: Vec<(u32, Stamp)> = e
+        .indexes_dropped(Some(resolved.meta.id))
+        .unwrap()
+        .into_iter()
+        .map(|(_, index_id, stamp)| (index_id, stamp))
+        .collect();
+    ServedDefinitions {
+        physical: resolved.physical,
+        definition_floor: resolved.meta.definition_floor,
+        indexes,
+        validator: resolved.meta.validator,
+        tombstones,
+    }
+}
+
+/// stage@120, bind@130, dbdrop@150, recreate@160: one member receives the recreation before the database drop and another
+/// receives the database drop before the recreation. Every member, and a joiner from each, converges to the same definition
+/// floor, served indexes, validator, and index tombstones.
+#[test]
+fn a_database_drop_below_a_recreation_converges_definition_floor_indexes_and_validator_across_members_and_joiners()
+ {
+    let mut world = World::new();
+    let stage = world.stage(120);
+    world.bind(130, &stage);
+    world.spread();
+    // Create an index and a validator on the bound stage before the database drop at 150.
+    world.cluster.clock(CREATOR, 135);
+    world.does(CREATOR, |b| {
+        b.create_index(
+            DB,
+            "orders",
+            vec![crate::meta::IndexField::ascending("k")],
+            false,
+            Some("before_drop".into()),
+        )
+        .map(drop)
+        .map_err(|e| err("create_index", e))
+    });
+    world.cluster.clock(CREATOR, 136);
+    world.does(CREATOR, |b| {
+        b.set_validator(DB, "orders", Some(floor_test_validator("before_drop")))
+            .map(drop)
+            .map_err(|e| err("set_validator", e))
+    });
+    world.spread();
+
+    // B drops the database at 150; C takes B's database drop and recreates `orders` at 160 with a post-drop index.
+    let dbdrop = world
+        .made_all("B.dropdb@150")
+        .into_iter()
+        .find(|e| e.collection == kimmy_core::database_drop_id(DB))
+        .expect("premise: database drop entry");
+    world.steps("C<-B entries");
+    let recreated = world.made("C.create(orders)@160");
+    world.cluster.clock(C as usize, 165);
+    world.does(C as usize, |c| {
+        c.create_index(
+            DB,
+            "orders",
+            vec![crate::meta::IndexField::ascending("m")],
+            false,
+            Some("after_drop".into()),
+        )
+        .map(drop)
+        .map_err(|e| err("create_index", e))
+    });
+
+    // Deliver C's recreation and post-drop index to A BEFORE B's database drop arrives on A.
+    let c_origin = world.origin_of(C as usize);
+    world.free(A as usize, C as usize, c_origin, 4, &[]);
+    let a_before = served_definitions_of(world.cluster.e(A as usize), "orders");
+    assert_eq!(
+        a_before.definition_floor, None,
+        "premise: before dbdrop arrives, A's recreation has no floor"
+    );
+    assert!(
+        a_before.indexes.contains(&"before_drop".to_string()) && a_before.validator.is_some(),
+        "premise: before dbdrop arrives, A inherited the pre-drop index and validator: {a_before:?}"
+    );
+
+    // Now B's database drop arrives on A, and all members quiesce.
+    world.steps(
+        "A<-B entries; B<-C entries; A<-C entries; B<-A entries; C<-A entries; C<-B entries",
+    );
+    assert!(world.cluster.quiesce(Route::Entries).unwrap(), "premise: members quiesce");
+
+    let from_a = world.joined(A as usize);
+    let from_b = world.joined(B as usize);
+    let from_c = world.joined(C as usize);
+    for j in [&from_a, &from_b, &from_c] {
+        j.catch_up(&world.cluster, Route::Entries).unwrap();
+    }
+
+    let expected_physical = kimmy_core::recreation_name("orders", &recreated.stamp);
+    let want = ServedDefinitions {
+        physical: expected_physical,
+        definition_floor: Some(dbdrop.stamp.hlc),
+        indexes: vec!["after_drop".to_string()],
+        validator: None,
+        tombstones: Vec::new(),
+    };
+    for (who, e) in [
+        ("A", world.cluster.e(A as usize)),
+        ("B", world.cluster.e(B as usize)),
+        ("C", world.cluster.e(C as usize)),
+        ("joiner from A", &from_a.engine),
+        ("joiner from B", &from_b.engine),
+        ("joiner from C", &from_c.engine),
+    ] {
+        assert_eq!(
+            served_definitions_of(e, "orders"),
+            want,
+            "{who}: served physical, definition_floor, indexes, validator, and index tombstones"
+        );
+    }
+}
+
+/// drop@150, touch@155, stage@160, bind@170: one member applies the drop before the stage/binding (re-dating and flooring the
+/// identity) while another applies the stage/binding first (inheriting the pre-drop definitions) and receives the drop later.
+/// Every member, and a joiner from each, converges to the same definition floor, served indexes, validator, and tombstones.
+#[test]
+fn a_plain_drop_below_a_stage_and_binding_converges_definition_floor_indexes_and_validator_across_members_and_joiners()
+ {
+    let mut world = World::new();
+    // Pre-drop index and validator on the identity, replicated to all three members.
+    world.cluster.clock(HOLDER, 120);
+    world.does(HOLDER, |a| {
+        a.create_index(
+            DB,
+            "orders",
+            vec![crate::meta::IndexField::ascending("k")],
+            false,
+            Some("before_drop".into()),
+        )
+        .map(drop)
+        .map_err(|e| err("create_index", e))
+    });
+    world.cluster.clock(HOLDER, 121);
+    world.does(HOLDER, |a| {
+        a.set_validator(DB, "orders", Some(floor_test_validator("before_drop")))
+            .map(drop)
+            .map_err(|e| err("set_validator", e))
+    });
+    world.steps("B<-A entries; C<-A entries");
+
+    // A drops at 150; C writes a touch at 155; B creates stage@160 and binds@170 before hearing of drop@150.
+    let drop_entry = world.made("A.drop(orders)@150");
+    world.made("C.write(orders/1)@155");
+    let stage = world.stage(160);
+    world.bind(170, &stage);
+
+    // Premise on B: B bound before seeing drop@150, so it inherited the pre-drop definitions with no floor.
+    let b_before = served_definitions_of(world.cluster.e(B as usize), "orders");
+    assert_eq!(b_before.definition_floor, None, "premise: B has no floor before drop@150 arrives");
+    assert!(
+        b_before.indexes.contains(&"before_drop".to_string()) && b_before.validator.is_some(),
+        "premise: B inherited the pre-drop index and validator: {b_before:?}"
+    );
+
+    // C sees drop@150 before stage@160/bind@170; B sees drop@150 after bind@170; all quiesce.
+    world.steps(
+        "C<-A entries; C<-B entries; B<-A entries; B<-C entries; A<-C entries; A<-B entries",
+    );
+    assert!(world.cluster.quiesce(Route::Entries).unwrap(), "premise: members quiesce");
+
+    let from_a = world.joined(A as usize);
+    let from_b = world.joined(B as usize);
+    let from_c = world.joined(C as usize);
+    for j in [&from_a, &from_b, &from_c] {
+        j.catch_up(&world.cluster, Route::Entries).unwrap();
+    }
+
+    let want = ServedDefinitions {
+        physical: STAGE.to_string(),
+        definition_floor: Some(drop_entry.stamp.hlc),
+        indexes: Vec::new(),
+        validator: None,
+        tombstones: Vec::new(),
+    };
+    for (who, e) in [
+        ("A", world.cluster.e(A as usize)),
+        ("B", world.cluster.e(B as usize)),
+        ("C", world.cluster.e(C as usize)),
+        ("joiner from A", &from_a.engine),
+        ("joiner from B", &from_b.engine),
+        ("joiner from C", &from_c.engine),
+    ] {
+        assert_eq!(
+            served_definitions_of(e, "orders"),
+            want,
+            "{who}: served physical, definition_floor, indexes, validator, and index tombstones"
+        );
+    }
+}
+
+/// When a swapped name serves nothing (reads dropped), a drop commit raises the post-drop row's `definition_floor` (and
+/// floors definitions held in that row) across logical drops, replicated non-logical drops on an absent name, and database
+/// drops.
+#[test]
+fn a_drop_while_a_swapped_name_reads_dropped_raises_the_post_drop_rows_definition_floor() {
+    // Leg 1: logical drop while already dropped raises the post-drop row's definition_floor.
+    let mut world = World::new();
+    let stage = world.stage(120);
+    world.bind(130, &stage);
+    world.spread();
+    let first_drop = world.made("B.drop(orders)@140");
+    world.steps("A<-B entries");
+    let row_after_first =
+        crate::register::post_row_for_tests(world.cluster.e(A as usize), DB, "orders")
+            .unwrap()
+            .expect("premise: first drop writes the post-drop row");
+    assert_eq!(
+        row_after_first.definition_floor,
+        Some(first_drop.stamp.hlc),
+        "first logical drop raises the post-drop row's definition_floor"
+    );
+    // C (which has not yet seen B's drop@140) makes a concurrent drop@150, which arrives on A and B while `orders`
+    // already reads dropped, raising the post-drop row's definition_floor further.
+    let second_drop = world.made("C.drop(orders)@150");
+    world.steps("A<-C entries; B<-C entries; C<-B entries");
+    for (who, m) in [("A", A as usize), ("B", B as usize), ("C", C as usize)] {
+        let row = crate::register::post_row_for_tests(world.cluster.e(m), DB, "orders")
+            .unwrap()
+            .expect("post-drop row stands while dropped");
+        assert_eq!(
+            row.definition_floor,
+            Some(second_drop.stamp.hlc),
+            "{who}: second drop raised the post-drop row's definition_floor"
+        );
+    }
+
+    // Leg 2: a database drop that ends the bound stage leaves the post-drop row's definition_floor at the database drop,
+    // and a later recreation inherits it.
+    let mut world2 = World::new();
+    let stage2 = world2.stage(120);
+    world2.bind(130, &stage2);
+    world2.spread();
+    let dbdrop = world2
+        .made_all("B.dropdb@150")
+        .into_iter()
+        .find(|e| e.collection == kimmy_core::database_drop_id(DB))
+        .expect("premise: database drop entry");
+    world2.steps("A<-B entries; C<-B entries");
+    for (who, m) in [("A", A as usize), ("B", B as usize), ("C", C as usize)] {
+        assert!(world2.cluster.e(m).resolve(DB, "orders").is_err(), "premise: {who} reads dropped");
+        let row = crate::register::post_row_for_tests(world2.cluster.e(m), DB, "orders")
+            .unwrap()
+            .expect("database drop raised the post-drop row's definition_floor");
+        assert_eq!(
+            row.definition_floor,
+            Some(dbdrop.stamp.hlc),
+            "{who}: post-drop row carries the database drop's floor"
+        );
+    }
+    world2.made("A.create(orders)@160");
+    world2.steps("B<-A entries; C<-A entries");
+    for (who, m) in [("A", A as usize), ("B", B as usize), ("C", C as usize)] {
+        let served = served_definitions_of(world2.cluster.e(m), "orders");
+        assert_eq!(
+            served.definition_floor,
+            Some(dbdrop.stamp.hlc),
+            "{who}: recreation inherited the post-drop row's definition_floor"
+        );
+    }
+
+    // Leg 3: a replicated non-logical drop on an absent name that holds an unbound stage raises the post-drop row's floor.
+    let mut world3 = World::new();
+    world3.made("A.drop(orders)@115");
+    world3.steps("B<-A entries; C<-A entries");
+    world3.stage(130);
+    world3.spread();
+    // Construct an older drop@118 from A (below stage@130, so non-logical, and above drop@115) while `orders` is absent on B.
+    let older_drop = OplogEntry {
+        stamp: Stamp::new(
+            Hlc::new(world3.cluster.base + 118, 0),
+            world3.cluster.e(A as usize).node_id(),
+            world3.cluster.e(A as usize).epoch(),
+        ),
+        kind: OpKind::DropCollection,
+        collection: CollectionId::derive(DB, "orders"),
+        doc_id: None,
+        body: Some(bson::serialize_to_vec(&kimmy_core::CollectionRef::new(DB, "orders")).unwrap()),
+        meta: None,
+    };
+    deliver(world3.cluster.e(B as usize), &older_drop).unwrap();
+    let row = crate::register::post_row_for_tests(world3.cluster.e(B as usize), DB, "orders")
+        .unwrap()
+        .expect("non-logical drop on absent swapped name writes post-drop row floor");
+    assert_eq!(
+        row.definition_floor,
+        Some(older_drop.stamp.hlc),
+        "non-logical drop on absent swapped name raised the post-drop row's definition_floor"
+    );
+
+    // Leg 4: a post-drop row holding definitions stamped while dropped is floored (indexes and validator removed, not just
+    // `definition_floor` raised) when a later database drop arrives while the name still reads dropped.
+    let mut world4 = World::new();
+    let stage4 = world4.stage(120);
+    world4.bind(130, &stage4);
+    world4.spread();
+    world4.made("B.drop(orders)@140");
+    world4.steps("A<-B entries");
+    assert!(
+        world4.cluster.e(A as usize).resolve(DB, "orders").is_err(),
+        "premise: A reads dropped"
+    );
+    // C (which has not yet seen B's drop@140) creates an index at 145 and a validator at 146; delivering them to A while
+    // `orders` reads dropped populates A's post-drop row.
+    world4.cluster.clock(C as usize, 145);
+    world4.does(C as usize, |c| {
+        c.create_index(
+            DB,
+            "orders",
+            vec![crate::meta::IndexField::ascending("k")],
+            false,
+            Some("while_dropped".into()),
+        )
+        .map(drop)
+        .map_err(|e| err("create_index", e))
+    });
+    world4.cluster.clock(C as usize, 146);
+    world4.does(C as usize, |c| {
+        c.set_validator(DB, "orders", Some(floor_test_validator("while_dropped")))
+            .map(drop)
+            .map_err(|e| err("set_validator", e))
+    });
+    world4.steps("A<-C entries");
+    let before_dbdrop =
+        crate::register::post_row_for_tests(world4.cluster.e(A as usize), DB, "orders")
+            .unwrap()
+            .expect("premise: A holds a post-drop row");
+    assert!(
+        before_dbdrop.indexes.iter().any(|i| i.name == "while_dropped")
+            && before_dbdrop.validator.is_some(),
+        "premise: A's post-drop row holds the index and validator stamped at 145/146: {before_dbdrop:?}"
+    );
+    // B drops the database at 150 while `orders` still reads dropped on A.
+    let dbdrop4 = world4
+        .made_all("B.dropdb@150")
+        .into_iter()
+        .find(|e| e.collection == kimmy_core::database_drop_id(DB))
+        .expect("premise: database drop entry");
+    world4.steps("A<-B entries");
+    let after_dbdrop =
+        crate::register::post_row_for_tests(world4.cluster.e(A as usize), DB, "orders")
+            .unwrap()
+            .expect("post-drop row stands after database drop while dropped");
+    assert_eq!(
+        after_dbdrop.definition_floor,
+        Some(dbdrop4.stamp.hlc),
+        "database drop raised the post-drop row's definition_floor"
+    );
+    assert!(
+        after_dbdrop.indexes.is_empty(),
+        "database drop floored pre-drop index out of the post-drop row: {:?}",
+        after_dbdrop.indexes
+    );
+    assert!(
+        after_dbdrop.validator.is_none() && after_dbdrop.validator_changed.is_none(),
+        "database drop floored pre-drop validator out of the post-drop row: {after_dbdrop:?}"
+    );
+    // Recreating at 160 inherits the raised floor with none of the floored definitions, and passes backup/restore check.
+    world4.made("A.create(orders)@160");
+    let recreated = served_definitions_of(world4.cluster.e(A as usize), "orders");
+    assert_eq!(recreated.definition_floor, Some(dbdrop4.stamp.hlc));
+    assert!(recreated.indexes.is_empty(), "recreation did not inherit floored post-drop index");
+    assert!(
+        recreated.validator.is_none(),
+        "recreation did not inherit floored post-drop validator"
+    );
+    let mut bytes = Vec::new();
+    world4.cluster.e(A as usize).backup_to(&mut bytes, WalkScope::Request).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("restored_post_row.redb");
+    crate::backup::restore(&path, &mut bytes.as_slice()).unwrap();
+}
+
+/// A database drop notes every swapped name in its database, raising the definition floor and flooring held definitions on
+/// every swapped name in that database.
+#[test]
+fn a_database_drop_raises_the_definition_floor_of_every_swapped_name_in_its_database() {
+    let mut world = World::new();
+    // Swap BOTH `orders` and `items` in DB.
+    let orders_stage = world.stage(120);
+    world.bind(130, &orders_stage);
+    world.cluster.clock(CREATOR, 122);
+    let items_stage_name = "items.__stg.a1";
+    let deadline = Hlc::new(world.cluster.base + 60_122, 0);
+    let items_stage = the_one(
+        world.does(CREATOR, |b| {
+            b.create_stage(DB, items_stage_name, MergePolicy::Document, deadline)
+                .map(drop)
+                .map_err(|e| err("create_stage", e))
+        }),
+        OpKind::CreateCollection,
+    );
+    let items_bind_stamp = Stamp::new(
+        Hlc::new(world.cluster.base + 132, 0),
+        items_stage.stamp.node,
+        items_stage.stamp.epoch,
+    );
+    let items_bind = OplogEntry {
+        stamp: items_bind_stamp,
+        kind: OpKind::BindCollection,
+        collection: CollectionId::derive(DB, "items"),
+        doc_id: None,
+        body: Some(
+            bson::serialize_to_vec(&CollectionBind {
+                db: DB.into(),
+                name: "items".into(),
+                physical: items_stage_name.into(),
+            })
+            .unwrap(),
+        ),
+        meta: None,
+    };
+    world.does(CREATOR, |b| {
+        deliver(b, &items_bind)?;
+        b.advance_clock_past(&items_bind.stamp);
+        Ok(())
+    });
+    world.spread();
+
+    // Add pre-drop indexes and validators to BOTH `orders` and `items`.
+    for (name, t) in [("orders", 135_u32), ("items", 136_u32)] {
+        world.cluster.clock(CREATOR, t);
+        world.does(CREATOR, |b| {
+            b.create_index(
+                DB,
+                name,
+                vec![crate::meta::IndexField::ascending("k")],
+                false,
+                Some("pre_drop".into()),
+            )
+            .map(drop)
+            .map_err(|e| err("create_index", e))?;
+            b.set_validator(DB, name, Some(floor_test_validator("pre_drop")))
+                .map(drop)
+                .map_err(|e| err("set_validator", e))
+        });
+    }
+    world.spread();
+
+    // B drops the database at 150; C takes it and recreates BOTH `orders` and `items` at 160/161.
+    let dbdrop = world
+        .made_all("B.dropdb@150")
+        .into_iter()
+        .find(|e| e.collection == kimmy_core::database_drop_id(DB))
+        .expect("premise: database drop entry");
+    world.steps("C<-B entries");
+    world.made("C.create(orders)@160");
+    world.made("C.create(items)@161");
+
+    // Deliver C's recreations to A BEFORE B's database drop arrives on A.
+    let c_origin = world.origin_of(C as usize);
+    world.free(A as usize, C as usize, c_origin, 4, &[]);
+    for name in ["orders", "items"] {
+        let served = served_definitions_of(world.cluster.e(A as usize), name);
+        assert_eq!(served.definition_floor, None, "premise: A's {name} has no floor before dbdrop");
+        assert!(
+            served.indexes.contains(&"pre_drop".to_string()) && served.validator.is_some(),
+            "premise: A's {name} holds pre-drop definitions before dbdrop"
+        );
+    }
+
+    // Now B's database drop arrives on A: BOTH swapped names must have their floor raised and definitions floored.
+    world.steps("A<-B entries");
+    for name in ["orders", "items"] {
+        let served = served_definitions_of(world.cluster.e(A as usize), name);
+        assert_eq!(
+            served.definition_floor,
+            Some(dbdrop.stamp.hlc),
+            "dbdrop raised definition_floor for swapped name {name}"
+        );
+        assert!(
+            served.indexes.is_empty(),
+            "dbdrop floored pre-drop index on {name}: {:?}",
+            served.indexes
+        );
+        assert!(served.validator.is_none(), "dbdrop floored pre-drop validator on {name}");
+    }
+}
+
+/// The definition floor hook raises and never lowers: collecting an older drop fact or applying an older drop never lowers a
+/// physical's `definition_floor`.
+#[test]
+fn a_lower_drop_or_retention_never_lowers_a_physicals_definition_floor() {
+    let mut world = World::new();
+    let stage = world.stage(120);
+    world.bind(130, &stage);
+    let drop_high = world.made("A.drop(orders)@140");
+    world.steps("B<-A entries; C<-A entries");
+    world.made("B.create(orders)@160");
+    world.spread();
+    let e = world.cluster.e(A as usize);
+    let served = served_definitions_of(e, "orders");
+    assert_eq!(
+        served.definition_floor,
+        Some(drop_high.stamp.hlc),
+        "premise: recreation holds high floor"
+    );
+
+    // Raise the physical's floor further (as page adoption can), then deliver a lower drop and run retention past drop_high.
+    let adopted = Hlc::new(drop_high.stamp.hlc.wall_ms + 5, 0);
+    e.adopt_definition_floor(DB, &served.physical, adopted).unwrap();
+    assert_eq!(
+        served_definitions_of(e, "orders").definition_floor,
+        Some(adopted),
+        "premise: adopted floor stands"
+    );
+
+    // Deliver a lower drop at 135 (below adopted and below drop_high) and run retention past drop_high.
+    let lower_drop = OplogEntry {
+        stamp: Stamp::new(
+            Hlc::new(world.cluster.base + 135, 0),
+            world.cluster.e(C as usize).node_id(),
+            world.cluster.e(C as usize).epoch(),
+        ),
+        kind: OpKind::DropCollection,
+        collection: CollectionId::derive(DB, "orders"),
+        doc_id: None,
+        body: Some(bson::serialize_to_vec(&kimmy_core::CollectionRef::new(DB, "orders")).unwrap()),
+        meta: None,
+    };
+    deliver(e, &lower_drop).unwrap();
+    let cutoff = Hlc::new(adopted.wall_ms + 1_000, 0);
+    let expired = e.scan_dropped_collections(cutoff).unwrap();
+    e.remove_dropped_collections(&expired, cutoff).unwrap();
+
+    assert_eq!(
+        served_definitions_of(e, "orders").definition_floor,
+        Some(adopted),
+        "a lower drop and retention never lower definition_floor"
+    );
+}
+
+/// Raising `definition_floor` and flooring held definitions happen in ONE transaction (atomically with the drop): the
+/// commit count increases by 1 and a backup taken immediately after passes `register::check_restored`.
+#[test]
+fn raising_definition_floor_and_flooring_held_definitions_commit_together_and_pass_restore_check() {
+    let mut world = World::new();
+    let stage = world.stage(120);
+    world.bind(130, &stage);
+    world.cluster.clock(CREATOR, 135);
+    world.does(CREATOR, |b| {
+        b.create_index(
+            DB,
+            "orders",
+            vec![crate::meta::IndexField::ascending("k")],
+            false,
+            Some("before_drop".into()),
+        )
+        .map(drop)
+        .map_err(|e| err("create_index", e))?;
+        b.set_validator(DB, "orders", Some(floor_test_validator("before_drop")))
+            .map(drop)
+            .map_err(|e| err("set_validator", e))
+    });
+    world.spread();
+
+    let dbdrop = world
+        .made_all("B.dropdb@150")
+        .into_iter()
+        .find(|e| e.collection == kimmy_core::database_drop_id(DB))
+        .expect("premise: database drop entry");
+    world.steps("C<-B entries");
+    world.made("C.create(orders)@160");
+    let c_origin = world.origin_of(C as usize);
+    world.free(A as usize, C as usize, c_origin, 4, &[]);
+
+    let a = world.cluster.e(A as usize);
+    let before = served_definitions_of(a, "orders");
+    assert_eq!(before.definition_floor, None, "premise: no floor yet");
+    assert!(
+        before.indexes.contains(&"before_drop".to_string()) && before.validator.is_some(),
+        "premise: pre-drop definitions stand before dbdrop"
+    );
+
+    let commits_before = a.commits();
+    a.record_database_tombstone(DB, dbdrop.stamp).unwrap();
+    let commits_after = a.commits();
+    assert_eq!(
+        commits_after - commits_before,
+        1,
+        "raising definition_floor and flooring held definitions happen in ONE commit"
+    );
+
+    // A backup taken right after must pass the restore check (including register.rs:3046: no visible physical holds a
+    // definition at or below its own floor).
+    let mut bytes = Vec::new();
+    a.backup_to(&mut bytes, WalkScope::Request).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("restored.redb");
+    crate::backup::restore(&path, &mut bytes.as_slice()).unwrap();
+    let restored = Engine::open(&path).unwrap();
+
+    let after = served_definitions_of(a, "orders");
+    assert_eq!(
+        after.definition_floor,
+        Some(dbdrop.stamp.hlc),
+        "definition_floor raised in the single commit"
+    );
+    assert!(after.indexes.is_empty(), "pre-drop index removed in the same commit");
+    assert!(after.validator.is_none(), "pre-drop validator removed in the same commit");
+    assert_eq!(
+        served_definitions_of(&restored, "orders"),
+        after,
+        "restored store holds the raised floor and floored definitions"
     );
 }
 

@@ -1478,13 +1478,16 @@ impl WriteTxn<'_> {
         self.commit_from = Some(std::time::Instant::now());
         #[cfg(test)]
         crate::hold_meter::test_hooks::at_phase(crate::hold_meter::Phase::Counts);
+        // The swapped names this transaction touched are settled in it: the register's mark of each, written with the rows it reads,
+        // and the definition floor of each raised to the fold's L* (with held definitions floored in the same commit).
+        let settled_floors = crate::ended_marks::run_pass(&self)?;
+        let raised_definition_floor =
+            self.engine.raise_definition_floors_in_txn(&self, &settled_floors)?;
         let txn = self.txn.take().expect("a transaction is taken once");
         // The live counts and their mark, once for the whole transaction and
         // inside it (ADR-174's addendum). Before the inner commit, so this is
         // the same commit as the records that moved them and a failure here
         // fails the write rather than leaving a landed batch miscounted.
-        // The swapped names this transaction touched are settled in it: the register's mark of each, written with the rows it reads
-        crate::ended_marks::run_pass(&txn)?;
         crate::containment::flush_pending_epochs(self.engine, &txn)?;
         crate::live_count::flush(&txn, &self.live_counts.lock())?;
         self.counted_at = Some(std::time::Instant::now());
@@ -1496,9 +1499,10 @@ impl WriteTxn<'_> {
         // The standing lives this transaction buried by a seed or a replicated drop: counted and reported once the inner commit has landed,
         // and by nothing else
         let life_burials = crate::register::take_life_burials();
-        // A burial by the register changes the catalogue from a window or a grant, which are not DDL transactions
-        let changes_collections =
-            self.holder == WriterHolder::Ddl || !self.burials.lock().is_empty();
+        // A burial or a definition-floor raise by the register changes the catalogue from a window or a grant, which are not DDL transactions
+        let changes_collections = self.holder == WriterHolder::Ddl
+            || !self.burials.lock().is_empty()
+            || raised_definition_floor;
         // The fsync (or the wait at the barrier) is the blocking part; see
         // [`blocking`] for why it must not happen on an async worker.
         blocking(move || {
@@ -7288,13 +7292,6 @@ impl Engine {
             .map(|(stamp, _)| *stamp)
             .max();
         let floor = newest_drop.map(|stamp| stamp.hlc);
-        // The event that has just taken effect is a logical drop: below a physical that is visible now, it re-floors that physical
-        let a_drop_took_effect = took_effect.is_some_and(|effect| {
-            timeline
-                .events()
-                .iter()
-                .any(|(stamp, event)| *stamp == effect && event.physical().is_none())
-        });
         // Burial by a later event: a stage with no binding in effect whose deadline is strictly below the visible event can never be
         // the visible physical (every valid binding of it is at or below its deadline), so it goes with the event, stamped by it
         let stage_deadlines: Vec<(&str, Hlc)> =
@@ -7432,12 +7429,8 @@ impl Engine {
                         }
                     };
                     if let Some(at) = [floor, own].into_iter().flatten().max() {
-                        txn.engine.floor_definitions_in_txn(txn, db, physical, at, None)?;
+                        txn.engine.floor_definitions_in_txn(txn, db, physical, at)?;
                     }
-                } else if a_drop_took_effect && let Some(drop) = newest_drop {
-                    // a drop that takes effect below the physical that is visible: nothing buries it, so what it holds at or below the
-                    // drop is removed here, and the index tombstones are left under it as a peer's drop of each would have left them
-                    txn.engine.floor_definitions_in_txn(txn, db, physical, drop.hlc, Some(drop))?;
                 }
             }
             Visible::Dropped { .. } | Visible::Identity => {}

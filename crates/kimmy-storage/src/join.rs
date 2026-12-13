@@ -361,20 +361,101 @@ impl Engine {
         }
         meta.definition_floor = Some(floor);
         Self::put_collection_meta(&txn, &meta)?;
-        self.floor_definitions_in_txn(&txn, db, physical, floor, None)?;
+        self.floor_definitions_in_txn(&txn, db, physical, floor)?;
         txn.commit()?;
         Ok(())
     }
 
-    /// A physical that becomes visible keeps of its own definitions only what is stamped above the newest logical drop in effect: a stage
-    /// created below the drop and bound above it carries a copy of the dropped life's definitions, which are not the new life's (model A3).
+    /// Raise the definition floor of every swapped name settled in `txn` to the fold's `L*` (raise-only, never lowers),
+    /// flooring held definitions at or below `L*` in the SAME transaction (`floor_definitions_in_txn`).
+    ///
+    /// - When the name serves a stage or recreation, raises that physical's `definition_floor` and floors its held
+    ///   definitions.
+    /// - When the name serves nothing (reads dropped, with no standing bound/recreated physical or identity), raises the
+    ///   post-drop row's `definition_floor` and floors definitions held in that row.
+    ///
+    /// Returns `true` if any collection's metadata row was updated (so the commit bumps `collections_generation`).
+    pub(crate) fn raise_definition_floors_in_txn(
+        &self,
+        txn: &WriteTxn<'_>,
+        floors: &[crate::ended_marks::SettledFloor],
+    ) -> Result<bool> {
+        use kimmy_core::register_function::Serves;
+        use kimmy_core::register_state::{Ready, Visible};
+        let mut changed_collections = false;
+        for settled in floors {
+            match &settled.serves {
+                Serves::Stage(physical) | Serves::Recreation(physical) => {
+                    let held: Option<CollectionMeta> = {
+                        let collections = txn.open_table(tables::COLLECTIONS)?;
+                        collections
+                            .get((settled.db.as_str(), physical.as_str()))?
+                            .map(|row| serde_json::from_slice(row.value()))
+                            .transpose()?
+                    };
+                    let Some(mut meta) = held else { continue };
+                    if meta.definition_floor.is_some_and(|own| own >= settled.floor) {
+                        continue;
+                    }
+                    self.witness_hlc(settled.floor);
+                    meta.definition_floor = Some(settled.floor);
+                    Self::put_collection_meta(txn, &meta)?;
+                    self.floor_definitions_in_txn(txn, &settled.db, physical, settled.floor)?;
+                    changed_collections = true;
+                }
+                Serves::Absent => {
+                    // Check actual visibility in this transaction:
+                    // - `fold_of_what_is_held` does not feed plain `Create` facts, so an identity standing with an
+                    //   unbound stage still folds to `Serves::Absent`; do not write a post-drop row while the identity
+                    //   stands.
+                    // - During `record_database_tombstone` (before `bury_under_database_tombstones` buries the ended
+                    //   physical in the next commit), a `Bound`/`Created` physical may transiently still stand in
+                    //   `COLLECTIONS`; `check_restored` forbids a post-drop row beside a standing visible physical, and
+                    //   the burial commit notes the name and writes the post-drop row once it is gone.
+                    let (timeline, ready) =
+                        Self::register_view_in_txn(txn, &settled.db, &settled.logical)?;
+                    let visible =
+                        timeline.visible(|p| ready.get(p).copied().unwrap_or(Ready::Buried));
+                    let standing = match &visible {
+                        Visible::Bound { .. } | Visible::Created { .. } => true,
+                        Visible::Dropped { .. } => false,
+                        Visible::Identity => {
+                            let collections = txn.open_table(tables::COLLECTIONS)?;
+                            collections
+                                .get((settled.db.as_str(), settled.logical.as_str()))?
+                                .is_some()
+                        }
+                    };
+                    if standing {
+                        continue;
+                    }
+                    let mut row = crate::register::post_row(txn, &settled.db, &settled.logical)?
+                        .unwrap_or_default();
+                    if row.definition_floor.is_some_and(|own| own >= settled.floor) {
+                        continue;
+                    }
+                    row.floor(settled.floor);
+                    row.definition_floor = Some(settled.floor);
+                    crate::register::write_post_row(txn, &settled.db, &settled.logical, &row)?;
+                }
+                Serves::Identity => {}
+            }
+        }
+        Ok(changed_collections)
+    }
+
+    /// Remove from `physical` every index (with its entries) and validator stamped at or below `floor`.
+    ///
+    /// No index tombstone is written to `INDEXES_DROPPED` on any route (flip, late drop commit, or snapshot page adoption):
+    /// `definition_floor` itself makes every definition stamped at or below it history (`definition_of_an_ended_life`), no
+    /// change stream or oplog consumer reads `INDEXES_DROPPED`, and keeping `INDEXES_DROPPED` free of synthetic tombstones
+    /// ensures members that met a drop before a flip, after a flip, or via a snapshot page hold identical index tombstones.
     pub(crate) fn floor_definitions_in_txn(
         &self,
         txn: &WriteTxn<'_>,
         db: &str,
         physical: &str,
         floor: Hlc,
-        tombstones_at: Option<Stamp>,
     ) -> Result<()> {
         let mut n: CollectionMeta = {
             let collections = txn.open_table(tables::COLLECTIONS)?;
@@ -382,31 +463,22 @@ impl Engine {
             serde_json::from_slice(row.value())?
         };
         let fill = self.walk(WalkScope::Background);
-        let ended: Vec<(u32, Option<Stamp>)> = n
+        let ended: Vec<u32> = n
             .indexes
             .iter()
             .filter(|i| i.created.is_none_or(|c| c.hlc <= floor))
-            .map(|i| (i.id, i.created))
+            .map(|i| i.id)
             .collect();
         let validator_ended =
             n.validator_changed.is_none_or(|c| c.hlc <= floor) && n.validator.is_some();
         if ended.is_empty() && !validator_ended {
             return Ok(());
         }
-        for (id, created) in &ended {
+        for id in &ended {
             let mut entries = open_walk_table_in(txn, tables::INDEX_ENTRIES, fill)?;
             index::clear_index_entries(&mut entries, index::index_id_range(n.id, *id))?;
-            // At max(drop, created), where the creation sorts above the drop's own stamp, as `sweep_late_definitions` leaves it
-            if let Some(drop) = tombstones_at {
-                Self::record_index_drop_in_txn(
-                    txn,
-                    n.id,
-                    *id,
-                    created.map_or(drop, |c| drop.max(c)),
-                )?;
-            }
         }
-        n.indexes.retain(|i| !ended.iter().any(|(id, _)| *id == i.id));
+        n.indexes.retain(|i| !ended.contains(&i.id));
         if validator_ended {
             n.validator = None;
             n.validator_changed = None;

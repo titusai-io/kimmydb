@@ -389,8 +389,8 @@ fn the_floor_reaches_the_next_physical_through_the_post_drop_row() {
     assert!(row.is_some(), "the drop wrote a row for the name, though it holds no definition");
     assert_eq!(
         row.map(|row| row.definition_floor),
-        Some(Some(w.t)),
-        "the drop wrote the name's row, carrying the floor of what it buried"
+        Some(Some(w.drop_between.stamp.hlc)),
+        "the drop wrote the name's row, raising its definition_floor to the drop"
     );
     let mut granted = VersionVector::default();
     granted.observe(w.bind_second.stamp);
@@ -398,7 +398,7 @@ fn the_floor_reaches_the_next_physical_through_the_post_drop_row() {
     assert_eq!(served(&m), SECOND, "premise: the binding is visible");
     assert_eq!(
         floor_of(&m, SECOND),
-        Some(w.t),
+        Some(w.drop_between.stamp.hlc),
         "the physical that becomes visible takes the floor from the row"
     );
     assert!(
@@ -546,7 +546,11 @@ fn a_definition_between_the_floor_and_a_later_drop_that_the_standing_physical_ho
     window(&m, std::slice::from_ref(&drop));
     window(&m, std::slice::from_ref(&w.bind_first));
     assert_eq!(served(&m), FIRST, "premise: the first stage is visible above the drop");
-    assert_eq!(floor_of(&m, FIRST), Some(w.t), "premise: it took the floor T");
+    assert_eq!(
+        floor_of(&m, FIRST),
+        Some(drop.stamp.hlc),
+        "premise: it took the raised floor of the drop"
+    );
     // by hand: with the drop already in effect the arm refuses a definition at or below it (rule 4), and this test is about the state of the
     // stage that holds one, which the next flip must not carry
     index_by_hand(&m, &w, FIRST, INDEX, "t", between.stamp.hlc.wall_ms);
@@ -854,8 +858,8 @@ fn a_flip_over_a_drop_in_effect_floors_the_stages_copy_at_the_drop_and_not_at_th
     assert_eq!(served(&m), FIRST, "premise: the flip over the drop in effect");
     assert_eq!(
         floor_of(&m, FIRST),
-        Some(w.t),
-        "premise: the stage took the floor T, below the drop"
+        Some(drop.stamp.hlc),
+        "premise: the stage took the drop's floor"
     );
     assert!(
         !index_on(&m, FIRST),

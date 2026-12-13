@@ -810,8 +810,11 @@ thread_local! {
     static NOTED: RefCell<Noted> = RefCell::new(Noted::default());
 }
 
-/// Note that the register's answer for `logical` in `db` may have changed.
-pub(crate) fn note_name(db: &str, logical: &str) {
+/// Note that the register's answer for `name` (logical, stage, or recreation) in `db` may have changed.
+pub(crate) fn note_name(db: &str, name: &str) {
+    let logical = kimmy_core::swap::logical_of_stage(name)
+        .or_else(|| kimmy_core::logical_of_recreation(name))
+        .unwrap_or(name);
     NOTED.with(|noted| {
         noted.borrow_mut().names.insert((db.to_string(), logical.to_string()));
     });
@@ -858,18 +861,61 @@ fn names_to_settle(
     Ok(names)
 }
 
+/// What a commit's settle pass found for one swapped name's definition floor: the name, what the fold says it serves,
+/// and `L*` (the newest drop of the name or its database strictly below the visible event, or any drop when nothing is served).
+pub(crate) struct SettledFloor {
+    pub(crate) db: String,
+    pub(crate) logical: String,
+    pub(crate) serves: kimmy_core::register_function::Serves,
+    pub(crate) floor: kimmy_core::Hlc,
+}
+
 /// What the function over a name's register answers for it, as the stamp each id it names is ended by: the identity's `superseded`,
 /// each stage's and recreation's `dead`, and every one's vector shadow under the same stamp. A physical the function leaves alive is
-/// listed with `None`. Also the register's drops, as the function names them.
+/// listed with `None`. Also the register's drops, as the function names them, and the definition floor `L*` bounded to drops below
+/// the visible event.
 pub(crate) struct Settled {
     pub ids: BTreeMap<CollectionId, Option<Stamp>>,
     pub drops: Vec<(Stamp, FoldEvent)>,
+    pub serves: kimmy_core::register_function::Serves,
+    pub definition_floor: Option<kimmy_core::Hlc>,
+}
+
+/// `L*`: the newest drop of the name or its database strictly below the visible event (or any drop when nothing is served).
+fn definition_floor_from_fold(
+    answer: &kimmy_core::register_function::Answer,
+    facts: &[FoldFact],
+) -> Option<kimmy_core::Hlc> {
+    use kimmy_core::register_function::Serves;
+    let vis: Option<Stamp> = match &answer.serves {
+        Serves::Stage(p) | Serves::Recreation(p) => answer
+            .register
+            .iter()
+            .filter_map(|(stamp, event)| match event {
+                FoldEvent::Bind { physical } | FoldEvent::Recreate { physical }
+                    if physical == p =>
+                {
+                    Some(*stamp)
+                }
+                _ => None,
+            })
+            .max(),
+        Serves::Absent | Serves::Identity => None,
+    };
+    facts
+        .iter()
+        .filter(|fact| {
+            matches!(fact.kind, FoldKind::Drop { database_drop: None } | FoldKind::DatabaseDrop)
+        })
+        .filter(|fact| vis.is_none_or(|v| fact.stamp < v))
+        .map(|fact| fact.stamp.hlc)
+        .max()
 }
 
 /// The function's answer for the swapped name `logical` of `db`, from what this member holds: the stage rows, the register's events and
 /// the drops it has seen (the drop facts under the identity's id and the database's).
 pub(crate) fn settle(txn: &redb::WriteTransaction, db: &str, logical: &str) -> Result<Settled> {
-    let (answer, physicals) = fold_of_what_is_held(txn, db, logical)?;
+    let (answer, physicals, definition_floor) = fold_of_what_is_held(txn, db, logical)?;
     let mut ids = BTreeMap::new();
     for physical in &physicals {
         let stamp = if physical == logical {
@@ -882,16 +928,16 @@ pub(crate) fn settle(txn: &redb::WriteTransaction, db: &str, logical: &str) -> R
             ids.insert(shadow, stamp);
         }
     }
-    Ok(Settled { ids, drops: answer.register })
+    Ok(Settled { ids, drops: answer.register, serves: answer.serves, definition_floor })
 }
 
-/// The whole answer of the function over what this member holds of the name, and the physicals the facts name. [`settle`] keeps what it
-/// writes of it: `superseded`, `dead` and `register`; the rest (`serves`, `floor`, `alive`) is read by no caller.
+/// The whole answer of the function over what this member holds of the name, the physicals the facts name, and the
+/// bounded definition floor `L*`. [`settle`] keeps what it writes of it: `superseded`, `dead`, `register`, `serves`, and `L*`.
 pub(crate) fn fold_of_what_is_held(
     txn: &redb::WriteTransaction,
     db: &str,
     logical: &str,
-) -> Result<(kimmy_core::register_function::Answer, BTreeSet<String>)> {
+) -> Result<(kimmy_core::register_function::Answer, BTreeSet<String>, Option<kimmy_core::Hlc>)> {
     let inputs = crate::register::name_inputs(txn, db, logical)?;
     let mut facts: BTreeMap<Stamp, FoldKind> = BTreeMap::new();
     let mut physicals: BTreeSet<String> = BTreeSet::new();
@@ -945,14 +991,18 @@ pub(crate) fn fold_of_what_is_held(
     }
     let facts: Vec<FoldFact> =
         facts.into_iter().map(|(stamp, kind)| FoldFact { stamp, kind }).collect();
-    Ok((fold(logical, &facts), physicals))
+    let answer = fold(logical, &facts);
+    let floor = definition_floor_from_fold(&answer, &facts);
+    Ok((answer, physicals, floor))
 }
 
 /// Settle every swapped name the writers noted since the transaction began: write the register's mark under every id it names (an
 /// overwrite, and a clear where the function ends nothing) and the register's drop rows. Runs at the commit of a writer, in its
-/// transaction, so a mark and the rows it was settled from reach disk together.
-pub(crate) fn run_pass(txn: &redb::WriteTransaction) -> Result<()> {
+/// transaction, so a mark and the rows it was settled from reach disk together. Returns the bounded definition floor `L*` for each
+/// noted name that has one, so the commit raises `definition_floor` and floors held definitions in the same transaction.
+pub(crate) fn run_pass(txn: &redb::WriteTransaction) -> Result<Vec<SettledFloor>> {
     let noted = take_noted();
+    let mut floors = Vec::new();
     for (db, logical) in names_to_settle(txn, noted)? {
         let settled = settle(txn, &db, &logical)?;
         {
@@ -966,21 +1016,26 @@ pub(crate) fn run_pass(txn: &redb::WriteTransaction) -> Result<()> {
                 store_marks(&mut table, *id, &marks)?;
             }
         }
-        let mut rows = txn.open_table(tables::REGISTER_DROPS)?;
-        let id = CollectionId::derive(&db, &logical);
-        for (stamp, event) in &settled.drops {
-            let kind = match event {
-                FoldEvent::Drop => KIND_DROP,
-                FoldEvent::DatabaseDrop => KIND_DATABASE_DROP,
-                _ => continue,
-            };
-            let key = fact_key(id, stamp);
-            if rows.get(key.as_slice())?.is_none_or(|held| held.value() != [kind]) {
-                rows.insert(key.as_slice(), [kind].as_slice())?;
+        {
+            let mut rows = txn.open_table(tables::REGISTER_DROPS)?;
+            let id = CollectionId::derive(&db, &logical);
+            for (stamp, event) in &settled.drops {
+                let kind = match event {
+                    FoldEvent::Drop => KIND_DROP,
+                    FoldEvent::DatabaseDrop => KIND_DATABASE_DROP,
+                    _ => continue,
+                };
+                let key = fact_key(id, stamp);
+                if rows.get(key.as_slice())?.is_none_or(|held| held.value() != [kind]) {
+                    rows.insert(key.as_slice(), [kind].as_slice())?;
+                }
             }
         }
+        if let Some(floor) = settled.definition_floor {
+            floors.push(SettledFloor { db, logical, serves: settled.serves, floor });
+        }
     }
-    Ok(())
+    Ok(floors)
 }
 
 // -- Retention ---------------------------------------------------------------------------------------------------------------

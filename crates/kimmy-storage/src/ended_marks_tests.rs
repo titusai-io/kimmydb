@@ -1495,7 +1495,7 @@ fn u_presence_through_retention(two_stages_and_two_bindings: bool) {
     });
     let answer_of = |e: &Engine| {
         let txn = e.begin_write(WriterHolder::Ddl).unwrap();
-        let (answer, _) = ended_marks::fold_of_what_is_held(&txn, DB, "orders").unwrap();
+        let (answer, _, _) = ended_marks::fold_of_what_is_held(&txn, DB, "orders").unwrap();
         drop(txn);
         answer
     };

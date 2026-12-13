@@ -1302,9 +1302,9 @@ fn a_fresh_engine_has_the_post_drop_table_and_no_row() {
 //
 // A drop at `d` that takes effect BELOW a physical that is visible (a recreation made visible before the older drop arrived, or a stage
 // bound above the drop whose drop arrives after the flip) removes from it every definition stamped at or below `d`: the index with its
-// entries, and the validator. The physical was born above the drop, so nothing buries it. The re-floor writes index tombstones under the
-// standing physical at max(d, created), as a peer's drop of each index at the drop's stamp would have done. It is NOT an incarnation floor:
-// documents are judged by nothing here, and a document stamped at or below `d` is still applied afterwards.
+// entries, and the validator. The physical was born above the drop, so nothing buries it. The commit raises the standing
+// physical's `definition_floor` to the drop (with no synthetic index tombstones in `INDEXES_DROPPED`, matching page adoption).
+// It is NOT an incarnation floor: documents are judged by nothing here, and a document stamped at or below `d` is still applied afterwards.
 
 fn drop_below(w: &World, minus: u64) -> OplogEntry {
     let mut drop = logical_drop(w, 0);
@@ -1446,9 +1446,14 @@ fn a_drop_that_takes_effect_below_a_recreation_removes_what_is_at_or_below_it_fr
             "an index made above the drop stays, with its entries ({route:?})"
         );
         assert_eq!(
+            m.get_collection(DB, &physical).expect("held").definition_floor,
+            Some(drop.stamp.hlc),
+            "the re-floor raises the standing physical's definition_floor ({route:?})"
+        );
+        assert_eq!(
             tombstone(&m, &physical, "old_1"),
-            Some(drop.stamp),
-            "the re-floor leaves the index's tombstone under the standing physical, at max(d, created) ({route:?})"
+            None,
+            "the re-floor leaves no synthetic index tombstone under the standing physical ({route:?})"
         );
     }
 }
@@ -1797,9 +1802,14 @@ fn an_older_index_delivered_again_after_the_re_floor_is_history_where_it_re_floo
         "the older create is history on the member that re-floored"
     );
     assert_eq!(
+        m.get_collection(DB, &physical).expect("held").definition_floor,
+        Some(drop.stamp.hlc),
+        "by the raised definition_floor under the standing physical"
+    );
+    assert_eq!(
         tombstone(&m, &physical, "old_1"),
-        Some(drop.stamp),
-        "by the tombstone under the standing physical, at max(d, created)"
+        None,
+        "without writing a synthetic index tombstone"
     );
 }
 
@@ -1903,9 +1913,21 @@ fn a_definition_in_the_drops_own_hlc_from_a_node_above_it_is_removed_by_the_re_f
         "an index in the drop's own hlc is the drop's, from whichever node"
     );
     assert_eq!(
+        m.get_collection(DB, &physical).expect("held").definition_floor,
+        Some(drop.stamp.hlc),
+        "the re-floor raised definition_floor to the drop's hlc"
+    );
+    assert_eq!(
         tombstone(&m, &physical, "tie_2"),
-        Some(tie.stamp),
-        "the tombstone is at the index's own stamp where that sorts above the drop's"
+        None,
+        "no synthetic index tombstone is needed: definition_floor covers the drop's hlc"
+    );
+    // Redelivering the tied index after the re-floor is still refused as history by definition_floor.
+    let outcome = window(&m, std::slice::from_ref(&tie));
+    assert!(!outcome.stopped(), "redelivery does not stop");
+    assert!(
+        !holds(&m, &physical, "tie_2"),
+        "a tied index redelivered after re-floor stays history"
     );
 }
 
@@ -1962,8 +1984,8 @@ fn recreation_visible_over_the_drop_in_effect(
     assert_eq!(served(&m), physical, "premise: the recreation is visible");
     let standing = m.get_collection(DB, &physical).expect("premise: the recreation is held");
     assert!(
-        standing.incarnation_floor.is_none() && standing.definition_floor.is_none(),
-        "premise: the recreation has no floor of its own"
+        standing.incarnation_floor.is_none() && standing.definition_floor == Some(drop.stamp.hlc),
+        "premise: the recreation holds no incarnation floor and carries the drop's definition_floor"
     );
     assert_eq!(
         m.collection_dropped_at(standing.id).expect("reads"),

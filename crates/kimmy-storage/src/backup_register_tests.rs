@@ -467,7 +467,7 @@ fn the_post_drop_rows_floor_survives_a_restore() {
     let w = world();
     let (m, _d) = member(&w);
     flip(&m, &w);
-    let floor = Hlc::new(at(&w, 3), 0);
+    let floor = Hlc::new(at(&w, 7), 0);
     {
         let mut stage = m.get_collection(DB, BOUND).expect("the stage is held");
         stage.definition_floor = Some(floor);
@@ -480,7 +480,7 @@ fn the_post_drop_rows_floor_survives_a_restore() {
     assert_eq!(
         row.and_then(|row| row.definition_floor),
         Some(floor),
-        "premise: the burial wrote the stage's floor into the row"
+        "premise: the burial wrote the stage's floor into the row (and the lower drop did not lower it)"
     );
     let (r, _dr) = restored(&backup_of(&m));
     let row = crate::register::post_row_for_tests(&r, DB, "orders").expect("readable");
@@ -496,7 +496,7 @@ fn the_post_drop_rows_floor_survives_a_restore() {
         Some(floor),
         "the recreation took the row's floor"
     );
-    window(&r, &[index_entry(&w.author, "first_life", "t", at(&w, 3))]);
+    window(&r, &[index_entry(&w.author, "first_life", "t", at(&w, 7))]);
     assert!(
         !holds(&r, &recreation, "first_life"),
         "the first life's index, delivered after the restore, is history on the recreation"
