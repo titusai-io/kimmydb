@@ -5293,6 +5293,8 @@ pub struct RepairCounts {
     pub definition_judgements: [usize; DefinitionJudgement::ALL.len()],
     /// What the repair's pages did with their indexes (`kimmy_storage::DEFINITION_RESULTS`).
     pub definition_indexes: [usize; kimmy_storage::DEFINITION_RESULTS.len()],
+    /// Definition floors adopted from peers through the definition probe.
+    pub definition_floors_adopted: usize,
 }
 
 impl RepairCounts {
@@ -5315,6 +5317,7 @@ impl RepairCounts {
         for (a, b) in self.definition_indexes.iter_mut().zip(other.definition_indexes) {
             *a += b;
         }
+        self.definition_floors_adopted += other.definition_floors_adopted;
     }
 }
 
@@ -6470,6 +6473,10 @@ impl PeerStalls {
     /// Collections the loop guard has stopped for recurring (a gauge).
     pub fn stopped_collections(&mut self) -> usize {
         self.ledger.stopped_collections(LedgerKind::Digest, self.repair_clock)
+    }
+
+    pub fn definition_stopped_collections(&mut self) -> usize {
+        self.ledger.stopped_collections(LedgerKind::Definition, self.repair_clock)
     }
 
     /// Whether this is the first repair page `peer` has sent with no tombstone horizon.

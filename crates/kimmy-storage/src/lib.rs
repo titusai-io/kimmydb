@@ -542,6 +542,7 @@ pub use hold_meter::{
 pub use index::{
     CandidateOrder, Dropped, IndexScan, IndexScanOutcome, KeyHold, ScanExtras, UnkeyedPage,
 };
+pub use join::FloorAdopted;
 pub use late_drop::{RemovalPending, RemovalTime};
 pub use loss_pending::LossRefusal;
 pub use merge::{SinkCounts, SinkMode, SinkOutcome, WhenMatched};

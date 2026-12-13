@@ -17,6 +17,7 @@ use kimmy_core::{
     CollectionBind, CollectionId, CollectionRef, DocId, Enforcement, Hlc, IndexCreate, IndexField,
     IndexMeta, MergePolicy, OpKind, OplogEntry, Stamp, VersionVector,
 };
+use redb::ReadableDatabase;
 
 use crate::{Engine, PeerWindow, SyncOutcome, WalkScope, physical_now_ms};
 
@@ -1572,4 +1573,412 @@ fn a_page_floor_floors_a_validator_the_receiver_holds_at_or_below_it_and_keeps_o
             "a validator is floored only at or below the adopted floor ({above_ms} ms above it)"
         );
     }
+}
+
+// -- Settle tail, join floor, joiner drop-fact floor, non-event drops, and retention memory --------------------
+
+fn assert_backup_restores(e: &Engine, what: &str) {
+    let mut bytes = Vec::new();
+    e.backup_to(&mut bytes, WalkScope::Background).expect("backup writes");
+    let dir = tempfile::tempdir().expect("backup dir");
+    let restored_path = dir.path().join("restored.redb");
+    crate::backup::restore(&restored_path, &mut bytes.as_slice())
+        .unwrap_or_else(|err| panic!("backup must restore cleanly ({what}): {err}"));
+}
+
+fn index_tombstone_count(e: &Engine, physical: &str) -> usize {
+    let id = CollectionId::derive(DB, physical);
+    e.indexes_dropped(Some(id)).expect("indexes dropped").len()
+}
+
+/// A join from a buried losing stage that carries a higher page-adopted definition floor into an
+/// ALREADY-SERVED physical must floor what the served physical holds at or below the raised floor,
+/// leave no synthetic index tombstone for the field's own part, and pass backup restore check 4.
+#[test]
+fn a_join_from_a_buried_losing_stage_into_an_already_served_physical_floors_it_and_restores() {
+    let w = world();
+    // Receiver M holds both stages, binds SECOND first so SECOND is ALREADY served, and holds NO drop fact >= T.
+    let (m, _dm) = engine();
+    m.apply_batch(&w.stages).expect("the stages apply");
+    copy_on(&m, &w, SECOND);
+    window(&m, std::slice::from_ref(&w.bind_second));
+    assert_eq!(served(&m), SECOND, "premise: SECOND is already served");
+    assert!(index_on(&m, SECOND), "premise: SECOND holds x at or below T");
+    assert_eq!(floor_of(&m, SECOND), None, "premise: SECOND holds no definition floor yet");
+    assert_eq!(
+        crate::ended_marks::drops_floor_at(&m.db().begin_read().unwrap(), orders_id()).unwrap(),
+        None,
+        "premise: M holds no drop fact for orders"
+    );
+    assert_eq!(
+        crate::ended_marks::drops_floor_at(
+            &m.db().begin_read().unwrap(),
+            kimmy_core::database_drop_id(DB),
+        )
+        .unwrap(),
+        None,
+        "premise: M holds no database drop fact"
+    );
+
+    // Losing stage FIRST takes definition_floor = T from a snapshot page whose sender had collected the drop fact.
+    let (sender, _ds) = a_sender_whose_stage_holds_a_floor(&w, w.t);
+    let page = sender.snapshot_page(None, Some(the_stage_id())).expect("the sender's page");
+    apply_the_page(&m, &sender, the_stage_id(), &page);
+    assert_eq!(
+        floor_of(&m, FIRST),
+        Some(w.t),
+        "premise: losing stage FIRST holds definition_floor T"
+    );
+
+    // Now the losing binding for FIRST arrives: SECOND stays served (took_effect != SECOND's binding),
+    // FIRST is buried as bound-out, and its join raises SECOND's definition_floor to T.
+    window(&m, std::slice::from_ref(&w.bind_first));
+    assert_eq!(served(&m), SECOND, "SECOND remains served");
+    assert_eq!(floor_of(&m, SECOND), Some(w.t), "SECOND's definition floor rose to T");
+    assert!(
+        !index_on(&m, SECOND),
+        "x, stamped at or below the raised floor, must be removed from the already-served physical"
+    );
+    assert_eq!(index_rows(&m, SECOND, INDEX), 0, "and none of x's index entry rows remain");
+    assert!(
+        entries_of_index(&m, SECOND, "kept") > 0,
+        "the index stamped above T remains with its entries"
+    );
+    assert_eq!(
+        index_tombstone_count(&m, SECOND),
+        0,
+        "no synthetic index tombstone is written for flooring by the definition floor"
+    );
+    assert_backup_restores(&m, "join from losing stage into already-served physical");
+}
+
+/// A post-drop row under a later plain drop (not a register event) that holds a unique index stamped
+/// at or below the plain drop must not build that index or queue any unique violation during the flip's join.
+#[test]
+fn a_post_drop_row_unique_index_at_or_below_a_plain_drop_is_not_built_by_the_flip_join() {
+    let w = world();
+    let (m, _dm) = engine();
+    m.create_collection(DB, "orders").expect("identity created");
+    m.apply_batch(std::slice::from_ref(&w.stages[0])).expect("FIRST stage applied");
+
+    let wall = w.bind_first.stamp.hlc.wall_ms;
+    let logical_drop_wall = wall + 10;
+    let unique_wall = wall + 20;
+    let plain_drop_wall = wall + 30;
+    let second_stage_wall = wall + 40;
+    let second_bind_wall = wall + 60;
+
+    // Bind FIRST, then drop logically at logical_drop_wall so the name reads dropped and holds a post-drop row.
+    window(&m, std::slice::from_ref(&w.bind_first));
+    assert_eq!(served(&m), FIRST, "premise: FIRST served");
+    let logical_drop = drop_of(&w._author.0, logical_drop_wall);
+    window(&m, std::slice::from_ref(&logical_drop));
+    assert_eq!(logical_drops_in_effect(&m), 1, "premise: one logical drop in effect");
+
+    // Deliver a database drop entry at plain_drop_wall (> unique_wall), which is not a register LogicalDrop event.
+    let (node, epoch) = (w._author.0.node_id(), w._author.0.epoch());
+    let db_drop_entry = OplogEntry {
+        stamp: Stamp::new(Hlc::new(plain_drop_wall, 0), node, epoch),
+        kind: OpKind::DropCollection,
+        collection: kimmy_core::database_drop_id(DB),
+        doc_id: None,
+        body: Some(
+            bson::serialize_to_vec(&CollectionRef {
+                db: DB.into(),
+                name: kimmy_core::DATABASE_DROP_NAME.into(),
+            })
+            .expect("body encodes"),
+        ),
+        meta: None,
+    };
+    window(&m, std::slice::from_ref(&db_drop_entry));
+
+    // Create SECOND strictly above plain_drop_wall and insert two duplicate documents into it so
+    // building u_1 would trigger a unique violation.
+    let (author2, _da2) = engine();
+    author2.advance_clock_past(&Stamp::new(
+        Hlc::new(second_stage_wall, 0),
+        author2.node_id(),
+        author2.epoch(),
+    ));
+    let deadline = Hlc::new(second_bind_wall + 60_000, 0);
+    author2
+        .create_stage(DB, SECOND, MergePolicy::Document, deadline)
+        .expect("author2 creates SECOND above db drop");
+    let second_stage_entry = everything(&author2)
+        .into_iter()
+        .find(|e| {
+            e.kind == OpKind::CreateCollection && e.collection == CollectionId::derive(DB, SECOND)
+        })
+        .expect("SECOND stage creation entry");
+    m.apply_batch(std::slice::from_ref(&second_stage_entry)).expect("SECOND stage applied");
+    let second = m.get_collection(DB, SECOND).expect("SECOND held");
+    for id in [501i64, 502] {
+        m.insert(&second, doc! { "_id": id, "u": 7i64 }).expect("duplicate key inserted");
+    }
+
+    // Seed u_1 into the post-drop row AFTER SECOND's creation (whose commit ran ended_marks) with
+    // post_row.definition_floor below unique_wall so ONLY drops_floor covers u_1 during the join.
+    {
+        let txn = m.begin_write(crate::engine::WriterHolder::Ddl).expect("write txn");
+        let mut row =
+            crate::register::post_row(&txn, DB, "orders").expect("post row").unwrap_or_default();
+        row.indexes.clear();
+        row.indexes.push(IndexMeta {
+            id: IndexMeta::derive_id("u_1"),
+            name: "u_1".into(),
+            fields: vec![IndexField::ascending("u")],
+            unique: true,
+            enforcement: Enforcement::Local,
+            multikey: false,
+            expire_after_secs: None,
+            partial_filter: None,
+            created: Some(Stamp::new(Hlc::new(unique_wall, 0), node, epoch)),
+        });
+        row.definition_floor = Some(Hlc::new(logical_drop_wall, 0));
+        crate::register::write_post_row(&txn, DB, "orders", &row).expect("write post row");
+        txn.commit().expect("commit");
+    }
+    // Verify premises right before flipping to SECOND.
+    {
+        let txn = m.begin_write(crate::engine::WriterHolder::Ddl).expect("read post row");
+        let row =
+            crate::register::post_row(&txn, DB, "orders").expect("post row").expect("present");
+        assert_eq!(row.indexes.len(), 1, "premise: u_1 is in the post-drop row before the flip");
+        assert_eq!(
+            row.definition_floor,
+            Some(Hlc::new(logical_drop_wall, 0)),
+            "premise: post-drop row's own floor is below u_1"
+        );
+        txn.abort().expect("abort");
+    }
+    assert_eq!(
+        logical_drops_in_effect(&m),
+        1,
+        "premise: still only the older logical drop in REGISTER"
+    );
+    assert_eq!(
+        crate::ended_marks::drops_floor_at(
+            &m.db().begin_read().unwrap(),
+            kimmy_core::database_drop_id(DB),
+        )
+        .unwrap(),
+        Some(db_drop_entry.stamp.hlc),
+        "premise: database drops_floor is above u_1"
+    );
+
+    let (builds, violations) = (m.index_builds_for_tests(), m.unique_violations());
+    let bind_second = bind_of(&author2, second_bind_wall, SECOND);
+    window(&m, std::slice::from_ref(&bind_second));
+    assert_eq!(served(&m), SECOND, "premise: SECOND is now served");
+    assert!(
+        m.get_collection(DB, SECOND).expect("SECOND held").index("u_1").is_none(),
+        "u_1 at or below the plain drop is not present on SECOND"
+    );
+    assert_eq!(
+        m.index_builds_for_tests(),
+        builds,
+        "the flip's join must not build a unique index at or below drops_floor"
+    );
+    assert_eq!(
+        m.unique_violations(),
+        violations,
+        "no unique violation may be reported for an index below drops_floor"
+    );
+    assert_backup_restores(&m, "post-drop row unique index under plain drop");
+}
+
+/// A sender that flipped unfloored (stage carries x and no definition_floor) and a joiner that
+/// holds the drop fact: after taking the sender's whole-database pages, the joiner's grant pass
+/// floors x and raises definition_floor to the drop.
+#[test]
+fn a_joiner_holding_a_drop_fact_floors_a_stage_received_unfloored_from_a_sender() {
+    let w = world();
+    // Sender S flipped without knowing the drop: its stage carries x and definition_floor == None.
+    let (s, _ds) = engine();
+    s.create_collection(DB, "orders").expect("orders created");
+    stage_copy_and_flip(&s, &w);
+    assert!(index_on(&s, FIRST), "premise: sender flipped unfloored and holds x");
+    assert_eq!(floor_of(&s, FIRST), None, "premise: sender's stage holds no definition floor");
+
+    // Joiner J holds the plain drop fact at T (and no register events yet).
+    let (j, _dj) = engine();
+    j.apply_batch(&w.life[..2]).expect("joiner applies first life and drop at T");
+    assert_eq!(
+        crate::ended_marks::drops_floor_at(&j.db().begin_read().unwrap(), orders_id()).unwrap(),
+        Some(w.t),
+        "premise: joiner holds drop fact at T"
+    );
+
+    // Pull whole-database pages from S to J.
+    let mut progress = crate::SnapshotProgress::whole_database();
+    loop {
+        let page = s.snapshot_page(progress.after().cloned(), None).expect("sender page");
+        if let Some(st) = page.collections.iter().find(|c| c.name == FIRST) {
+            assert!(st.indexes.iter().any(|i| i.name == INDEX), "premise: sender's page carries x");
+            assert_eq!(st.definition_floor, None, "premise: sender's page carries no floor");
+        }
+        j.apply_snapshot_page(s.node_id(), &mut progress, &page).expect("apply page");
+        if progress.is_complete() {
+            break;
+        }
+    }
+
+    assert_eq!(served(&j), FIRST, "joiner serves the stage");
+    assert_eq!(floor_of(&j, FIRST), Some(w.t), "joiner's stage holds definition_floor T");
+    assert!(!index_on(&j, FIRST), "x at or below T is floored on the joiner");
+    assert_eq!(index_rows(&j, FIRST, INDEX), 0, "and x's entries are gone");
+    assert!(entries_of_index(&j, FIRST, "kept") > 0, "kept above T stays");
+    assert_backup_restores(&j, "joiner with drop fact taking unfloored stage");
+}
+
+/// A drop that is not a register event (here a database drop) arriving below a served stage, by entry
+/// and by whole-database snapshot page, removes definitions at or below it and raises definition_floor.
+#[test]
+fn a_drop_that_is_no_register_event_arriving_below_a_served_stage_floors_it_by_entry_and_by_page() {
+    let w = world();
+    let db_drop_entry = OplogEntry {
+        stamp: Stamp::new(w.t, w._author.0.node_id(), w._author.0.epoch()),
+        kind: OpKind::DropCollection,
+        collection: kimmy_core::database_drop_id(DB),
+        doc_id: None,
+        body: Some(
+            bson::serialize_to_vec(&CollectionRef {
+                db: DB.into(),
+                name: kimmy_core::DATABASE_DROP_NAME.into(),
+            })
+            .expect("body encodes"),
+        ),
+        meta: None,
+    };
+    let db_drop_hlc = db_drop_entry.stamp.hlc;
+    assert!(
+        db_drop_hlc < w.bind_first.stamp.hlc,
+        "premise: the database drop is below the stage's binding"
+    );
+    // Build a copy index stamped at db_drop_hlc (at or below the database drop) and a kept index above it.
+    let copy_at_drop = named_index_entry(&w._author.0, FIRST, INDEX, "t", db_drop_hlc.wall_ms);
+    let copy_above = named_index_entry(&w._author.0, FIRST, "kept", "k", db_drop_hlc.wall_ms + 5);
+
+    // Leg 1: by entry.
+    {
+        let (m, _dm) = engine();
+        m.create_collection(DB, "orders").expect("orders");
+        m.apply_batch(&w.stages).expect("stages");
+        let first = m.get_collection(DB, FIRST).expect("FIRST");
+        m.insert(&first, doc! { "_id": 1i64, "t": 1i64, "k": 1i64 }).expect("doc");
+        window(&m, &[copy_at_drop.clone(), copy_above.clone(), w.bind_first.clone()]);
+        assert_eq!(served(&m), FIRST, "premise (entry): FIRST served");
+        assert!(index_on(&m, FIRST), "premise (entry): x held before drop");
+        assert_eq!(floor_of(&m, FIRST), None, "premise (entry): no floor yet");
+
+        // Deliver the database drop entry: it is below the binding's stamp and is not a register event.
+        window(&m, std::slice::from_ref(&db_drop_entry));
+        assert_eq!(served(&m), FIRST, "FIRST stays served (database drop is below binding)");
+        assert!(
+            floor_of(&m, FIRST).is_some_and(|f| f >= db_drop_hlc),
+            "entry leg: definition_floor raised to the database drop"
+        );
+        assert!(!index_on(&m, FIRST), "entry leg: x at or below the drop is gone");
+        assert_eq!(index_rows(&m, FIRST, INDEX), 0, "entry leg: x entries are gone");
+        assert!(entries_of_index(&m, FIRST, "kept") > 0, "entry leg: kept above the drop remains");
+        assert_backup_restores(&m, "non-event database drop by entry");
+    }
+
+    // Leg 2: by whole-database snapshot page.
+    {
+        let (m, _dm) = engine();
+        m.create_collection(DB, "orders").expect("orders");
+        m.apply_batch(&w.stages).expect("stages");
+        let first = m.get_collection(DB, FIRST).expect("FIRST");
+        m.insert(&first, doc! { "_id": 1i64, "t": 1i64, "k": 1i64 }).expect("doc");
+        window(&m, &[copy_at_drop, copy_above, w.bind_first.clone()]);
+        assert_eq!(served(&m), FIRST, "premise (page): FIRST served");
+        assert!(index_on(&m, FIRST), "premise (page): x held before page");
+        assert_eq!(floor_of(&m, FIRST), None, "premise (page): no floor yet");
+
+        // A sender that holds the database drop at db_drop_hlc.
+        let (s, _ds) = engine();
+        window(&s, std::slice::from_ref(&db_drop_entry));
+        let mut progress = crate::SnapshotProgress::whole_database();
+        loop {
+            let page = s.snapshot_page(progress.after().cloned(), None).expect("sender page");
+            m.apply_snapshot_page(s.node_id(), &mut progress, &page).expect("apply page");
+            if progress.is_complete() {
+                break;
+            }
+        }
+        assert_eq!(served(&m), FIRST, "page leg: FIRST stays served");
+        assert!(
+            floor_of(&m, FIRST).is_some_and(|f| f >= db_drop_hlc),
+            "page leg: definition_floor raised to the database drop"
+        );
+        assert!(!index_on(&m, FIRST), "page leg: x at or below the drop is gone");
+        assert_eq!(index_rows(&m, FIRST, INDEX), 0, "page leg: x entries are gone");
+        assert!(entries_of_index(&m, FIRST, "kept") > 0, "page leg: kept above the drop remains");
+        assert_backup_restores(&m, "non-event database drop by page");
+    }
+}
+
+/// After a floored flip and a retention pass that collects the drop fact, the physical's
+/// definition_floor stays in place, refuses definitions at or below it (by entry and by page),
+/// and is carried by read_held onto the next flip's physical.
+#[test]
+fn a_floored_flip_keeps_its_floor_through_retention_and_passes_it_to_the_next_flip() {
+    let w = world();
+    let (m, _dm) = member(&w);
+    window(&m, std::slice::from_ref(&w.bind_first));
+    assert_eq!(served(&m), FIRST, "premise: FIRST served");
+    assert_eq!(floor_of(&m, FIRST), Some(w.t), "premise: FIRST holds floor T");
+
+    // Collect the drop fact via retention at a cutoff past the first flip (and below the later binding).
+    let cutoff = Hlc::new(w.bind_first.stamp.hlc.wall_ms + 1, 0);
+    let expired = m.scan_dropped_collections(cutoff).expect("scan dropped");
+    m.remove_dropped_collections(&expired, cutoff).expect("remove dropped");
+    assert_eq!(
+        crate::ended_marks::drop_facts_of(&m.db().begin_read().unwrap(), orders_id()).unwrap(),
+        Vec::new(),
+        "premise: retention collected the drop fact under orders"
+    );
+    assert_eq!(
+        floor_of(&m, FIRST),
+        Some(w.t),
+        "the physical's definition_floor survives retention"
+    );
+
+    // A definition at T arriving by entry is still history on FIRST.
+    let late_at_t = named_index_entry(&w._author.0, FIRST, "late_entry", "t", w.t.wall_ms);
+    window(&m, std::slice::from_ref(&late_at_t));
+    assert!(
+        !the_stage_holds(&m, "late_entry"),
+        "entry at or below floor is history after retention"
+    );
+
+    // A definition at T arriving by page is still history on FIRST.
+    let (s, _ds) = engine();
+    s.apply_batch(&w.stages).expect("sender stages");
+    let page_idx = named_index_entry(&w._author.0, FIRST, "late_page", "p", w.t.wall_ms);
+    window(&s, std::slice::from_ref(&page_idx));
+    let page = s.snapshot_page(None, Some(the_stage_id())).expect("sender page");
+    apply_the_page(&m, &s, the_stage_id(), &page);
+    assert!(
+        !the_stage_holds(&m, "late_page"),
+        "page definition at or below floor is history after retention"
+    );
+    assert_eq!(floor_of(&m, FIRST), Some(w.t), "definition_floor unchanged");
+
+    // Next flip to SECOND: read_held carries FIRST's own definition_floor to SECOND even with the fact gone.
+    window(&m, std::slice::from_ref(&w.bind_second));
+    assert_eq!(served(&m), SECOND, "premise: SECOND served");
+    assert_eq!(
+        floor_of(&m, SECOND),
+        Some(w.t),
+        "SECOND inherits the definition_floor from FIRST even after the drop fact was collected"
+    );
+    let late_on_second = named_index_entry(&w._author.0, SECOND, "late_second", "t", w.t.wall_ms);
+    window(&m, std::slice::from_ref(&late_on_second));
+    assert!(
+        m.get_collection(DB, SECOND).expect("SECOND held").index("late_second").is_none(),
+        "a definition at or below the carried floor is history on the next physical too"
+    );
 }

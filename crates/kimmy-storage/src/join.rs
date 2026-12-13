@@ -27,6 +27,18 @@ use crate::meta::{CollectionMeta, IndexMeta};
 use crate::tables;
 use crate::walk::open_walk_table_in;
 
+/// What [`Engine::adopt_definition_floor`] did when adopting a higher `definition_floor`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FloorAdopted {
+    /// Whether the collection's `definition_floor` rose (`false` when the collection was absent
+    /// or already held a floor at or above the offered one).
+    pub raised: bool,
+    /// Names of indexes removed because they were stamped at or below the adopted floor.
+    pub indexes_removed: Vec<String>,
+    /// Whether a validator was removed because it was changed at or below the adopted floor.
+    pub validator_removed: bool,
+}
+
 /// What a flip's joins leave for after the commit: the violations their builds found, the `unkeyedDocument` entries they appended (durable
 /// with the flip, published once it is), and how many documents they filed unkeyed.
 #[derive(Default)]
@@ -329,19 +341,22 @@ impl Engine {
         Ok(Absent::Written)
     }
 
-    /// Adopt the definition floor `floor` a snapshot page carries, which the caller has held to what the sender's coverage names (ADR-163;
-    /// Q6.6). The clock passes it first, as it passes an incarnation floor: a definition this member minted below an adopted floor
-    /// would be history here and on no other member. Then, in one transaction, the physical's definition floor is raised to it if it is
-    /// higher than the one held (never lowered, never the incarnation floor), and what the physical already holds at or below it is floored
-    /// as the flip floors a new physical: the index definitions, with their entry rows, and a validator. No index tombstone is written: the
-    /// floor itself makes an entry at or below it history (`definition_of_an_ended_life`). Nothing is done for a physical this member does not
-    /// hold (the caller restores it first) or one whose floor is already at or above `floor`.
-    pub(crate) fn adopt_definition_floor(
+    /// Adopt the definition floor `floor` carried by a snapshot page or definition probe, which the
+    /// caller has held to what the sender's coverage or cut names (ADR-163). The clock passes it
+    /// first, as it passes an incarnation floor: a definition this member minted below an adopted
+    /// floor would be history here and on no other member. Then, in one transaction, the physical's
+    /// definition floor is raised to it if it is higher than the one held (never lowered, never the
+    /// incarnation floor), and what the physical already holds at or below it is floored as the flip
+    /// floors a new physical: the index definitions, with their entry rows, and a validator. No
+    /// index tombstone is written: the floor itself makes an entry at or below it history
+    /// (`definition_of_an_ended_life`). Nothing is done for a physical this member does not hold or
+    /// one whose floor is already at or above `floor`.
+    pub fn adopt_definition_floor(
         &self,
         db: &str,
         physical: &str,
         floor: Hlc,
-    ) -> Result<()> {
+    ) -> Result<FloorAdopted> {
         self.witness_hlc(floor);
         let txn = self.begin_write(crate::engine::WriterHolder::Ddl)?;
         let held: Option<CollectionMeta> = {
@@ -353,17 +368,18 @@ impl Engine {
         };
         let Some(mut meta) = held else {
             txn.abort()?;
-            return Ok(());
+            return Ok(FloorAdopted::default());
         };
         if meta.definition_floor.is_some_and(|own| own >= floor) {
             txn.abort()?;
-            return Ok(());
+            return Ok(FloorAdopted::default());
         }
         meta.definition_floor = Some(floor);
         Self::put_collection_meta(&txn, &meta)?;
-        self.floor_definitions_in_txn(&txn, db, physical, floor)?;
+        let (indexes_removed, validator_removed) =
+            self.floor_definitions_in_txn(&txn, db, physical, floor)?;
         txn.commit()?;
-        Ok(())
+        Ok(FloorAdopted { raised: true, indexes_removed, validator_removed })
     }
 
     /// Raise the definition floor of every swapped name settled in `txn` to the fold's `L*` (raise-only, never lowers),
@@ -400,7 +416,8 @@ impl Engine {
                     self.witness_hlc(settled.floor);
                     meta.definition_floor = Some(settled.floor);
                     Self::put_collection_meta(txn, &meta)?;
-                    self.floor_definitions_in_txn(txn, &settled.db, physical, settled.floor)?;
+                    let _ =
+                        self.floor_definitions_in_txn(txn, &settled.db, physical, settled.floor)?;
                     changed_collections = true;
                 }
                 Serves::Absent => {
@@ -456,33 +473,38 @@ impl Engine {
         db: &str,
         physical: &str,
         floor: Hlc,
-    ) -> Result<()> {
+    ) -> Result<(Vec<String>, bool)> {
         let mut n: CollectionMeta = {
             let collections = txn.open_table(tables::COLLECTIONS)?;
-            let Some(row) = collections.get((db, physical))? else { return Ok(()) };
+            let Some(row) = collections.get((db, physical))? else {
+                return Ok((Vec::new(), false));
+            };
             serde_json::from_slice(row.value())?
         };
         let fill = self.walk(WalkScope::Background);
-        let ended: Vec<u32> = n
-            .indexes
-            .iter()
-            .filter(|i| i.created.is_none_or(|c| c.hlc <= floor))
-            .map(|i| i.id)
-            .collect();
+        let mut ended_ids: Vec<u32> = Vec::new();
+        let mut ended_names: Vec<String> = Vec::new();
+        for index in &n.indexes {
+            if index.created.is_none_or(|c| c.hlc <= floor) {
+                ended_ids.push(index.id);
+                ended_names.push(index.name.clone());
+            }
+        }
         let validator_ended =
             n.validator_changed.is_none_or(|c| c.hlc <= floor) && n.validator.is_some();
-        if ended.is_empty() && !validator_ended {
-            return Ok(());
+        if ended_ids.is_empty() && !validator_ended {
+            return Ok((Vec::new(), false));
         }
-        for id in &ended {
+        for id in &ended_ids {
             let mut entries = open_walk_table_in(txn, tables::INDEX_ENTRIES, fill)?;
             index::clear_index_entries(&mut entries, index::index_id_range(n.id, *id))?;
         }
-        n.indexes.retain(|i| !ended.contains(&i.id));
+        n.indexes.retain(|i| !ended_ids.contains(&i.id));
         if validator_ended {
             n.validator = None;
             n.validator_changed = None;
         }
-        Self::put_collection_meta(txn, &n)
+        Self::put_collection_meta(txn, &n)?;
+        Ok((ended_names, validator_ended))
     }
 }

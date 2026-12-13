@@ -2194,6 +2194,7 @@ mod tests {
                     name: "y".into(),
                     hash: serde_bytes::ByteBuf::from(vec![2; 16]),
                 }],
+                definition_floor: Some(kimmy_core::Hlc::new(1234, 5)),
             }],
         };
         let answered = Message::Divergence {
@@ -2273,6 +2274,7 @@ mod tests {
             above: None,
             definitions: Vec::new(),
             refused: Vec::new(),
+            definition_floor: None,
         })
         .unwrap();
         let unknown_reason = bson::bson!({

@@ -161,6 +161,23 @@ pub(crate) enum Step {
     Rewind {
         m: u8,
     },
+    /// Member `m` creates stage slot `s` of collection `c` (`{name}.__stg.g{s}`).
+    Stage {
+        m: u8,
+        c: u8,
+        s: u8,
+    },
+    /// Member `m` (the stage's creator) binds stage slot `s` of collection `c` below its deadline
+    /// (at most once per stage).
+    Bind {
+        m: u8,
+        c: u8,
+        s: u8,
+    },
+}
+
+fn stage_name(c: u8, s: u8) -> String {
+    format!("{}.__stg.g{s}", NAMES[c as usize])
 }
 
 /// The oplog window of a [`Step::Retention`] pass.
@@ -196,6 +213,8 @@ impl Step {
                 | Step::DropIndex { .. }
                 | Step::Drop { .. }
                 | Step::DropDb { .. }
+                | Step::Stage { .. }
+                | Step::Bind { .. }
         )
     }
 }
@@ -232,6 +251,8 @@ impl std::fmt::Display for Op {
             Step::Purge { m } => write!(f, "{}.purge", l(m)),
             Step::Retention { m } => write!(f, "{}.retention@{t}", l(m)),
             Step::Rewind { m } => write!(f, "{}.rewind@{t}", l(m)),
+            Step::Stage { m, c, s } => write!(f, "{}.stage({},{s})@{t}", l(m), n(c)),
+            Step::Bind { m, c, s } => write!(f, "{}.bind({},{s})@{t}", l(m), n(c)),
         }
     }
 }
@@ -318,6 +339,14 @@ pub(crate) fn parse(text: &str) -> Vec<Op> {
                 "dropindex" => {
                     let (c, ix) = arg.split_once(',').expect("collection,index");
                     Step::DropIndex { m, c: coll(c), ix: if ix == "k_1" { 0 } else { 2 } }
+                }
+                "stage" => {
+                    let (c, s) = arg.split_once(',').expect("collection,slot");
+                    Step::Stage { m, c: coll(c), s: s.parse().expect("a stage slot") }
+                }
+                "bind" => {
+                    let (c, s) = arg.split_once(',').expect("collection,slot");
+                    Step::Bind { m, c: coll(c), s: s.parse().expect("a stage slot") }
                 }
                 _ => panic!("a step: {s}"),
             };
@@ -858,6 +887,96 @@ impl Cluster {
                 // The restore command exits; the node starts on the rewound store.
                 self.restart(m)?;
             }
+            Step::Stage { m, c, s } => {
+                let m = m as usize;
+                self.clock(m, op.t);
+                let physical = stage_name(c, s);
+                let deadline = Hlc::new(self.base + u64::from(op.t) + 60_000, 0);
+                match self.e(m).create_stage(
+                    DB,
+                    &physical,
+                    kimmy_core::MergePolicy::Document,
+                    deadline,
+                ) {
+                    Ok(meta) => {
+                        let note = format!(
+                            "{} staged {physical} at {}",
+                            LETTERS[m],
+                            self.hlc(meta.created)
+                        );
+                        self.note(note);
+                    }
+                    Err(StorageError::Core(kimmy_core::Error::CollectionExists { .. })) => {
+                        self.note(format!("{} holds {physical} already", LETTERS[m]));
+                    }
+                    Err(e) => return Err(err("create_stage", e)),
+                }
+            }
+            Step::Bind { m, c, s } => {
+                let m = m as usize;
+                let physical = stage_name(c, s);
+                let Ok(meta) = self.e(m).get_collection(DB, &physical) else {
+                    self.note(format!("{} lacks stage {physical}: no bind", LETTERS[m]));
+                    return Ok(());
+                };
+                let Some(stage_info) = meta.stage else {
+                    return Ok(());
+                };
+                if stage_info.created.origin() != self.e(m).origin() {
+                    return Ok(());
+                }
+                self.clock(m, op.t);
+                let now = self
+                    .e(m)
+                    .version_vector()
+                    .map_err(|e| err("version_vector", e))?
+                    .get(self.e(m).origin());
+                let wall_ms = (self.base + u64::from(op.t))
+                    .max(stage_info.created.hlc.wall_ms + 1)
+                    .max(now.wall_ms + 1);
+                let hlc = Hlc::new(wall_ms, 0);
+                if hlc >= stage_info.info.deadline {
+                    self.note(format!("{} past deadline for {physical}: no bind", LETTERS[m]));
+                    return Ok(());
+                }
+                let stamp = Stamp::new(hlc, self.e(m).node_id(), self.e(m).epoch());
+                let body = kimmy_core::CollectionBind {
+                    db: DB.into(),
+                    name: NAMES[c as usize].into(),
+                    physical: physical.clone(),
+                };
+                let entry = kimmy_core::OplogEntry {
+                    stamp,
+                    kind: kimmy_core::OpKind::BindCollection,
+                    collection: CollectionId::derive(DB, NAMES[c as usize]),
+                    doc_id: None,
+                    body: Some(
+                        bson::serialize_to_vec(&body).map_err(|e| err("serialize bind", e))?,
+                    ),
+                    meta: None,
+                };
+                let mut theirs = kimmy_core::VersionVector::default();
+                theirs.observe(stamp);
+                let mine = self.e(m).witnessed_vector().map_err(|e| err("witnessed_vector", e))?;
+                let mut out = SyncOutcome::default();
+                self.e(m)
+                    .apply_peer_window_into(
+                        &theirs,
+                        Some(&mine),
+                        std::slice::from_ref(&entry),
+                        PeerWindow {
+                            scanned_to: stamp.hlc,
+                            exhausted: true,
+                            passed_through: None,
+                            asked_partial: false,
+                        },
+                        &mut out,
+                    )
+                    .map_err(|e| err("apply bind", e))?;
+                self.e(m).advance_clock_past(&stamp);
+                let note = format!("{} bound {physical} at {}", LETTERS[m], self.stamp(stamp));
+                self.note(note);
+            }
         }
         // The drops a local step minted, read as the tombstones it wrote.
         if let Some(before) = before {
@@ -886,6 +1005,8 @@ impl Cluster {
             | Step::DropIndex { m, .. }
             | Step::Drop { m, .. }
             | Step::DropDb { m }
+            | Step::Stage { m, .. }
+            | Step::Bind { m, .. }
             | Step::Restart { m }
             | Step::Gc { m }
             | Step::AgeOut { m }
@@ -1961,10 +2082,12 @@ impl Rng {
 /// Which steps a track draws from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Track {
-    /// Every step but aging out.
+    /// Every step but aging out (plain collections only).
     Full,
-    /// Every step, aging out included.
+    /// Every step, aging out included (plain collections only).
     AgedOut,
+    /// Plain steps plus `Stage` and `Bind` (one binding per stage, by its creator, below its deadline).
+    Swapped,
 }
 
 /// A schedule of `len` steps from `seed`. Each member's clock runs at a skew drawn
@@ -1983,6 +2106,9 @@ pub(crate) fn generate(seed: u64, len: usize, track: Track) -> Vec<Op> {
     }
     let mut g: i64 = 100;
     let coll = |rng: &mut Rng| if rng.below(5) == 0 { ITEMS } else { ORDERS };
+    // For Track::Swapped: stages created so far as `(creator, coll, slot, created_t, bound)`.
+    let mut stages: Vec<(u8, u8, u8, u32, bool)> = Vec::new();
+    let mut next_slot: u8 = 0;
     for i in 0..len {
         g += 10;
         // A schedule opens with a creation, so its steps have something to act on.
@@ -1997,6 +2123,95 @@ pub(crate) fn generate(seed: u64, len: usize, track: Track) -> Vec<Op> {
         if rng.below(12) == 0 {
             let m = rng.below(3) as usize;
             skew[m] = skews[rng.below(skews.len() as u64) as usize];
+        }
+        if track == Track::Swapped {
+            let roll = rng.below(100);
+            let (step, forced_t) = match roll {
+                0..=8 => (Step::Create { m: rng.member(), c: coll(&mut rng) }, None),
+                9..=18 => {
+                    let m = rng.member();
+                    let c = coll(&mut rng);
+                    let s = next_slot;
+                    next_slot = next_slot.wrapping_add(1);
+                    let t = (g + skew[m as usize]).max(1) as u32;
+                    stages.push((m, c, s, t, false));
+                    (Step::Stage { m, c, s }, Some(t))
+                }
+                19..=30 => {
+                    let unbound: Vec<usize> = stages
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (_, _, _, _, bound))| !*bound)
+                        .map(|(idx, _)| idx)
+                        .collect();
+                    if let Some(&pick) = (!unbound.is_empty())
+                        .then(|| &unbound[rng.below(unbound.len() as u64) as usize])
+                    {
+                        let (creator, c, s, stage_t, ref mut bound) = stages[pick];
+                        *bound = true;
+                        let t = ((g + skew[creator as usize]).max(1) as u32).max(stage_t + 1);
+                        (Step::Bind { m: creator, c, s }, Some(t))
+                    } else {
+                        let m = rng.member();
+                        let c = coll(&mut rng);
+                        let s = next_slot;
+                        next_slot = next_slot.wrapping_add(1);
+                        let t = (g + skew[m as usize]).max(1) as u32;
+                        stages.push((m, c, s, t, false));
+                        (Step::Stage { m, c, s }, Some(t))
+                    }
+                }
+                31..=44 => (
+                    Step::Write { m: rng.member(), c: coll(&mut rng), d: 1 + rng.below(3) as u8 },
+                    None,
+                ),
+                45..=48 => (
+                    Step::Delete { m: rng.member(), c: coll(&mut rng), d: 1 + rng.below(3) as u8 },
+                    None,
+                ),
+                49..=52 => (
+                    Step::Index { m: rng.member(), c: coll(&mut rng), ix: rng.below(3) as u8 },
+                    None,
+                ),
+                53..=54 => (
+                    Step::DropIndex { m: rng.member(), c: coll(&mut rng), ix: rng.below(3) as u8 },
+                    None,
+                ),
+                55..=63 => (Step::Drop { m: rng.member(), c: coll(&mut rng) }, None),
+                64..=67 => (Step::DropDb { m: rng.member() }, None),
+                68..=79 => {
+                    let (to, from) = rng.pair();
+                    (Step::Pull { to, from }, None)
+                }
+                80..=83 => {
+                    let (to, from) = rng.pair();
+                    (Step::PullShort { to, from }, None)
+                }
+                84..=88 => {
+                    let (to, from) = rng.pair();
+                    (Step::Scoped { to, from, c: coll(&mut rng) }, None)
+                }
+                89..=95 => {
+                    let (to, from) = rng.pair();
+                    (Step::Whole { to, from }, None)
+                }
+                96..=97 if purger_off => (Step::Purge { m: rng.member() }, None),
+                _ => (Step::Restart { m: rng.member() }, None),
+            };
+            let t = forced_t.unwrap_or_else(|| match step {
+                Step::Create { m, .. }
+                | Step::Write { m, .. }
+                | Step::Delete { m, .. }
+                | Step::Index { m, .. }
+                | Step::DropIndex { m, .. }
+                | Step::Drop { m, .. }
+                | Step::DropDb { m }
+                | Step::Stage { m, .. }
+                | Step::Bind { m, .. } => (g + skew[m as usize]).max(1) as u32,
+                _ => 0,
+            });
+            ops.push(Op { step, t });
+            continue;
         }
         let roll = rng.below(100);
         let step = match roll {
@@ -4239,7 +4454,7 @@ pub(crate) fn enumerate(alphabet: &[Step], depth: usize) -> Vec<Vec<Op>> {
     fn effective(step: Step, k: &Knows, position: usize) -> Option<Knows> {
         let mut next = k.clone();
         match step {
-            Create { m, .. } => {
+            Create { m, .. } | Stage { m, .. } | Bind { m, .. } => {
                 next.may_hold[m as usize] = true;
                 next.knows[m as usize] |= 1 << position;
             }

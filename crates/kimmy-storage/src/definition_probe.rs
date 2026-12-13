@@ -150,6 +150,10 @@ pub struct DefinitionEntry {
     /// still above the standing life's floor **and valid on its own side**, each
     /// with its kind. The requester applies that kind's shape against both lists.
     pub refused: Vec<WireRefusal>,
+    /// The responder's persisted `definition_floor` for this collection, when
+    /// the entry is compared (not deferred) and the request's cut names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition_floor: Option<Hlc>,
 }
 
 /// One definition on the wire: its kind, its name (empty for the vector
@@ -240,6 +244,10 @@ pub struct DefinitionVerdict {
     /// the cut cannot cover (a decommissioned node's last create), which the
     /// caller names after a while (h2-N4).
     pub above: Option<(Origin, Hlc)>,
+    /// A higher `definition_floor` carried by the peer on a compared entry
+    /// (including `Explained`), named by the request's cut, strictly above this
+    /// side's own `definition_floor`.
+    pub adopt_floor: Option<Hlc>,
 }
 
 /// What a contact's definition probe came to, for the caller to count.
@@ -272,6 +280,8 @@ struct Facet {
     above: Option<Origin>,
     /// The standing life's incarnation floor, which a refusal hint must be above.
     floor: Option<Hlc>,
+    /// The standing physical's persisted definition floor, if any.
+    definition_floor: Option<Hlc>,
 }
 
 /// A 16-byte hash from the wire, if it is one.
@@ -337,7 +347,14 @@ impl Engine {
             };
             facets.insert(
                 meta.id,
-                Facet { digest, list, deferred, above, floor: meta.floor_in_force() },
+                Facet {
+                    digest,
+                    list,
+                    deferred,
+                    above,
+                    floor: meta.floor_in_force(),
+                    definition_floor: meta.definition_floor,
+                },
             );
         }
         Ok(facets)
@@ -427,6 +444,15 @@ impl Engine {
         let detail: BTreeSet<CollectionId> = ask.detail.iter().copied().collect();
         let mut entries = Vec::new();
         for (id, facet) in &facets {
+            // Only compared (non-deferred) entries carry a definition floor, and only when the
+            // request's cut names it (`hlc_is_named`: some origin's component reaches the floor).
+            let definition_floor = if facet.deferred.is_none() {
+                facet
+                    .definition_floor
+                    .filter(|floor| crate::snapshot::hlc_is_named(*floor, &ask.cut))
+            } else {
+                None
+            };
             let mut entry = DefinitionEntry {
                 collection: *id,
                 digest: bytes_of(facet.digest),
@@ -434,6 +460,7 @@ impl Engine {
                 above: facet.above,
                 definitions: Vec::new(),
                 refused: Vec::new(),
+                definition_floor,
             };
             if facet.deferred.is_none() && detail.contains(id) {
                 entry.definitions = facet
@@ -494,7 +521,12 @@ impl Engine {
                 // half's business.
                 continue;
             };
-            let verdict = |outcome| DefinitionVerdict { collection: id, outcome, above: None };
+            let verdict = |outcome| DefinitionVerdict {
+                collection: id,
+                outcome,
+                above: None,
+                adopt_floor: None,
+            };
             let reason = if reply.format != FORMAT {
                 Some(DefinitionDefer::Format)
             } else {
@@ -512,6 +544,7 @@ impl Engine {
                     collection: id,
                     outcome: DefinitionOutcome::Deferred(reason),
                     above: origin.map(|origin| (origin, ask.cut.get(origin))),
+                    adopt_floor: None,
                 });
                 continue;
             }
@@ -520,13 +553,25 @@ impl Engine {
                 out.push(verdict(DefinitionOutcome::Deferred(DefinitionDefer::Malformed)));
                 continue;
             };
+            // On any compared entry (including `Explained`), propose adopting a higher
+            // definition_floor from the peer when the ask's cut names it (never lower, never
+            // above every component of the cut).
+            let adopt_floor = entry
+                .definition_floor
+                .filter(|floor| crate::snapshot::hlc_is_named(*floor, &ask.cut))
+                .filter(|floor| here.definition_floor.is_none_or(|own| *floor > own));
             if theirs == here.digest {
-                out.push(verdict(DefinitionOutcome::Compared {
-                    equal: true,
-                    mine: here.digest,
-                    theirs,
-                    differing: Vec::new(),
-                }));
+                out.push(DefinitionVerdict {
+                    collection: id,
+                    outcome: DefinitionOutcome::Compared {
+                        equal: true,
+                        mine: here.digest,
+                        theirs,
+                        differing: Vec::new(),
+                    },
+                    above: None,
+                    adopt_floor,
+                });
                 continue;
             }
             let detailed = detail.contains(&id).then(|| self.explain(&txn, id, here, entry));
@@ -546,7 +591,7 @@ impl Engine {
                     differing: Vec::new(),
                 },
             };
-            out.push(verdict(outcome));
+            out.push(DefinitionVerdict { collection: id, outcome, above: None, adopt_floor });
         }
         Ok(out)
     }

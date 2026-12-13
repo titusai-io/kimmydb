@@ -562,6 +562,7 @@ fn an_entry_the_peer_deferred_is_deferred_here_with_the_peers_reason() {
         above: None,
         definitions: Vec::new(),
         refused: Vec::new(),
+        definition_floor: None,
     }];
     let verdicts = a.definition_compare(&ask, &reply).unwrap();
     assert_eq!(
@@ -1508,4 +1509,128 @@ fn the_incoming_hash_of_a_filtered_index_is_the_stored_hash() {
         checked += 1;
     }
     assert_eq!(checked, filters().len());
+}
+
+// -- Definition floor carrier through the definition probe ------------------------------------
+
+#[test]
+fn a_compared_entry_carries_its_definition_floor_only_when_the_cut_names_it_and_never_when_deferred()
+ {
+    let (a, b, orders, _items, _dirs) = converged();
+    // Set a definition_floor on B's orders at a time strictly above every component of the current cut.
+    let current_cut = cut_of(&a, &b);
+    let max_cut_wall = current_cut.iter().map(|(_, hlc)| hlc.wall_ms).max().unwrap_or(0);
+    let high_floor = Hlc::new(max_cut_wall + 5_000, 0);
+    b.adopt_definition_floor("shop", "orders", high_floor).unwrap();
+
+    // Cut gate: high_floor is above every component of `current_cut` -> responder sends None.
+    let ask_below = DefinitionAsk::new(current_cut.clone(), []);
+    let reply_below = b.definition_answer(&ask_below).unwrap();
+    let entry_below = reply_below.entries.iter().find(|e| e.collection == orders).unwrap();
+    assert_eq!(entry_below.deferred, None, "premise: entry is compared");
+    assert_eq!(
+        entry_below.definition_floor, None,
+        "a definition_floor above every component of the cut must not be sent"
+    );
+
+    // Once the cut names high_floor, responder sends Some(high_floor).
+    let mut later_cut = current_cut.clone();
+    later_cut.observe(Stamp::new(high_floor, b.node_id(), b.epoch()));
+    let ask_named = DefinitionAsk::new(later_cut.clone(), []);
+    let reply_named = b.definition_answer(&ask_named).unwrap();
+    let entry_named = reply_named.entries.iter().find(|e| e.collection == orders).unwrap();
+    assert_eq!(entry_named.deferred, None, "premise: entry is compared");
+    assert_eq!(
+        entry_named.definition_floor,
+        Some(high_floor),
+        "a compared entry carries its definition_floor when the cut names it"
+    );
+
+    // Deferred entry: even when the cut names high_floor, a deferred entry carries no floor.
+    let meta = b.get_collection("shop", "orders").unwrap();
+    b.create_index("shop", "orders", fields("k"), false, Some("above_cut_1".into())).unwrap();
+    let ask_deferred = DefinitionAsk::new(later_cut, []);
+    let reply_deferred = b.definition_answer(&ask_deferred).unwrap();
+    let entry_deferred = reply_deferred.entries.iter().find(|e| e.collection == meta.id).unwrap();
+    assert_eq!(
+        entry_deferred.deferred,
+        Some(DefinitionDefer::DefinitionAboveCut),
+        "premise: index above cut defers the entry"
+    );
+    assert_eq!(
+        entry_deferred.definition_floor, None,
+        "a deferred entry never carries a definition_floor"
+    );
+}
+
+#[test]
+fn definition_compare_proposes_adoption_on_equal_mismatch_and_explained_and_never_lowers_or_passes_the_cut()
+ {
+    let (a, b, orders, _items, _dirs) = converged();
+    let base_cut = cut_of(&a, &b);
+    let max_cut_wall = base_cut.iter().map(|(_, hlc)| hlc.wall_ms).max().unwrap_or(0);
+    let floor_low = Hlc::new(max_cut_wall + 1_000, 0);
+    let floor_high = Hlc::new(max_cut_wall + 2_000, 0);
+
+    // Give B floor_high while both hold identical definitions (floor-only difference).
+    b.adopt_definition_floor("shop", "orders", floor_high).unwrap();
+    let mut named_cut = base_cut.clone();
+    named_cut.observe(Stamp::new(floor_high, b.node_id(), b.epoch()));
+    let ask_named = DefinitionAsk::new(named_cut.clone(), []);
+    let reply_named = b.definition_answer(&ask_named).unwrap();
+
+    // 1. Equal digests, higher peer floor named by cut -> adopt_floor == Some(floor_high).
+    let verdicts = a.definition_compare(&ask_named, &reply_named).unwrap();
+    let v = verdicts.iter().find(|v| v.collection == orders).unwrap();
+    assert!(matches!(v.outcome, DefinitionOutcome::Compared { equal: true, .. }), "{v:?}");
+    assert_eq!(v.adopt_floor, Some(floor_high), "equal digests still propose a higher peer floor");
+
+    // 2. Requester-side cut gate: even if a forged reply carries floor_high above every component of
+    //    ask.cut, definition_compare must refuse to propose it.
+    let ask_below = DefinitionAsk::new(base_cut.clone(), []);
+    let verdicts_forged = a.definition_compare(&ask_below, &reply_named).unwrap();
+    let v_forged = verdicts_forged.iter().find(|v| v.collection == orders).unwrap();
+    assert_eq!(
+        v_forged.adopt_floor, None,
+        "requester must refuse a peer floor above every component of the ask's cut"
+    );
+
+    // 3. Lower or equal peer floor -> adopt_floor == None (never lowers, never no-ops).
+    a.adopt_definition_floor("shop", "orders", floor_high).unwrap();
+    let verdicts_eq = a.definition_compare(&ask_named, &reply_named).unwrap();
+    assert_eq!(
+        verdicts_eq.iter().find(|v| v.collection == orders).unwrap().adopt_floor,
+        None,
+        "equal floor proposes nothing"
+    );
+    let mut lower_reply = reply_named.clone();
+    lower_reply.entries.iter_mut().find(|e| e.collection == orders).unwrap().definition_floor =
+        Some(floor_low);
+    let verdicts_lower = a.definition_compare(&ask_named, &lower_reply).unwrap();
+    assert_eq!(
+        verdicts_lower.iter().find(|v| v.collection == orders).unwrap().adopt_floor,
+        None,
+        "lower floor proposes nothing"
+    );
+
+    // 4. Arbitrary mismatch with NO higher peer floor -> adopt_floor == None.
+    b.create_index("shop", "orders", fields("m"), false, Some("extra_1".into())).unwrap();
+    let extra_cut = cut_of(&a, &b);
+    let mut synced_cut = extra_cut.clone();
+    let b_vv = b.version_vector().unwrap();
+    for (o, h) in b_vv.iter() {
+        synced_cut.observe(Stamp::new(h, o.node, o.epoch));
+    }
+    let ask_mismatch = DefinitionAsk::new(synced_cut, [orders]);
+    let reply_mismatch = b.definition_answer(&ask_mismatch).unwrap();
+    let verdicts_mismatch = a.definition_compare(&ask_mismatch, &reply_mismatch).unwrap();
+    let vm = verdicts_mismatch.iter().find(|v| v.collection == orders).unwrap();
+    assert!(
+        matches!(vm.outcome, DefinitionOutcome::Compared { equal: false, .. }),
+        "premise: definitions differ: {vm:?}"
+    );
+    assert_eq!(
+        vm.adopt_floor, None,
+        "an arbitrary definition mismatch without a higher peer floor proposes no floor"
+    );
 }

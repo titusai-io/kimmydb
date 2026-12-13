@@ -2968,6 +2968,79 @@ fn fold_definition_round(
     for verdict in &round.verdicts {
         let id = verdict.collection;
         let key = (node, id);
+        // Adopt a higher definition floor carried on any compared entry (including `Explained`)
+        // when `cluster.divergence_repair` is enabled. Never lowers, never runs on deferred
+        // entries or arbitrary definition mismatches (`adopt_floor` is `None`).
+        let mut floor_adopted = false;
+        if state.repair_planned
+            && let Some(floor) = verdict.adopt_floor
+        {
+            match engine.collection_by_id(id) {
+                Ok(Some(meta)) => {
+                    match engine.adopt_definition_floor(&meta.db, &meta.name, floor) {
+                        Ok(adopted) if adopted.raised => {
+                            floor_adopted = true;
+                            report.repair.definition_floors_adopted += 1;
+                            info!(
+                                %peer,
+                                node = %node,
+                                collection = %id,
+                                db = %meta.db,
+                                name = %meta.name,
+                                floor = ?floor,
+                                indexes_removed = ?adopted.indexes_removed,
+                                validator_removed = adopted.validator_removed,
+                                "adopted a peer's definition floor through the definition probe"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            warn!(
+                                %peer,
+                                node = %node,
+                                collection = %id,
+                                floor = ?floor,
+                                error = %e,
+                                "could not adopt a peer's definition floor"
+                            );
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!(
+                        %peer,
+                        node = %node,
+                        collection = %id,
+                        floor = ?floor,
+                        error = %e,
+                        "could not read collection to adopt a peer's definition floor"
+                    );
+                }
+            }
+        }
+        // If adopting the floor brought this member's definitions into agreement with the peer's,
+        // treat the contact as matched so no divergence finding or definition repair is raised.
+        let resolved_by_floor = floor_adopted
+            && matches!(
+                verdict.outcome,
+                DefinitionOutcome::Compared { equal: false, theirs, .. }
+                    if matches!(
+                        engine.collection_by_id(id),
+                        Ok(Some(ref updated))
+                            if kimmy_storage::definition_digest::definition_digest(updated) == theirs
+                    )
+            );
+        if resolved_by_floor {
+            state.stuck.remove(&key);
+            report.definition_compared += 1;
+            tracker.observe_definition(node, id, false);
+            detail.remove(&id);
+            if let Some(v) = stalls.judge_definition_repair(node, id, Judged::Effective, false) {
+                log_repair_verdict(node, id, v);
+            }
+            continue;
+        }
         match &verdict.outcome {
             DefinitionOutcome::Deferred(reason) => {
                 report.definition_deferred[reason.index()] += 1;
@@ -5946,6 +6019,7 @@ mod definition_fold_tests {
                 collection: self.collection,
                 outcome,
                 above: None,
+                adopt_floor: None,
             });
             round
         }
@@ -6029,6 +6103,7 @@ mod definition_fold_tests {
                     collection: *id,
                     outcome: outcome(),
                     above: None,
+                    adopt_floor: None,
                 });
             }
             round
@@ -6135,6 +6210,7 @@ mod definition_fold_tests {
             collection: CollectionId(1),
             outcome: DefinitionOutcome::Deferred(DefinitionDefer::DefinitionAboveCut),
             above: Some((origin, Hlc::new(cut_at, 0))),
+            adopt_floor: None,
         });
         round
     }
@@ -6225,6 +6301,863 @@ mod definition_fold_tests {
         f.fold(above(origin, 500));
         f.state.prune(&held, None);
         assert_eq!(f.state.stuck.len(), 1, "no member list: nothing to judge peers by");
+    }
+
+    // -- Definition floor adoption through the definition probe -----------------------------------
+
+    fn cut_of(a: &Engine, b: &Engine) -> kimmy_core::VersionVector {
+        a.witnessed_vector().unwrap().meet(&b.witnessed_vector().unwrap())
+    }
+
+    fn sync_entries(from: &Engine, to: &Engine) {
+        let entries = from
+            .entries_for_peer(Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+            .unwrap()
+            .entries;
+        let theirs = from.version_vector().unwrap();
+        let mine = to.witnessed_vector().unwrap();
+        let mut out = kimmy_storage::SyncOutcome::default();
+        to.apply_peer_window_into(
+            &theirs,
+            Some(&mine),
+            &entries,
+            kimmy_storage::PeerWindow {
+                scanned_to: entries.last().map_or(Hlc::ZERO, |e| e.stamp.hlc),
+                exhausted: true,
+                passed_through: None,
+                asked_partial: false,
+            },
+            &mut out,
+        )
+        .unwrap();
+    }
+
+    fn probe_round(
+        requester: &Engine,
+        responder: &Engine,
+        cut: kimmy_core::VersionVector,
+        detail: impl IntoIterator<Item = CollectionId>,
+    ) -> DefinitionRound {
+        let ask = kimmy_storage::DefinitionAsk::new(cut, detail);
+        let reply = responder.definition_answer(&ask).unwrap();
+        let verdicts = requester.definition_compare(&ask, &reply).unwrap();
+        DefinitionRound {
+            answered: DefinitionAnswered::Answered,
+            held: verdicts.len().max(1),
+            verdicts,
+            malformed: 0,
+        }
+    }
+
+    fn make_stage_and_bind(
+        author: &Engine,
+        db: &str,
+        logical: &str,
+        stage: &str,
+        wall_ms: u64,
+    ) -> (kimmy_core::OplogEntry, kimmy_core::OplogEntry) {
+        author.advance_clock_past(&kimmy_core::Stamp::new(
+            Hlc::new(wall_ms, 0),
+            author.node_id(),
+            author.epoch(),
+        ));
+        let deadline = Hlc::new(wall_ms + 60_000, 0);
+        author.create_stage(db, stage, kimmy_core::MergePolicy::Document, deadline).unwrap();
+        let stage_id = CollectionId::derive(db, stage);
+        let stage_entry = author
+            .entries_for_peer(Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|e| e.kind == kimmy_core::OpKind::CreateCollection && e.collection == stage_id)
+            .unwrap();
+        let bind_stamp = kimmy_core::Stamp::new(
+            Hlc::new(stage_entry.stamp.hlc.wall_ms + 50, 0),
+            stage_entry.stamp.node,
+            stage_entry.stamp.epoch,
+        );
+        let body = kimmy_core::CollectionBind {
+            db: db.into(),
+            name: logical.into(),
+            physical: stage.into(),
+        };
+        let bind_entry = kimmy_core::OplogEntry {
+            stamp: bind_stamp,
+            kind: kimmy_core::OpKind::BindCollection,
+            collection: CollectionId::derive(db, logical),
+            doc_id: None,
+            body: Some(bson::serialize_to_vec(&body).unwrap()),
+            meta: None,
+        };
+        let mut theirs = kimmy_core::VersionVector::default();
+        theirs.observe(bind_entry.stamp);
+        let mine = author.witnessed_vector().unwrap();
+        let mut out = kimmy_storage::SyncOutcome::default();
+        author
+            .apply_peer_window_into(
+                &theirs,
+                Some(&mine),
+                std::slice::from_ref(&bind_entry),
+                kimmy_storage::PeerWindow {
+                    scanned_to: bind_entry.stamp.hlc,
+                    exhausted: true,
+                    passed_through: None,
+                    asked_partial: false,
+                },
+                &mut out,
+            )
+            .unwrap();
+        author.advance_clock_past(&bind_entry.stamp);
+        (stage_entry, bind_entry)
+    }
+
+    /// A member that missed a drop (so its served stage still carries an older index `x` and no
+    /// floor) adopts the higher `definition_floor` from a peer through the definition probe alone:
+    /// `x` is removed, `kept` stays, digests agree, NO divergence finding is raised, NO detail or
+    /// repair is planned, and the adoption is logged and counted. Covers both an unexplained
+    /// mismatch and an `Explained` detail contact.
+    #[test]
+    fn a_member_that_missed_a_drop_adopts_the_peers_definition_floor_through_the_probe_without_a_finding()
+     {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let a = Engine::open(&dir_a.path().join("a.redb")).unwrap();
+        let b = Engine::open(&dir_b.path().join("b.redb")).unwrap();
+
+        let base = kimmy_storage::physical_now_ms() + 1_000;
+        let stage_name = "orders.__stg.s1";
+        let stage_id = CollectionId::derive("shop", stage_name);
+
+        // Author B creates orders, stage, index `x` at t_x, a drop floor at t_drop > t_x, and
+        // index `kept` at t_kept > t_drop, plus identical documents on both members.
+        a.advance_clock_past(&kimmy_core::Stamp::new(Hlc::new(base, 0), a.node_id(), a.epoch()));
+        b.advance_clock_past(&kimmy_core::Stamp::new(Hlc::new(base, 0), b.node_id(), b.epoch()));
+        let (_stage_entry, _bind_entry) =
+            make_stage_and_bind(&b, "shop", "orders", stage_name, base + 10);
+        let stage_b = b.get_collection("shop", stage_name).unwrap();
+        b.insert(&stage_b, doc! { "_id": 1_i64, "x": 1_i64, "k": 2_i64 }).unwrap();
+        let x_meta = b
+            .create_index(
+                "shop",
+                "orders",
+                vec![kimmy_core::IndexField::ascending("x")],
+                false,
+                Some("x_1".into()),
+            )
+            .unwrap();
+        let floor_t = Hlc::new(x_meta.created.unwrap().hlc.wall_ms + 10, 0);
+        b.advance_clock_past(&kimmy_core::Stamp::new(
+            Hlc::new(floor_t.wall_ms + 10, 0),
+            b.node_id(),
+            b.epoch(),
+        ));
+        b.create_index(
+            "shop",
+            "orders",
+            vec![kimmy_core::IndexField::ascending("k")],
+            false,
+            Some("kept_1".into()),
+        )
+        .unwrap();
+
+        // Sync entries to A so both hold equal document counts and both hold `x_1` and `kept_1`.
+        sync_entries(&b, &a);
+        assert_eq!(a.count_by_id(stage_id).unwrap(), b.count_by_id(stage_id).unwrap());
+        assert!(a.get_collection("shop", stage_name).unwrap().index("x_1").is_some());
+
+        // B has floor_t (removing x_1 on B), while A missed the drop (no floor, still holds x_1).
+        b.adopt_definition_floor("shop", stage_name, floor_t).unwrap();
+        assert!(b.get_collection("shop", stage_name).unwrap().index("x_1").is_none());
+        assert!(a.get_collection("shop", stage_name).unwrap().index("x_1").is_some());
+        assert_eq!(a.get_collection("shop", stage_name).unwrap().definition_floor, None);
+
+        // Ensure cut names floor_t (sync one marker write on B above floor_t).
+        sync_entries(&b, &a);
+        sync_entries(&a, &b);
+        let cut = cut_of(&a, &b);
+        assert!(cut.iter().any(|(_, h)| floor_t <= h), "premise: cut names floor_t");
+
+        // Run ONLY A's definition probe against B with divergence_repair ON.
+        let mut tracker = DivergenceTracker::default();
+        let mut state = DefinitionState { repair_planned: true, ..Default::default() };
+        let mut stalls = PeerStalls::new();
+        let mut report = RoundReport::default();
+        let round = probe_round(&a, &b, cut.clone(), []);
+        assert!(
+            matches!(
+                round.verdicts.iter().find(|v| v.collection == stage_id).unwrap().outcome,
+                DefinitionOutcome::Compared { equal: false, .. }
+            ),
+            "premise: before adoption, digests differ"
+        );
+        let logs = logs_of(|| {
+            fold_definition_round(
+                &a,
+                &mut tracker,
+                &mut state,
+                &mut stalls,
+                b.node_id(),
+                "127.0.0.1:9".parse().unwrap(),
+                round,
+                &mut report,
+            )
+        });
+
+        // A adopted floor_t, removed x_1, kept kept_1, raised no finding, planned no repair.
+        let stage_a = a.get_collection("shop", stage_name).unwrap();
+        assert_eq!(stage_a.definition_floor, Some(floor_t), "A adopted floor_t");
+        assert!(stage_a.index("x_1").is_none(), "x_1 removed on A");
+        assert!(stage_a.index("kept_1").is_some(), "kept_1 kept on A");
+        assert_eq!(
+            kimmy_storage::definition_digest::definition_digest(&stage_a),
+            kimmy_storage::definition_digest::definition_digest(
+                &b.get_collection("shop", stage_name).unwrap()
+            ),
+            "digests now agree"
+        );
+        assert_eq!(tracker.definition_confirmed_count(), 0, "no confirmed finding raised");
+        assert_eq!(tracker.confirmed_count(), 0, "no finding on either gauge");
+        assert!(stalls.definition_detail(&b.node_id()).is_empty(), "no detail requested");
+        assert_eq!(report.repair.definition_floors_adopted, 1, "adoption counted");
+        assert!(logs.contains("adopted a peer's definition floor"), "adoption logged: {logs}");
+        assert!(logs.contains("x_1"), "log names removed index: {logs}");
+
+        // Second leg: an `Explained` verdict with a higher peer floor ALSO adopts the floor.
+        let floor_t2 = Hlc::new(floor_t.wall_ms + 50, 0);
+        b.adopt_definition_floor("shop", stage_name, floor_t2).unwrap();
+        let mut explained_round = DefinitionRound::new(DefinitionAnswered::Answered);
+        explained_round.held = 1;
+        explained_round.verdicts.push(DefinitionVerdict {
+            collection: stage_id,
+            outcome: DefinitionOutcome::Explained {
+                differing: vec![kimmy_storage::DefinitionKey::index("kept_1")],
+            },
+            above: None,
+            adopt_floor: Some(floor_t2),
+        });
+        fold_definition_round(
+            &a,
+            &mut tracker,
+            &mut state,
+            &mut stalls,
+            b.node_id(),
+            "127.0.0.1:9".parse().unwrap(),
+            explained_round,
+            &mut report,
+        );
+        assert_eq!(
+            a.get_collection("shop", stage_name).unwrap().definition_floor,
+            Some(floor_t2),
+            "Explained verdict also adopts the peer's higher definition_floor"
+        );
+        assert_eq!(report.repair.definition_floors_adopted, 2);
+    }
+
+    /// Cut gate and raise-only guard: a peer's definition_floor above EVERY component of the
+    /// ask's cut is NOT adopted at that contact, and IS adopted at a later cut that names it;
+    /// a lower floor offered later changes nothing.
+    #[test]
+    fn the_definition_probe_never_adopts_a_floor_above_every_component_of_the_cut_and_never_lowers()
+    {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let a = Engine::open(&dir_a.path().join("a.redb")).unwrap();
+        let b = Engine::open(&dir_b.path().join("b.redb")).unwrap();
+
+        let base = kimmy_storage::physical_now_ms() + 1_000;
+        let stage_name = "orders.__stg.cut";
+        let stage_id = CollectionId::derive("shop", stage_name);
+        a.advance_clock_past(&kimmy_core::Stamp::new(Hlc::new(base, 0), a.node_id(), a.epoch()));
+        b.advance_clock_past(&kimmy_core::Stamp::new(Hlc::new(base, 0), b.node_id(), b.epoch()));
+        let (stage_entry, _) = make_stage_and_bind(&b, "shop", "orders", stage_name, base + 10);
+        // Deliver ONLY the hidden stage creation to A (A has taken nothing above stage_entry).
+        let mut theirs = kimmy_core::VersionVector::default();
+        theirs.observe(stage_entry.stamp);
+        let mine = a.witnessed_vector().unwrap();
+        let mut out = kimmy_storage::SyncOutcome::default();
+        a.apply_peer_window_into(
+            &theirs,
+            Some(&mine),
+            std::slice::from_ref(&stage_entry),
+            kimmy_storage::PeerWindow {
+                scanned_to: stage_entry.stamp.hlc,
+                exhausted: true,
+                passed_through: None,
+                asked_partial: false,
+            },
+            &mut out,
+        )
+        .unwrap();
+
+        // B's stage gets a definition_floor strictly above EVERY component of cut_of(&a, &b).
+        let low_cut = cut_of(&a, &b);
+        let max_cut = low_cut.iter().map(|(_, h)| h.wall_ms).max().unwrap_or(0);
+        let high_floor = Hlc::new(max_cut + 10_000, 0);
+        assert!(
+            low_cut.iter().all(|(_, h)| h < high_floor),
+            "premise: high_floor is above every component of the cut"
+        );
+        b.adopt_definition_floor("shop", stage_name, high_floor).unwrap();
+
+        let mut tracker = DivergenceTracker::default();
+        let mut state = DefinitionState { repair_planned: true, ..Default::default() };
+        let mut stalls = PeerStalls::new();
+        let mut report = RoundReport::default();
+
+        // At low_cut: NOT adopted.
+        let round_low = probe_round(&a, &b, low_cut.clone(), []);
+        fold_definition_round(
+            &a,
+            &mut tracker,
+            &mut state,
+            &mut stalls,
+            b.node_id(),
+            "127.0.0.1:9".parse().unwrap(),
+            round_low,
+            &mut report,
+        );
+        assert_eq!(
+            a.get_collection("shop", stage_name).unwrap().definition_floor,
+            None,
+            "floor above every component of the cut must not be adopted"
+        );
+        assert_eq!(report.repair.definition_floors_adopted, 0);
+
+        // At a later cut that names high_floor: adopted.
+        let mut high_cut = low_cut;
+        high_cut.observe(kimmy_core::Stamp::new(high_floor, b.node_id(), b.epoch()));
+        let round_high = probe_round(&a, &b, high_cut.clone(), []);
+        fold_definition_round(
+            &a,
+            &mut tracker,
+            &mut state,
+            &mut stalls,
+            b.node_id(),
+            "127.0.0.1:9".parse().unwrap(),
+            round_high,
+            &mut report,
+        );
+        assert_eq!(
+            a.get_collection("shop", stage_name).unwrap().definition_floor,
+            Some(high_floor),
+            "floor named by the later cut is adopted"
+        );
+        assert_eq!(report.repair.definition_floors_adopted, 1);
+
+        // Offering a LOWER floor later changes nothing (never lowers).
+        let lower_floor = Hlc::new(high_floor.wall_ms - 500, 0);
+        let mut lower_round = DefinitionRound::new(DefinitionAnswered::Answered);
+        lower_round.held = 1;
+        lower_round.verdicts.push(DefinitionVerdict {
+            collection: stage_id,
+            outcome: DefinitionOutcome::Compared {
+                equal: true,
+                mine: 1,
+                theirs: 1,
+                differing: Vec::new(),
+            },
+            above: None,
+            adopt_floor: Some(lower_floor),
+        });
+        fold_definition_round(
+            &a,
+            &mut tracker,
+            &mut state,
+            &mut stalls,
+            b.node_id(),
+            "127.0.0.1:9".parse().unwrap(),
+            lower_round,
+            &mut report,
+        );
+        assert_eq!(
+            a.get_collection("shop", stage_name).unwrap().definition_floor,
+            Some(high_floor),
+            "a lower floor never lowers the held definition_floor"
+        );
+        assert_eq!(report.repair.definition_floors_adopted, 1);
+    }
+
+    /// Floor-only mismatch (definitions identical, floors differ) adopts the floor on the next
+    /// probe so a subsequent late definition at or below the drop is refused as history on both.
+    /// Conversely, an arbitrary definition mismatch with no higher peer floor adopts nothing and
+    /// leaves the finding intact.
+    #[test]
+    fn the_definition_probe_adopts_a_floor_only_mismatch_and_never_adopts_on_an_arbitrary_definition_mismatch()
+     {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let a = Engine::open(&dir_a.path().join("a.redb")).unwrap();
+        let b = Engine::open(&dir_b.path().join("b.redb")).unwrap();
+
+        let base = kimmy_storage::physical_now_ms() + 1_000;
+        let stage_name = "orders.__stg.floor_only";
+        let stage_id = CollectionId::derive("shop", stage_name);
+        a.advance_clock_past(&kimmy_core::Stamp::new(Hlc::new(base, 0), a.node_id(), a.epoch()));
+        b.advance_clock_past(&kimmy_core::Stamp::new(Hlc::new(base, 0), b.node_id(), b.epoch()));
+        let _ = make_stage_and_bind(&b, "shop", "orders", stage_name, base + 10);
+        sync_entries(&b, &a);
+        sync_entries(&a, &b);
+
+        // Give B a floor while both hold identical (empty) index lists.
+        let floor_t = Hlc::new(base + 200, 0);
+        b.adopt_definition_floor("shop", stage_name, floor_t).unwrap();
+        let mut cut = cut_of(&a, &b);
+        cut.observe(kimmy_core::Stamp::new(floor_t, b.node_id(), b.epoch()));
+
+        let mut tracker = DivergenceTracker::default();
+        let mut state = DefinitionState { repair_planned: true, ..Default::default() };
+        let mut stalls = PeerStalls::new();
+        let mut report = RoundReport::default();
+
+        let round = probe_round(&a, &b, cut, []);
+        assert!(
+            matches!(
+                round.verdicts.iter().find(|v| v.collection == stage_id).unwrap().outcome,
+                DefinitionOutcome::Compared { equal: true, .. }
+            ),
+            "premise: definitions match; only floors differ"
+        );
+        fold_definition_round(
+            &a,
+            &mut tracker,
+            &mut state,
+            &mut stalls,
+            b.node_id(),
+            "127.0.0.1:9".parse().unwrap(),
+            round,
+            &mut report,
+        );
+        assert_eq!(
+            a.get_collection("shop", stage_name).unwrap().definition_floor,
+            Some(floor_t),
+            "A adopted floor_t on a floor-only mismatch"
+        );
+        assert_eq!(report.repair.definition_floors_adopted, 1);
+
+        // A late index stamped at or below floor_t is now refused as history on BOTH A and B.
+        let late_stamp = kimmy_core::Stamp::new(floor_t, b.node_id(), b.epoch());
+        let late_meta = kimmy_core::IndexMeta {
+            id: kimmy_core::IndexMeta::derive_id("late_1"),
+            name: "late_1".into(),
+            fields: vec![kimmy_core::IndexField::ascending("z")],
+            unique: false,
+            enforcement: kimmy_core::Enforcement::Local,
+            multikey: false,
+            expire_after_secs: None,
+            partial_filter: None,
+            created: Some(late_stamp),
+        };
+        let late_entry = kimmy_core::OplogEntry {
+            stamp: late_stamp,
+            kind: kimmy_core::OpKind::CreateIndex,
+            collection: stage_id,
+            doc_id: None,
+            body: Some(
+                bson::serialize_to_vec(&kimmy_core::IndexCreate {
+                    db: "shop".into(),
+                    collection: stage_name.into(),
+                    index: late_meta,
+                })
+                .unwrap(),
+            ),
+            meta: None,
+        };
+        for member in [&a, &b] {
+            let mut theirs = kimmy_core::VersionVector::default();
+            theirs.observe(late_entry.stamp);
+            let mine = member.witnessed_vector().unwrap();
+            let mut out = kimmy_storage::SyncOutcome::default();
+            member
+                .apply_peer_window_into(
+                    &theirs,
+                    Some(&mine),
+                    std::slice::from_ref(&late_entry),
+                    kimmy_storage::PeerWindow {
+                        scanned_to: late_entry.stamp.hlc,
+                        exhausted: true,
+                        passed_through: None,
+                        asked_partial: false,
+                    },
+                    &mut out,
+                )
+                .unwrap();
+            assert!(
+                member.get_collection("shop", stage_name).unwrap().index("late_1").is_none(),
+                "late definition at or below adopted floor is history on both members"
+            );
+        }
+
+        // Negative leg: an arbitrary definition mismatch with equal floors must NOT adopt anything
+        // and must still raise a divergence finding after two contacts.
+        b.advance_clock_past(&kimmy_core::Stamp::new(
+            Hlc::new(floor_t.wall_ms + 50, 0),
+            b.node_id(),
+            b.epoch(),
+        ));
+        b.create_index(
+            "shop",
+            "orders",
+            vec![kimmy_core::IndexField::ascending("m")],
+            false,
+            Some("extra_1".into()),
+        )
+        .unwrap();
+        let mut mismatch_cut = cut_of(&a, &b);
+        for (o, h) in b.version_vector().unwrap().iter() {
+            mismatch_cut.observe(kimmy_core::Stamp::new(h, o.node, o.epoch));
+        }
+        for _ in 0..2 {
+            let r = probe_round(&a, &b, mismatch_cut.clone(), [stage_id]);
+            fold_definition_round(
+                &a,
+                &mut tracker,
+                &mut state,
+                &mut stalls,
+                b.node_id(),
+                "127.0.0.1:9".parse().unwrap(),
+                r,
+                &mut report,
+            );
+        }
+        assert_eq!(
+            report.repair.definition_floors_adopted, 1,
+            "arbitrary definition mismatch adopted no floor"
+        );
+        assert_eq!(
+            a.get_collection("shop", stage_name).unwrap().definition_floor,
+            Some(floor_t),
+            "A's definition_floor did not move on an arbitrary mismatch"
+        );
+        assert_eq!(
+            tracker.definition_confirmed_count(),
+            1,
+            "the arbitrary definition mismatch is still confirmed as a finding"
+        );
+    }
+
+    /// After adoption by the lower member, the member that refused `x` holds no finding and no
+    /// stopped definition repair for the collection once it probes again.
+    #[test]
+    fn after_floor_adoption_the_member_that_refused_the_index_holds_no_finding_and_no_stopped_repair()
+     {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let a = Engine::open(&dir_a.path().join("a.redb")).unwrap();
+        let b = Engine::open(&dir_b.path().join("b.redb")).unwrap();
+
+        let base = kimmy_storage::physical_now_ms() + 1_000;
+        let stage_name = "orders.__stg.after";
+        let stage_id = CollectionId::derive("shop", stage_name);
+        a.advance_clock_past(&kimmy_core::Stamp::new(Hlc::new(base, 0), a.node_id(), a.epoch()));
+        b.advance_clock_past(&kimmy_core::Stamp::new(Hlc::new(base, 0), b.node_id(), b.epoch()));
+        let _ = make_stage_and_bind(&b, "shop", "orders", stage_name, base + 10);
+        let x_meta = b
+            .create_index(
+                "shop",
+                "orders",
+                vec![kimmy_core::IndexField::ascending("x")],
+                false,
+                Some("x_1".into()),
+            )
+            .unwrap();
+        sync_entries(&b, &a);
+        let floor_t = Hlc::new(x_meta.created.unwrap().hlc.wall_ms + 10, 0);
+        b.adopt_definition_floor("shop", stage_name, floor_t).unwrap();
+        let mut cut = cut_of(&a, &b);
+        cut.observe(kimmy_core::Stamp::new(floor_t, b.node_id(), b.epoch()));
+
+        // B (the member that refused x_1) probes A twice -> confirmed finding on B, plans a
+        // definition repair, and runs one ineffective repair cycle before A adopts.
+        let mut tracker_b = DivergenceTracker::default();
+        let mut state_b = DefinitionState { repair_planned: true, ..Default::default() };
+        let mut stalls_b = PeerStalls::new();
+        let mut report_b = RoundReport::default();
+        for _ in 0..2 {
+            let r = probe_round(&b, &a, cut.clone(), [stage_id]);
+            fold_definition_round(
+                &b,
+                &mut tracker_b,
+                &mut state_b,
+                &mut stalls_b,
+                a.node_id(),
+                "127.0.0.1:9".parse().unwrap(),
+                r,
+                &mut report_b,
+            );
+        }
+        assert_eq!(tracker_b.definition_confirmed_count(), 1, "premise: B has a confirmed finding");
+        let confirmed = tracker_b.definition_confirmed_against(a.node_id());
+        let cfg = ReplicationConfig::new(Vec::new(), String::new(), "127.0.0.1:9".parse().unwrap());
+        plan_definition_repairs(
+            &b,
+            &cfg,
+            &mut stalls_b,
+            a.node_id(),
+            "127.0.0.1:9".parse().unwrap(),
+            &confirmed,
+            CatchingUp { own: false, peer: false },
+        );
+
+        // Now A probes B and adopts floor_t (removing x_1 on A).
+        let mut tracker_a = DivergenceTracker::default();
+        let mut state_a = DefinitionState { repair_planned: true, ..Default::default() };
+        let mut stalls_a = PeerStalls::new();
+        let mut report_a = RoundReport::default();
+        let round_a = probe_round(&a, &b, cut.clone(), []);
+        fold_definition_round(
+            &a,
+            &mut tracker_a,
+            &mut state_a,
+            &mut stalls_a,
+            b.node_id(),
+            "127.0.0.1:9".parse().unwrap(),
+            round_a,
+            &mut report_a,
+        );
+        assert!(a.get_collection("shop", stage_name).unwrap().index("x_1").is_none());
+
+        // B probes A again: digests now match, clearing B's finding with zero stopped repairs.
+        let round_b_after = probe_round(&b, &a, cut, []);
+        fold_definition_round(
+            &b,
+            &mut tracker_b,
+            &mut state_b,
+            &mut stalls_b,
+            a.node_id(),
+            "127.0.0.1:9".parse().unwrap(),
+            round_b_after,
+            &mut report_b,
+        );
+        assert_eq!(tracker_b.definition_confirmed_count(), 0, "B holds no finding after adoption");
+        assert!(stalls_b.definition_detail(&a.node_id()).is_empty(), "B cleared detail");
+        assert_eq!(
+            stalls_b.definition_stopped_collections(),
+            0,
+            "B holds no stopped definition repair for the collection"
+        );
+    }
+
+    /// With `cluster.divergence_repair` off (`state.repair_planned = false`), the definition probe
+    /// does not adopt the peer's floor and the definition finding stays.
+    #[test]
+    fn with_divergence_repair_off_the_definition_probe_does_not_adopt_a_floor_and_the_finding_stands()
+     {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let a = Engine::open(&dir_a.path().join("a.redb")).unwrap();
+        let b = Engine::open(&dir_b.path().join("b.redb")).unwrap();
+
+        let base = kimmy_storage::physical_now_ms() + 1_000;
+        let stage_name = "orders.__stg.off";
+        let stage_id = CollectionId::derive("shop", stage_name);
+        a.advance_clock_past(&kimmy_core::Stamp::new(Hlc::new(base, 0), a.node_id(), a.epoch()));
+        b.advance_clock_past(&kimmy_core::Stamp::new(Hlc::new(base, 0), b.node_id(), b.epoch()));
+        let _ = make_stage_and_bind(&b, "shop", "orders", stage_name, base + 10);
+        let x_meta = b
+            .create_index(
+                "shop",
+                "orders",
+                vec![kimmy_core::IndexField::ascending("x")],
+                false,
+                Some("x_1".into()),
+            )
+            .unwrap();
+        sync_entries(&b, &a);
+        let floor_t = Hlc::new(x_meta.created.unwrap().hlc.wall_ms + 10, 0);
+        b.adopt_definition_floor("shop", stage_name, floor_t).unwrap();
+        let mut cut = cut_of(&a, &b);
+        cut.observe(kimmy_core::Stamp::new(floor_t, b.node_id(), b.epoch()));
+
+        let mut tracker = DivergenceTracker::default();
+        let mut state = DefinitionState { repair_planned: false, ..Default::default() };
+        let mut stalls = PeerStalls::new();
+        let mut report = RoundReport::default();
+
+        for _ in 0..2 {
+            let round = probe_round(&a, &b, cut.clone(), [stage_id]);
+            fold_definition_round(
+                &a,
+                &mut tracker,
+                &mut state,
+                &mut stalls,
+                b.node_id(),
+                "127.0.0.1:9".parse().unwrap(),
+                round,
+                &mut report,
+            );
+        }
+
+        assert_eq!(
+            a.get_collection("shop", stage_name).unwrap().definition_floor,
+            None,
+            "with divergence_repair off, no floor is adopted"
+        );
+        assert!(
+            a.get_collection("shop", stage_name).unwrap().index("x_1").is_some(),
+            "with divergence_repair off, x_1 stays"
+        );
+        assert_eq!(report.repair.definition_floors_adopted, 0);
+        assert_eq!(
+            tracker.definition_confirmed_count(),
+            1,
+            "with divergence_repair off, the finding stands"
+        );
+    }
+
+    /// A definition floor is always a drop's time and never a binding's stamp: when member M serves
+    /// a bound stage holding index `i`, receives a late hidden creation of the identity above the
+    /// binding, and runs `reconcile_late_drops`, neither the identity nor the served stage gets a
+    /// floor at the binding's stamp, M's backup restores cleanly, and a peer probing M through the
+    /// definition probe adopts no floor and keeps `i`.
+    #[test]
+    fn a_peer_probing_a_swapped_stage_after_hidden_creation_and_reconcile_adopts_no_binding_stamp_floor()
+     {
+        let dir_m = tempfile::tempdir().unwrap();
+        let dir_p = tempfile::tempdir().unwrap();
+        let dir_o = tempfile::tempdir().unwrap();
+        let m = Engine::open(&dir_m.path().join("m.redb")).unwrap();
+        let peer = Engine::open(&dir_p.path().join("p.redb")).unwrap();
+        let other = Engine::open(&dir_o.path().join("o.redb")).unwrap();
+
+        let base = kimmy_storage::physical_now_ms() + 1_000;
+        let stage_name = "orders.__stg.bind_a";
+        let stage_id = CollectionId::derive("shop", stage_name);
+        for e in [&m, &peer, &other] {
+            e.advance_clock_past(&kimmy_core::Stamp::new(
+                Hlc::new(base, 0),
+                e.node_id(),
+                e.epoch(),
+            ));
+        }
+
+        // Step 1: M and peer both serve the bound stage holding index `i_1` (created below bind).
+        m.create_collection("shop", "orders").unwrap();
+        let deadline = Hlc::new(base + 60_000, 0);
+        m.create_stage("shop", stage_name, kimmy_core::MergePolicy::Document, deadline).unwrap();
+        let stage_entry = m
+            .entries_for_peer(Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|e| e.kind == kimmy_core::OpKind::CreateCollection && e.collection == stage_id)
+            .unwrap();
+        let idx_meta = m
+            .create_index(
+                "shop",
+                "orders",
+                vec![kimmy_core::IndexField::ascending("i")],
+                false,
+                Some("i_1".into()),
+            )
+            .unwrap();
+        let bind_stamp = kimmy_core::Stamp::new(
+            Hlc::new(idx_meta.created.unwrap().hlc.wall_ms + 20, 0),
+            stage_entry.stamp.node,
+            stage_entry.stamp.epoch,
+        );
+        let bind_entry = kimmy_core::OplogEntry {
+            stamp: bind_stamp,
+            kind: kimmy_core::OpKind::BindCollection,
+            collection: CollectionId::derive("shop", "orders"),
+            doc_id: None,
+            body: Some(
+                bson::serialize_to_vec(&kimmy_core::CollectionBind {
+                    db: "shop".into(),
+                    name: "orders".into(),
+                    physical: stage_name.into(),
+                })
+                .unwrap(),
+            ),
+            meta: None,
+        };
+        for target in [&m, &peer] {
+            sync_entries(&m, target);
+            let mut theirs = kimmy_core::VersionVector::default();
+            theirs.observe(bind_entry.stamp);
+            let mine = target.witnessed_vector().unwrap();
+            let mut out = kimmy_storage::SyncOutcome::default();
+            target
+                .apply_peer_window_into(
+                    &theirs,
+                    Some(&mine),
+                    std::slice::from_ref(&bind_entry),
+                    kimmy_storage::PeerWindow {
+                        scanned_to: bind_entry.stamp.hlc,
+                        exhausted: true,
+                        passed_through: None,
+                        asked_partial: false,
+                    },
+                    &mut out,
+                )
+                .unwrap();
+            target.advance_clock_past(&bind_entry.stamp);
+        }
+        assert_eq!(m.resolve("shop", "orders").unwrap().physical, stage_name);
+        assert!(peer.get_collection("shop", stage_name).unwrap().index("i_1").is_some());
+
+        // Step 2: Another member creates `orders` at a stamp ABOVE the binding, delivered to M,
+        // and M runs `reconcile_late_drops` (simulating restart).
+        other.advance_clock_past(&kimmy_core::Stamp::new(
+            Hlc::new(bind_stamp.hlc.wall_ms + 20, 0),
+            other.node_id(),
+            other.epoch(),
+        ));
+        other.create_collection("shop", "orders").unwrap();
+        sync_entries(&other, &m);
+        m.reconcile_late_drops().unwrap();
+
+        // Step 3: Another stage creation runs the settle pass on M.
+        m.create_stage(
+            "shop",
+            "orders.__stg.bind_b",
+            kimmy_core::MergePolicy::Document,
+            Hlc::new(bind_stamp.hlc.wall_ms + 60_000, 0),
+        )
+        .unwrap();
+
+        // M's served stage has NO floor at the binding's stamp, keeps i_1, and backup restores cleanly.
+        let stage_m = m.get_collection("shop", stage_name).unwrap();
+        assert_ne!(
+            stage_m.definition_floor,
+            Some(bind_stamp.hlc),
+            "the served stage's definition_floor must never be the binding's stamp"
+        );
+        assert!(stage_m.index("i_1").is_some(), "M keeps i_1");
+        let mut backup_bytes = Vec::new();
+        m.backup_to(&mut backup_bytes, kimmy_storage::WalkScope::Background).unwrap();
+        let restore_dir = tempfile::tempdir().unwrap();
+        kimmy_storage::backup::restore(
+            &restore_dir.path().join("restored.redb"),
+            &mut backup_bytes.as_slice(),
+        )
+        .expect("M's backup restores cleanly");
+
+        // Peer half: peer probes M through the definition probe (with divergence_repair ON).
+        // M sends no binding-stamp floor, peer adopts nothing and keeps i_1.
+        let mut cut = cut_of(&peer, &m);
+        for (o, h) in m.version_vector().unwrap().iter() {
+            cut.observe(kimmy_core::Stamp::new(h, o.node, o.epoch));
+        }
+        let mut tracker = DivergenceTracker::default();
+        let mut state = DefinitionState { repair_planned: true, ..Default::default() };
+        let mut stalls = PeerStalls::new();
+        let mut report = RoundReport::default();
+        let round = probe_round(&peer, &m, cut, []);
+        fold_definition_round(
+            &peer,
+            &mut tracker,
+            &mut state,
+            &mut stalls,
+            m.node_id(),
+            "127.0.0.1:9".parse().unwrap(),
+            round,
+            &mut report,
+        );
+        assert_eq!(report.repair.definition_floors_adopted, 0, "peer adopts no floor from M");
+        let stage_p = peer.get_collection("shop", stage_name).unwrap();
+        assert_eq!(stage_p.definition_floor, None, "peer's stage holds no floor");
+        assert!(stage_p.index("i_1").is_some(), "peer keeps i_1");
+        assert_eq!(tracker.definition_confirmed_count(), 0, "no finding between peer and M");
     }
 
     /// The tick that lists the collections this node holds prunes the definition

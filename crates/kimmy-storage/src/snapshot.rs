@@ -490,7 +490,7 @@ impl From<CollectionMeta> for CollectionState {
 
 /// Whether a time that carries no origin is named by a page's `versions`: some origin's
 /// coverage reaches it (ADR-163).
-fn hlc_is_named(hlc: Hlc, versions: &VersionVector) -> bool {
+pub(crate) fn hlc_is_named(hlc: Hlc, versions: &VersionVector) -> bool {
     versions.iter().any(|(_, covered)| hlc <= covered)
 }
 
@@ -4542,7 +4542,7 @@ impl Engine {
         // and the definitions judged below see the floor.
         let adopted = state.definition_floor.filter(|floor| hlc_is_named(*floor, versions));
         if let Some(floor) = adopted {
-            self.adopt_definition_floor(&state.db, &state.name, floor)?;
+            let _ = self.adopt_definition_floor(&state.db, &state.name, floor)?;
         }
 
         // A page can name a life of the collection this node has seen dropped

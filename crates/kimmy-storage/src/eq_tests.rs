@@ -3031,3 +3031,175 @@ fn generated_plain_schedules_hold_the_measured_floor() {
         assert_eq!(nothing_in, expected, "the columns with nothing in them, set by set:\n{report}");
     }
 }
+
+/// Schedules drawn from the swapped track (plain steps plus `Stage` and `Bind`, creator-owned,
+/// below deadline, at most one binding per stage), without garbage collections.
+fn swapped_schedule(seed: u64) -> Vec<Op> {
+    generate(seed, 8 + (seed % 5) as usize, Track::Swapped)
+        .into_iter()
+        .filter(|op| !matches!(op.step, Step::Gc { .. }))
+        .collect()
+}
+
+/// Default seed count for the swapped generated run (`EQ_SWAP_SEEDS` / `EQ_SWAP_SEED_START` override).
+const DEFAULT_SWAP_SEEDS: u64 = 15;
+
+/// The swapped generator's invariants: `show`/`parse` round-trips `Stage` and `Bind`, and every
+/// stage is bound at most once and only by its creator at a timestamp strictly above its creation.
+#[test]
+fn swapped_generator_emits_at_most_one_creator_binding_per_stage_and_round_trips() {
+    let mut stages_seen = 0usize;
+    let mut binds_seen = 0usize;
+    for seed in 0..50 {
+        let ops = swapped_schedule(seed);
+        let printed = show(&ops);
+        assert_eq!(show(&parse(&printed)), printed, "seed {seed} round-trips through show/parse");
+        let mut created: BTreeMap<(u8, u8), (u8, u32)> = BTreeMap::new();
+        let mut bound: BTreeSet<(u8, u8)> = BTreeSet::new();
+        for op in &ops {
+            match op.step {
+                Step::Stage { m, c, s } => {
+                    stages_seen += 1;
+                    assert!(
+                        created.insert((c, s), (m, op.t)).is_none(),
+                        "seed {seed}: duplicate stage slot ({c}, {s})"
+                    );
+                }
+                Step::Bind { m, c, s } => {
+                    binds_seen += 1;
+                    let (creator, stage_t) = created
+                        .get(&(c, s))
+                        .copied()
+                        .unwrap_or_else(|| panic!("seed {seed}: bind before stage ({c}, {s})"));
+                    assert_eq!(m, creator, "seed {seed}: binding must be by the stage's creator");
+                    assert!(op.t > stage_t, "seed {seed}: binding must be above stage creation");
+                    assert!(
+                        bound.insert((c, s)),
+                        "seed {seed}: at most one binding per stage ({c}, {s})"
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        stages_seen > 0 && binds_seen > 0,
+        "generator drew {stages_seen} stages and {binds_seen} binds"
+    );
+}
+
+/// Generated schedules that include `Stage` and `Bind` steps, run on both `Route::Entries` and
+/// `Route::Pages` and judged under the pins not yet lifted.
+///
+/// While arrival kinds are not yet converted onto the register function, swapped names may differ
+/// in the columns covered by the remaining unconverted-arrival pins (`Serves`, `Identity`,
+/// `Register`, `Superseded`, `Presence`, `Ended`, `EndedShadow`). Every non-swapped name must agree
+/// in every column, every swapped name must reach a clean quiet state with zero leftovers and agree
+/// in every other column (`Floor`, `Alive`, `Invalid`, `Documents`, `LiveRows`, `Tombstones`,
+/// `OwnTombstone`, `DatabaseTombstone`, `EffectiveFloor`, `Options`, `Names`, `PhysicalRows`,
+/// `PhysicalTombstones`, `PhysicalOptions`, `PhysicalNames`, `Level`), and once all arrival kinds
+/// are converted and the remaining register changes land, the exemption lifts automatically.
+#[test]
+fn generated_swapped_schedules_agree_under_the_pins() {
+    const UNCONVERTED_SWAPPED_PIN: Key = Key {
+        lifts: Lifts::All(&[
+            Change::NoSeed,
+            Change::DropRule,
+            Change::DatabaseBurials,
+            Change::CreationArm,
+            Change::FirstRow,
+            Change::NoScopedStage,
+        ]),
+        kinds: &[Kind::Create, Kind::Drop, Kind::DatabaseDrop, Kind::Stage, Kind::Bind],
+    };
+    const PINNED_SWAPPED_COLUMNS: &[Column] = &[
+        Column::Serves,
+        Column::Identity,
+        Column::Register,
+        Column::Superseded,
+        Column::Presence,
+        Column::Ended,
+        Column::EndedShadow,
+    ];
+    let allow_unconverted = !UNCONVERTED_SWAPPED_PIN.lifted(LANDED, CONVERTED);
+
+    let start = env_u64("EQ_SWAP_SEED_START", 0);
+    let count = env_u64("EQ_SWAP_SEEDS", DEFAULT_SWAP_SEEDS);
+    let started = std::time::Instant::now();
+    let mut cells: BTreeMap<(Kinds, Column), Vec<String>> = BTreeMap::new();
+    let mut drawn: BTreeMap<Kinds, usize> = BTreeMap::new();
+    let mut pinned_hits: BTreeMap<Column, usize> = BTreeMap::new();
+    let mut errors = Vec::new();
+    let mut swapped_names = 0usize;
+    for seed in start..start + count {
+        let ops = swapped_schedule(seed);
+        for route in [Route::Entries, Route::Pages] {
+            let run = match plain_run(&ops, route, (seed % 3) as usize) {
+                Ok(run) => run,
+                Err(e) => {
+                    errors.push(format!("seed {seed} {route:?}: {e}\n    {}", show(&ops)));
+                    continue;
+                }
+            };
+            for (name, want, views) in &run.names {
+                *drawn.entry(want.kinds.clone()).or_default() += 1;
+                let has_swap =
+                    want.kinds.contains(&Kind::Stage) || want.kinds.contains(&Kind::Bind);
+                if has_swap {
+                    swapped_names += 1;
+                }
+                let differences = compare(want, views);
+                for column in columns(!want.answer.register.is_empty()) {
+                    let of_members: Vec<String> = differences
+                        .iter()
+                        .filter(|d| d.column == column)
+                        .map(|d| format!("{}: {}", member_letter(d.member), d.detail))
+                        .collect();
+                    if of_members.is_empty() {
+                        continue;
+                    }
+                    if allow_unconverted && has_swap && PINNED_SWAPPED_COLUMNS.contains(&column) {
+                        *pinned_hits.entry(column).or_default() += 1;
+                        continue;
+                    }
+                    cells.entry((want.kinds.clone(), column)).or_default().push(format!(
+                        "seed {seed} {route:?} {name}, {}\n        {}",
+                        of_members.join("; "),
+                        show(&ops)
+                    ));
+                }
+            }
+        }
+    }
+    let mut report = format!(
+        "EQ swapped, {count} seeds from {start}, {swapped_names} swapped name runs, pinned hits {pinned_hits:?}, in {:?}:\n",
+        started.elapsed()
+    );
+    for (kinds, names) in &drawn {
+        let differ: Vec<(&Column, &Vec<String>)> = cells
+            .iter()
+            .filter(|((of, _), _)| of == kinds)
+            .map(|((_, column), runs)| (column, runs))
+            .collect();
+        let _ = writeln!(
+            report,
+            "  {kinds:?}: {names} name runs; {}",
+            if differ.is_empty() { "agrees" } else { "differs in:" }
+        );
+        for (column, runs) in differ {
+            let _ = writeln!(report, "    {column:?}: {} of {names}", runs.len());
+            for run in runs.iter().take(5) {
+                let _ = writeln!(report, "      {run}");
+            }
+        }
+    }
+    eprintln!("{report}");
+    assert!(swapped_names > 0, "premise: generated swapped schedules exercised swap kinds");
+    assert!(
+        errors.is_empty(),
+        "{} run(s) did not reach a quiet state:\n{}\n{report}",
+        errors.len(),
+        errors.join("\n")
+    );
+    assert!(cells.is_empty(), "swapped members differ outside the pins:\n{report}");
+}

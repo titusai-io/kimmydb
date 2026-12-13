@@ -7373,7 +7373,9 @@ impl Engine {
             *txn.swaps.lock() += 1;
         }
         let burials = timeline.burials(&visible, lookup);
-        // The newest logical drop in effect: what a definition must be stamped above to belong to the name's present life
+        // The newest logical drop in effect, and the name's drop floor (including plain drops of the
+        // identity and database drops recorded in ended marks): what a definition must be stamped
+        // above to belong to the name's present life.
         let newest_drop = timeline
             .events()
             .iter()
@@ -7382,7 +7384,14 @@ impl Engine {
             })
             .map(|(stamp, _)| *stamp)
             .max();
-        let floor = newest_drop.map(|stamp| stamp.hlc);
+        let identity_drops =
+            crate::ended_marks::drops_floor_at(txn, CollectionId::derive(db, logical))?;
+        let database_drops =
+            crate::ended_marks::drops_floor_at(txn, kimmy_core::database_drop_id(db))?;
+        let floor = [newest_drop.map(|stamp| stamp.hlc), identity_drops, database_drops]
+            .into_iter()
+            .flatten()
+            .max();
         // Burial by a later event: a stage with no binding in effect whose deadline is strictly below the visible event can never be
         // the visible physical (every valid binding of it is at or below its deadline), so it goes with the event, stamped by it
         let stage_deadlines: Vec<(&str, Hlc)> =
@@ -7498,29 +7507,53 @@ impl Engine {
                     crate::register::write_post_row(txn, db, logical, &row)?;
                 }
             }
-            Visible::Bound { physical, stamp } | Visible::Created { physical, stamp } => {
+            Visible::Bound { physical, .. } | Visible::Created { physical, .. } => {
                 if let Some(row) = crate::register::post_row(txn, db, logical)? {
                     txn.engine.join_definitions_in_txn(txn, physical, &row.into_held(db), floor)?;
                     crate::register::delete_post_row(txn, db, logical)?;
                 }
-                if took_effect == Some(*stamp) {
-                    // The physical that has just become visible keeps nothing at or below its own floor: the greater of the newest logical
-                    // drop in effect (if any) and the definition floor the joins above gave it (if any), read after the row is taken. A flip
-                    // that floored only at the drop in effect left a copy the physical's own floor calls history, and two members that met the
-                    // floor before the flip and after it then ended with different definitions until the next flip. The joins keep their own
-                    // floors as they were; one floor for the whole pass is a cleaner shape and a possible later refactor.
-                    let own = {
-                        let collections = txn.open_table(tables::COLLECTIONS)?;
-                        match collections.get((db, physical.as_str()))? {
-                            Some(row) => {
-                                serde_json::from_slice::<CollectionMeta>(row.value())?
-                                    .definition_floor
-                            }
-                            None => None,
+                // Every pass ends by flooring the served physical at the greater of the drop floor
+                // and its own definition_floor (and leaving the field at that), whether or not this
+                // pass is the flip that made it served: a late join from a buried losing physical
+                // can raise `definition_floor` on an already-served physical without flipping it.
+                let standing: Option<CollectionMeta> = {
+                    let collections = txn.open_table(tables::COLLECTIONS)?;
+                    collections
+                        .get((db, physical.as_str()))?
+                        .map(|row| serde_json::from_slice(row.value()))
+                        .transpose()?
+                };
+                if let Some(mut meta) = standing
+                    && let Some(at) = [floor, meta.definition_floor].into_iter().flatten().max()
+                {
+                    if meta.definition_floor.is_none_or(|own| at > own) {
+                        txn.engine.witness_hlc(at);
+                        meta.definition_floor = Some(at);
+                        Self::put_collection_meta(txn, &meta)?;
+                    }
+                    let _ = txn.engine.floor_definitions_in_txn(txn, db, physical, at)?;
+                }
+                #[cfg(debug_assertions)]
+                {
+                    let collections = txn.open_table(tables::COLLECTIONS)?;
+                    if let Some(raw) = collections.get((db, physical.as_str()))? {
+                        let meta: CollectionMeta = serde_json::from_slice(raw.value())?;
+                        debug_assert!(
+                            floor.is_none_or(|f| meta.definition_floor.is_some_and(|own| own >= f)),
+                            "served physical {db}.{physical} has definition_floor {:?} below drop floor {floor:?}",
+                            meta.definition_floor
+                        );
+                        if let Some(own) = meta.definition_floor {
+                            debug_assert!(
+                                meta.indexes.iter().all(|i| i.created.is_some_and(|c| c.hlc > own)),
+                                "served physical {db}.{physical} holds an index at or below its definition_floor {own:?}"
+                            );
+                            debug_assert!(
+                                meta.validator.is_none()
+                                    || meta.validator_changed.is_some_and(|c| c.hlc > own),
+                                "served physical {db}.{physical} holds a validator at or below its definition_floor {own:?}"
+                            );
                         }
-                    };
-                    if let Some(at) = [floor, own].into_iter().flatten().max() {
-                        txn.engine.floor_definitions_in_txn(txn, db, physical, at)?;
                     }
                 }
             }
