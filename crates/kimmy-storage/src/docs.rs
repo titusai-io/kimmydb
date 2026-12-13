@@ -2412,26 +2412,6 @@ impl Engine {
         crate::ended_marks::floor_for(txn, coll)
     }
 
-    /// [`Self::floor_of`] over the drop tombstones as a table: the rule as it was before the readers were re-pointed, kept for the rows
-    /// that measure the old table against the derived answers. No reader of the product asks it.
-    #[cfg(test)]
-    pub(crate) fn floor_in(
-        dropped: &impl redb::ReadableTable<u64, &'static [u8]>,
-        coll: &CollectionMeta,
-    ) -> Result<Option<kimmy_core::Hlc>> {
-        // S-floor: a read a test armed for this collection fails here, as a full disk would.
-        #[cfg(any(test, feature = "test-hooks"))]
-        crate::drop_seams::fail_the_floor_read_if_armed(coll.id)?;
-        let mut floor = coll.floor_in_force();
-        for id in [coll.id, kimmy_core::database_drop_id(&coll.db)] {
-            if let Some(raw) = dropped.get(id.0)? {
-                let at = codec::decode_oplog_key(raw.value())?.hlc;
-                floor = Some(floor.map_or(at, |floor| floor.max(at)));
-            }
-        }
-        Ok(floor)
-    }
-
     fn apply_field_in_txn(
         &self,
         txn: &WriteTxn<'_>,

@@ -544,8 +544,7 @@ impl Engine {
                         .get(standing.id.0)?
                         .map_or(0, |count| count.value())
                         .saturating_sub((chunk.removed + chunk.killed) as u64);
-                    redated
-                        && live == 0
+                    live == 0
                         && !stamped_after
                         && !kept_by_the_page
                         && !holds_a_definition_stamped_after(&standing, dropped.hlc)
@@ -1297,24 +1296,14 @@ impl Engine {
         }
         let ids: Vec<CollectionId> =
             [Some(meta.id), shadow.as_ref().map(|s| s.id)].into_iter().flatten().collect();
-        {
-            let mut tombstones = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-            for id in &crate::vector_source::ids_a_drop_is_recorded_under(db, name, meta.id) {
-                let newer = match tombstones.get(id.0)? {
-                    Some(existing) => dropped > codec::decode_oplog_key(existing.value())?,
-                    None => true,
-                };
-                if newer {
-                    tombstones.insert(id.0, codec::oplog_key(&dropped).as_slice())?;
-                    crate::ended_marks::record_collection_drop_in(
-                        &txn,
-                        crate::ended_marks::cause_of_id(cause, *id, Some((db, name))),
-                        *id,
-                        crate::ended_marks::names_of_id(*id, Some((db, name))),
-                        &dropped,
-                    )?;
-                }
-            }
+        for id in &crate::vector_source::ids_a_drop_is_recorded_under(db, name, meta.id) {
+            let _ = crate::ended_marks::record_collection_drop_in(
+                &txn,
+                crate::ended_marks::cause_of_id(cause, *id, Some((db, name))),
+                *id,
+                crate::ended_marks::names_of_id(*id, Some((db, name))),
+                &dropped,
+            )?;
         }
         // Nothing written after this commit has its entry below this position,
         // whatever range of the collection the sweep has already passed.
@@ -1590,19 +1579,8 @@ impl Engine {
             txn.abort()?;
             return Ok(None);
         };
-        {
-            let mut tombstones = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-            let newer = match tombstones.get(shadow.id.0)? {
-                Some(existing) => dropped > codec::decode_oplog_key(existing.value())?,
-                None => true,
-            };
-            if newer {
-                tombstones.insert(shadow.id.0, codec::oplog_key(&dropped).as_slice())?;
-                crate::ended_marks::record_collection_drop_in(
-                    &txn, cause, shadow.id, None, &dropped,
-                )?;
-            }
-        }
+        let _ =
+            crate::ended_marks::record_collection_drop_in(&txn, cause, shadow.id, None, &dropped)?;
         if shadow.created <= dropped.hlc {
             redate(&mut shadow, dropped.hlc);
         }
@@ -1952,15 +1930,11 @@ pub(crate) enum Dropped {
     Kept,
 }
 
-/// Move a life that a drop met writes after to just above the drop, remembering
-/// where it was and that it was re-dated. A second drop over a life already
-/// re-dated keeps the first `from`: it is the creation a database's drop is
-/// judged against.
+/// Move a life that a drop met writes after to just above the drop, recording
+/// that it was re-dated for the sweep and tokenless stream start.
 fn redate(meta: &mut CollectionMeta, dropped: Hlc) {
-    let from = meta.redated.filter(|r| r.created == meta.created).map_or(meta.created, |r| r.from);
     meta.created = dropped.successor();
     meta.redated = Some(crate::meta::Redated {
-        from,
         created: meta.created,
         first_arrival: None,
         arrivals_from: None,
@@ -2397,10 +2371,9 @@ mod tests {
     }
 
     /// A second drop over a life already re-dated keeps the first `from`: it is
-    /// the creation a database's drop is judged by. A marker left for another
-    /// `created` (the life was made again since) starts over.
+    /// Each re-date advances `created` to the drop's successor and binds the marker to it.
     #[test]
-    fn a_second_re_date_keeps_the_first_creation() {
+    fn a_second_re_date_moves_the_marker_to_the_new_created() {
         let mut meta = CollectionMeta::new(
             CollectionId::derive("shop", "orders"),
             "shop",
@@ -2410,13 +2383,15 @@ mod tests {
         );
         redate(&mut meta, Hlc::new(100, 0));
         assert_eq!(meta.created, Hlc::new(100, 0).successor());
-        assert_eq!(meta.redated.map(|r| r.from), Some(Hlc::new(10, 0)));
+        assert!(meta.is_redated());
         redate(&mut meta, Hlc::new(200, 0));
         assert_eq!(meta.created, Hlc::new(200, 0).successor());
-        assert_eq!(meta.redated.map(|r| r.from), Some(Hlc::new(10, 0)), "the first, not the last");
+        assert!(meta.is_redated());
         meta.created = Hlc::new(300, 0);
+        assert!(!meta.is_redated(), "a new life clears the marker");
         redate(&mut meta, Hlc::new(400, 0));
-        assert_eq!(meta.redated.map(|r| r.from), Some(Hlc::new(300, 0)), "a new life starts over");
+        assert_eq!(meta.created, Hlc::new(400, 0).successor());
+        assert!(meta.is_redated());
     }
 
     /// The rule's two clauses: a life owes a sweep only when it began after the

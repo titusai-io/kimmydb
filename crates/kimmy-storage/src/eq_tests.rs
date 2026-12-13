@@ -991,11 +991,11 @@ fn compare(want: &Expected, views: &[View]) -> Vec<Difference> {
         check(Column::Tombstones, v.tombstones == first.tombstones, &|| {
             format!("tombstones {:?}, the first {:?}", v.tombstones, first.tombstones)
         });
-        // A member that held a plain collection when a database drop swept it overwrites the
-        // single-slot `COLLECTIONS_DROPPED` row with the database drop stamp, while a joiner
-        // receiving drop facts (and no burial marks) keeps any older collection drop fact below
-        // the database drop. Compare own tombstones strictly above the database drop; `EffectiveFloor`
-        // and `Ended` check the combined floor on every member.
+        // A member that held a plain collection when a database drop swept it records a `by_database`
+        // mark under the collection's id, while a joiner receiving drop facts (and no burial marks)
+        // keeps any older collection drop fact below the database drop. Compare own tombstones
+        // strictly above the database drop; `EffectiveFloor` and `Ended` check the combined floor
+        // on every member.
         let own_only = |view: &View| {
             view.own_tombstone.filter(|s| view.database_tombstone.is_none_or(|db| *s > db))
         };

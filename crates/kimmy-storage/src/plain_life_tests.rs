@@ -1005,10 +1005,15 @@ mod ruled_rows_of_nov_26 {
         let low = Stamp::new(Hlc::new(1, 0), by.node_id(), by.epoch());
         for id in ids {
             let txn = m.begin_write(crate::WriterHolder::Ddl).expect("a writer");
-            txn.open_table(crate::tables::COLLECTIONS_DROPPED)
-                .expect("the table opens")
-                .insert(id.0, crate::codec::oplog_key(&low).as_slice())
-                .expect("the tombstone is lowered");
+            crate::ended_marks::forget_id_for_test(&txn, *id).expect("the marks clear");
+            crate::ended_marks::record_collection_drop_in(
+                &txn,
+                crate::ended_marks::Cause::Drop,
+                *id,
+                None,
+                &low,
+            )
+            .expect("the tombstone is lowered");
             txn.commit().expect("the commit lands");
         }
         low
@@ -1218,29 +1223,17 @@ mod ruled_rows_of_nov_26 {
     /// and a write W2 @40 of a third author that neither sender has heard of. X is built twice, takes M1's pages once and M2's once.
     /// EXPECTED TODAY: UNCONFIRMED, probably GREEN. `arriving_life_ends_the_standing_one` (sync.rs:1896-1913) answers differently for the two `from`s, but no case was constructed where X loses a write. If the
     /// burial of X's standing life by the second verdict loses W2, this is red today and the failure names it. It is the test that pins "no fix before P", and it must stay green through P and F2.
-    /// ASSUMPTION: `CollectionMeta::redated` is `Option<Redated { from, .. }>` (meta.rs:120-146, read).
     #[test]
     fn row2_a_receiver_with_a_redated_life_ends_the_same_from_two_senders_whose_markers_differ_and_keeps_its_own_later_write()
      {
         let f = redating();
-        let from_of = |m: &Engine| {
-            m.get_collection(DB, "orders").ok().and_then(|c| c.redated).map(|r| r.from)
-        };
         // the two senders
         let (m1, _d1) = engine();
         takes(&m1, &[&f.c1, &f.w, &f.d1, &f.c2, &f.d3]);
         let (m2, _d2) = engine();
         takes(&m2, &[&f.c1, &f.d1, &f.c2, &f.w, &f.d3]);
-        assert_eq!(
-            from_of(&m1),
-            Some(Hlc::new(f.base + 10, 0)),
-            "premise: M1's marker `from` is 10"
-        );
-        assert_eq!(
-            from_of(&m2),
-            Some(Hlc::new(f.base + 25, 0)),
-            "premise: M2's marker `from` is 25"
-        );
+        assert!(m1.get_collection(DB, "orders").unwrap().is_redated(), "premise: M1 is re-dated");
+        assert!(m2.get_collection(DB, "orders").unwrap().is_redated(), "premise: M2 is re-dated");
         for m in [&m1, &m2] {
             assert_eq!(
                 m.count(&m.get_collection(DB, "orders").unwrap(), WalkScope::Background).unwrap(),
@@ -1265,10 +1258,9 @@ mod ruled_rows_of_nov_26 {
             let (x, d) = engine();
             takes(&x, &[&f.c1, &f.w, &f.d1]);
             window(&x, std::slice::from_ref(&w2));
-            assert_eq!(
-                from_of(&x),
-                Some(Hlc::new(f.base + 10, 0)),
-                "premise: X's life is re-dated, `from` 10"
+            assert!(
+                x.get_collection(DB, "orders").unwrap().is_redated(),
+                "premise: X's life is re-dated"
             );
             (x, d)
         };

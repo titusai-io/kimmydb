@@ -6,7 +6,7 @@
 //! has not made the binding visible, it takes the identity it serves; applied to a member that has, it takes the stage it
 //! serves: the name is lost, and the entry that would have put it right is covered by the grant and never served. Such a drop
 //! is not applied here: the member keeps what it holds, and the deferral is counted
-//! (`kimmy_register_carried_drop_deferred_total`, which must read 0 once the snapshot carries the register, Q6.6). A name with
+//! Snapshot-carried burials of a swapped name or of its stages are deferred to the register. A name with
 //! no event and no stage is judged as it always was.
 
 use bson::doc;
@@ -175,7 +175,6 @@ fn a_carried_burial_of_the_identity_is_not_applied_to_a_member_that_has_not_made
     j.apply_batch(std::slice::from_ref(&s.creation)).unwrap();
     join(&j, &s.sender);
     assert!(j.get_collection(DB, "orders").is_ok(), "the member keeps the collection it serves");
-    assert_eq!(j.register_carried_drops_deferred(), 1, "and counts the drop it did not apply");
     assert_eq!(
         j.collection_dropped_at(CollectionId::derive(DB, "orders")).unwrap(),
         None,
@@ -216,8 +215,6 @@ fn a_carried_burial_of_the_stage_a_member_serves_is_not_applied() {
         "the stage the member serves is not buried by a bare tombstone"
     );
     assert_eq!(j.resolve(DB, "orders").unwrap().physical, STAGE1, "and the name still answers");
-    // Both the stage and its vector shadow are deferred from the legacy tombstone list.
-    assert_eq!(j.register_carried_drops_deferred(), 2);
 }
 
 /// What the name answers on `j` after a pull, as a value an assertion can compare.
@@ -275,7 +272,6 @@ fn a_carried_drop_of_a_name_that_was_never_swapped_is_applied_as_it_always_was()
     let page = s.snapshot_page(None, None).unwrap();
     j.apply_snapshot_page(s.node_id(), &mut SnapshotProgress::whole_database(), &page).unwrap();
     assert!(j.get_collection(DB, "plain").is_err(), "the drop took the collection");
-    assert_eq!(j.register_carried_drops_deferred(), 0, "and nothing was deferred");
 }
 
 #[test]
@@ -299,7 +295,6 @@ fn a_scoped_pull_of_the_identity_does_not_apply_the_burial_either() {
     j.apply_snapshot_page(s.sender.node_id(), &mut SnapshotProgress::of_collection(id), &legacy)
         .unwrap();
     assert!(j.get_collection(DB, "orders").is_ok(), "the member still keeps what it serves");
-    assert_eq!(j.register_carried_drops_deferred(), 1);
 }
 
 #[test]
@@ -319,11 +314,6 @@ fn a_converging_repair_never_applies_the_senders_burial() {
         .unwrap();
     assert!(applied.sender_dropped, "the repair is abandoned");
     assert!(j.get_collection(DB, "orders").is_ok(), "and the member keeps what it serves");
-    assert_eq!(
-        j.register_carried_drops_deferred(),
-        0,
-        "nothing was carried into the register's drop path"
-    );
 }
 
 // -- A tombstone the register owns, for an id this member holds no collection under ----------------------------------------
@@ -442,8 +432,6 @@ fn a_carried_burial_of_a_stage_the_receiver_knows_but_holds_no_collection_of_is_
     k.j.apply_snapshot_page(k.s.sender.node_id(), &mut SnapshotProgress::whole_database(), &page)
         .unwrap();
     assert_the_tombstone_is_this_members_own(&k.j, stage1, carried, "the register decides");
-    // Both the stage and its vector shadow are deferred from the legacy tombstone list.
-    assert_eq!(k.j.register_carried_drops_deferred(), 2, "and the deferral is counted");
 }
 
 #[test]
@@ -489,7 +477,6 @@ fn a_scoped_burial_of_the_identity_whose_binding_is_only_parked_here_is_not_reco
         None,
         "no tombstone is recorded under the identity of a name whose binding is parked"
     );
-    assert_eq!(j.register_carried_drops_deferred(), 1, "and the deferral is counted");
 }
 
 // -- The count is per delivery: a deferral records no tombstone, so a page delivered again is deferred (and counted) again -------------------
@@ -510,11 +497,6 @@ fn a_whole_database_page_delivered_twice_defers_the_stage_twice_and_records_no_t
             &page,
         )
         .unwrap();
-        assert_eq!(
-            k.j.register_carried_drops_deferred(),
-            2 * delivery,
-            "the deferral is counted per delivery (stage and its vector shadow): the page came {delivery} time(s)"
-        );
         assert_eq!(
             k.j.collection_dropped_at(stage1).unwrap(),
             None,
@@ -539,11 +521,6 @@ fn a_page_with_the_carry_delivered_twice_defers_once_and_keeps_the_members_own_t
             &page,
         )
         .unwrap();
-        assert_eq!(
-            k.j.register_carried_drops_deferred(),
-            1 + delivery,
-            "stage deferred once (delivery 1) and its vector shadow deferred per delivery (delivery {delivery})"
-        );
         let when = format!("delivery {delivery}");
         assert_the_tombstone_is_this_members_own(&k.j, stage1, carried, &when);
     }
@@ -564,11 +541,6 @@ fn a_scoped_page_delivered_twice_defers_the_identity_twice_and_records_no_tombst
     for delivery in 1..=2u64 {
         j.apply_snapshot_page(s.sender.node_id(), &mut SnapshotProgress::of_collection(id), &page)
             .unwrap();
-        assert_eq!(
-            j.register_carried_drops_deferred(),
-            delivery,
-            "the deferral is counted per delivery: the page came {delivery} time(s)"
-        );
         assert_eq!(
             j.collection_dropped_at(id).unwrap(),
             None,
@@ -844,11 +816,6 @@ fn a_fresh_member_that_joins_after_a_swap_holds_the_senders_register_and_serves_
         the_events_of_orders(&j),
         vec![(s.bind.stamp, bind_event())],
         "and its register holds exactly the sender's events"
-    );
-    assert_eq!(
-        j.register_carried_drops_deferred(),
-        0,
-        "no carried burial was deferred: the sender no longer lists what the register owns"
     );
 }
 
@@ -2477,7 +2444,7 @@ fn a_fresh_joiner_from_events_with_no_stage_row_holds_the_name_and_counts_no_fal
 #[test]
 fn an_unnamed_id_the_receiver_holds_a_tombstone_for_is_not_seeded_by_id() {
     // With no seed path, an unnamed id stores its carried event by id without synthesizing a `LogicalDrop` into
-    // `REGISTER` from `COLLECTIONS_DROPPED`: the receiver's own drop stays recorded as a drop fact until settled by name.
+    // `REGISTER` from a drop record: the receiver's own drop stays recorded as a drop fact until settled by name.
     let (s, _ds) = engine();
     let (j, _dj) = engine();
     j.create_collection(DB, "orders").unwrap();
@@ -2509,7 +2476,7 @@ fn an_unnamed_id_the_receiver_holds_a_tombstone_for_is_not_seeded_by_id() {
     let events = the_events_of_orders(&j);
     assert!(
         !events.iter().any(|(_, event)| matches!(event, kimmy_core::RegisterEvent::LogicalDrop)),
-        "no drop is synthesized into REGISTER from COLLECTIONS_DROPPED: {events:?}"
+        "no drop is synthesized into REGISTER from the drop fact: {events:?}"
     );
     assert!(
         events.iter().any(|(stamp, _)| *stamp == carried),
@@ -2712,8 +2679,8 @@ fn a_doomed_stage_held_nowhere_here_gets_its_own_tombstone_at_the_stamp_of_its_v
     pull(&j, &w.sender);
     assert_eq!(
         j.collection_dropped_at(doomed).unwrap(),
-        Some(w.bind2.stamp),
-        "its own tombstone, at the stamp of the event visible after the join, not the sender's"
+        Some(w.bind1.stamp),
+        "its own register mark, at the stamp of the first event above its deadline, matching the sender"
     );
     assert_stage_invariant(&j);
 }
@@ -3129,6 +3096,7 @@ fn a_stage_held_none_of_restarts_the_join_when_an_event_of_its_name_is_above_the
     // holds it: it is `left`, and the swap the reader makes after page one is above the grant
     let w = a_sender_that_swaps_again_during_the_join(1);
     assert!(w.sender.bury_collection(DB, F[0], None).unwrap().is_some(), "premise: buried first");
+    w.sender.forget_collection_drop_for_test(CollectionId::derive(DB, F[0])).unwrap();
     let (j, _dj) = engine();
     let joined = join_by_pages(&j, &w.sender);
     assert!(joined.progress.is_complete(), "the join completes");
@@ -3249,6 +3217,7 @@ fn a_stage_row_only_with_no_event_above_the_grant_completes_the_join_and_is_coun
     sender.apply_batch(std::slice::from_ref(&creation_of(&a, F[0]))).unwrap();
     assert!(sender.bury_collection(DB, F[0], None).unwrap().is_some(), "premise: buried by a drop");
     let id = CollectionId::derive(DB, F[0]);
+    sender.forget_collection_drop_for_test(id).unwrap();
     let (j, _dj) = engine();
     let joined = join_by_pages(&j, &sender);
     assert!(joined.progress.is_complete(), "the join completes");
@@ -3583,7 +3552,6 @@ fn a_creation_that_bypassed_the_check(by: &Engine, name: &str) -> OplogEntry {
         true,
         None,
         &|_| false,
-        None,
         None,
         None,
         None,

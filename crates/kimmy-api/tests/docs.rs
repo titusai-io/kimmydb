@@ -549,7 +549,6 @@ fn nothing_the_endpoint_exposes_depends_on_the_engine_readings() {
     let readings = StorageReadings {
         clock_refusals: Vec::new(),
         register_waiting: Vec::new(),
-        register_carried_drops_deferred: 0,
         register_resolve_fallbacks: 0,
         snapshot_join_restarts: 0,
         snapshot_listed_stages_left: 0,

@@ -280,7 +280,6 @@ impl Engine {
                 meta.merge_policy_at = Some(row.at);
                 if dating == Dating::Remains {
                     meta.redated = Some(Redated {
-                        from: row.at,
                         created: meta.created,
                         first_arrival: Some(next),
                         arrivals_from: Some(next),
@@ -492,7 +491,6 @@ impl Engine {
                 if shadow_floor.is_some() {
                     let next = crate::late_drop::next_arrival_in(txn)?;
                     meta.redated = Some(Redated {
-                        from: parent.created,
                         created: meta.created,
                         first_arrival: Some(next),
                         arrivals_from: Some(next),

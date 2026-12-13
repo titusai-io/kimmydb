@@ -2435,10 +2435,8 @@ mod tests {
         assert!(items.incarnation_floor.is_some_and(|floor| floor > Hlc::new(base + 150, 0)));
         // The tombstone collected, as tombstone retention does. Written on the raw
         // database: the state is the premise, not something the engine writes.
+        e.forget_collection_drop_for_test(items.id).unwrap();
         let db = e.db();
-        let txn = db.begin_write().unwrap();
-        txn.open_table(tables::COLLECTIONS_DROPPED).unwrap().remove(items.id.0).unwrap();
-        txn.commit().unwrap();
         // Every entry after the target collected as well, so no entry names the drop.
         let txn = db.begin_write().unwrap();
         {

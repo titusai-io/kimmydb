@@ -1,6 +1,6 @@
 //! What ended a collection, kept where it can be read and compared: the drop facts, the ended marks and the register's own drop rows.
 //!
-//! Three tables, written beside `COLLECTIONS_DROPPED` and opened by nothing else (a source guard holds that):
+//! Three tables, opened by nothing outside this module (a source guard holds that):
 //!
 //! - [`tables::DROP_FACTS`], one row for each drop this member has seen, under the id the drop was recorded under;
 //! - [`tables::ENDED_MARKS`], for an id the newest stamp of each cause that ended it ([`Marks`]), every cause under its own value;
@@ -28,7 +28,7 @@
 //! - [`drops_floor_at`] and [`definition_floor_at`]: the floors that are persisted (a sweep's owed time, a definition's floor), which only
 //!   ever hold a drop's time; the second leaves the drop facts of an owned id out because a definition floor rides a page.
 //!
-//! `COLLECTIONS_DROPPED` still answers for every id the register does not decide; the readers above read it there. The reads
+//! Every reader of "is this ended" and "what is its floor" asks this module directly. The reads
 //! ([`marks_of`], [`drop_facts_of`], [`ended_through`], [`drops_floor`]) are also what a test and the restore's check compare.
 
 use std::cell::RefCell;
@@ -208,15 +208,19 @@ fn write_fact(
     scope: CollectionId,
     stamp: &Stamp,
     names: Option<(&str, &str)>,
-) -> Result<()> {
+) -> Result<bool> {
     let mut table = txn.open_table(tables::DROP_FACTS)?;
     let key = fact_key(scope, stamp);
     // a fact that came by an id alone never overwrites the same fact that came with its names
     if names.is_none() && table.get(key.as_slice())?.is_some() {
-        return Ok(());
+        return Ok(false);
     }
-    table.insert(key.as_slice(), fact_value(names).as_slice())?;
-    Ok(())
+    let value = fact_value(names);
+    if table.get(key.as_slice())?.is_some_and(|held| held.value() == value.as_slice()) {
+        return Ok(false);
+    }
+    table.insert(key.as_slice(), value.as_slice())?;
+    Ok(true)
 }
 
 /// Every fact recorded under `scope`, oldest first.
@@ -281,21 +285,22 @@ fn store_marks(
     Ok(())
 }
 
-/// Raise one cause's mark of `id` to `stamp` where it holds nothing newer.
+/// Raise one cause's mark of `id` to `stamp` where it holds nothing newer. Returns `true` if raised.
 fn raise(
     txn: &redb::WriteTransaction,
     id: CollectionId,
     stamp: &Stamp,
     slot: fn(&mut Marks) -> &mut Option<Stamp>,
-) -> Result<()> {
+) -> Result<bool> {
     let mut table = txn.open_table(tables::ENDED_MARKS)?;
     let mut marks = marks_in(&table, id)?;
     let held = slot(&mut marks);
     if held.is_some_and(|held| held >= *stamp) {
-        return Ok(());
+        return Ok(false);
     }
     *held = Some(*stamp);
-    store_marks(&mut table, id, &marks)
+    store_marks(&mut table, id, &marks)?;
+    Ok(true)
 }
 
 fn shadow_id(db: &str, name: &str) -> Option<CollectionId> {
@@ -336,37 +341,56 @@ pub(crate) fn cause_for_the_shadow(cause: Cause) -> Cause {
     }
 }
 
-/// Record a drop of the collection `id` (named `names` when the caller knows them) at `stamp`, for `cause`. Called wherever the
-/// collection's tombstone rises, and only there: a drop older than the tombstone held is not recorded, as a fact or as a mark.
+/// Record a drop of the collection `id` (named `names` when the caller knows them) at `stamp`, for `cause`.
+/// Returns `true` if any drop fact or ended mark was newly written or raised.
 pub(crate) fn record_collection_drop_in(
     txn: &redb::WriteTransaction,
     cause: Cause,
     id: CollectionId,
     names: Option<(&str, &str)>,
     stamp: &Stamp,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut wrote = false;
     match cause {
-        Cause::Register => return Ok(()),
+        Cause::Register => return Ok(false),
         Cause::Drop => {
-            write_fact(txn, id, stamp, names)?;
+            wrote |= write_fact(txn, id, stamp, names)?;
             if let Some((db, name)) = names
                 && let Some(shadow) = shadow_id(db, name)
             {
-                raise(txn, shadow, stamp, |marks| &mut marks.by_parent)?;
+                wrote |= raise(txn, shadow, stamp, |marks| &mut marks.by_parent)?;
             }
         }
-        Cause::Database => raise(txn, id, stamp, |marks| &mut marks.by_database)?,
+        Cause::Database => wrote |= raise(txn, id, stamp, |marks| &mut marks.by_database)?,
         Cause::Floor => {
-            write_fact(txn, id, stamp, names)?;
-            raise(txn, id, stamp, |marks| &mut marks.by_floor)?;
+            wrote |= write_fact(txn, id, stamp, names)?;
+            wrote |= raise(txn, id, stamp, |marks| &mut marks.by_floor)?;
         }
-        Cause::Parent => raise(txn, id, stamp, |marks| &mut marks.by_parent)?,
+        Cause::Parent => wrote |= raise(txn, id, stamp, |marks| &mut marks.by_parent)?,
     }
-    match names {
-        Some((db, name)) => note_name(db, name),
-        None => note_id(id),
+    if wrote {
+        match names {
+            Some((db, name)) => note_name(db, name),
+            None => note_id(id),
+        }
     }
-    Ok(())
+    Ok(wrote)
+}
+
+/// Raise `by_register` under `id` (and its shadow, when `names` are known) to `stamp`.
+pub(crate) fn record_register_mark_in(
+    txn: &redb::WriteTransaction,
+    id: CollectionId,
+    names: Option<(&str, &str)>,
+    stamp: &Stamp,
+) -> Result<bool> {
+    let mut wrote = raise(txn, id, stamp, |marks| &mut marks.by_register)?;
+    if let Some((db, name)) = names
+        && let Some(shadow) = shadow_id(db, name)
+    {
+        wrote |= raise(txn, shadow, stamp, |marks| &mut marks.by_register)?;
+    }
+    Ok(wrote)
 }
 
 /// Whether `DROP_FACTS` already holds a fact under `scope` at `stamp`.
@@ -382,8 +406,8 @@ pub(crate) fn has_fact_read(
     }
 }
 
-/// Record a drop fact under `id` at `stamp` without touching `by_parent` or `COLLECTIONS_DROPPED`: used when a plain drop arrives
-/// below a higher tombstone already held (for example, a binding's burial stamp on a swapped name's identity) so the register
+/// Record a drop fact under `id` at `stamp` without touching `by_parent`: used when a plain drop arrives
+/// below a higher mark already held (for example, a binding's burial stamp on a swapped name's identity) so the register
 /// function still sees the drop fact. Returns `true` if the fact was newly inserted.
 pub(crate) fn record_drop_fact_only_in(
     txn: &redb::WriteTransaction,
@@ -461,23 +485,12 @@ pub(crate) fn move_database_marks(
 /// Read access to what ended an id, from a read transaction or from the transaction of a writer. The derived answers below are
 /// functions of it.
 pub(crate) trait EndedReads {
-    /// The newest tombstone `COLLECTIONS_DROPPED` holds for `id`.
-    fn old_tombstone(&self, id: CollectionId) -> Result<Option<Stamp>>;
     /// The facts recorded under `id`, oldest first.
     fn facts_under(&self, id: CollectionId) -> Result<Vec<DropFact>>;
     /// The marks of `id`.
     fn marks_under(&self, id: CollectionId) -> Result<Marks>;
     /// The register's drop rows of the name whose identity has `id`, with their kind byte, oldest first.
     fn register_drop_rows(&self, id: CollectionId) -> Result<Vec<(Stamp, u8)>>;
-    /// Whether the register owns `id` (`register::owns_id`).
-    fn register_owns(&self, id: CollectionId) -> Result<bool>;
-}
-
-fn old_tombstone_in(
-    table: &impl ReadableTable<u64, &'static [u8]>,
-    id: CollectionId,
-) -> Result<Option<Stamp>> {
-    table.get(id.0)?.map(|raw| crate::codec::decode_oplog_key(raw.value())).transpose()
 }
 
 fn register_drops_in(
@@ -496,14 +509,6 @@ fn register_drops_in(
 }
 
 impl EndedReads for redb::ReadTransaction {
-    fn old_tombstone(&self, id: CollectionId) -> Result<Option<Stamp>> {
-        match self.open_table(tables::COLLECTIONS_DROPPED) {
-            Ok(table) => old_tombstone_in(&table, id),
-            Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
-    }
-
     fn facts_under(&self, id: CollectionId) -> Result<Vec<DropFact>> {
         drop_facts_of(self, id)
     }
@@ -515,17 +520,9 @@ impl EndedReads for redb::ReadTransaction {
     fn register_drop_rows(&self, id: CollectionId) -> Result<Vec<(Stamp, u8)>> {
         register_drops_of(self, id)
     }
-
-    fn register_owns(&self, id: CollectionId) -> Result<bool> {
-        crate::register::owns_id(self, id)
-    }
 }
 
 impl EndedReads for redb::WriteTransaction {
-    fn old_tombstone(&self, id: CollectionId) -> Result<Option<Stamp>> {
-        old_tombstone_in(&self.open_table(tables::COLLECTIONS_DROPPED)?, id)
-    }
-
     fn facts_under(&self, id: CollectionId) -> Result<Vec<DropFact>> {
         facts_in(&self.open_table(tables::DROP_FACTS)?, id)
     }
@@ -537,17 +534,9 @@ impl EndedReads for redb::WriteTransaction {
     fn register_drop_rows(&self, id: CollectionId) -> Result<Vec<(Stamp, u8)>> {
         register_drops_in(&self.open_table(tables::REGISTER_DROPS)?, id)
     }
-
-    fn register_owns(&self, id: CollectionId) -> Result<bool> {
-        crate::register::owns_id_in_write(self, id)
-    }
 }
 
 impl EndedReads for crate::engine::WriteTxn<'_> {
-    fn old_tombstone(&self, id: CollectionId) -> Result<Option<Stamp>> {
-        EndedReads::old_tombstone(&**self, id)
-    }
-
     fn facts_under(&self, id: CollectionId) -> Result<Vec<DropFact>> {
         EndedReads::facts_under(&**self, id)
     }
@@ -558,10 +547,6 @@ impl EndedReads for crate::engine::WriteTxn<'_> {
 
     fn register_drop_rows(&self, id: CollectionId) -> Result<Vec<(Stamp, u8)>> {
         EndedReads::register_drop_rows(&**self, id)
-    }
-
-    fn register_owns(&self, id: CollectionId) -> Result<bool> {
-        EndedReads::register_owns(&**self, id)
     }
 }
 
@@ -669,19 +654,9 @@ pub(crate) fn register_mark_present(txn: &impl EndedReads, id: CollectionId) -> 
     Ok(txn.marks_under(id)?.by_register.is_some())
 }
 
-/// Whether `id` is one the register decides: the identity of a swapped name, a stage, or a physical or shadow the function has marked.
-/// For such an id the old tombstone is NOT read (it never converges by pages, ADR-272 decision 6); the derived answers are.
-pub(crate) fn decided_by_the_register(txn: &impl EndedReads, id: CollectionId) -> Result<bool> {
-    Ok(txn.register_owns(id)? || register_mark_present(txn, id)?)
-}
-
-/// When `id` was ended, as a reader asks it: the derived answer ([`ended_through`]) for an id the register decides, and the tombstone for
-/// every other. This is the reader that replaces `collection_dropped_at` wherever it answers "is this ended".
+/// When `id` was ended, as a reader asks it: the derived answer ([`ended_through`]) over `DROP_FACTS` and `ENDED_MARKS`.
 pub(crate) fn ended_at(txn: &impl EndedReads, id: CollectionId) -> Result<Option<Stamp>> {
-    if decided_by_the_register(txn, id)? {
-        return ended_through(txn, id);
-    }
-    txn.old_tombstone(id)
+    ended_through(txn, id)
 }
 
 /// The floor of `id` as a READER of "is this write history" asks it, **decided by presence**: where the register has put a mark under `id`
@@ -724,17 +699,14 @@ pub(crate) fn removal_floor_at(
     drops_floor_at(txn, id)
 }
 
-/// [`floor_at`] without the presence test: the newest DROP's `hlc` of an id the register decides ([`drops_floor`]), and the tombstone's
-/// `hlc` for every other. For the writers that persist a floor (a definition's floor, a sweep's owed time), which only ever hold a drop's
-/// time and never a burial's.
+/// [`floor_at`] without the presence test: the newest DROP's `hlc` over `DROP_FACTS`, `REGISTER_DROPS`, `by_parent`,
+/// and `by_database` ([`drops_floor`]). For the writers that persist a floor (a definition's floor, a sweep's owed time),
+/// which only ever hold a drop's time and never a burial's.
 pub(crate) fn drops_floor_at(
     txn: &impl EndedReads,
     id: CollectionId,
 ) -> Result<Option<kimmy_core::Hlc>> {
-    if decided_by_the_register(txn, id)? {
-        return drops_floor(txn, id);
-    }
-    Ok(txn.old_tombstone(id)?.map(|stamp| stamp.hlc))
+    drops_floor(txn, id)
 }
 
 /// The drop floor that feeds a definition floor ([`crate::meta::CollectionMeta::definition_floor`], which rides a page and decides which
@@ -796,42 +768,159 @@ pub(crate) fn removal_floor_for(
     Ok(floor)
 }
 
-/// Every id this member holds an end for, and when it was ended: the tombstones of the ids the register does not decide, and the derived
-/// answer of every id it does. What `collections_dropped` answered, for a reader that compares members.
-pub(crate) fn ended_ids(txn: &redb::ReadTransaction) -> Result<Vec<(CollectionId, Stamp)>> {
-    let owned = crate::register::owned_ids(txn)?;
-    let mut out = BTreeMap::new();
-    if let Ok(table) = txn.open_table(tables::COLLECTIONS_DROPPED) {
+/// Every distinct id present in `DROP_FACTS` or `ENDED_MARKS`.
+pub(crate) fn all_ended_ids(txn: &redb::ReadTransaction) -> Result<BTreeSet<CollectionId>> {
+    let mut ids = BTreeSet::new();
+    if let Ok(table) = txn.open_table(tables::DROP_FACTS) {
         for row in table.iter()? {
-            let (id, raw) = row?;
-            let id = CollectionId(id.value());
-            if !owned.contains(&id) && !register_mark_present(txn, id)? {
-                // Warned and stepped over, as the collector steps over it: one unreadable row must not be able to fail every divergence
-                // check this node makes, for ever, against every peer. The id is then simply not known to have been dropped, which is
-                // the position a collected tombstone leaves this node in.
-                let Ok(stamp) = crate::codec::decode_oplog_key(raw.value()) else {
-                    tracing::warn!("undecodable collection tombstone skipped");
-                    continue;
-                };
-                out.insert(id, stamp);
+            let (key, _) = row?;
+            let key = key.value();
+            if key.len() != KEY_LEN {
+                tracing::warn!("undecodable drop fact key skipped");
+                continue;
             }
+            let scope = u64::from_be_bytes(key[..8].try_into().expect("8 bytes"));
+            ids.insert(CollectionId(scope));
         }
     }
-    let mut decided: BTreeSet<CollectionId> = owned.into_iter().collect();
     if let Ok(table) = txn.open_table(tables::ENDED_MARKS) {
         for row in table.iter()? {
-            let (id, raw) = row?;
-            if Marks::decode(raw.value())?.by_register.is_some() {
-                decided.insert(CollectionId(id.value()));
-            }
+            let (id, _) = row?;
+            ids.insert(CollectionId(id.value()));
         }
     }
-    for id in decided {
+    Ok(ids)
+}
+
+/// Every id this member holds an end for, and when it was ended: derived from `DROP_FACTS` and `ENDED_MARKS`.
+pub(crate) fn ended_ids(txn: &redb::ReadTransaction) -> Result<Vec<(CollectionId, Stamp)>> {
+    let mut ids = all_ended_ids(txn)?;
+    ids.extend(crate::register::owned_ids(txn)?);
+    let mut out = BTreeMap::new();
+    for id in ids {
         if let Some(stamp) = ended_through(txn, id)? {
             out.insert(id, stamp);
         }
     }
     Ok(out.into_iter().collect())
+}
+
+/// Highest `Hlc` recorded across `DROP_FACTS`, `ENDED_MARKS`, and `REGISTER_DROPS`, used at open to resume the clock.
+pub(crate) fn high_water(txn: &redb::ReadTransaction) -> Result<kimmy_core::Hlc> {
+    let mut high = kimmy_core::Hlc::ZERO;
+    if let Ok(table) = txn.open_table(tables::DROP_FACTS) {
+        for row in table.iter()? {
+            let (key, _) = row?;
+            let key = key.value();
+            if key.len() == KEY_LEN
+                && let Ok(stamp) = crate::codec::decode_oplog_key(&key[8..])
+            {
+                high = high.max(stamp.hlc);
+            }
+        }
+    }
+    if let Ok(table) = txn.open_table(tables::ENDED_MARKS) {
+        for row in table.iter()? {
+            let (_, raw) = row?;
+            if let Ok(marks) = Marks::decode(raw.value())
+                && let Some(stamp) = marks.newest()
+            {
+                high = high.max(stamp.hlc);
+            }
+        }
+    }
+    if let Ok(table) = txn.open_table(tables::REGISTER_DROPS) {
+        for row in table.iter()? {
+            let (key, _) = row?;
+            let key = key.value();
+            if key.len() == KEY_LEN
+                && let Ok(stamp) = crate::codec::decode_oplog_key(&key[8..])
+            {
+                high = high.max(stamp.hlc);
+            }
+        }
+    }
+    Ok(high)
+}
+
+/// Scan `DROP_FACTS` and `ENDED_MARKS` for ids that hold at least one collectible fact or mark (`by_database`,
+/// `by_parent`, `by_floor` — never `by_register` or `REGISTER_DROPS`) older than `cutoff`.
+///
+/// Returns `(id, newest_collectible_stamp_bytes)` so the writer pass can re-check that no newer collectible drop
+/// arrived for `id` between scan and removal.
+pub(crate) fn scan_expired_drops(
+    txn: &redb::ReadTransaction,
+    cutoff: kimmy_core::Hlc,
+) -> Result<Vec<(u64, Vec<u8>)>> {
+    let mut by_id: BTreeMap<u64, (bool, Option<Stamp>)> = BTreeMap::new();
+    let mut observe = |id: u64, stamp: Stamp| {
+        let entry = by_id.entry(id).or_insert((false, None));
+        if stamp.hlc < cutoff {
+            entry.0 = true;
+        }
+        if entry.1.is_none_or(|cur| stamp > cur) {
+            entry.1 = Some(stamp);
+        }
+    };
+    if let Ok(table) = txn.open_table(tables::DROP_FACTS) {
+        for row in table.iter()? {
+            let (key, _) = row?;
+            let key = key.value();
+            if key.len() != KEY_LEN {
+                tracing::warn!("undecodable drop fact retained");
+                continue;
+            }
+            let Ok(stamp) = crate::codec::decode_oplog_key(&key[8..]) else {
+                tracing::warn!("undecodable drop fact retained");
+                continue;
+            };
+            let scope = u64::from_be_bytes(key[..8].try_into().expect("8 bytes"));
+            observe(scope, stamp);
+        }
+    }
+    if let Ok(table) = txn.open_table(tables::ENDED_MARKS) {
+        for row in table.iter()? {
+            let (id, raw) = row?;
+            let Ok(marks) = Marks::decode(raw.value()) else {
+                tracing::warn!("undecodable ended mark retained");
+                continue;
+            };
+            for stamp in [marks.by_database, marks.by_parent, marks.by_floor].into_iter().flatten()
+            {
+                observe(id.value(), stamp);
+            }
+        }
+    }
+    let mut expired = Vec::new();
+    for (id, (has_below, newest)) in by_id {
+        if has_below && let Some(stamp) = newest {
+            expired.push((id, crate::codec::oplog_key(&stamp).to_vec()));
+        }
+    }
+    Ok(expired)
+}
+
+/// Re-check under the writer that no newer collectible drop fact or mark arrived for `id` since the scan saw
+/// `seen`, then collect facts and collectible marks strictly below `cutoff`. Returns `true` if any row was removed.
+pub(crate) fn collect_expired_id(
+    txn: &redb::WriteTransaction,
+    id: CollectionId,
+    seen: &[u8],
+    cutoff: kimmy_core::Hlc,
+) -> Result<bool> {
+    let Ok(seen_stamp) = crate::codec::decode_oplog_key(seen) else {
+        return Ok(false);
+    };
+    let facts_max =
+        facts_in(&txn.open_table(tables::DROP_FACTS)?, id)?.into_iter().map(|f| f.stamp).max();
+    let marks = marks_in(&txn.open_table(tables::ENDED_MARKS)?, id)?;
+    let marks_max =
+        [marks.by_database, marks.by_parent, marks.by_floor].into_iter().flatten().max();
+    let current = [facts_max, marks_max].into_iter().flatten().max();
+    if current != Some(seen_stamp) {
+        return Ok(false);
+    }
+    collect_id(txn, id, Some(cutoff))
 }
 
 /// Every drop fact held in `DROP_FACTS` for scopes the sender's register reads as never swapped
@@ -1348,8 +1437,9 @@ pub(crate) fn collect_id(
     txn: &redb::WriteTransaction,
     id: CollectionId,
     cutoff: Option<kimmy_core::Hlc>,
-) -> Result<()> {
+) -> Result<bool> {
     let below = |stamp: &Stamp| cutoff.is_none_or(|cutoff| stamp.hlc < cutoff);
+    let mut removed = false;
     {
         let mut table = txn.open_table(tables::DROP_FACTS)?;
         let lo = fact_key(id, &Stamp::from_key_bytes([0; Stamp::KEY_LEN]));
@@ -1363,7 +1453,9 @@ pub(crate) fn collect_id(
             }
         }
         for key in doomed {
-            table.remove(key.as_slice())?;
+            if table.remove(key.as_slice())?.is_some() {
+                removed = true;
+            }
         }
     }
     {
@@ -1377,17 +1469,19 @@ pub(crate) fn collect_id(
         }
         if marks != before {
             store_marks(&mut table, id, &marks)?;
+            removed = true;
         }
     }
     note_id(id);
-    Ok(())
+    Ok(removed)
 }
 
 /// Forget every drop fact and every mark but the register's of `id`, whatever its age: a test hook that forgets a collection's tombstone
 /// forgets what the tombstone was kept beside.
 #[cfg(any(test, feature = "test-hooks"))]
 pub(crate) fn forget_id_for_test(txn: &redb::WriteTransaction, id: CollectionId) -> Result<()> {
-    collect_id(txn, id, None)
+    let _ = collect_id(txn, id, None)?;
+    Ok(())
 }
 
 // -- The backup --------------------------------------------------------------------------------------------------------------
@@ -1466,14 +1560,6 @@ pub(crate) fn restore_row(
 /// written, for every id the register names, from the rows the backup carries: it is derived data, so what the backup held of it is
 /// replaced and not judged.
 pub(crate) fn check_restored(txn: &redb::WriteTransaction) -> Result<()> {
-    let mut tombstones: BTreeMap<u64, Stamp> = BTreeMap::new();
-    {
-        let table = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-        for row in table.iter()? {
-            let (id, raw) = row?;
-            tombstones.insert(id.value(), crate::codec::decode_oplog_key(raw.value())?);
-        }
-    }
     {
         let facts = txn.open_table(tables::DROP_FACTS)?;
         for row in facts.iter()? {
@@ -1527,15 +1613,6 @@ pub(crate) fn check_restored(txn: &redb::WriteTransaction) -> Result<()> {
     {
         let facts = txn.open_table(tables::DROP_FACTS)?;
         for (id, marks) in &held {
-            let ceiling = tombstones.get(id);
-            for stamp in [marks.by_database, marks.by_parent, marks.by_floor].into_iter().flatten()
-            {
-                if !ceiling.is_some_and(|tombstone| *tombstone >= stamp) {
-                    return Err(damaged(
-                        "an ended mark that its collection's tombstone does not reach",
-                    ));
-                }
-            }
             if let Some(floor) = marks.by_floor
                 && !facts_in(&facts, CollectionId(*id))?
                     .iter()

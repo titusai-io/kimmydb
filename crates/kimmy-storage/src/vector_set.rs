@@ -482,16 +482,15 @@ mod tests {
     /// A drop of `app.docs` at `ms`, as the bound its vectors are judged by, with nothing swept.
     fn the_parent_is_dropped_at(engine: &Engine, ms: u64) {
         let txn = engine.begin_write(crate::engine::WriterHolder::Embedding).unwrap();
-        {
-            let mut dropped = txn.open_table(tables::COLLECTIONS_DROPPED).unwrap();
-            let stamp = Stamp::new(Hlc::new(ms, 0), engine.node_id(), engine.epoch());
-            dropped
-                .insert(
-                    kimmy_core::CollectionId::derive("app", "docs").0,
-                    codec::oplog_key(&stamp).as_slice(),
-                )
-                .unwrap();
-        }
+        let stamp = Stamp::new(Hlc::new(ms, 0), engine.node_id(), engine.epoch());
+        crate::ended_marks::record_collection_drop_in(
+            &txn,
+            crate::ended_marks::Cause::Drop,
+            kimmy_core::CollectionId::derive("app", "docs"),
+            None,
+            &stamp,
+        )
+        .unwrap();
         txn.commit().unwrap();
     }
 

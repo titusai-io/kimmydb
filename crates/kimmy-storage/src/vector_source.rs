@@ -587,7 +587,7 @@ impl Engine {
                 return Ok(());
             }
             // A parent decided by the register has its shadow's end carried by the register's marks, not a raw tombstone.
-            if crate::ended_marks::decided_by_the_register(&txn, parent_id)? {
+            if crate::ended_marks::register_mark_present(&txn, parent_id)? {
                 return Ok(());
             }
             let floor = match collections.get((db, base))? {

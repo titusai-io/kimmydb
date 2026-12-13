@@ -2485,11 +2485,17 @@ fn a_newer_life_page_creates_no_identity_and_its_index_lands_on_the_stage(purged
     let (a, _da) = a_sender_with_an_old_index("by_t");
     {
         let low = Stamp::new(Hlc::new(1, 0), author(&w).node_id(), author(&w).epoch());
+        let id = CollectionId::derive(DB, "orders");
         let txn = m.begin_write(crate::WriterHolder::Ddl).expect("a writer");
-        txn.open_table(crate::tables::COLLECTIONS_DROPPED)
-            .expect("the table opens")
-            .insert(CollectionId::derive(DB, "orders").0, crate::codec::oplog_key(&low).as_slice())
-            .expect("the tombstone is lowered");
+        crate::ended_marks::forget_id_for_test(&txn, id).expect("the marks clear");
+        crate::ended_marks::record_collection_drop_in(
+            &txn,
+            crate::ended_marks::Cause::Drop,
+            id,
+            None,
+            &low,
+        )
+        .expect("the tombstone is lowered");
         txn.commit().expect("the commit lands");
     }
     assert!(

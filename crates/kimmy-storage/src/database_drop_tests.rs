@@ -1801,11 +1801,7 @@ fn a_drop_already_held_as_sent_still_records_its_tombstones() {
     )
     .unwrap();
     e.apply_batch(std::slice::from_ref(&drop)).unwrap();
-    {
-        let txn = e.begin_write(crate::WriterHolder::Ddl).unwrap();
-        txn.open_table(crate::tables::COLLECTIONS_DROPPED).unwrap().remove(ghost.0).unwrap();
-        txn.commit().unwrap();
-    }
+    e.forget_collection_drop_for_test(ghost).unwrap();
     assert!(e.collection_dropped_at(ghost).unwrap().is_none(), "premise");
     e.apply_batch(std::slice::from_ref(&drop)).unwrap();
     assert_eq!(e.collection_dropped_at(ghost).unwrap(), Some(drop.stamp));

@@ -625,15 +625,18 @@ fn a_dropping_event_stamped_past_the_bound_dooms_no_stage_until_it_is_due_and_on
     );
 }
 
-// -- B1: retention keeps a collection's tombstone while the log holds an entry of it (HP c0a6bf18, part 1) ---------------
+// -- B1: retention keeps a collection's drop fact while the log holds an entry of it (ADR-275) ---------------
 
-/// A write into S1 by a member that never heard of its burial, stamped `wall_ms`. Above S1's tombstone where `wall_ms` is
-/// above S2's binding: this member judges it history (a stage's name is not made again here) and keeps it, marked.
-fn a_late_write_into_s1(wall_ms: u64) -> OplogEntry {
+const DROPPED_PLAIN: &str = "archive";
+
+/// A write into `DROPPED_PLAIN` by a member that never heard of its drop, stamped `wall_ms`.
+/// Without an options row on this member, a document write to the dropped collection is judged
+/// history and kept marked in the oplog.
+fn a_late_write_into_plain(wall_ms: u64) -> OplogEntry {
     OplogEntry {
         stamp: Stamp::new(Hlc::new(wall_ms, 0), NodeId::generate(), Epoch::ZERO),
         kind: OpKind::Insert,
-        collection: CollectionId::derive(DB, S1),
+        collection: CollectionId::derive(DB, DROPPED_PLAIN),
         doc_id: Some(DocId::Int64(42)),
         body: Some(bson::serialize_to_vec(&doc! { "_id": 42, "v": "late" }).unwrap()),
         meta: None,
@@ -650,26 +653,32 @@ fn options_row_held(e: &Engine, physical: &str) -> bool {
         .any(|(k, _)| k == key)
 }
 
-/// The world of B1's rows: `m` buried S1 at S2's binding (`t0 + 20 s`) and, if `late`, took the late write at `t0 + 30 s`,
-/// kept marked; if `newer`, `m` then wrote something of its own above it, so the late write is not the log's newest.
-/// S1's OPTIONS ROW is not B1's to keep here: a stage's names are kept from its creation on, and an options row
-/// whose id has a names row is never collected (P12), so the rows below state it as a premise, not a claim.
+/// The world of B1's rows: `m` holds a drop fact for plain collection `DROPPED_PLAIN` at `t0 + 20 s`
+/// and, if `late`, took a late write into it at `t0 + 30 s`, kept marked; if `newer`, `m` then wrote
+/// into another collection above it so the late write is not the log's newest entry.
 struct Late {
     m: Engine,
     _dm: tempfile::TempDir,
-    w: World,
+    dropped: Stamp,
     late: Option<OplogEntry>,
     t0: u64,
 }
 
 fn a_member_with_a_late_write(late: bool, newer: bool) -> Late {
-    let w = world();
-    let (m, dm) = member_that_doomed_s1(&w);
-    let t0 = w.bind_s2.stamp.hlc.wall_ms - 20_000;
-    assert_eq!(buried_at(&m, S1), Some(w.bind_s2.stamp), "premise: S1's tombstone is S2's binding");
-    assert!(options_row_held(&m, S1), "premise: m holds S1's options row");
+    let (m, dm) = engine();
+    let t0 = physical_now_ms();
+    let drop_entry = crate::engine::ddl_entry(
+        Stamp::new(Hlc::new(t0 + 20_000, 0), NodeId::generate(), Epoch::ZERO),
+        OpKind::DropCollection,
+        CollectionId::derive(DB, DROPPED_PLAIN),
+        &kimmy_core::CollectionRef::new(DB, DROPPED_PLAIN),
+    )
+    .unwrap();
+    let dropped = drop_entry.stamp;
+    window(&m, std::slice::from_ref(&drop_entry));
+    assert_eq!(buried_at(&m, DROPPED_PLAIN), Some(dropped), "premise: drop fact is held");
     let late = late.then(|| {
-        let entry = a_late_write_into_s1(t0 + 30_000);
+        let entry = a_late_write_into_plain(t0 + 30_000);
         window(&m, std::slice::from_ref(&entry));
         assert!(
             held_entries_at(&m, &entry.stamp) == 1 && marked(&m, &entry.stamp),
@@ -678,7 +687,6 @@ fn a_member_with_a_late_write(late: bool, newer: bool) -> Late {
         entry
     });
     if newer {
-        // Into a collection of its own: `orders` is a swapped name here, served by a stage.
         m.advance_clock_past(&Stamp::new(Hlc::new(t0 + 30_000, 9), m.node_id(), m.epoch()));
         let notes = m.create_collection(DB, "notes").unwrap();
         m.insert(&notes, doc! { "_id": 2, "v": "newer" }).unwrap();
@@ -688,11 +696,11 @@ fn a_member_with_a_late_write(late: bool, newer: bool) -> Late {
             "premise: the newer write landed, above the late write: {landed:?}"
         );
     }
-    Late { m, _dm: dm, w, late, t0 }
+    Late { m, _dm: dm, dropped, late, t0 }
 }
 
-/// Row 1. S1's tombstone is past its retention (cutoff t0 + 25 s) and the late write, above it, is not (t0 + 30 s).
-/// While the log holds that write, the tombstone that judged it stays, and its options row with it.
+/// Row 1. The drop fact is past its retention (cutoff t0 + 25 s) and the late write, above it, is not (t0 + 30 s).
+/// While the log holds that write, the drop fact that judged it stays.
 #[test]
 fn a_tombstone_past_its_retention_is_kept_while_the_log_holds_an_entry_of_its_collection() {
     let world = a_member_with_a_late_write(true, true);
@@ -702,17 +710,13 @@ fn a_tombstone_past_its_retention_is_kept_while_the_log_holds_an_entry_of_its_co
 
     assert_eq!(held_entries_at(m, &late.stamp), 1, "premise: the late write is still in the log");
     assert_eq!(
-        buried_at(m, S1),
-        Some(world.w.bind_s2.stamp),
-        "CLAIM: the tombstone that judged it is kept"
-    );
-    assert!(
-        options_row_held(m, S1),
-        "premise: and its options row, which its names row keeps (P12)"
+        buried_at(m, DROPPED_PLAIN),
+        Some(world.dropped),
+        "CLAIM: the drop fact that judged it is kept"
     );
 }
 
-/// Row 2. Once retention has taken the late write, the next pass takes the tombstone and its options row.
+/// Row 2. Once retention has taken the late write, the next pass takes the drop fact.
 #[test]
 fn a_kept_tombstone_goes_with_the_last_entry_of_its_collection() {
     let world = a_member_with_a_late_write(true, true);
@@ -722,14 +726,10 @@ fn a_kept_tombstone_goes_with_the_last_entry_of_its_collection() {
     m.collect_garbage_at(world.t0 + 32_000, crate::RetentionPolicy::new(1, 1)).unwrap();
 
     assert_eq!(held_entries_at(m, &late.stamp), 0, "premise: retention took the late write");
-    assert_eq!(buried_at(m, S1), None, "CLAIM: the tombstone goes");
-    assert!(
-        options_row_held(m, S1),
-        "premise: its options row stays, which its names row keeps (P12)"
-    );
+    assert_eq!(buried_at(m, DROPPED_PLAIN), None, "CLAIM: the drop fact goes");
 }
 
-/// Row 3, a control. No entry of S1 in the log past the pass: the tombstone is collected as before.
+/// Row 3, a control. No entry of the collection in the log past the pass: the drop fact is collected as before.
 #[test]
 fn a_tombstone_with_no_entry_of_its_collection_left_is_collected_as_before() {
     let world = a_member_with_a_late_write(false, true);
@@ -737,14 +737,10 @@ fn a_tombstone_with_no_entry_of_its_collection_left_is_collected_as_before() {
 
     m.collect_garbage_at(world.t0 + 26_000, crate::RetentionPolicy::new(1, 1)).unwrap();
 
-    assert_eq!(buried_at(m, S1), None, "CLAIM: the tombstone is collected");
-    assert!(
-        options_row_held(m, S1),
-        "premise: its options row stays, which its names row keeps (P12)"
-    );
+    assert_eq!(buried_at(m, DROPPED_PLAIN), None, "CLAIM: the drop fact is collected");
 }
 
-/// Row 4. The late write is the log's newest entry, which retention never takes: its tombstone stays however late the pass.
+/// Row 4. The late write is the log's newest entry, which retention never takes: its drop fact stays however late the pass.
 #[test]
 fn a_tombstone_whose_entry_is_the_logs_newest_is_kept() {
     let world = a_member_with_a_late_write(true, false);
@@ -753,7 +749,7 @@ fn a_tombstone_whose_entry_is_the_logs_newest_is_kept() {
     m.collect_garbage_at(world.t0 + 86_400_000, crate::RetentionPolicy::new(1, 1)).unwrap();
 
     assert_eq!(held_entries_at(m, &late.stamp), 1, "premise: the newest entry is never collected");
-    assert_eq!(buried_at(m, S1), Some(world.w.bind_s2.stamp), "CLAIM: the tombstone is kept");
+    assert_eq!(buried_at(m, DROPPED_PLAIN), Some(world.dropped), "CLAIM: the drop fact is kept");
 }
 
 /// Whether `e` holds any row of the register's carried tables (`which`): a fresh member holds none.
@@ -762,11 +758,11 @@ fn carried_rows_held(e: &Engine, which: crate::register::Carried) -> usize {
     crate::register::carried_rows(&txn, which).unwrap().len()
 }
 
-/// Row 5 (HP's reading at a0e526aa, with its limits as premises). A FRESH member j, holding neither S1 nor a tombstone
-/// of it and no register row, is handed the late write (a document write) by `m` after the pass of row 1. It stops and
-/// fetches S1's scoped page from `m` once, as the transport plans one. The page carries the tombstone `m` kept; j records
-/// it (the register does not own the id on a fresh member), and with the collection's own tombstone held the write is
-/// history there too: the window is not stopped again.
+/// Row 5. A FRESH member j, holding neither the collection nor a drop fact of it and no register row,
+/// is handed the late write (a document write) by `m` after the pass of row 1. It stops and fetches
+/// the collection's scoped page from `m` once, as the transport plans one. The page carries the drop
+/// fact `m` kept; j records it, and with the collection's own drop fact held the write is history
+/// there too: the window is not stopped again.
 #[test]
 fn a_fresh_member_handed_a_kept_history_write_is_not_stopped_after_one_fetch() {
     let world = a_member_with_a_late_write(true, true);
@@ -783,31 +779,28 @@ fn a_fresh_member_handed_a_kept_history_write_is_not_stopped_after_one_fetch() {
     assert_eq!(late.kind, OpKind::Insert, "premise (b): the late write is a document write");
     let first = window(&j, std::slice::from_ref(late));
     assert!(first.unknown_collection > 0, "premise: j cannot place the write, and plans a fetch");
-    let deferred = j.register_carried_drops_deferred();
 
-    let id = CollectionId::derive(DB, S1);
+    let id = CollectionId::derive(DB, DROPPED_PLAIN);
     let page = m.snapshot_page(None, Some(id)).unwrap();
     j.apply_snapshot_page(m.node_id(), &mut crate::SnapshotProgress::of_collection(id), &page)
         .unwrap();
     assert!(
         j.collection_dropped_at(id).unwrap().is_some(),
-        "CLAIM: the fetch brings the tombstone m kept"
-    );
-    assert_eq!(
-        j.register_carried_drops_deferred(),
-        deferred,
-        "premise (c): j is fresh: the fetch deferred no carried drop"
+        "CLAIM: the fetch brings the drop fact m kept"
     );
     let retry = window(&j, std::slice::from_ref(late));
 
     assert_eq!(retry.unknown_collection, 0, "CLAIM: after one fetch the window is not stopped");
-    assert!(j.get_collection(DB, S1).is_err(), "CLAIM: and no collection is made of the write");
+    assert!(
+        j.get_collection(DB, DROPPED_PLAIN).is_err(),
+        "CLAIM: and no collection is made of the write"
+    );
 }
 
 /// Row 6. A plain collection dropped here, whose drop's own entry is the log's newest. The log holds entries of the collection AT
-/// its tombstone's stamp (the drop's own, which retention never takes) and BELOW it (the dropped life's insert), and none above it. The
-/// tombstone is kept however late the pass, and the options row follows it (P12: its own tombstone holds it, and a plain name has no
-/// names row). Kills "only an entry above the tombstone keeps it" and "the options row does not follow".
+/// its drop fact's stamp (the drop's own, which retention never takes) and BELOW it (the dropped life's insert), and none above it. The
+/// drop fact is kept however late the pass, and the options row follows it (its own drop fact holds it, and a plain name has no
+/// names row). Kills "only an entry above the drop keeps it" and "the options row does not follow".
 #[test]
 fn a_tombstone_whose_own_drop_is_the_logs_newest_entry_is_kept_with_its_options_row() {
     const PLAIN: &str = "ledger";
@@ -816,28 +809,28 @@ fn a_tombstone_whose_own_drop_is_the_logs_newest_entry_is_kept_with_its_options_
     m.insert(&plain, doc! { "_id": 1 }).unwrap();
     assert!(m.drop_collection(DB, PLAIN).unwrap(), "premise: the drop");
     m.finish_purges_now().unwrap();
-    let dropped = buried_at(&m, PLAIN).expect("premise: its tombstone");
+    let dropped = buried_at(&m, PLAIN).expect("premise: its drop fact");
     assert!(options_row_held(&m, PLAIN), "premise: its options row");
     let newest = everything(&m).pop().expect("premise: an entry");
     assert!(
         newest.collection == CollectionId::derive(DB, PLAIN) && newest.stamp.hlc <= dropped.hlc,
-        "premise: the log's newest entry is the collection's own, at or below its tombstone: {newest:?}"
+        "premise: the log's newest entry is the collection's own, at or below its drop fact: {newest:?}"
     );
     assert!(
         everything(&m)
             .iter()
             .any(|e| e.collection == CollectionId::derive(DB, PLAIN) && e.stamp.hlc < dropped.hlc),
-        "premise: and an entry of it below its tombstone"
+        "premise: and an entry of it below its drop fact"
     );
 
     m.collect_garbage_at(physical_now_ms() + 86_400_000, crate::RetentionPolicy::new(1, 1))
         .unwrap();
 
-    assert_eq!(buried_at(&m, PLAIN), Some(dropped), "CLAIM: the tombstone is kept");
+    assert_eq!(buried_at(&m, PLAIN), Some(dropped), "CLAIM: the drop fact is kept");
     assert!(options_row_held(&m, PLAIN), "CLAIM: and its options row follows it");
 }
 
-/// Row 7. Row 1's pass: retention remembers the tombstone it kept, with the newest entry of its collection it saw (the late
+/// Row 7. Row 1's pass: retention remembers the drop fact it kept, with the newest entry of its collection it saw (the late
 /// write). Kills "the memo is never set" (white-box, through the crate's field).
 #[test]
 fn a_kept_tombstone_is_remembered_with_the_newest_entry_of_its_collection() {
@@ -846,16 +839,16 @@ fn a_kept_tombstone_is_remembered_with_the_newest_entry_of_its_collection() {
 
     m.collect_garbage_at(world.t0 + 26_000, crate::RetentionPolicy::new(1, 1)).unwrap();
 
-    assert_eq!(buried_at(m, S1), Some(world.w.bind_s2.stamp), "premise: the tombstone is kept");
+    assert_eq!(buried_at(m, DROPPED_PLAIN), Some(world.dropped), "premise: the drop fact is kept");
     assert_eq!(
-        m.kept_tombstones.lock().get(&CollectionId::derive(DB, S1).0).copied(),
+        m.kept_tombstones.lock().get(&CollectionId::derive(DB, DROPPED_PLAIN).0).copied(),
         Some(late.stamp.hlc),
         "CLAIM: retention remembers it, with the late write's stamp"
     );
 }
 
 /// Row 8. Row 1's world, with the late write's entry unreadable in m's log (its value overwritten by hand, as a damaged store holds
-/// it). An entry retention cannot read might name any collection, so it keeps every expired collection tombstone it asked about.
+/// it). An entry retention cannot read might name any collection, so it keeps every expired collection drop fact it asked about.
 /// Kills "an undecodable entry is passed over".
 #[test]
 fn an_unreadable_entry_keeps_an_expired_collection_tombstone() {
@@ -865,12 +858,12 @@ fn an_unreadable_entry_keeps_an_expired_collection_tombstone() {
 
     m.collect_garbage_at(world.t0 + 26_000, crate::RetentionPolicy::new(1, 1)).unwrap();
 
-    assert_eq!(buried_at(m, S1), Some(world.w.bind_s2.stamp), "CLAIM: the tombstone is kept");
+    assert_eq!(buried_at(m, DROPPED_PLAIN), Some(world.dropped), "CLAIM: the drop fact is kept");
 }
 
-/// Row 9, the race. Retention walks the log and finds no entry of S1, so S1's expired tombstone is
-/// to go; between the walk and the writer, a window lands the late write into S1, which is judged history against the tombstone still
-/// standing and kept, marked. The pass must not then remove the tombstone that judged it: it is B1's world again. The race is driven
+/// Row 9, the race. Retention walks the log and finds no entry of the collection, so its expired drop fact is
+/// to go; between the walk and the writer, a window lands the late write into it, which is judged history against the drop fact still
+/// standing and kept, marked. The pass must not then remove the drop fact that judged it. The race is driven
 /// by the seam at `Race::TombstoneRemoval`.
 #[test]
 fn a_write_of_a_collection_kept_between_the_walk_and_the_removal_keeps_its_tombstone() {
@@ -878,9 +871,9 @@ fn a_write_of_a_collection_kept_between_the_walk_and_the_removal_keeps_its_tombs
 
     use crate::sync::race_hooks::{self, Race};
 
-    let Late { m, _dm, w, t0, .. } = a_member_with_a_late_write(false, true);
+    let Late { m, _dm, dropped, t0, .. } = a_member_with_a_late_write(false, true);
     let m = Arc::new(m);
-    let late = a_late_write_into_s1(t0 + 30_000);
+    let late = a_late_write_into_plain(t0 + 30_000);
     let (competitor, entry) = (Arc::clone(&m), late.clone());
 
     race_hooks::race(
@@ -894,15 +887,15 @@ fn a_write_of_a_collection_kept_between_the_walk_and_the_removal_keeps_its_tombs
         "premise: the write landed between the walk and the removal, kept as history, marked"
     );
     assert_eq!(
-        buried_at(&m, S1),
-        Some(w.bind_s2.stamp),
-        "CLAIM: the tombstone that judged it is kept"
+        buried_at(&m, DROPPED_PLAIN),
+        Some(dropped),
+        "CLAIM: the drop fact that judged it is kept"
     );
     race_hooks::assert_absorbed(Race::TombstoneRemoval);
 }
 
-/// Row 10, the control of row 9. A write of ANOTHER collection lands at the same seam: nothing of S1 arrived during the walk, so the
-/// expired tombstone IS collected. A member that is taking writes is never kept from collecting a tombstone by writes of other
+/// Row 10, the control of row 9. A write of ANOTHER collection lands at the same seam: nothing of the dropped collection arrived during the walk, so the
+/// expired drop fact IS collected. A member that is taking writes is never kept from collecting a drop fact by writes of other
 /// collections.
 #[test]
 fn a_write_of_another_collection_between_the_walk_and_the_removal_keeps_nothing() {
@@ -928,11 +921,11 @@ fn a_write_of_another_collection_between_the_walk_and_the_removal_keeps_nothing(
         m.get(&notes, &DocId::Int64(3)).unwrap().is_some(),
         "premise: the unrelated write landed between the walk and the removal"
     );
-    assert_eq!(buried_at(&m, S1), None, "CLAIM: the expired tombstone is collected");
+    assert_eq!(buried_at(&m, DROPPED_PLAIN), None, "CLAIM: the expired drop fact is collected");
 }
 
 /// Row 11, row 9's race with the arrived write's stored entry unreadable (its value overwritten by hand, as a damaged store holds
-/// it). An arrival retention cannot read under the writer might name any collection, so the tombstones it asked about are kept, as
+/// it). An arrival retention cannot read under the writer might name any collection, so the drop facts it asked about are kept, as
 /// an unreadable entry in the walk keeps them (row 8).
 #[test]
 fn an_unreadable_arrival_between_the_walk_and_the_removal_keeps_the_tombstone() {
@@ -940,9 +933,9 @@ fn an_unreadable_arrival_between_the_walk_and_the_removal_keeps_the_tombstone() 
 
     use crate::sync::race_hooks::{self, Race};
 
-    let Late { m, _dm, w, t0, .. } = a_member_with_a_late_write(false, true);
+    let Late { m, _dm, dropped, t0, .. } = a_member_with_a_late_write(false, true);
     let m = Arc::new(m);
-    let late = a_late_write_into_s1(t0 + 30_000);
+    let late = a_late_write_into_plain(t0 + 30_000);
     let key = crate::codec::oplog_key(&late.stamp);
     let (competitor, entry) = (Arc::clone(&m), late.clone());
 
@@ -965,6 +958,6 @@ fn an_unreadable_arrival_between_the_walk_and_the_removal_keeps_the_tombstone() 
         Some(b"not an entry".as_slice()),
         "premise: the arrival is in the log, unreadable"
     );
-    assert_eq!(buried_at(&m, S1), Some(w.bind_s2.stamp), "CLAIM: the tombstone is kept");
+    assert_eq!(buried_at(&m, DROPPED_PLAIN), Some(dropped), "CLAIM: the drop fact is kept");
     race_hooks::assert_absorbed(Race::TombstoneRemoval);
 }

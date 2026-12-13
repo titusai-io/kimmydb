@@ -457,17 +457,6 @@ pub struct CollectionState {
     /// collection's vector configuration was never changed: a page without one
     /// never overrides a stamped local value.
     pub vector_changed: Option<Stamp>,
-    /// For a life a drop re-dated to keep what was written after it
-    /// (`CollectionMeta::redated`, ADR-231 extended): the `created` the life had
-    /// before. `created` above is then the re-date, just after the drop. It is
-    /// where the life began, which ADR-235's burial compares to tell one life
-    /// continuing from a newer one, and the receiver stores it as the marker. A
-    /// database's drop judges the definition by `created`, as every drop does
-    /// (ADR-236): the life holds nothing stamped at or before its re-dating drop,
-    /// so nothing it carries is older than `created`. `None` for a life that was
-    /// never re-dated.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub redated_from: Option<Hlc>,
     /// The sender's incarnation floor for this life (`CollectionMeta::incarnation_floor`):
     /// the drop it was created after. The one fact on a page that tells a life made
     /// after a drop from a life made by another member at the same time with no drop
@@ -520,7 +509,6 @@ pub struct CollectionState {
 
 impl From<CollectionMeta> for CollectionState {
     fn from(meta: CollectionMeta) -> Self {
-        let redated_from = meta.is_redated().then(|| meta.redated.map(|r| r.from)).flatten();
         CollectionState {
             db: meta.db,
             name: meta.name,
@@ -528,7 +516,6 @@ impl From<CollectionMeta> for CollectionState {
             vector: meta.vector,
             created: meta.created,
             vector_changed: meta.vector_changed,
-            redated_from,
             incarnation_floor: meta.incarnation_floor,
             definition_floor: meta.definition_floor,
             stage: meta.stage,
@@ -2520,15 +2507,10 @@ impl Engine {
             stamps.extend(state.vector_changed);
             stamps.extend(state.validator_changed);
             stamps.extend(
-                [
-                    state.merge_policy_at,
-                    state.redated_from,
-                    state.incarnation_floor,
-                    state.definition_floor,
-                ]
-                .into_iter()
-                .flatten()
-                .map(named),
+                [state.merge_policy_at, state.incarnation_floor, state.definition_floor]
+                    .into_iter()
+                    .flatten()
+                    .map(named),
             );
         }
         let (bound, now) = (self.clock_bound(), self.clock_bound_now_ms());
@@ -4135,7 +4117,7 @@ impl Engine {
             .map(|meta| meta.id)
             .collect();
         let held: std::collections::HashMap<CollectionId, Stamp> =
-            self.collections_dropped()?.into_iter().collect();
+            self.ended_ids()?.into_iter().collect();
 
         // The database tombstones first, whatever order the list is in: a
         // collection's drop met before its database's own tombstone is recorded
@@ -4183,17 +4165,33 @@ impl Engine {
             self.witness(dropped);
             if live.contains(id) {
                 // PG-1: pass the page's decision to the carried drop when this same page defines a
-                // non-stage life of `id` dated above the drop, so a held pre-drop life is re-dated
-                // in place instead of buried and waiting on purge.
-                let kept_by_the_page = page.collections.iter().any(|state| {
+                // non-stage life of `id` dated above the drop, noting the page's creation options
+                // first (when covered) so the keep test dates the kept life by the creation rather
+                // than re-dating it to the drop's successor.
+                let page_state = page.collections.iter().find(|state| {
                     state.stage.is_none()
                         && CollectionId::derive(&state.db, &state.name) == *id
                         && state.created > dropped.hlc
                 });
+                if let Some(state) = page_state {
+                    let creation_at = state.merge_policy_at.unwrap_or(state.created);
+                    if hlc_is_named(creation_at, &page.versions) {
+                        let creation_seen = crate::register::BaseOptions::of_creation(
+                            &state.db,
+                            &state.name,
+                            creation_at,
+                            state.merge_policy,
+                            state.join_retention_ms,
+                            state.loss_limits,
+                            None,
+                        );
+                        self.note_creation_seen(&creation_seen)?;
+                    }
+                }
                 self.restore_collection_drop_with(
                     *id,
                     *dropped,
-                    kept_by_the_page,
+                    page_state.is_some(),
                     crate::ended_marks::Cause::Drop,
                 )?;
             } else {
@@ -4206,7 +4204,7 @@ impl Engine {
         // Refresh held tombstones after live burials so a shadow tombstone just written beside its buried parent is
         // recognised as already held rather than falsely deferred.
         let held: std::collections::HashMap<CollectionId, Stamp> =
-            self.collections_dropped()?.into_iter().collect();
+            self.ended_ids()?.into_iter().collect();
         let mut to_record = Vec::new();
         // One read of the register (owned ids + their vector shadows, including parked events) for every id this member
         // holds nothing under, computed once when the first is met (a page whose ids are all held reads nothing).
@@ -4359,20 +4357,18 @@ impl Engine {
             named = Some((current.db.clone(), current.name.clone()));
             recorded =
                 crate::vector_source::ids_a_drop_is_recorded_under(&current.db, &current.name, id);
-            // The burial of a swapped name, or of one of its stages, is the register's to judge (ADR-272, decisions 5 and 6; Q6.4
-            // item 1b-2). A bare tombstone cannot say whether the burial of the identity is a drop of the name or the loser of
-            // a swap, nor whether the burial of a stage is the drop or a later binding's; applied by the stamp rule it takes
-            // the collection this member serves, and the binding that would put the name right is covered by the grant and
-            // never served. So it is not applied, no tombstone is recorded for it, and the deferral is counted: the register's
-            // events travel with the snapshot (Q6.6) and the counter reads 0 once they do.
+            // The burial of a swapped name, or of one of its stages, is the register's to judge (ADR-272, decisions 5 and 6).
+            // A bare tombstone cannot say whether the burial of the identity is a drop of the name or the loser of a swap, nor
+            // whether the burial of a stage is the drop or a later binding's; applied by the stamp rule it takes the collection
+            // this member serves, and the binding that would put the name right is covered by the grant and never served. So it
+            // is not applied and no drop fact is recorded for it: the register decides it.
             if self.carried_burial_is_the_registers(&current, dropped)? {
-                self.count_register_carried_drop_deferred();
                 warn!(
                     db = %current.db,
                     collection = %current.name,
                     stamp = ?dropped,
                     "a snapshot carried the burial of a swapped name, or of one of its stages, and it was not \
-                     applied: the register decides it (kimmy_register_carried_drop_deferred_total)"
+                     applied: the register decides it"
                 );
                 return Ok(());
             }
@@ -4486,13 +4482,11 @@ impl Engine {
     ) -> bool {
         let is_owned = owned.contains(&id);
         if is_owned {
-            self.count_register_carried_drop_deferred();
             warn!(
                 collection = %id,
                 stamp = ?dropped,
                 "a snapshot carried the burial of a stage, a swapped identity, a recreation, or its vector shadow, that \
-                 this member holds no collection of and the register owns, and it was not recorded: the register decides it \
-                 (kimmy_register_carried_drop_deferred_total)"
+                 this member holds no collection of and the register owns, and it was not recorded: the register decides it"
             );
         }
         is_owned
@@ -5104,10 +5098,6 @@ impl Engine {
             // The tombstone rule above, judged again under the writer.
             let history =
                 |dropped: Stamp| crate::sync::creation_is_history(state.created, dropped.hlc);
-            // A re-dated life arrives with the creation it was re-dated from, and
-            // is created with it in the one transaction, so that no stop leaves it
-            // standing without the marker ADR-235's lineage comparison reads.
-            let redated_from = state.redated_from;
             // The floor the page carries and its coverage names. The clock passes it as it
             // passes the floor a burial restores (ADR-233): the page may name the floor and
             // not the life's creation, and a clock left behind would mint writes at or below
@@ -5122,7 +5112,6 @@ impl Engine {
                 false,
                 Some(state.created),
                 &history,
-                redated_from,
                 adopted,
                 // the page's own policy stamp, whether or not its coverage names it: a collection the page MAKES takes its creation, policy
                 // and options from the page, so the stamp is no new trust (the coverage gate stays for adoption over a held definition)

@@ -873,15 +873,11 @@ fn definitions(e: &Engine) -> Definitions {
         metas.extend_from_slice(v.value());
         metas.push(b'\n');
     }
-    let dropped = txn
-        .open_table(crate::tables::COLLECTIONS_DROPPED)
+    let dropped = e
+        .ended_ids()
         .unwrap()
-        .iter()
-        .unwrap()
-        .map(|r| {
-            let (k, v) = r.unwrap();
-            (k.value(), v.value().to_vec())
-        })
+        .into_iter()
+        .map(|(id, stamp)| (id.0, crate::codec::oplog_key(&stamp).to_vec()))
         .collect();
     let indexes = txn
         .open_table(crate::tables::INDEXES_DROPPED)

@@ -234,8 +234,16 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "the register's drop rows of ONE logical name, a prefix range of the 8-byte id: the drops the function named as events of one swapped name, read in the writer's transaction that settles it at its commit, in a read for a floor or a removal time, and in a test",
     ),
     (
-        "ended_marks::ended_ids",
-        "the ends this member holds, for the divergence check and tests: the tombstone table read whole (a plain read, as `collection_tombstones` read it before) and the ended marks table read whole, one row per drop seen inside retention, with no client waiting on a stop and the cost the collector already bounds",
+        "ended_marks::all_ended_ids",
+        "the distinct ended ids across `DROP_FACTS` and `ENDED_MARKS`, read whole in a plain read transaction for purge discovery and `ended_ids`: one row per drop seen inside retention or register mark, bounded by drop retention and the register",
+    ),
+    (
+        "ended_marks::high_water",
+        "the highest stamp across `DROP_FACTS`, `ENDED_MARKS`, and `REGISTER_DROPS`, read once at open before anything serves to advance the logical clock high-water mark",
+    ),
+    (
+        "ended_marks::scan_expired_drops",
+        "the collectible drop facts and marks below the retention cutoff across `DROP_FACTS` and `ENDED_MARKS`, read whole in a plain read transaction by the retention pass: bounded by drop retention",
     ),
     (
         "ended_marks::fold_of_what_is_held",
@@ -272,10 +280,6 @@ const BOUNDED_READS: &[(&str, &str)] = &[
     (
         "backup_register_tests::a_restore_leaves_no_purge_deferral_whatever_the_source_held",
         "test code counting the rows of a table in a store it wrote itself",
-    ),
-    (
-        "database_tombstone::Engine::record_database_tombstone_in",
-        "the dropped-collection registry, one row per drop, read once when a database's tombstone is raised (ADR-236)",
     ),
     (
         "database_tombstone::Engine::record_database_drop",
@@ -421,7 +425,6 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "engine::Engine::collection_range_is_empty",
         "one row of each table: whether anything is left under an id",
     ),
-    ("engine::Engine::collections_dropped", "the dropped-collection registry: one row per drop"),
     (
         "engine::Engine::count_probe_reading",
         "the collection registry: one row per collection, however many documents",
@@ -492,7 +495,6 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "engine::collection_stands_under",
         "the collection registry: one row per collection, however many documents",
     ),
-    ("gc::Engine::scan_dropped_collections", "the dropped-collection registry: one row per drop"),
     (
         "gc::Engine::collections_arrived_after",
         "under retention's writer, the oplog's arrivals after the tail its walk of the log read: the writes that landed during that walk, and no more (ADR-275, B1)",

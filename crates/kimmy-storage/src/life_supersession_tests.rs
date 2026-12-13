@@ -62,9 +62,7 @@ fn orders_id() -> CollectionId {
 }
 
 fn forget_the_tombstone(sender: &Engine) {
-    let txn = sender.begin_write(crate::WriterHolder::Ddl).unwrap();
-    txn.open_table(crate::tables::COLLECTIONS_DROPPED).unwrap().remove(orders_id().0).unwrap();
-    txn.commit().unwrap();
+    sender.forget_collection_drop_for_test(orders_id()).unwrap();
     assert!(sender.collection_dropped_at(orders_id()).unwrap().is_none(), "premise");
 }
 
@@ -264,13 +262,10 @@ fn a_standing_life_newer_than_the_arriving_one_is_not_buried() {
 #[test]
 fn a_member_holding_the_life_before_the_drop_takes_the_re_dated_life_with_the_drop_as_its_floor() {
     // ADR-231, extended: `m` keeps a write made after the drop, so its life is dated
-    // just above the drop, with the creation it had before in `redated_from`. P8b:
-    // a member still holding the original life with nothing above the drop used to read
-    // that as the same life continuing (the lineage clause) and keep its own rows; the page's floor
-    // is a drop it has not taken, at or after its life's creation, so it applies the drop as a
-    // carried drop, the keep test finds nothing of its life above it, and the life is buried and
-    // replaced by the sender's: it ends with the sender's documents and the drop as its floor
-    // (accepted cost: one purge and one more pull).
+    // just above the drop. A member still holding the original life with nothing above
+    // the drop takes the page's floor as a carried drop, finds nothing of its life above
+    // it, and replaces its life with the sender's: it ends with the sender's documents
+    // and the drop as its floor.
     let (a, m) = {
         let (a, _da) = engine();
         let (m, _dm) = engine();
@@ -294,7 +289,6 @@ fn a_member_holding_the_life_before_the_drop_takes_the_re_dated_life_with_the_dr
     assert!(kept.incarnation_floor.is_some(), "premise: the floor is set");
     let page = m.snapshot_page(None, Some(orders_id())).unwrap();
     let state = &page.collections[0];
-    assert_eq!(state.redated_from, Some(on_a.created), "premise");
     assert!(state.incarnation_floor.is_some(), "premise: the page says so");
     transfer_under(&p, &m, SnapshotProgress::of_collection(orders_id()));
     let held = p.get_collection("shop", "orders").unwrap();
@@ -421,12 +415,7 @@ mod predicate {
     #[test]
     fn a_re_dated_standing_life_is_compared_by_its_creation_and_not_by_where_it_began() {
         let mut meta = standing(151);
-        meta.redated = Some(Redated {
-            from: h(100),
-            created: h(151),
-            first_arrival: None,
-            arrivals_from: None,
-        });
+        meta.redated = Some(Redated { created: h(151), first_arrival: None, arrivals_from: None });
         assert!(reaches(&meta, Some(h(300))));
         assert!(!reaches(&meta, Some(h(150))), "below its (re-dated) creation");
     }
@@ -453,12 +442,7 @@ fn a_database_drop_floor_buries_the_previous_life_too() {
     let floor = a.get_collection("shop", "orders").unwrap().incarnation_floor;
     assert!(floor.is_some(), "premise: the new life has a floor");
     forget_the_tombstone(&a);
-    let txn = a.begin_write(crate::WriterHolder::Ddl).unwrap();
-    txn.open_table(crate::tables::COLLECTIONS_DROPPED)
-        .unwrap()
-        .remove(kimmy_core::database_drop_id("shop").0)
-        .unwrap();
-    txn.commit().unwrap();
+    a.forget_collection_drop_for_test(kimmy_core::database_drop_id("shop")).unwrap();
     transfer(&b, &a);
     assert_holds_the_senders_life(&a, &b, "database drop");
     assert_eq!(b.get_collection("shop", "orders").unwrap().incarnation_floor, floor);

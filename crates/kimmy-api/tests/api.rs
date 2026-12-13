@@ -12210,8 +12210,6 @@ async fn the_metrics_body_exposes_exactly_these_series_in_exactly_this_order() {
         "kimmy_sync_clock_refused_total",
         // Since ADR-272: the one `origin="other"` sample of the per-origin family of bindings waiting for their stage.
         "kimmy_register_waiting_for_stage",
-        // Since ADR-272: the scalar count of snapshot drops of a swapped name deferred for the register's events.
-        "kimmy_register_carried_drop_deferred_total",
         "kimmy_register_resolve_fallback_total",
         "kimmy_snapshot_join_restarts_total",
         "kimmy_snapshot_listed_stages_left_total",
@@ -24804,6 +24802,7 @@ async fn a_vector_collection_without_its_collection_waits_on_every_route() {
         "CLAIM: and no change stream of it is opened"
     );
     server.state.engine.create_collection("shop", "docs").unwrap();
+    server.state.engine.finish_purges_now().unwrap();
     fill_the_new_life(&server, &token).await;
     assert!(!the_walk_is_owed(&server), "premise: the walk ran with the creation");
     assert_eq!(stored_chunks(&server), ["kept note"], "premise: the removed text is gone");

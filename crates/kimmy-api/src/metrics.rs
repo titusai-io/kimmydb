@@ -173,9 +173,6 @@ pub struct StorageReadings {
     /// The batches a binding stopped because its stage's creation is not held here (ADR-272), by the origin that sent the
     /// binding: at most 64 named and the rest summed under `other` (`Engine::register_waiting_for_stage`). A monotonic count.
     pub register_waiting: Vec<(String, u64)>,
-    /// Snapshot drops of a swapped name or of a stage that this member deferred (`Engine::register_carried_drops_deferred`,
-    /// ADR-272): a monotonic count, 0 once the snapshot carries the register.
-    pub register_carried_drops_deferred: u64,
     /// Resolutions of a swapped name that found the stored visibility row stale or missing (`Engine::register_resolve_fallbacks`): the series
     /// `kimmy_register_resolve_fallback_total`. A monotonic count; expected 0.
     pub register_resolve_fallbacks: u64,
@@ -681,8 +678,6 @@ pub struct MetricsSnapshot {
     /// Batches a binding stopped for the want of its stage's creation, all origins summed (ADR-272): the one scalar the OTLP
     /// bridge carries of `kimmy_register_waiting_for_stage{origin}`.
     pub register_waiting_for_stage: u64,
-    /// `kimmy_register_carried_drop_deferred_total`: snapshot drops of a swapped name deferred (ADR-272).
-    pub register_carried_drop_deferred: u64,
     /// `kimmy_register_resolve_fallback_total`: resolutions of a swapped name answered from the events because the stored row was stale.
     pub register_resolve_fallback: u64,
     /// `kimmy_snapshot_join_restarts_total`: whole-database snapshots restarted from their first page.
@@ -1779,7 +1774,6 @@ impl Metrics {
             sync_entries_skipped_purge_pending: self.get(&self.sync_entries_skipped_purge_pending),
             sync_entries_skipped_clock_refused: self.get(&self.sync_entries_skipped_clock_refused),
             register_waiting_for_stage: readings.register_waiting.iter().map(|(_, n)| *n).sum(),
-            register_carried_drop_deferred: readings.register_carried_drops_deferred,
             register_resolve_fallback: readings.register_resolve_fallbacks,
             snapshot_join_restart: readings.snapshot_join_restarts,
             snapshot_listed_stage_left: readings.snapshot_listed_stages_left,
@@ -2282,9 +2276,6 @@ impl Metrics {
              # HELP kimmy_register_waiting_for_stage Replicated bindings of a swap's stage (`$out`, ADR-272) that stopped a sync batch because the stage's creation is not held here, by the origin (node id) that sent the binding. One per stopped batch, counted once its transaction aborted; at most 64 origins are named and the rest are summed under origin=\"other\". Nothing is lost: the batch stops at the binding, is asked for again from the same place, and goes on once the creation arrives, in the same round. A value that keeps rising for one origin names a member whose stage creation never reaches this node.\n\
              # TYPE kimmy_register_waiting_for_stage counter\n\
              {register_waiting_lines}\
-             # HELP kimmy_register_carried_drop_deferred_total Deliveries of a swapped name's bare tombstone (a replacing `$out`, ADR-272), or of one of its stages, that this member did not apply or record because the register decides instead: a snapshot page carries a burial as a bare tombstone and cannot say whether it is a drop of the name or the loser of a swap. Counted per delivery, so a page delivered again is counted again. It rises on joins and repairs of swapped names in normal operation and nothing is lost: the member answers from the register's events and the ended marks, and the name is made right by the swap's own entries or by a repair. Nothing to alert on in itself; read it beside kimmy_register_waiting_for_stage.\n\
-             # TYPE kimmy_register_carried_drop_deferred_total counter\n\
-             kimmy_register_carried_drop_deferred_total {register_carried_drop_deferred}\n\
              # HELP kimmy_register_resolve_fallback_total Resolutions of a swapped name that found the stored visibility row stale or missing, and answered from the register's events instead: the row named a collection this member does not hold, the newest event in effect is not the one the row was decided against, or the name has events and no row. The answer is right and slower until the next settle pass rewrites the row. Expected to read 0 on every member, except one that took a name's events with no stage row to name them from (a fresh joiner of such a member), which counts one per resolve of the name until the name's next event: a value that rises otherwise names a transaction that changed what a name serves without running the pass for it. This member's own count. Not part of any state, and not replicated.\n\
              # TYPE kimmy_register_resolve_fallback_total counter\n\
              kimmy_register_resolve_fallback_total {register_resolve_fallback}\n\
@@ -2579,7 +2570,6 @@ impl Metrics {
                     })
                     .collect::<String>()
             },
-            register_carried_drop_deferred = readings.register_carried_drops_deferred,
             register_resolve_fallback = readings.register_resolve_fallbacks,
             snapshot_join_restart = readings.snapshot_join_restarts,
             snapshot_listed_stage_left = readings.snapshot_listed_stages_left,
@@ -3710,7 +3700,6 @@ mod tests {
                 ("02020202020202020202020202020202".to_string(), 96),
                 ("other".to_string(), 97),
             ],
-            register_carried_drops_deferred: 98,
             register_resolve_fallbacks: 8_261,
             snapshot_join_restarts: 8_262,
             snapshot_listed_stages_left: 8_263,
@@ -4557,9 +4546,6 @@ kimmy_sync_clock_refused_total{origin=\"other\"} 95
 # TYPE kimmy_register_waiting_for_stage counter
 kimmy_register_waiting_for_stage{origin=\"02020202020202020202020202020202\"} 96
 kimmy_register_waiting_for_stage{origin=\"other\"} 97
-# HELP kimmy_register_carried_drop_deferred_total Deliveries of a swapped name's bare tombstone (a replacing `$out`, ADR-272), or of one of its stages, that this member did not apply or record because the register decides instead: a snapshot page carries a burial as a bare tombstone and cannot say whether it is a drop of the name or the loser of a swap. Counted per delivery, so a page delivered again is counted again. It rises on joins and repairs of swapped names in normal operation and nothing is lost: the member answers from the register's events and the ended marks, and the name is made right by the swap's own entries or by a repair. Nothing to alert on in itself; read it beside kimmy_register_waiting_for_stage.
-# TYPE kimmy_register_carried_drop_deferred_total counter
-kimmy_register_carried_drop_deferred_total 98
 # HELP kimmy_register_resolve_fallback_total Resolutions of a swapped name that found the stored visibility row stale or missing, and answered from the register's events instead: the row named a collection this member does not hold, the newest event in effect is not the one the row was decided against, or the name has events and no row. The answer is right and slower until the next settle pass rewrites the row. Expected to read 0 on every member, except one that took a name's events with no stage row to name them from (a fresh joiner of such a member), which counts one per resolve of the name until the name's next event: a value that rises otherwise names a transaction that changed what a name serves without running the pass for it. This member's own count. Not part of any state, and not replicated.
 # TYPE kimmy_register_resolve_fallback_total counter
 kimmy_register_resolve_fallback_total 8261
@@ -5719,9 +5705,7 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             // `kimmy_sync_register_answer_above_vector_total`, and
             // `kimmy_sync_count_repair_outcomes_total{result="hidden_physical_refused"}`.
             + 4
-            // Since ADR-272, the one `origin="other"` sample of `kimmy_register_waiting_for_stage`, and the scalar
-            // `kimmy_register_carried_drop_deferred_total`.
-            + 1
+            // Since ADR-272, the one `origin="other"` sample of `kimmy_register_waiting_for_stage`.
             + 1
             // Since ADR-272 (Q6.6, the resolve row), the scalar `kimmy_register_resolve_fallback_total`.
             + 1
@@ -6062,21 +6046,6 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             10,
             "the bridge reads the sum"
         );
-    }
-
-    /// ADR-272: the snapshot drops of a swapped name that were deferred render as a plain counter, present at 0, and reach the
-    /// snapshot the OTLP bridge reads.
-    #[test]
-    fn deferred_carried_drops_are_a_plain_counter_present_at_zero() {
-        let m = Metrics::default();
-        let empty = m.render_with(&StorageReadings::default());
-        assert!(empty.contains("# TYPE kimmy_register_carried_drop_deferred_total counter\n"));
-        assert!(empty.contains("kimmy_register_carried_drop_deferred_total 0\n"));
-        let readings = StorageReadings { register_carried_drops_deferred: 3, ..Default::default() };
-        assert!(
-            m.render_with(&readings).contains("kimmy_register_carried_drop_deferred_total 3\n")
-        );
-        assert_eq!(m.snapshot_with(&readings).register_carried_drop_deferred, 3);
     }
 
     /// ADR-272: a resolution that found the stored visibility row stale renders as a plain counter, present at 0, and reaches the snapshot

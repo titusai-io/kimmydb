@@ -6,7 +6,7 @@
 //! `CreateCollection` entry applied on the dropper and brought the database
 //! back, and the cluster converged on a database someone had deleted.
 //!
-//! The drop now leaves a tombstone of its own, filed in `COLLECTIONS_DROPPED`
+//! The drop now leaves a fact of its own, filed in `DROP_FACTS`
 //! under the id of a reserved collection name in the database
 //! ([`kimmy_core::DATABASE_DROP_NAME`]), with the stamp of the drop, and
 //! replicates as an ordinary `DropCollection` entry that names it. Nothing
@@ -164,8 +164,13 @@ impl Engine {
         db: Option<&str>,
         stamp: Stamp,
     ) -> Result<()> {
-        if self.collection_dropped_at(id)?.is_some_and(|held| held >= stamp) {
-            return Ok(());
+        {
+            let txn = self.db().begin_read()?;
+            if crate::ended_marks::ended_at(&txn, id)?.is_some_and(|held| held >= stamp)
+                && crate::ended_marks::has_fact_read(&txn, id, &stamp)?
+            {
+                return Ok(());
+            }
         }
         let txn = self.begin_write(WriterHolder::Ddl)?;
         Self::record_database_tombstone_in(&txn, id, db, stamp)?;
@@ -180,28 +185,9 @@ impl Engine {
         db: Option<&str>,
         stamp: Stamp,
     ) -> Result<()> {
-        let mut dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-        let previous = match dropped.get(id.0)? {
-            Some(held) => Some(codec::decode_oplog_key(held.value())?),
-            None => None,
-        };
+        let previous = crate::ended_marks::ended_at(txn, id)?;
         // the drop is a fact of the database whether or not a newer one is held
         crate::ended_marks::record_database_drop_in(txn, id, db, previous.as_ref(), &stamp)?;
-        if previous.is_some_and(|held| held >= stamp) {
-            return Ok(());
-        }
-        let mut expansions = Vec::new();
-        if let Some(previous) = previous {
-            for row in dropped.iter()? {
-                let (key, value) = row?;
-                if key.value() != id.0 && codec::decode_oplog_key(value.value())? == previous {
-                    expansions.push(key.value());
-                }
-            }
-        }
-        for collection in expansions.into_iter().chain([id.0]) {
-            dropped.insert(collection, codec::oplog_key(&stamp).as_slice())?;
-        }
         Ok(())
     }
 
@@ -225,9 +211,16 @@ impl Engine {
         names: Option<(&str, &str)>,
     ) -> Result<()> {
         let mut batch = Vec::new();
-        for id in ids {
-            if self.collection_dropped_at(*id)?.is_none_or(|held| held < at) {
-                batch.push((*id, at));
+        {
+            let txn = self.db().begin_read()?;
+            for id in ids {
+                let needs_mark =
+                    crate::ended_marks::ended_at(&txn, *id)?.is_none_or(|held| held < at);
+                let needs_fact = matches!(cause, Cause::Drop)
+                    && !crate::ended_marks::has_fact_read(&txn, *id, &at)?;
+                if needs_mark || needs_fact {
+                    batch.push((*id, at));
+                }
             }
         }
         self.record_collection_drops_as(&batch, cause, names)

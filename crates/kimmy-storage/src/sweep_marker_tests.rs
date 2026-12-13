@@ -257,9 +257,7 @@ fn a_life_that_owes_a_long_sweep_with(carried: bool, indexes: &[&str]) -> Owing 
     let on_c = c.get_collection("shop", "orders").unwrap();
     c.insert(&on_c, doc! { "_id": 100_000 }).unwrap();
     if !carried {
-        let txn = c.begin_write(crate::WriterHolder::Ddl).unwrap();
-        txn.open_table(tables::COLLECTIONS_DROPPED).unwrap().remove(orders_id().0).unwrap();
-        txn.commit().unwrap();
+        c.forget_collection_drop_for_test(orders_id()).unwrap();
     }
     let page = c.snapshot_page(None, None).unwrap();
     assert!(page.next.is_none(), "premise: one page");
@@ -1397,13 +1395,14 @@ fn field_state_and_the_join_take_a_sweep_still_owed_as_the_floor() {
     let meta = b.get_collection("shop", "orders").unwrap();
     assert_eq!(meta.incarnation_floor, None, "premise: no floor");
     let txn = b.begin_write(crate::WriterHolder::Ddl).unwrap();
-    let floor = {
-        let dropped = txn.open_table(tables::COLLECTIONS_DROPPED).unwrap();
-        Engine::floor_in(&dropped, &meta).unwrap()
-    };
+    let floor = Engine::floor_of(&txn, &meta).unwrap();
     let passed_on = Engine::read_held(&txn, meta).unwrap().definition_floor;
     txn.abort().unwrap();
-    assert_eq!(floor, Some(owed.hlc), "CLAIM: field state is judged by what is owed");
+    assert_eq!(
+        floor,
+        Some(crate::ended_marks::Floor::At(owed.hlc)),
+        "CLAIM: field state is judged by what is owed"
+    );
     assert_eq!(passed_on, Some(owed.hlc), "CLAIM: the join passes on what is owed as the floor");
 }
 
@@ -2914,12 +2913,8 @@ fn a_drop_on_a_page_of_an_unheld_collection_is_recorded_under_the_vector_collect
 /// hand, the one record alone.
 fn the_vector_collections_record_is_gone(e: &Engine) {
     let vectors = CollectionId::derive("shop", &shadow_name("orders"));
-    let txn = e.begin_write(crate::WriterHolder::Retention).unwrap();
-    {
-        let mut dropped = txn.open_table(tables::COLLECTIONS_DROPPED).unwrap();
-        assert!(dropped.remove(vectors.0).unwrap().is_some(), "premise: it was held");
-    }
-    txn.commit().unwrap();
+    assert!(e.collection_dropped_at(vectors).unwrap().is_some(), "premise: it was held");
+    e.forget_collection_drop_for_test(vectors).unwrap();
     assert_eq!(e.collection_dropped_at(vectors).unwrap(), None, "premise: nothing under it");
     assert!(e.collection_dropped_at(orders_id()).unwrap().is_some(), "premise: the other stays");
 }

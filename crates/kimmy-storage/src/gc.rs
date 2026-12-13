@@ -750,28 +750,15 @@ impl Engine {
     /// never takes the writer (ADR-151). One row per dropped collection, so the
     /// table is walked whole.
     pub(crate) fn scan_dropped_collections(&self, cutoff: Hlc) -> Result<Vec<(u64, Vec<u8>)>> {
-        let expired = {
+        let mut expired = {
             let txn = self.db().begin_read()?;
-            let dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-            let mut expired = Vec::new();
-            for row in dropped.iter()? {
-                let (key, value) = row?;
-                let Ok(stamp) = codec::decode_oplog_key(value.value()) else {
-                    warn!("undecodable collection tombstone retained");
-                    continue;
-                };
-                if stamp.hlc < cutoff {
-                    expired.push((key.value(), value.value().to_vec()));
-                }
-            }
-            expired
+            crate::ended_marks::scan_expired_drops(&txn, cutoff)?
         };
-        // A tombstone with rows still under it is the only marker of a purge
+        // A drop record with rows still under it is the only marker of a purge
         // that is still owed; collecting it would leave those rows reachable
         // by nothing but a creation under the same name. Kept until the drop
         // purger has removed them (ADR-189).
-        // Unsure is kept too: a tombstone left one more pass costs nothing.
-        let mut expired = expired;
+        // Unsure is kept too: a record left one more pass costs nothing.
         expired.retain(|(id, _)| {
             matches!(self.collection_range_is_empty(CollectionId(*id)), Ok(true))
         });
@@ -822,17 +809,9 @@ impl Engine {
             .collect();
         crate::sync::the_tombstone_removal_kept(arrived.is_some() && expired.len() < asked);
         let mut removed = 0usize;
-        {
-            let mut dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-            for (key, seen) in expired {
-                // Still the tombstone the scan saw: a drop recorded again
-                // since then carries a newer stamp and is kept.
-                let unchanged = dropped.get(*key)?.is_some_and(|v| v.value() == seen);
-                if unchanged && dropped.remove(*key)?.is_some() {
-                    removed += 1;
-                    // what was kept beside the tombstone goes with it, by the same age
-                    crate::ended_marks::collect_id(&txn, CollectionId(*key), Some(cutoff))?;
-                }
+        for (key, seen) in expired {
+            if crate::ended_marks::collect_expired_id(&txn, CollectionId(*key), seen, cutoff)? {
+                removed += 1;
             }
         }
         crate::tombstone_horizon::raise_tombstone_horizon_in_txn(&txn, cutoff)?;

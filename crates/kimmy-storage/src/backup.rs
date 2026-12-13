@@ -17,7 +17,7 @@
 //! Eleven tables, the ones a restored node cannot rebuild for itself, including
 //! secondary index entries: `META`, `DATABASES`, `COLLECTIONS`, `DOCS`,
 //! `INDEX_ENTRIES`, `OPLOG`, `OPLOG_ARRIVAL`, `OPLOG_ARRIVAL_SEQ`,
-//! `COLLECTIONS_DROPPED`, `OPLOG_VERSIONS`, `OPLOG_FIGURE` and `INDEXES_DROPPED`. The other ten
+//! `DROP_FACTS`, `ENDED_MARKS`, `REGISTER_DROPS`, `OPLOG_VERSIONS`, `OPLOG_FIGURE` and `INDEXES_DROPPED`. The other ten
 //! are node-local or derived and are left out: the live counts and digests and
 //! the marks they are current through, `UNIQUE_VIOLATIONS`, `VECTOR_VERIFIED`
 //! and `SNAPSHOT_PROGRESS`, which the first open rebuilds or a restore must not
@@ -86,7 +86,6 @@ const T_INDEX_ENTRIES: u8 = 5;
 const T_OPLOG: u8 = 6;
 const T_OPLOG_ARRIVAL: u8 = 7;
 const T_OPLOG_ARRIVAL_SEQ: u8 = 8;
-const T_COLLECTIONS_DROPPED: u8 = 9;
 const T_OPLOG_VERSIONS: u8 = 10;
 const T_INDEXES_DROPPED: u8 = 11;
 const T_MISSING_THROUGH: u8 = 12;
@@ -220,9 +219,6 @@ impl Engine {
         });
         simple!(T_OPLOG, tables::OPLOG, <[u8]>::to_vec);
         simple!(T_OPLOG_ARRIVAL, tables::OPLOG_ARRIVAL, |k: u64| k.to_be_bytes().to_vec());
-        simple!(T_COLLECTIONS_DROPPED, tables::COLLECTIONS_DROPPED, |k: u64| k
-            .to_be_bytes()
-            .to_vec());
         simple!(T_OPLOG_VERSIONS, tables::OPLOG_VERSIONS, <[u8]>::to_vec);
         simple!(T_OPLOG_FIGURE, tables::OPLOG_FIGURE, <[u8]>::to_vec);
         simple!(T_VECTOR_REMOVALS, tables::VECTOR_REMOVALS, <[u8]>::to_vec);
@@ -508,7 +504,6 @@ fn restore_to_temp(
             let mut oplog = txn.open_table(tables::OPLOG)?;
             let mut arrival = txn.open_table(tables::OPLOG_ARRIVAL)?;
             let mut arrival_seq = txn.open_table(tables::OPLOG_ARRIVAL_SEQ)?;
-            let mut dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
             let mut versions = txn.open_table(tables::OPLOG_VERSIONS)?;
             let mut figure = txn.open_table(tables::OPLOG_FIGURE)?;
             let mut indexes_dropped = txn.open_table(tables::INDEXES_DROPPED)?;
@@ -602,10 +597,6 @@ fn restore_to_temp(
                         }
                         let seq = u64::from_be_bytes(value.as_slice().try_into().expect("8 bytes"));
                         arrival_seq.insert(key.as_slice(), seq)?;
-                    }
-                    T_COLLECTIONS_DROPPED => {
-                        let (id, _) = split_u64(&key)?;
-                        dropped.insert(id, value.as_slice())?;
                     }
                     T_OPLOG_UNAPPLIED => {
                         unapplied.insert(key.as_slice(), ())?;
@@ -843,7 +834,6 @@ mod tests {
         "OPLOG",
         "OPLOG_ARRIVAL",
         "OPLOG_ARRIVAL_SEQ",
-        "COLLECTIONS_DROPPED",
         "OPLOG_VERSIONS",
         "INDEXES_DROPPED",
         "MISSING_THROUGH",

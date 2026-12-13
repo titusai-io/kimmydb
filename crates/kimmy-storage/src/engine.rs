@@ -474,9 +474,6 @@ pub struct Engine {
     /// Entries held as state that a window released, since start (ADR-169's
     /// addendum). Added only after the run that released them commits.
     held_marks_released: std::sync::atomic::AtomicU64,
-    /// Snapshot drops of a swapped name (or of a stage) this member did not apply, waiting for the register events that carry
-    /// them (`kimmy_register_carried_drop_deferred_total`, ADR-272, Q6.4 item 1b).
-    register_carried_drops_deferred: std::sync::atomic::AtomicU64,
     /// Documents a snapshot page carried that this member skipped, for want of a collection to put them
     /// in (`kimmy_snapshot_documents_skipped_total{within_grant}`, [`SNAPSHOT_SKIP_LABELS`]). Per
     /// member, since start.
@@ -1652,7 +1649,6 @@ impl WriteTxn<'_> {
                     asker = burial.asker,
                     dropped = ?burial.dropped,
                     life_created = ?burial.life_created,
-                    remains_of_the_drop = burial.remains_of_the_drop,
                     "a stage of this name was created below a drop of it, and this member's life of the name is buried by the drop, as it is on \
                      every member that knew of the swap"
                 );
@@ -2125,7 +2121,6 @@ impl Engine {
             let _ = txn.open_table(tables::OPLOG_WITNESSED)?;
             let _ = txn.open_table(tables::OPLOG_FIGURE)?;
             let _ = txn.open_table(tables::VECTOR_REMOVALS)?;
-            let _ = txn.open_table(tables::COLLECTIONS_DROPPED)?;
             crate::ended_marks::open_tables(&txn)?;
             let _ = txn.open_table(tables::INDEXES_DROPPED)?;
             let _ = txn.open_table(tables::OPLOG_COLLECTED)?;
@@ -2375,7 +2370,6 @@ impl Engine {
             held_marks_released: std::sync::atomic::AtomicU64::new(0),
             mark_lock: parking_lot::Mutex::new(()),
             marked: broadcast::channel(EVENT_BUFFER).0,
-            register_carried_drops_deferred: std::sync::atomic::AtomicU64::new(0),
             snapshot_documents_skipped: Default::default(),
             register_carry_state: crate::register_carry::RegisterCarryState::new(),
             register_resolve_fallbacks: std::sync::atomic::AtomicU64::new(0),
@@ -2460,12 +2454,6 @@ impl Engine {
     /// released them commits, so a rolled-back release is not counted.
     pub fn held_marks_released(&self) -> u64 {
         self.held_marks_released.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Snapshot drops of a swapped name this member has not applied, since start (`kimmy_register_carried_drop_deferred_total`).
-    /// Zero on every member once the snapshot carries the register's events (Q6.6): each one is a carried drop waiting for them.
-    pub fn register_carried_drops_deferred(&self) -> u64 {
-        self.register_carried_drops_deferred.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Documents a snapshot page carried that this member skipped since start, by `within_grant`, in
@@ -2657,11 +2645,6 @@ impl Engine {
     pub(crate) fn count_snapshot_document_skipped(&self, within_grant: bool) {
         let slot = usize::from(!within_grant);
         self.snapshot_documents_skipped[slot].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Count one carried drop that was deferred ([`Self::register_carried_drops_deferred`]).
-    pub fn count_register_carried_drop_deferred(&self) {
-        self.register_carried_drops_deferred.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Add `n` committed releases to [`Self::held_marks_released`].
@@ -4663,27 +4646,18 @@ impl Engine {
         Ok(rows)
     }
 
-    /// When this collection was dropped, if a tombstone still records it.
-    ///
-    /// `None` means either that it was never dropped or that the tombstone has
-    /// been collected — the two are indistinguishable, which is exactly why
-    /// `tombstone_retention_secs` must exceed the longest partition you intend
-    /// to survive.
+    /// When this collection was ended, as recorded in `DROP_FACTS` and `ENDED_MARKS`.
     pub fn collection_dropped_at(&self, id: CollectionId) -> Result<Option<Stamp>> {
-        let txn = self.db.begin_read()?;
-        Self::collection_dropped_at_in(&txn, id)
+        self.ended_at(id)
     }
 
-    /// When `id` was ended, as a reader of "is this ended" asks it (F2 M3, route 2): the derived answer
-    /// ([`crate::ended_marks::ended_through`]) for an id the register decides, and the tombstone for every other. The raw
-    /// [`Self::collection_dropped_at`] stays for the writers' own pre-checks (the dual-write), and a source guard keeps it there.
+    /// When `id` was ended: the derived answer ([`crate::ended_marks::ended_at`]) over `DROP_FACTS` and `ENDED_MARKS`.
     pub fn ended_at(&self, id: CollectionId) -> Result<Option<Stamp>> {
         let txn = self.db.begin_read()?;
         crate::ended_marks::ended_at(&txn, id)
     }
 
-    /// The floor of `id` as a reader asks it: [`crate::ended_marks::drops_floor`] for an id the register decides, and the tombstone's
-    /// `hlc` for every other.
+    /// The floor of `id` as a reader asks it: [`crate::ended_marks::floor_at`].
     pub(crate) fn floor_of_id(
         &self,
         id: CollectionId,
@@ -4692,40 +4666,15 @@ impl Engine {
         crate::ended_marks::floor_at(&txn, id)
     }
 
-    /// Every id this member holds an end for: [`crate::ended_marks::ended_ids`], the reader that replaces `collections_dropped`
-    /// wherever the answer is compared or acted on and not carried on a page.
+    /// Every id this member holds an end for: [`crate::ended_marks::ended_ids`].
     pub(crate) fn ended_ids(&self) -> Result<Vec<(CollectionId, Stamp)>> {
         let txn = self.db.begin_read()?;
         crate::ended_marks::ended_ids(&txn)
     }
 
-    /// [`Self::collection_dropped_at`] in a read transaction the caller holds.
-    pub(crate) fn collection_dropped_at_in(
-        txn: &redb::ReadTransaction,
-        id: CollectionId,
-    ) -> Result<Option<Stamp>> {
-        let dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-        match dropped.get(id.0)? {
-            Some(raw) => Ok(Some(codec::decode_oplog_key(raw.value())?)),
-            None => Ok(None),
-        }
-    }
-
-    /// Every collection tombstone this node holds.
-    ///
-    /// Bounded by `tombstone_retention_secs`: retention collects a tombstone
-    /// on the same window it collects the oplog, so this is the drops recent
-    /// enough that a peer might still be behind them, not every drop ever
-    /// made. That bound is what makes it affordable to put on a snapshot page.
+    /// Every collection drop end this node holds, derived from `DROP_FACTS` and `ENDED_MARKS`.
     pub fn collections_dropped(&self) -> Result<Vec<(CollectionId, Stamp)>> {
-        let txn = self.db.begin_read()?;
-        let dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-        let mut out = Vec::new();
-        for row in dropped.iter()? {
-            let (id, raw) = row?;
-            out.push((CollectionId(id.value()), codec::decode_oplog_key(raw.value())?));
-        }
-        Ok(out)
+        self.ended_ids()
     }
 
     /// The indexes dropped, by collection and derived index id, with the stamp of
@@ -4773,7 +4722,7 @@ impl Engine {
         // needs writing costs the receiver an fsync per tombstone per page.
         // ADR-152's rule is that a page a member already holds must not cost
         // one, and this is inside that promise.
-        if let Some(existing) = self.collection_dropped_at(id)?
+        if let Some(existing) = self.ended_at(id)?
             && stamp <= existing
         {
             return Ok(());
@@ -4781,28 +4730,13 @@ impl Engine {
         #[cfg(test)]
         crate::writer_reread_tests::between_the_check_and_the_writer();
         let txn = self.begin_write(WriterHolder::Ddl)?;
-        let wrote = {
-            let mut dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-            // Re-read under the writer: the check above is outside it, so
-            // another writer may have recorded a newer one since.
-            let newer = match dropped.get(id.0)? {
-                Some(existing) => stamp > codec::decode_oplog_key(existing.value())?,
-                None => true,
-            };
-            if newer {
-                dropped.insert(id.0, codec::oplog_key(&stamp).as_slice())?;
-            }
-            newer
-        };
-        if wrote {
-            crate::ended_marks::record_collection_drop_in(
-                &txn,
-                crate::ended_marks::cause_of_id(cause, id, names),
-                id,
-                crate::ended_marks::names_of_id(id, names),
-                &stamp,
-            )?;
-        }
+        let wrote = crate::ended_marks::record_collection_drop_in(
+            &txn,
+            crate::ended_marks::cause_of_id(cause, id, names),
+            id,
+            crate::ended_marks::names_of_id(id, names),
+            &stamp,
+        )?;
         // Nothing written, nothing committed -- the same rule the snapshot
         // page itself follows.
         if wrote {
@@ -4841,39 +4775,16 @@ impl Engine {
             return Ok(());
         }
         let txn = self.begin_write(WriterHolder::Ddl)?;
-        let wrote = {
-            let mut dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-            let mut wrote = false;
-            for (id, stamp) in stamps {
-                let newer = match dropped.get(id.0)? {
-                    Some(existing) => *stamp > codec::decode_oplog_key(existing.value())?,
-                    None => true,
-                };
-                if newer {
-                    dropped.insert(id.0, codec::oplog_key(stamp).as_slice())?;
-                    crate::ended_marks::record_collection_drop_in(
-                        &txn,
-                        crate::ended_marks::cause_of_id(cause, *id, names),
-                        *id,
-                        crate::ended_marks::names_of_id(*id, names),
-                        stamp,
-                    )?;
-                    wrote = true;
-                } else if cause == crate::ended_marks::Cause::Drop
-                    && crate::ended_marks::cause_of_id(cause, *id, names)
-                        == crate::ended_marks::Cause::Drop
-                    && crate::ended_marks::record_drop_fact_only_in(
-                        &txn,
-                        *id,
-                        crate::ended_marks::names_of_id(*id, names),
-                        stamp,
-                    )?
-                {
-                    wrote = true;
-                }
-            }
-            wrote
-        };
+        let mut wrote = false;
+        for (id, stamp) in stamps {
+            wrote |= crate::ended_marks::record_collection_drop_in(
+                &txn,
+                crate::ended_marks::cause_of_id(cause, *id, names),
+                *id,
+                crate::ended_marks::names_of_id(*id, names),
+                stamp,
+            )?;
+        }
         // Nothing written, nothing committed -- the rule ADR-152 sets and
         // `record_collection_drop` follows one tombstone at a time.
         if wrote {
@@ -5712,14 +5623,7 @@ impl Engine {
                 }
             }
         }
-        if let Ok(dropped) = txn.open_table(tables::COLLECTIONS_DROPPED) {
-            for row in dropped.iter()? {
-                let (_, value) = row?;
-                if let Ok(stamp) = codec::decode_oplog_key(value.value()) {
-                    high = high.max(stamp.hlc);
-                }
-            }
-        }
+        high = high.max(crate::ended_marks::high_water(&txn)?);
         if let Ok(dropped) = txn.open_table(tables::INDEXES_DROPPED) {
             for row in dropped.iter()? {
                 let (_, value) = row?;
@@ -6501,7 +6405,6 @@ impl Engine {
                 &|_| false,
                 None,
                 None,
-                None,
                 validator.as_ref().map(|spec| (spec, None)),
                 policy,
                 (policy.fixed_for(name) == kimmy_core::MergePolicy::Field)
@@ -6544,7 +6447,6 @@ impl Engine {
                 true,
                 None,
                 &|_| false,
-                None,
                 None,
                 None,
                 None,
@@ -6681,7 +6583,6 @@ impl Engine {
             None,
             None,
             None,
-            None,
             kimmy_core::MergePolicy::Document,
             None,
             None,
@@ -6717,7 +6618,6 @@ impl Engine {
                 &|_| false,
                 None,
                 None,
-                None,
                 Some((&validator, None)),
                 kimmy_core::MergePolicy::Document,
                 None,
@@ -6727,11 +6627,8 @@ impl Engine {
             .expect("a creation that judges nothing history always creates"))
     }
 
-    /// [`Self::create_collection_inner`] for a life a collection's drop re-dated
-    /// elsewhere (ADR-231, extended): `redated_from` is the `created` it had
-    /// before, written with the creation in the one transaction, so a stop
-    /// cannot leave the life standing without the marker a database's drop
-    /// judges it by.
+    /// Create a collection in a single `WriterHolder::Ddl` transaction, optionally carrying a
+    /// sender floor, creation policy stamp, validator, merge options, or stage metadata.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_collection_marked(
         &self,
@@ -6740,7 +6637,6 @@ impl Engine {
         log: bool,
         origin: Option<Hlc>,
         history: &dyn Fn(Stamp) -> bool,
-        redated_from: Option<Hlc>,
         sender_floor: Option<Hlc>,
         policy_at: Option<Hlc>,
         validator: Option<(&kimmy_core::ValidatorSpec, Option<Stamp>)>,
@@ -6758,7 +6654,6 @@ impl Engine {
         if log
             && origin.is_none()
             && stage.is_none()
-            && redated_from.is_none()
             && crate::register::has_events_in(&txn, db, name)?
         {
             return self.recreate_swapped_name(
@@ -6802,15 +6697,6 @@ impl Engine {
         ) {
             Ok(InTxn::Created(mut meta, logged)) => {
                 let mut changed = false;
-                if let Some(from) = redated_from {
-                    meta.redated = Some(crate::meta::Redated {
-                        from,
-                        created: meta.created,
-                        first_arrival: None,
-                        arrivals_from: None,
-                    });
-                    changed = true;
-                }
                 // The floor a snapshot page names, adopted with the creation, so a member
                 // that takes the life by snapshot can pass the evidence on: its own pages
                 // then bury the life before this one elsewhere (ADR-235). The floor is the
@@ -7149,26 +7035,18 @@ impl Engine {
             // or the drop (ADR-236): the floor above refuses the same things, but the
             // tombstone is what the existence half reads and a whole page carries.
             if let Some(at) = database_dropped {
-                let mut tombstones = txn.open_table(tables::COLLECTIONS_DROPPED)?;
                 let mut ids = vec![id];
                 if !vector_meta::is_shadow(name) {
                     ids.push(CollectionId::derive(db, &vector_meta::shadow_name(name)));
                 }
                 for id in ids {
-                    let newer = match tombstones.get(id.0)? {
-                        Some(held) => at > codec::decode_oplog_key(held.value())?,
-                        None => true,
-                    };
-                    if newer {
-                        tombstones.insert(id.0, codec::oplog_key(&at).as_slice())?;
-                        crate::ended_marks::record_collection_drop_in(
-                            txn,
-                            crate::ended_marks::Cause::Database,
-                            id,
-                            None,
-                            &at,
-                        )?;
-                    }
+                    let _ = crate::ended_marks::record_collection_drop_in(
+                        txn,
+                        crate::ended_marks::Cause::Database,
+                        id,
+                        None,
+                        &at,
+                    )?;
                 }
             }
             (meta, stamp)
@@ -7873,7 +7751,7 @@ impl Engine {
                 .open_table(tables::COLLECTIONS)?
                 .get((stage.db.as_str(), stage.physical.as_str()))?
                 .is_some();
-            let tombstoned = txn.open_table(tables::COLLECTIONS_DROPPED)?.get(id.0)?.is_some();
+            let tombstoned = crate::ended_marks::ended_at(txn, id)?.is_some();
             let Some(logical) = kimmy_core::swap::logical_of_stage(&stage.physical) else {
                 continue;
             };
@@ -7885,19 +7763,14 @@ impl Engine {
                 out.held.push(id);
                 continue;
             }
-            // a creation this member's database tombstone refuses is history here, as the creation arm of a page judges it (record the
-            // tombstone of the stage at the database drop's stamp): the sender's burial of it needs no event
-            let database_drop = txn
-                .open_table(tables::COLLECTIONS_DROPPED)?
-                .get(kimmy_core::database_drop_id(&stage.db).0)?
-                .map(|held| codec::decode_oplog_key(held.value()))
-                .transpose()?;
+            // a creation this member's database drop refuses is history here, as the creation arm of a page judges it (record the
+            // database mark of the stage at the database drop's stamp): the sender's burial of it needs no event
+            let database_drop =
+                crate::ended_marks::ended_at(txn, kimmy_core::database_drop_id(&stage.db))?;
             if let Some(dropped) =
                 database_drop.filter(|dropped| stage.meta.created.hlc <= dropped.hlc)
             {
-                let mut table = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-                table.insert(id.0, codec::oplog_key(&dropped).as_slice())?;
-                crate::ended_marks::record_collection_drop_in(
+                let _ = crate::ended_marks::record_collection_drop_in(
                     txn,
                     crate::ended_marks::Cause::Database,
                     id,
@@ -7931,8 +7804,12 @@ impl Engine {
                 .find(|burial| burial.physical == stage.physical);
             match buried {
                 Some(burial) => {
-                    let mut dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-                    dropped.insert(id.0, codec::oplog_key(&burial.at).as_slice())?;
+                    let _ = crate::ended_marks::record_register_mark_in(
+                        txn,
+                        id,
+                        Some((&stage.db, &stage.physical)),
+                        &burial.at,
+                    )?;
                     out.buried.push(id);
                 }
                 None => out.left.push(id),
@@ -8501,27 +8378,15 @@ impl Engine {
             // Same transaction as the definition, so there is no instant in
             // which the collection is gone with no record that it was dropped
             // — the state a peer re-seeds it from.
-            let mut dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-            // The shadow needs its own tombstone for the same reason the parent
-            // does: without one, a peer still replaying pre-drop vector writes
-            // would recreate it and repopulate the chunks the purge is about to
-            // remove.
             // **Recorded** under the shadow's id held or not; **buried** are the ids held (ADR-231).
             for id in crate::vector_source::ids_a_drop_is_recorded_under(db, name, meta.id) {
-                let newer = match dropped.get(id.0)? {
-                    Some(existing) => stamp > codec::decode_oplog_key(existing.value())?,
-                    None => true,
-                };
-                if newer {
-                    dropped.insert(id.0, codec::oplog_key(&stamp).as_slice())?;
-                    crate::ended_marks::record_collection_drop_in(
-                        txn,
-                        crate::ended_marks::cause_of_id(cause, id, Some((db, name))),
-                        id,
-                        crate::ended_marks::names_of_id(id, Some((db, name))),
-                        &stamp,
-                    )?;
-                }
+                let _ = crate::ended_marks::record_collection_drop_in(
+                    txn,
+                    crate::ended_marks::cause_of_id(cause, id, Some((db, name))),
+                    id,
+                    crate::ended_marks::names_of_id(id, Some((db, name))),
+                    &stamp,
+                )?;
             }
             [Some(meta.id), shadow.as_ref().map(|s| s.id)].into_iter().flatten().collect()
         };

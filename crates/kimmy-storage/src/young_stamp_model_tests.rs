@@ -809,14 +809,7 @@ fn old_release_collects(e: &Engine, cutoff: Hlc) -> crate::Result<usize> {
                 docs.push((c, k.to_vec()));
             }
         }
-        let mut colls = Vec::new();
-        for row in txn.open_table(tables::COLLECTIONS_DROPPED)?.iter()? {
-            let (key, value) = row?;
-            let stamp = crate::codec::decode_oplog_key(value.value())?;
-            if stamp.hlc < cutoff {
-                colls.push(key.value());
-            }
-        }
+        let colls = crate::ended_marks::scan_expired_drops(&txn, cutoff)?;
         let mut indexes = Vec::new();
         for row in txn.open_table(tables::INDEXES_DROPPED)?.iter()? {
             let (key, value) = row?;
@@ -828,9 +821,9 @@ fn old_release_collects(e: &Engine, cutoff: Hlc) -> crate::Result<usize> {
         (docs, colls, indexes)
     };
     // A collection tombstone with rows under it is kept (ADR-189, which the 0.49 line has).
-    let colls: Vec<u64> = colls
+    let colls: Vec<(u64, Vec<u8>)> = colls
         .into_iter()
-        .filter(|id| matches!(e.collection_range_is_empty(CollectionId(*id)), Ok(true)))
+        .filter(|(id, _)| matches!(e.collection_range_is_empty(CollectionId(*id)), Ok(true)))
         .collect();
     let removed = docs.len() + colls.len() + indexes.len();
     if removed == 0 {
@@ -848,9 +841,8 @@ fn old_release_collects(e: &Engine, cutoff: Hlc) -> crate::Result<usize> {
                 crate::vector_removal::Case::NoRecord(crate::vector_removal::Why::TestOnly),
             )?;
         }
-        let mut dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-        for id in &colls {
-            dropped.remove(*id)?;
+        for (id, seen) in &colls {
+            crate::ended_marks::collect_expired_id(&txn, CollectionId(*id), seen, cutoff)?;
         }
         let mut dropped = txn.open_table(tables::INDEXES_DROPPED)?;
         for key in &indexes {
@@ -878,12 +870,10 @@ fn held_events(e: &Engine) -> (Vec<Event>, Vec<(u8, i64, Stamp)>) {
             live.push((c, d, record.stamp));
         }
     }
-    for row in txn.open_table(tables::COLLECTIONS_DROPPED).unwrap().iter().unwrap() {
-        let (key, value) = row.unwrap();
-        let t = crate::codec::decode_oplog_key(value.value()).unwrap();
-        if key.value() == kimmy_core::database_drop_id(DB).0 {
+    for (id, t) in e.ended_ids().unwrap() {
+        if id == kimmy_core::database_drop_id(DB) {
             found.push(Event::DbDrop { t });
-        } else if let Some(c) = coll_of(key.value()) {
+        } else if let Some(c) = coll_of(id.0) {
             found.push(Event::Drop { c, t });
         }
     }

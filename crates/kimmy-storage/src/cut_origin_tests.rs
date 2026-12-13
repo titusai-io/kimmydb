@@ -96,9 +96,7 @@ fn has(e: &Engine, id: i64) -> bool {
 }
 
 fn forget_the_tombstone(sender: &Engine) {
-    let txn = sender.begin_write(crate::WriterHolder::Ddl).unwrap();
-    txn.open_table(tables::COLLECTIONS_DROPPED).unwrap().remove(orders_id().0).unwrap();
-    txn.commit().unwrap();
+    sender.forget_collection_drop_for_test(orders_id()).unwrap();
     assert!(sender.collection_dropped_at(orders_id()).unwrap().is_none(), "premise: forgotten");
 }
 

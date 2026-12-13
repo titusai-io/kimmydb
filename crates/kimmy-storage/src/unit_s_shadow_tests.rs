@@ -180,10 +180,15 @@ fn lower_the_tombstones(m: &Engine, by: &Engine, ids: &[CollectionId]) -> Stamp 
     let low = Stamp::new(Hlc::new(1, 0), by.node_id(), by.epoch());
     for id in ids {
         let txn = m.begin_write(crate::WriterHolder::Ddl).expect("a writer");
-        txn.open_table(crate::tables::COLLECTIONS_DROPPED)
-            .expect("the table opens")
-            .insert(id.0, crate::codec::oplog_key(&low).as_slice())
-            .expect("the tombstone is lowered");
+        crate::ended_marks::forget_id_for_test(&txn, *id).expect("the marks clear");
+        crate::ended_marks::record_collection_drop_in(
+            &txn,
+            crate::ended_marks::Cause::Drop,
+            *id,
+            None,
+            &low,
+        )
+        .expect("the tombstone is lowered");
         txn.commit().expect("the commit lands");
     }
     low
@@ -470,10 +475,14 @@ fn s13d_before_the_flip_a_shadow_older_than_its_drop_is_history_and_is_not_repor
     // its drop, stamped far above the sender's creation of it
     let drop = Stamp::new(Hlc::new(4_000_000_000_000, 0), a.node_id(), a.epoch());
     let txn = m.begin_write(crate::WriterHolder::Ddl).expect("a writer");
-    txn.open_table(crate::tables::COLLECTIONS_DROPPED)
-        .expect("the table opens")
-        .insert(shadow_id().0, crate::codec::oplog_key(&drop).as_slice())
-        .expect("the tombstone is written");
+    crate::ended_marks::record_collection_drop_in(
+        &txn,
+        crate::ended_marks::Cause::Drop,
+        shadow_id(),
+        None,
+        &drop,
+    )
+    .expect("the tombstone is written");
     txn.commit().expect("the commit lands");
     window(&m, std::slice::from_ref(&w.first));
     assert!(

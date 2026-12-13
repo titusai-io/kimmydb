@@ -1706,14 +1706,13 @@ mod tests {
     /// and a page carrying a field newer than this build must still decode
     /// here. The older-sender half is `kimmy-storage`'s
     /// `a_page_that_predates_the_field_denies_nothing_and_breaks_nothing`.
-    /// ADR-231 (extended): the definition of a re-dated life names the creation it
-    /// was re-dated from. A receiver that predates the field reads the page and
-    /// ignores it; a page from a sender that predates it reads with none.
+    ///
+    /// A collection state carries its incarnation floor when set, omits it when unset, and reads
+    /// as none when absent from a serialized document.
     #[tokio::test]
-    async fn a_definition_names_the_creation_it_was_re_dated_from_across_a_version_boundary() {
-        /// `CollectionState` as a receiver before the field declares it.
+    async fn a_definition_carries_its_incarnation_floor_when_set() {
         #[derive(Debug, Deserialize)]
-        struct StateBeforeRedated {
+        struct MinimalState {
             db: String,
             name: String,
             created: Option<Hlc>,
@@ -1730,7 +1729,6 @@ mod tests {
             vector: None,
             created: Hlc::new(900, 0),
             vector_changed: None,
-            redated_from: Some(Hlc::new(100, 0)),
             incarnation_floor: Some(Hlc::new(200, 0)),
             definition_floor: None,
             stage: None,
@@ -1765,31 +1763,20 @@ mod tests {
         let body = bson::deserialize_from_slice::<bson::Document>(&written[4..]).unwrap();
         let sent = body.get_document("Snapshot").unwrap().clone();
         let carried = sent.get_array("collections").unwrap()[0].as_document().unwrap().clone();
-        assert!(carried.contains_key("redated_from"), "the frame must carry the field: {carried}");
-        let older: StateBeforeRedated = bson::deserialize_from_document(carried.clone())
-            .expect("a receiver that predates the field must still read the definition");
+        let older: MinimalState = bson::deserialize_from_document(carried.clone())
+            .expect("a minimal view reads the definition");
         assert_eq!((older.db.as_str(), older.name.as_str()), ("shop", "orders"));
         assert_eq!(older.created, Some(Hlc::new(900, 0)));
 
-        // The other direction: a sender that predates it writes none, and it reads as none.
-        let mut before = carried;
-        before.remove("redated_from");
-        let read: kimmy_storage::CollectionState = bson::deserialize_from_document(before).unwrap();
-        assert_eq!(read.redated_from, None);
-        // And an ordinary definition does not carry it at all.
         let plain = kimmy_storage::CollectionState {
-            redated_from: None,
             incarnation_floor: None,
             definition_floor: None,
             ..state.clone()
         };
         let doc = bson::serialize_to_document(&plain).unwrap();
-        assert!(!doc.contains_key("redated_from"), "absent when unset: {doc}");
         assert!(!doc.contains_key("incarnation_floor"), "absent when unset: {doc}");
 
-        // The sender's incarnation floor (ADR-235): carried, read by an older receiver
-        // without trouble (it declares no such field), and none from a sender that
-        // predates it.
+        // The sender's incarnation floor (ADR-235): carried when set, omitted when unset.
         assert!(carried_has_the_floor(&state), "the frame must carry the floor");
         let mut without = bson::serialize_to_document(&state).unwrap();
         without.remove("incarnation_floor");
@@ -1809,7 +1796,6 @@ mod tests {
             vector: None,
             created: Hlc::new(900, 0),
             vector_changed: None,
-            redated_from: None,
             incarnation_floor: None,
             definition_floor: Some(Hlc::new(400, 0)),
             stage: None,

@@ -3301,9 +3301,7 @@ mod tests {
         engine.finish_purges_now().unwrap();
         let recreated = engine.create_collection("app", "docs").unwrap();
         engine.insert(&recreated, doc! { "_id": 99i64 }).unwrap();
-        let txn = engine.begin_write(crate::WriterHolder::Ddl).unwrap();
-        txn.open_table(crate::tables::COLLECTIONS_DROPPED).unwrap().remove(coll.id.0).unwrap();
-        txn.commit().unwrap();
+        engine.forget_collection_drop_for_test(coll.id).unwrap();
         assert!(engine.collection_dropped_at(coll.id).unwrap().is_none(), "premise: aged out");
         forget_the_floor(&engine, "app", "docs");
 
@@ -3347,9 +3345,7 @@ mod tests {
         engine.finish_purges_now().unwrap();
         let recreated = engine.create_collection("app", "docs").unwrap();
         engine.insert(&recreated, doc! { "_id": 99i64 }).unwrap();
-        let txn = engine.begin_write(crate::WriterHolder::Ddl).unwrap();
-        txn.open_table(crate::tables::COLLECTIONS_DROPPED).unwrap().remove(coll.id.0).unwrap();
-        txn.commit().unwrap();
+        engine.forget_collection_drop_for_test(coll.id).unwrap();
         forget_the_floor(&engine, "app", "docs");
 
         let mut stream = engine

@@ -958,11 +958,15 @@ fn a_life_re_dated_above_the_databases_drop_keeps_its_write_on_every_member() {
             .find(|e| e.collection == kimmy_core::database_drop_id("shop"))
             .unwrap()
             .clone();
-        let collection_drop = entries
-            .iter()
-            .find(|e| e.kind == kimmy_core::OpKind::DropCollection && e.collection == id)
-            .unwrap()
-            .clone();
+        // A collection drop of `orders` stamped above `database_drop` (e.g. from a peer that
+        // dropped `orders` after S): M receives it before S and re-dates `orders` above S.
+        let collection_drop = crate::engine::ddl_entry(
+            kimmy_core::Stamp::new(database_drop.stamp.hlc.successor(), a.node_id(), a.epoch()),
+            kimmy_core::OpKind::DropCollection,
+            id,
+            &kimmy_core::CollectionRef::new("shop", "orders"),
+        )
+        .unwrap();
         assert!(collection_drop.stamp > database_drop.stamp, "premise: a drop above S");
         later();
         let on_m = m.get_collection("shop", "orders").unwrap();
@@ -972,7 +976,6 @@ fn a_life_re_dated_above_the_databases_drop_keeps_its_write_on_every_member() {
         let kept = m.get_collection("shop", "orders").unwrap();
         assert!(kept.is_redated(), "premise: M kept the write");
         assert!(kept.created > database_drop.stamp.hlc, "premise: dated above S");
-        assert!(kept.redated.unwrap().from <= database_drop.stamp.hlc, "premise: began before S");
 
         // P learns of the database's drop by a whole-database page, or not yet.
         let (p, _dp) = engine();
@@ -984,11 +987,6 @@ fn a_life_re_dated_above_the_databases_drop_keeps_its_write_on_every_member() {
         }
         // P repairs the collection from M.
         let page = m.snapshot_page(None, Some(id)).unwrap();
-        assert_eq!(
-            page.collections.first().and_then(|c| c.redated_from),
-            Some(kept.redated.unwrap().from),
-            "the definition says where the life began"
-        );
         p.apply_snapshot_page(m.node_id(), &mut SnapshotProgress::of_collection(id), &page)
             .unwrap();
         assert_eq!(docs_of(&p, "orders", &[1, 3]), vec![3], "installed with the write");
@@ -1153,8 +1151,11 @@ fn a_re_dated_definition_is_installed_with_its_marker_in_the_one_commit() {
     q.insert(&plain, doc! { "_id": 1i64 }).unwrap();
     let (_, plain_page) = ordinary(&q);
     let redated_page = m.snapshot_page(None, Some(id)).unwrap();
-    assert!(redated_page.collections[0].redated_from.is_some(), "premise: the page says so");
-    assert!(plain_page.collections[0].redated_from.is_none(), "premise");
+    assert!(
+        redated_page.collections[0].incarnation_floor.is_some(),
+        "premise: the page carries the floor"
+    );
+    assert!(plain_page.collections[0].incarnation_floor.is_none(), "premise");
 
     let (r, _dr) = engine();
     let before = r.commits();
@@ -1169,10 +1170,13 @@ fn a_re_dated_definition_is_installed_with_its_marker_in_the_one_commit() {
     p.apply_snapshot_page(m.node_id(), &mut SnapshotProgress::of_collection(id), &redated_page)
         .unwrap();
     let marked_cost = p.commits() - before;
-    assert_eq!(marked_cost, ordinary_cost, "the marker took a commit of its own");
+    assert_eq!(
+        marked_cost, ordinary_cost,
+        "installing the re-dated definition took an extra commit"
+    );
     let installed = p.get_collection("shop", "orders").unwrap();
-    assert_eq!(installed.redated.map(|r| r.from), kept.redated.map(|r| r.from));
-    assert!(installed.is_redated());
+    assert_eq!(installed.created, kept.created);
+    assert_eq!(installed.incarnation_floor, kept.incarnation_floor);
 }
 
 /// m-1/B: a vector configuration made after the drop is a write after it: the

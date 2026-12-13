@@ -948,7 +948,6 @@ pub(crate) fn sync_logical_drops_from_fold(
         if let Some(meta) = standing
             && meta.created > dropped.hlc
         {
-            let remains = meta.is_redated() && meta.created == dropped.hlc.successor();
             note_life_burial(LifeBurial {
                 by: LifeBurialBy::Seed,
                 asker: "stage_creation",
@@ -956,7 +955,6 @@ pub(crate) fn sync_logical_drops_from_fold(
                 logical: logical.to_string(),
                 dropped,
                 life_created: meta.created,
-                remains_of_the_drop: remains,
             });
         }
     }
@@ -1195,8 +1193,6 @@ pub(crate) struct LifeBurial {
     pub(crate) dropped: Stamp,
     /// When the life that stood was created.
     pub(crate) life_created: Hlc,
-    /// Whether the life was the remains that very drop re-dated (it kept writes stamped after the drop), and not a life made after it.
-    pub(crate) remains_of_the_drop: bool,
 }
 
 thread_local! {
@@ -1233,7 +1229,6 @@ pub(crate) fn note_drop_burial(
             logical: logical.to_string(),
             dropped,
             life_created: standing.created,
-            remains_of_the_drop: false,
         });
     }
     Ok(())
@@ -1838,20 +1833,20 @@ fn a_pull_is_in_flight(
 /// restore's clauses all read it), or the id has a NAMES row (a stage, a recreation or a swapped identity: a row the register's own rows refer to,
 /// which nothing collects). `names_row_held` is read by the caller from the names table it holds.
 fn an_options_row_is_held(
+    txn: &impl crate::ended_marks::EndedReads,
     key: &[u8],
     row: &BaseOptions,
     collections: &impl ReadableTable<(&'static str, &'static str), &'static [u8]>,
-    dropped: &impl ReadableTable<u64, &'static [u8]>,
     names_row_held: bool,
 ) -> Result<bool> {
     if collections.get((row.db.as_str(), row.name.as_str()))?.is_some() {
         return Ok(true);
     }
     let Ok(own) = <[u8; 8]>::try_from(key) else { return Ok(true) };
-    if dropped.get(u64::from_be_bytes(own))?.is_some() {
+    if crate::ended_marks::ended_at(txn, CollectionId(u64::from_be_bytes(own)))?.is_some() {
         return Ok(true);
     }
-    if dropped.get(kimmy_core::database_drop_id(&row.db).0)?.is_some() {
+    if crate::ended_marks::ended_at(txn, kimmy_core::database_drop_id(&row.db))?.is_some() {
         return Ok(true);
     }
     Ok(names_row_held)
@@ -1884,7 +1879,6 @@ pub(crate) fn options_rows_nothing_holds(
         Err(e) => return Err(e.into()),
     };
     let collections = txn.open_table(tables::COLLECTIONS)?;
-    let dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
     let mut free = Vec::new();
     for row in options.iter()? {
         let (key, value) = row?;
@@ -1893,7 +1887,7 @@ pub(crate) fn options_rows_nothing_holds(
             Some(names) => names.get(key.value())?.is_some(),
             None => false,
         };
-        if !an_options_row_is_held(key.value(), &parsed, &collections, &dropped, names_row_held)? {
+        if !an_options_row_is_held(txn, key.value(), &parsed, &collections, names_row_held)? {
             free.push((key.value().to_vec(), value.value().to_vec()));
         }
     }
@@ -1913,7 +1907,6 @@ pub(crate) fn remove_options_rows(
         }
     }
     let collections = txn.open_table(tables::COLLECTIONS)?;
-    let dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
     let names = txn.open_table(tables::REGISTER_NAMES)?;
     let mut options = txn.open_table(tables::COLLECTION_BASE_OPTIONS)?;
     let mut removed = 0usize;
@@ -1925,7 +1918,7 @@ pub(crate) fn remove_options_rows(
         }
         let Ok(parsed) = serde_json::from_slice::<BaseOptions>(value) else { continue };
         let names_row_held = names.get(key.as_slice())?.is_some();
-        if an_options_row_is_held(key, &parsed, &collections, &dropped, names_row_held)? {
+        if an_options_row_is_held(txn, key, &parsed, &collections, names_row_held)? {
             continue;
         }
         if options.remove(key.as_slice())?.is_some() {
@@ -2441,26 +2434,6 @@ pub(crate) fn apply_carried_drops_in(
             continue;
         }
         wrote |= crate::ended_marks::record_carried_drop_fact_in(txn, fact)?;
-        // Dual-write the shadow's old tombstone row for never-swapped named drop facts so
-        // non-register `ended_at(shadow)` agrees between entries and whole-page joins until
-        // `COLLECTIONS_DROPPED` is removed.
-        if let Some((db, name)) = &fact.names
-            && !kimmy_core::vector_meta::is_shadow(name)
-            && name != kimmy_core::DATABASE_DROP_NAME
-            && !owns_id_in_write(txn, fact.scope)?
-            && !crate::ended_marks::register_mark_present(txn, fact.scope)?
-        {
-            let shadow = CollectionId::derive(db, &kimmy_core::vector_meta::shadow_name(name));
-            let mut dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-            let newer = match dropped.get(shadow.0)? {
-                Some(existing) => fact.stamp > crate::codec::decode_oplog_key(existing.value())?,
-                None => true,
-            };
-            if newer {
-                dropped.insert(shadow.0, crate::codec::oplog_key(&fact.stamp).as_slice())?;
-                wrote = true;
-            }
-        }
     }
     for (id, stamp, kind) in register_drops {
         if stamp.hlc > granted.get(stamp.origin()) {

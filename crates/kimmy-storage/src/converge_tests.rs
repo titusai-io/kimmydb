@@ -456,10 +456,14 @@ fn a_young_row_is_not_written_into_a_life_that_owes_a_sweep() {
     let stamp = kimmy_core::Stamp::new(Hlc::new(created.wall_ms - 1, 0), b.node_id(), b.epoch());
     {
         let txn = b.begin_write(crate::WriterHolder::Ddl).unwrap();
-        txn.open_table(crate::tables::COLLECTIONS_DROPPED)
-            .unwrap()
-            .insert(orders().0, crate::codec::oplog_key(&stamp).as_slice())
-            .unwrap();
+        crate::ended_marks::record_collection_drop_in(
+            &txn,
+            crate::ended_marks::Cause::Drop,
+            orders(),
+            None,
+            &stamp,
+        )
+        .unwrap();
         txn.commit().unwrap();
     }
     assert!(coll(&b).incarnation_floor.is_none(), "premise");
@@ -477,13 +481,14 @@ fn a_young_row_is_not_written_into_a_life_that_owes_a_sweep_for_a_database_drop(
     let stamp = kimmy_core::Stamp::new(Hlc::new(created.wall_ms - 1, 0), b.node_id(), b.epoch());
     {
         let txn = b.begin_write(crate::WriterHolder::Ddl).unwrap();
-        txn.open_table(crate::tables::COLLECTIONS_DROPPED)
-            .unwrap()
-            .insert(
-                kimmy_core::database_drop_id("shop").0,
-                crate::codec::oplog_key(&stamp).as_slice(),
-            )
-            .unwrap();
+        crate::ended_marks::record_database_drop_in(
+            &txn,
+            kimmy_core::database_drop_id("shop"),
+            Some("shop"),
+            None,
+            &stamp,
+        )
+        .unwrap();
         txn.commit().unwrap();
     }
     let done = converge(&b, &a);
@@ -629,9 +634,7 @@ fn o_holds_the_life_before() -> (Engine, Engine, [tempfile::TempDir; 2]) {
     let second = s.create_collection("shop", "orders").unwrap();
     s.insert(&second, doc! { "_id": 2, "v": 7 }).unwrap();
     // The tombstone has aged out on the sender.
-    let txn = s.begin_write(crate::WriterHolder::Ddl).unwrap();
-    txn.open_table(crate::tables::COLLECTIONS_DROPPED).unwrap().remove(orders().0).unwrap();
-    txn.commit().unwrap();
+    s.forget_collection_drop_for_test(orders()).unwrap();
     // O's position is raised to claim the sender's whole history, as a lost entry leaves it.
     o.absorb_witnessed(&s.witnessed_vector().unwrap()).unwrap();
     (s, o, [ds, d_o])

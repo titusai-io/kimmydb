@@ -145,8 +145,8 @@ fn a_local_drop_raises_no_horizon() {
     assert_eq!(engine.tombstone_horizon().unwrap(), before, "a local drop raised the horizon");
 }
 
-/// Every write transaction in `gc.rs` that removes from `DOCS`, `COLLECTIONS_DROPPED` or
-/// `INDEXES_DROPPED` raises the horizon in that same transaction: a collector added later
+/// Every write transaction in `gc.rs` that removes from `DOCS`, `DROP_FACTS`/`ENDED_MARKS`,
+/// or `INDEXES_DROPPED` raises the horizon in that same transaction: a collector added later
 /// that does not is a hole in section 13.3's own-side argument.
 #[test]
 fn every_tombstone_collector_raises_the_horizon_in_its_removing_transaction() {
@@ -172,7 +172,7 @@ fn every_tombstone_collector_raises_the_horizon_in_its_removing_transaction() {
         let function = &product[window[0]..window[1]];
         let removes = function.contains("begin_write(WriterHolder::Retention)")
             && (function.contains("tables::DOCS")
-                || function.contains("COLLECTIONS_DROPPED")
+                || function.contains("collect_expired_id")
                 || function.contains("INDEXES_DROPPED"));
         if !removes {
             continue;

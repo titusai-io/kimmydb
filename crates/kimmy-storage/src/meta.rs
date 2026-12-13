@@ -206,12 +206,6 @@ impl CollectionMark {
 /// See [`CollectionMeta::redated`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Redated {
-    /// The `created` the life had before the first drop re-dated it: where the
-    /// life began, which ADR-235's burial compares to tell one life continuing
-    /// from a newer one. (0.49.0 also judged a database's drop against it and
-    /// buried the life, writes and all; ADR-236 judges `created`, as every drop
-    /// does.)
-    pub from: Hlc,
     /// The `created` this marker belongs to.
     pub created: Hlc,
     /// The lowest arrival position among the entries the life kept, once the
@@ -237,8 +231,8 @@ impl CollectionMeta {
     }
 
     /// Whether this life was re-dated by a drop that met writes stamped after
-    /// it, and has not been re-created since.
-    pub fn is_redated(&self) -> bool {
+    /// it, and has not been re-created since. Private to the sweep and stream start.
+    pub(crate) fn is_redated(&self) -> bool {
         self.redated.is_some_and(|r| r.created == self.created)
     }
 
@@ -342,12 +336,8 @@ mod tests {
         let mut m = meta();
         assert!(!m.is_redated());
         m.created = Hlc::new(20, 0);
-        m.redated = Some(Redated {
-            from: Hlc::new(10, 0),
-            created: Hlc::new(20, 0),
-            first_arrival: Some(7),
-            arrivals_from: None,
-        });
+        m.redated =
+            Some(Redated { created: Hlc::new(20, 0), first_arrival: Some(7), arrivals_from: None });
         assert!(m.is_redated());
         assert_eq!(m.redated_first_arrival(Hlc::new(20, 0)), Some(7));
         assert_eq!(m.redated_first_arrival(Hlc::new(21, 0)), None, "another created");

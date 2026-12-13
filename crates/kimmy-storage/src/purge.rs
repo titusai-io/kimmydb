@@ -200,13 +200,11 @@ impl Engine {
         let live: std::collections::HashSet<CollectionId> =
             self.all_collections()?.into_iter().map(|c| c.id).collect();
         let txn = self.db().begin_read()?;
-        let dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
+        let dropped = crate::ended_marks::all_ended_ids(&txn)?;
         let docs = txn.open_table(tables::DOCS)?;
         let indexes = txn.open_table(tables::INDEX_ENTRIES)?;
         let mut owed = Vec::new();
-        for row in dropped.iter()? {
-            let (key, _) = row?;
-            let id = CollectionId(key.value());
+        for id in dropped {
             if live.contains(&id) {
                 continue;
             }
@@ -528,8 +526,6 @@ impl Engine {
         {
             let mut collections = txn.open_table(tables::COLLECTIONS)?;
             collections.remove((db, name))?;
-            let mut dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-            dropped.remove(meta.id.0)?;
         }
         crate::ended_marks::forget_id_for_test(&txn, meta.id)?;
         crate::register::forget_visible_row(&txn, db, name)?;

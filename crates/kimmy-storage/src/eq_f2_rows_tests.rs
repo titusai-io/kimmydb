@@ -252,10 +252,14 @@ fn a_stage_sorting_below_a_drop_at_one_hlc_ends_alike_on_every_member() {
 
 // -- The floor of a swapped name -------------------------------------------------------------------------------------------------
 
-/// The three floor items of the identity of `orders` on member `m`: its own tombstone, the database's, and the later of the two.
-fn floor_items(world: &World, m: usize) -> (Option<Stamp>, Option<Stamp>, Option<Stamp>) {
-    let own = world.tombstone_on(m, "orders");
-    let database = world.cluster.e(m).database_dropped_at(DB).unwrap();
+/// The three drop-floor items of the identity of `orders` on member `m`: its own drop floor
+/// (apart from the register burial mark), the database's drop floor, and the later of the two.
+fn floor_items(world: &World, m: usize) -> (Option<Hlc>, Option<Hlc>, Option<Hlc>) {
+    use redb::ReadableDatabase;
+    let txn = world.cluster.e(m).db().begin_read().unwrap();
+    let own = crate::ended_marks::drops_floor_at(&txn, CollectionId::derive(DB, "orders")).unwrap();
+    let database =
+        crate::ended_marks::drops_floor_at(&txn, kimmy_core::database_drop_id(DB)).unwrap();
     let effective = [own, database].into_iter().flatten().max();
     (own, database, effective)
 }
@@ -270,10 +274,9 @@ fn stage_and_bind_with_no_drop() -> (World, OplogEntry) {
     (world, bind)
 }
 
-/// The function's floor of a swapped name that no drop ended is none. Today a member holds, as the identity's own tombstone, the
-/// stamp of the burial the binding made, and so a floor. Ignored until the floor is stored apart from the burial mark.
+/// The function's floor of a swapped name that no drop ended is none, stored apart from the
+/// burial mark the binding wrote on the identity.
 #[test]
-#[ignore = "the floor of a swapped name stored apart from the identity's burial mark"]
 fn f2_every_member_holds_the_floor_the_function_names_for_a_swapped_name() {
     let (world, _bind) = stage_and_bind_with_no_drop();
     let want = world.ledger.expected("orders");
@@ -282,23 +285,30 @@ fn f2_every_member_holds_the_floor_the_function_names_for_a_swapped_name() {
         let (own, database, effective) = floor_items(&world, m);
         assert_eq!(
             effective,
-            want.answer.floor,
+            want.answer.floor.map(|s| s.hlc),
             "{}: own {own:?}, database {database:?}",
             member_letter(m)
         );
     }
 }
 
-/// Today's three floor items of that world: the identity's own tombstone is the binding's stamp on every member, and the database
-/// holds none. And where a drop came first the tombstone is the drop's, which is the function's floor.
+/// The identity's burial mark and drop floor are stored apart: with no drop, the burial mark
+/// carries the binding's stamp while the drop floor is none; with a drop first, the drop floor
+/// carries the drop's stamp.
 #[test]
 fn the_three_floor_items_of_a_swapped_name_today() {
     let (world, bind) = stage_and_bind_with_no_drop();
     for m in 0..3 {
         assert_eq!(
+            world.tombstone_on(m, "orders"),
+            Some(bind.stamp),
+            "{}: the identity's burial mark is the binding's stamp",
+            member_letter(m)
+        );
+        assert_eq!(
             floor_items(&world, m),
-            (Some(bind.stamp), None, Some(bind.stamp)),
-            "{}: the identity's tombstone is the binding's stamp",
+            (None, None, None),
+            "{}: with no drop, the drop floor is none",
             member_letter(m)
         );
     }
@@ -309,8 +319,8 @@ fn the_three_floor_items_of_a_swapped_name_today() {
     for m in 0..3 {
         assert_eq!(
             floor_items(&world, m),
-            (Some(dropped.stamp), None, Some(dropped.stamp)),
-            "{}: with a drop first, the tombstone stays the drop's",
+            (Some(dropped.stamp.hlc), None, Some(dropped.stamp.hlc)),
+            "{}: with a drop first, the drop floor is the drop's",
             member_letter(m)
         );
     }

@@ -45,7 +45,7 @@ pub(crate) fn read_in_txn(txn: &WriteTxn<'_>) -> Result<Option<Hlc>> {
 }
 
 /// Store `max(stored, cutoff)` in the transaction that removes the tombstones collected
-/// under `cutoff`. Every collector that removes from `DOCS`, `COLLECTIONS_DROPPED` or
+/// under `cutoff`. Every collector that removes from `DOCS`, `DROP_FACTS`/`ENDED_MARKS`, or
 /// `INDEXES_DROPPED` calls this before it commits (a source guard in the tests fails the
 /// build if one does not).
 pub(crate) fn raise_tombstone_horizon_in_txn(txn: &WriteTxn<'_>, cutoff: Hlc) -> Result<()> {
@@ -111,7 +111,6 @@ impl Engine {
     /// (the premise of ADR-235), for another crate's tests.
     pub fn forget_collection_drop_for_test(&self, id: kimmy_core::CollectionId) -> Result<()> {
         let txn = self.begin_write(crate::engine::WriterHolder::Ddl)?;
-        txn.open_table(tables::COLLECTIONS_DROPPED)?.remove(id.0)?;
         crate::ended_marks::forget_id_for_test(&txn, id)?;
         txn.commit()?;
         Ok(())

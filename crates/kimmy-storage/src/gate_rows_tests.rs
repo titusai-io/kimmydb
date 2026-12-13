@@ -371,12 +371,11 @@ fn pq6_a_carried_drop_of_a_name_that_holds_a_stage_above_it_ends_as_the_entry_do
         by_entries,
         "pq6: the member that took D on a page ends as the one that took it as an entry"
     );
-    assert_eq!(m.register_carried_drops_deferred(), 0, "and no carried drop was deferred");
 }
 
-/// pq6b, a GUARD for the precise rule at 3720: the stage is created BELOW D, so the drop is a logical drop and the register's: the page's burial is deferred (counted),
-/// and the old life stays. GREEN at 7f48e27d and after P14. NOT a claim that it converges: a member that took D as an entry ends differently, and F2 (the receiver runs the
-/// function on a carried drop) replaces this deferral. Mutant: the predicate ignores a stage older than the drop.
+/// pq6b: the stage is created BELOW D, so the drop is a logical drop of the name; with the
+/// receiver carrying drop facts and settling through the register function, the carried drop
+/// converges with the entry route (the old life is buried and the stage remains).
 #[test]
 fn pq6b_a_carried_drop_of_a_name_that_holds_a_stage_below_it_is_the_registers_to_judge() {
     let w = world(false);
@@ -387,11 +386,18 @@ fn pq6b_a_carried_drop_of_a_name_that_holds_a_stage_below_it_is_the_registers_to
     window(&m, std::slice::from_ref(&w.sc));
     assert_eq!(holds(&m), (true, 1, true), "premise: the old life stands and the stage is held");
     pull(&m, &w.z);
-    assert!(
-        m.register_carried_drops_deferred() >= 1,
-        "pq6b: the burial of a name with a stage below the drop is deferred to the register"
+    let (by_entries, _dn) = engine();
+    for entry in &w.prefix {
+        window(&by_entries, std::slice::from_ref(entry));
+    }
+    window(&by_entries, std::slice::from_ref(&w.sc));
+    window(&by_entries, std::slice::from_ref(&w.d));
+    assert_eq!(holds(&m), holds(&by_entries), "pq6b: carried drop converges with the entry route");
+    assert_eq!(
+        holds(&m),
+        (false, 0, true),
+        "pq6b: the logical drop buries the old life and leaves the stage"
     );
-    assert_eq!(holds(&m), (true, 1, true), "and the old life stands");
 }
 
 // ---- pq7: a binding known AHEAD of its position stops the remake only until it is released --------------------------------------------------------------
@@ -537,7 +543,6 @@ fn pq8_a_carried_drop_of_a_name_with_a_binding_ahead_of_its_position_ends_as_the
         holds(&by_entries),
         "pq8: the member that took D on a page ends as the one that took it as an entry (after {m_trace:?})"
     );
-    assert_eq!(m.register_carried_drops_deferred(), 0, "and no carried drop was deferred");
 }
 
 /// pq3i (a GUARD of what the page route restores): pq3 with an INDEX on the sender's life, created above D (after W). The receiver took the prefix, D and a stage above D (no event), then pulls

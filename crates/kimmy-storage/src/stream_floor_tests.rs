@@ -100,9 +100,7 @@ fn record(e: &Engine) -> Option<Stamp> {
 }
 
 fn forget_the_record(e: &Engine) {
-    let txn = e.begin_write(crate::WriterHolder::Ddl).unwrap();
-    txn.open_table(crate::tables::COLLECTIONS_DROPPED).unwrap().remove(orders_id().0).unwrap();
-    txn.commit().unwrap();
+    e.forget_collection_drop_for_test(orders_id()).unwrap();
     assert_eq!(record(e), None, "premise: the drop record is gone");
 }
 

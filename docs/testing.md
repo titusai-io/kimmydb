@@ -749,11 +749,10 @@ to the engine.
   [operations](operations.md): its start and its end (`rows`, `elapsed_ms`). A buried
   physical's rows are left for `server.request_timeout_secs` on that member's clock, so
   the end line comes no earlier than the burial plus that window.
-- **A late delete held only as snapshot state** cannot be reached before the snapshot
-  carries the register's events. Until then a snapshot page carries a delete as the
-  bare tombstone of ADR-228, with no `_id`, and a member restored by snapshot reports
-  `kimmy_register_carried_drop_deferred_total` for a drop of a swapped name it did not
-  apply.
+- **A late delete held only as snapshot state** travels with its `_id` and delete stamp in
+  the snapshot carry once the register's events are carried, rather than only as the bare
+  tombstone of ADR-228; bare burials of swapped names on a snapshot page are omitted by the
+  sender and deferred to the register by the receiver.
 - **A refused write.** `503 swap_in_progress` counts in `kimmy_responses_total{class="5xx"}`
   with the other `503`s and writes no log line. A lab asserts on the response: status,
   code, `Retry-After: 2`. `kimmy_api_refused_total{code="swap_in_progress"}` counts it once, where

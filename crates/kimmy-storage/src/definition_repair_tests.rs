@@ -622,9 +622,7 @@ fn an_index_of_the_life_after_a_drop_that_ended_the_standing_life_is_not_built_i
     s.create_collection("shop", "orders").unwrap();
     later();
     index(&s, "v", "by_v");
-    let txn = s.begin_write(crate::WriterHolder::Ddl).unwrap();
-    txn.open_table(crate::tables::COLLECTIONS_DROPPED).unwrap().remove(orders().0).unwrap();
-    txn.commit().unwrap();
+    s.forget_collection_drop_for_test(orders()).unwrap();
     o.absorb_witnessed(&s.witnessed_vector().unwrap()).unwrap();
     let done = repair(&o, &s, BIG);
     assert!(done.history, "the page's life was not recognised as the successor");

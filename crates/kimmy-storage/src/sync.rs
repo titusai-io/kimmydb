@@ -3332,7 +3332,6 @@ impl Engine {
                             &|dropped_at| creation_is_history(entry.stamp.hlc, dropped_at.hlc),
                             None,
                             None,
-                            None,
                             target.validator.as_ref().map(|spec| (spec, Some(entry.stamp))),
                             target.merge_policy,
                             target.join_retention_ms,
@@ -3506,26 +3505,10 @@ impl Engine {
                             // And what the life standing here took in of the one
                             // that drop ended, before the drop was known (ADR-231).
                             self.sweep_after_an_ignored_drop(&current, entry.stamp)?;
-                            // The life this very drop re-dated (ADR-231, extended)
-                            // is "ignored" only because an interrupted apply
-                            // redelivers the drop to it: the entry was not
-                            // appended then, and is now, below, with the
-                            // tombstones a first apply records.
-                            if !(current.is_redated()
-                                && current.created == entry.stamp.hlc.successor())
-                            {
-                                // And held and served onward like an applied drop
-                                // (ADR-236). Withheld, this member went on to
-                                // append the dropper's later entries, so the
-                                // vector it serves named the drop's origin past
-                                // the drop: a peer that pulled it took that
-                                // vector and was never served the drop by
-                                // anyone, and kept the life the drop ended.
-                                // Every receiver judges the entry for itself
-                                // (`aims_at_a_previous_incarnation`, the sweep),
-                                // so relaying it is harmless.
-                                return self.append_replicated_ddl(entry, position);
-                            }
+                            // Held and served onward like an applied drop (ADR-236).
+                            // Every receiver judges the entry for itself, so relaying
+                            // it is harmless.
+                            return self.append_replicated_ddl(entry, position);
                         }
                     }
                     Err(crate::StorageError::Core(kimmy_core::Error::CollectionNotFound {
@@ -4071,8 +4054,7 @@ impl Engine {
     /// stage of it is held or a binding of it is known ahead of its position, and the drop is then a logical drop when one of
     /// those stages was created below it, **whether or not the identity stands**. A stage above the drop is one the swap began
     /// after, and the drop is an ordinary one. A life of the identity made after the drop by a member that did not know of the swap
-    /// is the drop's to bury once a stage below it is known, as it is on every member that knew (lost and reported); the seed of
-    /// `register::seed_from_the_tombstone` asks the same question of the same stamps.
+    /// is the drop's to bury once a stage below it is known, as it is on every member that knew (lost and reported).
     fn drop_is_a_logical_drop(
         &self,
         target: &kimmy_core::CollectionRef,
@@ -4283,7 +4265,7 @@ impl Engine {
         {
             let txn = self.db().begin_read()?;
             for (id, stamp) in tombstones {
-                if Self::collection_dropped_at_in(&txn, *id)?.is_none_or(|held| held < *stamp) {
+                if crate::ended_marks::ended_at(&txn, *id)?.is_none_or(|held| held < *stamp) {
                     owed.push((*id, *stamp));
                 } else if crate::ended_marks::cause_of_id(
                     crate::ended_marks::Cause::Drop,
@@ -4348,39 +4330,18 @@ impl Engine {
                     return Ok(DdlOutcome::Overtaken(judged.name.clone()));
                 }
                 if !all_owed.is_empty() {
-                    use redb::ReadableTable;
-                    let mut dropped = txn.open_table(crate::tables::COLLECTIONS_DROPPED)?;
                     for (id, stamp) in &all_owed {
-                        let newer = match dropped.get(id.0)? {
-                            Some(held) => *stamp > crate::codec::decode_oplog_key(held.value())?,
-                            None => true,
-                        };
-                        if newer {
-                            dropped.insert(id.0, crate::codec::oplog_key(stamp).as_slice())?;
-                            crate::ended_marks::record_collection_drop_in(
-                                &txn,
-                                crate::ended_marks::cause_of_id(
-                                    crate::ended_marks::Cause::Drop,
-                                    *id,
-                                    names,
-                                ),
+                        let _ = crate::ended_marks::record_collection_drop_in(
+                            &txn,
+                            crate::ended_marks::cause_of_id(
+                                crate::ended_marks::Cause::Drop,
                                 *id,
-                                crate::ended_marks::names_of_id(*id, names),
-                                stamp,
-                            )?;
-                        } else if crate::ended_marks::cause_of_id(
-                            crate::ended_marks::Cause::Drop,
+                                names,
+                            ),
                             *id,
-                            names,
-                        ) == crate::ended_marks::Cause::Drop
-                        {
-                            let _ = crate::ended_marks::record_drop_fact_only_in(
-                                &txn,
-                                *id,
-                                crate::ended_marks::names_of_id(*id, names),
-                                stamp,
-                            )?;
-                        }
+                            crate::ended_marks::names_of_id(*id, names),
+                            stamp,
+                        )?;
                     }
                 }
                 // A stage's creation writes its creation row whenever it is taken, in the transaction of its own append and whether

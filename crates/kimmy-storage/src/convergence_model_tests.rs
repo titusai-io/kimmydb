@@ -448,7 +448,6 @@ struct Observed {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Recorded {
     created: BTreeMap<&'static str, Hlc>,
-    redated_from: BTreeMap<&'static str, Hlc>,
     index_created: BTreeMap<String, Option<Stamp>>,
 }
 
@@ -1518,11 +1517,6 @@ impl Cluster {
             })
             .map_err(|e| err("for_each_record_after", e))?;
             recorded.created.insert(name, meta.created);
-            if meta.is_redated()
-                && let Some(marker) = meta.redated
-            {
-                recorded.redated_from.insert(name, marker.from);
-            }
             observed.collections.insert(name, coll);
         }
         // The named collections' and the database's; a vector shadow's tombstone is
@@ -1554,9 +1548,8 @@ impl Cluster {
                 .collect();
             let _ = write!(
                 out,
-                " | {name}: created {} redated_from {} floor {} docs [{}] indexes [{}]",
+                " | {name}: created {} floor {} docs [{}] indexes [{}]",
                 recorded.created.get(name).map_or("-".into(), |h| self.hlc(*h)),
-                recorded.redated_from.get(name).map_or("-".into(), |h| self.hlc(*h)),
                 coll.floor.map_or("-".into(), |h| self.hlc(h)),
                 docs.join(" "),
                 indexes.join(" ")

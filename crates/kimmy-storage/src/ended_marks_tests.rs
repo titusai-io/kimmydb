@@ -243,12 +243,7 @@ fn the_receiver_holds_the_life_before() -> (Engine, Engine, [tempfile::TempDir; 
     let second = a.create_collection("shop", "orders").unwrap();
     a.insert(&second, doc! { "_id": 2 }).unwrap();
     // the sender no longer holds the tombstone: the page carries the floor alone
-    let txn = a.begin_write(WriterHolder::Ddl).unwrap();
-    txn.open_table(crate::tables::COLLECTIONS_DROPPED)
-        .unwrap()
-        .remove(CollectionId::derive("shop", "orders").0)
-        .unwrap();
-    txn.commit().unwrap();
+    a.forget_collection_drop_for_test(CollectionId::derive("shop", "orders")).unwrap();
     (a, b, [da, db])
 }
 
@@ -481,11 +476,6 @@ fn retention_keeps_a_fact_at_or_above_its_cutoff() {
     in_txn(&e, |txn| {
         ended_marks::set_fact_for_test(txn, id("orders"), &old, Some((DB, "orders"))).unwrap();
         ended_marks::set_fact_for_test(txn, id("orders"), &newer, Some((DB, "orders"))).unwrap();
-        // the tombstone stands at the older stamp, as one that a later fact of the id has not yet raised
-        txn.open_table(crate::tables::COLLECTIONS_DROPPED)
-            .unwrap()
-            .insert(id("orders").0, crate::codec::oplog_key(&old).as_slice())
-            .unwrap();
     });
     collect_at(&e, Hlc::new(5_000, 0));
     let left: Vec<Stamp> = facts(&e, id("orders")).into_iter().map(|f| f.stamp).collect();
@@ -500,13 +490,10 @@ fn retention_never_collects_the_register_mark_or_the_register_drop_rows() {
     put(e, by(e, swapped.deadline.wall_ms), bind());
     put(e, dropped, RegisterEvent::LogicalDrop);
     let before = (marks(e, id(STAGE)), marks(e, id("orders")), register_drops(e, id("orders")));
-    // the tombstones of the name's collections, however old
+    // old drop facts on the name's collections, however old
     in_txn(e, |txn| {
         for tombstoned in [id("orders"), id(STAGE)] {
-            txn.open_table(crate::tables::COLLECTIONS_DROPPED)
-                .unwrap()
-                .insert(tombstoned.0, crate::codec::oplog_key(&st(1, 1)).as_slice())
-                .unwrap();
+            ended_marks::set_fact_for_test(txn, tombstoned, &st(1, 1), None).unwrap();
         }
     });
     collect_at(e, Hlc::new(physical_now_ms() * 4, 0));
@@ -594,23 +581,9 @@ fn the_restore_check_refuses_a_floor_mark_with_no_drop_fact() {
     let (e, _dir) = engine();
     let at = st(1_000, 1);
     let said = refused_by_the_check(&e, |txn| {
-        txn.open_table(crate::tables::COLLECTIONS_DROPPED)
-            .unwrap()
-            .insert(id("orders").0, crate::codec::oplog_key(&at).as_slice())
-            .unwrap();
         ended_marks::set_marks_for_test(txn, id("orders"), |m| m.by_floor = Some(at)).unwrap();
     });
     assert!(said.contains("floor mark with no drop fact"), "{said}");
-}
-
-#[test]
-fn the_restore_check_refuses_a_mark_its_tombstone_does_not_reach() {
-    let (e, _dir) = engine();
-    let said = refused_by_the_check(&e, |txn| {
-        ended_marks::set_marks_for_test(txn, id("orders"), |m| m.by_database = Some(st(1_000, 1)))
-            .unwrap();
-    });
-    assert!(said.contains("tombstone does not reach"), "{said}");
 }
 
 #[test]
@@ -1136,10 +1109,9 @@ fn the_shadows_of_the_name_are_read_alike_by_every_reader_when_the_drops_were_me
 fn a_write_between_two_drops_is_judged_alike_by_members_that_met_the_drops_in_either_order() {
     let world = two_drops_met_by_pages_in_either_order();
     let [a, b, x, y] = &world.members;
-    let (d1, d2) = (
-        a.collection_dropped_at(id("orders")).unwrap().expect("A holds a drop"),
-        b.collection_dropped_at(id("orders")).unwrap().expect("B holds a drop"),
-    );
+    let drops = register_drops(a, id("orders"));
+    assert_eq!(drops.len(), 2, "premise: both logical drops are held");
+    let (d1, d2) = (drops[0].0, drops[1].0);
     assert!(
         d1.hlc < world.insert.stamp.hlc && world.insert.stamp.hlc < d2.hlc,
         "premise: the write is stamped between the two drops"
@@ -1368,45 +1340,39 @@ fn the_definition_floor_of_an_owned_id_leaves_the_facts_out_and_keeps_the_rows_a
             .unwrap();
     });
     assert_eq!(floor(&e), Some(Hlc::new(5_000, 0)), "a database's drop counts");
-    // an id the register does not own: the old tombstone, as drops_floor_at gives it
+    // an id the register does not own: its drop fact, as drops_floor_at gives it
     let plain = id("plain");
     in_txn(&e, |txn| {
-        txn.open_table(crate::tables::COLLECTIONS_DROPPED)
-            .unwrap()
-            .insert(plain.0, crate::codec::oplog_key(&st(6_000, 1)).as_slice())
-            .unwrap();
+        ended_marks::set_fact_for_test(txn, plain, &st(6_000, 1), None).unwrap();
     });
     assert_eq!(
         ended_marks::definition_floor_at(&e.db().begin_read().unwrap(), plain).unwrap(),
         Some(Hlc::new(6_000, 0)),
-        "an id the register does not own: its tombstone"
+        "an id the register does not own: its drop fact"
     );
 }
 
-/// A reader asks whether the register has marked an id. Once it has, the id is the register's: the old tombstone is not read,
-/// and neither are the facts under it, whatever the member holds, so the answer is the mark's value alone.
+/// A reader asks whether the register has marked an id. Once it has, the id is the register's: drop facts under it are not read,
+/// whatever the member holds, so the answer is the mark's value alone.
 #[test]
 fn a_reader_asks_for_the_presence_of_the_register_mark_and_never_its_value() {
     let (e, _dir) = engine();
     let which = id("orders");
     let ended = |e: &Engine| e.ended_at(which).unwrap();
-    // no mark: the old tombstone answers
+    // no mark: the drop fact answers
     in_txn(&e, |txn| {
-        txn.open_table(crate::tables::COLLECTIONS_DROPPED)
-            .unwrap()
-            .insert(which.0, crate::codec::oplog_key(&st(5_000, 1)).as_slice())
-            .unwrap();
+        ended_marks::set_fact_for_test(txn, which, &st(5_000, 1), None).unwrap();
     });
-    assert_eq!(ended(&e), Some(st(5_000, 1)), "no mark: the tombstone");
-    // a mark BELOW the tombstone, whose value would say "not ended after 100": presence makes the id the register's, and the old table
-    // is not read, so the answer is the derived one, which here is the mark
+    assert_eq!(ended(&e), Some(st(5_000, 1)), "no mark: the drop fact");
+    // a mark BELOW the drop fact, whose value would say "not ended after 100": presence makes the id the register's, and drop facts
+    // are not read, so the answer is the derived one, which here is the mark
     in_txn(&e, |txn| {
         ended_marks::set_marks_for_test(txn, which, |m| m.by_register = Some(st(100, 1))).unwrap();
     });
     assert_eq!(
         ended(&e),
         Some(st(100, 1)),
-        "a mark: the derived answer, not the tombstone, whatever the value"
+        "a mark: the derived answer, not the drop fact, whatever the value"
     );
     // a fact above the mark is NOT read: a fact is where THIS member recorded a drop, and a member that took the same drop after
     // the swap holds none, so counting it would give two answers for one ended id
@@ -1481,10 +1447,6 @@ fn u_presence_through_retention(two_stages_and_two_bindings: bool) {
     );
     in_txn(e, |txn| {
         ended_marks::set_fact_for_test(txn, id("orders"), &dropped, Some((DB, "orders"))).unwrap();
-        txn.open_table(crate::tables::COLLECTIONS_DROPPED)
-            .unwrap()
-            .insert(id("orders").0, crate::codec::oplog_key(&dropped).as_slice())
-            .unwrap();
         for at in &bindings {
             crate::register::put(txn, DB, "orders", *at, bind()).unwrap();
         }
@@ -1520,10 +1482,6 @@ fn u_presence_through_retention(two_stages_and_two_bindings: bool) {
 
     collect_at(e, Hlc::new(created.hlc.wall_ms - 5, 0));
 
-    assert!(
-        e.collection_dropped_at(id("orders")).unwrap().is_none(),
-        "premise: retention collected the tombstone"
-    );
     assert!(facts(e, id("orders")).is_empty(), "premise: the drop fact below the cutoff is gone");
     let after = answer_of(e);
     assert_eq!(
@@ -1570,11 +1528,7 @@ fn g_d1_leg_one_an_entry_for_a_bound_out_identity_with_no_collection_is_history(
         e.get_collection(DB, "orders").is_err(),
         "premise: no collection is held under the identity"
     );
-    assert_eq!(
-        e.collection_dropped_at(id("orders")).unwrap(),
-        None,
-        "premise: and no tombstone says why"
-    );
+    assert!(facts(e, id("orders")).is_empty(), "premise: and no drop fact says why");
     // a plain name that was dropped here: only the tombstone says so
     e.create_collection(DB, "notes").unwrap();
     e.drop_collection(DB, "notes").unwrap();
@@ -1638,108 +1592,51 @@ fn in_read<T>(e: &Engine, f: impl FnOnce(&redb::ReadTransaction) -> crate::error
     f(&e.db().begin_read().unwrap()).unwrap()
 }
 
-/// G-old-table: the old tombstone table is opened, and the two functions that read it called, only by the sites listed here, each with its
-/// reason, and by no reader of "is this ended" or "what is the floor". Closed-world in both directions, in the form of `BOUNDED_READS` in
-/// `tests/walks_stop.rs`: a site not listed is refused, and a site listed that no longer touches the table is refused too.
-///
-/// A site is a function of a production source (the part before its `#[cfg(test)] mod tests`, and no `*_tests.rs`).
-const OLD_TABLE_SITES: &[(&str, &str)] = &[
-    ("tables::<module>", "the table's definition"),
-    (
-        "ended_marks::old_tombstone",
-        "the old tombstone read the derived readers fall back to, for an id the register does not decide",
-    ),
-    (
-        "ended_marks::ended_ids",
-        "the divergence listing: the tombstones of the ids the register does not decide",
-    ),
-    (
-        "ended_marks::check_restored",
-        "the restore's check that every mark is reached by its tombstone: the dual-write's own consistency",
-    ),
-    ("engine::open_cleared_forced", "creates the table at an open"),
-    (
-        "engine::collection_dropped_at",
-        "the raw accessor (the public API and the writers' pre-checks); readers use ended_at",
-    ),
-    ("engine::collection_dropped_at_in", "the raw accessor in a caller's transaction"),
-    (
-        "engine::collections_dropped",
-        "the raw list a page carries (the sender side) and a test lists; readers use ended_ids",
-    ),
-    (
-        "engine::record_collection_drop_as",
-        "WRITER: the tombstone and its pre-check (skip a drop already held at or above)",
-    ),
-    ("engine::record_collection_drops_as", "WRITER: a batch of tombstones"),
-    (
-        "engine::metadata_high_water",
-        "the clock's high water: the highest stamp of anything held, tombstones included, whoever decides the id",
-    ),
-    (
-        "engine::create_collection_in_txn",
-        "WRITER: the database's drop expanded onto a collection's tombstone (dual-write)",
-    ),
-    (
-        "engine::tombstone_listed_stages_in_txn",
-        "WRITER: a stage's tombstone, its own pre-check (skip a stage already tombstoned) and the database drop it re-dates",
-    ),
-    ("engine::bury_standing_in_txn", "WRITER: the burial's tombstone"),
-    (
-        "database_tombstone::record_database_tombstone_named",
-        "WRITER pre-check: skip a database drop already held at or above",
-    ),
-    (
-        "database_tombstone::record_database_tombstone_in",
-        "WRITER: the database's tombstone, and the expansion onto the collections it reaches",
-    ),
-    ("database_tombstone::record_ids_at", "WRITER pre-check: skip an id already held at or above"),
-    (
-        "late_drop::drop_keeping_later_writes_with",
-        "WRITER: the tombstone of a replicated drop, and its newer-than-held test",
-    ),
-    (
-        "late_drop::judge_a_shadows_drop_by_its_parent",
-        "WRITER: the shadow's tombstone, and its newer-than-held test",
-    ),
-    (
-        "register::options_rows_nothing_holds",
-        "retention of the options rows: a row is held while a tombstone of its id is held",
-    ),
-    ("register::remove_options_rows", "retention of the options rows, re-checked under the writer"),
-    ("gc::scan_dropped_collections", "RETENTION: finds the tombstones past the cutoff"),
-    ("gc::remove_dropped_collections_after", "RETENTION: removes them, and their facts and marks"),
-    (
-        "purge::owed_purges",
-        "PURGE queue: finds the ids a tombstone says were dropped and that still hold rows",
-    ),
-    (
-        "purge::forget_collection_leaving_rows",
-        "an operator hook that forgets a tombstone and leaves its rows",
-    ),
-    ("backup::<module>", "the backup's table tag"),
-    ("backup::backup_to", "BACKUP carries the table as stored"),
-    ("backup::restore_to_temp", "RESTORE writes the table as stored"),
-    (
-        "tombstone_horizon::forget_collection_drop_for_test",
-        "a test hook that forgets a tombstone whole",
-    ),
-    (
-        "register::apply_carried_drops_in",
-        "WRITER-SIDE dual-write of a never-swapped drop fact's shadow tombstone until the old table is removed",
-    ),
-    (
-        "snapshot::apply_carried_drops",
-        "WRITER pre-check: skip carried drops already held at or above in the tombstone table",
-    ),
-    (
-        "sync::append_replicated_ddl_recording",
-        "WRITER pre-check (the `owed` filter) and tombstone write",
-    ),
-];
+/// Closed-world source guard: the removed `COLLECTIONS_DROPPED` table no longer exists anywhere in
+/// production code across the workspace, and no internal production site in `kimmy-storage` calls
+/// the legacy tombstone table accessors. Both lists are empty.
+const OLD_TABLE_SITES: &[(&str, &str)] = &[];
 
-/// Every reader of the old tombstone table has been re-pointed to `ended_marks`.
 const OLD_TABLE_READERS_AWAITING_VS: &[(&str, &str)] = &[];
+
+fn workspace_production_sources() -> Vec<(String, String)> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().is_some_and(|x| x == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let crates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(crates_dir).unwrap() {
+        let src = entry.unwrap().path().join("src");
+        if src.is_dir() {
+            walk(&src, &mut files);
+        }
+    }
+    assert!(files.len() > 80, "premise: workspace sources were found");
+    files
+        .into_iter()
+        .filter(|file| !file.file_name().unwrap().to_string_lossy().ends_with("_tests.rs"))
+        .map(|file| {
+            let rel = file.strip_prefix(crates_dir).unwrap().to_string_lossy().into_owned();
+            let text = std::fs::read_to_string(&file).unwrap();
+            let production = text
+                .split("#[cfg(test)]\nmod tests")
+                .next()
+                .unwrap()
+                .split("#[cfg(test)]\nmod ")
+                .next()
+                .unwrap()
+                .to_string();
+            (rel, production)
+        })
+        .collect()
+}
 
 #[test]
 fn only_the_listed_sites_touch_the_old_tombstone_table() {
@@ -1778,6 +1675,17 @@ fn only_the_listed_sites_touch_the_old_tombstone_table() {
             }
         }
     }
+    for (rel, production) in workspace_production_sources() {
+        for (n, line) in production.lines().enumerate() {
+            let code = line.trim_start();
+            if code.starts_with("//") {
+                continue;
+            }
+            if line.contains("COLLECTIONS_DROPPED") {
+                found.entry(format!("{rel}::COLLECTIONS_DROPPED")).or_default().push(n + 1);
+            }
+        }
+    }
     let listed: std::collections::BTreeSet<&str> = OLD_TABLE_SITES
         .iter()
         .chain(OLD_TABLE_READERS_AWAITING_VS)
@@ -1787,14 +1695,61 @@ fn only_the_listed_sites_touch_the_old_tombstone_table() {
     for (site, lines) in &found {
         if !listed.contains(site.as_str()) {
             problems.push(format!(
-                "{site} (lines {lines:?}) touches the old tombstone table and is not listed: a reader asks `ended_at`, `floor_of_id`, \
-                 `ended_marks::floor_for` or `ended_ids`; a writer's pre-check is listed in OLD_TABLE_SITES with its reason"
+                "{site} (lines {lines:?}) touches the removed tombstone table and is not listed: \
+                 read `ended_marks` (`ended_at`, `floor_for`, `drops_floor_at`, `ended_ids`)"
             ));
         }
     }
     for site in &listed {
         if !found.contains_key(*site) {
             problems.push(format!("{site} is listed and no longer touches the table: remove it"));
+        }
+    }
+    assert!(problems.is_empty(), "{} problem(s):\n  {}", problems.len(), problems.join("\n  "));
+}
+
+/// Source guard: removed legacy register-seeding symbols, `redated_from`, and the removed deferred
+/// carried-drop counter do not appear anywhere in workspace production code, and `is_redated` is
+/// used only in `meta.rs`, `late_drop.rs` (sweep), and `watch.rs` (stream start).
+#[test]
+fn no_removed_seed_or_redated_decision_symbols_exist_in_production_code() {
+    let forbidden = [
+        "park_seeding",
+        "seed_from_the_tombstone",
+        "seed_above_the_grant",
+        "seed_by_id_above_the_grant",
+        "seed_register",
+        "refused_before_the_seed",
+        "remains_of_this_drop",
+        "CARRY_SEEDS",
+        "redated_from",
+        "register_carried_drops_deferred",
+        "count_register_carried_drop_deferred",
+        "carried_drop_deferred",
+    ];
+    let is_redated_allowed = [
+        "kimmy-storage/src/meta.rs",
+        "kimmy-storage/src/late_drop.rs",
+        "kimmy-storage/src/watch.rs",
+    ];
+    let mut problems = Vec::new();
+    for (rel, production) in workspace_production_sources() {
+        for (n, line) in production.lines().enumerate() {
+            let code = line.trim_start();
+            if code.starts_with("//") {
+                continue;
+            }
+            for needle in forbidden {
+                if line.contains(needle) {
+                    problems.push(format!("{rel}:{}: forbidden symbol `{needle}`", n + 1));
+                }
+            }
+            if line.contains("is_redated") && !is_redated_allowed.contains(&rel.as_str()) {
+                problems.push(format!(
+                    "{rel}:{}: `is_redated` is private to the sweep and stream start",
+                    n + 1
+                ));
+            }
         }
     }
     assert!(problems.is_empty(), "{} problem(s):\n  {}", problems.len(), problems.join("\n  "));
@@ -2002,27 +1957,24 @@ fn a_carried_burial_of_a_swapped_names_vector_shadow_is_omitted_and_deferred() {
     );
 
     // 2. Receiver absent-shadow deferral: a page carrying a burial for `orders.__vectors` (as from a behind sender) is
-    //    deferred when the receiver's register owns `orders`, leaving no raw tombstone or fact under the shadow.
+    //    deferred when the receiver's register owns `orders`, writing no drop fact and leaving marks unchanged.
     let (receiver, _dr) = engine();
     pull_whole_pages(&receiver, &sender);
+    let before_marks = marks(&receiver, shadow("orders"));
     assert!(
-        receiver.collection_dropped_at(shadow("orders")).unwrap().is_none(),
-        "premise: joiner holds no raw tombstone under the buried shadow"
+        facts(&receiver, shadow("orders")).is_empty(),
+        "premise: joiner holds no drop fact under the buried shadow"
     );
     let mut forged = page.clone();
-    let carried_stamp = bind.stamp;
+    let carried_stamp = by(&sender, bind.stamp.hlc.wall_ms + 5);
     forged.versions.observe(carried_stamp);
     forged.dropped_collections.push((shadow("orders"), carried_stamp));
-    let before = receiver.register_carried_drops_deferred();
     let mut progress = SnapshotProgress::whole_database();
     receiver.apply_snapshot_page(sender.node_id(), &mut progress, &forged).unwrap();
-    assert!(
-        receiver.register_carried_drops_deferred() > before,
-        "receiver deferred the carried burial of the owned id's vector shadow"
-    );
-    assert!(
-        receiver.collection_dropped_at(shadow("orders")).unwrap().is_none(),
-        "deferred shadow burial recorded no raw tombstone"
+    assert_eq!(
+        marks(&receiver, shadow("orders")),
+        before_marks,
+        "deferred shadow burial changed no ended mark"
     );
     assert!(
         facts(&receiver, shadow("orders")).is_empty(),
@@ -2051,7 +2003,6 @@ fn a_carried_burial_of_a_swapped_names_vector_shadow_is_omitted_and_deferred() {
         .unwrap();
     assert!(holder.get_collection(DB, &shadow_name).is_ok(), "premise: holder holds the shadow");
     deliver_window(&holder, std::slice::from_ref(&stage_created));
-    let held_before = holder.register_carried_drops_deferred();
     let mut held_page = sender.snapshot_page(None, None).unwrap();
     let later_drop = by(&sender, stage_created.stamp.hlc.wall_ms + 10);
     held_page.collections.clear();
@@ -2062,12 +2013,12 @@ fn a_carried_burial_of_a_swapped_names_vector_shadow_is_omitted_and_deferred() {
     let mut progress2 = SnapshotProgress::whole_database();
     holder.apply_snapshot_page(sender.node_id(), &mut progress2, &held_page).unwrap();
     assert!(
-        holder.register_carried_drops_deferred() > held_before,
-        "held vector shadow of a swapped parent deferred the carried burial"
-    );
-    assert!(
         holder.get_collection(DB, &shadow_name).is_ok(),
         "deferred carried burial did not bury the held shadow"
+    );
+    assert!(
+        facts(&holder, shadow("orders")).is_empty(),
+        "deferred carried burial wrote no drop fact under the held shadow"
     );
 }
 
@@ -2108,8 +2059,8 @@ fn is_history_returns_true_at_any_stamp_when_register_mark_is_present() {
     let (joiner, _dj) = engine();
     pull_whole_pages(&joiner, &binder);
     assert!(
-        joiner.collection_dropped_at(id("orders")).unwrap().is_none(),
-        "premise: joiner holds no old tombstone for the bound-out identity"
+        facts(&joiner, id("orders")).is_empty(),
+        "premise: joiner holds no drop fact for the bound-out identity"
     );
     assert!(
         ended_marks::register_mark_present(&joiner.db().begin_read().unwrap(), id("orders"))
@@ -2156,8 +2107,8 @@ fn a_chunk_or_shadow_for_a_register_marked_parent_is_history_without_storing_max
     let (joiner, _dj) = engine();
     pull_whole_pages(&joiner, &binder);
     assert!(
-        joiner.collection_dropped_at(id("orders")).unwrap().is_none(),
-        "premise: joiner holds no old tombstone under orders"
+        facts(&joiner, id("orders")).is_empty(),
+        "premise: joiner holds no drop fact under orders"
     );
 
     // 1. `vector_source_is_history` treats ANY `Some(oldest)` (even strictly above `bind.stamp`) as history for the
@@ -2246,5 +2197,27 @@ fn a_register_burial_stamp_does_not_make_a_standing_collection_owe_a_sweep() {
     assert!(
         owes_after_drop,
         "a drop fact below created (even without an old tombstone) makes the standing collection owe a sweep"
+    );
+}
+
+#[test]
+fn a_whole_database_join_carries_every_drop_fact_including_a_stages() {
+    let swapped = with_a_stage();
+    let sender = &swapped.e;
+    assert!(
+        sender.bury_collection(DB, STAGE, None).unwrap().is_some(),
+        "premise: sender buried the stage with a drop fact"
+    );
+    let stage_id = id(STAGE);
+    let sender_facts = facts(sender, stage_id);
+    assert_eq!(sender_facts.len(), 1, "premise: sender holds the stage's drop fact");
+
+    let (joiner, _dj) = engine();
+    pull_whole_pages(&joiner, sender);
+
+    assert_eq!(
+        facts(&joiner, stage_id),
+        sender_facts,
+        "whole-database carry must deliver every drop fact the sender holds, including a stage's"
     );
 }

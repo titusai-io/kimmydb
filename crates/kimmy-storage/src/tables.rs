@@ -142,31 +142,16 @@ pub const OPLOG_ARRIVAL_SEQ: TableDefinition<&[u8], u64> =
 /// `collection id -> the Stamp of the drop that removed it`.
 ///
 /// The collection equivalent of a document tombstone, and it exists for the
-/// same reason. Without one, a `DropCollection` entry is the only record of the
-/// drop, so once it ages out of the oplog a peer partitioned across that window
-/// rejoins still holding the collection — and anti-entropy, seeing entries the
-/// dropper lacks, recreates it along with every document in it.
-///
-/// Keyed by **id**, not by name, so that a replicated *document* entry can be
-/// checked against it directly: an entry names its collection by id, and a node
-/// that has dropped the collection can no longer resolve that id to a name.
-///
-/// Collected under `tombstone_retention_secs`, alongside document tombstones,
-/// because it answers the same question over the same window.
-pub const COLLECTIONS_DROPPED: TableDefinition<u64, &[u8]> =
-    TableDefinition::new("collections_dropped");
-
 /// `scope id (8) || the drop's full stamp key (44) -> database length (u16 big-endian) || database || collection name`: the drops
-/// this member has seen, one row for each (scope, stamp), whatever the collection's id holds in `COLLECTIONS_DROPPED` now.
+/// this member has seen, one row for each (scope, stamp).
 ///
 /// The scope is the id the drop was recorded under: the collection's own, or the database's (`database_drop_id`, with the name
 /// `DATABASE_DROP_NAME`). The key holds the whole stamp, because two origins can drop at one `Hlc` and both are facts. The value
 /// holds the database and the collection as the entry wrote them, so that a drop can be listed by database; a drop that reached this
 /// member by an id and a stamp alone (a snapshot page's list) holds an empty value, and no row's value decides anything. **A drop
-/// held ahead of its position is not a fact.** Written and read only by `crate::ended_marks`; nothing reads it yet, and
-/// `COLLECTIONS_DROPPED` still decides.
+/// held ahead of its position is not a fact.** Written and read only by `crate::ended_marks`.
 ///
-/// Collected with `COLLECTIONS_DROPPED`, by age, and not while its id has rows left to purge.
+/// Collected under `tombstone_retention_secs`, by age, and not while its id has rows left to purge or entries in the oplog.
 pub const DROP_FACTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("drop_facts");
 
 /// `collection id (8) -> flags (1) || the stamps the flags name, 44 bytes each, in the order register, database, parent, floor`:
@@ -182,8 +167,8 @@ pub const DROP_FACTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("drop
 /// - `by_floor`: the floor a snapshot page carried for a life that began above a drop, where the page's life stands and the member
 ///   holds the collection. Keeps the greater.
 ///
-/// Written and read only by `crate::ended_marks`; nothing reads it yet. A mark of `by_register` is collected with nothing while the
-/// register names the physical; the others go with the id's tombstone, by age.
+/// Written and read only by `crate::ended_marks`. A mark of `by_register` is never collected while the register names the physical;
+/// the others are collected by age under `tombstone_retention_secs`.
 pub const ENDED_MARKS: TableDefinition<u64, &[u8]> = TableDefinition::new("ended_marks");
 
 /// `logical collection id (8) || the drop's full stamp key (44) -> kind (1)`: `1` a drop of the collection, `2` a drop of the
@@ -194,7 +179,7 @@ pub const REGISTER_DROPS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("
 
 /// `(collection id, index id) -> the Stamp of the drop that removed the index`.
 ///
-/// The index equivalent of [`COLLECTIONS_DROPPED`], and it exists because the
+/// The index equivalent of [`DROP_FACTS`], and it exists because the
 /// `DropIndex` entry was the only record of the drop. A peer re-serves the
 /// window holding the `CreateIndex` entry as a matter of course — windows
 /// overlap, because `entries_for_peer` serves in global stamp order from one
