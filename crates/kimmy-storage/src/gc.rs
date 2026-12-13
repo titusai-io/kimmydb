@@ -130,6 +130,10 @@ impl Engine {
         self.ask_for_owed_check();
         let oplog_cutoff = cutoff(now_ms, policy.oplog_secs);
         let oplog_removed = self.collect_oplog(oplog_cutoff)?;
+        // The removal records of the vector collections go when the oplog horizon reaches their own time (O4).
+        self.collect_vector_removals(oplog_cutoff)?;
+        // The empty sets of the vector collections go when the tombstone horizon reaches their set id.
+        self.collect_empty_sets(tombstone_cutoff)?;
         if oplog_removed > 0 {
             self.trim_violation_rows()?;
         }
@@ -601,7 +605,17 @@ impl Engine {
                     },
                     None => false,
                 };
-                if unchanged && crate::live_count::remove_record(&txn, &mut docs, key.0, key.1)? {
+                if unchanged
+                    && crate::live_count::remove_record(
+                        &txn,
+                        &mut docs,
+                        key.0,
+                        key.1,
+                        crate::vector_removal::Case::NoRecord(
+                            crate::vector_removal::Why::Collected,
+                        ),
+                    )?
+                {
                     removed += 1;
                     // The document is gone for good: so is what was recorded of its collected entries.
                     crate::missing::remove_in_txn(&txn, key.0, key.1)?;

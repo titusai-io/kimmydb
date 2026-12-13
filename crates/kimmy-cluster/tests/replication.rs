@@ -7088,6 +7088,8 @@ async fn a_member_whose_snapshot_changes_a_client_supplied_width_completes_it_in
                 source_hlc: kimmy_core::Hlc::new(1, 0),
                 source_node: kimmy_core::NodeId::from_bytes([0; 16]),
                 source_epoch: kimmy_core::Epoch::ZERO,
+                source_lives: Vec::new(),
+                marker: false,
                 set: kimmy_core::Hlc::new(1, 0),
                 source_oldest: None,
                 vector: vec![0.5; 8],

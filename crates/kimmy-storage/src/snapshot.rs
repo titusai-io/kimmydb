@@ -2523,6 +2523,7 @@ impl Engine {
             }
             // Documents whose stored state moved with the document as it was: written into the transaction.
             let mut state_moved = 0usize;
+            let mut named_refusals = 0usize;
             for document in &page.documents {
                 let mut collection = self.memo_collection(&mut memo, document.collection)?;
                 // A document stamped above the floor of a collection that is gone here makes it again from its row, in the
@@ -2595,6 +2596,7 @@ impl Engine {
                     let granted = progress.granted.as_ref().unwrap_or(&page.versions);
                     let within_grant = document.stamp.hlc <= granted.get(document.stamp.origin());
                     self.count_snapshot_document_skipped(within_grant);
+                    crate::vector_removal::Unnamed::NoCollection.say();
                     warn!(
                         collection = document.collection.0,
                         within_grant, "snapshot document has no collection: skipped"
@@ -2624,6 +2626,8 @@ impl Engine {
                     // The state stored for the document moved and the document did not: the row is in
                     // this transaction, and a page that aborts for want of a write would roll it back.
                     RemoteApplied::Written { .. } => state_moved += 1,
+                    // A refusal that was named: the page commits it, and it moved nothing a count reads.
+                    RemoteApplied::Refused { .. } => named_refusals += 1,
                     RemoteApplied::Superseded { .. } => {}
                 }
             }
@@ -2658,6 +2662,7 @@ impl Engine {
             let mut wrote = !pending.is_empty()
                 || recorded > 0
                 || state_moved > 0
+                || named_refusals > 0
                 || merged_before_the_documents;
             if !merges_here && !carry_done_before {
                 // a page in the middle of the carry stages its rows (the first page empties what an earlier pull left)
@@ -2893,6 +2898,16 @@ impl Engine {
                     (Some(own), Some(sender)) => Some(own.max(sender)),
                     _ => None,
                 };
+            // What a vector row's young test reads: the horizons above, and the cutoff of this member's collector of empty
+            // sets. A set whose end this member collected is not young either, whatever the horizons say: a vector delete
+            // leaves no tombstone and a document with no text has none to leave, so the horizons can stand below a set
+            // whose empty set was collected, and a converge from a member that still holds the set would bring it back.
+            // Read in this transaction, beside the horizon. Only the vector rows read it: a document row's rule is the
+            // horizons', and a higher bound there would leave documents a repair is meant to bring.
+            let vector_young_above = match (young_above, crate::empty_cutoff::read_in_txn(&txn)?) {
+                (Some(above), Some(cutoff)) => Some(above.max(cutoff)),
+                (above, _) => above,
+            };
             // Per collection, once: whether it owes ADR-231's sweep. Judged under this
             // transaction, next to the row write, because the sweep is chunked with the
             // writer released between chunks and the floor is set last.
@@ -2902,6 +2917,7 @@ impl Engine {
             // Rows held here whose stored state moved with the document as it was: written into the
             // transaction, and the repair's progress (the state is what the pull exists to move).
             let mut state_moved = 0usize;
+            let mut named_refusals = 0usize;
             for document in &page.documents {
                 let collection = self.memo_collection(&mut memo, document.collection)?;
                 if self.is_history(
@@ -2924,6 +2940,7 @@ impl Engine {
                 // No collection here: nothing for the policy to judge, and it
                 // creates none. A tombstone for it is history and counted above.
                 let Some(collection) = collection else {
+                    crate::vector_removal::Unnamed::NoCollection.say();
                     left += 1;
                     if left_ids.len() < LEFT_IDS_NAMED {
                         left_ids.push(document.id.clone());
@@ -2935,32 +2952,6 @@ impl Engine {
                     let docs = txn.open_table(tables::DOCS)?;
                     docs.get((collection.id.0, key.as_slice()))?.is_some()
                 };
-                let mut young = false;
-                if !held {
-                    // A row this member holds nothing for: never arrived, or deleted and
-                    // the tombstone collected. Written only if young, and only into a
-                    // life that owes no sweep; otherwise left (F2).
-                    let owes = match owing.get(&collection.id) {
-                        Some(owes) => *owes,
-                        None => {
-                            let owes = self.owes_a_sweep_in_txn(&txn, &collection)?;
-                            owing.insert(collection.id, owes);
-                            owes
-                        }
-                    };
-                    let is_young = match young_above {
-                        Some(above) => Self::row_is_young(&txn, &collection, document, above)?,
-                        None => false,
-                    };
-                    if !is_young || owes {
-                        left += 1;
-                        if left_ids.len() < LEFT_IDS_NAMED {
-                            left_ids.push(document.id.clone());
-                        }
-                        continue;
-                    }
-                    young = true;
-                }
                 let entry = OplogEntry {
                     stamp: document.stamp,
                     kind: OpKind::Replace,
@@ -2969,6 +2960,82 @@ impl Engine {
                     body: document.body.clone(),
                     meta: document.meta.clone(),
                 };
+                // Per collection, once: whether it owes ADR-231's sweep.
+                let owes = match owing.get(&collection.id) {
+                    Some(owes) => *owes,
+                    None => {
+                        let owes = self.owes_a_sweep_in_txn(&txn, &collection)?;
+                        owing.insert(collection.id, owes);
+                        owes
+                    }
+                };
+                let mut young = false;
+                if let Some(record) = Self::vector_record_of(&collection, &entry) {
+                    // **A row of a vector collection is taken by the three rules of the converge's door**
+                    // (`converge_door_in`): a sweep owed, a document this member holds a row of, or none held, where the
+                    // set's id decides and never the row's stamp.
+                    match self.converge_door_in(&txn, &collection, &record, held, owes)? {
+                        crate::vector_set::Converge::Apply => {}
+                        crate::vector_set::Converge::Left(name) => {
+                            match name {
+                                // Lower than a set held that is not history: named, and so committed.
+                                Some(cause) => {
+                                    txn.vector_removals().lock().note_refused(
+                                        &collection,
+                                        &record.source,
+                                        kimmy_core::RefusedRow {
+                                            id: document.id.clone(),
+                                            stamp: document.stamp,
+                                            rank: record.set_head().into(),
+                                            oldest: record.source_oldest,
+                                            cause,
+                                            empty_set: record
+                                                .is_empty_set()
+                                                .then(|| record.clone()),
+                                        },
+                                    )?;
+                                    named_refusals += 1;
+                                }
+                                None => crate::vector_removal::Unnamed::NotYoung.say(),
+                            }
+                            left += 1;
+                            if left_ids.len() < LEFT_IDS_NAMED {
+                                left_ids.push(document.id.clone());
+                            }
+                            continue;
+                        }
+                        crate::vector_set::Converge::Young => {
+                            // The set's id, whole: a row of a set whose rows carry stamps either side of the horizon is
+                            // taken with its set or left with it.
+                            if !vector_young_above.is_some_and(|above| record.set > above) {
+                                crate::vector_removal::Unnamed::NotYoung.say();
+                                left += 1;
+                                if left_ids.len() < LEFT_IDS_NAMED {
+                                    left_ids.push(document.id.clone());
+                                }
+                                continue;
+                            }
+                            young = true;
+                        }
+                    }
+                } else if !held {
+                    // A row this member holds nothing for: never arrived, or deleted and
+                    // the tombstone collected. Written only if young, and only into a
+                    // life that owes no sweep; otherwise left (F2).
+                    let is_young = match young_above {
+                        Some(above) => Self::row_is_young(&txn, &collection, document, above)?,
+                        None => false,
+                    };
+                    if !is_young || owes {
+                        crate::vector_removal::Unnamed::NotYoung.say();
+                        left += 1;
+                        if left_ids.len() < LEFT_IDS_NAMED {
+                            left_ids.push(document.id.clone());
+                        }
+                        continue;
+                    }
+                    young = true;
+                }
                 match self.apply_remote_in_txn(&txn, &collection, &entry, Position::Hold)? {
                     RemoteApplied::Applied { id, violations, unkeyed, .. } => {
                         let at_the_cut = usize::from(Self::row_is_at_the_cut(
@@ -2997,6 +3064,8 @@ impl Engine {
                             &progress.cut,
                         )?);
                     }
+                    // Named, so the converge commits it; and it is no progress of the repair: it adds to no count.
+                    RemoteApplied::Refused { .. } => named_refusals += 1,
                     RemoteApplied::Superseded { .. } => {}
                 }
             }
@@ -3018,7 +3087,7 @@ impl Engine {
             )?;
             applied_at_cut += replaced_at_cut
                 + pending[documents_applied..].iter().filter(|p| at_cut(p.entry.stamp)).count();
-            if pending.is_empty() && replaced == 0 && state_moved == 0 {
+            if pending.is_empty() && replaced == 0 && state_moved == 0 && named_refusals == 0 {
                 txn.abort()?;
             } else {
                 txn.commit()?;
@@ -3480,7 +3549,7 @@ impl Engine {
                 }
                 Ok(true)
             }
-            RemoteApplied::Superseded { .. } => {
+            RemoteApplied::Superseded { .. } | RemoteApplied::Refused { .. } => {
                 if first_state_here && let Some(c) = converge.as_mut() {
                     *c.replaced_at_cut += usize::from((c.at_cut)(tombstone.stamp));
                 }
@@ -3524,6 +3593,7 @@ impl Engine {
             collection.id.0,
             &tombstone.key,
             &codec::encode_doc_record(&record),
+            crate::vector_removal::Why::NeverLive,
         )?;
         drop(docs);
         // The delete is held as state and not as an entry: a span at its stamp, so a resume whose token does not cover it
@@ -11122,6 +11192,8 @@ mod tests {
                 source_hlc: Hlc::new(1, 0),
                 source_node: kimmy_core::NodeId::from_bytes([0; 16]),
                 source_epoch: kimmy_core::Epoch::ZERO,
+                source_lives: Vec::new(),
+                marker: false,
                 set: Hlc::new(1, 0),
                 source_oldest: None,
                 vector: vec![0.5; 8],

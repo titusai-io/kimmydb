@@ -94,6 +94,8 @@ fn two_chunks_made_by(m: &Member) -> Vec<VectorRecord> {
             source_hlc: read.stamp.hlc,
             source_node: read.stamp.node,
             source_epoch: read.stamp.epoch,
+            source_lives: read.lives.clone(),
+            marker: false,
             set,
             vector: vec![chunk as f32, 1.0, 0.0, 0.0],
             text: text.to_string(),
@@ -401,6 +403,8 @@ fn the_vectors_of_a_new_document_that_reach_a_member_before_it_are_all_kept() {
             source_hlc: read.stamp.hlc,
             source_node: read.stamp.node,
             source_epoch: read.stamp.epoch,
+            source_lives: read.lives.clone(),
+            marker: false,
             set,
             vector: vec![chunk as f32, 1.0, 0.0, 0.0],
             text: text.to_string(),
@@ -483,15 +487,16 @@ fn cleans_up(m: &Member, delete: &OplogEntry) {
 }
 
 /// `b` made a set of two chunks from `document` and holds it; `a` made `delete` and holds it. Seven steps, each an
-/// exchange of entries:
+/// exchange of entries. A cleanup removes the chunks physically and logs only its empty set: no member's log holds a
+/// delete of a chunk.
 ///
 /// - 1. C takes B's document and set, then A's delete.
 /// - 2. C cleans up.
-/// - 3. B takes C's removal of chunk 0, then the delete; B still holds chunk 1 and its own cleanup has not run.
-/// - 4. A takes C's three rows, then B's document and set.
-/// - 5. A cleans up; C takes A's rows.
-/// - 6. B takes A's removal of chunk 0, then is offered A's empty set.
-/// - 7. B takes C's removal of chunk 1, then C's older empty set.
+/// - 3. B takes C's empty set, then the delete; B still holds chunk 1 and its own cleanup has not run.
+/// - 4. A takes C's empty set, then B's document and set.
+/// - 5. A cleans up; C takes A's empty set.
+/// - 6. B takes A's empty set.
+/// - 7. B takes C's empty set again, the older of the two.
 ///
 /// Returns what each member holds of the run at the end, A, B, C.
 fn seven_steps(
@@ -513,26 +518,16 @@ fn seven_steps(
     let kinds: Vec<OpKind> = from_c.iter().map(|e| e.kind).collect();
     assert_eq!(
         kinds,
-        [OpKind::Delete, OpKind::Delete, OpKind::Insert],
-        "premise: C wrote a delete of chunk 0, of chunk 1, and the empty set"
+        [OpKind::Insert],
+        "premise: C wrote the empty set and nothing else: no delete of a chunk stands in its log"
     );
     // 3
-    takes(b, &from_c[..1]);
+    takes(b, &from_c);
     takes(b, std::slice::from_ref(delete));
-    assert_eq!(
-        (run_of(b)[0], texts(b)),
-        (None, vec!["one".to_string()]),
-        "premise: B holds chunk 1 only"
-    );
     // 4
     takes(a, &from_c);
     takes(a, std::slice::from_ref(document));
     takes(a, made);
-    let at_a = run_of(a);
-    assert!(
-        at_a[0].is_some_and(|(empty, _)| !empty) && at_a[1].is_none(),
-        "premise: chunk 0 outranks the empty set and is stored, chunk 1 is not: {at_a:?}"
-    );
     later();
     // 5
     cleans_up(a, delete);
@@ -540,19 +535,17 @@ fn seven_steps(
     takes(c, &from_a);
     later();
     // 6
-    takes(b, &from_a[..1]);
-    takes(b, &from_a[1..]);
+    takes(b, &from_a);
     // 7
-    takes(b, &from_c[1..2]);
-    takes(b, &from_c[2..]);
+    takes(b, &from_c);
     [run_of(a), run_of(b), run_of(c)]
 }
 
-/// Under merge policy `field` the tombstone takes the version's own stamp: the empty set that a cleanup leaves has the
-/// source stamp of the set it removed, and a late chunk of that set outranks it. Three members settle the delete by
-/// entries, and every one of them must end with the same records of the document.
+/// Under merge policy `field`, a delete ends the document's life even when a concurrent edit on
+/// that life carries a higher HLC, and the tombstone takes the edit's stamp. Three members settle
+/// the delete by entries, and every one of them must converge on the cleanup's empty-set marker
+/// with no chunks standing.
 #[test]
-#[ignore = "red until M2: CB-j"]
 fn three_members_settling_a_delete_under_field_by_entries_hold_the_same_records() {
     let (a, b, c) = (member(), member(), member());
     a.engine.create_collection_with_policy("shop", "orders", MergePolicy::Field, None).unwrap();
@@ -582,23 +575,32 @@ fn three_members_settling_a_delete_under_field_by_entries_hold_the_same_records(
     let made = own_vector_rows(&b);
     assert_eq!(made.len(), 2, "premise: two chunks: {made:?}");
     let [at_a, at_b, at_c] = seven_steps((&a, &b, &c), &document, &delete, &made);
-    assert!(
-        at_a == at_b && at_b == at_c,
-        "CLAIM: the same records on all three: A {at_a:?}, B {at_b:?}, C {at_c:?}"
+    // The delete ended the life (tombstone stamped with the edit's stamp), so all three members
+    // converge on the cleanup's empty-set marker at chunk 0 and nothing at chunk 1.
+    let ended: Vec<Option<(bool, i64)>> =
+        vec![Some((true, document.stamp.hlc.wall_ms as i64)), None];
+    assert_eq!(
+        [&at_a, &at_b, &at_c],
+        [&ended, &ended, &ended],
+        "CLAIM: all three hold the cleanup's empty set and no chunk: A {at_a:?}, B {at_b:?}, C {at_c:?}"
     );
 }
 
 /// The same seven steps where the delete wins a tie: the write and the delete carry one Hlc, and the delete's node is
 /// the higher.
 #[test]
-#[ignore = "red until M2: CB-j"]
 fn three_members_settling_a_delete_that_won_a_tie_by_entries_hold_the_same_records() {
     let w = the_tie_won_by(true);
     // The member that made the set holds the write and the set; A holds the delete, C the base only.
     takes(&w.b, std::slice::from_ref(&w.delete));
     let [at_a, at_b, at_c] = seven_steps((&w.b, &w.a, &w.c), &w.write, &w.delete, &w.made);
-    assert!(
-        at_a == at_b && at_b == at_c,
-        "CLAIM: the same records on all three: A {at_a:?}, B {at_b:?}, C {at_c:?}"
+    // The delete won, so the run is its empty set where the first chunk was, and nothing at the second: not merely
+    // alike on the three, which two empty runs would also be.
+    let ended: Vec<Option<(bool, i64)>> =
+        vec![Some((true, w.delete.stamp.hlc.wall_ms as i64)), None];
+    assert_eq!(
+        [&at_a, &at_b, &at_c],
+        [&ended, &ended, &ended],
+        "CLAIM: all three hold the delete's empty set and no chunk: A {at_a:?}, B {at_b:?}, C {at_c:?}"
     );
 }

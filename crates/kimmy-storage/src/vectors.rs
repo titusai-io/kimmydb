@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 
 use kimmy_core::{
-    ChunkSource, CollectionId, DocId, Error as CoreError, Hlc, ResumeToken, SourceVersion,
+    ChunkSource, CollectionId, DocId, Error as CoreError, Hlc, ResumeToken, SetHead, SourceVersion,
     Unstamped, VectorConfig, VectorRecord, vector_meta,
 };
 use tracing::info;
@@ -49,9 +49,12 @@ pub struct VectorWrite {
     /// The oldest [`VectorRecord::source_oldest`] among the records: what the writer judges the set by, so that it
     /// decodes nothing. `None` where no record has one.
     oldest: Option<kimmy_core::Hlc>,
-    /// The `(source_hlc, set)` every record carries: the order of the set the write makes. `None` for a write of no
-    /// record, which stores nothing and removes nothing.
-    order: Option<(Hlc, Hlc)>,
+    /// What the order of sets reads of every record of the write: the whole source stamp and the set id. `None` for a
+    /// write of no record, which stores nothing and removes nothing.
+    order: Option<SetHead>,
+    /// The lives every record of the write names ([`VectorRecord::source_lives`]), the same on each. Empty for a write
+    /// of no record, and for one made from a `document` collection.
+    lives: Vec<kimmy_core::Stamp>,
 }
 
 impl VectorWrite {
@@ -89,16 +92,19 @@ impl VectorWrite {
             })
             .collect::<Result<Vec<_>>>()?;
         let oldest = records.iter().filter_map(|record| record.source_oldest).min();
-        let order = records.first().map(VectorRecord::order);
-        let stamp = records.first().map(VectorRecord::source_stamp);
-        if records.iter().any(|record| Some(record.order()) != order)
-            || records.iter().any(|record| Some(record.source_stamp()) != stamp)
-        {
+        let order = records.first().map(VectorRecord::set_head);
+        if records.iter().any(|record| Some(record.set_head()) != order) {
             return Err(StorageError::Corrupt(format!(
                 "the records of one write of the vectors of {document:?} do not carry one source stamp and one set id"
             )));
         }
-        Ok(Self { document: document.clone(), docs, oldest, order })
+        let lives = records.first().map(|record| record.source_lives.clone()).unwrap_or_default();
+        if records.iter().any(|record| record.source_lives != lives) {
+            return Err(StorageError::Corrupt(format!(
+                "the records of one write of the vectors of {document:?} do not name one list of lives"
+            )));
+        }
+        Ok(Self { document: document.clone(), docs, oldest, order, lives })
     }
 }
 
@@ -907,6 +913,76 @@ impl crate::Engine {
         })
     }
 
+    /// Record that `source` in `db.base` owes a vector cleanup if this member currently holds a
+    /// tombstone for it, inside `txn`. Independent of vector provider (`byo` included) and merge
+    /// policy: any non-empty chunk stored while a tombstone stands makes cleanup due.
+    pub(crate) fn mark_cleanup_due_if_tombstone_in_txn(
+        &self,
+        txn: &crate::engine::WriteTxn<'_>,
+        db: &str,
+        base: &str,
+        source: &DocId,
+    ) -> Result<bool> {
+        let parent = {
+            let collections = txn.open_table(crate::tables::COLLECTIONS)?;
+            match collections.get((db, base))? {
+                Some(row) => serde_json::from_slice::<CollectionMeta>(row.value())?,
+                None => return Ok(false),
+            }
+        };
+        if !matches!(crate::vector_set::stored_header_in(txn, &parent, source)?, Some((_, false))) {
+            return Ok(false);
+        }
+        let key = crate::docs::doc_key(source)?;
+        let encoded = bson::serialize_to_vec(&bson::doc! { "id": source.to_bson() })?;
+        let mut due = txn.open_table(crate::tables::VECTOR_CLEANUP_DUE)?;
+        due.insert((parent.id.0, key.as_slice()), encoded.as_slice())?;
+        Ok(true)
+    }
+
+    /// Up to `limit` documents whose vector cleanup is due on this member, from
+    /// [`crate::tables::VECTOR_CLEANUP_DUE`].
+    pub fn vector_cleanups_due(&self, limit: usize) -> Result<Vec<(CollectionId, DocId)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let txn = self.db().begin_read()?;
+        let table = txn.open_table(crate::tables::VECTOR_CLEANUP_DUE)?;
+        let mut out = Vec::new();
+        for entry in table.iter()? {
+            if out.len() >= limit {
+                break;
+            }
+            let (k, v) = entry?;
+            let (coll_id, _) = k.value();
+            let doc = bson::deserialize_from_slice::<bson::Document>(v.value())
+                .map_err(|e| StorageError::Corrupt(format!("vector cleanup due id: {e}")))?;
+            let raw_id = doc
+                .get("id")
+                .ok_or_else(|| StorageError::Corrupt("vector cleanup due missing id".into()))?;
+            let id = DocId::try_from_bson(raw_id)
+                .map_err(|e| StorageError::Corrupt(format!("vector cleanup due doc id: {e}")))?;
+            out.push((CollectionId(coll_id), id));
+        }
+        Ok(out)
+    }
+
+    /// Remove a single due-cleanup mark (used when the collection or shadow no longer exists).
+    pub fn clear_vector_cleanup_due(
+        &self,
+        collection: CollectionId,
+        source: &DocId,
+    ) -> Result<bool> {
+        let txn = self.begin_write(WriterHolder::Embedding)?;
+        let removed = clear_vector_cleanup_due_in_txn(&txn, collection, source)?;
+        if removed {
+            txn.commit()?;
+        } else {
+            txn.abort()?;
+        }
+        Ok(removed)
+    }
+
     /// Every collection that owes a scan, with whether it must be forced.
     pub fn vector_rescans(&self) -> Result<Vec<(CollectionId, bool)>> {
         let txn = self.db().begin_read()?;
@@ -1088,28 +1164,31 @@ impl crate::Engine {
         shadow: &CollectionMeta,
         source: &DocId,
         version: kimmy_core::Stamp,
+        lives: Vec<kimmy_core::Stamp>,
         config: u64,
         text_fp: [u8; 16],
     ) -> Result<bool> {
         self.write_batch(WriterHolder::Embedding, |scope| {
-            scope.put_an_empty_set_of_the_owner(shadow, source, version, config, text_fp)
+            scope.put_an_empty_set_of_the_owner(shadow, source, version, lives, config, text_fp)
         })
     }
 
     /// [`WriteScope::replace_vectors_made_under_another`], in a scope of its own. A document whose chunks are all
     /// under `config` costs no commit.
+    #[allow(clippy::too_many_arguments)]
     pub fn replace_vectors_made_under_another(
         &self,
         shadow: &CollectionMeta,
         source: &DocId,
         version: kimmy_core::Stamp,
+        lives: Vec<kimmy_core::Stamp>,
         config: u64,
         text_fp: [u8; 16],
         unstamped: Unstamped,
     ) -> Result<usize> {
         self.write_batch(WriterHolder::Embedding, |scope| {
             scope.replace_vectors_made_under_another(
-                shadow, source, version, config, text_fp, unstamped,
+                shadow, source, version, lives, config, text_fp, unstamped,
             )
         })
     }
@@ -1236,23 +1315,93 @@ impl WriteScope<'_> {
     /// inside the scope, and never for a scope that aborted. A write of no record writes nothing and records
     /// nothing. A write that removed a row also counts a move of the shadow's ids ([`crate::Engine::vector_renames`]).
     pub fn put_vectors(&mut self, shadow: &CollectionMeta, write: VectorWrite) -> Result<usize> {
-        Ok(match self.put_a_set(shadow, write)? {
+        Ok(match self.put_a_set(shadow, write, false)? {
             Put::Stored { stored, .. } => stored,
             Put::Lower | Put::History => 0,
         })
     }
 
-    fn put_a_set(&mut self, shadow: &CollectionMeta, write: VectorWrite) -> Result<Put> {
-        let VectorWrite { document, docs, oldest, order } = write;
+    /// The lives of `source`'s stored state in `parent`, as this scope's transaction has it: the alive ones, or with
+    /// `ended` the ones the state lists that are not alive. None for a `document` collection (it has no lives), for a
+    /// document with no record, and for a record that holds no state.
+    fn lives_of_the_stored_state(
+        &self,
+        parent: &CollectionMeta,
+        source: &DocId,
+        ended: bool,
+    ) -> Result<Vec<kimmy_core::Stamp>> {
+        if parent.merge_policy != kimmy_core::MergePolicy::Field {
+            return Ok(Vec::new());
+        }
+        let key = crate::docs::doc_key(source)?;
+        let docs = self.txn().open_table(crate::tables::DOCS)?;
+        let Some(raw) = docs.get((parent.id.0, key.as_slice()))? else {
+            return Ok(Vec::new());
+        };
+        let record = crate::codec::decode_doc_record_with_meta(raw.value())?;
+        let Some(meta) = record.meta.as_deref() else {
+            return Ok(Vec::new());
+        };
+        let state = crate::field_write::load(Some(meta))?;
+        let options = self.engine.field_writer(parent)?.options();
+        let alive: std::collections::BTreeSet<_> = state.alive(&options).into_iter().collect();
+        Ok(state
+            .lives
+            .keys()
+            .filter(|life| alive.contains(*life) != ended)
+            .map(|life| crate::vector_source::life_stamp(*life))
+            .collect())
+    }
+
+    /// A write that names lives its parent cannot have is refused: a `document` collection has none, and a record of
+    /// a `field` collection is made from a state that has one at least. A cleanup's empty set (`marker`) names the
+    /// lives it found ended and may name none: it is made where there is no state to read them from.
+    fn refuse_lives_the_parent_cannot_have(
+        &self,
+        shadow: &CollectionMeta,
+        lives: &[kimmy_core::Stamp],
+        marker: bool,
+    ) -> Result<()> {
+        let Some(parent) = self.parent_of_the_shadow(shadow)? else {
+            return Ok(());
+        };
+        let refused = match parent.merge_policy {
+            kimmy_core::MergePolicy::Document => !lives.is_empty(),
+            kimmy_core::MergePolicy::Field => lives.is_empty() && !marker,
+        };
+        if refused {
+            return Err(StorageError::Corrupt(format!(
+                "a vector record of {}.{}, a collection of merge policy {:?}, names {} lives",
+                parent.db,
+                parent.name,
+                parent.merge_policy,
+                lives.len()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Store one set of one document's records, as the order of sets and the parent's bound allow. `marker` is true
+    /// for a cleanup's empty set, which names the lives it found ended and so may name none (see
+    /// [`Self::refuse_lives_the_parent_cannot_have`]).
+    fn put_a_set(
+        &mut self,
+        shadow: &CollectionMeta,
+        write: VectorWrite,
+        marker: bool,
+    ) -> Result<Put> {
+        let VectorWrite { document, docs, oldest, order, lives } = write;
         let Some(order) = order else {
             return Ok(Put::Stored { stored: 0, replaced: 0 });
         };
+        self.refuse_lives_the_parent_cannot_have(shadow, &lives, marker)?;
         // **A set made from what the parent's bound has ended is not stored (ADR-231),** whatever its own stamp would
         // be: it holds text a drop removed. Asked under the writer, so the bound it is judged by is the bound it lands
         // under. The whole write is refused: nothing is written and nothing removed, the caller is told it stored
         // none, and it is no error.
         if self.chunks_made_from_history(shadow, oldest)? {
             self.engine.count_vector_source_refusals(docs.len());
+            crate::vector_removal::Unnamed::History.say();
             return Ok(Put::History);
         }
         let held = self.engine.read_run_in(self.txn(), shadow, &document)?;
@@ -1262,21 +1411,48 @@ impl WriteScope<'_> {
         }
         // A held set that is history is removed as the sweep would remove it: physically, with no entry, since an entry
         // stamped now could beat a higher set's row that arrives later at the same key.
-        let (held, mut removed) = self.engine.remove_held_history_in(self.txn(), shadow, held)?;
+        let (held, mut removed) =
+            self.engine.remove_held_history_in(self.txn(), shadow, &document, held)?;
+        // Under merge policy `field`, held non-marker chunks made from ended lives are removed first
+        // (with a removal record), and a local non-marker put made from ended lives is not stored,
+        // before the set order is asked.
+        let life_state = match self.parent_of_the_shadow(shadow)? {
+            Some(parent) => self.engine.document_life_state_in(self.txn(), &parent, &document)?,
+            None => None,
+        };
+        let (held, ended_removed) = self.engine.remove_held_ended_lives_in(
+            self.txn(),
+            shadow,
+            &document,
+            held,
+            life_state.as_ref(),
+        )?;
+        removed.extend(ended_removed);
+        if !marker && life_state.as_ref().is_some_and(|state| state.ended_by(&lives)) {
+            self.after_vector_rows_removed(shadow, &removed, &Default::default());
+            crate::vector_removal::Unnamed::NeverStamped.say();
+            return Ok(Put::History);
+        }
         let replaced = held.chunks();
-        if held.highest().is_some_and(|highest| order < highest) {
+        if held.highest().is_some_and(|highest| order.cmp_set(&highest).is_lt()) {
             self.after_vector_rows_removed(shadow, &removed, &rewritten);
+            // A local put is refused before any of its rows is stamped, so there is no row to name.
+            crate::vector_removal::Unnamed::NeverStamped.say();
             return Ok(Put::Lower);
         }
 
         // Every row of the run this write does not rewrite goes, each as a delete; a row at a key it does rewrite is
         // replaced in place.
         let doomed = held.rows.iter().filter(|row| !rewritten.contains(&row.key));
-        removed.extend(self.delete_vector_rows(shadow, doomed)?);
+        removed.extend(self.delete_vector_rows(shadow, &document, doomed)?);
         self.after_vector_rows_removed(shadow, &removed, &rewritten);
 
         let stored = docs.len();
-        for (id, doc) in docs {
+        for (written, (id, doc)) in docs.into_iter().enumerate() {
+            #[cfg(test)]
+            chunk_fault::before_a_chunk(written)?;
+            #[cfg(not(test))]
+            let _ = written;
             self.replace(shadow, &id, doc, true)?;
         }
         if stored > 0 {
@@ -1285,24 +1461,23 @@ impl WriteScope<'_> {
         Ok(Put::Stored { stored, replaced })
     }
 
-    /// Remove the rows `doomed` of a run as the deletes they are: each is deleted as any record is, with its
-    /// tombstone, its `Delete` entry, its event and its entries in the ordinary indexes. Returns the keys that went.
+    /// Remove the rows `doomed` of `source`'s run: physically, with no tombstone and no log entry, the row's entries in
+    /// the ordinary indexes with it, and **named in the removal record of this transaction** (`vector_removal`). What
+    /// travels is the writer's own rows: a member that does not hold them removes by its door. Returns the keys that went.
     fn delete_vector_rows<'a>(
         &mut self,
         shadow: &CollectionMeta,
+        source: &DocId,
         doomed: impl IntoIterator<Item = &'a crate::vector_set::RunRow>,
     ) -> Result<Vec<Vec<u8>>> {
-        let mut removed = Vec::new();
-        for row in doomed {
-            let Some(id) = row.document.get("_id").and_then(|id| DocId::try_from_bson(id).ok())
-            else {
-                continue;
-            };
-            if self.delete(shadow, &id)? {
-                removed.push(row.key.clone());
-            }
-        }
-        Ok(removed)
+        // This member's own write: its cause is the record's own time.
+        self.engine.remove_vector_rows_in(
+            self.txn(),
+            shadow,
+            source,
+            crate::vector_removal::Cause::ThisWrite,
+            doomed,
+        )
     }
 
     /// What follows rows removed by the rules of one set, in this scope's transaction: it commits, the vector index is
@@ -1330,7 +1505,7 @@ impl WriteScope<'_> {
         source: &DocId,
         write: VectorWrite,
     ) -> Result<usize> {
-        let stored = match self.put_a_set(shadow, write)? {
+        let stored = match self.put_a_set(shadow, write, false)? {
             Put::Stored { stored, .. } => stored,
             Put::Lower => return Err(not_here(parent, source)),
             Put::History => 0,
@@ -1353,9 +1528,12 @@ impl WriteScope<'_> {
             }
             Some((stamp, true)) => {
                 let set = self.engine.new_vector_set();
-                let empty = VectorRecord::empty_set(source.clone(), stamp, set, None, None, None);
+                // Made from the state it stands in now: the lives alive in it.
+                let lives = self.lives_of_the_stored_state(parent, source, false)?;
+                let empty =
+                    VectorRecord::empty_set(source.clone(), stamp, set, None, lives, None, None);
                 let write = VectorWrite::encode(source, &ChunkSource::from(source), &[empty])?;
-                let ended = match self.put_a_set(shadow, write)? {
+                let ended = match self.put_a_set(shadow, write, false)? {
                     Put::Stored { replaced, .. } => replaced,
                     Put::Lower => return Err(not_here(parent, source)),
                     Put::History => 0,
@@ -1366,14 +1544,14 @@ impl WriteScope<'_> {
         }
     }
 
-    /// The cleanup after a delete stamped `delete` ended the document `source` of `collection`: **the records made
-    /// from a version whose whole stamp is at or below `delete` go, the empty set of `delete` apart, and where any
-    /// did, the empty set of `delete` stands in their place** (its source stamp is `delete` and its set id is
-    /// `delete`'s `hlc`, so two members that clean up after one delete write one record, and a member that has the
-    /// empty set already takes it as the same). The whole stamp, not its `hlc`: two members can mint one `hlc`, and
-    /// the node says which of a delete and a write won it. A set made from a version above the delete (the document
-    /// came back, or the vectors of a later version came first) is not the cleanup's to touch, and where nothing went
-    /// it writes nothing. Returns how many records went.
+    /// The cleanup after a delete stamped `delete` ended the document `source` of `collection`.
+    ///
+    /// Under merge policy `document`, records made from a version whose whole stamp is at or below
+    /// `delete` go, the empty set of `delete` apart. Under merge policy `field`, records made from
+    /// ended lives (asked inside this transaction via `document_life_state_in`) go, the cleanup's
+    /// own marker apart. Where any record went, the cleanup's empty set stands in its place (naming
+    /// the lives found ended under `field`, none under `document`); where nothing went, nothing is
+    /// written. Returns how many records went.
     pub fn delete_vectors_a_delete_ends(
         &mut self,
         collection: &CollectionMeta,
@@ -1381,23 +1559,58 @@ impl WriteScope<'_> {
         source: &DocId,
         delete: kimmy_core::Stamp,
     ) -> Result<usize> {
-        let _ = collection;
         let held = self.engine.read_run_in(self.txn(), shadow, source)?;
-        let doomed = held.rows.iter().filter(|row| {
-            row.record.as_ref().is_some_and(|r| {
-                row.named
-                    && r.source_stamp() <= delete
-                    && !(r.is_empty_set() && r.source_stamp() == delete && r.set == delete.hlc)
-            })
-        });
-        let removed = self.delete_vector_rows(shadow, doomed)?;
-        let empty = VectorRecord::empty_set(source.clone(), delete, delete.hlc, None, None, None);
+        let (doomed_indices, lives): (Vec<usize>, Vec<kimmy_core::Stamp>) =
+            match collection.merge_policy {
+                kimmy_core::MergePolicy::Document => {
+                    let indices = held
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, row)| {
+                            row.record.as_ref().is_some_and(|r| {
+                                row.named
+                                    && r.source_stamp() <= delete
+                                    && !(r.is_empty_set()
+                                        && r.source_stamp() == delete
+                                        && r.set == delete.hlc)
+                            })
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    (indices, Vec::new())
+                }
+                kimmy_core::MergePolicy::Field => {
+                    let Some(state) =
+                        self.engine.document_life_state_in(self.txn(), collection, source)?
+                    else {
+                        return Ok(0);
+                    };
+                    let mut ended_lives: std::collections::BTreeSet<kimmy_core::Stamp> =
+                        state.ended_lives().into_iter().collect();
+                    let mut indices = Vec::new();
+                    for (i, row) in held.rows.iter().enumerate() {
+                        if let Some(r) = row.record.as_ref()
+                            && row.named
+                            && !is_cleanup_marker(r)
+                            && state.ended_by(&r.source_lives)
+                        {
+                            ended_lives.extend(r.source_lives.iter().copied());
+                            indices.push(i);
+                        }
+                    }
+                    (indices, ended_lives.into_iter().collect())
+                }
+            };
+        let doomed = doomed_indices.iter().map(|&i| &held.rows[i]);
+        let removed = self.delete_vector_rows(shadow, source, doomed)?;
+        let empty = VectorRecord::cleanup_marker(source.clone(), delete, delete.hlc, lives);
         let write = VectorWrite::encode(source, &ChunkSource::from(source), &[empty])?;
         let stored_at: std::collections::HashSet<Vec<u8>> =
             write.docs.iter().map(|(id, _)| crate::docs::doc_key(id)).collect::<Result<_>>()?;
         self.after_vector_rows_removed(shadow, &removed, &stored_at);
         if !removed.is_empty() {
-            self.put_a_set(shadow, write)?;
+            self.put_a_set(shadow, write, true)?;
         }
         Ok(removed.len())
     }
@@ -1406,26 +1619,31 @@ impl WriteScope<'_> {
     /// delete was. **A tombstone** is the cleanup of the delete that made it, `D` being its stamp
     /// ([`Self::delete_vectors_a_delete_ends`]); **no record at all** is every record that names the document removed,
     /// and no empty set written, since there is no version for one to be of; a live document is not gone, and nothing
-    /// is touched. Returns how many records went.
+    /// is touched. Any pending due-cleanup mark for `source` is cleared in the same transaction.
+    /// Returns how many records went.
     pub fn delete_vectors_of_a_gone_document(
         &mut self,
         collection: &CollectionMeta,
         shadow: &CollectionMeta,
         source: &DocId,
     ) -> Result<usize> {
-        match crate::vector_set::stored_header_in(self.txn(), collection, source)? {
-            Some((_, true)) => Ok(0),
+        let removed = match crate::vector_set::stored_header_in(self.txn(), collection, source)? {
+            Some((_, true)) => 0,
             Some((stamp, false)) => {
-                self.delete_vectors_a_delete_ends(collection, shadow, source, stamp)
+                self.delete_vectors_a_delete_ends(collection, shadow, source, stamp)?
             }
             None => {
                 let held = self.engine.read_run_in(self.txn(), shadow, source)?;
                 let removed =
-                    self.delete_vector_rows(shadow, held.rows.iter().filter(|r| r.named))?;
+                    self.delete_vector_rows(shadow, source, held.rows.iter().filter(|r| r.named))?;
                 self.after_vector_rows_removed(shadow, &removed, &Default::default());
-                Ok(removed.len())
+                removed.len()
             }
+        };
+        if clear_vector_cleanup_due_in_txn(self.txn(), collection.id, source)? {
+            self.note_written();
         }
+        Ok(removed)
     }
 
     /// The server's own empty set for the document `source`, of `version`, made against the text fingerprinted
@@ -1439,6 +1657,7 @@ impl WriteScope<'_> {
         shadow: &CollectionMeta,
         source: &DocId,
         version: kimmy_core::Stamp,
+        lives: Vec<kimmy_core::Stamp>,
         config: u64,
         text_fp: [u8; 16],
     ) -> Result<bool> {
@@ -1461,11 +1680,12 @@ impl WriteScope<'_> {
             version,
             set,
             None,
+            lives,
             Some(config),
             Some(text_fp),
         );
         let write = VectorWrite::encode(source, &ChunkSource::from(source), &[empty])?;
-        Ok(matches!(self.put_a_set(shadow, write)?, Put::Stored { .. }))
+        Ok(matches!(self.put_a_set(shadow, write, false)?, Put::Stored { .. }))
     }
 
     /// Replace the vectors of `source` with the server's empty set when any was made under a configuration other than
@@ -1475,11 +1695,13 @@ impl WriteScope<'_> {
     /// against queries embedded by this one (ADR-203). Chunks already under `config` are kept, as is everything where
     /// none is of another. The records judged are the document's own, read under the writer, so no write can land
     /// between the judgement and the replacement. Returns how many vectors went.
+    #[allow(clippy::too_many_arguments)]
     pub fn replace_vectors_made_under_another(
         &mut self,
         shadow: &CollectionMeta,
         source: &DocId,
         version: kimmy_core::Stamp,
+        lives: Vec<kimmy_core::Stamp>,
         config: u64,
         text_fp: [u8; 16],
         unstamped: Unstamped,
@@ -1495,15 +1717,33 @@ impl WriteScope<'_> {
             version,
             set,
             None,
+            lives,
             Some(config),
             Some(text_fp),
         );
         let write = VectorWrite::encode(source, &ChunkSource::from(source), &[empty])?;
-        Ok(match self.put_a_set(shadow, write)? {
+        Ok(match self.put_a_set(shadow, write, false)? {
             Put::Stored { .. } => chunks,
             Put::Lower | Put::History => 0,
         })
     }
+}
+
+/// Whether `record` is a cleanup's own empty-set marker.
+fn is_cleanup_marker(record: &VectorRecord) -> bool {
+    record.marker
+}
+
+/// Remove the due-cleanup mark for `(collection, source)` inside `txn`. Returns true if a mark was
+/// present and removed.
+fn clear_vector_cleanup_due_in_txn(
+    txn: &crate::engine::WriteTxn<'_>,
+    collection: CollectionId,
+    source: &DocId,
+) -> Result<bool> {
+    let key = crate::docs::doc_key(source)?;
+    let mut table = txn.open_table(crate::tables::VECTOR_CLEANUP_DUE)?;
+    Ok(table.remove((collection.0, key.as_slice()))?.is_some())
 }
 
 /// The refusal of a client's act on the vectors of `source` that this member cannot take yet.
@@ -1816,6 +2056,35 @@ pub(crate) fn chunk_has_no_live_parent(
     }
 }
 
+/// Test-only: make the write of a set fail before the chunk written `n`th (counting from zero), as a storage error
+/// does in the middle of a set, with the chunks before it already written in the one scope. The failure is the one a
+/// unique index would give, which a vector collection can no longer be made to have by a client. It fires once.
+#[cfg(test)]
+pub(crate) mod chunk_fault {
+    use std::cell::Cell;
+
+    use crate::error::{Result, StorageError};
+
+    thread_local! {
+        static AT: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn fail_before_the_chunk(n: usize) {
+        AT.with(|at| at.set(Some(n)));
+    }
+
+    pub(crate) fn before_a_chunk(written: usize) -> Result<()> {
+        if AT.with(Cell::get) == Some(written) {
+            AT.with(|at| at.set(None));
+            return Err(StorageError::Core(kimmy_core::Error::UniqueViolation {
+                index: "chunk_fault".into(),
+                detail: format!("the chunk written after {written} was refused"),
+            }));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use kimmy_core::{OpKind, ProviderConfig, vector_meta};
@@ -1915,6 +2184,8 @@ mod tests {
             source_hlc,
             source_node: kimmy_core::NodeId::from_bytes([0; 16]),
             source_epoch: kimmy_core::Epoch::ZERO,
+            source_lives: Vec::new(),
+            marker: false,
             set: source_hlc,
             source_oldest: None,
             vector: vec![1.0, 0.0, 0.0, 0.0],
@@ -2320,6 +2591,8 @@ mod tests {
             source_hlc: Hlc::new(hlc_ms, 0),
             source_node: kimmy_core::NodeId::from_bytes([0; 16]),
             source_epoch: kimmy_core::Epoch::ZERO,
+            source_lives: Vec::new(),
+            marker: false,
             set: Hlc::new(hlc_ms, 0),
             source_oldest: None,
             vector: vec![chunk as f32, 1.0],
@@ -2504,8 +2777,25 @@ mod tests {
         let published = drain(&mut rx);
         let replaces = published.iter().filter(|(_, k)| *k == OpKind::Replace).count();
         let deletes = published.iter().filter(|(_, k)| *k == OpKind::Delete).count();
-        assert_eq!((replaces, deletes), (3, 2), "exactly 3 replaces and 2 deletes: {published:?}");
-        assert_eq!(published.len(), 5, "and nothing else: {published:?}");
+        // The two stale tails are removed rows, not deletes: they leave no entry and no tombstone, and one removal
+        // record names them (O4).
+        assert_eq!((replaces, deletes), (3, 0), "3 replaces and no deletes: {published:?}");
+        assert_eq!(published.len(), 3, "and nothing else: {published:?}");
+        let records = engine.vector_removals().unwrap();
+        assert_eq!(records.len(), 1, "one record for the two tails: {records:?}");
+        let named = |records: &[kimmy_core::RemovalRecord]| {
+            let mut ids: Vec<DocId> =
+                records[0].removal.rows.iter().map(|r| r.id.clone()).collect();
+            ids.sort_by_key(|id| id.to_string());
+            ids
+        };
+        let chunk_id =
+            |n: u32| kimmy_core::VectorRecord::id(&kimmy_core::ChunkSource::from(&source), n);
+        assert_eq!(
+            named(&records),
+            vec![chunk_id(3), chunk_id(4)],
+            "naming the two tails, chunks 3 and 4, and not a chunk the rewrite replaced: {records:?}"
+        );
 
         let stored: Vec<u32> =
             engine.get_vectors(&shadow, &source).unwrap().iter().map(|r| r.chunk).collect();
@@ -2540,11 +2830,26 @@ mod tests {
         );
         assert_eq!(engine.commits() - commits, 1, "five deletes must be one commit, not five");
         let published = drain(&mut rx);
-        assert_eq!(published.len(), 6, "five delete entries and the empty set: {published:?}");
+        // The chunks are removed rows: no delete entries, one record naming them (O4). The empty set that takes
+        // their place is the one entry.
+        assert_eq!(published.len(), 1, "the empty set only: {published:?}");
         assert_eq!(
             published.iter().filter(|(_, k)| *k == OpKind::Delete).count(),
-            5,
+            0,
             "{published:?}"
+        );
+        let records = engine.vector_removals().unwrap();
+        assert_eq!(records.len(), 1, "one record for the chunks: {records:?}");
+        // The empty set stands where the first chunk was (that key is filled again, so it is not named), and the other
+        // four keys are left empty.
+        let mut named: Vec<DocId> = records[0].removal.rows.iter().map(|r| r.id.clone()).collect();
+        named.sort_by_key(|id| id.to_string());
+        let chunk_id =
+            |n: u32| kimmy_core::VectorRecord::id(&kimmy_core::ChunkSource::from(&source), n);
+        assert_eq!(
+            named,
+            vec![chunk_id(1), chunk_id(2), chunk_id(3), chunk_id(4)],
+            "naming keys 1 to 4, the ones left empty, and not key 0 where the empty set stands: {records:?}"
         );
         assert_eq!(
             published.iter().filter(|(_, k)| *k == OpKind::Insert).count(),
@@ -2569,23 +2874,14 @@ mod tests {
     /// The correctness half of one commit: a write that fails at the third
     /// of five chunks leaves the previous chunk set exactly as it was, not a
     /// document with two new chunks in front of its old ones. The failure
-    /// is a unique violation on the shadow, which is an ordinary collection
-    /// and takes an index like any other.
+    /// is a unique violation, given by a test-only fault ([`chunk_fault`]) at
+    /// the third write: a client can no longer make the vector collection
+    /// refuse a write with a unique index of its own.
     #[test]
     fn a_failed_chunk_write_leaves_the_previous_chunk_set_intact() {
         let (engine, shadow, _dir) = with_vectors();
         let source = DocId::Int64(1);
         let from = ChunkSource::from(&source);
-        engine
-            .create_index(
-                "app",
-                &shadow.name,
-                vec![crate::meta::IndexField { path: "text".into(), descending: false }],
-                true,
-                None,
-            )
-            .unwrap();
-
         let before: Vec<VectorRecord> =
             (0..3).map(|n| record(n, 10, &format!("old {n}"))).collect();
         engine.put_vectors(&shadow, &source, &before).unwrap();
@@ -2597,12 +2893,12 @@ mod tests {
         let generation = engine.vector_generation(shadow.id);
         let tail = engine.read_arrival_from(0, 100).unwrap().len();
 
-        // Chunk 2 repeats chunk 0's text, so the third write breaks the
-        // unique index against a chunk written earlier in the same scope.
+        // The third write fails, after two chunks of the new set are written in the same scope.
+        chunk_fault::fail_before_the_chunk(2);
         let torn = vec![
             record(0, 20, "new 0"),
             record(1, 20, "new 1"),
-            record(2, 20, "new 0"),
+            record(2, 20, "new 2"),
             record(3, 20, "new 3"),
             record(4, 20, "new 4"),
         ];
@@ -2955,6 +3251,8 @@ mod tests {
                     source_hlc: Hlc::ZERO,
                     source_node: kimmy_core::NodeId::from_bytes([0; 16]),
                     source_epoch: kimmy_core::Epoch::ZERO,
+                    source_lives: Vec::new(),
+                    marker: false,
                     set: Hlc::ZERO,
                     source_oldest: None,
                     vector: vec![0.5; 8],
@@ -3323,6 +3621,7 @@ mod tests {
                     kimmy_core::NodeId::from_bytes([0; 16]),
                     kimmy_core::Epoch::ZERO,
                 ),
+                Vec::new(),
                 7,
                 [0; 16],
                 Unstamped::Stale,

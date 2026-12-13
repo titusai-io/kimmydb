@@ -81,6 +81,8 @@ fn chunk(id: i64, source_hlc: Hlc, vector: [f32; 4], text: &str) -> VectorRecord
         source_hlc,
         source_node: kimmy_core::NodeId::from_bytes([0; 16]),
         source_epoch: kimmy_core::Epoch::ZERO,
+        source_lives: Vec::new(),
+        marker: false,
         set: source_hlc,
         source_oldest: Some(source_hlc),
         vector: vector.to_vec(),

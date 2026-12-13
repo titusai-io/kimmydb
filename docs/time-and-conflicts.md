@@ -230,6 +230,13 @@ sequenceDiagram
 > documents deleted during it resurrect when it heals. Set the window longer
 > than any partition you would tolerate. This is inherent to tombstone-based
 > deletion in an AP store, not a bug awaiting a fix.
+>
+> The same limit holds for vectors. Deleting a document's vectors leaves
+> one empty marker, and a member collects that marker after the retention
+> window. A set of vectors that is older than the marker and arrives at a
+> member only after that member collected the marker is kept, because the
+> member no longer remembers what ended it. Keep the window longer than any
+> partition you would tolerate here as well.
 
 Two things bound it operationally ([ADR-085](decisions.md)). The node
 **refuses to start** with `tombstone_retention_secs` shorter than

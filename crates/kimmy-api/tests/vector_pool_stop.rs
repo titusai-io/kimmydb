@@ -54,6 +54,8 @@ fn a_filtered_search_waiting_in_the_pool_for_its_ids_is_ended_by_the_stop() {
         source_hlc: kimmy_core::Hlc::new(1, 0),
         source_node: kimmy_core::NodeId::from_bytes([0; 16]),
         source_epoch: kimmy_core::Epoch::ZERO,
+        source_lives: Vec::new(),
+        marker: false,
         set: kimmy_core::Hlc::new(1, 0),
         source_oldest: None,
         vector: vec![1.0, 0.0],

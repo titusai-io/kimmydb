@@ -2895,6 +2895,11 @@ impl Engine {
                 outcome.superseded += 1;
                 run.released += u64::from(released);
             }
+            // A vector row refused and named: written into the run's transaction, which commits whole.
+            RemoteApplied::Refused { released } => {
+                outcome.superseded += 1;
+                run.released += u64::from(released);
+            }
         }
         Ok(Step::Taken)
     }
@@ -2922,6 +2927,7 @@ impl Engine {
             // nothing is applied to any document: counted as the loss records a document row takes are (`Written` is a superseded entry)
             crate::docs::RemoteApplied::Applied { released, .. }
             | crate::docs::RemoteApplied::Written { released }
+            | crate::docs::RemoteApplied::Refused { released }
             | crate::docs::RemoteApplied::Superseded { released } => {
                 outcome.superseded += 1;
                 run.released += u64::from(released);
@@ -8679,6 +8685,8 @@ mod tests {
                 source_hlc: Hlc::new(1, 0),
                 source_node: kimmy_core::NodeId::from_bytes([0; 16]),
                 source_epoch: kimmy_core::Epoch::ZERO,
+                source_lives: Vec::new(),
+                marker: false,
                 set: Hlc::new(1, 0),
                 source_oldest: None,
                 vector: vec![1.0, 0.0, 0.0, 0.0],

@@ -238,7 +238,11 @@ pub struct Engine {
     /// The join retention `R`, in milliseconds, a `field` collection created HERE takes at creation: this
     /// member's tombstone retention. Local configuration, read at creation only; the collection carries its
     /// own value from then on, which is what every member uses.
+    /// Default join retention for newly created `field` collections.
     default_join_retention_ms: std::sync::atomic::AtomicU64,
+    /// Wakes the embedding worker when a chunk stored over a tombstone marks a document's cleanup
+    /// due in [`tables::VECTOR_CLEANUP_DUE`].
+    vector_cleanup_wake: tokio::sync::Notify,
     /// `K` and the cut a `field` collection created HERE takes at creation (`storage.loss_records_per_document`,
     /// `storage.loss_value_cut_bytes`): local configuration, read at creation only, like `R`.
     default_loss_cap: std::sync::atomic::AtomicU32,
@@ -492,6 +496,9 @@ pub struct Engine {
     /// (ADR-151): the last document key it visited, or `None` to start from
     /// the top. The scan visits a bounded number of documents per pass.
     gc_scan_cursor: parking_lot::Mutex<Option<(u64, Vec<u8>)>>,
+    /// Where the retention pass's scan of the vector collections for empty sets resumes next pass: the last row it
+    /// visited, or `None` to start from the top. In memory, as `gc_scan_cursor` is.
+    empty_set_scan_cursor: parking_lot::Mutex<Option<(u64, Vec<u8>)>>,
     /// Where each TTL index's expiry scan resumes next pass (ADR-181): the
     /// last `(index key, document key)` it examined, by `(collection id,
     /// index id)`. Absent to start from the front of the expired range. In
@@ -1286,6 +1293,18 @@ pub(crate) struct WriteTxn<'a> {
     /// (database, collection, `_id`), each once: [`Self::commit`] judges each one's set after the last row, and leaves
     /// the mark where it is stale. Judged row by row, a set part-way in would mark at every row.
     replicated_vector_rows: parking_lot::Mutex<std::collections::BTreeSet<(String, String, DocId)>>,
+    /// Non-empty chunks of a vector collection stored in this transaction: [`Self::commit`] checks
+    /// whether this member holds a tombstone of each source document and marks cleanup due in
+    /// [`tables::VECTOR_CLEANUP_DUE`] in the same commit.
+    replicated_vector_chunks:
+        parking_lot::Mutex<std::collections::BTreeSet<(String, String, DocId)>>,
+    /// The vector collections whose rows a door of this transaction removed with no row of its own to report (an arrival
+    /// that ended a set and was not stored): their generation moves once the commit has landed, as a stored row's does
+    /// ([`Engine::report_remote_write`]).
+    vector_removed_shadows: parking_lot::Mutex<std::collections::BTreeSet<CollectionId>>,
+    /// The vector rows this transaction removed, by document, for [`Self::commit`] to name in one removal record each,
+    /// after the last row (`crate::vector_removal`).
+    vector_removals: parking_lot::Mutex<crate::vector_removal::Pending>,
     /// The collections, as (database, name), in which this transaction changed what a read returns with no new arrival
     /// naming the changed document (R2: a page's state, a change delivered again): [`Self::commit`] raises
     /// their mark's `applied` last, just before the inner commit, under the mark's lock (`crate::collection_mark`).
@@ -1392,6 +1411,32 @@ impl WriteTxn<'_> {
         self.replicated_vector_rows.lock().insert((db.to_string(), collection.to_string(), source));
     }
 
+    /// Note that this transaction stored a non-empty chunk of the vector collection of
+    /// `db.collection`, naming `source` ([`Self::replicated_vector_chunks`]).
+    pub(crate) fn note_a_replicated_vector_chunk(&self, db: &str, collection: &str, source: DocId) {
+        self.replicated_vector_chunks.lock().insert((
+            db.to_string(),
+            collection.to_string(),
+            source,
+        ));
+    }
+
+    /// Note that this transaction removed rows of the vector collection `shadow` at a door, so that its generation moves
+    /// when the commit has landed: the index cache reads the generation to notice a change.
+    pub(crate) fn note_vector_rows_removed(&self, shadow: CollectionId) {
+        self.vector_removed_shadows.lock().insert(shadow);
+    }
+
+    /// The engine this transaction writes.
+    pub(crate) fn engine(&self) -> &Engine {
+        self.engine
+    }
+
+    /// The pending removal records of this transaction (`crate::vector_removal`).
+    pub(crate) fn vector_removals(&self) -> &parking_lot::Mutex<crate::vector_removal::Pending> {
+        &self.vector_removals
+    }
+
     /// Let go of the writer and record how long it was held.
     fn release(&mut self) {
         if self.gate.is_some() {
@@ -1442,6 +1487,15 @@ impl WriteTxn<'_> {
                 &self, db, collection, source,
             )?;
         }
+        let chunks = std::mem::take(&mut *self.replicated_vector_chunks.lock());
+        let mut cleanup_marked = false;
+        for (db, collection, source) in &chunks {
+            if self.engine.mark_cleanup_due_if_tombstone_in_txn(&self, db, collection, source)? {
+                cleanup_marked = true;
+            }
+        }
+        // The removal records: after the last row of the transaction, and before the marks they owe are taken.
+        crate::vector_removal::flush(&self)?;
         // The mark of each collection whose read this transaction changed with no arrival of its own:
         // last, before the inner commit, under the mark's lock, which is held until the commit has landed.
         let owed: Vec<(String, String)> =
@@ -1521,6 +1575,13 @@ impl WriteTxn<'_> {
                 });
             }
             engine.commits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // The rows a door removed that no stored row reports: the index is told once the commit has landed, never before.
+            for shadow in std::mem::take(&mut *self.vector_removed_shadows.lock()) {
+                engine.bump_vector_generation(shadow);
+            }
+            if cleanup_marked {
+                engine.vector_cleanup_wake.notify_waiters();
+            }
             // The mark's commit has landed: its lock is let go, and the open streams are woken to read it.
             if let Some(held) = marking {
                 drop(held);
@@ -2034,6 +2095,7 @@ impl Engine {
             let _ = txn.open_table(tables::OPLOG_VERSIONS)?;
             let _ = txn.open_table(tables::OPLOG_WITNESSED)?;
             let _ = txn.open_table(tables::OPLOG_FIGURE)?;
+            let _ = txn.open_table(tables::VECTOR_REMOVALS)?;
             let _ = txn.open_table(tables::COLLECTIONS_DROPPED)?;
             crate::ended_marks::open_tables(&txn)?;
             let _ = txn.open_table(tables::INDEXES_DROPPED)?;
@@ -2048,6 +2110,7 @@ impl Engine {
             let _ = txn.open_table(tables::LOSS_PENDING)?;
             crate::register::open_tables(&txn)?;
             let _ = txn.open_table(tables::PURGE_NOT_BEFORE)?;
+            let _ = txn.open_table(tables::VECTOR_CLEANUP_DUE)?;
             // The first write of a start that decided the rebuild is forced:
             // from here the store says "rebuild required" whatever any exit
             // marker says (B3 design 2.1, layer 2).
@@ -2200,6 +2263,7 @@ impl Engine {
             default_join_retention_ms: std::sync::atomic::AtomicU64::new(
                 crate::field_write::DEFAULT_JOIN_RETENTION_MS,
             ),
+            vector_cleanup_wake: tokio::sync::Notify::new(),
             default_loss_cap: std::sync::atomic::AtomicU32::new(
                 kimmy_core::LossLimits::DEFAULT.cap.into(),
             ),
@@ -2301,6 +2365,7 @@ impl Engine {
             serve_counters: Default::default(),
             violations: Default::default(),
             gc_scan_cursor: parking_lot::Mutex::new(None),
+            empty_set_scan_cursor: parking_lot::Mutex::new(None),
             expiry_cursors: Default::default(),
             purges: Default::default(),
         };
@@ -2720,6 +2785,15 @@ impl Engine {
 
     pub(crate) fn set_gc_scan_cursor(&self, cursor: Option<(u64, Vec<u8>)>) {
         *self.gc_scan_cursor.lock() = cursor;
+    }
+
+    /// Where the scan of the vector collections for empty sets resumes.
+    pub(crate) fn empty_set_scan_cursor(&self) -> Option<(u64, Vec<u8>)> {
+        self.empty_set_scan_cursor.lock().clone()
+    }
+
+    pub(crate) fn set_empty_set_scan_cursor(&self, cursor: Option<(u64, Vec<u8>)>) {
+        *self.empty_set_scan_cursor.lock() = cursor;
     }
 
     /// Where the expiry scan of `(collection, index)` resumes (ADR-181).
@@ -3191,6 +3265,11 @@ impl Engine {
     /// oplog since start, so that it can serve them onward (ADR-180).
     pub fn ddl_relogged(&self) -> u64 {
         self.ddl_relogged.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Wait until a commit marks a document's vector cleanup due.
+    pub fn wait_vector_cleanup_due(&self) -> tokio::sync::futures::Notified<'_> {
+        self.vector_cleanup_wake.notified()
     }
 
     /// The join retention `R` a `field` collection created on this member takes (its tombstone retention),
@@ -5513,6 +5592,9 @@ impl Engine {
     /// that resumed from the oplog tail alone would mint the next change below one
     /// already standing.
     ///
+    /// **And the removal records'** times (`crate::vector_removal`): a removal has no entry, and its record is minted after the
+    /// last row of its transaction, so the record's time is the highest stamp the removal left.
+    ///
     /// **And the rewinds' records.** A rewind removes every entry above its target and
     /// lowers both vectors to it (ADR-243), so neither the tail nor a vector names what
     /// it discarded. A member whose clock led its wall clock would otherwise resume
@@ -5531,6 +5613,7 @@ impl Engine {
         Ok(tail
             .max(named)
             .max(Self::metadata_high_water(db)?)
+            .max(crate::vector_removal::newest_time(db)?)
             .max(crate::rewind::rewound_high_water(db)?))
     }
 
@@ -5809,6 +5892,9 @@ impl Engine {
             counted_at: None,
             holder,
             replicated_vector_rows: Default::default(),
+            replicated_vector_chunks: Default::default(),
+            vector_removed_shadows: Default::default(),
+            vector_removals: Default::default(),
             state_applied: Default::default(),
             for_webhooks_noted: Default::default(),
             witnessed_before: Default::default(),
@@ -8370,7 +8456,15 @@ impl Engine {
                         keys
                     };
                     for key in &keys {
-                        crate::live_count::remove_record(&txn, &mut docs, id.0, key)?;
+                        crate::live_count::remove_record(
+                            &txn,
+                            &mut docs,
+                            id.0,
+                            key,
+                            crate::vector_removal::Case::NoRecord(
+                                crate::vector_removal::Why::Dropped,
+                            ),
+                        )?;
                     }
                     removed += keys.len();
                 }

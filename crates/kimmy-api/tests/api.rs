@@ -16288,13 +16288,20 @@ fn fill_and_build(
 ) -> kimmy_core::CollectionId {
     let engine = &server.state.engine;
     let source = kimmy_core::DocId::Int64(1);
+    let node = engine.node_id();
     let records: Vec<kimmy_core::VectorRecord> = (0..500u32)
         .map(|chunk| kimmy_core::VectorRecord {
             source: source.clone(),
             chunk,
             source_hlc: kimmy_core::Hlc::new(1, 0),
-            source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+            source_node: node,
             source_epoch: kimmy_core::Epoch::ZERO,
+            source_lives: vec![kimmy_core::Stamp::new(
+                kimmy_core::Hlc::new(1, 0),
+                node,
+                kimmy_core::Epoch::ZERO,
+            )],
+            marker: false,
             set: kimmy_core::Hlc::new(1, 0),
             source_oldest: None,
             vector: vec![chunk as f32, 1.0, 0.0],
@@ -16327,17 +16334,21 @@ async fn a_collection_worth_a_graph(server: &Server, token: &str) -> kimmy_stora
         .await;
     assert_eq!(res.status, 200, "{:?}", res.body);
     let engine = &server.state.engine;
+    let docs = engine.get_collection("shop", "docs").unwrap();
     let shadow = engine.vector_collection("shop", "docs").unwrap().unwrap();
     let source = kimmy_core::DocId::Int64(1);
+    let read = engine.read_source(&docs, &source, &[]).unwrap().expect("premise: held");
     let records: Vec<kimmy_core::VectorRecord> = (0..500u32)
         .map(|chunk| kimmy_core::VectorRecord {
             source: source.clone(),
             chunk,
-            source_hlc: kimmy_core::Hlc::new(1, 0),
-            source_node: kimmy_core::NodeId::from_bytes([0; 16]),
-            source_epoch: kimmy_core::Epoch::ZERO,
-            set: kimmy_core::Hlc::new(1, 0),
-            source_oldest: None,
+            source_hlc: read.stamp.hlc,
+            source_node: read.stamp.node,
+            source_epoch: read.stamp.epoch,
+            source_lives: read.lives.clone(),
+            marker: false,
+            set: read.stamp.hlc,
+            source_oldest: read.oldest,
             vector: vec![1.0, chunk as f32 / 100.0, 0.0],
             text: "t".into(),
             config: None,
@@ -16526,6 +16537,8 @@ async fn dropping_a_database_takes_an_orphan_shadow_and_its_vector_index_with_it
             source_hlc: kimmy_core::Hlc::new(1, 0),
             source_node: kimmy_core::NodeId::from_bytes([0; 16]),
             source_epoch: kimmy_core::Epoch::ZERO,
+            source_lives: Vec::new(),
+            marker: false,
             set: kimmy_core::Hlc::new(1, 0),
             source_oldest: None,
             vector: vec![chunk as f32, 0.0, 1.0],
@@ -24100,6 +24113,8 @@ async fn a_shadow_without_its_parent_is_refused_by_name_on_every_route() {
         source_hlc: kimmy_core::Hlc::new(1, 0),
         source_node: kimmy_core::NodeId::from_bytes([0; 16]),
         source_epoch: kimmy_core::Epoch::ZERO,
+        source_lives: Vec::new(),
+        marker: false,
         set: kimmy_core::Hlc::new(1, 0),
         source_oldest: Some(kimmy_core::Hlc::new(1, 0)),
         vector: vec![1.0, 0.0, 0.0],
@@ -24141,16 +24156,6 @@ async fn a_shadow_without_its_parent_is_refused_by_name_on_every_route() {
             server.post("/v1/db/shop/coll/other/aggregate", Some(&token), lookup).await,
         ),
         (
-            "find_and_modify",
-            server
-                .post(
-                    &format!("/v1/db/shop/coll/{name}/find_and_modify"),
-                    Some(&token),
-                    json!({ "filter": {}, "update": { "$set": { "text": "changed" } } }),
-                )
-                .await,
-        ),
-        (
             "webhook registration",
             server
                 .post(
@@ -24170,8 +24175,23 @@ async fn a_shadow_without_its_parent_is_refused_by_name_on_every_route() {
         answers.iter().map(|(route, _)| (*route, 503, false)).collect();
     assert_eq!(
         (found, held()),
-        (refused, vec![record]),
+        (refused, vec![record.clone()]),
         "CLAIM: each route refuses with 503 and answers with no chunk, and nothing is written"
+    );
+    // A write by the name is refused as a write by the name of a vector collection, before anything asks whether the
+    // collection stands: a client error and not a request to wait.
+    let write = server
+        .post(
+            &format!("/v1/db/shop/coll/{name}/find_and_modify"),
+            Some(&token),
+            json!({ "filter": {}, "update": { "$set": { "text": "changed" } } }),
+        )
+        .await;
+    assert_eq!(
+        (write.status, write.body["error"].as_str(), held()),
+        (400, Some("bad_request"), vec![record]),
+        "CLAIM: a find_and_modify is refused as a write by name, and nothing is written: {:?}",
+        write.body
     );
 }
 
@@ -24251,6 +24271,8 @@ fn chunk_made_from(source: i64, from: kimmy_core::Hlc, text: &str) -> kimmy_core
         source_hlc: from,
         source_node: kimmy_core::NodeId::from_bytes([0; 16]),
         source_epoch: kimmy_core::Epoch::ZERO,
+        source_lives: Vec::new(),
+        marker: false,
         set: from,
         source_oldest: Some(from),
         vector: vec![1.0, 0.0, 0.0],
@@ -24494,6 +24516,25 @@ async fn claim_each_waits(server: &Server, token: &str, ways: &[Way]) {
     );
 }
 
+/// CLAIM: each is refused as a write by the name of a vector collection (`400 bad_request`), and nothing stored in the
+/// vector collection changes.
+async fn claim_each_is_refused_as_a_write_by_name(server: &Server, token: &str, ways: &[Way]) {
+    let before = stored_chunks(server);
+    let mut found = Vec::new();
+    for way in ways {
+        let res = send(server, token, way).await;
+        let error = res.body["error"].as_str().unwrap_or("").to_string();
+        found.push((way.route, res.status, error));
+    }
+    let refused: Vec<_> =
+        ways.iter().map(|way| (way.route, 400, "bad_request".to_string())).collect();
+    assert_eq!(
+        (found, stored_chunks(server)),
+        (refused, before),
+        "CLAIM: each is refused as a write by the name of a vector collection, and nothing is written"
+    );
+}
+
 /// CLAIM: the same requests are answered, with nothing of the removed text.
 async fn claim_each_answered(server: &Server, token: &str, ways: &[Way]) {
     let mut found = Vec::new();
@@ -24648,9 +24689,15 @@ async fn derived_views_of_a_vector_collection_wait_for_an_owed_walk() {
     waits_for_the_walk_then_is_answered(derived_views()).await;
 }
 
+/// A write by the name of a vector collection is refused whatever the collection's state: the refusal is the write's
+/// own, a client error, and not the wait that a read by the name is asked to make.
 #[tokio::test]
-async fn writes_to_a_vector_collection_by_name_wait_for_an_owed_walk() {
-    waits_for_the_walk_then_is_answered(writes_by_name()).await;
+async fn writes_to_a_vector_collection_by_name_are_refused_while_a_walk_is_owed_and_after() {
+    let (server, token) = a_walk_still_owed().await;
+    let ways = writes_by_name();
+    claim_each_is_refused_as_a_write_by_name(&server, &token, &ways).await;
+    run_what_is_owed(&server);
+    claim_each_is_refused_as_a_write_by_name(&server, &token, &ways).await;
 }
 
 #[tokio::test]
@@ -24743,10 +24790,11 @@ async fn a_vector_collection_without_its_collection_waits_on_every_route() {
         .into_iter()
         .chain(pipelines())
         .chain(derived_views())
-        .chain(writes_by_name())
         .chain([webhook_registration()])
         .collect();
     claim_each_waits(&server, &token, &ways).await;
+    // A write by the name is not asked to wait: it is refused as what it is, with no collection standing too.
+    claim_each_is_refused_as_a_write_by_name(&server, &token, &writes_by_name()).await;
     let path = watch_of_the_shadow_from_the_start();
     assert_eq!(
         watch_status(&server.base, &path, &token).await,

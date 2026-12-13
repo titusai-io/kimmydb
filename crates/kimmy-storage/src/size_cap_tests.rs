@@ -194,6 +194,8 @@ fn the_vectors_of_a_document_whose_id_is_within_the_cap_can_be_stored() {
         source_hlc: kimmy_core::Hlc::new(1, 0),
         source_node: kimmy_core::NodeId::from_bytes([0; 16]),
         source_epoch: kimmy_core::Epoch::ZERO,
+        source_lives: Vec::new(),
+        marker: false,
         set: kimmy_core::Hlc::new(1, 0),
         source_oldest: None,
         vector: vec![1.0, 0.0, 0.0],

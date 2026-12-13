@@ -395,7 +395,14 @@ fn forget_the_record(s: &Engine) {
     let txn = s.begin_write(WriterHolder::Ddl).unwrap();
     {
         let mut docs = txn.open_table(tables::DOCS).unwrap();
-        crate::live_count::remove_record(&txn, &mut docs, coll.id.0, &key).unwrap();
+        crate::live_count::remove_record(
+            &txn,
+            &mut docs,
+            coll.id.0,
+            &key,
+            crate::vector_removal::Case::NoRecord(crate::vector_removal::Why::TestOnly),
+        )
+        .unwrap();
     }
     txn.commit().unwrap();
 }

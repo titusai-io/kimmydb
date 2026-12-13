@@ -286,6 +286,9 @@ struct Job {
     /// configuration's fields read, as the chunks will carry it
     /// ([`VectorRecord::source_oldest`]), from the same read as the text.
     oldest: Option<Hlc>,
+    /// The lives alive in the state the text was read from, as the chunks will carry them
+    /// ([`VectorRecord::source_lives`]), from the same read as the text and the stamp.
+    lives: Vec<kimmy_core::Stamp>,
     /// Bare chunk text, as stored.
     chunks: Vec<String>,
     /// What the provider is sent: the chunks behind the document prefix.
@@ -1038,6 +1041,35 @@ impl EmbeddingWorker {
         }
     }
 
+    /// Drain pending per-document vector cleanups made due by late chunks arriving over a
+    /// tombstone on this member. Independent of provider (`byo` included) and ownership; each
+    /// cleanup clears its due mark in its own transaction.
+    async fn run_due_cleanups(&mut self) -> Result<()> {
+        const CLEANUP_DUE_BATCH: usize = 64;
+        loop {
+            let due = self.engine.vector_cleanups_due(CLEANUP_DUE_BATCH)?;
+            if due.is_empty() {
+                return Ok(());
+            }
+            for (coll_id, source) in &due {
+                let Some(collection) = self.engine.collection_by_id(*coll_id)? else {
+                    self.engine.clear_vector_cleanup_due(*coll_id, source)?;
+                    continue;
+                };
+                let Some(shadow) = self.shadow_of(&collection.db, &collection.name, false)? else {
+                    self.engine.clear_vector_cleanup_due(*coll_id, source)?;
+                    continue;
+                };
+                let removed =
+                    self.engine.delete_vectors_of_a_gone_document(&collection, &shadow, source)?;
+                debug!(chunks = removed, "ran due vector cleanup for gone document");
+            }
+            if due.len() < CLEANUP_DUE_BATCH {
+                return Ok(());
+            }
+        }
+    }
+
     /// Process one stream until it ends or is invalidated.
     ///
     /// Entries that need a provider call are gathered into batches — one per
@@ -1058,6 +1090,14 @@ impl EmbeddingWorker {
     async fn drive(&mut self, stream: &mut kimmy_storage::ChangeStream) -> Result<StreamEnd> {
         let mut pending = Pending::default();
         loop {
+            // Register wakeup on an owned Engine Arc before draining due cleanups so a commit
+            // arriving concurrently cannot be missed before the select below.
+            let cleanup_engine = Arc::clone(&self.engine);
+            let cleanup_wake = cleanup_engine.wait_vector_cleanup_due();
+            tokio::pin!(cleanup_wake);
+            cleanup_wake.as_mut().enable();
+            self.run_due_cleanups().await?;
+
             // The next collection whose provider failed and whose attempt has
             // come due, before anything else, so a start sees the scans its
             // marks owe at once and every other turn ends here. The store
@@ -1113,11 +1153,22 @@ impl EmbeddingWorker {
             if let Some(shutdown) = &self.shutdown {
                 kimmy_task::stall_point("embedding_worker", shutdown).await;
             }
-            let waited = tokio::time::timeout(wait, stream.next(&self.engine)).await;
+            let waited = tokio::time::timeout(wait, async {
+                tokio::select! {
+                    biased;
+                    _ = &mut cleanup_wake => Ok::<Option<Option<ChangeEvent>>, std::convert::Infallible>(None),
+                    event = stream.next(&self.engine) => Ok(Some(event)),
+                }
+            })
+            .await;
             class_step::phase(class_step::Phase::Local);
             let event = match waited {
-                Ok(Some(event)) => event,
-                Ok(None) => {
+                Ok(Ok(None)) => {
+                    // Woken for a due vector cleanup; loop immediately to run it.
+                    continue;
+                }
+                Ok(Ok(Some(Some(event)))) => event,
+                Ok(Ok(Some(None))) => {
                     // A stream the stop ended: what it gathered is embedded
                     // after the restart, and no position is written for it.
                     if let Some(reason) =
@@ -1128,6 +1179,7 @@ impl EmbeddingWorker {
                     self.flush(&mut pending).await?;
                     return Ok(StreamEnd::Ended);
                 }
+                Ok(Err(infallible)) => match infallible {},
                 Err(_) => {
                     // The combined deadline: whichever of the batch wait and
                     // the position wait is due, one flush serves both.
@@ -2275,6 +2327,7 @@ impl EmbeddingWorker {
                 shadow,
                 &source,
                 read.stamp,
+                read.lives.clone(),
                 config.fingerprint(),
                 text_fp,
             )?;
@@ -2291,6 +2344,7 @@ impl EmbeddingWorker {
             stamp: read.stamp,
             text_fp,
             oldest,
+            lives: read.lives.clone(),
             chunks,
             inputs,
             tokens,
@@ -2500,6 +2554,8 @@ impl EmbeddingWorker {
                     source_hlc: job.hlc,
                     source_node: job.stamp.node,
                     source_epoch: job.stamp.epoch,
+                    source_lives: job.lives.clone(),
+                    marker: false,
                     set,
                     source_oldest: job.oldest,
                     vector,
@@ -3168,6 +3224,7 @@ impl EmbeddingWorker {
                 shadow,
                 &job.source,
                 job.stamp,
+                job.lives.clone(),
                 config.fingerprint(),
                 job.text_fp,
                 job.unstamped,
@@ -3954,6 +4011,8 @@ pub(crate) mod tests {
                     source_hlc: stamp.hlc,
                     source_node: kimmy_core::NodeId::from_bytes([0; 16]),
                     source_epoch: kimmy_core::Epoch::ZERO,
+                    source_lives: Vec::new(),
+                    marker: false,
                     set: stamp.hlc,
                     source_oldest: None,
                     vector: vec![1.0, 0.0, 0.0, 0.0],
@@ -5621,6 +5680,7 @@ pub(crate) mod tests {
             ),
             text_fp: [0; 16],
             oldest: None,
+            lives: Vec::new(),
             chunks: vec!["hello".into()],
             inputs: vec!["hello".into()],
             tokens: 2,
@@ -6897,6 +6957,8 @@ pub(crate) mod tests {
                     source_hlc: stamp.hlc,
                     source_node: kimmy_core::NodeId::from_bytes([0; 16]),
                     source_epoch: kimmy_core::Epoch::ZERO,
+                    source_lives: Vec::new(),
+                    marker: false,
                     set: stamp.hlc,
                     source_oldest: None,
                     vector: vec![0.1; 4],
@@ -7566,6 +7628,8 @@ pub(crate) mod tests {
                 source_hlc: stamp.hlc,
                 source_node: kimmy_core::NodeId::from_bytes([0; 16]),
                 source_epoch: kimmy_core::Epoch::ZERO,
+                source_lives: Vec::new(),
+                marker: false,
                 set: stamp.hlc,
                 source_oldest: None,
                 vector: vec![1.0, 0.0, 0.0, 0.0],

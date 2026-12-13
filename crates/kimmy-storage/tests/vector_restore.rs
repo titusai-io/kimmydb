@@ -159,6 +159,8 @@ fn records_of(m: &Member, source: &DocId, chunks: &[(u32, &str)]) -> Vec<VectorR
             source_hlc: read.stamp.hlc,
             source_node: kimmy_core::NodeId::from_bytes([0; 16]),
             source_epoch: kimmy_core::Epoch::ZERO,
+            source_lives: Vec::new(),
+            marker: false,
             set: read.stamp.hlc,
             vector: vec![*chunk as f32, 1.0, 0.0, 0.0],
             text: (*text).to_string(),

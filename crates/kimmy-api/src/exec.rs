@@ -108,9 +108,28 @@ pub fn authorize(
     coll: &str,
 ) -> Result<CollectionMeta, ApiError> {
     auth.require(action, db, Some(coll))?;
+    if action == Action::Write && kimmy_core::vector_meta::is_shadow(coll) {
+        return Err(refuse_a_write_by_the_name_of_a_vector_collection(db, coll));
+    }
     // A write is refused while this member knows of a register event that supersedes what the name answers from and has not made
     // a newer one visible (ADR-272, decision 7; D10); a read is not
     collection_via(state, db, coll, action == Action::Write)
+}
+
+/// The refusal of a client's write to a vector collection by its name: an insert, a bulk insert, a replace, an update, a
+/// delete, a find and modify, and (see [`create_index_stamped`]) a TTL index or a unique one. A vector collection is the server's: a
+/// record in it carries the set it belongs to and the version of the document it was made from, which a write by name
+/// could set to anything and which no other member would then be able to order. Its vectors are written through the
+/// vectors route of their own collection, and the answer says so.
+///
+/// Asked before the collection is resolved, so it is the answer whatever state the vector collection is in.
+fn refuse_a_write_by_the_name_of_a_vector_collection(db: &str, coll: &str) -> ApiError {
+    let base = kimmy_core::vector_meta::base_name(coll).unwrap_or(coll);
+    ApiError::bad_request(format!(
+        "{db}.{coll} is the vector collection of {base} and is written by the server, so it cannot be written by \
+         this name. Put or delete a document's vectors with PUT or DELETE /v1/db/{db}/coll/{base}/docs/<id>/vectors. \
+         It can still be read, aggregated, watched and dropped by this name"
+    ))
 }
 
 /// Resolve a collection, with a retry hint that is true for a cluster.
@@ -2227,6 +2246,14 @@ fn create_index_stamped(
 ) -> Result<(Value, Option<kimmy_core::Stamp>), ApiError> {
     let _span = op_span("create_index", db, Some(coll)).entered();
     auth.require(Action::Ddl, db, Some(coll))?;
+    // A TTL index deletes: on a vector collection it would remove records by their age and by no one's act, which is a
+    // write by name. A unique index lets a client fail the server's own vector writes, and where a replicated write is
+    // applied it would turn into merges of vector records that nothing traced. An index that is neither is not refused.
+    if (spec.expire_after_seconds.is_some() || spec.unique)
+        && kimmy_core::vector_meta::is_shadow(coll)
+    {
+        return Err(refuse_a_write_by_the_name_of_a_vector_collection(db, coll));
+    }
 
     let fields: Vec<kimmy_storage::IndexField> = spec
         .fields

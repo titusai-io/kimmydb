@@ -69,6 +69,10 @@ use crate::tables;
 /// The same schema holds the stored forms of what ended a collection: the drop facts, the ended marks and the register's drop rows
 /// (`drop_facts`, `ended_marks` and `register_drops`). They are written beside the tombstones and carried by a backup, and no
 /// schema number of their own follows.
+///
+/// The removal records of the vector collections (`vector_removal`, the table `VECTOR_REMOVALS`, backup tag 24) are of the same schema:
+/// what a member removed of each document's vectors, with the time of what caused each removal, kept so that a rewind can put the
+/// rows back. A member of this release holds none for a removal made before it, and no schema number of their own follows.
 pub const SCHEMA_VERSION: u8 = 13;
 
 /// What a refusal of a store or backup of an older schema tells the operator.

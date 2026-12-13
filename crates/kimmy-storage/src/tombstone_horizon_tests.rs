@@ -472,7 +472,16 @@ fn a_0_49_release_that_collected_between_two_starts_resets_the_horizon() {
             let mut docs = txn.open_table(crate::tables::DOCS).unwrap();
             let key = crate::docs::doc_key(&kimmy_core::DocId::Int64(1)).unwrap();
             let id = kimmy_core::CollectionId::derive("shop", "orders").0;
-            assert!(crate::live_count::remove_record(&txn, &mut docs, id, &key).unwrap());
+            assert!(
+                crate::live_count::remove_record(
+                    &txn,
+                    &mut docs,
+                    id,
+                    &key,
+                    crate::vector_removal::Case::NoRecord(crate::vector_removal::Why::TestOnly)
+                )
+                .unwrap()
+            );
         }
         txn.commit().unwrap();
     }

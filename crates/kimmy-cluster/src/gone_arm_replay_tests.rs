@@ -96,6 +96,8 @@ fn put(e: &Engine, id: i64, texts: &[&str]) {
             source_hlc: version.hlc,
             source_node: kimmy_core::NodeId::from_bytes([0; 16]),
             source_epoch: kimmy_core::Epoch::ZERO,
+            source_lives: Vec::new(),
+            marker: false,
             set,
             source_oldest: Some(version.hlc),
             vector: vec![1.0, 0.0, 0.0, 0.0],
@@ -339,7 +341,8 @@ fn a_replayed_delete_of_a_chunk_waits_and_then_removes_it() {
     claim_applied_after_the_pull(&world, &[]);
 }
 
-// SWG-9: a shorter rewrite, which is a replace and a delete.
+// SWG-9: a shorter rewrite logs only the replacement chunk (the stale tail is removed physically
+// with a removal record, no delete entry), and replaying it removes the old tail chunk at the door.
 
 #[test]
 fn a_replayed_shorter_rewrite_waits_and_leaves_no_old_chunk() {
@@ -347,7 +350,7 @@ fn a_replayed_shorter_rewrite_waits_and_leaves_no_old_chunk() {
         BackupAt::AfterTheDrop,
         |x| put(x, 1, &["X's first half", "X's second half"]),
         |m| put(m, 1, &["M's whole"]),
-        2,
+        1,
     );
     assert_eq!(rows_held(&world.x), ["M's whole"], "premise: X took the shorter rewrite");
     claim_left(&world, "the first try");

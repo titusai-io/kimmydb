@@ -275,6 +275,27 @@ async fn a_clients_delete_through_a_member_that_holds_no_chunk_ends_the_set_on_e
     );
 }
 
+/// VS-15 (d), the guard: where the set is held by M and O alike, a client's delete through M ends it on both. Today's
+/// route; it must stay as it is with writes by name refused.
+#[tokio::test]
+async fn a_clients_delete_through_a_member_that_holds_the_set_ends_it_on_every_member() {
+    let (o, m) = o_has_the_set_and_m_holds_the_document(Vectors::Client).await;
+    exchange(&o, &m);
+    assert_eq!(
+        (o.texts().len(), m.texts().len()),
+        (3, 3),
+        "premise: O and M alike hold the client's three chunks"
+    );
+    let (status, body) = m.the_client_deletes_the_vectors().await;
+    assert_eq!(status, 200, "premise: the delete is answered: {body:?}");
+    exchange(&o, &m);
+    assert_eq!(
+        (o.texts(), m.texts()),
+        (Vec::<String>::new(), Vec::<String>::new()),
+        "CLAIM (VS-15 (d)): no member holds a chunk of the client's set after the exchange"
+    );
+}
+
 #[tokio::test]
 async fn a_clients_delete_through_a_member_that_holds_an_older_tombstone_at_chunk_zero_ends_the_set_on_every_member()
  {
@@ -458,14 +479,12 @@ async fn a_write_by_name_is_refused(path: String, body: Value, route: &str, meth
 }
 
 #[tokio::test]
-#[ignore = "red until M4: RW-28"]
 async fn an_insert_by_the_name_of_a_vector_collection_is_refused() {
     a_write_by_name_is_refused("/docs".into(), json!({ "_id": "added" }), "an insert", "POST")
         .await;
 }
 
 #[tokio::test]
-#[ignore = "red until M4: RW-28"]
 async fn an_update_by_the_name_of_a_vector_collection_is_refused() {
     a_write_by_name_is_refused(
         "/update".into(),
@@ -477,7 +496,6 @@ async fn an_update_by_the_name_of_a_vector_collection_is_refused() {
 }
 
 #[tokio::test]
-#[ignore = "red until M4: RW-28"]
 async fn a_delete_by_the_name_of_a_vector_collection_is_refused() {
     a_write_by_name_is_refused(
         "/delete".into(),
@@ -489,7 +507,6 @@ async fn a_delete_by_the_name_of_a_vector_collection_is_refused() {
 }
 
 #[tokio::test]
-#[ignore = "red until M4: RW-28"]
 async fn a_ttl_index_on_a_vector_collection_is_refused() {
     a_write_by_name_is_refused(
         "/indexes".into(),
@@ -498,6 +515,181 @@ async fn a_ttl_index_on_a_vector_collection_is_refused() {
         "POST",
     )
     .await;
+}
+
+/// A unique index there would let a client fail the server's own vector writes, and on a replicated apply it would turn
+/// into merges of vector records that nothing traced: the vector collection is the server's, so a unique index on it is
+/// refused as a TTL index is. An index that is not unique is not.
+#[tokio::test]
+async fn a_unique_index_on_a_vector_collection_is_refused_and_one_that_is_not_unique_is_not() {
+    let m = one_chunk_is_held().await;
+    let before = the_vector_collection_as_it_stands(&m);
+    let (status, answer) = m
+        .call(
+            "POST",
+            &format!("{SHADOW}/indexes"),
+            Some(json!({ "name": "unique_text", "fields": [{ "path": "text" }], "unique": true })),
+        )
+        .await;
+    assert_eq!(
+        status, 400,
+        "CLAIM: a unique index on the vector collection is refused: {answer:?}"
+    );
+    assert_eq!(
+        answer["error"], "bad_request",
+        "CLAIM: by the code a client branches on: {answer:?}"
+    );
+    assert!(
+        answer["message"].as_str().is_some_and(|message| message.contains("/vectors")),
+        "CLAIM: and the refusal names the route that writes the vector collection: {answer:?}"
+    );
+    assert_eq!(
+        the_vector_collection_as_it_stands(&m),
+        before,
+        "CLAIM: the refusal leaves the vector collection as it was"
+    );
+
+    let (status, answer) = m
+        .call(
+            "POST",
+            &format!("{SHADOW}/indexes"),
+            Some(json!({ "name": "plain_text", "fields": [{ "path": "text" }] })),
+        )
+        .await;
+    assert!(
+        (200..300).contains(&status),
+        "CLAIM: an index that is not unique is taken: {status} {answer:?}"
+    );
+    assert_eq!(
+        the_vector_collection_as_it_stands(&m).1,
+        before.1 + 1,
+        "CLAIM: and it stands in the vector collection's definition"
+    );
+}
+
+#[tokio::test]
+async fn a_bulk_insert_by_the_name_of_a_vector_collection_is_refused() {
+    a_write_by_name_is_refused(
+        "/bulk".into(),
+        json!([{ "_id": "added one" }, { "_id": "added two" }]),
+        "a bulk insert",
+        "POST",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_replace_by_id_in_a_vector_collection_is_refused() {
+    a_write_by_name_is_refused(
+        "/docs/0%230".into(),
+        json!({ "text": "replaced" }),
+        "a replace by id",
+        "PUT",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_delete_by_id_in_a_vector_collection_is_refused() {
+    a_write_by_name_is_refused("/docs/0%230".into(), json!({}), "a delete by id", "DELETE").await;
+}
+
+#[tokio::test]
+async fn a_find_and_modify_by_the_name_of_a_vector_collection_is_refused() {
+    a_write_by_name_is_refused(
+        "/find_and_modify".into(),
+        json!({ "filter": { "_id": "0#0" }, "update": { "$set": { "text": "changed" } } }),
+        "a find and modify",
+        "POST",
+    )
+    .await;
+}
+
+/// A removal by find and modify, and an upsert by it, are writes too.
+#[tokio::test]
+async fn a_find_and_modify_that_removes_or_upserts_by_the_name_of_a_vector_collection_is_refused() {
+    a_write_by_name_is_refused(
+        "/find_and_modify".into(),
+        json!({ "filter": { "_id": "0#0" }, "remove": true }),
+        "a find and remove",
+        "POST",
+    )
+    .await;
+    a_write_by_name_is_refused(
+        "/find_and_modify".into(),
+        json!({ "filter": { "_id": "new" }, "update": { "$set": { "text": "x" } }, "upsert": true }),
+        "a find and modify that upserts",
+        "POST",
+    )
+    .await;
+}
+
+/// `$out` and `$merge` into the name are refused already, by the name's own rule: a guard that they stay refused.
+#[tokio::test]
+async fn an_out_or_a_merge_into_a_vector_collection_is_refused() {
+    for stage in
+        [json!({ "$out": "docs.__vectors" }), json!({ "$merge": { "into": "docs.__vectors" } })]
+    {
+        let m = one_chunk_is_held().await;
+        let before = the_vector_collection_as_it_stands(&m);
+        m.engine.insert(&m.docs(), doc! { "_id": 7i64, "text": "to copy" }).unwrap();
+        let (status, answer) = m
+            .call(
+                "POST",
+                "/v1/db/shop/coll/docs/aggregate",
+                Some(json!({ "pipeline": [{ "$match": { "_id": 7 } }, stage.clone()] })),
+            )
+            .await;
+        assert_eq!(
+            status, 400,
+            "CLAIM: {stage} into the vector collection is refused: {status} {answer:?}"
+        );
+        assert_eq!(
+            answer["error"], "bad_request",
+            "CLAIM: by the code of an invalid name: {answer:?}"
+        );
+        assert!(
+            answer["message"].as_str().is_some_and(|message| message.contains(".__vectors")),
+            "CLAIM: and by the reason the name is refused for: {answer:?}"
+        );
+        assert_eq!(
+            the_vector_collection_as_it_stands(&m),
+            before,
+            "CLAIM: {stage} leaves the vector collection as it was"
+        );
+    }
+}
+
+/// The refusal is the same whatever the vector collection's state: a name that no collection stands under is refused
+/// as a write by name too, and answers a client error and not `503 vectors_settling`.
+#[tokio::test]
+async fn a_write_by_the_name_of_a_vector_collection_is_refused_before_it_is_settled() {
+    let m = member_with_the_collection(Vectors::Client);
+    let (status, answer) =
+        m.call("POST", &format!("{SHADOW}/docs"), Some(json!({ "_id": "added" }))).await;
+    assert_eq!(status, 400, "CLAIM: the write is refused, not asked to wait: {answer:?}");
+    assert_eq!(
+        answer["error"], "bad_request",
+        "CLAIM: by the code a client branches on: {answer:?}"
+    );
+}
+
+/// A read by an id that is not there, and the vectors route's own writes, are not what it refuses: the route of a
+/// document's vectors writes the vector collection through the server, and goes on.
+#[tokio::test]
+async fn the_vectors_route_still_writes_the_vector_collection() {
+    let m = one_chunk_is_held().await;
+    let (status, body) = m
+        .call(
+            "PUT",
+            "/v1/db/shop/coll/docs/docs/0/vectors",
+            Some(json!([{ "chunk": 0, "vector": [0.0, 1.0, 0.0], "text": "the new chunk" }])),
+        )
+        .await;
+    assert_eq!(status, 200, "CLAIM: a client's put through the route is taken: {body:?}");
+    assert_eq!(m.engine.get_vectors(&m.shadow(), &DocId::Int64(0)).unwrap().len(), 1);
+    let (status, body) = m.call("DELETE", "/v1/db/shop/coll/docs/docs/0/vectors", None).await;
+    assert_eq!(status, 200, "CLAIM: and so is its delete: {body:?}");
 }
 
 #[tokio::test]
@@ -546,6 +738,8 @@ fn a_set_from_above(m: &Member, above: u64) -> OplogEntry {
         source_hlc: version,
         source_node: kimmy_core::NodeId::from_bytes([0; 16]),
         source_epoch: kimmy_core::Epoch::ZERO,
+        source_lives: Vec::new(),
+        marker: false,
         set: version,
         vector: vec![0.0, 0.0, 1.0],
         text: "from another member".into(),
@@ -648,4 +842,78 @@ async fn a_vectors_fetch_does_not_show_an_empty_set() {
         (200, Some(0), true),
         "CLAIM: the fetch shows no chunk, though the empty set stands at chunk 0: {got:?}"
     );
+}
+
+/// A member with `shop.docs` under merge policy `field` and its vectors configured.
+fn member_with_a_field_collection(vectors: Vectors) -> Member {
+    let m = member();
+    m.engine.create_collection_with_policy("shop", "docs", MergePolicy::Field, None).unwrap();
+    m.engine.configure_vectors("shop", "docs", config(vectors)).unwrap();
+    m
+}
+
+/// The `source_lives` of the row at chunk `n` of document 1, as stored.
+fn the_lives_stored_at(m: &Member, n: u32) -> Option<Vec<bson::Bson>> {
+    m.engine
+        .get(&m.shadow(), &key(n))
+        .unwrap()
+        .map(|row| row.get_array("source_lives").expect("CLAIM: the key is stored").clone())
+}
+
+/// A client never supplies the lives its vectors were made from, and the server fills them from the document it reads:
+/// a body that names them is refused, and a put that does not is stored with the lives alive in the document's state
+/// (none for a `document` collection).
+#[tokio::test]
+async fn the_lives_of_a_clients_vectors_are_the_servers_and_a_client_cannot_supply_them() {
+    for field in [true, false] {
+        let m = if field {
+            member_with_a_field_collection(Vectors::Client)
+        } else {
+            member_with_the_collection(Vectors::Client)
+        };
+        m.insert_the_document();
+        later();
+        let supplied = json!([{
+            "chunk": 0,
+            "vector": [0.0, 1.0, 0.0],
+            "text": "client zero",
+            "source_lives": [],
+        }]);
+        let (status, body) = m.call("PUT", VECTORS_OF_ONE, Some(supplied)).await;
+        assert_eq!(
+            (status, body["error"].as_str(), the_lives_stored_at(&m, 0)),
+            (422, Some("bad_request"), None),
+            "CLAIM (field: {field}): a body that names the lives is refused, and nothing is stored: {body:?}"
+        );
+        // The refusal is the one every field the route does not define gets, not one made for this name.
+        let (status, body) = m
+            .call(
+                "PUT",
+                VECTORS_OF_ONE,
+                Some(json!([{ "chunk": 0, "vector": [0.0, 1.0, 0.0], "text": "x", "nope": 1 }])),
+            )
+            .await;
+        assert_eq!(
+            (status, body["error"].as_str(), the_lives_stored_at(&m, 0)),
+            (422, Some("bad_request"), None),
+            "CLAIM (field: {field}): another field the route does not define is refused the same way: {body:?}"
+        );
+        m.the_client_puts_three_chunks().await;
+        let life = m.engine.read_source(&m.docs(), &DocId::Int64(1), &[]).unwrap().unwrap().lives;
+        assert_eq!(life.len(), usize::from(field), "premise: a field document has one life");
+        let want: Vec<bson::Bson> =
+            life.iter().map(|stamp| bson::serialize_to_bson(stamp).unwrap()).collect();
+        assert_eq!(
+            (0..3).map(|n| the_lives_stored_at(&m, n)).collect::<Vec<_>>(),
+            vec![Some(want.clone()); 3],
+            "CLAIM (field: {field}): every stored chunk names the lives alive in the document's state"
+        );
+        let (status, answer) = m.the_client_deletes_the_vectors().await;
+        assert_eq!(status, 200, "premise: the delete is answered: {answer:?}");
+        assert_eq!(
+            the_lives_stored_at(&m, 0),
+            Some(want),
+            "CLAIM (field: {field}): so does the client's empty set"
+        );
+    }
 }

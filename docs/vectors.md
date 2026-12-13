@@ -17,6 +17,18 @@ A vector-enabled collection gets a **shadow collection** — an ordinary
 collection named `{coll}.__vectors`, stored the same way as any other, holding
 one document per *chunk* of one source document.
 
+The shadow collection is the server's. **A write to it by its name is refused**
+with `400 bad_request` (an insert, a bulk insert, a replace, an update, a delete,
+a find and modify, a TTL index, or a unique index), whatever state it is in, and
+nothing is written: a chunk carries the set it belongs to and the version of the
+document it was made from, and a write by name could set either to anything; and
+a unique index would let a client fail the server's own writes of vectors. An
+index that is not unique is taken. `$out` and `$merge` into the shadow
+collection's name are refused too, as any name ending in `.__vectors` is refused
+as a target: `400 bad_request`, the message naming the reserved suffix. Put or
+delete a document's vectors through its own `…/docs/{id}/vectors` route. Reading,
+aggregating, watching and dropping the shadow collection by its name still work.
+
 Each chunk is stored under a String `_id` built from its source `_id` and its
 chunk number, `{source}#{chunk}`. Since 0.51.0 the `{source}` part is an
 encoding that tells every two documents apart ([ADR-239](decisions.md)): an
@@ -419,6 +431,7 @@ struct VectorRecord {
     chunk: u32,          // which chunk
     source_hlc: Hlc,     // the version this was embedded from
     source_oldest: Option<Hlc>, // the oldest data the text was made from
+    source_lives: Vec<Stamp>, // the lives of the document it was made from
     vector: Vec<f32>,
     text: String,
     config: Option<u64>, // the configuration this was embedded under (0.43.0)
@@ -438,6 +451,27 @@ the field does not read. It is needed because a version does not always say
 what the text is: under merge policy `field` a record's HLC is the newest write
 merged into it, so an older edit of the text that arrives after a newer edit of
 another field changes the text and leaves the HLC.
+
+`source_lives` says which lives of the document a set of chunks was made from,
+and it is the same on every chunk of a set. A document of merge policy `field`
+can have more than one life: an `_id` that is deleted and inserted again begins
+a new one, and a delete ends every life that had not seen it. A record's version
+is the newest write merged into the document, which can be a write to a life a
+delete had ended, so the version alone does not say which life a vector is of;
+the list does. It holds the whole stamp of every life that was alive in the
+state the set was made from (usually one), and it is empty in a collection of
+merge policy `document`, which has no lives. The server fills it from the same
+read that gives the version and the text, and a client never supplies it: a
+`PUT` of vectors whose body names it is refused (`422 bad_request`, as any
+field the route does not define is), and the vectors of a client are
+stored with the lives of the document as the server reads it. Like `text_fp`, a
+record without the field does not read.
+
+Under the `field` merge policy, a concurrent race can leave a lagging member
+without a document's vectors (a delete, a re-insert of the same `_id`, and a
+third member writing the new vectors before the lagging member has received the
+delete). Putting that document's vectors again through the client route heals it
+across the cluster.
 
 The version does the work of a queue:
 
@@ -557,9 +591,9 @@ collection's drop ([ADR-231](decisions.md), addendum).
   the floor that collection is made with over them, checks them before they can
   be read. Until it has, a search leaves out what the check will
   remove, so it can answer fewer than `k` hits, reading a document's vectors
-  leaves them out too, and reading or writing `<collection>.__vectors` by name (a
-  `find`, a `$lookup`, a change stream's open, a webhook's registration, a
-  write) is refused with `503 vectors_settling`; retry.
+  leaves them out too, and reading `<collection>.__vectors` by name (a
+  `find`, a `$lookup`, a change stream's open, a webhook's registration) is
+  refused with `503 vectors_settling`; retry.
 - **The same refusal answers where the vector collection stands and its
   collection does not.** Nothing bounds how long that lasts. A schema change
   addressed to the name is not refused, so where the collection never arrives,

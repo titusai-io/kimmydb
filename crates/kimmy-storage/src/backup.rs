@@ -112,6 +112,9 @@ const T_OPLOG_FIGURE: u8 = 20;
 const T_DROP_FACTS: u8 = 21;
 const T_ENDED_MARKS: u8 = 22;
 const T_REGISTER_DROPS: u8 = 23;
+// The removal records of the vector collections: what this member removed of each document's vectors, which a rewind
+// to a time before the removal reads to put the rows back. Tags 21 to 23 belong to another unit of the release.
+const T_VECTOR_REMOVALS: u8 = 24;
 
 /// What a backup or restore moved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -222,6 +225,7 @@ impl Engine {
             .to_vec());
         simple!(T_OPLOG_VERSIONS, tables::OPLOG_VERSIONS, <[u8]>::to_vec);
         simple!(T_OPLOG_FIGURE, tables::OPLOG_FIGURE, <[u8]>::to_vec);
+        simple!(T_VECTOR_REMOVALS, tables::VECTOR_REMOVALS, <[u8]>::to_vec);
         // An index tombstone travels for the reason a collection's does: a
         // restore that forgot it would rebuild the index on the next replay
         // of its creation (ADR-123).
@@ -510,6 +514,7 @@ fn restore_to_temp(
             let mut indexes_dropped = txn.open_table(tables::INDEXES_DROPPED)?;
             let mut missing = txn.open_table(tables::MISSING_THROUGH)?;
             let mut unapplied = txn.open_table(tables::OPLOG_UNAPPLIED)?;
+            let mut removals = txn.open_table(tables::VECTOR_REMOVALS)?;
             crate::register::open_tables(&txn)?;
             crate::ended_marks::open_tables(&txn)?;
 
@@ -610,6 +615,9 @@ fn restore_to_temp(
                     }
                     T_OPLOG_FIGURE => {
                         figure.insert(key.as_slice(), value.as_slice())?;
+                    }
+                    T_VECTOR_REMOVALS => {
+                        removals.insert(key.as_slice(), value.as_slice())?;
                     }
                     T_INDEXES_DROPPED => {
                         let (coll, rest) = split_u64(&key)?;
@@ -850,6 +858,7 @@ mod tests {
         "DROP_FACTS",
         "ENDED_MARKS",
         "REGISTER_DROPS",
+        "VECTOR_REMOVALS",
     ];
 
     /// The tables it does not, and why. Each is node-local or derived; the doc
@@ -879,6 +888,10 @@ mod tests {
         (
             "PURGE_NOT_BEFORE",
             "this member's own clock and requests (ADR-272, decision 5): a restore starts with no request in flight, so there is nothing to defer for",
+        ),
+        (
+            "VECTOR_CLEANUP_DUE",
+            "node-local pending vector cleanups for late chunks that arrived over a tombstone on this member",
         ),
         (
             "VECTOR_VERIFIED",
@@ -1033,8 +1046,14 @@ mod tests {
         // row, which the observation above gives. The drop facts and the ended marks are written by every drop, which this engine made;
         // the register's drop rows only for a swapped name.
         let register_tags = T_REGISTER..=T_REGISTER_NAMES;
+        // The removal records' tag (24) is written only for a member that removed vector rows, which this engine did not:
+        // `vector_removals.rs` and `tests/vector_removals.rs` read it from a backup of one that did.
         let expected: Vec<u8> = (1..=CARRIED.len() as u8)
-            .filter(|tag| !register_tags.contains(tag) && *tag != T_REGISTER_DROPS)
+            .filter(|tag| {
+                !register_tags.contains(tag)
+                    && *tag != T_REGISTER_DROPS
+                    && *tag != T_VECTOR_REMOVALS
+            })
             .collect();
         assert_eq!(
             tags.into_iter().collect::<Vec<u8>>(),

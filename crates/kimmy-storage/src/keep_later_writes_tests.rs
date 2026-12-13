@@ -94,6 +94,8 @@ fn chunk_of(source: i64, at: Hlc) -> VectorRecord {
         source_hlc: at,
         source_node: kimmy_core::NodeId::from_bytes([0; 16]),
         source_epoch: kimmy_core::Epoch::ZERO,
+        source_lives: Vec::new(),
+        marker: false,
         set: at,
         source_oldest: None,
         vector: vec![0.1, 0.2, 0.3, 0.4],

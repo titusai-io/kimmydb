@@ -36,6 +36,7 @@ pub mod type_names;
 pub mod validator;
 pub mod vector_meta;
 pub mod vector_record;
+pub mod vector_removal;
 pub mod version;
 
 #[cfg(test)]
@@ -66,5 +67,6 @@ pub use swap::{
 };
 pub use validator::{ValidationAction, ValidationLevel, ValidatorSpec};
 pub use vector_meta::{ChunkConfig, Metric, ProviderConfig, VectorConfig};
-pub use vector_record::{ChunkSource, SourceVersion, Unstamped, VectorRecord, similarity};
+pub use vector_record::{ChunkSource, SetHead, SourceVersion, Unstamped, VectorRecord, similarity};
+pub use vector_removal::{RefusalCause, RefusedRow, Removal, RemovalRecord, RemovedRow, SetRank};
 pub use version::VersionVector;

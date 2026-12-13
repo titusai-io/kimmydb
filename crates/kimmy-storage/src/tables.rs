@@ -272,6 +272,14 @@ pub const OPLOG_WITNESSED: TableDefinition<&[u8], &[u8]> = TableDefinition::new(
 /// (`Engine::figure_vector_in`): no H, and no member's grant, stands on an observation, which no window carries.
 pub const OPLOG_FIGURE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("oplog_figure");
 
+/// **The removal records of the vector collections**: `time (10 bytes, `Hlc::to_bytes`) || collection id (8
+/// bytes, big endian) || the encoded `_id` of the document` -> the BSON of a [`kimmy_core::Removal`]: the rows one
+/// transaction removed of one document's vectors, none removed by a tombstone or a log entry. The time is minted after
+/// the last row of the transaction, so the keys sort by it and retention collects a prefix. Carried by a backup (tag 24),
+/// read by a rewind, never sent to another member: it is what this member removed, and what another member holds is
+/// decided by its own door.
+pub const VECTOR_REMOVALS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("vector_removals");
+
 /// `oplog key -> ()`, for every entry this node appended as state rather than
 /// as history: a snapshot document (ADR-152's `Position::Hold`).
 ///
@@ -520,6 +528,15 @@ pub const META_RETENTION_REMOVED_END: &str = "retention_removed;";
 /// start time by a start the evidence cannot vouch for.
 pub const META_TOMBSTONE_HORIZON: &str = "gc:tombstone_horizon";
 
+/// `META`: **the highest set id of an empty set a collector of this member has removed** (`crate::empty_cutoff`):
+/// the id below which this member may have collected an empty set. No door stores an empty set whose set id
+/// is at or below it, because the set it ended was collected with the tombstone horizon past it and a late copy of it
+/// would end nothing and stand for ever. Raised by the collector only, to the highest id it removed in the transaction
+/// that removed it, never to a pass's cutoff; **never reset at open and never adopted from a sender at a join** (the
+/// tombstone horizon is). Carried by a backup like the rest of `META`. Absent: this member collected none, and every
+/// empty set is stored.
+pub const META_EMPTY_SETS_COLLECTED_THROUGH: &str = "vs:empty_sets_collected_through";
+
 /// Every point-in-time rewind this database has taken: its target, and per
 /// origin the newest stamp it discarded (`Engine::rewinds`); under this member's
 /// own origin, no lower than the newest tombstone it minted. A start resumes the
@@ -617,3 +634,11 @@ pub const REGISTER_VISIBLE: TableDefinition<&[u8], &[u8]> =
 /// carried by a backup**: it is this member's clock and this member's requests. Removed in the transaction of the chunk that
 /// empties the physical.
 pub const PURGE_NOT_BEFORE: TableDefinition<u64, u64> = TableDefinition::new("purge_not_before");
+
+/// `(parent collection id, encoded document key) -> encoded DocId (BSON { "id": _id })`:
+/// documents whose vector cleanup is due on this member because a chunk was stored while this
+/// member held a tombstone of the document. Written in the transaction that stores the chunk
+/// (entry, page, or converge), independent of the vector provider, and cleared in the cleanup's
+/// own transaction. Node-local and not carried by a backup.
+pub const VECTOR_CLEANUP_DUE: TableDefinition<(u64, &[u8]), &[u8]> =
+    TableDefinition::new("vector_cleanup_due");

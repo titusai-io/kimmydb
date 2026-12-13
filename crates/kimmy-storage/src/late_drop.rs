@@ -1017,7 +1017,14 @@ impl Engine {
                 }
                 None => plain.clone(),
             };
-            crate::live_count::put_bare_tombstone(txn, &mut docs, standing.id.0, key, &tombstone)?;
+            crate::live_count::put_bare_tombstone(
+                txn,
+                &mut docs,
+                standing.id.0,
+                key,
+                &tombstone,
+                crate::vector_removal::Why::Dropped,
+            )?;
         }
         for rewrite in &rewrites {
             crate::live_count::put_record(
@@ -1117,6 +1124,7 @@ impl Engine {
                     shadow.id.0,
                     key,
                     &tombstone,
+                    crate::vector_removal::Why::Dropped,
                 )?;
             }
         }
@@ -1774,6 +1782,7 @@ impl Engine {
                         shadow.id.0,
                         key,
                         &tombstone,
+                        crate::vector_removal::Why::Dropped,
                     )?;
                 }
             }

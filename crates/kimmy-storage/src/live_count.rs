@@ -227,12 +227,16 @@ pub(crate) fn put_record(
 
 /// [`put_record`] for a tombstone written with no oplog entry behind it
 /// (ADR-228): the digest row's `bare_max` rises with it.
+///
+/// `_why` says why the row it may replace names no removal record: a writer of the documents table does not compile
+/// until it says which case it is ([`crate::vector_removal::Why`]).
 pub(crate) fn put_bare_tombstone(
     txn: &WriteTxn<'_>,
     docs: &mut Docs<'_>,
     collection: u64,
     key: &[u8],
     record: &[u8],
+    _why: crate::vector_removal::Why,
 ) -> Result<()> {
     put_record(txn, docs, collection, key, record)?;
     let (stamp, _) = codec::doc_record_header(record)?;
@@ -242,11 +246,16 @@ pub(crate) fn put_bare_tombstone(
 
 /// Remove the record at `key` of `collection`, and move the collection's live
 /// count down if it was live. Whether a record was there.
+///
+/// `case` says which removal this is, and a writer does not compile until it does: the removal of a row of a vector
+/// collection is named in the transaction's removal record ([`crate::vector_removal::Case::Recorded`]), or it says why it
+/// names none.
 pub(crate) fn remove_record(
     txn: &WriteTxn<'_>,
     docs: &mut Docs<'_>,
     collection: u64,
     key: &[u8],
+    case: crate::vector_removal::Case<'_>,
 ) -> Result<bool> {
     let before = match docs.remove((collection, key))? {
         Some(previous) => codec::doc_record_view(previous.value())?,
@@ -255,6 +264,10 @@ pub(crate) fn remove_record(
     let mut pending = txn.live_counts().lock();
     pending.moved(collection, before.live, false);
     pending.wrote(collection, key, Some(&before), None);
+    drop(pending);
+    if let crate::vector_removal::Case::Recorded(note) = case {
+        txn.vector_removals().lock().note(*note)?;
+    }
     Ok(true)
 }
 
@@ -840,6 +853,7 @@ mod tests {
                 coll.id.0,
                 &key,
                 &codec::encode_doc_record(&kimmy_core::DocRecord::tombstone(stamp)),
+                crate::vector_removal::Why::TestOnly,
             )
             .unwrap();
             drop(docs);
@@ -867,7 +881,16 @@ mod tests {
                 &codec::encode_doc_record(&kimmy_core::DocRecord::tombstone(later)),
             )
             .unwrap();
-            assert!(remove_record(&txn, &mut docs, coll.id.0, &key).unwrap());
+            assert!(
+                remove_record(
+                    &txn,
+                    &mut docs,
+                    coll.id.0,
+                    &key,
+                    crate::vector_removal::Case::NoRecord(crate::vector_removal::Why::TestOnly)
+                )
+                .unwrap()
+            );
             drop(docs);
             txn.commit().unwrap();
         }

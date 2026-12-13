@@ -518,6 +518,16 @@ fn byo_config() -> VectorConfig {
     }
 }
 
+/// A life of a document this member does not hold, for a vector of such a document in a collection that merges by
+/// field: a record there names the lives it was made from, and a document that is not held has none to read.
+fn a_life_nobody_holds() -> Vec<Stamp> {
+    vec![Stamp::new(
+        Hlc::new(1, 0),
+        kimmy_core::NodeId::from_bytes([9; 16]),
+        kimmy_core::Epoch::ZERO,
+    )]
+}
+
 fn chunks_of(source: i64, n: usize) -> Vec<VectorRecord> {
     (0..n)
         .map(|chunk| VectorRecord {
@@ -526,6 +536,8 @@ fn chunks_of(source: i64, n: usize) -> Vec<VectorRecord> {
             source_hlc: Hlc::new(1, 0),
             source_node: kimmy_core::NodeId::from_bytes([0; 16]),
             source_epoch: kimmy_core::Epoch::ZERO,
+            source_lives: Vec::new(),
+            marker: false,
             set: Hlc::new(1, 0),
             source_oldest: Some(Hlc::new(1, 0)),
             vector: vec![1.0, 0.0, 0.0, 0.0],
@@ -1542,6 +1554,7 @@ fn a_drop_of_the_shadow_alone_removes_no_vector_of_a_document_no_drop_ended() {
     let mut chunk = chunks_of(1, 1);
     chunk[0].source_hlc = read.stamp.hlc;
     chunk[0].source_oldest = read.oldest;
+    chunk[0].source_lives = read.lives.clone();
     let on_b = b.get_collection("shop", &shadow).unwrap();
     assert_eq!(b.put_vectors(&on_b, &DocId::Int64(1), &chunk).unwrap(), 1, "premise: stored");
     assert!(read.stamp.hlc < dropped.hlc, "premise: the document is older than the drop");
@@ -1756,6 +1769,7 @@ fn stopped_after_the_commit_that_thins(config: VectorConfig) -> (Arc<Engine>, te
         let mut chunk = chunks_of(id, 1);
         chunk[0].source_hlc = read.stamp.hlc;
         chunk[0].source_oldest = read.oldest;
+        chunk[0].source_lives = read.lives.clone();
         assert_eq!(b.put_vectors(&standing, &DocId::Int64(id), &chunk).unwrap(), 1, "premise");
     }
     assert_eq!(
@@ -1765,6 +1779,7 @@ fn stopped_after_the_commit_that_thins(config: VectorConfig) -> (Arc<Engine>, te
     );
     let mut strays = chunks_of(STRAY, 1);
     strays[0].source_oldest = Some(dropped.hlc);
+    strays[0].source_lives = a_life_nobody_holds();
     assert_eq!(
         b.put_vectors(&standing, &DocId::Int64(STRAY), &strays).unwrap(),
         1,
@@ -2103,10 +2118,12 @@ fn a_document_thinned_ahead_of_the_sweep(config: VectorConfig) -> ThinnedAhead {
     let mut chunk = chunks_of(THINNED_AHEAD, 1);
     chunk[0].source_hlc = read.stamp.hlc;
     chunk[0].source_oldest = read.oldest;
+    chunk[0].source_lives = read.lives.clone();
     assert_eq!(a.put_vectors(&new_vectors, &id, &chunk).unwrap(), 1, "premise");
     let mut fillers = chunks_of(FILLER_VECTORS, SHADOW_ROWS);
     for filler in &mut fillers {
         filler.source_oldest = None;
+        filler.source_lives = a_life_nobody_holds();
     }
     let fill = DocId::Int64(FILLER_VECTORS);
     assert_eq!(a.put_vectors(&new_vectors, &fill, &fillers).unwrap(), SHADOW_ROWS, "premise");
@@ -2302,6 +2319,7 @@ fn from_a_member_behind(old: bson::Document, after: (&str, &str)) -> FromAMember
     let mut chunk = chunks_of(1, 1);
     chunk[0].source_hlc = read.stamp.hlc;
     chunk[0].source_oldest = read.oldest;
+    chunk[0].source_lives = read.lives.clone();
     let shadow = w.get_collection("shop", &vectors).unwrap();
     assert_eq!(w.put_vectors(&shadow, &DocId::Int64(1), &chunk).unwrap(), 1, "premise");
     let shadow_id = CollectionId::derive("shop", &vectors);
@@ -2411,6 +2429,7 @@ fn a_vector_made_from_the_thinned_document_at_the_same_version_is_stored() {
     let mut chunk = chunks_of(1, 1);
     chunk[0].source_hlc = read.stamp.hlc;
     chunk[0].source_oldest = read.oldest;
+    chunk[0].source_lives = read.lives.clone();
     let shadow = m.get_collection("shop", &shadow_name("orders")).unwrap();
     let stored = m.put_vectors(&shadow, &DocId::Int64(1), &chunk).unwrap();
     // What an exact search reads its candidates from.
@@ -2491,10 +2510,12 @@ fn a_held_vector_collection_that_owes_the_drop_nothing() -> HeldAhead {
     let mut chunk = chunks_of(THINNED_AHEAD, 1);
     chunk[0].source_hlc = read.stamp.hlc;
     chunk[0].source_oldest = read.oldest;
+    chunk[0].source_lives = read.lives.clone();
     assert_eq!(a.put_vectors(&new_vectors, &id, &chunk).unwrap(), 1, "premise");
     let mut fillers = chunks_of(FILLER_VECTORS, SHADOW_ROWS);
     for filler in &mut fillers {
         filler.source_oldest = None;
+        filler.source_lives = a_life_nobody_holds();
     }
     let fill = DocId::Int64(FILLER_VECTORS);
     assert_eq!(a.put_vectors(&new_vectors, &fill, &fillers).unwrap(), SHADOW_ROWS, "premise");
@@ -2700,6 +2721,7 @@ fn a_member_whose_vectors_nobody_else_heard_of(
     let mut chunk = chunks_of(1, 1);
     chunk[0].source_hlc = read.stamp.hlc;
     chunk[0].source_oldest = read.oldest;
+    chunk[0].source_lives = read.lives.clone();
     let shadow = w.get_collection("shop", &vectors).unwrap();
     assert_eq!(w.put_vectors(&shadow, &one, &chunk).unwrap(), 1, "premise: stored");
     let row: Vec<OplogEntry> = everything(&w)
@@ -3057,6 +3079,7 @@ fn a_dropped_collection_with_a_vector(an_earlier_life: bool) -> LaterDropped {
     let mut chunk = chunks_of(1, 1);
     chunk[0].source_hlc = read.stamp.hlc;
     chunk[0].source_oldest = read.oldest;
+    chunk[0].source_lives = read.lives.clone();
     let shadow = o.get_collection("shop", &shadow_name("orders")).unwrap();
     assert_eq!(o.put_vectors(&shadow, &one, &chunk).unwrap(), 1, "premise");
     let mut vectors = of_the_vectors_alone(&o);
@@ -3273,6 +3296,7 @@ fn a_clients_vector(m: &Engine, id: i64) -> (usize, Option<Hlc>) {
     let mut chunk = chunks_of(id, 1);
     chunk[0].source_hlc = read.stamp.hlc;
     chunk[0].source_oldest = read.oldest;
+    chunk[0].source_lives = read.lives.clone();
     (m.put_vectors(&shadow, &source, &chunk).unwrap(), read.oldest)
 }
 
@@ -3559,6 +3583,7 @@ fn the_commit_that_buries_a_document_of_its_id_alone_takes_a_clients_vector_of_i
         let mut chunk = chunks_of(id, 1);
         chunk[0].source_hlc = read.stamp.hlc;
         chunk[0].source_oldest = read.oldest;
+        chunk[0].source_lives = read.lives.clone();
         assert_eq!(
             b.put_vectors(&standing, &source, &chunk).unwrap(),
             1,
@@ -3643,6 +3668,7 @@ fn a_chunk_above_a_marker_with_no_record() -> UnderAMarker {
         let mut chunk = chunks_of(1, 1);
         chunk[0].source_hlc = read.stamp.hlc;
         chunk[0].source_oldest = read.oldest;
+        chunk[0].source_lives = read.lives.clone();
         chunk[0].text = text.into();
         chunk
     };
@@ -3784,6 +3810,7 @@ async fn a_stream_of_a_vector_collection_ends_when_a_sweep_takes_its_chunks() {
     let mut chunk = chunks_of(1, 1);
     chunk[0].source_hlc = read.stamp.hlc;
     chunk[0].source_oldest = read.oldest;
+    chunk[0].source_lives = read.lives.clone();
     assert_eq!(b.put_vectors(&standing, &DocId::Int64(1), &chunk).unwrap(), 1, "premise: a vector");
     let mut stream = b
         .watch(crate::WatchScope::Collection(shadow_of_orders()), crate::WatchOptions::default())

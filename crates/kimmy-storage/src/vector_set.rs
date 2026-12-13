@@ -1,7 +1,7 @@
 //! One set of a document's vectors on a member, in one order.
 //!
 //! Every vector record carries the id of the write that made it (`set`), and a document's sets are ordered by
-//! `(source_hlc, set)`: the version of the document a set was made from, then its id. A member holds the records of
+//! the whole stamp of the version of the document a set was made from, then its id. A member holds the records of
 //! one set of a document at a time, and a record that arrives, by any path, is asked first:
 //!
 //! - **lower** than the set held: refused, and nothing of it is stored;
@@ -18,7 +18,7 @@
 //! the sweep would remove it, and only then is the order asked.
 
 use bson::Document;
-use kimmy_core::{DocId, Hlc, VectorRecord};
+use kimmy_core::{DocId, Hlc, SetHead, VectorRecord};
 use redb::ReadableTable;
 
 use crate::codec;
@@ -37,12 +37,45 @@ pub(crate) struct RunRow {
     pub record: Option<VectorRecord>,
     /// Whether the record names the document whose run this is. A row there that does not is debris.
     pub named: bool,
+    /// The row's own stamp.
+    pub stamp: kimmy_core::Stamp,
 }
 
 impl RunRow {
-    /// The `(source_hlc, set)` of the set a named row belongs to.
-    fn order(&self) -> Option<(Hlc, Hlc)> {
-        self.record.as_ref().filter(|_| self.named).map(VectorRecord::order)
+    /// Which removal this row's is: a row of a set of the document is named in the removal record, with its rank and
+    /// (an empty set) kept whole; debris names no set and has nothing to put back.
+    fn removal_case<'a>(
+        &self,
+        shadow: &'a CollectionMeta,
+        source: &'a DocId,
+        cause: crate::vector_removal::Cause,
+    ) -> crate::vector_removal::Case<'a> {
+        use crate::vector_removal::{Case, Note, Why};
+        let (Some(record), true) = (self.record.as_ref(), self.named) else {
+            return Case::NoRecord(Why::Debris);
+        };
+        let Some(id) = self.document.get("_id").and_then(|id| DocId::try_from_bson(id).ok()) else {
+            return Case::NoRecord(Why::Debris);
+        };
+        Case::Recorded(Box::new(Note {
+            shadow,
+            source,
+            row: kimmy_core::RemovedRow {
+                id,
+                stamp: self.stamp,
+                rank: record.set_head().into(),
+                oldest: record.source_oldest,
+                empty_set: record.is_empty_set().then(|| record.clone()),
+                // Resolved at the commit, with the record's time.
+                cause: None,
+            },
+            cause,
+        }))
+    }
+
+    /// What the order of sets reads of the set a named row belongs to.
+    fn head(&self) -> Option<SetHead> {
+        self.record.as_ref().filter(|_| self.named).map(VectorRecord::set_head)
     }
 }
 
@@ -54,6 +87,20 @@ pub(crate) enum Door {
     Open { forced: bool },
     /// The record is lower than the set held: it is refused.
     Shut,
+    /// Under merge policy `field`, every life the arriving record names is ended on this member:
+    /// it is refused before the set order is asked.
+    EndedLives,
+}
+
+/// What the converge's door says of a row of a vector collection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Converge {
+    /// Hand the row to the apply path, which asks the order of sets.
+    Apply,
+    /// Leave the row. `Some` names it as refused in this transaction's record of the document.
+    Left(Option<kimmy_core::RefusalCause>),
+    /// This member holds none of the document: the set's id is asked against the horizon.
+    Young,
 }
 
 /// What a read of the run found, and what the order makes of an arriving set.
@@ -62,9 +109,9 @@ pub(crate) struct Held {
 }
 
 impl Held {
-    /// The highest set held: the order of the greatest named record.
-    pub fn highest(&self) -> Option<(Hlc, Hlc)> {
-        self.rows.iter().filter_map(RunRow::order).max()
+    /// The highest set held: the head of the greatest named record, by the order of sets.
+    pub fn highest(&self) -> Option<SetHead> {
+        self.rows.iter().filter_map(RunRow::head).max_by(SetHead::cmp_set)
     }
 
     /// The named records that are not an empty set, counted.
@@ -78,6 +125,18 @@ impl Held {
     /// Whether any record names the document.
     pub fn any_named(&self) -> bool {
         self.rows.iter().any(|row| row.named)
+    }
+}
+
+/// The parent collection of a vector shadow, read inside `txn`.
+fn parent_in_txn(txn: &WriteTxn<'_>, shadow: &CollectionMeta) -> Result<Option<CollectionMeta>> {
+    let Some(base) = kimmy_core::vector_meta::base_name(&shadow.name) else {
+        return Ok(None);
+    };
+    let collections = txn.open_table(tables::COLLECTIONS)?;
+    match collections.get((shadow.db.as_str(), base))? {
+        Some(raw) => Ok(Some(serde_json::from_slice::<CollectionMeta>(raw.value())?)),
+        None => Ok(None),
     }
 }
 
@@ -101,31 +160,40 @@ impl crate::Engine {
     ) -> Result<Held> {
         let docs = txn.open_table(tables::DOCS)?;
         let mut rows = Vec::new();
-        crate::vector_source::visit_run_records(&docs, shadow.id, source, |key, _, document| {
-            // A String `_id` may hold a `#`, so another document's chunk can sit inside this run: its key says whose
-            // it is, and it is not this document's to judge or to remove.
-            let of_this = document
-                .get("_id")
-                .and_then(|id| DocId::try_from_bson(id).ok())
-                .and_then(|id| VectorRecord::parse_id(&id))
-                .is_some_and(|(named, _)| named.is_of(source));
-            if of_this {
-                let record = bson::deserialize_from_document::<VectorRecord>(document.clone()).ok();
-                let named = record.as_ref().is_some_and(|r| r.source == *source);
-                rows.push(RunRow { key: key.to_vec(), document, record, named });
-            }
-            true
-        })?;
+        crate::vector_source::visit_run_records_stamped(
+            &docs,
+            shadow.id,
+            source,
+            |key, _, stamp, document| {
+                // A String `_id` may hold a `#`, so another document's chunk can sit inside this run: its key says whose
+                // it is, and it is not this document's to judge or to remove.
+                let of_this = document
+                    .get("_id")
+                    .and_then(|id| DocId::try_from_bson(id).ok())
+                    .and_then(|id| VectorRecord::parse_id(&id))
+                    .is_some_and(|(named, _)| named.is_of(source));
+                if of_this {
+                    let record =
+                        bson::deserialize_from_document::<VectorRecord>(document.clone()).ok();
+                    let named = record.as_ref().is_some_and(|r| r.source == *source);
+                    rows.push(RunRow { key: key.to_vec(), document, record, named, stamp });
+                }
+                true
+            },
+        )?;
         Ok(Held { rows })
     }
 
     /// Remove the rows `doomed` of `shadow`, in `txn`: the record and the entries in the ordinary indexes it holds. No
-    /// tombstone is left and no entry is logged. Returns the keys that went, for the caller to say whether any id of
-    /// the shadow was moved ([`moved_ids`]).
+    /// tombstone is left and no entry is logged; **the removal is named in the transaction's removal record of the
+    /// document `source`** (`vector_removal`), at its commit. Returns the keys that went, for the caller to say whether
+    /// any id of the shadow was moved ([`moved_ids`]).
     pub(crate) fn remove_vector_rows_in<'a>(
         &self,
         txn: &WriteTxn<'_>,
         shadow: &CollectionMeta,
+        source: &DocId,
+        cause: crate::vector_removal::Cause,
         doomed: impl IntoIterator<Item = &'a RunRow>,
     ) -> Result<Vec<Vec<u8>>> {
         let doomed: Vec<&RunRow> = doomed.into_iter().collect();
@@ -136,7 +204,13 @@ impl crate::Engine {
         {
             let mut docs = txn.open_table(tables::DOCS)?;
             for row in &doomed {
-                if crate::live_count::remove_record(txn, &mut docs, shadow.id.0, &row.key)? {
+                if crate::live_count::remove_record(
+                    txn,
+                    &mut docs,
+                    shadow.id.0,
+                    &row.key,
+                    row.removal_case(shadow, source, cause),
+                )? {
                     removed.push(*row);
                 }
             }
@@ -147,17 +221,25 @@ impl crate::Engine {
         Ok(removed.into_iter().map(|row| row.key.clone()).collect())
     }
 
-    /// A held set that is history by the bound in force is removed first, as the sweep would remove it: with no
-    /// record, and whatever the set that arrives would be. An empty set has no source cell, so it is never history.
+    /// A held set that is history by the bound in force is removed first, as the sweep would remove it, and whatever the
+    /// set that arrives would be. It is named in the removal record like any removal, and **its cause is the bound**
+    /// that made it history, so a rewind to before the drop puts it back and a rewind to after does not. An empty set
+    /// has no source cell, so it is never history.
     /// Returns what is left of the run, and the keys that went.
     pub(crate) fn remove_held_history_in(
         &self,
         txn: &WriteTxn<'_>,
         shadow: &CollectionMeta,
+        source: &DocId,
         held: Held,
     ) -> Result<(Held, Vec<Vec<u8>>)> {
         let (gone, kept) = self.split_held_history_in(txn, shadow, held)?;
-        let removed = self.remove_vector_rows_in(txn, shadow, &gone)?;
+        // What ended them is the bound: a drop, at its own time. A rewind to before it puts them back.
+        let cause = match bound_in_txn(txn, shadow)? {
+            Some(bound) => crate::vector_removal::Cause::At(bound),
+            None => crate::vector_removal::Cause::Unknown,
+        };
+        let removed = self.remove_vector_rows_in(txn, shadow, source, cause, &gone)?;
         Ok((kept, removed))
     }
 
@@ -178,36 +260,94 @@ impl crate::Engine {
         Ok((gone, Held { rows: kept }))
     }
 
+    /// Under merge policy `field`, remove held non-marker rows made from lives that are all ended
+    /// in `life_state`, naming them in this transaction's removal record before the set order is
+    /// asked. Cleanup markers are never removed here.
+    pub(crate) fn remove_held_ended_lives_in(
+        &self,
+        txn: &WriteTxn<'_>,
+        shadow: &CollectionMeta,
+        source: &DocId,
+        held: Held,
+        life_state: Option<&crate::vector_source::DocumentLifeState>,
+    ) -> Result<(Held, Vec<Vec<u8>>)> {
+        let Some(state) = life_state else {
+            return Ok((held, Vec::new()));
+        };
+        let (gone, kept): (Vec<RunRow>, Vec<RunRow>) = held.rows.into_iter().partition(|row| {
+            row.named
+                && row
+                    .record
+                    .as_ref()
+                    .is_some_and(|record| !record.marker && state.ended_by(&record.source_lives))
+        });
+        let removed = self.remove_vector_rows_in(
+            txn,
+            shadow,
+            source,
+            crate::vector_removal::Cause::Unknown,
+            &gone,
+        )?;
+        Ok((Held { rows: kept }, removed))
+    }
+
     /// The order's question for a record `incoming` that arrives from another member, by an entry, a page or a
     /// converge, asked in `txn` before row stamps are compared and so seeing what the run's earlier rows left. A held
-    /// set that is history goes first. Where the record is higher, every record that names the document goes, and the
-    /// answer is [`Door::Open`] with `forced`. Returns the answer and whether anything was removed. A removal that
-    /// leaves a key with no record (any key but `stored_at`, where the record is stored next) moves the ids of the
-    /// shadow, and is counted in this transaction.
+    /// set that is history goes first, and under `field` any held non-marker chunk made from ended lives goes first
+    /// and any arriving non-marker chunk made from ended lives is refused before the set order is asked. Where the
+    /// record is higher, every record that names the document goes, and the answer is [`Door::Open`] with `forced`.
+    /// Returns the answer and whether anything was removed. A removal that leaves a key with no record (any key but
+    /// `stored_at`, where the record is stored next) moves the ids of the shadow, and is counted in this transaction.
     pub(crate) fn ask_the_set_door(
         &self,
         txn: &WriteTxn<'_>,
         shadow: &CollectionMeta,
         incoming: &VectorRecord,
         stored_at: &[u8],
+        arrived_at: Hlc,
     ) -> Result<(Door, bool)> {
+        let life_state = match parent_in_txn(txn, shadow)? {
+            Some(parent) => self.document_life_state_in(txn, &parent, &incoming.source)?,
+            None => None,
+        };
         let held = self.read_run_in(txn, shadow, &incoming.source)?;
-        if !held.any_named() {
-            return Ok((Door::Open { forced: false }, false));
-        }
-        let (held, mut removed) = self.remove_held_history_in(txn, shadow, held)?;
-        let door = match held.highest() {
-            None => Door::Open { forced: false },
-            Some(highest) if incoming.order() < highest => Door::Shut,
-            Some(highest) if incoming.order() > highest => {
-                removed.extend(self.remove_vector_rows_in(
-                    txn,
-                    shadow,
-                    held.rows.iter().filter(|r| r.named),
-                )?);
-                Door::Open { forced: true }
+        let (held, mut removed) = if held.any_named() {
+            let (held, mut removed) =
+                self.remove_held_history_in(txn, shadow, &incoming.source, held)?;
+            let (held, ended_removed) = self.remove_held_ended_lives_in(
+                txn,
+                shadow,
+                &incoming.source,
+                held,
+                life_state.as_ref(),
+            )?;
+            removed.extend(ended_removed);
+            (held, removed)
+        } else {
+            (held, Vec::new())
+        };
+        let door = if !incoming.marker
+            && life_state.as_ref().is_some_and(|state| state.ended_by(&incoming.source_lives))
+        {
+            Door::EndedLives
+        } else {
+            let incoming_head = incoming.set_head();
+            match held.highest() {
+                None => Door::Open { forced: false },
+                Some(highest) if incoming_head.cmp_set(&highest).is_lt() => Door::Shut,
+                Some(highest) if incoming_head.cmp_set(&highest).is_gt() => {
+                    removed.extend(self.remove_vector_rows_in(
+                        txn,
+                        shadow,
+                        &incoming.source,
+                        // The row that ended them is stamped `arrived_at`, whenever it reached this member.
+                        crate::vector_removal::Cause::At(arrived_at),
+                        held.rows.iter().filter(|r| r.named),
+                    )?);
+                    Door::Open { forced: true }
+                }
+                Some(_) => Door::Open { forced: false },
             }
-            Some(_) => Door::Open { forced: false },
         };
         if removed.iter().any(|key| key.as_slice() != stored_at) {
             crate::vectors::bump_vector_renames(txn, &[shadow.id])?;
@@ -215,9 +355,48 @@ impl crate::Engine {
         if !removed.is_empty()
             && let Some(base) = kimmy_core::vector_meta::base_name(&shadow.name)
         {
+            // The document's set was ended by a row of another member: its embedding mark is judged before this commit,
+            // and the index is told when it has landed, whether or not a row of the arrival is stored (VS-14).
             txn.note_a_replicated_vector_row(&shadow.db, base, incoming.source.clone());
+            txn.note_vector_rows_removed(shadow.id);
         }
         Ok((door, !removed.is_empty()))
+    }
+
+    /// **The converge's door for a row of a vector collection.** A converge page is a repair, and it must not
+    /// bring back what this member ended, so a row is taken only where one of three rules lets it:
+    ///
+    /// 1. **The collection owes a sweep** (a life whose floor is not yet set): a row is applied only where it is of the
+    ///    set this member holds and its key is held, and every other row is left, with the order of sets not asked. A row
+    ///    lower than a set held that is not itself history is named as refused; a row of no set held, a higher one, or one
+    ///    lower than only history is left with no name.
+    /// 2. **Otherwise, and the member holds a row of the document:** the apply path decides, by the order of sets, the
+    ///    removal of what a higher set ends, and the cutoff of the empty sets. The young test is not asked.
+    /// 3. **Otherwise, the member holds none of the document:** the young test decides, and it reads **the set's id and
+    ///    never the row's stamp**, so a set is taken whole or left whole, whatever its rows' stamps are.
+    pub(crate) fn converge_door_in(
+        &self,
+        txn: &WriteTxn<'_>,
+        shadow: &CollectionMeta,
+        record: &VectorRecord,
+        key_held: bool,
+        owes_a_sweep: bool,
+    ) -> Result<Converge> {
+        let held = self.read_run_in(txn, shadow, &record.source)?;
+        if owes_a_sweep {
+            let (_, kept) = self.split_held_history_in(txn, shadow, held)?;
+            return Ok(match kept.highest() {
+                Some(highest) => match record.set_head().cmp_set(&highest) {
+                    std::cmp::Ordering::Equal if key_held => Converge::Apply,
+                    std::cmp::Ordering::Less => {
+                        Converge::Left(Some(kimmy_core::RefusalCause::LowerThanTheSetHeld))
+                    }
+                    _ => Converge::Left(None),
+                },
+                None => Converge::Left(None),
+            });
+        }
+        Ok(if held.any_named() { Converge::Apply } else { Converge::Young })
     }
 
     /// The record an entry carries for a vector collection, where it is one: its body reads as a vector record.
@@ -287,6 +466,8 @@ mod tests {
             source_hlc: Hlc::new(version, 0),
             source_node: kimmy_core::NodeId::from_bytes([0; 16]),
             source_epoch: kimmy_core::Epoch::ZERO,
+            source_lives: Vec::new(),
+            marker: false,
             set: Hlc::new(version, 0),
             source_oldest: oldest.map(|ms| Hlc::new(ms, 0)),
             vector: vec![n as f32, 1.0],
@@ -367,5 +548,40 @@ mod tests {
             "CLAIM: the put is stored, the set held being history"
         );
         assert_eq!(the_text_held(&engine, &shadow), ["0:R"], "CLAIM: and stands alone");
+    }
+    /// The highest set held is the greatest by the whole stamp: at one source hlc the higher node, then the higher
+    /// epoch, whatever the set ids (CB-3).
+    fn record_stamp() -> Stamp {
+        Stamp::new(Hlc::ZERO, NodeId::from_bytes([0; 16]), Epoch::ZERO)
+    }
+
+    #[test]
+    fn the_highest_set_held_is_the_greatest_by_the_whole_stamp() {
+        let row = |node: u8, epoch: u64, set: u64| {
+            let record = VectorRecord {
+                source_node: NodeId::from_bytes([node; 16]),
+                source_epoch: Epoch::from_u64(epoch),
+                source_lives: Vec::new(),
+                marker: false,
+                set: Hlc::new(set, 0),
+                ..chunk(0, 100, None, "x")
+            };
+            RunRow {
+                key: Vec::new(),
+                document: bson::Document::new(),
+                record: Some(record),
+                named: true,
+                stamp: record_stamp(),
+            }
+        };
+        let held = Held { rows: vec![row(1, 0, 900), row(9, 0, 100), row(5, 3, 500)] };
+        let top = held.highest().expect("a set is held");
+        assert_eq!(
+            (top.source_stamp.node, top.set),
+            (NodeId::from_bytes([9; 16]), Hlc::new(100, 0)),
+            "CLAIM: the higher node outranks the higher set id"
+        );
+        let held = Held { rows: vec![row(5, 2, 900), row(5, 7, 100)] };
+        assert_eq!(held.highest().unwrap().set, Hlc::new(100, 0), "CLAIM: then the higher epoch");
     }
 }

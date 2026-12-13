@@ -81,6 +81,8 @@ fn set_of(m: &Member, chunks: &[(u32, &str)]) {
             source_hlc: read.stamp.hlc,
             source_node: kimmy_core::NodeId::from_bytes([0; 16]),
             source_epoch: kimmy_core::Epoch::ZERO,
+            source_lives: Vec::new(),
+            marker: false,
             set,
             vector: vec![*chunk as f32, 1.0, 0.0, 0.0],
             text: (*text).to_string(),
@@ -126,7 +128,6 @@ fn the_door_removes_two_rows_no_writer_deletes() -> World {
 
 /// a rewind to T, before Y's set, puts all three of X's chunks back.
 #[test]
-#[ignore = "red until M2: CB-h"]
 fn a_rewind_to_before_a_set_that_removed_rows_by_arrival_puts_back_every_chunk() {
     let w = the_door_removes_two_rows_no_writer_deletes();
     let mut backup = Vec::new();
@@ -142,15 +143,14 @@ fn a_rewind_to_before_a_set_that_removed_rows_by_arrival_puts_back_every_chunk()
     let after = texts(&store);
     println!("the rewind answers {answer:?}; after: {after:?}");
     assert!(
-        answer.is_err() || after == ["x zero", "x one", "x two"],
-        "CLAIM: the rewind either stops or puts back all three chunks: {answer:?} {after:?}"
+        answer.is_ok() && after == ["x zero", "x one", "x two"],
+        "CLAIM: the rewind goes through and puts back all three chunks, from the log: {answer:?} {after:?}"
     );
 }
 
 /// a watcher of the vector collection is told that the rows the arrival removed are gone: a delete of each, or the
 /// end of its stream.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "red until M2: CB-i"]
 async fn a_watcher_of_the_vector_collection_is_told_of_rows_an_arrival_removed() {
     let x = member();
     x.engine.create_collection_with_policy("shop", "orders", MergePolicy::Document, None).unwrap();

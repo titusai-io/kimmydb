@@ -166,6 +166,11 @@ fn stored_stamp(e: &Engine) -> Hlc {
     e.document_stamp(&orders_of(e), &one()).unwrap().expect("premise: document 1").hlc
 }
 
+/// The lives alive in document 1's stored state: what a record made from it carries as `source_lives`.
+fn lives_of(e: &Engine) -> Vec<kimmy_core::Stamp> {
+    e.read_source(&orders_of(e), &one(), &[]).unwrap().expect("premise: document 1").lives
+}
+
 fn records_of(e: &Engine, collection: &str, id: &DocId) -> Vec<VectorRecord> {
     let name = kimmy_core::vector_meta::shadow_name(collection);
     let Ok(shadow) = e.get_collection("shop", &name) else { return Vec::new() };
@@ -597,6 +602,8 @@ async fn an_older_delete_that_leaves_the_document_alive_removes_no_client_vector
         source_hlc: stored_stamp(&world.a),
         source_node: kimmy_core::NodeId::from_bytes([0; 16]),
         source_epoch: kimmy_core::Epoch::ZERO,
+        source_lives: lives_of(&world.a),
+        marker: false,
         set: stored_stamp(&world.a),
         source_oldest: Some(stored_stamp(&world.a)),
         vector: vec![1.0, 0.0, 0.0, 0.0],
@@ -1420,6 +1427,8 @@ fn the_client_puts_a_vector(m: &Engine) {
         source_hlc: stored_stamp(m),
         source_node: kimmy_core::NodeId::from_bytes([0; 16]),
         source_epoch: kimmy_core::Epoch::ZERO,
+        source_lives: lives_of(m),
+        marker: false,
         set: m.new_vector_set(),
         source_oldest: None,
         vector: vec![1.0, 0.0, 0.0, 0.0],
@@ -1905,7 +1914,8 @@ fn stores_a_mixed_set(a: &Engine) {
     let shadow = a
         .get_collection("shop", &kimmy_core::vector_meta::shadow_name("orders"))
         .expect("premise: a shadow");
-    let record = stored_stamp(a);
+    let stamp = a.document_stamp(&orders_of(a), &one()).unwrap().expect("premise: document 1");
+    let record = stamp.hlc;
     let config = orders_of(a).vector.expect("premise: configured").fingerprint();
     // One set, minted now, so that it replaces the set the worker made.
     let set = a.new_vector_set();
@@ -1913,8 +1923,10 @@ fn stores_a_mixed_set(a: &Engine) {
         source: one(),
         chunk,
         source_hlc: record,
-        source_node: kimmy_core::NodeId::from_bytes([0; 16]),
-        source_epoch: kimmy_core::Epoch::ZERO,
+        source_node: stamp.node,
+        source_epoch: stamp.epoch,
+        source_lives: lives_of(a),
+        marker: false,
         set,
         source_oldest: Some(record),
         vector: vec![1.0, 0.0, 0.0, 0.0],
@@ -2164,6 +2176,8 @@ fn stores_a_current_set(a: &Engine) {
         source_hlc: record,
         source_node: kimmy_core::NodeId::from_bytes([0; 16]),
         source_epoch: kimmy_core::Epoch::ZERO,
+        source_lives: lives_of(a),
+        marker: false,
         set: record,
         source_oldest: Some(record),
         vector: vec![1.0, 0.0, 0.0, 0.0],
@@ -2279,6 +2293,7 @@ fn removals_that_leave_no_set_beside_no_text_store_no_mark() {
             &shadow,
             &one(),
             a.document_stamp(&orders_of(&a), &one()).unwrap().expect("premise: document 1"),
+            a.read_source(&orders_of(&a), &one(), &[]).unwrap().expect("premise: document 1").lives,
             config,
             kimmy_storage::text_fingerprint("")
         )
@@ -2381,6 +2396,8 @@ async fn a_client_vector_and_a_stopped_worker()
         source_hlc: source,
         source_node: kimmy_core::NodeId::from_bytes([0; 16]),
         source_epoch: kimmy_core::Epoch::ZERO,
+        source_lives: Vec::new(),
+        marker: false,
         set: source,
         source_oldest: Some(source),
         vector: vec![1.0, 0.0, 0.0, 0.0],

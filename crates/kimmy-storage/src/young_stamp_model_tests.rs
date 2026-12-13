@@ -840,7 +840,13 @@ fn old_release_collects(e: &Engine, cutoff: Hlc) -> crate::Result<usize> {
     {
         let mut table = txn.open_table(tables::DOCS)?;
         for (c, k) in &docs {
-            crate::live_count::remove_record(&txn, &mut table, *c, k)?;
+            crate::live_count::remove_record(
+                &txn,
+                &mut table,
+                *c,
+                k,
+                crate::vector_removal::Case::NoRecord(crate::vector_removal::Why::TestOnly),
+            )?;
         }
         let mut dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
         for id in &colls {

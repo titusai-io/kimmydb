@@ -396,6 +396,7 @@ fn a_bare_tombstone_under_a_real_origin_still_defers_until_the_cut_covers_it() {
             orders.id.0,
             &key,
             &codec::encode_doc_record(&tombstone),
+            crate::vector_removal::Why::TestOnly,
         )
         .unwrap();
         drop(docs);

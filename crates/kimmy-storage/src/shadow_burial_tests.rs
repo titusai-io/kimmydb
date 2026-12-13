@@ -168,6 +168,8 @@ fn member_with_vectors(stages: &[&OplogEntry]) -> (Engine, tempfile::TempDir) {
             source_hlc: Hlc::new(1, 0),
             source_node: kimmy_core::NodeId::from_bytes([0; 16]),
             source_epoch: kimmy_core::Epoch::ZERO,
+            source_lives: Vec::new(),
+            marker: false,
             set: Hlc::new(1, 0),
             source_oldest: None,
             vector: vec![1.0, 0.0, 0.0, 0.0],

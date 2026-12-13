@@ -102,6 +102,83 @@ pub struct SourceRead {
     /// time, under `field` [`oldest_counted_cell`] over the paths asked for, and for a read that asks for none, a
     /// client's, the stamp of the document's life where no cell is counted.
     pub oldest: Option<Hlc>,
+    /// The lives alive in this state, by their whole stamps, in stamp order: what a vector made from it carries as its
+    /// `source_lives`. Under merge policy `field` the state's alive lives (none for a tombstone, whose lives are all
+    /// ended); under `document`, none. **Read with the stamp, the document and `oldest`, in one read.**
+    pub lives: Vec<Stamp>,
+}
+
+/// The whole stamp a life of a merge state is known by.
+pub(crate) fn life_stamp(life: kimmy_core::merge_state::MStamp) -> Stamp {
+    Stamp::new(life.hlc, life.writer.node, life.writer.epoch)
+}
+
+/// The merge-state stamp corresponding to a stored life stamp.
+pub(crate) fn mstamp_of(stamp: Stamp) -> kimmy_core::merge_state::MStamp {
+    kimmy_core::merge_state::MStamp {
+        hlc: stamp.hlc,
+        writer: kimmy_core::Origin::new(stamp.node, stamp.epoch),
+    }
+}
+
+/// The stored merge state of a `field` document inside a writer's transaction, with the
+/// collection's join options. Both live documents and tombstones keep their merge state, so the
+/// ended-life test works whether the document stands or is gone.
+pub(crate) struct DocumentLifeState {
+    state: MergeState,
+    options: kimmy_core::merge_state::JoinOptions,
+}
+
+impl DocumentLifeState {
+    /// Whether a record naming `lives` was made from ended lives on this member.
+    ///
+    /// A record is made from ended lives when it names at least one life and **every** life it
+    /// names is ended here: held as dead in the stored state, or absent from the stored state with
+    /// an HLC strictly below the state's horizon. A life absent from the state at or above the
+    /// horizon is not judged — this member lags and keeps the record.
+    pub(crate) fn ended_by(&self, lives: &[Stamp]) -> bool {
+        if lives.is_empty() {
+            return false;
+        }
+        let alive: std::collections::BTreeSet<_> =
+            self.state.alive(&self.options).into_iter().collect();
+        let horizon = self.state.horizon(&self.options);
+        lives.iter().all(|&stamp| {
+            let life = mstamp_of(stamp);
+            if self.state.lives.contains_key(&life) {
+                !alive.contains(&life)
+            } else {
+                stamp.hlc < horizon
+            }
+        })
+    }
+
+    /// The lives alive in this stored state, in stamp order.
+    pub(crate) fn alive_lives(&self) -> Vec<Stamp> {
+        self.state.alive(&self.options).into_iter().map(life_stamp).collect()
+    }
+
+    /// The lives held by this stored state that are ended (not alive), in stamp order.
+    pub(crate) fn ended_lives(&self) -> Vec<Stamp> {
+        let alive: std::collections::BTreeSet<_> =
+            self.state.alive(&self.options).into_iter().collect();
+        self.state
+            .lives
+            .keys()
+            .filter(|life| !alive.contains(*life))
+            .map(|life| life_stamp(*life))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holds_life(&self, stamp: Stamp) -> bool {
+        self.state.lives.contains_key(&mstamp_of(stamp))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn horizon(&self) -> Hlc {
+        self.state.horizon(&self.options)
+    }
 }
 
 fn is_the_id(path: &Path) -> bool {
@@ -242,6 +319,18 @@ pub(crate) fn visit_run_records(
     source: &DocId,
     mut visit: impl FnMut(&[u8], usize, Document) -> bool,
 ) -> Result<bool> {
+    visit_run_records_stamped(docs, shadow, source, |key, stored, _, document| {
+        visit(key, stored, document)
+    })
+}
+
+/// [`visit_run_records`], and each record's own stamp (its row stamp) beside it.
+pub(crate) fn visit_run_records_stamped(
+    docs: &impl ReadableTable<(u64, &'static [u8]), &'static [u8]>,
+    shadow: CollectionId,
+    source: &DocId,
+    mut visit: impl FnMut(&[u8], usize, kimmy_core::Stamp, Document) -> bool,
+) -> Result<bool> {
     let after = kimmy_core::keyenc::encode(&bson::Bson::String(VectorRecord::run_prefix(source)))?;
     // A string's key is its escaped bytes and a two-byte end, so every key of the run begins with the prefix's key
     // less that end, and the run's keys sort together.
@@ -253,10 +342,12 @@ pub(crate) fn visit_run_records(
         if key.value().0 != shadow.0 || !key.value().1.starts_with(run) {
             break;
         }
-        let Some(document) = codec::decode_doc_record(value.value())?.document()? else {
+        let record = codec::decode_doc_record(value.value())?;
+        let stamp = record.stamp;
+        let Some(document) = record.document()? else {
             continue;
         };
-        if !visit(key.value().1, value.value().len(), document) {
+        if !visit(key.value().1, value.value().len(), stamp, document) {
             return Ok(false);
         }
     }
@@ -385,6 +476,7 @@ impl Engine {
         let history = chunk_source_is_history(&collections, &dropped, shadow, body)?;
         if history {
             self.count_vector_source_refusals(1);
+            crate::vector_removal::Unnamed::History.say();
         }
         Ok(history)
     }
@@ -407,6 +499,7 @@ impl Engine {
         };
         if history {
             self.count_vector_source_refusals(1);
+            crate::vector_removal::Unnamed::History.say();
         }
         Ok(history)
     }
@@ -588,21 +681,65 @@ impl Engine {
         let Some(raw) = docs.get((coll.id.0, key.as_slice()))? else {
             return Ok(None);
         };
-        let (record, oldest) = match coll.merge_policy {
+        #[cfg(test)]
+        source_seam::between_the_reads();
+        let (record, oldest, lives) = match coll.merge_policy {
             MergePolicy::Document => {
                 let record = codec::decode_doc_record(raw.value())?;
                 let oldest = Some(record.stamp.hlc);
-                (record, oldest)
+                (record, oldest, Vec::new())
             }
             MergePolicy::Field => {
                 let record = codec::decode_doc_record_with_meta(raw.value())?;
                 let state = field_write::load(record.meta.as_deref())?;
                 let oldest = source_oldest(&state, paths);
-                (record, oldest)
+                let options = self.field_writer(coll)?.options();
+                let lives = state.alive(&options).into_iter().map(life_stamp).collect();
+                (record, oldest, lives)
             }
         };
         let document = record.document()?;
-        Ok(Some(SourceRead { stamp: record.stamp, document, oldest }))
+        Ok(Some(SourceRead { stamp: record.stamp, document, oldest, lives }))
+    }
+
+    /// Read the stored merge state of `source` in `parent` inside `txn`, for the ended-life test
+    /// and life inspection. Works for both live documents and tombstones (a `field` tombstone keeps
+    /// its merge state). Returns `None` for a `document` collection, a missing record, or a bare
+    /// record with no merge state.
+    pub(crate) fn document_life_state_in(
+        &self,
+        txn: &crate::engine::WriteTxn<'_>,
+        parent: &CollectionMeta,
+        source: &DocId,
+    ) -> Result<Option<DocumentLifeState>> {
+        if parent.merge_policy != MergePolicy::Field {
+            return Ok(None);
+        }
+        let key = crate::docs::doc_key(source)?;
+        let docs = txn.open_table(tables::DOCS)?;
+        let Some(raw) = docs.get((parent.id.0, key.as_slice()))? else {
+            return Ok(None);
+        };
+        let record = codec::decode_doc_record_with_meta(raw.value())?;
+        let Some(meta) = record.meta.as_deref() else {
+            return Ok(None);
+        };
+        let state = field_write::load(Some(meta))?;
+        let options = self.field_writer(parent)?.options();
+        Ok(Some(DocumentLifeState { state, options }))
+    }
+
+    /// The single ended-life test: whether `record` was made from lives that are all ended in the
+    /// stored state of `parent` inside `txn`.
+    pub(crate) fn record_ended_by_lives_in(
+        &self,
+        txn: &crate::engine::WriteTxn<'_>,
+        parent: &CollectionMeta,
+        record: &VectorRecord,
+    ) -> Result<bool> {
+        Ok(self
+            .document_life_state_in(txn, parent, &record.source)?
+            .is_some_and(|state| state.ended_by(&record.source_lives)))
     }
 
     /// Whether the chunk `record`, of the shadow `shadow`, was made from what its parent's bound has ended: the test
@@ -639,6 +776,27 @@ pub(crate) mod run_rows {
 
     pub(crate) fn count() -> usize {
         COUNT.with(Cell::get)
+    }
+}
+
+/// Test-only: run something after [`Engine::read_source`] has read the stored record and before it reads anything else.
+/// What a source read gives is of one moment, which only a change made there can show.
+#[cfg(test)]
+pub(crate) mod source_seam {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn run_between_the_next_reads(hook: impl FnOnce() + 'static) {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(crate) fn between_the_reads() {
+        if let Some(hook) = HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
     }
 }
 

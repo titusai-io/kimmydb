@@ -40,6 +40,8 @@ mod collection_mark;
 #[cfg(test)]
 mod conflict_event_tests;
 mod conflict_winner;
+mod empty_collector;
+mod empty_cutoff;
 mod ended_marks;
 mod field_write;
 pub mod health;
@@ -81,6 +83,7 @@ pub mod tables;
 pub mod test_pull;
 mod tombstone_horizon;
 pub mod validator;
+mod vector_removal;
 mod vector_set;
 mod vector_source;
 pub mod vectors;
@@ -617,6 +620,8 @@ mod arrival_position_tests;
 mod retention_record_tests;
 
 #[cfg(test)]
+mod rewind_slice_tests;
+#[cfg(test)]
 mod st_c1_tests;
 #[cfg(test)]
 mod st_conflict_h_tests;
@@ -636,3 +641,7 @@ mod st_repair_tests;
 mod st_s2_tests;
 #[cfg(test)]
 mod st_v1_tests;
+#[cfg(test)]
+mod vector_cutoff_tests;
+#[cfg(test)]
+mod vector_lives_tests;

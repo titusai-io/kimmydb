@@ -137,6 +137,8 @@ fn the_set(m: &Member, chunks: &[(u32, &str)]) -> Vec<VectorRecord> {
             source_hlc: read.stamp.hlc,
             source_node: kimmy_core::NodeId::from_bytes([0; 16]),
             source_epoch: kimmy_core::Epoch::ZERO,
+            source_lives: Vec::new(),
+            marker: false,
             set,
             vector: vec![*chunk as f32, 1.0, 0.0, 0.0],
             text: (*text).to_string(),
@@ -410,7 +412,6 @@ fn a_converge_with_a_newer_sets_chunk_removes_the_older_sets_other_chunks() {
 
 /// Chunks 0, 1, 2 are held, and one chunk is written: the writer's own tail is not sent as deletes.
 #[test]
-#[ignore = "red until M2: VS-23"]
 fn a_shorter_rewrite_sends_no_delete_for_the_chunks_it_leaves_out_and_they_are_gone() {
     let (a, _b) = two_with_the_document(Vectors::Client);
     writes(&a, &[(0, "old zero"), (1, "old one"), (2, "old two")]);
@@ -428,6 +429,15 @@ fn a_shorter_rewrite_sends_no_delete_for_the_chunks_it_leaves_out_and_they_are_g
         (the_text("new zero"), Vec::<DocId>::new()),
         "CLAIM: the chunks of the longer set are gone, and no delete of them is in the log: the newer set's \
          own entries tell the other members"
+    );
+    let records = a.engine.vector_removals().unwrap();
+    assert_eq!(
+        records
+            .iter()
+            .map(|r| r.removal.rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>())
+            .collect::<Vec<_>>(),
+        vec![tail.to_vec()],
+        "CLAIM: one removal record names the two rows the rewrite left out"
     );
 }
 
@@ -516,14 +526,12 @@ fn a_late_removal(vectors: Vectors) {
 }
 
 #[test]
-#[ignore = "red until M2: VS-27"]
 fn a_late_removal_of_a_deleted_documents_server_made_vectors_leaves_the_vectors_written_after_the_delete()
  {
     a_late_removal(Vectors::Server);
 }
 
 #[test]
-#[ignore = "red until M2: VS-27"]
 fn a_late_removal_of_a_deleted_documents_client_vectors_leaves_the_vectors_written_after_the_delete()
  {
     a_late_removal(Vectors::Client);
@@ -558,6 +566,8 @@ fn a_record(vectors: Vectors, chunk: u32, text: &str, version: Hlc) -> VectorRec
         source_hlc: version,
         source_node: kimmy_core::NodeId::from_bytes([0; 16]),
         source_epoch: kimmy_core::Epoch::ZERO,
+        source_lives: Vec::new(),
+        marker: false,
         set: version,
         vector: vec![chunk as f32, 1.0, 0.0, 0.0],
         text: text.to_string(),
@@ -802,7 +812,6 @@ fn a_longer_later_set_stays_whole_and_another_documents_chunk_in_the_run_is_not_
 
 /// A removal writes no tombstone, and a page does not carry one.
 #[test]
-#[ignore = "red until M2: VS-24"]
 fn a_removal_by_a_shorter_set_leaves_no_tombstone_and_a_page_carries_none() {
     let (a, _b) = two_with_the_document(Vectors::Client);
     writes(&a, &[(0, "old zero"), (1, "old one"), (2, "old two")]);
@@ -840,7 +849,6 @@ fn the_document_is_deleted(m: &Member) -> Stamp {
 }
 
 #[test]
-#[ignore = "red until M2: VS-26"]
 fn a_cleanup_leaves_one_empty_set_at_the_first_chunks_key_stamped_as_the_delete() {
     let (a, _b) = two_with_the_document(Vectors::Client);
     writes(&a, &[(0, "old zero"), (1, "old one"), (2, "old two")]);
@@ -873,6 +881,12 @@ fn a_cleanup_leaves_one_empty_set_at_the_first_chunks_key_stamped_as_the_delete(
         .filter(|e| e.kind == OpKind::Delete && e.collection == shadow(&a.engine).id)
         .count();
     assert_eq!(deletes, 0, "CLAIM: the cleanup sent no delete of a chunk");
+    let records = a.engine.vector_removals().unwrap();
+    assert_eq!(
+        records.iter().map(|r| r.removal.rows.len()).collect::<Vec<_>>(),
+        vec![2],
+        "CLAIM: one removal record, naming the two chunks the empty set did not take the place of"
+    );
 }
 
 #[test]
@@ -1059,6 +1073,7 @@ fn every_function_that_decodes_a_vector_collections_rows_is_listed() {
 
 const LISTED_DECODERS: &[&str] = &[
     "kimmy-storage/src/docs.rs::apply_remote_in_txn",
+    "kimmy-storage/src/empty_collector.rs::empty_set_of",
     "kimmy-storage/src/late_drop.rs::walk_the_shadows_sources",
     "kimmy-storage/src/vector_set.rs::read_run_in",
     "kimmy-storage/src/vector_set.rs::vector_record_of",
@@ -1247,6 +1262,7 @@ fn the_owner_has_no_vectors_to_make(m: &Member, version: Stamp) -> bool {
             &shadow(&m.engine),
             &one(),
             version,
+            Vec::new(),
             fingerprint,
             kimmy_storage::text_fingerprint(""),
         )
@@ -1327,6 +1343,7 @@ fn a_document_the_provider_refuses_for_good_keeps_its_vectors_made_under_the_cur
                 &shadow(&m.engine),
                 &one(),
                 stored,
+                Vec::new(),
                 config,
                 text_fp,
                 kimmy_core::Unstamped::Stale,
@@ -1343,5 +1360,138 @@ fn a_document_the_provider_refuses_for_good_keeps_its_vectors_made_under_the_cur
     assert!(
         is_empty_set(&left) && texts(&m.engine).is_empty(),
         "CLAIM: an empty set stands in their place and no reader shows it: {left:?}"
+    );
+}
+
+// -- CB-3: sets are ordered by the whole source stamp, then the set id ---------------------------------------------
+
+/// A one-chunk set of document 1 made from the version `(source_hlc, node, epoch)`, with the set id `set_ms`. Hand-made,
+/// so that two sets can share a source hlc and differ in the rest of the stamp.
+fn a_set_made_from(
+    source_hlc: u64,
+    node: u8,
+    epoch: u64,
+    set_ms: u64,
+    text: &str,
+) -> Vec<VectorRecord> {
+    vec![VectorRecord {
+        source: one(),
+        chunk: 0,
+        source_hlc: Hlc::new(source_hlc, 0),
+        source_node: NodeId::from_bytes([node; 16]),
+        source_epoch: Epoch::from_u64(epoch),
+        source_lives: Vec::new(),
+        marker: false,
+        set: Hlc::new(set_ms, 0),
+        vector: vec![1.0, 1.0, 0.0, 0.0],
+        text: text.to_string(),
+        config: Some(config(Vectors::Client).fingerprint()),
+        source_oldest: None,
+        text_fp: None,
+    }]
+}
+
+fn puts(m: &Member, records: &[VectorRecord]) -> usize {
+    m.engine.put_vectors(&shadow(&m.engine), &one(), records).unwrap()
+}
+
+/// The two stamps CB-3 asks about: `(winner, loser)` by `(node, epoch)`, each with the set id that would make the
+/// loser win under the old order. The winner has the lower set id.
+/// A name, then the `(node, epoch)` of the winner and of the loser.
+type Pair = (&'static str, (u8, u64), (u8, u64));
+
+fn the_pairs() -> [Pair; 2] {
+    [("node", (9, 0), (1, 0)), ("epoch", (5, 7), (5, 2))]
+}
+
+/// A holds the set that wins by the whole stamp, B the set that has the higher id and the lower stamp.
+fn a_holds_the_winner_and_b_the_one_with_the_higher_id(
+    which: usize,
+) -> (Member, Member, &'static str) {
+    let (name, (wn, we), (ln, le)) = the_pairs()[which];
+    let (a, b) = two_with_the_document(Vectors::Client);
+    assert_eq!(puts(&a, &a_set_made_from(5_000, wn, we, 7_000, "winner")), 1, "premise: A's set");
+    later();
+    assert_eq!(puts(&b, &a_set_made_from(5_000, ln, le, 9_000, "loser")), 1, "premise: B's set");
+    (a, b, name)
+}
+
+#[test]
+fn of_two_sets_made_from_one_hlc_the_higher_node_or_epoch_wins_by_entry_on_both_members() {
+    for which in 0..2 {
+        let (a, b, name) = a_holds_the_winner_and_b_the_one_with_the_higher_id(which);
+        exchange(&a, &b);
+        assert_eq!(
+            (texts(&a.engine), texts(&b.engine)),
+            (the_text("winner"), the_text("winner")),
+            "CLAIM (CB-3, {name}): both hold the set made from the higher stamp, whatever the set ids"
+        );
+    }
+}
+
+#[test]
+fn of_two_sets_made_from_one_hlc_the_higher_node_or_epoch_wins_by_a_page_and_by_a_converge() {
+    for which in 0..2 {
+        let (a, b, name) = a_holds_the_winner_and_b_the_one_with_the_higher_id(which);
+        the_vector_collection_by_a_page(&b, &a);
+        the_vector_collection_by_a_page(&a, &b);
+        assert_eq!(
+            (texts(&a.engine), texts(&b.engine)),
+            (the_text("winner"), the_text("winner")),
+            "CLAIM (CB-3, {name}, by a page): both hold the set made from the higher stamp"
+        );
+        let (a, b, _) = a_holds_the_winner_and_b_the_one_with_the_higher_id(which);
+        the_vector_collection_by_a_converge(&b, &a);
+        the_vector_collection_by_a_converge(&a, &b);
+        assert_eq!(
+            (texts(&a.engine), texts(&b.engine)),
+            (the_text("winner"), the_text("winner")),
+            "CLAIM (CB-3, {name}, by a converge): both hold the set made from the higher stamp"
+        );
+    }
+}
+
+#[test]
+fn a_local_put_of_a_set_from_a_lower_node_or_epoch_at_one_hlc_is_refused_whatever_its_id() {
+    for which in 0..2 {
+        let (name, (wn, we), (ln, le)) = the_pairs()[which];
+        let (a, _b) = two_with_the_document(Vectors::Client);
+        assert_eq!(puts(&a, &a_set_made_from(5_000, wn, we, 7_000, "winner")), 1, "premise");
+        later();
+        assert_eq!(
+            puts(&a, &a_set_made_from(5_000, ln, le, 9_000, "loser")),
+            0,
+            "CLAIM (CB-3, {name}): the put of the lower stamp stores nothing"
+        );
+        assert_eq!(
+            texts(&a.engine),
+            the_text("winner"),
+            "CLAIM (CB-3, {name}): the set held stands"
+        );
+        // And the other way: the higher stamp with the lower id takes the held set's place.
+        let (b, _c) = two_with_the_document(Vectors::Client);
+        assert_eq!(puts(&b, &a_set_made_from(5_000, ln, le, 9_000, "loser")), 1, "premise");
+        later();
+        assert_eq!(puts(&b, &a_set_made_from(5_000, wn, we, 7_000, "winner")), 1, "{name}");
+        assert_eq!(
+            texts(&b.engine),
+            the_text("winner"),
+            "CLAIM (CB-3, {name}): the higher stamp replaces"
+        );
+    }
+}
+
+#[test]
+fn a_set_made_from_a_lower_hlc_with_a_higher_id_still_loses_and_the_same_set_is_the_same() {
+    let (a, _b) = two_with_the_document(Vectors::Client);
+    assert_eq!(puts(&a, &a_set_made_from(5_000, 1, 0, 7_000, "held")), 1, "premise");
+    later();
+    assert_eq!(puts(&a, &a_set_made_from(4_000, 9, 9, 9_000, "lower")), 0, "a lower hlc loses");
+    // The same set again (the same stamp and id): stored over itself, as the row stamps decide.
+    assert_eq!(puts(&a, &a_set_made_from(5_000, 1, 0, 7_000, "held again")), 1, "the same set");
+    assert_eq!(
+        texts(&a.engine),
+        the_text("held again"),
+        "CLAIM: the same set is stored, not refused"
     );
 }

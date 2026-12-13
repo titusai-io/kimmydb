@@ -239,9 +239,26 @@ pub struct VectorRecord {
     pub source_node: NodeId,
     /// The epoch of the stamp of that version ([`Self::source_node`]).
     pub source_epoch: Epoch,
+    /// The lives of the document that were alive in the state this record was made from: the whole stamp of each (a
+    /// life is a creation of the document, and a delete ends every life that had not seen it, whatever the stamps), in
+    /// stamp order, **the same on every record of a set**. Under merge policy `field` there is at least one where the
+    /// document stood, usually exactly one; under `document` there are none and the list is empty. A record's own
+    /// stamp is the newest write merged into it, which can be a write to a life a delete had ended, so the stamp does
+    /// not say which life the record is of; this does.
+    ///
+    /// **The server fills it, from the same read as the version, the text and the oldest cell, and a client never
+    /// supplies it.** An empty list is a stored value of its own: a record that lacks the key does not decode, and is
+    /// never read as one with no lives.
+    pub source_lives: Vec<Stamp>,
+    /// True only for a cleanup's own empty-set marker (absent on the wire when `false`). A client's
+    /// empty set and the owner's empty set always have `marker: false`. Under merge policy `field`,
+    /// a cleanup marker is ordered against a non-marker record by the lives each names rather than
+    /// by stamp.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub marker: bool,
     /// The id of the write this record belongs to: one stamp minted for the write, the same on every record of it
-    /// (a set of chunks), and never reused. A document's sets are ordered by `(source_hlc, set)`: the version of the
-    /// document a set was made from, then its id, and a member holds the records of one set of a document at a time.
+    /// (a set of chunks), and never reused. A document's sets are ordered by the whole stamp of the version of the
+    /// document a set was made from, then by this id ([`SetHead::cmp_set`]), and a member holds the records of one set of a document at a time.
     /// A record that lacks it does not decode.
     pub set: Hlc,
     /// The embedding itself.
@@ -285,6 +302,59 @@ pub struct VectorRecord {
     /// for `source_oldest`, **`None` is a stored value of its own:** a record that lacks the field does not decode.
     #[serde(with = "text_fp_bytes")]
     pub text_fp: Option<[u8; 16]>,
+}
+
+/// What a document's sets are ordered by, taken from one record of the set.
+///
+/// Two non-marker sets, two markers, and any pair under merge policy `document` (where non-marker
+/// records name no lives) are ordered by the whole stamp of the version they were made from (hlc,
+/// then node, then epoch) and then by the set id.
+///
+/// Under merge policy `field` (a non-marker record always names at least one life), a cleanup
+/// marker and a non-marker record are ordered by the lives each names, without reading the
+/// document: the record is below the marker iff the marker names **every** life the record names,
+/// and above the marker otherwise.
+///
+/// Note on non-transitivity: in the abstract relation, a set `S` of an old life with a higher
+/// stamp than a set `N` of a new life, together with a marker `M` naming only the old life, forms
+/// a cycle `S > N > M > S`. That cycle cannot be reached outside the documented delete/re-insert
+/// race (a lagging member that lacks the delete and sees both lives' sets), so no guard is added
+/// here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetHead {
+    /// The whole stamp of the version of the document the set was made from.
+    pub source_stamp: Stamp,
+    /// The id of the write that made the set.
+    pub set: Hlc,
+    /// The lives the set (or cleanup marker) names.
+    pub lives: Vec<Stamp>,
+    /// Whether this set is a cleanup's own marker.
+    pub marker: bool,
+}
+
+impl SetHead {
+    /// `Equal` only for the same set. `Less` means `self` is below `other`: a door refuses it where `other` is held.
+    pub fn cmp_set(&self, other: &Self) -> std::cmp::Ordering {
+        match (self.marker, other.marker) {
+            // Under `field`, a non-marker record names at least one life; compare by lives.
+            // Under `document`, non-marker records have empty `lives` and fall through to stamp order.
+            (true, false) if !other.lives.is_empty() => {
+                if other.lives.iter().all(|life| self.lives.contains(life)) {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Less
+                }
+            }
+            (false, true) if !self.lives.is_empty() => {
+                if self.lives.iter().all(|life| other.lives.contains(life)) {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                }
+            }
+            _ => self.source_stamp.cmp(&other.source_stamp).then_with(|| self.set.cmp(&other.set)),
+        }
+    }
 }
 
 /// The version of a stored document that its vectors are judged against: the record's stamp, and the fingerprint of the
@@ -395,9 +465,20 @@ impl VectorRecord {
             || self.made_under_another(config, unstamped)
     }
 
-    /// The order of this record's set among a document's sets: the version it was made from, then its id.
-    pub fn order(&self) -> (Hlc, Hlc) {
-        (self.source_hlc, self.set)
+    /// What the order of sets reads of this record: the whole stamp of the version it was made from, its set id,
+    /// the lives it names, and whether it is a cleanup marker.
+    pub fn set_head(&self) -> SetHead {
+        SetHead {
+            source_stamp: self.source_stamp(),
+            set: self.set,
+            lives: self.source_lives.clone(),
+            marker: self.marker,
+        }
+    }
+
+    /// The order of this record's set against another's: see [`SetHead::cmp_set`].
+    pub fn cmp_set(&self, other: &Self) -> std::cmp::Ordering {
+        self.set_head().cmp_set(&other.set_head())
     }
 
     /// The whole stamp of the version this record was made from.
@@ -414,12 +495,13 @@ impl VectorRecord {
 
     /// An empty set of the version `source_hlc` and the id `set`, at chunk 0. The server's own carries the
     /// fingerprints of the configuration and of the text it was made against ([`Self::is_the_owners_empty_set`]); a
-    /// client's and a cleanup's carry neither.
+    /// client's carries neither. Never a cleanup marker (`marker: false`); see [`Self::cleanup_marker`].
     pub fn empty_set(
         source: DocId,
         source_stamp: Stamp,
         set: Hlc,
         source_oldest: Option<Hlc>,
+        source_lives: Vec<Stamp>,
         config: Option<u64>,
         text_fp: Option<[u8; 16]>,
     ) -> Self {
@@ -429,12 +511,28 @@ impl VectorRecord {
             source_hlc: source_stamp.hlc,
             source_node: source_stamp.node,
             source_epoch: source_stamp.epoch,
+            source_lives,
+            marker: false,
             set,
             vector: Vec::new(),
             text: String::new(),
             config,
             source_oldest,
             text_fp,
+        }
+    }
+
+    /// A cleanup's empty-set marker (`marker: true`), naming the lives the cleanup found ended
+    /// (empty under `document`).
+    pub fn cleanup_marker(
+        source: DocId,
+        source_stamp: Stamp,
+        set: Hlc,
+        source_lives: Vec<Stamp>,
+    ) -> Self {
+        Self {
+            marker: true,
+            ..Self::empty_set(source, source_stamp, set, None, source_lives, None, None)
         }
     }
 
@@ -588,6 +686,8 @@ mod tests {
             source_hlc: Hlc::new(hlc_ms, 0),
             source_node: crate::NodeId::from_bytes([0; 16]),
             source_epoch: crate::Epoch::ZERO,
+            source_lives: Vec::new(),
+            marker: false,
             set: Hlc::new(hlc_ms, 1),
             source_oldest: None,
             vector: vec![1.0, 0.0],
@@ -1145,6 +1245,7 @@ mod tests {
                 Stamp::new(Hlc::new(from, 0), NodeId::from_bytes([0; 16]), Epoch::ZERO),
                 Hlc::new(from, 1),
                 None,
+                Vec::new(),
                 config,
                 text_fp,
             )
@@ -1166,9 +1267,28 @@ mod tests {
     #[test]
     fn the_sets_of_a_document_are_ordered_by_version_then_id() {
         let (a, b) = (record(0, 100), record(0, 200));
-        assert!(a.order() < b.order());
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        assert_eq!(a.cmp_set(&b), Less);
         let later_id = VectorRecord { set: Hlc::new(100, 9), ..record(0, 100) };
-        assert!(a.order() < later_id.order() && later_id.order() < b.order());
+        assert!(a.cmp_set(&later_id) == Less && later_id.cmp_set(&b) == Less);
+        // The same set is the same, whichever chunk is asked.
+        assert_eq!(a.cmp_set(&VectorRecord { chunk: 3, ..a.clone() }), Equal);
+        // One hlc, two stamps: the node and then the epoch decide, whatever the set ids.
+        let node = |n: u8, set: u64| VectorRecord {
+            source_node: NodeId::from_bytes([n; 16]),
+            set: Hlc::new(set, 0),
+            ..record(0, 100)
+        };
+        assert_eq!(node(9, 1).cmp_set(&node(1, 9)), Greater);
+        assert_eq!(node(1, 9).cmp_set(&node(9, 1)), Less);
+        let epoch = |e: u64, set: u64| VectorRecord {
+            source_epoch: Epoch::from_u64(e),
+            source_lives: Vec::new(),
+            marker: false,
+            set: Hlc::new(set, 0),
+            ..record(0, 100)
+        };
+        assert_eq!(epoch(7, 1).cmp_set(&epoch(2, 9)), Greater);
         assert!(!a.is_empty_set() && VectorRecord { vector: vec![], ..a }.is_empty_set());
     }
 
@@ -1195,6 +1315,30 @@ mod tests {
             let mut lacking = doc;
             lacking.remove("text_fp");
             assert!(bson::deserialize_from_document::<VectorRecord>(lacking).is_err());
+        }
+    }
+
+    /// The lives a record was made from are a stored value whether or not there are any: the key is always written, and a
+    /// record that lacks it does not decode, in any of the forms a record travels in.
+    #[test]
+    fn the_lives_are_a_stored_value_whether_or_not_there_are_any() {
+        let node = crate::NodeId::from_bytes([3; 16]);
+        let life = |ms: u64| Stamp::new(Hlc::new(ms, 0), node, crate::Epoch::ZERO);
+        for lives in [Vec::new(), vec![life(7)], vec![life(7), life(9)]] {
+            let r = VectorRecord { source_lives: lives.clone(), ..record(1, 5) };
+            let doc = bson::serialize_to_document(&r).unwrap();
+            assert_eq!(doc.get_array("source_lives").map(Vec::len).ok(), Some(lives.len()));
+            let bytes = bson::serialize_to_vec(&r).unwrap();
+            assert_eq!(bson::deserialize_from_slice::<VectorRecord>(&bytes).unwrap(), r);
+            assert_eq!(bson::deserialize_from_document::<VectorRecord>(doc.clone()).unwrap(), r);
+            let text = serde_json::to_string(&r).unwrap();
+            assert_eq!(serde_json::from_str::<VectorRecord>(&text).unwrap(), r);
+            let mut lacking = doc;
+            lacking.remove("source_lives");
+            assert!(bson::deserialize_from_document::<VectorRecord>(lacking).is_err());
+            let mut json: serde_json::Value = serde_json::from_str(&text).unwrap();
+            json.as_object_mut().unwrap().remove("source_lives");
+            assert!(serde_json::from_value::<VectorRecord>(json).is_err());
         }
     }
 
@@ -1266,5 +1410,76 @@ mod tests {
         let identical = similarity(&[1.0, 2.0], &[1.0, 2.0], Metric::Euclidean);
         assert_eq!(identical, 0.0, "an exact match is the maximum euclidean score");
         assert!(similarity(&[0.0, 0.0], &[3.0, 4.0], Metric::Euclidean) < 0.0);
+    }
+
+    #[test]
+    fn marker_and_record_are_ordered_by_lives_under_field_and_by_stamp_under_document() {
+        use std::cmp::Ordering;
+        let node = crate::NodeId::from_bytes([5; 16]);
+        let st = |ms: u64| Stamp::new(Hlc::new(ms, 0), node, crate::Epoch::ZERO);
+        let l1 = st(10);
+        let l2 = st(20);
+        let head = |ms: u64, set: u64, lives: Vec<Stamp>, marker: bool| SetHead {
+            source_stamp: st(ms),
+            set: Hlc::new(set, 0),
+            lives,
+            marker,
+        };
+
+        // Field: marker naming L1 outranks record naming L1 even with a lower stamp and set id.
+        let m_l1 = head(100, 100, vec![l1], true);
+        let r_l1_high = head(500, 500, vec![l1], false);
+        assert_eq!(r_l1_high.cmp_set(&m_l1), Ordering::Less);
+        assert_eq!(m_l1.cmp_set(&r_l1_high), Ordering::Greater);
+
+        // Field: marker naming L1 is BELOW record naming L2 even when marker has a higher stamp.
+        let m_l1_high = head(900, 900, vec![l1], true);
+        let r_l2_low = head(50, 50, vec![l2], false);
+        assert_eq!(r_l2_low.cmp_set(&m_l1_high), Ordering::Greater);
+        assert_eq!(m_l1_high.cmp_set(&r_l2_low), Ordering::Less);
+
+        // Field: marker must name EVERY life of a two-life record to outrank it.
+        let r_both = head(50, 50, vec![l1, l2], false);
+        assert_eq!(r_both.cmp_set(&m_l1_high), Ordering::Greater);
+        assert_eq!(m_l1_high.cmp_set(&r_both), Ordering::Less);
+        let m_both_low = head(10, 10, vec![l1, l2], true);
+        assert_eq!(r_both.cmp_set(&m_both_low), Ordering::Less);
+        assert_eq!(m_both_low.cmp_set(&r_both), Ordering::Greater);
+
+        // Two markers are ordered by stamp/set, not lives.
+        assert_eq!(m_l1_high.cmp_set(&m_both_low), Ordering::Greater);
+        assert_eq!(m_both_low.cmp_set(&m_l1_high), Ordering::Less);
+
+        // Client empty set (marker = false) is ordered by stamp/set, never as a marker.
+        let client_empty = head(100, 100, vec![l1], false);
+        assert_eq!(r_l1_high.cmp_set(&client_empty), Ordering::Greater);
+        assert_eq!(client_empty.cmp_set(&r_l1_high), Ordering::Less);
+
+        // Document collection (non-marker has empty lives): marker is ordered by stamp/set.
+        let doc_marker_low = head(100, 100, Vec::new(), true);
+        let doc_rec_high = head(200, 200, Vec::new(), false);
+        assert_eq!(doc_rec_high.cmp_set(&doc_marker_low), Ordering::Greater);
+        assert_eq!(doc_marker_low.cmp_set(&doc_rec_high), Ordering::Less);
+
+        // Serialization: cleanup_marker sets marker=true, empty_set sets marker=false (omitted).
+        let mk = VectorRecord::cleanup_marker(DocId::Int64(1), st(100), Hlc::new(100, 0), vec![l1]);
+        assert!(mk.marker);
+        let mk_doc = bson::serialize_to_document(&mk).unwrap();
+        assert_eq!(mk_doc.get_bool("marker").ok(), Some(true));
+        assert_eq!(bson::deserialize_from_document::<VectorRecord>(mk_doc).unwrap(), mk);
+
+        let em = VectorRecord::empty_set(
+            DocId::Int64(1),
+            st(100),
+            Hlc::new(101, 0),
+            None,
+            vec![l1],
+            None,
+            None,
+        );
+        assert!(!em.marker);
+        let em_doc = bson::serialize_to_document(&em).unwrap();
+        assert!(!em_doc.contains_key("marker"));
+        assert_eq!(bson::deserialize_from_document::<VectorRecord>(em_doc).unwrap(), em);
     }
 }

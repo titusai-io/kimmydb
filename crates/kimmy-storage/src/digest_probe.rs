@@ -1380,6 +1380,7 @@ mod tests {
                 orders.id.0,
                 &key,
                 &codec::encode_doc_record(&kimmy_core::DocRecord::tombstone(stamp)),
+                crate::vector_removal::Why::TestOnly,
             )
             .unwrap();
             drop(docs);

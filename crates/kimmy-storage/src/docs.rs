@@ -146,6 +146,22 @@ impl WriteScope<'_> {
         Ok(crate::vector_source::source_is_history(oldest, bound))
     }
 
+    /// The collection a vector collection holds the vectors of, as this scope's transaction has it. `None` where `shadow`
+    /// is no vector collection's name or its collection is not here.
+    pub(crate) fn parent_of_the_shadow(
+        &self,
+        shadow: &CollectionMeta,
+    ) -> Result<Option<CollectionMeta>> {
+        let Some(base) = kimmy_core::vector_meta::base_name(&shadow.name) else {
+            return Ok(None);
+        };
+        let collections = self.txn.open_table(tables::COLLECTIONS)?;
+        let Some(row) = collections.get((shadow.db.as_str(), base))? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_slice::<CollectionMeta>(row.value())?))
+    }
+
     /// [`Engine::replace`], into this scope's transaction.
     pub fn replace(
         &mut self,
@@ -1651,6 +1667,12 @@ impl Engine {
                     txn.commit()?;
                     return Ok(false);
                 }
+                RemoteApplied::Refused { .. } => {
+                    // A refused vector row, named in this transaction's removal record: committed, so the name is
+                    // kept, and nothing to publish.
+                    txn.commit()?;
+                    return Ok(false);
+                }
                 RemoteApplied::Superseded { released } => {
                     // Nothing was written, so nothing is committed — a superseded
                     // entry must not cost an fsync. (A held mark released is a write.)
@@ -1755,15 +1777,41 @@ impl Engine {
         // brought it (an entry, a page's row, a converge's): the entry door's own test reads committed state and would
         // not see the earlier rows of the run. A lower set is refused, and a higher one has taken every record of the
         // document with it, and is stored whatever its key holds.
-        let (set_forced, set_refused, set_removed) = match Self::vector_record_of(coll, entry) {
+        //
+        // **Rule (c): an empty set whose set id is at or below the cutoff of this member's collector, and that ends
+        // nothing here, is not stored.** The order and the removal it makes (P5) are asked first. An empty set past the
+        // cutoff that removed a held set is the end of that set and is STORED: it is what every
+        // member that never collected holds, and a set lower than it that arrives later is then refused as lower; the
+        // collector removes it on a later pass, by its set id. One that ends nothing is a late copy that would stand for
+        // ever, and is refused and named.
+        let (
+            set_forced,
+            set_refused,
+            ended_lives_refused,
+            set_removed,
+            vector_row,
+            past_the_cutoff,
+        ) = match Self::vector_record_of(coll, entry) {
             Some(record) => {
-                let (door, removed) = self.ask_the_set_door(txn, coll, &record, &key)?;
+                let (door, removed) =
+                    self.ask_the_set_door(txn, coll, &record, &key, entry.stamp.hlc)?;
                 match door {
-                    crate::vector_set::Door::Open { forced } => (forced, false, removed),
-                    crate::vector_set::Door::Shut => (false, true, removed),
+                    crate::vector_set::Door::Open { forced } => {
+                        let past = record.is_empty_set()
+                            && !removed
+                            && crate::empty_cutoff::read_in_txn(txn)?
+                                .is_some_and(|cutoff| record.set <= cutoff);
+                        (forced, false, false, removed, Some(record), past)
+                    }
+                    crate::vector_set::Door::Shut => {
+                        (false, true, false, removed, Some(record), false)
+                    }
+                    crate::vector_set::Door::EndedLives => {
+                        (false, false, true, removed, Some(record), false)
+                    }
                 }
             }
-            None => (false, false, false),
+            None => (false, false, false, false, None, false),
         };
 
         let (violations, filings, moved) = {
@@ -1777,7 +1825,7 @@ impl Engine {
             // have already applied this exact write — peers resend overlapping
             // ranges routinely — and treating that as a win would re-publish a
             // duplicate change-stream event.
-            let wins = if set_refused {
+            let wins = if set_refused || ended_lives_refused || past_the_cutoff {
                 false
             } else if set_forced {
                 true
@@ -1843,6 +1891,59 @@ impl Engine {
                 };
                 self.witness(&entry.stamp);
                 let applied = RemoteApplied::not_applied(kept);
+                // **A row of a vector collection that is not stored says why** (O6): named in the record of this
+                // transaction and the document, or not named with its reason. At the entry door the first name is
+                // enough: a row is named where its entry is appended now; at a page or a converge every refusal is named.
+                if let Some(record) = &vector_row {
+                    let refusal = if again {
+                        crate::vector_removal::Refusal::Unnamed(
+                            crate::vector_removal::Unnamed::TheSameWrite,
+                        )
+                    } else if position != Position::Hold && !kept.appended {
+                        crate::vector_removal::Refusal::Unnamed(
+                            crate::vector_removal::Unnamed::BroughtAgain,
+                        )
+                    } else if past_the_cutoff {
+                        crate::vector_removal::Refusal::Named(
+                            kimmy_core::RefusalCause::EmptySetPastTheCutoff,
+                        )
+                    } else if ended_lives_refused {
+                        crate::vector_removal::Refusal::Named(
+                            kimmy_core::RefusalCause::MadeFromEndedLives,
+                        )
+                    } else if set_refused {
+                        crate::vector_removal::Refusal::Named(
+                            kimmy_core::RefusalCause::LowerThanTheSetHeld,
+                        )
+                    } else {
+                        crate::vector_removal::Refusal::Named(
+                            kimmy_core::RefusalCause::LosesByRowStamp,
+                        )
+                    };
+                    match refusal {
+                        crate::vector_removal::Refusal::Unnamed(why) => why.say(),
+                        crate::vector_removal::Refusal::Named(cause) => {
+                            txn.vector_removals().lock().note_refused(
+                                coll,
+                                &record.source,
+                                kimmy_core::RefusedRow {
+                                    id: id.clone(),
+                                    stamp: entry.stamp,
+                                    rank: record.set_head().into(),
+                                    oldest: record.source_oldest,
+                                    cause,
+                                    empty_set: record.is_empty_set().then(|| record.clone()),
+                                },
+                            )?;
+                            // A held set removed first is a write all the same, and the name commits with it.
+                            return Ok(if set_removed {
+                                applied.written_all_the_same()
+                            } else {
+                                RemoteApplied::Refused { released: kept.released }
+                            });
+                        }
+                    }
+                }
                 // A set the arrival removed first (a held set that is history) is a write: an answer of "nothing was
                 // written" would roll it back with the page it came in.
                 return Ok(if set_removed { applied.written_all_the_same() } else { applied });
@@ -1886,6 +1987,11 @@ impl Engine {
                     });
                 if let Some(source) = named {
                     txn.note_a_replicated_vector_row(&coll.db, base, source);
+                }
+                if winner.is_live()
+                    && let Some(record) = vector_row.as_ref().filter(|r| !r.is_empty_set())
+                {
+                    txn.note_a_replicated_vector_chunk(&coll.db, base, record.source.clone());
                 }
             }
 
@@ -2728,6 +2834,10 @@ pub(crate) enum RemoteApplied {
     /// written must commit it, or the write is rolled back with the transaction. `released` is as for
     /// [`Self::Superseded`].
     Written { released: bool },
+    /// A row of a vector collection was refused and **named** in the removal record of this transaction (O6): the
+    /// transaction must commit, or the name is rolled back with it. It is not progress: no document moved and no state
+    /// moved, and a repair that only refuses rows has made none.
+    Refused { released: bool },
 }
 
 impl RemoteApplied {

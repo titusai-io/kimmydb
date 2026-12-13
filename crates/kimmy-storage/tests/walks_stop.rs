@@ -327,8 +327,32 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "at most one chunk of a thousand vector chunks of one shadow, inside the write that removes those made from what a drop removed; the stop is looked for before each chunk (ADR-231)",
     ),
     (
-        "vector_source::visit_run_records",
+        "vector_source::visit_run_records_stamped",
         "one document's run of chunks in one shadow, removed ones included, ending at the first key outside the run; read through the writer's transaction that marks, counts or removes for that document, a sweep's commit doing so for at most a thousand documents, and ending early once their records and the records of the vectors it takes with them pass the sweep's byte bound; and a transaction that stores other members' vector rows doing so once for each document they name, after its last row (ADR-231, ADR-239)",
+    ),
+    (
+        "vector_removal::records_above",
+        "the removal records strictly above a rewind's target, read from the newest end of the table and ended at the first record at or below it: at most one record for each transaction and document in the retained window, which retention collects with the oplog it matches; read by the rewind that already reads that window's log",
+    ),
+    (
+        "vector_removal::discard_above",
+        "the same records, read from the newest end to the first at or below the target and removed inside the rewind's write that discards the log above its target",
+    ),
+    (
+        "vector_removal::Engine::vector_removals",
+        "inspection: every removal record, as many as the retained window holds, read in one read transaction",
+    ),
+    (
+        "vector_removal::Engine::collect_vector_removals",
+        "a prefix of the table, a chunk of at most one oplog chunk of keys to a read transaction and ended at the first record not yet expired, repeated chunk after chunk as the oplog is collected, each chunk removed in a retention write of its own and the stop looked for before each (check_walk)",
+    ),
+    (
+        "empty_collector::Engine::scan_for_empty_sets",
+        "retention, a chunk of at most a thousand rows of the vector collections to a read transaction (EMPTY_SET_SCAN_CHUNK), a pass visiting at most EMPTY_SET_SCAN_BUDGET rows and resuming from a cursor at the next; the stop is looked for before each chunk (check_walk), and what a chunk found is removed in a retention write of its own, re-read under it",
+    ),
+    (
+        "vectors::Engine::vector_cleanups_due",
+        "bounded batch of at most `limit` pending document cleanups from VECTOR_CLEANUP_DUE, read by the embedding worker on each loop turn and cleared one transaction per document",
     ),
     (
         "late_drop::Engine::remove_stragglers",

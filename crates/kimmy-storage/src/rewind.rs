@@ -137,6 +137,9 @@ struct History {
     earliest_after: Option<OplogEntry>,
     /// The earliest loss entry above the target: no write to take back, but a record the state at the target lacks.
     loss_after: Option<OplogEntry>,
+    /// A vector row that stood at the target and that a removal record above it names: removed after the target with no
+    /// entry of its own, so nothing above the target in the log says the key changed (O4).
+    removed_after: Option<DocId>,
 }
 
 impl Engine {
@@ -337,6 +340,41 @@ impl Engine {
             }
         }
 
+        // **The vector rows this member removed after the target, which no entry says** (O4's removal records): a row
+        // of a vector collection that stood at the target and that a record above it names changed after the target as
+        // surely as one with an entry above. Its key joins the plan, and it is put back from the log at the target as
+        // any key is: from the value the log holds, or the rewind stops and names the document (this
+        // reads the removal records and nothing more). A row stamped above the target did not stand then: its own
+        // entry is above the target and speaks for it.
+        //
+        // **A record above the target is not a removal above the target.** A removal by an arrival is recorded at the
+        // time it arrived here, whatever the stamp of the row that caused it: a set stamped at or below the target
+        // that reached this member after it had already ended the old one at the target. A row is put back only where
+        // the time of its cause is above the target. Where the cause cannot be known the rewind stops and names the
+        // document; it does not guess.
+        let mut unknown_cause: Vec<(u64, String)> = Vec::new();
+        {
+            let txn = self.db().begin_read()?;
+            for record in crate::vector_removal::records_above(&txn, until)? {
+                if !collections.contains_key(&record.collection.0) {
+                    continue;
+                }
+                for row in record.removal.rows.iter().filter(|row| row.stamp.hlc <= until) {
+                    match row.cause {
+                        Some(cause) if cause <= until => continue,
+                        Some(_) => {}
+                        None => {
+                            unknown_cause.push((record.collection.0, format!("{:?}", row.id)));
+                            continue;
+                        }
+                    }
+                    let Ok(key) = crate::docs::doc_key(&row.id) else { continue };
+                    histories.entry((record.collection.0, key)).or_default().removed_after =
+                        Some(row.id.clone());
+                }
+            }
+        }
+
         if !schema_changes.is_empty() {
             let mut kinds: Vec<String> =
                 schema_changes.iter().map(|k| format!("{k:?}")).collect::<Vec<_>>();
@@ -353,11 +391,13 @@ impl Engine {
         // Only documents that actually changed after the target need touching.
         let changed: Vec<_> = histories
             .into_iter()
-            .filter(|(_, h)| h.earliest_after.is_some() || h.loss_after.is_some())
+            .filter(|(_, h)| {
+                h.earliest_after.is_some() || h.loss_after.is_some() || h.removed_after.is_some()
+            })
             .collect();
 
         let mut plan: Vec<PlannedChange> = Vec::new();
-        let mut unrecoverable: Vec<(u64, String)> = Vec::new();
+        let mut unrecoverable: Vec<(u64, String)> = unknown_cause;
         let mut field_changed: Vec<(DocKey, OplogEntry, bool)> = Vec::new();
 
         for (key, history) in changed {
@@ -371,6 +411,13 @@ impl Engine {
                 continue;
             }
             if history.earliest_after.is_none() {
+                // Removed after the target by a vector writer that logs nothing: put back from the log, or stopped.
+                if let Some(id) = history.removed_after {
+                    match history.latest_at_or_before {
+                        Some(entry) => plan.push((key, Planned::Entry(Some(entry)))),
+                        None => unrecoverable.push((key.0, format!("{id:?}"))),
+                    }
+                }
                 continue;
             }
             match history.latest_at_or_before {
@@ -433,6 +480,8 @@ impl Engine {
             let mut docs = txn.open_table(tables::DOCS)?;
             // The loss records parked from the entries this rewind discards are discarded with them.
             crate::loss_pending::remove_above(&txn, until)?;
+            // And the removal records above the target: they name removals the rewind undoes. Those at or below it stay.
+            crate::vector_removal::discard_above(&txn, until)?;
 
             for ((collection_id, key), planned) in plan {
                 let before = match docs.get((collection_id, key.as_slice()))? {
@@ -453,6 +502,9 @@ impl Engine {
                                     &mut docs,
                                     collection_id,
                                     &key,
+                                    crate::vector_removal::Case::NoRecord(
+                                        crate::vector_removal::Why::Rewound,
+                                    ),
                                 )?;
                                 outcome.removed += 1;
                                 None
@@ -568,7 +620,15 @@ impl Engine {
                     // one could carry either does that or is another write's
                     // (ADR-246).
                     None => {
-                        crate::live_count::remove_record(&txn, &mut docs, collection_id, &key)?;
+                        crate::live_count::remove_record(
+                            &txn,
+                            &mut docs,
+                            collection_id,
+                            &key,
+                            crate::vector_removal::Case::NoRecord(
+                                crate::vector_removal::Why::Rewound,
+                            ),
+                        )?;
                         removed_any = true;
                         outcome.removed += 1;
                         None

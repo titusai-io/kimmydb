@@ -718,7 +718,15 @@ pub async fn put_document_vectors(
     let records: Vec<kimmy_core::VectorRecord> = if body.is_empty() {
         // A put of no chunks says this version of the document has none: the client's empty set, which carries no
         // fingerprint, so a collection the server embeds makes the vectors again.
-        vec![kimmy_core::VectorRecord::empty_set(doc_id.clone(), read.stamp, set, None, None, None)]
+        vec![kimmy_core::VectorRecord::empty_set(
+            doc_id.clone(),
+            read.stamp,
+            set,
+            None,
+            read.lives.clone(),
+            None,
+            None,
+        )]
     } else {
         body.into_iter()
             .map(|c| kimmy_core::VectorRecord {
@@ -727,6 +735,8 @@ pub async fn put_document_vectors(
                 source_hlc: read.stamp.hlc,
                 source_node: read.stamp.node,
                 source_epoch: read.stamp.epoch,
+                source_lives: read.lives.clone(),
+                marker: false,
                 set,
                 source_oldest: read.oldest,
                 vector: c.vector,
@@ -1678,6 +1688,8 @@ mod tests {
                 source_hlc: kimmy_core::Hlc::new(1, 0),
                 source_node: kimmy_core::NodeId::from_bytes([0; 16]),
                 source_epoch: kimmy_core::Epoch::ZERO,
+                source_lives: Vec::new(),
+                marker: false,
                 set: kimmy_core::Hlc::new(1, 0),
                 source_oldest: None,
                 vector: vec![(i as f32 * 0.37).cos(), (i as f32 * 0.37).sin()],
@@ -2063,6 +2075,8 @@ mod tests {
                         source_hlc: kimmy_core::Hlc::new(1, 0),
                         source_node: kimmy_core::NodeId::from_bytes([0; 16]),
                         source_epoch: kimmy_core::Epoch::ZERO,
+                        source_lives: Vec::new(),
+                        marker: false,
                         set: kimmy_core::Hlc::new(1, 0),
                         source_oldest: None,
                         vector: vec![angle.cos(), angle.sin()],
@@ -2548,6 +2562,8 @@ mod tests {
             source_hlc: kimmy_core::Hlc::new(1, 0),
             source_node: kimmy_core::NodeId::from_bytes([0; 16]),
             source_epoch: kimmy_core::Epoch::ZERO,
+            source_lives: Vec::new(),
+            marker: false,
             set: kimmy_core::Hlc::new(1, 0),
             source_oldest: None,
             vector: vec![1.0, 0.0],
@@ -2853,6 +2869,8 @@ mod tests {
             source_hlc: kimmy_core::Hlc::new(1, 0),
             source_node: kimmy_core::NodeId::from_bytes([0; 16]),
             source_epoch: kimmy_core::Epoch::ZERO,
+            source_lives: Vec::new(),
+            marker: false,
             set: kimmy_core::Hlc::new(1, 0),
             source_oldest: None,
             vector: vec![angle.cos(), angle.sin()],
@@ -3090,6 +3108,8 @@ mod tests {
             source_hlc: from,
             source_node: kimmy_core::NodeId::from_bytes([0; 16]),
             source_epoch: kimmy_core::Epoch::ZERO,
+            source_lives: Vec::new(),
+            marker: false,
             set: from,
             source_oldest: Some(from),
             vector: vec![1.0, 0.0],
@@ -3304,22 +3324,25 @@ mod tests {
             *hook.borrow_mut() = Some(Box::new(move || {
                 within.apply_batch(&older).unwrap();
                 let one = DocId::Int64(1);
-                let held = within.get(&of, &one).unwrap().expect("premise: held");
-                let stamp = within.document_stamp(&of, &one).unwrap().expect("premise: held").hlc;
+                let read = within.read_source(&of, &one, &[]).unwrap().expect("premise: held");
+                let held = read.document.as_ref().expect("premise: held");
+                let stamp = read.stamp.hlc;
                 assert_eq!(
                     (held.get_str("text").ok(), stamp),
                     (Some(NEW), record),
                     "premise: the older edit changes the text, and the stamp stays"
                 );
-                let version = kimmy_storage::source_version(stamp, &held, &its);
+                let version = kimmy_storage::source_version(stamp, held, &its);
                 let of_the_server = VectorRecord {
                     source: one.clone(),
                     chunk: 0,
-                    source_hlc: stamp,
-                    source_node: kimmy_core::NodeId::from_bytes([0; 16]),
-                    source_epoch: kimmy_core::Epoch::ZERO,
+                    source_hlc: read.stamp.hlc,
+                    source_node: read.stamp.node,
+                    source_epoch: read.stamp.epoch,
+                    source_lives: read.lives,
+                    marker: false,
                     set: stamp,
-                    source_oldest: Some(stamp),
+                    source_oldest: read.oldest,
                     vector: vec![1.0, 0.0],
                     text: NEW.into(),
                     config: Some(its.fingerprint()),
@@ -3375,20 +3398,23 @@ mod tests {
         let one = DocId::Int64(1);
         engine.insert(&docs, bson::doc! { "_id": 1i64, "text": "original text" }).unwrap();
         let shadow = engine.vector_collection("app", "docs").unwrap().unwrap();
-        let held = engine.get(&docs, &one).unwrap().expect("premise: held");
-        let stamp = engine.document_stamp(&docs, &one).unwrap().expect("premise: held").hlc;
+        let read = engine.read_source(&docs, &one, &[]).unwrap().expect("premise: held");
+        let held = read.document.as_ref().expect("premise: held");
+        let stamp = read.stamp.hlc;
         let of_the_server = VectorRecord {
             source: one.clone(),
             chunk: 0,
-            source_hlc: stamp,
-            source_node: kimmy_core::NodeId::from_bytes([0; 16]),
-            source_epoch: kimmy_core::Epoch::ZERO,
+            source_hlc: read.stamp.hlc,
+            source_node: read.stamp.node,
+            source_epoch: read.stamp.epoch,
+            source_lives: read.lives,
+            marker: false,
             set: stamp,
-            source_oldest: Some(stamp),
+            source_oldest: read.oldest,
             vector: vec![1.0, 0.0],
             text: "original text".into(),
             config: Some(embedded.fingerprint()),
-            text_fp: Some(kimmy_storage::source_version(stamp, &held, &embedded).text),
+            text_fp: Some(kimmy_storage::source_version(stamp, held, &embedded).text),
         };
         assert_eq!(engine.put_vectors(&shadow, &one, &[of_the_server]).unwrap(), 1);
         engine.clear_vector_rescan(docs.id).unwrap();
