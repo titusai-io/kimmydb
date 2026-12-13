@@ -1908,6 +1908,7 @@ async fn a_malformed_replay_from_is_no_ask_said_once_per_peer_and_the_round_goes
                         digests: None,
                         digest_busy: false,
                         definitions: None,
+                        register: None,
                     };
                     write_frame(&mut stream, &none).await.unwrap();
                 }

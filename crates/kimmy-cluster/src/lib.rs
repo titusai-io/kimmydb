@@ -35,6 +35,7 @@ pub mod repair_ledger;
 mod said_once;
 pub mod tls;
 pub mod transport;
+pub(crate) mod whole_pull_gate;
 pub mod yielding;
 
 #[cfg(test)]
@@ -78,6 +79,9 @@ mod second_dispatcher;
 
 #[cfg(test)]
 mod unknown_fetch_tests;
+
+#[cfg(test)]
+mod whole_pull_gate_tests;
 
 pub use confirm::{
     ConfirmConfig, ConfirmHook, ConfirmOutcome, Confirmer, PushSentHook, Resolution,

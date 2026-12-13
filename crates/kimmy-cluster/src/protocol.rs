@@ -29,9 +29,13 @@
 //! is to stop an unrelated process — a misconfigured node pointed at the wrong
 //! cluster, most likely — from joining and merging its data in.
 
+use std::collections::BTreeMap;
 use std::io;
 
 use kimmy_core::{CollectionId, Hlc, NodeId, OplogEntry, VersionVector};
+use kimmy_storage::register_detector::{
+    DbFactHashes, ListedRegisterFact, RegisterFact, RegisterFactAnswer,
+};
 use kimmy_storage::{SnapshotCursor, SnapshotPage};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -92,6 +96,86 @@ const _: () = assert!(kimmy_storage::SNAPSHOT_PAGE_BYTES + 1024 * 1024 <= MAX_FR
 /// than in one frame it may not have the memory to hold. A *count*, so it does
 /// not on its own keep a batch inside [`MAX_FRAME`] — see [`Message::BatchTooLarge`].
 pub const MAX_BATCH: usize = 1024;
+
+/// Maximum register facts named in one [`RegisterAsk`] or returned on one
+/// [`RegisterFactPage`] reply page.
+pub const MAX_REGISTER_ASK_FACTS: usize = 256;
+
+/// Paging cursor identifying the last `(db, fact)` returned on the previous page
+/// of a differing-database register fact list.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RegisterFactCursor {
+    pub db: String,
+    pub fact: RegisterFact,
+}
+
+/// One page of differing-database register facts in [`RegisterReply`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterFactPage {
+    /// Differing databases and their listed facts on this page (bounded by
+    /// [`MAX_REGISTER_ASK_FACTS`]).
+    #[serde(default)]
+    pub differing: BTreeMap<String, Vec<ListedRegisterFact>>,
+    /// Present when more differing facts follow on a subsequent page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<RegisterFactCursor>,
+}
+
+/// Drop-part outcome on [`RegisterReply`], answered independently from the
+/// uncollected part so a moved horizon never blocks uncollected comparison.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RegisterDropsReply {
+    /// Responder's horizon was at or below `drop_bound`; drops were compared.
+    Compared(RegisterFactPage),
+    /// Responder's horizon was strictly above `drop_bound`; drops were not compared.
+    NotCompared { peer_horizon: Hlc },
+}
+
+/// Register divergence probe request carried on [`Message::AskDivergence`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterAsk {
+    /// Per-origin minimum of asker's and peer's witnessed vectors.
+    pub cut: VersionVector,
+    /// Drop comparison bound: the later of the asker's own horizon and the last
+    /// horizon this peer told it (`None` when neither has collected drops yet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_bound: Option<Hlc>,
+    /// True when the asker's own witnessed vector read in the same transaction
+    /// equals `cut`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub witnessed_equals_cut: bool,
+    /// Per-database uncollected and drops fact hashes at `cut` and `drop_bound`.
+    #[serde(default)]
+    pub hashes: BTreeMap<String, DbFactHashes>,
+    /// Optional per-database observe-only state hashes (absent when unused).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_by_db: Option<BTreeMap<String, [u8; 16]>>,
+    /// Specific facts named by pending repair records (empty in health; bounded
+    /// by [`MAX_REGISTER_ASK_FACTS`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked_facts: Vec<RegisterFact>,
+    /// Optional paging cursor to continue a multi-page uncollected differing list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncollected_after: Option<RegisterFactCursor>,
+    /// Optional paging cursor to continue a multi-page drops differing list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drops_after: Option<RegisterFactCursor>,
+}
+
+/// Register divergence probe reply carried on [`Message::Divergence`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterReply {
+    /// Uncollected part (always compared): differing databases and their facts at `cut`.
+    pub uncollected: RegisterFactPage,
+    /// Drop part (answered separately from `uncollected`).
+    pub drops: RegisterDropsReply,
+    /// Per-fact status answers corresponding to `asked_facts` in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fact_answers: Vec<(RegisterFact, RegisterFactAnswer)>,
+    /// Optional per-database observe-only state reply (absent when unused).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_reply: Option<BTreeMap<String, [u8; 16]>>,
+}
 
 /// What a member holds of the sender's block (ADR-213): the sender's boot id and
 /// the generation of the block recorded from that boot. **Confirmation is the
@@ -213,6 +297,23 @@ fn lenient_definition_ask<'de, D: serde::Deserializer<'de>>(
 fn lenient_definition_reply<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<kimmy_storage::DefinitionReply>, D::Error> {
+    let raw = Option::<bson::Bson>::deserialize(deserializer)?;
+    Ok(raw.and_then(|raw| bson::deserialize_from_bson(raw).ok()))
+}
+
+/// A register divergence request, read leniently so a damaged field costs only
+/// the register half and never the frame.
+fn lenient_register_ask<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<RegisterAsk>, D::Error> {
+    let raw = Option::<bson::Bson>::deserialize(deserializer)?;
+    Ok(raw.and_then(|raw| bson::deserialize_from_bson(raw).ok()))
+}
+
+/// A register divergence reply, read leniently, as the request is.
+fn lenient_register_reply<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<RegisterReply>, D::Error> {
     let raw = Option::<bson::Bson>::deserialize(deserializer)?;
     Ok(raw.and_then(|raw| bson::deserialize_from_bson(raw).ok()))
 }
@@ -576,6 +677,15 @@ pub enum Message {
             deserialize_with = "lenient_definition_ask"
         )]
         definitions: Option<kimmy_storage::DefinitionAsk>,
+        /// The register divergence probe: cut, drop bound, per-database fact
+        /// hashes, and bounded pending-record facts. Absent when there is
+        /// nothing to ask, and read leniently as `digest` and `definitions` are.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "lenient_register_ask"
+        )]
+        register: Option<RegisterAsk>,
     },
     /// The answer: every collection id this node currently holds, across
     /// every database, and the live document count of `probe` if this node
@@ -619,6 +729,14 @@ pub enum Message {
             deserialize_with = "lenient_definition_reply"
         )]
         definitions: Option<kimmy_storage::DefinitionReply>,
+        /// The register divergence reply: present when the request carried
+        /// `register`, absent otherwise, and read leniently.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "lenient_register_reply"
+        )]
+        register: Option<RegisterReply>,
     },
     /// "What have you processed?"
     ///
@@ -1260,8 +1378,9 @@ mod tests {
                 probe: Some(CollectionId(42)),
                 digest: None,
                 definitions: None,
+                register: None,
             },
-            Message::AskDivergence { probe: None, digest: None, definitions: None },
+            Message::AskDivergence { probe: None, digest: None, definitions: None, register: None },
             Message::AskSnapshot { after: None, collection: None },
             // The unencodable half of the id space, and a cursor: the shape
             // every scoped repair of such a collection sends.
@@ -1288,6 +1407,7 @@ mod tests {
                 digests: None,
                 digest_busy: false,
                 definitions: None,
+                register: None,
             },
             Message::Divergence {
                 collections: Vec::new(),
@@ -1296,6 +1416,7 @@ mod tests {
                 digests: None,
                 digest_busy: false,
                 definitions: None,
+                register: None,
             },
             Message::AskWitnessed {},
             Message::Witnessed(populated_vector()),
@@ -1437,6 +1558,7 @@ mod tests {
                     digests: None,
                     digest_busy: false,
                     definitions: None,
+                    register: None,
                 },
                 "Divergence",
                 vec!["incarnations"],
@@ -1470,6 +1592,7 @@ mod tests {
             digests: None,
             digest_busy: false,
             definitions: None,
+            register: None,
         };
         assert_eq!(
             written_document(&answered).await,
@@ -1921,7 +2044,8 @@ mod tests {
             Message::AskDivergence {
                 probe: Some(CollectionId(7)),
                 digest: None,
-                definitions: None
+                definitions: None,
+                register: None
             }
         );
 
@@ -1934,6 +2058,7 @@ mod tests {
                 probe: Some(CollectionId(7)),
                 digest: None,
                 definitions: None,
+                register: None,
             },
         )
         .await
@@ -1944,8 +2069,12 @@ mod tests {
         // A request that carries one round-trips, and an older responder, which
         // reads only `probe`, ignores the rest of it (derived struct variants
         // without `deny_unknown_fields`).
-        let asked =
-            Message::AskDivergence { probe: None, digest: Some(ask.clone()), definitions: None };
+        let asked = Message::AskDivergence {
+            probe: None,
+            digest: Some(ask.clone()),
+            definitions: None,
+            register: None,
+        };
         let mut written = Vec::new();
         write_frame(&mut written, &asked).await.unwrap();
         assert_eq!(read_frame(&mut written.as_slice()).await.unwrap(), asked);
@@ -1997,6 +2126,7 @@ mod tests {
             digests: Some(reply.clone()),
             digest_busy: false,
             definitions: None,
+            register: None,
         };
         let mut written = Vec::new();
         write_frame(&mut written, &answered).await.unwrap();
@@ -2031,6 +2161,7 @@ mod tests {
             probe: None,
             digest: Some(ask.clone()),
             definitions: None,
+            register: None,
         })
         .unwrap();
         let decode_flagged = |body: &bson::Document| {
@@ -2054,7 +2185,7 @@ mod tests {
         let (message, flagged) = decode_flagged(&node_only);
         assert_eq!(
             message,
-            Message::AskDivergence { probe: None, digest: None, definitions: None },
+            Message::AskDivergence { probe: None, digest: None, definitions: None, register: None },
             "read as no digest, the frame still decodes"
         );
         assert!(flagged, "and the malformed cut is flagged");
@@ -2064,7 +2195,7 @@ mod tests {
         let (message, flagged) = decode_flagged(&other_shape);
         assert_eq!(
             message,
-            Message::AskDivergence { probe: None, digest: None, definitions: None }
+            Message::AskDivergence { probe: None, digest: None, definitions: None, register: None }
         );
         assert!(!flagged, "another shape is the old lenient reading");
 
@@ -2072,7 +2203,12 @@ mod tests {
         let (message, flagged) = decode_flagged(&good);
         assert_eq!(
             message,
-            Message::AskDivergence { probe: None, digest: Some(ask), definitions: None }
+            Message::AskDivergence {
+                probe: None,
+                digest: Some(ask),
+                definitions: None,
+                register: None
+            }
         );
         assert!(!flagged);
     }
@@ -2098,7 +2234,8 @@ mod tests {
             Message::AskDivergence {
                 probe: Some(CollectionId(7)),
                 digest: None,
-                definitions: None
+                definitions: None,
+                register: None
             }
         );
         // A request that carries one round-trips, and an older responder, which
@@ -2111,6 +2248,7 @@ mod tests {
             probe: Some(CollectionId(7)),
             digest: None,
             definitions: Some(ask.clone()),
+            register: None,
         };
         let mut written = Vec::new();
         write_frame(&mut written, &asked).await.unwrap();
@@ -2125,7 +2263,12 @@ mod tests {
         let mut written = Vec::new();
         write_frame(
             &mut written,
-            &Message::AskDivergence { probe: None, digest: None, definitions: None },
+            &Message::AskDivergence {
+                probe: None,
+                digest: None,
+                definitions: None,
+                register: None,
+            },
         )
         .await
         .unwrap();
@@ -2141,6 +2284,7 @@ mod tests {
             digests: None,
             digest_busy: false,
             definitions: None,
+            register: None,
         };
         write_frame(&mut written, &plain).await.unwrap();
         let body = bson::deserialize_from_slice::<bson::Document>(&written[4..]).unwrap();
@@ -2160,6 +2304,7 @@ mod tests {
             digests: None,
             digest_busy: false,
             definitions: Some(kimmy_storage::DefinitionReply::default()),
+            register: None,
         };
         let mut written = Vec::new();
         write_frame(&mut written, &empty).await.unwrap();
@@ -2198,6 +2343,7 @@ mod tests {
             digests: None,
             digest_busy: false,
             definitions: Some(reply),
+            register: None,
         };
         let mut written = Vec::new();
         write_frame(&mut written, &answered).await.unwrap();
@@ -2247,7 +2393,8 @@ mod tests {
             Message::AskDivergence {
                 probe: Some(CollectionId(7)),
                 digest: None,
-                definitions: None
+                definitions: None,
+                register: None
             },
         );
         let garbled_answer = frame(bson::doc! { "Divergence": {
@@ -2308,7 +2455,8 @@ mod tests {
             Message::AskDivergence {
                 probe: Some(CollectionId(7)),
                 digest: None,
-                definitions: None
+                definitions: None,
+                register: None
             },
             "a request of another shape is no request, and the probe is still read"
         );
@@ -2483,5 +2631,250 @@ mod tests {
         // And a genuine wire problem still says so.
         let malformed = ProtocolError::Malformed("expected Pushed, got Fault".into()).to_string();
         assert_eq!(malformed, "malformed frame: expected Pushed, got Fault");
+    }
+
+    #[tokio::test]
+    async fn register_divergence_ask_and_reply_round_trip_every_variant_and_u64_max_id() {
+        use kimmy_core::{Epoch, Origin, Stamp};
+        use kimmy_storage::register_detector::{
+            DbFactHashes, ListedRegisterFact, RegisterDropKind, RegisterFact, RegisterFactAnswer,
+            RegisterFactKind,
+        };
+
+        let n1 = NodeId::from_bytes([1; 16]);
+        let n2 = NodeId::from_bytes([2; 16]);
+        let mut cut = VersionVector::new();
+        cut.insert(Origin::new(n1, Epoch::ZERO), Hlc::new(500, 1));
+        cut.insert(Origin::new(n2, Epoch::new(Hlc::new(200, 0), [2; 8])), Hlc::new(600, 0));
+
+        let high_id = CollectionId(u64::MAX);
+        let low_id = CollectionId::derive("shop", "orders");
+        let stamp = |wall, node| Stamp::new(Hlc::new(wall, 0), node, Epoch::ZERO);
+
+        let f_bind = RegisterFact {
+            name_id: high_id,
+            stamp: stamp(100, n1),
+            kind: RegisterFactKind::Binding,
+        };
+        let f_rec = RegisterFact {
+            name_id: low_id,
+            stamp: stamp(200, n1),
+            kind: RegisterFactKind::Recreation,
+        };
+        let f_stage = RegisterFact {
+            name_id: high_id,
+            stamp: stamp(90, n1),
+            kind: RegisterFactKind::StageCreation,
+        };
+        let f_rdrop = RegisterFact {
+            name_id: low_id,
+            stamp: stamp(300, n2),
+            kind: RegisterFactKind::RegisterDrop(RegisterDropKind::Drop),
+        };
+        let f_rdbdrop = RegisterFact {
+            name_id: high_id,
+            stamp: stamp(310, n2),
+            kind: RegisterFactKind::RegisterDrop(RegisterDropKind::DatabaseDrop),
+        };
+        let f_cdrop = RegisterFact {
+            name_id: high_id,
+            stamp: stamp(400, n2),
+            kind: RegisterFactKind::CollectionDrop,
+        };
+
+        let mut hashes = BTreeMap::new();
+        hashes.insert(
+            "shop".to_string(),
+            DbFactHashes { uncollected: [0x11; 16], drops: [0x22; 16] },
+        );
+        let mut state_by_db = BTreeMap::new();
+        state_by_db.insert("shop".to_string(), [0x33; 16]);
+
+        let ask = RegisterAsk {
+            cut: cut.clone(),
+            drop_bound: Some(Hlc::new(150, 0)),
+            witnessed_equals_cut: true,
+            hashes,
+            state_by_db: Some(state_by_db.clone()),
+            asked_facts: vec![f_bind, f_rec, f_stage, f_rdrop, f_rdbdrop, f_cdrop],
+            uncollected_after: Some(RegisterFactCursor { db: "shop".to_string(), fact: f_bind }),
+            drops_after: Some(RegisterFactCursor { db: "shop".to_string(), fact: f_cdrop }),
+        };
+        let msg = Message::AskDivergence {
+            probe: Some(high_id),
+            digest: None,
+            definitions: None,
+            register: Some(ask.clone()),
+        };
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &msg).await.unwrap();
+        let decoded = read_frame(&mut wire.as_slice()).await.unwrap();
+        assert_eq!(decoded, msg, "AskDivergence with RegisterAsk must round-trip losslessly");
+
+        // Absent when None on the wire.
+        let bare =
+            Message::AskDivergence { probe: None, digest: None, definitions: None, register: None };
+        let doc = bson::serialize_to_document(&bare).unwrap();
+        assert!(
+            !doc.get_document("AskDivergence").unwrap().contains_key("register"),
+            "register field must be absent on the wire when None"
+        );
+
+        // Reply with Compared drops + paging cursors + all answer variants + state_reply.
+        let mut unc_diff = BTreeMap::new();
+        unc_diff.insert(
+            "shop".to_string(),
+            vec![
+                ListedRegisterFact {
+                    fact: f_bind,
+                    parked: true,
+                    stage_created: Some(stamp(90, n1)),
+                },
+                ListedRegisterFact { fact: f_rdrop, parked: false, stage_created: None },
+                ListedRegisterFact { fact: f_rdbdrop, parked: false, stage_created: None },
+            ],
+        );
+        let mut drop_diff = BTreeMap::new();
+        drop_diff.insert(
+            "shop".to_string(),
+            vec![ListedRegisterFact { fact: f_cdrop, parked: false, stage_created: None }],
+        );
+        let reply_compared = Message::Divergence {
+            collections: vec![high_id],
+            probe_count: Some(42),
+            incarnations: vec![(high_id, Hlc::new(90, 0))],
+            digests: None,
+            digest_busy: false,
+            definitions: None,
+            register: Some(RegisterReply {
+                uncollected: RegisterFactPage {
+                    differing: unc_diff,
+                    next: Some(RegisterFactCursor { db: "shop".to_string(), fact: f_rdbdrop }),
+                },
+                drops: RegisterDropsReply::Compared(RegisterFactPage {
+                    differing: drop_diff,
+                    next: None,
+                }),
+                fact_answers: vec![
+                    (f_bind, RegisterFactAnswer::RecordedUnparked),
+                    (f_rec, RegisterFactAnswer::RecordedParked),
+                    (f_cdrop, RegisterFactAnswer::NotRecorded),
+                ],
+                state_reply: Some(state_by_db),
+            }),
+        };
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &reply_compared).await.unwrap();
+        let decoded = read_frame(&mut wire.as_slice()).await.unwrap();
+        assert_eq!(decoded, reply_compared, "Divergence with Compared RegisterReply round-trips");
+
+        // Reply with NotCompared drops (moved peer horizon).
+        let reply_not_compared = Message::Divergence {
+            collections: Vec::new(),
+            probe_count: None,
+            incarnations: Vec::new(),
+            digests: None,
+            digest_busy: false,
+            definitions: None,
+            register: Some(RegisterReply {
+                uncollected: RegisterFactPage::default(),
+                drops: RegisterDropsReply::NotCompared { peer_horizon: Hlc::new(999, 3) },
+                fact_answers: Vec::new(),
+                state_reply: None,
+            }),
+        };
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &reply_not_compared).await.unwrap();
+        let decoded = read_frame(&mut wire.as_slice()).await.unwrap();
+        assert_eq!(
+            decoded, reply_not_compared,
+            "Divergence with NotCompared RegisterReply round-trips"
+        );
+
+        // Absent when None on Divergence.
+        let bare_reply = Message::Divergence {
+            collections: Vec::new(),
+            probe_count: None,
+            incarnations: Vec::new(),
+            digests: None,
+            digest_busy: false,
+            definitions: None,
+            register: None,
+        };
+        let doc = bson::serialize_to_document(&bare_reply).unwrap();
+        assert!(
+            !doc.get_document("Divergence").unwrap().contains_key("register"),
+            "register reply field must be absent on the wire when None"
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_register_field_decodes_leniently_leaving_other_fields_intact() {
+        let mut bad_ask = bson::serialize_to_document(&Message::AskDivergence {
+            probe: Some(CollectionId(77)),
+            digest: Some(kimmy_storage::DigestAsk {
+                plain: VersionVector::new(),
+                cut: VersionVector::new(),
+                uncovered: Vec::new(),
+                busy: None,
+            }),
+            definitions: Some(kimmy_storage::DefinitionAsk {
+                cut: VersionVector::new(),
+                detail: Vec::new(),
+            }),
+            register: None,
+        })
+        .unwrap();
+        bad_ask.get_document_mut("AskDivergence").unwrap().insert("register", "not a register ask");
+        let bytes = bson::serialize_to_vec(&bad_ask).unwrap();
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        framed.extend_from_slice(&bytes);
+        let decoded = read_frame(&mut framed.as_slice()).await.unwrap();
+        assert!(
+            matches!(
+                decoded,
+                Message::AskDivergence {
+                    probe: Some(CollectionId(77)),
+                    digest: Some(_),
+                    definitions: Some(_),
+                    register: None,
+                }
+            ),
+            "malformed register ask must drop only register: {decoded:?}"
+        );
+
+        let mut bad_reply = bson::serialize_to_document(&Message::Divergence {
+            collections: vec![CollectionId(5)],
+            probe_count: Some(9),
+            incarnations: Vec::new(),
+            digests: None,
+            digest_busy: false,
+            definitions: Some(kimmy_storage::DefinitionReply {
+                format: 0,
+                entries: Vec::new(),
+                malformed: 0,
+            }),
+            register: None,
+        })
+        .unwrap();
+        bad_reply.get_document_mut("Divergence").unwrap().insert("register", 12345i32);
+        let bytes = bson::serialize_to_vec(&bad_reply).unwrap();
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        framed.extend_from_slice(&bytes);
+        let decoded = read_frame(&mut framed.as_slice()).await.unwrap();
+        assert!(
+            matches!(
+                decoded,
+                Message::Divergence {
+                    probe_count: Some(9),
+                    definitions: Some(_),
+                    register: None,
+                    ..
+                }
+            ),
+            "malformed register reply must drop only register: {decoded:?}"
+        );
     }
 }

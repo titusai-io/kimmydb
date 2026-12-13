@@ -920,6 +920,7 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
             warn!(error = %e, "could not read the recorded snapshot pulls; any that were in flight start again")
         }
     }
+    stalls.set_register_repair_cooldown(config.register_repair_cooldown);
     // When the check last ran against anyone, so the report can say how old
     // the tracker's reading is (ADR-145). A tick in which every round fails
     // moves nothing else about the check. The report carries the instant,
@@ -945,6 +946,9 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
     // a second refusal is a snapshot. The set-aside is bounded to one tick that
     // way, whatever the other contacts did.
     let mut carry_deferred: BTreeSet<SocketAddr> = BTreeSet::new();
+    // Tracks how long each currently carried address has been carried since joining the
+    // carried set or last being displaced by a lapsed whole-pull reservation (R-3).
+    let mut carried_tracker = crate::whole_pull_gate::CarriedTracker::default();
     // The sync tick being run, for the rounds' set-aside judgement.
     let mut sync_ticks: u64 = 0;
     // Whether the tick about to run was scheduled by a reset (immediately
@@ -1300,19 +1304,35 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                 // a cluster with more draining peers than `fanout` still
                 // contacts at most `fanout` this tick; `select_excluding`
                 // fills only what is left.
-                let mut carried: BTreeSet<SocketAddr> =
+                // R-1: release an active planned whole-database pull whose elapsed time
+                // since last movement (less apply, purger, and near-clock exclusions)
+                // exceeds `catch_up_wait_secs` with an attempt since that movement.
+                let r1_wait = config
+                    .catch_up
+                    .as_ref()
+                    .map_or(Duration::from_secs(120), |catch_up| catch_up.wait());
+                let _ = stalls.check_r1_release(r1_wait);
+                // Keep draining and set-aside carried sets separate until after R-3's
+                // displacement check so a displaced victim is restored at the layer
+                // that survives the tick (`resume_next_tick` vs `carry_deferred`).
+                let draining_carried: BTreeSet<SocketAddr> =
                     carry_forward.iter().copied().filter(|peer| peers.contains(peer)).collect();
                 carry_forward.clear();
-                // Peers whose snapshot a tick set aside and could not ask about again
-                // come first, with the draining ones: they take fanout's slots, and
-                // their next refusal is a snapshot (ADR-224).
-                carried.extend(carry_deferred.iter().copied().filter(|peer| peers.contains(peer)));
+                let deferred_carried: BTreeSet<SocketAddr> =
+                    carry_deferred.iter().copied().filter(|peer| peers.contains(peer)).collect();
                 carry_deferred.clear();
                 #[cfg(test)]
-                crate::loop_seam::note(
-                    engine.node_id(),
-                    crate::loop_seam::Seen::Tick { carried: carried.clone() },
-                );
+                {
+                    let carried_all: BTreeSet<SocketAddr> = draining_carried
+                        .iter()
+                        .copied()
+                        .chain(deferred_carried.iter().copied())
+                        .collect();
+                    crate::loop_seam::note(
+                        engine.node_id(),
+                        crate::loop_seam::Seen::Tick { carried: carried_all },
+                    );
+                }
                 // And, where this member holds a whole-database pull, one contact for the
                 // pull whose turn it is, asked last. "Held" is the judge's own test with
                 // the judge's own set: the member list, or without one the peers reached
@@ -1326,14 +1346,21 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                 };
                 let listed_at =
                     config.members.as_ref().map(Members::entries).unwrap_or_default();
-                let contacts = choose_contacts(
+                let reserved = choose_contacts_with_reservation(
                     &peers,
-                    &carried,
-                    &stalls.pull_turns(held_by.as_ref()),
+                    &draining_carried,
+                    &deferred_carried,
+                    &mut carried_tracker,
+                    &mut stalls,
+                    held_by.as_ref(),
                     &listed_at,
                     &mut health,
+                    config.fanout,
+                    config.sync_interval,
                     Instant::now(),
                 );
+                let contacts = reserved.contacts;
+                let displacement = reserved.displacement;
                 for node in &contacts.missed {
                     stalls.turn_missed(*node);
                 }
@@ -1351,9 +1378,15 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                 // whole budget.
                 // Every peer this tick has contacted or queued, so a peer added when a
                 // snapshot is set aside is one that was not already going to be asked.
-                // The held pull's peer among them: it is going to be asked.
+                // The held pull's peer and any displaced carried peer are among them so
+                // `extras` cannot re-add a displaced peer in the tick that displaced it.
                 let mut tried: BTreeSet<SocketAddr> =
                     chosen.iter().copied().chain(pull_contact).collect();
+                if let Some(choice) = displacement
+                    && let Some(victim) = choice.displaced_victim
+                {
+                    tried.insert(victim);
+                }
                 // Every chosen peer is dialled now, together, and its round runs
                 // when its turn comes. The dials were one after the other with the
                 // rounds, so each peer that did not answer cost its whole dial
@@ -1409,6 +1442,15 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                 // next tick, which a reset then schedules immediately rather
                 // than after a full interval.
                 let mut resume_next_tick: BTreeSet<SocketAddr> = BTreeSet::new();
+                if let Some(choice) = displacement {
+                    restore_displaced_victim(
+                        choice,
+                        &mut resume_next_tick,
+                        &mut carry_deferred,
+                        &mut stalls,
+                        &listed_at,
+                    );
+                }
                 loop {
                     let mut contact = match draining.pop_front() {
                         Some(contact) => contact,
@@ -2211,6 +2253,88 @@ pub(crate) fn choose_contacts(
     });
     let queue = carried.iter().copied().chain(picks).collect();
     TickContacts { queue, pull, added, missed }
+}
+
+/// Result of [`choose_contacts_with_reservation`]: the tick's chosen contacts plus any
+/// carried peer displaced (or free slot taken) for a lapsed whole-pull reservation.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ReservedTickContacts {
+    pub contacts: TickContacts,
+    pub displacement: Option<crate::whole_pull_gate::DisplacementChoice>,
+}
+
+/// Apply R-3 reservation update and lapsed-reservation slot selection on top of
+/// [`choose_contacts`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn choose_contacts_with_reservation(
+    peers: &BTreeSet<SocketAddr>,
+    draining_carried: &BTreeSet<SocketAddr>,
+    deferred_carried: &BTreeSet<SocketAddr>,
+    carried_tracker: &mut crate::whole_pull_gate::CarriedTracker,
+    stalls: &mut PeerStalls,
+    held_by: Option<&BTreeSet<NodeId>>,
+    listed: &[(SocketAddr, NodeId)],
+    health: &mut PeerHealth,
+    fanout: usize,
+    sync_interval: Duration,
+    now: Instant,
+) -> ReservedTickContacts {
+    let mut carried: BTreeSet<SocketAddr> =
+        draining_carried.iter().copied().chain(deferred_carried.iter().copied()).collect();
+    carried_tracker.sync_with_carried(&carried);
+    let listed_nodes: BTreeSet<NodeId> = listed.iter().map(|(_, node)| *node).collect();
+    stalls.whole_pull_gate_mut().update_reservation(
+        now,
+        &listed_nodes,
+        listed,
+        peers,
+        health,
+        sync_interval,
+    );
+    let displacement = stalls.whole_pull_gate_mut().choose_displacement_for_tick(
+        now,
+        fanout,
+        draining_carried,
+        deferred_carried,
+        &carried,
+        carried_tracker,
+        listed,
+        peers,
+        health,
+    );
+    if let Some(choice) = displacement {
+        if let Some(victim) = choice.displaced_victim {
+            carried.remove(&victim);
+        }
+        carried.insert(choice.addr);
+    }
+    let turns = stalls.pull_turns(held_by);
+    let contacts = choose_contacts(peers, &carried, &turns, listed, health, now);
+    ReservedTickContacts { contacts, displacement }
+}
+
+/// Restore a displaced carried peer at the layer that survives the tick:
+/// - a draining peer goes into `resume_next_tick` (not `carry_forward` directly, which the
+///   tick's end assigns over whenever any other contact ends on budget);
+/// - a set-aside peer goes back into `carry_deferred` AND its `horizon_deferred` tick is
+///   re-stamped to the current tick so its next refusal is a snapshot.
+pub(crate) fn restore_displaced_victim(
+    choice: crate::whole_pull_gate::DisplacementChoice,
+    resume_next_tick: &mut BTreeSet<SocketAddr>,
+    carry_deferred: &mut BTreeSet<SocketAddr>,
+    stalls: &mut PeerStalls,
+    listed: &[(SocketAddr, NodeId)],
+) {
+    let Some(victim) = choice.displaced_victim else {
+        return;
+    };
+    if choice.victim_was_draining {
+        resume_next_tick.insert(victim);
+    }
+    if choice.victim_was_deferred {
+        carry_deferred.insert(victim);
+        stalls.restamp_horizon_deferral_for_addr(victim, listed);
+    }
 }
 
 /// One tick's contact with one peer: the pulls it made, what they merged,

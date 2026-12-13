@@ -1552,7 +1552,7 @@ where
                 };
                 write_frame(&mut stream, &Message::Snapshot(Box::new(page))).await?;
             }
-            Message::AskDivergence { probe, digest, definitions } => {
+            Message::AskDivergence { probe, digest, definitions, register: _ } => {
                 // A digest request whose cut did not decode reads as none, so the
                 // count half is answered and the connection goes on (ADR-139): said
                 // once for each peer, and counted with the other malformed frames.
@@ -1639,6 +1639,7 @@ where
                         digests,
                         digest_busy,
                         definitions,
+                        register: None,
                     },
                 )
                 .await?;
@@ -4720,6 +4721,65 @@ struct PullHold {
     dialled: Option<SocketAddr>,
     /// When its turn last came and its peer could be given no contact.
     missed_turn_at: Option<std::time::Instant>,
+    /// Cumulative time spent applying pages of this pull since `moved_at` (excluded
+    /// from R-1's active-hold clock).
+    apply_excluded: Duration,
+    /// Cumulative time spent waiting on this node's drop purger since `moved_at`
+    /// (excluded from R-1's active-hold clock).
+    purge_wait_excluded: Duration,
+    /// Start of an ongoing wait on this node's drop purger, if one is active.
+    purge_waiting_since: Option<std::time::Instant>,
+    /// Cumulative time spent in a near-clock wait since `moved_at` (excluded from
+    /// R-1's active-hold clock).
+    near_clock_excluded: Duration,
+    /// Start of an ongoing near-clock wait, if one is active.
+    near_clock_waiting_since: Option<std::time::Instant>,
+    /// When a round attributed to this pull by R-1 (reached, listed at dialled address,
+    /// or last dialled there) last ended without moving it.
+    r1_round_without_move_at: Option<std::time::Instant>,
+    /// Whether the newest round attributed to this pull under the stall latch's
+    /// attribution (reached, or listed at dialled address — never "last dialled there")
+    /// ended on a failure of this member's own (`Local` or `Stopping`). Recorded in
+    /// `round_ended` ahead of `nothing_to_count`; missed turns never overwrite this.
+    newest_h_round_own_failure: Option<bool>,
+}
+
+/// Read-only view of a [`PullHold`] consumed by R-1 active-pull release evaluation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PullHoldSnapshot {
+    pub moved_at: std::time::Instant,
+    pub apply_excluded: Duration,
+    pub purge_wait_excluded: Duration,
+    pub purge_waiting_since: Option<std::time::Instant>,
+    pub near_clock_excluded: Duration,
+    pub near_clock_waiting_since: Option<std::time::Instant>,
+    pub r1_round_without_move_at: Option<std::time::Instant>,
+    pub missed_turn_at: Option<std::time::Instant>,
+    pub newest_h_round_own_failure: Option<bool>,
+}
+
+impl PullHoldSnapshot {
+    /// Elapsed time since `moved_at` less R-1's three named exclusions: page apply time,
+    /// local drop-purger wait, and near-clock wait.
+    pub(crate) fn effective_idle(&self, now: std::time::Instant) -> Duration {
+        let elapsed = now.saturating_duration_since(self.moved_at);
+        let purge = self.purge_wait_excluded.saturating_add(
+            self.purge_waiting_since
+                .map_or(Duration::ZERO, |since| now.saturating_duration_since(since)),
+        );
+        let near_clock = self.near_clock_excluded.saturating_add(
+            self.near_clock_waiting_since
+                .map_or(Duration::ZERO, |since| now.saturating_duration_since(since)),
+        );
+        elapsed.saturating_sub(self.apply_excluded).saturating_sub(purge).saturating_sub(near_clock)
+    }
+
+    /// Whether an attempt (a round with its peer or a missed pull-contact turn) ended
+    /// without moving the pull strictly after `moved_at`.
+    pub(crate) fn had_attempt_since_move(&self) -> bool {
+        self.r1_round_without_move_at.is_some_and(|at| at > self.moved_at)
+            || self.missed_turn_at.is_some_and(|at| at > self.moved_at)
+    }
 }
 
 /// An incomplete whole-database pull as a tick's choice of its pull contact walks them
@@ -4751,6 +4811,12 @@ struct RoundNotes {
     moved: bool,
     /// The round asked for a page of a whole-database pull.
     asked: bool,
+    /// The round asked for the first page of a reserved planned whole-database pull.
+    asked_planned_first_page: bool,
+    /// The round observed a local drop-purger wait on a whole-database pull.
+    purge_waited: bool,
+    /// The round observed a near-clock wait on a whole-database pull.
+    near_clock_waited: bool,
 }
 
 /// How often a fault of this member's own that holds a pull up is said again.
@@ -4984,6 +5050,9 @@ pub struct PeerStalls {
     register_answer_above_vector: usize,
     /// Route (c): count-repair fallbacks on a held hidden physical refused without a scoped pull.
     count_repair_hidden_refused: usize,
+    /// One-at-a-time gate, reservation, cooldowns, and silence clock for planned whole-database
+    /// repair pulls.
+    whole_pull_gate: crate::whole_pull_gate::WholePullGate,
 }
 
 /// Which route planned a scoped `Repair::Snapshot`, so a `ScopedRegisterAnswer::Physical` reply
@@ -4998,7 +5067,7 @@ pub(crate) enum SnapshotOrigin {
 
 /// What a round does when its peer answers `BeyondHorizon` to an ordinary pull.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HorizonDecision {
+pub(crate) enum HorizonDecision {
     /// Take the whole-database snapshot from this peer now.
     Snapshot,
     /// Set the peer aside; the tick's other contacts get this member first.
@@ -5877,7 +5946,7 @@ impl PeerStalls {
     /// other contacts did, and a peer set aside in a tick that ended before the second
     /// ask is snapshotted on its next contact. An entry older than that is stale and
     /// ignored.
-    fn horizon_decision(&mut self, node: NodeId) -> HorizonDecision {
+    pub(crate) fn horizon_decision(&mut self, node: NodeId) -> HorizonDecision {
         // A peer set aside in this tick or the one before is still owed its second ask.
         // One set aside longer ago was never settled (the contact failed, or the peer
         // fell out of the tick's choice): that episode is over, and this refusal is a
@@ -5906,6 +5975,115 @@ impl PeerStalls {
     /// it is settled.
     fn horizon_resolved(&mut self, node: NodeId) {
         self.horizon_deferred.remove(&node);
+    }
+
+    /// Re-stamp any live horizon deferral for a peer listed at `addr` to the current
+    /// `deferral_tick` so a set-aside peer displaced for one tick is still owed its
+    /// second-refusal snapshot on the next tick.
+    pub(crate) fn restamp_horizon_deferral_for_addr(
+        &mut self,
+        addr: SocketAddr,
+        listed: &[(SocketAddr, NodeId)],
+    ) {
+        let tick = self.deferral_tick;
+        for (at, node) in listed {
+            if *at == addr && self.horizon_deferred.contains_key(node) {
+                self.horizon_deferred.insert(*node, tick);
+            }
+        }
+    }
+
+    /// Configure the time-based cooldown for planned whole-database repair pulls.
+    pub(crate) fn set_register_repair_cooldown(&mut self, cooldown: Duration) {
+        self.whole_pull_gate.set_cooldown(cooldown);
+    }
+
+    /// Inspect the planned whole-database pull gate.
+    pub(crate) fn whole_pull_gate(&self) -> &crate::whole_pull_gate::WholePullGate {
+        &self.whole_pull_gate
+    }
+
+    /// Mutably access the planned whole-database pull gate.
+    pub(crate) fn whole_pull_gate_mut(&mut self) -> &mut crate::whole_pull_gate::WholePullGate {
+        &mut self.whole_pull_gate
+    }
+
+    /// Note that the active round asked for the first page of a reserved planned pull.
+    pub(crate) fn note_planned_first_page_asked(&mut self) {
+        self.round.asked_planned_first_page = true;
+    }
+
+    /// Snapshot the R-1 hold state for `peer`, if a whole-database pull hold exists.
+    pub(crate) fn pull_hold_snapshot(&self, peer: NodeId) -> Option<PullHoldSnapshot> {
+        self.holds.get(&peer).map(|h| PullHoldSnapshot {
+            moved_at: h.moved_at,
+            apply_excluded: h.apply_excluded,
+            purge_wait_excluded: h.purge_wait_excluded,
+            purge_waiting_since: h.purge_waiting_since,
+            near_clock_excluded: h.near_clock_excluded,
+            near_clock_waiting_since: h.near_clock_waiting_since,
+            r1_round_without_move_at: h.r1_round_without_move_at,
+            missed_turn_at: h.missed_turn_at,
+            newest_h_round_own_failure: h.newest_h_round_own_failure,
+        })
+    }
+
+    /// Record time spent applying a page of `peer`'s whole-database pull so R-1 excludes
+    /// apply duration from its active-hold clock.
+    pub(crate) fn record_pull_apply_time(&mut self, peer: NodeId, elapsed: Duration) {
+        if let Some(hold) = self.holds.get_mut(&peer) {
+            hold.apply_excluded = hold.apply_excluded.saturating_add(elapsed);
+        }
+    }
+
+    /// Record that `peer`'s whole-database pull is waiting on this member's drop purger
+    /// so R-1 excludes that wait from its active-hold clock.
+    pub(crate) fn note_pull_purge_wait(&mut self, peer: NodeId) {
+        self.round.purge_waited = true;
+        let now = self.hold_now();
+        if let Some(hold) = self.holds.get_mut(&peer) {
+            hold.purge_waiting_since.get_or_insert(now);
+        }
+    }
+
+    /// Record that `peer`'s whole-database pull is in a near-clock wait so R-1 excludes
+    /// that wait from its active-hold clock.
+    pub(crate) fn note_pull_near_clock_wait(&mut self, peer: NodeId) {
+        self.round.near_clock_waited = true;
+        let now = self.hold_now();
+        if let Some(hold) = self.holds.get_mut(&peer) {
+            hold.near_clock_waiting_since.get_or_insert(now);
+        }
+    }
+
+    /// Evaluate R-1 release on the active planned pull at the hold clock's `now` and,
+    /// if released, apply the stall-latch count when `decision.count_for_h` holds.
+    pub(crate) fn check_r1_release(
+        &mut self,
+        wait: Duration,
+    ) -> Option<crate::whole_pull_gate::ReleaseDecision> {
+        let now = self.hold_now();
+        let active_peer = self.whole_pull_gate.active()?.peer;
+        let snapshot = self.pull_hold_snapshot(active_peer);
+        let decision = self.whole_pull_gate.evaluate_r1_release(now, wait, snapshot)?;
+        if decision.count_for_h
+            && let Some(hold) = self.holds.get_mut(&decision.peer)
+        {
+            hold.counted = true;
+        }
+        Some(decision)
+    }
+
+    /// Inspect `(counted, own_fault_present)` for a held pull, for test premises.
+    #[cfg(test)]
+    pub(crate) fn hold_flags_for_test(&self, peer: NodeId) -> Option<(bool, bool)> {
+        self.holds.get(&peer).map(|h| (h.counted, h.own_fault.is_some()))
+    }
+
+    /// Mark `peer`'s pull as having moved now (resets exclusions, `counted`, `own_fault`).
+    #[cfg(test)]
+    pub(crate) fn move_pull_for_test(&mut self, peer: NodeId) {
+        self.hold_cursor_moved(peer);
     }
 
     /// Hand the rounds the catching-up marker.
@@ -5944,18 +6122,63 @@ impl PeerStalls {
         // pull of the peer it reached, of every member listed at the address dialled, and of
         // any whose last round reached it there.
         let ended_at = self.hold_now();
-        for (peer, hold) in &mut self.holds {
-            if round.reached == Some(*peer) {
-                hold.dialled = Some(dialled);
-            }
-            if listed_there.contains(peer) || hold.dialled == Some(dialled) {
-                hold.round_at = Some(ended_at);
-            }
-        }
         let own = match pulled {
             Err(e @ (ProtocolError::Local(_) | ProtocolError::Stopping(_))) => Some(e),
             _ => None,
         };
+        let own_failure = own.is_some();
+        for (peer, hold) in &mut self.holds {
+            let is_reached = round.reached == Some(*peer);
+            if is_reached {
+                hold.dialled = Some(dialled);
+            }
+            let h_attributed = is_reached || listed_there.contains(peer);
+            let r1_attributed = h_attributed || hold.dialled == Some(dialled);
+            if r1_attributed {
+                hold.round_at = Some(ended_at);
+                if !(round.moved && is_reached) {
+                    hold.r1_round_without_move_at = Some(ended_at);
+                }
+                if !round.purge_waited
+                    && let Some(since) = hold.purge_waiting_since.take()
+                {
+                    hold.purge_wait_excluded = hold
+                        .purge_wait_excluded
+                        .saturating_add(ended_at.saturating_duration_since(since));
+                }
+                if !round.near_clock_waited
+                    && let Some(since) = hold.near_clock_waiting_since.take()
+                {
+                    hold.near_clock_excluded = hold
+                        .near_clock_excluded
+                        .saturating_add(ended_at.saturating_duration_since(since));
+                }
+            }
+            // Recorded strictly under the stall latch's attribution (reached or listed at
+            // the dialled address, never "last dialled there"), ahead of `nothing_to_count`.
+            if h_attributed {
+                hold.newest_h_round_own_failure = Some(own_failure);
+            }
+        }
+        // Update the planned whole-pull gate's dial status, silence clock, and reservation
+        // ending (b) ahead of any early return below.
+        let gate_peers: BTreeSet<NodeId> =
+            listed_there.iter().copied().chain(round.reached).collect();
+        for peer in &gate_peers {
+            match pulled {
+                Ok(_) => {
+                    if round.reached == Some(*peer) {
+                        self.whole_pull_gate.record_dial_succeeded(*peer);
+                        self.whole_pull_gate.record_peer_answered(*peer);
+                    }
+                }
+                Err(_) => {
+                    self.whole_pull_gate.record_dial_failed(*peer);
+                }
+            }
+            self.whole_pull_gate
+                .on_round_ended_for_reservation(*peer, round.asked_planned_first_page);
+        }
         if let Some(hold) = round.reached.and_then(|peer| self.holds.get_mut(&peer)) {
             if own.is_some() && !round.moved {
                 hold.counted = false;
@@ -6029,10 +6252,15 @@ impl PeerStalls {
     /// marker's judge holds this member for ([`Self::is_held`]). One it does not hold is
     /// listed all the same: its turn is walked, and recorded as missed.
     pub(crate) fn pull_turns(&self, held_by: Option<&BTreeSet<NodeId>>) -> Vec<PullTurn> {
+        let now = self.hold_now();
         let mut turns: Vec<(Option<std::time::Instant>, PullTurn)> = self
             .snapshots
             .iter()
-            .filter(|(_, progress)| progress.scope().is_none() && !progress.is_complete())
+            .filter(|(node, progress)| {
+                progress.scope().is_none()
+                    && !progress.is_complete()
+                    && !self.whole_pull_gate.is_excluded_from_pull_contact(**node, now)
+            })
             .map(|(node, progress)| {
                 let hold = self.holds.get(node);
                 let turn = PullTurn {
@@ -6157,6 +6385,13 @@ impl PeerStalls {
             round_at: None,
             dialled: None,
             missed_turn_at: None,
+            apply_excluded: Duration::ZERO,
+            purge_wait_excluded: Duration::ZERO,
+            purge_waiting_since: None,
+            near_clock_excluded: Duration::ZERO,
+            near_clock_waiting_since: None,
+            r1_round_without_move_at: None,
+            newest_h_round_own_failure: None,
         };
         self.holds.insert(peer, hold);
     }
@@ -6169,6 +6404,11 @@ impl PeerStalls {
             hold.moved_at = now;
             hold.counted = false;
             hold.own_fault = None;
+            hold.apply_excluded = Duration::ZERO;
+            hold.purge_wait_excluded = Duration::ZERO;
+            hold.purge_waiting_since = None;
+            hold.near_clock_excluded = Duration::ZERO;
+            hold.near_clock_waiting_since = None;
         }
     }
 
@@ -7847,6 +8087,7 @@ where
             probe: probe.as_ref().map(|p| p.id),
             digest: ask.clone(),
             definitions: definition_ask.clone(),
+            register: None,
         },
     )
     .await?;
@@ -7859,6 +8100,7 @@ where
                 digests,
                 digest_busy,
                 definitions,
+                register: None,
             } => (collections, probe_count, incarnations, digests, digest_busy, definitions),
             Message::Fault(reason) => return Err(ProtocolError::Fault(reason)),
             other => {
@@ -8208,12 +8450,16 @@ where
         };
         #[cfg(test)]
         std::thread::sleep(test_hooks::APPLY_TAKES.with(|t| t.get()));
-        clock.applied_for(applying.elapsed());
+        let apply_elapsed = applying.elapsed();
+        clock.applied_for(apply_elapsed);
         let advanced = progress.pages() > before;
         let complete = progress.is_complete();
         let (total_pages, total_documents) = (progress.pages(), progress.documents());
         let total_rows = progress.rows();
         let cursor = progress.after().map(ToString::to_string);
+        if scope.is_none() {
+            stalls.record_pull_apply_time(node, apply_elapsed);
+        }
         if advanced {
             stalls.snapshot_advanced(node);
             pages += 1;
@@ -8238,10 +8484,12 @@ where
                         let due_in = Duration::from_millis(stop.due_in_ms);
                         if stalls.hold_waits_for_the_clock(node, asked_at, due_in, wait) {
                             stalls.hold_moved(node);
+                            stalls.note_pull_near_clock_wait(node);
                             end = PageEnd::MovedThePull;
                         }
                     } else if applied.purge_pending.is_some() {
                         stalls.hold_moved(node);
+                        stalls.note_pull_purge_wait(node);
                         end = PageEnd::MovedThePull;
                     }
                 }
@@ -8565,6 +8813,10 @@ where
     }
     // The responder is on an epoch older than the newest this member knows of its node: send the
     // tell after the Confirm, and run no round with it.
+    #[cfg(test)]
+    if test_hooks::should_fail_dial_newest_epoch(their_node) {
+        return Err(ProtocolError::Local("armed dial newest_epoch failure".into()));
+    }
     let newest = kimmy_storage::blocking(|| engine.newest_epoch(their_node))
         .map_err(|e| from_storage(e, ProtocolError::Local))?;
     if !crate::containment::runs_round(newest, their_epoch) {
@@ -8576,7 +8828,7 @@ where
 
 /// [`open_handshake_claimed`], for a test that wants the peer's node alone.
 #[cfg(test)]
-async fn open_handshake<S>(
+pub(crate) async fn open_handshake<S>(
     engine: &Engine,
     stream: &mut S,
     secret: &str,
@@ -8672,6 +8924,30 @@ pub(crate) mod test_hooks {
 
     pub fn push_clock_stops(node: kimmy_core::NodeId) -> bool {
         *PUSH_CLOCK_STOP.lock().unwrap_or_else(|e| e.into_inner()) == Some(node)
+    }
+
+    /// Fail the dial's `newest_epoch` storage read alone for the given peer node (before
+    /// the round reaches the peer), leaving every other read in the tick untouched.
+    pub static FAIL_DIAL_NEWEST_EPOCH: std::sync::Mutex<Option<kimmy_core::NodeId>> =
+        std::sync::Mutex::new(None);
+
+    /// RAII guard clearing [`FAIL_DIAL_NEWEST_EPOCH`] on drop.
+    pub struct DialNewestEpochFault;
+
+    impl Drop for DialNewestEpochFault {
+        fn drop(&mut self) {
+            *FAIL_DIAL_NEWEST_EPOCH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    /// Arm the dial `newest_epoch` read fault for `peer` until the returned guard drops.
+    pub fn fail_dial_newest_epoch(peer: kimmy_core::NodeId) -> DialNewestEpochFault {
+        *FAIL_DIAL_NEWEST_EPOCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(peer);
+        DialNewestEpochFault
+    }
+
+    pub(super) fn should_fail_dial_newest_epoch(peer: kimmy_core::NodeId) -> bool {
+        *FAIL_DIAL_NEWEST_EPOCH.lock().unwrap_or_else(|e| e.into_inner()) == Some(peer)
     }
 
     /// [`PUSH_CLOCK_STOP`] set for `node` until dropped.
@@ -10012,6 +10288,7 @@ mod tests {
                 digests: None,
                 digest_busy: false,
                 definitions: None,
+                register: None,
             };
             write_frame(&mut stream, &divergence).await.unwrap();
         }
@@ -10069,6 +10346,7 @@ mod tests {
                 digests: None,
                 digest_busy: false,
                 definitions: None,
+                register: None,
             };
             write_frame(&mut stream, &divergence).await.unwrap();
         }
@@ -10485,6 +10763,7 @@ mod tests {
                 digests: None,
                 digest_busy: false,
                 definitions: None,
+                register: None,
             };
             write_frame(&mut stream, &answer).await.unwrap();
         }
@@ -10687,6 +10966,7 @@ mod tests {
                     digests: None,
                     digest_busy: false,
                     definitions: None,
+                    register: None,
                 };
                 let _ = write_frame(&mut stream, &divergence).await;
             }
@@ -10766,6 +11046,7 @@ mod tests {
                     digests: None,
                     digest_busy: false,
                     definitions: None,
+                    register: None,
                 };
                 let _ = write_frame(&mut stream, &divergence).await;
             }
@@ -10866,6 +11147,7 @@ mod tests {
                     digests: None,
                     digest_busy: false,
                     definitions: None,
+                    register: None,
                 };
                 write_frame(&mut stream, &divergence).await.unwrap();
             }
@@ -11065,6 +11347,7 @@ mod tests {
                     digests: None,
                     digest_busy: false,
                     definitions: None,
+                    register: None,
                 };
                 write_frame(&mut stream, &divergence).await.unwrap();
             }
@@ -11323,6 +11606,7 @@ mod tests {
                             digests: None,
                             digest_busy: false,
                             definitions: None,
+                            register: None,
                         };
                         write_frame(&mut stream, &divergence).await.unwrap();
                     }
@@ -11509,6 +11793,7 @@ mod tests {
                     digests: None,
                     digest_busy: false,
                     definitions: None,
+                    register: None,
                 },
                 _ => break,
             };
@@ -11711,6 +11996,7 @@ mod tests {
                     digests: None,
                     digest_busy: false,
                     definitions: None,
+                    register: None,
                 };
                 write_frame(&mut stream, &divergence).await.unwrap();
             }
@@ -11955,6 +12241,7 @@ mod tests {
                 digests: None,
                 digest_busy: false,
                 definitions: None,
+                register: None,
             };
             write_frame(&mut stream, &divergence).await.unwrap();
             assert!(matches!(read_frame(&mut stream).await, Err(ProtocolError::Closed)));
@@ -13985,6 +14272,7 @@ mod tests {
             digests: None,
             digest_busy: false,
             definitions: None,
+            register: None,
         };
         let _ = write_frame(&mut stream, &answer).await;
     }
@@ -14258,6 +14546,7 @@ mod tests {
                     digests: None,
                     digest_busy: false,
                     definitions: None,
+                    register: None,
                 };
                 let _ = write_frame(&mut peer_end, &answer).await;
             }
@@ -15424,6 +15713,7 @@ mod tests {
                         probe: None,
                         digest: Some(ask.clone()),
                         definitions: None,
+                        register: None,
                     },
                 )
                 .await
@@ -15485,6 +15775,7 @@ mod tests {
             probe: Some(orders.id),
             digest: Some(good.clone()),
             definitions: None,
+            register: None,
         })
         .unwrap();
         let cut = bad
@@ -15527,6 +15818,7 @@ mod tests {
                     probe: None,
                     digest: Some(good.clone()),
                     definitions: None,
+                    register: None,
                 },
             )
             .await
@@ -15595,7 +15887,12 @@ mod tests {
         let cases: Vec<(&str, Message, bool)> = vec![
             (
                 "not asked",
-                Message::AskDivergence { probe: None, digest: Some(digest()), definitions: None },
+                Message::AskDivergence {
+                    probe: None,
+                    digest: Some(digest()),
+                    definitions: None,
+                    register: None,
+                },
                 false,
             ),
             (
@@ -15604,6 +15901,7 @@ mod tests {
                     probe: None,
                     digest: Some(digest()),
                     definitions: Some(definitions(&cut)),
+                    register: None,
                 },
                 true,
             ),
@@ -15613,6 +15911,7 @@ mod tests {
                     probe: None,
                     digest: None,
                     definitions: Some(definitions(&cut)),
+                    register: None,
                 },
                 true,
             ),
@@ -15622,6 +15921,7 @@ mod tests {
                     probe: None,
                     digest: Some(digest()),
                     definitions: Some(definitions(&other_cut)),
+                    register: None,
                 },
                 false,
             ),
@@ -15721,6 +16021,7 @@ mod tests {
                     digests: None,
                     digest_busy: false,
                     definitions: None,
+                    register: None,
                 };
                 write_frame(&mut peer_end, &answer).await.unwrap();
                 Some((digest, definitions))
@@ -16906,6 +17207,7 @@ mod partial_windows_never_skip {
                     digests: None,
                     digest_busy: busy,
                     definitions: None,
+                    register: None,
                 };
                 write_frame(&mut peer_end, &answer).await.unwrap();
             });
@@ -16985,6 +17287,7 @@ mod partial_windows_never_skip {
                 digests: None,
                 digest_busy: false,
                 definitions: None,
+                register: None,
             };
             write_frame(&mut peer_end, &answer).await.unwrap();
             digest

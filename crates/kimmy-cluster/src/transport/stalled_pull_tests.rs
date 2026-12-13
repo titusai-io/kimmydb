@@ -167,6 +167,7 @@ async fn scripted(
                 digests: None,
                 digest_busy: false,
                 definitions: None,
+                register: None,
             },
             other => panic!("unexpected {other:?}"),
         };
