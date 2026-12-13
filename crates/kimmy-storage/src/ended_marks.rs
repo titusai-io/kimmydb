@@ -1707,6 +1707,30 @@ pub(crate) fn all_register_drops_read(
     Ok(out)
 }
 
+/// Whether `DROP_FACTS` holds `(scope, stamp)` inside the caller's write transaction.
+/// Never reads `ENDED_MARKS`.
+pub(crate) fn has_fact_in_write_txn(
+    txn: &redb::WriteTransaction,
+    scope: CollectionId,
+    stamp: &Stamp,
+) -> Result<bool> {
+    Ok(txn.open_table(tables::DROP_FACTS)?.get(fact_key(scope, stamp).as_slice())?.is_some())
+}
+
+/// Whether `REGISTER_DROPS` holds `(logical, stamp)` with kind byte `kind` inside the caller's
+/// write transaction. Never reads `ENDED_MARKS`.
+pub(crate) fn has_register_drop_in_write_txn(
+    txn: &redb::WriteTransaction,
+    logical: CollectionId,
+    stamp: &Stamp,
+    kind: u8,
+) -> Result<bool> {
+    let table = txn.open_table(tables::REGISTER_DROPS)?;
+    Ok(table
+        .get(fact_key(logical, stamp).as_slice())?
+        .is_some_and(|raw| raw.value().first() == Some(&kind)))
+}
+
 // -- What a test sets by hand --------------------------------------------------------------------------------------------------
 
 /// Change the marks of `id` as `f` says, with nothing noted: a test's way to hold a store another build, or damage, could leave.

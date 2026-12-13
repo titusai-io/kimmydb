@@ -2135,6 +2135,7 @@ impl Engine {
             crate::register::open_tables(&txn)?;
             let _ = txn.open_table(tables::PURGE_NOT_BEFORE)?;
             let _ = txn.open_table(tables::VECTOR_CLEANUP_DUE)?;
+            let _ = txn.open_table(tables::REGISTER_REPAIR_RECORDS)?;
             // The first write of a start that decided the rebuild is forced:
             // from here the store says "rebuild required" whatever any exit
             // marker says (B3 design 2.1, layer 2).
@@ -5006,18 +5007,49 @@ impl Engine {
         txn: &redb::WriteTransaction,
         peer: NodeId,
         progress: &crate::snapshot::SnapshotProgress,
-    ) -> Result<()> {
+    ) -> Result<(crate::snapshot::CursorLiveReasons, Option<u64>)> {
         let mut table = txn.open_table(tables::SNAPSHOT_PROGRESS)?;
         if progress.scope().is_some() && Self::stored_snapshot_scope(&table, peer)? == Some(None) {
             // A repair of one collection does not cost a whole-database pull
             // its place. Both are in flight against this peer, the row holds
             // one, and the one worth thousands of pages outranks the one worth
             // a few.
-            return Ok(());
+            return Ok((progress.live_reasons().clone(), progress.begin_ms()));
         }
-        let encoded = serde_json::to_vec(progress)?;
+        let mut to_store = progress.clone();
+        // For every whole-database cursor write (`pages >= 1`), treat disk's stored live reasons
+        // and `begin_ms` as authoritative so concurrent `attach_*` / `mark_*` commits and grant-time
+        // record discharges are never overwritten or resurrected by a stale in-memory progress, and
+        // ordinary whole pulls stamp `begin_ms` on their first persisted page. Never inherit
+        // `existing.carried_facts`, so a restarted page-1 pull never leaks carry notes from a prior
+        // attempt.
+        if to_store.scope().is_none() {
+            let existing = table
+                .get(peer.to_bytes().as_slice())?
+                .and_then(|raw| {
+                    serde_json::from_slice::<crate::snapshot::SnapshotProgress>(raw.value()).ok()
+                })
+                .filter(|p| p.scope().is_none());
+            if let Some(existing) = existing {
+                to_store.live_reasons_mut().by_refusal |= existing.live_reasons().by_refusal;
+                to_store.live_reasons_mut().register_record_ids =
+                    existing.live_reasons().register_record_ids.clone();
+                to_store.live_reasons_mut().count_repair_hidden_collection = existing
+                    .live_reasons()
+                    .count_repair_hidden_collection
+                    .or(to_store.live_reasons().count_repair_hidden_collection);
+                if let Some(earlier) = existing.begin_ms() {
+                    to_store.set_begin_ms(earlier);
+                }
+            }
+            if to_store.begin_ms().is_none() {
+                to_store.set_begin_ms(physical_now_ms());
+            }
+        }
+        let synced = (to_store.live_reasons().clone(), to_store.begin_ms());
+        let encoded = serde_json::to_vec(&to_store)?;
         table.insert(peer.to_bytes().as_slice(), encoded.as_slice())?;
-        Ok(())
+        Ok(synced)
     }
 
     /// The scope of the pull recorded for `peer`: `None` for no row at all,
@@ -5180,6 +5212,135 @@ impl Engine {
             }
         }
         Ok(out)
+    }
+
+    /// Read the stored snapshot progress cursor for one peer, if any.
+    pub fn snapshot_progress_for(
+        &self,
+        peer: NodeId,
+    ) -> Result<Option<crate::snapshot::SnapshotProgress>> {
+        let txn = self.db.begin_read()?;
+        let Ok(table) = txn.open_table(tables::SNAPSHOT_PROGRESS) else { return Ok(None) };
+        let Some(raw) = table.get(peer.to_bytes().as_slice())? else { return Ok(None) };
+        Ok(serde_json::from_slice(raw.value()).ok())
+    }
+
+    /// Persist a live-reason mutation on `peer`'s whole-database cursor row in a commit of its own,
+    /// creating a page-0 whole-database cursor row (with `begin_ms`) if none exists yet so the
+    /// reason survives a restart even before any page writes.
+    fn update_whole_cursor_reasons(
+        &self,
+        peer: NodeId,
+        mutate: impl FnOnce(&mut crate::snapshot::SnapshotProgress) -> bool,
+    ) -> Result<bool> {
+        let txn = self.begin_write(WriterHolder::Repair)?;
+        let mut table = txn.open_table(tables::SNAPSHOT_PROGRESS)?;
+        let mut progress = match table.get(peer.to_bytes().as_slice())? {
+            Some(raw) => {
+                match serde_json::from_slice::<crate::snapshot::SnapshotProgress>(raw.value()) {
+                    Ok(existing) if existing.scope().is_none() => existing,
+                    _ => crate::snapshot::SnapshotProgress::whole_database(),
+                }
+            }
+            None => crate::snapshot::SnapshotProgress::whole_database(),
+        };
+        if progress.begin_ms().is_none() {
+            progress.set_begin_ms(physical_now_ms());
+        }
+        let changed = mutate(&mut progress);
+        if changed {
+            let encoded = serde_json::to_vec(&progress)?;
+            table.insert(peer.to_bytes().as_slice(), encoded.as_slice())?;
+        }
+        drop(table);
+        if changed {
+            txn.commit()?;
+        } else {
+            txn.abort()?;
+        }
+        Ok(changed)
+    }
+
+    /// Record that `peer`'s whole-database pull was begun by an ordinary `BeyondHorizon` wire
+    /// refusal. Written in its own commit so the flag survives a restart before any page writes.
+    pub fn mark_snapshot_progress_by_refusal(&self, peer: NodeId) -> Result<bool> {
+        self.update_whole_cursor_reasons(peer, |progress| {
+            if progress.live_reasons().by_refusal {
+                return false;
+            }
+            progress.live_reasons_mut().by_refusal = true;
+            true
+        })
+    }
+
+    /// Attach pending register repair record IDs to `peer`'s whole-database cursor row in a
+    /// commit of its own.
+    pub fn attach_snapshot_progress_register_records(
+        &self,
+        peer: NodeId,
+        record_ids: &[u64],
+    ) -> Result<bool> {
+        self.update_whole_cursor_reasons(peer, |progress| {
+            let mut changed = false;
+            for id in record_ids {
+                if !progress.live_reasons().register_record_ids.contains(id) {
+                    progress.live_reasons_mut().register_record_ids.push(*id);
+                    changed = true;
+                }
+            }
+            if changed {
+                progress.live_reasons_mut().register_record_ids.sort_unstable();
+            }
+            changed
+        })
+    }
+
+    /// Attach a hidden-physical count-repair collection id to `peer`'s whole-database cursor row
+    /// in a commit of its own.
+    pub fn attach_snapshot_progress_count_hidden(
+        &self,
+        peer: NodeId,
+        id: CollectionId,
+    ) -> Result<bool> {
+        self.update_whole_cursor_reasons(peer, |progress| {
+            if progress.live_reasons().count_repair_hidden_collection == Some(id) {
+                return false;
+            }
+            progress.live_reasons_mut().count_repair_hidden_collection = Some(id);
+            true
+        })
+    }
+
+    /// Remove every discharged register repair record ID from every stored cursor row in
+    /// `SNAPSHOT_PROGRESS` inside the discharging grant's transaction. Returns how many cursor
+    /// rows were modified.
+    pub(crate) fn remove_discharged_records_from_cursors_in_txn(
+        txn: &redb::WriteTransaction,
+        discharged: &[u64],
+    ) -> Result<usize> {
+        if discharged.is_empty() {
+            return Ok(0);
+        }
+        let mut table = txn.open_table(tables::SNAPSHOT_PROGRESS)?;
+        let mut updates: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for row in table.iter()? {
+            let (key, value) = row?;
+            let Ok(mut progress) =
+                serde_json::from_slice::<crate::snapshot::SnapshotProgress>(value.value())
+            else {
+                continue;
+            };
+            let before = progress.live_reasons().register_record_ids.len();
+            progress.live_reasons_mut().register_record_ids.retain(|id| !discharged.contains(id));
+            if progress.live_reasons().register_record_ids.len() != before {
+                updates.push((key.value().to_vec(), serde_json::to_vec(&progress)?));
+            }
+        }
+        let count = updates.len();
+        for (key, value) in updates {
+            table.insert(key.as_slice(), value.as_slice())?;
+        }
+        Ok(count)
     }
 
     /// How many entries this node holds as state rather than as history

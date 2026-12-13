@@ -110,6 +110,16 @@ pub enum StorageError {
     )]
     NameSuperseded { logical: String, event: kimmy_core::Stamp, parked: bool },
 
+    /// `backup_to` refused because this member holds a parked register event at or below its
+    /// witnessed vector: such a backup would be refused on restore. Retryable once the parked
+    /// event is released.
+    #[error(
+        "backup refused: this member holds a parked register event (stamped {stamp}) at or below \
+         its witnessed vector; retry once the event is released",
+        stamp = stamp.hlc.wall_ms
+    )]
+    ParkedRegisterEventCovered { stamp: kimmy_core::Stamp },
+
     /// A vector configuration change refused because a replacing `$out` has swapped the name (ADR-272, decision 12; Q6.5-1): a name with
     /// a register event of its own, in effect or only known ahead of its position, keeps no vector configuration in this release.
     /// `change` is "configured on" or "removed from". Permanent for the name: the API answers 400, with this sentence and no prefix.

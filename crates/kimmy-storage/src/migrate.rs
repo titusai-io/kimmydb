@@ -73,6 +73,10 @@ use crate::tables;
 /// The removal records of the vector collections (`vector_removal`, the table `VECTOR_REMOVALS`, backup tag 24) are of the same schema:
 /// what a member removed of each document's vectors, with the time of what caused each removal, kept so that a rewind can put the
 /// rows back. A member of this release holds none for a removal made before it, and no schema number of their own follows.
+///
+/// Durable pending register repair records (`register_repair_records`, the table `REGISTER_REPAIR_RECORDS`, backup tag 25) are of the
+/// same schema: created at confirmation of a register finding or hidden-physical stop, carried by backups, and cleared at the grant
+/// of a whole-database pull that brings every named fact.
 pub const SCHEMA_VERSION: u8 = 13;
 
 /// What a refusal of a store or backup of an older schema tells the operator.

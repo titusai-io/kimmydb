@@ -3503,3 +3503,69 @@ pub(crate) fn detector_read_snapshot(
 
     Ok(DetectorRegisterSnapshot { stages, events, names, options_dbs })
 }
+
+/// First parked register event in `REGISTER_INFO` whose stamp is at or below `witnessed`, or
+/// `None` if every parked event sits strictly above `witnessed` (or none is parked).
+/// Used by `backup_to` to refuse backups that restore would refuse.
+pub(crate) fn first_parked_at_or_below(
+    txn: &redb::ReadTransaction,
+    witnessed: &kimmy_core::VersionVector,
+) -> Result<Option<Stamp>> {
+    let info = match txn.open_table(tables::REGISTER_INFO) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mut found: Option<Stamp> = None;
+    for row in info.iter()? {
+        let (key, _) = row?;
+        let key = key.value();
+        if key.len() != ROW_KEY_LEN {
+            return Err(corrupt("a parked register row key of the wrong length"));
+        }
+        let stamp = crate::codec::decode_oplog_key(&key[8..])?;
+        if stamp.hlc <= witnessed.get(stamp.origin())
+            && found.is_none_or(|existing| stamp < existing)
+        {
+            found = Some(stamp);
+        }
+    }
+    Ok(found)
+}
+
+/// Whether this member records `fact` unparked in `REGISTER` or `REGISTER_STAGES` inside the
+/// caller's write transaction (used at a whole-database pull's grant to judge discharge).
+pub(crate) fn detector_has_fact_in_write_txn(
+    txn: &redb::WriteTransaction,
+    fact: &crate::register_detector::RegisterFact,
+) -> Result<bool> {
+    use crate::register_detector::RegisterFactKind;
+    match fact.kind {
+        RegisterFactKind::Binding => {
+            let key = row_key(fact.name_id, &fact.stamp);
+            let table = txn.open_table(tables::REGISTER)?;
+            match table.get(key.as_slice())? {
+                Some(raw) => Ok(matches!(
+                    RegisterEvent::decode(raw.value()).map_err(|e| corrupt(&e.to_string()))?,
+                    RegisterEvent::Bind { .. }
+                )),
+                None => Ok(false),
+            }
+        }
+        RegisterFactKind::Recreation => {
+            let key = row_key(fact.name_id, &fact.stamp);
+            let table = txn.open_table(tables::REGISTER)?;
+            match table.get(key.as_slice())? {
+                Some(raw) => Ok(matches!(
+                    RegisterEvent::decode(raw.value()).map_err(|e| corrupt(&e.to_string()))?,
+                    RegisterEvent::Create { .. }
+                )),
+                None => Ok(false),
+            }
+        }
+        RegisterFactKind::StageCreation => {
+            Ok(stage_row(txn, fact.name_id)?.is_some_and(|meta| meta.created == fact.stamp))
+        }
+        RegisterFactKind::RegisterDrop(_) | RegisterFactKind::CollectionDrop => Ok(false),
+    }
+}

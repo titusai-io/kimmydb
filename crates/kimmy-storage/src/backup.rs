@@ -114,6 +114,8 @@ const T_REGISTER_DROPS: u8 = 23;
 // The removal records of the vector collections: what this member removed of each document's vectors, which a rewind
 // to a time before the removal reads to put the rows back. Tags 21 to 23 belong to another unit of the release.
 const T_VECTOR_REMOVALS: u8 = 24;
+// Durable pending register repair records created at confirmation of a register finding or door stop.
+const T_REGISTER_REPAIR_RECORDS: u8 = 25;
 
 /// What a backup or restore moved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -154,6 +156,16 @@ fn take_part<'a>(input: &mut &'a [u8]) -> Result<&'a [u8]> {
     Ok(part)
 }
 
+/// Refuse `backup_to` while this member holds any parked register event at or below its
+/// witnessed vector (a backup taken in that state would be refused on restore).
+fn check_no_covered_parked_event(txn: &redb::ReadTransaction) -> Result<()> {
+    let witnessed = Engine::read_versions_in(txn, tables::OPLOG_WITNESSED)?;
+    if let Some(stamp) = crate::register::first_parked_at_or_below(txn, &witnessed)? {
+        return Err(StorageError::ParkedRegisterEventCovered { stamp });
+    }
+    Ok(())
+}
+
 impl Engine {
     /// Stream a consistent backup.
     ///
@@ -166,17 +178,19 @@ impl Engine {
         let created_ms = crate::engine::physical_now_ms();
         let node = self.node_id();
 
+        // One read transaction for the whole walk. Opened before writing any header bytes so
+        // a refused backup (e.g. a parked register event at or below the witnessed vector) leaves
+        // `out` untouched.
+        let txn = self.db().begin_read()?;
+        check_no_covered_parked_event(&txn)?;
+        let walk = self.walk(scope);
+
         out.write_all(MAGIC).map_err(io)?;
         out.write_all(&[FORMAT]).map_err(io)?;
         out.write_all(&node.to_bytes()).map_err(io)?;
         out.write_all(&created_ms.to_be_bytes()).map_err(io)?;
         let mut bytes = 8 + 1 + 16 + 8;
         let mut records = 0usize;
-
-        // One read transaction for the whole walk. This is the line that makes
-        // the backup consistent rather than a series of unrelated reads.
-        let txn = self.db().begin_read()?;
-        let walk = self.walk(scope);
 
         macro_rules! simple {
             ($tag:expr, $table:expr, $keybytes:expr) => {{
@@ -222,6 +236,9 @@ impl Engine {
         simple!(T_OPLOG_VERSIONS, tables::OPLOG_VERSIONS, <[u8]>::to_vec);
         simple!(T_OPLOG_FIGURE, tables::OPLOG_FIGURE, <[u8]>::to_vec);
         simple!(T_VECTOR_REMOVALS, tables::VECTOR_REMOVALS, <[u8]>::to_vec);
+        simple!(T_REGISTER_REPAIR_RECORDS, tables::REGISTER_REPAIR_RECORDS, |k: u64| {
+            k.to_be_bytes().to_vec()
+        });
         // An index tombstone travels for the reason a collection's does: a
         // restore that forgot it would rebuild the index on the next replay
         // of its creation (ADR-123).
@@ -510,6 +527,7 @@ fn restore_to_temp(
             let mut missing = txn.open_table(tables::MISSING_THROUGH)?;
             let mut unapplied = txn.open_table(tables::OPLOG_UNAPPLIED)?;
             let mut removals = txn.open_table(tables::VECTOR_REMOVALS)?;
+            let mut repair_records = txn.open_table(tables::REGISTER_REPAIR_RECORDS)?;
             crate::register::open_tables(&txn)?;
             crate::ended_marks::open_tables(&txn)?;
 
@@ -669,6 +687,12 @@ fn restore_to_temp(
                     T_COLLECTION_BASE_OPTIONS => crate::register::restore_row(
                         &txn,
                         crate::register::Carried::Options,
+                        &key,
+                        &value,
+                    )?,
+                    T_REGISTER_REPAIR_RECORDS => crate::register_repair::restore_repair_record_row(
+                        &mut repair_records,
+                        &mut meta,
                         &key,
                         &value,
                     )?,
@@ -849,6 +873,7 @@ mod tests {
         "ENDED_MARKS",
         "REGISTER_DROPS",
         "VECTOR_REMOVALS",
+        "REGISTER_REPAIR_RECORDS",
     ];
 
     /// The tables it does not, and why. Each is node-local or derived; the doc
@@ -1038,11 +1063,13 @@ mod tests {
         let register_tags = T_REGISTER..=T_REGISTER_NAMES;
         // The removal records' tag (24) is written only for a member that removed vector rows, which this engine did not:
         // `vector_removals.rs` and `tests/vector_removals.rs` read it from a backup of one that did.
-        let expected: Vec<u8> = (1..=CARRIED.len() as u8)
+        let expected: Vec<u8> = (1..=T_REGISTER_REPAIR_RECORDS)
             .filter(|tag| {
-                !register_tags.contains(tag)
+                *tag != 9
+                    && !register_tags.contains(tag)
                     && *tag != T_REGISTER_DROPS
                     && *tag != T_VECTOR_REMOVALS
+                    && *tag != T_REGISTER_REPAIR_RECORDS
             })
             .collect();
         assert_eq!(

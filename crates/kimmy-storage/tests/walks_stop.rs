@@ -339,6 +339,30 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "reads the collections catalogue once inside the register detector's read transaction to resolve database names: bounded by the collection count",
     ),
     (
+        "engine::Engine::remove_discharged_records_from_cursors_in_txn",
+        "inside the grant write transaction: iterates the small snapshot progress table (one row per peer)",
+    ),
+    (
+        "register::first_parked_at_or_below",
+        "reads the small parked register table once before streaming a backup to refuse covered parked events",
+    ),
+    (
+        "register_repair::Engine::confirm_register_finding_with_bound",
+        "inside one confirmation write transaction: iterates the small pending register repair records table for exact-set deduplication",
+    ),
+    (
+        "register_repair::Engine::pending_register_repair_records",
+        "reads the small pending register repair records table once: bounded by active confirmed repair records",
+    ),
+    (
+        "register_repair::evaluate_register_repair_grant_in_txn",
+        "inside the grant write transaction: iterates the small pending register repair records table to evaluate discharge",
+    ),
+    (
+        "register_repair::read_witnessed_in_write",
+        "inside one confirmation write transaction: iterates OPLOG_WITNESSED (one row per cluster origin)",
+    ),
+    (
         "snapshot::read_register_stage",
         "reads the staged register carry rows once at the last page of a whole-database pull, before applying them in bounded chunks",
     ),

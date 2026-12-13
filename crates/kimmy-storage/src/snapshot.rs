@@ -387,17 +387,40 @@ pub enum ScopedRegisterAnswer {
 /// A fact brought by a page of a whole-database pull, recorded as part of the pull's stored
 /// progress (`SNAPSHOT_PROGRESS`) so it outlives `merge_carry` and restarts, and is cleared at
 /// the pull's grant, on restart from page one, or when the pull is forgotten.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CarriedFactNote {
-    /// Carry wire tag (`CARRY_REGISTER_STAGES..=CARRY_REGISTER_DROPS`) or `0` for a stage
-    /// definition carried on `CollectionState`.
-    pub kind: u8,
-    /// The collection id the fact belongs to.
-    pub id: CollectionId,
-    /// The stamp of the fact (creation, event, or drop).
-    pub stamp: Stamp,
-    /// Whether the sender held this fact parked.
+    /// Canonical identity of the carried register fact.
+    pub fact: crate::register_detector::RegisterFact,
+    /// Whether the sender held this fact parked (`REGISTER_INFO`).
     pub parked: bool,
+}
+
+/// Stored live reasons keeping a whole-database pull's cursor (`SNAPSHOT_PROGRESS`) alive.
+///
+/// A stored cursor is forgotten once none of its live reasons stands (and the peer does not owe
+/// replay). Persisted on [`SnapshotProgress`] so reasons survive restarts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorLiveReasons {
+    /// Set only by an ordinary window ask's `BeyondHorizon` refusal off the wire (never by a
+    /// replay refusal or a planned repair's own refusal). Cleared only when the cursor itself ends.
+    #[serde(default)]
+    pub by_refusal: bool,
+    /// IDs of the exact pending register repair records this peer's pull was planned for.
+    /// Discharged IDs are removed in the discharging grant's transaction.
+    #[serde(default)]
+    pub register_record_ids: Vec<u64>,
+    /// Hidden physical collection id for a count-repair whole pull.
+    #[serde(default)]
+    pub count_repair_hidden_collection: Option<CollectionId>,
+}
+
+impl CursorLiveReasons {
+    /// Whether any stored live reason is currently set on this cursor.
+    pub fn any_stored(&self) -> bool {
+        self.by_refusal
+            || !self.register_record_ids.is_empty()
+            || self.count_repair_hidden_collection.is_some()
+    }
 }
 
 /// Default rows per bounded write transaction during chunked register carry apply.
@@ -750,6 +773,9 @@ pub struct SnapshotApplied {
     /// On a scoped pull: the sender's register answer when the requested id belongs to the swap
     /// register (`Identity` or `Physical`). `None` for ordinary collections and whole pulls.
     pub register_answer: Option<ScopedRegisterAnswer>,
+    /// On a completed whole-database pull: pending register repair record IDs discharged in the
+    /// grant's transaction. Empty on non-final pages or scoped pulls.
+    pub discharged_register_records: Vec<u64>,
 }
 
 /// What a test's hook on a sender's page reader is called with: the engine, and the cursor the page is asked after.
@@ -1010,6 +1036,13 @@ pub struct SnapshotProgress {
     /// when the pull is forgotten.
     #[serde(default)]
     carried_facts: Vec<CarriedFactNote>,
+    /// Live reasons stored with this pull's cursor (`SNAPSHOT_PROGRESS`).
+    #[serde(default)]
+    live_reasons: CursorLiveReasons,
+    /// Physical wall-clock timestamp (ms since epoch) when this pull began, persisted on the
+    /// stored cursor so pull age survives restarts.
+    #[serde(default)]
+    begin_ms: Option<u64>,
 }
 
 impl SnapshotProgress {
@@ -1062,6 +1095,8 @@ impl SnapshotProgress {
             policy: self.policy,
             cut: self.cut.clone(),
             max_index_documents: self.max_index_documents,
+            live_reasons: self.live_reasons.clone(),
+            begin_ms: self.begin_ms,
             ..Self::new(self.scope)
         }
     }
@@ -1079,6 +1114,8 @@ impl SnapshotProgress {
             rows: 0,
             complete: false,
             carried_facts: Vec::new(),
+            live_reasons: CursorLiveReasons::default(),
+            begin_ms: None,
         }
     }
 
@@ -1091,9 +1128,29 @@ impl SnapshotProgress {
     pub(crate) fn note_carried_facts(&mut self, notes: &[CarriedFactNote]) {
         for note in notes {
             if !self.carried_facts.contains(note) {
-                self.carried_facts.push(note.clone());
+                self.carried_facts.push(*note);
             }
         }
+    }
+
+    /// Stored live reasons keeping this pull's cursor alive.
+    pub fn live_reasons(&self) -> &CursorLiveReasons {
+        &self.live_reasons
+    }
+
+    /// Mutable access to this pull's stored live reasons.
+    pub fn live_reasons_mut(&mut self) -> &mut CursorLiveReasons {
+        &mut self.live_reasons
+    }
+
+    /// Wall-clock timestamp (ms since epoch) when this pull began, if recorded.
+    pub fn begin_ms(&self) -> Option<u64> {
+        self.begin_ms
+    }
+
+    /// Set the pull's begin timestamp (ms since epoch).
+    pub fn set_begin_ms(&mut self, ms: u64) {
+        self.begin_ms = Some(ms);
     }
 
     /// This progress as it stands after `page` has been applied, `applied`
@@ -1107,6 +1164,9 @@ impl SnapshotProgress {
     /// would resume somewhere neither had been.
     fn advanced(&self, page: &SnapshotPage, applied: usize, deletes: usize) -> Self {
         let mut next = self.clone();
+        if next.pages == 0 && next.begin_ms.is_none() {
+            next.begin_ms = Some(crate::engine::physical_now_ms());
+        }
         next.after = page.next.clone();
         next.pages += 1;
         next.documents += applied;
@@ -1502,58 +1562,168 @@ fn judge_page_carry(scope: Option<CollectionId>, page: &SnapshotPage) -> Result<
     Ok(judged)
 }
 
-/// Extract per-pull fact notes from a whole-database page (`G4`/`G9`): stage definitions on
-/// `CollectionState` and register/drop-fact rows on `page.carried`.
+/// Extract per-pull fact notes from a whole-database page: stage definitions on
+/// `CollectionState`, act-now `dropped_collections`, paged carry rows on `page.carried`, and
+/// any inline `page.register` stage/event rows.
 fn fact_notes_of_page(page: &SnapshotPage, carry_rows: &[Judged<'_>]) -> Vec<CarriedFactNote> {
+    use crate::register_detector::{RegisterDropKind, RegisterFact, RegisterFactKind};
     let mut notes = Vec::new();
     for state in &page.collections {
         if let Some(stage) = state.stage {
             notes.push(CarriedFactNote {
-                kind: 0,
-                id: CollectionId::derive(&state.db, &state.name),
-                stamp: stage.created,
+                fact: RegisterFact {
+                    name_id: CollectionId::derive(&state.db, &state.name),
+                    stamp: stage.created,
+                    kind: RegisterFactKind::StageCreation,
+                },
                 parked: false,
             });
         }
+    }
+    for &(id, stamp) in &page.dropped_collections {
+        notes.push(CarriedFactNote {
+            fact: RegisterFact { name_id: id, stamp, kind: RegisterFactKind::CollectionDrop },
+            parked: false,
+        });
     }
     for judged in carry_rows {
         match &judged.kind {
             crate::register::CarriedRowKind::Stage { row, .. } => {
                 notes.push(CarriedFactNote {
-                    kind: CARRY_REGISTER_STAGES,
-                    id: CollectionId::derive(&row.db, &row.physical),
-                    stamp: row.meta.created,
+                    fact: RegisterFact {
+                        name_id: CollectionId::derive(&row.db, &row.physical),
+                        stamp: row.meta.created,
+                        kind: RegisterFactKind::StageCreation,
+                    },
                     parked: false,
                 });
             }
-            crate::register::CarriedRowKind::Event { logical_id, stamp, parked, .. } => {
-                notes.push(CarriedFactNote {
-                    kind: if *parked { CARRY_REGISTER_PARKED } else { CARRY_REGISTER_EVENTS },
-                    id: *logical_id,
-                    stamp: *stamp,
-                    parked: *parked,
-                });
+            crate::register::CarriedRowKind::Event { logical_id, stamp, event, parked, .. } => {
+                match event {
+                    kimmy_core::RegisterEvent::Bind { .. } => {
+                        notes.push(CarriedFactNote {
+                            fact: RegisterFact {
+                                name_id: *logical_id,
+                                stamp: *stamp,
+                                kind: RegisterFactKind::Binding,
+                            },
+                            parked: *parked,
+                        });
+                    }
+                    kimmy_core::RegisterEvent::Create { .. } => {
+                        notes.push(CarriedFactNote {
+                            fact: RegisterFact {
+                                name_id: *logical_id,
+                                stamp: *stamp,
+                                kind: RegisterFactKind::Recreation,
+                            },
+                            parked: *parked,
+                        });
+                    }
+                    kimmy_core::RegisterEvent::LogicalDrop => {
+                        if *parked {
+                            notes.push(CarriedFactNote {
+                                fact: RegisterFact {
+                                    name_id: *logical_id,
+                                    stamp: *stamp,
+                                    kind: RegisterFactKind::CollectionDrop,
+                                },
+                                parked: true,
+                            });
+                        }
+                    }
+                }
             }
             crate::register::CarriedRowKind::DropFact(fact) => {
                 notes.push(CarriedFactNote {
-                    kind: CARRY_DROP_FACTS,
-                    id: fact.scope,
-                    stamp: fact.stamp,
+                    fact: RegisterFact {
+                        name_id: fact.scope,
+                        stamp: fact.stamp,
+                        kind: RegisterFactKind::CollectionDrop,
+                    },
                     parked: false,
                 });
             }
-            crate::register::CarriedRowKind::RegisterDrop { id, stamp, .. } => {
-                notes.push(CarriedFactNote {
-                    kind: CARRY_REGISTER_DROPS,
-                    id: *id,
-                    stamp: *stamp,
-                    parked: false,
-                });
+            crate::register::CarriedRowKind::RegisterDrop { id, stamp, kind } => {
+                if *kind == crate::ended_marks::KIND_DROP {
+                    notes.push(CarriedFactNote {
+                        fact: RegisterFact {
+                            name_id: *id,
+                            stamp: *stamp,
+                            kind: RegisterFactKind::RegisterDrop(RegisterDropKind::Drop),
+                        },
+                        parked: false,
+                    });
+                    notes.push(CarriedFactNote {
+                        fact: RegisterFact {
+                            name_id: *id,
+                            stamp: *stamp,
+                            kind: RegisterFactKind::CollectionDrop,
+                        },
+                        parked: false,
+                    });
+                } else if *kind == crate::ended_marks::KIND_DATABASE_DROP {
+                    notes.push(CarriedFactNote {
+                        fact: RegisterFact {
+                            name_id: *id,
+                            stamp: *stamp,
+                            kind: RegisterFactKind::RegisterDrop(RegisterDropKind::DatabaseDrop),
+                        },
+                        parked: false,
+                    });
+                }
             }
             crate::register::CarriedRowKind::Names { .. }
             | crate::register::CarriedRowKind::Options(_) => {}
         }
     }
+    if let Some(reg) = &page.register {
+        for (key, value) in &reg.stages {
+            if let Ok(row) = crate::register::stage_row_meta(key, value) {
+                notes.push(CarriedFactNote {
+                    fact: RegisterFact {
+                        name_id: CollectionId::derive(&row.db, &row.physical),
+                        stamp: row.meta.created,
+                        kind: RegisterFactKind::StageCreation,
+                    },
+                    parked: false,
+                });
+            }
+        }
+        for (key, value) in &reg.events {
+            if key.len() == 8 + Stamp::KEY_LEN
+                && let Ok(stamp) = crate::codec::decode_oplog_key(&key[8..])
+                && let Ok(event) = kimmy_core::RegisterEvent::decode(value)
+            {
+                let logical_id = CollectionId(u64::from_be_bytes(key[..8].try_into().unwrap()));
+                match event {
+                    kimmy_core::RegisterEvent::Bind { .. } => {
+                        notes.push(CarriedFactNote {
+                            fact: RegisterFact {
+                                name_id: logical_id,
+                                stamp,
+                                kind: RegisterFactKind::Binding,
+                            },
+                            parked: false,
+                        });
+                    }
+                    kimmy_core::RegisterEvent::Create { .. } => {
+                        notes.push(CarriedFactNote {
+                            fact: RegisterFact {
+                                name_id: logical_id,
+                                stamp,
+                                kind: RegisterFactKind::Recreation,
+                            },
+                            parked: false,
+                        });
+                    }
+                    kimmy_core::RegisterEvent::LogicalDrop => {}
+                }
+            }
+        }
+    }
+    notes.sort();
+    notes.dedup();
     notes
 }
 
@@ -2846,6 +3016,12 @@ impl Engine {
         let mut applied = 0usize;
         let mut superseded = 0usize;
         let mut failed = None;
+        let mut discharged_register_records = Vec::new();
+        let mut persisted_meta: Option<(CursorLiveReasons, Option<u64>)> = None;
+        let restart_clears_old_cursor = progress.pages == 0
+            && !complete
+            && progress.scope.is_none()
+            && self.snapshot_progress_recorded(peer, None)?;
         if !page.documents.is_empty()
             || !deletes.is_empty()
             || grant.is_some()
@@ -2853,6 +3029,7 @@ impl Engine {
             || stale
             || owes_a_merge
             || has_new_notes
+            || restart_clears_old_cursor
         {
             // Resolved per distinct collection rather than per document —
             // a page is one collection's worth of documents, usually — and
@@ -3153,8 +3330,31 @@ impl Engine {
                 wrote |= Engine::release_carry_purge_holds_in_txn(&txn)?;
                 // Clear any remaining staged register rows for this pull.
                 wrote |= clear_carry_stage(&txn, peer, progress.scope)?;
+                // Evaluate pending register repair records in the grant's transaction (after
+                // carry apply and settle): write any own-origin grant row, discharge records whose
+                // every fact was carried unparked and is recorded here, and strip discharged IDs
+                // from stored cursor rows in the same transaction.
+                let mut all_pull_notes = progress.carried_facts.clone();
+                for note in &page_notes {
+                    if !all_pull_notes.contains(note) {
+                        all_pull_notes.push(*note);
+                    }
+                }
+                let discharge = crate::register_repair::evaluate_register_repair_grant_in_txn(
+                    &txn,
+                    self.node_id(),
+                    granted,
+                    &all_pull_notes,
+                )?;
+                if discharge.own_origin_row_raised
+                    || !discharge.discharged_record_ids.is_empty()
+                    || discharge.cursor_rows_updated > 0
+                {
+                    wrote = true;
+                }
+                discharged_register_records = discharge.discharged_record_ids;
             }
-            // G4: per-page fact-note hook inside the page's transaction; stored as part of
+            // Per-page fact-note hook inside the page's transaction; stored as part of
             // `SNAPSHOT_PROGRESS` so notes outlive `merge_carry` and restarts, and cleared at the
             // grant.
             let mut next_progress = progress.advanced(page, pending.len(), deletes.len());
@@ -3162,10 +3362,14 @@ impl Engine {
                 next_progress.note_carried_facts(&page_notes);
                 wrote = true;
             }
+            if restart_clears_old_cursor {
+                wrote = true;
+            }
             if complete {
                 wrote |= Engine::forget_snapshot_progress_in_txn(&txn, peer, progress.scope)?;
             } else if wrote {
-                Engine::persist_snapshot_progress_in_txn(&txn, peer, &next_progress)?;
+                persisted_meta =
+                    Some(Engine::persist_snapshot_progress_in_txn(&txn, peer, &next_progress)?);
             }
             if wrote {
                 txn.commit()?;
@@ -3187,6 +3391,12 @@ impl Engine {
             progress.note_carried_facts(&page_notes);
         }
         *progress = progress.advanced(page, applied, deletes.len());
+        if let Some((live_reasons, begin_ms)) = persisted_meta {
+            *progress.live_reasons_mut() = live_reasons;
+            if let Some(ms) = begin_ms {
+                progress.set_begin_ms(ms);
+            }
+        }
         // The one completion with no page transaction to ride in: a final page
         // that wrote nothing, which cannot clear a record an earlier page
         // left. Checked before it is opened, so a snapshot that never
@@ -3243,6 +3453,7 @@ impl Engine {
                 clock_refused: None,
                 restarts: 0,
                 register_answer: None,
+                discharged_register_records,
             }),
         }
     }

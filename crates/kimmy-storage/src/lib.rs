@@ -74,6 +74,9 @@ mod register_carry_tests;
 pub mod register_detector;
 #[cfg(test)]
 mod register_detector_tests;
+pub mod register_repair;
+#[cfg(test)]
+mod register_repair_storage_tests;
 mod remake;
 mod retention_record;
 pub mod rewind;
@@ -570,14 +573,17 @@ pub use register_detector::{
     RegisterDropKind, RegisterFact, RegisterFactAnswer, RegisterFactKind,
     drop_covered_by_serving_vector, fact_eligible_for_peer_record,
 };
+pub use register_repair::{
+    MAX_ASK_FACTS, PendingRegisterRepairRecord, RegisterConfirmationOutcome, RegisterGrantDischarge,
+};
 #[cfg(any(test, feature = "test-hooks"))]
 pub use snapshot::SnapshotReaderHook;
 pub use snapshot::{
     CARRY_DROP_FACTS, CARRY_NAMES, CARRY_OPTIONS, CARRY_REGISTER_DROPS, CARRY_REGISTER_EVENTS,
     CARRY_REGISTER_PARKED, CARRY_REGISTER_STAGES, CarriedFactNote, CarriedRow, Carry, CarryCursor,
-    CollectionState, LEFT_IDS_NAMED, RegisterCarry, SNAPSHOT_PAGE, SNAPSHOT_PAGE_BYTES,
-    ScopedRegisterAnswer, ServeVerdict, SnapshotApplied, SnapshotCursor, SnapshotDoc, SnapshotPage,
-    SnapshotPolicy, SnapshotProgress, SnapshotTombstone,
+    CollectionState, CursorLiveReasons, LEFT_IDS_NAMED, RegisterCarry, SNAPSHOT_PAGE,
+    SNAPSHOT_PAGE_BYTES, ScopedRegisterAnswer, ServeVerdict, SnapshotApplied, SnapshotCursor,
+    SnapshotDoc, SnapshotPage, SnapshotPolicy, SnapshotProgress, SnapshotTombstone,
 };
 pub use sync::{
     EntryWait, MarkedRange, PeerWindow, PullTiming, SyncOutcome, UnknownCollection, WindowEnd,

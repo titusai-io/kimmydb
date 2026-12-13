@@ -636,3 +636,14 @@ pub const PURGE_NOT_BEFORE: TableDefinition<u64, u64> = TableDefinition::new("pu
 /// own transaction. Node-local and not carried by a backup.
 pub const VECTOR_CLEANUP_DUE: TableDefinition<(u64, &[u8]), &[u8]> =
     TableDefinition::new("vector_cleanup_due");
+
+/// `record_id (u64) -> JSON-encoded PendingRegisterRepairRecord`:
+/// durable pending repair records created at confirmation of a register finding or hidden-physical
+/// door stop. Carried by backups and never retired by the tombstone horizon; cleared only in a
+/// completed whole-database pull's grant transaction once the pull carries every named fact
+/// unparked and this member records every named fact after carry apply.
+pub const REGISTER_REPAIR_RECORDS: TableDefinition<u64, &[u8]> =
+    TableDefinition::new("register_repair_records");
+
+/// Monotonic next `record_id` counter in `META` for [`REGISTER_REPAIR_RECORDS`] (8-byte BE `u64`).
+pub const META_REGISTER_REPAIR_NEXT_ID: &str = "register_repair_next_id";

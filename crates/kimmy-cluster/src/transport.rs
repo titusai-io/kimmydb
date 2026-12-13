@@ -1014,6 +1014,9 @@ fn is_local_failure(e: &kimmy_storage::StorageError) -> bool {
         E::SnapshotRowTooLarge { .. } => false,
         // The register a snapshot carries does not fit a page: about the sender's own state, never an apply's.
         E::SnapshotRegisterCarryTooLarge { .. } => false,
+        // A backup refused because this member holds a parked register event at or below its witnessed vector:
+        // retryable local state, never an apply's.
+        E::ParkedRegisterEventCovered { .. } => false,
     }
 }
 
