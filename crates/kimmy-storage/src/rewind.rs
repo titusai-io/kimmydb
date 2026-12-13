@@ -200,9 +200,6 @@ impl Engine {
             if crate::ended_marks::ended_ids(&txn)?.iter().any(|(_, stamp)| stamp.hlc > until) {
                 schema_changes.push(OpKind::DropCollection);
             }
-            // Handed to `chunk_source_is_history` below, which reads a shadow's parent's bound from the table (vector_source.rs, to
-            // be re-pointed with `bound_in` after VS M2).
-            let dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
             let oplog = txn.open_table(tables::OPLOG)?;
             let unapplied = txn.open_table(tables::OPLOG_UNAPPLIED)?;
             let stored = txn.open_table(tables::COLLECTIONS)?;
@@ -242,9 +239,7 @@ impl Engine {
                     // removed text: that would put back a false vector. (What
                     // else a rewind owes those rows is not settled here.)
                     if let Some(body) = &entry.body
-                        && crate::vector_source::chunk_source_is_history(
-                            &stored, &dropped, meta, body,
-                        )?
+                        && crate::vector_source::chunk_source_is_history(&txn, &stored, meta, body)?
                     {
                         continue;
                     }

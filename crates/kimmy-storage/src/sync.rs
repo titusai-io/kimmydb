@@ -1850,7 +1850,7 @@ impl Engine {
         Ok(found)
     }
 
-    /// When the collection was dropped, as this batch last saw it.
+    /// When the collection was ended, as this batch last saw it (derived answers for register-decided ids, tombstone otherwise).
     pub(crate) fn memo_dropped_at(
         &self,
         memo: &mut Memo,
@@ -1859,14 +1859,24 @@ impl Engine {
         if let Some(found) = memo.dropped.get(&id) {
             return Ok(*found);
         }
-        let found = self.collection_dropped_at(id)?;
+        let found = self.ended_at(id)?;
         memo.dropped.insert(id, found);
+        Ok(found)
+    }
+
+    /// Whether the register has put a mark under `id`, cached per batch or page.
+    pub(crate) fn memo_register_marks(&self, memo: &mut Memo, id: CollectionId) -> Result<bool> {
+        if let Some(found) = memo.register_marked.get(&id) {
+            return Ok(*found);
+        }
+        let found = self.the_register_marks(id)?;
+        memo.register_marked.insert(id, found);
         Ok(found)
     }
 
     /// Whether the register has put a mark under `id` ([`crate::ended_marks::register_mark_present`]): the presence of the mark and never
     /// its value.
-    fn the_register_marks(&self, id: CollectionId) -> Result<bool> {
+    pub(crate) fn the_register_marks(&self, id: CollectionId) -> Result<bool> {
         let txn = self.db().begin_read()?;
         crate::ended_marks::register_mark_present(&txn, id)
     }
@@ -1928,6 +1938,11 @@ impl Engine {
         id: CollectionId,
         stamp: Stamp,
     ) -> Result<bool> {
+        // Presence-first for register-marked ids: an id ended by the register is permanently history at any stamp, with no
+        // comparison against the mark's value.
+        if self.memo_register_marks(memo, id)? {
+            return Ok(true);
+        }
         if let Some(dropped_at) = self.memo_dropped_at(memo, id)?
             && stamp.hlc <= dropped_at.hlc
         {
@@ -1995,8 +2010,10 @@ impl Engine {
         if standing.definition_floor.is_some_and(|floor| stamp.hlc <= floor) {
             return Ok(true);
         }
-        let drops =
-            [self.collection_dropped_at(standing.id)?, self.database_dropped_at(&standing.db)?];
+        if self.the_register_marks(standing.id)? {
+            return Ok(true);
+        }
+        let drops = [self.ended_at(standing.id)?, self.database_dropped_at(&standing.db)?];
         if drops.into_iter().flatten().any(|dropped| stamp.hlc <= dropped.hlc) {
             return Ok(true);
         }
@@ -2150,6 +2167,7 @@ pub(crate) fn page_floor_reaches_the_standing_life(
 pub(crate) struct Memo {
     collections: HashMap<CollectionId, Option<Arc<CollectionMeta>>>,
     dropped: HashMap<CollectionId, Option<Stamp>>,
+    register_marked: HashMap<CollectionId, bool>,
     /// The drop of a database, by name (a standing collection's writes are judged by it too: B5).
     databases: HashMap<String, Option<Stamp>>,
     /// What is known of the collections that are not held here, read once each.
@@ -2511,17 +2529,8 @@ impl Engine {
             // waiting for something that is never coming, which is ADR-123's
             // case and must not stop the batch.
             //
-            // **G-d1, leg one: the register's mark first.** Where the register has put a mark under the id (`by_register`), the id is
-            // the identity of a name that was swapped, or a stage or recreation it ended, and that collection is never made again,
-            // so an entry addressed to it is history at ANY stamp, with no tombstone to find. A member that joined by snapshot after
-            // the swap holds the mark and no tombstone (a page leaves out the tombstones of the ids the register owns, and the
-            // member's carried burial of one is deferred), and without this it stops here for good, with everything behind the entry.
-            // **Presence, never the mark's value**: the value is this member's own answer and may be lowered by a later fact, which
-            // flips no verdict. A vector chunk is left to its own rule above.
-            if !chunk && self.the_register_marks(entry.collection)? {
-                outcome.superseded += 1;
-                return Ok(Judged::History);
-            }
+            // Register-marked ids (buried identities, ended stages/recreations, and their vector shadows) were already
+            // returned as `Judged::History` at any stamp — vector chunks included — by `Self::is_history` above.
             if !chunk && self.memo_dropped_at(memo, entry.collection)?.is_some() {
                 outcome.superseded += 1;
                 return Ok(Judged::History);
@@ -2594,7 +2603,7 @@ impl Engine {
         struct Names {
             db: String,
         }
-        let Some(own) = self.collection_dropped_at(entry.collection)? else {
+        let Some(own) = self.ended_at(entry.collection)? else {
             return Ok(None);
         };
         let database = match entry.body.as_deref().map(bson::deserialize_from_slice::<Names>) {
@@ -3036,12 +3045,12 @@ impl Engine {
         {
             return Ok(true);
         }
-        use redb::ReadableTable;
-        let dropped = txn.open_table(crate::tables::COLLECTIONS_DROPPED)?;
-        let Some(held) = dropped.get(entry.collection.0)? else {
+        if crate::ended_marks::register_mark_present(txn, entry.collection)? {
+            return Ok(true);
+        }
+        let Some(held) = crate::ended_marks::ended_at(txn, entry.collection)? else {
             return Ok(false);
         };
-        let held = crate::codec::decode_oplog_key(held.value())?;
         Ok(creation_is_history(entry.stamp.hlc, held.hlc))
     }
 

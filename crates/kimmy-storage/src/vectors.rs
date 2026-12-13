@@ -2034,7 +2034,7 @@ fn decode_vector(doc: bson::Document) -> Result<VectorRecord> {
 pub(crate) fn chunk_has_no_live_parent(
     docs: &impl ReadableTable<(u64, &'static [u8]), &'static [u8]>,
     parent: CollectionId,
-    ended: Option<Hlc>,
+    ended: Option<crate::ended_marks::Floor>,
     dropped: Hlc,
     raw: &[u8],
 ) -> bool {

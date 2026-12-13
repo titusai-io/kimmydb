@@ -586,6 +586,12 @@ impl Floor {
     }
 }
 
+impl From<kimmy_core::Hlc> for Floor {
+    fn from(hlc: kimmy_core::Hlc) -> Self {
+        Floor::At(hlc)
+    }
+}
+
 /// The later of two optional floors.
 pub(crate) fn later_floor(a: Option<Floor>, b: Option<Floor>) -> Option<Floor> {
     match (a, b) {

@@ -1462,7 +1462,7 @@ impl Engine {
             Some(id) => match self.collection_by_id(id)? {
                 Some(meta) if after.is_none() => (vec![CollectionState::from(meta)], None),
                 Some(_) => (Vec::new(), None),
-                None => (Vec::new(), self.collection_dropped_at(id)?),
+                None => (Vec::new(), self.ended_at(id)?),
             },
             None if after.is_none() => (self.collection_states()?, None),
             None => (Vec::new(), None),
@@ -1503,7 +1503,7 @@ impl Engine {
         let dropped_collections = if scope.is_none() {
             let owned = {
                 let txn = self.db().begin_read()?;
-                crate::register::owned_ids(&txn)?
+                crate::register::owned_ids_with_shadows(&txn)?
             };
             self.collections_dropped()?.into_iter().filter(|(id, _)| !owned.contains(id)).collect()
         } else {
@@ -2087,8 +2087,11 @@ impl Engine {
             // A definition the tombstone here makes history is not restored
             // (`restore_collection`'s rule), so it waits on nothing, unless a definition of it above the floor makes the collection
             // again.
+            if self.the_register_marks(id)? {
+                continue;
+            }
             let remade = self.remake_is_wanted(id, state_fact(state, &page.versions), None)?;
-            if let Some(dropped) = self.collection_dropped_at(id)?
+            if let Some(dropped) = self.ended_at(id)?
                 && crate::sync::creation_is_history(state.created, dropped.hlc)
                 && !remade
             {
@@ -3225,7 +3228,7 @@ impl Engine {
     /// life before it: its own and its database's, read through the caller's write
     /// transaction. (The digests use [`owes_a_sweep`] for the collection's alone; the
     /// repair is the stricter reader.)
-    fn owes_a_sweep_in_txn(
+    pub(crate) fn owes_a_sweep_in_txn(
         &self,
         txn: &crate::engine::WriteTxn<'_>,
         collection: &CollectionMeta,
@@ -3233,13 +3236,13 @@ impl Engine {
         if collection.sweep_owed.is_some() {
             return Ok(true);
         }
-        let dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
+        // Finite drop floors only (`drops_floor_at`), never `by_register`: a register burial stamp (such as a binding) is
+        // not a drop and must not make a standing collection owe a sweep.
         for id in [collection.id, kimmy_core::database_drop_id(&collection.db)] {
-            if let Some(raw) = dropped.get(id.0)? {
-                let stamp = codec::decode_oplog_key(raw.value())?;
-                if crate::late_drop::owes_a_sweep(collection, stamp.hlc) {
-                    return Ok(true);
-                }
+            if let Some(dropped) = crate::ended_marks::drops_floor_at(txn, id)?
+                && crate::late_drop::owes_a_sweep(collection, dropped)
+            {
+                return Ok(true);
             }
         }
         Ok(false)
@@ -3703,9 +3706,9 @@ impl Engine {
             self.collections_dropped()?.into_iter().collect();
 
         let mut to_record = Vec::new();
-        // One read of the register for every id this member holds nothing under, opened when the first is met (a page whose ids are all
-        // held reads nothing).
-        let mut register: Option<redb::ReadTransaction> = None;
+        // One read of the register (owned ids + their vector shadows, including parked events) for every id this member
+        // holds nothing under, computed once when the first is met (a page whose ids are all held reads nothing).
+        let mut deferred_owned: Option<std::collections::HashSet<CollectionId>> = None;
         for (id, dropped) in &page.dropped_collections {
             // A peer may only deny what its own coverage names (ADR-163).
             if dropped.hlc > page.versions.get(dropped.origin()) {
@@ -3732,13 +3735,15 @@ impl Engine {
             if held.get(id).is_some_and(|existing| dropped <= existing) {
                 continue;
             }
-            // Not recorded when the register owns the id: this list is where a whole-database page's tombstone for an id
-            // this member holds nothing under is recorded, and `restore_collection_drop` is never reached for it.
-            if register.is_none() {
-                register = Some(self.db().begin_read()?);
+            // Not recorded when the register owns the id (or its parent, for a vector shadow): this list is where a
+            // whole-database page's tombstone for an id this member holds nothing under is recorded, and
+            // `restore_collection_drop` is never reached for it.
+            if deferred_owned.is_none() {
+                let txn = self.db().begin_read()?;
+                deferred_owned = Some(crate::register::deferred_owned_ids(&txn)?);
             }
-            let txn = register.as_ref().expect("opened just above");
-            if self.defers_a_carried_burial_the_register_owns(txn, *id, *dropped)? {
+            let owned = deferred_owned.as_ref().expect("computed just above");
+            if self.defers_a_carried_burial_the_register_owns(owned, *id, *dropped) {
                 continue;
             }
             debug!(
@@ -3751,7 +3756,6 @@ impl Engine {
         // One transaction for the list rather than one per tombstone. The
         // first page of a catch-up records the sender's whole list, and
         // `record_collection_drop` takes the writer and fsyncs for each.
-        drop(register);
         self.record_collection_drops(&to_record)
     }
 
@@ -3944,10 +3948,14 @@ impl Engine {
                 }
             }
         } else {
-            // This member holds no collection under the id, and the register may still own it (see
-            // `defers_a_carried_burial_the_register_owns`): the burial is its to judge, as the held branch above judges it.
-            let txn = self.db().begin_read()?;
-            if self.defers_a_carried_burial_the_register_owns(&txn, id, dropped)? {
+            // This member holds no collection under the id, and the register may still own it (or its parent, for a vector
+            // shadow; see `defers_a_carried_burial_the_register_owns`): the burial is its to judge, as the held branch above
+            // judges it.
+            let owned = {
+                let txn = self.db().begin_read()?;
+                crate::register::deferred_owned_ids(&txn)?
+            };
+            if self.defers_a_carried_burial_the_register_owns(&owned, id, dropped) {
                 return Ok(());
             }
             // `debug`, not `warn`. On the scoped route this is one line for the
@@ -3988,22 +3996,22 @@ impl Engine {
     /// deferral records no tombstone, so a page delivered again is deferred and counted again.
     fn defers_a_carried_burial_the_register_owns(
         &self,
-        txn: &redb::ReadTransaction,
+        owned: &std::collections::HashSet<CollectionId>,
         id: CollectionId,
         dropped: Stamp,
-    ) -> Result<bool> {
-        let owned = crate::register::owns_id(txn, id)?;
-        if owned {
+    ) -> bool {
+        let is_owned = owned.contains(&id);
+        if is_owned {
             self.count_register_carried_drop_deferred();
             warn!(
                 collection = %id,
                 stamp = ?dropped,
-                "a snapshot carried the burial of a stage, or of the identity of a swapped name, that this member holds no \
-                 collection of and the register owns, and it was not recorded: the register decides it \
+                "a snapshot carried the burial of a stage, a swapped identity, a recreation, or its vector shadow, that \
+                 this member holds no collection of and the register owns, and it was not recorded: the register decides it \
                  (kimmy_register_carried_drop_deferred_total)"
             );
         }
-        Ok(owned)
+        is_owned
     }
 
     /// The creation arm's judgement for a stage this page has just made (ADR-272, decision 6): the first thing the
@@ -4103,11 +4111,12 @@ impl Engine {
         current: &crate::meta::CollectionMeta,
         dropped: Stamp,
     ) -> Result<bool> {
-        if kimmy_core::is_hidden_name(&current.name) {
+        let target = kimmy_core::vector_meta::base_name(&current.name).unwrap_or(&current.name);
+        if kimmy_core::is_hidden_name(target) {
             return Ok(true);
         }
         let txn = self.db().begin_read()?;
-        crate::register::a_drop_is_logical(&txn, &current.db, &current.name, &dropped)
+        crate::register::a_drop_is_logical(&txn, &current.db, target, &dropped)
     }
 
     /// Move this node's clock past a stamp a page carries, **once the sender's own
@@ -4163,7 +4172,7 @@ impl Engine {
             return Ok(Vec::new());
         }
         let id = CollectionId::derive(&state.db, &state.name);
-        let drops = [self.collection_dropped_at(id)?, self.database_dropped_at(&state.db)?];
+        let drops = [self.ended_at(id)?, self.database_dropped_at(&state.db)?];
         let Some(dropped) = drops.into_iter().flatten().max() else {
             return Ok(Vec::new());
         };
@@ -4371,9 +4380,20 @@ impl Engine {
         // life the page's state names is history, and what stands is what the row says, taking the definitions above the floor. A name
         // this member swapped was answered above. One whose drop's rows are not purged yet is waited for before the page
         // (`page_waits_on_a_purge`); met here all the same, it is the wait.
+        // Presence-first for register-marked ids: an absent physical (identity, stage, recreation, or shadow) that the
+        // register has ended is permanently history and is never recreated from a behind sender's page. (Swapped identities
+        // whose register holds events were already intercepted above so their definitions above the drop are still carried.)
         if self.get_collection(&state.db, &state.name).is_err() {
             let id = CollectionId::derive(&state.db, &state.name);
-            let refused_as_history = match self.collection_dropped_at(id)? {
+            if self.the_register_marks(id)? {
+                debug!(
+                    db = %state.db,
+                    collection = %state.name,
+                    "ignored a collection state whose id carries a register end mark"
+                );
+                return Ok(Restored::Done(0));
+            }
+            let refused_as_history = match self.ended_at(id)? {
                 Some(dropped) if crate::sync::creation_is_history(state.created, dropped.hlc) => {
                     true
                 }
@@ -4397,7 +4417,7 @@ impl Engine {
             // `CreateCollection`, in the one place a collection can otherwise
             // arrive without an entry behind it.
             let id = CollectionId::derive(&state.db, &state.name);
-            if let Some(dropped) = self.collection_dropped_at(id)?
+            if let Some(dropped) = self.ended_at(id)?
                 && crate::sync::creation_is_history(state.created, dropped.hlc)
             {
                 debug!(
@@ -5095,9 +5115,11 @@ impl Engine {
             Err(crate::StorageError::Core(kimmy_core::Error::CollectionNotFound { .. })) => {}
             Err(e) => return Err(e),
         }
-        Ok(self
-            .collection_dropped_at(CollectionId::derive(db, base))?
-            .is_some_and(|buried| created <= buried.hlc))
+        let parent_id = CollectionId::derive(db, base);
+        if self.the_register_marks(parent_id)? {
+            return Ok(true);
+        }
+        Ok(self.ended_at(parent_id)?.is_some_and(|buried| created <= buried.hlc))
     }
 
     /// Whether a peer asking from `from` can be served from the oplog.

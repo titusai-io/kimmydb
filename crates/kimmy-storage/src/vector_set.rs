@@ -141,13 +141,15 @@ fn parent_in_txn(txn: &WriteTxn<'_>, shadow: &CollectionMeta) -> Result<Option<C
 }
 
 /// The bound that ends what a vector collection's parent held, as `txn` has it: the bound its sources are judged by.
-fn bound_in_txn(txn: &WriteTxn<'_>, shadow: &CollectionMeta) -> Result<Option<Hlc>> {
+fn bound_in_txn(
+    txn: &WriteTxn<'_>,
+    shadow: &CollectionMeta,
+) -> Result<Option<crate::ended_marks::Floor>> {
     let Some(base) = kimmy_core::vector_meta::base_name(&shadow.name) else {
         return Ok(None);
     };
     let collections = txn.open_table(tables::COLLECTIONS)?;
-    let dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-    crate::vector_source::bound_in(&collections, &dropped, &shadow.db, base)
+    crate::vector_source::bound_in(txn, &collections, &shadow.db, base)
 }
 
 impl crate::Engine {
@@ -236,8 +238,8 @@ impl crate::Engine {
         let (gone, kept) = self.split_held_history_in(txn, shadow, held)?;
         // What ended them is the bound: a drop, at its own time. A rewind to before it puts them back.
         let cause = match bound_in_txn(txn, shadow)? {
-            Some(bound) => crate::vector_removal::Cause::At(bound),
-            None => crate::vector_removal::Cause::Unknown,
+            Some(crate::ended_marks::Floor::At(bound)) => crate::vector_removal::Cause::At(bound),
+            Some(crate::ended_marks::Floor::Ended) | None => crate::vector_removal::Cause::Unknown,
         };
         let removed = self.remove_vector_rows_in(txn, shadow, source, cause, &gone)?;
         Ok((kept, removed))

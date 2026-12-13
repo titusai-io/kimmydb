@@ -215,7 +215,8 @@ fn a_carried_burial_of_the_stage_a_member_serves_is_not_applied() {
         "the stage the member serves is not buried by a bare tombstone"
     );
     assert_eq!(j.resolve(DB, "orders").unwrap().physical, STAGE1, "and the name still answers");
-    assert_eq!(j.register_carried_drops_deferred(), 1);
+    // Both the stage and its vector shadow are deferred from the legacy tombstone list.
+    assert_eq!(j.register_carried_drops_deferred(), 2);
 }
 
 /// What the name answers on `j` after a pull, as a value an assertion can compare.
@@ -432,7 +433,8 @@ fn a_carried_burial_of_a_stage_the_receiver_knows_but_holds_no_collection_of_is_
     k.j.apply_snapshot_page(k.s.sender.node_id(), &mut SnapshotProgress::whole_database(), &page)
         .unwrap();
     assert_the_tombstone_is_this_members_own(&k.j, stage1, carried, "the register decides");
-    assert_eq!(k.j.register_carried_drops_deferred(), 1, "and the deferral is counted");
+    // Both the stage and its vector shadow are deferred from the legacy tombstone list.
+    assert_eq!(k.j.register_carried_drops_deferred(), 2, "and the deferral is counted");
 }
 
 #[test]
@@ -496,8 +498,8 @@ fn a_whole_database_page_delivered_twice_defers_the_stage_twice_and_records_no_t
         .unwrap();
         assert_eq!(
             k.j.register_carried_drops_deferred(),
-            delivery,
-            "the deferral is counted per delivery: the page came {delivery} time(s)"
+            2 * delivery,
+            "the deferral is counted per delivery (stage and its vector shadow): the page came {delivery} time(s)"
         );
         assert_eq!(
             k.j.collection_dropped_at(stage1).unwrap(),
@@ -525,8 +527,8 @@ fn a_page_with_the_carry_delivered_twice_defers_once_and_keeps_the_members_own_t
         .unwrap();
         assert_eq!(
             k.j.register_carried_drops_deferred(),
-            1,
-            "deferred once, by the first delivery, and not again by the second (delivery {delivery})"
+            1 + delivery,
+            "stage deferred once (delivery 1) and its vector shadow deferred per delivery (delivery {delivery})"
         );
         let when = format!("delivery {delivery}");
         assert_the_tombstone_is_this_members_own(&k.j, stage1, carried, &when);
@@ -2141,22 +2143,52 @@ fn rule_four_reads_the_newest_drop_from_the_row_and_no_register_row() {
 
 #[test]
 fn rule_four_with_a_stale_row_is_computed_and_counted() {
+    // A visible physical (`by_register` absent) with a stale `REGISTER_RESOLVE` row: a logical drop and a newer recreation
+    // are written directly to `REGISTER` without running `settle_register_in_txn`, so `REGISTER_RESOLVE.newest_event` lags
+    // behind `REGISTER` and `definition_of_an_ended_life` falls back to `newest_logical_drop_read`.
     let s = swap(&[]);
-    let stage = s.sender.get_collection(DB, STAGE1).unwrap();
     assert!(the_row(&s.sender).is_some(), "premise: the name has its row, with no drop in it");
-    let stamp = Stamp::new(Hlc::new(s.bind.stamp.hlc.wall_ms + 5, 0), s.a.node_id(), s.a.epoch());
+    let drop_stamp =
+        Stamp::new(Hlc::new(s.bind.stamp.hlc.wall_ms + 5, 0), s.a.node_id(), s.a.epoch());
+    let create_stamp =
+        Stamp::new(Hlc::new(s.bind.stamp.hlc.wall_ms + 10, 0), s.a.node_id(), s.a.epoch());
+    let recreated_name = kimmy_core::recreation_name("orders", &create_stamp);
     let txn = s.sender.begin_write(crate::WriterHolder::Ddl).unwrap();
-    let put =
-        crate::register::put(&txn, DB, "orders", stamp, kimmy_core::RegisterEvent::LogicalDrop);
-    assert_eq!(put.unwrap(), kimmy_core::register_state::Put::Stored, "premise: it is stored");
+    let put_drop = crate::register::put(
+        &txn,
+        DB,
+        "orders",
+        drop_stamp,
+        kimmy_core::RegisterEvent::LogicalDrop,
+    );
+    assert_eq!(put_drop.unwrap(), kimmy_core::register_state::Put::Stored, "premise: drop stored");
+    let put_create = crate::register::put(
+        &txn,
+        DB,
+        "orders",
+        create_stamp,
+        kimmy_core::RegisterEvent::Create { physical: recreated_name.clone() },
+    );
+    assert_eq!(
+        put_create.unwrap(),
+        kimmy_core::register_state::Put::Stored,
+        "premise: recreation stored"
+    );
     txn.commit().unwrap();
     assert_eq!(
         the_row(&s.sender).and_then(|row| row.newest_drop),
         None,
         "premise: no pass ran, so the row knows of no drop"
     );
+    let recreated = crate::CollectionMeta::new(
+        CollectionId::derive(DB, &recreated_name),
+        DB,
+        &recreated_name,
+        create_stamp.hlc,
+        None,
+    );
     assert!(
-        s.sender.definition_of_an_ended_life(&stage, stamp).unwrap(),
+        s.sender.definition_of_an_ended_life(&recreated, drop_stamp).unwrap(),
         "a definition at the drop that is stored is the drop's, whatever the stale row says"
     );
     assert_eq!(s.sender.register_resolve_fallbacks(), 1, "and the stale row is counted");

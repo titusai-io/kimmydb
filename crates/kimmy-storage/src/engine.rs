@@ -6906,19 +6906,24 @@ impl Engine {
             // life's vector rows from a member that was behind: search answered with text the client had deleted. A
             // shadow from elsewhere made at or before the bound is of a life the drop ended, and is not made.
             let parent_bound = match vector_meta::base_name(name) {
-                Some(base) => {
-                    let tombstones = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-                    crate::vector_source::bound_in(&collections, &tombstones, db, base)?
+                Some(base) => crate::vector_source::bound_in(txn, &collections, db, base)?,
+                None => None,
+            };
+            let parent_floor = match parent_bound {
+                // Parent ended by the register: refuse the shadow as history and never store `Hlc::MAX` as a floor.
+                Some(crate::ended_marks::Floor::Ended) => return Ok(InTxn::History),
+                Some(crate::ended_marks::Floor::At(bound)) => {
+                    if !log
+                        && let Some(created) = origin
+                        && created <= bound
+                    {
+                        return Ok(InTxn::History);
+                    }
+                    Some(bound)
                 }
                 None => None,
             };
-            if !log
-                && let (Some(created), Some(bound)) = (origin, parent_bound)
-                && created <= bound
-            {
-                return Ok(InTxn::History);
-            }
-            let incarnation_floor = incarnation_floor.max(parent_bound);
+            let incarnation_floor = incarnation_floor.max(parent_floor);
 
             // A vector shadow from elsewhere whose parent this node has buried
             // since the shadow was created is a life that drop ended, though

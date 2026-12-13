@@ -141,8 +141,7 @@ impl WriteScope<'_> {
             return Ok(false);
         }
         let collections = self.txn.open_table(tables::COLLECTIONS)?;
-        let dropped = self.txn.open_table(tables::COLLECTIONS_DROPPED)?;
-        let bound = crate::vector_source::bound_in(&collections, &dropped, &shadow.db, base)?;
+        let bound = crate::vector_source::bound_in(&self.txn, &collections, &shadow.db, base)?;
         Ok(crate::vector_source::source_is_history(oldest, bound))
     }
 

@@ -134,8 +134,8 @@ enum Change {
     ShadowDeferral,
 }
 
-/// The changes that are in. None yet; a commit that lands one adds it here, as [`CONVERTED`] takes a kind.
-const LANDED: &[Change] = &[];
+/// The changes that are in. A commit that lands one adds it here, as [`CONVERTED`] takes a kind.
+const LANDED: &[Change] = &[Change::ShadowDeferral];
 
 /// Which of its changes lift a pin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2016,7 +2016,7 @@ fn each_column_changed_on_one_member_is_reported() {
     assert!(found.is_empty(), "premise: the members agree with the physical held: {found:?}");
     type Change<'a> = Box<dyn Fn(&mut View) + 'a>;
     // an array with its type written out, so that each box and each list is coerced where it stands
-    let changes: [(&str, Change<'_>, &[Column]); 20] = [
+    let changes: [(&str, Change<'_>, &[Column]); 21] = [
         (
             "a joiner behind a member",
             Box::new(|v: &mut View| {
@@ -2086,6 +2086,14 @@ fn each_column_changed_on_one_member_is_reported() {
                 v.ended.insert("orders".into(), (Some(above), Some(above.hlc), true));
             }),
             &[Column::Ended],
+        ),
+        (
+            "what ended a shadow id",
+            Box::new(move |v: &mut View| {
+                v.ended_shadows
+                    .insert("orders.__vectors".into(), (Some(above), Some(above.hlc), true));
+            }),
+            &[Column::EndedShadow],
         ),
         ("the options row", Box::new(|v: &mut View| v.options = Some(vec![0])), &[Column::Options]),
         ("a names row", Box::new(|v: &mut View| v.names = Some(vec![0])), &[Column::Names]),
@@ -2637,6 +2645,7 @@ const MEASURED: &[(&[Kind], usize, usize, &[Column])] = &[
         0,
         &[
             Column::Ended,
+            Column::EndedShadow,
             Column::Serves,
             Column::Identity,
             Column::Floor,
@@ -2654,6 +2663,7 @@ const MEASURED: &[(&[Kind], usize, usize, &[Column])] = &[
         0,
         &[
             Column::Ended,
+            Column::EndedShadow,
             Column::Floor,
             Column::Documents,
             Column::LiveRows,
@@ -2668,6 +2678,7 @@ const MEASURED: &[(&[Kind], usize, usize, &[Column])] = &[
         0,
         &[
             Column::Ended,
+            Column::EndedShadow,
             Column::Floor,
             Column::OwnTombstone,
             Column::DatabaseTombstone,
@@ -2686,6 +2697,7 @@ const MEASURED: &[(&[Kind], usize, usize, &[Column])] = &[
         16,
         0,
         &[
+            Column::EndedShadow,
             Column::Serves,
             Column::Identity,
             Column::Documents,

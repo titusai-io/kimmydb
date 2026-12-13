@@ -1927,7 +1927,10 @@ fn a_vectors_source_is_judged_only_where_the_list_says() {
         // A held set that is history by the bound is removed first, wherever the order of the sets is asked.
         ("vector_set.rs", "crate::vector_source::source_is_history(record.source_oldest, bound)"),
         // A rewind's fold, over a vector row never applied here: one made from removed text is not put back.
-        ("rewind.rs", "&& crate::vector_source::chunk_source_is_history("),
+        (
+            "rewind.rs",
+            "&& crate::vector_source::chunk_source_is_history(&txn, &stored, meta, body)?",
+        ),
         // A replicated entry into a standing vector collection.
         ("sync.rs", "&& self.refuses_chunk_of_history(&collection, body)?"),
         // A page's row, and a converge page's.
@@ -1942,17 +1945,17 @@ fn a_vectors_source_is_judged_only_where_the_list_says() {
         // The helper for a row with a body, over what is committed and as a writer sees it.
         (
             "vector_source.rs",
-            "Ok(source_is_history(record.source_oldest, bound_in(collections, dropped, &shadow.db, base)?))",
+            "Ok(source_is_history(record.source_oldest, bound_in(txn, collections, &shadow.db, base)?))",
         ),
         (
             "vector_source.rs",
-            "let history = chunk_source_is_history(&collections, &dropped, shadow, body)?;",
+            "let history = chunk_source_is_history(&txn, &collections, shadow, body)?;",
         ),
-        ("vector_source.rs", "chunk_source_is_history(&collections, &dropped, shadow, body)?"),
+        ("vector_source.rs", "chunk_source_is_history(txn, &collections, shadow, body)?"),
         // What the embedding worker asks before it sends text.
         (
             "vector_source.rs",
-            "Ok(source_is_history(oldest, bound_in(&collections, &dropped, &shadow.db, base)?))",
+            "Ok(source_is_history(oldest, bound_in(&txn, &collections, &shadow.db, base)?))",
         ),
     ];
     let mut allowed: Vec<(String, String)> =

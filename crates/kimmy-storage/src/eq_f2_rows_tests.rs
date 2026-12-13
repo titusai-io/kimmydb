@@ -256,6 +256,7 @@ fn pin_a_stage_below_two_drops_arriving_late_at_a_joiner() {
             "orders A Register",
             "orders A Superseded",
             "orders J Ended",
+            "orders J EndedShadow",
             "orders J Presence",
             "orders J Register",
             "orders J Superseded",

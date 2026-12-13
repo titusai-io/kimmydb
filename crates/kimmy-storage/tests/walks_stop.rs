@@ -214,8 +214,8 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "the register's tables of ONE member (the four register tables, the names table and the base options), read whole in the read transaction of a backup (`kimmyd backup`, which serves no client): one row per event of a swapped name, per stage the member has met, per physical the register names and per collection created, bounded by the member's own register and collections (ADR-272; Q6.6, unit A; unit N)",
     ),
     (
-        "register::owned_ids",
-        "the register's stage rows and REGISTER, read whole in the read transaction of a whole-database snapshot page (once per page, as its other lists are): one row per stage and per event of a swapped name the member has met, bounded by the member's own register, which the carry measures too (ADR-272; Q6.6, unit C3)",
+        "register::collect_owned_ids",
+        "the register's stage rows, REGISTER, and (for receiver-side deferral) REGISTER_INFO, read whole once per snapshot page (as its other lists are): one row per stage and per event of a swapped name the member has met, bounded by the member's own register, which the carry measures too (ADR-272; Q6.6, unit C3)",
     ),
     (
         "register::raw_rows",

@@ -204,27 +204,33 @@ fn source_oldest(state: &MergeState, paths: &[String]) -> Option<Hlc> {
 }
 
 /// Whether something made from cells as old as `oldest` is history under `bound`: a time at or before it, the tie being
-/// the drop's. Neither "no cell counted" nor "no bound" is ever history.
-pub(crate) fn source_is_history(oldest: Option<Hlc>, bound: Option<Hlc>) -> bool {
-    matches!((oldest, bound), (Some(oldest), Some(bound)) if oldest <= bound)
+/// the drop's, or unconditionally when the parent is ended by the register ([`crate::ended_marks::Floor::Ended`]). Neither
+/// "no cell counted" nor "no bound" is ever history.
+pub(crate) fn source_is_history(
+    oldest: Option<Hlc>,
+    bound: Option<impl Into<crate::ended_marks::Floor>>,
+) -> bool {
+    let bound: Option<crate::ended_marks::Floor> = bound.map(Into::into);
+    matches!((oldest, bound), (Some(oldest), Some(bound)) if bound.covers(oldest))
 }
 
-/// The bound of the collection `db.base`: the latest, by time, of its standing row's floor in force, the drop record
-/// under its id, and its database's. It is read whether the collection stands or only a record of it is held.
+/// The bound of the collection `db.base`: the latest, by time, of its standing row's floor in force, what ended its id
+/// ([`crate::ended_marks::floor_at`], presence-first), and its database's drop. It is read whether the collection stands or
+/// only a record or register mark of it is held.
 pub(crate) fn bound_in(
+    txn: &impl crate::ended_marks::EndedReads,
     collections: &impl ReadableTable<(&'static str, &'static str), &'static [u8]>,
-    dropped: &impl ReadableTable<u64, &'static [u8]>,
     db: &str,
     base: &str,
-) -> Result<Option<Hlc>> {
+) -> Result<Option<crate::ended_marks::Floor>> {
     let mut bound = match collections.get((db, base))? {
-        Some(row) => serde_json::from_slice::<CollectionMeta>(row.value())?.floor_in_force(),
+        Some(row) => serde_json::from_slice::<CollectionMeta>(row.value())?
+            .floor_in_force()
+            .map(crate::ended_marks::Floor::At),
         None => None,
     };
     for id in [CollectionId::derive(db, base), database_drop_id(db)] {
-        if let Some(raw) = dropped.get(id.0)? {
-            bound = bound.max(Some(codec::decode_oplog_key(raw.value())?.hlc));
-        }
+        bound = crate::ended_marks::later_floor(bound, crate::ended_marks::floor_at(txn, id)?);
     }
     Ok(bound)
 }
@@ -232,8 +238,8 @@ pub(crate) fn bound_in(
 /// Whether the record `body` of the shadow `shadow` is a vector chunk made from what its parent's bound has ended. A
 /// body that does not read as a chunk is not judged here.
 pub(crate) fn chunk_source_is_history(
+    txn: &impl crate::ended_marks::EndedReads,
     collections: &impl ReadableTable<(&'static str, &'static str), &'static [u8]>,
-    dropped: &impl ReadableTable<u64, &'static [u8]>,
     shadow: &CollectionMeta,
     body: &[u8],
 ) -> Result<bool> {
@@ -243,7 +249,7 @@ pub(crate) fn chunk_source_is_history(
     let Ok(record) = bson::deserialize_from_slice::<VectorRecord>(body) else {
         return Ok(false);
     };
-    Ok(source_is_history(record.source_oldest, bound_in(collections, dropped, &shadow.db, base)?))
+    Ok(source_is_history(record.source_oldest, bound_in(txn, collections, &shadow.db, base)?))
 }
 
 /// The ids a drop of `db.name`, whose id is `id`, is **recorded** under (ADR-231): the collection's, and its vector
@@ -472,8 +478,7 @@ impl Engine {
         }
         let txn = self.db().begin_read()?;
         let collections = txn.open_table(tables::COLLECTIONS)?;
-        let dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-        let history = chunk_source_is_history(&collections, &dropped, shadow, body)?;
+        let history = chunk_source_is_history(&txn, &collections, shadow, body)?;
         if history {
             self.count_vector_source_refusals(1);
             crate::vector_removal::Unnamed::History.say();
@@ -494,8 +499,7 @@ impl Engine {
         }
         let history = {
             let collections = txn.open_table(tables::COLLECTIONS)?;
-            let dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-            chunk_source_is_history(&collections, &dropped, shadow, body)?
+            chunk_source_is_history(txn, &collections, shadow, body)?
         };
         if history {
             self.count_vector_source_refusals(1);
@@ -524,20 +528,26 @@ impl Engine {
         let Some(base) = kimmy_core::vector_meta::base_name(shadow) else {
             return Ok(());
         };
-        let floor = {
+        let parent_id = CollectionId::derive(db, base);
+        let (floor, record) = {
             let txn = self.db().begin_read()?;
             let collections = txn.open_table(tables::COLLECTIONS)?;
             if collections.get((db, shadow))?.is_some() {
                 return Ok(());
             }
-            match collections.get((db, base))? {
+            // A parent decided by the register has its shadow's end carried by the register's marks, not a raw tombstone.
+            if crate::ended_marks::decided_by_the_register(&txn, parent_id)? {
+                return Ok(());
+            }
+            let floor = match collections.get((db, base))? {
                 Some(row) => {
                     serde_json::from_slice::<CollectionMeta>(row.value())?.floor_in_force()
                 }
                 None => None,
-            }
+            };
+            let record = crate::ended_marks::ended_at(&txn, parent_id)?;
+            (floor, record)
         };
-        let record = self.collection_dropped_at(CollectionId::derive(db, base))?;
         let by_floor = floor.map(|floor| {
             record
                 .filter(|record| record.hlc == floor)
@@ -755,8 +765,7 @@ impl Engine {
         };
         let txn = self.db().begin_read()?;
         let collections = txn.open_table(tables::COLLECTIONS)?;
-        let dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-        Ok(source_is_history(oldest, bound_in(&collections, &dropped, &shadow.db, base)?))
+        Ok(source_is_history(oldest, bound_in(&txn, &collections, &shadow.db, base)?))
     }
 }
 

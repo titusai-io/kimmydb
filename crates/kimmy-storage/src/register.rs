@@ -1273,18 +1273,48 @@ pub(crate) fn owns_id_in_write(txn: &redb::WriteTransaction, id: CollectionId) -
     Ok(!(events.is_empty() && parked.is_empty()))
 }
 
-/// The collection ids the register owns, for the drops a sender carries on a whole-database page (ADR-272, decisions 4 and 6; Q6.6, unit
-/// C3): the id of every stage row (a stage whose creation this member has, alive or buried), the identity's id of every name that has a row
-/// in REGISTER (an event in effect, a binding or a drop: the burial of the identity is the register's to decide, and the events carry it),
-/// and the id of each recreation a `Create` event names, whose database is found through the name's stage rows. **Not** the identity of a name
-/// whose events are only parked (REGISTER_INFO): its drop, if it has one, is only in the tombstone, and leaving that out would leave a
-/// receiver holding the identity for good. A recreation of a name that has no stage row cannot be named here (its database is not in
-/// the row); the receiver's own deferral is the second line for it.
+/// The collection ids the register owns (identities, stages, and recreations — never vector shadows; see
+/// `no_shadow_id_is_a_register_identity_or_a_stage`): the id of every stage row, the identity's id of every name that has a
+/// row in REGISTER, and the id of each recreation a `Create` event names.
 pub(crate) fn owned_ids(
     txn: &redb::ReadTransaction,
 ) -> Result<std::collections::HashSet<CollectionId>> {
+    collect_owned_ids(txn, false, false)
+}
+
+/// [`owned_ids`], also including the vector shadow id of every owned physical: the sender-side filter for whole-database
+/// page `dropped_collections` (never includes parked-only `REGISTER_INFO` events).
+pub(crate) fn owned_ids_with_shadows(
+    txn: &redb::ReadTransaction,
+) -> Result<std::collections::HashSet<CollectionId>> {
+    collect_owned_ids(txn, false, true)
+}
+
+/// [`owned_ids_with_shadows`], also including events parked ahead of their position (`REGISTER_INFO`) and their vector
+/// shadows: the receiver-side deferral set for carried burials (`defers_a_carried_burial_the_register_owns`), computed once
+/// per page.
+pub(crate) fn deferred_owned_ids(
+    txn: &redb::ReadTransaction,
+) -> Result<std::collections::HashSet<CollectionId>> {
+    collect_owned_ids(txn, true, true)
+}
+
+fn collect_owned_ids(
+    txn: &redb::ReadTransaction,
+    include_parked: bool,
+    include_shadows: bool,
+) -> Result<std::collections::HashSet<CollectionId>> {
     let mut owned = std::collections::HashSet::new();
-    let mut dbs: std::collections::HashMap<CollectionId, String> = Default::default();
+    let mut names_by_id: std::collections::HashMap<CollectionId, (String, String)> =
+        Default::default();
+    let insert_physical = |owned: &mut std::collections::HashSet<CollectionId>,
+                           db: &str,
+                           physical: &str| {
+        owned.insert(CollectionId::derive(db, physical));
+        if include_shadows && !kimmy_core::vector_meta::is_shadow(physical) {
+            owned.insert(CollectionId::derive(db, &kimmy_core::vector_meta::shadow_name(physical)));
+        }
+    };
     let stages = txn.open_table(tables::REGISTER_STAGES)?;
     for row in stages.iter()? {
         let (key, _) = row?;
@@ -1292,27 +1322,65 @@ pub(crate) fn owned_ids(
             key.value().try_into().map_err(|_| corrupt("a stage row key is not eight bytes"))?;
         let id = CollectionId(u64::from_be_bytes(key));
         owned.insert(id);
-        if let Some(named) = named_in(&stages, id)?
-            && let Some(logical) = kimmy_core::swap::logical_of_stage(&named.physical)
-        {
-            dbs.insert(CollectionId::derive(&named.db, logical), named.db.clone());
+        if let Some(named) = named_in(&stages, id)? {
+            insert_physical(&mut owned, &named.db, &named.physical);
+            if let Some(logical) = kimmy_core::swap::logical_of_stage(&named.physical) {
+                names_by_id.insert(
+                    CollectionId::derive(&named.db, logical),
+                    (named.db.clone(), logical.to_string()),
+                );
+            }
         }
     }
-    let events = txn.open_table(tables::REGISTER)?;
-    for row in events.iter()? {
-        let (key, value) = row?;
-        let key = key.value();
-        if key.len() != ROW_KEY_LEN {
-            return Err(corrupt("a register row key is the wrong length"));
-        }
-        let logical = CollectionId(u64::from_be_bytes(key[..8].try_into().expect("8 bytes")));
-        owned.insert(logical);
-        let event = RegisterEvent::decode(value.value()).map_err(|e| corrupt(&e.to_string()))?;
-        if let RegisterEvent::Create { physical } = event
-            && let Some(db) = dbs.get(&logical)
-        {
-            owned.insert(CollectionId::derive(db, &physical));
-        }
+    let names_table = match txn.open_table(tables::REGISTER_NAMES) {
+        Ok(table) => Some(table),
+        Err(redb::TableError::TableDoesNotExist(_)) => None,
+        Err(e) => return Err(e.into()),
+    };
+    let mut visit_events =
+        |table: &redb::ReadOnlyTable<&'static [u8], &'static [u8]>| -> Result<()> {
+            for row in table.iter()? {
+                let (key, value) = row?;
+                let key = key.value();
+                if key.len() != ROW_KEY_LEN {
+                    return Err(corrupt("a register row key is the wrong length"));
+                }
+                let logical_id =
+                    CollectionId(u64::from_be_bytes(key[..8].try_into().expect("8 bytes")));
+                owned.insert(logical_id);
+                let named = if let Some(pair) = names_by_id.get(&logical_id) {
+                    Some(pair.clone())
+                } else if let Some(names) = &names_table {
+                    let key_bytes = logical_id.0.to_be_bytes();
+                    match names.get(key_bytes.as_slice())? {
+                        Some(raw) => match names_of(&key_bytes, raw.value()) {
+                            Ok((db, logical, _)) => {
+                                names_by_id.insert(logical_id, (db.clone(), logical.clone()));
+                                Some((db, logical))
+                            }
+                            Err(_) => None,
+                        },
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some((db, logical)) = &named {
+                    insert_physical(&mut owned, db, logical);
+                }
+                let event =
+                    RegisterEvent::decode(value.value()).map_err(|e| corrupt(&e.to_string()))?;
+                if let RegisterEvent::Create { physical } = event
+                    && let Some((db, _)) = &named
+                {
+                    insert_physical(&mut owned, db, &physical);
+                }
+            }
+            Ok(())
+        };
+    visit_events(&txn.open_table(tables::REGISTER)?)?;
+    if include_parked {
+        visit_events(&txn.open_table(tables::REGISTER_INFO)?)?;
     }
     Ok(owned)
 }

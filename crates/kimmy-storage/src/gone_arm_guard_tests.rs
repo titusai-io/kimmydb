@@ -10,6 +10,7 @@ use kimmy_core::{
     CollectionBind, CollectionId, CollectionRef, DocId, Hlc, MergePolicy, OpKind, OplogEntry,
     Stamp, VectorRecord, VersionVector,
 };
+use redb::ReadableDatabase;
 
 use crate::{Engine, PeerWindow, SnapshotProgress, SyncOutcome, WalkScope, physical_now_ms};
 
@@ -225,23 +226,8 @@ fn a_vector_chunk_at_or_below_a_record_under_its_id_is_history() {
     assert_eq!((outcome.unknown_collection, outcome.superseded), (0, 1));
 }
 
-/// Today's answer: above the record a chunk row is LEFT, whether the record is a drop's or a binding's. The batch stops before it
-/// and the scoped pull is planned. This is the answer that a record held in the register will change (a chunk under such a record
-/// is history at any stamp): the row beside this one, ignored until then, says what it will be.
+/// Under a register record (a binding's or an ended physical's), a vector chunk is history at any stamp.
 #[test]
-fn a_vector_chunk_above_a_binding_record_under_its_id_is_left_and_the_batch_stops() {
-    let w = world();
-    let (m, _d, bind) = flipped(&w);
-    let chunk = chunk_delete_of(&w, identity(), bind.stamp.hlc.wall_ms + 5);
-    let outcome = window(&m, std::slice::from_ref(&chunk));
-    assert_eq!(outcome.unknown_collection, 1, "the batch stops at the chunk");
-    assert_eq!(outcome.superseded, 0, "and the chunk is not history");
-    assert_eq!(outcome.unknown.as_ref().map(|u| u.id), Some(identity()));
-}
-
-/// The rule to come: under a register record (a binding's or an ended physical's), a vector chunk is history at any stamp.
-#[test]
-#[ignore = "the rule that lands with the readers' move: red on today's tree, where a chunk above the record is left"]
 fn a_vector_chunk_above_a_register_record_under_its_id_is_history_at_any_stamp() {
     let w = world();
     let (m, _d, bind) = flipped(&w);
@@ -250,15 +236,53 @@ fn a_vector_chunk_above_a_register_record_under_its_id_is_history_at_any_stamp()
     assert_eq!((outcome.unknown_collection, outcome.superseded), (0, 1));
 }
 
-/// A chunk the arm leaves is let go when a scoped page names it (the sender holds no life of the collection and covers the entry).
+/// A page joiner holds the register's mark under a buried identity's vector shadow and no old tombstone for it; a vector chunk
+/// addressed to that marked shadow at any stamp (even above the binding) is history and never stops the batch.
+#[test]
+fn a_vector_chunk_for_a_marked_shadow_at_a_page_joiner_is_history_at_any_stamp() {
+    let w = world();
+    let (sender, _ds, bind) = flipped(&w);
+    let (joiner, _dj) = engine();
+    pull_with(&joiner, &sender, Vec::new());
+    let shadow = CollectionId::derive(DB, &kimmy_core::vector_meta::shadow_name("orders"));
+    assert!(
+        joiner.collection_by_id(shadow).unwrap().is_none(),
+        "premise: the joiner holds no shadow collection"
+    );
+    assert!(
+        crate::ended_marks::register_mark_present(&joiner.db().begin_read().unwrap(), shadow)
+            .unwrap(),
+        "premise: the joiner holds the register's mark under the buried identity's shadow"
+    );
+    let chunk = chunk_delete_of(&w, shadow, bind.stamp.hlc.wall_ms + 5);
+    let outcome = window(&joiner, std::slice::from_ref(&chunk));
+    assert_eq!(
+        (outcome.unknown_collection, outcome.superseded),
+        (0, 1),
+        "a chunk addressed to a register-marked shadow is history at any stamp"
+    );
+}
+
+/// A chunk above a plain (non-register) shadow drop record is left until a scoped page names it (the sender holds no life of
+/// the collection and covers the entry).
 #[test]
 fn a_vector_chunk_a_scoped_page_answered_absent_is_history() {
     let w = world();
-    let (m, _d, bind) = flipped(&w);
-    let chunk = chunk_delete_of(&w, identity(), bind.stamp.hlc.wall_ms + 5);
+    let (m, _d) = engine();
+    m.create_collection(DB, "orders").unwrap();
+    m.drop_collection(DB, "orders").unwrap();
+    let shadow = CollectionId::derive(DB, &kimmy_core::vector_meta::shadow_name("orders"));
+    let dropped = m.collection_dropped_at(shadow).unwrap().expect("premise: plain drop on shadow");
+    let chunk = chunk_delete_of(&w, shadow, dropped.hlc.wall_ms + 5);
+    let stopped = window(&m, std::slice::from_ref(&chunk));
+    assert_eq!(
+        (stopped.unknown_collection, stopped.superseded),
+        (1, 0),
+        "premise: above a plain drop, a vector chunk stops the batch before a page answers"
+    );
     let mut coverage = VersionVector::default();
     coverage.observe(chunk.stamp);
-    m.record_answered_absent(identity(), &coverage);
+    m.record_answered_absent(shadow, &coverage);
     let outcome = window(&m, std::slice::from_ref(&chunk));
     assert_eq!((outcome.unknown_collection, outcome.superseded), (0, 1));
 }

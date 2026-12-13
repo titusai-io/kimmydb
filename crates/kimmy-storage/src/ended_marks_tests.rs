@@ -1102,12 +1102,9 @@ fn the_shadows_of_orders() -> [(&'static str, CollectionId); 2] {
 }
 
 /// The shadow leg: the dropper of D2 (B) holds the register's burial under the shadow and no fact (`record_collection_drop_in`
-/// writes nothing for `Cause::Register`), and a member that took B's page holds a fact under the shadow (the page's tombstone for the
-/// shadow is recorded: `defers_a_carried_burial_the_register_owns` asks `owns_id(shadow)`, which is false), so the shadow's per-id answers
-/// differ. Deferring the carried burial of the shadow of an id the register owns (a parent test) leaves every member holding
-/// `by_register` alone under the shadow.
+/// Deferring the carried burial of the shadow of an id the register owns leaves every member holding `by_register` alone
+/// under the shadow.
 #[test]
-#[ignore = "snapshot page does not yet defer carried burial of a swapped name's vector shadow"]
 fn the_shadows_of_the_name_are_read_alike_by_every_reader_when_the_drops_were_met_by_pages() {
     let world = two_drops_met_by_pages_in_either_order();
     let ids = the_shadows_of_orders();
@@ -1269,7 +1266,6 @@ fn the_divergence_check_is_quiet_between_members_that_met_the_drops_in_either_or
 
 /// The divergence check shadow leg: the ends the divergence check compares for the shadows of the name are one answer on every member.
 #[test]
-#[ignore = "snapshot page does not yet defer carried burial of a swapped name's vector shadow"]
 fn the_divergence_check_compares_one_end_for_the_shadows_of_the_name() {
     let world = two_drops_met_by_pages_in_either_order();
     let [a, b, x, y] = &world.members;
@@ -1682,7 +1678,7 @@ const OLD_TABLE_SITES: &[(&str, &str)] = &[
     ),
     (
         "engine::create_collection_in_txn",
-        "WRITER: the database's drop expanded onto a collection's tombstone; AND the CREATION ARM, which asks the tombstone of its own id until `Change::CreationArm` hands it to the register (a creation of an owned name is made and buried by the pass in the same commit, which writes the tombstone; refusing it as history writes none); the shadow-parent bound is read through bound_in",
+        "WRITER: the database's drop expanded onto a collection's tombstone; AND the CREATION ARM, which asks the tombstone of its own id until `Change::CreationArm` hands it to the register (a creation of an owned name is made and buried by the pass in the same commit, which writes the tombstone; refusing it as history writes none)",
     ),
     (
         "engine::tombstone_listed_stages_in_txn",
@@ -1737,41 +1733,30 @@ const OLD_TABLE_SITES: &[(&str, &str)] = &[
         "tombstone_horizon::forget_collection_drop_for_test",
         "a test hook that forgets a tombstone whole",
     ),
-];
-
-/// The sites that still read the table for a reader's question, because the function they hand the table to (`bound_in`,
-/// `chunk_source_is_history`, `Engine::floor_in`) or the arm they sit in is in a file awaiting re-pointing (`sync.rs`,
-/// `vector_source.rs`, `docs.rs`, `snapshot.rs`, `vectors.rs`). The list is empty once those sites are re-pointed.
-const OLD_TABLE_READERS_AWAITING_VS: &[(&str, &str)] = &[
-    ("late_drop::remove_stragglers", "hands the table to vector_source::bound_in"),
-    ("rewind::rewind_to", "hands the table to vector_source::chunk_source_is_history"),
-    ("vector_set::bound_in_txn", "hands the table to vector_source::bound_in"),
-    ("docs::chunks_made_from_history", "hands the table to vector_source::bound_in"),
-    ("vector_source::refuses_chunk_of_history", "reads the parent's bound from the table"),
-    ("vector_source::refuses_chunk_of_history_in", "reads the parent's bound from the table"),
-    ("vector_source::record_a_shadow_refused_as_history", "reads the parent's tombstone"),
-    ("vector_source::vector_source_is_history", "reads the parent's bound from the table"),
     (
         "snapshot::snapshot_page",
-        "reads the tombstone of an id a scoped page names, and the list of a whole page",
+        "WRITER-SIDE carry: whole-database page list of non-owned tombstones filtered by owned_ids (including shadows)",
     ),
-    ("snapshot::page_waits_on_a_purge", "history test of a page's life"),
-    ("snapshot::owes_a_sweep_in_txn", "reads the collection's and the database's tombstone"),
-    ("snapshot::apply_carried_drops", "the carried drops, judged against the held ones"),
-    ("snapshot::judge_a_stage_a_page_made", "history test of a stage a page made"),
-    ("snapshot::definitions_a_refused_life_keeps", "definitions of a refused life"),
-    ("snapshot::restore_collection", "history test of a restored collection"),
-    ("snapshot::parent_buried_since", "a shadow's parent's burial"),
-    ("sync::memo_dropped_at", "the apply path's memo of an id's tombstone"),
-    ("sync::definition_of_an_ended_life", "history test of a definition"),
-    ("sync::drop_a_definition_is_judged_by", "history test of a drop definition"),
-    ("sync::creation_may_still_be_appended", "history test of a creation"),
-    ("sync::apply_ddl", "history test of a replicated creation"),
+    (
+        "snapshot::apply_carried_drops",
+        "WRITER pre-check: skip carried drops already held at or above in the tombstone table",
+    ),
+    (
+        "snapshot::judge_a_stage_a_page_made",
+        "SEED pre-check: skip seeding a stage from a tombstone already covered by the page's grant",
+    ),
+    (
+        "sync::apply_ddl",
+        "CREATION ARM pre-check (paired with engine::create_collection_in_txn): awaits Change::CreationArm",
+    ),
     (
         "sync::append_replicated_ddl_recording",
-        "the `owed` filter (a pre-check, kept) and the tombstone write (kept)",
+        "WRITER pre-check (the `owed` filter) and tombstone write",
     ),
 ];
+
+/// Every reader of the old tombstone table has been re-pointed to `ended_marks`.
+const OLD_TABLE_READERS_AWAITING_VS: &[(&str, &str)] = &[];
 
 #[test]
 fn only_the_listed_sites_touch_the_old_tombstone_table() {
@@ -1935,7 +1920,7 @@ fn the_register_module_holds_the_count_of_functions_that_take_a_raw_transaction_
 }
 
 /// Lines of `register.rs` that declare a raw transaction parameter.
-const RAW_TRANSACTION_PARAMETERS: usize = 88;
+const RAW_TRANSACTION_PARAMETERS: usize = 91;
 
 #[test]
 fn the_schema_documentation_names_the_stored_forms_of_what_ended_a_collection() {
@@ -1943,4 +1928,340 @@ fn the_schema_documentation_names_the_stored_forms_of_what_ended_a_collection() 
     for table in ["drop_facts", "ended_marks", "register_drops"] {
         assert!(text.contains(table), "the schema documentation does not name {table}");
     }
+}
+
+// -- Presence-first readers and shadow deferral ------------------------------------------------------------------------------------
+
+fn bind_entry(
+    by_engine: &Engine,
+    wall_ms: u64,
+    logical: &str,
+    physical: &str,
+) -> kimmy_core::OplogEntry {
+    kimmy_core::OplogEntry {
+        stamp: by(by_engine, wall_ms),
+        kind: OpKind::BindCollection,
+        collection: id(logical),
+        doc_id: None,
+        body: Some(
+            bson::serialize_to_vec(&kimmy_core::CollectionBind {
+                db: DB.into(),
+                name: logical.into(),
+                physical: physical.into(),
+            })
+            .unwrap(),
+        ),
+        meta: None,
+    }
+}
+
+fn deliver_window(target: &Engine, entries: &[kimmy_core::OplogEntry]) -> crate::SyncOutcome {
+    let mut theirs = kimmy_core::VersionVector::default();
+    for entry in entries {
+        theirs.observe(entry.stamp);
+    }
+    let mine = target.witnessed_vector().unwrap();
+    let mut outcome = crate::SyncOutcome::default();
+    target
+        .apply_peer_window_into(
+            &theirs,
+            Some(&mine),
+            entries,
+            crate::PeerWindow {
+                scanned_to: entries.last().map_or(Hlc::ZERO, |e| e.stamp.hlc),
+                exhausted: true,
+                passed_through: None,
+                asked_partial: false,
+            },
+            &mut outcome,
+        )
+        .unwrap();
+    outcome
+}
+
+fn pull_whole_pages(joiner: &Engine, sender: &Engine) -> crate::SnapshotApplied {
+    let mut progress = SnapshotProgress::whole_database();
+    let mut total = crate::SnapshotApplied::default();
+    for _ in 0..50 {
+        if progress.is_complete() {
+            return total;
+        }
+        let page = sender.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+        let applied = joiner.apply_snapshot_page(sender.node_id(), &mut progress, &page).unwrap();
+        total.applied += applied.applied;
+        total.superseded += applied.superseded;
+    }
+    panic!("snapshot pull did not complete");
+}
+
+#[test]
+fn a_carried_burial_of_a_swapped_names_vector_shadow_is_omitted_and_deferred() {
+    // 1. Sender omission: after a swap buries `orders` (and its vector shadow tombstone exists), a whole-database page omits
+    //    both `orders` and `orders.__vectors` from `dropped_collections`.
+    let (sender, _ds) = engine();
+    sender.create_collection(DB, "orders").unwrap();
+    let deadline = Hlc::new(physical_now_ms() + 60_000, 0);
+    sender.create_stage(DB, STAGE, MergePolicy::Document, deadline).unwrap();
+    let stage_created = everything(&sender)
+        .into_iter()
+        .find(|e| e.kind == OpKind::CreateCollection && e.collection == id(STAGE))
+        .unwrap();
+    let bind = bind_entry(&sender, stage_created.stamp.hlc.wall_ms + 5, "orders", STAGE);
+    deliver_window(&sender, std::slice::from_ref(&bind));
+    assert!(
+        sender.collection_dropped_at(shadow("orders")).unwrap().is_some(),
+        "premise: sender holds a raw tombstone under the buried identity's vector shadow"
+    );
+    let page = sender.snapshot_page(None, None).unwrap();
+    assert!(
+        !page.dropped_collections.iter().any(|(cid, _)| *cid == shadow("orders")),
+        "sender omits the vector shadow of a register-owned id from whole-page dropped_collections"
+    );
+
+    // 2. Receiver absent-shadow deferral: a page carrying a burial for `orders.__vectors` (as from a behind sender) is
+    //    deferred when the receiver's register owns `orders`, leaving no raw tombstone or fact under the shadow.
+    let (receiver, _dr) = engine();
+    pull_whole_pages(&receiver, &sender);
+    assert!(
+        receiver.collection_dropped_at(shadow("orders")).unwrap().is_none(),
+        "premise: joiner holds no raw tombstone under the buried shadow"
+    );
+    let mut forged = page.clone();
+    let carried_stamp = bind.stamp;
+    forged.versions.observe(carried_stamp);
+    forged.dropped_collections.push((shadow("orders"), carried_stamp));
+    let before = receiver.register_carried_drops_deferred();
+    let mut progress = SnapshotProgress::whole_database();
+    receiver.apply_snapshot_page(sender.node_id(), &mut progress, &forged).unwrap();
+    assert!(
+        receiver.register_carried_drops_deferred() > before,
+        "receiver deferred the carried burial of the owned id's vector shadow"
+    );
+    assert!(
+        receiver.collection_dropped_at(shadow("orders")).unwrap().is_none(),
+        "deferred shadow burial recorded no raw tombstone"
+    );
+    assert!(
+        facts(&receiver, shadow("orders")).is_empty(),
+        "deferred shadow burial wrote no drop fact"
+    );
+
+    // 3. Receiver held-shadow deferral: when a receiver holds `orders.__vectors` AND `orders` has a stage below the carried
+    //    drop (so the drop is logical for the parent), the carried burial of the held shadow is deferred too.
+    let (holder, _dh) = engine();
+    holder.create_collection(DB, "orders").unwrap();
+    let shadow_name = vector_meta::shadow_name("orders");
+    holder
+        .configure_vectors(
+            DB,
+            "orders",
+            kimmy_core::VectorConfig {
+                provider: kimmy_core::ProviderConfig::Byo {},
+                fields: vec!["text".into()],
+                dim: 4,
+                metric: Default::default(),
+                document_prefix: None,
+                query_prefix: None,
+                chunk: Default::default(),
+            },
+        )
+        .unwrap();
+    assert!(holder.get_collection(DB, &shadow_name).is_ok(), "premise: holder holds the shadow");
+    deliver_window(&holder, std::slice::from_ref(&stage_created));
+    let held_before = holder.register_carried_drops_deferred();
+    let mut held_page = sender.snapshot_page(None, None).unwrap();
+    let later_drop = by(&sender, stage_created.stamp.hlc.wall_ms + 10);
+    held_page.collections.clear();
+    held_page.register = None;
+    held_page.carried.clear();
+    held_page.versions.observe(later_drop);
+    held_page.dropped_collections = vec![(shadow("orders"), later_drop)];
+    let mut progress2 = SnapshotProgress::whole_database();
+    holder.apply_snapshot_page(sender.node_id(), &mut progress2, &held_page).unwrap();
+    assert!(
+        holder.register_carried_drops_deferred() > held_before,
+        "held vector shadow of a swapped parent deferred the carried burial"
+    );
+    assert!(
+        holder.get_collection(DB, &shadow_name).is_ok(),
+        "deferred carried burial did not bury the held shadow"
+    );
+}
+
+#[test]
+fn is_history_returns_true_at_any_stamp_when_register_mark_is_present() {
+    // Part 1: direct `is_history` check with a collection held + `by_register` mark present + entry STRICTLY ABOVE the mark.
+    let (m, _dm) = engine();
+    let coll = m.create_collection(DB, "orders").unwrap();
+    let mark = by(&m, physical_now_ms() + 10);
+    in_txn(&m, |txn| {
+        ended_marks::set_marks_for_test(txn, coll.id, |entry| entry.by_register = Some(mark))
+            .unwrap();
+    });
+    let above_mark = by(&m, mark.hlc.wall_ms + 50);
+    let mut memo = crate::sync::Memo::default();
+    assert!(
+        m.is_history(&mut memo, Some(&coll), coll.id, above_mark).unwrap(),
+        "is_history must return true at ANY stamp (even strictly above by_register) when the register's mark is present"
+    );
+
+    // Part 2: a page from a sender BEHIND on the swap (still holding `orders` identity + a document stamped above the
+    // binding) is pulled by a page joiner holding the register's mark (and no old tombstone); the stale identity and its
+    // documents are NOT applied as live.
+    let (behind, _db_dir) = engine();
+    let behind_orders = behind.create_collection(DB, "orders").unwrap();
+    let (binder, _dbind) = engine();
+    binder.create_collection(DB, "orders").unwrap();
+    let deadline = Hlc::new(physical_now_ms() + 60_000, 0);
+    binder.create_stage(DB, STAGE, MergePolicy::Document, deadline).unwrap();
+    let stage_created = everything(&binder)
+        .into_iter()
+        .find(|e| e.kind == OpKind::CreateCollection && e.collection == id(STAGE))
+        .unwrap();
+    let bind = bind_entry(&binder, stage_created.stamp.hlc.wall_ms + 5, "orders", STAGE);
+    deliver_window(&binder, std::slice::from_ref(&bind));
+
+    // Joiner pulls from binder so it has `by_register` on `orders` and NO old tombstone for `orders`.
+    let (joiner, _dj) = engine();
+    pull_whole_pages(&joiner, &binder);
+    assert!(
+        joiner.collection_dropped_at(id("orders")).unwrap().is_none(),
+        "premise: joiner holds no old tombstone for the bound-out identity"
+    );
+    assert!(
+        ended_marks::register_mark_present(&joiner.db().begin_read().unwrap(), id("orders"))
+            .unwrap(),
+        "premise: joiner holds by_register mark for orders"
+    );
+
+    // Behind sender writes a document strictly ABOVE `bind.stamp` into its stale identity.
+    behind.witness_hlc(Hlc::new(bind.stamp.hlc.wall_ms + 20, 0));
+    behind.insert(&behind_orders, doc! { "_id": 1_i64, "v": "stale_from_behind" }).unwrap();
+
+    let applied = pull_whole_pages(&joiner, &behind);
+    assert!(applied.superseded >= 1, "behind sender's above-mark document counted superseded");
+    assert!(
+        joiner.get_collection(DB, "orders").is_err(),
+        "behind sender's page did not resurrect the buried identity"
+    );
+    assert_eq!(
+        joiner.resolve(DB, "orders").unwrap().physical,
+        STAGE,
+        "joiner still serves the bound stage"
+    );
+    assert_eq!(
+        joiner.snapshot_documents_skipped(),
+        vec![("true", 0), ("false", 0)],
+        "behind sender's stale documents were judged history, not skipped"
+    );
+}
+
+#[test]
+fn a_chunk_or_shadow_for_a_register_marked_parent_is_history_without_storing_max() {
+    let (binder, _dbind) = engine();
+    binder.create_collection(DB, "orders").unwrap();
+    let deadline = Hlc::new(physical_now_ms() + 60_000, 0);
+    binder.create_stage(DB, STAGE, MergePolicy::Document, deadline).unwrap();
+    let stage_created = everything(&binder)
+        .into_iter()
+        .find(|e| e.kind == OpKind::CreateCollection && e.collection == id(STAGE))
+        .unwrap();
+    let bind = bind_entry(&binder, stage_created.stamp.hlc.wall_ms + 5, "orders", STAGE);
+    deliver_window(&binder, std::slice::from_ref(&bind));
+
+    // Joiner has `by_register` mark on `orders` and NO old tombstone for `orders`.
+    let (joiner, _dj) = engine();
+    pull_whole_pages(&joiner, &binder);
+    assert!(
+        joiner.collection_dropped_at(id("orders")).unwrap().is_none(),
+        "premise: joiner holds no old tombstone under orders"
+    );
+
+    // 1. `vector_source_is_history` treats ANY `Some(oldest)` (even strictly above `bind.stamp`) as history for the
+    //    buried parent's shadow.
+    let shadow_name = vector_meta::shadow_name("orders");
+    let fake_shadow = crate::CollectionMeta::new(
+        shadow("orders"),
+        DB,
+        &shadow_name,
+        Hlc::new(bind.stamp.hlc.wall_ms + 1, 0),
+        None,
+    );
+    let above_bind = Hlc::new(bind.stamp.hlc.wall_ms + 50, 0);
+    assert!(
+        joiner.vector_source_is_history(&fake_shadow, Some(above_bind)).unwrap(),
+        "vector_source_is_history must judge a chunk of a register-marked parent as history at any stamp"
+    );
+    assert!(
+        !joiner.vector_source_is_history(&fake_shadow, None).unwrap(),
+        "an empty/untracked source (None) is never history"
+    );
+
+    // 2. Replicated shadow creation for that register-marked parent is refused as history (and never creates a shadow or
+    //    stores Hlc::MAX in incarnation_floor).
+    let shadow_create = kimmy_core::OplogEntry {
+        stamp: by(&binder, bind.stamp.hlc.wall_ms + 60),
+        kind: OpKind::CreateCollection,
+        collection: shadow("orders"),
+        doc_id: None,
+        body: Some(
+            bson::serialize_to_vec(&kimmy_core::CollectionCreate {
+                db: DB.into(),
+                name: shadow_name.clone(),
+                merge_policy: MergePolicy::Document,
+                validator: None,
+                join_retention_ms: None,
+                loss_limits: None,
+                stage: None,
+            })
+            .unwrap(),
+        ),
+        meta: None,
+    };
+    deliver_window(&joiner, std::slice::from_ref(&shadow_create));
+    assert!(
+        joiner.get_collection(DB, &shadow_name).is_err(),
+        "shadow creation for a register-marked parent was refused as history"
+    );
+}
+
+#[test]
+fn a_register_burial_stamp_does_not_make_a_standing_collection_owe_a_sweep() {
+    // A standing collection with a `by_register` mark below its `created` (and NO drop below `created`) does NOT owe a sweep
+    // in `owes_a_sweep_in_txn`: `owes_a_sweep_in_txn` reads `drops_floor_at` (finite drops only, never `by_register`).
+    let (m, _dm) = engine();
+    let coll = m.create_collection(DB, "orders").unwrap();
+    let mark = by(&m, coll.created.wall_ms - 50);
+    in_txn(&m, |txn| {
+        ended_marks::set_marks_for_test(txn, coll.id, |entry| entry.by_register = Some(mark))
+            .unwrap();
+    });
+    let txn = m.begin_write(WriterHolder::Ddl).unwrap();
+    let owes = m.owes_a_sweep_in_txn(&txn, &coll).unwrap();
+    txn.abort().unwrap();
+    assert!(
+        !owes,
+        "a by_register burial stamp (without a drop below created) must not make a standing collection owe a sweep"
+    );
+
+    // Control: when a drop fact (in `DROP_FACTS`) IS below `created` (above any incarnation floor), `owes_a_sweep_in_txn`
+    // returns true even when no old tombstone exists.
+    let drop_stamp = by(&m, coll.created.wall_ms - 25);
+    in_txn(&m, |txn| {
+        ended_marks::record_collection_drop_in(
+            txn,
+            ended_marks::Cause::Drop,
+            coll.id,
+            Some((DB, "orders")),
+            &drop_stamp,
+        )
+        .unwrap();
+    });
+    let txn2 = m.begin_write(WriterHolder::Ddl).unwrap();
+    let owes_after_drop = m.owes_a_sweep_in_txn(&txn2, &coll).unwrap();
+    txn2.abort().unwrap();
+    assert!(
+        owes_after_drop,
+        "a drop fact below created (even without an old tombstone) makes the standing collection owe a sweep"
+    );
 }

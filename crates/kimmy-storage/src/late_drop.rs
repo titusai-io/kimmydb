@@ -899,8 +899,7 @@ impl Engine {
         let parents_bound = match kimmy_core::vector_meta::base_name(&standing.name) {
             Some(base) => {
                 let collections = txn.open_table(tables::COLLECTIONS)?;
-                let tombstones = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-                bound_in(&collections, &tombstones, &standing.db, base)?
+                bound_in(txn, &collections, &standing.db, base)?
             }
             None => None,
         };
