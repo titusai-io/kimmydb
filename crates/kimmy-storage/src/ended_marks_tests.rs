@@ -1678,7 +1678,7 @@ const OLD_TABLE_SITES: &[(&str, &str)] = &[
     ),
     (
         "engine::create_collection_in_txn",
-        "WRITER: the database's drop expanded onto a collection's tombstone; AND the CREATION ARM, which asks the tombstone of its own id until `Change::CreationArm` hands it to the register (a creation of an owned name is made and buried by the pass in the same commit, which writes the tombstone; refusing it as history writes none)",
+        "WRITER: the database's drop expanded onto a collection's tombstone (dual-write)",
     ),
     (
         "engine::tombstone_listed_stages_in_txn",
@@ -1702,15 +1702,6 @@ const OLD_TABLE_SITES: &[(&str, &str)] = &[
         "late_drop::judge_a_shadows_drop_by_its_parent",
         "WRITER: the shadow's tombstone, and its newer-than-held test",
     ),
-    (
-        "register::seed_from_the_tombstone",
-        "the register's SEED: reads the identity's tombstone as the input of a register that holds no event of the name yet, before the id is the register's",
-    ),
-    (
-        "register::seed_above_the_grant",
-        "the register's SEED from the receiver's own tombstone above a page's grant",
-    ),
-    ("register::seed_by_id_above_the_grant", "the register's SEED by id, as the previous"),
     (
         "register::options_rows_nothing_holds",
         "retention of the options rows: a row is held while a tombstone of its id is held",
@@ -1740,14 +1731,6 @@ const OLD_TABLE_SITES: &[(&str, &str)] = &[
     (
         "snapshot::apply_carried_drops",
         "WRITER pre-check: skip carried drops already held at or above in the tombstone table",
-    ),
-    (
-        "snapshot::judge_a_stage_a_page_made",
-        "SEED pre-check: skip seeding a stage from a tombstone already covered by the page's grant",
-    ),
-    (
-        "sync::apply_ddl",
-        "CREATION ARM pre-check (paired with engine::create_collection_in_txn): awaits Change::CreationArm",
     ),
     (
         "sync::append_replicated_ddl_recording",
@@ -1920,7 +1903,7 @@ fn the_register_module_holds_the_count_of_functions_that_take_a_raw_transaction_
 }
 
 /// Lines of `register.rs` that declare a raw transaction parameter.
-const RAW_TRANSACTION_PARAMETERS: usize = 91;
+const RAW_TRANSACTION_PARAMETERS: usize = 89;
 
 #[test]
 fn the_schema_documentation_names_the_stored_forms_of_what_ended_a_collection() {

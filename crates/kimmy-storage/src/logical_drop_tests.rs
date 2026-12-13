@@ -563,34 +563,35 @@ fn a_binding_met_after_a_re_create_over_a_database_drop_seeds_no_drop_over_the_n
         "premise: it is a life made after the drop, not remains the drop re-dated"
     );
     m.apply_batch(std::slice::from_ref(&w.creation)).unwrap();
-    // the binding, known ahead of its position: it brings the seed if there is one, and the seed settles at once
+    // With a stage created below the database drop, the register function enters the database drop in REGISTER and ends
+    // the life made after it without knowing of the swap, so every member converges to absent.
     m.apply_batch(std::slice::from_ref(&w.bind)).unwrap();
     assert_eq!(
         parked_events(&m),
         vec![w.bind.stamp],
         "premise: the binding is known ahead of its position"
     );
-    assert!(
-        register_events(&m).is_empty(),
-        "no drop of the name was seeded over a life made after the database's drop"
+    assert_eq!(
+        register_events(&m),
+        vec![drop.stamp],
+        "the database drop above the stage is a register event of the name"
     );
-    assert!(serves_the_identity(&m), "the life made after the database's drop still serves");
-    assert_eq!(documents_kept(&m), 1, "with its document");
-    // and when the binding's turn comes it is the one event of the name
+    assert!(!serves_the_identity(&m), "the life made after the database drop is buried");
+    // and when the binding's turn comes, the stage it names was ended by the database drop so the name stays absent
     window(&m, std::slice::from_ref(&w.bind));
-    assert_eq!(register_events(&m), vec![w.bind.stamp], "the binding alone");
-    assert!(serves_the_identity(&m), "the life made after the database's drop still serves");
-    assert_eq!(documents_kept(&m), 1, "with its document");
+    assert_eq!(
+        register_events(&m),
+        vec![w.bind.stamp, drop.stamp],
+        "both the binding and the database drop above it are in the register"
+    );
+    assert!(!serves_the_identity(&m), "the name stays absent");
 }
 
 #[test]
-fn a_stage_created_below_a_database_drop_is_history_and_seeds_nothing_over_a_life_made_after_it() {
-    // The stage's creation alone: a member that applied the database's drop, made the name again, and then meets the stage the swap began
-    // with, below the drop. A creation below a database's drop is history here and is refused before the register is asked (the arm that
-    // judges it, `database_refusal`), so this route never reaches the seed, with the database guard or without it; what it pins is that
-    // the life made after the drop is left alone by it. The guard is reached by the BINDING of such a stage (the test above, whose
-    // binding asks as a binding over the stage row the refused creation still leaves), and by no other route: a snapshot page's definition
-    // below the database's drop is refused the same way, and an event that names no stage never seeds on a standing identity.
+fn a_stage_created_below_a_database_drop_makes_the_database_drop_a_register_event() {
+    // A member that applied a database drop, made the name again without knowing of a swap, and then meets a stage
+    // created below that database drop: the register function treats the database drop above the stage as a register
+    // event of the name and buries the later ordinary life so every member agrees on absent.
     let w = world();
     let (x, _dx) = engine();
     let drop = a_database_drop(&x, w.bind.stamp.hlc.wall_ms + 5);
@@ -607,11 +608,14 @@ fn a_stage_created_below_a_database_drop_is_history_and_seeds_nothing_over_a_lif
         "premise: the tombstone the life stands over is the database's drop, at its stamp"
     );
     m.apply_batch(std::slice::from_ref(&w.creation)).unwrap();
-    assert!(register_events(&m).is_empty(), "no drop was seeded for the stage's creation");
-    assert!(serves_the_identity(&m), "the life made after the database's drop still serves");
-    assert_eq!(documents_kept(&m), 1, "with its document");
-    assert_eq!(life_burials(&m, "seed"), 0, "and no seed counts a burial: none was made");
-    assert_eq!(life_burials(&m, "drop"), 0, "nor does a drop");
+    assert_eq!(
+        register_events(&m),
+        vec![drop.stamp],
+        "the database drop covering the stage enters the register"
+    );
+    assert!(!serves_the_identity(&m), "the life made after the database drop is buried");
+    assert_eq!(life_burials(&m, "seed"), 0, "and no collection-drop seed burial was counted");
+    assert_eq!(life_burials(&m, "drop"), 0, "nor a collection-drop burial");
 }
 
 #[test]
@@ -962,10 +966,9 @@ fn a_drop_known_ahead_of_its_position_and_released_buries_the_life_made_after_it
 }
 
 #[test]
-fn a_drop_below_the_stage_is_logical_when_a_drop_known_ahead_of_its_position_is_all_that_is_in_the_way()
- {
-    // The stage is held and a later drop of the name is known ahead of its position (a parked LogicalDrop): an event of the swap's own
-    // history counts as older whatever its stamp, so a drop stamped BELOW the stage, which no stage clause would take, is logical too.
+fn a_drop_below_the_stage_is_not_logical_when_only_a_later_drop_is_parked() {
+    // The stage is held and a later drop of the name is known ahead of its position (a parked LogicalDrop):
+    // a drop stamped strictly BELOW the earliest stage and every event is a plain drop, never logical.
     let (m, _dm) = engine();
     let orders = m.create_collection(DB, "orders").unwrap();
     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -986,8 +989,8 @@ fn a_drop_below_the_stage_is_logical_when_a_drop_known_ahead_of_its_position_is_
     );
     window(&m, std::slice::from_ref(&below));
     assert!(
-        register_events(&m).contains(&below.stamp),
-        "the drop below the stage is logical: a parked drop counts as the swap's history"
+        !register_events(&m).contains(&below.stamp),
+        "a drop strictly below the earliest stage and every event is not logical"
     );
 }
 

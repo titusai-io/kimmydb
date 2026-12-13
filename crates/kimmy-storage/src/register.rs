@@ -11,7 +11,7 @@
 //! one visible by forgetting the check. This module is the only code that opens the three tables
 //! (`only_this_module_opens_the_register_tables`).
 
-use kimmy_core::register_state::{Put, Refusal, Timeline, valid_binding};
+use kimmy_core::register_state::{Put, Refusal, Timeline};
 use kimmy_core::{CollectionId, HLC_ENCODED_LEN, Hlc, RegisterEvent, StageMeta, Stamp};
 use redb::ReadableTable;
 
@@ -693,49 +693,7 @@ pub(crate) fn put(
     stamp: Stamp,
     event: RegisterEvent,
 ) -> Result<Put> {
-    Ok(put_seeding(txn, db, logical, stamp, event)?.0)
-}
-
-/// What the door will say of a binding it refuses, asked BEFORE the seed: a binding of a stage whose creation is not known here, or
-/// one [`valid_binding`] refuses. `None` for a binding the door finds valid and for an event that names no stage.
-///
-/// **A refused binding writes nothing, the seed included.** On a member whose identity is gone the seed lets a binding make the
-/// name's tombstone a logical drop whatever its stage's stamp, because what the binding makes visible needs that drop below it. A
-/// refused binding makes nothing visible, and a member that met it while the identity stood has no tombstone to seed from: seeded by
-/// it, two members with the same entries differ for good, one holding the drop in its register and the name absent, the other
-/// serving the name.
-fn refused_before_the_seed(
-    txn: &redb::WriteTransaction,
-    db: &str,
-    stamp: &Stamp,
-    event: &RegisterEvent,
-) -> Result<Option<Put>> {
-    if !matches!(event, RegisterEvent::Bind { .. }) {
-        return Ok(None);
-    }
-    Ok(match stage_of(txn, db, event)? {
-        None => Some(Put::UnknownStage),
-        Some(stage) => {
-            (!valid_binding(stamp, &stage.created, &stage.info)).then_some(Put::InvalidBinding)
-        }
-    })
-}
-
-/// [`put`], and whether the name's register was seeded from the identity's tombstone on the way (the caller settles the name when it
-/// was: a seeded drop is in effect whatever became of the event itself). A binding the door refuses is answered before the seed
-/// ([`refused_before_the_seed`]).
-pub(crate) fn put_seeding(
-    txn: &redb::WriteTransaction,
-    db: &str,
-    logical: &str,
-    stamp: Stamp,
-    event: RegisterEvent,
-) -> Result<(Put, bool)> {
-    if let Some(refused) = refused_before_the_seed(txn, db, &stamp, &event)? {
-        return Ok((refused, false));
-    }
-    let seeded = seed_for_event(txn, db, logical, &event)?;
-    Ok((store(txn, tables::REGISTER, db, logical, stamp, event)?, seeded))
+    store(txn, tables::REGISTER, db, logical, stamp, event)
 }
 
 /// Record an event that arrived ahead of its position: known, not in effect. The same door, so a binding that could never
@@ -747,57 +705,44 @@ pub(crate) fn park(
     stamp: Stamp,
     event: RegisterEvent,
 ) -> Result<Put> {
-    Ok(park_seeding(txn, db, logical, stamp, event)?.0)
-}
-
-/// [`park`], and whether the name's register was seeded on the way, as [`put_seeding`].
-pub(crate) fn park_seeding(
-    txn: &redb::WriteTransaction,
-    db: &str,
-    logical: &str,
-    stamp: Stamp,
-    event: RegisterEvent,
-) -> Result<(Put, bool)> {
-    if let Some(refused) = refused_before_the_seed(txn, db, &stamp, &event)? {
-        return Ok((refused, false));
-    }
-    let seeded = seed_for_event(txn, db, logical, &event)?;
     let in_effect = timeline(txn, db, logical)?;
     if in_effect.events().iter().any(|(held, _)| *held == stamp) {
-        return Ok((Put::Duplicate, seeded));
+        return Ok(Put::Duplicate);
     }
     // a binding of a stage that an earlier binding already names in effect is history, and is not parked either (REG-1b)
     if let RegisterEvent::Bind { physical } = &event
         && in_effect.earliest_binding_of(physical).is_some_and(|earliest| earliest < stamp)
     {
-        return Ok((Put::History, seeded));
+        return Ok(Put::History);
     }
-    Ok((store(txn, tables::REGISTER_INFO, db, logical, stamp, event)?, seeded))
+    store(txn, tables::REGISTER_INFO, db, logical, stamp, event)
 }
 
-/// The stamp of the creation of the stage `event` names: `None` for an event that names none (a drop, a recreation) and for a
-/// binding of a stage whose creation this member does not know.
-fn stage_created_by(
+fn clear_burial_drop_at_same_stamp(
     txn: &redb::WriteTransaction,
-    db: &str,
-    event: &RegisterEvent,
-) -> Result<Option<Stamp>> {
-    Ok(stage_of(txn, db, event)?.map(|stage| stage.created))
-}
-
-/// The seed an event asks for: a binding asks as a binding, with the creation of the stage it names; a recreation or a drop names no
-/// stage and asks as such ([`SeedAsk`]).
-fn seed_for_event(
-    txn: &redb::WriteTransaction,
-    db: &str,
-    logical: &str,
+    id: CollectionId,
+    stamp: &Stamp,
     event: &RegisterEvent,
 ) -> Result<bool> {
-    let ask = match event {
-        RegisterEvent::Bind { .. } => SeedAsk::Binding,
-        RegisterEvent::Create { .. } | RegisterEvent::LogicalDrop => SeedAsk::NoStage,
+    if matches!(event, RegisterEvent::LogicalDrop) {
+        return Ok(false);
+    }
+    let key = row_key(id, stamp);
+    let mut table = txn.open_table(tables::REGISTER)?;
+    let is_drop = match table.get(key.as_slice())? {
+        Some(raw) => matches!(
+            RegisterEvent::decode(raw.value()).map_err(|e| corrupt(&e.to_string()))?,
+            RegisterEvent::LogicalDrop
+        ),
+        None => false,
     };
-    seed_from_the_tombstone(txn, db, logical, stage_created_by(txn, db, event)?, ask)
+    if !is_drop {
+        return Ok(false);
+    }
+    table.remove(key.as_slice())?;
+    drop(table);
+    crate::ended_marks::clear_drop_fact_and_register_drop_at(txn, id, stamp)?;
+    Ok(true)
 }
 
 fn store(
@@ -808,6 +753,18 @@ fn store(
     stamp: Stamp,
     event: RegisterEvent,
 ) -> Result<Put> {
+    if let RegisterEvent::Bind { physical } = &event
+        && kimmy_core::swap::logical_of_stage(physical) != Some(logical)
+    {
+        return Ok(Put::InvalidBinding);
+    }
+    let id = CollectionId::derive(db, logical);
+    {
+        use redb::TableHandle as _;
+        if table.name() == tables::REGISTER.name() {
+            let _ = clear_burial_drop_at_same_stamp(txn, id, &stamp, &event)?;
+        }
+    }
     let mut timeline = timeline_of(txn, table, db, logical)?;
     let stage = stage_of(txn, db, &event)?;
     let put = timeline.insert(stamp, event.clone(), stage.as_ref().map(|s| (&s.created, &s.info)));
@@ -844,12 +801,6 @@ pub(crate) fn release(
         let Some(raw) = removed else { return Ok(None) };
         RegisterEvent::decode(raw.value()).map_err(|e| corrupt(&e.to_string()))?
     };
-    // The name's drop may have been judged ordinary while this event was the only one it had (a drop is logical when an event is in effect
-    // or a stage was created below it, and a parked binding of a stage above it is neither): it left its tombstone and nothing in the
-    // register, so the event takes effect with no drop below it and the physical it makes visible would have no floor (F3). The seed asks
-    // whether an event is in effect, which this one is about to be: once, here, for both of the ways a parked event is released (a window
-    // that carries it, `release_ddl_mark_with_effect`, and a grant that covers it, `release_covered`), whose callers settle the name after.
-    seed_for_event(txn, db, logical, &event)?;
     let is_a_drop = matches!(event, RegisterEvent::LogicalDrop);
     let put = store(txn, tables::REGISTER, db, logical, *stamp, event)?;
     // A drop that was only information takes effect: over a life made after it, it buries it, and that is the loss of the decision
@@ -857,6 +808,159 @@ pub(crate) fn release(
         note_drop_burial(txn, db, logical, *stamp)?;
     }
     Ok(Some(put))
+}
+
+/// The stamps of `LogicalDrop` events currently parked in `REGISTER_INFO` for `(db, logical)`.
+pub(crate) fn parked_drops_of(
+    txn: &redb::WriteTransaction,
+    db: &str,
+    logical: &str,
+) -> Result<std::collections::BTreeSet<Stamp>> {
+    let id = CollectionId::derive(db, logical);
+    let mut drops = std::collections::BTreeSet::new();
+    for (stamp, event) in rows_in(&txn.open_table(tables::REGISTER_INFO)?, id)? {
+        if matches!(event, RegisterEvent::LogicalDrop) {
+            drops.insert(stamp);
+        }
+    }
+    Ok(drops)
+}
+
+/// Whether `REGISTER_INFO` holds a parked `LogicalDrop` at `stamp` for `(db, logical)` (read-only).
+pub(crate) fn has_parked_drop_read(
+    txn: &redb::ReadTransaction,
+    db: &str,
+    logical: &str,
+    stamp: &Stamp,
+) -> Result<bool> {
+    let key = row_key(CollectionId::derive(db, logical), stamp);
+    Ok(txn.open_table(tables::REGISTER_INFO)?.get(key.as_slice())?.is_some())
+}
+
+/// Park a database drop at `stamp` in `REGISTER_INFO` for every swapped name in `db` that has a stage created at or below
+/// `stamp.hlc` or already holds a register event (in effect or parked). Returns `true` if at least one swapped name parked it.
+pub(crate) fn park_database_drop_in(
+    txn: &redb::WriteTransaction,
+    db: &str,
+    stamp: Stamp,
+) -> Result<bool> {
+    let mut targets: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (known_db, logical) in identity_names(txn)? {
+        if known_db != db {
+            continue;
+        }
+        let inputs = name_inputs(txn, db, &logical)?;
+        let stage_below = inputs.stages.iter().any(|s| s.meta.created.hlc <= stamp.hlc);
+        if stage_below || has_events_in(txn, db, &logical)? {
+            targets.insert(logical);
+        }
+    }
+    if targets.is_empty() {
+        return Ok(false);
+    }
+    for logical in targets {
+        let _ = park(txn, db, &logical, stamp, RegisterEvent::LogicalDrop)?;
+    }
+    Ok(true)
+}
+
+/// Release a parked database drop at `stamp` across every swapped name in `db` that parked it in `REGISTER_INFO`, noting each
+/// name so the commit's settle pass applies the database drop to all of them.
+pub(crate) fn release_database_drop_in(
+    txn: &redb::WriteTransaction,
+    db: &str,
+    stamp: &Stamp,
+) -> Result<Vec<String>> {
+    let mut released = Vec::new();
+    let stamp_bytes = crate::codec::oplog_key(stamp);
+    let mut matching_ids: Vec<CollectionId> = Vec::new();
+    {
+        let info = txn.open_table(tables::REGISTER_INFO)?;
+        for row in info.iter()? {
+            let (key, _) = row?;
+            let key = key.value();
+            if key.len() == 8 + stamp_bytes.len() && &key[8..] == stamp_bytes.as_slice() {
+                let id = CollectionId(u64::from_be_bytes(key[..8].try_into().expect("8 bytes")));
+                matching_ids.push(id);
+            }
+        }
+    }
+    for id in matching_ids {
+        let Some((known_db, logical)) = identity_named_by(txn, id)? else { continue };
+        if known_db != db {
+            continue;
+        }
+        let key = row_key(id, stamp);
+        if txn.open_table(tables::REGISTER_INFO)?.remove(key.as_slice())?.is_some() {
+            crate::ended_marks::note_name(db, &logical);
+            released.push(logical);
+        }
+    }
+    // Always note the database drop id so any swapped name in `db` whose stage arrived while the database drop was
+    // held (and therefore had no `REGISTER_INFO` row of its own) settles atomically on release.
+    crate::ended_marks::note_id(kimmy_core::database_drop_id(db));
+    Ok(released)
+}
+
+/// Sync the `LogicalDrop` rows in `tables::REGISTER` for `(db, logical)` with the `Drop` and `DatabaseDrop` events
+/// computed by the register function (`answer.register`). Does not re-note the name (called from inside the settle pass).
+/// If a newly derived drop buries a standing identity created after it, notes the life burial for the commit's counter.
+pub(crate) fn sync_logical_drops_from_fold(
+    txn: &redb::WriteTransaction,
+    db: &str,
+    logical: &str,
+    register_events: &[(Stamp, kimmy_core::register_function::FoldEvent)],
+) -> Result<()> {
+    use kimmy_core::register_function::FoldEvent;
+    let id = CollectionId::derive(db, logical);
+    let wanted: std::collections::BTreeMap<Stamp, FoldEvent> = register_events
+        .iter()
+        .filter_map(|(stamp, event)| match event {
+            FoldEvent::Drop | FoldEvent::DatabaseDrop => Some((*stamp, event.clone())),
+            _ => None,
+        })
+        .collect();
+    let held = rows_in(&txn.open_table(tables::REGISTER)?, id)?;
+    let held_drops: std::collections::BTreeSet<Stamp> = held
+        .iter()
+        .filter(|(_, event)| matches!(event, RegisterEvent::LogicalDrop))
+        .map(|(stamp, _)| *stamp)
+        .collect();
+    let mut added_drop: Option<Stamp> = None;
+    {
+        let mut table = txn.open_table(tables::REGISTER)?;
+        let encoded = RegisterEvent::LogicalDrop.encode();
+        for (stamp, kind) in &wanted {
+            if !held_drops.contains(stamp) {
+                table.insert(row_key(id, stamp).as_slice(), encoded.as_slice())?;
+                if matches!(kind, FoldEvent::Drop) {
+                    added_drop = Some(added_drop.map_or(*stamp, |prev| prev.max(*stamp)));
+                }
+            }
+        }
+    }
+    if let Some(dropped) = added_drop {
+        let standing = txn
+            .open_table(tables::COLLECTIONS)?
+            .get((db, logical))?
+            .map(|raw| serde_json::from_slice::<crate::meta::CollectionMeta>(raw.value()))
+            .transpose()?;
+        if let Some(meta) = standing
+            && meta.created > dropped.hlc
+        {
+            let remains = meta.is_redated() && meta.created == dropped.hlc.successor();
+            note_life_burial(LifeBurial {
+                by: LifeBurialBy::Seed,
+                asker: "stage_creation",
+                db: db.to_string(),
+                logical: logical.to_string(),
+                dropped,
+                life_created: meta.created,
+                remains_of_the_drop: remains,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Whether some event held parked, by its stamp, answers `wanted`: the one walk an apply with no window reads the parked events by
@@ -1005,8 +1109,16 @@ pub(crate) fn release_covered(
                 "an event known ahead of its position whose entry is no register event",
             ));
         };
-        release(txn, &db, &logical, stamp)?;
-        took_effect.push((db, logical, *stamp));
+        if entry.kind == kimmy_core::OpKind::DropCollection
+            && logical == kimmy_core::DATABASE_DROP_NAME
+        {
+            for name in release_database_drop_in(txn, &db, stamp)? {
+                took_effect.push((db.clone(), name, *stamp));
+            }
+        } else {
+            release(txn, &db, &logical, stamp)?;
+            took_effect.push((db, logical, *stamp));
+        }
     }
     Ok(took_effect)
 }
@@ -1062,121 +1174,8 @@ pub(crate) fn event_target(
     }
 }
 
-/// Who asks the seed (ADR-272, decision 6): the creation of a stage, a binding, or an event that names no stage.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SeedAsk {
-    /// The creation of a stage of the name: an entry in a window, or a stage a snapshot page made.
-    StageCreation,
-    /// A binding (put, parked or released), with the creation of the stage it names.
-    Binding,
-    /// A recreation's `Create`, a logical drop, or a restart's seed: no stage is named.
-    NoStage,
-}
-
-impl SeedAsk {
-    /// The asker in the words of the warning that reports a life a seed buried.
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            SeedAsk::StageCreation => "stage_creation",
-            SeedAsk::Binding => "binding",
-            SeedAsk::NoStage => "event_without_a_stage",
-        }
-    }
-}
-
-/// The first event of a name seeds the register from the identity's drop (Q6.4 item 1b): a member that applied a drop of the
-/// name before it knew of any swap holds that drop only as the identity's tombstone, and the event that arrives afterwards
-/// has to be judged against it, as it is on a member that knew of the swap when the drop arrived. With no event of the name
-/// in effect (one that is only ahead of its position does not count, F3), a tombstone is a logical drop at its stamp, and a binding stamped above it is not touched by it
-/// while one below it is buried by it, as on every other member. Returns whether it wrote the row, so that the caller settles
-/// the name: the seeded drop is in effect, and what it ends is buried in the same transaction, whatever became of the event
-/// that brought the seed (a first event that is only parked included). A binding the door refuses brings no seed
-/// ([`refused_before_the_seed`]).
-///
-/// The rule behind it: **a past drop of a name is a logical drop only if a stage of the name was created below it.** What the
-/// stage's stamp alone cannot answer is a binding of a stage created ABOVE the drop on a member whose identity is gone: the drop has
-/// to be in the register below the binding all the same (it floors what the binding makes visible, F3), and the binding does not
-/// hide a later life, because the binding buries the identity whatever its age.
-///
-/// - **The identity absent** (the drop took it whole, and no life is left for the seed to bury): a stage's creation seeds only when
-///   the stage was created below the drop (a stage above it is one the drop never concerned, and a later life that a member made
-///   without knowing of the swap would be hidden by a drop no member that met the creation after it would hold); a binding seeds
-///   whatever the stage's stamp (F3); an event that names no stage seeds (the recreation's `Create`).
-/// - **The identity standing** (a life created after the drop, or the remains the drop kept): judged by the stage's stamp alone, for a
-///   stage's creation and for a binding: the stage created below the drop, the swap began below it and the life is the one the drop
-///   hides on every member that knew of the swap. An event that names no stage never seeds on a standing identity. A life lost this way
-///   is a life a member made without knowing of the swap (lost and reported): the seed notes it ([`note_life_burial`]), and the
-///   transaction that commits it counts it and warns, with both stamps.
-/// - **The database guard.** The tombstone a database's drop leaves on a collection (its stamp is the database's drop) is not a drop of a
-///   life made after it: such a life stands over the tombstone, the drop never ended it, and no stage met late makes it the swap's. It is
-///   never seeded over. What the database's drop DID end and keep (the remains it re-dated, `created` its successor) is still the
-///   drop's, and is buried by a swap that began below it as it is by a collection's drop.
-pub(crate) fn seed_from_the_tombstone(
-    txn: &redb::WriteTransaction,
-    db: &str,
-    logical: &str,
-    stage_created: Option<Stamp>,
-    ask: SeedAsk,
-) -> Result<bool> {
-    let id = CollectionId::derive(db, logical);
-    // only an event IN EFFECT keeps the seed away: an event that is still ahead of its position judged no drop, and a drop that arrived
-    // while it was the name's only one was judged without it (F3). The drop seeded here is below every event that is parked: it was
-    // judged ordinary only because every parked binding names a stage above it
-    if !rows_in(&txn.open_table(tables::REGISTER)?, id)?.is_empty() {
-        return Ok(false);
-    }
-    let dropped = {
-        let table = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-        match table.get(id.0)? {
-            Some(raw) => crate::codec::decode_oplog_key(raw.value())?,
-            None => return Ok(false),
-        }
-    };
-    let standing = match txn.open_table(tables::COLLECTIONS)?.get((db, logical))? {
-        Some(raw) => Some(serde_json::from_slice::<crate::meta::CollectionMeta>(raw.value())?),
-        None => None,
-    };
-    let began_below = stage_created.is_some_and(|created| created < dropped);
-    let remains_of_this_drop = standing
-        .as_ref()
-        .is_some_and(|meta| meta.is_redated() && meta.created == dropped.hlc.successor());
-    let seeds = match &standing {
-        Some(_) => {
-            // the database guard: over the tombstone of a database's drop only the remains that very drop re-dated are its to bury
-            let by_the_database = txn
-                .open_table(tables::COLLECTIONS_DROPPED)?
-                .get(kimmy_core::database_drop_id(db).0)?
-                .map(|held| crate::codec::decode_oplog_key(held.value()))
-                .transpose()?
-                .is_some_and(|database| database == dropped);
-            began_below && (remains_of_this_drop || !by_the_database)
-        }
-        None => match ask {
-            SeedAsk::StageCreation => began_below,
-            SeedAsk::Binding | SeedAsk::NoStage => true,
-        },
-    };
-    if !seeds {
-        return Ok(false);
-    }
-    let wrote = store(txn, tables::REGISTER, db, logical, dropped, RegisterEvent::LogicalDrop)?
-        == Put::Stored;
-    if let (true, Some(meta)) = (wrote, &standing) {
-        note_life_burial(LifeBurial {
-            by: LifeBurialBy::Seed,
-            asker: ask.label(),
-            db: db.to_string(),
-            logical: logical.to_string(),
-            dropped,
-            life_created: meta.created,
-            remains_of_the_drop: remains_of_this_drop,
-        });
-    }
-    Ok(wrote)
-}
-
 /// The route by which the register buried a standing life (ADR-272, decision 6), the slot of its label in
-/// [`crate::LIFE_BURIAL_LABELS`]: the seed of a name's register from the identity's tombstone, or a replicated drop that took effect as a
+/// [`crate::LIFE_BURIAL_LABELS`]: a held drop turned logical by a stage created below it, or a replicated drop that took effect as a
 /// logical drop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LifeBurialBy {
@@ -2094,46 +2093,6 @@ pub(crate) fn carry_rows(
     Ok((rows, used, None))
 }
 
-#[cfg(test)]
-thread_local! {
-    static CARRY_SEEDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// How many times the carry's seed of a named group ([`seed_above_the_grant`]) has put a drop in the register on this thread, whether or
-/// not its transaction was committed: for a test that a page which fails takes its seed with it, which must show that there was one.
-#[cfg(test)]
-pub(crate) fn carry_seeds_for_tests() -> usize {
-    CARRY_SEEDS.with(std::cell::Cell::get)
-}
-
-/// Seed the name's drop from the receiver's own tombstone for the identity, but only when that tombstone is ABOVE the grant for its
-/// origin (D1): one the sender could not have judged. A tombstone at or below the grant is the sender's to have used, and
-/// seeding from it would put in this register a drop the sender's register does not hold.
-fn seed_above_the_grant(
-    txn: &redb::WriteTransaction,
-    db: &str,
-    logical: &str,
-    granted: &kimmy_core::VersionVector,
-) -> Result<bool> {
-    let id = CollectionId::derive(db, logical);
-    let own = {
-        let table = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-        match table.get(id.0)? {
-            Some(raw) => Some(crate::codec::decode_oplog_key(raw.value())?),
-            None => None,
-        }
-    };
-    match own {
-        Some(stamp) if stamp.hlc > granted.get(stamp.origin()) => {
-            let wrote = seed_from_the_tombstone(txn, db, logical, None, SeedAsk::NoStage)?;
-            #[cfg(test)]
-            CARRY_SEEDS.with(|seeds| seeds.set(seeds.get() + usize::from(wrote)));
-            Ok(wrote)
-        }
-        _ => Ok(false),
-    }
-}
-
 /// The ids of the stage rows this member holds whose collection is NOT alive here (a stage it doomed or buried, or never held): what a
 /// whole-database snapshot's last page lists (ADR-272, decision 9). Read in the same read transaction as the carry's tables, so
 /// that a stage buried between two reads is not listed with its row and flagged alive.
@@ -2149,36 +2108,6 @@ pub(crate) fn not_alive_stage_ids(txn: &redb::ReadTransaction) -> Result<Vec<Vec
         }
     }
     Ok(out)
-}
-
-/// D1 for an id that stays unnamed: when the receiver holds a tombstone for it ABOVE the grant and `REGISTER` holds no row
-/// for it, the tombstone is the name's drop (one the sender could not have judged), stored by id as `seed_above_the_grant` stores it for a
-/// name: no name is needed to write the row.
-fn seed_by_id_above_the_grant(
-    txn: &redb::WriteTransaction,
-    id: u64,
-    granted: &kimmy_core::VersionVector,
-) -> Result<bool> {
-    if !rows_in(&txn.open_table(tables::REGISTER)?, CollectionId(id))?.is_empty() {
-        return Ok(false);
-    }
-    let own = {
-        let table = txn.open_table(tables::COLLECTIONS_DROPPED)?;
-        match table.get(id)? {
-            Some(raw) => Some(crate::codec::decode_oplog_key(raw.value())?),
-            None => None,
-        }
-    };
-    match own {
-        Some(stamp) if stamp.hlc > granted.get(stamp.origin()) => {
-            let key = row_key(CollectionId(id), &stamp);
-            let row = RegisterEvent::LogicalDrop.encode();
-            txn.open_table(tables::REGISTER)?.insert(key.as_slice(), row.as_slice())?;
-            crate::ended_marks::note_id(CollectionId(id));
-            Ok(true)
-        }
-        _ => Ok(false),
-    }
 }
 
 /// Name the ids in `unnamed` (the ids of logical names, which a register event is keyed by) from the names table: a row held under the id
@@ -2311,9 +2240,9 @@ pub(crate) fn apply_carried(
     for (id, mut group) in events {
         group.sort_by_key(|(stamp, ..)| *stamp);
         let Some((db, logical)) = names.get(&id) else {
-            // an id nothing names: its events are stored by id, and D1 seeds its drop by id from the receiver's own tombstone
-            if seed_by_id_above_the_grant(txn, id, granted)? {
-                wrote = true;
+            // an unnamed group cannot validate a binding against its stage's logical name: refuse any carried Bind
+            if group.iter().any(|(_, event, _, _)| matches!(event, RegisterEvent::Bind { .. })) {
+                return Err(damaged("a carried binding for an unnamed collection id"));
             }
             let mut table = txn.open_table(tables::REGISTER)?;
             for (_, _, key, value) in &group {
@@ -2327,12 +2256,21 @@ pub(crate) fn apply_carried(
         // the name is known here, so its identity is nameable from now on
         wrote |= note_names(txn, db, logical, logical)?;
         crate::ended_marks::note_name(db, logical);
-        let seeded = seed_above_the_grant(txn, db, logical, granted)?;
-        wrote |= seeded;
+        for (stamp, event, _, _) in &group {
+            if clear_burial_drop_at_same_stamp(txn, CollectionId(id), stamp, event)? {
+                wrote = true;
+            }
+        }
         let mut timeline = timeline_of(txn, tables::REGISTER, db, logical)?;
         let mut stored = Vec::new();
         let mut table = txn.open_table(tables::REGISTER)?;
         for (stamp, event, key, value) in &group {
+            if let RegisterEvent::Bind { physical } = event
+                && kimmy_core::swap::logical_of_stage(physical) != Some(logical.as_str())
+            {
+                let what = format!("a binding whose stage does not belong to {logical}: {event:?}");
+                return Err(damaged(&what));
+            }
             let stage = stage_of(txn, db, event)?;
             let stage = stage.as_ref().map(|s| (&s.created, &s.info));
             match timeline.insert(*stamp, event.clone(), stage) {
@@ -2364,7 +2302,7 @@ pub(crate) fn apply_carried(
         }
         drop(table);
         // a name the carry changed nothing of needs no pass: a page this member holds commits nothing
-        if seeded || !stored.is_empty() || fresh.contains(&id) {
+        if !stored.is_empty() || fresh.contains(&id) {
             named.push(CarriedName { db: db.clone(), logical: logical.clone(), stored });
         }
     }
@@ -2466,14 +2404,18 @@ pub(crate) fn a_stage_is_older_than(
     }
     let parked =
         rows_in(&txn.open_table(tables::REGISTER_INFO)?, CollectionId::derive(db, logical))?;
-    for (_, event) in parked {
+    for (parked_stamp, event) in parked {
         match event {
             RegisterEvent::Bind { physical } => {
                 if older(&physical)? {
                     return Ok(true);
                 }
             }
-            RegisterEvent::Create { .. } | RegisterEvent::LogicalDrop => return Ok(true),
+            RegisterEvent::Create { .. } | RegisterEvent::LogicalDrop => {
+                if parked_stamp < *stamp {
+                    return Ok(true);
+                }
+            }
         }
     }
     Ok(false)
@@ -2596,19 +2538,38 @@ pub(crate) fn is_swapped(txn: &redb::ReadTransaction, db: &str, logical: &str) -
     Ok(has_events(txn, db, logical)? || stage_is_held(txn, db, logical)?)
 }
 
-/// Whether a drop of the name stamped `stamp` is a **logical drop** here: the name has a register event in effect, or it is swapped as far
-/// as this member can tell (an event ahead of its position, or a held stage) and a stage was created below the drop ([`a_stage_is_older_than`]).
-/// A stage created ABOVE the drop is one the drop never concerned, so a held, unbound stage does not make the drop logical. The ONE rule of a
-/// replicated drop entry (`Engine::drop_is_a_logical_drop`) and of a drop a snapshot carries (`carried_burial_is_the_registers`): a member that
-/// took the same drop on either route reaches the same state (ADR-272, decision 16).
+/// Whether a drop of the name stamped `stamp` is a **logical drop** here: an event in effect lies strictly below `stamp`,
+/// or a stage of the name was created strictly below `stamp` (in `REGISTER_STAGES`, held in `COLLECTIONS`, or named by a
+/// parked event below `stamp`). A drop strictly below the name's earliest stage and earliest event is NOT logical, even when a
+/// later binding or recreation is already in effect.
 pub(crate) fn a_drop_is_logical(
     txn: &redb::ReadTransaction,
     db: &str,
     logical: &str,
     stamp: &Stamp,
 ) -> Result<bool> {
-    if has_events_in_effect(txn, db, logical)? {
+    let id = CollectionId::derive(db, logical);
+    if rows_in(&txn.open_table(tables::REGISTER)?, id)?
+        .iter()
+        .any(|(event_stamp, _)| event_stamp < stamp)
+    {
         return Ok(true);
+    }
+    {
+        let stages = txn.open_table(tables::REGISTER_STAGES)?;
+        for row in stages.iter()? {
+            let (key, _) = row?;
+            let Ok(raw) = <[u8; 8]>::try_from(key.value()) else { continue };
+            let Some(named) = named_in(&stages, CollectionId(u64::from_be_bytes(raw)))? else {
+                continue;
+            };
+            if named.db == db
+                && kimmy_core::swap::logical_of_stage(&named.physical) == Some(logical)
+                && named.meta.created < *stamp
+            {
+                return Ok(true);
+            }
+        }
     }
     if !is_swapped(txn, db, logical)? {
         return Ok(false);

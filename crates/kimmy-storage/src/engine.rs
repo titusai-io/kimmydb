@@ -1341,9 +1341,20 @@ pub(crate) struct WriteTxn<'a> {
     /// the `unkeyedDocument` entries they appended and how many documents they filed unkeyed. Taken by [`Self::commit`] once the inner
     /// commit has succeeded, and by nothing else, so a transaction that aborts reports and counts none.
     pub(crate) joined: parking_lot::Mutex<crate::join::JoinedPost>,
+    /// Register events that just took effect in this transaction (by `(db, logical)`), so the commit's settle pass counts a swap
+    /// when a binding just took effect and became visible. Snapshot carries never note here so a join counts no swap.
+    took_effect: parking_lot::Mutex<std::collections::BTreeMap<(String, String), Stamp>>,
+    /// Whether any call to [`Engine::settle_noted_names_in_txn`] during this transaction changed collection metadata or
+    /// buried a physical, so [`Self::commit`] still bumps `collections_generation` when a caller settled early.
+    settled_changed: std::sync::atomic::AtomicBool,
 }
 
 impl WriteTxn<'_> {
+    /// Record that the register event at `stamp` just took effect for `(db, logical)` in this transaction, so the settle pass
+    /// counts a swap if that event is the visible binding.
+    pub(crate) fn note_register_effect(&self, db: &str, logical: &str, stamp: Stamp) {
+        self.took_effect.lock().insert((db.to_string(), logical.to_string()), stamp);
+    }
     /// Note that this transaction changed what a read of `db.collection` returns with no new arrival naming the
     /// document (R2): its mark's `applied` is raised at the commit.
     pub(crate) fn note_state_applied(&self, db: &str, collection: &str) {
@@ -1532,11 +1543,10 @@ impl WriteTxn<'_> {
         self.commit_from = Some(std::time::Instant::now());
         #[cfg(test)]
         crate::hold_meter::test_hooks::at_phase(crate::hold_meter::Phase::Counts);
-        // The swapped names this transaction touched are settled in it: the register's mark of each, written with the rows it reads,
-        // and the definition floor of each raised to the fold's L* (with held definitions floored in the same commit).
-        let settled_floors = crate::ended_marks::run_pass(&self)?;
-        let raised_definition_floor =
-            self.engine.raise_definition_floors_in_txn(&self, &settled_floors)?;
+        // Every swapped name this transaction touched is settled in it through the register function: its marks, register drop rows,
+        // burials, post-drop row, definition floor, and visibility row commit with the facts they were computed from.
+        let settled_changed = self.engine.settle_noted_names_in_txn(&self)?
+            || self.settled_changed.load(std::sync::atomic::Ordering::Relaxed);
         let txn = self.txn.take().expect("a transaction is taken once");
         // The live counts and their mark, once for the whole transaction and
         // inside it (ADR-174's addendum). Before the inner commit, so this is
@@ -1554,9 +1564,8 @@ impl WriteTxn<'_> {
         // and by nothing else
         let life_burials = crate::register::take_life_burials();
         // A burial or a definition-floor raise by the register changes the catalogue from a window or a grant, which are not DDL transactions
-        let changes_collections = self.holder == WriterHolder::Ddl
-            || !self.burials.lock().is_empty()
-            || raised_definition_floor;
+        let changes_collections =
+            self.holder == WriterHolder::Ddl || !self.burials.lock().is_empty() || settled_changed;
         // The fsync (or the wait at the barrier) is the blocking part; see
         // [`blocking`] for why it must not happen on an async worker.
         blocking(move || {
@@ -4827,6 +4836,17 @@ impl Engine {
                         stamp,
                     )?;
                     wrote = true;
+                } else if cause == crate::ended_marks::Cause::Drop
+                    && crate::ended_marks::cause_of_id(cause, *id, names)
+                        == crate::ended_marks::Cause::Drop
+                    && crate::ended_marks::record_drop_fact_only_in(
+                        &txn,
+                        *id,
+                        crate::ended_marks::names_of_id(*id, names),
+                        stamp,
+                    )?
+                {
+                    wrote = true;
                 }
             }
             wrote
@@ -5336,9 +5356,27 @@ impl Engine {
             // A binding among them that was only information takes effect in this transaction (build item (a)).
             let stamps: Vec<Stamp> =
                 covered.iter().filter_map(|key| codec::decode_oplog_key(key).ok()).collect();
-            // A binding among them that was only information took effect: the physicals it binds out are buried with it
+            // A binding or drop among them that was only information took effect: note its effect so the settle pass buries what it
+            // supersedes and counts any swap it made visible.
             for (db, logical, released) in crate::register::release_covered(txn, &stamps)? {
-                Self::settle_register_in_txn(txn, &db, &logical, Some(released))?;
+                txn.note_register_effect(&db, &logical, released);
+            }
+            // A held database drop that had no `REGISTER_INFO` row when it arrived (e.g. `Position::Hold` before a
+            // stage in that database arrived) must still settle every swapped name in its database once released.
+            if !covered.is_empty() {
+                let oplog = txn.open_table(tables::OPLOG)?;
+                for key in &covered {
+                    if let Some(raw) = oplog.get(key.as_slice())?
+                        && let Ok(entry) = codec::decode_oplog_entry(key.as_slice(), raw.value())
+                        && entry.kind == OpKind::DropCollection
+                        && let Some(body) = &entry.body
+                        && let Ok(target) =
+                            bson::deserialize_from_slice::<kimmy_core::CollectionRef>(body)
+                        && target.name == kimmy_core::DATABASE_DROP_NAME
+                    {
+                        crate::ended_marks::note_id(kimmy_core::database_drop_id(&target.db));
+                    }
+                }
             }
             released |= !covered.is_empty();
             if exhausted {
@@ -5903,6 +5941,8 @@ impl Engine {
             burials: Default::default(),
             swaps: Default::default(),
             joined: Default::default(),
+            took_effect: Default::default(),
+            settled_changed: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -6211,12 +6251,8 @@ impl Engine {
         // the burials below run, and it replicates to the members that never
         // held a collection this one does. It is the request's first commit, so
         // what follows continues it (ADR-192).
-        let head_landed = if existed {
-            self.record_database_drop(name)?;
-            true
-        } else {
-            false
-        };
+        let head_stamp = if existed { Some(self.record_database_drop(name)?) } else { None };
+        let head_landed = head_stamp.is_some();
         // S-db: a stop a test armed lands here, the record committed and nothing buried, answered as a stop at the first
         // burial's writer would be.
         #[cfg(any(test, feature = "test-hooks"))]
@@ -6240,12 +6276,13 @@ impl Engine {
             if !dropped.is_empty() {
                 crate::sync::race_hooks::reach(crate::sync::race_hooks::Race::BetweenBurials);
             }
-            match self.bury_collection_as(
+            match self.bury_collection_for(
                 name,
                 collection,
-                None,
+                head_stamp,
                 continuing,
                 crate::database_tombstone::Notify::Each,
+                crate::ended_marks::Cause::Database,
             ) {
                 Ok(Some(_)) => {
                     dropped.push(collection.to_string());
@@ -6260,6 +6297,9 @@ impl Engine {
             if vector_meta::is_shadow(&collection.name) {
                 continue;
             }
+            if head_stamp.is_some_and(|head| collection.created > head.hlc) {
+                continue;
+            }
             bury(&mut dropped, &collection.name)?;
         }
 
@@ -6269,13 +6309,14 @@ impl Engine {
         // the database row and the `true` this answers, and the next create
         // in the database brings it back with its chunks. Listed again rather
         // than remembered from the first pass, so only what is still here is
-        // named; `drop_collection_inner` takes a shadow name directly and
-        // mints its own `DropCollection` entry for it, which is how a peer
-        // holding the same orphan learns to drop its copy.
+        // named.
         let orphans = self
             .list_collections(name)
             .map_err(|e| Self::partly_dropped(&dropped, head_landed, None, e))?;
         for orphan in orphans {
+            if head_stamp.is_some_and(|head| orphan.created > head.hlc) {
+                continue;
+            }
             bury(&mut dropped, &orphan.name)?;
         }
 
@@ -6872,19 +6913,26 @@ impl Engine {
             // the drop's stamp becomes the new incarnation's floor: replicated
             // entries stamped at or before it belong to the previous life and
             // must not enter the replacement, however their stamps sort
-            // against the drop itself. A creation with no tombstone behind it
+            // against the drop itself. A creation with no drop floor behind it
             // carries no floor: two nodes deriving the same id independently
             // is normal convergence, not reincarnation, and flooring there
             // would make whichever node created second silently discard the
             // first one's documents.
-            // The creation arm: still the tombstone (F2 M3 left it: for a name the register owns, the creation is made and the register's
-            // pass buries it in the same commit, which writes the tombstone every member is expected to hold; asking `ended_at` here
-            // refuses the creation as history and no tombstone is written, as the EQ presence pins show). It is the register's to
-            // judge, with `Change::CreationArm`.
-            let dropped = self.collection_dropped_at(id)?;
-            if dropped.is_some_and(history) {
-                return Ok(InTxn::History);
-            }
+            //
+            // Presence-first via `ended_marks::floor_at`: an id ended by the
+            // register (`Floor::Ended`) is history unconditionally before any
+            // purge-pending check, and `Floor::Ended` is never stored as an
+            // incarnation floor.
+            let own_drop_floor = match crate::ended_marks::floor_at(txn, id)? {
+                Some(crate::ended_marks::Floor::Ended) => return Ok(InTxn::History),
+                Some(crate::ended_marks::Floor::At(hlc)) => {
+                    if history(Stamp::new(hlc, NodeId::from_bytes([0; 16]), Epoch::ZERO)) {
+                        return Ok(InTxn::History);
+                    }
+                    Some(hlc)
+                }
+                None => None,
+            };
             // The database's drop is a tombstone of its own (ADR-229): a
             // creation from elsewhere that the database's drop covers is
             // history, by one comparison of the origin's `Hlc` against the
@@ -6897,8 +6945,10 @@ impl Engine {
                 return Ok(InTxn::History);
             }
             let database_dropped = self.database_dropped_at(db)?;
-            let incarnation_floor =
-                [dropped, database_dropped].into_iter().flatten().max().map(|stamp| stamp.hlc);
+            let incarnation_floor = [own_drop_floor, database_dropped.map(|stamp| stamp.hlc)]
+                .into_iter()
+                .flatten()
+                .max();
 
             // **A vector shadow is never made below its parent's bound (ADR-231):** the later of the parent's floor in
             // force, the drop record under the parent's id and the database's, read where the parent stands or where
@@ -7242,16 +7292,23 @@ impl Engine {
                     db,
                     name,
                     stamp,
-                    kimmy_core::RegisterEvent::Create { physical },
+                    kimmy_core::RegisterEvent::Create { physical: physical.clone() },
                 )?;
-                Self::settle_register_in_txn(&txn, db, name, None)?;
+                let _ = self.settle_noted_names_in_txn(&txn)?;
+                let meta = {
+                    let collections = txn.open_table(tables::COLLECTIONS)?;
+                    match collections.get((db, physical.as_str()))? {
+                        Some(raw) => serde_json::from_slice::<CollectionMeta>(raw.value())?,
+                        None => *meta,
+                    }
+                };
                 txn.commit()?;
                 if let Some(entry) = logged {
                     self.publish(vec![entry]);
                 }
                 self.finish_what_a_held_shadow_owes(db, &meta.name)?;
                 info!(db, collection = name, id = %meta.id, "recreated collection");
-                Ok(Some(*meta))
+                Ok(Some(meta))
             }
             InTxn::Exists | InTxn::History => {
                 txn.abort()?;
@@ -7304,7 +7361,6 @@ impl Engine {
             timeline.events().last().map(|(stamp, _)| *stamp).into_iter().chain(created).max();
         let stamp = self.next_stamp_above(floor);
         crate::register::put(&txn, db, name, stamp, kimmy_core::RegisterEvent::LogicalDrop)?;
-        Self::settle_register_in_txn(&txn, db, name, None)?;
         let entry = ddl_entry(
             stamp,
             OpKind::DropCollection,
@@ -7348,68 +7404,157 @@ impl Engine {
         Ok(held)
     }
 
-    /// `took_effect` is the stamp of the register event that has just taken effect in this transaction, when one has: a swap is counted
-    /// (once the transaction commits) when that event is a binding and is the event the name answers from after the pass. The pass runs
-    /// for every event of the name and sees the same visible binding each time, so it cannot say alone whether a swap just happened.
-    pub(crate) fn settle_register_in_txn(
+    /// Settle every swapped name noted in `txn` through the register function: writes `by_register` marks, `REGISTER_DROPS`,
+    /// `REGISTER`'s logical drops, buries ended physicals (joining or writing post-drop rows), raises `definition_floor` to `L*`
+    /// and floors held definitions, and updates `REGISTER_VISIBLE` — all in this single transaction.
+    ///
+    /// Returns `true` if any collection metadata or burial changed the catalogue (so the commit bumps `collections_generation`).
+    pub(crate) fn settle_noted_names_in_txn(&self, txn: &WriteTxn<'_>) -> Result<bool> {
+        let names = crate::ended_marks::take_names_to_settle(txn)?;
+        if names.is_empty() {
+            return Ok(false);
+        }
+        let effects = std::mem::take(&mut *txn.took_effect.lock());
+        let mut changed = false;
+        for (db, logical) in names {
+            let (answer, physicals, definition_floor) =
+                crate::ended_marks::fold_of_what_is_held(txn, &db, &logical)?;
+            crate::ended_marks::write_settled_marks_and_drops(
+                txn, &db, &logical, &answer, &physicals,
+            )?;
+            crate::register::sync_logical_drops_from_fold(txn, &db, &logical, &answer.register)?;
+            let took_effect = effects.get(&(db.clone(), logical.clone())).copied();
+            changed |= Self::settle_register_from_fold_in_txn(
+                txn,
+                &db,
+                &logical,
+                &answer,
+                definition_floor,
+                took_effect,
+            )?;
+        }
+        if changed {
+            txn.settled_changed.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(changed)
+    }
+
+    /// Apply the register function's settled `answer` for `(db, logical)` in `txn`: buries every standing physical ended by
+    /// `answer.dead` or `answer.superseded`, joins definitions into the visible physical or writes/floors the post-drop row,
+    /// raises `definition_floor` to `definition_floor` (`L*`) and floors held definitions, and writes `REGISTER_VISIBLE`.
+    fn settle_register_from_fold_in_txn(
         txn: &WriteTxn<'_>,
         db: &str,
         logical: &str,
+        answer: &kimmy_core::register_function::Answer,
+        definition_floor: Option<Hlc>,
         took_effect: Option<Stamp>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        use kimmy_core::register_function::{FoldEvent, Serves};
         use kimmy_core::register_state::{Ready, Visible};
-        let (timeline, mut ready) = Self::register_view_in_txn(txn, db, logical)?;
-        // The stages of this name this member holds, with the deadline each creation reads as: what burial by a later event judges
-        // (decision 5). A stage has no event of the register until it is bound, so the view above does not name it.
-        let stages = Self::held_stages_in_txn(txn, db, logical)?;
-        for (physical, _) in &stages {
-            ready.entry(physical.clone()).or_insert(Ready::Alive);
-        }
-        let lookup = |p: &str| ready.get(p).copied().unwrap_or(Ready::Buried);
-        let visible = timeline.visible(lookup);
+
+        let mut changed = false;
+        let is_alive = |physical: &str| -> Result<bool> {
+            Ok(txn.open_table(tables::COLLECTIONS)?.get((db, physical))?.is_some())
+        };
+        let newest_event = crate::register::newest_stored_event(txn, db, logical)?;
+        let visible = if answer.register.is_empty() {
+            if newest_event.is_some() {
+                let (timeline, mut ready) = Self::register_view_in_txn(txn, db, logical)?;
+                for (physical, _) in &Self::held_stages_in_txn(txn, db, logical)? {
+                    ready.entry(physical.clone()).or_insert(Ready::Alive);
+                }
+                for dead_physical in answer.dead.keys() {
+                    ready.insert(dead_physical.clone(), Ready::Buried);
+                }
+                timeline.visible(|p| ready.get(p).copied().unwrap_or(Ready::Buried))
+            } else {
+                Visible::Identity
+            }
+        } else {
+            match &answer.serves {
+                Serves::Stage(p) if is_alive(p)? => {
+                    let stamp = answer
+                        .register
+                        .iter()
+                        .rev()
+                        .find_map(|(s, e)| match e {
+                            FoldEvent::Bind { physical } if physical == p => Some(*s),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| answer.register.last().expect("non-empty").0);
+                    Visible::Bound { physical: p.clone(), stamp }
+                }
+                Serves::Recreation(p) if is_alive(p)? => {
+                    let stamp = answer
+                        .register
+                        .iter()
+                        .rev()
+                        .find_map(|(s, e)| match e {
+                            FoldEvent::Recreate { physical } if physical == p => Some(*s),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| answer.register.last().expect("non-empty").0);
+                    Visible::Created { physical: p.clone(), stamp }
+                }
+                Serves::Absent => {
+                    Visible::Dropped { stamp: answer.register.last().expect("non-empty").0 }
+                }
+                Serves::Identity => Visible::Identity,
+                // A stage or recreation named by the fold whose collection is not held locally yet: fall back to the newest
+                // ready event in `REGISTER` whose physical is alive and not ended by `answer.dead`.
+                Serves::Stage(_) | Serves::Recreation(_) => {
+                    let (timeline, mut ready) = Self::register_view_in_txn(txn, db, logical)?;
+                    for (physical, _) in &Self::held_stages_in_txn(txn, db, logical)? {
+                        ready.entry(physical.clone()).or_insert(Ready::Alive);
+                    }
+                    for dead_physical in answer.dead.keys() {
+                        ready.insert(dead_physical.clone(), Ready::Buried);
+                    }
+                    timeline.visible(|p| ready.get(p).copied().unwrap_or(Ready::Buried))
+                }
+            }
+        };
+
         if let (Some(effect), Visible::Bound { stamp, .. }) = (took_effect, &visible)
             && *stamp == effect
         {
             *txn.swaps.lock() += 1;
         }
-        let burials = timeline.burials(&visible, lookup);
-        // The newest logical drop in effect, and the name's drop floor (including plain drops of the
-        // identity and database drops recorded in ended marks): what a definition must be stamped
-        // above to belong to the name's present life.
-        let newest_drop = timeline
-            .events()
-            .iter()
-            .filter(|(_, event)| {
-                event.physical().is_none() // a logical drop names no physical
-            })
-            .map(|(stamp, _)| *stamp)
-            .max();
-        let identity_drops =
-            crate::ended_marks::drops_floor_at(txn, CollectionId::derive(db, logical))?;
-        let database_drops =
-            crate::ended_marks::drops_floor_at(txn, kimmy_core::database_drop_id(db))?;
-        let floor = [newest_drop.map(|stamp| stamp.hlc), identity_drops, database_drops]
-            .into_iter()
-            .flatten()
-            .max();
-        // Burial by a later event: a stage with no binding in effect whose deadline is strictly below the visible event can never be
-        // the visible physical (every valid binding of it is at or below its deadline), so it goes with the event, stamped by it
-        let stage_deadlines: Vec<(&str, Hlc)> =
-            stages.iter().map(|(physical, deadline)| (physical.as_str(), *deadline)).collect();
-        let doomed = timeline.doomed(&visible, lookup, &stage_deadlines);
-        // The cause is read from the list a burial came from and the event that is visible: a stage no event can make visible is
-        // `doomed` whatever that event is; a physical the loser rule buried is `bound_out` while a binding or a recreation is visible
-        // and `drop` while a logical drop is
-        let loser_cause = match &visible {
-            Visible::Dropped { .. } => BuryCause::Drop,
-            _ => BuryCause::BoundOut,
-        };
-        let causes = std::iter::repeat_n(loser_cause, burials.len())
-            .chain(std::iter::repeat_n(BuryCause::Doomed, doomed.len()));
+
+        let floor = definition_floor;
+        let mut to_bury: Vec<(String, Stamp, BuryCause, bool)> = Vec::new();
+        if !answer.register.is_empty()
+            && !matches!(visible, Visible::Identity)
+            && let Some(Some(at)) = answer.superseded.get(logical)
+        {
+            let cause = if matches!(visible, Visible::Dropped { .. }) {
+                BuryCause::Drop
+            } else {
+                BuryCause::BoundOut
+            };
+            to_bury.push((logical.to_string(), *at, cause, true));
+        }
+        for (physical, at) in &answer.dead {
+            let has_own_event = answer.register.iter().any(|(_, event)| {
+                matches!(
+                    event,
+                    FoldEvent::Bind { physical: p } | FoldEvent::Recreate { physical: p }
+                        if p == physical
+                )
+            });
+            let cause = if !has_own_event {
+                BuryCause::Doomed
+            } else if matches!(visible, Visible::Dropped { .. }) {
+                BuryCause::Drop
+            } else {
+                BuryCause::BoundOut
+            };
+            to_bury.push((physical.clone(), *at, cause, has_own_event));
+        }
+
         let mut row_written = false;
-        for (burial, cause) in burials.into_iter().chain(doomed).zip(causes) {
-            // The physical, and its vector shadow, which goes with it: a bound-out physical that had a vector configuration would
-            // otherwise leave a shadow standing with no parent. Read as `bury_in_txn` reads it, by the physical's own name
+        for (physical, at, cause, has_own_event) in to_bury {
             let (meta, shadow) = {
                 let collections = txn.open_table(tables::COLLECTIONS)?;
                 let read = |name: &str| -> Result<Option<CollectionMeta>> {
@@ -7418,47 +7563,37 @@ impl Engine {
                         .map(|v| serde_json::from_slice(v.value()).map_err(Into::into))
                         .transpose()
                 };
-                let Some(meta) = read(burial.physical.as_str())? else { continue };
-                let shadow = if vector_meta::is_shadow(&burial.physical) {
+                let Some(meta) = read(physical.as_str())? else { continue };
+                let shadow = if vector_meta::is_shadow(&physical) {
                     None
                 } else {
-                    read(&vector_meta::shadow_name(&burial.physical))?
+                    read(&vector_meta::shadow_name(&physical))?
                 };
                 (meta, shadow)
             };
-            // The join (rule 3): the physical that is visible now takes what this one held, when this one is the identity or has its own
-            // binding or recreation in effect (never one the doomed list names: a stage no event can make visible). What it held is
-            // READ BEFORE the burial, which removes the definition and leaves the tombstones.
             let join_into = match (&visible, cause) {
                 (
-                    Visible::Bound { physical, .. } | Visible::Created { physical, .. },
+                    Visible::Bound { physical: target, .. }
+                    | Visible::Created { physical: target, .. },
                     BuryCause::BoundOut,
-                ) => Some(physical.clone()),
+                ) => Some(target.clone()),
                 _ => None,
             };
-            let has_own_event = burial.physical == logical
-                || timeline
-                    .events()
-                    .iter()
-                    .any(|(_, event)| event.physical() == Some(burial.physical.as_str()));
-            // ... and the post-drop row is written from every physical a logical drop buries, the same way
             let dropping = cause == BuryCause::Drop && matches!(&visible, Visible::Dropped { .. });
             let held = match &join_into {
                 Some(_) if has_own_event => Some(Self::read_held(txn, meta.clone())?),
-                _ if dropping => Some(Self::read_held(txn, meta.clone())?),
+                _ if dropping && has_own_event => Some(Self::read_held(txn, meta.clone())?),
                 _ => None,
             };
             let buried = txn.engine.bury_standing_in_txn(
                 txn,
                 db,
-                &burial.physical,
+                &physical,
                 meta,
                 shadow,
-                Some(burial.at),
+                Some(at),
                 crate::ended_marks::Cause::Register,
             )?;
-            // The purger leaves its rows alone for the requests that resolved the name before the burial (decision 5); a client's own
-            // drop is not deferred, and neither is a burial on a member configured with no deferral
             let deferral = txn.engine.purge_deferral_ms.load(std::sync::atomic::Ordering::Relaxed);
             if deferral > 0 {
                 let not_before = txn.engine.clock_bound_now_ms().saturating_add(deferral);
@@ -7473,17 +7608,16 @@ impl Engine {
             if let (Some(into), Some(held)) = (&join_into, &held) {
                 txn.engine.join_definitions_in_txn(txn, into, held, floor)?;
             }
-            // what a logical drop buries, stamped above it, is what the name's post-drop row keeps (decision 6)
             if dropping && let Some(held) = &held {
                 let mut row = crate::register::post_row(txn, db, logical)?.unwrap_or_default();
-                // what the row already held is floored by this drop first, and what the burial brings is floored as it is merged: two
-                // floors on two sets of data, so the row that is committed is the floor's, with nothing left to floor it afterwards
                 if let Some(floor) = floor {
                     row.floor(floor);
                 }
                 row_written = true;
-                row.definition_floor =
-                    [row.definition_floor, held.definition_floor].into_iter().flatten().max();
+                row.definition_floor = [row.definition_floor, held.definition_floor, floor]
+                    .into_iter()
+                    .flatten()
+                    .max();
                 row.merge(
                     &held.indexes,
                     &held.tombstones,
@@ -7492,30 +7626,37 @@ impl Engine {
                 );
                 crate::register::write_post_row(txn, db, logical, &row)?;
             }
-            txn.burials.lock().push((db.to_string(), burial.physical.clone(), buried, cause));
+            txn.burials.lock().push((db.to_string(), physical, buried, cause));
+            changed = true;
         }
-        // The post-drop row (decision 6): a later drop floors it; the next physical that becomes visible takes it through the join and
-        // deletes it in this transaction; a physical that becomes visible by this event keeps of its own copy only what is above the floor
+
+        let reads_absent_for_post_row = match &visible {
+            Visible::Dropped { .. } => true,
+            Visible::Identity => answer.serves == Serves::Absent && !is_alive(logical)?,
+            Visible::Bound { .. } | Visible::Created { .. } => false,
+        };
         match &visible {
-            // a drop that buried nothing (the name was already absent) still floors the row it finds; one whose burial wrote the row has
-            // floored it already
-            Visible::Dropped { .. } if !row_written => {
-                if let (Some(floor), Some(mut row)) =
-                    (floor, crate::register::post_row(txn, db, logical)?)
-                {
-                    row.floor(floor);
-                    crate::register::write_post_row(txn, db, logical, &row)?;
+            _ if reads_absent_for_post_row && !row_written => {
+                if let Some(floor) = floor {
+                    let mut row = crate::register::post_row(txn, db, logical)?.unwrap_or_default();
+                    let raises = row.definition_floor.is_none_or(|own| floor > own);
+                    let had_items = !row.indexes.is_empty()
+                        || !row.tombstones.is_empty()
+                        || row.validator.is_some();
+                    if raises || had_items {
+                        row.floor(floor);
+                        row.definition_floor =
+                            Some(row.definition_floor.map_or(floor, |own| own.max(floor)));
+                        crate::register::write_post_row(txn, db, logical, &row)?;
+                    }
                 }
             }
             Visible::Bound { physical, .. } | Visible::Created { physical, .. } => {
                 if let Some(row) = crate::register::post_row(txn, db, logical)? {
                     txn.engine.join_definitions_in_txn(txn, physical, &row.into_held(db), floor)?;
                     crate::register::delete_post_row(txn, db, logical)?;
+                    changed = true;
                 }
-                // Every pass ends by flooring the served physical at the greater of the drop floor
-                // and its own definition_floor (and leaving the field at that), whether or not this
-                // pass is the flip that made it served: a late join from a buried losing physical
-                // can raise `definition_floor` on an already-served physical without flipping it.
                 let standing: Option<CollectionMeta> = {
                     let collections = txn.open_table(tables::COLLECTIONS)?;
                     collections
@@ -7530,8 +7671,13 @@ impl Engine {
                         txn.engine.witness_hlc(at);
                         meta.definition_floor = Some(at);
                         Self::put_collection_meta(txn, &meta)?;
+                        changed = true;
                     }
-                    let _ = txn.engine.floor_definitions_in_txn(txn, db, physical, at)?;
+                    let (ended_indexes, ended_validator) =
+                        txn.engine.floor_definitions_in_txn(txn, db, physical, at)?;
+                    if !ended_indexes.is_empty() || ended_validator {
+                        changed = true;
+                    }
                 }
                 #[cfg(debug_assertions)]
                 {
@@ -7559,46 +7705,50 @@ impl Engine {
             }
             Visible::Dropped { .. } | Visible::Identity => {}
         }
-        // What the pass decided is kept, in this transaction (ADR-272; Q6.6, the resolve row), so a resolution reads it and never the events
-        // of a name refreshed a thousand times
-        // (a name with no stored event has nothing to cache, and the writer keeps no row for it: a stage's creation runs the pass with none)
-        let newest_event = crate::register::newest_stored_event(txn, db, logical)?;
-        let row = crate::register::VisibleRow::decided(&visible, newest_drop, newest_event);
-        crate::register::write_visible_row(txn, db, logical, &row)?;
-        // After the pass, before the commit: the point where a transaction that fails must leave every counter as it was
+
+        let newest_drop = answer
+            .register
+            .iter()
+            .filter_map(|(stamp, event)| match event {
+                FoldEvent::Drop | FoldEvent::DatabaseDrop => Some(*stamp),
+                _ => None,
+            })
+            .chain(match &visible {
+                Visible::Dropped { stamp } => Some(*stamp),
+                _ => None,
+            })
+            .max();
+        if newest_event.is_some() {
+            let row = crate::register::VisibleRow::decided(&visible, newest_drop, newest_event);
+            crate::register::write_visible_row(txn, db, logical, &row)?;
+        } else {
+            crate::register::forget_visible_row(txn, db, logical)?;
+        }
         #[cfg(test)]
         crate::sync::race_hooks::after_settle()?;
-        Ok(())
+        Ok(changed)
     }
 
-    /// The settle pass for a name a snapshot's register carry put events in (D2). The pass is told what the carry stored:
-    /// the stamp of the visible event when the carry stored it (so the physical it makes visible is floored as a flip floors it), and the
-    /// stamp of the newest logical drop it stored otherwise (so a drop that takes effect below a stage a stale receiver already serves
-    /// floors what that stage holds). A join counts no swap: this member never served what the binding replaced, so what the pass counted
-    /// is put back; the burials it does here are counted.
-    pub(crate) fn settle_carried_in_txn(
+    /// Run the register function settle pass for one `(db, logical)` directly in `txn` (used by unit tests and benches).
+    #[cfg(test)]
+    pub(crate) fn settle_register_in_txn(
         txn: &WriteTxn<'_>,
         db: &str,
         logical: &str,
-        stored: &[Stamp],
+        took_effect: Option<Stamp>,
     ) -> Result<()> {
-        use kimmy_core::register_state::Ready;
-        let (timeline, mut ready) = Self::register_view_in_txn(txn, db, logical)?;
-        for (physical, _) in &Self::held_stages_in_txn(txn, db, logical)? {
-            ready.entry(physical.clone()).or_insert(Ready::Alive);
-        }
-        let visible = timeline.visible(|p| ready.get(p).copied().unwrap_or(Ready::Buried));
-        let visible_stored = visible.stamp().copied().filter(|stamp| stored.contains(stamp));
-        let newest_drop_stored = timeline
-            .events()
-            .iter()
-            .rev()
-            .find(|(stamp, event)| event.physical().is_none() && stored.contains(stamp))
-            .map(|(stamp, _)| *stamp);
-        let took_effect = visible_stored.or(newest_drop_stored);
-        let swaps = *txn.swaps.lock();
-        Self::settle_register_in_txn(txn, db, logical, took_effect)?;
-        *txn.swaps.lock() = swaps;
+        let (answer, physicals, definition_floor) =
+            crate::ended_marks::fold_of_what_is_held(txn, db, logical)?;
+        crate::ended_marks::write_settled_marks_and_drops(txn, db, logical, &answer, &physicals)?;
+        crate::register::sync_logical_drops_from_fold(txn, db, logical, &answer.register)?;
+        let _ = Self::settle_register_from_fold_in_txn(
+            txn,
+            db,
+            logical,
+            &answer,
+            definition_floor,
+            took_effect,
+        )?;
         Ok(())
     }
 

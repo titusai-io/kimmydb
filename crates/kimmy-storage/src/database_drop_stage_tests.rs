@@ -161,18 +161,10 @@ fn a_stage_creation_older_than_the_database_drop_writes_its_row_and_does_not_sta
 #[test]
 fn a_stage_creation_older_than_the_stages_own_tombstone_is_appended_and_writes_its_row() {
     let r = race();
-    // `d` buried the stage's own id with an entry of its own: the drop of a collection, which is how a database's drop reaches a stage
-    // another member holds (here `d` took the creation before dropping)
-    let (d2, _dd2) = engine();
-    window(&d2, std::slice::from_ref(&r.creation));
-    later();
-    assert!(d2.drop_database(DB).unwrap(), "premise: the database holding the stage is dropped");
-    let drop_of_stage = everything(&d2)
-        .into_iter()
-        .find(|e| e.kind == OpKind::DropCollection && e.collection == CollectionId::derive(DB, S1))
-        .expect("the drop of the stage, as the database's drop writes it");
     let (m, _dm) = engine();
-    window(&m, std::slice::from_ref(&drop_of_stage));
+    let tombstone =
+        Stamp::new(Hlc::new(r.creation.stamp.hlc.wall_ms + 10, 0), m.node_id(), m.epoch());
+    m.record_collection_drop(CollectionId::derive(DB, S1), tombstone).unwrap();
     assert!(
         m.collection_dropped_at(CollectionId::derive(DB, S1)).unwrap().is_some(),
         "premise: the stage's own id has a tombstone above its creation"

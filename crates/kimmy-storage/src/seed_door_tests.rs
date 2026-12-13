@@ -262,10 +262,10 @@ fn a_binding_from_another_origin_with_no_window_behind_it_leaves_both_orders_ali
     both_orders_end_with_the_name_served(from_another_origin, Delivery::Bare);
 }
 
-/// The control: a VALID binding of a stage created above the drop still seeds on a member whose identity is gone, so that the drop is
-/// in the register below what the binding makes visible.
+/// The control: a VALID binding of a stage created above the drop leaves the binding alone in the register (no stage was created
+/// below the drop, so the drop is not a register event, and the name serves the bound stage).
 #[test]
-fn a_valid_binding_still_seeds_the_drop_below_what_it_makes_visible() {
+fn a_valid_binding_of_a_stage_above_the_drop_puts_the_binding_alone_in_the_register() {
     let c = case();
     let b = &c.stage_writer;
     let hlc = Hlc::new(c.stage.stamp.hlc.wall_ms + 1, 0);
@@ -275,16 +275,16 @@ fn a_valid_binding_still_seeds_the_drop_below_what_it_makes_visible() {
     window(&m, &c.dropped);
     m.finish_purges_now().unwrap();
     window(&m, &c.stage);
-    assert_eq!(register_of(&m).0, Vec::new(), "premise: the stage, above the drop, seeds nothing");
-    window(&m, &binding);
-    // storage's rule today: the register function answers the binding alone here (no stage was created below the drop), and F2 flips this
     assert_eq!(
         register_of(&m).0,
-        vec![
-            (c.dropped.stamp, RegisterEvent::LogicalDrop),
-            (binding.stamp, RegisterEvent::Bind { physical: STAGE.into() }),
-        ],
-        "the drop is seeded below the binding"
+        Vec::new(),
+        "premise: the stage, above the drop, puts no drop in the register"
+    );
+    window(&m, &binding);
+    assert_eq!(
+        register_of(&m).0,
+        vec![(binding.stamp, RegisterEvent::Bind { physical: STAGE.into() })],
+        "with no stage created below the drop, the register holds the binding alone"
     );
     assert_eq!(m.resolve(DB, "orders").unwrap().physical, STAGE);
 }

@@ -278,6 +278,18 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "the dropped-collection registry, one row per drop, read once when a database's tombstone is raised (ADR-236)",
     ),
     (
+        "database_tombstone::Engine::record_database_drop",
+        "the collections table, one row per standing collection in the store, read once inside the database drop's write transaction to mint the drop stamp above every standing collection in that database",
+    ),
+    (
+        "register::a_drop_is_logical",
+        "the stage registry, collections table, and parked register events for one name, bounded by the store's collection and stage catalogue, read to decide whether a drop lies above a stage or register event",
+    ),
+    (
+        "register::release_database_drop_in",
+        "the parked register information table, bounded by the few register events ahead of their position, read inside the window-release write transaction to release parked database drops at one stamp",
+    ),
+    (
         "watch::Engine::creation_arrival",
         "the entries stamped at one instant, one per node that stamped there: a seek, not a walk",
     ),

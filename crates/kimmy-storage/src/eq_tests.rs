@@ -105,8 +105,16 @@ fn kinds_of(facts: &[FoldFact]) -> Kinds {
         .collect()
 }
 
-/// The kinds whose arrivals are converted. None yet; a commit that converts a kind adds it here.
-const CONVERTED: &[Kind] = &[];
+/// The kinds whose arrivals are converted onto the register function.
+const CONVERTED: &[Kind] = &[
+    Kind::Create,
+    Kind::Touch,
+    Kind::Drop,
+    Kind::DatabaseDrop,
+    Kind::Stage,
+    Kind::Bind,
+    Kind::Recreate,
+];
 
 // -- What lifts a pin ------------------------------------------------------------------------
 
@@ -128,14 +136,20 @@ enum Change {
     Readers,
     /// A scoped pull makes no stage and no recreation.
     NoScopedStage,
-    /// The carried burial of the vector shadow of an id the register owns is deferred, as the id's own is (M3's part in the files VS M2
-    /// changes: `defers_a_carried_burial_the_register_owns`, snapshot.rs). Until then a member that took the burial as a page holds a
-    /// fact under the shadow where the dropper holds the register's mark alone, so [`Column::EndedShadow`] is not compared.
+    /// The carried burial of the vector shadow of an id the register owns is deferred, as the id's own is.
     ShadowDeferral,
 }
 
 /// The changes that are in. A commit that lands one adds it here, as [`CONVERTED`] takes a kind.
-const LANDED: &[Change] = &[Change::ShadowDeferral];
+const LANDED: &[Change] = &[
+    Change::NoSeed,
+    Change::DropRule,
+    Change::DatabaseBurials,
+    Change::CreationArm,
+    Change::FirstRow,
+    Change::Readers,
+    Change::ShadowDeferral,
+];
 
 /// Which of its changes lift a pin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,13 +183,6 @@ impl Key {
         changes_are_in && self.kinds.iter().all(|kind| converted.contains(kind))
     }
 }
-
-/// PIN B's key: it goes with the change that stamps a database drop's burials at the drop.
-const PIN_B: Key = Key::on(Lifts::All(&[Change::DatabaseBurials]));
-/// PIN P's key. The change that keeps the marks apart converts no kind, so neither this pin nor the stamp pin names one.
-const PIN_P: Key = Key::on(Lifts::All(&[Change::FirstRow]));
-/// The stamp pin's key.
-const STAMP_PIN: Key = Key::on(Lifts::All(&[Change::FirstRow]));
 
 // -- The ledger ------------------------------------------------------------------------------
 
@@ -405,21 +412,15 @@ struct Expected {
 }
 
 impl Expected {
-    /// The stamp PIN B holds this name's floor at, if it applies with the changes `landed` in and the kinds `converted`
-    /// converted. The tree's own are [`LANDED`] and [`CONVERTED`]; a test of the pin passes others.
-    fn pinned_at(&self, landed: &[Change], converted: &[Kind]) -> Option<Stamp> {
-        if PIN_B.lifted(landed, converted) { None } else { self.burial_above_the_floor }
-    }
-
-    /// The floor every member must hold for the name today: PIN B's, or the function's.
+    /// The floor every member must hold for the name: the function's own floor.
     fn floor_today(&self) -> Option<Stamp> {
-        self.pinned_at(LANDED, CONVERTED).or(self.answer.floor)
+        self.answer.floor
     }
 }
 
-// -- The pins of a swapped name's collection tombstones -----------------------------------------
+// -- The tombstones of a swapped name -----------------------------------------------------------
 
-/// What a view is of: PIN P and the stamp pin ask.
+/// What a view is of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Seat {
     /// A member of the schedule.
@@ -430,78 +431,29 @@ enum Seat {
     JoinerWhileParked,
 }
 
-/// What a view is wanted to hold as the collection tombstone of a collection of a swapped name that has ended.
+/// What a view is wanted to hold as the ended mark of a collection of a swapped name that has ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tombstone {
     /// One, whatever its stamp.
     Held,
-    /// One at exactly this stamp.
-    At(Stamp),
-    /// None.
-    NotHeld,
 }
 
 impl Tombstone {
     fn is_met_by(self, held: Option<Stamp>) -> bool {
         match self {
             Tombstone::Held => held.is_some(),
-            Tombstone::At(stamp) => held == Some(stamp),
-            Tombstone::NotHeld => held.is_none(),
         }
     }
 }
 
-/// PIN P: whether a view in `seat` is wanted not to hold the identity's tombstone. So where a binding is the register's first
-/// event, which bound the identity out, and the view's member joined after it was in effect.
-fn pin_p(want: &Expected, seat: Seat, landed: &[Change], converted: &[Kind]) -> bool {
-    !PIN_P.lifted(landed, converted)
-        && seat == Seat::JoinerAfterRelease
-        && matches!(want.answer.register.first(), Some((_, FoldEvent::Bind { .. })))
-}
-
-/// The stamp pin: the stamp a view in `seat` is wanted to hold the tombstone of `stage` at, where a drop of the name ended it:
-/// the register's next event after the stage's binding is that drop. The drop's, or, for a member that joined after a recreation
-/// above the drop was in effect, the recreation's. `None` for a collection no such drop ended.
-fn stamp_pin(
-    want: &Expected,
-    stage: &str,
-    seat: Seat,
-    landed: &[Change],
-    converted: &[Kind],
-) -> Option<Stamp> {
-    if STAMP_PIN.lifted(landed, converted) {
-        return None;
-    }
-    let mut from_its_binding = want.answer.register.iter().skip_while(
-        |(_, event)| !matches!(event, FoldEvent::Bind { physical } if physical == stage),
-    );
-    from_its_binding.next()?;
-    let Some((dropped, FoldEvent::Drop)) = from_its_binding.next() else { return None };
-    let recreated = from_its_binding
-        .find(|(_, event)| matches!(event, FoldEvent::Recreate { .. }))
-        .map(|(stamp, _)| *stamp);
-    match recreated {
-        Some(recreated) if seat == Seat::JoinerAfterRelease => Some(recreated),
-        _ => Some(*dropped),
-    }
-}
-
 /// The collections of a swapped name that have ended, the identity as `None`, each with what a view in `seat` is wanted to hold
-/// as its tombstone.
-fn tombstones_wanted(want: &Expected, seat: Seat) -> Vec<(Option<&str>, Tombstone)> {
+/// as its ended mark.
+fn tombstones_wanted(want: &Expected, _seat: Seat) -> Vec<(Option<&str>, Tombstone)> {
     let a = &want.answer;
-    let mut wanted: Vec<(Option<&str>, Tombstone)> = a
-        .dead
-        .keys()
-        .map(|physical| {
-            let pinned = stamp_pin(want, physical, seat, LANDED, CONVERTED);
-            (Some(physical.as_str()), pinned.map_or(Tombstone::Held, Tombstone::At))
-        })
-        .collect();
+    let mut wanted: Vec<(Option<&str>, Tombstone)> =
+        a.dead.keys().map(|physical| (Some(physical.as_str()), Tombstone::Held)).collect();
     if !a.register.is_empty() && !a.identity_stands {
-        let identity =
-            if pin_p(want, seat, LANDED, CONVERTED) { Tombstone::NotHeld } else { Tombstone::Held };
-        wanted.push((None, identity));
+        wanted.push((None, Tombstone::Held));
     }
     wanted
 }
@@ -698,7 +650,7 @@ fn held_by(e: &Engine, name: &str, want: &Expected) -> Res<View> {
             (c.name, created)
         })
         .collect();
-    let own_tombstone = e.collection_dropped_at(id).map_err(|e| err("collection_dropped_at", e))?;
+    let own_tombstone = e.ended_at(id).map_err(|e| err("ended_at", e))?;
     let database_tombstone =
         e.database_dropped_at(DB).map_err(|e| err("database_dropped_at", e))?;
     let txn = e.db().begin_read().map_err(|e| err("begin_read", e))?;
@@ -739,8 +691,7 @@ fn held_by(e: &Engine, name: &str, want: &Expected) -> Res<View> {
             documents_of(e, &txn, of, meta.as_ref(), touched, want.floor_today())?;
         let options = register_row(&txn, Carried::Options, of)?;
         let names = register_row(&txn, Carried::Names, of)?;
-        let collection_tombstone =
-            e.collection_dropped_at(of).map_err(|e| err("collection_dropped_at", e))?;
+        let collection_tombstone = e.ended_at(of).map_err(|e| err("ended_at", e))?;
         let held = Physical { rows, tombstones, options, names, collection_tombstone };
         physicals.insert(physical.clone(), held);
     }
@@ -992,11 +943,10 @@ fn compare(want: &Expected, views: &[View]) -> Vec<Difference> {
         });
         check(Column::Floor, v.effective_floor() == want.floor_today(), &|| {
             format!(
-                "floor {:?}; wanted {:?} (the function {:?}, PIN B {:?})",
+                "floor {:?}; wanted {:?} (the function {:?})",
                 v.effective_floor(),
                 want.floor_today(),
                 a.floor,
-                want.pinned_at(LANDED, CONVERTED)
             )
         });
         let alive: BTreeMap<String, Option<Hlc>> = a
@@ -2201,22 +2151,18 @@ fn each_column_changed_on_one_member_is_reported() {
         assert_eq!(reported, expected, "a swapped name, {what}");
     }
     assert_eq!(of_physicals.len(), 4, "premise: each physical column is changed on a swapped name");
-    // PIN B, both ways: with a burial above the function's floor the burial is the floor wanted, so a member that holds it is not
-    // reported, and one that holds the function's floor is
-    let mut buried = want.clone();
-    buried.burial_above_the_floor = Some(above);
+    // Floor and Presence checks with no pins: a member whose floor deviates from the function is reported, and every
+    // member and joiner must hold an ended mark for every ended physical and ended identity.
     let mut views = views.clone();
     views[1].own_tombstone = Some(above);
-    let reported: BTreeSet<usize> = compare(&buried, &views)
+    let reported: BTreeSet<usize> = compare(want, &views)
         .iter()
         .filter(|d| d.column == Column::Floor)
         .map(|d| d.member)
         .collect();
-    assert_eq!(reported, BTreeSet::from([0, 2, 3]), "PIN B");
-    // PIN P and the stamp pin, both ways: a stage a binding put in the identity's place, then a drop and a recreation. A, B, C,
-    // a joiner after the release and one from a member that held the binding parked, each holding what is wanted of it, are not
-    // reported; and each that holds anything else is reported, alone
-    let [bound_at, dropped_at, recreated_at, other] = [0, 1, 2, 3].map(|n| {
+    assert_eq!(reported, BTreeSet::from([1]), "floor divergence on member 1 alone");
+
+    let [bound_at, dropped_at, recreated_at] = [0, 1, 2].map(|n| {
         let hlc = Hlc::new(above.hlc.wall_ms + 1 + n, 0);
         Stamp { hlc, ..above }
     });
@@ -2235,98 +2181,39 @@ fn each_column_changed_on_one_member_is_reported() {
         Seat::JoinerAfterRelease,
         Seat::JoinerWhileParked,
     ];
-    let pinned: Vec<View> = seats
+    let held_all: Vec<View> = seats
         .into_iter()
         .map(|seat| {
             let mut v = views[0].clone();
             v.seat = seat;
-            let later = seat == Seat::JoinerAfterRelease;
-            v.own_tombstone = (!later).then_some(bound_at);
-            v.physicals.get_mut(PHYSICAL).unwrap().collection_tombstone =
-                Some(if later { recreated_at } else { dropped_at });
+            v.own_tombstone = Some(bound_at);
+            v.physicals.get_mut(PHYSICAL).unwrap().collection_tombstone = Some(dropped_at);
             v
         })
         .collect();
-    let reported_under = |want: &Expected, views: &[View]| -> BTreeSet<usize> {
-        compare(want, views)
+    let reported = |views: &[View]| -> BTreeSet<usize> {
+        compare(&bound, views)
             .iter()
             .filter(|d| d.column == Column::Presence)
             .map(|d| d.member)
             .collect()
     };
-    let reported = |views: &[View]| reported_under(&bound, views);
-    assert_eq!(reported(&pinned), BTreeSet::new(), "the pinned shape");
-    let identity = |held: Option<Stamp>| -> Change<'static> {
-        Box::new(move |v: &mut View| v.own_tombstone = held)
-    };
-    let stage = |held: Option<Stamp>| -> Change<'static> {
-        Box::new(move |v: &mut View| {
-            v.physicals.get_mut(PHYSICAL).unwrap().collection_tombstone = held;
-        })
-    };
-    let cases: [(&str, usize, Change<'_>); 12] = [
-        // PIN P
-        ("A without the identity's", 0, identity(None)),
-        ("C without the identity's", 2, identity(None)),
-        ("a joiner without a stage's", 3, stage(None)),
-        ("a joiner after the release with the identity's", 3, identity(Some(bound_at))),
-        ("a joiner while parked without the identity's", 4, identity(None)),
-        // the stamp pin
-        ("a joiner after the release at the drop's", 3, stage(Some(dropped_at))),
-        ("a member at the recreation's", 0, stage(Some(recreated_at))),
-        ("a joiner while parked at the recreation's", 4, stage(Some(recreated_at))),
-        ("a third stamp on a member", 1, stage(Some(other))),
-        ("a third stamp on a joiner", 3, stage(Some(other))),
-        ("a member with no stage tombstone", 1, stage(None)),
-        ("a joiner while parked with no stage tombstone", 4, stage(None)),
-    ];
-    let mut wrong = Vec::new();
-    for (what, member, change) in &cases {
-        let mut views = pinned.clone();
-        change(&mut views[*member]);
-        let found = reported(&views);
-        if found != BTreeSet::from([*member]) {
-            wrong.push(format!("{what}: expected view {member} alone, reported {found:?}"));
-        }
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    // where a pin's condition does not hold, it asks for nothing. Every view's stage tombstone is put at a stamp of no event,
-    // which the stamp pin sees on all five where it applies
-    let mut at_no_event = pinned.clone();
-    for v in &mut at_no_event {
-        stage(Some(other))(v);
-    }
-    assert_eq!(reported(&at_no_event), BTreeSet::from([0, 1, 2, 3, 4]), "premise: the pin applies");
-    let binding = (bound_at, FoldEvent::Bind { physical: PHYSICAL.into() });
-    let unmet_conditions = [
-        // no binding bound the name out, so the joiner after the release is reported, alone, for the identity it lacks; and
-        // no binding bound the stage, so no stamp is asked of it
-        ("a drop alone", vec![(dropped_at, FoldEvent::Drop)], BTreeSet::<usize>::from([3])),
-        // the drop is not the next event after the stage's binding
-        (
-            "another binding next, then the drop",
-            vec![
-                binding.clone(),
-                (dropped_at, FoldEvent::Bind { physical: "orders.__stg.y".into() }),
-                (recreated_at, FoldEvent::Drop),
-            ],
-            BTreeSet::new(),
-        ),
-        // the next event is a drop of the database, not of the name
-        (
-            "a drop of the database next",
-            vec![
-                binding,
-                (dropped_at, FoldEvent::DatabaseDrop),
-                (recreated_at, FoldEvent::Recreate { physical: "orders.recreated".into() }),
-            ],
-            BTreeSet::new(),
-        ),
-    ];
-    for (what, register, wanted) in unmet_conditions {
-        let mut want = bound.clone();
-        want.answer.register = register;
-        assert_eq!(reported_under(&want, &at_no_event), wanted, "{what}");
+    assert_eq!(reported(&held_all), BTreeSet::new(), "every member and joiner holds both marks");
+    for member in 0..held_all.len() {
+        let mut missing_id = held_all.clone();
+        missing_id[member].own_tombstone = None;
+        assert_eq!(
+            reported(&missing_id),
+            BTreeSet::from([member]),
+            "missing identity mark on {member}"
+        );
+        let mut missing_stage = held_all.clone();
+        missing_stage[member].physicals.get_mut(PHYSICAL).unwrap().collection_tombstone = None;
+        assert_eq!(
+            reported(&missing_stage),
+            BTreeSet::from([member]),
+            "missing stage mark on {member}"
+        );
     }
 }
 
@@ -2557,13 +2444,8 @@ fn a_database_drops_burial_below_the_floor_is_not_pinned() {
         "premise: the floor the function names is C's drop of orders at 210: {entry:?}"
     );
     assert!(
-        ledger.entries.iter().any(|(stamp, (entry, of))| {
-            entry.collection == id
-                && of.is_some()
-                && stamp.hlc.wall_ms == base + 170
-                && *stamp < floor
-        }),
-        "premise: a database drop buried orders at 170, below that floor"
+        !ledger.entries.iter().any(|(_, (entry, of))| entry.collection == id && of.is_some()),
+        "a database drop buries at its own stamp and mints no separate per-collection burial entry"
     );
 }
 
@@ -2706,18 +2588,18 @@ const MEASURED: &[(&[Kind], usize, usize, &[Column])] = &[
             Column::Options,
         ],
     ),
-    (&[Kind::Create, Kind::DatabaseDrop], 14, 8, &[Column::Documents, Column::LiveRows]),
-    (&[Kind::Create, Kind::Touch, Kind::DatabaseDrop], 14, 10, &[]),
+    (&[Kind::Create, Kind::DatabaseDrop], 14, 0, &[Column::Documents, Column::LiveRows]),
+    (&[Kind::Create, Kind::Touch, Kind::DatabaseDrop], 14, 0, &[]),
     (
         &[Kind::Create, Kind::Drop, Kind::DatabaseDrop],
         4,
-        4,
+        0,
         &[Column::Serves, Column::Identity, Column::Documents, Column::LiveRows],
     ),
     (
         &[Kind::Create, Kind::Touch, Kind::Drop, Kind::DatabaseDrop],
         4,
-        2,
+        0,
         &[Column::Documents, Column::LiveRows],
     ),
 ];
@@ -2953,7 +2835,7 @@ fn generated_plain_schedules_hold_the_measured_floor() {
             for (name, want, views) in &run.names {
                 let of_these_kinds = drawn.entry(want.kinds.clone()).or_default();
                 of_these_kinds.0 += 1;
-                of_these_kinds.1 += usize::from(want.pinned_at(LANDED, CONVERTED).is_some());
+                of_these_kinds.1 += usize::from(want.burial_above_the_floor.is_some());
                 let differences = compare(want, views);
                 for column in columns(!want.answer.register.is_empty()) {
                     if views.iter().any(|v| shows(column, want, v, &views[0])) {
@@ -3089,46 +2971,15 @@ fn swapped_generator_emits_at_most_one_creator_binding_per_stage_and_round_trips
 }
 
 /// Generated schedules that include `Stage` and `Bind` steps, run on both `Route::Entries` and
-/// `Route::Pages` and judged under the pins not yet lifted.
-///
-/// While arrival kinds are not yet converted onto the register function, swapped names may differ
-/// in the columns covered by the remaining unconverted-arrival pins (`Serves`, `Identity`,
-/// `Register`, `Superseded`, `Presence`, `Ended`, `EndedShadow`). Every non-swapped name must agree
-/// in every column, every swapped name must reach a clean quiet state with zero leftovers and agree
-/// in every other column (`Floor`, `Alive`, `Invalid`, `Documents`, `LiveRows`, `Tombstones`,
-/// `OwnTombstone`, `DatabaseTombstone`, `EffectiveFloor`, `Options`, `Names`, `PhysicalRows`,
-/// `PhysicalTombstones`, `PhysicalOptions`, `PhysicalNames`, `Level`), and once all arrival kinds
-/// are converted and the remaining register changes land, the exemption lifts automatically.
+/// `Route::Pages`. Every name (plain and swapped alike) must reach a clean quiet state with zero
+/// leftovers and agree with the register function and every other member in every compared column.
 #[test]
 fn generated_swapped_schedules_agree_under_the_pins() {
-    const UNCONVERTED_SWAPPED_PIN: Key = Key {
-        lifts: Lifts::All(&[
-            Change::NoSeed,
-            Change::DropRule,
-            Change::DatabaseBurials,
-            Change::CreationArm,
-            Change::FirstRow,
-            Change::NoScopedStage,
-        ]),
-        kinds: &[Kind::Create, Kind::Drop, Kind::DatabaseDrop, Kind::Stage, Kind::Bind],
-    };
-    const PINNED_SWAPPED_COLUMNS: &[Column] = &[
-        Column::Serves,
-        Column::Identity,
-        Column::Register,
-        Column::Superseded,
-        Column::Presence,
-        Column::Ended,
-        Column::EndedShadow,
-    ];
-    let allow_unconverted = !UNCONVERTED_SWAPPED_PIN.lifted(LANDED, CONVERTED);
-
     let start = env_u64("EQ_SWAP_SEED_START", 0);
     let count = env_u64("EQ_SWAP_SEEDS", DEFAULT_SWAP_SEEDS);
     let started = std::time::Instant::now();
     let mut cells: BTreeMap<(Kinds, Column), Vec<String>> = BTreeMap::new();
     let mut drawn: BTreeMap<Kinds, usize> = BTreeMap::new();
-    let mut pinned_hits: BTreeMap<Column, usize> = BTreeMap::new();
     let mut errors = Vec::new();
     let mut swapped_names = 0usize;
     for seed in start..start + count {
@@ -3158,10 +3009,6 @@ fn generated_swapped_schedules_agree_under_the_pins() {
                     if of_members.is_empty() {
                         continue;
                     }
-                    if allow_unconverted && has_swap && PINNED_SWAPPED_COLUMNS.contains(&column) {
-                        *pinned_hits.entry(column).or_default() += 1;
-                        continue;
-                    }
                     cells.entry((want.kinds.clone(), column)).or_default().push(format!(
                         "seed {seed} {route:?} {name}, {}\n        {}",
                         of_members.join("; "),
@@ -3172,7 +3019,7 @@ fn generated_swapped_schedules_agree_under_the_pins() {
         }
     }
     let mut report = format!(
-        "EQ swapped, {count} seeds from {start}, {swapped_names} swapped name runs, pinned hits {pinned_hits:?}, in {:?}:\n",
+        "EQ swapped, {count} seeds from {start}, {swapped_names} swapped name runs, in {:?}:\n",
         started.elapsed()
     );
     for (kinds, names) in &drawn {
@@ -3201,5 +3048,5 @@ fn generated_swapped_schedules_agree_under_the_pins() {
         errors.len(),
         errors.join("\n")
     );
-    assert!(cells.is_empty(), "swapped members differ outside the pins:\n{report}");
+    assert!(cells.is_empty(), "swapped members differ:\n{report}");
 }

@@ -926,8 +926,8 @@ fn shapes_end_as_the_flip_first_member(w: &World, below: bool) {
     window(&flip_first, std::slice::from_ref(&w.life[1]));
     assert_eq!(
         logical_drops_in_effect(&flip_first),
-        1,
-        "premise: the drop took effect below the stage"
+        usize::from(below),
+        "premise: a drop is logical iff a stage was created below it (below={below})"
     );
     the_end_state(&flip_first, "the flip, then the drop");
 
@@ -1246,11 +1246,11 @@ fn a_drop_arriving_between_two_parked_bindings_floors_both_physicals() {
         );
         m.apply_batch(std::slice::from_ref(&w.bind_second))
             .expect("the second binding is stored ahead");
-        // the only route to the seed here is the park of the second binding: nothing is released yet, and the drop met no event of the name
+        // no drop is seeded into REGISTER when the second binding is parked: the drop fact alone floors both physicals on release
         assert_eq!(
             logical_drops_in_effect(&m),
-            1,
-            "an event parked after the drop seeds it at park time, with the first binding still only parked ({how:?})"
+            0,
+            "parking the second binding puts no spurious drop in REGISTER ({how:?})"
         );
         release_bindings(&m, &[&w.bind_first, &w.bind_second], how);
         assert_eq!(
@@ -1754,8 +1754,8 @@ fn a_post_drop_row_unique_index_at_or_below_a_plain_drop_is_not_built_by_the_fli
     }
     assert_eq!(
         logical_drops_in_effect(&m),
-        1,
-        "premise: still only the older logical drop in REGISTER"
+        2,
+        "premise: the older logical drop and the database drop above FIRST are both in REGISTER"
     );
     assert_eq!(
         crate::ended_marks::drops_floor_at(

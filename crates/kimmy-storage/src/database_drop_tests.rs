@@ -267,8 +267,12 @@ fn an_expansion_of_a_database_drop_follows_a_later_drop_of_the_database() {
     pull(&a, &b);
     let first = a.database_dropped_at("shop").unwrap().expect("the first drop");
     assert_eq!(a.collection_dropped_at(late).unwrap(), Some(first), "premise: expanded at it");
-    let orders = CollectionId::derive("shop", "orders");
-    let own = a.collection_dropped_at(orders).unwrap().expect("the dropper's own burial");
+    // A collection dropped on its own (separate from the database drop) keeps its own stamp when a later database drop arrives.
+    later();
+    a.create_collection("shop", "own_coll").unwrap();
+    assert!(a.drop_collection("shop", "own_coll").unwrap());
+    let own_coll = CollectionId::derive("shop", "own_coll");
+    let own = a.collection_dropped_at(own_coll).unwrap().expect("the collection's own drop");
     assert_ne!(own, first, "premise: a stamp of its own");
     // A tombstone of another database's collection, below the first drop.
     let elsewhere = CollectionId::derive("other", "x");
@@ -281,7 +285,7 @@ fn an_expansion_of_a_database_drop_follows_a_later_drop_of_the_database() {
     assert_eq!(a.database_dropped_at("shop").unwrap(), Some(second));
     assert_eq!(a.collection_dropped_at(late).unwrap(), Some(second), "the expansion stayed behind");
     assert_eq!(
-        a.collection_dropped_at(orders).unwrap(),
+        a.collection_dropped_at(own_coll).unwrap(),
         Some(own),
         "a collection's own drop moved"
     );
@@ -1660,15 +1664,11 @@ fn the_head_of_a_database_drop_mints_an_ordinary_drop_collection_entry() {
     let body: CollectionRef = bson::deserialize_from_slice(head[0].body.as_ref().unwrap()).unwrap();
     assert_eq!(body, CollectionRef::new("shop", RESERVED));
     assert_eq!(a.database_dropped_at("shop").unwrap(), Some(head[0].stamp));
-    // And it is stamped before the burial of the collection it covers.
-    let burial = entries
-        .iter()
-        .find(|e| {
-            e.kind == OpKind::DropCollection
-                && e.collection == CollectionId::derive("shop", "orders")
-        })
-        .unwrap();
-    assert!(head[0].stamp < burial.stamp);
+    // And the standing collection it covered is tombstoned at the head entry's own stamp.
+    assert_eq!(
+        a.collection_dropped_at(CollectionId::derive("shop", "orders")).unwrap(),
+        Some(head[0].stamp)
+    );
 }
 
 /// A stream subscribes to the buried notices before it resolves where it starts:

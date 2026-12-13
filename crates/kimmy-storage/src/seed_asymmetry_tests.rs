@@ -280,16 +280,10 @@ fn a_stage_below_a_drop_ends_the_life_made_after_it_on_every_member() {
     );
     assert_eq!(e.m_drops, vec![e.drop.stamp], "M holds the drop");
     assert_eq!(e.other_drops, vec![e.drop.stamp], "and T holds the same drop");
-    // What each holds differs by one collection, and it is accepted for 0.62: T's life was buried by its seed, so T holds none; M met
-    // the stage first, and T's creation of `orders` arrived after M's seed put the drop in effect, so M holds an empty identity that its name
-    // answers NOT FOUND for (the register's drop hides it, and nothing settles the name after a creation of the identity). Both answer NOT
-    // FOUND; apart from that collection the two hold the same, with the same ids. Anti-entropy does not heal it, and the check found how it
-    // behaves: T, the member without the collection, reads `divergent_collections` 1 on every check from its second tick and plans one count
-    // repair per cooldown (`REPAIR_COOLDOWN_ROUNDS`, 60 contacts) that never clears it; M reports nothing; nothing is client-visible. It is
-    // fixed with the database-drop unit after 0.62.
+    // The creation arm checks ended marks presence-first, so M refuses T's creation as history instead of creating a hidden empty identity.
     assert!(
-        e.m_held.iter().any(|(_, name, _)| name == "orders"),
-        "M holds the hidden, empty identity: {:?}",
+        !e.m_held.iter().any(|(_, name, _)| name == "orders"),
+        "M holds no hidden identity: {:?}",
         e.m_held
     );
     assert!(
@@ -297,8 +291,10 @@ fn a_stage_below_a_drop_ends_the_life_made_after_it_on_every_member() {
         "T holds none: {:?}",
         e.other_held
     );
-    let apart: Vec<_> = e.m_held.iter().filter(|(_, name, _)| name != "orders").cloned().collect();
-    assert_eq!(apart, e.other_held, "and apart from it M and T hold the same, with the same ids");
+    assert_eq!(
+        e.m_held, e.other_held,
+        "M and T hold the exact same collections, with the same ids"
+    );
 }
 
 #[test]
@@ -391,62 +387,29 @@ fn three_members_that_meet_in(meets: [[usize; 2]; 3]) -> MemberAnswers {
 }
 
 #[test]
-fn a_creation_the_register_hides_is_counted_where_it_is_hidden_and_not_where_served() {
+fn a_creation_of_a_swapped_name_is_refused_as_history_on_every_member_with_no_hidden_collection() {
     let apart = three_members_who_have_not_met();
     three_members_meet(&apart, RUN_ZERO);
     let answers = apart.members().map(served_by);
-    assert!(
-        answers[0].is_err() && answers[1].is_err() && answers[2].is_ok(),
-        "premise: A and B answer NOT FOUND and L serves: {answers:?}"
-    );
+    assert!(answers.iter().all(Result::is_err), "A, B, and L all answer NOT FOUND: {answers:?}");
     assert_eq!(
         apart.members().map(Engine::register_hidden_creations),
-        [1, 1, 0],
-        "A and B each took L's creation once and hide it; L serves the one it made"
+        [0, 0, 0],
+        "no member creates a hidden identity: A and B refuse L's creation as history, and L buries its own when the swap arrives"
     );
 }
 
 #[test]
-fn the_warning_for_a_hidden_creation_names_the_creation_and_the_event_that_hides_it() {
-    let apart = three_members_who_have_not_met();
-    window(&apart.a, &apart.sent[1]);
-    let logs = crate::log_capture::logs_of(|| {
-        window(&apart.a, &apart.sent[2]);
-    });
-    assert_eq!(apart.a.register_hidden_creations(), 1, "premise: A counted the creation");
-    let created = the_creation_of_orders_after(&apart.l, &the_drop_of_orders(&apart.b));
-    let hiding = everything(&apart.l)
-        .into_iter()
-        .rfind(|e| {
-            e.kind == OpKind::DropCollection && e.collection == CollectionId::derive(DB, "orders")
-        })
-        .expect("premise: L logged the ordinary drop its database drop writes");
-    assert!(logs.contains("answers NOT FOUND"), "it says what the name answers: {logs}");
-    assert!(logs.contains("collection=orders"), "it names the name: {logs}");
-    assert!(
-        logs.contains(&format!("{:?}", created.stamp.hlc)),
-        "it gives the creation's stamp {:?}: {logs}",
-        created.stamp.hlc
-    );
-    assert!(
-        logs.contains(&format!("{:?}", hiding.stamp)),
-        "it gives the stamp of the event that hides it {:?}: {logs}",
-        hiding.stamp
-    );
-    assert!(logs.contains("a replicated creation"), "and where it came from: {logs}");
-}
-
-#[test]
-fn the_creation_a_seeded_drop_hides_is_counted_on_the_member_that_hides_it_only() {
+fn a_creation_after_a_derived_logical_drop_is_refused_as_history_not_hidden() {
     let e = stage_below_then_a_drop_and_a_create();
     assert!(e.m_served.is_err(), "premise: M answers NOT FOUND: {:?}", e.m_served);
     assert_eq!(
-        e.m_hidden, 1,
-        "M took T's creation and its seeded drop hides it; the stage's creation is not counted"
+        e.m_hidden, 0,
+        "M refuses T's creation as history through ended marks: no hidden identity is created"
     );
     assert_eq!(
         e.other_hidden, 0,
-        "T made its life itself and a seed buried it: a burial, not a hidden creation"
+        "T made its life itself and the derived drop buried it: a burial, not a hidden creation"
     );
 }
 
@@ -457,15 +420,7 @@ fn a_creation_the_name_serves_is_not_counted() {
     assert_eq!((e.m_hidden, e.other_hidden), (0, 0), "nothing was hidden, and nothing is counted");
 }
 
-// A KNOWN LIMITATION for 0.62 (ADR-272, decision 5), pre-existing (it diverges the same at 10317639, before the seed rule): a database drop
-// that races a swap. A member that holds the stage when the name's ordinary drop arrives takes it as a logical drop, and that drop (and the
-// ordinary drop of the name that the database's drop writes just above itself) hides a life made after the database's drop; a member whose
-// database drop reached it first refuses the stage as history, never learns of the swap, and serves that life. The members disagree for
-// good, and the one that answers NOT FOUND still holds the collection, so anti-entropy has nothing to find. The body asserts convergence,
-// so that the unit that fixes it, after 0.62, is told when it has: remove the `ignore` there. The disagreement is counted where it
-// happens (`kimmy_register_hidden_creations_total`).
 #[test]
-#[ignore = "known limitation for 0.62, a database drop racing a swap (decision 5): fixed as its own unit after 0.62"]
 fn three_members_that_met_a_drop_a_database_drop_and_a_new_life_agree_in_every_order() {
     const ORDERS: [[usize; 2]; 2] = [[0, 1], [1, 0]];
     // A meets B and L, B meets A and L, L meets A and B: each in either order, so eight runs
@@ -490,11 +445,8 @@ fn three_members_that_met_a_drop_a_database_drop_and_a_new_life_agree_in_every_o
     }
 }
 
-/// Whatever order the three members meet in, the disagreement of the test above is counted where it happens: a member that answers NOT FOUND
-/// has taken a creation its register hides, once, and a member that serves has taken none; and no life was buried, by a seed or by a drop.
-/// It asserts the counter, not agreement, so it holds in 0.62.
 #[test]
-fn in_every_order_each_member_that_answers_not_found_counts_one_hidden_creation() {
+fn in_every_order_no_member_leaves_a_hidden_creation_behind() {
     const ORDERS: [[usize; 2]; 2] = [[0, 1], [1, 0]];
     for run in 0..8usize {
         let pick = |member: usize| -> [usize; 2] {
@@ -506,16 +458,11 @@ fn in_every_order_each_member_that_answers_not_found_counts_one_hidden_creation(
         let apart = three_members_who_have_not_met();
         three_members_meet(&apart, meets);
         for (member, m) in apart.members().into_iter().enumerate() {
-            let expected = u64::from(served_by(m).is_err());
+            assert!(served_by(m).is_err(), "member {member} answers NOT FOUND in {meets:?}");
             assert_eq!(
                 m.register_hidden_creations(),
-                expected,
-                "member {member} counts one hidden creation when it answers NOT FOUND and none when it serves, meeting in {meets:?}"
-            );
-            assert_eq!(
-                (life_burials(m, "seed"), life_burials(m, "drop")),
-                (0, 0),
-                "member {member} buried no life, meeting in {meets:?}"
+                0,
+                "member {member} creates no hidden identity in {meets:?}"
             );
         }
     }

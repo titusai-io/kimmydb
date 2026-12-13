@@ -369,6 +369,50 @@ pub(crate) fn record_collection_drop_in(
     Ok(())
 }
 
+/// Whether `DROP_FACTS` already holds a fact under `scope` at `stamp`.
+pub(crate) fn has_fact_read(
+    txn: &redb::ReadTransaction,
+    scope: CollectionId,
+    stamp: &Stamp,
+) -> Result<bool> {
+    match txn.open_table(tables::DROP_FACTS) {
+        Ok(table) => Ok(table.get(fact_key(scope, stamp).as_slice())?.is_some()),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Record a drop fact under `id` at `stamp` without touching `by_parent` or `COLLECTIONS_DROPPED`: used when a plain drop arrives
+/// below a higher tombstone already held (for example, a binding's burial stamp on a swapped name's identity) so the register
+/// function still sees the drop fact. Returns `true` if the fact was newly inserted.
+pub(crate) fn record_drop_fact_only_in(
+    txn: &redb::WriteTransaction,
+    id: CollectionId,
+    names: Option<(&str, &str)>,
+    stamp: &Stamp,
+) -> Result<bool> {
+    let key = fact_key(id, stamp);
+    let value = fact_value(names);
+    let inserted = {
+        let mut table = txn.open_table(tables::DROP_FACTS)?;
+        let already =
+            table.get(key.as_slice())?.is_some_and(|held| held.value() == value.as_slice());
+        if !already {
+            table.insert(key.as_slice(), value.as_slice())?;
+            true
+        } else {
+            false
+        }
+    };
+    if inserted {
+        match names {
+            Some((db, name)) => note_name(db, name),
+            None => note_id(id),
+        }
+    }
+    Ok(inserted)
+}
+
 /// Record a drop of the database whose drop is filed under `id` at `stamp`: the fact under the database's id (with the database's name
 /// where the caller has it), and the `by_database` marks that carried the previous drop of the database, which move on with the
 /// tombstones that follow it.
@@ -842,6 +886,14 @@ fn take_noted() -> Noted {
     NOTED.with(|noted| std::mem::take(&mut *noted.borrow_mut()))
 }
 
+/// The swapped names the writers noted since the transaction began, resolved to `(database, logical)`.
+pub(crate) fn take_names_to_settle(
+    txn: &redb::WriteTransaction,
+) -> Result<BTreeSet<(String, String)>> {
+    let noted = take_noted();
+    names_to_settle(txn, noted)
+}
+
 /// The swapped names the noted names and ids stand for, as (database, logical).
 fn names_to_settle(
     txn: &redb::WriteTransaction,
@@ -865,15 +917,6 @@ fn names_to_settle(
         }
     }
     Ok(names)
-}
-
-/// What a commit's settle pass found for one swapped name's definition floor: the name, what the fold says it serves,
-/// and `L*` (the newest drop of the name or its database strictly below the visible event, or any drop when nothing is served).
-pub(crate) struct SettledFloor {
-    pub(crate) db: String,
-    pub(crate) logical: String,
-    pub(crate) serves: kimmy_core::register_function::Serves,
-    pub(crate) floor: kimmy_core::Hlc,
 }
 
 /// What the function over a name's register answers for it, as the stamp each id it names is ended by: the identity's `superseded`,
@@ -939,43 +982,30 @@ pub(crate) fn settle(txn: &redb::WriteTransaction, db: &str, logical: &str) -> R
 
 /// The whole answer of the function over what this member holds of the name, the physicals the facts name, and the
 /// bounded definition floor `L*`. [`settle`] keeps what it writes of it: `superseded`, `dead`, `register`, `serves`, and `L*`.
+///
+/// Facts are merged in precedence order so a database drop already stored in `REGISTER` as `LogicalDrop` keeps its
+/// `DatabaseDrop` kind, and a database drop parked ahead of its position in `REGISTER_INFO` or still held in
+/// `OPLOG_HELD` is withheld until its release.
 pub(crate) fn fold_of_what_is_held(
     txn: &redb::WriteTransaction,
     db: &str,
     logical: &str,
 ) -> Result<(kimmy_core::register_function::Answer, BTreeSet<String>, Option<kimmy_core::Hlc>)> {
     let inputs = crate::register::name_inputs(txn, db, logical)?;
+    let parked_drops = crate::register::parked_drops_of(txn, db, logical)?;
+    let held_oplog = txn.open_table(tables::OPLOG_HELD)?;
+    let is_held = |stamp: &Stamp| -> Result<bool> {
+        Ok(held_oplog.get(crate::codec::oplog_key(stamp).as_slice())?.is_some())
+    };
     let mut facts: BTreeMap<Stamp, FoldKind> = BTreeMap::new();
     let mut physicals: BTreeSet<String> = BTreeSet::new();
     physicals.insert(logical.to_string());
-    for stage in &inputs.stages {
-        physicals.insert(stage.physical.clone());
-        facts.insert(
-            stage.meta.created,
-            FoldKind::StageCreate { physical: stage.physical.clone(), stage: stage.meta.info },
-        );
-    }
-    for (stamp, event) in &inputs.events {
-        let kind = match event {
-            RegisterEvent::Bind { physical } => {
-                physicals.insert(physical.clone());
-                FoldKind::Bind { physical: physical.clone() }
-            }
-            RegisterEvent::Create { physical } => {
-                physicals.insert(physical.clone());
-                FoldKind::Recreate { physical: physical.clone() }
-            }
-            RegisterEvent::LogicalDrop => FoldKind::Drop { database_drop: None },
-        };
-        facts.insert(*stamp, kind);
-    }
     {
         let drops = txn.open_table(tables::DROP_FACTS)?;
-        for fact in facts_in(&drops, CollectionId::derive(db, logical))? {
-            facts.entry(fact.stamp).or_insert(FoldKind::Drop { database_drop: None });
-        }
         for fact in facts_in(&drops, database_drop_id(db))? {
-            facts.entry(fact.stamp).or_insert(FoldKind::DatabaseDrop);
+            if !parked_drops.contains(&fact.stamp) && !is_held(&fact.stamp)? {
+                facts.insert(fact.stamp, FoldKind::DatabaseDrop);
+            }
         }
     }
     {
@@ -987,12 +1017,48 @@ pub(crate) fn fold_of_what_is_held(
         for row in rows.range(lo.as_slice()..=hi.as_slice())? {
             let (key, value) = row?;
             let stamp = crate::codec::decode_oplog_key(&key.value()[8..])?;
+            if parked_drops.contains(&stamp) {
+                continue;
+            }
             let kind = match value.value().first() {
                 Some(&KIND_DROP) => FoldKind::Drop { database_drop: None },
-                Some(&KIND_DATABASE_DROP) => FoldKind::DatabaseDrop,
+                Some(&KIND_DATABASE_DROP) => {
+                    if is_held(&stamp)? {
+                        continue;
+                    }
+                    FoldKind::DatabaseDrop
+                }
                 _ => return Err(corrupt("a register drop row of a kind that is not one")),
             };
             facts.entry(stamp).or_insert(kind);
+        }
+    }
+    {
+        let drops = txn.open_table(tables::DROP_FACTS)?;
+        for fact in facts_in(&drops, CollectionId::derive(db, logical))? {
+            facts.entry(fact.stamp).or_insert(FoldKind::Drop { database_drop: None });
+        }
+    }
+    for stage in &inputs.stages {
+        physicals.insert(stage.physical.clone());
+        facts.insert(
+            stage.meta.created,
+            FoldKind::StageCreate { physical: stage.physical.clone(), stage: stage.meta.info },
+        );
+    }
+    for (stamp, event) in &inputs.events {
+        match event {
+            RegisterEvent::Bind { physical } => {
+                physicals.insert(physical.clone());
+                facts.insert(*stamp, FoldKind::Bind { physical: physical.clone() });
+            }
+            RegisterEvent::Create { physical } => {
+                physicals.insert(physical.clone());
+                facts.insert(*stamp, FoldKind::Recreate { physical: physical.clone() });
+            }
+            RegisterEvent::LogicalDrop => {
+                facts.entry(*stamp).or_insert(FoldKind::Drop { database_drop: None });
+            }
         }
     }
     let facts: Vec<FoldFact> =
@@ -1002,46 +1068,68 @@ pub(crate) fn fold_of_what_is_held(
     Ok((answer, physicals, floor))
 }
 
-/// Settle every swapped name the writers noted since the transaction began: write the register's mark under every id it names (an
-/// overwrite, and a clear where the function ends nothing) and the register's drop rows. Runs at the commit of a writer, in its
-/// transaction, so a mark and the rows it was settled from reach disk together. Returns the bounded definition floor `L*` for each
-/// noted name that has one, so the commit raises `definition_floor` and floors held definitions in the same transaction.
-pub(crate) fn run_pass(txn: &redb::WriteTransaction) -> Result<Vec<SettledFloor>> {
-    let noted = take_noted();
-    let mut floors = Vec::new();
-    for (db, logical) in names_to_settle(txn, noted)? {
-        let settled = settle(txn, &db, &logical)?;
-        {
-            let mut table = txn.open_table(tables::ENDED_MARKS)?;
-            for (id, stamp) in &settled.ids {
-                let mut marks = marks_in(&table, *id)?;
-                if marks.by_register == *stamp {
-                    continue;
-                }
-                marks.by_register = *stamp;
-                store_marks(&mut table, *id, &marks)?;
-            }
-        }
-        {
-            let mut rows = txn.open_table(tables::REGISTER_DROPS)?;
-            let id = CollectionId::derive(&db, &logical);
-            for (stamp, event) in &settled.drops {
-                let kind = match event {
-                    FoldEvent::Drop => KIND_DROP,
-                    FoldEvent::DatabaseDrop => KIND_DATABASE_DROP,
-                    _ => continue,
-                };
-                let key = fact_key(id, stamp);
-                if rows.get(key.as_slice())?.is_none_or(|held| held.value() != [kind]) {
-                    rows.insert(key.as_slice(), [kind].as_slice())?;
-                }
-            }
-        }
-        if let Some(floor) = settled.definition_floor {
-            floors.push(SettledFloor { db, logical, serves: settled.serves, floor });
+/// Remove a drop fact and any derived register drop row at one exact `(id, stamp)` when a non-drop
+/// register event (`Bind` or `Create`) arrives at that exact stamp (proving the earlier tombstone at that
+/// stamp was the event's own burial carried as a bare tombstone, not a collection drop).
+pub(crate) fn clear_drop_fact_and_register_drop_at(
+    txn: &redb::WriteTransaction,
+    id: CollectionId,
+    stamp: &Stamp,
+) -> Result<()> {
+    let key = fact_key(id, stamp);
+    txn.open_table(tables::DROP_FACTS)?.remove(key.as_slice())?;
+    txn.open_table(tables::REGISTER_DROPS)?.remove(key.as_slice())?;
+    Ok(())
+}
+
+/// Write the register's `by_register` marks (for every physical and its shadow) and `REGISTER_DROPS` rows
+/// derived from `answer` in `txn`.
+pub(crate) fn write_settled_marks_and_drops(
+    txn: &redb::WriteTransaction,
+    db: &str,
+    logical: &str,
+    answer: &kimmy_core::register_function::Answer,
+    physicals: &BTreeSet<String>,
+) -> Result<()> {
+    let mut ids = BTreeMap::new();
+    for physical in physicals {
+        let stamp = if physical == logical {
+            answer.superseded.get(physical).copied().flatten()
+        } else {
+            answer.dead.get(physical).copied()
+        };
+        ids.insert(CollectionId::derive(db, physical), stamp);
+        if let Some(shadow) = shadow_id(db, physical) {
+            ids.insert(shadow, stamp);
         }
     }
-    Ok(floors)
+    {
+        let mut table = txn.open_table(tables::ENDED_MARKS)?;
+        for (id, stamp) in &ids {
+            let mut marks = marks_in(&table, *id)?;
+            if marks.by_register == *stamp {
+                continue;
+            }
+            marks.by_register = *stamp;
+            store_marks(&mut table, *id, &marks)?;
+        }
+    }
+    {
+        let mut rows = txn.open_table(tables::REGISTER_DROPS)?;
+        let id = CollectionId::derive(db, logical);
+        for (stamp, event) in &answer.register {
+            let kind = match event {
+                FoldEvent::Drop => KIND_DROP,
+                FoldEvent::DatabaseDrop => KIND_DATABASE_DROP,
+                _ => continue,
+            };
+            let key = fact_key(id, stamp);
+            if rows.get(key.as_slice())?.is_none_or(|held| held.value() != [kind]) {
+                rows.insert(key.as_slice(), [kind].as_slice())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 // -- Retention ---------------------------------------------------------------------------------------------------------------

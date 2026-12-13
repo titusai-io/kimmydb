@@ -632,7 +632,6 @@ fn two_creations_with_a_database_drop_between_them_leave_every_member_with_the_s
 /// database drop, three members that all hold the collection: the author (m0), and two that take the author's drop entries, in three deliveries (the database drop alone; all of the author's drop entries in
 /// log order; all of them reversed). A member that never held the collection is NOT asserted (it has no own tombstone: gap 2's residue).
 #[test]
-#[ignore = "F2: a database drop's burials are stamped at D, not minted"]
 fn f2_the_database_drops_own_entries_act_as_of_d_every_members_own_collection_tombstone_is_at_d() {
     let (s, _ds) = with_orders();
     let identity = CollectionId::derive(DB, "orders");

@@ -23,6 +23,7 @@
 //! creation itself. A creation stamped at or before `S` that arrives after it
 //! is refused.
 
+use redb::ReadableDatabase;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -252,7 +253,22 @@ impl Engine {
     /// is contiguous for its origin.
     pub(crate) fn record_database_drop(&self, db: &str) -> Result<Stamp> {
         let txn = self.begin_write(WriterHolder::Ddl)?;
-        let stamp = self.next_stamp();
+        // Mint above every collection currently standing in `db`, so each burial stamped at `stamp` is strictly above
+        // the life it ends (`ADR-236`) and no per-collection drop entry above `stamp` is needed.
+        let floor = {
+            let collections = txn.open_table(crate::tables::COLLECTIONS)?;
+            let mut max_created: Option<Hlc> = None;
+            for row in collections.range((db, "")..=(db, "\u{10FFFF}"))? {
+                let (key, value) = row?;
+                if key.value().0 != db {
+                    break;
+                }
+                let meta: CollectionMeta = serde_json::from_slice(value.value())?;
+                max_created = Some(max_created.map_or(meta.created, |prev| prev.max(meta.created)));
+            }
+            max_created.map(|hlc| Stamp::new(hlc, self.node_id(), self.epoch()))
+        };
+        let stamp = self.next_stamp_above(floor);
         let id = database_drop_id(db);
         Self::record_database_tombstone_in(&txn, id, Some(db), stamp)?;
         let entry = ddl_entry(
@@ -410,6 +426,24 @@ impl Engine {
         notice: &mut Vec<BuriedCollection>,
         checkpoint: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
+        // A database drop parked ahead of its position waits for its release on any swapped name that parked it, while
+        // plain collections in the same database are buried at once.
+        let base = vector_meta::base_name(&collection.name).unwrap_or(&collection.name);
+        let logical = kimmy_core::swap::logical_of_stage(base)
+            .or_else(|| kimmy_core::logical_of_recreation(base))
+            .unwrap_or(base);
+        {
+            let txn = self.db().begin_read()?;
+            if crate::register::has_parked_drop_read(&txn, db, logical, &dropped)?
+                || (crate::register::is_swapped(&txn, db, logical)?
+                    && txn
+                        .open_table(tables::OPLOG_HELD)?
+                        .get(codec::oplog_key(&dropped).as_slice())?
+                        .is_some())
+            {
+                return Ok(());
+            }
+        }
         if collection.created <= dropped.hlc {
             // A life the database's drop covers is dropped as a collection's drop
             // at the same stamp drops it (ADR-236, amending ADR-229's "writes and

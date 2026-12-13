@@ -2278,7 +2278,7 @@ struct JudgedStanding {
 /// What a batch counts a schema change as, once [`Engine::apply_ddl`] has
 /// dealt with it.
 #[derive(Debug)]
-enum DdlOutcome {
+pub(crate) enum DdlOutcome {
     Applied,
     /// The change is already held here as sent — its entry is in the oplog
     /// under its stamp, byte for byte — so appending it would commit nothing
@@ -2712,13 +2712,8 @@ impl Engine {
             // A definition stamped above the floor of a collection that is gone here makes it again from its row, after the
             // bound and before the change is applied to what then stands; a remake that meets the drop's rows still to be purged leaves the
             // entry untaken
-            if matches!(
-                entry.kind,
-                OpKind::CreateIndex
-                    | OpKind::DropIndex
-                    | OpKind::ConfigureValidator
-                    | OpKind::ConfigureVectors
-            ) && self.memo_gone_plan(memo, entry.collection)?.wants(Some(entry.stamp.hlc))
+            if kimmy_core::register_function::is_a_touch(entry.kind)
+                && self.memo_gone_plan(memo, entry.collection)?.wants(Some(entry.stamp.hlc))
             {
                 self.refuse_if_past_the_bound(&entry.stamp, None)?;
                 if let Some(name) =
@@ -2835,7 +2830,9 @@ impl Engine {
         // A document or a delete stamped above the floor of a collection that is gone here makes it again from its row, before it
         // is judged: the run is committed first, as for a schema change, since the remake takes the writer. A Q7 loss record does not (it is
         // parked by its own rule), and one that meets the drop's rows still to be purged is left untaken.
-        if !entry.kind.is_loss_record() && self.memo_collection(memo, entry.collection)?.is_none() {
+        if kimmy_core::register_function::is_a_touch(entry.kind)
+            && self.memo_collection(memo, entry.collection)?.is_none()
+        {
             if self.memo_gone_plan(memo, entry.collection)?.wants(Some(entry.stamp.hlc)) {
                 self.commit_run(run)?;
                 if let Some(name) =
@@ -3124,7 +3121,7 @@ impl Engine {
     /// error; `Refused` means this node's current state cannot take the
     /// definition, which is a divergence to count rather than a round to fail
     /// — see [`settle`] for both. Neither appends the originating entry.
-    fn apply_ddl(
+    pub(crate) fn apply_ddl(
         &self,
         entry: &OplogEntry,
         position: crate::engine::Position,
@@ -3200,50 +3197,77 @@ impl Engine {
                 race_hooks::reach(race_hooks::Race::OptionsRowCommitted);
                 self.follow_the_options_row(&target.db, &target.name)?;
 
-                // A creation older than the drop that removed it is history,
-                // not an instruction. Without this a peer partitioned across
-                // the drop would recreate the collection on rejoining. A tie on
-                // the `Hlc` is the drop's (`creation_is_history`, ADR-236).
-                if let Some(dropped_at) = self.collection_dropped_at(entry.collection)?
-                    && creation_is_history(entry.stamp.hlc, dropped_at.hlc)
-                {
+                let is_hidden_physical = target.stage.is_some()
+                    || kimmy_core::logical_of_recreation(&target.name).is_some();
+                let recreation_apply = || -> Result<Option<RegisterApply>> {
+                    let Some(logical) = kimmy_core::logical_of_recreation(&target.name) else {
+                        return Ok(None);
+                    };
+                    let mode = match position {
+                        crate::engine::Position::InWindow(_) => RegisterMode::Effect,
+                        crate::engine::Position::Raise => RegisterMode::Park,
+                        crate::engine::Position::Hold => {
+                            return Err(crate::StorageError::Corrupt(
+                                "a recreate reached a route that holds its entry out of position"
+                                    .into(),
+                            ));
+                        }
+                    };
+                    Ok(Some(RegisterApply {
+                        db: target.db.clone(),
+                        logical: logical.to_string(),
+                        event: Some(kimmy_core::RegisterEvent::Create {
+                            physical: target.name.clone(),
+                        }),
+                        mode,
+                    }))
+                };
+
+                // A creation older than the drop that removed it, or of an id already ended by the register, is history,
+                // not an instruction. Without this a peer partitioned across the drop would recreate the collection on
+                // rejoining. A tie on the `Hlc` is the drop's (`creation_is_history`, ADR-236).
+                let ended_as_history = match self.floor_of_id(entry.collection)? {
+                    Some(crate::ended_marks::Floor::Ended) => true,
+                    Some(crate::ended_marks::Floor::At(hlc)) => {
+                        creation_is_history(entry.stamp.hlc, hlc)
+                    }
+                    None => false,
+                };
+                if ended_as_history {
                     debug!(
                         db = %target.db,
                         collection = %target.name,
-                        "ignored a creation older than the drop that removed it"
+                        "ignored a creation older than the drop or register event that ended it"
                     );
-                    // And held and served onward, as every replicated creation is, whatever becomes of it (ADR-236). This member
-                    // serves later entries of the creation's origin, so a member that pulls them from here is covered past the
-                    // creation: withheld here, it was never offered to that member. What every creation SEEN decides then differed
-                    // between members for good: the options row, and through it a collection's merge policy (ADR-272, decision 16),
-                    // and for a stage the register's row, which the binding that follows is judged by (decisions 4 and 9).
-                    return self.append_replicated_ddl(entry, position);
+                    let reg = recreation_apply()?;
+                    return self.append_replicated_ddl_recording(
+                        entry,
+                        &[],
+                        position,
+                        reg.as_ref(),
+                        None,
+                    );
                 }
                 // And older than the drop of its database (ADR-229): the
                 // collection is history here, and so are its documents, which
                 // name it by an id this node can only judge by a tombstone.
                 if self.database_refusal(&target.db, entry.stamp.hlc)?.is_some() {
-                    self.record_database_refusal(&target.db, &target.name, entry.stamp.hlc)?;
+                    if !is_hidden_physical {
+                        self.record_database_refusal(&target.db, &target.name, entry.stamp.hlc)?;
+                    }
                     debug!(
                         db = %target.db,
                         collection = %target.name,
                         "ignored a creation older than the drop of its database"
                     );
-                    // And held and served onward, as an ignored drop is (ADR-236)
-                    // and as the refusal under the writer below already was: the
-                    // collection's tombstone is the database's drop expanded on
-                    // meeting the creation, so a member that never meets it
-                    // records none, and withheld here it was never met past this
-                    // member, whose vector names the creation's origin past it.
-                    // A receiver holding the database's tombstone refuses it the
-                    // same way. One that does not yet may create the collection;
-                    // it buries it when the database's drop reaches it, which this
-                    // member serves after the creation if it holds the drop's
-                    // entry. A member that took the drop by a page holds only the
-                    // tombstone and serves no entry for it (pages never relay a
-                    // drop, as before), and the creator serves the creation
-                    // anyway: this relay adds a route, not that gap.
-                    return self.append_replicated_ddl(entry, position);
+                    let reg = recreation_apply()?;
+                    return self.append_replicated_ddl_recording(
+                        entry,
+                        &[],
+                        position,
+                        reg.as_ref(),
+                        None,
+                    );
                 }
 
                 match self.get_collection(&target.db, &target.name) {
@@ -3307,11 +3331,13 @@ impl Engine {
                                 // A database's drop that landed while this applied
                                 // (ADR-229) leaves the collection's own tombstone
                                 // here, as it does where it was seen first.
-                                self.record_database_refusal(
-                                    &target.db,
-                                    &target.name,
-                                    entry.stamp.hlc,
-                                )?;
+                                if !is_hidden_physical {
+                                    self.record_database_refusal(
+                                        &target.db,
+                                        &target.name,
+                                        entry.stamp.hlc,
+                                    )?;
+                                }
                                 debug!(
                                     db = %target.db,
                                     collection = %target.name,
@@ -3363,50 +3389,24 @@ impl Engine {
                 // The creation of a recreation's physical is a register event too, a `Create` of the logical name it was made from
                 // (decision 6; Q6.4 item 1c): in a window it takes effect and settles, with no window behind it it is information,
                 // and the physical it made stays hidden until it is visible. The creation itself is applied as any is.
-                if let Some(logical) = kimmy_core::logical_of_recreation(&target.name) {
-                    let mode = match position {
-                        crate::engine::Position::InWindow(_) => RegisterMode::Effect,
-                        crate::engine::Position::Raise => RegisterMode::Park,
-                        crate::engine::Position::Hold => {
-                            return Err(crate::StorageError::Corrupt(
-                                "a recreate reached a route that holds its entry out of position"
-                                    .into(),
-                            ));
-                        }
-                    };
-                    register = Some(RegisterApply {
-                        db: target.db.clone(),
-                        logical: logical.to_string(),
-                        event: Some(kimmy_core::RegisterEvent::Create {
-                            physical: target.name.clone(),
-                        }),
-                        mode,
-                    });
-                } else if target.stage.is_some()
-                    && let Some(logical) = kimmy_core::swap::logical_of_stage(&target.name)
-                {
-                    // The creation of a stage that arrives behind an event already above its deadline is judged at once: the stage is
-                    // doomed (decision 5), in the transaction of this append
-                    register = Some(RegisterApply {
-                        db: target.db.clone(),
-                        logical: logical.to_string(),
-                        event: None,
-                        mode: RegisterMode::Effect,
-                    });
-                }
+                // A stage's creation row is written in `append_replicated_ddl_recording`, which notes its logical name so the
+                // commit's settle pass evaluates the register function for it.
+                register = recreation_apply()?;
             }
             OpKind::DropCollection => {
                 let target: kimmy_core::CollectionRef = bson::deserialize_from_slice(body)?;
-                // A database's drop (ADR-229): the entry's tombstone, then every
-                // collection of the database it covers. In that order: the sweep
-                // reads the tombstone. It runs again on every redelivery, which
-                // costs nothing when it has already been done.
+                // A database's drop (ADR-229): in position it records its tombstone (settling every swapped name in the database)
+                // and buries every plain collection it covers. Out of position (`Raise` or `Hold`), it is parked for any swapped
+                // name in the database (never refused), while plain collections in the database are buried at once.
                 if target.name == kimmy_core::DATABASE_DROP_NAME {
-                    self.record_database_tombstone(&target.db, entry.stamp)?;
-                    self.bury_under_database_tombstones()?;
-                    // Held and served onward like every drop: the members that
-                    // learn of it from this one learn it from the entry.
-                    return self.append_replicated_ddl(entry, position);
+                    return match position {
+                        crate::engine::Position::InWindow(_) => {
+                            self.apply_positioned_database_drop(&target.db, entry, position)
+                        }
+                        crate::engine::Position::Raise | crate::engine::Position::Hold => {
+                            self.apply_unpositioned_database_drop(&target.db, entry, position)
+                        }
+                    };
                 }
                 // The drop of a name that was swapped is a register event, a logical drop (decision 6; Q6.4 item 1b): in a
                 // window it takes effect and buries what the name serves, whichever physical that is, in the same
@@ -3946,6 +3946,15 @@ impl Engine {
             // entry that takes no effect is (ADR-236).
             OpKind::BindCollection => {
                 let bind: kimmy_core::CollectionBind = bson::deserialize_from_slice(body)?;
+                if kimmy_core::swap::logical_of_stage(&bind.physical) != Some(bind.name.as_str()) {
+                    warn!(
+                        db = %bind.db,
+                        logical = %bind.name,
+                        physical = %bind.physical,
+                        "refused a replicated binding whose stage does not belong to the logical name"
+                    );
+                    return Ok(DdlOutcome::Refused);
+                }
                 // Rule B (decision 3): a register event takes effect only in position. In a window it does; with no window behind
                 // it, it is information until it arrives in one; as a held entry it never arrives (decision 13): refused by name.
                 let mode = match position {
@@ -4108,6 +4117,117 @@ impl Engine {
         self.append_replicated_ddl_recording(entry, &[], position, None, None)
     }
 
+    /// Apply a replicated database drop that arrived in position (`Position::InWindow`): record the database tombstone
+    /// and append the entry (raising `OPLOG_WITNESSED`, releasing any parked `REGISTER_INFO` rows for the drop, and
+    /// settling every swapped name in `db`) in ONE transaction so `REGISTER` never holds a drop above `OPLOG_WITNESSED`,
+    /// then bury plain collections covered by the database tombstone.
+    fn apply_positioned_database_drop(
+        &self,
+        db: &str,
+        entry: &OplogEntry,
+        position: crate::engine::Position,
+    ) -> Result<DdlOutcome> {
+        self.check_walk(crate::WalkScope::Background)?;
+        let key = crate::codec::oplog_key(&entry.stamp);
+        let sent = crate::codec::encode_oplog_entry(entry);
+        let (held, marked) = {
+            let txn = self.db().begin_read()?;
+            let held = held_as_sent(&txn.open_table(crate::tables::OPLOG)?, &key, &sent)?;
+            let marked = match position {
+                crate::engine::Position::InWindow(window)
+                    if held
+                        && txn
+                            .open_table(crate::tables::OPLOG_HELD)?
+                            .get(key.as_slice())?
+                            .is_some() =>
+                {
+                    Some(window)
+                }
+                _ => None,
+            };
+            (held, marked)
+        };
+        let outcome = if held {
+            if let Some(window) = marked {
+                self.release_ddl_mark_with_effect(entry, &window)?;
+            }
+            self.record_database_tombstone(db, entry.stamp)?;
+            DdlOutcome::Held
+        } else {
+            let txn = self.begin_write(WriterHolder::Replication)?;
+            if held_as_sent(&txn.open_table(crate::tables::OPLOG)?, &key, &sent)? {
+                txn.abort()?;
+                if let crate::engine::Position::InWindow(window) = position {
+                    self.release_ddl_mark_with_effect(entry, &window)?;
+                }
+                self.record_database_tombstone(db, entry.stamp)?;
+                DdlOutcome::Held
+            } else {
+                Self::record_database_tombstone_in(
+                    &txn,
+                    kimmy_core::database_drop_id(db),
+                    Some(db),
+                    entry.stamp,
+                )?;
+                crate::engine::append_oplog_at(&txn, entry, position)?;
+                txn.commit()?;
+                DdlOutcome::Applied
+            }
+        };
+        self.bury_under_database_tombstones()?;
+        self.witness(&entry.stamp);
+        self.publish(vec![entry.clone()]);
+        Ok(outcome)
+    }
+
+    /// Apply a replicated database drop that arrived out of position (`Position::Raise` or `Position::Hold`):
+    /// park it in `REGISTER_INFO` for every swapped name in `db` (never refusing it), record the database drop
+    /// tombstone/fact, bury plain collections in `db` at once while swapped names wait for release, and append the
+    /// entry held if any swapped name parked it.
+    fn apply_unpositioned_database_drop(
+        &self,
+        db: &str,
+        entry: &OplogEntry,
+        position: crate::engine::Position,
+    ) -> Result<DdlOutcome> {
+        self.check_walk(crate::WalkScope::Background)?;
+        let key = crate::codec::oplog_key(&entry.stamp);
+        let sent = crate::codec::encode_oplog_entry(entry);
+        let already_held = {
+            let txn = self.db().begin_read()?;
+            held_as_sent(&txn.open_table(crate::tables::OPLOG)?, &key, &sent)?
+        };
+        let outcome = if already_held {
+            DdlOutcome::Held
+        } else {
+            let txn = self.begin_write(WriterHolder::Replication)?;
+            if held_as_sent(&txn.open_table(crate::tables::OPLOG)?, &key, &sent)? {
+                txn.abort()?;
+                DdlOutcome::Held
+            } else {
+                let parked = crate::register::park_database_drop_in(&txn, db, entry.stamp)?;
+                Self::record_database_tombstone_in(
+                    &txn,
+                    kimmy_core::database_drop_id(db),
+                    Some(db),
+                    entry.stamp,
+                )?;
+                let append_at = if parked { crate::engine::Position::Hold } else { position };
+                crate::engine::append_oplog_at(&txn, entry, append_at)?;
+                txn.commit()?;
+                if parked && position != crate::engine::Position::Hold {
+                    DdlOutcome::Parked
+                } else {
+                    DdlOutcome::Applied
+                }
+            }
+        };
+        self.bury_under_database_tombstones()?;
+        self.witness(&entry.stamp);
+        self.publish(vec![entry.clone()]);
+        Ok(outcome)
+    }
+
     /// [`Self::append_replicated_ddl`], also writing `tombstones` (each only if
     /// newer than the one held) in the commit that appends the entry: a drop's
     /// tombstones and its entry are one commit rather than two. Written either
@@ -4121,18 +4241,30 @@ impl Engine {
         register: Option<&RegisterApply>,
         judged: Option<&JudgedStanding>,
     ) -> Result<DdlOutcome> {
-        let mut owed = Vec::new();
-        for (id, stamp) in tombstones {
-            if self.collection_dropped_at(*id)?.is_none_or(|held| held < *stamp) {
-                owed.push((*id, *stamp));
-            }
-        }
         // The names of the dropped collection, from the entry that drops it: the drop is recorded under them, and under its shadow's
         let named: Option<kimmy_core::CollectionRef> = (entry.kind == OpKind::DropCollection)
             .then_some(entry.body.as_deref())
             .flatten()
             .and_then(|body| bson::deserialize_from_slice(body).ok());
         let names = named.as_ref().map(|target| (target.db.as_str(), target.name.as_str()));
+        let mut owed = Vec::new();
+        let mut owed_facts = Vec::new();
+        {
+            let txn = self.db().begin_read()?;
+            for (id, stamp) in tombstones {
+                if Self::collection_dropped_at_in(&txn, *id)?.is_none_or(|held| held < *stamp) {
+                    owed.push((*id, *stamp));
+                } else if crate::ended_marks::cause_of_id(
+                    crate::ended_marks::Cause::Drop,
+                    *id,
+                    names,
+                ) == crate::ended_marks::Cause::Drop
+                    && !crate::ended_marks::has_fact_read(&txn, *id, stamp)?
+                {
+                    owed_facts.push((*id, *stamp));
+                }
+            }
+        }
         let key = crate::codec::oplog_key(&entry.stamp);
         let sent = crate::codec::encode_oplog_entry(entry);
         let (held, marked) = {
@@ -4153,8 +4285,10 @@ impl Engine {
             };
             (held, marked)
         };
+        let all_owed: Vec<(CollectionId, Stamp)> =
+            owed.iter().chain(owed_facts.iter()).copied().collect();
         let outcome = if held {
-            self.record_collection_drops_as(&owed, crate::ended_marks::Cause::Drop, names)?;
+            self.record_collection_drops_as(&all_owed, crate::ended_marks::Cause::Drop, names)?;
             if let Some(window) = marked {
                 self.release_ddl_mark_with_effect(entry, &window)?;
             }
@@ -4167,7 +4301,7 @@ impl Engine {
                 txn.abort()?;
                 #[cfg(test)]
                 race_hooks::absorbed(race_hooks::Race::DdlAppend);
-                self.record_collection_drops_as(&owed, crate::ended_marks::Cause::Drop, names)?;
+                self.record_collection_drops_as(&all_owed, crate::ended_marks::Cause::Drop, names)?;
                 if let crate::engine::Position::InWindow(window) = position {
                     self.release_ddl_mark_with_effect(entry, &window)?;
                 }
@@ -4182,10 +4316,10 @@ impl Engine {
                     txn.abort()?;
                     return Ok(DdlOutcome::Overtaken(judged.name.clone()));
                 }
-                if !owed.is_empty() {
+                if !all_owed.is_empty() {
                     use redb::ReadableTable;
                     let mut dropped = txn.open_table(crate::tables::COLLECTIONS_DROPPED)?;
-                    for (id, stamp) in &owed {
+                    for (id, stamp) in &all_owed {
                         let newer = match dropped.get(id.0)? {
                             Some(held) => *stamp > crate::codec::decode_oplog_key(held.value())?,
                             None => true,
@@ -4199,6 +4333,18 @@ impl Engine {
                                     *id,
                                     names,
                                 ),
+                                *id,
+                                crate::ended_marks::names_of_id(*id, names),
+                                stamp,
+                            )?;
+                        } else if crate::ended_marks::cause_of_id(
+                            crate::ended_marks::Cause::Drop,
+                            *id,
+                            names,
+                        ) == crate::ended_marks::Cause::Drop
+                        {
+                            let _ = crate::ended_marks::record_drop_fact_only_in(
+                                &txn,
                                 *id,
                                 crate::ended_marks::names_of_id(*id, names),
                                 stamp,
@@ -4227,30 +4373,16 @@ impl Engine {
                 // without what it did, or what it did without the entry (decision 3).
                 let mut append_at = position;
                 if let Some(apply) = register {
-                    let (put, seeded) = match (&apply.event, apply.mode) {
-                        // no event: the entry only changes what the register decides (a stage's creation). The first thing a name's register
-                        // learns may be this creation, with the name's drop already held as the identity's tombstone: the drop is a logical
-                        // drop at its stamp, as it is when a binding is the first event, so a stage created below it is judged against it
-                        // (and doomed) here as it is on a member that met the creation first (review of items 6 and 6b, F1). The creation's
-                        // stamp is the stage's, which is what the seed asks of a standing identity.
-                        (None, _) => {
-                            let seeded = crate::register::seed_from_the_tombstone(
-                                &txn,
-                                &apply.db,
-                                &apply.logical,
-                                Some(entry.stamp),
-                                crate::register::SeedAsk::StageCreation,
-                            )?;
-                            (kimmy_core::register_state::Put::Stored, seeded)
-                        }
-                        (Some(event), RegisterMode::Effect) => crate::register::put_seeding(
+                    let put = match (&apply.event, apply.mode) {
+                        (None, _) => kimmy_core::register_state::Put::Stored,
+                        (Some(event), RegisterMode::Effect) => crate::register::put(
                             &txn,
                             &apply.db,
                             &apply.logical,
                             entry.stamp,
                             event.clone(),
                         )?,
-                        (Some(event), RegisterMode::Park) => crate::register::park_seeding(
+                        (Some(event), RegisterMode::Park) => crate::register::park(
                             &txn,
                             &apply.db,
                             &apply.logical,
@@ -4259,7 +4391,7 @@ impl Engine {
                         )?,
                     };
                     // A replicated drop that took effect as a logical drop buries a life of the name made after it: the loss of the decision,
-                    // counted and reported by the commit (the seed's burials are noted by the seed)
+                    // counted and reported by the commit
                     if put == kimmy_core::register_state::Put::Stored
                         && apply.mode == RegisterMode::Effect
                         && apply.event == Some(kimmy_core::RegisterEvent::LogicalDrop)
@@ -4283,22 +4415,10 @@ impl Engine {
                     if apply.mode == RegisterMode::Park {
                         append_at = crate::engine::Position::Hold;
                     }
-                    // A binding that took effect buries the physicals it binds out, in this transaction (Q6.4 item 1). So does a seed: the
-                    // drop it put in effect ends the remains of the identity now, whatever became of the event that brought it (a first event
-                    // that is only parked included), and not at the next settle. A binding the door refuses brings no seed.
-                    // An earlier binding of a stage that a later one already named takes the event from it (REG-1b): it took effect, and
-                    // the name is settled from the events it now holds.
-                    if seeded || (put.took_effect() && apply.mode == RegisterMode::Effect) {
-                        // The event that took effect in this transaction is the one a swap is counted for: not a seed's drop, and
-                        // not an event that was only parked
-                        let took_effect = (put.took_effect() && apply.mode == RegisterMode::Effect)
-                            .then_some(entry.stamp);
-                        Engine::settle_register_in_txn(
-                            &txn,
-                            &apply.db,
-                            &apply.logical,
-                            took_effect,
-                        )?;
+                    // When an event took effect in position, record its stamp so the commit's settle pass counts a swap if it
+                    // made a binding visible.
+                    if put.took_effect() && apply.mode == RegisterMode::Effect {
+                        txn.note_register_effect(&apply.db, &apply.logical, entry.stamp);
                     }
                 }
                 // Over an existing key, in position, this also releases a mark
@@ -4368,7 +4488,14 @@ impl Engine {
     ) -> Result<()> {
         let txn = self.begin_write(WriterHolder::Replication)?;
         if crate::engine::release_held_in_position(&txn, &entry.stamp, window)? {
-            if matches!(
+            if entry.kind == OpKind::DropCollection
+                && let Some(body) = &entry.body
+                && let Ok(target) = bson::deserialize_from_slice::<kimmy_core::CollectionRef>(body)
+                && target.name == kimmy_core::DATABASE_DROP_NAME
+            {
+                let _ = crate::register::release_database_drop_in(&txn, &target.db, &entry.stamp)?;
+                crate::register::check_released_took_effect(&txn, &entry.stamp)?;
+            } else if matches!(
                 entry.kind,
                 OpKind::BindCollection | OpKind::DropCollection | OpKind::CreateCollection
             ) && let Some(body) = &entry.body
@@ -4376,9 +4503,8 @@ impl Engine {
                     crate::register::parked_target(&txn, &entry.stamp, &entry.kind, body)?
             {
                 crate::register::release(&txn, &db, &logical, &entry.stamp)?;
+                txn.note_register_effect(&db, &logical, entry.stamp);
                 crate::register::check_released_took_effect(&txn, &entry.stamp)?;
-                // ... and it buries the physicals it names out, in the same transaction (Q6.4 item 1)
-                Engine::settle_register_in_txn(&txn, &db, &logical, Some(entry.stamp))?;
             }
             txn.commit()?;
         } else {

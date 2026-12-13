@@ -952,7 +952,6 @@ fn a_page_failed_for_a_binding_takes_its_seed_with_it(refused: fn(&Swap) -> Stam
 
     let stamp = refused(&s);
     let granted = std::cell::Cell::new(None);
-    let seeds_before = crate::register::carry_seeds_for_tests();
     let (progress, result) = pull_patched(&j, &s.sender, &|page| {
         page.versions.observe(stamp);
         if let Some(carry) = &mut page.register {
@@ -972,12 +971,6 @@ fn a_page_failed_for_a_binding_takes_its_seed_with_it(refused: fn(&Swap) -> Stam
         granted.get().is_some_and(|granted| tombstone.hlc > granted),
         "premise: the tombstone is above the grant"
     );
-    // the carry's seed asks with no stage, so it writes only where the identity is gone: it did, in the page that then failed
-    assert_eq!(
-        crate::register::carry_seeds_for_tests() - seeds_before,
-        1,
-        "premise: the carry's seed wrote the drop in the page that failed"
-    );
     assert_eq!(the_events_of_orders(&j), Vec::new(), "the failed page left no register row");
     {
         use redb::ReadableDatabase;
@@ -987,13 +980,12 @@ fn a_page_failed_for_a_binding_takes_its_seed_with_it(refused: fn(&Swap) -> Stam
     }
     assert_eq!(identity(), before, "and the identity is as it was");
 
-    // the same member then takes the page as the sender made it: the seed the failed page took back is one a page that applies keeps
+    // the same member then takes the page as the sender made it: with no stage created below the drop, the register holds the binding alone
     pull(&j, &s.sender);
-    // storage's rule today: the register function answers the binding alone here (no stage was created below the drop), and F2 flips this
     assert_eq!(
         the_events_of_orders(&j),
-        vec![(tombstone, kimmy_core::RegisterEvent::LogicalDrop), (s.bind.stamp, bind_event())],
-        "the page without the refused binding seeds the drop"
+        vec![(s.bind.stamp, bind_event())],
+        "the page without the refused binding carries the binding alone"
     );
 }
 
@@ -1252,15 +1244,15 @@ fn a_post_drop_row_is_taken_for_a_name_that_reads_dropped() {
 }
 
 #[test]
-fn the_receivers_own_tombstone_seeds_a_drop_only_above_the_grant() {
-    for (above, seeded) in [(true, 1usize), (false, 0usize)] {
+fn a_drop_fact_becomes_a_register_drop_only_above_the_earliest_stage() {
+    for (above_stage, expected) in [(true, 1usize), (false, 0usize)] {
         let s = swap(&[]);
         let (j, _dj) = engine();
         let id = CollectionId::derive(DB, "orders");
-        let stamp = if above {
+        let stamp = if above_stage {
             Stamp::new(Hlc::new(s.bind.stamp.hlc.wall_ms + 5, 0), j.node_id(), j.epoch())
         } else {
-            Stamp::new(s.bind.stamp.hlc.predecessor(), s.a.node_id(), s.a.epoch())
+            Stamp::new(s.creation.stamp.hlc.predecessor(), s.a.node_id(), s.a.epoch())
         };
         j.record_collection_drops(&[(id, stamp)]).unwrap();
         pull(&j, &s.sender);
@@ -1269,8 +1261,8 @@ fn the_receivers_own_tombstone_seeds_a_drop_only_above_the_grant() {
             .filter(|(_, event)| matches!(event, kimmy_core::RegisterEvent::LogicalDrop))
             .count();
         assert_eq!(
-            drops, seeded,
-            "a tombstone is seeded as a drop only when it is above the grant"
+            drops, expected,
+            "a drop fact becomes a register drop only when it lies above the earliest stage"
         );
     }
 }
@@ -2001,6 +1993,8 @@ fn an_event_stored_without_the_pass_makes_the_row_stale_and_the_name_is_computed
     let put =
         crate::register::put(&txn, DB, "orders", stamp, kimmy_core::RegisterEvent::LogicalDrop);
     assert_eq!(put.unwrap(), kimmy_core::register_state::Put::Stored, "premise: it is stored");
+    // Suppress the commit-time settle pass so this test exercises the stale-row fallback path.
+    crate::ended_marks::forget_noted();
     txn.commit().unwrap();
     assert_eq!(
         the_row(&s.sender).map(|row| row.kind),
@@ -2012,14 +2006,18 @@ fn an_event_stored_without_the_pass_makes_the_row_stale_and_the_name_is_computed
 }
 
 #[test]
-fn a_collection_that_arrives_deletes_the_names_row_in_its_transaction() {
+fn a_collection_that_arrives_keeps_the_names_row_settled_in_its_transaction() {
     let s = swap(&[]);
     assert!(the_row(&s.sender).is_some(), "premise: the name has its row");
     let deadline = Hlc::new(physical_now_ms() + 60_000, 0);
     s.sender.create_stage(DB, "orders.__stg.a9", MergePolicy::Document, deadline).unwrap();
-    assert_eq!(the_row(&s.sender), None, "a collection of the name arrived: no stale row is left");
-    assert_eq!(served_by(&s.sender), Ok(STAGE1.to_string()), "the name still answers, computed");
-    assert_eq!(s.sender.register_resolve_fallbacks(), 1, "and a name with events, no row, counts");
+    assert_eq!(
+        the_row(&s.sender).map(|row| row.physical),
+        Some(STAGE1.to_string()),
+        "a stage arrival settles the name in its own transaction: no stale row is left"
+    );
+    assert_eq!(served_by(&s.sender), Ok(STAGE1.to_string()), "the name still answers from its row");
+    assert_eq!(s.sender.register_resolve_fallbacks(), 0, "and no fallback is needed");
 }
 
 #[test]
@@ -2174,6 +2172,8 @@ fn rule_four_with_a_stale_row_is_computed_and_counted() {
         kimmy_core::register_state::Put::Stored,
         "premise: recreation stored"
     );
+    // Suppress the commit-time settle pass so this test exercises the stale-row fallback path.
+    crate::ended_marks::forget_noted();
     txn.commit().unwrap();
     assert_eq!(
         the_row(&s.sender).and_then(|row| row.newest_drop),
@@ -2397,9 +2397,9 @@ fn a_fresh_joiner_from_events_with_no_stage_row_holds_the_name_and_counts_no_fal
 }
 
 #[test]
-fn an_unnamed_id_the_receiver_holds_a_tombstone_for_above_the_grant_is_seeded_by_id() {
-    // D1 for an id that no stage row and no collection of the receiver names: the receiver's own tombstone, above the grant, is the
-    // name's drop, written by id. The carried event is below the grant and below the tombstone.
+fn an_unnamed_id_the_receiver_holds_a_tombstone_for_is_not_seeded_by_id() {
+    // With no seed path, an unnamed id stores its carried event by id without synthesizing a `LogicalDrop` into
+    // `REGISTER` from `COLLECTIONS_DROPPED`: the receiver's own drop stays recorded as a drop fact until settled by name.
     let (s, _ds) = engine();
     let (j, _dj) = engine();
     j.create_collection(DB, "orders").unwrap();
@@ -2430,13 +2430,12 @@ fn an_unnamed_id_the_receiver_holds_a_tombstone_for_above_the_grant_is_seeded_by
     assert!(above, "premise: the tombstone is above the grant");
     let events = the_events_of_orders(&j);
     assert!(
-        events.iter().any(|(stamp, event)| *stamp == tombstone
-            && matches!(event, kimmy_core::RegisterEvent::LogicalDrop)),
-        "the receiver's tombstone is the name's drop, stored by id: {events:?}"
+        !events.iter().any(|(_, event)| matches!(event, kimmy_core::RegisterEvent::LogicalDrop)),
+        "no drop is synthesized into REGISTER from COLLECTIONS_DROPPED: {events:?}"
     );
     assert!(
         events.iter().any(|(stamp, _)| *stamp == carried),
-        "and the carried event is stored too: {events:?}"
+        "the carried event is stored by id: {events:?}"
     );
 }
 
@@ -2605,8 +2604,8 @@ fn a_doomed_stage_this_member_holds_is_buried_at_the_stamp_of_its_own_visible_ev
     assert!(j.get_collection(DB, DOOMED).is_err(), "the receiver buried it by its own test");
     assert_eq!(
         j.collection_dropped_at(CollectionId::derive(DB, DOOMED)).unwrap(),
-        Some(w.bind2.stamp),
-        "at the stamp of its own visible event"
+        Some(w.bind1.stamp),
+        "at the stamp of the first event above its deadline, matching the sender"
     );
     let doomed = j.out_buried().into_iter().find(|(cause, _)| *cause == "doomed");
     assert!(doomed.is_some_and(|(_, n)| n >= 1), "and the burial is counted as doomed");

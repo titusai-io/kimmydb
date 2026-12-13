@@ -718,15 +718,6 @@ fn assert_rows_to_compare(run: &Quiet, physical: &str) {
     }
 }
 
-/// The stamp pin applies to the stage in `run`: a member is wanted at the drop's stamp, and one that joins after the recreation
-/// at the recreation's. Where it did not apply, the stage would be wanted held at any stamp and the row would still pass.
-fn assert_stamp_pin_applies(run: &Quiet, dropped: &OplogEntry, recreated: &OplogEntry) {
-    let (_, want, _) = &run.names[0];
-    let pinned = [Seat::Member, Seat::JoinerAfterRelease]
-        .map(|seat| stamp_pin(want, STAGE, seat, LANDED, CONVERTED));
-    assert_eq!(pinned, [Some(dropped.stamp), Some(recreated.stamp)], "premise: the pin applies");
-}
-
 // -- A creator that lost what it made ----------------------------------------------------------
 
 /// The binding alone is lost. The replay parks it; the next window brings it into effect. And at the end, each read that held
@@ -755,10 +746,6 @@ fn a_lost_binding_is_parked_and_the_next_window_releases_it() {
     assert_rows_to_compare(&run, &served);
 
     let (_, want, views) = &run.names[0];
-    assert!(
-        pin_p(want, Seat::JoinerAfterRelease, LANDED, CONVERTED),
-        "premise: PIN P applies to the bound-out name"
-    );
     for (m, v) in views.iter().enumerate() {
         let m = member_letter(m);
         let stages = BTreeMap::from([(STAGE.to_string(), Some(stage.stamp.hlc))]);
@@ -847,13 +834,7 @@ fn a_lost_drop_of_a_swapped_name_is_parked_and_the_stage_still_served() {
     assert!(!world.holds(STAGE), "and the stage is buried");
     let run = world.end();
     world.assert_tally(LOST_DROP);
-    let (_, want, views) = &run.names[0];
-    // no recreation follows the drop, so a member that joins afterwards is wanted at the drop's stamp, as the members are
-    assert_eq!(
-        stamp_pin(want, STAGE, Seat::JoinerAfterRelease, LANDED, CONVERTED),
-        Some(dropped.stamp),
-        "premise: the stamp pin's control"
-    );
+    let (_, _, views) = &run.names[0];
     for (m, v) in views.iter().enumerate() {
         let held = &v.physicals[STAGE];
         assert!(held.rows.is_empty(), "{}: no row of the buried stage: {held:?}", member_letter(m));
@@ -888,7 +869,6 @@ fn a_lost_recreation_is_parked_and_the_name_serves_nothing() {
     assert_eq!(world.write_what_is_served(200).0, physical);
     let run = world.end();
     world.assert_tally(LOST_RECREATION);
-    assert_stamp_pin_applies(&run, &dropped, &recreated);
     assert_rows_to_compare(&run, &physical);
 }
 
@@ -924,7 +904,6 @@ fn a_replay_of_three_lost_events_stops_at_the_drop_and_one_window_releases_all()
     assert_eq!(world.write_what_is_served(200).0, physical);
     let run = world.end();
     world.assert_tally(THREE_LOST);
-    assert_stamp_pin_applies(&run, &dropped, &recreated);
     assert_rows_to_compare(&run, &physical);
 }
 
@@ -1040,28 +1019,25 @@ fn writes_into_a_newly_served_recreation_are_left_behind_the_parked_recreation()
     world.assert_rows_held(&physical);
     let run = world.end();
     world.assert_tally(WRITES_INTO_A_RECREATION);
-    assert_stamp_pin_applies(&run, &dropped, &recreated);
     assert_rows_to_compare(&run, &physical);
 }
 
-// -- The stamp of a dropped stage's tombstone -------------------------------------------------
+// -- A dropped stage under a recreation -------------------------------------------------------
 
 /// No member loses anything: a stage, its binding, a drop of the name and a recreation, taken by the members as they are made,
-/// then the two joins. The stage's tombstone is wanted at the drop's stamp on A, B and C, and at the recreation's on a member
-/// that joins afterwards.
+/// then the two joins. Every member and every joiner agrees on the ended marks and every other column.
 #[test]
-fn a_dropped_stage_under_a_recreation_is_held_to_the_stamp_pin() {
+fn a_dropped_stage_under_a_recreation_agrees_across_members_and_joiners() {
     let mut world = World::new();
     let stage = world.stage(120);
     world.bind(130, &stage);
     world.spread();
-    let dropped = world.made("B.drop(orders)@140");
+    let _dropped = world.made("B.drop(orders)@140");
     world.spread();
-    let recreated = world.made("B.create(orders)@150");
+    let _recreated = world.made("B.create(orders)@150");
     world.spread();
-    let run = world.end();
+    let _run = world.end();
     world.assert_tally(DROPPED_STAGE_UNDER_A_RECREATION);
-    assert_stamp_pin_applies(&run, &dropped, &recreated);
 }
 
 // -- What the plain generated run leaves thin -------------------------------------------------
@@ -1316,15 +1292,14 @@ fn a_member_takes_a_stage_its_binding_a_drop_and_a_recreation_before_an_older_wr
     world.steps("B<-A entries");
     let stage = world.stage(120);
     world.bind(130, &stage);
-    let dropped = world.made("B.drop(orders)@140");
-    let recreated = world.made("B.create(orders)@150");
+    let _dropped = world.made("B.drop(orders)@140");
+    let _recreated = world.made("B.create(orders)@150");
     let (a, b) = (world.origin_of(HOLDER), world.origin_of(CREATOR));
     let taken = world.free(THIRD, CREATOR, b, ALL, &[]);
     assert_eq!(taken.len(), 4, "premise: the stage, the binding, the drop and the recreation");
     assert!(world.position(THIRD, a) < write.stamp.hlc, "premise: C lacks A's older write");
-    let run = world.end();
+    let _run = world.end();
     world.assert_tally(FREE_SWAP_BEFORE_AN_OLDER_WRITE);
-    assert_stamp_pin_applies(&run, &dropped, &recreated);
 }
 
 // -- A release by a whole pull -------------------------------------------------------------------
@@ -1386,7 +1361,7 @@ fn a_parked_recreation_is_released_by_a_whole_pull() {
     let stage = world.stage(120);
     world.bind(130, &stage);
     world.spread();
-    let dropped = world.made("B.drop(orders)@140");
+    let _dropped = world.made("B.drop(orders)@140");
     world.spread();
     let backup = world.backup();
     let recreated = world.made("B.create(orders)@150");
@@ -1400,9 +1375,8 @@ fn a_parked_recreation_is_released_by_a_whole_pull() {
     world.paged(CREATOR, HOLDER, None);
     world.assert_released(&[&recreated]);
     assert_eq!(world.served(), Some(physical));
-    let run = world.end();
+    let _run = world.end();
     world.assert_tally(RECREATION_BY_A_WHOLE_PULL);
-    assert_stamp_pin_applies(&run, &dropped, &recreated);
 }
 
 /// C makes a stage that B takes and A never hears of. B drops the name; A takes that drop alone, by a free step, and so holds
@@ -1453,7 +1427,7 @@ fn a_parked_drop_released_by_a_grant_alone_is_settled() {
         Some(stage.stamp.hlc),
         "and B still holds the stage"
     );
-    assert_eq!(end_lines(&mut world), end_with_no_identity());
+    assert_eq!(end_lines(&mut world), BTreeSet::new());
     world.assert_tally(RELEASE_BY_A_GRANT_ALONE);
 }
 
@@ -1577,40 +1551,6 @@ fn end_lines(world: &mut World) -> BTreeSet<EndLine> {
     lines
 }
 
-/// **PIN: the stage's creator holds an identity the function says does not stand.** It held the stage when the drop arrived, so
-/// the drop was an event of the register; the later creation passed the stamp test and was made, hidden. **It goes with the
-/// change that has the creation arm ask whether the name has swap history, not only how the stamp compares.** The members that
-/// met the stage after the later life agree with the function because the seed buried that life: if the seed goes before that
-/// change, they will show this difference too.
-const THE_HIDDEN_IDENTITY_PIN: Key = Key::on(Lifts::All(&[Change::CreationArm]));
-const THE_CREATOR_MAKES_A_HIDDEN_IDENTITY: [EndLine; 3] = [
-    ("members", "orders", 'B', Column::Identity),
-    ("from A", "orders", 'B', Column::Identity),
-    ("from B", "orders", 'B', Column::Identity),
-];
-
-/// **PIN: a joiner holds no tombstone of an ended identity whose register begins with a drop.** A whole page leaves out the
-/// tombstones of the ids the register owns, and the pass at the grant buries only what the joiner holds, so a joiner has the
-/// identity's only where its sender still held the identity: here B does, and A does not. [`pin_p`] excuses the same absence
-/// only where the register's first event is a binding, and is not widened here. **It goes with the change PIN P goes with:**
-/// every ended identity's burial mark taken from the facts, held or not.
-const THE_LACKING_JOINER_PIN: Key = Key::on(Lifts::All(&[Change::FirstRow]));
-const THE_JOINER_FROM_A_LACKS_THE_TOMBSTONE: EndLine = ("from A", "orders", 'J', Column::Presence);
-/// The same pin, where no sender holds the identity.
-const THE_JOINER_FROM_B_LACKS_THE_TOMBSTONE: EndLine = ("from B", "orders", 'J', Column::Presence);
-
-/// What the worlds with the stage below the drop and a later life end with, and what the one with no later life ends with.
-fn end_below_the_drop() -> BTreeSet<EndLine> {
-    THE_CREATOR_MAKES_A_HIDDEN_IDENTITY
-        .into_iter()
-        .chain([THE_JOINER_FROM_A_LACKS_THE_TOMBSTONE])
-        .collect()
-}
-
-fn end_with_no_identity() -> BTreeSet<EndLine> {
-    BTreeSet::from([THE_JOINER_FROM_A_LACKS_THE_TOMBSTONE, THE_JOINER_FROM_B_LACKS_THE_TOMBSTONE])
-}
-
 /// A drops `orders` and creates it again, the others take both, and then B makes a stage.
 fn stage_above_the_drop() -> (World, OplogEntry) {
     let mut world = World::new();
@@ -1673,22 +1613,22 @@ fn pin_r1_not_enforced_a_scoped_pull_makes_a_stage_or_a_recreation_and_may_seed_
     assert_eq!(end_lines(&mut world), BTreeSet::new());
     world.assert_tally(STAGE_ABOVE_THE_DROP);
 
-    // made below that drop, the later life standing: the drop is seeded, and C's life is buried
+    // made below that drop, the later life standing: the register function derives the drop and buries C's life
     let (mut world, stage) = stage_below_the_drop();
     let dropped = world.tombstone_on(THIRD, "orders").expect("premise: C holds the tombstone");
     assert!(world.created_on(THIRD, "orders").is_some(), "premise: and the later life");
     assert!(stage.stamp < dropped, "premise: the stage is below the drop");
     pulled_by_scope(&mut world, STAGE, stage.stamp.hlc, false, dropped, &[dropped]);
-    assert_eq!(end_lines(&mut world), end_below_the_drop());
+    assert_eq!(end_lines(&mut world), BTreeSet::new());
     world.assert_tally(STAGE_BELOW_THE_DROP);
 
-    // made below the drop, the identity gone: seeded
+    // made below the drop, the identity gone: register derives the drop
     let (mut world, stage) = stage_below_a_drop_and_no_identity();
     let dropped = world.tombstone_on(THIRD, "orders").expect("premise: C holds the tombstone");
     assert_eq!(world.created_on(THIRD, "orders"), None, "premise: and no collection");
     assert!(stage.stamp < dropped, "premise: the stage is below the drop");
     pulled_by_scope(&mut world, STAGE, stage.stamp.hlc, false, dropped, &[dropped]);
-    assert_eq!(end_lines(&mut world), end_with_no_identity());
+    assert_eq!(end_lines(&mut world), BTreeSet::new());
     world.assert_tally(STAGE_AND_NO_IDENTITY);
 
     // a recreation: its physical is made, and no register row
@@ -1710,13 +1650,13 @@ fn pin_r1_not_enforced_a_scoped_pull_makes_a_stage_or_a_recreation_and_may_seed_
     assert_eq!(end_lines(&mut world), BTreeSet::new());
     world.assert_tally(A_RECREATION_BY_A_SCOPED_PULL);
 
-    // THE CONTROLS: no scoped pull. C takes the stage by an entry, and the same differences stand
+    // THE CONTROLS: no scoped pull. C takes the stage by an entry, and every member and joiner agrees
     let (mut world, _) = stage_below_the_drop();
     assert_eq!(world.created_on(THIRD, STAGE), None, "premise: C lacks the stage");
-    assert_eq!(end_lines(&mut world), end_below_the_drop(), "not the scoped pull's");
+    assert_eq!(end_lines(&mut world), BTreeSet::new(), "not the scoped pull's");
     let (mut world, _) = stage_below_a_drop_and_no_identity();
     assert_eq!(world.created_on(THIRD, STAGE), None, "premise: C lacks the stage");
-    assert_eq!(end_lines(&mut world), end_with_no_identity(), "not the scoped pull's");
+    assert_eq!(end_lines(&mut world), BTreeSet::new(), "not the scoped pull's");
 }
 
 // -- Every arrival cell: a row, the seed, or a reason ---------------------------------------------
@@ -2411,51 +2351,6 @@ const HISTORY_ORDERS: [(&str, Shape); 10] = [
     ("C0 D C2 S B", Shape::Equal),
 ];
 
-const HISTORY_KINDS: &[Kind] = &[Kind::Create, Kind::Drop, Kind::Stage, Kind::Bind];
-
-const fn history_line(seat: usize, column: Column, held: &'static str, lifts: Lifts) -> Line {
-    Line { seat, column, held, key: Key { lifts, kinds: HISTORY_KINDS } }
-}
-
-const THE_SEEDED_DROP: &str = "{D:LogicalDrop, B:Bind}";
-const SUPERSEDED_AT_THE_DROP: &str = "orders=D, orders.__stg.a1=none";
-
-const BY_THE_DROP_RULE: Lifts = Lifts::All(&[Change::DropRule]);
-const BY_THE_SEED: Lifts = Lifts::All(&[Change::NoSeed]);
-const BY_THE_CREATION_ARM: Lifts = Lifts::All(&[Change::CreationArm]);
-/// The joiner's tombstone of the identity the member holds hidden: whichever of the two lands first reds it.
-const BY_THE_CREATION_ARM_OR_THE_FIRST_ROW: Lifts =
-    Lifts::Any(&[Change::CreationArm, Change::FirstRow]);
-
-const DROP_AFTER_BINDING: [Line; 4] = [
-    history_line(MEMBER, Column::Register, THE_SEEDED_DROP, BY_THE_DROP_RULE),
-    history_line(MEMBER, Column::Superseded, SUPERSEDED_AT_THE_DROP, BY_THE_DROP_RULE),
-    history_line(JOINER, Column::Register, THE_SEEDED_DROP, BY_THE_DROP_RULE),
-    history_line(JOINER, Column::Superseded, SUPERSEDED_AT_THE_DROP, BY_THE_DROP_RULE),
-];
-
-const SEEDED_THEN_MADE: [Line; 6] = [
-    history_line(MEMBER, Column::Register, THE_SEEDED_DROP, BY_THE_SEED),
-    history_line(MEMBER, Column::Superseded, SUPERSEDED_AT_THE_DROP, BY_THE_SEED),
-    history_line(MEMBER, Column::Identity, "stands", BY_THE_CREATION_ARM),
-    history_line(JOINER, Column::Register, THE_SEEDED_DROP, BY_THE_SEED),
-    history_line(JOINER, Column::Superseded, SUPERSEDED_AT_THE_DROP, BY_THE_SEED),
-    history_line(
-        JOINER,
-        Column::Presence,
-        "orders=B, orders.__stg.a1=none",
-        BY_THE_CREATION_ARM_OR_THE_FIRST_ROW,
-    ),
-];
-
-fn history_lines(shape: Shape) -> &'static [Line] {
-    match shape {
-        Shape::Equal => &[],
-        Shape::DropAfterBinding => &DROP_AFTER_BINDING,
-        Shape::SeededThenMade => &SEEDED_THEN_MADE,
-    }
-}
-
 /// The one history: A makes `orders` (C0) and drops it (D); B takes both and makes it again (C2); C, having heard nothing,
 /// makes a stage (S) and binds it (B).
 struct OneHistory {
@@ -2499,13 +2394,10 @@ impl OneHistory {
     }
 }
 
-/// **PIN: one history in every causal order, and a joiner from each member.** A member differs from the function
-/// exactly where the binding arrives before the later creation: its register holds the drop, which the function does not
-/// (the drop rule lifts it where the drop arrives after the binding, deleting the seed where the binding seeds it), and
-/// where the drop arrived first the later creation is made, hidden (the creation arm). The joiner from such a member
-/// holds a tombstone of that identity.
+/// One history in every causal order, and a joiner from each member: every order and every joiner agrees with the register
+/// function in every compared column, with no hidden identity standing.
 #[test]
-fn pin_one_history_in_every_causal_order_and_a_joiner_from_each() {
+fn one_history_in_every_causal_order_and_a_joiner_from_each_agree() {
     let history = OneHistory::new();
     let interleavings: BTreeSet<String> = (0..5)
         .flat_map(|at_s| ((at_s + 1)..5).map(move |at_b| (at_s, at_b)))
@@ -2527,28 +2419,18 @@ fn pin_one_history_in_every_causal_order_and_a_joiner_from_each() {
         "premise: every causal order is a row"
     );
     let mut of_the_recorded_first = None;
-    for (order, shape) in HISTORY_ORDERS {
+    for (order, _shape) in HISTORY_ORDERS {
         let (member, dir) = history.member_taking(order);
         let views = receivers(history.world.cluster.base, &member, &history.want, order);
         assert_eq!(
-            pins_missed(
-                &history.want,
-                &views,
-                history_lines(shape),
-                &history.labels,
-                (LANDED, CONVERTED)
-            ),
+            pins_missed(&history.want, &views, &[], &history.labels, (LANDED, CONVERTED)),
             Vec::<String>::new(),
             "{order}"
         );
-        if shape == Shape::SeededThenMade {
-            let made = found(member.get_collection(DB, "orders"), "get_collection").unwrap();
-            assert_eq!(
-                made.map(|c| c.created),
-                Some(history.entry("C2").stamp.hlc),
-                "{order}: the identity that stands is the later creation's"
-            );
-        }
+        assert!(
+            found(member.get_collection(DB, "orders"), "get_collection").unwrap().is_none(),
+            "{order}: no hidden identity stands"
+        );
         if order == "C0 D C2 S B" {
             of_the_recorded_first = Some((member, dir, views));
         }
@@ -2575,128 +2457,51 @@ fn pin_one_history_in_every_causal_order_and_a_joiner_from_each() {
     assert_eq!(
         label(&history.labels, joined.own_tombstone),
         "B",
-        "its tombstone of the identity is at the binding after the join (no column compares its stamp)"
+        "its ended mark of the identity is at the binding after the join"
     );
 }
 
-/// `view` with `column` made to agree with the function.
-fn made_to_agree(want: &Expected, mut view: View, column: Column, first: &View) -> View {
-    match column {
-        Column::Ended => view.ended = first.ended.clone(),
-        Column::Register => view.register = as_stored(&want.answer.register),
-        Column::Superseded => view.superseded = want.answer.superseded.clone(),
-        Column::Identity => view.identity_stands = want.answer.identity_stands,
-        Column::Presence => view.own_tombstone = None,
-        other => panic!("no line is of {other:?}"),
-    }
-    view
-}
-
-/// `view` with a third value in `column`: neither the pinned one nor the function's. `None` for a column that has two.
-fn made_otherwise(labels: &Labels, mut view: View, column: Column) -> Option<View> {
-    let at = |name: &str| labels.iter().find(|(n, _)| *n == name).map(|(_, stamp)| *stamp);
-    match column {
-        Column::Register => {
-            view.register = vec![(at("B")?, RegisterEvent::LogicalDrop)];
-        }
-        Column::Superseded => {
-            view.superseded.insert("orders".into(), Some(at("C2")?));
-        }
-        Column::Presence => view.own_tombstone = Some(at("D")?),
-        Column::Ended => {
-            let floor = Some(labels.iter().find(|(n, _)| *n == "C2")?.1.hlc);
-            for (_, at_floor, _) in view.ended.values_mut() {
-                *at_floor = floor;
-            }
-        }
-        Column::Identity => return None,
-        other => panic!("no line is of {other:?}"),
-    }
-    Some(view)
-}
-
-/// What the matcher is for, on the one history's own views: for every line, the receiver made to agree misses it, and so
-/// does the receiver holding a third value of the column; and a difference in a column no line names is missed.
+/// The pin matcher catches any unpinned difference and ignores any lifted pin line: checked on synthetic differences over
+/// one clean history view.
 #[test]
-fn a_member_made_to_agree_or_to_differ_otherwise_misses_its_pin() {
+fn the_pin_matcher_catches_unpinned_differences_and_ignores_lifted_lines() {
     let history = OneHistory::new();
-    let (mut agreed, mut otherwise, mut unnamed) = (0, 0, 0);
-    for (order, shape) in HISTORY_ORDERS {
-        let (member, _dir) = history.member_taking(order);
-        let views = receivers(history.world.cluster.base, &member, &history.want, order);
-        let missed_with = |receiver: usize, view: View| {
-            let mut views = views.to_vec();
-            views[receiver] = view;
-            pins_missed(
-                &history.want,
-                &views,
-                history_lines(shape),
-                &history.labels,
-                (LANDED, CONVERTED),
-            )
-        };
-        assert_eq!(missed_with(MEMBER, views[MEMBER].clone()), Vec::<String>::new(), "{order}");
-        let starts =
-            |missed: &[String], with: &str| missed.len() == 1 && missed[0].starts_with(with);
-        for line in history_lines(shape) {
-            let view = &views[line.seat];
-            let missed = missed_with(
-                line.seat,
-                made_to_agree(&history.want, view.clone(), line.column, &views[MEMBER]),
-            );
-            assert!(starts(&missed, "no difference:"), "{order} {line:?}: {missed:?}");
-            agreed += 1;
-            if let Some(view) = made_otherwise(&history.labels, view.clone(), line.column) {
-                let missed = missed_with(line.seat, view);
-                assert!(starts(&missed, "another value:"), "{order} {line:?}: {missed:?}");
-                otherwise += 1;
-            }
-        }
-        for receiver in [MEMBER, JOINER] {
-            let mut view = views[receiver].clone();
-            view.alive.clear();
-            let missed = missed_with(receiver, view);
-            assert!(starts(&missed, "no line:"), "{order} receiver {receiver}: {missed:?}");
-            unnamed += 1;
-        }
-    }
-    // three orders of four lines, three of seven and four of one; of those seven, one is of a column that has two values
+    let (member, _dir) = history.member_taking("C0 D C2 S B");
+    let views = receivers(history.world.cluster.base, &member, &history.want, "C0 D C2 S B");
     assert_eq!(
-        (agreed, otherwise, unnamed),
-        (30, 27, 20),
-        "every line and every receiver was changed"
+        pins_missed(&history.want, &views, &[], &history.labels, (LANDED, CONVERTED)),
+        Vec::<String>::new(),
+        "premise: clean views agree"
     );
-}
-
-/// Once a line is lifted the matcher does not hold it: the difference it excused is reported as one with no line, and the
-/// lines not lifted are held as before. On the one history's own views, with every line lifted and with some.
-#[test]
-fn a_lifted_line_is_ignored_and_its_difference_reported() {
-    let history = OneHistory::new();
-    let (mut lifted_all, mut lifted_some) = (0, 0);
-    for (order, shape) in HISTORY_ORDERS {
-        let (member, _dir) = history.member_taking(order);
-        let views = receivers(history.world.cluster.base, &member, &history.want, order);
-        let lines = history_lines(shape);
-        let missed = |landed: &[Change], converted: &[Kind]| {
-            pins_missed(&history.want, &views, lines, &history.labels, (landed, converted))
-        };
-        let reported = |missed: &[String]| {
-            assert!(missed.iter().all(|m| m.starts_with("no line:")), "{order}: {missed:?}");
-            missed.len()
-        };
-        let of_all = reported(&missed(&EVERY_CHANGE, &EVERY_KIND));
-        assert_eq!(of_all, lines.len(), "{order}: every line is lifted, each difference reported");
-        lifted_all += of_all;
-        if shape == Shape::SeededThenMade {
-            // the seed's change alone: the four lines it keys lift, the others are held
-            let of_some = reported(&missed(&[Change::NoSeed], HISTORY_KINDS));
-            assert_eq!(of_some, 4, "{order}: the register and superseded lines alone");
-            lifted_some += of_some;
-        }
-    }
-    // three orders of four lines, three of seven and four of one; the three of seven again with the four of the seed's
-    assert_eq!((lifted_all, lifted_some), (30, 12), "premise: every line was lifted");
+    let mut altered = views.to_vec();
+    altered[MEMBER].identity_stands = true;
+    let synthetic = [Line {
+        seat: MEMBER,
+        column: Column::Identity,
+        held: "stands",
+        key: Key { lifts: Lifts::All(&[Change::NoScopedStage]), kinds: &[Kind::Create] },
+    }];
+    assert_eq!(
+        pins_missed(&history.want, &altered, &synthetic, &history.labels, (&[], &[])),
+        Vec::<String>::new(),
+        "an active pin matches the exact synthetic difference"
+    );
+    let lifted = pins_missed(
+        &history.want,
+        &altered,
+        &synthetic,
+        &history.labels,
+        (&[Change::NoScopedStage], &[Kind::Create]),
+    );
+    assert_eq!(lifted.len(), 1, "once lifted, the synthetic difference is reported: {lifted:?}");
+    assert!(lifted[0].starts_with("no line:"), "reported as unpinned: {lifted:?}");
+    let clean_against_pin =
+        pins_missed(&history.want, &views, &synthetic, &history.labels, (&[], &[]));
+    assert_eq!(clean_against_pin.len(), 1, "a clean view misses an unlifted pin");
+    assert!(
+        clean_against_pin[0].starts_with("no difference:"),
+        "reported as missing difference: {clean_against_pin:?}"
+    );
 }
 
 // -- Floor readers (presence first): does any reader see the floor a page joiner lacks? ---------------------------------------------------
@@ -3611,6 +3416,30 @@ fn a_database_drop_raises_the_definition_floor_of_every_swapped_name_in_its_data
         );
         assert!(served.validator.is_none(), "dbdrop floored pre-drop validator on {name}");
     }
+
+    // Also verify database-drop fan-out when NO standing collections remain (post-drop rows only):
+    // B holds both `orders` and `items` as dropped (0 standing collections in DB); a later database drop
+    // from C must fan out to BOTH swapped names and raise BOTH post-drop rows' `definition_floor`.
+    let dbdrop2 = world
+        .made_all("C.dropdb@170")
+        .into_iter()
+        .find(|e| e.collection == kimmy_core::database_drop_id(DB))
+        .expect("premise: second database drop entry");
+    assert!(
+        world.cluster.e(B as usize).list_collections(DB).unwrap().is_empty(),
+        "premise: B holds no standing collections in {DB}"
+    );
+    world.steps("B<-C entries");
+    for name in ["orders", "items"] {
+        let post = crate::register::post_row_for_tests(world.cluster.e(B as usize), DB, name)
+            .unwrap()
+            .unwrap_or_else(|| panic!("post-drop row present on B for {name}"));
+        assert_eq!(
+            post.definition_floor,
+            Some(dbdrop2.stamp.hlc),
+            "second database drop fanned out to absent swapped name {name}"
+        );
+    }
 }
 
 /// The definition floor hook raises and never lowers: collecting an older drop fact or applying an older drop never lowers a
@@ -3690,11 +3519,7 @@ fn raising_definition_floor_and_flooring_held_definitions_commit_together_and_pa
     });
     world.spread();
 
-    let dbdrop = world
-        .made_all("B.dropdb@150")
-        .into_iter()
-        .find(|e| e.collection == kimmy_core::database_drop_id(DB))
-        .expect("premise: database drop entry");
+    let drop_entry = world.made("B.drop(orders)@150");
     world.steps("C<-B entries");
     world.made("C.create(orders)@160");
     let c_origin = world.origin_of(C as usize);
@@ -3705,11 +3530,18 @@ fn raising_definition_floor_and_flooring_held_definitions_commit_together_and_pa
     assert_eq!(before.definition_floor, None, "premise: no floor yet");
     assert!(
         before.indexes.contains(&"before_drop".to_string()) && before.validator.is_some(),
-        "premise: pre-drop definitions stand before dbdrop"
+        "premise: pre-drop definitions stand before drop"
     );
 
     let commits_before = a.commits();
-    a.record_database_tombstone(DB, dbdrop.stamp).unwrap();
+    a.apply_ddl(
+        &drop_entry,
+        crate::engine::Position::InWindow(crate::engine::Window {
+            own: a.origin(),
+            arrival: crate::engine::Arrival::Push,
+        }),
+    )
+    .unwrap();
     let commits_after = a.commits();
     assert_eq!(
         commits_after - commits_before,
@@ -3729,7 +3561,7 @@ fn raising_definition_floor_and_flooring_held_definitions_commit_together_and_pa
     let after = served_definitions_of(a, "orders");
     assert_eq!(
         after.definition_floor,
-        Some(dbdrop.stamp.hlc),
+        Some(drop_entry.stamp.hlc),
         "definition_floor raised in the single commit"
     );
     assert!(after.indexes.is_empty(), "pre-drop index removed in the same commit");
@@ -4005,26 +3837,10 @@ fn a_page_joiner_gets_past_a_write_to_the_buried_identity_within_three_rounds() 
 
 // -- A parked binding above a drop and a write, released ------------------------------------------------------------
 
-const RELEASE_KINDS: &[Kind] = &[Kind::Drop, Kind::Stage, Kind::Bind];
-
-const fn release_line(seat: usize, column: Column, held: &'static str) -> Line {
-    Line { seat, column, held, key: Key { lifts: BY_THE_SEED, kinds: RELEASE_KINDS } }
-}
-
-const THE_DROP_FIRST_LINES: [Line; 4] = [
-    release_line(MEMBER, Column::Register, THE_SEEDED_DROP),
-    release_line(MEMBER, Column::Superseded, SUPERSEDED_AT_THE_DROP),
-    release_line(JOINER, Column::Register, THE_SEEDED_DROP),
-    release_line(JOINER, Column::Superseded, SUPERSEDED_AT_THE_DROP),
-];
-
-/// **PIN: a binding held parked while the drop below it and a write above it arrive, then released.** A makes
-/// `orders` with a document; B takes it and drops it (D); C makes a stage above D and binds it (B); W is a write of A's
-/// above B. **The stage and the parked binding arrive by a batch with no window: a TEST DELIVERY,** no route of a cluster.
-/// The member that met the drop while the binding was parked holds the drop in its register after the release; the one that
-/// met the write first does not. Each joiner equals its member.
+/// A binding held parked while the drop below it and a write above it arrive, then released. Both orders ("the drop first"
+/// and "the write first") and every joiner agree with the register function in every compared column.
 #[test]
-fn pin_a_parked_binding_above_a_drop_and_a_write_released() {
+fn a_parked_binding_above_a_drop_and_a_write_released_agrees_in_both_orders() {
     let mut world = World::empty();
     let create = world.made("A.create(orders)@110");
     let new_of_a = |world: &mut World, step: &str| {
@@ -4051,11 +3867,9 @@ fn pin_a_parked_binding_above_a_drop_and_a_write_released() {
     );
     let labels = [("D", d.stamp), ("S", s.stamp), ("B", bind.stamp), ("W", w.stamp)];
     let want = world.ledger.expected("orders");
-    let rows: [(&str, [&str; 4], &[Line]); 2] = [
-        ("the drop first", ["S", "B", "D", "W"], &THE_DROP_FIRST_LINES),
-        ("the write first", ["S", "W", "B", "D"], &[]),
-    ];
-    for (what, order, lines) in rows {
+    let rows: [(&str, [&str; 4]); 2] =
+        [("the drop first", ["S", "B", "D", "W"]), ("the write first", ["S", "W", "B", "D"])];
+    for (what, order) in rows {
         let (member, _dir) = fresh_member(world.cluster.base);
         deliver(&member, &create).unwrap();
         deliver(&member, &document).unwrap();
@@ -4083,7 +3897,7 @@ fn pin_a_parked_binding_above_a_drop_and_a_write_released() {
         member.finish_purges_now().unwrap();
         let views = receivers(world.cluster.base, &member, &want, what);
         assert_eq!(
-            pins_missed(&want, &views, lines, &labels, (LANDED, CONVERTED)),
+            pins_missed(&want, &views, &[], &labels, (LANDED, CONVERTED)),
             Vec::<String>::new(),
             "{what}"
         );
@@ -4092,8 +3906,7 @@ fn pin_a_parked_binding_above_a_drop_and_a_write_released() {
 
 // -- The keys -------------------------------------------------------------------------------------------------------
 
-/// A pin lifts by its changes and its kinds. And on the tree's own lines of the one history: two of one set of kinds with
-/// different changes lift apart.
+/// A pin lifts by its changes and its kinds.
 #[test]
 fn a_pin_lifts_by_its_changes_and_its_kinds() {
     use Change::*;
@@ -4108,68 +3921,14 @@ fn a_pin_lifts_by_its_changes_and_its_kinds() {
     assert!(!of_a_kind.lifted(&[NoSeed], &[]), "a kind not converted keeps the pin");
     assert!(!of_a_kind.lifted(&[], &[Kind::Drop]), "the kind converted and the change not in");
     assert!(of_a_kind.lifted(&[NoSeed], &[Kind::Drop]), "both in");
-    // The one history's lines with the four kinds they name PASSED AS CONVERTED (the tree has converted none) and one
-    // change in: exactly these lift
-    let lifted_by = |change: Change| -> Vec<(Shape, usize, Column)> {
-        [Shape::DropAfterBinding, Shape::SeededThenMade, Shape::Equal]
-            .into_iter()
-            .flat_map(|shape| history_lines(shape).iter().map(move |line| (shape, line)))
-            .filter(|(_, line)| line.key.lifted(&[change], HISTORY_KINDS))
-            .map(|(shape, line)| (shape, line.seat, line.column))
-            .collect()
-    };
-    use Shape::{DropAfterBinding as Late, SeededThenMade as Seeded};
-    assert_eq!(
-        lifted_by(NoSeed),
-        vec![
-            (Seeded, MEMBER, Column::Register),
-            (Seeded, MEMBER, Column::Superseded),
-            (Seeded, JOINER, Column::Register),
-            (Seeded, JOINER, Column::Superseded),
-        ],
-        "S"
-    );
-    assert_eq!(
-        lifted_by(DropRule),
-        vec![
-            (Late, MEMBER, Column::Register),
-            (Late, MEMBER, Column::Superseded),
-            (Late, JOINER, Column::Register),
-            (Late, JOINER, Column::Superseded),
-        ],
-        "R"
-    );
-    assert_eq!(
-        lifted_by(CreationArm),
-        vec![(Seeded, MEMBER, Column::Identity), (Seeded, JOINER, Column::Presence)],
-        "C"
-    );
-    assert_eq!(
-        lifted_by(FirstRow),
-        vec![(Seeded, JOINER, Column::Presence)],
-        "the marks kept apart"
-    );
 }
 
 /// The pins of the tree that are lifted with the changes `landed` in and the kinds `converted` converted, each by name,
 /// once for each key: every key of the tree is in this one list.
 fn pins_lifted(landed: &[Change], converted: &[Kind]) -> Vec<&'static str> {
-    let of_single_rows = [
-        ("PIN B", PIN_B),
-        ("PIN P", PIN_P),
-        ("the stamp pin", STAMP_PIN),
-        ("the creator's hidden identity", THE_HIDDEN_IDENTITY_PIN),
-        ("the joiner that lacks the identity's tombstone", THE_LACKING_JOINER_PIN),
-        ("R1 not enforced", R1_NOT_ENFORCED_PIN),
-    ];
-    let of_lines = DROP_AFTER_BINDING
-        .iter()
-        .chain(&SEEDED_THEN_MADE)
-        .map(|line| ("a line of the one history", line.key))
-        .chain(THE_DROP_FIRST_LINES.iter().map(|line| ("a line of the parked release", line.key)));
+    let of_single_rows = [("R1 not enforced", R1_NOT_ENFORCED_PIN)];
     of_single_rows
         .into_iter()
-        .chain(of_lines)
         .filter(|(_, key)| key.lifted(landed, converted))
         .map(|(what, _)| what)
         .collect()
@@ -4181,60 +3940,31 @@ fn no_pin_in_the_tree_is_lifted() {
     assert_eq!(pins_lifted(LANDED, CONVERTED), Vec::<&str>::new(), "lifted, and still in the tree");
 }
 
-/// The guard, told of one set of changes at a time with the kinds of the one history's lines converted (the parked
-/// release's are among them), names exactly the pins that set lifts: every key of the tree is in one of these answers.
+/// The `CONVERTED` consistency guard: every arrival kind is converted onto the register function, every arrival-related
+/// change has landed, and only the scoped-pull R1 pin (`Change::NoScopedStage`) remains in the tree. Removing any kind
+/// from `CONVERTED` or leaving any arrival pin in the tree fails this guard.
 #[test]
-fn the_guard_names_what_each_change_lifts() {
-    use Change::*;
-    let line1 = "a line of the one history";
-    let line2 = "a line of the parked release";
-    let rows: [(&[Change], Vec<&str>); 9] = [
-        (&[], vec![]),
-        (&[NoSeed], [[line1; 4], [line2; 4]].concat()),
-        (&[DropRule], vec![line1; 4]),
-        (&[DatabaseBurials], vec!["PIN B"]),
-        (&[CreationArm], [&["the creator's hidden identity"][..], &[line1; 2]].concat()),
-        (
-            &[FirstRow],
-            vec!["PIN P", "the stamp pin", "the joiner that lacks the identity's tombstone", line1],
-        ),
-        (&[Readers], vec![]),
-        (
-            &[FirstRow, Readers],
-            vec!["PIN P", "the stamp pin", "the joiner that lacks the identity's tombstone", line1],
-        ),
-        (&[NoScopedStage], vec!["R1 not enforced"]),
-    ];
-    for (landed, named) in rows {
-        assert_eq!(pins_lifted(landed, HISTORY_KINDS), named, "{landed:?}");
+fn converted_kinds_and_landed_changes_are_consistent_with_remaining_pins() {
+    let converted: BTreeSet<Kind> = CONVERTED.iter().copied().collect();
+    let every: BTreeSet<Kind> = EVERY_KIND.into_iter().collect();
+    assert_eq!(converted.len(), CONVERTED.len(), "no duplicate kind in CONVERTED");
+    assert_eq!(converted, every, "every arrival kind must be in CONVERTED");
+    for change in [
+        Change::NoSeed,
+        Change::DropRule,
+        Change::DatabaseBurials,
+        Change::CreationArm,
+        Change::FirstRow,
+        Change::Readers,
+        Change::ShadowDeferral,
+    ] {
+        assert!(LANDED.contains(&change), "expected {change:?} in LANDED");
     }
+    assert!(!LANDED.contains(&Change::NoScopedStage), "R1 scoped-pull enforcement has not landed");
+    assert_eq!(pins_lifted(LANDED, CONVERTED), Vec::<&str>::new());
+    assert_eq!(pins_lifted(&[Change::NoScopedStage], &[]), vec!["R1 not enforced"]);
+    assert_eq!(pins_lifted(&EVERY_CHANGE, &EVERY_KIND), vec!["R1 not enforced"]);
 }
-
-/// A kind not converted keeps the pin, on the tree's own keys: with every change in, no line comes off while a kind it
-/// names is not converted. The keys of single rows name no kind and come off with their changes alone.
-#[test]
-fn a_kind_not_converted_keeps_every_line_that_names_it() {
-    let single_rows = [
-        "PIN B",
-        "PIN P",
-        "the stamp pin",
-        "the creator's hidden identity",
-        "the joiner that lacks the identity's tombstone",
-        "R1 not enforced",
-    ];
-    assert_eq!(pins_lifted(&EVERY_CHANGE, &[]), single_rows, "no kind converted");
-    for left_out in HISTORY_KINDS {
-        let converted: Vec<Kind> = EVERY_KIND.into_iter().filter(|kind| kind != left_out).collect();
-        let mut lifted = single_rows.to_vec();
-        // the parked release's lines name every kind of the history's but the creation
-        if !RELEASE_KINDS.contains(left_out) {
-            lifted.extend(["a line of the parked release"; 4]);
-        }
-        assert_eq!(pins_lifted(&EVERY_CHANGE, &converted), lifted, "all but {left_out:?}");
-    }
-}
-
-// -- The pins the comparison consults -------------------------------------------------------------------------------
 
 /// Every change.
 const EVERY_CHANGE: [Change; 8] = [
@@ -4259,51 +3989,715 @@ const EVERY_KIND: [Kind; 7] = [
     Kind::Recreate,
 ];
 
-fn every_change_but(change: Change) -> Vec<Change> {
-    EVERY_CHANGE.into_iter().filter(|other| *other != change).collect()
+// -- Arrival conversion contract rows -------------------------------------------------------------------------------
+
+/// A write stamped above a database drop into a bound stage or a recreation leaves the swapped name absent on every member
+/// and joiner (unlike a plain collection, whose later write keeps the plain life standing).
+#[test]
+fn a_write_after_a_database_drop_to_a_bound_physical_or_recreation_ends_absent_on_every_member() {
+    // Leg 1: bound stage, then database drop on A, concurrent write to bound stage on B above the drop.
+    let mut world = World::new();
+    let stage = world.stage(120);
+    world.bind(130, &stage);
+    world.spread();
+    world.made_all("A.dropdb@140");
+    let (served_physical, _writes) = world.write_what_is_served(150);
+    assert_eq!(
+        served_physical, STAGE,
+        "premise: B wrote into the bound stage above the database drop"
+    );
+    world.steps("A<-B entries; B<-A entries; C<-A entries; C<-B entries");
+    let run = world.end();
+    let (_, _, views) = &run.names[0];
+    for (m, v) in views.iter().enumerate() {
+        assert_eq!(v.serves, Serves::Absent, "{}: bound stage ends absent", member_letter(m));
+    }
+
+    // Leg 2: recreation, then database drop on A, concurrent write to recreation on B above the drop.
+    let mut world2 = World::new();
+    let stage2 = world2.stage(120);
+    world2.bind(130, &stage2);
+    world2.spread();
+    world2.made("B.drop(orders)@135");
+    world2.spread();
+    let recreated = world2.made("B.create(orders)@140");
+    let Some((_, FoldKind::Recreate { physical })) = name_fact(&recreated) else {
+        panic!("premise: B recreated orders");
+    };
+    world2.spread();
+    world2.made_all("A.dropdb@150");
+    let (served_rec, _) = world2.write_what_is_served(160);
+    assert_eq!(
+        served_rec, physical,
+        "premise: B wrote into the recreation above the database drop"
+    );
+    world2.steps("A<-B entries; B<-A entries; C<-A entries; C<-B entries");
+    let run2 = world2.end();
+    let (_, _, views2) = &run2.names[0];
+    for (m, v) in views2.iter().enumerate() {
+        assert_eq!(v.serves, Serves::Absent, "{}: recreation ends absent", member_letter(m));
+    }
 }
 
-/// PIN B, PIN P and the stamp pin themselves, each asked with its change in and nothing else, and with every change but
-/// its own in and every kind converted: the first takes it away and the second leaves it.
+/// A member that meets a database drop before knowing of a swap (and without ever holding the name) ends with the exact
+/// same register events `{Bind, LogicalDrop at dbdrop, Create}` as every other member and joiner.
 #[test]
-fn each_pin_the_comparison_consults_goes_with_its_own_change() {
-    // PIN B: a database drop's burial sorts above the drop, which is the function's floor
+fn a_database_drop_met_before_the_swap_produces_equal_register_events_on_every_member() {
     let mut world = World::empty();
-    world.steps("A.create(orders)@110; B<-A entries");
-    world.steps("B.dropdb@130");
-    let buried = world.ledger.expected("orders");
-    let burial = buried.pinned_at(&[], &[]);
-    assert!(burial.is_some() && burial > buried.answer.floor, "premise: PIN B applies: {burial:?}");
-    assert_eq!(buried.pinned_at(&[Change::DatabaseBurials], &[]), None, "PIN B: its change alone");
+    world.made("B.create(orders)@110");
+    world.steps("A<-B entries");
+    let stage = world.stage(120);
+    let bind = world.bind(130, &stage);
+    let dbdrops = world.made_all("A.dropdb@140");
+    let dbdrop = dbdrops
+        .into_iter()
+        .find(|e| e.collection == kimmy_core::database_drop_id(DB))
+        .expect("premise: database drop entry");
+    world.steps("B<-A entries");
+    let recreated = world.made("B.create(orders)@150");
+    let Some((_, FoldKind::Recreate { physical })) = name_fact(&recreated) else {
+        panic!("premise: B recreated orders");
+    };
+    // C never held orders: it meets A's dbdrop@140 FIRST, then B's full swap history (create, stage, bind, recreate).
+    deliver(world.cluster.e(THIRD), &dbdrop).unwrap();
+    world.steps("C<-B entries; C<-A entries; A<-B entries");
+    let run = world.end();
+    let expected = vec![
+        (bind.stamp, RegisterEvent::Bind { physical: STAGE.to_string() }),
+        (dbdrop.stamp, RegisterEvent::LogicalDrop),
+        (recreated.stamp, RegisterEvent::Create { physical }),
+    ];
+    let (_, _, views) = &run.names[0];
+    for (m, v) in views.iter().enumerate() {
+        assert_eq!(
+            v.register,
+            expected,
+            "{}: register holds {{Bind, LogicalDrop at dbdrop, Create}}",
+            member_letter(m)
+        );
+    }
+}
+
+/// A stage created at or below a database drop and bound above it is a dead binding: the name ends absent on every member
+/// and joiner, the stage is buried at the database drop, and a write into the stage above the drop is history.
+#[test]
+fn a_binding_above_a_database_drop_of_a_stage_created_below_it_leaves_the_name_absent_and_writes_history()
+ {
+    let mut world = World::new();
+    let stage = world.stage(120);
+    let dbdrops = world.made_all("A.dropdb@130");
+    let dbdrop = dbdrops
+        .into_iter()
+        .find(|e| e.collection == kimmy_core::database_drop_id(DB))
+        .expect("premise: database drop entry");
+    // B has not heard of A's database drop yet: B binds stage@120 at 140 and writes to the stage at 150.
+    let bind = world.bind(140, &stage);
+    let (served_on_b, _) = world.write_what_is_served(150);
     assert_eq!(
-        buried.pinned_at(&every_change_but(Change::DatabaseBurials), &EVERY_KIND),
-        burial,
-        "PIN B: every kind converted and every change but its own"
+        served_on_b, STAGE,
+        "premise: B wrote into the bound stage before hearing of dbdrop"
     );
-    // PIN P and the stamp pin: a binding is the name's first event, and a drop ends what it bound
-    let mut world = World::empty();
-    let stage = world.stage_by(C as usize, 140);
-    world.bind_by(C as usize, 150, &stage);
-    let dropped = world.made("C.drop(orders)@160");
-    let want = world.ledger.expected("orders");
-    let seat = Seat::JoinerAfterRelease;
-    assert!(pin_p(&want, seat, &[], &[]), "premise: PIN P applies");
-    assert_eq!(
-        stamp_pin(&want, STAGE, seat, &[], &[]),
-        Some(dropped.stamp),
-        "premise: the stamp pin applies"
+    world.steps("A<-B entries; B<-A entries; C<-A entries; C<-B entries");
+    assert!(world.cluster.quiesce(Route::Entries).unwrap());
+    for (who, m) in [("A", HOLDER), ("B", CREATOR), ("C", THIRD)] {
+        let e = world.cluster.e(m);
+        assert!(e.resolve(DB, "orders").is_err(), "{who}: name ends absent");
+        assert!(e.get_collection(DB, STAGE).is_err(), "{who}: dead stage is buried");
+        assert_eq!(
+            e.ended_at(CollectionId::derive(DB, STAGE)).unwrap(),
+            Some(dbdrop.stamp),
+            "{who}: stage is ended at the database drop"
+        );
+        let (in_effect, parked) = register_of(e);
+        assert_eq!(
+            (in_effect, parked),
+            (vec![dbdrop.stamp, bind.stamp], Vec::new()),
+            "{who}: register holds dbdrop and dead binding"
+        );
+    }
+}
+
+/// A database drop arriving out of position (`Position::Raise` or `Position::Hold`) is parked for every swapped name in its
+/// database (never refused), while plain collections in the same database are buried at once. Before release, the swapped
+/// name still serves and local writes to it are refused retryably; once released by a window, it is buried and reads absent.
+#[test]
+fn a_database_drop_out_of_position_is_parked_for_swapped_names_while_burying_plain_collections() {
+    for position in [crate::engine::Position::Raise, crate::engine::Position::Hold] {
+        let mut world = World::new();
+        let stage = world.stage(120);
+        world.bind(130, &stage);
+        world.spread();
+        let dbdrops = world.made_all("A.dropdb@140");
+        let dbdrop = dbdrops
+            .into_iter()
+            .find(|e| e.collection == kimmy_core::database_drop_id(DB))
+            .expect("premise: database drop entry");
+
+        // Fresh member holding both the swapped `orders` (serving STAGE) and the plain `items`.
+        let (m, _dir) = fresh_member(world.cluster.base);
+        for entry in own_entries(world.cluster.e(HOLDER)).unwrap().into_values() {
+            if entry.stamp < dbdrop.stamp {
+                deliver(&m, &entry).unwrap();
+            }
+        }
+        for entry in own_entries(world.cluster.e(CREATOR)).unwrap().into_values() {
+            if entry.stamp < dbdrop.stamp {
+                deliver(&m, &entry).unwrap();
+            }
+        }
+        assert_eq!(
+            m.resolve(DB, "orders").unwrap().physical,
+            STAGE,
+            "premise: orders serves stage"
+        );
+        assert!(m.get_collection(DB, "items").is_ok(), "premise: plain items stands");
+
+        // Deliver the database drop out of position: never refused!
+        let outcome =
+            m.apply_ddl(&dbdrop, position).expect("database drop out of position is never refused");
+        assert!(
+            matches!(outcome, crate::sync::DdlOutcome::Parked | crate::sync::DdlOutcome::Applied),
+            "outcome for {position:?}: {outcome:?}"
+        );
+        // Checkpoint 1: plain collection in the same database is buried at once.
+        assert!(
+            m.get_collection(DB, "items").is_err(),
+            "plain collection is buried immediately under {position:?}"
+        );
+        // Checkpoint 2: swapped name still serves while database drop is parked.
+        assert_eq!(
+            m.resolve(DB, "orders").unwrap().physical,
+            STAGE,
+            "swapped name still serves before release ({position:?})"
+        );
+        // Checkpoint 3: local write to the swapped name is refused retryably (parked = true).
+        match m.resolve_for_write(DB, "orders") {
+            Err(StorageError::NameSuperseded { parked: true, .. }) => {}
+            other => panic!("expected retryable NameSuperseded {{ parked: true }}, got {other:?}"),
+        }
+        // Checkpoint 4: later writes to another collection still apply cleanly.
+        m.create_collection("other_db", "live").unwrap();
+        let live = m.get_collection("other_db", "live").unwrap();
+        m.insert(&live, bson::doc! { "_id": 1, "v": "ok" }).unwrap();
+
+        // Release the parked database drop in a window: now orders is buried and reads absent.
+        deliver(&m, &dbdrop).unwrap();
+        assert!(m.resolve(DB, "orders").is_err(), "swapped name reads absent after release");
+        assert!(m.get_collection(DB, STAGE).is_err(), "bound stage is buried after release");
+        let (_, parked) = register_of(&m);
+        assert!(parked.is_empty(), "no parked event remains after release");
+    }
+}
+
+/// An ordinary creation of a swapped name arriving on a member that already has swap history is refused as history before
+/// the purge-pending check, yet the entry is still appended and served onward.
+#[test]
+fn an_ordinary_creation_of_a_swapped_name_is_refused_as_history_before_purge_pending_and_entry_relayed()
+ {
+    let mut world = World::new();
+    // Write a document to orders so burying orders leaves unpurged rows behind when purger is off.
+    let orders_meta = world.cluster.e(HOLDER).get_collection(DB, "orders").unwrap();
+    world
+        .cluster
+        .e(HOLDER)
+        .insert(&orders_meta, bson::doc! { "_id": 1, "v": "before_swap" })
+        .unwrap();
+    world.steps("B<-A entries; C<-A entries");
+
+    // Defer purges on B so binding orders leaves unpurged rows under the identity id.
+    world.cluster.e(CREATOR).set_purge_deferral(std::time::Duration::from_secs(60));
+    let stage = world.stage(120);
+    world.bind(130, &stage);
+    assert!(
+        world.cluster.e(CREATOR).purge_pending(CollectionId::derive(DB, "orders")).unwrap(),
+        "premise: identity id has unpurged rows on B"
     );
-    assert!(!pin_p(&want, seat, &[Change::FirstRow], &[]), "PIN P: its change alone");
+
+    // A (which has not heard of the swap) drops orders@140 and creates an ordinary orders@150.
+    world.made("A.drop(orders)@140");
+    world.cluster.e(HOLDER).finish_purges_now().unwrap();
+    let ordinary_create = world.made("A.create(orders)@150");
+
+    // Deliver ordinary_create@150 to B while purge_pending is true: must be refused as history (NOT PurgePending!),
+    // never creating a hidden identity, and the entry must be appended in B's oplog for relay.
+    let mut outcome = SyncOutcome::default();
+    let mut theirs = VersionVector::default();
+    theirs.observe(ordinary_create.stamp);
+    let mine = world.cluster.e(CREATOR).witnessed_vector().unwrap();
+    world
+        .cluster
+        .e(CREATOR)
+        .apply_peer_window_into(
+            &theirs,
+            Some(&mine),
+            std::slice::from_ref(&ordinary_create),
+            PeerWindow {
+                scanned_to: ordinary_create.stamp.hlc,
+                exhausted: true,
+                passed_through: None,
+                asked_partial: false,
+            },
+            &mut outcome,
+        )
+        .unwrap();
     assert_eq!(
-        stamp_pin(&want, STAGE, seat, &[Change::FirstRow], &[]),
+        outcome.purge_pending, 0,
+        "ordinary creation of a swapped name is refused as history before purge-pending: {outcome:?}"
+    );
+    assert!(
+        world.cluster.e(CREATOR).get_collection(DB, "orders").is_err(),
+        "no hidden identity was created on B"
+    );
+    let held_in_oplog = world
+        .cluster
+        .e(CREATOR)
+        .entries_for_peer(Hlc::ZERO, 10_000, WalkScope::Background)
+        .unwrap()
+        .entries
+        .iter()
+        .any(|e| e.stamp == ordinary_create.stamp);
+    assert!(held_in_oplog, "the refused creation entry is still held in oplog for relay");
+}
+
+/// A database drop over a bound physical writes the post-drop row (carrying definitions stamped above the drop and its
+/// definition floor), so a later recreation inherits them identically on every member.
+#[test]
+fn a_database_drop_over_a_bound_physical_writes_the_post_drop_row_for_a_later_recreation() {
+    let mut world = World::new();
+    let stage = world.stage(120);
+    world.bind(130, &stage);
+    world.spread();
+    // Create an index at 145 on B (above dbdrop@140) and a validator at 135 on B (below dbdrop@140).
+    let b = world.cluster.e(CREATOR);
+    world.cluster.clock(CREATOR, 135);
+    b.set_validator(DB, "orders", Some(floor_test_validator("below_dbdrop"))).unwrap();
+    world.cluster.clock(CREATOR, 145);
+    b.create_index(
+        DB,
+        "orders",
+        vec![kimmy_core::IndexField::ascending("above_dbdrop")],
+        false,
+        Some("above_dbdrop".into()),
+    )
+    .unwrap();
+    let dbdrops = world.made_all("A.dropdb@140");
+    let dbdrop = dbdrops
+        .into_iter()
+        .find(|e| e.collection == kimmy_core::database_drop_id(DB))
+        .expect("premise: database drop entry");
+    // Deliver dbdrop@140 to B: B buries STAGE and writes post_row with `above_dbdrop` and floor 140 (dropping validator@135).
+    deliver(world.cluster.e(CREATOR), &dbdrop).unwrap();
+    let row = crate::register::post_row_for_tests(world.cluster.e(CREATOR), DB, "orders")
+        .unwrap()
+        .expect("database drop over bound physical wrote the post-drop row");
+    assert_eq!(
+        row.definition_floor,
+        Some(dbdrop.stamp.hlc),
+        "post-drop row holds database drop floor"
+    );
+    assert!(
+        row.indexes.iter().any(|i| i.name == "above_dbdrop"),
+        "post-drop row kept index stamped above dbdrop: {:?}",
+        row.indexes
+    );
+    assert!(
+        row.validator.is_none(),
+        "validator stamped below dbdrop was floored out of post-drop row"
+    );
+
+    // Recreate on B and spread: every member serves `above_dbdrop` with no validator and floor 140.
+    world.made("B.create(orders)@160");
+    world.steps("A<-B entries; C<-B entries; C<-A entries");
+    let want = served_definitions_of(world.cluster.e(CREATOR), "orders");
+    assert_eq!(want.indexes, vec!["above_dbdrop".to_string()]);
+    assert_eq!(want.validator, None);
+    assert_eq!(want.definition_floor, Some(dbdrop.stamp.hlc));
+    for (who, m) in [("A", HOLDER), ("C", THIRD)] {
+        assert_eq!(served_definitions_of(world.cluster.e(m), "orders"), want, "{who} matches B");
+    }
+}
+
+/// The binding door refuses a binding whose stage belongs to another logical name, and the snapshot carry refuses a
+/// binding in an unnamed group.
+#[test]
+fn binding_door_and_carry_refuse_mismatched_or_unnamed_bindings() {
+    let mut world = World::new();
+    let stage = world.stage(120);
+    world.spread();
+    // Mismatched binding: addresses `items` while naming `orders.__stg.a1`.
+    let bad_stamp =
+        Stamp::new(Hlc::new(world.cluster.base + 130, 0), stage.stamp.node, stage.stamp.epoch);
+    let mismatched = OplogEntry {
+        stamp: bad_stamp,
+        kind: OpKind::BindCollection,
+        collection: CollectionId::derive(DB, "items"),
+        doc_id: None,
+        body: Some(
+            bson::serialize_to_vec(&CollectionBind {
+                db: DB.into(),
+                name: "items".into(),
+                physical: STAGE.into(),
+            })
+            .unwrap(),
+        ),
+        meta: None,
+    };
+    let outcome =
+        world.cluster.e(HOLDER).apply_ddl(&mismatched, crate::engine::Position::Raise).unwrap();
+    assert!(
+        matches!(outcome, crate::sync::DdlOutcome::Refused),
+        "binding door refuses mismatched stage/logical pair: {outcome:?}"
+    );
+    // Also verify `register::put` refuses directly.
+    {
+        let txn = world.cluster.e(HOLDER).begin_write(WriterHolder::Ddl).unwrap();
+        let put = crate::register::put(
+            &txn,
+            DB,
+            "items",
+            bad_stamp,
+            RegisterEvent::Bind { physical: STAGE.into() },
+        )
+        .unwrap();
+        assert_eq!(put, kimmy_core::register_state::Put::InvalidBinding);
+        txn.abort().unwrap();
+    }
+    // Carry refuses a Bind in an unnamed group (an id with no names row, stage row, or collection).
+    let (receiver, _dr) = fresh_member(world.cluster.base);
+    let unknown_id = CollectionId::derive(DB, "never_named");
+    let mut key = Vec::with_capacity(8 + Stamp::KEY_LEN);
+    key.extend_from_slice(&unknown_id.0.to_be_bytes());
+    key.extend_from_slice(&codec::oplog_key(&bad_stamp));
+    let carry = crate::RegisterCarry {
+        events: vec![(
+            serde_bytes::ByteBuf::from(key),
+            serde_bytes::ByteBuf::from(RegisterEvent::Bind { physical: STAGE.into() }.encode()),
+        )],
+        stages: Vec::new(),
+        posts: Vec::new(),
+        not_alive: Vec::new(),
+    };
+    let mut granted = VersionVector::new();
+    granted.observe(bad_stamp);
+    let txn = receiver.begin_write(WriterHolder::Replication).unwrap();
+    let err = crate::register::apply_carried(&txn, &carry, &granted)
+        .err()
+        .expect("carry refuses a Bind in an unnamed group");
+    txn.abort().unwrap();
+    assert!(err.to_string().contains("unnamed"), "error names the unnamed binding refusal: {err}");
+}
+
+/// A database drop and a recreation at the exact same Hlc (with `dbdrop < recreate` on origin order) converge in both
+/// arrival orders: the recreation is buried at the database drop, both events are recorded in `REGISTER`, and the name
+/// reads absent on every member.
+#[test]
+fn a_recreation_and_database_drop_at_the_same_hlc_converge_in_both_orders() {
+    let mut world = World::new();
+    let stage = world.stage(120);
+    world.bind(130, &stage);
+    world.spread();
+    let drop_entry = world.made("B.drop(orders)@140");
+    world.spread();
+
+    // Pick two members so dropper.node_id < recreator.node_id -> at the same Hlc, dbdrop.stamp < recreate.stamp.
+    let (dropper, recreator) =
+        if world.cluster.e(HOLDER).node_id() < world.cluster.e(CREATOR).node_id() {
+            (HOLDER, CREATOR)
+        } else {
+            (CREATOR, HOLDER)
+        };
+    let tie_hlc = Hlc::new(world.cluster.base + 150, 0);
+    let dbdrop_stamp =
+        Stamp::new(tie_hlc, world.cluster.e(dropper).node_id(), world.cluster.e(dropper).epoch());
+    let dbdrop = OplogEntry {
+        stamp: dbdrop_stamp,
+        kind: OpKind::DropCollection,
+        collection: kimmy_core::database_drop_id(DB),
+        doc_id: None,
+        body: Some(
+            bson::serialize_to_vec(&kimmy_core::CollectionRef::new(
+                DB,
+                kimmy_core::DATABASE_DROP_NAME,
+            ))
+            .unwrap(),
+        ),
+        meta: None,
+    };
+    let rec_stamp = Stamp::new(
+        tie_hlc,
+        world.cluster.e(recreator).node_id(),
+        world.cluster.e(recreator).epoch(),
+    );
+    assert!(dbdrop_stamp.hlc == rec_stamp.hlc && dbdrop_stamp < rec_stamp, "premise: same-Hlc tie");
+    let rec_physical = kimmy_core::recreation_name("orders", &rec_stamp);
+    let rec_entry = OplogEntry {
+        stamp: rec_stamp,
+        kind: OpKind::CreateCollection,
+        collection: CollectionId::derive(DB, &rec_physical),
+        doc_id: None,
+        body: Some(
+            bson::serialize_to_vec(&kimmy_core::CollectionCreate {
+                db: DB.into(),
+                name: rec_physical.clone(),
+                validator: None,
+                merge_policy: kimmy_core::MergePolicy::Document,
+                join_retention_ms: None,
+                loss_limits: None,
+                stage: None,
+            })
+            .unwrap(),
+        ),
+        meta: None,
+    };
+
+    // Member 1 takes dbdrop first, then recreate; Member 2 takes recreate first, then dbdrop.
+    let mut results = Vec::new();
+    for order in [[&dbdrop, &rec_entry], [&rec_entry, &dbdrop]] {
+        let (m, _dir) = fresh_member(world.cluster.base);
+        for entry in own_entries(world.cluster.e(HOLDER)).unwrap().into_values() {
+            if entry.stamp <= drop_entry.stamp {
+                deliver(&m, &entry).unwrap();
+            }
+        }
+        for entry in own_entries(world.cluster.e(CREATOR)).unwrap().into_values() {
+            if entry.stamp <= drop_entry.stamp {
+                deliver(&m, &entry).unwrap();
+            }
+        }
+        for entry in order {
+            deliver(&m, entry).unwrap();
+        }
+        assert!(m.resolve(DB, "orders").is_err(), "name reads absent under same-Hlc tie");
+        assert!(m.get_collection(DB, &rec_physical).is_err(), "recreation physical is buried");
+        let rec_ended = m.ended_at(CollectionId::derive(DB, &rec_physical)).unwrap();
+        assert_eq!(rec_ended, Some(dbdrop_stamp), "recreation ended at dbdrop");
+        let txn = m.db().begin_read().unwrap();
+        let events = crate::register::timeline_read(&txn, DB, "orders").unwrap().events().to_vec();
+        results.push(events);
+    }
+    assert_eq!(results[0], results[1], "both arrival orders produce identical REGISTER events");
+    assert!(
+        results[0]
+            .iter()
+            .any(|(s, e)| *s == dbdrop_stamp && matches!(e, RegisterEvent::LogicalDrop))
+            && results[0].iter().any(|(s, e)| *s == rec_stamp
+                && matches!(e, RegisterEvent::Create { physical } if physical == &rec_physical)),
+        "REGISTER holds both the database drop and the tied recreation: {:?}",
+        results[0]
+    );
+}
+
+/// A recreation gets its own physical id and does not inherit the old identity's collection-drop incarnation floor (its
+/// definition floor is raised to the drop, while its `incarnation_floor` stays `None` when no database drop covers it).
+#[test]
+fn a_recreation_does_not_inherit_the_old_identity_incarnation_floor() {
+    let mut world = World::new();
+    let stage = world.stage(120);
+    world.bind(130, &stage);
+    world.spread();
+    let dropped = world.made("B.drop(orders)@140");
+    world.spread();
+    let recreated = world.made("B.create(orders)@150");
+    let Some((_, FoldKind::Recreate { physical })) = name_fact(&recreated) else {
+        panic!("premise: B recreated orders");
+    };
+    world.spread();
+    for (who, m) in [("A", HOLDER), ("B", CREATOR), ("C", THIRD)] {
+        let meta = world.cluster.e(m).get_collection(DB, &physical).unwrap();
+        assert_eq!(
+            meta.incarnation_floor, None,
+            "{who}: recreation physical must not inherit the old identity's collection-drop incarnation floor"
+        );
+        assert_eq!(
+            meta.definition_floor,
+            Some(dropped.stamp.hlc),
+            "{who}: recreation physical carries the drop in its definition_floor"
+        );
+    }
+}
+
+/// An out-of-position database drop held in `OPLOG_HELD` must not leak into `REGISTER` for another collection in the
+/// same database whose stage arrives before the drop is released (neither via `Position::Raise` nor `Position::Hold`);
+/// backup/restore must succeed while held, and releasing the drop (by window or by snapshot grant) must settle every
+/// swapped name in that database so all members converge.
+#[test]
+fn an_out_of_position_database_drop_does_not_leak_into_register_for_a_later_staged_name_and_settles_on_release()
+ {
+    // Leg A: `Position::Raise` with swapped `orders` already present; `items` stage arrives while dbdrop is held;
+    // then `InWindow` releases the dbdrop and settles both `orders` and `items`.
+    let mut world = World::new();
+    let orders_stage = world.stage(120);
+    world.bind(130, &orders_stage);
+    world.spread();
+
+    // Author a stage for `items` on C at 140 (NOT yet delivered to A).
+    world.cluster.clock(C as usize, 140);
+    let items_stage_name = "items.__stg.b1";
+    let deadline = Hlc::new(world.cluster.base + 60_140, 0);
+    let items_stage = the_one(
+        world.does(C as usize, |b| {
+            b.create_stage(DB, items_stage_name, MergePolicy::Document, deadline)
+                .map(drop)
+                .map_err(|e| err("create_stage", e))
+        }),
+        OpKind::CreateCollection,
+    );
+
+    // Author database drop on B at 150.
+    let dbdrop = world
+        .made_all("B.dropdb@150")
+        .into_iter()
+        .find(|e| e.collection == kimmy_core::database_drop_id(DB))
+        .expect("premise: database drop entry");
+
+    // Deliver dbdrop out of position (`Position::Raise`) to A: parked for `orders`, held in `OPLOG_HELD`.
+    world.cluster.e(A as usize).apply_batch(std::slice::from_ref(&dbdrop)).unwrap();
+    // Now deliver `items` stage creation (stamped 140 < 150) to A BEFORE dbdrop is released.
+    world.cluster.e(A as usize).apply_batch(std::slice::from_ref(&items_stage)).unwrap();
+
+    // Before release: `items` must hold NO `REGISTER` row at `dbdrop` (above `OPLOG_VERSIONS`), and backup/restore must succeed.
+    {
+        let txn = world.cluster.e(A as usize).db().begin_read().unwrap();
+        let events = crate::register::timeline_read(&txn, DB, "items").unwrap().events().to_vec();
+        assert!(
+            events.is_empty(),
+            "held database drop must not leak into items REGISTER before release: {events:?}"
+        );
+    }
+    let mut bytes = Vec::new();
+    world.cluster.e(A as usize).backup_to(&mut bytes, WalkScope::Request).unwrap();
+    let restore_dir = tempfile::tempdir().unwrap();
+    crate::backup::restore(&restore_dir.path().join("r.redb"), &mut bytes.as_slice())
+        .expect("backup of member with held dbdrop and later-staged sibling must restore cleanly");
+
+    // Release dbdrop on A via an in-window delivery: BOTH `orders` and `items` settle with `dbdrop` in `REGISTER`.
+    deliver(world.cluster.e(A as usize), &dbdrop).unwrap();
+    for name in ["orders", "items"] {
+        let txn = world.cluster.e(A as usize).db().begin_read().unwrap();
+        let events = crate::register::timeline_read(&txn, DB, name).unwrap().events().to_vec();
+        assert!(
+            events
+                .iter()
+                .any(|(s, e)| *s == dbdrop.stamp && matches!(e, RegisterEvent::LogicalDrop)),
+            "releasing held dbdrop via window must settle {name} into REGISTER: {events:?}"
+        );
+    }
+
+    // Leg B: `Position::Hold` on a member with a plain collection (no swapped names yet -> no `REGISTER_INFO` row),
+    // followed by a stage creation below `dbdrop`, then release via snapshot grant (`absorb_version_vector_in_txn`).
+    let (m, _dm) = fresh_member(world.cluster.base);
+    m.create_collection(DB, "items").unwrap();
+    let outcome = m.apply_ddl(&dbdrop, crate::engine::Position::Hold).unwrap();
+    assert!(matches!(outcome, crate::sync::DdlOutcome::Applied));
+    m.apply_batch(std::slice::from_ref(&items_stage)).unwrap();
+    {
+        let txn = m.db().begin_read().unwrap();
+        let events = crate::register::timeline_read(&txn, DB, "items").unwrap().events().to_vec();
+        assert!(
+            events.is_empty(),
+            "Position::Hold database drop must not leak into items REGISTER before release: {events:?}"
+        );
+    }
+    let mut bytes_b = Vec::new();
+    m.backup_to(&mut bytes_b, WalkScope::Request).unwrap();
+    let restore_dir_b = tempfile::tempdir().unwrap();
+    crate::backup::restore(&restore_dir_b.path().join("r.redb"), &mut bytes_b.as_slice()).expect(
+        "backup of member with Position::Hold dbdrop and later-staged name must restore cleanly",
+    );
+
+    // Release via snapshot grant covering `dbdrop`: `items` must settle with `dbdrop` in `REGISTER`.
+    let mut grant = VersionVector::default();
+    grant.observe(dbdrop.stamp);
+    let txn = m.begin_write(crate::WriterHolder::Repair).unwrap();
+    Engine::absorb_version_vector_in_txn(&txn, &grant).unwrap();
+    txn.commit().unwrap();
+    {
+        let txn = m.db().begin_read().unwrap();
+        let events = crate::register::timeline_read(&txn, DB, "items").unwrap().events().to_vec();
+        assert!(
+            events
+                .iter()
+                .any(|(s, e)| *s == dbdrop.stamp && matches!(e, RegisterEvent::LogicalDrop)),
+            "releasing Position::Hold dbdrop via snapshot grant must settle items into REGISTER: {events:?}"
+        );
+    }
+}
+
+/// When a whole-database snapshot page settles a noted name in its `WriterHolder::Repair` transaction and raises
+/// `definition_floor` (flooring held definitions without burying any physical), `collections_generation` must bump.
+#[test]
+fn a_snapshot_settle_that_raises_definition_floor_bumps_collections_generation() {
+    let mut world = World::new();
+    // Swap `orders` to a stage at 130, add a pre-drop index at 135, and spread to A and B.
+    let stage = world.stage(120);
+    world.bind(130, &stage);
+    world.spread();
+    world.cluster.clock(CREATOR, 135);
+    world.does(CREATOR, |b| {
+        b.create_index(
+            DB,
+            "orders",
+            vec![crate::meta::IndexField::ascending("k")],
+            false,
+            Some("pre_drop".into()),
+        )
+        .map(drop)
+        .map_err(|e| err("create_index", e))
+    });
+    world.spread();
+
+    // B records a late drop at 125 (strictly below the binding at 130): on B, the stage stays alive (no burial!)
+    // and its `definition_floor` rises to 125.
+    let late_drop = OplogEntry {
+        stamp: Stamp::new(
+            Hlc::new(world.cluster.base + 125, 0),
+            world.cluster.e(B as usize).node_id(),
+            world.cluster.e(B as usize).epoch(),
+        ),
+        kind: OpKind::DropCollection,
+        collection: CollectionId::derive(DB, "orders"),
+        doc_id: None,
+        body: Some(bson::serialize_to_vec(&kimmy_core::CollectionRef::new(DB, "orders")).unwrap()),
+        meta: None,
+    };
+    deliver(world.cluster.e(B as usize), &late_drop).unwrap();
+    assert_eq!(
+        served_definitions_of(world.cluster.e(B as usize), "orders").definition_floor,
+        Some(late_drop.stamp.hlc),
+        "premise: B holds definition_floor at 125 with the stage still standing"
+    );
+
+    // A still holds the same stage with `definition_floor == None`. Pull a whole-database snapshot page from B to A
+    // where the collection metadata was already restored without the new floor (as on a multi-page pull where the
+    // register rides the last page), so ONLY `settle_noted_names_in_txn` inside `WriterHolder::Repair` raises
+    // `definition_floor` on A.
+    let a = world.cluster.e(A as usize);
+    let b = world.cluster.e(B as usize);
+    assert_eq!(
+        served_definitions_of(a, "orders").definition_floor,
         None,
-        "the stamp pin: its change alone"
+        "premise: A has no definition_floor before snapshot pull"
     );
-    let others = every_change_but(Change::FirstRow);
-    assert!(pin_p(&want, seat, &others, &EVERY_KIND), "PIN P: every change but its own");
+    let gen_before = a.collections_generation.load(std::sync::atomic::Ordering::SeqCst);
+    let mut progress = SnapshotProgress::whole_database();
+    loop {
+        let mut page = b.snapshot_page(progress.after().cloned(), None).unwrap();
+        // Clear `page.collections` so `restore_collection` (a separate `WriterHolder::Ddl` txn) does not pre-bump
+        // `collections_generation`; the stage is already held on A and settled solely by the `Repair` txn.
+        page.collections.clear();
+        a.apply_snapshot_page(b.node_id(), &mut progress, &page).unwrap();
+        if progress.is_complete() {
+            break;
+        }
+    }
     assert_eq!(
-        stamp_pin(&want, STAGE, seat, &others, &EVERY_KIND),
-        Some(dropped.stamp),
-        "the stamp pin: every change but its own"
+        served_definitions_of(a, "orders").definition_floor,
+        Some(late_drop.stamp.hlc),
+        "snapshot settle raised A's definition_floor"
+    );
+    let gen_after = a.collections_generation.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        gen_after > gen_before,
+        "collections_generation must bump when snapshot settle raises definition_floor (before={gen_before}, after={gen_after})"
     );
 }

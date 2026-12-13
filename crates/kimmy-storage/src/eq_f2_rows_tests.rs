@@ -28,19 +28,6 @@ fn end_differences(world: &mut World) -> BTreeSet<String> {
     found
 }
 
-/// The pin: today `pinned` is what differs; once `key` is lifted nothing does.
-fn assert_pinned(what: &str, key: Key, found: &BTreeSet<String>, pinned: &[&str]) {
-    let want: BTreeSet<String> = if key.lifted(LANDED, CONVERTED) {
-        BTreeSet::new()
-    } else {
-        pinned.iter().map(|line| (*line).to_string()).collect()
-    };
-    assert_eq!(found, &want, "{what}");
-}
-
-/// The key of the pins that wait for the seed's deletion.
-const NO_SEED: Key = Key::on(Lifts::All(&[Change::NoSeed]));
-
 /// A drop of `orders` by B, a stage above it, and a valid binding of the stage, spread to every member.
 fn drop_stage_bind() -> (World, OplogEntry, OplogEntry, OplogEntry) {
     let mut world = World::new();
@@ -115,61 +102,41 @@ fn two_drops_met_in_different_orders_end_the_name_alike_for_every_member() {
     );
 }
 
-const REGISTER_AND_SUPERSEDED: [&str; 8] = [
-    "orders A Register",
-    "orders A Superseded",
-    "orders B Register",
-    "orders B Superseded",
-    "orders C Register",
-    "orders C Superseded",
-    "orders J Register",
-    "orders J Superseded",
-];
-
-/// The seed puts the drop into the register of a member that holds the drop and a binding of a stage made above it; the function holds
-/// the binding alone (F1-8's control world).
+/// A valid binding of a stage made above a drop of a gone name leaves the binding alone in the register on every member and joiner.
 #[test]
-fn pin_a_valid_binding_of_a_stage_above_a_drop_of_a_gone_name() {
+fn a_valid_binding_of_a_stage_above_a_drop_of_a_gone_name_agrees() {
     let (mut world, dropped, stage, bind) = drop_stage_bind();
     assert!(dropped.stamp < stage.stamp && stage.stamp < bind.stamp, "premise: D, S, B in order");
-    let found = end_differences(&mut world);
-    assert_pinned("a stage above the drop, bound", NO_SEED, &found, &REGISTER_AND_SUPERSEDED);
+    assert_eq!(end_differences(&mut world), BTreeSet::new(), "a stage above the drop, bound");
 }
 
 /// A stage above the RECEIVER's drop, the binding to both members.
 #[test]
-fn pin_a_stage_above_the_receivers_drop_with_the_binding_to_both() {
+fn a_stage_above_the_receivers_drop_with_the_binding_to_both_agrees() {
     let mut world = World::new();
     let dropped = world.made("C.drop(orders)@130");
     let stage = world.stage(140);
     world.bind(150, &stage);
     assert!(dropped.stamp < stage.stamp, "premise: the stage is above the receiver's drop");
     world.steps("A<-B entries; C<-B entries; A<-C entries; B<-C entries");
-    let found = end_differences(&mut world);
-    assert_pinned("a stage above the receiver's drop", NO_SEED, &found, &REGISTER_AND_SUPERSEDED);
+    assert_eq!(end_differences(&mut world), BTreeSet::new(), "a stage above the receiver's drop");
 }
 
 /// The sender's older life, the member's drop, a stage and its binding, taken by a whole page.
 #[test]
-fn pin_the_same_world_taken_by_a_whole_page() {
+fn the_same_world_taken_by_a_whole_page_agrees() {
     let mut world = World::new();
     world.made("B.drop(orders)@130");
     let stage = world.stage(140);
     world.bind(150, &stage);
     world.paged(THIRD, HOLDER, None);
     world.steps("C<-B entries");
-    let found = end_differences(&mut world);
-    assert_pinned(
-        "by a whole page",
-        Key::on(Lifts::All(&[Change::NoSeed, Change::DropRule])),
-        &found,
-        &REGISTER_AND_SUPERSEDED,
-    );
+    assert_eq!(end_differences(&mut world), BTreeSet::new(), "by a whole page");
 }
 
 /// A creation above the swap, by a member that had dropped and made the name again without hearing of the swap, arriving last at C.
 #[test]
-fn pin_a_creation_above_the_swap_that_arrives_last() {
+fn a_creation_above_the_swap_that_arrives_last_agrees() {
     let mut world = World::new();
     world.made("A.drop(orders)@125");
     world.made("A.create(orders)@160");
@@ -178,67 +145,40 @@ fn pin_a_creation_above_the_swap_that_arrives_last() {
     let bind = world.bind(150, &stage);
     assert!(dropped.stamp < stage.stamp && stage.stamp < bind.stamp, "premise: D, S, B in order");
     world.steps("C<-B entries; C<-A entries");
-    let found = end_differences(&mut world);
-    assert_pinned(
-        "a creation arriving last",
-        Key::on(Lifts::All(&[Change::NoSeed, Change::CreationArm])),
-        &found,
-        &[
-            "orders B Identity",
-            "orders B Register",
-            "orders B Superseded",
-            "orders C Identity",
-            "orders C Register",
-            "orders C Superseded",
-            "orders J Presence",
-            "orders J Register",
-            "orders J Superseded",
-        ],
-    );
+    assert_eq!(end_differences(&mut world), BTreeSet::new(), "a creation arriving last");
 }
 
-/// The database drop key: the pins that wait for the database drop's arrival to be converted.
-const DATABASE_DROP: Key = Key { lifts: Lifts::All(&[]), kinds: &[Kind::DatabaseDrop] };
-
-/// A database drop with a stage below it and a creation above it: measured, and every member differs from the function in what
-/// the name serves and in the register.
+/// A database drop with a stage below it and a creation above it: every member and joiner agrees with the register function.
 #[test]
-fn pin_a_database_drop_with_a_stage_below_and_a_creation_above() {
+fn a_database_drop_with_a_stage_below_and_a_creation_above_agrees() {
     let mut world = World::new();
     let stage = world.stage(120);
     world.spread();
     let dropped = world.made_all("A.dropdb@140");
     let created = world.made("A.create(orders)@160");
     assert!(stage.stamp < dropped[0].stamp && dropped[0].stamp < created.stamp, "premise: S, D, C");
-    let found = end_differences(&mut world);
-    let mut pinned = Vec::new();
-    for member in ["A", "B", "C", "J"] {
-        for column in ["Identity", "Register", "Serves", "Superseded"] {
-            pinned.push(format!("orders {member} {column}"));
-        }
-    }
-    let pinned: Vec<&str> = pinned.iter().map(String::as_str).collect();
-    assert_pinned("a database drop between a stage and a creation", DATABASE_DROP, &found, &pinned);
+    assert_eq!(
+        end_differences(&mut world),
+        BTreeSet::new(),
+        "a database drop between a stage and a creation"
+    );
 }
 
-/// The dead binding: a binding the database drop ended. Every member holds the same register and differs from the function in the
-/// same two columns. Storage keeps no event at the database drop's stamp for a bound stage; the function names one, which
-/// [`as_stored`] maps to a logical drop.
+/// A binding a database drop ended: every member and joiner agrees with the register function.
 #[test]
-fn pin_a_binding_a_database_drop_ended() {
+fn a_binding_a_database_drop_ended_agrees() {
     let mut world = World::new();
     let stage = world.stage(120);
     world.bind(130, &stage);
     world.spread();
     world.made_all("A.dropdb@140");
     world.made("A.create(orders)@160");
-    let found = end_differences(&mut world);
-    assert_pinned("a dead binding", DATABASE_DROP, &found, &REGISTER_AND_SUPERSEDED);
+    assert_eq!(end_differences(&mut world), BTreeSet::new(), "a binding ended by a database drop");
 }
 
 /// The join's first race: a stage below two drops of the name arrives late at a joiner that joined after the second.
 #[test]
-fn pin_a_stage_below_two_drops_arriving_late_at_a_joiner() {
+fn a_stage_below_two_drops_arriving_late_at_a_joiner_agrees() {
     let mut world = World::new();
     world.stage(120);
     world.made("A.drop(orders)@130");
@@ -248,20 +188,7 @@ fn pin_a_stage_below_two_drops_arriving_late_at_a_joiner() {
     world.steps("A<-B entries; C<-B entries; C<-A entries");
     let found = end_differences(&mut world);
     drop(early);
-    assert_pinned(
-        "a stage below two drops",
-        Key::on(Lifts::All(&[Change::FirstRow])),
-        &found,
-        &[
-            "orders A Register",
-            "orders A Superseded",
-            "orders J Ended",
-            "orders J EndedShadow",
-            "orders J Presence",
-            "orders J Register",
-            "orders J Superseded",
-        ],
-    );
+    assert_eq!(found, BTreeSet::new(), "a stage below two drops");
 }
 
 // -- Guards, green today ------------------------------------------------------------------------------------------------------
@@ -317,11 +244,10 @@ fn a_stage_sorting_above_a_drop_at_one_hlc_ends_alike_on_every_member() {
 }
 
 #[test]
-fn a_stage_sorting_below_a_drop_at_one_hlc_differs_today_only_in_the_joiners_presence() {
+fn a_stage_sorting_below_a_drop_at_one_hlc_ends_alike_on_every_member() {
     let (mut world, below) = a_drop_and_a_stage_at_one_hlc(CREATOR, HOLDER);
     assert!(below, "premise: the stage sorts below the drop");
-    let found = end_differences(&mut world);
-    assert_pinned("a stage below a drop at one Hlc", PIN_P, &found, &["orders J Presence"]);
+    assert_eq!(end_differences(&mut world), BTreeSet::new(), "a stage below a drop at one Hlc");
 }
 
 // -- The floor of a swapped name -------------------------------------------------------------------------------------------------
@@ -492,14 +418,13 @@ fn generated_schedules_with_garbage_collection_and_age_out_agree_in_every_column
     );
 }
 
-/// A swapped name through garbage collection and age-out: the same end differences as without them, no more.
+/// A swapped name through garbage collection and age-out agrees across every member and joiner.
 #[test]
-fn a_swapped_name_through_collection_and_age_out_differs_only_where_it_does_without() {
+fn a_swapped_name_through_collection_and_age_out_agrees() {
     let (mut world, _, _, _) = drop_stage_bind();
     for step in parse("A.gc; B.gc; C.gc; A.ageout; B.ageout") {
         world.cluster.apply(step).unwrap();
         world.cluster.finish_purges().unwrap();
     }
-    let found = end_differences(&mut world);
-    assert_pinned("through retention", NO_SEED, &found, &REGISTER_AND_SUPERSEDED);
+    assert_eq!(end_differences(&mut world), BTreeSet::new(), "through retention");
 }

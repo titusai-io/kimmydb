@@ -350,13 +350,3 @@ fn a_write_transaction_cannot_move_between_threads() {
     impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
     let () = <crate::engine::WriteTxn<'static> as AmbiguousIfSend<_>>::CHECK;
 }
-
-/// The asker of a seed is named in the warning that reports a life it buried: a stage's creation, a binding, or an event that names no
-/// stage, so that an operator can tell an ordinary `$out` replacement from the loss of a life made without knowing of one.
-#[test]
-fn the_asker_of_a_seed_is_named_in_its_own_words() {
-    use crate::register::SeedAsk;
-    assert_eq!(SeedAsk::StageCreation.label(), "stage_creation");
-    assert_eq!(SeedAsk::Binding.label(), "binding");
-    assert_eq!(SeedAsk::NoStage.label(), "event_without_a_stage");
-}

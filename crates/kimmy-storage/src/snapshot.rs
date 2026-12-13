@@ -2726,8 +2726,9 @@ impl Engine {
             if let Some(granted) = &grant {
                 wrote |= Engine::absorb_version_vector_in_txn(&txn, granted)?;
                 for name in &carried {
-                    Engine::settle_carried_in_txn(&txn, &name.db, &name.logical, &name.stored)?;
+                    crate::ended_marks::note_name(&name.db, &name.logical);
                 }
+                wrote |= self.settle_noted_names_in_txn(&txn)?;
                 // The stages the sender lists as not alive, after the grant's events took effect and the passes ran: each is asked of this
                 // member's own tests, and a tombstone is recorded for the ones they bury and this member holds no collection of (D-1)
                 if let Some(carry) = &page.register {
@@ -3768,13 +3769,7 @@ impl Engine {
         for (id, dropped) in &database_drops {
             self.record_database_tombstone_by_id(*id, *dropped)?;
         }
-        let held: std::collections::HashMap<CollectionId, Stamp> =
-            self.collections_dropped()?.into_iter().collect();
-
-        let mut to_record = Vec::new();
-        // One read of the register (owned ids + their vector shadows, including parked events) for every id this member
-        // holds nothing under, computed once when the first is met (a page whose ids are all held reads nothing).
-        let mut deferred_owned: Option<std::collections::HashSet<CollectionId>> = None;
+        let mut absent = Vec::new();
         for (id, dropped) in &page.dropped_collections {
             // A peer may only deny what its own coverage names (ADR-163).
             if dropped.hlc > page.versions.get(dropped.origin()) {
@@ -3792,13 +3787,27 @@ impl Engine {
             self.witness(dropped);
             if live.contains(id) {
                 self.restore_collection_drop(*id, *dropped)?;
-                continue;
+            } else {
+                absent.push((*id, *dropped));
             }
+        }
+        if absent.is_empty() {
+            return Ok(());
+        }
+        // Refresh held tombstones after live burials so a shadow tombstone just written beside its buried parent is
+        // recognised as already held rather than falsely deferred.
+        let held: std::collections::HashMap<CollectionId, Stamp> =
+            self.collections_dropped()?.into_iter().collect();
+        let mut to_record = Vec::new();
+        // One read of the register (owned ids + their vector shadows, including parked events) for every id this member
+        // holds nothing under, computed once when the first is met (a page whose ids are all held reads nothing).
+        let mut deferred_owned: Option<std::collections::HashSet<CollectionId>> = None;
+        for (id, dropped) in absent {
             // The receiver never held this collection, which ADR-162 notes is
             // the ordinary case for most of a sender's list. Nothing to do at
             // all once a tombstone at or above this one is recorded — which is
             // every page after the one that recorded it.
-            if held.get(id).is_some_and(|existing| dropped <= existing) {
+            if held.get(&id).is_some_and(|existing| dropped <= *existing) {
                 continue;
             }
             // Not recorded when the register owns the id (or its parent, for a vector shadow): this list is where a
@@ -3809,7 +3818,7 @@ impl Engine {
                 deferred_owned = Some(crate::register::deferred_owned_ids(&txn)?);
             }
             let owned = deferred_owned.as_ref().expect("computed just above");
-            if self.defers_a_carried_burial_the_register_owns(owned, *id, *dropped) {
+            if self.defers_a_carried_burial_the_register_owns(owned, id, dropped) {
                 continue;
             }
             debug!(
@@ -3817,7 +3826,7 @@ impl Engine {
                 stamp = ?dropped,
                 "recording a peer's collection tombstone; entries addressed to it are history"
             );
-            to_record.push((*id, *dropped));
+            to_record.push((id, dropped));
         }
         // One transaction for the list rather than one per tombstone. The
         // first page of a catch-up records the sender's whole list, and
@@ -4080,43 +4089,6 @@ impl Engine {
         is_owned
     }
 
-    /// The creation arm's judgement for a stage this page has just made (ADR-272, decision 6): the first thing the
-    /// register learns of a name may be this stage, with the name's drop already held here as the identity's tombstone, and then the
-    /// drop is a logical drop at its stamp, as it is when the creation arrives as an entry (review of items 6 and 6b, F1). The stamp
-    /// the seed asks of a standing identity is the stage's creation. A seed that put a drop in effect ends the remains of the identity
-    /// now, by the settle pass, in the same transaction. On a whole-database pull a tombstone at or
-    /// below the grant is the sender's to have judged (it holds the drop in its register if the
-    /// swap began below it, and the last page carries it), so it is not seeded here: that would put
-    /// in this register a drop the sender's does not hold (D1).
-    fn judge_a_stage_a_page_made(
-        &self,
-        state: &CollectionState,
-        granted: Option<&VersionVector>,
-    ) -> Result<()> {
-        let Some(stage) = state.stage else { return Ok(()) };
-        let Some(logical) = kimmy_core::swap::logical_of_stage(&state.name) else { return Ok(()) };
-        if let Some(granted) = granted
-            && let Some(dropped) =
-                self.collection_dropped_at(CollectionId::derive(&state.db, logical))?
-            && dropped.hlc <= granted.get(dropped.origin())
-        {
-            return Ok(());
-        }
-        let txn = self.begin_write(crate::WriterHolder::Ddl)?;
-        let seeded = crate::register::seed_from_the_tombstone(
-            &txn,
-            &state.db,
-            logical,
-            Some(stage.created),
-            crate::register::SeedAsk::StageCreation,
-        )?;
-        if seeded {
-            Self::settle_register_in_txn(&txn, &state.db, logical, None)?;
-        }
-        txn.commit()?;
-        Ok(())
-    }
-
     /// The listed stages (held here after the passes, or held none of) whose name the carry holds an event of stamped ABOVE the grant:
     /// the ones the sender buried by an event the first page's grant does not cover (ADR-272, decision 9). A stage whose
     /// creation is above the grant is not in `listed` at all.
@@ -4366,7 +4338,7 @@ impl Engine {
         state: &CollectionState,
         versions: &VersionVector,
         carried: Option<Stamp>,
-        granted: Option<&VersionVector>,
+        _granted: Option<&VersionVector>,
     ) -> Result<Restored> {
         // A definition under a name the swap reserves with nothing to make it the swap's is not made (ADR-272): the page is its sender's
         // current state, and a stage carries its information and a recreation its stamp, so this is a member whose own check was bypassed.
@@ -4561,7 +4533,6 @@ impl Engine {
                 Ok(Some(_)) => {
                     #[cfg(test)]
                     crate::sync::race_hooks::reach(crate::sync::race_hooks::Race::RestoreCreated);
-                    self.judge_a_stage_a_page_made(state, granted)?
                 }
                 Ok(None) => {
                     #[cfg(test)]
