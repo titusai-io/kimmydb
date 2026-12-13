@@ -798,7 +798,8 @@ impl Engine {
                         }
                     }
                 }
-            } // close `docs` table guard before vector plan opens it per document
+            }
+            // The `docs` table guard is now closed before vector plan opens it per document.
 
             let (restored_vector_rows, vector_floor) = crate::vector_rewind::apply_vector_plan(
                 self,
