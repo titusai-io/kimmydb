@@ -68,6 +68,9 @@ mod held_pull_choice_tests;
 mod held_pull_turn_tests;
 
 #[cfg(test)]
+mod register_scoped_tests;
+
+#[cfg(test)]
 mod loop_seam;
 
 #[cfg(test)]

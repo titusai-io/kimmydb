@@ -307,6 +307,26 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "the collection registry and the two drop registries, read once at open before anything serves: one row per collection and per tombstone, no documents",
     ),
     (
+        "engine::Engine::release_carry_purge_holds_in_txn",
+        "inside the grant write transaction: one PURGE_NOT_BEFORE row per pending drop",
+    ),
+    (
+        "ended_marks::carry_table_rows",
+        "paged carry walk of a drop-fact or register-drop table, bounded by one snapshot page's byte budget",
+    ),
+    (
+        "ended_marks::never_swapped_drop_facts",
+        "reads the drop-facts registry once per whole-database snapshot page: one row per dropped collection",
+    ),
+    (
+        "snapshot::read_register_stage",
+        "reads the staged register carry rows once at the last page of a whole-database pull, before applying them in bounded chunks",
+    ),
+    (
+        "snapshot::take_names_options_stage",
+        "inside the merge_carry write transaction: drains only the staged names and options rows for the current pull",
+    ),
+    (
         "engine::Engine::indexes_dropped",
         "the index-drop registry: one row per index dropped within tombstone retention, collected on the same window as the oplog",
     ),

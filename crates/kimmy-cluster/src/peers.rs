@@ -143,6 +143,17 @@ pub struct RoundReport {
     /// no peers — while its gauge went on serving a number half an hour
     /// old.
     pub divergence_skips: usize,
+    /// Distinct collection ids remembered as register holes from the existence half that this
+    /// member still holds no record of (gauge, expected 0).
+    pub register_holes: usize,
+    /// `(peer, id)` pairs currently standing stopped at an entry into a missing register physical
+    /// created within this member's coverage (gauge, expected 0).
+    pub register_stops: usize,
+    /// Scoped register physical answers whose creation stamp sat above this member's witnessed
+    /// vector (counter).
+    pub register_answer_above_vector: usize,
+    /// Count-repair fallbacks on a held hidden physical refused without a scoped snapshot (counter).
+    pub count_repair_hidden_refused: usize,
     /// Checked contacts in this tick in which the count half of the check
     /// compared the probed collection's count against the peer's
     /// (ADR-145). A counter. `divergence_checks` says the check ran;
@@ -2031,6 +2042,14 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                     .map_or(0, |horizon| horizon.wall_ms / 1_000);
                 report.definition_divergent_collections = divergence.definition_confirmed_count();
                 report.digest_drift_total = engine.digest_drift_total();
+                let live_member_ids: Option<std::collections::HashSet<NodeId>> =
+                    config.members.as_ref().map(|m| m.node_ids().into_iter().collect());
+                report.register_holes = stalls.register_holes_gauge(&engine);
+                report.register_stops =
+                    stalls.register_stops_gauge(&engine, live_member_ids.as_ref());
+                let (above_vec, hidden_refused) = stalls.take_register_counts();
+                report.register_answer_above_vector = above_vec;
+                report.count_repair_hidden_refused = hidden_refused;
                 // And when that reading was last re-examined (ADR-145): the
                 // tracker keeps its last value through any number of ticks
                 // in which no check ran, and this is what lets the reader
@@ -2645,9 +2664,9 @@ fn fold_digest_round(
 /// change (review B m9; a restored member is marked catching up). An index built over a
 /// collection still arriving is rebuilt by every following page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct CatchingUp {
-    own: bool,
-    peer: bool,
+pub(crate) struct CatchingUp {
+    pub(crate) own: bool,
+    pub(crate) peer: bool,
 }
 
 impl CatchingUp {
@@ -3449,7 +3468,7 @@ fn fold_check(
 /// catching up: it is what brings a collection the member's own catch-up cannot, such as one
 /// its replay of its own origin stops at. A finding stands and is planned on the first contact
 /// after the marker clears.
-fn plan_count_repairs(
+pub(crate) fn plan_count_repairs(
     engine: &Engine,
     divergence: &kimmy_storage::DivergenceTracker,
     stalls: &mut PeerStalls,
@@ -3464,7 +3483,26 @@ fn plan_count_repairs(
     };
     let mut planned = 0;
     for collection in confirmed.iter().filter(|c| !held(c)) {
+        if existence.contains(collection) {
+            if stalls.plan_existence_repair(node, *collection) {
+                planned += 1;
+                warn!(
+                    %peer,
+                    node = %node,
+                    collection = %collection,
+                    repair = ?Repair::Snapshot,
+                    "divergence confirmed; planned a repair from this peer on the next round with it"
+                );
+            }
+            continue;
+        }
         let repair = repair_for(engine, *collection);
+        if repair == Repair::Snapshot
+            && engine.is_held_hidden_physical(*collection).unwrap_or(false)
+        {
+            stalls.note_hidden_count_fallback_refused(node, peer, *collection);
+            continue;
+        }
         if stalls.plan_repair(node, *collection, repair) {
             planned += 1;
             warn!(

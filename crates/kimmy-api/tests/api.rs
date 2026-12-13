@@ -12228,6 +12228,10 @@ async fn the_metrics_body_exposes_exactly_these_series_in_exactly_this_order() {
         "kimmy_sync_held_marks_released_total",
         "kimmy_sync_held_marks",
         "kimmy_sync_repair_rounds_total",
+        "kimmy_sync_count_repair_outcomes_total",
+        "kimmy_sync_register_holes",
+        "kimmy_sync_register_stops",
+        "kimmy_sync_register_answer_above_vector_total",
         "kimmy_sync_reset_ticks_total",
         "kimmy_sync_pulled_entries_total",
         "kimmy_sync_entry_wait_ahead_total",
@@ -16289,20 +16293,18 @@ fn fill_and_build(
     let engine = &server.state.engine;
     let source = kimmy_core::DocId::Int64(1);
     let node = engine.node_id();
+    let hlc =
+        kimmy_core::Hlc::new(engine.logical_clock_wall_ms().max(shadow.created.wall_ms) + 1, 0);
     let records: Vec<kimmy_core::VectorRecord> = (0..500u32)
         .map(|chunk| kimmy_core::VectorRecord {
             source: source.clone(),
             chunk,
-            source_hlc: kimmy_core::Hlc::new(1, 0),
+            source_hlc: hlc,
             source_node: node,
             source_epoch: kimmy_core::Epoch::ZERO,
-            source_lives: vec![kimmy_core::Stamp::new(
-                kimmy_core::Hlc::new(1, 0),
-                node,
-                kimmy_core::Epoch::ZERO,
-            )],
+            source_lives: vec![kimmy_core::Stamp::new(hlc, node, kimmy_core::Epoch::ZERO)],
             marker: false,
-            set: kimmy_core::Hlc::new(1, 0),
+            set: hlc,
             source_oldest: None,
             vector: vec![chunk as f32, 1.0, 0.0],
             text: "t".into(),

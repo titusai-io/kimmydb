@@ -1374,10 +1374,6 @@ fn a_drop_arriving_after_both_bindings_are_parked_floors_the_physical_that_is_se
 // (ADR-163), into its own definition floor and never into the incarnation floor, passes its clock over it, and floors what it already holds
 // at or below it, entry rows and all.
 
-fn the_stage_id() -> CollectionId {
-    CollectionId::derive(DB, FIRST)
-}
-
 fn the_stage_holds(m: &Engine, name: &str) -> bool {
     m.get_collection(DB, FIRST).expect("the stage is held").index(name).is_some()
 }
@@ -1397,6 +1393,18 @@ fn apply_the_page(m: &Engine, sender: &Engine, id: CollectionId, page: &crate::S
     m.apply_snapshot_page(sender.node_id(), &mut progress, page).expect("the page applies");
 }
 
+fn apply_whole_page(m: &Engine, sender: &Engine, page: &crate::SnapshotPage) {
+    let mut progress = crate::SnapshotProgress::whole_database();
+    m.apply_snapshot_page(sender.node_id(), &mut progress, page).expect("the page applies");
+}
+
+fn stage_state(page: &crate::SnapshotPage) -> &crate::CollectionState {
+    page.collections
+        .iter()
+        .find(|c| c.db == DB && c.name == FIRST)
+        .expect("premise: the whole page carries the stage")
+}
+
 /// A vector that names the author's stamps up to `wall_ms` and nothing above.
 fn coverage_to(w: &World, wall_ms: u64) -> VersionVector {
     let mut vector = VersionVector::default();
@@ -1409,15 +1417,15 @@ fn a_definition_floor_named_by_the_senders_coverage_is_adopted_and_judges_what_a
     let w = world();
     let (m, _d) = member(&w);
     let (s, _ds) = a_sender_whose_stage_holds_a_floor(&w, w.t);
-    let page = s.snapshot_page(None, Some(the_stage_id())).expect("the sender's page");
-    assert!(page.collections.len() == 1, "premise: the page carries the stage");
+    let page = s.snapshot_page(None, None).expect("the sender's page");
+    assert!(page.next.is_none(), "premise: whole snapshot fits in one page");
     assert_eq!(
-        page.collections[0].definition_floor,
+        stage_state(&page).definition_floor,
         Some(w.t),
         "premise: the page carries the stage's definition floor"
     );
     assert_eq!(floor_of(&m, FIRST), None, "premise: the receiver's stage holds no floor");
-    apply_the_page(&m, &s, the_stage_id(), &page);
+    apply_whole_page(&m, &s, &page);
     assert_eq!(floor_of(&m, FIRST), Some(w.t), "the receiver adopts the floor the page names");
     assert_eq!(
         m.get_collection(DB, FIRST).expect("held").incarnation_floor,
@@ -1439,14 +1447,15 @@ fn a_definition_floor_the_senders_coverage_does_not_name_is_not_adopted() {
     let w = world();
     let (m, _d) = member(&w);
     let (s, _ds) = a_sender_whose_stage_holds_a_floor(&w, w.t);
-    let mut page = s.snapshot_page(None, Some(the_stage_id())).expect("the sender's page");
+    let mut page = s.snapshot_page(None, None).expect("the sender's page");
+    assert!(page.next.is_none(), "premise: whole snapshot fits in one page");
     assert_eq!(
-        page.collections[0].definition_floor,
+        stage_state(&page).definition_floor,
         Some(w.t),
         "premise: the page carries the stage's definition floor"
     );
     page.versions = coverage_to(&w, w.t.wall_ms - 1);
-    apply_the_page(&m, &s, the_stage_id(), &page);
+    apply_whole_page(&m, &s, &page);
     assert_eq!(
         floor_of(&m, FIRST),
         None,
@@ -1471,13 +1480,14 @@ fn a_page_floor_floors_the_copy_the_receiver_already_holds_entry_rows_and_all() 
     let (m, _d) = member(&w);
     copy_on(&m, &w, FIRST);
     let (s, _ds) = a_sender_whose_stage_holds_a_floor(&w, w.t);
-    let page = s.snapshot_page(None, Some(the_stage_id())).expect("the sender's page");
+    let page = s.snapshot_page(None, None).expect("the sender's page");
+    assert!(page.next.is_none(), "premise: whole snapshot fits in one page");
     assert_eq!(
-        page.collections[0].definition_floor,
+        stage_state(&page).definition_floor,
         Some(w.t),
         "premise: the page carries the stage's definition floor"
     );
-    apply_the_page(&m, &s, the_stage_id(), &page);
+    apply_whole_page(&m, &s, &page);
     assert!(
         !the_stage_holds(&m, INDEX),
         "x, a definition at the floor, is gone from the stage the receiver holds"
@@ -1500,8 +1510,9 @@ fn a_page_floor_above_the_floor_the_receiver_holds_raises_it_and_floors_the_copy
     copy_on(&m, &w, FIRST);
     assert!(index_rows(&m, FIRST, INDEX) > 0, "premise: x is on the stage with entry rows");
     let (s, _ds) = a_sender_whose_stage_holds_a_floor(&w, w.t);
-    let page = s.snapshot_page(None, Some(the_stage_id())).expect("the sender's page");
-    apply_the_page(&m, &s, the_stage_id(), &page);
+    let page = s.snapshot_page(None, None).expect("the sender's page");
+    assert!(page.next.is_none(), "premise: whole snapshot fits in one page");
+    apply_whole_page(&m, &s, &page);
     assert_eq!(
         floor_of(&m, FIRST),
         Some(w.t),
@@ -1564,8 +1575,9 @@ fn a_page_floor_floors_a_validator_the_receiver_holds_at_or_below_it_and_keeps_o
         stage.validator_changed = Some(Stamp::new(changed, node, epoch));
         put_meta(&m, &stage);
         let (s, _ds) = a_sender_whose_stage_holds_a_floor(&w, w.t);
-        let page = s.snapshot_page(None, Some(the_stage_id())).expect("the sender's page");
-        apply_the_page(&m, &s, the_stage_id(), &page);
+        let page = s.snapshot_page(None, None).expect("the sender's page");
+        assert!(page.next.is_none(), "premise: whole snapshot fits in one page");
+        apply_whole_page(&m, &s, &page);
         let held = m.get_collection(DB, FIRST).expect("the stage is held");
         assert_eq!(
             held.validator.is_none(),
@@ -1622,8 +1634,9 @@ fn a_join_from_a_buried_losing_stage_into_an_already_served_physical_floors_it_a
 
     // Losing stage FIRST takes definition_floor = T from a snapshot page whose sender had collected the drop fact.
     let (sender, _ds) = a_sender_whose_stage_holds_a_floor(&w, w.t);
-    let page = sender.snapshot_page(None, Some(the_stage_id())).expect("the sender's page");
-    apply_the_page(&m, &sender, the_stage_id(), &page);
+    let page = sender.snapshot_page(None, None).expect("the sender's page");
+    assert!(page.next.is_none(), "premise: whole snapshot fits in one page");
+    apply_whole_page(&m, &sender, &page);
     assert_eq!(
         floor_of(&m, FIRST),
         Some(w.t),
@@ -1959,8 +1972,13 @@ fn a_floored_flip_keeps_its_floor_through_retention_and_passes_it_to_the_next_fl
     s.apply_batch(&w.stages).expect("sender stages");
     let page_idx = named_index_entry(&w._author.0, FIRST, "late_page", "p", w.t.wall_ms);
     window(&s, std::slice::from_ref(&page_idx));
-    let page = s.snapshot_page(None, Some(the_stage_id())).expect("sender page");
-    apply_the_page(&m, &s, the_stage_id(), &page);
+    let page = s.snapshot_page(None, None).expect("sender page");
+    assert!(page.next.is_none(), "premise: whole snapshot fits in one page");
+    assert!(
+        stage_state(&page).indexes.iter().any(|i| i.name == "late_page"),
+        "premise: whole page carries the stage's index at T"
+    );
+    apply_whole_page(&m, &s, &page);
     assert!(
         !the_stage_holds(&m, "late_page"),
         "page definition at or below floor is history after retention"

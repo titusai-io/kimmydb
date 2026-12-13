@@ -2558,6 +2558,34 @@ impl TelemetryGuard {
         );
         observe!(
             u64_observable_counter,
+            "kimmy.sync.count_repair_hidden_refused",
+            "{repair}",
+            "Count-repair fallbacks on a held hidden physical collection refused without sending a scoped snapshot.",
+            sync_count_repair_hidden_refused
+        );
+        observe!(
+            u64_observable_gauge,
+            "kimmy.sync.register_holes",
+            "{collection}",
+            "Distinct register physical collection ids that the existence half learned this member lacks while covered past their creation, and still holds no record of.",
+            sync_register_holes
+        );
+        observe!(
+            u64_observable_gauge,
+            "kimmy.sync.register_stops",
+            "{pair}",
+            "Pairs of (peer, collection id) whose replication currently stands stopped at an entry into a missing register physical created within this member's coverage.",
+            sync_register_stops
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.sync.register_answer_above_vector",
+            "{answer}",
+            "Scoped register physical answers whose creation stamp sat above this member's witnessed vector.",
+            sync_register_answer_above_vector
+        );
+        observe!(
+            u64_observable_counter,
             "kimmy.sync.reset_ticks",
             "{tick}",
             "Sync ticks scheduled by a reset rather than by sync_interval_secs: the previous tick ended a peer's contact still draining and this one resumed it at once.",

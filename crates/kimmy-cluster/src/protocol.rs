@@ -1757,6 +1757,7 @@ mod tests {
                 register: None,
                 carried: Vec::new(),
                 dropped_database: None,
+                register_answer: None,
             })),
         )
         .await
@@ -1866,11 +1867,18 @@ mod tests {
             register: None,
             carried: Vec::new(),
             dropped_database: None,
+            register_answer: None,
         };
         let message = Message::Snapshot(Box::new(page.clone()));
         let whole = written_document(&message).await;
         assert_eq!(read_frame(&mut framed(&whole).as_slice()).await.unwrap(), message);
-        for field in ["dropped_collections", "deleted_documents", "dropped_indexes"] {
+        for field in [
+            "dropped_collections",
+            "deleted_documents",
+            "dropped_indexes",
+            "dropped_database",
+            "register_answer",
+        ] {
             let mut without = whole.clone();
             let removed = without.get_document_mut("Snapshot").unwrap().remove(field);
             assert!(removed.is_some(), "the page writes {field}: {whole}");

@@ -401,6 +401,7 @@ fn the_row_overheads_bound_the_encoding() {
         register: None,
         carried: Vec::new(),
         dropped_database: None,
+        register_answer: None,
     };
     let size = |page: &SnapshotPage| bson::serialize_to_vec(page).unwrap().len();
     let base = size(&bare);

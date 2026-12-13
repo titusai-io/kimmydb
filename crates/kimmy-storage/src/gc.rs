@@ -123,6 +123,14 @@ impl Engine {
         if let Err(error) = self.refresh_register_carry_at(now_ms) {
             warn!(%error, "could not measure the swap register in the retention pass; its size is not refreshed");
         }
+        // Non-fatal fallback for any post-grant database tombstone sweep whose bounded retries
+        // exhausted: never fails the retention pass.
+        if let Err(error) = self.bury_under_database_tombstones() {
+            warn!(
+                %error,
+                "could not sweep collections under database tombstones in the retention pass; will retry next pass"
+            );
+        }
         // What a drop left is the drop purger's to remove, never this pass's:
         // a pass that removed it too could meet a purge in progress and report
         // it as rows left behind (ADR-189). The pass asks the purger to look,

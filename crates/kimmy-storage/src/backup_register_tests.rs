@@ -1420,11 +1420,13 @@ fn w1g_a_backup_with_a_gone_collection_and_no_options_row_is_accepted() {
 fn a_name_the_sender_stores_after_the_names_walk_is_named_by_the_last_page() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let (s, _ds) = engine();
+    let dl = Hlc::new(crate::physical_now_ms() + 60_000, 0);
     for i in 0..12 {
-        s.create_collection(DB, &format!("c{i}")).unwrap();
+        s.create_stage(DB, &format!("c{i}.__stg.s1"), MergePolicy::Document, dl).unwrap();
     }
-    // a room that splits the carry over several pages and still holds the register's carry
-    s.set_snapshot_room_for_test(Some(1_200));
+    // a room that splits the carry over several pages so page 1 ends inside CARRY_REGISTER_STAGES,
+    // ahead of CARRY_REGISTER_EVENTS and CARRY_NAMES
+    s.set_snapshot_room_for_test(Some(1_400));
     let stored = Arc::new(AtomicBool::new(false));
     let stamp = Stamp::new(Hlc::new(1_000, 0), s.node_id(), s.epoch());
     let once = Arc::clone(&stored);
@@ -1467,8 +1469,9 @@ fn a_name_the_sender_stores_after_the_names_walk_is_named_by_the_last_page() {
 fn a_recreation_stored_after_the_names_walk_is_named_by_the_last_page_with_its_physical() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let (s, _ds) = engine();
+    let dl = Hlc::new(crate::physical_now_ms() + 60_000, 0);
     for i in 0..12 {
-        s.create_collection(DB, &format!("c{i}")).unwrap();
+        s.create_stage(DB, &format!("c{i}.__stg.s1"), MergePolicy::Document, dl).unwrap();
     }
     s.set_snapshot_room_for_test(Some(1_400));
     let stored = Arc::new(AtomicBool::new(false));
@@ -1517,7 +1520,13 @@ fn the_register_carry_gauge_counts_the_names_that_ride_with_it() {
     let (_bytes, _w, m, _d) = a_flipped_backup();
     let page = m.snapshot_page(None, None).unwrap();
     let register = page.register.as_ref().expect("premise: the one page carries the register");
-    let ids: Vec<Vec<u8>> = register.events.iter().map(|(key, _)| key[..8].to_vec()).collect();
+    let mut ids: Vec<Vec<u8>> = register.events.iter().map(|(key, _)| key[..8].to_vec()).collect();
+    ids.extend(
+        page.carried
+            .iter()
+            .filter(|row| row.table == crate::snapshot::CARRY_REGISTER_EVENTS && row.key.len() >= 8)
+            .map(|row| row.key[..8].to_vec()),
+    );
     assert!(!ids.is_empty(), "premise: the register holds events");
     let names: usize = {
         let txn = m.db().begin_read().unwrap();

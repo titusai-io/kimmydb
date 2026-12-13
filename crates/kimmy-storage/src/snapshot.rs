@@ -347,10 +347,64 @@ pub struct CarryCursor {
     pub after_key: Vec<u8>,
 }
 
+/// The tag of the register stages table (`REGISTER_STAGES`) on the wire.
+pub const CARRY_REGISTER_STAGES: u8 = 1;
+/// The tag of the in-effect register events table (`REGISTER`) on the wire.
+pub const CARRY_REGISTER_EVENTS: u8 = 2;
+/// The tag of the parked register events table (`REGISTER_INFO`) on the wire.
+pub const CARRY_REGISTER_PARKED: u8 = 3;
+/// The tag of the drop facts table (`DROP_FACTS`) on the wire.
+pub const CARRY_DROP_FACTS: u8 = 4;
+/// The tag of the register drop rows table (`REGISTER_DROPS`) on the wire.
+pub const CARRY_REGISTER_DROPS: u8 = 5;
 /// The tag of the names table (`REGISTER_NAMES`) on the wire. The wire's own, not the backup's.
-pub const CARRY_NAMES: u8 = 1;
+pub const CARRY_NAMES: u8 = 6;
 /// The tag of the base options table (`COLLECTION_BASE_OPTIONS`) on the wire.
-pub const CARRY_OPTIONS: u8 = 2;
+pub const CARRY_OPTIONS: u8 = 7;
+
+/// Whether a carry wire tag belongs to the register/facts portion that stays staged until the grant.
+pub(crate) const fn is_register_carry_tag(tag: u8) -> bool {
+    tag >= CARRY_REGISTER_STAGES && tag <= CARRY_REGISTER_DROPS
+}
+
+/// On a scoped snapshot request for an id owned by the swap register, what kind of register id
+/// it is: a swapped identity (where covered writes are history) or a stage/recreation physical
+/// (where the answer carries its creation stamp and whether the sender holds it parked, and never
+/// marks covered writes as history).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScopedRegisterAnswer {
+    /// The requested id is the identity of a swapped name.
+    Identity,
+    /// The requested id is a stage's or recreation's physical.
+    Physical {
+        /// The stage's creation stamp or the recreation's `Create` event stamp.
+        created: Stamp,
+        /// Whether the sender holds that event parked (`false` for stages).
+        parked: bool,
+    },
+}
+
+/// A fact brought by a page of a whole-database pull, recorded as part of the pull's stored
+/// progress (`SNAPSHOT_PROGRESS`) so it outlives `merge_carry` and restarts, and is cleared at
+/// the pull's grant, on restart from page one, or when the pull is forgotten.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CarriedFactNote {
+    /// Carry wire tag (`CARRY_REGISTER_STAGES..=CARRY_REGISTER_DROPS`) or `0` for a stage
+    /// definition carried on `CollectionState`.
+    pub kind: u8,
+    /// The collection id the fact belongs to.
+    pub id: CollectionId,
+    /// The stamp of the fact (creation, event, or drop).
+    pub stamp: Stamp,
+    /// Whether the sender held this fact parked.
+    pub parked: bool,
+}
+
+/// Default rows per bounded write transaction during chunked register carry apply.
+const REGISTER_APPLY_CHUNK: usize = 256;
+
+/// Bounded retry count for the post-grant database tombstone sweep.
+const POST_GRANT_SWEEP_ATTEMPTS: usize = 3;
 
 /// One row of the carry, as its table stores it: a page lists them by table and key, and the receiver judges them whole when the join
 /// completes (`SnapshotPage::carried`).
@@ -706,6 +760,9 @@ pub struct SnapshotApplied {
     /// was rolled back whole (no carry, no grant, no burial), the progress is reset to page one, and the pull asks again from the
     /// first page (ADR-272, decision 9). 1 on that page and 0 on every other. Read by the puller, which counts it.
     pub restarts: usize,
+    /// On a scoped pull: the sender's register answer when the requested id belongs to the swap
+    /// register (`Identity` or `Physical`). `None` for ordinary collections and whole pulls.
+    pub register_answer: Option<ScopedRegisterAnswer>,
 }
 
 /// What a test's hook on a sender's page reader is called with: the engine, and the cursor the page is asked after.
@@ -729,6 +786,10 @@ pub struct RegisterCarry {
     /// stage it buried, or never held. The receiver asks its own tests about each, and takes nothing else from the sender.
     #[serde(default)]
     pub not_alive: Vec<serde_bytes::ByteBuf>,
+    /// Newest in-effect `REGISTER` event stamp per logical name of any stage in `not_alive`, so
+    /// the receiver can still detect a stage buried above page 1's grant after the carry walk.
+    #[serde(default)]
+    pub not_alive_events: Vec<(CollectionId, Stamp)>,
 }
 
 /// What a row of the carry costs on the wire besides its key and value: the array that holds the pair and the two binary headers. A bound,
@@ -751,7 +812,8 @@ impl RegisterCarry {
             rows.iter().map(|(key, value)| key.len() + value.len() + CARRY_ROW_FRAME).sum()
         };
         let ids: usize = self.not_alive.iter().map(|id| id.len() + CARRY_ROW_FRAME).sum();
-        CARRY_FRAME + rows(&self.events) + rows(&self.stages) + rows(&self.posts) + ids
+        let newest: usize = self.not_alive_events.len() * (8 + Stamp::KEY_LEN + CARRY_ROW_FRAME);
+        CARRY_FRAME + rows(&self.events) + rows(&self.stages) + rows(&self.posts) + ids + newest
     }
 }
 
@@ -882,6 +944,18 @@ pub struct SnapshotPage {
     /// REQUIRED, and not an `Option` read as absent: a page without the field is malformed (see [`required`]).
     #[serde(deserialize_with = "required")]
     pub dropped_database: Option<Stamp>,
+    /// On a scoped page for an id owned by the swap register: names the kind (`Identity` or
+    /// `Physical { created, parked }`). `None` on whole-database pages and ordinary collections.
+    /// REQUIRED on the wire (no default): a page without the field is malformed.
+    #[serde(deserialize_with = "required")]
+    pub register_answer: Option<ScopedRegisterAnswer>,
+}
+
+impl SnapshotPage {
+    /// Whether this scoped page answered that the requested collection id is a swapped identity.
+    pub fn is_name_swapped(&self) -> bool {
+        matches!(self.register_answer, Some(ScopedRegisterAnswer::Identity))
+    }
 }
 
 /// Read an `Option` field that must be present on the wire: serde reads a missing `Option` as `None`, which would make a page from a sender
@@ -944,6 +1018,11 @@ pub struct SnapshotProgress {
     rows: usize,
     /// Whether the final page has been applied.
     complete: bool,
+    /// Per-pull notes of facts carried by earlier pages of this pull (`SNAPSHOT_PROGRESS`),
+    /// outliving `merge_carry` and restarts, cleared at the grant, on restart from page one, or
+    /// when the pull is forgotten.
+    #[serde(default)]
+    carried_facts: Vec<CarriedFactNote>,
 }
 
 impl SnapshotProgress {
@@ -1012,6 +1091,21 @@ impl SnapshotProgress {
             documents: 0,
             rows: 0,
             complete: false,
+            carried_facts: Vec::new(),
+        }
+    }
+
+    /// Facts recorded by earlier pages of this pull.
+    pub fn carried_facts(&self) -> &[CarriedFactNote] {
+        &self.carried_facts
+    }
+
+    /// Append newly arrived fact notes to this pull's progress (deduplicated).
+    pub(crate) fn note_carried_facts(&mut self, notes: &[CarriedFactNote]) {
+        for note in notes {
+            if !self.carried_facts.contains(note) {
+                self.carried_facts.push(note.clone());
+            }
         }
     }
 
@@ -1033,6 +1127,9 @@ impl SnapshotProgress {
             next.rows += page.documents.len() + deletes;
         }
         next.complete = page.next.is_none();
+        if next.complete {
+            next.carried_facts.clear();
+        }
         next
     }
 
@@ -1210,31 +1307,55 @@ fn restage_carry(
     Ok(by_key(&before) != by_key(&news))
 }
 
-/// The page that ENDS the carry's walk: merge what the pull staged on its earlier pages (nothing, on a pull whose carry ends on
-/// its first page, where whatever is staged is an earlier pull's and is discarded) and the rows this page carries into the names table and
-/// the base options, names first (kept if absent) and then the options (by the rule that orders them), and empty the staging, before the
-/// first document of the pull is applied and before the register's events are named from the names. Returns whether anything changed: the rows this page carries are not staged first, so a page this member already holds
-/// writes nothing.
+/// The page that ENDS the carry's walk: merge what the pull staged on its earlier pages for
+/// `CARRY_NAMES` and `CARRY_OPTIONS` (nothing on page 0, where any earlier pull's staging is
+/// cleared) and the names/options rows this page carries into their tables, names first and then
+/// options, before the pull's first document. Any register/facts rows (`1..=5`) from earlier pages
+/// stay staged until the grant; if `stage_register_rows` is true (`!complete`), register rows on
+/// this page are also staged.
 fn merge_carry(
     txn: &redb::WriteTransaction,
     peer: NodeId,
     scope: Option<CollectionId>,
     discard_staged: bool,
+    stage_register_rows: bool,
     rows: &[Judged<'_>],
 ) -> Result<(bool, Vec<CollectionId>)> {
-    let previous = take_carry_stage(txn, peer, scope)?;
-    let mut wrote = !previous.is_empty();
-    // what the earlier pages staged is judged again as it leaves the staging (the one place a row is read back), and the rows of this page
-    // are the judgements made on arrival
-    let mut staged = Vec::new();
-    if !discard_staged {
-        for (tag, key, value) in &previous {
-            staged.push((*tag, crate::register::judge_carried_row(*tag, key, value)?));
+    let mut wrote = false;
+    let previous_names_options = if discard_staged {
+        wrote |= clear_carry_stage(txn, peer, scope)?;
+        Vec::new()
+    } else {
+        let taken = take_names_options_stage(txn, peer, scope)?;
+        wrote |= !taken.is_empty();
+        taken
+    };
+    if stage_register_rows {
+        let reg_rows: Vec<&Judged<'_>> =
+            rows.iter().filter(|j| is_register_carry_tag(j.row.table)).collect();
+        if !reg_rows.is_empty() {
+            let owned_judged: Vec<Judged<'_>> = reg_rows
+                .into_iter()
+                .map(|j| Judged {
+                    row: j.row,
+                    kind: crate::register::judge_carried_row(j.row.table, &j.row.key, &j.row.value)
+                        .expect("already judged"),
+                })
+                .collect();
+            wrote |= stage_carried_rows(txn, peer, scope, &owned_judged)?;
         }
+    }
+    let mut staged = Vec::new();
+    for (tag, key, value) in &previous_names_options {
+        staged.push((*tag, crate::register::judge_carried_row(*tag, key, value)?));
     }
     let mut order: Vec<(u8, &crate::register::CarriedRowKind)> =
         staged.iter().map(|(tag, kind)| (*tag, kind)).collect();
-    order.extend(rows.iter().map(|judged| (judged.row.table, &judged.kind)));
+    order.extend(
+        rows.iter()
+            .filter(|j| !is_register_carry_tag(j.row.table))
+            .map(|judged| (judged.row.table, &judged.kind)),
+    );
     // the names table first: its tag is the lower
     order.sort_by_key(|(tag, _)| *tag);
     // the collections whose options rows were merged: the ones a remake may be owed
@@ -1246,6 +1367,67 @@ fn merge_carry(
         }
     }
     Ok((wrote, named))
+}
+
+/// Take and remove only `CARRY_NAMES` and `CARRY_OPTIONS` rows staged for one pull, leaving
+/// register/facts rows (`1..=5`) staged until the grant.
+fn take_names_options_stage(
+    txn: &redb::WriteTransaction,
+    peer: NodeId,
+    scope: Option<CollectionId>,
+) -> Result<Vec<crate::register::WireRow>> {
+    use std::ops::Bound;
+    if !holds_table(txn, tables::SNAPSHOT_CARRY_STAGE)? {
+        return Ok(Vec::new());
+    }
+    let prefix = carry_stage_prefix(peer, scope);
+    let end = carry_stage_end(&prefix);
+    let mut table = txn.open_table(tables::SNAPSHOT_CARRY_STAGE)?;
+    let bounds = (Bound::Included(prefix.as_slice()), Bound::Excluded(end.as_slice()));
+    let mut taken = Vec::new();
+    for row in table.range(bounds)? {
+        let (key, value) = row?;
+        let key = key.value();
+        let Some(&tag) = key.get(prefix.len()) else {
+            return Err(crate::StorageError::Corrupt("a staged carry row with no table".into()));
+        };
+        if !is_register_carry_tag(tag) {
+            taken.push((tag, key[prefix.len() + 1..].to_vec(), value.value().to_vec()));
+        }
+    }
+    for (tag, key, _) in &taken {
+        table.remove(carry_stage_key(&prefix, *tag, key).as_slice())?;
+    }
+    Ok(taken)
+}
+
+/// Read the register/facts rows (`1..=5`) staged for one pull without removing them.
+fn read_register_stage(
+    txn: &redb::ReadTransaction,
+    peer: NodeId,
+    scope: Option<CollectionId>,
+) -> Result<Vec<crate::register::WireRow>> {
+    use std::ops::Bound;
+    let table = match txn.open_table(tables::SNAPSHOT_CARRY_STAGE) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let prefix = carry_stage_prefix(peer, scope);
+    let end = carry_stage_end(&prefix);
+    let bounds = (Bound::Included(prefix.as_slice()), Bound::Excluded(end.as_slice()));
+    let mut out = Vec::new();
+    for row in table.range(bounds)? {
+        let (key, value) = row?;
+        let key = key.value();
+        let Some(&tag) = key.get(prefix.len()) else {
+            return Err(crate::StorageError::Corrupt("a staged carry row with no table".into()));
+        };
+        if is_register_carry_tag(tag) {
+            out.push((tag, key[prefix.len() + 1..].to_vec(), value.value().to_vec()));
+        }
+    }
+    Ok(out)
 }
 
 /// The rows staged for one pull, removed from the staging and returned as (wire tag, key, value), in the order of the carry.
@@ -1293,22 +1475,99 @@ struct Judged<'a> {
 }
 
 /// Judge every row a page carries before anything of the page is applied: each by its table's rules, and on a scoped page each must be
-/// the scoped collection's own (its key is the scoped id). A row that is not is a damaged page. The judgement is made here, once, and
-/// passed on to the staging and the merge.
+/// the scoped collection's own (its key is the scoped id) and must not be a register carry row or name a hidden collection.
 fn judge_page_carry(scope: Option<CollectionId>, page: &SnapshotPage) -> Result<Vec<Judged<'_>>> {
     let mut judged = Vec::with_capacity(page.carried.len());
     for row in &page.carried {
         let kind = crate::register::judge_carried_row(row.table, &row.key, &row.value)?;
-        if let Some(id) = scope
-            && row.key.as_slice() != id.0.to_be_bytes().as_slice()
-        {
-            return Err(crate::StorageError::Corrupt(
-                "a scoped snapshot page carries a row that is not its collection's".into(),
-            ));
+        if let Some(id) = scope {
+            if is_register_carry_tag(row.table) {
+                return Err(crate::StorageError::Corrupt(
+                    "a scoped snapshot page carries a register carry row".into(),
+                ));
+            }
+            if row.key.as_slice() != id.0.to_be_bytes().as_slice() {
+                return Err(crate::StorageError::Corrupt(
+                    "a scoped snapshot page carries a row that is not its collection's".into(),
+                ));
+            }
+            match &kind {
+                crate::register::CarriedRowKind::Names { physical, .. }
+                    if kimmy_core::is_hidden_name(physical) =>
+                {
+                    return Err(crate::StorageError::Corrupt(
+                        "a scoped snapshot page carries a names row for a hidden collection".into(),
+                    ));
+                }
+                crate::register::CarriedRowKind::Options(options)
+                    if kimmy_core::is_hidden_name(&options.name) =>
+                {
+                    return Err(crate::StorageError::Corrupt(
+                        "a scoped snapshot page carries an options row for a hidden collection"
+                            .into(),
+                    ));
+                }
+                _ => {}
+            }
         }
         judged.push(Judged { row, kind });
     }
     Ok(judged)
+}
+
+/// Extract per-pull fact notes from a whole-database page (`G4`/`G9`): stage definitions on
+/// `CollectionState` and register/drop-fact rows on `page.carried`.
+fn fact_notes_of_page(page: &SnapshotPage, carry_rows: &[Judged<'_>]) -> Vec<CarriedFactNote> {
+    let mut notes = Vec::new();
+    for state in &page.collections {
+        if let Some(stage) = state.stage {
+            notes.push(CarriedFactNote {
+                kind: 0,
+                id: CollectionId::derive(&state.db, &state.name),
+                stamp: stage.created,
+                parked: false,
+            });
+        }
+    }
+    for judged in carry_rows {
+        match &judged.kind {
+            crate::register::CarriedRowKind::Stage { row, .. } => {
+                notes.push(CarriedFactNote {
+                    kind: CARRY_REGISTER_STAGES,
+                    id: CollectionId::derive(&row.db, &row.physical),
+                    stamp: row.meta.created,
+                    parked: false,
+                });
+            }
+            crate::register::CarriedRowKind::Event { logical_id, stamp, parked, .. } => {
+                notes.push(CarriedFactNote {
+                    kind: if *parked { CARRY_REGISTER_PARKED } else { CARRY_REGISTER_EVENTS },
+                    id: *logical_id,
+                    stamp: *stamp,
+                    parked: *parked,
+                });
+            }
+            crate::register::CarriedRowKind::DropFact(fact) => {
+                notes.push(CarriedFactNote {
+                    kind: CARRY_DROP_FACTS,
+                    id: fact.scope,
+                    stamp: fact.stamp,
+                    parked: false,
+                });
+            }
+            crate::register::CarriedRowKind::RegisterDrop { id, stamp, .. } => {
+                notes.push(CarriedFactNote {
+                    kind: CARRY_REGISTER_DROPS,
+                    id: *id,
+                    stamp: *stamp,
+                    parked: false,
+                });
+            }
+            crate::register::CarriedRowKind::Names { .. }
+            | crate::register::CarriedRowKind::Options(_) => {}
+        }
+    }
+    notes
 }
 
 impl Engine {
@@ -1458,6 +1717,35 @@ impl Engine {
         // does not mean "the collection is gone", and a page that carried one
         // regardless would tell a receiver holding an older incarnation to
         // destroy the copy this very snapshot is filling.
+        // C6 / C10: a scoped request for an id owned by the swap register (a swapped identity, a
+        // stage physical, or a recreation physical) is answered with no collection, no documents,
+        // no drop, and no database drop — only its register answer.
+        if let Some(id) = scope {
+            let standing = self.collection_by_id(id)?;
+            let answer = {
+                let txn = self.db().begin_read()?;
+                crate::register::scoped_register_answer(&txn, id, standing.as_ref())?
+            };
+            if let Some(answer) = answer {
+                let tombstone_horizon = self.tombstone_horizon()?;
+                return Ok(SnapshotPage {
+                    collections: Vec::new(),
+                    documents: Vec::new(),
+                    next: None,
+                    versions,
+                    dropped: None,
+                    dropped_collections: Vec::new(),
+                    deleted_documents: Vec::new(),
+                    dropped_indexes: Vec::new(),
+                    tombstone_horizon,
+                    register: None,
+                    carried: Vec::new(),
+                    dropped_database: None,
+                    register_answer: Some(answer),
+                });
+            }
+        }
+
         let (collections, dropped) = match scope {
             Some(id) => match self.collection_by_id(id)? {
                 Some(meta) if after.is_none() => (vec![CollectionState::from(meta)], None),
@@ -1493,19 +1781,12 @@ impl Engine {
             }
             _ => None,
         };
-        // What the sender has DELETED, for the whole-database route only: the
-        // scoped route names its one collection in `dropped` above. On every
-        // page, so a drop that lands mid-transfer is carried (ADR-152's lesson,
-        // ADR-162's application of it).
-        // The register's ids are left out (ADR-272, decisions 4 and 6): a bound-out identity's, a stage's and a recreation's
-        // burial is carried by the register's events, which a bare tombstone cannot say the meaning of (the receiver's own deferral,
-        // `defers_a_carried_burial_the_register_owns`, is the second line).
+        // C4: act-now drop list on whole-database pages holds only drop facts (`DROP_FACTS`, never
+        // marks) of names the sender's register reads as never swapped, reading a vector shadow by
+        // its parent's name. Drops of swapped names travel as facts in the paged carry.
         let dropped_collections = if scope.is_none() {
-            let owned = {
-                let txn = self.db().begin_read()?;
-                crate::register::owned_ids_with_shadows(&txn)?
-            };
-            self.collections_dropped()?.into_iter().filter(|(id, _)| !owned.contains(id)).collect()
+            let txn = self.db().begin_read()?;
+            crate::ended_marks::never_swapped_drop_facts(&txn)?
         } else {
             Vec::new()
         };
@@ -1528,6 +1809,7 @@ impl Engine {
             register: None,
             carried: Vec::new(),
             dropped_database,
+            register_answer: None,
         })
         .map_or(0, |bytes| bytes.len());
         let first = after.is_none();
@@ -1598,6 +1880,7 @@ impl Engine {
                     register: None,
                     carried,
                     dropped_database: None,
+                    register_answer: None,
                 });
             }
         }
@@ -1649,50 +1932,45 @@ impl Engine {
             register,
             carried,
             dropped_database,
+            register_answer: None,
         })
     }
 
-    /// The sender's register as the last page carries it: the events in effect, every stage row and the post-drop rows, raw, in one read
-    /// transaction. Never the events ahead of their position.
+    /// The sender's last-page register unit: post-drop rows (`REGISTER_POST`), stages not alive on
+    /// the sender (`not_alive`), and the newest in-effect event stamp for each not-alive stage's
+    /// logical name (`not_alive_events`). Register events and stage rows are paged earlier on the
+    /// carry cursor (`CARRY_REGISTER_STAGES`, `CARRY_REGISTER_EVENTS`, `CARRY_REGISTER_PARKED`).
     fn register_carry(&self) -> Result<(RegisterCarry, Vec<CarriedRow>)> {
         use crate::register::Carried;
         let txn = self.db().begin_read()?;
-        let rows = |which: Carried| -> Result<Vec<(serde_bytes::ByteBuf, serde_bytes::ByteBuf)>> {
-            Ok(crate::register::carried_rows(&txn, which)?
+        let posts: Vec<(serde_bytes::ByteBuf, serde_bytes::ByteBuf)> =
+            crate::register::carried_rows(&txn, Carried::Post)?
                 .into_iter()
                 .map(|(key, value)| {
                     (serde_bytes::ByteBuf::from(key), serde_bytes::ByteBuf::from(value))
                 })
-                .collect())
-        };
+                .collect();
+        let not_alive_raw = crate::register::not_alive_stage_ids(&txn)?;
+        let not_alive_events =
+            crate::register::not_alive_stage_newest_events(&txn, &not_alive_raw)?;
         let carry = RegisterCarry {
-            events: rows(Carried::Register)?,
-            stages: rows(Carried::Stages)?,
-            posts: rows(Carried::Post)?,
-            not_alive: crate::register::not_alive_stage_ids(&txn)?
-                .into_iter()
-                .map(serde_bytes::ByteBuf::from)
-                .collect(),
+            events: Vec::new(),
+            stages: Vec::new(),
+            posts,
+            not_alive: not_alive_raw.into_iter().map(serde_bytes::ByteBuf::from).collect(),
+            not_alive_events,
         };
-        // The names of the ids the events are of ride the same page: the names walk of the first pages may have passed a name whose
-        // first event the sender stored after it, and a joiner that cannot name an id by a stage row or a collection stores its events by
-        // id, a state a backup of it would be refused for. A recreation's `Create` carries the recreation's physical's row too, which a
-        // joiner can never get later (`store` writes names when it newly stores an event, and the carry stores it). A row the joiner
-        // already holds is no news and costs it nothing. Read in the transaction the events were read in, so a name's row is there
-        // whenever its event is. They are part of what the unit carries: the gauge and the warning count them.
-        let events = carry.events.iter().map(|(key, value)| (key.as_slice(), value.as_slice()));
-        let names: Vec<CarriedRow> = crate::register::names_rows_of_events(&txn, events)?
-            .into_iter()
-            .map(|(table, key, value)| CarriedRow {
-                table,
-                key: serde_bytes::ByteBuf::from(key),
-                value: serde_bytes::ByteBuf::from(value),
-            })
-            .collect();
-        let names_bytes: usize =
-            names.iter().map(|row| row.key.len() + row.value.len() + CARRIED_ROW_FRAME).sum();
-        self.note_register_carry(&carry, names_bytes);
-        Ok((carry, names))
+        // Refresh the register carry size gauge against the full register so the gauge and quarter/
+        // half warnings reflect total register size across paged carry and last-page unit.
+        let measured = crate::register_carry::measure_register_carry_in(&txn)?;
+        self.register_carry_state.record(
+            measured.bytes,
+            measured.stage_rows,
+            measured.events,
+            self.register_carry_limit(),
+            crate::physical_now_ms(),
+        );
+        Ok((carry, Vec::new()))
     }
 
     /// What a page can hold: [`SNAPSHOT_PAGE_BYTES`], or a test's own budget.
@@ -2276,6 +2554,44 @@ impl Engine {
         self.refuse_far_future_definitions(peer, page)?;
         // A damaged row of the carry refuses the page before anything of it is applied (ADR-272).
         let carry_rows = judge_page_carry(progress.scope, page)?;
+        // C6 / C10: handle scoped register answers and refuse any scoped page defining a hidden
+        // collection (stage or recreation) before any policy dispatch or write.
+        if progress.scope.is_none() && page.register_answer.is_some() {
+            return Err(crate::StorageError::Corrupt(
+                "a whole-database snapshot page carries a scoped register answer".into(),
+            ));
+        }
+        if let Some(id) = progress.scope {
+            if page.collections.iter().any(|state| {
+                state.stage.is_some()
+                    || kimmy_core::swap::logical_of_stage(&state.name).is_some()
+                    || kimmy_core::logical_of_recreation(&state.name).is_some()
+            }) {
+                return Err(crate::StorageError::Corrupt(
+                    "a scoped snapshot page defines a hidden collection".into(),
+                ));
+            }
+            if let Some(answer) = &page.register_answer {
+                if progress.policy == SnapshotPolicy::Converge {
+                    return Ok(SnapshotApplied {
+                        sender_dropped: true,
+                        register_answer: Some(answer.clone()),
+                        ..Default::default()
+                    });
+                }
+                if matches!(answer, ScopedRegisterAnswer::Identity) {
+                    self.record_answered_name_swapped(id, &page.versions);
+                }
+                progress.finish_after_one_page();
+                if self.snapshot_progress_recorded(peer, progress.scope)? {
+                    self.forget_snapshot_progress(peer, progress.scope)?;
+                }
+                return Ok(SnapshotApplied {
+                    register_answer: Some(answer.clone()),
+                    ..Default::default()
+                });
+            }
+        }
         if progress.policy == SnapshotPolicy::Converge {
             return self.apply_converge_page(progress, page, &deletes);
         }
@@ -2335,17 +2651,9 @@ impl Engine {
         // page; this route takes both the id and the stamp from the wire, so
         // without a gate an arbitrary pair destroys an arbitrary collection.
         if progress.scope.is_none() {
+            // C5: database tombstones are recorded here, while the database sweep runs ONCE after
+            // the staged register is applied with the grant on the final page.
             self.apply_carried_drops(page)?;
-            // Under a database's tombstone the page may have just recorded or
-            // may already hold (ADR-229). On every page that carries a list, not
-            // only the one that recorded something new: a sweep that failed
-            // after its tombstone committed would otherwise be retried with
-            // nothing new to do, and the page would complete and grant coverage
-            // of the drop entry nobody would then serve. An error here fails the
-            // page, and `progress` does not move.
-            if !page.dropped_collections.is_empty() {
-                self.bury_under_database_tombstones()?;
-            }
         }
         // And the indexes it dropped, on both routes, before the definitions for the
         // reason above: an index dropped and recreated arrives as the new
@@ -2467,15 +2775,92 @@ impl Engine {
         // advanced. It is one vector, on the last page only.
         let grant = if complete { progress.granted.clone() } else { None };
 
-        // The rows of the carry (ADR-272): the first page of the pull empties what an earlier pull of this sender (and scope) left
-        // staged, every page in the middle of the carry stages the rows it carries, and the page that ends the carry's walk merges them, in
-        // its transaction and before its first document (above). The staging is looked at on the first page (to empty what an earlier pull
-        // left) and on the page that ends the carry (to merge what it staged): a page that ends the carry with no document, delete or grant
-        // still owes the merge, and so opens its transaction.
-        let holds_stage = (progress.pages == 0 || ends_the_carry)
+        let page_notes = if progress.scope.is_none() {
+            fact_notes_of_page(page, &carry_rows)
+        } else {
+            Vec::new()
+        };
+        let has_new_notes = page_notes.iter().any(|n| !progress.carried_facts.contains(n));
+        let holds_stage = (progress.pages == 0 || ends_the_carry || complete)
             && self.carry_stage_has_rows(peer, progress.scope)?;
         let stale = progress.pages == 0 && holds_stage;
         let owes_a_merge = ends_the_carry && holds_stage;
+
+        // Gather staged + inline register work on the last page of a whole-database pull, and
+        // apply prefix chunks in bounded write transactions (holding purges via `PURGE_NOT_BEFORE`)
+        // whenever the staged work exceeds the chunk size.
+        let mut final_register_work: Option<crate::register::StagedRegisterWork> = None;
+        let mut all_carried_events_for_restart: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut prefix_settled_names: Vec<(String, String)> = Vec::new();
+        let mut names_already_merged = false;
+        if let Some(granted) = &grant {
+            let staged_reg = if progress.pages > 0 {
+                let txn = self.db().begin_read()?;
+                read_register_stage(&txn, peer, progress.scope)?
+            } else {
+                Vec::new()
+            };
+            let work = Self::collect_staged_register_work(
+                &staged_reg,
+                &carry_rows,
+                page.register.as_ref(),
+            )?;
+            all_carried_events_for_restart = work.events.clone();
+            let chunk = self.register_apply_chunk();
+            let total_rows = work.stages.len()
+                + work.drop_facts.len()
+                + work.register_drops.len()
+                + work.events.len();
+            if total_rows > chunk {
+                // Ensure names/options from this page are merged before chunked register apply
+                // resolves unnamed groups.
+                if merges_here {
+                    let txn = self.begin_write(WriterHolder::Repair)?;
+                    let (merged, named) = merge_carry(
+                        &txn,
+                        peer,
+                        progress.scope,
+                        progress.pages == 0,
+                        false,
+                        &carry_rows,
+                    )?;
+                    let mut remade_now = Vec::new();
+                    let mut wrote_names = merged;
+                    for id in named {
+                        match self.remake_in_txn(&txn, id, None)? {
+                            Remade::Made(meta) => {
+                                remade_now.push((meta.db.clone(), meta.name.clone()));
+                                wrote_names = true;
+                            }
+                            Remade::Purging { id, .. } => {
+                                txn.abort()?;
+                                return Ok(SnapshotApplied {
+                                    purge_pending: Some(id),
+                                    ..Default::default()
+                                });
+                            }
+                            Remade::Held | Remade::Unwanted => {}
+                        }
+                    }
+                    if wrote_names {
+                        txn.commit()?;
+                        for (db, name) in &remade_now {
+                            self.finish_what_a_held_shadow_owes(db, name)?;
+                        }
+                    } else {
+                        txn.abort()?;
+                    }
+                    names_already_merged = true;
+                }
+                let (remaining, settled) =
+                    self.apply_staged_register_prefix_chunks(work, granted, chunk)?;
+                prefix_settled_names = settled;
+                final_register_work = Some(remaining);
+            } else {
+                final_register_work = Some(work);
+            }
+        }
+
         let mut applied = 0usize;
         let mut superseded = 0usize;
         let mut failed = None;
@@ -2485,6 +2870,7 @@ impl Engine {
             || !page.carried.is_empty()
             || stale
             || owes_a_merge
+            || has_new_notes
         {
             // Resolved per distinct collection rather than per document —
             // a page is one collection's worth of documents, usually — and
@@ -2499,9 +2885,15 @@ impl Engine {
             let mut remade: Vec<(String, String)> = Vec::new();
             // The rows of the carry, merged before the first document of the pull: this is the page that ends the carry's walk.
             let mut merged_before_the_documents = false;
-            if merges_here {
-                let (merged, named) =
-                    merge_carry(&txn, peer, progress.scope, progress.pages == 0, &carry_rows)?;
+            if merges_here && !names_already_merged {
+                let (merged, named) = merge_carry(
+                    &txn,
+                    peer,
+                    progress.scope,
+                    progress.pages == 0,
+                    !complete && progress.scope.is_none(),
+                    &carry_rows,
+                )?;
                 merged_before_the_documents = merged;
                 // Every remake from a carried row happens here, before any document of the pull: a collection that is gone here, whose
                 // row now says it was made above its floor, is made again from the row. One whose drop's rows are not purged yet makes
@@ -2714,12 +3106,11 @@ impl Engine {
                     wrote |= stage_carried_rows(&txn, peer, scope, &carry_rows)?;
                 }
             }
-            // The register the last page carries, put in effect BEFORE the grant is absorbed and settled AFTER it, in this one
-            // transaction (ADR-272, decision 4): the grant releases the parked events of this member it covers, and the
-            // pass then sees every event of the name. A damaged carry fails the page: nothing is applied and the progress does not move.
+            // The remaining (or single-chunk) register carry put in effect BEFORE the grant is
+            // absorbed and settled AFTER it, in this final transaction.
             let mut carried = Vec::new();
-            if let (Some(carry), Some(granted)) = (&page.register, &grant) {
-                let applied = crate::register::apply_carried(&txn, carry, granted)?;
+            if let (Some(work), Some(granted)) = (&final_register_work, &grant) {
+                let applied = crate::register::apply_carried(&txn, work, granted)?;
                 wrote |= applied.wrote;
                 carried = applied.names;
             }
@@ -2728,6 +3119,9 @@ impl Engine {
                 for name in &carried {
                     crate::ended_marks::note_name(&name.db, &name.logical);
                 }
+                for (db, logical) in &prefix_settled_names {
+                    crate::ended_marks::note_name(db, logical);
+                }
                 wrote |= self.settle_noted_names_in_txn(&txn)?;
                 // The stages the sender lists as not alive, after the grant's events took effect and the passes ran: each is asked of this
                 // member's own tests, and a tombstone is recorded for the ones they bury and this member holds no collection of (D-1)
@@ -2735,12 +3129,13 @@ impl Engine {
                     let listed =
                         Engine::tombstone_listed_stages_in_txn(&txn, &carry.not_alive, granted)?;
                     wrote |= !listed.buried.is_empty() || !listed.refused.is_empty();
-                    // The sender buried a stage after the first page read it, by an event the grant does not cover: this member holds the
-                    // stage partly filled, or not at all, and the pass cannot bury it, as the event is parked above the grant (Q6.6).
-                    // The page is abandoned whole and the join asks again from page one, whose grant covers the event. A stage
-                    // that already restarted a join does not restart it again: the join completes and says what it left.
-                    let across =
-                        Self::listed_stages_buried_above_the_grant(&txn, carry, &listed, granted)?;
+                    let across = Self::listed_stages_buried_above_the_grant(
+                        &txn,
+                        carry,
+                        &all_carried_events_for_restart,
+                        &listed,
+                        granted,
+                    )?;
                     let (repeated, fresh): (Vec<_>, Vec<_>) = {
                         let remembered = self.snapshot_restarted.lock();
                         let seen = remembered.get(&peer);
@@ -2772,29 +3167,23 @@ impl Engine {
                         self.adoptable_horizon(peer, sender),
                     )?;
                 }
+                // C2: release carry-held purge deferrals in the grant's transaction.
+                wrote |= Engine::release_carry_purge_holds_in_txn(&txn)?;
+                // Clear any remaining staged register rows for this pull.
+                wrote |= clear_carry_stage(&txn, peer, progress.scope)?;
             }
-            // Where the pull has got to, in the page's own transaction so a
-            // snapshot still costs no commit of bookkeeping (ADR-152's rule,
-            // which ADR-161 preserves rather than trades away).
-            //
-            // Only on a page that wrote something. A page this node already
-            // holds must not cost an fsync, so the cursor is not persisted for
-            // one -- which bounds the resume: a restart resumes at the last
-            // page that WROTE something, and the no-op pages after it are
-            // re-pulled. They are cheap to redo precisely because they wrote
-            // nothing.
-            //
-            // A completed snapshot has no cursor to leave behind, so the
-            // record goes; whether one was there decides whether that is a
-            // write at all.
+            // G4: per-page fact-note hook inside the page's transaction; stored as part of
+            // `SNAPSHOT_PROGRESS` so notes outlive `merge_carry` and restarts, and cleared at the
+            // grant.
+            let mut next_progress = progress.advanced(page, pending.len(), deletes.len());
+            if !complete && has_new_notes {
+                next_progress.note_carried_facts(&page_notes);
+                wrote = true;
+            }
             if complete {
                 wrote |= Engine::forget_snapshot_progress_in_txn(&txn, peer, progress.scope)?;
             } else if wrote {
-                Engine::persist_snapshot_progress_in_txn(
-                    &txn,
-                    peer,
-                    &progress.advanced(page, pending.len(), deletes.len()),
-                )?;
+                Engine::persist_snapshot_progress_in_txn(&txn, peer, &next_progress)?;
             }
             if wrote {
                 txn.commit()?;
@@ -2812,6 +3201,9 @@ impl Engine {
             failed = error;
         }
 
+        if !complete && has_new_notes {
+            progress.note_carried_facts(&page_notes);
+        }
         *progress = progress.advanced(page, applied, deletes.len());
         // The one completion with no page transaction to ride in: a final page
         // that wrote nothing, which cannot clear a record an earlier page
@@ -2828,6 +3220,9 @@ impl Engine {
         if complete {
             if progress.scope.is_none() {
                 self.snapshot_restarted.lock().remove(&peer);
+                // C5: run the database tombstone sweep ONCE after the staged register is applied
+                // with the grant, with bounded retry and non-fatal GC fallback.
+                self.run_post_grant_database_sweep();
             }
             match progress.scope {
                 None => info!(
@@ -2865,6 +3260,7 @@ impl Engine {
                 overtaken: None,
                 clock_refused: None,
                 restarts: 0,
+                register_answer: None,
             }),
         }
     }
@@ -3786,7 +4182,20 @@ impl Engine {
             // floor this node restores from the tombstone is this stamp.
             self.witness(dropped);
             if live.contains(id) {
-                self.restore_collection_drop(*id, *dropped)?;
+                // PG-1: pass the page's decision to the carried drop when this same page defines a
+                // non-stage life of `id` dated above the drop, so a held pre-drop life is re-dated
+                // in place instead of buried and waiting on purge.
+                let kept_by_the_page = page.collections.iter().any(|state| {
+                    state.stage.is_none()
+                        && CollectionId::derive(&state.db, &state.name) == *id
+                        && state.created > dropped.hlc
+                });
+                self.restore_collection_drop_with(
+                    *id,
+                    *dropped,
+                    kept_by_the_page,
+                    crate::ended_marks::Cause::Drop,
+                )?;
             } else {
                 absent.push((*id, *dropped));
             }
@@ -4089,12 +4498,205 @@ impl Engine {
         is_owned
     }
 
+    /// The chunk size for bounded register carry apply on the last page.
+    fn register_apply_chunk(&self) -> usize {
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            let custom =
+                self.register_apply_chunk_for_test.load(std::sync::atomic::Ordering::SeqCst);
+            if custom > 0 {
+                return custom;
+            }
+        }
+        REGISTER_APPLY_CHUNK
+    }
+
+    /// Combine staged register carry rows (`1..=5`), register rows on the final page, and any
+    /// inline `page.register` rows into one validated work list.
+    fn collect_staged_register_work(
+        staged_reg: &[crate::register::WireRow],
+        carry_rows: &[Judged<'_>],
+        register: Option<&RegisterCarry>,
+    ) -> Result<crate::register::StagedRegisterWork> {
+        let mut stages: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut events: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut drop_facts: Vec<crate::ended_marks::DropFact> = Vec::new();
+        let mut register_drops: Vec<(CollectionId, Stamp, u8)> = Vec::new();
+        let mut push_kind = |kind: crate::register::CarriedRowKind| match kind {
+            crate::register::CarriedRowKind::Stage { raw_key, raw_value, .. } => {
+                stages.push((raw_key, raw_value));
+            }
+            crate::register::CarriedRowKind::Event {
+                parked: false, raw_key, raw_value, ..
+            } => {
+                events.push((raw_key, raw_value));
+            }
+            crate::register::CarriedRowKind::Event { parked: true, .. } => {}
+            crate::register::CarriedRowKind::DropFact(fact) => drop_facts.push(fact),
+            crate::register::CarriedRowKind::RegisterDrop { id, stamp, kind } => {
+                register_drops.push((id, stamp, kind));
+            }
+            crate::register::CarriedRowKind::Names { .. }
+            | crate::register::CarriedRowKind::Options(_) => {}
+        };
+        for (tag, key, value) in staged_reg {
+            push_kind(crate::register::judge_carried_row(*tag, key, value)?);
+        }
+        for judged in carry_rows {
+            if is_register_carry_tag(judged.row.table) {
+                push_kind(crate::register::judge_carried_row(
+                    judged.row.table,
+                    &judged.row.key,
+                    &judged.row.value,
+                )?);
+            }
+        }
+        let mut posts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        if let Some(carry) = register {
+            for (k, v) in &carry.stages {
+                stages.push((k.to_vec(), v.to_vec()));
+            }
+            for (k, v) in &carry.events {
+                events.push((k.to_vec(), v.to_vec()));
+            }
+            for (k, v) in &carry.posts {
+                posts.push((k.to_vec(), v.to_vec()));
+            }
+        }
+        Ok(crate::register::StagedRegisterWork {
+            stages,
+            events,
+            drop_facts,
+            register_drops,
+            posts,
+        })
+    }
+
+    /// Apply prefix chunks of staged register work in bounded write transactions (holding purges
+    /// via `PURGE_NOT_BEFORE = u64::MAX`), returning the remaining final chunk (and posts) for the
+    /// grant transaction plus the `(db, logical)` names settled by prefix chunks.
+    fn apply_staged_register_prefix_chunks(
+        &self,
+        work: crate::register::StagedRegisterWork,
+        granted: &VersionVector,
+        chunk: usize,
+    ) -> Result<(crate::register::StagedRegisterWork, Vec<(String, String)>)> {
+        let mut fresh: std::collections::BTreeSet<u64> = Default::default();
+        let mut names: std::collections::BTreeMap<u64, (String, String)> = Default::default();
+        let mut settled_names: Vec<(String, String)> = Vec::new();
+        let mut seen_settled: std::collections::BTreeSet<(String, String)> = Default::default();
+
+        // 1. Stage rows in bounded chunks (C3: held to `granted`).
+        for slice in work.stages.chunks(chunk) {
+            let txn = self.begin_write(WriterHolder::Repair)?;
+            txn.set_hold_purge();
+            let wrote = crate::register::apply_carried_stages_in(
+                &txn, slice, granted, &mut fresh, &mut names,
+            )?;
+            if wrote {
+                txn.commit()?;
+            } else {
+                txn.abort()?;
+            }
+        }
+
+        // 2. Drop facts and register drop rows in bounded chunks.
+        for slice in work.drop_facts.chunks(chunk) {
+            let txn = self.begin_write(WriterHolder::Repair)?;
+            txn.set_hold_purge();
+            let wrote = crate::register::apply_carried_drops_in(&txn, slice, &[], granted)?;
+            if wrote {
+                txn.commit()?;
+            } else {
+                txn.abort()?;
+            }
+        }
+        for slice in work.register_drops.chunks(chunk) {
+            let txn = self.begin_write(WriterHolder::Repair)?;
+            txn.set_hold_purge();
+            let wrote = crate::register::apply_carried_drops_in(&txn, &[], slice, granted)?;
+            if wrote {
+                txn.commit()?;
+            } else {
+                txn.abort()?;
+            }
+        }
+
+        // 3. Register events in bounded chunks, keeping the last chunk for the grant transaction.
+        let total_events = work.events.len();
+        let split_at = total_events.saturating_sub(chunk);
+        let (prefix_events, tail_events) = work.events.split_at(split_at);
+        for slice in prefix_events.chunks(chunk) {
+            let txn = self.begin_write(WriterHolder::Repair)?;
+            txn.set_hold_purge();
+            let applied =
+                crate::register::apply_carried_events_in(&txn, slice, granted, &fresh, &mut names)?;
+            for name in &applied.names {
+                crate::ended_marks::note_name(&name.db, &name.logical);
+                if seen_settled.insert((name.db.clone(), name.logical.clone())) {
+                    settled_names.push((name.db.clone(), name.logical.clone()));
+                }
+            }
+            if applied.wrote || !applied.names.is_empty() {
+                txn.commit()?;
+            } else {
+                txn.abort()?;
+            }
+        }
+        // Any fresh stage name not yet settled by an event chunk gets settled at the grant.
+        for id in &fresh {
+            if let Some((db, logical)) = names.get(id)
+                && seen_settled.insert((db.clone(), logical.clone()))
+            {
+                settled_names.push((db.clone(), logical.clone()));
+            }
+        }
+        let remaining = crate::register::StagedRegisterWork {
+            stages: Vec::new(),
+            events: tail_events.to_vec(),
+            drop_facts: Vec::new(),
+            register_drops: Vec::new(),
+            posts: work.posts,
+        };
+        Ok((remaining, settled_names))
+    }
+
+    /// C5: run the database tombstone sweep ONCE after a whole-database snapshot's grant commits,
+    /// with bounded retries and non-fatal fallback to the retention pass on exhaustion.
+    fn run_post_grant_database_sweep(&self) {
+        for attempt in 1..=POST_GRANT_SWEEP_ATTEMPTS {
+            #[cfg(any(test, feature = "test-hooks"))]
+            let result = self
+                .fail_if_armed(crate::engine::FailPoint::PostGrantDatabaseSweep)
+                .and_then(|()| self.bury_under_database_tombstones());
+            #[cfg(not(any(test, feature = "test-hooks")))]
+            let result = self.bury_under_database_tombstones();
+            match result {
+                Ok(_) => return,
+                Err(crate::StorageError::Stopping(_)) => return,
+                Err(error) => {
+                    warn!(
+                        attempt,
+                        max_attempts = POST_GRANT_SWEEP_ATTEMPTS,
+                        %error,
+                        "post-grant database tombstone sweep failed"
+                    );
+                }
+            }
+        }
+        warn!(
+            attempts = POST_GRANT_SWEEP_ATTEMPTS,
+            "post-grant database tombstone sweep exhausted bounded retries; leaving pending sweep to the retention pass"
+        );
+    }
+
     /// The listed stages (held here after the passes, or held none of) whose name the carry holds an event of stamped ABOVE the grant:
     /// the ones the sender buried by an event the first page's grant does not cover (ADR-272, decision 9). A stage whose
     /// creation is above the grant is not in `listed` at all.
     fn listed_stages_buried_above_the_grant(
         txn: &crate::engine::WriteTxn<'_>,
         carry: &RegisterCarry,
+        carried_events: &[(Vec<u8>, Vec<u8>)],
         listed: &crate::engine::ListedStages,
         granted: &VersionVector,
     ) -> Result<Vec<CollectionId>> {
@@ -4104,8 +4706,9 @@ impl Engine {
             let Some(logical) = kimmy_core::swap::logical_of_stage(&stage.physical) else {
                 continue;
             };
-            let name = CollectionId::derive(&stage.db, logical).0.to_be_bytes();
-            let above = carry.events.iter().any(|(key, _)| {
+            let logical_id = CollectionId::derive(&stage.db, logical);
+            let name = logical_id.0.to_be_bytes();
+            let above_from_events = carried_events.iter().any(|(key, _)| {
                 let Ok(rest) = <[u8; Stamp::KEY_LEN]>::try_from(key.get(8..).unwrap_or_default())
                 else {
                     return false;
@@ -4113,7 +4716,11 @@ impl Engine {
                 let stamp = Stamp::from_key_bytes(rest);
                 key[..8] == name && stamp.hlc > granted.get(stamp.origin())
             });
-            if above {
+            let above_from_not_alive = carry
+                .not_alive_events
+                .iter()
+                .any(|(id, stamp)| *id == logical_id && stamp.hlc > granted.get(stamp.origin()));
+            if above_from_events || above_from_not_alive {
                 across.push(*id);
             }
         }
@@ -7169,6 +7776,7 @@ mod tests {
             register: None,
             carried: Vec::new(),
             dropped_database: None,
+            register_answer: None,
         };
         b.apply_snapshot_page(no_sender(), &mut SnapshotProgress::of_collection(current.id), &page)
             .unwrap();
@@ -7238,6 +7846,7 @@ mod tests {
             register: None,
             carried: Vec::new(),
             dropped_database: None,
+            register_answer: None,
         };
         let outcome = b
             .apply_snapshot_page(no_sender(), &mut SnapshotProgress::of_collection(id), &page)
@@ -7735,6 +8344,7 @@ mod tests {
             register: None,
             carried: Vec::new(),
             dropped_database: None,
+            register_answer: None,
         };
         let _ = own;
         b.apply_snapshot_page(a.node_id(), &mut SnapshotProgress::whole_database(), &page).unwrap();
@@ -8855,6 +9465,7 @@ mod tests {
             register: None,
             carried: Vec::new(),
             dropped_database: None,
+            register_answer: None,
         };
         b.apply_snapshot_page(no_sender(), &mut SnapshotProgress::of_collection(id), &page)
             .unwrap();

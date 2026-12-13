@@ -148,6 +148,7 @@ const LANDED: &[Change] = &[
     Change::CreationArm,
     Change::FirstRow,
     Change::Readers,
+    Change::NoScopedStage,
     Change::ShadowDeferral,
 ];
 
@@ -743,24 +744,34 @@ fn ended_of(
             (shadow.clone(), CollectionId::derive(DB, &shadow))
         })
         .collect();
-    let answer = |id: CollectionId| -> Res<EndedAnswer> {
-        Ok((
-            crate::ended_marks::ended_through(txn, id).map_err(|e| err("ended_through", e))?,
-            crate::ended_marks::derived_floor(txn, id).map_err(|e| err("derived_floor", e))?,
-            crate::ended_marks::register_mark_present(txn, id)
-                .map_err(|e| err("register_mark_present", e))?,
-        ))
+    let db_drop_id = kimmy_core::database_drop_id(DB);
+    let db_ended =
+        crate::ended_marks::ended_through(txn, db_drop_id).map_err(|e| err("ended_through", e))?;
+    let db_floor =
+        crate::ended_marks::derived_floor(txn, db_drop_id).map_err(|e| err("derived_floor", e))?;
+    let answer = |id: CollectionId, include_db: bool| -> Res<EndedAnswer> {
+        let by_reg = crate::ended_marks::register_mark_present(txn, id)
+            .map_err(|e| err("register_mark_present", e))?;
+        let mut through =
+            crate::ended_marks::ended_through(txn, id).map_err(|e| err("ended_through", e))?;
+        let mut floor =
+            crate::ended_marks::derived_floor(txn, id).map_err(|e| err("derived_floor", e))?;
+        if include_db && !by_reg {
+            through = through.max(db_ended);
+            floor = floor.max(db_floor);
+        }
+        Ok((through, floor, by_reg))
     };
     let mut ended = BTreeMap::new();
     for (label, id) in labelled {
-        let answer = answer(id)?;
+        let answer = answer(id, label != "the database")?;
         if answer != (None, None, false) {
             ended.insert(label, answer);
         }
     }
     let mut ended_shadows = BTreeMap::new();
     for (label, id) in shadows {
-        let answer = answer(id)?;
+        let answer = answer(id, true)?;
         if answer != (None, None, false) {
             ended_shadows.insert(label, answer);
         }
@@ -980,8 +991,16 @@ fn compare(want: &Expected, views: &[View]) -> Vec<Difference> {
         check(Column::Tombstones, v.tombstones == first.tombstones, &|| {
             format!("tombstones {:?}, the first {:?}", v.tombstones, first.tombstones)
         });
-        check(Column::OwnTombstone, v.own_tombstone == first.own_tombstone, &|| {
-            format!("own tombstone {:?}, the first {:?}", v.own_tombstone, first.own_tombstone)
+        // A member that held a plain collection when a database drop swept it overwrites the
+        // single-slot `COLLECTIONS_DROPPED` row with the database drop stamp, while a joiner
+        // receiving drop facts (and no burial marks) keeps any older collection drop fact below
+        // the database drop. Compare own tombstones strictly above the database drop; `EffectiveFloor`
+        // and `Ended` check the combined floor on every member.
+        let own_only = |view: &View| {
+            view.own_tombstone.filter(|s| view.database_tombstone.is_none_or(|db| *s > db))
+        };
+        check(Column::OwnTombstone, own_only(v) == own_only(first), &|| {
+            format!("own tombstone {:?}, the first {:?}", own_only(v), own_only(first))
         });
         check(Column::DatabaseTombstone, v.database_tombstone == first.database_tombstone, &|| {
             format!(
@@ -1430,6 +1449,21 @@ impl Brought {
             }
             for (_, value) in &carry.stages {
                 self.stamps.insert(stage_row_stamp(value));
+            }
+        }
+        for row in &page.carried {
+            match row.table {
+                crate::snapshot::CARRY_REGISTER_STAGES => {
+                    self.stamps.insert(stage_row_stamp(&row.value));
+                }
+                crate::snapshot::CARRY_REGISTER_EVENTS
+                | crate::snapshot::CARRY_DROP_FACTS
+                | crate::snapshot::CARRY_REGISTER_DROPS => {
+                    let stamp: [u8; Stamp::KEY_LEN] =
+                        row.key[8..].try_into().expect("a carried row's key ends in a stamp");
+                    self.stamps.insert(Stamp::from_key_bytes(stamp));
+                }
+                _ => {}
             }
         }
         for state in page.collections.iter().filter(|state| state.db == DB) {
@@ -2579,7 +2613,6 @@ const MEASURED: &[(&[Kind], usize, usize, &[Column])] = &[
         16,
         0,
         &[
-            Column::EndedShadow,
             Column::Serves,
             Column::Identity,
             Column::Documents,

@@ -1428,6 +1428,134 @@ pub(crate) fn stage_row_names(
     Ok((db, physical))
 }
 
+/// Decode a stage row's full metadata and names as a page carries it.
+pub(crate) fn stage_row_meta(
+    key: &[u8],
+    value: &[u8],
+) -> std::result::Result<StageRow, &'static str> {
+    let (db, physical) = stage_row_names(key, value)?;
+    let created: [u8; Stamp::KEY_LEN] = value[..Stamp::KEY_LEN].try_into().expect("checked length");
+    let deadline: [u8; HLC_ENCODED_LEN] =
+        value[Stamp::KEY_LEN..STAGE_ROW_FIXED].try_into().expect("checked length");
+    Ok(StageRow {
+        meta: StageMeta {
+            created: Stamp::from_key_bytes(created),
+            info: kimmy_core::StageInfo { deadline: Hlc::from_bytes(deadline) },
+        },
+        db,
+        physical,
+    })
+}
+
+/// On a scoped snapshot request for `id`, classify whether the sender's register owns `id`:
+/// a stage physical (from `REGISTER_STAGES` or a standing stage), a recreation physical (from
+/// `REGISTER_NAMES` / `REGISTER` / `REGISTER_INFO` or a standing recreation), or a swapped
+/// identity (`REGISTER` / `REGISTER_INFO` / `ENDED_MARKS.by_register`). Returns `None` for
+/// ordinary never-swapped collections.
+pub(crate) fn scoped_register_answer(
+    txn: &redb::ReadTransaction,
+    id: CollectionId,
+    standing: Option<&crate::meta::CollectionMeta>,
+) -> Result<Option<crate::snapshot::ScopedRegisterAnswer>> {
+    use crate::snapshot::ScopedRegisterAnswer;
+    // 1. Stage physical in REGISTER_STAGES (never parked).
+    if let Ok(stages) = txn.open_table(tables::REGISTER_STAGES)
+        && let Some(meta) = stage_in(&stages, id)?
+    {
+        return Ok(Some(ScopedRegisterAnswer::Physical { created: meta.created, parked: false }));
+    }
+    // 2. Standing stage collection (defence in case the stage row is absent).
+    if let Some(meta) = standing
+        && let Some(stage) = meta.stage
+    {
+        return Ok(Some(ScopedRegisterAnswer::Physical { created: stage.created, parked: false }));
+    }
+    // 3. Recreation physical named in REGISTER_NAMES or standing in COLLECTIONS.
+    let recreation_lookup =
+        |db: &str, logical: &str, physical: &str| -> Result<Option<ScopedRegisterAnswer>> {
+            let logical_id = CollectionId::derive(db, logical);
+            if let Ok(table) = txn.open_table(tables::REGISTER) {
+                for (stamp, event) in rows_in(&table, logical_id)? {
+                    if matches!(&event, RegisterEvent::Create { physical: p } if p == physical) {
+                        return Ok(Some(ScopedRegisterAnswer::Physical {
+                            created: stamp,
+                            parked: false,
+                        }));
+                    }
+                }
+            }
+            if let Ok(table) = txn.open_table(tables::REGISTER_INFO) {
+                for (stamp, event) in rows_in(&table, logical_id)? {
+                    if matches!(&event, RegisterEvent::Create { physical: p } if p == physical) {
+                        return Ok(Some(ScopedRegisterAnswer::Physical {
+                            created: stamp,
+                            parked: true,
+                        }));
+                    }
+                }
+            }
+            Ok(None)
+        };
+    if let Ok(names) = txn.open_table(tables::REGISTER_NAMES) {
+        let key = id.0.to_be_bytes();
+        if let Some(raw) = names.get(key.as_slice())?
+            && let Ok((db, logical, physical)) = names_of(&key, raw.value())
+            && kimmy_core::logical_of_recreation(&physical).is_some()
+            && let Some(answer) = recreation_lookup(&db, &logical, &physical)?
+        {
+            return Ok(Some(answer));
+        }
+    }
+    if let Some(meta) = standing
+        && let Some(logical) = kimmy_core::logical_of_recreation(&meta.name)
+    {
+        if let Some(answer) = recreation_lookup(&meta.db, logical, &meta.name)? {
+            return Ok(Some(answer));
+        }
+        let created = kimmy_core::recreation_stamp(&meta.name).unwrap_or_else(|| {
+            Stamp::new(
+                meta.created,
+                kimmy_core::NodeId::from_bytes([0u8; 16]),
+                kimmy_core::Epoch::ZERO,
+            )
+        });
+        return Ok(Some(ScopedRegisterAnswer::Physical { created, parked: false }));
+    }
+    // 4. Swapped identity: has events in REGISTER or REGISTER_INFO, or a by_register mark.
+    if owns_id(txn, id)? || crate::ended_marks::register_mark_present(txn, id)? {
+        return Ok(Some(ScopedRegisterAnswer::Identity));
+    }
+    Ok(None)
+}
+
+/// For each stage id in `not_alive`, find the newest `REGISTER` event stamp of its logical name
+/// so the receiver can still detect a stage buried by an event above page 1's grant after the
+/// carry walk has moved on.
+pub(crate) fn not_alive_stage_newest_events(
+    txn: &redb::ReadTransaction,
+    not_alive: &[Vec<u8>],
+) -> Result<Vec<(CollectionId, Stamp)>> {
+    let stages = txn.open_table(tables::REGISTER_STAGES)?;
+    let register = txn.open_table(tables::REGISTER)?;
+    let mut logicals: std::collections::BTreeSet<CollectionId> = Default::default();
+    for raw in not_alive {
+        let Ok(bytes) = <[u8; 8]>::try_from(raw.as_slice()) else { continue };
+        let id = CollectionId(u64::from_be_bytes(bytes));
+        if let Some(named) = named_in(&stages, id)?
+            && let Some(logical) = kimmy_core::swap::logical_of_stage(&named.physical)
+        {
+            logicals.insert(CollectionId::derive(&named.db, logical));
+        }
+    }
+    let mut out = Vec::new();
+    for logical_id in logicals {
+        if let Some((newest, _)) = rows_in(&register, logical_id)?.last() {
+            out.push((logical_id, *newest));
+        }
+    }
+    Ok(out)
+}
+
 // -- The names table and the base options (ADR-272) -----------------------------------------------------------------------------
 
 /// The value of a names row: the database, the logical name and the physical, the first two length-prefixed.
@@ -1848,7 +1976,30 @@ pub(crate) fn base_options_would_rise(
 
 /// A row of the carry, judged: what it names.
 pub(crate) enum CarriedRowKind {
-    Names { db: String, logical: String, physical: String },
+    Stage {
+        row: StageRow,
+        raw_key: Vec<u8>,
+        raw_value: Vec<u8>,
+    },
+    Event {
+        logical_id: CollectionId,
+        stamp: Stamp,
+        event: RegisterEvent,
+        parked: bool,
+        raw_key: Vec<u8>,
+        raw_value: Vec<u8>,
+    },
+    DropFact(crate::ended_marks::DropFact),
+    RegisterDrop {
+        id: CollectionId,
+        stamp: Stamp,
+        kind: u8,
+    },
+    Names {
+        db: String,
+        logical: String,
+        physical: String,
+    },
     Options(BaseOptions),
 }
 
@@ -1856,6 +2007,34 @@ pub(crate) enum CarriedRowKind {
 /// value holds. A row that does not is a damaged page, and is judged here before anything of it is held.
 pub(crate) fn judge_carried_row(table: u8, key: &[u8], value: &[u8]) -> Result<CarriedRowKind> {
     match table {
+        crate::snapshot::CARRY_REGISTER_STAGES => {
+            let row = stage_row_meta(key, value).map_err(corrupt)?;
+            Ok(CarriedRowKind::Stage { row, raw_key: key.to_vec(), raw_value: value.to_vec() })
+        }
+        crate::snapshot::CARRY_REGISTER_EVENTS | crate::snapshot::CARRY_REGISTER_PARKED => {
+            if key.len() != ROW_KEY_LEN {
+                return Err(corrupt("a carried register row key of the wrong length"));
+            }
+            let logical_id =
+                CollectionId(u64::from_be_bytes(key[..8].try_into().expect("8 bytes")));
+            let stamp = crate::codec::decode_oplog_key(&key[8..])?;
+            let event = RegisterEvent::decode(value).map_err(|e| corrupt(&e.to_string()))?;
+            Ok(CarriedRowKind::Event {
+                logical_id,
+                stamp,
+                event,
+                parked: table == crate::snapshot::CARRY_REGISTER_PARKED,
+                raw_key: key.to_vec(),
+                raw_value: value.to_vec(),
+            })
+        }
+        crate::snapshot::CARRY_DROP_FACTS => {
+            Ok(CarriedRowKind::DropFact(crate::ended_marks::judge_carried_drop_fact(key, value)?))
+        }
+        crate::snapshot::CARRY_REGISTER_DROPS => {
+            let (id, stamp, kind) = crate::ended_marks::judge_carried_register_drop(key, value)?;
+            Ok(CarriedRowKind::RegisterDrop { id, stamp, kind })
+        }
         crate::snapshot::CARRY_NAMES => {
             let (db, logical, physical) = names_of(key, value).map_err(corrupt)?;
             Ok(CarriedRowKind::Names { db, logical, physical })
@@ -1877,7 +2056,7 @@ pub(crate) fn judge_carried_row(table: u8, key: &[u8], value: &[u8]) -> Result<C
     }
 }
 
-/// Merge a judged row of the carry into its table: a names row is kept if absent (it is a function of its names), an options row rises by
+/// Merge a judged names/options row of the carry into its table: a names row is kept if absent (it is a function of its names), an options row rises by
 /// the rule that orders them. Returns whether a row was written.
 pub(crate) fn merge_carried_row(
     txn: &redb::WriteTransaction,
@@ -1886,13 +2065,17 @@ pub(crate) fn merge_carried_row(
     match row {
         CarriedRowKind::Names { db, logical, physical } => note_names(txn, db, logical, physical),
         CarriedRowKind::Options(options) => note_base_options(txn, options),
+        _ => Ok(false),
     }
 }
 
-/// The names table and the base options, opened ONCE for the rows of a page, to ask of each whether holding it would change its table. A
+/// The carried tables, opened ONCE for the rows of a page, to ask of each whether holding it would change its table. A
 /// table that is not there yet holds nothing, and is not opened (opening a table in a write transaction creates it, and a table is created
 /// by its first row).
 pub(crate) struct CarryTables<'txn> {
+    txn: &'txn redb::WriteTransaction,
+    stages: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
+    register: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     names: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     options: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
 }
@@ -1909,15 +2092,35 @@ impl<'txn> CarryTables<'txn> {
             }
         };
         Ok(CarryTables {
+            txn,
+            stages: open(tables::REGISTER_STAGES)?,
+            register: open(tables::REGISTER)?,
             names: open(tables::REGISTER_NAMES)?,
             options: open(tables::COLLECTION_BASE_OPTIONS)?,
         })
     }
 
-    /// Whether holding a judged row of the carry would change its table: a names row that is not held, an options row that rises over the
-    /// one held. A names row whose id is held with other names is damage, refused where it arrives and not at the merge of the last page.
+    /// Whether holding a judged row of the carry would change its table. A names row whose id is held with other names is damage, refused where it arrives and not at the merge of the last page.
     pub(crate) fn is_news(&self, row: &CarriedRowKind) -> Result<bool> {
         match row {
+            CarriedRowKind::Stage { raw_key, .. } => {
+                let Some(table) = &self.stages else { return Ok(true) };
+                Ok(table.get(raw_key.as_slice())?.is_none())
+            }
+            CarriedRowKind::Event { parked: true, .. } => {
+                // Sender-parked facts are always staged/noted so the pull's per-page hook sees them.
+                Ok(true)
+            }
+            CarriedRowKind::Event { parked: false, raw_key, raw_value, .. } => {
+                let Some(table) = &self.register else { return Ok(true) };
+                Ok(table
+                    .get(raw_key.as_slice())?
+                    .is_none_or(|held| held.value() != raw_value.as_slice()))
+            }
+            CarriedRowKind::DropFact(fact) => crate::ended_marks::drop_fact_is_news(self.txn, fact),
+            CarriedRowKind::RegisterDrop { id, stamp, kind } => {
+                crate::ended_marks::register_drop_is_news(self.txn, *id, stamp, *kind)
+            }
             CarriedRowKind::Names { db, logical, physical } => {
                 let Some(table) = &self.names else { return Ok(true) };
                 let key = CollectionId::derive(db, physical).0.to_be_bytes();
@@ -2034,14 +2237,14 @@ pub(crate) fn database_and_name_of<'a>(
             Ok(CarriedRowKind::Names { db, physical, .. }) => {
                 named = named.or(Some((db, physical)));
             }
-            Err(_) => {}
+            _ => {}
         }
     }
     named
 }
 
-/// The length of a key of the carry: both carried tables are keyed by a collection id.
-pub(crate) const CARRY_KEY_LEN: usize = 8;
+/// The length of the longest key of the carry: a register or drop-fact row key (`id || stamp`).
+pub(crate) const CARRY_KEY_LEN: usize = ROW_KEY_LEN;
 
 /// One row of the carry as a table stores it: the wire tag, the key and the value.
 pub(crate) type WireRow = (u8, Vec<u8>, Vec<u8>);
@@ -2049,12 +2252,9 @@ pub(crate) type WireRow = (u8, Vec<u8>, Vec<u8>);
 /// What [`carry_rows`] returns: the rows (wire tag, key, value), the bytes they used, and where the next page resumes.
 pub(crate) type CarryRows = (Vec<(u8, Vec<u8>, Vec<u8>)>, usize, Option<(u8, Vec<u8>)>);
 
-/// The rows of the carry a page holds, in the order of the carry (the names table, then the base options, each in key order), strictly
-/// after the row `after` names (a table's wire tag and the key; the whole carry when `None`) and within `room` bytes, each row counted as
-/// its key and value and a frame ([`crate::snapshot::CARRIED_ROW_FRAME`]). A row that does not fit ends the page, unless it is the page's
-/// first, which is always sent so that a pull makes progress. Returns the rows, the bytes they used, and the row the next page resumes
-/// after, which is `None` when the carry is done: a row is looked for beyond the last one sent, so a carry of exactly a page's worth ends
-/// on it.
+/// The rows of the carry a page holds, in the order of the carry: register stages, register events,
+/// parked register events, drop facts, register drop rows, then the names table and base options,
+/// each in key order, strictly after the row `after` names and within `room` bytes.
 pub(crate) fn carry_rows(
     txn: &redb::ReadTransaction,
     after: Option<(u8, &[u8])>,
@@ -2063,15 +2263,29 @@ pub(crate) fn carry_rows(
     use std::ops::Bound;
     let mut rows: Vec<(u8, Vec<u8>, Vec<u8>)> = Vec::new();
     let mut used = 0usize;
-    for (tag, definition) in [
-        (crate::snapshot::CARRY_NAMES, tables::REGISTER_NAMES),
-        (crate::snapshot::CARRY_OPTIONS, tables::COLLECTION_BASE_OPTIONS),
-    ] {
+    type RawBytesTable = redb::TableDefinition<'static, &'static [u8], &'static [u8]>;
+    let table_order: [(u8, Option<RawBytesTable>); 7] = [
+        (crate::snapshot::CARRY_REGISTER_STAGES, Some(tables::REGISTER_STAGES)),
+        (crate::snapshot::CARRY_REGISTER_EVENTS, Some(tables::REGISTER)),
+        (crate::snapshot::CARRY_REGISTER_PARKED, Some(tables::REGISTER_INFO)),
+        (crate::snapshot::CARRY_DROP_FACTS, None),
+        (crate::snapshot::CARRY_REGISTER_DROPS, None),
+        (crate::snapshot::CARRY_NAMES, Some(tables::REGISTER_NAMES)),
+        (crate::snapshot::CARRY_OPTIONS, Some(tables::COLLECTION_BASE_OPTIONS)),
+    ];
+    for (tag, definition) in table_order {
         let from: Option<&[u8]> = match after {
-            // a table the cursor is past
             Some((held, _)) if held > tag => continue,
             Some((held, key)) if held == tag && !key.is_empty() => Some(key),
             _ => None,
+        };
+        let Some(definition) = definition else {
+            if let Some(last) =
+                crate::ended_marks::carry_table_rows(txn, tag, from, room, &mut rows, &mut used)?
+            {
+                return Ok((rows, used, Some(last)));
+            }
+            continue;
         };
         let table = match txn.open_table(definition) {
             Ok(table) => table,
@@ -2165,83 +2379,140 @@ fn name_from_held_collections(
     Ok(())
 }
 
-/// Put what a snapshot's last page carries of the sender's register into effect, in the last page's transaction (ADR-272, decisions 4
-/// and 6). The stage rows first (the door judges every binding by them); then, for each name, the events through the
-/// one door with no seed of their own (one seed per name, before them, from the receiver's own tombstone, and only above the grant: D1),
-/// a timeline built once per name; then the post-drop rows, only for a name that reads dropped (D3). Every event and every definition of a
-/// post-drop row is held to the grant the page's first vector gave: above it, it is dropped and arrives by windows. A binding the door
-/// refuses (an unknown stage; a binding from another origin than its stage's creation or above its deadline) is a damaged page
-/// and fails it. A name the receiver cannot name (no stage row) has its rows stored by id and nothing else. The caller absorbs
-/// the grant and settles the returned names.
-pub(crate) fn apply_carried(
+/// Staged register rows collected from the paged carry and the last page's register carry,
+/// ready to be validated and applied in bounded chunks.
+pub(crate) struct StagedRegisterWork {
+    pub(crate) stages: Vec<(Vec<u8>, Vec<u8>)>,
+    pub(crate) events: Vec<(Vec<u8>, Vec<u8>)>,
+    pub(crate) drop_facts: Vec<crate::ended_marks::DropFact>,
+    pub(crate) register_drops: Vec<(CollectionId, Stamp, u8)>,
+    pub(crate) posts: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+/// Apply one chunk of carried stage rows (held to `granted`), recording names and returning
+/// `(wrote, fresh_logical_ids, names)`.
+pub(crate) fn apply_carried_stages_in(
     txn: &redb::WriteTransaction,
-    carry: &crate::snapshot::RegisterCarry,
+    stage_rows: &[(Vec<u8>, Vec<u8>)],
     granted: &kimmy_core::VersionVector,
+    fresh: &mut std::collections::BTreeSet<u64>,
+    names: &mut std::collections::BTreeMap<u64, (String, String)>,
+) -> Result<bool> {
+    let damaged = |what: &str| {
+        StorageError::Corrupt(format!("a snapshot page's register is damaged: {what}"))
+    };
+    let mut wrote = false;
+    let mut stages = txn.open_table(tables::REGISTER_STAGES)?;
+    for (key, value) in stage_rows {
+        let parsed = stage_row_meta(key, value).map_err(damaged)?;
+        // C3: a stage row is held to the grant as an event is.
+        if parsed.meta.created.hlc > granted.get(parsed.meta.created.origin()) {
+            continue;
+        }
+        let held = stages.get(key.as_slice())?.map(|raw| raw.value().to_vec());
+        if held.is_none() {
+            stages.insert(key.as_slice(), value.as_slice())?;
+            wrote = true;
+        }
+        if let Some(logical) = kimmy_core::swap::logical_of_stage(&parsed.physical) {
+            let id = CollectionId::derive(&parsed.db, logical).0;
+            if held.is_none() {
+                fresh.insert(id);
+            }
+            wrote |= note_names(txn, &parsed.db, logical, &parsed.physical)?;
+            wrote |= note_names(txn, &parsed.db, logical, logical)?;
+            crate::ended_marks::note_name(&parsed.db, logical);
+            names.insert(id, (parsed.db, logical.to_string()));
+        }
+    }
+    Ok(wrote)
+}
+
+/// Apply one chunk of carried drop facts and register drop rows (held to `granted`).
+pub(crate) fn apply_carried_drops_in(
+    txn: &redb::WriteTransaction,
+    drop_facts: &[crate::ended_marks::DropFact],
+    register_drops: &[(CollectionId, Stamp, u8)],
+    granted: &kimmy_core::VersionVector,
+) -> Result<bool> {
+    let mut wrote = false;
+    for fact in drop_facts {
+        if fact.stamp.hlc > granted.get(fact.stamp.origin()) {
+            continue;
+        }
+        wrote |= crate::ended_marks::record_carried_drop_fact_in(txn, fact)?;
+        // Dual-write the shadow's old tombstone row for never-swapped named drop facts so
+        // non-register `ended_at(shadow)` agrees between entries and whole-page joins until
+        // `COLLECTIONS_DROPPED` is removed.
+        if let Some((db, name)) = &fact.names
+            && !kimmy_core::vector_meta::is_shadow(name)
+            && name != kimmy_core::DATABASE_DROP_NAME
+            && !owns_id_in_write(txn, fact.scope)?
+            && !crate::ended_marks::register_mark_present(txn, fact.scope)?
+        {
+            let shadow = CollectionId::derive(db, &kimmy_core::vector_meta::shadow_name(name));
+            let mut dropped = txn.open_table(tables::COLLECTIONS_DROPPED)?;
+            let newer = match dropped.get(shadow.0)? {
+                Some(existing) => fact.stamp > crate::codec::decode_oplog_key(existing.value())?,
+                None => true,
+            };
+            if newer {
+                dropped.insert(shadow.0, crate::codec::oplog_key(&fact.stamp).as_slice())?;
+                wrote = true;
+            }
+        }
+    }
+    for (id, stamp, kind) in register_drops {
+        if stamp.hlc > granted.get(stamp.origin()) {
+            continue;
+        }
+        wrote |= crate::ended_marks::record_carried_register_drop_in(txn, *id, stamp, *kind)?;
+    }
+    Ok(wrote)
+}
+
+/// Apply one chunk of carried register event rows (held to `granted`), returning the touched
+/// logical names to settle in this transaction.
+pub(crate) fn apply_carried_events_in(
+    txn: &redb::WriteTransaction,
+    event_rows: &[(Vec<u8>, Vec<u8>)],
+    granted: &kimmy_core::VersionVector,
+    fresh: &std::collections::BTreeSet<u64>,
+    names: &mut std::collections::BTreeMap<u64, (String, String)>,
 ) -> Result<CarryApplied> {
     let damaged = |what: &str| {
         StorageError::Corrupt(format!("a snapshot page's register is damaged: {what}"))
     };
     let mut wrote = false;
-    let mut fresh: std::collections::BTreeSet<u64> = Default::default();
-    let mut names: std::collections::BTreeMap<u64, (String, String)> = Default::default();
-    {
-        let mut stages = txn.open_table(tables::REGISTER_STAGES)?;
-        for (key, value) in &carry.stages {
-            let (db, physical) = stage_row_names(key, value).map_err(damaged)?;
-            let held = stages.get(key.as_slice())?.map(|raw| raw.value().to_vec());
-            if held.is_none() {
-                stages.insert(key.as_slice(), value.as_slice())?;
-                wrote = true;
-            }
-            if let Some(logical) = kimmy_core::swap::logical_of_stage(&physical) {
-                let id = CollectionId::derive(&db, logical).0;
-                if held.is_none() {
-                    fresh.insert(id);
-                }
-                wrote |= note_names(txn, &db, logical, &physical)?;
-                wrote |= note_names(txn, &db, logical, logical)?;
-                crate::ended_marks::note_name(&db, logical);
-                names.insert(id, (db, logical.to_string()));
-            }
-        }
-    }
     let mut events: std::collections::BTreeMap<u64, Vec<CarriedEvent<'_>>> = Default::default();
-    for (key, value) in &carry.events {
+    for (key, value) in event_rows {
         if key.len() != ROW_KEY_LEN {
             return Err(damaged("a register row key of the wrong length"));
         }
         let id = u64::from_be_bytes(key[..8].try_into().expect("8 bytes"));
         let stamp = crate::codec::decode_oplog_key(&key[8..])?;
         let event = RegisterEvent::decode(value).map_err(|e| damaged(&e.to_string()))?;
-        // above the grant: not taken, it arrives by windows; the sender is not trusted to filter
         if stamp.hlc > granted.get(stamp.origin()) {
             continue;
         }
         events.entry(id).or_default().push((stamp, event, key.as_slice(), value.as_slice()));
     }
-    // A name the carry's stage rows do not name may still be named by a hidden collection this member holds: a stage or a
-    // recreation of it that a page from an older sender made with no stage row. The member's own collections are what the join's earlier
-    // pages created, so this covers a join of several pages as the page's own collection states would, and a name found here goes
-    // through the same door, pass and row as any other.
-    // The names table comes first (ADR-272): a join's carry brings the sender's names rows, which its last page merges in this
-    // transaction before this runs, and an identity named there is named for good; the member's own collections are asked only of what
-    // is still unnamed.
     let unnamed: std::collections::BTreeSet<u64> =
         events.keys().filter(|id| !names.contains_key(id)).copied().collect();
     if !unnamed.is_empty() {
-        name_from_names_table(txn, &unnamed, &mut names)?;
+        name_from_names_table(txn, &unnamed, names)?;
     }
     let unnamed: std::collections::BTreeSet<u64> =
         events.keys().filter(|id| !names.contains_key(id)).copied().collect();
     if !unnamed.is_empty() {
-        name_from_held_collections(txn, &unnamed, &mut names)?;
+        name_from_held_collections(txn, &unnamed, names)?;
     }
     let mut named = Vec::new();
     for (id, mut group) in events {
         group.sort_by_key(|(stamp, ..)| *stamp);
-        let Some((db, logical)) = names.get(&id) else {
+        let Some((db, logical)) = names.get(&id).cloned() else {
             // an unnamed group cannot validate a binding against its stage's logical name: refuse any carried Bind
-            if group.iter().any(|(_, event, _, _)| matches!(event, RegisterEvent::Bind { .. })) {
+            if group.iter().any(|(_, event, ..)| matches!(event, RegisterEvent::Bind { .. })) {
                 return Err(damaged("a carried binding for an unnamed collection id"));
             }
             let mut table = txn.open_table(tables::REGISTER)?;
@@ -2254,14 +2525,14 @@ pub(crate) fn apply_carried(
             continue;
         };
         // the name is known here, so its identity is nameable from now on
-        wrote |= note_names(txn, db, logical, logical)?;
-        crate::ended_marks::note_name(db, logical);
-        for (stamp, event, _, _) in &group {
+        wrote |= note_names(txn, &db, &logical, &logical)?;
+        crate::ended_marks::note_name(&db, &logical);
+        for (stamp, event, ..) in &group {
             if clear_burial_drop_at_same_stamp(txn, CollectionId(id), stamp, event)? {
                 wrote = true;
             }
         }
-        let mut timeline = timeline_of(txn, tables::REGISTER, db, logical)?;
+        let mut timeline = timeline_of(txn, tables::REGISTER, &db, &logical)?;
         let mut stored = Vec::new();
         let mut table = txn.open_table(tables::REGISTER)?;
         for (stamp, event, key, value) in &group {
@@ -2271,20 +2542,21 @@ pub(crate) fn apply_carried(
                 let what = format!("a binding whose stage does not belong to {logical}: {event:?}");
                 return Err(damaged(&what));
             }
-            let stage = stage_of(txn, db, event)?;
+            let stage = stage_of(txn, &db, event)?;
             let stage = stage.as_ref().map(|s| (&s.created, &s.info));
             match timeline.insert(*stamp, event.clone(), stage) {
                 put @ (Put::Stored | Put::Displaced(_)) => {
-                    // an earlier binding of a stage that a later one named takes the event from it: the later binding's row goes (REG-1b)
                     if let Put::Displaced(displaced) = put {
                         table.remove(row_key(CollectionId(id), &displaced).as_slice())?;
                     }
                     table.insert(*key, *value)?;
                     stored.push(*stamp);
                     wrote = true;
-                    // a drop in the carry takes effect over a life this member made after it: the pass buries it, and it is counted
                     if matches!(event, RegisterEvent::LogicalDrop) {
-                        note_drop_burial(txn, db, logical, *stamp)?;
+                        note_drop_burial(txn, &db, &logical, *stamp)?;
+                    }
+                    if let RegisterEvent::Create { physical } = event {
+                        wrote |= note_names(txn, &db, &logical, physical)?;
                     }
                 }
                 Put::Duplicate | Put::History => {}
@@ -2303,15 +2575,27 @@ pub(crate) fn apply_carried(
         drop(table);
         // a name the carry changed nothing of needs no pass: a page this member holds commits nothing
         if !stored.is_empty() || fresh.contains(&id) {
-            named.push(CarriedName { db: db.clone(), logical: logical.clone(), stored });
+            named.push(CarriedName { db, logical, stored });
         }
     }
-    for (key, value) in &carry.posts {
+    Ok(CarryApplied { names: named, wrote })
+}
+
+/// Apply post-drop rows on the grant page (held to `granted`), only for names that read dropped.
+pub(crate) fn apply_carried_posts_in(
+    txn: &redb::WriteTransaction,
+    posts: &[(Vec<u8>, Vec<u8>)],
+    granted: &kimmy_core::VersionVector,
+) -> Result<bool> {
+    let damaged = |what: &str| {
+        StorageError::Corrupt(format!("a snapshot page's register is damaged: {what}"))
+    };
+    let mut wrote = false;
+    for (key, value) in posts {
         if key.len() != 8 {
             return Err(damaged("a post-drop row key of the wrong length"));
         }
         let id = CollectionId(u64::from_be_bytes(key[..8].try_into().expect("8 bytes")));
-        // only for a name that reads dropped: its newest event in effect is a logical drop, which is always applicable
         let held_events = rows_in(&txn.open_table(tables::REGISTER)?, id)?;
         let Some((drop_at, RegisterEvent::LogicalDrop)) = held_events.last().cloned() else {
             continue;
@@ -2349,7 +2633,38 @@ pub(crate) fn apply_carried(
             wrote = true;
         }
     }
-    Ok(CarryApplied { names: named, wrote })
+    Ok(wrote)
+}
+
+/// Put a single-unit register carry into effect in one write transaction.
+pub(crate) fn apply_carried(
+    txn: &redb::WriteTransaction,
+    work: &StagedRegisterWork,
+    granted: &kimmy_core::VersionVector,
+) -> Result<CarryApplied> {
+    let mut fresh: std::collections::BTreeSet<u64> = Default::default();
+    let mut names: std::collections::BTreeMap<u64, (String, String)> = Default::default();
+    let mut wrote = apply_carried_stages_in(txn, &work.stages, granted, &mut fresh, &mut names)?;
+    wrote |= apply_carried_drops_in(txn, &work.drop_facts, &work.register_drops, granted)?;
+    let mut applied = apply_carried_events_in(txn, &work.events, granted, &fresh, &mut names)?;
+    wrote |= applied.wrote;
+    wrote |= apply_carried_posts_in(txn, &work.posts, granted)?;
+    // Any fresh stage name whose event group was empty still needs a settle pass.
+    let mut seen: std::collections::BTreeSet<(String, String)> =
+        applied.names.iter().map(|n| (n.db.clone(), n.logical.clone())).collect();
+    for id in &fresh {
+        if let Some((db, logical)) = names.get(id)
+            && seen.insert((db.clone(), logical.clone()))
+        {
+            applied.names.push(CarriedName {
+                db: db.clone(),
+                logical: logical.clone(),
+                stored: Vec::new(),
+            });
+        }
+    }
+    applied.wrote = wrote;
+    Ok(applied)
 }
 
 /// Whether `id` has a row among the register's events (in effect) or among its information (an event known ahead of its position). The ONE

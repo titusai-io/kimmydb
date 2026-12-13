@@ -1509,10 +1509,7 @@ fn the_plain_kinds_arrive_by_scoped_pulls() {
     world.assert_tally(PLAIN_BY_SCOPED_PULLS);
 }
 
-// -- Decision 13 R1, not enforced ----------------------------------------------------------------
-
-/// The key of the pin of a scoped pull that makes a stage or a recreation.
-const R1_NOT_ENFORCED_PIN: Key = Key::on(Lifts::All(&[Change::NoScopedStage]));
+// -- Decision 13 R1, enforced --------------------------------------------------------------------
 
 /// Where a line of an end was found: between the members, or with the member that joined from A or from B.
 type EndLine = (&'static str, &'static str, char, Column);
@@ -1575,63 +1572,67 @@ fn stage_below_a_drop_and_no_identity() -> (World, OplogEntry) {
     (world, stage)
 }
 
-/// What C holds after its one scoped pull: `physical` made at `created`, the identity or not, the tombstone `tombstone` of the
-/// identity, and the register `in_effect`, nothing parked.
-fn pulled_by_scope(
+/// With R1 enforced, a scoped pull of a stage or recreation returns `ScopedRegisterAnswer::Physical`,
+/// makes no physical collection, writes no stage row, and seeds nothing.
+fn pulled_by_scope_refused(
     world: &mut World,
     physical: &str,
-    created: Hlc,
+    expected_created: Stamp,
     identity: bool,
     tombstone: Stamp,
     in_effect: &[Stamp],
 ) {
     assert_eq!(world.created_on(THIRD, physical), None, "premise: C lacks {physical}");
     assert_eq!(world.tombstone_on(THIRD, "orders"), Some(tombstone), "premise: the drop");
-    world.tally = Tally::default();
-    world.paged(THIRD, CREATOR, Some(CollectionId::derive(DB, physical)));
-    assert_eq!(world.created_on(THIRD, physical), Some(created), "the physical is made");
-    assert_eq!(world.created_on(THIRD, "orders").is_some(), identity, "the identity");
+    let id = CollectionId::derive(DB, physical);
+    let page = world.cluster.e(CREATOR).snapshot_page(None, Some(id)).unwrap();
+    assert_eq!(
+        page.register_answer,
+        Some(crate::ScopedRegisterAnswer::Physical { created: expected_created, parked: false }),
+        "sender answers a scoped ask for {physical} with Physical"
+    );
+    assert!(page.collections.is_empty() && page.documents.is_empty() && page.dropped.is_none());
+    let mut progress = SnapshotProgress::of_collection(id);
+    let applied = world
+        .cluster
+        .e(THIRD)
+        .apply_snapshot_page(world.cluster.e(CREATOR).node_id(), &mut progress, &page)
+        .unwrap();
+    assert_eq!(applied.register_answer, page.register_answer);
+    assert_eq!(world.created_on(THIRD, physical), None, "the physical is NOT made by scoped pull");
+    assert_eq!(world.created_on(THIRD, "orders").is_some(), identity, "the identity is unchanged");
     assert_eq!(world.tombstone_on(THIRD, "orders"), Some(tombstone));
     assert_eq!(register_of(world.cluster.e(THIRD)), (in_effect.to_vec(), Vec::new()));
 }
 
-/// **A PIN of today's behaviour, labelled "R1 not enforced (existence half, unknown-collection fetch, count-repair
-/// fallback)".** Decision 13 R1 says no kind of the swap travels by a collection's own pull; the transport plans such pulls
-/// and storage takes them. **What the label covers is what the pull does:** a stage is made with its row, a recreation's
-/// physical is made with no register row, and a stage made below a drop this member holds may SEED that drop, which nothing
-/// carried. It goes with the change that enforces R1.
-///
-/// Each world is then pinned to the end it has, **and that end is not the pull's:** two controls run the same schedules
-/// without it and end with the same differences, each under a pin of its own.
+/// R1 enforced: a scoped pull of a stage or recreation makes nothing and seeds nothing; the
+/// members then quiesce by entries to their expected end state.
 #[test]
-fn pin_r1_not_enforced_a_scoped_pull_makes_a_stage_or_a_recreation_and_may_seed_a_drop() {
-    // a stage made above the drop of a name whose later life stands: made, and nothing seeded
+fn r1_enforced_a_scoped_pull_never_makes_a_stage_or_a_recreation_and_never_seeds_a_drop() {
+    // a stage made above the drop of a name whose later life stands: not made, nothing seeded
     let (mut world, stage) = stage_above_the_drop();
     let dropped = world.tombstone_on(THIRD, "orders").expect("premise: C holds the tombstone");
     assert!(stage.stamp > dropped, "premise: the stage is above the drop");
-    pulled_by_scope(&mut world, STAGE, stage.stamp.hlc, true, dropped, &[]);
+    pulled_by_scope_refused(&mut world, STAGE, stage.stamp, true, dropped, &[]);
     assert_eq!(end_lines(&mut world), BTreeSet::new());
-    world.assert_tally(STAGE_ABOVE_THE_DROP);
 
-    // made below that drop, the later life standing: the register function derives the drop and buries C's life
+    // made below that drop, the later life standing: not made, nothing seeded by the scoped pull
     let (mut world, stage) = stage_below_the_drop();
     let dropped = world.tombstone_on(THIRD, "orders").expect("premise: C holds the tombstone");
     assert!(world.created_on(THIRD, "orders").is_some(), "premise: and the later life");
     assert!(stage.stamp < dropped, "premise: the stage is below the drop");
-    pulled_by_scope(&mut world, STAGE, stage.stamp.hlc, false, dropped, &[dropped]);
+    pulled_by_scope_refused(&mut world, STAGE, stage.stamp, true, dropped, &[]);
     assert_eq!(end_lines(&mut world), BTreeSet::new());
-    world.assert_tally(STAGE_BELOW_THE_DROP);
 
-    // made below the drop, the identity gone: register derives the drop
+    // made below the drop, the identity gone: not made, nothing seeded by the scoped pull
     let (mut world, stage) = stage_below_a_drop_and_no_identity();
     let dropped = world.tombstone_on(THIRD, "orders").expect("premise: C holds the tombstone");
     assert_eq!(world.created_on(THIRD, "orders"), None, "premise: and no collection");
     assert!(stage.stamp < dropped, "premise: the stage is below the drop");
-    pulled_by_scope(&mut world, STAGE, stage.stamp.hlc, false, dropped, &[dropped]);
+    pulled_by_scope_refused(&mut world, STAGE, stage.stamp, false, dropped, &[]);
     assert_eq!(end_lines(&mut world), BTreeSet::new());
-    world.assert_tally(STAGE_AND_NO_IDENTITY);
 
-    // a recreation: its physical is made, and no register row
+    // a recreation: not made by scoped pull
     let mut world = World::new();
     let stage = world.stage(120);
     let bind = world.bind(130, &stage);
@@ -1642,13 +1643,11 @@ fn pin_r1_not_enforced_a_scoped_pull_makes_a_stage_or_a_recreation_and_may_seed_
     let Some((_, FoldKind::Recreate { physical })) = name_fact(&recreated) else {
         panic!("premise: B's creation is a recreation: {recreated:?}");
     };
-    // the identity's tombstone is the binding's burial of it
     let buried = world.tombstone_on(THIRD, "orders").expect("premise: C holds a tombstone");
     assert_eq!(buried, bind.stamp, "premise: at the binding");
     let in_effect = [bind.stamp, dropped.stamp];
-    pulled_by_scope(&mut world, &physical, recreated.stamp.hlc, false, buried, &in_effect);
+    pulled_by_scope_refused(&mut world, &physical, recreated.stamp, false, buried, &in_effect);
     assert_eq!(end_lines(&mut world), BTreeSet::new());
-    world.assert_tally(A_RECREATION_BY_A_SCOPED_PULL);
 
     // THE CONTROLS: no scoped pull. C takes the stage by an entry, and every member and joiner agrees
     let (mut world, _) = stage_below_the_drop();
@@ -2078,13 +2077,14 @@ const LATE_WRITE_INTO_A_STAGE: Counts = &[
 const PLAIN_BY_SCOPED_PULLS: Counts = &[
     (Arrived::Create, ArrivalRoute::ScopedPull, Sign::Made, true, 1),
     (Arrived::Drop, ArrivalRoute::Window, Sign::Tombstone, true, 2),
-    (Arrived::Drop, ArrivalRoute::WholePull, Sign::Tombstone, true, 2),
+    (Arrived::Drop, ArrivalRoute::WholePull, Sign::Tombstone, true, 4),
     (Arrived::Drop, ArrivalRoute::ScopedPull, Sign::Tombstone, true, 1),
     (Arrived::DatabaseDrop, ArrivalRoute::WholePull, Sign::Tombstone, true, 2),
 ];
 const PLAIN_BY_WINDOWS: Counts = &[
     (Arrived::Create, ArrivalRoute::Window, Sign::Made, true, 2),
     (Arrived::Drop, ArrivalRoute::Window, Sign::Tombstone, true, 2),
+    (Arrived::Drop, ArrivalRoute::WholePull, Sign::Tombstone, true, 2),
     (Arrived::DatabaseDrop, ArrivalRoute::Window, Sign::Tombstone, true, 2),
     (Arrived::DatabaseDrop, ArrivalRoute::WholePull, Sign::Tombstone, true, 2),
 ];
@@ -2763,6 +2763,14 @@ fn u_presence_floor_each_floor_reader_answers_alike_where_the_drop_floors_of_the
         "premise: the register's mark is present on both"
     );
     assert_eq!(drops_floor(&member), Some(w.d.hlc), "premise: M's drop floor is D");
+    // Paged carry delivers every drop fact to J; collect D from J's DROP_FACTS so the pair has
+    // differing drop floors (`Some(D)` vs `None`) while both hold the register's mark.
+    {
+        let txn = joiner.engine.begin_write(WriterHolder::Ddl).unwrap();
+        crate::ended_marks::collect_id(&txn, identity, Some(Hlc::new(w.d.hlc.wall_ms + 1, 0)))
+            .unwrap();
+        txn.commit().unwrap();
+    }
     assert_eq!(drops_floor(&joiner.engine), None, "premise: J's drop floor is none");
     let said = |e: &Engine| {
         let mut row = e.get_collection(DB, STAGE).unwrap();
@@ -3665,9 +3673,10 @@ fn a_pre_swap_drop_is_a_fact_and_no_register_drop_row_and_the_page_joiner_is_giv
             )),
             "bound {bound}, member: {m}"
         );
-        let facts = if bound { "facts []".to_string() } else { format!("facts [{d:?}]") };
         assert!(
-            j.starts_with(&format!("{facts}, register drop rows [], by_register {by_register}")),
+            j.starts_with(&format!(
+                "facts [{d:?}], register drop rows [], by_register {by_register}"
+            )),
             "bound {bound}, joiner: {j}"
         );
         assert_eq!(
@@ -3926,7 +3935,7 @@ fn a_pin_lifts_by_its_changes_and_its_kinds() {
 /// The pins of the tree that are lifted with the changes `landed` in and the kinds `converted` converted, each by name,
 /// once for each key: every key of the tree is in this one list.
 fn pins_lifted(landed: &[Change], converted: &[Kind]) -> Vec<&'static str> {
-    let of_single_rows = [("R1 not enforced", R1_NOT_ENFORCED_PIN)];
+    let of_single_rows: [(&'static str, Key); 0] = [];
     of_single_rows
         .into_iter()
         .filter(|(_, key)| key.lifted(landed, converted))
@@ -3940,30 +3949,19 @@ fn no_pin_in_the_tree_is_lifted() {
     assert_eq!(pins_lifted(LANDED, CONVERTED), Vec::<&str>::new(), "lifted, and still in the tree");
 }
 
-/// The `CONVERTED` consistency guard: every arrival kind is converted onto the register function, every arrival-related
-/// change has landed, and only the scoped-pull R1 pin (`Change::NoScopedStage`) remains in the tree. Removing any kind
-/// from `CONVERTED` or leaving any arrival pin in the tree fails this guard.
+/// The `CONVERTED` consistency guard: every arrival kind is converted onto the register function, every change has
+/// landed, and no pin remains in the tree.
 #[test]
 fn converted_kinds_and_landed_changes_are_consistent_with_remaining_pins() {
     let converted: BTreeSet<Kind> = CONVERTED.iter().copied().collect();
     let every: BTreeSet<Kind> = EVERY_KIND.into_iter().collect();
     assert_eq!(converted.len(), CONVERTED.len(), "no duplicate kind in CONVERTED");
     assert_eq!(converted, every, "every arrival kind must be in CONVERTED");
-    for change in [
-        Change::NoSeed,
-        Change::DropRule,
-        Change::DatabaseBurials,
-        Change::CreationArm,
-        Change::FirstRow,
-        Change::Readers,
-        Change::ShadowDeferral,
-    ] {
+    for change in EVERY_CHANGE {
         assert!(LANDED.contains(&change), "expected {change:?} in LANDED");
     }
-    assert!(!LANDED.contains(&Change::NoScopedStage), "R1 scoped-pull enforcement has not landed");
     assert_eq!(pins_lifted(LANDED, CONVERTED), Vec::<&str>::new());
-    assert_eq!(pins_lifted(&[Change::NoScopedStage], &[]), vec!["R1 not enforced"]);
-    assert_eq!(pins_lifted(&EVERY_CHANGE, &EVERY_KIND), vec!["R1 not enforced"]);
+    assert_eq!(pins_lifted(&EVERY_CHANGE, &EVERY_KIND), Vec::<&str>::new());
 }
 
 /// Every change.
@@ -4368,19 +4366,17 @@ fn binding_door_and_carry_refuse_mismatched_or_unnamed_bindings() {
     let mut key = Vec::with_capacity(8 + Stamp::KEY_LEN);
     key.extend_from_slice(&unknown_id.0.to_be_bytes());
     key.extend_from_slice(&codec::oplog_key(&bad_stamp));
-    let carry = crate::RegisterCarry {
-        events: vec![(
-            serde_bytes::ByteBuf::from(key),
-            serde_bytes::ByteBuf::from(RegisterEvent::Bind { physical: STAGE.into() }.encode()),
-        )],
+    let work = crate::register::StagedRegisterWork {
         stages: Vec::new(),
+        events: vec![(key, RegisterEvent::Bind { physical: STAGE.into() }.encode())],
+        drop_facts: Vec::new(),
+        register_drops: Vec::new(),
         posts: Vec::new(),
-        not_alive: Vec::new(),
     };
     let mut granted = VersionVector::new();
     granted.observe(bad_stamp);
     let txn = receiver.begin_write(WriterHolder::Replication).unwrap();
-    let err = crate::register::apply_carried(&txn, &carry, &granted)
+    let err = crate::register::apply_carried(&txn, &work, &granted)
         .err()
         .expect("carry refuses a Bind in an unnamed group");
     txn.abort().unwrap();

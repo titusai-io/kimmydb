@@ -4191,7 +4191,15 @@ where
                 // the window ended.
                 (Some((collection, Repair::Replay { .. })), unknown) => {
                     if unknown.is_some() {
-                        stalls.repair_continues(their_node, Repair::Snapshot);
+                        if engine
+                            .is_held_hidden_physical(collection)
+                            .map_err(|e| from_storage(e, ProtocolError::Malformed))?
+                        {
+                            stalls.note_hidden_count_fallback_refused(their_node, peer, collection);
+                            stalls.repair_finished(their_node);
+                        } else {
+                            stalls.repair_continues(their_node, Repair::Snapshot);
+                        }
                     } else if window_exhausted {
                         stalls.repair_finished(their_node);
                         info!(
@@ -4254,6 +4262,15 @@ where
         // (ADR-236): pulled as the whole database, every repeat of it was a
         // whole-database pull that marked this member catching up.
         Message::BeyondHorizon {} => {
+            if let Some((collection, Repair::Replay { .. })) = repair
+                && engine
+                    .is_held_hidden_physical(collection)
+                    .map_err(|e| from_storage(e, ProtocolError::Malformed))?
+            {
+                stalls.note_hidden_count_fallback_refused(their_node, peer, collection);
+                stalls.repair_finished(their_node);
+                return Ok(SyncOutcome::default());
+            }
             let scope = repair.map(|(collection, _)| collection);
             let policy = repair.map_or(kimmy_storage::SnapshotPolicy::All, |(_, r)| r.policy());
             // An ordinary pull refused by a peer is set aside once rather than
@@ -4343,6 +4360,12 @@ where
             if let Some((collection, _)) = repair
                 && pulled.complete
             {
+                let origin = stalls.active_snapshot_origin(their_node);
+                if let Some(answer) = &pulled.register_answer {
+                    stalls.note_register_scoped_answer(
+                        engine, their_node, peer, collection, origin, answer,
+                    );
+                }
                 stalls.repair_finished(their_node);
                 info!(%peer, collection = %collection, "repair complete: snapshot pulled");
             }
@@ -4368,15 +4391,22 @@ where
                 && pulled.history
             {
                 stalls.repair_finished(their_node);
-                let planned = stalls.plan_repair(their_node, collection, Repair::Snapshot);
-                warn!(
-                    %peer,
-                    collection = %collection,
-                    planned,
-                    "a repair found the peer's life of the collection began after a drop that \
-                     ended the one standing here; nothing was applied, and a snapshot of the \
-                     collection is planned to end the standing life"
-                );
+                if engine
+                    .is_held_hidden_physical(collection)
+                    .map_err(|e| from_storage(e, ProtocolError::Malformed))?
+                {
+                    stalls.note_hidden_count_fallback_refused(their_node, peer, collection);
+                } else {
+                    let planned = stalls.plan_repair(their_node, collection, Repair::Snapshot);
+                    warn!(
+                        %peer,
+                        collection = %collection,
+                        planned,
+                        "a repair found the peer's life of the collection began after a drop that \
+                         ended the one standing here; nothing was applied, and a snapshot of the \
+                         collection is planned to end the standing life"
+                    );
+                }
             }
             Ok(pulled.outcome)
         }
@@ -4929,6 +4959,38 @@ pub struct PeerStalls {
     goes_on: bool,
     /// The stalled entry the contact under way last went on for.
     gone_on_for: Option<kimmy_core::Stamp>,
+    /// Route (a): remembered `(peer, id) -> created` holes where an existence repair received
+    /// `ScopedRegisterAnswer::Physical` for a collection this member has no record of and whose
+    /// creation is covered by this member's witnessed vector. Prevents re-asking in the same run.
+    register_holes: HashMap<(NodeId, CollectionId), kimmy_core::Stamp>,
+    /// Route (b): remembered `(peer, id) -> (created, parked)` where an unknown-collection fetch
+    /// received `ScopedRegisterAnswer::Physical` with `created <= witnessed`. Prevents re-planning
+    /// the fetch on subsequent stops.
+    register_stops_remembered: HashMap<(NodeId, CollectionId), (kimmy_core::Stamp, bool)>,
+    /// Route (b): `(peer, id) -> created` pairs currently standing stopped at an entry into a
+    /// physical collection remembered above. Pruned when a record arrives or the peer leaves the
+    /// live member list.
+    register_stops_standing: HashMap<(NodeId, CollectionId), kimmy_core::Stamp>,
+    /// Route (b): `(peer, id)` pairs already warned once in this run.
+    register_stop_warned: HashSet<(NodeId, CollectionId)>,
+    /// Route (c): `(peer, id)` pairs whose hidden-physical count-repair fallback refusal was
+    /// already warned once in this run.
+    hidden_count_fallback_warned: HashSet<(NodeId, CollectionId)>,
+    /// Route (a)/(b): physical register answers whose `created` stamp sat above this member's
+    /// witnessed vector (guard counter, not a hole).
+    register_answer_above_vector: usize,
+    /// Route (c): count-repair fallbacks on a held hidden physical refused without a scoped pull.
+    count_repair_hidden_refused: usize,
+}
+
+/// Which route planned a scoped `Repair::Snapshot`, so a `ScopedRegisterAnswer::Physical` reply
+/// is handled by the route that asked for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SnapshotOrigin {
+    #[default]
+    Other,
+    Existence,
+    UnknownFetch,
 }
 
 /// What a round does when its peer answers `BeyondHorizon` to an ordinary pull.
@@ -5522,6 +5584,9 @@ struct Repairs {
     /// ever (0: unbounded).
     row_bounds: BTreeMap<CollectionId, usize>,
     active_row_bound: usize,
+    /// Which route planned each queued scoped snapshot repair, and the active one.
+    snapshot_origins: BTreeMap<CollectionId, SnapshotOrigin>,
+    active_snapshot_origin: SnapshotOrigin,
     /// The repair in progress, and the collection it is for.
     active: Option<(CollectionId, Repair)>,
     /// Consecutive rounds the repair in progress has been handed out for
@@ -6370,17 +6435,154 @@ impl PeerStalls {
         self.plan_repair_from(peer, collection, repair, false)
     }
 
-    /// Plan the snapshot that a stop at a collection this node cannot make asks for (w4). It is planned on the strength of the stop
-    /// itself, an entry the node cannot take, and not on a finding, so it is exempt from the cooldown a finished repair leaves behind: a
-    /// collection dropped and made again twice inside the cooldown, with the node stopped at a write each time, would otherwise wait out
-    /// [`REPAIR_COOLDOWN_ROUNDS`] contacts for the second fetch. One that is already queued or running is still refused, as `plan_repair`
-    /// refuses it.
+    /// Plan a scoped snapshot for a confirmed existence finding (route (a)). Skips planning if a
+    /// register hole is already remembered for `(peer, collection)` in this run.
+    pub fn plan_existence_repair(&mut self, peer: NodeId, collection: CollectionId) -> bool {
+        if self.register_holes.contains_key(&(peer, collection)) {
+            return false;
+        }
+        let planned = self.plan_repair_from(peer, collection, Repair::Snapshot, false);
+        if planned && let Some(repairs) = self.repairs.get_mut(&peer) {
+            repairs.snapshot_origins.insert(collection, SnapshotOrigin::Existence);
+        }
+        planned
+    }
+
+    /// Plan the snapshot that a stop at a collection this node cannot make asks for (route (b)).
+    /// When `(peer, collection)` already answered with a covered register physical, remembers the
+    /// standing stop, warns once, and refuses to plan a second scoped fetch.
     pub fn plan_unknown_collection_fetch(
         &mut self,
         peer: NodeId,
         collection: CollectionId,
     ) -> bool {
-        self.plan_repair_from(peer, collection, Repair::Snapshot, true)
+        if let Some(&(created, _)) = self.register_stops_remembered.get(&(peer, collection)) {
+            self.register_stops_standing.insert((peer, collection), created);
+            if self.register_stop_warned.insert((peer, collection)) {
+                warn!(
+                    node = %peer,
+                    collection = %collection,
+                    created = ?created,
+                    "this member is covered past the creation of a collection it has no record of; \
+                     replication from this peer stops at that entry until its register is repaired"
+                );
+            }
+            return false;
+        }
+        let planned = self.plan_repair_from(peer, collection, Repair::Snapshot, true);
+        if planned && let Some(repairs) = self.repairs.get_mut(&peer) {
+            repairs.snapshot_origins.insert(collection, SnapshotOrigin::UnknownFetch);
+        }
+        planned
+    }
+
+    /// Record what a scoped snapshot repair learned when the sender answered `register_answer`.
+    pub(crate) fn note_register_scoped_answer(
+        &mut self,
+        engine: &Engine,
+        peer_node: NodeId,
+        peer_addr: SocketAddr,
+        collection: CollectionId,
+        origin: SnapshotOrigin,
+        answer: &kimmy_storage::ScopedRegisterAnswer,
+    ) {
+        let kimmy_storage::ScopedRegisterAnswer::Physical { created, parked } = *answer else {
+            return;
+        };
+        let Ok(witnessed) = engine.witnessed_vector() else { return };
+        match origin {
+            SnapshotOrigin::Existence => {
+                if engine.has_record_of_physical(collection, created).unwrap_or(false) {
+                    return;
+                }
+                if created.hlc > witnessed.get(created.origin()) {
+                    self.register_answer_above_vector += 1;
+                    return;
+                }
+                if self.register_holes.insert((peer_node, collection), created).is_none() {
+                    warn!(
+                        %peer_addr,
+                        node = %peer_node,
+                        collection = %collection,
+                        created = ?created,
+                        parked,
+                        "existence repair learned that a collection this member has no record of \
+                         belongs to the swap register and was created within this member's coverage"
+                    );
+                }
+            }
+            SnapshotOrigin::UnknownFetch => {
+                if created.hlc > witnessed.get(created.origin()) {
+                    self.register_answer_above_vector += 1;
+                    return;
+                }
+                self.register_stops_remembered.insert((peer_node, collection), (created, parked));
+            }
+            SnapshotOrigin::Other => {}
+        }
+    }
+
+    /// Route (c): record that a count-repair fallback on a held hidden physical was refused
+    /// without planning or sending a scoped snapshot. Warns once per `(peer, collection)` per run.
+    pub(crate) fn note_hidden_count_fallback_refused(
+        &mut self,
+        peer_node: NodeId,
+        peer_addr: SocketAddr,
+        collection: CollectionId,
+    ) {
+        self.count_repair_hidden_refused += 1;
+        if self.hidden_count_fallback_warned.insert((peer_node, collection)) {
+            warn!(
+                %peer_addr,
+                node = %peer_node,
+                collection = %collection,
+                "count repair on a held hidden physical collection refused scoped snapshot \
+                 fallback; the finding remains in kimmy_sync_divergent_collections"
+            );
+        }
+    }
+
+    /// Which route originated the currently active scoped snapshot repair for `peer`.
+    pub(crate) fn active_snapshot_origin(&self, peer: NodeId) -> SnapshotOrigin {
+        self.repairs.get(&peer).map_or(SnapshotOrigin::Other, |r| r.active_snapshot_origin)
+    }
+
+    /// Distinct collection ids remembered as register holes (route (a)) that this member still
+    /// holds no record of. Falls immediately when a record arrives by any route.
+    pub fn register_holes_gauge(&self, engine: &Engine) -> usize {
+        let mut ids: BTreeSet<CollectionId> = BTreeSet::new();
+        for (&(_, id), &created) in &self.register_holes {
+            if !engine.has_record_of_physical(id, created).unwrap_or(false) {
+                ids.insert(id);
+            }
+        }
+        ids.len()
+    }
+
+    /// Count of `(peer, id)` pairs standing stopped on a covered missing register physical (route
+    /// (b)). Prunes pairs whose record has arrived or whose peer left a non-empty live member list.
+    pub fn register_stops_gauge(
+        &mut self,
+        engine: &Engine,
+        live_members: Option<&HashSet<NodeId>>,
+    ) -> usize {
+        self.register_stops_standing.retain(|&(peer, id), &mut created| {
+            let still_missing = !engine.has_record_of_physical(id, created).unwrap_or(false);
+            let peer_present = match live_members {
+                Some(members) if !members.is_empty() => members.contains(&peer),
+                _ => true,
+            };
+            still_missing && peer_present
+        });
+        self.register_stops_standing.len()
+    }
+
+    /// Take the route (a)/(b)/(c) register diagnostic counters since the last tick.
+    pub fn take_register_counts(&mut self) -> (usize, usize) {
+        (
+            std::mem::take(&mut self.register_answer_above_vector),
+            std::mem::take(&mut self.count_repair_hidden_refused),
+        )
     }
 
     fn plan_repair_from(
@@ -6967,6 +7169,12 @@ impl PeerStalls {
                     repairs.row_bounds.remove(&collection).unwrap_or(0)
                 }
                 _ => 0,
+            };
+            repairs.active_snapshot_origin = match repairs.active {
+                Some((collection, Repair::Snapshot)) => {
+                    repairs.snapshot_origins.remove(&collection).unwrap_or(SnapshotOrigin::Other)
+                }
+                _ => SnapshotOrigin::Other,
             };
         }
         let active = repairs.active;
@@ -7831,6 +8039,8 @@ struct SnapshotPulled {
     /// life standing here (ADR-235): nothing was applied, the repair is over, and the count
     /// kind's snapshot buries.
     history: bool,
+    /// On a scoped pull, the sender's register answer (`Identity` or `Physical`), if any.
+    register_answer: Option<kimmy_storage::ScopedRegisterAnswer>,
 }
 
 /// Whether a page answering a snapshot scoped to `id` carries anything of
@@ -7896,6 +8106,7 @@ where
                 complete: false,
                 sender_dropped: false,
                 history: false,
+                register_answer: None,
             });
         }
         #[cfg(test)]
@@ -7907,6 +8118,7 @@ where
                 complete: false,
                 sender_dropped: false,
                 history: false,
+                register_answer: None,
             });
         }
         write_frame(stream, &Message::AskSnapshot { after, collection: scope }).await?;
@@ -8062,6 +8274,7 @@ where
                 complete: false,
                 sender_dropped: true,
                 history: false,
+                register_answer: applied.register_answer,
             });
         }
         if applied.history {
@@ -8071,6 +8284,7 @@ where
                 complete: false,
                 sender_dropped: false,
                 history: true,
+                register_answer: None,
             });
         }
         // A page one of whose collections went while the page restored its
@@ -8091,6 +8305,7 @@ where
                 complete: false,
                 sender_dropped: false,
                 history: false,
+                register_answer: None,
             });
         }
         // A page that would create a collection whose earlier life this node
@@ -8111,6 +8326,7 @@ where
                 complete: false,
                 sender_dropped: false,
                 history: false,
+                register_answer: None,
             });
         }
         if let Some(waiting) = applied.purge_pending {
@@ -8129,6 +8345,7 @@ where
                 complete: false,
                 sender_dropped: false,
                 history: false,
+                register_answer: None,
             });
         }
         outcome.applied += applied.applied;
@@ -8184,6 +8401,7 @@ where
                 complete: true,
                 sender_dropped: false,
                 history: false,
+                register_answer: applied.register_answer,
             });
         }
         // A Converge repair is bounded by the collection's size when it was planned: a
@@ -8207,6 +8425,7 @@ where
                 complete: true,
                 sender_dropped: false,
                 history: false,
+                register_answer: None,
             });
         }
         // A Converge round is bounded by time as well as by pages (repair design section
@@ -8227,6 +8446,7 @@ where
                 complete: false,
                 sender_dropped: false,
                 history: false,
+                register_answer: None,
             });
         }
         // The page budget stays wall time, apply included (ADR-152): it is what
@@ -8251,6 +8471,7 @@ where
                 complete: false,
                 sender_dropped: false,
                 history: false,
+                register_answer: None,
             });
         }
     }
@@ -10751,6 +10972,7 @@ mod tests {
             carried: Vec::new(),
             dropped_database: None,
             deleted_documents: Vec::new(),
+            register_answer: None,
         }
     }
 

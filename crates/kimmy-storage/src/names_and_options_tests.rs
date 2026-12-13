@@ -885,8 +885,10 @@ fn the_page_that_ends_the_carry_merges_what_the_pull_staged_before_the_first_doc
     );
     assert_eq!(keys(&b, Carried::Names), keys(&a, Carried::Names), "and every names row");
     assert!(
-        b.carry_stage_rows_for_test(a.node_id()).is_empty(),
-        "and nothing is left staged: the page that ends the carry empties the staging"
+        b.carry_stage_rows_for_test(a.node_id())
+            .iter()
+            .all(|(tag, _, _)| crate::snapshot::is_register_carry_tag(*tag)),
+        "no names or options rows remain staged after the carry ends; register/drop-fact rows stay staged until the grant"
     );
 }
 
@@ -970,7 +972,7 @@ fn a_whole_pull_of_several_pages_holds_the_names_row_its_last_page_carries() {
     let stamp = Stamp::new(Hlc::new(1_000, 0), s.node_id(), s.epoch());
     let once = std::sync::Arc::clone(&stored);
     s.set_snapshot_reader_hook_for_test(Some(std::sync::Arc::new(move |e, after| {
-        if after.is_some() && !once.swap(true, Ordering::SeqCst) {
+        if after.is_none() && !once.swap(true, Ordering::SeqCst) {
             let txn = e.begin_write(WriterHolder::Ddl).unwrap();
             crate::register::put(&txn, DB, "late", stamp, kimmy_core::RegisterEvent::LogicalDrop)
                 .unwrap();
@@ -980,12 +982,15 @@ fn a_whole_pull_of_several_pages_holds_the_names_row_its_last_page_carries() {
     let (j, _dj) = engine();
     let mut progress = SnapshotProgress::whole_database();
     let pages = pulled(&j, &s, &mut progress);
-    assert!(stored.load(Ordering::SeqCst) && pages.len() >= 3, "premise: stored between pages");
-    let last = pages.last().unwrap();
+    assert!(stored.load(Ordering::SeqCst) && pages.len() >= 3, "premise: multi-page pull");
     let key = id_key(DB, "late");
     assert!(
-        last.carried.iter().any(|row| row.table == crate::CARRY_NAMES && row.key.as_slice() == key),
-        "premise: the last page carries the names row of the late event"
+        pages.iter().any(|page| {
+            page.carried
+                .iter()
+                .any(|row| row.table == crate::CARRY_NAMES && row.key.as_slice() == key)
+        }),
+        "premise: the carry pages carry the names row of the event"
     );
     assert!(progress.is_complete(), "the pull completes");
     assert!(keys(&j, Carried::Names).contains(&key), "and the joiner holds the names row");
@@ -1229,6 +1234,7 @@ fn the_carried_row_overhead_bounds_the_encoding() {
         register: None,
         carried: rows,
         dropped_database: None,
+        register_answer: None,
     };
     let size = |page: &crate::SnapshotPage| bson::serialize_to_vec(page).unwrap().len();
     let mut rows: Vec<crate::CarriedRow> = (0..ROWS)
@@ -1275,19 +1281,26 @@ fn a_scoped_page_carries_the_options_row_of_the_scoped_collection_and_no_other()
     assert_eq!(page.carried[0].value.to_vec(), held.1, "as the sender stores it");
 }
 
-/// The page of a stage carries its names row too: the stage's own physical, naming the logical name it belongs to.
+/// Under R1 enforced, a scoped page of a stage carries no state and no names row — it answers
+/// with `ScopedRegisterAnswer::Physical`.
 #[test]
-fn a_scoped_page_of_a_stage_carries_its_names_row() {
+fn a_scoped_page_of_a_stage_answers_physical_with_no_names_row() {
     let (a, _da) = engine();
     let deadline = Hlc::new(physical_now_ms() + 60_000, 0);
-    a.create_stage(DB, STAGE, MergePolicy::Document, deadline).unwrap();
+    let stage = a.create_stage(DB, STAGE, MergePolicy::Document, deadline).unwrap();
     let page = a.snapshot_page(None, Some(CollectionId::derive(DB, STAGE))).unwrap();
     assert!(
+        page.carried.is_empty(),
+        "a scoped page of a stage carries no rows: {:?}",
         page.carried
-            .iter()
-            .any(|row| row.table == crate::CARRY_NAMES && row.key.to_vec() == id_key(DB, STAGE)),
-        "the stage's names row rides the page: {:?}",
-        page.carried
+    );
+    assert!(page.collections.is_empty() && page.documents.is_empty() && page.dropped.is_none());
+    assert_eq!(
+        page.register_answer,
+        Some(crate::ScopedRegisterAnswer::Physical {
+            created: stage.stage.unwrap().created,
+            parked: false,
+        })
     );
 }
 
@@ -1499,10 +1512,10 @@ fn a_carry_page_cut_by_the_budget_is_counted_within_its_room() {
                 page.carried.len()
             );
         }
-        // 60 = 4 x 15, the most measured
+        // Drop facts for the 30 dropped ghosts are now paged ahead of base options too.
         crate::test_pull::counted(
             &mut pages_applied,
-            60,
+            120,
             b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap(),
         );
     }
@@ -1678,7 +1691,16 @@ fn a_room_below_one_carried_row_still_sends_one_row_a_page() {
         pages += 1;
         b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
     }
-    assert_eq!(sent, rows(&a, Carried::Options).len(), "every row was sent, one a page");
+    let expected_facts = {
+        use redb::ReadableDatabase as _;
+        let txn = a.db().begin_read().unwrap();
+        crate::ended_marks::carried_rows(&txn, crate::ended_marks::Carried::Facts).unwrap().len()
+    };
+    assert_eq!(
+        sent,
+        rows(&a, Carried::Options).len() + expected_facts,
+        "every carried row (drop facts and options) was sent, one a page"
+    );
 }
 
 /// A database's drop a page names is held to the clock bound with the page's other schema stamps: one far ahead of this member's clock is a

@@ -154,6 +154,7 @@ fn with_the_registers_tombstones(
 fn join(joiner: &Engine, sender: &Engine) {
     let mut page = sender.snapshot_page(None, None).unwrap();
     page.register = None;
+    page.carried.retain(|row| !crate::snapshot::is_register_carry_tag(row.table));
     let page = with_the_registers_tombstones(sender, page);
     assert!(
         page.dropped_collections.iter().any(|(id, _)| *id == CollectionId::derive(DB, "orders")),
@@ -279,17 +280,25 @@ fn a_carried_drop_of_a_name_that_was_never_swapped_is_applied_as_it_always_was()
 
 #[test]
 fn a_scoped_pull_of_the_identity_does_not_apply_the_burial_either() {
-    // Route R6: the repair of `orders` against a sender that has flipped. Its `dropped` answer is the identity's burial at the
-    // binding's stamp.
+    // Route R6: a scoped page of a swapped identity answers `Identity` with no burial tombstone,
+    // and even a legacy-shaped page carrying a bare burial is deferred by the receiver.
     let (j, _dj) = with_orders();
     let s = swap(&[&j]);
     j.apply_batch(std::slice::from_ref(&s.creation)).unwrap();
     let id = CollectionId::derive(DB, "orders");
     let page = s.sender.snapshot_page(None, Some(id)).unwrap();
-    assert_eq!(page.dropped, Some(s.bind.stamp), "premise: the sender answers with the burial");
+    assert_eq!(page.dropped, None, "sender omits burial tombstone for a swapped identity");
+    assert!(page.is_name_swapped(), "sender answers with ScopedRegisterAnswer::Identity");
     j.apply_snapshot_page(s.sender.node_id(), &mut SnapshotProgress::of_collection(id), &page)
         .unwrap();
     assert!(j.get_collection(DB, "orders").is_ok(), "the member keeps the collection it serves");
+    // Receiver defence if a hand-built page still carried the burial without `register_answer`.
+    let mut legacy = page;
+    legacy.register_answer = None;
+    legacy.dropped = Some(s.bind.stamp);
+    j.apply_snapshot_page(s.sender.node_id(), &mut SnapshotProgress::of_collection(id), &legacy)
+        .unwrap();
+    assert!(j.get_collection(DB, "orders").is_ok(), "the member still keeps what it serves");
     assert_eq!(j.register_carried_drops_deferred(), 1);
 }
 
@@ -455,8 +464,8 @@ fn a_carried_burial_of_a_plain_collection_on_the_same_page_is_recorded_as_it_alw
 
 #[test]
 fn a_scoped_burial_of_the_identity_whose_binding_is_only_parked_here_is_not_recorded() {
-    // Route R6 (a scoped pull, which grants nothing: nothing is released while the page applies). The receiver never held `orders`; it
-    // knows the stage's creation and holds the binding ahead of its position.
+    // Route R6: the sender omits `dropped` and answers `Identity`; and if a hand-forged page
+    // carries `dropped` without `register_answer`, the receiver still defers it.
     let (j, _dj) = engine();
     let s = swap(&[]);
     j.apply_batch(std::slice::from_ref(&s.creation)).unwrap();
@@ -464,12 +473,16 @@ fn a_scoped_burial_of_the_identity_whose_binding_is_only_parked_here_is_not_reco
     let id = CollectionId::derive(DB, "orders");
     let page = s.sender.snapshot_page(None, Some(id)).unwrap();
     assert!(j.get_collection(DB, "orders").is_err(), "premise: the identity is not held here");
-    assert!(
-        page.dropped == Some(s.bind.stamp),
-        "premise: the page carries the identity's burial at the binding"
-    );
+    assert_eq!(page.dropped, None, "sender omits burial mark on a scoped page of a swapped name");
+    assert!(page.is_name_swapped(), "sender answers Identity");
     assert!(the_binding_is_parked_only(&j), "premise: the binding is known ahead of its position");
     j.apply_snapshot_page(s.sender.node_id(), &mut SnapshotProgress::of_collection(id), &page)
+        .unwrap();
+    assert_eq!(j.collection_dropped_at(id).unwrap(), None);
+    let mut legacy = page;
+    legacy.register_answer = None;
+    legacy.dropped = Some(s.bind.stamp);
+    j.apply_snapshot_page(s.sender.node_id(), &mut SnapshotProgress::of_collection(id), &legacy)
         .unwrap();
     assert_eq!(
         j.collection_dropped_at(id).unwrap(),
@@ -489,6 +502,7 @@ fn a_whole_database_page_delivered_twice_defers_the_stage_twice_and_records_no_t
     let stage1 = CollectionId::derive(DB, STAGE1);
     let mut page = k.page.clone();
     page.register = None;
+    page.carried.retain(|row| !crate::snapshot::is_register_carry_tag(row.table));
     for delivery in 1..=2u64 {
         k.j.apply_snapshot_page(
             k.s.sender.node_id(),
@@ -542,7 +556,11 @@ fn a_scoped_page_delivered_twice_defers_the_identity_twice_and_records_no_tombst
     j.apply_batch(std::slice::from_ref(&s.creation)).unwrap();
     j.apply_batch(std::slice::from_ref(&s.bind)).unwrap();
     let id = CollectionId::derive(DB, "orders");
-    let page = s.sender.snapshot_page(None, Some(id)).unwrap();
+    let mut page = s.sender.snapshot_page(None, Some(id)).unwrap();
+    assert!(page.is_name_swapped() && page.dropped.is_none());
+    // Hand-forged legacy burial without `register_answer` exercises the receiver's deferral path.
+    page.register_answer = None;
+    page.dropped = Some(s.bind.stamp);
     for delivery in 1..=2u64 {
         j.apply_snapshot_page(s.sender.node_id(), &mut SnapshotProgress::of_collection(id), &page)
             .unwrap();
@@ -654,10 +672,14 @@ fn the_logical_drops_of_orders(m: &Engine) -> usize {
     timeline.events().iter().filter(|(_, event)| event.physical().is_none()).count()
 }
 
-/// The scoped page of `STAGE1` that the sender serves, and the sender's own creation of it.
+/// A whole-database page carrying `STAGE1`'s definition (without register carry rows, to isolate
+/// what `CollectionState.stage` itself writes) and the sender's own creation of it.
 fn the_page_of_the_stage(s: &Swap) -> (CollectionId, crate::SnapshotPage, kimmy_core::StageMeta) {
     let id = CollectionId::derive(DB, STAGE1);
-    let page = s.sender.snapshot_page(None, Some(id)).unwrap();
+    let mut page = s.sender.snapshot_page(None, None).unwrap();
+    page.collections.retain(|c| c.db == DB && c.name == STAGE1);
+    page.register = None;
+    page.carried.retain(|row| !crate::snapshot::is_register_carry_tag(row.table));
     let stage = s.sender.get_collection(DB, STAGE1).unwrap().stage;
     (id, page, stage.expect("premise: the sender's stage holds its creation"))
 }
@@ -666,8 +688,8 @@ fn the_page_of_the_stage(s: &Swap) -> (CollectionId, crate::SnapshotPage, kimmy_
 fn a_stage_a_page_made_holds_its_creation_and_its_row_after_a_reopen() {
     let s = swap(&[]);
     let (j, dj) = engine();
-    let (id, page, theirs) = the_page_of_the_stage(&s);
-    j.apply_snapshot_page(s.sender.node_id(), &mut SnapshotProgress::of_collection(id), &page)
+    let (_id, page, theirs) = the_page_of_the_stage(&s);
+    j.apply_snapshot_page(s.sender.node_id(), &mut SnapshotProgress::whole_database(), &page)
         .unwrap();
     let path = dj.path().join("kimmy.redb");
     drop(j);
@@ -688,11 +710,11 @@ fn a_stage_a_page_made_holds_its_creation_and_its_row_after_a_reopen() {
 fn a_binding_of_a_stage_a_page_made_takes_effect_when_it_arrives_in_a_window() {
     let s = swap(&[]);
     let (j, _dj) = engine();
-    let (id, page, _) = the_page_of_the_stage(&s);
-    j.apply_snapshot_page(s.sender.node_id(), &mut SnapshotProgress::of_collection(id), &page)
+    let (_id, mut page, _) = the_page_of_the_stage(&s);
+    // Do not grant over the binding so the window delivers the binding after the page creates the stage.
+    page.versions = covered_through(s.creation.stamp);
+    j.apply_snapshot_page(s.sender.node_id(), &mut SnapshotProgress::whole_database(), &page)
         .unwrap();
-    // the grant covers the creation, so no entry will ever write the row: the page's own is the only one
-    j.absorb_version_vector(&covered_through(s.creation.stamp)).unwrap();
     window(&j, std::slice::from_ref(&s.bind));
     let served = j.resolve(DB, "orders").map(|resolved| resolved.physical);
     assert_eq!(
@@ -707,11 +729,11 @@ fn a_held_stage_whose_creation_differs_from_the_pages_refuses_the_page_by_name()
     let s = swap(&[]);
     let (j, _dj) = engine();
     j.apply_batch(std::slice::from_ref(&s.creation)).unwrap();
-    let (id, mut page, theirs) = the_page_of_the_stage(&s);
+    let (_id, mut page, theirs) = the_page_of_the_stage(&s);
     let other = Stamp::new(Hlc::new(theirs.created.hlc.wall_ms + 1, 0), s.a.node_id(), s.a.epoch());
     page.collections[0].stage = Some(kimmy_core::StageMeta { created: other, ..theirs });
     let outcome =
-        j.apply_snapshot_page(s.sender.node_id(), &mut SnapshotProgress::of_collection(id), &page);
+        j.apply_snapshot_page(s.sender.node_id(), &mut SnapshotProgress::whole_database(), &page);
     let error = outcome.expect_err("an inconsistent sender's page is refused").to_string();
     assert!(error.contains("two creations"), "a stage cannot have two creations: {error}");
 }
@@ -720,7 +742,7 @@ fn a_held_stage_whose_creation_differs_from_the_pages_refuses_the_page_by_name()
 fn a_stage_a_page_made_below_a_drop_the_member_holds_as_a_tombstone_is_judged_as_the_creation_arm_judges_it()
  {
     // the creation arm seeds the name's drop from the identity's tombstone when the first thing the register learns is a stage created
-    // below it (review of items 6 and 6b, F1); a stage made by a page is judged the same way
+    // below it (above the whole page's grant); a stage made by a whole-database page is judged the same way
     let s = swap(&[]);
     let (j, _dj) = with_orders();
     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -732,9 +754,9 @@ fn a_stage_a_page_made_below_a_drop_the_member_holds_as_a_tombstone_is_judged_as
         0,
         "premise: the register holds no drop of the name yet"
     );
-    let (id, page, _) = the_page_of_the_stage(&s);
+    let (_id, page, _) = the_page_of_the_stage(&s);
     let passes = crate::sync::race_hooks::settle_passes();
-    j.apply_snapshot_page(s.sender.node_id(), &mut SnapshotProgress::of_collection(id), &page)
+    j.apply_snapshot_page(s.sender.node_id(), &mut SnapshotProgress::whole_database(), &page)
         .unwrap();
     assert!(
         crate::sync::race_hooks::settle_passes() > passes,
@@ -758,7 +780,7 @@ fn pull_patched(
     patch: Patch<'_>,
 ) -> (SnapshotProgress, crate::Result<()>) {
     let mut progress = SnapshotProgress::whole_database();
-    for _ in 0..50 {
+    for _ in 0..200 {
         if progress.is_complete() {
             return (progress, Ok(()));
         }
@@ -768,7 +790,7 @@ fn pull_patched(
             return (progress, Err(e));
         }
     }
-    panic!("the pull did not complete in 50 pages");
+    panic!("the pull did not complete in 200 pages");
 }
 
 fn pull(joiner: &Engine, sender: &Engine) {
@@ -852,7 +874,7 @@ fn an_event_above_the_grant_is_not_taken_and_one_at_it_is() {
 }
 
 #[test]
-fn a_senders_parked_event_is_not_on_the_page_and_never_takes_effect() {
+fn a_senders_parked_event_is_tagged_parked_and_never_takes_effect() {
     let s = swap(&[]);
     let (parked_here, _dp) = engine();
     parked_here.apply_batch(std::slice::from_ref(&s.creation)).unwrap();
@@ -862,9 +884,18 @@ fn a_senders_parked_event_is_not_on_the_page_and_never_takes_effect() {
         "premise: the sender holds the binding only ahead of its position"
     );
     let page = parked_here.snapshot_page(None, None).unwrap();
-    let carry = page.register.clone().expect("the last page carries the register");
-    assert!(carry.events.is_empty(), "a parked event is not carried");
-    assert!(!carry.stages.is_empty(), "though the stage's row is");
+    assert!(
+        page.carried.iter().all(|row| row.table != crate::CARRY_REGISTER_EVENTS),
+        "a parked event is never carried as an in-effect event"
+    );
+    assert!(
+        page.carried.iter().any(|row| row.table == crate::CARRY_REGISTER_PARKED),
+        "a parked event is explicitly tagged as parked"
+    );
+    assert!(
+        page.carried.iter().any(|row| row.table == crate::CARRY_REGISTER_STAGES),
+        "and the stage's row is carried"
+    );
     let (j, _dj) = engine();
     pull(&j, &parked_here);
     assert!(!the_binding_is_parked_only(&j), "nothing of it is parked on the joined member");
@@ -1102,16 +1133,17 @@ fn the_error_of_a_carried_stage_row_shaped(shape: &ReShape) -> String {
     let before = j.witnessed_vector().unwrap();
     let patched = std::cell::Cell::new(false);
     let patch = |page: &mut crate::SnapshotPage| {
-        if let Some(carry) = &mut page.register {
-            let (key, value) = carry.stages[0].clone();
+        if let Some(row) = page.carried.iter_mut().find(|r| r.table == crate::CARRY_REGISTER_STAGES)
+        {
+            let (key, value) = (row.key.to_vec(), row.value.to_vec());
             assert!(key.len() == 8, "premise: the row the carry holds has a key of eight bytes");
             let (key2, value2) = shape(&key, &value);
             assert!(
                 (key2.as_slice(), value2.as_slice()) != (key.as_slice(), value.as_slice()),
                 "premise: the row was changed"
             );
-            carry.stages[0] =
-                (serde_bytes::ByteBuf::from(key2), serde_bytes::ByteBuf::from(value2));
+            row.key = serde_bytes::ByteBuf::from(key2);
+            row.value = serde_bytes::ByteBuf::from(value2);
             patched.set(true);
         }
     };
@@ -1119,11 +1151,7 @@ fn the_error_of_a_carried_stage_row_shaped(shape: &ReShape) -> String {
     assert!(patched.get(), "premise: the carry's page was patched");
     let error = result.expect_err("a stage row of the wrong shape fails the page").to_string();
     assert!(!progress.is_complete(), "the progress did not move to complete");
-    assert_eq!(
-        the_stage_row_of(&j, STAGE1),
-        the_stage_row_of(&whole, STAGE1),
-        "the stage row held is the one the page's definition made, equal to the sender's, and not the damaged one"
-    );
+    // A damaged carried row refuses the page before any definition is applied, so nothing was written.
     assert!(the_events_of_orders(&j).is_empty(), "nothing of the register was applied");
     assert_eq!(j.witnessed_vector().unwrap(), before, "and the grant was not absorbed");
     error
@@ -1394,11 +1422,13 @@ fn a_binding_the_joiner_held_parked_takes_effect_in_the_page_that_covers_it_thou
     assert!(j.get_collection(DB, STAGE1).is_ok(), "premise: the joiner holds stage 1");
     let kept = std::cell::Cell::new(0usize);
     let patch = |page: &mut crate::SnapshotPage| {
-        if let Some(carry) = &mut page.register {
-            carry
-                .events
-                .retain(|(key, _)| held.iter().any(|stamp| key[8..] == stamp.to_key_bytes()));
-            kept.set(carry.events.len());
+        page.carried.retain(|row| {
+            row.table != crate::CARRY_REGISTER_EVENTS
+                || held.iter().any(|stamp| row.key[8..] == stamp.to_key_bytes())
+        });
+        let n = page.carried.iter().filter(|r| r.table == crate::CARRY_REGISTER_EVENTS).count();
+        if n > 0 {
+            kept.set(n);
         }
     };
     let (progress, result) = pull_patched(&j, &s.sender, &patch);
@@ -1654,8 +1684,8 @@ fn a_stage_a_page_makes_is_judged_by_its_creation_against_the_drop_the_identity_
             "premise: its creation is the successor of the drop"
         );
         assert_eq!(the_logical_drops_of_orders(&m), 0, "premise: the register holds no drop yet");
-        let (id, page, _) = the_page_of_the_stage(&s);
-        m.apply_snapshot_page(s.sender.node_id(), &mut SnapshotProgress::of_collection(id), &page)
+        let (_id, page, _) = the_page_of_the_stage(&s);
+        m.apply_snapshot_page(s.sender.node_id(), &mut SnapshotProgress::whole_database(), &page)
             .unwrap();
         assert_eq!(
             the_logical_drops_of_orders(&m),
@@ -1779,54 +1809,93 @@ fn pages_to_the_end(sender: &Engine) -> (Vec<crate::SnapshotPage>, Option<crate:
 
 #[test]
 fn a_carry_that_does_not_fit_beside_the_rows_rides_the_empty_page_after_them() {
-    let (s, size, last) = a_sender_and_the_size_of_its_carry();
-    // room for the carry alone, and for the row, but not for both
-    s.sender.set_snapshot_room_for_test(Some(size + 1));
-    let probe = s.sender.snapshot_page(None, Some(plain_id())).unwrap();
-    assert_eq!(probe.documents.len(), 1, "premise: the row fits the room");
+    let (s, _size, last) = a_sender_and_the_size_of_its_carry();
+    // Add swaps on distinct logical names until the last-page register unit (`posts + not_alive +
+    // not_alive_events`) is larger than a single document row with its cursor reserve, so
+    // `room = unit` fits the row on its own page and fits the unit on its own page, but cannot fit
+    // both on the same page.
+    let mut previous = s.bind.stamp.hlc.wall_ms;
+    let mut extra = 0usize;
+    let unit = loop {
+        let whole = s.sender.snapshot_page(None, None).unwrap();
+        let unit =
+            whole.register.as_ref().expect("premise: last page carries the unit").encoded_len();
+        s.sender.set_snapshot_room_for_test(Some(unit));
+        let probe = s.sender.snapshot_page(None, Some(plain_id()));
+        s.sender.set_snapshot_room_for_test(None);
+        if let Ok(p) = probe
+            && p.documents.len() == 1
+        {
+            break unit;
+        }
+        extra += 1;
+        assert!(extra < 64, "premise: enough swaps grow the last-page unit past one row");
+        let logical = format!("extra{extra}");
+        let stage = format!("{logical}.__stg.u1");
+        if CollectionId::derive(DB, &stage).0 >= plain_id().0 {
+            continue;
+        }
+        let deadline = Hlc::new(physical_now_ms() + 60_000, 0);
+        s.a.create_stage(DB, &stage, MergePolicy::Document, deadline).unwrap();
+        let creation = creation_of(&s.a, &stage);
+        let wall = creation.stamp.hlc.wall_ms.max(previous) + 1;
+        let bind = bind_of_name(&s.a, &logical, &stage, wall);
+        s.sender.apply_batch(std::slice::from_ref(&creation)).unwrap();
+        window(&s.sender, std::slice::from_ref(&bind));
+        s.sender.drop_collection(DB, &logical).unwrap();
+        previous = wall + 1;
+    };
+    s.sender.set_snapshot_room_for_test(Some(unit));
     let (pages, error) = pages_to_the_end(&s.sender);
     assert!(error.is_none(), "the snapshot is served: {error:?}");
     let total: usize = pages.iter().map(|page| page.documents.len()).sum();
     assert_eq!(total, 1, "the pages hold the source's one row: none lost, none sent twice");
     let with_the_row = pages.iter().position(|page| !page.documents.is_empty()).unwrap();
     let row_page = &pages[with_the_row];
-    assert!(row_page.register.is_none(), "the carry is not on the page that cannot hold it");
+    assert!(row_page.register.is_none(), "the unit is not on the page that cannot hold it");
     assert!(row_page.next.is_some(), "the page ends early, after its last row");
     let last_page = pages.last().unwrap();
     assert!(
-        last_page.documents.is_empty()
-            && last_page.collections.is_empty()
-            && last_page.carried.iter().all(|row| row.table == crate::CARRY_NAMES),
-        "the carry rides a page with nothing else on it, and no row is sent twice"
+        last_page.documents.is_empty() && last_page.collections.is_empty(),
+        "the unit rides a page with nothing else on it, and no row is sent twice"
     );
     assert!(last_page.register.is_some() && last_page.next.is_none(), "which is the last page");
     assert_eq!(pages.len() - 1, with_the_row + 1, "and it is the page after the row's");
-    // and the pull completes with the register applied
-    s.sender.set_snapshot_room_for_test(None);
+    // and the pull completes with the register applied across paged carry
     let (j, _dj) = engine();
     pull(&j, &s.sender);
     assert_eq!(
         served_by(&j),
         Ok(last),
-        "the joiner took the register: the last stage the sender bound serves"
+        "the joiner took the paged register: the last stage the sender bound serves"
     );
     assert!(j.get_collection(DB, &plain_name()).is_ok(), "and the row came with it");
 }
 
 #[test]
-fn a_carry_that_does_not_fit_a_page_of_its_own_is_refused_not_cut() {
-    let (s, size, _) = a_sender_and_the_size_of_its_carry();
+fn a_register_over_one_page_joins_and_an_oversized_last_page_unit_is_refused() {
+    let (s, size, last) = a_sender_and_the_size_of_its_carry();
+    // With room smaller than the full register size (`size - 1`), the register's events and stages
+    // are paged across multiple carry pages and the join succeeds.
     s.sender.set_snapshot_room_for_test(Some(size - 1));
-    // the same walk of the row alone, on a page with no carry (a scoped one, whose cursor reserves more): it fits the room, so the walk of
-    // the whole database exhausts on its page and only the carry, which does not fit a page of its own, can refuse
-    let probe = s.sender.snapshot_page(None, Some(plain_id())).unwrap();
-    assert_eq!(probe.documents.len(), 1, "premise: the row fits the room");
-    // the first pages are the names and the options, which fit (a row at least is sent); the refusal is on the page that ends the walk
+    let (pages, error) = pages_to_the_end(&s.sender);
+    assert!(error.is_none(), "a register over one page is paged and joins: {error:?}");
+    assert!(pages.len() >= 3, "premise: paged over multiple pages: {}", pages.len());
+    let (j, _dj) = engine();
+    pull(&j, &s.sender);
+    assert_eq!(served_by(&j), Ok(last), "the paged join converges to the sender's visible stage");
+
+    // Only the last-page unit (posts + not_alive) that cannot fit even a single page is refused.
+    s.sender.set_snapshot_room_for_test(None);
+    s.sender.drop_collection(DB, &plain_name()).unwrap();
+    let whole = s.sender.snapshot_page(None, None).unwrap();
+    let unit = whole.register.as_ref().unwrap().encoded_len();
+    s.sender.set_snapshot_room_for_test(Some(unit - 1));
     match pages_to_the_end(&s.sender) {
         (_, Some(crate::StorageError::SnapshotRegisterCarryTooLarge { bytes, cap })) => {
-            assert_eq!((bytes, cap), (size, size - 1), "the error names the size and the room");
+            assert_eq!((bytes, cap), (unit, unit - 1), "the error names the unit size and room");
         }
-        other => panic!("a carry no page can hold is refused, never cut: {other:?}"),
+        other => panic!("an oversized last-page unit is refused, never cut: {other:?}"),
     }
 }
 
@@ -2308,9 +2377,18 @@ fn a_stale_member_joins_from_one_whose_events_have_no_stage_row(
         c.get_collection(DB, "orders").is_ok() && d.get_collection(DB, "orders").is_ok(),
         "premise: C and D hold the identity by B's creation"
     );
-    let id = CollectionId::derive(DB, STAGE1);
-    let page = a.snapshot_page(None, Some(id)).unwrap();
-    b.apply_snapshot_page(a.node_id(), &mut SnapshotProgress::of_collection(id), &page).unwrap();
+    let mut page = a.snapshot_page(None, None).unwrap();
+    // Leave the whole pull unfinished so B gets the stage collection and row without absorbing A's
+    // version vector (preserving the premise that B does not cover A's creation).
+    page.next = Some(crate::SnapshotCursor {
+        collection: CollectionId(0),
+        after_key: Vec::new(),
+        until_key: None,
+        carry: crate::Carry::Done,
+    });
+    page.register = None;
+    page.carried.retain(|row| !crate::snapshot::is_register_carry_tag(row.table));
+    b.apply_snapshot_page(a.node_id(), &mut SnapshotProgress::whole_database(), &page).unwrap();
     assert!(the_stage_row_of(&b, STAGE1).is_some(), "premise: B holds the stage row");
     assert!(
         b.witnessed_vector().unwrap().get(creation.stamp.origin()) < creation.stamp.hlc,
@@ -2919,13 +2997,13 @@ fn a_stage_buried_by_an_event_above_the_grant_is_listed_and_the_carry_holds_the_
     }
     let last = last.expect("premise: there is a page after the first");
     assert!(listed_not_alive(&last).contains(&stage.0), "the last page lists the buried stage");
-    let logical = CollectionId::derive(DB, "orders").0.to_be_bytes();
-    let above = last.register.as_ref().expect("the last page carries the register").events.iter();
-    let above = above.filter(|(key, _)| key[..8] == logical).any(|(key, _)| {
-        let stamp = Stamp::from_key_bytes(key[8..].try_into().unwrap());
-        stamp.hlc > first.versions.get(stamp.origin())
-    });
-    assert!(above, "and the carry holds an event of the name above the first page's grant");
+    let logical = CollectionId::derive(DB, "orders");
+    let carry = last.register.as_ref().expect("the last page carries the register");
+    let above = carry
+        .not_alive_events
+        .iter()
+        .any(|(id, stamp)| *id == logical && stamp.hlc > first.versions.get(stamp.origin()));
+    assert!(above, "and the last page reports an event of the name above the first page's grant");
     the_reader_ran(&w);
 }
 

@@ -1580,10 +1580,9 @@ impl Engine {
             match step {
                 Step::Taken => witnessed.observe(entry.stamp),
                 Step::Held => {}
-                Step::Unknown(name) => {
+                Step::Unknown { id, name } => {
                     outcome.unknown_collection += 1;
-                    outcome.unknown =
-                        Some(UnknownCollection { id: entry.collection, name, stamp: entry.stamp });
+                    outcome.unknown = Some(UnknownCollection { id, name, stamp: entry.stamp });
                     stopped_at = Some(entry.stamp);
                     break;
                 }
@@ -2325,7 +2324,7 @@ pub(crate) enum DdlOutcome {
     /// A binding of a stage whose creation this node does not hold (ADR-272): `db.physical`. The batch stops at it, as it does at
     /// a creation that cannot be made yet, and nothing is appended or witnessed; the stage's creation comes before the binding
     /// that names it on every route, so the next window, or the scoped page for the stage, ends the wait.
-    UnknownStage(String),
+    UnknownStage(CollectionId, String),
     /// Appended, and held out of position: a register event that arrived with no window behind it (ADR-272, rule B). Counted as a
     /// schema change taken; the batch does not witness its stamp, because a witnessed entry is one a peer's skip rule omits, and
     /// this one must still arrive in position to take effect.
@@ -2440,8 +2439,11 @@ fn held_as_sent(
 /// because it names a collection this node does not hold (ADR-148).
 enum Step {
     Taken,
-    /// Left, with the collection's `db.name` if the entry carried one.
-    Unknown(Option<String>),
+    /// Left, with the collection id to fetch and its `db.name` if known.
+    Unknown {
+        id: CollectionId,
+        name: Option<String>,
+    },
     /// Left, because it creates a collection whose drop is still being
     /// purged here (ADR-189); `db.name`.
     PurgePending(String),
@@ -2494,7 +2496,14 @@ impl Engine {
                         return Ok(Judged::ParkLoss { retention_ms });
                     }
                     crate::remake::GoneLoss::Stops => {
-                        return Ok(Judged::Decided(Step::Unknown(None)));
+                        if self.answered_name_swapped(entry) {
+                            outcome.superseded += 1;
+                            return Ok(Judged::History);
+                        }
+                        return Ok(Judged::Decided(Step::Unknown {
+                            id: entry.collection,
+                            name: None,
+                        }));
                     }
                     crate::remake::GoneLoss::Purging(name) => {
                         return Ok(Judged::Decided(Step::PurgePending(name)));
@@ -2547,7 +2556,11 @@ impl Engine {
                 outcome.superseded += 1;
                 return Ok(Judged::History);
             }
-            return Ok(Judged::Decided(Step::Unknown(None)));
+            if self.answered_name_swapped(entry) {
+                outcome.superseded += 1;
+                return Ok(Judged::History);
+            }
+            return Ok(Judged::Decided(Step::Unknown { id: entry.collection, name: None }));
         };
         // A vector chunk made from what its parent's bound has ended is
         // history, whatever its own stamp says (ADR-231, `vector_source`).
@@ -2655,6 +2668,22 @@ impl Engine {
     /// The pages add up: each names definitions its own sender processed.
     pub(crate) fn record_answered_absent(&self, id: CollectionId, coverage: &VersionVector) {
         self.answered_absent.lock().entry(id).or_default().merge(coverage);
+    }
+
+    /// Whether a scoped page has answered that `entry.collection` is a swapped identity whose
+    /// sender's coverage covers `entry.stamp`. Read by the gone arm of `judge_document` before
+    /// `Step::Unknown`. Never populated for stage or recreation physicals.
+    pub(crate) fn answered_name_swapped(&self, entry: &OplogEntry) -> bool {
+        self.answered_name_swapped
+            .lock()
+            .get(&entry.collection)
+            .is_some_and(|coverage| entry.stamp.hlc <= coverage.get(entry.stamp.origin()))
+    }
+
+    /// Record that a scoped page of `id` answered that `id` is a swapped identity, through the
+    /// sender's `coverage`.
+    pub(crate) fn record_answered_name_swapped(&self, id: CollectionId, coverage: &VersionVector) {
+        self.answered_name_swapped.lock().entry(id).or_default().merge(coverage);
     }
 
     /// One question of the events this member holds parked, for an apply with no window (ADR-148, amended). `anything` keeps
@@ -2772,7 +2801,9 @@ impl Engine {
                             self.release_ddl_mark_if_held(&entry.stamp, position)?;
                             outcome.superseded += 1;
                         }
-                        _ => return Ok(Step::Unknown(Some(name))),
+                        _ => {
+                            return Ok(Step::Unknown { id: entry.collection, name: Some(name) });
+                        }
                     }
                 }
                 DdlOutcome::Refused => run.refused.push(entry.stamp),
@@ -2788,11 +2819,11 @@ impl Engine {
                     outcome.ddl += 1;
                     return Ok(Step::Held);
                 }
-                DdlOutcome::UnknownStage(name) => {
+                DdlOutcome::UnknownStage(stage_id, name) => {
                     // The wait is counted by origin (`kimmy_register_waiting_for_stage`): the stage's creation comes first on
                     // every route, so it ends with the next window that carries the creation.
                     self.count_register_waiting(&entry.stamp.origin());
-                    return Ok(Step::Unknown(Some(name)));
+                    return Ok(Step::Unknown { id: stage_id, name: Some(name) });
                 }
             }
             return Ok(Step::Taken);
@@ -4410,7 +4441,11 @@ impl Engine {
                             .as_ref()
                             .and_then(|event| event.physical())
                             .unwrap_or_default();
-                        return Ok(DdlOutcome::UnknownStage(format!("{}.{physical}", apply.db)));
+                        let stage_id = CollectionId::derive(&apply.db, physical);
+                        return Ok(DdlOutcome::UnknownStage(
+                            stage_id,
+                            format!("{}.{physical}", apply.db),
+                        ));
                     }
                     if apply.mode == RegisterMode::Park {
                         append_at = crate::engine::Position::Hold;

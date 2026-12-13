@@ -710,6 +710,17 @@ pub struct MetricsSnapshot {
     /// oplog from below this node's position or pulling its snapshot, on
     /// the strength of a confirmed divergence or a stopped batch.
     pub sync_repair_rounds: u64,
+    /// Distinct collection ids remembered as register holes from the existence half that this
+    /// member still holds no record of (expected 0).
+    pub sync_register_holes: u64,
+    /// `(peer, id)` pairs currently standing stopped at an entry into a missing register physical
+    /// created within this member's coverage (expected 0).
+    pub sync_register_stops: u64,
+    /// Scoped register physical answers whose creation stamp sat above this member's witnessed
+    /// vector.
+    pub sync_register_answer_above_vector: u64,
+    /// Count-repair fallbacks on a held hidden physical refused without a scoped snapshot.
+    pub sync_count_repair_hidden_refused: u64,
     /// Sync ticks scheduled by a reset rather than by `sync_interval_secs`
     /// (ADR-195): the previous tick ended a peer's contact still draining
     /// and this one resumed it at once. Rising steadily, tick after tick,
@@ -846,6 +857,10 @@ pub struct Metrics {
     sync_entries_skipped_purge_pending: AtomicU64,
     sync_entries_skipped_clock_refused: AtomicU64,
     sync_repair_rounds: AtomicU64,
+    sync_register_holes: AtomicU64,
+    sync_register_stops: AtomicU64,
+    sync_register_answer_above_vector: AtomicU64,
+    sync_count_repair_hidden_refused: AtomicU64,
     sync_reset_ticks: AtomicU64,
     /// The worst scheduling delay the runtime probe saw since the last
     /// scrape, in microseconds. A worker that blocks on a storage commit
@@ -969,6 +984,10 @@ impl Default for Metrics {
             sync_entries_skipped_purge_pending: AtomicU64::new(0),
             sync_entries_skipped_clock_refused: AtomicU64::new(0),
             sync_repair_rounds: AtomicU64::new(0),
+            sync_register_holes: AtomicU64::new(0),
+            sync_register_stops: AtomicU64::new(0),
+            sync_register_answer_above_vector: AtomicU64::new(0),
+            sync_count_repair_hidden_refused: AtomicU64::new(0),
             sync_reset_ticks: AtomicU64::new(0),
             runtime_stall_us: AtomicU64::new(0),
             runtime_stall_otlp_us: AtomicU64::new(0),
@@ -1251,6 +1270,12 @@ impl Metrics {
             round.entries_skipped_clock_refused as u64,
         );
         self.sync_repair_rounds.fetch_add(round.repair_rounds as u64, Ordering::Relaxed);
+        self.sync_register_holes.store(round.register_holes as u64, Ordering::Relaxed);
+        self.sync_register_stops.store(round.register_stops as u64, Ordering::Relaxed);
+        self.sync_register_answer_above_vector
+            .fetch_add(round.register_answer_above_vector as u64, Ordering::Relaxed);
+        self.sync_count_repair_hidden_refused
+            .fetch_add(round.count_repair_hidden_refused as u64, Ordering::Relaxed);
         self.sync_reset_ticks.fetch_add(u64::from(round.reset), Ordering::Relaxed);
         self.sync_pulls.lock().add(&round.pulls);
     }
@@ -1769,6 +1794,10 @@ impl Metrics {
             clock_hlc_lead_seconds: readings.clock_hlc_lead_seconds,
             own_stamps_refused_seconds: readings.own_stamps_refused_seconds,
             sync_repair_rounds: self.get(&self.sync_repair_rounds),
+            sync_register_holes: self.get(&self.sync_register_holes),
+            sync_register_stops: self.get(&self.sync_register_stops),
+            sync_register_answer_above_vector: self.get(&self.sync_register_answer_above_vector),
+            sync_count_repair_hidden_refused: self.get(&self.sync_count_repair_hidden_refused),
             sync_reset_ticks: self.get(&self.sync_reset_ticks),
             sync_pulls: *self.sync_pulls.lock(),
             tls_reloads_ok: self.get(&self.tls_reloads_ok),
@@ -2295,6 +2324,18 @@ impl Metrics {
              # HELP kimmy_sync_repair_rounds_total Sync rounds spent on the count half's repair against a peer (the document and definition repairs have their own series): re-serving its oplog from the earlier of the divergent collection's creation and its incarnation floor, or pulling its snapshot, after the divergence check confirmed a collection against it or a batch stopped at a collection this node lacks. Rising is a repair under way; it stops when the repair reaches the peer's tail.\n\
              # TYPE kimmy_sync_repair_rounds_total counter\n\
              kimmy_sync_repair_rounds_total {sync_repair_rounds}\n\
+             # HELP kimmy_sync_count_repair_outcomes_total Count-repair outcomes of special dispositions. hidden_physical_refused: count-repair fallbacks on a held hidden physical collection (stage or recreation) refused without sending a scoped snapshot; the finding stays in kimmy_sync_divergent_collections.\n\
+             # TYPE kimmy_sync_count_repair_outcomes_total counter\n\
+             kimmy_sync_count_repair_outcomes_total{{result=\"hidden_physical_refused\"}} {sync_count_repair_hidden_refused}\n\
+             # HELP kimmy_sync_register_holes Distinct register physical collection ids that the existence half learned this member lacks while already covered past their creation, and still holds no record of. Expected 0; falls as soon as a record arrives by any route.\n\
+             # TYPE kimmy_sync_register_holes gauge\n\
+             kimmy_sync_register_holes {sync_register_holes}\n\
+             # HELP kimmy_sync_register_stops Pairs of (peer, collection id) whose replication currently stands stopped at an entry into a missing register physical created within this member's coverage. Expected 0; falls when a record arrives or when the peer leaves a non-empty member list.\n\
+             # TYPE kimmy_sync_register_stops gauge\n\
+             kimmy_sync_register_stops {sync_register_stops}\n\
+             # HELP kimmy_sync_register_answer_above_vector_total Scoped register physical answers whose creation stamp sat above this member's witnessed vector; counted apart and not remembered as a hole.\n\
+             # TYPE kimmy_sync_register_answer_above_vector_total counter\n\
+             kimmy_sync_register_answer_above_vector_total {sync_register_answer_above_vector}\n\
              # HELP kimmy_sync_reset_ticks_total Sync ticks scheduled by a reset rather than by cluster.sync_interval_secs: the previous tick ended a peer's contact still draining and this one resumed it at once instead of waiting out the rest of the interval. Rising steadily, tick after tick, is a peer with a backlog deep enough to fill every tick's budget; it stops once that peer catches up or the contact instead hits the pull ceiling, which is never resumed this way.\n\
              # TYPE kimmy_sync_reset_ticks_total counter\n\
              kimmy_sync_reset_ticks_total {sync_reset_ticks}\n\
@@ -2636,6 +2677,10 @@ impl Metrics {
             clock_hlc_lead_seconds = readings.clock_hlc_lead_seconds,
             own_stamps_refused_seconds = readings.own_stamps_refused_seconds,
             sync_repair_rounds = self.get(&self.sync_repair_rounds),
+            sync_count_repair_hidden_refused = self.get(&self.sync_count_repair_hidden_refused),
+            sync_register_holes = self.get(&self.sync_register_holes),
+            sync_register_stops = self.get(&self.sync_register_stops),
+            sync_register_answer_above_vector = self.get(&self.sync_register_answer_above_vector),
             sync_reset_ticks = self.get(&self.sync_reset_ticks),
             sync_pulled_entries = pulls.entries,
             sync_entry_wait_ahead = pulls.entry_wait_ahead,
@@ -3419,6 +3464,10 @@ mod tests {
             discoveries: 0,
             opened: true,
             pulls: pulls_observed([3, 40, 700], 1_024, Some(1_500), 115, [101, 102, 103, 104]),
+            register_holes: 18,
+            register_stops: 20,
+            register_answer_above_vector: 79,
+            count_repair_hidden_refused: 78,
         });
         m.record_sync_round(&kimmy_cluster::RoundReport {
             digest_asks: Vec::new(),
@@ -3472,6 +3521,10 @@ mod tests {
             // A wait of 45 s: past the old 10 s top, so the golden reads the
             // buckets a long wait for the writer lands in (ADR-175).
             pulls: pulls_observed([8, 45_000, 3_000], 81, Some(45_000), 2, [10, 10, 10, 10]),
+            register_holes: 19,
+            register_stops: 21,
+            register_answer_above_vector: 3,
+            count_repair_hidden_refused: 2,
         });
         // The pushed applies, on the series the pulled ones share: a push
         // recorded under `via="pull"` would read 186 there.
@@ -4548,6 +4601,18 @@ kimmy_sync_held_marks 54
 # HELP kimmy_sync_repair_rounds_total Sync rounds spent on the count half's repair against a peer (the document and definition repairs have their own series): re-serving its oplog from the earlier of the divergent collection's creation and its incarnation floor, or pulling its snapshot, after the divergence check confirmed a collection against it or a batch stopped at a collection this node lacks. Rising is a repair under way; it stops when the repair reaches the peer's tail.
 # TYPE kimmy_sync_repair_rounds_total counter
 kimmy_sync_repair_rounds_total 77
+# HELP kimmy_sync_count_repair_outcomes_total Count-repair outcomes of special dispositions. hidden_physical_refused: count-repair fallbacks on a held hidden physical collection (stage or recreation) refused without sending a scoped snapshot; the finding stays in kimmy_sync_divergent_collections.
+# TYPE kimmy_sync_count_repair_outcomes_total counter
+kimmy_sync_count_repair_outcomes_total{result=\"hidden_physical_refused\"} 80
+# HELP kimmy_sync_register_holes Distinct register physical collection ids that the existence half learned this member lacks while already covered past their creation, and still holds no record of. Expected 0; falls as soon as a record arrives by any route.
+# TYPE kimmy_sync_register_holes gauge
+kimmy_sync_register_holes 19
+# HELP kimmy_sync_register_stops Pairs of (peer, collection id) whose replication currently stands stopped at an entry into a missing register physical created within this member's coverage. Expected 0; falls when a record arrives or when the peer leaves a non-empty member list.
+# TYPE kimmy_sync_register_stops gauge
+kimmy_sync_register_stops 21
+# HELP kimmy_sync_register_answer_above_vector_total Scoped register physical answers whose creation stamp sat above this member's witnessed vector; counted apart and not remembered as a hole.
+# TYPE kimmy_sync_register_answer_above_vector_total counter
+kimmy_sync_register_answer_above_vector_total 82
 # HELP kimmy_sync_reset_ticks_total Sync ticks scheduled by a reset rather than by cluster.sync_interval_secs: the previous tick ended a peer's contact still draining and this one resumed it at once instead of waiting out the rest of the interval. Rising steadily, tick after tick, is a peer with a backlog deep enough to fill every tick's budget; it stops once that peer catches up or the contact instead hits the pull ceiling, which is never resumed this way.
 # TYPE kimmy_sync_reset_ticks_total counter
 kimmy_sync_reset_ticks_total 1
@@ -5288,6 +5353,16 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             s.own_stamps_refused_seconds
         ));
         expect(&format!("kimmy_sync_repair_rounds_total {}\n", s.sync_repair_rounds));
+        expect(&format!(
+            "kimmy_sync_count_repair_outcomes_total{{result=\"hidden_physical_refused\"}} {}\n",
+            s.sync_count_repair_hidden_refused
+        ));
+        expect(&format!("kimmy_sync_register_holes {}\n", s.sync_register_holes));
+        expect(&format!("kimmy_sync_register_stops {}\n", s.sync_register_stops));
+        expect(&format!(
+            "kimmy_sync_register_answer_above_vector_total {}\n",
+            s.sync_register_answer_above_vector
+        ));
         expect(&format!("kimmy_sync_reset_ticks_total {}\n", s.sync_reset_ticks));
         expect(&format!("kimmy_sync_pulled_entries_total {}\n", s.sync_pulls.entries));
         expect(&format!("kimmy_sync_entry_wait_ahead_total {}\n", s.sync_pulls.entry_wait_ahead));
@@ -5640,6 +5715,10 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             // Since U1, the skipped-entries series for `clock_refused` and the one `origin="other"`
             // sample of `kimmy_sync_clock_refused_total` that exists before any origin is named.
             2
+            // `kimmy_sync_register_holes`, `kimmy_sync_register_stops`,
+            // `kimmy_sync_register_answer_above_vector_total`, and
+            // `kimmy_sync_count_repair_outcomes_total{result="hidden_physical_refused"}`.
+            + 4
             // Since ADR-272, the one `origin="other"` sample of `kimmy_register_waiting_for_stage`, and the scalar
             // `kimmy_register_carried_drop_deferred_total`.
             + 1
@@ -6141,6 +6220,10 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             discoveries: 0,
             opened: true,
             pulls: kimmy_cluster::PullReport::default(),
+            register_holes: 0,
+            register_stops: 0,
+            register_answer_above_vector: 0,
+            count_repair_hidden_refused: 0,
         });
         m.record_sync_round(&kimmy_cluster::RoundReport {
             digest_asks: Vec::new(),
@@ -6184,6 +6267,10 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             discoveries: 0,
             opened: true,
             pulls: kimmy_cluster::PullReport::default(),
+            register_holes: 0,
+            register_stops: 0,
+            register_answer_above_vector: 0,
+            count_repair_hidden_refused: 0,
         });
         m.record_ddl_applied_push(11);
         m.record_tls_reload(true);
@@ -6424,6 +6511,10 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             discoveries: 0,
             opened: true,
             pulls: kimmy_cluster::PullReport::default(),
+            register_holes: 0,
+            register_stops: 0,
+            register_answer_above_vector: 0,
+            count_repair_hidden_refused: 0,
         };
         let age_in = |out: &str| -> u64 {
             out.lines()

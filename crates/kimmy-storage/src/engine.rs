@@ -111,6 +111,8 @@ pub enum FailPoint {
     ParkedStampsRead,
     /// The read of a collection's changes held under a mark, at or below its removal's time.
     HeldStampsRead,
+    /// The post-grant database tombstone sweep after a whole-database snapshot commits.
+    PostGrantDatabaseSweep,
 }
 
 /// What an armed fault's error says.
@@ -164,6 +166,15 @@ pub struct Engine {
     /// after a restart a stop at such a definition asks for the page again, once.
     pub(crate) answered_absent:
         Mutex<std::collections::HashMap<CollectionId, kimmy_core::VersionVector>>,
+    /// For a collection id whose scoped snapshot answered that the name is swapped (identity),
+    /// the sender's coverage. Read by the gone arm of `judge_document` before `Step::Unknown`.
+    /// Never populated for stage or recreation physicals. Kept in memory only.
+    pub(crate) answered_name_swapped:
+        Mutex<std::collections::HashMap<CollectionId, kimmy_core::VersionVector>>,
+    /// Test hook: override the chunk size (rows per transaction) used by chunked register carry
+    /// apply on the last page of a whole-database snapshot. `0` means use the default chunk size.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) register_apply_chunk_for_test: std::sync::atomic::AtomicUsize,
     /// Where the database file lives, kept so that size can be reported
     /// without the caller having to remember what it opened.
     path: std::path::PathBuf,
@@ -1347,9 +1358,18 @@ pub(crate) struct WriteTxn<'a> {
     /// Whether any call to [`Engine::settle_noted_names_in_txn`] during this transaction changed collection metadata or
     /// buried a physical, so [`Self::commit`] still bumps `collections_generation` when a caller settled early.
     settled_changed: std::sync::atomic::AtomicBool,
+    /// When set (during bounded prefix chunk apply of a paged register carry), burials written by
+    /// `settle_register_from_fold_in_txn` hold purges indefinitely (`u64::MAX` in `PURGE_NOT_BEFORE`)
+    /// until released by `Engine::release_carry_purge_holds_in_txn` in the grant transaction.
+    hold_purge: std::sync::atomic::AtomicBool,
 }
 
 impl WriteTxn<'_> {
+    /// Hold every burial's purge in this transaction at `u64::MAX` in `PURGE_NOT_BEFORE` until the
+    /// snapshot grant transaction releases carry-held purges.
+    pub(crate) fn set_hold_purge(&self) {
+        self.hold_purge.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     /// Record that the register event at `stamp` just took effect for `(db, logical)` in this transaction, so the settle pass
     /// counts a swap if that event is the visible binding.
     pub(crate) fn note_register_effect(&self, db: &str, logical: &str, stamp: Stamp) {
@@ -2248,6 +2268,9 @@ impl Engine {
             collections_generation: std::sync::atomic::AtomicU64::new(0),
             vector_generations: Mutex::new(Default::default()),
             answered_absent: Mutex::new(Default::default()),
+            answered_name_swapped: Mutex::new(Default::default()),
+            #[cfg(any(test, feature = "test-hooks"))]
+            register_apply_chunk_for_test: std::sync::atomic::AtomicUsize::new(0),
             path: path.to_path_buf(),
             unique_violations: std::sync::atomic::AtomicU64::new(0),
             unkeyed_writes: std::sync::atomic::AtomicU64::new(0),
@@ -5943,6 +5966,7 @@ impl Engine {
             joined: Default::default(),
             took_effect: Default::default(),
             settled_changed: std::sync::atomic::AtomicBool::new(false),
+            hold_purge: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -7452,6 +7476,7 @@ impl Engine {
     ) -> Result<bool> {
         use kimmy_core::register_function::{FoldEvent, Serves};
         use kimmy_core::register_state::{Ready, Visible};
+        let hold_purge = txn.hold_purge.load(std::sync::atomic::Ordering::Relaxed);
 
         let mut changed = false;
         let is_alive = |physical: &str| -> Result<bool> {
@@ -7594,9 +7619,16 @@ impl Engine {
                 Some(at),
                 crate::ended_marks::Cause::Register,
             )?;
+            // The purger leaves its rows alone for the requests that resolved the name before the burial (decision 5); a client's own
+            // drop is not deferred, and neither is a burial on a member configured with no deferral.
+            // During chunked carry apply (`hold_purge`), purges are held unconditionally (`u64::MAX`) until released in the grant's transaction.
             let deferral = txn.engine.purge_deferral_ms.load(std::sync::atomic::Ordering::Relaxed);
-            if deferral > 0 {
-                let not_before = txn.engine.clock_bound_now_ms().saturating_add(deferral);
+            if hold_purge || deferral > 0 {
+                let not_before = if hold_purge {
+                    u64::MAX
+                } else {
+                    txn.engine.clock_bound_now_ms().saturating_add(deferral)
+                };
                 let mut rows = txn.open_table(tables::PURGE_NOT_BEFORE)?;
                 for id in &buried.buried {
                     let later = rows.get(id.0)?.is_none_or(|held| held.value() < not_before);
@@ -7750,6 +7782,70 @@ impl Engine {
             took_effect,
         )?;
         Ok(())
+    }
+
+    /// Release every carry-held purge deferral (`u64::MAX`) in `PURGE_NOT_BEFORE`, replacing it
+    /// with the member's normal request-timeout deferral (or removing it when deferral is 0).
+    pub(crate) fn release_carry_purge_holds_in_txn(txn: &WriteTxn<'_>) -> Result<bool> {
+        let mut held_ids = Vec::new();
+        {
+            let rows = txn.open_table(tables::PURGE_NOT_BEFORE)?;
+            for row in rows.iter()? {
+                let (id, until) = row?;
+                if until.value() == u64::MAX {
+                    held_ids.push(id.value());
+                }
+            }
+        }
+        if held_ids.is_empty() {
+            return Ok(false);
+        }
+        let deferral = txn.engine.purge_deferral_ms.load(std::sync::atomic::Ordering::Relaxed);
+        let mut rows = txn.open_table(tables::PURGE_NOT_BEFORE)?;
+        for id in held_ids {
+            if deferral > 0 {
+                let not_before = txn.engine.clock_bound_now_ms().saturating_add(deferral);
+                rows.insert(id, not_before)?;
+            } else {
+                rows.remove(id)?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether this member holds a standing hidden physical (stage or recreation) under `id`.
+    pub fn is_held_hidden_physical(&self, id: CollectionId) -> Result<bool> {
+        let Some(meta) = self.collection_by_id(id)? else {
+            return Ok(false);
+        };
+        Ok(meta.stage.is_some()
+            || kimmy_core::swap::logical_of_stage(&meta.name).is_some()
+            || kimmy_core::logical_of_recreation(&meta.name).is_some())
+    }
+
+    /// Whether this member holds a record of physical collection `id` (either standing or judged
+    /// history at `created` by the gone arm's own read). A bare stage row or names row alone is
+    /// not a record.
+    pub fn has_record_of_physical(&self, id: CollectionId, created: Stamp) -> Result<bool> {
+        if self.collection_by_id(id)?.is_some() {
+            return Ok(true);
+        }
+        let txn = self.db().begin_read()?;
+        if crate::ended_marks::floor_at(&txn, id)?.is_some_and(|floor| floor.covers(created.hlc)) {
+            return Ok(true);
+        }
+        if crate::ended_marks::ended_at(&txn, id)?.is_some() {
+            return Ok(true);
+        }
+        drop(txn);
+        Ok(self.gone_plan(id, None)?.is_history_by_the_database(created.hlc))
+    }
+
+    /// Test hook: set the chunk size (rows per write transaction) for chunked register carry apply.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_register_apply_chunk_for_test(&self, chunk: Option<usize>) {
+        self.register_apply_chunk_for_test
+            .store(chunk.unwrap_or(0), std::sync::atomic::Ordering::SeqCst);
     }
 
     /// A doomed burial is never taken from another member (ADR-272, decision 9). The last page of a whole-database snapshot

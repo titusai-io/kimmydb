@@ -975,7 +975,7 @@ mod tests {
         ("engine.rs", "lower_vectors_in"),
         ("gc.rs", "remove_oplog_entries"),
         ("gc.rs", "trim_violation_rows"),
-        ("rewind.rs", "rewind_to"),
+        ("rewind.rs", "rewind_to_with"),
         ("backup.rs", "restore_to_temp"),
         ("migrate.rs", "rewrite_oplog"),
         // the register's one door (ADR-272): `store` writes a row of REGISTER or REGISTER_INFO, the table passed in as a parameter;

@@ -1725,8 +1725,8 @@ const OLD_TABLE_SITES: &[(&str, &str)] = &[
         "a test hook that forgets a tombstone whole",
     ),
     (
-        "snapshot::snapshot_page",
-        "WRITER-SIDE carry: whole-database page list of non-owned tombstones filtered by owned_ids (including shadows)",
+        "register::apply_carried_drops_in",
+        "WRITER-SIDE dual-write of a never-swapped drop fact's shadow tombstone until the old table is removed",
     ),
     (
         "snapshot::apply_carried_drops",
@@ -1903,7 +1903,7 @@ fn the_register_module_holds_the_count_of_functions_that_take_a_raw_transaction_
 }
 
 /// Lines of `register.rs` that declare a raw transaction parameter.
-const RAW_TRANSACTION_PARAMETERS: usize = 89;
+const RAW_TRANSACTION_PARAMETERS: usize = 95;
 
 #[test]
 fn the_schema_documentation_names_the_stored_forms_of_what_ended_a_collection() {

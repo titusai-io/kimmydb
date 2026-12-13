@@ -327,6 +327,8 @@ mod definition_floor_tests;
 
 #[cfg(test)]
 mod carried_drop_tests;
+#[cfg(test)]
+mod paged_register_carry_tests;
 
 #[cfg(test)]
 mod resolve_row_property_tests;
@@ -562,9 +564,11 @@ pub use register_carry::register_limit;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use snapshot::SnapshotReaderHook;
 pub use snapshot::{
-    CARRY_NAMES, CARRY_OPTIONS, CarriedRow, Carry, CarryCursor, CollectionState, LEFT_IDS_NAMED,
-    RegisterCarry, SNAPSHOT_PAGE, SNAPSHOT_PAGE_BYTES, ServeVerdict, SnapshotApplied,
-    SnapshotCursor, SnapshotDoc, SnapshotPage, SnapshotPolicy, SnapshotProgress, SnapshotTombstone,
+    CARRY_DROP_FACTS, CARRY_NAMES, CARRY_OPTIONS, CARRY_REGISTER_DROPS, CARRY_REGISTER_EVENTS,
+    CARRY_REGISTER_PARKED, CARRY_REGISTER_STAGES, CarriedFactNote, CarriedRow, Carry, CarryCursor,
+    CollectionState, LEFT_IDS_NAMED, RegisterCarry, SNAPSHOT_PAGE, SNAPSHOT_PAGE_BYTES,
+    ScopedRegisterAnswer, ServeVerdict, SnapshotApplied, SnapshotCursor, SnapshotDoc, SnapshotPage,
+    SnapshotPolicy, SnapshotProgress, SnapshotTombstone,
 };
 pub use sync::{
     EntryWait, MarkedRange, PeerWindow, PullTiming, SyncOutcome, UnknownCollection, WindowEnd,

@@ -834,6 +834,212 @@ pub(crate) fn ended_ids(txn: &redb::ReadTransaction) -> Result<Vec<(CollectionId
     Ok(out.into_iter().collect())
 }
 
+/// Every drop fact held in `DROP_FACTS` for scopes the sender's register reads as never swapped
+/// (reading a vector shadow by its parent's name), newest stamp per scope. No mark in `ENDED_MARKS`
+/// is ever served here.
+pub(crate) fn never_swapped_drop_facts(
+    txn: &redb::ReadTransaction,
+) -> Result<Vec<(CollectionId, Stamp)>> {
+    let table = match txn.open_table(tables::DROP_FACTS) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let owned = crate::register::owned_ids_with_shadows(txn)?;
+    let mut by_scope: BTreeMap<CollectionId, Stamp> = BTreeMap::new();
+    for row in table.iter()? {
+        let (key, value) = row?;
+        let key = key.value();
+        if key.len() != KEY_LEN {
+            continue;
+        }
+        let scope = CollectionId(u64::from_be_bytes(key[..8].try_into().expect("8 bytes")));
+        if owned.contains(&scope) || register_mark_present(txn, scope)? {
+            continue;
+        }
+        if let Ok(Some((db, name))) = fact_names(value.value())
+            && let Some(parent) = vector_meta::base_name(&name)
+        {
+            let parent_id = CollectionId::derive(&db, parent);
+            if owned.contains(&parent_id) || register_mark_present(txn, parent_id)? {
+                continue;
+            }
+        }
+        let Ok(stamp) = crate::codec::decode_oplog_key(&key[8..]) else {
+            continue;
+        };
+        by_scope
+            .entry(scope)
+            .and_modify(|existing| {
+                if stamp > *existing {
+                    *existing = stamp;
+                }
+            })
+            .or_insert(stamp);
+    }
+    Ok(by_scope.into_iter().collect())
+}
+
+/// Walk `DROP_FACTS` or `REGISTER_DROPS` for the paged snapshot carry, appending rows within
+/// `room` bytes. Returns `Some((tag, last_key))` when more rows remain.
+pub(crate) fn carry_table_rows(
+    txn: &redb::ReadTransaction,
+    tag: u8,
+    from: Option<&[u8]>,
+    room: usize,
+    rows: &mut Vec<(u8, Vec<u8>, Vec<u8>)>,
+    used: &mut usize,
+) -> Result<Option<(u8, Vec<u8>)>> {
+    use std::ops::Bound;
+    let definition = match tag {
+        crate::snapshot::CARRY_DROP_FACTS => tables::DROP_FACTS,
+        crate::snapshot::CARRY_REGISTER_DROPS => tables::REGISTER_DROPS,
+        _ => return Ok(None),
+    };
+    let table = match txn.open_table(definition) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let start = from.map_or(Bound::Unbounded, Bound::Excluded);
+    for row in table.range((start, Bound::Unbounded))? {
+        let (key, value) = row?;
+        let cost = key.value().len() + value.value().len() + crate::snapshot::CARRIED_ROW_FRAME;
+        if !rows.is_empty() && *used + cost > room {
+            let last = rows.last().map(|(t, k, _)| (*t, k.clone()));
+            return Ok(last);
+        }
+        *used += cost;
+        rows.push((tag, key.value().to_vec(), value.value().to_vec()));
+    }
+    Ok(None)
+}
+
+/// Validate a carried `DROP_FACTS` row on arrival.
+pub(crate) fn judge_carried_drop_fact(key: &[u8], value: &[u8]) -> Result<DropFact> {
+    if key.len() != KEY_LEN {
+        return Err(corrupt("a carried drop fact key of the wrong length"));
+    }
+    let scope = CollectionId(u64::from_be_bytes(key[..8].try_into().expect("8 bytes")));
+    let stamp = crate::codec::decode_oplog_key(&key[8..])?;
+    let names = fact_names(value)?;
+    if let Some((db, name)) = &names
+        && CollectionId::derive(db, name) != scope
+    {
+        return Err(corrupt("a carried drop fact whose names derive another scope"));
+    }
+    Ok(DropFact { scope, stamp, names })
+}
+
+/// Validate a carried `REGISTER_DROPS` row on arrival.
+pub(crate) fn judge_carried_register_drop(
+    key: &[u8],
+    value: &[u8],
+) -> Result<(CollectionId, Stamp, u8)> {
+    if key.len() != KEY_LEN {
+        return Err(corrupt("a carried register drop row key of the wrong length"));
+    }
+    let id = CollectionId(u64::from_be_bytes(key[..8].try_into().expect("8 bytes")));
+    let stamp = crate::codec::decode_oplog_key(&key[8..])?;
+    let kind = match value {
+        [KIND_DROP] => KIND_DROP,
+        [KIND_DATABASE_DROP] => KIND_DATABASE_DROP,
+        _ => return Err(corrupt("a carried register drop row of an unknown kind")),
+    };
+    Ok((id, stamp, kind))
+}
+
+/// Whether storing `fact` in `DROP_FACTS` would add or enrich a row.
+pub(crate) fn drop_fact_is_news(txn: &redb::WriteTransaction, fact: &DropFact) -> Result<bool> {
+    use redb::TableHandle as _;
+    if !txn.list_tables()?.any(|t| t.name() == tables::DROP_FACTS.name()) {
+        return Ok(true);
+    }
+    let table = txn.open_table(tables::DROP_FACTS)?;
+    let key = fact_key(fact.scope, &fact.stamp);
+    let Some(held) = table.get(key.as_slice())? else {
+        return Ok(true);
+    };
+    Ok(held.value().is_empty() && fact.names.is_some())
+}
+
+/// Whether storing `(id, stamp, kind)` in `REGISTER_DROPS` would change the table.
+pub(crate) fn register_drop_is_news(
+    txn: &redb::WriteTransaction,
+    id: CollectionId,
+    stamp: &Stamp,
+    kind: u8,
+) -> Result<bool> {
+    use redb::TableHandle as _;
+    if !txn.list_tables()?.any(|t| t.name() == tables::REGISTER_DROPS.name()) {
+        return Ok(true);
+    }
+    let table = txn.open_table(tables::REGISTER_DROPS)?;
+    let key = fact_key(id, stamp);
+    Ok(table.get(key.as_slice())?.is_none_or(|held| held.value() != [kind]))
+}
+
+/// Record a carried drop fact into `DROP_FACTS` (idempotent; a nameless fact never overwrites a
+/// named one). When the fact names a non-shadow collection, raises `by_parent` on its vector
+/// shadow too so a whole-page join matches the entries route. Notes the scope so any swapped name
+/// depending on it settles at commit.
+pub(crate) fn record_carried_drop_fact_in(
+    txn: &redb::WriteTransaction,
+    fact: &DropFact,
+) -> Result<bool> {
+    let mut wrote = false;
+    {
+        let mut table = txn.open_table(tables::DROP_FACTS)?;
+        let key = fact_key(fact.scope, &fact.stamp);
+        let value = fact_value(fact.names.as_ref().map(|(db, name)| (db.as_str(), name.as_str())));
+        let held = table.get(key.as_slice())?.map(|raw| raw.value().to_vec());
+        let skip = match held {
+            Some(existing) if existing == value => true,
+            Some(existing) if !existing.is_empty() && fact.names.is_none() => true,
+            _ => false,
+        };
+        if !skip {
+            table.insert(key.as_slice(), value.as_slice())?;
+            wrote = true;
+        }
+    }
+    if let Some((db, name)) = &fact.names {
+        if let Some(shadow) = shadow_id(db, name) {
+            let before = marks_in(&txn.open_table(tables::ENDED_MARKS)?, shadow)?;
+            raise(txn, shadow, &fact.stamp, |marks| &mut marks.by_parent)?;
+            let after = marks_in(&txn.open_table(tables::ENDED_MARKS)?, shadow)?;
+            if after != before {
+                wrote = true;
+            }
+        }
+        if wrote {
+            note_name(db, name);
+        }
+    }
+    if wrote {
+        note_id(fact.scope);
+    }
+    Ok(wrote)
+}
+
+/// Record a carried register drop row into `REGISTER_DROPS` (idempotent). Notes the logical id so
+/// the name settles at commit.
+pub(crate) fn record_carried_register_drop_in(
+    txn: &redb::WriteTransaction,
+    id: CollectionId,
+    stamp: &Stamp,
+    kind: u8,
+) -> Result<bool> {
+    let mut table = txn.open_table(tables::REGISTER_DROPS)?;
+    let key = fact_key(id, stamp);
+    if table.get(key.as_slice())?.is_some_and(|held| held.value() == [kind]) {
+        return Ok(false);
+    }
+    table.insert(key.as_slice(), [kind].as_slice())?;
+    note_id(id);
+    Ok(true)
+}
+
 /// The drops the register named as events of the name whose identity has `id`, with their kind byte, oldest first.
 pub(crate) fn register_drops_of(
     txn: &redb::ReadTransaction,
