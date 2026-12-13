@@ -438,14 +438,15 @@ async fn unknown_stop_route_three_rounds_binding_identity_and_gauge_lifecycle() 
         assert_eq!(r2.unknown_collection, 0, "round 2 ran scoped fetch");
         assert_eq!(stalls.repair_due(peer_a.engine.node_id(), false), None);
 
-        // Round 3: pulls window again -> stops at same entry, NO second fetch planned, gauge == 1!
+        // Round 3: pulls window again -> stops at same entry, NO second scoped fetch planned;
+        // the hidden-physical door confirms and queues a whole-database Register repair, gauge == 1.
         let r3 =
             sync_once_with(&member.engine, peer_a.addr, SECRET, None, &mut stalls).await.unwrap();
         assert_eq!(r3.unknown_collection, 1, "FB-1 round 3 stops again");
         assert_eq!(
             stalls.repair_due(peer_a.engine.node_id(), false),
-            None,
-            "FB-1 round 3 must NOT replan a second scoped fetch"
+            Some((CollectionId(0), Repair::Register)),
+            "FB-1 round 3 confirms via the hidden-physical door and queues Register (not Snapshot)"
         );
         assert_eq!(stalls.register_stops_gauge(&member.engine, None), 1, "FB-1 stops gauge == 1");
     }
@@ -628,19 +629,15 @@ async fn count_repair_refuses_scoped_fallback_for_held_hidden_physical() {
     assert_eq!(planned, 1, "replay planned first");
     sync_once_with(&member.engine, peer_a.addr, SECRET, None, &mut stalls).await.unwrap();
 
-    let (_, hidden_refused) = stalls.take_register_counts();
-    assert_eq!(
-        hidden_refused, 1,
-        "BeyondHorizon on Replay for held hidden physical refused scoped fallback"
-    );
     assert_eq!(
         stalls.repair_due(peer_node, false),
-        None,
-        "no scoped snapshot repair queued after refusal"
+        Some((stage_id, Repair::HiddenPhysicalWhole)),
+        "BeyondHorizon on Replay for held hidden physical escalates to whole-database pull, \
+         never a scoped snapshot"
     );
     assert!(
         divergence.confirmed_against(peer_node).contains(&stage_id),
-        "finding stays in divergent_collections"
+        "finding stays in divergent_collections until whole pull runs"
     );
     assert_eq!(
         member

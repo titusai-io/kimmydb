@@ -287,6 +287,80 @@ impl WholePullGate {
         );
     }
 
+    /// Set the exact pending-record fact set for `peer`'s planned Register pull (enqueuing if
+    /// absent, or updating `entry.facts` in place while preserving `due_seq` and `displace_seq`).
+    pub(crate) fn set_register_facts(&mut self, peer: NodeId, facts: BTreeSet<RegisterFact>) {
+        let key = PlannedPullKey { peer, kind: PlannedPullKind::Register };
+        if let Some(entry) = self.planned.get_mut(&key) {
+            entry.facts = facts;
+            return;
+        }
+        let seq = self.bump_seq();
+        self.planned.insert(
+            key,
+            PlannedPullEntry {
+                peer,
+                kind: PlannedPullKind::Register,
+                facts,
+                due_seq: seq,
+                displace_seq: seq,
+            },
+        );
+    }
+
+    /// Peers currently queued for a planned `Register` pull.
+    pub(crate) fn planned_register_peers(&self) -> Vec<NodeId> {
+        self.planned
+            .keys()
+            .filter(|k| k.kind == PlannedPullKind::Register)
+            .map(|k| k.peer)
+            .collect()
+    }
+
+    /// Whether `(peer, kind)` is either currently active or queued in the gate.
+    pub(crate) fn has_planned_or_active(&self, peer: NodeId, kind: PlannedPullKind) -> bool {
+        self.active.as_ref().is_some_and(|a| a.peer == peer && a.kind == kind)
+            || self.planned.contains_key(&PlannedPullKey { peer, kind })
+    }
+
+    /// Whether `(peer, fact)` is currently under R-2 register repair cooldown at `now`.
+    pub(crate) fn is_register_fact_cooling(
+        &self,
+        peer: NodeId,
+        fact: &RegisterFact,
+        now: Instant,
+    ) -> bool {
+        self.register_cooldowns.get(&(peer, *fact)).is_some_and(|until| now < *until)
+    }
+
+    /// Forget a remembered parked answer once `peer` answers `RecordedUnparked` for `fact`.
+    pub(crate) fn clear_parked_answer(&mut self, peer: NodeId, fact: RegisterFact) {
+        self.parked_answer_cooldowns.remove(&(peer, fact));
+    }
+
+    /// If `peer` either holds the active planned pull or may take the gate right now to start a
+    /// planned pull (preferring the reserved kind, else oldest due), return that kind.
+    pub(crate) fn active_or_startable_kind_for(
+        &self,
+        peer: NodeId,
+        now: Instant,
+    ) -> Option<PlannedPullKind> {
+        if let Some(active) = &self.active {
+            return (active.peer == peer).then_some(active.kind);
+        }
+        if let Some(res) = self.reservation {
+            if res.peer == peer && self.may_start(peer, res.kind, now) {
+                return Some(res.kind);
+            }
+            return None;
+        }
+        self.planned
+            .values()
+            .filter(|entry| entry.peer == peer && self.may_start(peer, entry.kind, now))
+            .min_by_key(|entry| (entry.due_seq, entry.kind))
+            .map(|entry| entry.kind)
+    }
+
     /// Remove a planned pull (discharged, dropped, or ended). Clears any matching
     /// active hold or reservation immediately.
     pub(crate) fn cancel(&mut self, peer: NodeId, kind: PlannedPullKind) {

@@ -1577,6 +1577,17 @@ impl CatchUp {
         self.replay.lock().armed
     }
 
+    /// Peers currently owing replay of this member's own origin, or `None` when a replay floor
+    /// file exists on disk that `arm_replay` has not loaded yet.
+    pub fn replay_owing_peers(&self) -> Option<BTreeSet<NodeId>> {
+        let replay = self.replay.lock();
+        if replay.armed_at.is_some() {
+            return Some(replay.owing.keys().copied().collect());
+        }
+        drop(replay);
+        if self.replay_floor_path().exists() { None } else { Some(BTreeSet::new()) }
+    }
+
     /// The persisted floor, as clamped at arm time.
     pub fn replay_floor(&self) -> kimmy_core::Hlc {
         self.replay.lock().floor

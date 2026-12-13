@@ -31,6 +31,7 @@ pub mod health;
 pub mod membership;
 pub mod peers;
 pub mod protocol;
+pub mod register_repair;
 pub mod repair_ledger;
 mod said_once;
 pub mod tls;
@@ -68,6 +69,8 @@ mod held_pull_choice_tests;
 #[cfg(test)]
 mod held_pull_turn_tests;
 
+#[cfg(test)]
+mod register_detector_cluster_tests;
 #[cfg(test)]
 mod register_scoped_tests;
 

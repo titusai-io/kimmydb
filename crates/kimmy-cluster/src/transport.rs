@@ -1520,7 +1520,8 @@ where
                 }
                 // The whole database, or the one collection a repair named
                 // (ADR-152); resumed from wherever the requester says.
-                let page = match engine.snapshot_page(after, collection) {
+                #[allow(unused_mut)]
+                let mut page = match engine.snapshot_page(after, collection) {
                     Ok(page) => page,
                     // As a window's walk: the connection ends, quietly.
                     Err(kimmy_storage::StorageError::Stopping(reason)) => {
@@ -1550,9 +1551,13 @@ where
                     }
                     Err(e) => return Err(ProtocolError::Local(e.to_string())),
                 };
+                #[cfg(test)]
+                if collection.is_none() {
+                    test_hooks::filter_whole_snapshot_page(engine.node_id(), &mut page);
+                }
                 write_frame(&mut stream, &Message::Snapshot(Box::new(page))).await?;
             }
-            Message::AskDivergence { probe, digest, definitions, register: _ } => {
+            Message::AskDivergence { probe, digest, definitions, register } => {
                 // A digest request whose cut did not decode reads as none, so the
                 // count half is answered and the connection goes on (ADR-139): said
                 // once for each peer, and counted with the other malformed frames.
@@ -1563,11 +1568,20 @@ where
                     }
                 }
                 // Metadata only, whatever `probe` is — see
-                // `Engine::all_collection_ids`. One walk answers both halves
-                // of what this node holds: the ids, and the incarnation each
-                // stands at, which is what the requester's tombstones are
-                // compared against.
-                let held = kimmy_storage::blocking(|| engine.collection_incarnations())
+                // `Engine::all_collection_ids`. Recreation physicals are covered by
+                // the register divergence exchange and omitted from the existence list.
+                let held: std::collections::BTreeMap<CollectionId, Hlc> =
+                    kimmy_storage::blocking(|| {
+                        let mut map = engine.collection_incarnations()?;
+                        let recreations: std::collections::BTreeSet<CollectionId> = engine
+                            .all_collections()?
+                            .into_iter()
+                            .filter(|c| kimmy_core::is_recreation_name(&c.name))
+                            .map(|c| c.id)
+                            .collect();
+                        map.retain(|id, _| !recreations.contains(id));
+                        Ok::<_, kimmy_storage::StorageError>(map)
+                    })
                     .map_err(|e| ProtocolError::Local(e.to_string()))?;
                 // The one document read in this exchange, bounded to the
                 // single collection the requester named (ADR-133).
@@ -1630,6 +1644,35 @@ where
                     },
                     None => None,
                 };
+                let register_reply = match register {
+                    Some(ask) => {
+                        #[cfg(test)]
+                        let page_limit = test_hooks::register_reply_page_limit(engine.node_id());
+                        #[cfg(not(test))]
+                        let page_limit = crate::protocol::MAX_REGISTER_ASK_FACTS;
+                        match kimmy_storage::blocking(|| {
+                            crate::register_repair::answer_register_ask(engine, &ask, page_limit)
+                        }) {
+                            #[allow(unused_mut)]
+                            Ok(mut reply) => {
+                                #[cfg(test)]
+                                if let Some(ref mut r) = reply {
+                                    test_hooks::override_register_fact_answers(engine.node_id(), r);
+                                }
+                                reply
+                            }
+                            Err(kimmy_storage::StorageError::Stopping(reason)) => {
+                                debug!(%reason, "stopped answering a peer's register divergence probe: this node is shutting down");
+                                return Ok(());
+                            }
+                            Err(e) => {
+                                warn!(error = %e, "could not answer a peer's register divergence probe; answering without it");
+                                None
+                            }
+                        }
+                    }
+                    None => None,
+                };
                 write_frame(
                     &mut stream,
                     &Message::Divergence {
@@ -1639,7 +1682,7 @@ where
                         digests,
                         digest_busy,
                         definitions,
-                        register: None,
+                        register: register_reply,
                     },
                 )
                 .await?;
@@ -2750,27 +2793,29 @@ fn record_page_read(
 /// cut with the span, since the record of what was asked is compared with it, and a mark that comes
 /// back once the peer vouches then counts as added. Nothing changes where nothing of this member's
 /// own is parked.
+type MarkedSpans = Vec<(kimmy_storage::MarkedRange, Vec<Hlc>)>;
+
 fn without_what_is_not_vouched(
     engine: &Engine,
     catch_up: Option<&crate::catchup::CatchUp>,
     peer: NodeId,
-    spans: Vec<(kimmy_storage::MarkedRange, Vec<Hlc>)>,
-) -> Result<Vec<(kimmy_storage::MarkedRange, Vec<Hlc>)>, ProtocolError> {
+    spans: MarkedSpans,
+) -> Result<(MarkedSpans, Vec<kimmy_core::Stamp>), ProtocolError> {
     let own = engine.origin();
-    if !spans.iter().any(|(span, _)| span.origin == own) {
-        return Ok(spans);
-    }
     let parked = kimmy_storage::blocking(|| engine.own_parked_events())
         .map_err(|e| from_storage(e, ProtocolError::Malformed))?;
-    let Some(lowest) = parked
+    let unvouched: Vec<kimmy_core::Stamp> = parked
         .iter()
+        .copied()
         .filter(|at| !catch_up.is_some_and(|catch_up| catch_up.behind.vouches(peer, at)))
-        .min()
-        .map(|at| at.hlc)
-    else {
-        return Ok(spans);
+        .collect();
+    if !spans.iter().any(|(span, _)| span.origin == own) {
+        return Ok((spans, unvouched));
+    }
+    let Some(lowest) = unvouched.iter().min().map(|at| at.hlc) else {
+        return Ok((spans, unvouched));
     };
-    Ok(spans
+    let filtered = spans
         .into_iter()
         .filter_map(|(span, mut marks)| {
             if span.origin != own {
@@ -2780,7 +2825,8 @@ fn without_what_is_not_vouched(
             let through = *marks.last()?;
             Some((kimmy_storage::MarkedRange { through, ..span }, marks))
         })
-        .collect())
+        .collect();
+    Ok((filtered, unvouched))
 }
 
 /// Apply what is kept of each peer's replay pages, where its first entry no longer stands behind
@@ -3721,8 +3767,9 @@ where
                 })
             })
             .collect();
-        let reachable =
+        let (reachable, unvouched) =
             without_what_is_not_vouched(engine, stalls.catch_up.as_deref(), their_node, reachable)?;
+        stalls.set_marks_withheld(their_node, &unvouched);
         stalls.marks_to_ask(their_node, reachable, std::time::Instant::now())
     } else {
         Vec::new()
@@ -3738,9 +3785,17 @@ where
         (behind, Some((_, Repair::Replay { from: floor }))) => {
             Some(behind.map_or(floor, |behind| behind.min(floor)))
         }
-        (behind, Some((_, Repair::Snapshot | Repair::Converge | Repair::Definitions))) => {
-            Some(behind.unwrap_or(Hlc::ZERO))
-        }
+        (
+            behind,
+            Some((
+                _,
+                Repair::Snapshot
+                | Repair::Converge
+                | Repair::Definitions
+                | Repair::Register
+                | Repair::HiddenPhysicalWhole,
+            )),
+        ) => Some(behind.unwrap_or(Hlc::ZERO)),
         (_, None) => entries_threshold(&mine, &theirs, &marked),
     };
     let Some(from) = from else {
@@ -3757,9 +3812,13 @@ where
         // own, on a busy one; see the `exhausted` branch below for the
         // other place this check runs.
         //
-        // A whole-database snapshot left to resume with this peer is moot:
-        // the position says there is nothing below the horizon to pull.
-        stalls.snapshot_forgotten(their_node, None);
+        // A whole-database snapshot left to resume with this peer is moot only
+        // when it has no non-refusal live reason (pending register records,
+        // hidden-physical count repair, or owing replay).
+        if !stalls.has_non_refusal_whole_pull_reason(engine, their_node) {
+            stalls.snapshot_forgotten(their_node, None);
+        }
+        stalls.clear_door_stops_for_peer(their_node, None);
         stalls.horizon_resolved(their_node);
         if goes_on(engine, stalls, stopped_behind, snapshot_deadline, clock)? {
             return Ok(SyncOutcome {
@@ -3796,11 +3855,23 @@ where
                 ..SyncOutcome::default()
             });
         }
-        let (findings, digest, definitions, asked) =
-            ask_divergence(engine, stream, gate.probe, context).await?;
+        let reg_prepared = stalls.prepare_register_ask(engine, their_node, &their_witnessed);
+        let reg_wire_ask = reg_prepared.as_ref().map(|(_, wire_ask)| wire_ask.clone());
+        let (findings, digest, definitions, asked, reg_reply) =
+            ask_divergence(engine, stream, gate.probe, context, reg_wire_ask).await?;
         clock.heard_now();
         stalls.record_ask(their_node, asked.as_ref());
         stalls.note_digest(their_node, digest.as_ref());
+        if let (Some((detector_ask, wire_ask)), Some(reply)) = (reg_prepared, reg_reply) {
+            stalls.process_register_reply(
+                engine,
+                their_node,
+                &theirs,
+                &detector_ask,
+                &reply,
+                &wire_ask.asked_facts,
+            );
+        }
         return Ok(SyncOutcome {
             peer: Some(their_node),
             behind_ms: behind_beyond_horizon(engine, &theirs, &mine)?,
@@ -3842,14 +3913,35 @@ where
     let mut answer = match repair {
         Some((
             collection,
-            snapshot @ (Repair::Snapshot | Repair::Converge | Repair::Definitions),
+            snapshot @ (Repair::Snapshot
+            | Repair::Converge
+            | Repair::Definitions
+            | Repair::Register
+            | Repair::HiddenPhysicalWhole),
         )) => {
-            if stalls.snapshot_resumes(their_node, Some(collection), snapshot.policy()) {
+            let scope = match snapshot {
+                Repair::Register | Repair::HiddenPhysicalWhole => None,
+                _ => Some(collection),
+            };
+            if stalls.snapshot_resumes(their_node, scope, snapshot.policy()) {
                 info!(
                     %peer,
                     collection = %collection,
-                    "repairing: resuming the peer's snapshot of the collection from where \
-                     the last round left it"
+                    ?snapshot,
+                    "repairing: resuming the peer's snapshot from where the last round left it"
+                );
+            } else if snapshot == Repair::Register {
+                warn!(
+                    %peer,
+                    "repairing: pulling the peer's whole-database snapshot for a confirmed \
+                     register divergence"
+                );
+            } else if snapshot == Repair::HiddenPhysicalWhole {
+                warn!(
+                    %peer,
+                    collection = %collection,
+                    "repairing: pulling the peer's whole-database snapshot for a confirmed count \
+                     divergence on a held hidden physical collection"
                 );
             } else if snapshot == Repair::Converge {
                 warn!(
@@ -4183,8 +4275,21 @@ where
             }
             // A release declined for want of a vouch: what was just recorded as walked past is
             // dropped, after it was recorded, so that the mark is asked of this peer again as
-            // soon as it vouches. Until then the ask is cut below it.
+            // soon as it vouches. Until then the ask is cut below it, and the declined stamps
+            // stay noted in `PassedMarks` so the register detector does not excuse them.
             if declined.get() {
+                if let Ok(parked) = kimmy_storage::blocking(|| engine.own_parked_events()) {
+                    let unvouched: Vec<kimmy_core::Stamp> = parked
+                        .into_iter()
+                        .filter(|at| {
+                            !stalls
+                                .catch_up
+                                .as_ref()
+                                .is_some_and(|cu| cu.behind.vouches(their_node, at))
+                        })
+                        .collect();
+                    stalls.record_marks_declined(their_node, &unvouched);
+                }
                 stalls.marks_ask_again(their_node, engine.origin());
             }
             match (repair, &outcome.unknown) {
@@ -4199,7 +4304,9 @@ where
                             .is_held_hidden_physical(collection)
                             .map_err(|e| from_storage(e, ProtocolError::Malformed))?
                         {
-                            stalls.note_hidden_count_fallback_refused(their_node, peer, collection);
+                            stalls.plan_hidden_physical_count_whole_pull(
+                                engine, their_node, peer, collection,
+                            );
                             stalls.repair_finished(their_node);
                         } else {
                             stalls.repair_continues(their_node, Repair::Snapshot);
@@ -4238,16 +4345,22 @@ where
                 // that did not reach the tail, and this one never will
                 // until the collection is here. Exempt from the cooldown a
                 // finished repair leaves: the stop is the reason, not a finding.
-                (None, Some(unknown))
-                    if stalls.plan_unknown_collection_fetch(their_node, unknown.id) =>
-                {
-                    warn!(
-                        %peer,
-                        collection = %unknown.id,
-                        name = unknown.name.as_deref().unwrap_or("unknown"),
-                        "planned a snapshot from this peer to repair a collection this \
-                         node lacks; the next round with it pulls the snapshot"
-                    );
+                (None, Some(unknown)) => {
+                    stalls.clear_door_stops_for_peer(their_node, Some(unknown.id));
+                    if stalls.plan_unknown_collection_fetch_for_stop(engine, their_node, unknown) {
+                        warn!(
+                            %peer,
+                            collection = %unknown.id,
+                            name = unknown.name.as_deref().unwrap_or("unknown"),
+                            "planned a snapshot from this peer to repair a collection this \
+                             node lacks; the next round with it pulls the snapshot"
+                        );
+                    }
+                }
+                (None, None) => {
+                    // Window round got past without stopping at an unknown collection: reset the
+                    // hidden-physical door's stop count for this peer.
+                    stalls.clear_door_stops_for_peer(their_node, None);
                 }
                 _ => {}
             }
@@ -4255,27 +4368,25 @@ where
         }
         // The peer has collected what we need — or a repair asked for
         // its snapshot outright. Fall back to current state: the whole
-        // database for the horizon, the one collection for the repair
+        // database for the horizon, register repairs, or hidden-physical
+        // count repairs; the one collection for ordinary scoped repairs
         // (ADR-152). A pull that does not finish inside the round leaves
         // its pages applied and its cursor with `stalls`, and the next
         // round with this peer goes on from there.
-        //
-        // A count repair's replay the peer cannot serve (it holds that history
-        // only as a snapshot's state, ADR-224, or the collection's creation has
-        // left its oplog) falls back to that collection's snapshot too
-        // (ADR-236): pulled as the whole database, every repeat of it was a
-        // whole-database pull that marked this member catching up.
         Message::BeyondHorizon {} => {
             if let Some((collection, Repair::Replay { .. })) = repair
                 && engine
                     .is_held_hidden_physical(collection)
                     .map_err(|e| from_storage(e, ProtocolError::Malformed))?
             {
-                stalls.note_hidden_count_fallback_refused(their_node, peer, collection);
+                stalls.plan_hidden_physical_count_whole_pull(engine, their_node, peer, collection);
                 stalls.repair_finished(their_node);
                 return Ok(SyncOutcome::default());
             }
-            let scope = repair.map(|(collection, _)| collection);
+            let scope = match repair {
+                Some((_, Repair::Register | Repair::HiddenPhysicalWhole)) | None => None,
+                Some((collection, _)) => Some(collection),
+            };
             let policy = repair.map_or(kimmy_storage::SnapshotPolicy::All, |(_, r)| r.policy());
             // An ordinary pull refused by a peer is set aside once rather than
             // answered with a whole-database snapshot at once (ADR-224): the
@@ -4310,14 +4421,52 @@ where
             // holds, and until it has arrived the member is stale: it says so
             // (ADR-202). Only a scope of `None` marks: a repair's snapshot of one
             // collection is the ordinary machinery on a member that is current.
-            //
-            // Marked at the ask only as the pull begins; one already held marks when a
-            // page of it arrives (`pull_snapshot`), so that an operator's delete of the
-            // marker stands through attempts that bring nothing. A mark that could not
-            // be written fails the join before any snapshot page is requested or applied,
-            // so a member never pulls snapshot state while unmarked and reachable by
-            // clients. The begin makes the pull's record and is this round's movement.
             if scope.is_none() {
+                if let Some((collection, planned_repair)) = repair {
+                    match planned_repair {
+                        Repair::Register => {
+                            let claimed = stalls.claim_gate_for_planned_pull(
+                                their_node,
+                                crate::whole_pull_gate::PlannedPullKind::Register,
+                            );
+                            if claimed {
+                                stalls.round.asked_planned_first_page = true;
+                            }
+                            let record_ids = stalls.note_register_pull_active(their_node);
+                            if !record_ids.is_empty() {
+                                let _ = kimmy_storage::blocking(|| {
+                                    engine.attach_snapshot_progress_register_records(
+                                        their_node,
+                                        &record_ids,
+                                    )
+                                });
+                            }
+                        }
+                        Repair::HiddenPhysicalWhole => {
+                            let claimed = stalls.claim_gate_for_planned_pull(
+                                their_node,
+                                crate::whole_pull_gate::PlannedPullKind::HiddenPhysicalCount(
+                                    collection,
+                                ),
+                            );
+                            if claimed {
+                                stalls.round.asked_planned_first_page = true;
+                            }
+                            let _ = kimmy_storage::blocking(|| {
+                                engine.attach_snapshot_progress_count_hidden(their_node, collection)
+                            });
+                        }
+                        _ => {}
+                    }
+                } else {
+                    // Ordinary wire `BeyondHorizon`: persist `by_refusal` in its own commit
+                    // before any page writes so it survives a restart ahead of page 1.
+                    let _ = kimmy_storage::blocking(|| {
+                        engine.mark_snapshot_progress_by_refusal(their_node)
+                    });
+                }
+                stalls.sync_whole_progress_metadata_from_store(engine, their_node);
+
                 let begins = stalls.whole_pull_would_begin(their_node);
                 if let Some(catch_up) = &stalls.catch_up {
                     let now = std::time::Instant::now();
@@ -4361,22 +4510,36 @@ where
                 apply_kept(engine, catch_up);
             }
             window_exhausted = pulled.complete;
-            if let Some((collection, _)) = repair
-                && pulled.complete
-            {
-                let origin = stalls.active_snapshot_origin(their_node);
-                if let Some(answer) = &pulled.register_answer {
-                    stalls.note_register_scoped_answer(
-                        engine, their_node, peer, collection, origin, answer,
-                    );
+            if pulled.complete {
+                match repair {
+                    Some((_, Repair::Register)) => {
+                        stalls.on_register_pull_completed(engine, their_node);
+                    }
+                    Some((collection, Repair::HiddenPhysicalWhole)) => {
+                        stalls.on_hidden_physical_count_completed(engine, their_node, collection);
+                    }
+                    Some((collection, _)) => {
+                        let origin = stalls.active_snapshot_origin(their_node);
+                        if let Some(answer) = &pulled.register_answer {
+                            stalls.note_register_scoped_answer(
+                                engine, their_node, peer, collection, origin, answer,
+                            );
+                        }
+                        stalls.repair_finished(their_node);
+                        info!(%peer, collection = %collection, "repair complete: snapshot pulled");
+                    }
+                    None => {
+                        // Any completed ordinary whole pull may have discharged pending register
+                        // repair records at its grant; refresh planned pulls immediately.
+                        stalls.refresh_pending_register_repairs(engine);
+                    }
                 }
-                stalls.repair_finished(their_node);
-                info!(%peer, collection = %collection, "repair complete: snapshot pulled");
             }
             // The peer no longer holds the collection (it dropped it since the finding):
             // there is nothing to converge to. Not applied, not a stall: the repair ends
             // and takes the cooldown, and the divergence check re-judges the finding.
-            if let Some((collection, _)) = repair
+            if let Some((collection, r)) = repair
+                && !matches!(r, Repair::Register | Repair::HiddenPhysicalWhole)
                 && pulled.sender_dropped
             {
                 stalls.repair_ended_transient(their_node, Transient::Dropped);
@@ -4391,7 +4554,8 @@ where
             // The first page carries the successor of the life standing here (ADR-235): the
             // repair ends as a judged end, and the count kind's snapshot of the collection,
             // which buries through ADR-235's route and has its own cooldown, is planned.
-            if let Some((collection, _)) = repair
+            if let Some((collection, r)) = repair
+                && !matches!(r, Repair::Register | Repair::HiddenPhysicalWhole)
                 && pulled.history
             {
                 stalls.repair_finished(their_node);
@@ -4399,7 +4563,9 @@ where
                     .is_held_hidden_physical(collection)
                     .map_err(|e| from_storage(e, ProtocolError::Malformed))?
                 {
-                    stalls.note_hidden_count_fallback_refused(their_node, peer, collection);
+                    stalls.plan_hidden_physical_count_whole_pull(
+                        engine, their_node, peer, collection,
+                    );
                 } else {
                     let planned = stalls.plan_repair(their_node, collection, Repair::Snapshot);
                     warn!(
@@ -4417,7 +4583,10 @@ where
         other => Err(ProtocolError::Malformed(format!("expected Entries, got {other:?}"))),
     }?;
     outcome.repairing = repair.is_some();
-    outcome.count_repair = matches!(repair, Some((_, Repair::Replay { .. } | Repair::Snapshot)));
+    outcome.count_repair = matches!(
+        repair,
+        Some((_, Repair::Replay { .. } | Repair::Snapshot | Repair::HiddenPhysicalWhole))
+    );
 
     // How far behind in time this node is after the round: the age of
     // the newest entry it holds from any origin the peer, as of the vector
@@ -4489,10 +4658,23 @@ where
             detail: stalls.definition_detail(&their_node),
             raise: stalls.raised(their_node),
         });
-        let (findings, digest, definitions, asked) =
-            ask_divergence(engine, stream, gate.probe, context).await?;
+        let reg_prepared = stalls.prepare_register_ask(engine, their_node, &their_witnessed);
+        let reg_wire_ask = reg_prepared.as_ref().map(|(_, wire_ask)| wire_ask.clone());
+        let (findings, digest, definitions, asked, reg_reply) =
+            ask_divergence(engine, stream, gate.probe, context, reg_wire_ask).await?;
+        clock.heard_now();
         stalls.record_ask(their_node, asked.as_ref());
         stalls.note_digest(their_node, digest.as_ref());
+        if let (Some((detector_ask, wire_ask)), Some(reply)) = (reg_prepared, reg_reply) {
+            stalls.process_register_reply(
+                engine,
+                their_node,
+                &theirs,
+                &detector_ask,
+                &reply,
+                &wire_ask.asked_facts,
+            );
+        }
         outcome.divergent = Some(findings.existence);
         outcome.count_probe = findings.count;
         outcome.count_probe_deferred = gate.deferred;
@@ -5053,6 +5235,12 @@ pub struct PeerStalls {
     /// One-at-a-time gate, reservation, cooldowns, and silence clock for planned whole-database
     /// repair pulls.
     whole_pull_gate: crate::whole_pull_gate::WholePullGate,
+    /// Per-peer register divergence detector, confirmation, candidate selection, and door state.
+    register_divergence: crate::register_repair::RegisterDivergenceState,
+    /// Own parked stamps withheld from each peer for want of a vouch (`without_what_is_not_vouched`).
+    marks_withheld: HashMap<NodeId, BTreeSet<kimmy_core::Stamp>>,
+    /// Own parked stamps whose release was declined at apply for want of a vouch (`marks_ask_again`).
+    marks_declined: HashMap<NodeId, BTreeSet<kimmy_core::Stamp>>,
 }
 
 /// Which route planned a scoped `Repair::Snapshot`, so a `ScopedRegisterAnswer::Physical` reply
@@ -5241,6 +5429,12 @@ pub enum Repair {
     /// index this member lacks. The repair of a confirmed definition finding. The pull
     /// ends after its one page; no document is applied.
     Definitions,
+    /// Pull the peer's whole-database snapshot (scope `None`, policy `All`) to discharge pending
+    /// register repair records. Governed by `WholePullGate`, not gated by `divergence_repair`.
+    Register,
+    /// Pull the peer's whole-database snapshot (scope `None`, policy `All`) to heal a confirmed
+    /// count divergence on a held hidden physical past replay. Governed by `WholePullGate`.
+    HiddenPhysicalWhole,
 }
 
 /// What a repair is for, which keys the planner: the count half's repairs and the
@@ -5254,6 +5448,8 @@ pub enum RepairKind {
     Digest,
     /// A confirmed definition finding: a `Definitions` pull.
     Definition,
+    /// A register divergence or hidden-physical whole-database repair.
+    Register,
 }
 
 impl Repairs {
@@ -5269,10 +5465,10 @@ impl Repairs {
 }
 
 impl RepairKind {
-    /// The loop guard's kind for a repair that has one (the count half has none).
+    /// The loop guard's kind for a repair that has one (the count and register halves have none).
     fn ledger(self) -> Option<LedgerKind> {
         match self {
-            RepairKind::Count => None,
+            RepairKind::Count | RepairKind::Register => None,
             RepairKind::Digest => Some(LedgerKind::Digest),
             RepairKind::Definition => Some(LedgerKind::Definition),
         }
@@ -5286,6 +5482,7 @@ impl Repair {
             Repair::Replay { .. } | Repair::Snapshot => RepairKind::Count,
             Repair::Converge => RepairKind::Digest,
             Repair::Definitions => RepairKind::Definition,
+            Repair::Register | Repair::HiddenPhysicalWhole => RepairKind::Register,
         }
     }
 
@@ -5294,7 +5491,10 @@ impl Repair {
         match self {
             Repair::Converge => kimmy_storage::SnapshotPolicy::Converge,
             Repair::Definitions => kimmy_storage::SnapshotPolicy::Definitions,
-            Repair::Replay { .. } | Repair::Snapshot => kimmy_storage::SnapshotPolicy::All,
+            Repair::Replay { .. }
+            | Repair::Snapshot
+            | Repair::Register
+            | Repair::HiddenPhysicalWhole => kimmy_storage::SnapshotPolicy::All,
         }
     }
 }
@@ -5538,7 +5738,7 @@ fn log_repair_end(
                 );
             }
         }
-        RepairKind::Count => {}
+        RepairKind::Count | RepairKind::Register => {}
     }
 }
 
@@ -6066,6 +6266,7 @@ impl PeerStalls {
         let active_peer = self.whole_pull_gate.active()?.peer;
         let snapshot = self.pull_hold_snapshot(active_peer);
         let decision = self.whole_pull_gate.evaluate_r1_release(now, wait, snapshot)?;
+        self.register_divergence.on_planned_pull_released(decision.peer, decision.kind);
         if decision.count_for_h
             && let Some(hold) = self.holds.get_mut(&decision.peer)
         {
@@ -6568,6 +6769,392 @@ impl PeerStalls {
         named
     }
 
+    /// Record the currently unvouched own parked stamps withheld from `peer`
+    /// (`without_what_is_not_vouched`). Also drops any declined stamp that is now vouched or
+    /// no longer parked.
+    pub(crate) fn set_marks_withheld(&mut self, peer: NodeId, unvouched: &[kimmy_core::Stamp]) {
+        if unvouched.is_empty() {
+            self.marks_withheld.remove(&peer);
+            self.marks_declined.remove(&peer);
+        } else {
+            let set: BTreeSet<kimmy_core::Stamp> = unvouched.iter().copied().collect();
+            if let Some(declined) = self.marks_declined.get_mut(&peer) {
+                declined.retain(|s| set.contains(s));
+            }
+            self.marks_withheld.insert(peer, set);
+        }
+    }
+
+    /// Record own parked stamps whose release was declined at apply for want of a vouch from
+    /// `peer` (`marks_ask_again`).
+    pub(crate) fn record_marks_declined(&mut self, peer: NodeId, stamps: &[kimmy_core::Stamp]) {
+        if !stamps.is_empty() {
+            self.marks_declined.entry(peer).or_default().extend(stamps.iter().copied());
+        }
+    }
+
+    /// Build the per-peer [`kimmy_storage::register_detector::PassedMarks`] view for `peer`:
+    /// every origin's HLC walked past in `marks_asked` plus every own parked stamp withheld or
+    /// declined for want of a vouch from `peer`.
+    pub fn passed_marks_for(&self, peer: NodeId) -> kimmy_storage::register_detector::PassedMarks {
+        let mut walked_past = VersionVector::new();
+        for ((p, origin), asked) in &self.marks_asked {
+            if *p == peer && asked.resume > Hlc::ZERO {
+                walked_past.insert(*origin, asked.resume.predecessor());
+            }
+        }
+        let mut withheld_or_declined = BTreeSet::new();
+        if let Some(set) = self.marks_withheld.get(&peer) {
+            withheld_or_declined.extend(set.iter().copied());
+        }
+        if let Some(set) = self.marks_declined.get(&peer) {
+            withheld_or_declined.extend(set.iter().copied());
+        }
+        kimmy_storage::register_detector::PassedMarks { walked_past, withheld_or_declined }
+    }
+
+    /// Snapshot of the live member list known to this loop, if any.
+    fn listed_live_members(&self) -> Option<BTreeSet<NodeId>> {
+        self.members.as_ref().map(|m| m.node_ids())
+    }
+
+    /// Build the register divergence ask for a settled contact with `peer`.
+    pub(crate) fn prepare_register_ask(
+        &mut self,
+        engine: &Engine,
+        peer: NodeId,
+        peer_witnessed: &VersionVector,
+    ) -> Option<(kimmy_storage::register_detector::RegisterDetectorAsk, crate::protocol::RegisterAsk)>
+    {
+        let passed = self.passed_marks_for(peer);
+        match self.register_divergence.build_ask(engine, peer, peer_witnessed, &passed) {
+            Ok(pair) => Some(pair),
+            Err(error) => {
+                warn!(%peer, %error, "could not build register divergence ask; skipping register half");
+                None
+            }
+        }
+    }
+
+    /// Fold a complete register divergence reply from `peer` into confirmation state and planner.
+    pub(crate) fn process_register_reply(
+        &mut self,
+        engine: &Engine,
+        peer: NodeId,
+        peer_serving_vector: &VersionVector,
+        ask: &kimmy_storage::register_detector::RegisterDetectorAsk,
+        reply: &kimmy_storage::register_detector::RegisterDetectorReply,
+        asked_facts: &[kimmy_storage::register_detector::RegisterFact],
+    ) {
+        let passed = self.passed_marks_for(peer);
+        let listed = self.listed_live_members();
+        let now = self.hold_now();
+        if let Err(error) = self.register_divergence.process_reply(
+            engine,
+            &mut self.whole_pull_gate,
+            peer,
+            peer_serving_vector,
+            ask,
+            reply,
+            asked_facts,
+            &passed,
+            listed.as_ref(),
+            now,
+        ) {
+            warn!(%peer, %error, "could not process register divergence reply");
+        }
+    }
+
+    /// Reconcile durable pending register repair records in storage with `whole_pull_gate`.
+    pub fn plan_pending_register_repairs(
+        &mut self,
+        engine: &Engine,
+        listed_live: Option<&BTreeSet<NodeId>>,
+    ) -> kimmy_storage::Result<()> {
+        let now = self.hold_now();
+        self.register_divergence.plan_pending_records(
+            engine,
+            &mut self.whole_pull_gate,
+            listed_live,
+            now,
+        )
+    }
+
+    pub(crate) fn refresh_pending_register_repairs(&mut self, engine: &Engine) {
+        let listed = self.listed_live_members();
+        let _ = self.plan_pending_register_repairs(engine, listed.as_ref());
+    }
+
+    /// Claim the whole-pull gate when a planned `Register` or `HiddenPhysicalCount` pull begins
+    /// asking its first page. Returns `true` when the gate transitioned from free to active.
+    pub(crate) fn claim_gate_for_planned_pull(
+        &mut self,
+        peer: NodeId,
+        kind: crate::whole_pull_gate::PlannedPullKind,
+    ) -> bool {
+        if self.whole_pull_gate.active().is_some_and(|a| a.peer == peer && a.kind == kind) {
+            return false;
+        }
+        let now = self.hold_now();
+        self.whole_pull_gate.take_gate_for_first_page(peer, kind, now)
+    }
+
+    /// Snapshot pending record IDs attached to `peer`'s active Register pull.
+    pub(crate) fn note_register_pull_active(&mut self, peer: NodeId) -> Vec<u64> {
+        self.register_divergence.note_register_pull_active(peer)
+    }
+
+    /// Judge a completed `Repair::Register` pull against `peer`.
+    pub(crate) fn on_register_pull_completed(&mut self, engine: &Engine, peer: NodeId) {
+        let listed = self.listed_live_members();
+        let now = self.hold_now();
+        if let Err(error) = self.register_divergence.on_register_pull_completed(
+            engine,
+            &mut self.whole_pull_gate,
+            peer,
+            listed.as_ref(),
+            now,
+        ) {
+            warn!(%peer, %error, "could not judge completed register repair pull");
+        }
+    }
+
+    /// Queue a whole-database pull through `whole_pull_gate` for a confirmed count divergence on
+    /// a held hidden physical past replay.
+    pub(crate) fn plan_hidden_physical_count_whole_pull(
+        &mut self,
+        engine: &Engine,
+        peer_node: NodeId,
+        peer_addr: SocketAddr,
+        collection: CollectionId,
+    ) -> bool {
+        let now = self.hold_now();
+        let planned = self.register_divergence.plan_hidden_physical_count_whole_pull(
+            engine,
+            &mut self.whole_pull_gate,
+            peer_node,
+            collection,
+            now,
+        );
+        if planned {
+            warn!(
+                %peer_addr,
+                node = %peer_node,
+                collection = %collection,
+                "count repair on a held hidden physical past replay planned a whole-database \
+                 snapshot pull"
+            );
+        }
+        planned
+    }
+
+    /// Judge a completed `Repair::HiddenPhysicalWhole` pull against `(peer, collection)`.
+    pub(crate) fn on_hidden_physical_count_completed(
+        &mut self,
+        engine: &Engine,
+        peer: NodeId,
+        collection: CollectionId,
+    ) {
+        let now = self.hold_now();
+        self.register_divergence.on_hidden_physical_count_completed(
+            engine,
+            &mut self.whole_pull_gate,
+            peer,
+            collection,
+            now,
+        );
+    }
+
+    /// Judge a completed hidden-physical count pull once the next count comparison arrives.
+    pub(crate) fn judge_hidden_physical_count_finding(
+        &mut self,
+        peer: NodeId,
+        collection: CollectionId,
+        still_divergent: bool,
+    ) {
+        let now = self.hold_now();
+        self.register_divergence.judge_hidden_physical_count_finding(
+            &mut self.whole_pull_gate,
+            peer,
+            collection,
+            still_divergent,
+            now,
+        );
+    }
+
+    /// Whether `(peer, collection)` has a hidden-physical count pull queued or active in the gate.
+    pub(crate) fn is_hidden_physical_count_planned_or_active(
+        &self,
+        peer: NodeId,
+        collection: CollectionId,
+    ) -> bool {
+        self.whole_pull_gate.has_planned_or_active(
+            peer,
+            crate::whole_pull_gate::PlannedPullKind::HiddenPhysicalCount(collection),
+        )
+    }
+
+    /// Whether `peer`'s stored whole-database cursor carries any non-refusal live reason
+    /// (pending register repair records, queued/active hidden-physical count repair, or owing
+    /// replay). Used to avoid forgetting a D/G/(c) cursor as "moot by position".
+    pub(crate) fn has_non_refusal_whole_pull_reason(&self, engine: &Engine, peer: NodeId) -> bool {
+        if self
+            .catch_up
+            .as_ref()
+            .and_then(|cu| cu.replay_owing_peers())
+            .is_some_and(|owing| owing.contains(&peer))
+        {
+            return true;
+        }
+        let stored = engine.snapshot_progress_for(peer).ok().flatten();
+        let mem = self.snapshots.get(&peer).filter(|p| p.scope().is_none());
+        let check = |p: &SnapshotProgress| -> bool {
+            let r = p.live_reasons();
+            if r.count_repair_hidden_collection
+                .is_some_and(|coll| self.is_hidden_physical_count_planned_or_active(peer, coll))
+            {
+                return true;
+            }
+            if !r.register_record_ids.is_empty()
+                && let Ok(records) = engine.pending_register_repair_records()
+            {
+                let pending: BTreeSet<u64> = records.into_iter().map(|rec| rec.id).collect();
+                if r.register_record_ids.iter().any(|id| pending.contains(id)) {
+                    return true;
+                }
+            }
+            false
+        };
+        stored.as_ref().is_some_and(check) || mem.is_some_and(check)
+    }
+
+    /// Copy persisted `live_reasons` and `begin_ms` from `SNAPSHOT_PROGRESS` onto the in-memory
+    /// whole-database [`SnapshotProgress`] for `peer` (initializing `begin_ms` if still `None`),
+    /// so `apply_snapshot_page` never overwrites persisted reasons or the original begin time.
+    pub(crate) fn sync_whole_progress_metadata_from_store(
+        &mut self,
+        engine: &Engine,
+        peer: NodeId,
+    ) {
+        let stored = engine.snapshot_progress_for(peer).ok().flatten();
+        let progress = self.snapshot_progress(peer, None, kimmy_storage::SnapshotPolicy::All);
+        if let Some(stored) = stored
+            && stored.scope().is_none()
+        {
+            if let Some(begin_ms) = stored.begin_ms() {
+                progress.set_begin_ms(begin_ms);
+            }
+            let src = stored.live_reasons();
+            let dst = progress.live_reasons_mut();
+            dst.by_refusal |= src.by_refusal;
+            for id in &src.register_record_ids {
+                if !dst.register_record_ids.contains(id) {
+                    dst.register_record_ids.push(*id);
+                }
+            }
+            dst.register_record_ids.sort_unstable();
+            if dst.count_repair_hidden_collection.is_none() {
+                dst.count_repair_hidden_collection = src.count_repair_hidden_collection;
+            }
+        }
+        if progress.begin_ms().is_none() {
+            progress.set_begin_ms(kimmy_storage::physical_now_ms());
+        }
+    }
+
+    /// Drop in-memory snapshot progress and hold state for `peer`'s forgotten whole-database pull.
+    pub(crate) fn forget_whole_pull_in_memory(&mut self, peer: NodeId) {
+        if self.snapshots.get(&peer).is_some_and(|p| p.scope().is_none()) {
+            self.snapshots.remove(&peer);
+        }
+        self.holds.remove(&peer);
+    }
+
+    /// Read the accumulated register divergence detector counters.
+    pub fn register_detector_counts(&self) -> crate::register_repair::RegisterDetectorCounts {
+        self.register_divergence.counts()
+    }
+
+    /// Take and zero the accumulated register divergence detector counters.
+    pub fn take_register_detector_counts(
+        &mut self,
+    ) -> crate::register_repair::RegisterDetectorCounts {
+        self.register_divergence.take_counts()
+    }
+
+    /// Handle any other repair active on `peer` when a planned whole-database pull takes the
+    /// round:
+    /// - active count `Replay`: put back into `queued` at its current floor with `stalled = 0`;
+    /// - active count scoped `Snapshot`: put back into `queued` and forget its scoped cursor so
+    ///   it starts again at page one after the whole pull;
+    /// - active/queued `Converge` or `Definitions`: abandoned via `whole_database_takes_over`.
+    fn shelve_or_takeover_for_whole_pull(&mut self, peer: NodeId) {
+        let mut forget_scoped = None;
+        if let Some(repairs) = self.repairs.get_mut(&peer)
+            && let Some((collection, active)) = repairs.active
+        {
+            match active {
+                Repair::Replay { from } => {
+                    repairs.active = None;
+                    repairs.stalled = 0;
+                    repairs.advanced = false;
+                    repairs.queued.insert((collection, RepairKind::Count), Repair::Replay { from });
+                }
+                Repair::Snapshot => {
+                    repairs.active = None;
+                    repairs.stalled = 0;
+                    repairs.advanced = false;
+                    repairs.queued.insert((collection, RepairKind::Count), Repair::Snapshot);
+                    forget_scoped = Some(collection);
+                }
+                Repair::Converge | Repair::Definitions => {}
+                Repair::Register | Repair::HiddenPhysicalWhole => {}
+            }
+        }
+        if let Some(coll) = forget_scoped
+            && self.snapshots.get(&peer).is_some_and(|p| p.scope() == Some(coll))
+        {
+            self.snapshots.remove(&peer);
+            self.forgotten_pulls.push((peer, Some(coll)));
+        }
+        self.whole_database_takes_over(peer);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_max_register_ask_facts_for_test(&mut self, max: usize) {
+        self.register_divergence.set_max_ask_facts_for_test(max);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_max_register_facts_per_record_for_test(&mut self, max: usize) {
+        self.register_divergence.set_max_facts_per_record_for_test(max);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_register_answer_for_test(
+        &mut self,
+        peer: NodeId,
+        fact: kimmy_storage::register_detector::RegisterFact,
+        answer: kimmy_storage::register_detector::RegisterFactAnswer,
+    ) {
+        self.register_divergence.record_answer_for_test(peer, fact, answer);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn known_peer_horizon_for_test(&self, peer: NodeId) -> Option<Hlc> {
+        self.register_divergence.known_peer_horizon_for_test(peer)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_register_reply_page_limit_for_test(&mut self, max: usize) {
+        self.register_divergence.set_max_reply_page_facts_for_test(max);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_reply_page_limit_for_test(&self) -> usize {
+        self.register_divergence.max_reply_page_facts()
+    }
+
     /// Forget what `peer` has served of `origin`'s span, so that the whole span is asked of it
     /// again.
     fn marks_ask_again(&mut self, peer: NodeId, origin: kimmy_core::Origin) {
@@ -6706,8 +7293,9 @@ impl PeerStalls {
                     node = %peer,
                     collection = %collection,
                     created = ?created,
-                    "this member is covered past the creation of a collection it has no record of; \
-                     replication from this peer stops at that entry until its register is repaired"
+                    "this member is covered past the creation of a collection it has no \
+                     record of; replication from this peer stops at that entry until its \
+                     register is repaired"
                 );
             }
             return false;
@@ -6717,6 +7305,72 @@ impl PeerStalls {
             repairs.snapshot_origins.insert(collection, SnapshotOrigin::UnknownFetch);
         }
         planned
+    }
+
+    /// Clear remembered door stop state for `peer` (every collection except `keep_id`, if any)
+    /// when a window round gets past without stopping or stops on a different collection.
+    pub(crate) fn clear_door_stops_for_peer(
+        &mut self,
+        peer: NodeId,
+        keep_id: Option<CollectionId>,
+    ) {
+        self.register_divergence.clear_door_stops_for_peer(peer, keep_id);
+        self.register_stops_remembered.retain(|&(p, id), _| p != peer || keep_id == Some(id));
+    }
+
+    /// Hidden-physical door entry point called by `sync_round` on an unknown-collection stop:
+    /// - Round 1: remembers the stopping entry stamp and plans a scoped snapshot fetch.
+    /// - Round 2 (`note_register_scoped_answer`): remembers `Physical { created, parked }`.
+    /// - Round 3 (same entry stamp, remembered answer standing): confirms in one write
+    ///   transaction (state-held row + pending repair record if `!parked`, or state-held row +
+    ///   WARN if `parked`), queues the whole-database pull, and returns `false` (no second scoped
+    ///   fetch). A parked answer lapses after `register_repair_cooldown` from when received.
+    pub(crate) fn plan_unknown_collection_fetch_for_stop(
+        &mut self,
+        engine: &Engine,
+        peer: NodeId,
+        unknown: &kimmy_storage::sync::UnknownCollection,
+    ) -> bool {
+        let listed = self.listed_live_members();
+        let now = self.hold_now();
+        let action = self.register_divergence.on_unknown_collection_stop(
+            engine,
+            &mut self.whole_pull_gate,
+            peer,
+            unknown.id,
+            unknown.stamp,
+            unknown.is_loss_record,
+            listed.as_ref(),
+            now,
+        );
+        match action {
+            crate::register_repair::DoorStopAction::PlanScopedFetch => {
+                let planned = self.plan_repair_from(peer, unknown.id, Repair::Snapshot, true);
+                if planned && let Some(repairs) = self.repairs.get_mut(&peer) {
+                    repairs.snapshot_origins.insert(unknown.id, SnapshotOrigin::UnknownFetch);
+                }
+                planned
+            }
+            crate::register_repair::DoorStopAction::ConfirmedAndQueued
+            | crate::register_repair::DoorStopAction::ConfirmedParkedOnly
+            | crate::register_repair::DoorStopAction::AlreadyWaiting => {
+                if let Some(&(created, _)) = self.register_stops_remembered.get(&(peer, unknown.id))
+                {
+                    self.register_stops_standing.insert((peer, unknown.id), created);
+                    if self.register_stop_warned.insert((peer, unknown.id)) {
+                        warn!(
+                            node = %peer,
+                            collection = %unknown.id,
+                            created = ?created,
+                            "this member is covered past the creation of a collection it has no \
+                             record of; replication from this peer stops at that entry until its \
+                             register is repaired"
+                        );
+                    }
+                }
+                false
+            }
+        }
     }
 
     /// Record what a scoped snapshot repair learned when the sender answered `register_answer`.
@@ -6729,10 +7383,14 @@ impl PeerStalls {
         origin: SnapshotOrigin,
         answer: &kimmy_storage::ScopedRegisterAnswer,
     ) {
-        let kimmy_storage::ScopedRegisterAnswer::Physical { created, parked, .. } = *answer else {
+        let kimmy_storage::ScopedRegisterAnswer::Physical { created, parked, recreation_logical } =
+            *answer
+        else {
             return;
         };
         let Ok(witnessed) = engine.witnessed_vector() else { return };
+        let now = self.hold_now();
+        let listed = self.listed_live_members();
         match origin {
             SnapshotOrigin::Existence => {
                 if engine.has_record_of_physical(collection, created).unwrap_or(false) {
@@ -6753,6 +7411,17 @@ impl PeerStalls {
                          belongs to the swap register and was created within this member's coverage"
                     );
                 }
+                self.register_divergence.confirm_existence_physical(
+                    engine,
+                    &mut self.whole_pull_gate,
+                    peer_node,
+                    collection,
+                    created,
+                    parked,
+                    recreation_logical,
+                    listed.as_ref(),
+                    now,
+                );
             }
             SnapshotOrigin::UnknownFetch => {
                 if created.hlc > witnessed.get(created.origin()) {
@@ -6760,6 +7429,14 @@ impl PeerStalls {
                     return;
                 }
                 self.register_stops_remembered.insert((peer_node, collection), (created, parked));
+                self.register_divergence.remember_door_physical(
+                    peer_node,
+                    collection,
+                    created,
+                    parked,
+                    recreation_logical,
+                    now,
+                );
             }
             SnapshotOrigin::Other => {}
         }
@@ -7280,6 +7957,26 @@ impl PeerStalls {
         peer: NodeId,
         peer_catching_up: bool,
     ) -> Option<(CollectionId, Repair)> {
+        // Planned whole-database pulls (register divergence repairs and hidden-physical count
+        // repairs) are governed by `WholePullGate`, exempt from the `whole_pending` promotion
+        // filter so they resume their own whole-database cursor, and take priority over any
+        // other active or queued repair on `peer`.
+        let now = self.hold_now();
+        if let Some(planned_kind) = self.whole_pull_gate.active_or_startable_kind_for(peer, now) {
+            let target = match planned_kind {
+                crate::whole_pull_gate::PlannedPullKind::Register => {
+                    Some((CollectionId(0), Repair::Register))
+                }
+                crate::whole_pull_gate::PlannedPullKind::HiddenPhysicalCount(coll) => {
+                    Some((coll, Repair::HiddenPhysicalWhole))
+                }
+                crate::whole_pull_gate::PlannedPullKind::ReplayBeyondHorizon => None,
+            };
+            if let Some((coll, repair)) = target {
+                self.shelve_or_takeover_for_whole_pull(peer);
+                return Some((coll, repair));
+            }
+        }
         let repairs = self.repairs.get_mut(&peer)?;
         // Repairs with a ledger entry that this call ends, for the loop guard.
         let mut ended: Vec<(CollectionId, RepairKind, EndData)> = Vec::new();
@@ -7499,10 +8196,16 @@ impl PeerStalls {
         let scope = self.snapshots.get(&peer).and_then(SnapshotProgress::scope);
         if let Some(repairs) = self.repairs.get_mut(&peer)
             && let Some((collection, repair)) = repairs.active
-            // Its own snapshot (a Snapshot or a Converge repair, whatever progress is
-            // held), or the snapshot of its collection a refused replay fell back to.
-            && (matches!(repair, Repair::Snapshot | Repair::Converge)
-                || scope == Some(collection))
+            // Its own snapshot (a Snapshot, Converge, Register, or HiddenPhysicalWhole repair,
+            // whatever progress is held), or the snapshot of its collection a refused replay
+            // fell back to.
+            && (matches!(
+                repair,
+                Repair::Snapshot
+                    | Repair::Converge
+                    | Repair::Register
+                    | Repair::HiddenPhysicalWhole
+            ) || scope == Some(collection))
         {
             repairs.advanced = true;
         }
@@ -7985,6 +8688,7 @@ async fn ask_divergence<S>(
     stream: &mut S,
     probe: Option<DivergenceProbe>,
     digest: Option<DigestContext<'_>>,
+    register_ask: Option<crate::protocol::RegisterAsk>,
 ) -> Result<
     (
         kimmy_storage::DivergenceFindings,
@@ -7992,6 +8696,8 @@ async fn ask_divergence<S>(
         Option<kimmy_storage::DefinitionRound>,
         // The digest ask sent, for the round report's record; `None` where none was sent.
         Option<kimmy_storage::DigestAsk>,
+        // Complete register divergence reply after merging all continuation pages.
+        Option<kimmy_storage::register_detector::RegisterDetectorReply>,
     ),
     ProtocolError,
 >
@@ -8087,28 +8793,124 @@ where
             probe: probe.as_ref().map(|p| p.id),
             digest: ask.clone(),
             definitions: definition_ask.clone(),
-            register: None,
+            register: register_ask.clone(),
         },
     )
     .await?;
-    let (peer_collections, probe_count, peer_incarnations, digests, digest_busy, definitions) =
-        match read_divergence_reply(stream).await? {
-            Message::Divergence {
-                collections,
-                probe_count,
-                incarnations,
-                digests,
-                digest_busy,
-                definitions,
-                register: None,
-            } => (collections, probe_count, incarnations, digests, digest_busy, definitions),
-            Message::Fault(reason) => return Err(ProtocolError::Fault(reason)),
-            other => {
-                return Err(ProtocolError::Malformed(format!(
-                    "expected Divergence, got {other:?}"
-                )));
+    let (
+        peer_collections,
+        probe_count,
+        peer_incarnations,
+        digests,
+        digest_busy,
+        definitions,
+        first_register,
+    ) = match read_divergence_reply(stream).await? {
+        Message::Divergence {
+            collections,
+            probe_count,
+            incarnations,
+            digests,
+            digest_busy,
+            definitions,
+            register,
+        } => (collections, probe_count, incarnations, digests, digest_busy, definitions, register),
+        Message::Fault(reason) => return Err(ProtocolError::Fault(reason)),
+        other => {
+            return Err(ProtocolError::Malformed(format!("expected Divergence, got {other:?}")));
+        }
+    };
+
+    // Merge multi-page register divergence replies (`uncollected_after` / `drops_after`).
+    let register_reply = match (register_ask, first_register) {
+        (Some(base_ask), Some(first)) => {
+            use crate::protocol::RegisterDropsReply;
+            use crate::register_repair::{MAX_REGISTER_REPLY_PAGES, merge_fact_page};
+            use kimmy_storage::register_detector::{DropCompareReply, RegisterDetectorReply};
+
+            let mut uncollected_all = std::collections::BTreeMap::new();
+            let mut uncollected_next = first.uncollected.next.clone();
+            merge_fact_page(&mut uncollected_all, first.uncollected);
+
+            let mut drops_not_compared: Option<Hlc> = None;
+            let mut drops_all = std::collections::BTreeMap::new();
+            let mut drops_next = match first.drops {
+                RegisterDropsReply::Compared(page) => {
+                    let next = page.next.clone();
+                    merge_fact_page(&mut drops_all, page);
+                    next
+                }
+                RegisterDropsReply::NotCompared { peer_horizon } => {
+                    drops_not_compared = Some(peer_horizon);
+                    None
+                }
+            };
+            let fact_answers: Vec<kimmy_storage::register_detector::RegisterFactAnswer> =
+                first.fact_answers.into_iter().map(|(_, ans)| ans).collect();
+
+            let mut page_count = 1usize;
+            while (uncollected_next.is_some() || drops_next.is_some())
+                && page_count < MAX_REGISTER_REPLY_PAGES
+            {
+                let mut next_ask = base_ask.clone();
+                next_ask.asked_facts.clear();
+                next_ask.uncollected_after = uncollected_next.clone();
+                next_ask.drops_after = drops_next.clone();
+                let want_uncollected = uncollected_next.is_some();
+                let want_drops = drops_next.is_some();
+                write_frame(
+                    stream,
+                    &Message::AskDivergence {
+                        probe: None,
+                        digest: None,
+                        definitions: None,
+                        register: Some(next_ask),
+                    },
+                )
+                .await?;
+                let next_reg = match read_divergence_reply(stream).await? {
+                    Message::Divergence { register, .. } => register,
+                    Message::Fault(reason) => return Err(ProtocolError::Fault(reason)),
+                    other => {
+                        return Err(ProtocolError::Malformed(format!(
+                            "expected Divergence continuation, got {other:?}"
+                        )));
+                    }
+                };
+                let Some(next_reg) = next_reg else {
+                    break;
+                };
+                if want_uncollected {
+                    uncollected_next = next_reg.uncollected.next.clone();
+                    merge_fact_page(&mut uncollected_all, next_reg.uncollected);
+                }
+                if want_drops {
+                    match next_reg.drops {
+                        RegisterDropsReply::Compared(page) => {
+                            drops_next = page.next.clone();
+                            merge_fact_page(&mut drops_all, page);
+                        }
+                        RegisterDropsReply::NotCompared { peer_horizon } => {
+                            drops_not_compared = Some(peer_horizon);
+                            drops_next = None;
+                        }
+                    }
+                }
+                page_count += 1;
             }
-        };
+
+            let drops = match drops_not_compared {
+                Some(peer_horizon) => DropCompareReply::NotCompared { peer_horizon },
+                None => DropCompareReply::Compared { differing: drops_all },
+            };
+            Some(RegisterDetectorReply {
+                uncollected_differing: uncollected_all,
+                drops,
+                fact_answers,
+            })
+        }
+        _ => None,
+    };
 
     // `T2`: every predicate again and the comparison, against the fresh state.
     use kimmy_storage::{DigestAnswered, DigestRound};
@@ -8214,7 +9016,13 @@ where
         probe_count,
         incarnations: peer_incarnations.into_iter().collect(),
     };
-    Ok((kimmy_storage::compare_divergence(&mine, &peer), round, definition_round, asked))
+    Ok((
+        kimmy_storage::compare_divergence(&mine, &peer),
+        round,
+        definition_round,
+        asked,
+        register_reply,
+    ))
 }
 
 /// A storage error of the digest's own: a stop is fatal to the contact, as
@@ -8913,6 +9721,107 @@ pub(crate) mod test_hooks {
             ),
             reason: kimmy_storage::ClockRefusal::Vv,
             due_in_ms: 1,
+        }
+    }
+
+    static REGISTER_REPLY_PAGE_LIMITS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<kimmy_core::NodeId, usize>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+    pub fn set_register_reply_page_limit(node: kimmy_core::NodeId, limit: Option<usize>) {
+        let mut map = REGISTER_REPLY_PAGE_LIMITS.lock().unwrap_or_else(|e| e.into_inner());
+        match limit {
+            Some(l) => {
+                map.insert(node, l.max(1));
+            }
+            None => {
+                map.remove(&node);
+            }
+        }
+    }
+
+    pub(super) fn register_reply_page_limit(node: kimmy_core::NodeId) -> usize {
+        REGISTER_REPLY_PAGE_LIMITS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&node)
+            .copied()
+            .unwrap_or(crate::protocol::MAX_REGISTER_ASK_FACTS)
+    }
+
+    static OMIT_COLLECTION_FROM_WHOLE_PAGE: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<kimmy_core::NodeId, kimmy_core::CollectionId>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+    pub fn set_omit_collection_from_whole_page(
+        node: kimmy_core::NodeId,
+        collection: Option<kimmy_core::CollectionId>,
+    ) {
+        let mut map = OMIT_COLLECTION_FROM_WHOLE_PAGE.lock().unwrap_or_else(|e| e.into_inner());
+        match collection {
+            Some(id) => {
+                map.insert(node, id);
+            }
+            None => {
+                map.remove(&node);
+            }
+        }
+    }
+
+    pub(super) fn filter_whole_snapshot_page(
+        node: kimmy_core::NodeId,
+        page: &mut kimmy_storage::SnapshotPage,
+    ) {
+        let Some(omit) = OMIT_COLLECTION_FROM_WHOLE_PAGE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&node)
+            .copied()
+        else {
+            return;
+        };
+        let key_bytes = omit.0.to_be_bytes();
+        page.collections.retain(|c| kimmy_core::CollectionId::derive(&c.db, &c.name) != omit);
+        page.documents.retain(|d| d.collection != omit);
+        page.carried.retain(|row| {
+            !(row.table == kimmy_storage::CARRY_REGISTER_STAGES && row.key.as_ref() == key_bytes)
+        });
+    }
+
+    static FORCE_FACT_ANSWER_UNPARKED: std::sync::LazyLock<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                kimmy_core::NodeId,
+                std::collections::BTreeSet<kimmy_storage::register_detector::RegisterFact>,
+            >,
+        >,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+    pub fn set_force_fact_answer_unparked(
+        node: kimmy_core::NodeId,
+        fact: kimmy_storage::register_detector::RegisterFact,
+        on: bool,
+    ) {
+        let mut map = FORCE_FACT_ANSWER_UNPARKED.lock().unwrap_or_else(|e| e.into_inner());
+        if on {
+            map.entry(node).or_default().insert(fact);
+        } else if let Some(set) = map.get_mut(&node) {
+            set.remove(&fact);
+        }
+    }
+
+    pub(super) fn override_register_fact_answers(
+        node: kimmy_core::NodeId,
+        reply: &mut crate::protocol::RegisterReply,
+    ) {
+        let map = FORCE_FACT_ANSWER_UNPARKED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(forced) = map.get(&node) else {
+            return;
+        };
+        for (fact, ans) in &mut reply.fact_answers {
+            if forced.contains(fact) {
+                *ans = kimmy_storage::register_detector::RegisterFactAnswer::RecordedUnparked;
+            }
         }
     }
 

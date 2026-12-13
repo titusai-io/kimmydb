@@ -1240,11 +1240,33 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                 // A snapshot pull recorded with a member the live list has lacked for the grace is forgotten, with its staged carry: the
                 // retention pass keeps every options row while a pull is recorded, so a pull of a member that has gone must not stay
                 // (ADR-272). Nothing is judged without a member list.
-                forget_pulls_of_unlisted_peers(
-                    &engine,
-                    &mut stalls,
-                    config.members.as_ref().map(|members| members.node_ids()).as_ref(),
-                );
+                let live_members = config.members.as_ref().map(|members| members.node_ids());
+                forget_pulls_of_unlisted_peers(&engine, &mut stalls, live_members.as_ref());
+                match &config.catch_up {
+                    Some(catch_up) => {
+                        if let Some(owing) = catch_up.replay_owing_peers() {
+                            crate::register_repair::forget_dead_whole_cursors(
+                                &engine,
+                                &mut stalls,
+                                Some(&owing),
+                                true,
+                            );
+                        }
+                    }
+                    None => {
+                        crate::register_repair::forget_dead_whole_cursors(
+                            &engine,
+                            &mut stalls,
+                            None,
+                            true,
+                        );
+                    }
+                }
+                if let Err(error) =
+                    stalls.plan_pending_register_repairs(&engine, live_members.as_ref())
+                {
+                    warn!(%error, "could not refresh pending register repair plans");
+                }
                 let probe = advance_probe_on(&mut divergence, mine_collections).map(|id| {
                     // This node's count and the vector it is judged against,
                     // from one snapshot so the vector cannot name an entry the
@@ -1789,6 +1811,11 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                                     report.divergence_checks += 1;
                                     last_check.ran(Instant::now());
                                     let count = outcome.count_probe.take();
+                                    if let Some((coll, divergent)) = count {
+                                        stalls.judge_hidden_physical_count_finding(
+                                            node, coll, divergent,
+                                        );
+                                    }
                                     if count.is_some() {
                                         report.divergence_count_compared += 1;
                                     } else if outcome.count_probe_deferred {
@@ -3629,7 +3656,9 @@ pub(crate) fn plan_count_repairs(
         if repair == Repair::Snapshot
             && engine.is_held_hidden_physical(*collection).unwrap_or(false)
         {
-            stalls.note_hidden_count_fallback_refused(node, peer, *collection);
+            if stalls.plan_hidden_physical_count_whole_pull(engine, node, peer, *collection) {
+                planned += 1;
+            }
             continue;
         }
         if stalls.plan_repair(node, *collection, repair) {
