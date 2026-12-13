@@ -5,7 +5,9 @@
 //!   s1: a drop, then a write stamped above it by a member that had not heard, no creation after: the collection stands on every member with that one document.
 //!   s2: the same with a DELETE in place of the write.   s3: the same with a DEFINITION (an index created after the drop).
 //!   s4: a write stamped AT OR BELOW the drop that arrives after it is history: the collection stays gone.
-//!   shadow: a chunk stamped above a GONE vector shadow's floor is NOT remade by P (decided by F2's rule 2): the shadow stays gone. THIS ROW FLIPS AT F2 (B2): it is a guard through P and is inverted, not deleted, when F2 gives the shadow its own remake.
+//!   shadow: when the parent is gone, a chunk stamped above a gone shadow's floor is left and does
+//!   not remake the shadow; when the parent stands, a chunk made from a version above the floor
+//!   remakes the shadow and applies without stopping.
 //! s1 to s4 were written for an earlier harness (s1, s2, s3, s5 red in the DROP-FIRST order, s4 green). This file is their P form: every row is split by the order of
 //! delivery (so a red set names the order, and P8's deletion of the `created` readers cannot flip a write-first guard unseen), each with premises, and module-local helpers.
 //!
@@ -342,9 +344,8 @@ fn chunk_of(source: i64) -> VectorRecord {
     }
 }
 
-/// FLIPS AT F2 (B2: P remakes NO shadow; the shadow's remake is F2's rule 2). A chunk stamped above a GONE vector shadow's floor is NOT remade by P: the shadow stays gone, and so does its parent (the chunk is a fact of the shadow, which has no facts of its own; a configuration makes a shadow). DEPENDS ON RULE 2 (shadows are not remade
-/// in P; a shadow's remake belongs to F2's rule 2): if P remakes a shadow this row is inverted. A GUARD, green today and through P7 (mutant: a shadow remade by its zero row, which is at or below every floor and keeps nothing standing by itself).
-/// Only the drop-first order is asserted: what the write-first order does to a chunk on a shadow dropped with its parent is the survivors path's, which this row does not claim.
+/// When the parent is gone, a chunk stamped above a gone vector shadow's floor does not remake the
+/// shadow or its parent: the row is left untaken.
 #[test]
 fn shadow_a_chunk_above_a_gone_shadows_floor_is_not_remade_when_the_drop_arrives_first() {
     let (s, _ds) = engine();
@@ -384,9 +385,69 @@ fn shadow_a_chunk_above_a_gone_shadows_floor_is_not_remade_when_the_drop_arrives
     window(&c, &chunk);
     assert!(
         c.get_collection(DB, SHADOW).is_err(),
-        "a chunk above a gone shadow's floor does not make the shadow again in P"
+        "a chunk above a gone shadow's floor does not make the shadow again when its parent is gone"
     );
     assert!(c.get_collection(DB, "orders").is_err(), "and does not make its parent");
+}
+
+/// When the parent stands, a chunk made from a version above the floor arriving while the shadow is
+/// gone remakes the shadow and applies without stopping.
+#[test]
+fn shadow_a_chunk_above_a_gone_shadows_floor_remakes_the_shadow_when_its_parent_stands() {
+    let (s, _ds) = engine();
+    let orders = s.create_collection(DB, "orders").unwrap();
+    s.insert(&orders, doc! { "_id": 1, "text": "old" }).unwrap();
+    s.configure_vectors(DB, "orders", vector_config()).expect("vectors are configured");
+    let shadow = s.vector_collection(DB, "orders").unwrap().expect("the shadow exists");
+    s.put_vectors(&shadow, &DocId::Int64(1), &[chunk_of(1)]).expect("the shadow takes a chunk");
+    let (a, _da) = engine();
+    let (b, _db) = engine();
+    let (c, _dc) = engine();
+    for m in [&a, &b, &c] {
+        window(m, &everything(&s));
+        assert!(m.get_collection(DB, SHADOW).is_ok(), "premise: the member holds the shadow");
+    }
+    assert!(a.drop_collection(DB, "orders").unwrap());
+    let d = own(&a, OpKind::DropCollection, "orders").pop().expect("the drop of the parent");
+    pause();
+    let orders_b = b.get_collection(DB, "orders").unwrap();
+    let (_, doc2_stamp) = b.insert_stamped(&orders_b, doc! { "_id": 2, "text": "new" }).unwrap();
+    let mut rec = chunk_of(2);
+    rec.source_hlc = doc2_stamp.hlc;
+    rec.set = doc2_stamp.hlc;
+    rec.source_oldest = Some(doc2_stamp.hlc);
+    rec.text = "new".into();
+    let shadow_b = b.get_collection(DB, SHADOW).unwrap();
+    b.put_vectors(&shadow_b, &DocId::Int64(2), &[rec]).expect("the chunk is written");
+    let doc2_entry: Vec<OplogEntry> = everything(&b)
+        .into_iter()
+        .filter(|e| {
+            e.stamp.node == b.node_id()
+                && e.collection == id_of("orders")
+                && e.stamp.hlc > d.stamp.hlc
+        })
+        .collect();
+    let chunk: Vec<OplogEntry> = everything(&b)
+        .into_iter()
+        .filter(|e| {
+            e.stamp.node == b.node_id()
+                && e.collection == id_of(SHADOW)
+                && e.stamp.hlc > d.stamp.hlc
+        })
+        .collect();
+    window(&c, std::slice::from_ref(&d));
+    let _ = c.purge_dropped_collection(id_of("orders"));
+    let _ = c.purge_dropped_collection(id_of(SHADOW));
+    window(&c, &doc2_entry);
+    assert!(c.get_collection(DB, "orders").is_ok(), "premise: the parent stands");
+    assert!(c.get_collection(DB, SHADOW).is_err(), "premise: the shadow is still gone");
+    window(&c, &chunk);
+    let shadow_c = c
+        .get_collection(DB, SHADOW)
+        .expect("a chunk above a gone shadow's floor remakes the shadow when its parent stands");
+    let held = c.get_vectors(&shadow_c, &DocId::Int64(2)).unwrap();
+    assert_eq!(held.len(), 1, "and the chunk is applied");
+    assert_eq!(held[0].text, "new");
 }
 
 // ---- the Redated marker row --------------------------------------------------------------------------------------------

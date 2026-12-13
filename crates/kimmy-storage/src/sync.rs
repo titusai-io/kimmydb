@@ -2172,6 +2172,8 @@ pub(crate) struct Memo {
     databases: HashMap<String, Option<Stamp>>,
     /// What is known of the collections that are not held here, read once each.
     pub(crate) gone: HashMap<CollectionId, crate::remake::GonePlan>,
+    /// Whether any standing non-shadow parent derives this id as its vector shadow, read once each.
+    pub(crate) shadow_parent: HashMap<CollectionId, bool>,
 }
 
 impl Memo {
@@ -2559,6 +2561,21 @@ impl Engine {
     }
 }
 
+/// Extract a Rule 2 shadow fact from a document/delete oplog entry, if the entry reads as a vector
+/// chunk, empty set, or chunk delete.
+fn shadow_fact_of_entry(entry: &OplogEntry) -> Option<crate::remake::ShadowFact<'_>> {
+    if !crate::vector_source::is_a_chunk_entry(entry) {
+        return None;
+    }
+    match entry.kind {
+        OpKind::Delete => Some(crate::remake::ShadowFact::Delete),
+        OpKind::Insert | OpKind::Update | OpKind::Replace => {
+            entry.body.as_deref().map(crate::remake::ShadowFact::Document)
+        }
+        _ => None,
+    }
+}
+
 impl Engine {
     /// After a replicated creation or vector configuration: where it names a vector shadow that does not stand, and its
     /// stamp is covered by what ended the parent's life, the record that says so ([`Engine::record_a_shadow_refused_as_history`],
@@ -2709,6 +2726,21 @@ impl Engine {
                 {
                     return Ok(Step::PurgePending(name));
                 }
+            } else if matches!(entry.kind, OpKind::CreateIndex | OpKind::DropIndex)
+                && self.memo_collection(memo, entry.collection)?.is_none()
+                && self.memo_has_standing_parent_for_shadow(memo, entry.collection)?
+            {
+                self.refuse_if_past_the_bound(&entry.stamp, None)?;
+                if let crate::remake::ShadowRemake::Purging { db, name, .. } = self
+                    .remake_shadow_for_entry(
+                        memo,
+                        entry.collection,
+                        entry.stamp.hlc,
+                        crate::remake::ShadowFact::Definition,
+                    )?
+                {
+                    return Ok(Step::PurgePending(format!("{db}.{name}")));
+                }
             }
             let applied = self.apply_ddl(entry, position)?;
             self.record_a_refused_shadow_of(entry)?;
@@ -2803,13 +2835,30 @@ impl Engine {
         // A document or a delete stamped above the floor of a collection that is gone here makes it again from its row, before it
         // is judged: the run is committed first, as for a schema change, since the remake takes the writer. A Q7 loss record does not (it is
         // parked by its own rule), and one that meets the drop's rows still to be purged is left untaken.
-        if !entry.kind.is_loss_record()
-            && self.memo_collection(memo, entry.collection)?.is_none()
-            && self.memo_gone_plan(memo, entry.collection)?.wants(Some(entry.stamp.hlc))
-        {
-            self.commit_run(run)?;
-            if let Some(name) = self.remake_for_an_entry(memo, entry.collection, entry.stamp.hlc)? {
-                return Ok(Step::PurgePending(name));
+        if !entry.kind.is_loss_record() && self.memo_collection(memo, entry.collection)?.is_none() {
+            if self.memo_gone_plan(memo, entry.collection)?.wants(Some(entry.stamp.hlc)) {
+                self.commit_run(run)?;
+                if let Some(name) =
+                    self.remake_for_an_entry(memo, entry.collection, entry.stamp.hlc)?
+                {
+                    return Ok(Step::PurgePending(name));
+                }
+            } else if let Some(fact) = shadow_fact_of_entry(entry)
+                && self.memo_has_standing_parent_for_shadow(memo, entry.collection)?
+            {
+                self.commit_run(run)?;
+                match self.remake_shadow_for_entry(memo, entry.collection, entry.stamp.hlc, fact)? {
+                    crate::remake::ShadowRemake::Purging { db, name, .. } => {
+                        return Ok(Step::PurgePending(format!("{db}.{name}")));
+                    }
+                    crate::remake::ShadowRemake::History => {
+                        outcome.superseded += 1;
+                        return self.history_answer(run, memo, entry, position);
+                    }
+                    crate::remake::ShadowRemake::Made(_)
+                    | crate::remake::ShadowRemake::Held
+                    | crate::remake::ShadowRemake::Unwanted => {}
+                }
             }
         }
         let collection = match self.judge_document(memo, entry, outcome)? {

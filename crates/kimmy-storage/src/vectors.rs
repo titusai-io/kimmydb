@@ -55,6 +55,8 @@ pub struct VectorWrite {
     /// The lives every record of the write names ([`VectorRecord::source_lives`]), the same on each. Empty for a write
     /// of no record, and for one made from a `document` collection.
     lives: Vec<kimmy_core::Stamp>,
+    /// Whether this write is an empty set (a delete fact, not a chunk carrying text).
+    is_empty_set: bool,
 }
 
 impl VectorWrite {
@@ -104,7 +106,8 @@ impl VectorWrite {
                 "the records of one write of the vectors of {document:?} do not name one list of lives"
             )));
         }
-        Ok(Self { document: document.clone(), docs, oldest, order, lives })
+        let is_empty_set = !records.is_empty() && records.iter().all(VectorRecord::is_empty_set);
+        Ok(Self { document: document.clone(), docs, oldest, order, lives, is_empty_set })
     }
 }
 
@@ -1390,16 +1393,20 @@ impl WriteScope<'_> {
         write: VectorWrite,
         marker: bool,
     ) -> Result<Put> {
-        let VectorWrite { document, docs, oldest, order, lives } = write;
+        let VectorWrite { document, docs, oldest, order, lives, is_empty_set } = write;
         let Some(order) = order else {
             return Ok(Put::Stored { stored: 0, replaced: 0 });
         };
         self.refuse_lives_the_parent_cannot_have(shadow, &lives, marker)?;
-        // **A set made from what the parent's bound has ended is not stored (ADR-231),** whatever its own stamp would
-        // be: it holds text a drop removed. Asked under the writer, so the bound it is judged by is the bound it lands
-        // under. The whole write is refused: nothing is written and nothing removed, the caller is told it stored
-        // none, and it is no error.
-        if self.chunks_made_from_history(shadow, oldest)? {
+        // Rule 1: a non-empty chunk set whose source version is at or below its parent's floor is
+        // dead and not stored (an empty set is a delete fact and is not judged by the parent's
+        // floor). Asked under the writer, so the bound it is judged by is the bound it lands under.
+        let effective_source = if is_empty_set {
+            None
+        } else {
+            Some(oldest.map_or(order.source_stamp.hlc, |o| o.min(order.source_stamp.hlc)))
+        };
+        if self.chunks_made_from_history(shadow, effective_source)? {
             self.engine.count_vector_source_refusals(docs.len());
             crate::vector_removal::Unnamed::History.say();
             return Ok(Put::History);
@@ -2017,48 +2024,38 @@ fn decode_vector(doc: bson::Document) -> Result<VectorRecord> {
         .map_err(|e| StorageError::Corrupt(format!("decoding vector record: {e}")))
 }
 
-/// Whether the vector chunk record `raw` belongs to a document of `parent` that
-/// cannot be live there after a drop stamped `dropped`, or was made from what
-/// the parent's bound `ended` ([`VectorRecord::source_oldest`] at or below it).
-///
-/// **The second is judged by the parent's bound and never by `dropped`:** a
-/// sweep can be for a drop of the shadow alone, which ends nothing of the
-/// parent's documents, and a client's vectors of a document unchanged since
-/// before it could not be made again.
-///
-/// - The document is **there and deleted**: yes.
-/// - The document is **there and live**: no.
-/// - The document is **not here**: undecided, and the answer is the version of
-///   the document the chunk was made from (`source_hlc`). One at or before the
-///   drop is history in this life, so it can never arrive live and the chunk
-///   goes; one after it is a document that may be on its way from another
-///   origin (the chunk from a member that embedded it, the document from one
-///   whose link is slower), so the chunk stays and the document, if it comes,
-///   finds it.
-///
-/// A record that cannot be read as a chunk is not judged orphaned.
-pub(crate) fn chunk_has_no_live_parent(
-    docs: &impl ReadableTable<(u64, &'static [u8]), &'static [u8]>,
-    parent: CollectionId,
+/// How a live record of a vector shadow stamped above a sweep's floor is classified under Rules 1
+/// and 2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShadowSweepRow {
+    /// Non-empty chunk whose source version is dead under its parent's floor (Rule 1).
+    DeadChunk,
+    /// Non-empty chunk whose source version is above its parent's floor (or non-vector record).
+    LiveChunk,
+    /// Empty set (a delete fact, never struck by Rule 1; keeps the shadow standing under Rule 2).
+    EmptySet,
+}
+
+/// Rule 1 & Rule 2 classification of a live vector shadow record `raw` stamped above a sweep's
+/// floor, under its parent's floor `ended`. Never reads the parent's document row.
+pub(crate) fn classify_shadow_record(
     ended: Option<crate::ended_marks::Floor>,
-    dropped: Hlc,
     raw: &[u8],
-) -> bool {
+) -> ShadowSweepRow {
     let Ok(Some(document)) = crate::codec::decode_doc_record(raw).and_then(|r| Ok(r.document()?))
     else {
-        return false;
+        return ShadowSweepRow::LiveChunk;
     };
-    let Ok(record) = decode_vector(document) else { return false };
-    // Made from a cell a drop of the parent took (ADR-231): history, whatever
-    // the parent's table holds under its source now.
-    if crate::vector_source::source_is_history(record.source_oldest, ended) {
-        return true;
+    let Ok(record) = decode_vector(document) else {
+        return ShadowSweepRow::LiveChunk;
+    };
+    if record.is_empty_set() {
+        return ShadowSweepRow::EmptySet;
     }
-    let Ok(key) = crate::docs::doc_key(&record.source) else { return false };
-    match docs.get((parent.0, key.as_slice())) {
-        Ok(Some(row)) => crate::codec::doc_record_header(row.value()).is_ok_and(|(_, live)| !live),
-        Ok(None) => record.source_hlc <= dropped,
-        Err(_) => false,
+    if crate::vector_source::chunk_record_is_history(&record, ended) {
+        ShadowSweepRow::DeadChunk
+    } else {
+        ShadowSweepRow::LiveChunk
     }
 }
 

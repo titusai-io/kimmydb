@@ -214,6 +214,26 @@ pub(crate) fn source_is_history(
     matches!((oldest, bound), (Some(oldest), Some(bound)) if bound.covers(oldest))
 }
 
+/// Rule 1 (the chunk rule): whether `record` is a non-empty chunk whose source version is dead
+/// under its parent's floor `bound`.
+///
+/// An empty set is a delete fact, not a chunk, and is never marked dead by its parent's floor.
+/// A non-empty chunk is dead iff `bound` covers its `source_oldest` (when present, e.g. a thinned
+/// `field` cell) or its `source_hlc` (the document version it was made from).
+pub(crate) fn chunk_record_is_history(
+    record: &VectorRecord,
+    bound: Option<impl Into<crate::ended_marks::Floor>>,
+) -> bool {
+    if record.is_empty_set() {
+        return false;
+    }
+    let effective = match record.source_oldest {
+        Some(oldest) => oldest.min(record.source_hlc),
+        None => record.source_hlc,
+    };
+    source_is_history(Some(effective), bound)
+}
+
 /// The bound of the collection `db.base`: the latest, by time, of its standing row's floor in force, what ended its id
 /// ([`crate::ended_marks::floor_at`], presence-first), and its database's drop. It is read whether the collection stands or
 /// only a record or register mark of it is held.
@@ -249,7 +269,38 @@ pub(crate) fn chunk_source_is_history(
     let Ok(record) = bson::deserialize_from_slice::<VectorRecord>(body) else {
         return Ok(false);
     };
-    Ok(source_is_history(record.source_oldest, bound_in(txn, collections, &shadow.db, base)?))
+    Ok(chunk_record_is_history(&record, bound_in(txn, collections, &shadow.db, base)?))
+}
+
+/// How a vector shadow document body classifies under Rules 1 and 2 when deciding a shadow remake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShadowBodyKind {
+    /// Body does not decode as a `VectorRecord`.
+    NotAVector,
+    /// Empty set (a delete fact, not a chunk).
+    EmptySet,
+    /// Non-empty chunk whose source version is dead under the parent's floor (Rule 1).
+    DeadChunk,
+    /// Non-empty chunk whose source version is alive under the parent's floor.
+    LiveChunk,
+}
+
+/// Classify a raw BSON vector record body under its parent's floor `bound` (Rules 1 and 2).
+pub(crate) fn classify_vector_body(
+    body: &[u8],
+    bound: Option<crate::ended_marks::Floor>,
+) -> ShadowBodyKind {
+    let Ok(record) = bson::deserialize_from_slice::<VectorRecord>(body) else {
+        return ShadowBodyKind::NotAVector;
+    };
+    if record.is_empty_set() {
+        return ShadowBodyKind::EmptySet;
+    }
+    if chunk_record_is_history(&record, bound) {
+        ShadowBodyKind::DeadChunk
+    } else {
+        ShadowBodyKind::LiveChunk
+    }
 }
 
 /// The ids a drop of `db.name`, whose id is `id`, is **recorded** under (ADR-231): the collection's, and its vector

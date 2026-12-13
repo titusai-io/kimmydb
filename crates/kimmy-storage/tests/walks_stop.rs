@@ -262,6 +262,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "the consistency check of a restore, inside its write transaction on a temporary store no node has opened: reads the carried version vector, the register's tables and the collections table once, bounded by the backup's own contents, with nothing waiting on it (ADR-272; Q6.6, unit A)",
     ),
     (
+        "remake::find_standing_parent_for_shadow",
+        "reads the collections catalogue once (cached per memo on the entries/page path) to check whether a gone vector shadow id belongs to a standing parent collection under Rule 2",
+    ),
+    (
         "engine::Engine::snapshot_pull_peers",
         "one row per peer a snapshot is under way with, the keys only, as snapshots_to_resume reads them: read once a tick by the cluster layer (ADR-272, unit P)",
     ),

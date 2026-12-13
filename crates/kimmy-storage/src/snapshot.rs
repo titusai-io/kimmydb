@@ -2531,28 +2531,66 @@ impl Engine {
                 let mut collection = self.memo_collection(&mut memo, document.collection)?;
                 // A document stamped above the floor of a collection that is gone here makes it again from its row, in the
                 // page's transaction: one whose drop's rows are not purged yet makes the page wait whole
-                if collection.is_none()
-                    && self
+                if collection.is_none() {
+                    if self
                         .memo_gone_plan(&mut memo, document.collection)?
                         .wants(Some(document.stamp.hlc))
-                {
-                    match self.remake_in_txn(&txn, document.collection, Some(document.stamp.hlc))? {
-                        Remade::Made(meta) => {
-                            remade.push((meta.db.clone(), meta.name.clone()));
-                            collection = Some(memo.put_collection(*meta));
+                    {
+                        match self.remake_in_txn(
+                            &txn,
+                            document.collection,
+                            Some(document.stamp.hlc),
+                        )? {
+                            Remade::Made(meta) => {
+                                remade.push((meta.db.clone(), meta.name.clone()));
+                                collection = Some(memo.put_collection(*meta));
+                            }
+                            Remade::Purging { id, .. } => {
+                                txn.abort()?;
+                                return Ok(SnapshotApplied {
+                                    purge_pending: Some(id),
+                                    ..Default::default()
+                                });
+                            }
+                            Remade::Held => {
+                                memo.forget_collection(document.collection);
+                                collection =
+                                    self.memo_collection(&mut memo, document.collection)?;
+                            }
+                            Remade::Unwanted => {}
                         }
-                        Remade::Purging { id, .. } => {
-                            txn.abort()?;
-                            return Ok(SnapshotApplied {
-                                purge_pending: Some(id),
-                                ..Default::default()
-                            });
+                    } else if let Some(body) = document.body.as_deref()
+                        && self
+                            .memo_has_standing_parent_for_shadow(&mut memo, document.collection)?
+                    {
+                        match self.remake_shadow_in_txn(
+                            &txn,
+                            document.collection,
+                            document.stamp.hlc,
+                            crate::remake::ShadowFact::Document(body),
+                        )? {
+                            crate::remake::ShadowRemake::Made(meta) => {
+                                remade.push((meta.db.clone(), meta.name.clone()));
+                                collection = Some(memo.put_collection(*meta));
+                            }
+                            crate::remake::ShadowRemake::Purging { id, .. } => {
+                                txn.abort()?;
+                                return Ok(SnapshotApplied {
+                                    purge_pending: Some(id),
+                                    ..Default::default()
+                                });
+                            }
+                            crate::remake::ShadowRemake::Held => {
+                                memo.forget_collection(document.collection);
+                                collection =
+                                    self.memo_collection(&mut memo, document.collection)?;
+                            }
+                            crate::remake::ShadowRemake::History => {
+                                superseded += 1;
+                                continue;
+                            }
+                            crate::remake::ShadowRemake::Unwanted => {}
                         }
-                        Remade::Held => {
-                            memo.forget_collection(document.collection);
-                            collection = self.memo_collection(&mut memo, document.collection)?;
-                        }
-                        Remade::Unwanted => {}
                     }
                 }
 
@@ -3340,23 +3378,51 @@ impl Engine {
             // A delete stamped above the floor of a collection that is gone here makes it again from its row, as a document
             // does: not under `Converge`, which repairs what stands. One whose drop's rows are not purged yet fails the page with the
             // wait, which the page's caller answers (`SnapshotApplied::purge_pending`).
-            if collection.is_none()
-                && converge.is_none()
-                && self.memo_gone_plan(memo, tombstone.collection)?.wants(Some(tombstone.stamp.hlc))
-            {
-                match self.remake_in_txn(txn, tombstone.collection, Some(tombstone.stamp.hlc))? {
-                    Remade::Made(meta) => {
-                        remade.push((meta.db.clone(), meta.name.clone()));
-                        collection = Some(memo.put_collection(*meta));
+            if collection.is_none() && converge.is_none() {
+                if self.memo_gone_plan(memo, tombstone.collection)?.wants(Some(tombstone.stamp.hlc))
+                {
+                    match self.remake_in_txn(
+                        txn,
+                        tombstone.collection,
+                        Some(tombstone.stamp.hlc),
+                    )? {
+                        Remade::Made(meta) => {
+                            remade.push((meta.db.clone(), meta.name.clone()));
+                            collection = Some(memo.put_collection(*meta));
+                        }
+                        Remade::Purging { db, name, id } => {
+                            return Err(crate::StorageError::CollectionPurging { db, name, id });
+                        }
+                        Remade::Held => {
+                            memo.forget_collection(tombstone.collection);
+                            collection = self.memo_collection(memo, tombstone.collection)?;
+                        }
+                        Remade::Unwanted => {}
                     }
-                    Remade::Purging { db, name, id } => {
-                        return Err(crate::StorageError::CollectionPurging { db, name, id });
+                } else if self.memo_has_standing_parent_for_shadow(memo, tombstone.collection)? {
+                    match self.remake_shadow_in_txn(
+                        txn,
+                        tombstone.collection,
+                        tombstone.stamp.hlc,
+                        crate::remake::ShadowFact::Delete,
+                    )? {
+                        crate::remake::ShadowRemake::Made(meta) => {
+                            remade.push((meta.db.clone(), meta.name.clone()));
+                            collection = Some(memo.put_collection(*meta));
+                        }
+                        crate::remake::ShadowRemake::Purging { db, name, id } => {
+                            return Err(crate::StorageError::CollectionPurging { db, name, id });
+                        }
+                        crate::remake::ShadowRemake::Held => {
+                            memo.forget_collection(tombstone.collection);
+                            collection = self.memo_collection(memo, tombstone.collection)?;
+                        }
+                        crate::remake::ShadowRemake::History => {
+                            *superseded += 1;
+                            continue;
+                        }
+                        crate::remake::ShadowRemake::Unwanted => {}
                     }
-                    Remade::Held => {
-                        memo.forget_collection(tombstone.collection);
-                        collection = self.memo_collection(memo, tombstone.collection)?;
-                    }
-                    Remade::Unwanted => {}
                 }
             }
             if self.is_history(

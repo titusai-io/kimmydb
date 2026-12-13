@@ -348,4 +348,214 @@ impl Engine {
             Remade::Made(_) | Remade::Held | Remade::Unwanted => None,
         })
     }
+
+    /// Cached read-only check: whether any standing non-shadow, non-stage, non-hidden collection
+    /// has `shadow_id` as its derived vector shadow id. Avoids taking the writer lock for entries
+    /// whose parent is gone or that are not vector shadows.
+    pub(crate) fn memo_has_standing_parent_for_shadow(
+        &self,
+        memo: &mut Memo,
+        shadow_id: CollectionId,
+    ) -> Result<bool> {
+        if let Some(&has) = memo.shadow_parent.get(&shadow_id) {
+            return Ok(has);
+        }
+        let has = {
+            let txn = self.db().begin_read()?;
+            let collections = txn.open_table(tables::COLLECTIONS)?;
+            find_standing_parent_for_shadow(&collections, shadow_id)?.is_some()
+        };
+        memo.shadow_parent.insert(shadow_id, has);
+        Ok(has)
+    }
+
+    /// Rule 2 shadow remake on the entries route: takes its own write transaction and resets `memo`
+    /// when a shadow is made.
+    pub(crate) fn remake_shadow_for_entry(
+        &self,
+        memo: &mut Memo,
+        shadow_id: CollectionId,
+        stamp: Hlc,
+        fact: ShadowFact<'_>,
+    ) -> Result<ShadowRemake> {
+        let txn = self.begin_write(WriterHolder::Ddl)?;
+        let res = self.remake_shadow_in_txn(&txn, shadow_id, stamp, fact)?;
+        match &res {
+            ShadowRemake::Made(meta) => {
+                txn.commit()?;
+                tracing::info!(
+                    db = %meta.db,
+                    collection = %meta.name,
+                    id = %meta.id,
+                    created = ?meta.created,
+                    "made a vector shadow again under its standing parent"
+                );
+                *memo = Memo::default();
+            }
+            ShadowRemake::Held => {
+                txn.abort()?;
+                *memo = Memo::default();
+            }
+            ShadowRemake::History | ShadowRemake::Unwanted | ShadowRemake::Purging { .. } => {
+                txn.abort()?;
+            }
+        }
+        Ok(res)
+    }
+
+    /// Rule 2 shadow remake inside the caller's write transaction:
+    ///
+    /// When `shadow_id` is gone, its parent stands (not a stage, not hidden, not swapped), and the
+    /// arriving `fact` at `stamp` is a Rule 2 fact above the floor (a live chunk under Rule 1, a
+    /// delete fact, or an own definition), remake the shadow under its standing parent.
+    ///
+    /// When the parent is gone, returns [`ShadowRemake::Unwanted`] so the gone arm leaves the row.
+    pub(crate) fn remake_shadow_in_txn(
+        &self,
+        txn: &WriteTxn<'_>,
+        shadow_id: CollectionId,
+        stamp: Hlc,
+        fact: ShadowFact<'_>,
+    ) -> Result<ShadowRemake> {
+        let (parent, shadow_name, parent_bound) = {
+            let collections = txn.open_table(tables::COLLECTIONS)?;
+            let Some(parent) = find_standing_parent_for_shadow(&collections, shadow_id)? else {
+                return Ok(ShadowRemake::Unwanted);
+            };
+            let shadow_name = kimmy_core::vector_meta::shadow_name(&parent.name);
+            if collections.get((parent.db.as_str(), shadow_name.as_str()))?.is_some() {
+                return Ok(ShadowRemake::Held);
+            }
+            let parent_bound =
+                crate::vector_source::bound_in(txn, &collections, &parent.db, &parent.name)?;
+            (parent, shadow_name, parent_bound)
+        };
+        if crate::register::has_events_in(txn, &parent.db, &parent.name)? {
+            return Ok(ShadowRemake::Unwanted);
+        }
+        if parent_bound == Some(crate::ended_marks::Floor::Ended)
+            || crate::ended_marks::register_mark_present(txn, shadow_id)?
+        {
+            return Ok(ShadowRemake::History);
+        }
+        let own_drop = crate::ended_marks::ended_at(txn, shadow_id)?;
+        let db_drop = crate::ended_marks::ended_at(txn, kimmy_core::database_drop_id(&parent.db))?;
+        let shadow_floor: Option<Hlc> = [
+            own_drop.map(|s| s.hlc),
+            db_drop.map(|s| s.hlc),
+            parent_bound.and_then(crate::ended_marks::Floor::at),
+        ]
+        .into_iter()
+        .flatten()
+        .max();
+
+        match fact {
+            ShadowFact::Document(body) => {
+                match crate::vector_source::classify_vector_body(body, parent_bound) {
+                    crate::vector_source::ShadowBodyKind::NotAVector => {
+                        return Ok(ShadowRemake::Unwanted);
+                    }
+                    crate::vector_source::ShadowBodyKind::DeadChunk => {
+                        if own_drop.is_some() || shadow_floor.is_some_and(|floor| stamp > floor) {
+                            return Ok(ShadowRemake::History);
+                        }
+                        return Ok(ShadowRemake::Unwanted);
+                    }
+                    crate::vector_source::ShadowBodyKind::EmptySet
+                    | crate::vector_source::ShadowBodyKind::LiveChunk => {}
+                }
+            }
+            ShadowFact::Delete | ShadowFact::Definition => {}
+        }
+
+        if shadow_floor.is_some_and(|floor| stamp <= floor) {
+            return Ok(ShadowRemake::Unwanted);
+        }
+
+        let created = shadow_floor.map(Hlc::successor).unwrap_or(stamp);
+        let made = self.create_collection_in_txn(
+            txn,
+            &parent.db,
+            &shadow_name,
+            false,
+            Some(created),
+            &|dropped| crate::sync::creation_is_history(created, dropped.hlc),
+            || self.next_stamp(),
+            None,
+            kimmy_core::MergePolicy::Document,
+            None,
+            None,
+            None,
+        );
+        match made {
+            Ok(InTxn::Created(mut meta, _)) => {
+                if shadow_floor.is_some() {
+                    let next = crate::late_drop::next_arrival_in(txn)?;
+                    meta.redated = Some(Redated {
+                        from: parent.created,
+                        created: meta.created,
+                        first_arrival: Some(next),
+                        arrivals_from: Some(next),
+                    });
+                    Engine::put_collection_meta(txn, &meta)?;
+                }
+                Ok(ShadowRemake::Made(meta))
+            }
+            Ok(InTxn::Exists) => Ok(ShadowRemake::Held),
+            Ok(InTxn::History) => Ok(ShadowRemake::History),
+            Err(crate::StorageError::CollectionPurging { db, name, id }) => {
+                Ok(ShadowRemake::Purging { db, name, id })
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// The kind of arriving Rule 2 fact that can remake a gone vector shadow under a standing parent.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ShadowFact<'a> {
+    /// Document body (chunk or empty set).
+    Document(&'a [u8]),
+    /// Delete fact (tombstone whose key parses as a `VectorRecord` key).
+    Delete,
+    /// Definition of the shadow's own (`CreateIndex` or `DropIndex`).
+    Definition,
+}
+
+/// Outcome of a Rule 2 shadow remake attempt.
+pub(crate) enum ShadowRemake {
+    /// The shadow was created under its standing parent.
+    Made(Box<CollectionMeta>),
+    /// The shadow already stands.
+    Held,
+    /// Dead chunk under Rule 1 or register-ended shadow/parent: history, no stop, no remake.
+    History,
+    /// Parent is gone, or not a qualifying fact above the floor: caller handles normally.
+    Unwanted,
+    /// The shadow's prior drop rows are still being purged: caller must wait.
+    Purging { db: String, name: String, id: CollectionId },
+}
+
+/// Find the standing non-shadow, non-stage, non-hidden parent collection whose derived vector
+/// shadow id equals `shadow_id`.
+fn find_standing_parent_for_shadow(
+    collections: &impl ReadableTable<(&'static str, &'static str), &'static [u8]>,
+    shadow_id: CollectionId,
+) -> Result<Option<CollectionMeta>> {
+    for row in collections.iter()? {
+        let (_, value) = row?;
+        let meta: CollectionMeta = serde_json::from_slice(value.value())?;
+        if kimmy_core::vector_meta::is_shadow(&meta.name)
+            || meta.stage.is_some()
+            || kimmy_core::is_hidden_name(&meta.name)
+        {
+            continue;
+        }
+        let derived =
+            CollectionId::derive(&meta.db, &kimmy_core::vector_meta::shadow_name(&meta.name));
+        if derived == shadow_id {
+            return Ok(Some(meta));
+        }
+    }
+    Ok(None)
 }

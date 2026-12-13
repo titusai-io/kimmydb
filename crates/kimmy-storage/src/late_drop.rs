@@ -37,7 +37,7 @@ use crate::engine::{Engine, WriterHolder, doc_range_after};
 use crate::error::Result;
 use crate::meta::CollectionMeta;
 use crate::tables;
-use crate::vector_source::{bound_in, source_is_history, sources_of, visit_run};
+use crate::vector_source::{bound_in, chunk_record_is_history, sources_of, visit_run};
 
 /// Records examined in one chunk, and removed at most: one transaction holds
 /// the writer for no more than this.
@@ -163,6 +163,11 @@ struct Chunk {
     first_arrival: Option<u64>,
     /// Whether this chunk left a record stamped after the drop, a tombstone included.
     kept: bool,
+    /// For a vector shadow: whether this chunk kept a live non-empty chunk above the floor.
+    kept_chunk: bool,
+    /// For a vector shadow: whether this chunk kept a delete fact (chunk tombstone or empty set)
+    /// stamped above the floor.
+    kept_delete_fact: bool,
     /// The vector shadow this commit removed held vectors from, with the documents it removed or thinned.
     shadow_thinned: Option<CollectionId>,
     /// Whether this commit changed what a read of the collection returns: a live record removed (one whose body does
@@ -224,7 +229,7 @@ impl HeldChunks {
         };
         let (before, mut bytes) = (self.chunks.len(), 0);
         visit_run(docs, shadow, &source, |key, stored, document, chunk| {
-            if source_is_history(chunk.source_oldest, Some(dropped.hlc)) {
+            if chunk_record_is_history(&chunk, Some(dropped.hlc)) {
                 bytes += key.len() + stored;
                 self.chunks.push((key.to_vec(), document));
             }
@@ -454,6 +459,8 @@ impl Engine {
         let mut started = false;
         let mut first_arrival: Option<u64> = None;
         let mut kept_after = false;
+        let mut kept_chunk_after = false;
+        let mut kept_delete_fact_after = false;
         loop {
             stop()?;
             // S-sweep: a stop a test armed lands here, as the node's stop does.
@@ -494,6 +501,8 @@ impl Engine {
             removed += chunk.removed + chunk.killed;
             skipped += chunk.skipped;
             kept_after |= chunk.kept;
+            kept_chunk_after |= chunk.kept_chunk;
+            kept_delete_fact_after |= chunk.kept_delete_fact;
             first_arrival = match (first_arrival, chunk.first_arrival) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
@@ -504,50 +513,44 @@ impl Engine {
                 // sweep is done, and there is no instant at which the records
                 // are gone and a straggler at the drop's own `Hlc` is refused
                 // by neither the tombstone (strict) nor the floor.
-                //
-                // A life a drop re-dated that holds nothing stamped after the
-                // drop, live or a tombstone, and no definition stamped after it,
-                // has nothing the drop kept: it is buried, in this commit, with
-                // its shadow. A delete made after the drop is a write after it
-                // (ADR-236), and is kept as a live write is: buried, the purge
-                // removed it, and a page from a member that had not heard it
-                // wrote the document back. Read from the records this sweep
-                // walked, and from the digest row, which counts tombstones and is
-                // never lowered, for one that landed in a range already walked. A
-                // shadow's rows are its parent's vectors, judged by its parent.
-                // The same keep test as the drop's: the options row above the drop, or a tombstone of one of its indexes above it,
-                // keeps the life a sweep would otherwise bury.
-                let above_the_drop = !kimmy_core::vector_meta::is_shadow(&standing.name)
-                    && (crate::register::base_options_in(&txn, standing.id)?
+                let redated = standing.is_redated();
+                let bury_now = if kimmy_core::vector_meta::is_shadow(&standing.name) {
+                    // Rule 2: a vector shadow stands iff any of the four clauses of
+                    // `shadow_stands` holds; `kept_by_the_page` stays as a hold.
+                    let facts = self.shadow_standing_facts_in_txn(
+                        &txn,
+                        &standing,
+                        dropped.hlc,
+                        kept_chunk_after,
+                        kept_delete_fact_after,
+                    )?;
+                    !kept_by_the_page && !shadow_stands(facts)
+                } else {
+                    // A life a drop re-dated that holds nothing stamped after the
+                    // drop, live or a tombstone, and no definition stamped after it,
+                    // has nothing the drop kept: it is buried, in this commit, with
+                    // its shadow. A delete made after the drop is a write after it
+                    // (ADR-236), and is kept as a live write is.
+                    let above_the_drop = crate::register::base_options_in(&txn, standing.id)?
                         .is_some_and(|row| row.at > dropped.hlc)
-                        || index_tombstone_above(&txn, standing.id, dropped.hlc)?);
-                let stamped_after = !kimmy_core::vector_meta::is_shadow(&standing.name)
-                    && (kept_after || above_the_drop || {
+                        || index_tombstone_above(&txn, standing.id, dropped.hlc)?;
+                    let stamped_after = kept_after || above_the_drop || {
                         let rows = txn.open_table(tables::LIVE_DIGESTS)?;
                         crate::live_digest::kept_row(&rows, standing.id.0)?
                             .is_some_and(|row| row.maxw.values().any(|maxw| *maxw > dropped.hlc))
-                    });
-                let live = txn
-                    .open_table(tables::LIVE_COUNTS)?
-                    .get(standing.id.0)?
-                    .map_or(0, |count| count.value())
-                    .saturating_sub((chunk.removed + chunk.killed) as u64);
-                let redated = standing.is_redated();
-                // A shadow is the parent's: while the parent stands with a vector
-                // configuration the shadow stands too, empty if need be.
-                let configured_parent = match kimmy_core::vector_meta::base_name(&standing.name) {
-                    Some(base) => {
-                        read_collection(&txn, db, base)?.is_some_and(|p| p.vector.is_some())
-                    }
-                    None => false,
+                    };
+                    let live = txn
+                        .open_table(tables::LIVE_COUNTS)?
+                        .get(standing.id.0)?
+                        .map_or(0, |count| count.value())
+                        .saturating_sub((chunk.removed + chunk.killed) as u64);
+                    redated
+                        && live == 0
+                        && !stamped_after
+                        && !kept_by_the_page
+                        && !holds_a_definition_stamped_after(&standing, dropped.hlc)
                 };
-                if redated
-                    && live == 0
-                    && !stamped_after
-                    && !configured_parent
-                    && !kept_by_the_page
-                    && !holds_a_definition_stamped_after(&standing, dropped.hlc)
-                {
+                if bury_now {
                     survived = false;
                     buried = Some(self.bury_redated_in_txn(&txn, &standing, dropped)?);
                 } else {
@@ -885,15 +888,11 @@ impl Engine {
         let mut exhausted = true;
         let mut first_arrival: Option<u64> = None;
         let mut kept = false;
+        let mut kept_chunk = false;
+        let mut kept_delete_fact = false;
         // Whether a record this chunk buries changed what a read returns (the mark, plan 1.3).
         let mut read_changed = false;
-        // A shadow row is kept only while its parent record is live: a chunk the
-        // embedding worker stamped after the drop for a parent that was swept
-        // must not keep the shadow (and with it a parentless row) alive. The
-        // worker already refuses a swept parent in its own writer scope
-        // (`document_stamp`); this is the same test for what it wrote before.
-        let parent = kimmy_core::vector_meta::base_name(&standing.name)
-            .map(|base| CollectionId::derive(&standing.db, base));
+        let is_shadow = kimmy_core::vector_meta::is_shadow(&standing.name);
         // What a drop of the parent has ended, which a chunk's source is judged by: this sweep's drop can be the
         // shadow's own.
         let parents_bound = match kimmy_core::vector_meta::base_name(&standing.name) {
@@ -964,21 +963,29 @@ impl Engine {
                 }
                 if !live {
                     // A delete after the drop is a write after it (ADR-236): it stays.
-                    kept |= stamp.hlc > dropped.hlc;
+                    if stamp.hlc > dropped.hlc {
+                        kept = true;
+                        kept_delete_fact = true;
+                    }
                     continue;
                 }
-                let orphaned = stamp.hlc > dropped.hlc
-                    && parent.is_some_and(|parent| {
-                        crate::vectors::chunk_has_no_live_parent(
-                            &docs,
-                            parent,
-                            parents_bound,
-                            dropped.hlc,
-                            value.value(),
-                        )
-                    });
-                kept |= stamp.hlc > dropped.hlc && !orphaned;
-                if stamp.hlc <= dropped.hlc || orphaned {
+                let dead_by_parent = if stamp.hlc > dropped.hlc && is_shadow {
+                    match crate::vectors::classify_shadow_record(parents_bound, value.value()) {
+                        crate::vectors::ShadowSweepRow::DeadChunk => true,
+                        crate::vectors::ShadowSweepRow::LiveChunk => {
+                            kept_chunk = true;
+                            false
+                        }
+                        crate::vectors::ShadowSweepRow::EmptySet => {
+                            kept_delete_fact = true;
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                kept |= stamp.hlc > dropped.hlc && !dead_by_parent;
+                if stamp.hlc <= dropped.hlc || dead_by_parent {
                     let decoded = match field {
                         true => codec::decode_doc_record_with_meta(value.value()),
                         false => codec::decode_doc_record(value.value()),
@@ -1094,6 +1101,8 @@ impl Engine {
             exhausted,
             first_arrival,
             kept,
+            kept_chunk,
+            kept_delete_fact,
             shadow_thinned,
         })
     }
@@ -1762,9 +1771,7 @@ impl Engine {
                     let made_from_the_ended = bson::deserialize_from_document::<
                         kimmy_core::VectorRecord,
                     >(document.clone())
-                    .is_ok_and(|chunk| {
-                        chunk.source_oldest.is_some_and(|oldest| oldest <= owed.hlc)
-                    });
+                    .is_ok_and(|chunk| chunk_record_is_history(&chunk, Some(owed.hlc)));
                     if made_from_the_ended {
                         found.push((key.value().1.to_vec(), document));
                     }
@@ -1866,6 +1873,56 @@ impl Engine {
         }
         Ok(removed)
     }
+    /// Gather the four facts of Rule 2 for `shadow` at `floor` inside the sweep's commit
+    /// transaction. Never reads `VECTOR_REMOVALS` or `META_EMPTY_SETS_COLLECTED_THROUGH`.
+    fn shadow_standing_facts_in_txn(
+        &self,
+        txn: &crate::engine::WriteTxn<'_>,
+        shadow: &CollectionMeta,
+        floor: Hlc,
+        chunk_above: bool,
+        delete_fact_above: bool,
+    ) -> Result<ShadowStandingFacts> {
+        let parent_config_above = match kimmy_core::vector_meta::base_name(&shadow.name) {
+            Some(base) => read_collection(txn, &shadow.db, base)?.is_some_and(|parent| {
+                parent.vector.is_some()
+                    && parent.vector_changed.is_none_or(|changed| changed.hlc > floor)
+            }),
+            None => false,
+        };
+        let own_definition_above = holds_a_definition_stamped_after(shadow, floor)
+            || index_tombstone_above(txn, shadow.id, floor)?;
+        Ok(ShadowStandingFacts {
+            parent_config_above,
+            chunk_above,
+            delete_fact_above,
+            own_definition_above,
+        })
+    }
+}
+
+/// The four clauses of Rule 2 for whether a vector shadow stands at `floor`.
+///
+/// Member-local removal records (`VECTOR_REMOVALS`) and the collected-empty-sets key
+/// (`META_EMPTY_SETS_COLLECTED_THROUGH`) are never read here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ShadowStandingFacts {
+    /// Clause 1: the parent holds a vector configuration above the floor.
+    pub parent_config_above: bool,
+    /// Clause 2: the shadow holds a non-empty chunk made from a version above the floor.
+    pub chunk_above: bool,
+    /// Clause 3: the shadow holds a delete fact (a chunk tombstone or an empty set) above the floor.
+    pub delete_fact_above: bool,
+    /// Clause 4: the shadow holds a definition of its own (ordinary index or index tombstone) above the floor.
+    pub own_definition_above: bool,
+}
+
+/// Rule 2: the single predicate deciding whether a vector shadow stands.
+pub(crate) fn shadow_stands(facts: ShadowStandingFacts) -> bool {
+    facts.parent_config_above
+        || facts.chunk_above
+        || facts.delete_fact_above
+        || facts.own_definition_above
 }
 
 /// The time up to which `shadow`'s own facts say it owes a sweep: its drop record, or the sweep its row records.

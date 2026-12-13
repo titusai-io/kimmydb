@@ -256,7 +256,7 @@ impl crate::Engine {
         let (gone, kept): (Vec<RunRow>, Vec<RunRow>) = held.rows.into_iter().partition(|row| {
             row.named
                 && row.record.as_ref().is_some_and(|record| {
-                    crate::vector_source::source_is_history(record.source_oldest, bound)
+                    crate::vector_source::chunk_record_is_history(record, bound)
                 })
         });
         Ok((gone, Held { rows: kept }))

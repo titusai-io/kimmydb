@@ -1889,8 +1889,10 @@ fn running_the_drop_again_finishes_a_pass_that_was_stopped() {
 fn calls_of_the_source_test() -> Vec<(String, String)> {
     let asks = [
         "source_is_history(",
+        "chunk_record_is_history(",
         "refuses_chunk_of_history",
-        "chunk_has_no_live_parent(",
+        "classify_shadow_record(",
+        "classify_vector_body(",
         "chunks_made_from_history(",
     ];
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -1923,29 +1925,39 @@ fn a_vectors_source_is_judged_only_where_the_list_says() {
     let allowed: &[(&str, &str)] = &[
         // The local write of a chunk set, and the test it asks.
         ("docs.rs", "Ok(crate::vector_source::source_is_history(oldest, bound))"),
-        ("vectors.rs", "if self.chunks_made_from_history(shadow, oldest)? {"),
+        ("vectors.rs", "if self.chunks_made_from_history(shadow, effective_source)? {"),
         // A held set that is history by the bound is removed first, wherever the order of the sets is asked.
-        ("vector_set.rs", "crate::vector_source::source_is_history(record.source_oldest, bound)"),
-        // A rewind's fold, over a vector row never applied here: one made from removed text is not put back.
+        ("vector_set.rs", "crate::vector_source::chunk_record_is_history(record, bound)"),
+        // A rewind's fold and planner: rows made from removed text are struck as history.
+        ("rewind.rs", "&& crate::vector_source::chunk_source_is_history("),
+        ("vector_rewind.rs", "&& crate::vector_source::source_is_history(row.oldest, bound)"),
+        ("vector_rewind.rs", "&& crate::vector_source::source_is_history(row.oldest, bound)"),
         (
-            "rewind.rs",
-            "&& crate::vector_source::chunk_source_is_history(&txn, &stored, meta, body)?",
+            "vector_rewind.rs",
+            "&& crate::vector_source::source_is_history(row.record.source_oldest, bound);",
         ),
         // A replicated entry into a standing vector collection.
         ("sync.rs", "&& self.refuses_chunk_of_history(&collection, body)?"),
+        // Shadow remake under a standing parent.
+        ("remake.rs", "match crate::vector_source::classify_vector_body(body, parent_bound) {"),
         // A page's row, and a converge page's.
         ("snapshot.rs", "&& self.refuses_chunk_of_history_in(&txn, shadow, body)?"),
         ("snapshot.rs", "&& self.refuses_chunk_of_history_in(&txn, shadow, body)?"),
-        // The vector collection's own sweep: whether a row stamped after the drop has a live parent, and the test it
-        // asks.
-        ("late_drop.rs", "crate::vectors::chunk_has_no_live_parent("),
-        ("vectors.rs", "if crate::vector_source::source_is_history(record.source_oldest, ended) {"),
-        // The parent's sweep, over the vectors held of what it removes or thins.
-        ("late_drop.rs", "if source_is_history(chunk.source_oldest, Some(dropped.hlc)) {"),
-        // The helper for a row with a body, over what is committed and as a writer sees it.
+        // The vector collection's own sweep: Rule 1 classification without reading the parent's row.
+        (
+            "late_drop.rs",
+            "match crate::vectors::classify_shadow_record(parents_bound, value.value()) {",
+        ),
+        ("vectors.rs", "if crate::vector_source::chunk_record_is_history(&record, ended) {"),
+        // The parent's sweep, over the vectors held of what it removes or thins, and the source walk.
+        ("late_drop.rs", "if chunk_record_is_history(&chunk, Some(dropped.hlc)) {"),
+        ("late_drop.rs", ".is_ok_and(|chunk| chunk_record_is_history(&chunk, Some(owed.hlc)));"),
+        // The helpers for a row with a body, over what is committed and as a writer sees it.
+        ("vector_source.rs", "source_is_history(Some(effective), bound)"),
+        ("vector_source.rs", "if chunk_record_is_history(&record, bound) {"),
         (
             "vector_source.rs",
-            "Ok(source_is_history(record.source_oldest, bound_in(txn, collections, &shadow.db, base)?))",
+            "Ok(chunk_record_is_history(&record, bound_in(txn, collections, &shadow.db, base)?))",
         ),
         (
             "vector_source.rs",
@@ -2125,6 +2137,7 @@ fn a_document_thinned_ahead_of_the_sweep(config: VectorConfig) -> ThinnedAhead {
     assert_eq!(a.put_vectors(&new_vectors, &id, &chunk).unwrap(), 1, "premise");
     let mut fillers = chunks_of(FILLER_VECTORS, SHADOW_ROWS);
     for filler in &mut fillers {
+        filler.source_hlc = Hlc::new(dropped.hlc.wall_ms + 60_000, 0);
         filler.source_oldest = None;
         filler.source_lives = a_life_nobody_holds();
     }
@@ -2517,6 +2530,7 @@ fn a_held_vector_collection_that_owes_the_drop_nothing() -> HeldAhead {
     assert_eq!(a.put_vectors(&new_vectors, &id, &chunk).unwrap(), 1, "premise");
     let mut fillers = chunks_of(FILLER_VECTORS, SHADOW_ROWS);
     for filler in &mut fillers {
+        filler.source_hlc = Hlc::new(dropped.hlc.wall_ms + 60_000, 0);
         filler.source_oldest = None;
         filler.source_lives = a_life_nobody_holds();
     }
@@ -3423,6 +3437,7 @@ fn every_writer_of_the_documents_table_is_listed() {
         ("modify.rs", 1),
         ("rewind.rs", 3),
         ("snapshot.rs", 1),
+        ("vector_rewind.rs", 1),
     ]
     .into_iter()
     .map(|(file, calls)| (file.to_string(), calls))

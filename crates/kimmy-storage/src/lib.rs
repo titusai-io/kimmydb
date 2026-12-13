@@ -612,6 +612,8 @@ mod remake_page_tests;
 #[cfg(test)]
 mod shadow_forcing_tests;
 #[cfg(test)]
+mod shadow_rules_tests;
+#[cfg(test)]
 mod survivor_rows_tests;
 #[cfg(test)]
 mod tombstone_id_tests;

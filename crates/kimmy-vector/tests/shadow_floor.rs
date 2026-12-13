@@ -1184,11 +1184,11 @@ fn the_row_ahead_of_its_shadow(maker: &Engine, on: &Engine, dropped: Stamp) {
     assert_eq!(
         (left, vectors_of(on, 5), served(on)),
         (
-            (1, 0, true),
+            (0, 0, false),
             vec!["new five".to_string()],
             vec![("Int64(5)".to_string(), "new five".to_string())],
         ),
-        "CLAIM: the row ahead of its shadow is left, and once the shadow stands it is applied and served"
+        "CLAIM: where the parent stands, the row ahead of its shadow remakes the shadow and is applied without stopping"
     );
 }
 
@@ -1433,7 +1433,7 @@ fn a_new_shadows_row_made_from_before_the_shadows_drop_is_left_and_then_applied(
     m.apply_batch(&again).unwrap();
     assert_eq!(
         (left, vectors_of(&m, 1)),
-        ((1, 0, true), vec!["one".to_string()]),
-        "CLAIM: the row ahead of its shadow is left, and then applied"
+        ((0, 0, false), vec!["one".to_string()]),
+        "CLAIM: where the parent stands, the row ahead of its shadow remakes the shadow and is applied without stopping"
     );
 }

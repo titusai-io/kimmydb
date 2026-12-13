@@ -66,8 +66,8 @@ use crate::{
     StorageError, SyncOutcome, WalkScope, codec, tables,
 };
 
-/// Whether the vector shadows are compared. They come with the commits that build the shadow's rules; no schedule here makes one.
-const SHADOWS: bool = false;
+/// Whether the vector shadows are compared.
+const SHADOWS: bool = true;
 
 /// Swapped names: fixed schedules, and a stage's creator that lost what it made.
 #[path = "eq_swapped_tests.rs"]
