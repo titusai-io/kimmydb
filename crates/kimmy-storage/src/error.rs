@@ -119,6 +119,12 @@ pub enum StorageError {
     )]
     SwappedNameKeepsNoVectors { db: String, logical: String, change: &'static str },
 
+    /// A point-in-time rewind could not put back the vectors of one or more documents in a
+    /// collection the server does not embed (`byo`, vectors turned off, or a vector collection
+    /// without a standing parent). Nothing was written, and every affected document is listed.
+    #[error("{}", format_missing_vectors(.0))]
+    MissingVectors(Vec<crate::rewind::MissingVectorDoc>),
+
     /// A vector configuration refused because a replacing `$out` of the name is in flight here: a stage of `logical` is held, and
     /// its effective deadline (`deadline`) has not passed on this member's clock (ADR-272, decision 12; Q6.5-1). Nothing was changed,
     /// and the caller may retry: the refusal ends when the swap completes or is abandoned, and a stage past its deadline is an
@@ -332,6 +338,26 @@ fn unparseable_filter_remedy(found: u8) -> &'static str {
          directory and let the member catch up from its peers, or restore a backup taken \
          before the upgrade"
     }
+}
+
+fn format_missing_vectors(missing: &[crate::rewind::MissingVectorDoc]) -> String {
+    use std::fmt::Write as _;
+    let mut out = format!(
+        "cannot rewind: {} document(s) have vectors at the target time that cannot be put back. \
+         Nothing was modified.\n\
+         In a cluster, if another member's restore did not stop, you do not need to restore this \
+         member: start it on an empty data directory, let it join that member, and it will take \
+         the vectors by snapshot.\n\
+         Otherwise, re-run with --allow-missing-vectors to go on without them. With \
+         --allow-missing-vectors, those documents are left without vectors on every member, not \
+         only on this one.\n\
+         Affected documents:",
+        missing.len()
+    );
+    for doc in missing {
+        let _ = write!(out, "\n  {}.{} {}", doc.db, doc.collection, doc.id);
+    }
+    out
 }
 
 // redb splits failures across several error types that all mean "the storage

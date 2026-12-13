@@ -274,11 +274,9 @@ fn two_sets_that_arrive_after_t_with_t_between_them_put_back_the_first_alone() {
     assert!(answer.is_ok(), "CLAIM: the cause is known, so the rewind goes through: {answer:?}");
 }
 
-/// P3. Y deletes the document (stamped below T); X takes the delete after T and cleans up after T. A rewind of X to T.
-/// M1 and M2 answer alike: the cleanup, a write of this member's own, is undone and the vectors of the deleted document
-/// are back. Rewind does not yet suppress restoration of rows removed before T by an arrival after T.
+/// P3. Y deletes the document (stamped below T); X takes the delete after T and cleans up after T. A rewind of X to T
+/// leaves no vectors of the deleted document standing.
 #[test]
-#[ignore = "rewind does not yet consult refusal records to suppress restoring sets superseded before the target"]
 fn a_delete_stamped_before_t_and_cleaned_up_after_t_leaves_no_vectors_of_the_deleted_document() {
     let (x, y) = x_and_y();
     later();

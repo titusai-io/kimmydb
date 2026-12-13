@@ -348,7 +348,6 @@ fn a_rewind_after_a_refusal_does_not_put_back_the_refused_set() {
 }
 
 #[test]
-#[ignore = "rewind does not yet read refusal records"]
 fn a_rewind_to_a_time_between_the_two_sets_restores_the_one_that_was_refused() {
     let (x, y, z) = z_holds_the_higher_set(&[(0, "x zero"), (1, "x one")]);
     let xs = vector_entries_of(&x);

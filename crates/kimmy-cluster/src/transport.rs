@@ -1001,6 +1001,7 @@ fn is_local_failure(e: &kimmy_storage::StorageError) -> bool {
         // A client's vector configuration refused because the name was swapped, or has a swap in flight (ADR-272, decision 12):
         // nobody's failure, and never an apply's.
         | E::SwappedNameKeepsNoVectors { .. }
+        | E::MissingVectors(_)
         | E::SwapInFlight { .. }
         // A client's vector put or delete refused because this member lacks the version of the document its vectors
         // were made from: nobody's failure, and never an apply's.

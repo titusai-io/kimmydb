@@ -1075,6 +1075,9 @@ const LISTED_DECODERS: &[&str] = &[
     "kimmy-storage/src/docs.rs::apply_remote_in_txn",
     "kimmy-storage/src/empty_collector.rs::empty_set_of",
     "kimmy-storage/src/late_drop.rs::walk_the_shadows_sources",
+    "kimmy-storage/src/rewind.rs::rewind_to_with",
+    "kimmy-storage/src/vector_rewind.rs::entry_source",
+    "kimmy-storage/src/vector_rewind.rs::plan_vector_documents",
     "kimmy-storage/src/vector_set.rs::read_run_in",
     "kimmy-storage/src/vector_set.rs::vector_record_of",
     "kimmy-storage/src/vector_source.rs::chunk_source_is_history",
@@ -1087,6 +1090,7 @@ const LISTED_DECODERS: &[&str] = &[
     "kimmy-storage/src/vectors.rs::for_each_vector",
     "kimmy-storage/src/vectors.rs::names",
     "kimmy-storage/src/vectors.rs::read",
+    "kimmy-storage/src/vectors_owed.rs::pay_vectors_owed_batch",
     "kimmy-vector/src/index.rs::load_record",
 ];
 

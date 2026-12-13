@@ -65,6 +65,13 @@ pub enum Command {
         /// is honoured only for a store on that epoch.
         #[arg(long)]
         replace: bool,
+        /// Go on where the vectors of a document at the target time cannot be put back: leave
+        /// those documents without vectors on every member, and list them.
+        #[arg(
+            long,
+            help = "Go on where the vectors of a document at the target time cannot be put back: leave those documents without vectors on every member, and list them."
+        )]
+        allow_missing_vectors: bool,
     },
     /// Verify a stopped node's store against redb's page checksums, then exit.
     ///

@@ -1100,3 +1100,251 @@ fn a_pass_that_stops_at_its_budget_resumes_where_it_stopped_and_the_cutoff_rises
         "CLAIM: a pass that reaches the end starts from the top next time"
     );
 }
+
+// -- Rewind rows over cutoff, converge, history-first O3, and resume_hlc (RW-20f3, RW-20g, RW-31l2, RW-34, RW-46, RW-47) --
+
+/// RW-20 (f) leg 3: An empty set past the empty-set cutoff refused by a page under a later set S2;
+/// rewinding to T between them leaves nothing (not S1, not the empty set) and is not refused.
+#[test]
+fn rw20f_leg3_refused_empty_set_past_cutoff_leaves_nothing_on_rewind() {
+    let z = member();
+    let x = member();
+    let t0 = crate::physical_now_ms() + 10;
+    let mk = |off: u64| Hlc::new(t0 + off, 0);
+    // S1 (id +100, stamp +110) held on Z, empty-set cutoff raised to +300.
+    arrive(
+        &z,
+        vec![
+            row_entry(&z, SetOf { version: mk(50), id: mk(100) }, 0, "s1 zero", mk(110)),
+            row_entry(&z, SetOf { version: mk(50), id: mk(100) }, 1, "s1 one", mk(111)),
+        ],
+    );
+    z.engine.test_raise_empty_sets_collected_through(mk(300)).unwrap();
+    // X holds E (id +200 <= cutoff +300, stamp +210).
+    arrive(&x, vec![row_entry(&x, SetOf { version: mk(50), id: mk(200) }, 0, "", mk(210))]);
+    // After T = mk(250): S2 (id +400, stamp +410) replaces S1 on Z.
+    let t = mk(250);
+    arrive(&z, vec![row_entry(&z, SetOf { version: mk(50), id: mk(400) }, 0, "s2 zero", mk(410))]);
+    // E arrives on Z by a page (refused under S2, kept whole in VECTOR_REMOVALS).
+    by_a_page(&z, &x, false);
+
+    z.engine.rewind_to(t).expect("CLAIM: rewind goes through without refusal");
+    assert!(texts(&z.engine).is_empty(), "CLAIM: S1 is NOT put back");
+    assert!(!holds_an_empty_set(&z.engine), "CLAIM: empty set past cutoff is NOT left");
+}
+
+/// RW-20 (g): By a page, an empty set E past the cutoff arrives with nothing held (clause (iii)
+/// refuses and names it). Then a lower set L arrives and is held, then a later set S2 (> T).
+/// Rewinding to T between L and S2 leaves nothing (L is NOT put back).
+#[test]
+fn rw20g_page_empty_set_past_cutoff_bars_lower_set_on_rewind() {
+    let z = member();
+    let x = member();
+    let t0 = crate::physical_now_ms() + 10;
+    let mk = |off: u64| Hlc::new(t0 + off, 0);
+    z.engine.test_raise_empty_sets_collected_through(mk(300)).unwrap();
+    // X holds E (id +200 <= cutoff +300, stamp +210).
+    arrive(&x, vec![row_entry(&x, SetOf { version: mk(50), id: mk(200) }, 0, "", mk(210))]);
+    // E arrives on empty Z by a page -> clause (iii) refuses E and names it in VECTOR_REMOVALS.
+    by_a_page(&z, &x, false);
+    assert!(!holds_an_empty_set(&z.engine), "premise: E refused under cutoff");
+    assert!(!records(&z.engine).is_empty(), "premise: clause (iii) named E");
+
+    // Lower set L (id +100 < +200, stamp +220) arrives and is held.
+    arrive(&z, vec![row_entry(&z, SetOf { version: mk(50), id: mk(100) }, 0, "lower L", mk(220))]);
+    assert_eq!(texts(&z.engine), ["lower L"], "premise: L is held");
+    let t = mk(250);
+
+    // Later set S2 (id +400, stamp +410 > T) arrives and replaces L.
+    arrive(&z, vec![row_entry(&z, SetOf { version: mk(50), id: mk(400) }, 0, "s2", mk(410))]);
+
+    z.engine.rewind_to(t).expect("CLAIM: rewind goes through");
+    assert!(
+        texts(&z.engine).is_empty(),
+        "CLAIM (RW-20g): L is NOT put back, E past cutoff leaves nothing"
+    );
+    assert!(!holds_an_empty_set(&z.engine));
+}
+
+/// RW-31 leg 2: R refused under H; an empty set past the cutoff ends H with a record; retention
+/// horizon passes BOTH records; then a later set arrives. Rewinding to T between: nothing is left
+/// and no stop.
+#[test]
+fn rw31_leg2_two_retention_passes_clear_refusal_and_removal_records() {
+    let z = member();
+    let r_src = member();
+    let t0 = crate::physical_now_ms() + 10;
+    let mk = |off: u64| Hlc::new(t0 + off, 0);
+    // H (id +200, stamp +210) held on Z.
+    arrive(&z, vec![row_entry(&z, SetOf { version: mk(50), id: mk(200) }, 0, "h", mk(210))]);
+    // R (id +100 < H, stamp +205) refused by page under H -> record 1.
+    arrive(
+        &r_src,
+        vec![row_entry(&r_src, SetOf { version: mk(50), id: mk(100) }, 0, "r", mk(205))],
+    );
+    by_a_page(&z, &r_src, false);
+    assert_eq!(records(&z.engine).len(), 1, "premise: R's refusal named");
+
+    // Empty set E (id +300, stamp +310) ends H -> E stored, then collected raising cutoff >= +300.
+    arrive(&z, vec![row_entry(&z, SetOf { version: mk(50), id: mk(300) }, 0, "", mk(310))]);
+    assert!(holds_an_empty_set(&z.engine), "premise: E stored");
+    assert_eq!(
+        z.engine.collect_empty_sets_within(mk(500), 100, 100).unwrap(),
+        1,
+        "premise: collector removes E"
+    );
+    let after_all_ms = records(&z.engine).iter().map(|r| r.time.wall_ms).max().unwrap();
+    z.engine
+        .collect_garbage_at(after_all_ms + 1_050, crate::gc::RetentionPolicy::new(1, u64::MAX))
+        .unwrap();
+    assert!(records(&z.engine).is_empty(), "premise: horizon passed all records");
+
+    let t = Hlc::new(after_all_ms + 2_000, 0);
+    // Later set S2 stamped above T arrives.
+    arrive(
+        &z,
+        vec![row_entry(
+            &z,
+            SetOf { version: mk(50), id: Hlc::new(t.wall_ms + 100, 0) },
+            0,
+            "s2",
+            Hlc::new(t.wall_ms + 100, 0),
+        )],
+    );
+    z.engine.rewind_to(t).expect("CLAIM (RW-31 leg 2): no stop after both records collected");
+    assert!(texts(&z.engine).is_empty(), "CLAIM: nothing left");
+    assert!(!holds_an_empty_set(&z.engine));
+}
+
+/// RW-34 rewind leg: A converge row left as not young gets no name and does not stop a rewind.
+#[test]
+fn rw34_converge_not_young_does_not_stop_rewind() {
+    let z = member();
+    let x = member();
+    // X holds an old set (`at(100)` — 120s in the past, NOT young on Z!).
+    arrive(&x, vec![chunk(&x, s(100), 0, "old x", 150)]);
+    // Z holds nothing; converge leaves X's row as not young (NO name!).
+    by_a_page(&z, &x, true);
+    assert!(records(&z.engine).is_empty(), "premise: not-young row gets no name");
+
+    let t = Hlc::new(crate::physical_now_ms() + 10, 0);
+    let later_hlc = Hlc::new(t.wall_ms + 50, 0);
+    arrive(
+        &z,
+        vec![row_entry(&z, SetOf { version: later_hlc, id: later_hlc }, 0, "later z", later_hlc)],
+    );
+    z.engine.rewind_to(t).expect("CLAIM (RW-34): not-young row does not stop rewind");
+    assert!(texts(&z.engine).is_empty());
+}
+
+/// RW-46: A held set H that is history by the parent's drop bound is removed FIRST at O3, and a
+/// lower row R that is NOT history is stored in the same transaction (H gone, R stands). Kills M10.
+#[test]
+fn rw46_held_history_is_removed_before_o3_so_lower_live_row_is_stored() {
+    let a = member();
+    let now_ms = crate::physical_now_ms();
+    let older_time = Hlc::new(now_ms - 5_000, 0);
+    let mut h_entry = row_entry(
+        &a,
+        SetOf { version: Hlc::new(now_ms + 100, 0), id: Hlc::new(now_ms + 100, 0) },
+        0,
+        "history H",
+        Hlc::new(now_ms + 100, 0),
+    );
+    // Set H's `source_oldest` to `older_time` (will become <= parent's drop bound).
+    let mut h_doc: bson::Document =
+        bson::deserialize_from_slice(h_entry.body.as_ref().unwrap()).unwrap();
+    h_doc.insert("source_oldest", bson::serialize_to_bson(&Some(older_time)).unwrap());
+    h_entry.body = Some(bson::serialize_to_vec(&h_doc).unwrap());
+    arrive(&a, vec![h_entry]);
+    assert_eq!(texts(&a.engine), ["history H"], "premise: H is held");
+
+    // Record a drop tombstone for `shop.orders` at `older_time + 1000` (simulating a drop bound in
+    // force before the sweep removes H from the shadow).
+    {
+        let bound_stamp = Stamp::new(
+            Hlc::new(older_time.wall_ms + 1_000, 0),
+            a.engine.node_id(),
+            a.engine.epoch(),
+        );
+        a.engine
+            .record_collection_drops(&[(
+                kimmy_core::CollectionId::derive("shop", "orders"),
+                bound_stamp,
+            )])
+            .unwrap();
+    }
+    assert_eq!(texts(&a.engine), ["history H"], "premise: H still held in shadow before O3");
+
+    // Now a LOWER set R (version/id BELOW H, above the drop bound, `source_oldest = None` so NOT
+    // history!) arrives at `a`!
+    let r_entry = row_entry(
+        &a,
+        SetOf { version: Hlc::new(now_ms + 50, 0), id: Hlc::new(now_ms + 50, 0) },
+        1,
+        "live R",
+        Hlc::new(now_ms + 50, 0),
+    );
+    arrive(&a, vec![r_entry]);
+    assert_eq!(
+        texts(&a.engine),
+        ["live R"],
+        "CLAIM (RW-46, M10): held history H was removed first and lower live row R was stored alone"
+    );
+}
+
+/// RW-47: After a restart where the wall clock is behind `VECTOR_REMOVALS`' last key, the next
+/// removal's record time is strictly above every earlier record's time (`resume_hlc` reads
+/// `VECTOR_REMOVALS`).
+#[test]
+fn rw47_resume_hlc_reads_vector_removals_so_next_record_is_above_earlier_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kimmy.redb");
+    let ahead = Hlc::new(crate::physical_now_ms() + 60_000, 0);
+    {
+        let engine = Engine::open(&path).unwrap();
+        engine
+            .create_collection_with_policy("shop", "orders", MergePolicy::Document, None)
+            .unwrap();
+        engine.configure_vectors("shop", "orders", config(false)).unwrap();
+        let shadow_meta = engine.vector_collection("shop", "orders").unwrap().unwrap();
+        // Plant a removal record 60s ahead of wall clock (simulating wall clock set back across restart).
+        crate::vector_removal::put_by_hand(
+            &engine,
+            ahead,
+            shadow_meta.id,
+            &kimmy_core::Removal { source: one(), rows: Vec::new(), refused: Vec::new() },
+        )
+        .unwrap();
+    }
+    // Reopen (wall clock is 60s behind `ahead`) and trigger a new removal record!
+    let reopened = Engine::open(&path).unwrap();
+    let shadow_meta = reopened.vector_collection("shop", "orders").unwrap().unwrap();
+    let set1 = reopened.new_vector_set();
+    let mk = |chunk: u32, set: Hlc, text: &str| VectorRecord {
+        source: one(),
+        chunk,
+        source_hlc: set,
+        source_node: reopened.node_id(),
+        source_epoch: reopened.epoch(),
+        source_lives: Vec::new(),
+        marker: false,
+        set,
+        vector: vec![chunk as f32, 1.0, 0.0, 0.0],
+        text: text.into(),
+        config: None,
+        source_oldest: None,
+        text_fp: None,
+    };
+    reopened.put_vectors(&shadow_meta, &one(), &[mk(0, set1, "a"), mk(1, set1, "b")]).unwrap();
+    let set2 = reopened.new_vector_set();
+    reopened.put_vectors(&shadow_meta, &one(), &[mk(0, set2, "c")]).unwrap();
+    let recs = reopened.vector_removals().unwrap();
+    assert_eq!(recs.len(), 2, "premise: planted record + new removal record");
+    assert!(
+        recs[1].time > ahead,
+        "CLAIM (RW-47): new removal record {:?} is strictly above earlier record {:?}",
+        recs[1].time,
+        ahead
+    );
+}

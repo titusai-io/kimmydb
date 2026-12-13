@@ -176,7 +176,7 @@ impl Pending {
         row: RefusedRow,
     ) -> Result<()> {
         let entry = self.doc_of(shadow, source)?;
-        if !entry.refused.iter().any(|held| held.id == row.id) {
+        if !entry.refused.iter().any(|held| held.id == row.id && held.stamp == row.stamp) {
             entry.refused.push(row);
         }
         Ok(())
@@ -290,44 +290,81 @@ pub(crate) fn newest_time(db: &redb::Database) -> Result<Hlc> {
     }
 }
 
-/// Every record **strictly above** `until` in time, as `txn` has them, in time order. The keys sort by time, so the
-/// table is read from its newest end and the read stops at the first record at or below `until`: what lies below the
-/// target is not read.
-pub(crate) fn records_above(txn: &redb::ReadTransaction, until: Hlc) -> Result<Vec<RemovalRecord>> {
+/// Every record held in `VECTOR_REMOVALS`, of any time, in time order, as `txn` has them.
+/// Read offline by a rewind so the guard and refused lists see records at, below, and above the
+/// target time.
+pub(crate) fn all_records(txn: &redb::ReadTransaction) -> Result<Vec<RemovalRecord>> {
     let Ok(table) = txn.open_table(tables::VECTOR_REMOVALS) else {
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
+    for row in table.iter()? {
+        let (key, value) = row?;
+        out.push(decode(key.value(), value.value())?);
+    }
+    Ok(out)
+}
+
+/// Trim every record strictly above `until`, in `txn`:
+/// - Every removed-row name stamped above `until` is removed.
+/// - Every removed-row name whose removal was caused above `until` and that now stands in `DOCS`
+///   (`restored_rows`) is removed (the undone removal is finished, and the row is held again).
+/// - Every other removed-row name stamped at or below `until` stays under its record's time.
+/// - Every refused-row name stamped above `until` is removed; every refused-row name stamped at or
+///   below `until` stays under its record's time (so a later rewind below `until` still sees it).
+/// - A record left with no rows and no refused names is deleted.
+///
+/// Called inside the rewind's transaction before its own commit flushes newly recorded removals.
+pub(crate) fn trim_above(
+    txn: &WriteTxn<'_>,
+    until: Hlc,
+    restored_rows: &std::collections::HashSet<(u64, Vec<u8>, kimmy_core::Stamp)>,
+) -> Result<usize> {
+    let mut table = txn.open_table(tables::VECTOR_REMOVALS)?;
+    let mut changes: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
     for row in table.iter()?.rev() {
         let (key, value) = row?;
         if time_of(key.value())? <= until {
             break;
         }
-        out.push(decode(key.value(), value.value())?);
-    }
-    out.reverse();
-    Ok(out)
-}
-
-/// Discard every record strictly above `until`, in `txn`: a rewind takes them with the log above its target. Read from
-/// the newest end, to the first record at or below it.
-pub(crate) fn discard_above(txn: &WriteTxn<'_>, until: Hlc) -> Result<usize> {
-    let mut table = txn.open_table(tables::VECTOR_REMOVALS)?;
-    let doomed: Vec<Vec<u8>> = {
-        let mut keys = Vec::new();
-        for row in table.iter()?.rev() {
-            let (key, _) = row?;
-            if time_of(key.value())? <= until {
-                break;
+        let collection = collection_of(key.value())?.0;
+        let mut removal = bson::deserialize_from_slice::<Removal>(value.value())?;
+        let before_rows = removal.rows.len();
+        let before_refused = removal.refused.len();
+        let mut kept_rows = Vec::with_capacity(removal.rows.len());
+        for r in removal.rows.drain(..) {
+            if r.stamp.hlc > until {
+                continue;
             }
-            keys.push(key.value().to_vec());
+            let row_key = crate::docs::doc_key(&r.id)?;
+            if r.cause.is_some_and(|c| c > until)
+                && restored_rows.contains(&(collection, row_key, r.stamp))
+            {
+                continue;
+            }
+            kept_rows.push(r);
         }
-        keys
-    };
-    for key in &doomed {
-        table.remove(key.as_slice())?;
+        removal.rows = kept_rows;
+        removal.refused.retain(|r| r.stamp.hlc <= until);
+        if removal.rows.is_empty() && removal.refused.is_empty() {
+            changes.push((key.value().to_vec(), None));
+        } else if removal.rows.len() != before_rows || removal.refused.len() != before_refused {
+            changes.push((key.value().to_vec(), Some(bson::serialize_to_vec(&removal)?)));
+        }
     }
-    Ok(doomed.len())
+    let mut touched = 0usize;
+    for (key, replacement) in changes {
+        match replacement {
+            None => {
+                table.remove(key.as_slice())?;
+            }
+            Some(bytes) => {
+                table.insert(key.as_slice(), bytes.as_slice())?;
+            }
+        }
+        touched += 1;
+    }
+    Ok(touched)
 }
 
 impl crate::Engine {

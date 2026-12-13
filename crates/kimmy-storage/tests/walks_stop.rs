@@ -331,12 +331,20 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "one document's run of chunks in one shadow, removed ones included, ending at the first key outside the run; read through the writer's transaction that marks, counts or removes for that document, a sweep's commit doing so for at most a thousand documents, and ending early once their records and the records of the vectors it takes with them pass the sweep's byte bound; and a transaction that stores other members' vector rows doing so once for each document they name, after its last row (ADR-231, ADR-239)",
     ),
     (
-        "vector_removal::records_above",
-        "the removal records strictly above a rewind's target, read from the newest end of the table and ended at the first record at or below it: at most one record for each transaction and document in the retained window, which retention collects with the oplog it matches; read by the rewind that already reads that window's log",
+        "vector_removal::all_records",
+        "every removal and refusal record, bounded by the retained oplog window and read offline by `kimmyd restore --until` so rewind sees guard and refusal names of any time",
     ),
     (
-        "vector_removal::discard_above",
-        "the same records, read from the newest end to the first at or below the target and removed inside the rewind's write that discards the log above its target",
+        "vector_removal::trim_above",
+        "the removal records strictly above a rewind's target, read from the newest end to the first at or below the target and trimmed inside the rewind's offline write transaction",
+    ),
+    (
+        "vectors_owed::read_batch",
+        "at most `PAY_BATCH_SIZE` `vectors_owed:` rows from `META`, read in bounded batches during offline restore or at startup before serving",
+    ),
+    (
+        "vectors_owed::Engine::vectors_owed_count",
+        "counts pending `vectors_owed:` rows in `META` (inspection/tests; empty during normal serving)",
     ),
     (
         "vector_removal::Engine::vector_removals",
@@ -579,7 +587,7 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "purge::Engine::rows_under",
         "test support for the purger: nothing that runs while serving calls it",
     ),
-    ("rewind::Engine::rewind_to", "`kimmyd rewind`, which runs on a stopped node"),
+    ("rewind::Engine::rewind_to_with", "`kimmyd rewind`, which runs on a stopped node"),
     (
         "rewind::Engine::plan_field_documents",
         "only `rewind_to` calls it, which is `kimmyd restore --until`: it opens the file the restore has just written, offline, before any node serves it, so there is no live engine to hold up and no stop to honour (the entry above)",

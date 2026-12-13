@@ -416,7 +416,11 @@ member has not yet swept; a document that is gone answers `404`. A client's
 vectors that were made from removed data are removed
 ([What a drop removes from the vectors](#what-a-drop-removes-from-the-vectors)).
 **The server cannot make a `byo` vector again: such a document has no vector
-until you write one.** `GET` answers no chunks for a deleted document.
+until you write one.** `GET` answers no chunks for a deleted document. During a
+point-in-time restore (`kimmyd restore --until`), if a `byo` document's vectors
+at the target cannot be put back, the restore stops and lists every affected
+document unless `--allow-missing-vectors` is passed; see
+[Vectors during a point-in-time restore](operations.md#vectors-during-a-point-in-time-restore).
 
 ---
 

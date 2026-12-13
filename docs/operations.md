@@ -2582,6 +2582,7 @@ window.
 | A schema change after the target | Dropping a collection purges its documents, and purged documents are not in the oplog either. A drop counts whether the member holds its oplog entry or knows it only as a collection or database tombstone, or as a collection's incarnation floor, as a snapshot page leaves it |
 | A document whose value at the target the member does not hold | It changed after the target, and the value it had there is not in this member's oplog: retention collected it, the member holds the document only as a snapshot page's state, or its entries at or below the target are of a collection life a drop ended. It is named in the error |
 | A document of a `field` collection whose history at the target may be incomplete | A write of some writer at or below the target is not among the entries the member holds, and no retained entry's state covers it (retention collected it, or the member holds the document only as a state a snapshot page gave it). A document held only as such a state that has writes above the target is refused too: there is no entry to discard and nothing to fold. It is named in the same error |
+| A document whose vectors at the target cannot be put back (`byo`, vectors turned off while the shadow stands, or a shadow without its parent) | Without `--allow-missing-vectors`, the restore stops without writing anything and lists every affected document. See [Vectors during a point-in-time restore](#vectors-during-a-point-in-time-restore) |
 
 The last one is the important one. The oplog stores what a document *became*,
 never what it was, and a delete stores nothing at all — so a document untouched
@@ -2645,6 +2646,31 @@ member accepts (each refusal says why it refused: a schema change after the
 target, the horizon, or the documents it names), and rewind every member again
 from its backup to that target, or restore every member from its backup without
 `--until`.
+
+#### Vectors during a point-in-time restore
+
+A vector shadow collection is rewound per source document rather than per chunk.
+When a chunk of the set that stood at `--until` cannot be put back (retention
+collected its entry, or it arrived only by snapshot page and was refused), the
+restore judges the document as the rewind leaves it:
+
+- **Deleted at the target (tombstone at or above the lost set's version):**
+  nothing is left of its vectors, it is not listed, and nothing is owed.
+- **Server-side embedding provider:** the restore goes on, deletes the
+  document's vectors, writes an empty set with no fingerprints once the replay
+  floor is recorded (or at startup before serving if interrupted), and marks the
+  collection so the owner embeds the document again once the cluster runs. The
+  command prints how many documents on this member were given up, warns that
+  they are missing from vector search until re-embedded and that any vectors a
+  client put by hand for them are replaced, and previews the first 20 ids.
+- **Client-supplied vectors (`byo`), vectors turned off while the shadow still
+  stands, or a shadow without its parent:** by default the restore stops without
+  writing anything, advises joining a member whose restore did not stop from an
+  empty data directory to take the vectors by snapshot, and lists every affected
+  document one per line. Passing **`--allow-missing-vectors`** goes on instead,
+  leaving every listed document without vectors on every member (the empty sets
+  replicate so the cluster agrees) and printing the full list. The flag applies
+  to a single restore run.
 
 A rewind that discarded nothing (the command reports `0 oplog entries
 discarded`) undid no writes, so this rule does not apply to it: the member

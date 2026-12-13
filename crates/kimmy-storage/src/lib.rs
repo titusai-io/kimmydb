@@ -84,9 +84,11 @@ pub mod test_pull;
 mod tombstone_horizon;
 pub mod validator;
 mod vector_removal;
+mod vector_rewind;
 mod vector_set;
 mod vector_source;
 pub mod vectors;
+mod vectors_owed;
 pub mod verified;
 pub mod violations_table;
 #[cfg(test)]

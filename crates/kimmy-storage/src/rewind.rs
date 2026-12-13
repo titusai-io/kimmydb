@@ -65,7 +65,7 @@
 //!
 //! [ADR-008]: ../../../docs/decisions.md
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use kimmy_core::merge_state::{LossKey, LossValue, MergeState, StateAtEntry, state_at};
 use kimmy_core::{DocId, DocRecord, Hlc, MergePolicy, OpKind, OplogEntry, Stamp, VersionVector};
@@ -77,6 +77,27 @@ use crate::engine::{Engine, WriterHolder};
 use crate::error::{Result, StorageError};
 use crate::{index, tables};
 
+/// Options controlling how a point-in-time rewind handles documents whose vectors at the target
+/// cannot be put back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RewindOptions {
+    /// Go on where the vectors of a document at the target time cannot be put back in a
+    /// collection the server does not embed (`byo`, vectors turned off, or a vector collection
+    /// without a standing parent): leave those documents without vectors on every member and list
+    /// them in [`RewindOutcome::vectors_given_up_client`].
+    pub allow_missing_vectors: bool,
+}
+
+/// One document whose vectors at the rewind's target time could not be put back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingVectorDoc {
+    pub db: String,
+    /// Parent collection name when the parent stands, otherwise the vector collection name.
+    pub collection: String,
+    pub shadow: kimmy_core::CollectionId,
+    pub id: DocId,
+}
+
 /// What a rewind changed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RewindOutcome {
@@ -86,6 +107,12 @@ pub struct RewindOutcome {
     pub removed: usize,
     /// Oplog entries discarded because they described the undone future.
     pub oplog_discarded: usize,
+    /// Documents in server-embedded collections whose vectors at the target could not be put back
+    /// and were given up so the embedding worker re-embeds them once the cluster runs.
+    pub vectors_given_up_server: Vec<MissingVectorDoc>,
+    /// Documents in collections the server does not embed whose vectors at the target could not be
+    /// put back and were given up under [`RewindOptions::allow_missing_vectors`].
+    pub vectors_given_up_client: Vec<MissingVectorDoc>,
 }
 
 /// How many unrecoverable documents to name before summarising.
@@ -137,13 +164,11 @@ struct History {
     earliest_after: Option<OplogEntry>,
     /// The earliest loss entry above the target: no write to take back, but a record the state at the target lacks.
     loss_after: Option<OplogEntry>,
-    /// A vector row that stood at the target and that a removal record above it names: removed after the target with no
-    /// entry of its own, so nothing above the target in the log says the key changed (O4).
-    removed_after: Option<DocId>,
 }
 
 impl Engine {
-    /// Rewind document state to `until`.
+    /// Rewind document state to `until` with default options (stopping if any non-server-embedded
+    /// collection has vectors at `until` that cannot be put back).
     ///
     /// **The caller must reopen the engine afterwards.** The rewind clears the `epoch` row in its
     /// transaction, so the next open mints a new epoch; this engine keeps writing under the
@@ -153,6 +178,11 @@ impl Engine {
     /// horizon, if any schema change happened after it, or if any document's
     /// value at that instant is no longer recoverable.
     pub fn rewind_to(&self, until: Hlc) -> Result<RewindOutcome> {
+        self.rewind_to_with(until, RewindOptions::default())
+    }
+
+    /// Rewind document state to `until` with explicit [`RewindOptions`].
+    pub fn rewind_to_with(&self, until: Hlc, options: RewindOptions) -> Result<RewindOutcome> {
         let horizon = self.oplog_collected_through()?;
         if until < horizon {
             return Err(StorageError::Database(format!(
@@ -194,6 +224,16 @@ impl Engine {
         // (`Engine::is_history`), so the rewind puts back only what an entry
         // arriving here would be applied as (ADR-248).
         let mut memo = crate::sync::Memo::default();
+        // Vector shadow collections are planned per source document (RW1–RW8), not per key.
+        let mut vector_log: HashMap<(u64, Vec<u8>), Vec<crate::vector_rewind::LoggedVectorRow>> =
+            HashMap::new();
+        let mut vector_planned_from_oplog: BTreeMap<(u64, Vec<u8>), DocId> = BTreeMap::new();
+        // Earliest applied entry strictly above `until` per `(shadow, source, chunk_key)`.
+        let mut vector_seen_after_keys: HashSet<(u64, Vec<u8>, Vec<u8>)> = HashSet::new();
+        let mut vector_earliest_after: HashMap<
+            (u64, Vec<u8>),
+            Vec<crate::vector_rewind::VectorAfterEntry>,
+        > = HashMap::new();
 
         {
             let txn = self.db().begin_read()?;
@@ -217,6 +257,92 @@ impl Engine {
                 let never_applied = unapplied.get(key.value())?.is_some();
                 let entry = codec::decode_oplog_entry(key.value(), value.value())?;
                 let after = entry.stamp.hlc > until;
+
+                let shadow_meta = collections
+                    .get(&entry.collection.0)
+                    .filter(|meta| kimmy_core::vector_meta::is_shadow(&meta.name));
+                if let Some(meta) = shadow_meta {
+                    if after {
+                        discardable += 1;
+                    }
+                    match entry.kind {
+                        OpKind::UniqueViolation
+                        | OpKind::UnkeyedDocument
+                        | OpKind::OutLossRecord
+                        | OpKind::LossRecord => continue,
+                        OpKind::CreateCollection
+                        | OpKind::DropCollection
+                        | OpKind::CreateIndex
+                        | OpKind::DropIndex
+                        | OpKind::ConfigureVectors
+                        | OpKind::ConfigureValidator
+                        | OpKind::BindCollection
+                        | OpKind::AbandonStage
+                        | OpKind::Collection => {
+                            if after {
+                                schema_changes.push(entry.kind);
+                            }
+                            continue;
+                        }
+                        OpKind::Insert | OpKind::Update | OpKind::Replace | OpKind::Delete => {}
+                    }
+                    if self.is_history(&mut memo, Some(meta), entry.collection, entry.stamp)? {
+                        continue;
+                    }
+                    let Some((source, decoded)) = crate::vector_rewind::entry_source(&entry) else {
+                        continue;
+                    };
+                    let Ok(source_key) = crate::docs::doc_key(&source) else {
+                        continue;
+                    };
+                    if after {
+                        if !never_applied {
+                            vector_planned_from_oplog
+                                .entry((entry.collection.0, source_key.clone()))
+                                .or_insert_with(|| source.clone());
+                            if let Some(id) = &entry.doc_id
+                                && let Ok(row_key) = crate::docs::doc_key(id)
+                                && vector_seen_after_keys.insert((
+                                    entry.collection.0,
+                                    source_key.clone(),
+                                    row_key.clone(),
+                                ))
+                            {
+                                let ended_at_or_before_t = decoded
+                                    .as_ref()
+                                    .filter(|r| r.marker && r.set <= until)
+                                    .map(kimmy_core::VectorRecord::set_head);
+                                let non_insert = entry.kind != OpKind::Insert;
+                                let is_cleanup_marker = decoded.as_ref().is_some_and(|r| r.marker);
+                                vector_earliest_after
+                                    .entry((entry.collection.0, source_key))
+                                    .or_default()
+                                    .push(crate::vector_rewind::VectorAfterEntry {
+                                        row_key,
+                                        non_insert,
+                                        is_cleanup_marker,
+                                        ended_at_or_before_t,
+                                    });
+                            }
+                        }
+                    } else if entry.kind != OpKind::Delete
+                        && let Some(record) = decoded
+                    {
+                        if !record.is_empty_set()
+                            && let Some(body) = &entry.body
+                            && crate::vector_source::chunk_source_is_history(
+                                &txn, &stored, meta, body,
+                            )?
+                        {
+                            continue;
+                        }
+                        vector_log.entry((entry.collection.0, source_key)).or_default().push(
+                            crate::vector_rewind::LoggedVectorRow { entry, record, never_applied },
+                        );
+                    }
+                    continue;
+                }
+
                 // **An entry this member never applied.** Above the target it
                 // undoes nothing and counts for nothing, and is removed with the
                 // rest, below. **At or below it, the fold of a standing `document`
@@ -233,14 +359,6 @@ impl Engine {
                 if never_applied {
                     let Some(meta) = collections.get(&entry.collection.0) else { continue };
                     if after || meta.merge_policy != MergePolicy::Document {
-                        continue;
-                    }
-                    // But not a vector row the entry door refuses, as made from
-                    // removed text: that would put back a false vector. (What
-                    // else a rewind owes those rows is not settled here.)
-                    if let Some(body) = &entry.body
-                        && crate::vector_source::chunk_source_is_history(&txn, &stored, meta, body)?
-                    {
                         continue;
                     }
                     needs_anchor = entry.stamp.hlc <= held_through;
@@ -335,41 +453,6 @@ impl Engine {
             }
         }
 
-        // **The vector rows this member removed after the target, which no entry says** (O4's removal records): a row
-        // of a vector collection that stood at the target and that a record above it names changed after the target as
-        // surely as one with an entry above. Its key joins the plan, and it is put back from the log at the target as
-        // any key is: from the value the log holds, or the rewind stops and names the document (this
-        // reads the removal records and nothing more). A row stamped above the target did not stand then: its own
-        // entry is above the target and speaks for it.
-        //
-        // **A record above the target is not a removal above the target.** A removal by an arrival is recorded at the
-        // time it arrived here, whatever the stamp of the row that caused it: a set stamped at or below the target
-        // that reached this member after it had already ended the old one at the target. A row is put back only where
-        // the time of its cause is above the target. Where the cause cannot be known the rewind stops and names the
-        // document; it does not guess.
-        let mut unknown_cause: Vec<(u64, String)> = Vec::new();
-        {
-            let txn = self.db().begin_read()?;
-            for record in crate::vector_removal::records_above(&txn, until)? {
-                if !collections.contains_key(&record.collection.0) {
-                    continue;
-                }
-                for row in record.removal.rows.iter().filter(|row| row.stamp.hlc <= until) {
-                    match row.cause {
-                        Some(cause) if cause <= until => continue,
-                        Some(_) => {}
-                        None => {
-                            unknown_cause.push((record.collection.0, format!("{:?}", row.id)));
-                            continue;
-                        }
-                    }
-                    let Ok(key) = crate::docs::doc_key(&row.id) else { continue };
-                    histories.entry((record.collection.0, key)).or_default().removed_after =
-                        Some(row.id.clone());
-                }
-            }
-        }
-
         if !schema_changes.is_empty() {
             let mut kinds: Vec<String> =
                 schema_changes.iter().map(|k| format!("{k:?}")).collect::<Vec<_>>();
@@ -386,13 +469,11 @@ impl Engine {
         // Only documents that actually changed after the target need touching.
         let changed: Vec<_> = histories
             .into_iter()
-            .filter(|(_, h)| {
-                h.earliest_after.is_some() || h.loss_after.is_some() || h.removed_after.is_some()
-            })
+            .filter(|(_, h)| h.earliest_after.is_some() || h.loss_after.is_some())
             .collect();
 
         let mut plan: Vec<PlannedChange> = Vec::new();
-        let mut unrecoverable: Vec<(u64, String)> = unknown_cause;
+        let mut unrecoverable: Vec<(u64, String)> = Vec::new();
         let mut field_changed: Vec<(DocKey, OplogEntry, bool)> = Vec::new();
 
         for (key, history) in changed {
@@ -406,13 +487,6 @@ impl Engine {
                 continue;
             }
             if history.earliest_after.is_none() {
-                // Removed after the target by a vector writer that logs nothing: put back from the log, or stopped.
-                if let Some(id) = history.removed_after {
-                    match history.latest_at_or_before {
-                        Some(entry) => plan.push((key, Planned::Entry(Some(entry)))),
-                        None => unrecoverable.push((key.0, format!("{id:?}"))),
-                    }
-                }
                 continue;
             }
             match history.latest_at_or_before {
@@ -441,6 +515,65 @@ impl Engine {
             &mut unrecoverable,
         )?;
 
+        // Map each parent document that this rewind changes to its post-rewind state, so RW4 (a)
+        // judges the parent AS THE REWIND LEAVES IT (RW-39).
+        let mut planned_parents: HashMap<DocKey, crate::vector_rewind::ParentAtTarget> =
+            HashMap::new();
+        for (key, change) in &plan {
+            let state = match change {
+                Planned::Entry(None) | Planned::Field(FieldTarget::Gone) => {
+                    crate::vector_rewind::ParentAtTarget::Absent
+                }
+                Planned::Entry(Some(entry)) if entry.kind == OpKind::Delete => {
+                    crate::vector_rewind::ParentAtTarget::Tombstone(entry.stamp)
+                }
+                Planned::Entry(Some(entry)) => {
+                    crate::vector_rewind::ParentAtTarget::Live(entry.stamp)
+                }
+                Planned::Field(FieldTarget::Record { record, after }) => {
+                    if after.is_some() {
+                        crate::vector_rewind::ParentAtTarget::Live(record.stamp)
+                    } else {
+                        crate::vector_rewind::ParentAtTarget::Tombstone(record.stamp)
+                    }
+                }
+            };
+            planned_parents.insert(key.clone(), state);
+        }
+
+        let vector_plan = {
+            let read_txn = self.db().begin_read()?;
+            let docs_table = read_txn.open_table(tables::DOCS)?;
+            crate::vector_rewind::plan_vector_documents(
+                self,
+                until,
+                horizon,
+                options,
+                &collections,
+                &vector_log,
+                vector_planned_from_oplog,
+                &vector_earliest_after,
+                &mut memo,
+                |parent, _source, source_key| {
+                    if let Some(state) = planned_parents.get(&(parent.id.0, source_key.to_vec())) {
+                        return Ok(*state);
+                    }
+                    match docs_table.get((parent.id.0, source_key))? {
+                        Some(raw) => {
+                            let (stamp, live) = codec::doc_record_header(raw.value())?;
+                            Ok(if live {
+                                crate::vector_rewind::ParentAtTarget::Live(stamp)
+                            } else {
+                                crate::vector_rewind::ParentAtTarget::Tombstone(stamp)
+                            })
+                        }
+                        None => Ok(crate::vector_rewind::ParentAtTarget::Absent),
+                    }
+                },
+                &mut unrecoverable,
+            )?
+        };
+
         if !unrecoverable.is_empty() {
             let total = unrecoverable.len();
             let named: Vec<String> = unrecoverable
@@ -460,201 +593,233 @@ impl Engine {
             )));
         }
 
+        if !vector_plan.missing_vectors.is_empty() {
+            return Err(StorageError::MissingVectors(vector_plan.missing_vectors));
+        }
+
         // Everything is decided. Now write.
-        let mut outcome = RewindOutcome::default();
+        let mut outcome = RewindOutcome {
+            vectors_given_up_server: vector_plan.given_up_server,
+            vectors_given_up_client: vector_plan.given_up_client,
+            ..RewindOutcome::default()
+        };
         // The lowest stamp among the entries the rewind restores: the vectors are
         // bounded by it as well (`Engine::lower_vectors_in`).
         let mut restored_floor: Option<Hlc> = None;
         // Whether the rewind removed a document it holds no entry of at or below
-        // the target: the vectors are then bounded by the horizon as well.
-        let mut removed_any = false;
+        // the target, or planned any document of a vector collection (RW5): the
+        // vectors are then bounded by the horizon as well.
+        let mut removed_any = !vector_plan.docs.is_empty();
         let mut unkeyed = Vec::new();
         let schema = Engine::schema_for_record(self.db())?;
         let txn = self.begin_write(WriterHolder::Rewind)?;
         {
-            let mut docs = txn.open_table(tables::DOCS)?;
             // The loss records parked from the entries this rewind discards are discarded with them.
             crate::loss_pending::remove_above(&txn, until)?;
-            // And the removal records above the target: they name removals the rewind undoes. Those at or below it stay.
-            crate::vector_removal::discard_above(&txn, until)?;
 
-            for ((collection_id, key), planned) in plan {
-                let before = match docs.get((collection_id, key.as_slice()))? {
-                    Some(raw) => codec::decode_doc_record(raw.value())?.document()?,
-                    None => None,
-                };
+            {
+                let mut docs = txn.open_table(tables::DOCS)?;
+                for ((collection_id, key), planned) in plan {
+                    let before = match docs.get((collection_id, key.as_slice()))? {
+                        Some(raw) => codec::decode_doc_record(raw.value())?.document()?,
+                        None => None,
+                    };
 
-                let restore_to = match planned {
-                    Planned::Entry(restore_to) => restore_to,
-                    // The record the fold of the state at the target renders, or the row removed. The
-                    // vectors' floor is the target for these (design m3): nothing at or below it was judged
-                    // and dropped, so a restored field document asks for nothing lower.
-                    Planned::Field(target) => {
-                        let after = match target {
-                            FieldTarget::Gone => {
-                                crate::live_count::remove_record(
-                                    &txn,
-                                    &mut docs,
-                                    collection_id,
-                                    &key,
-                                    crate::vector_removal::Case::NoRecord(
-                                        crate::vector_removal::Why::Rewound,
-                                    ),
-                                )?;
-                                outcome.removed += 1;
-                                None
-                            }
-                            FieldTarget::Record { mut record, after } => {
-                                // A row the rewind writes is a row written: what is parked for the document is
-                                // folded into the state it leaves.
-                                if let (Some(meta), Some(state)) =
-                                    (collections.get(&collection_id), record.meta.take())
-                                {
-                                    record.meta = Some(
-                                        self.with_parked_records(&txn, meta, &key, state, None)?,
-                                    );
+                    let restore_to = match planned {
+                        Planned::Entry(restore_to) => restore_to,
+                        // The record the fold of the state at the target renders, or the row removed. The
+                        // vectors' floor is the target for these (design m3): nothing at or below it was judged
+                        // and dropped, so a restored field document asks for nothing lower.
+                        Planned::Field(target) => {
+                            let after = match target {
+                                FieldTarget::Gone => {
+                                    crate::live_count::remove_record(
+                                        &txn,
+                                        &mut docs,
+                                        collection_id,
+                                        &key,
+                                        crate::vector_removal::Case::NoRecord(
+                                            crate::vector_removal::Why::Rewound,
+                                        ),
+                                    )?;
+                                    outcome.removed += 1;
+                                    None
                                 }
+                                FieldTarget::Record { mut record, after } => {
+                                    // A row the rewind writes is a row written: what is parked for the document is
+                                    // folded into the state it leaves.
+                                    if let (Some(meta), Some(state)) =
+                                        (collections.get(&collection_id), record.meta.take())
+                                    {
+                                        record.meta =
+                                            Some(self.with_parked_records(
+                                                &txn, meta, &key, state, None,
+                                            )?);
+                                    }
+                                    crate::live_count::put_record(
+                                        &txn,
+                                        &mut docs,
+                                        collection_id,
+                                        &key,
+                                        &codec::encode_doc_record(&record),
+                                    )?;
+                                    if after.is_some() {
+                                        outcome.reverted += 1;
+                                    } else {
+                                        outcome.removed += 1;
+                                    }
+                                    after
+                                }
+                            };
+                            if let Some(meta) = collections.get(&collection_id) {
+                                let (newly_multikey, filings) = index::maintain_rewound(
+                                    self,
+                                    &txn,
+                                    meta,
+                                    before.as_ref(),
+                                    after.as_ref(),
+                                    &key,
+                                )?;
+                                index::mark_multikey(&txn, &meta.db, &meta.name, &newly_multikey)?;
+                                if let Some(after) = after.as_ref().filter(|_| !filings.is_empty())
+                                {
+                                    let id = crate::docs::extract_id(after)?;
+                                    unkeyed.extend(crate::docs::unkeyed_details(
+                                        meta.id, &id, &filings,
+                                    ));
+                                }
+                            }
+                            continue;
+                        }
+                    };
+                    if let Some(entry) = &restore_to {
+                        restored_floor = Some(match restored_floor {
+                            Some(floor) => floor.min(entry.stamp.hlc),
+                            None => entry.stamp.hlc,
+                        });
+                        // The document holds it from here on, so it is no longer an
+                        // entry this member never applied. It stays where it lies,
+                        // as any entry a rewind puts back does.
+                        txn.open_table(tables::OPLOG_UNAPPLIED)?
+                            .remove(codec::oplog_key(&entry.stamp).as_slice())?;
+                    }
+
+                    let after = match &restore_to {
+                        Some(entry) if entry.kind != OpKind::Delete => match &entry.body {
+                            Some(body) => {
                                 crate::live_count::put_record(
                                     &txn,
                                     &mut docs,
                                     collection_id,
                                     &key,
-                                    &codec::encode_doc_record(&record),
+                                    &codec::encode_doc_record(&kimmy_core::DocRecord::live(
+                                        entry.stamp,
+                                        body.clone(),
+                                    )),
                                 )?;
-                                if after.is_some() {
-                                    outcome.reverted += 1;
-                                } else {
-                                    outcome.removed += 1;
-                                }
-                                after
+                                outcome.reverted += 1;
+                                Some(bson::deserialize_from_slice::<bson::Document>(body).map_err(
+                                    |e| {
+                                        StorageError::Database(format!(
+                                            "decoding a restored document: {e}"
+                                        ))
+                                    },
+                                )?)
                             }
-                        };
-                        if let Some(meta) = collections.get(&collection_id) {
-                            let (newly_multikey, filings) = index::maintain_rewound(
-                                self,
-                                &txn,
-                                meta,
-                                before.as_ref(),
-                                after.as_ref(),
-                                &key,
-                            )?;
-                            index::mark_multikey(&txn, &meta.db, &meta.name, &newly_multikey)?;
-                            if let Some(after) = after.as_ref().filter(|_| !filings.is_empty()) {
-                                let id = crate::docs::extract_id(after)?;
-                                unkeyed
-                                    .extend(crate::docs::unkeyed_details(meta.id, &id, &filings));
+                            // An entry of a writing kind with no body cannot happen,
+                            // and treating it as a delete would quietly lose data.
+                            None => {
+                                return Err(StorageError::Database(format!(
+                                    "oplog entry {:?} has no body; the oplog is inconsistent and the \
+                                 rewind has been abandoned",
+                                    entry.stamp
+                                )));
                             }
-                        }
-                        continue;
-                    }
-                };
-                if let Some(entry) = &restore_to {
-                    restored_floor = Some(match restored_floor {
-                        Some(floor) => floor.min(entry.stamp.hlc),
-                        None => entry.stamp.hlc,
-                    });
-                    // The document holds it from here on, so it is no longer an
-                    // entry this member never applied. It stays where it lies,
-                    // as any entry a rewind puts back does.
-                    txn.open_table(tables::OPLOG_UNAPPLIED)?
-                        .remove(codec::oplog_key(&entry.stamp).as_slice())?;
-                }
-
-                let after = match &restore_to {
-                    Some(entry) if entry.kind != OpKind::Delete => match &entry.body {
-                        Some(body) => {
+                        },
+                        // Deleted at the target: the delete's own tombstone, at its own
+                        // stamp, at or below the target.
+                        Some(entry) => {
                             crate::live_count::put_record(
                                 &txn,
                                 &mut docs,
                                 collection_id,
                                 &key,
-                                &codec::encode_doc_record(&kimmy_core::DocRecord::live(
+                                &codec::encode_doc_record(&kimmy_core::DocRecord::tombstone(
                                     entry.stamp,
-                                    body.clone(),
                                 )),
                             )?;
-                            outcome.reverted += 1;
-                            Some(bson::deserialize_from_slice::<bson::Document>(body).map_err(
-                                |e| {
-                                    StorageError::Database(format!(
-                                        "decoding a restored document: {e}"
-                                    ))
-                                },
-                            )?)
+                            outcome.removed += 1;
+                            None
                         }
-                        // An entry of a writing kind with no body cannot happen,
-                        // and treating it as a delete would quietly lose data.
+                        // Not yet created, as far as this member's oplog says: the row
+                        // goes, and no tombstone takes its place. The member can have
+                        // judged a write of the document at or below the target against
+                        // the insert it discards, a write it never appended; a tombstone
+                        // would outrank that write wherever it is kept, and any stamp
+                        // one could carry either does that or is another write's
+                        // (ADR-246).
                         None => {
-                            return Err(StorageError::Database(format!(
-                                "oplog entry {:?} has no body; the oplog is inconsistent and the \
-                                 rewind has been abandoned",
-                                entry.stamp
-                            )));
+                            crate::live_count::remove_record(
+                                &txn,
+                                &mut docs,
+                                collection_id,
+                                &key,
+                                crate::vector_removal::Case::NoRecord(
+                                    crate::vector_removal::Why::Rewound,
+                                ),
+                            )?;
+                            removed_any = true;
+                            outcome.removed += 1;
+                            None
                         }
-                    },
-                    // Deleted at the target: the delete's own tombstone, at its own
-                    // stamp, at or below the target.
-                    Some(entry) => {
-                        crate::live_count::put_record(
-                            &txn,
-                            &mut docs,
-                            collection_id,
-                            &key,
-                            &codec::encode_doc_record(&kimmy_core::DocRecord::tombstone(
-                                entry.stamp,
-                            )),
-                        )?;
-                        outcome.removed += 1;
-                        None
-                    }
-                    // Not yet created, as far as this member's oplog says: the row
-                    // goes, and no tombstone takes its place. The member can have
-                    // judged a write of the document at or below the target against
-                    // the insert it discards, a write it never appended; a tombstone
-                    // would outrank that write wherever it is kept, and any stamp
-                    // one could carry either does that or is another write's
-                    // (ADR-246).
-                    None => {
-                        crate::live_count::remove_record(
-                            &txn,
-                            &mut docs,
-                            collection_id,
-                            &key,
-                            crate::vector_removal::Case::NoRecord(
-                                crate::vector_removal::Why::Rewound,
-                            ),
-                        )?;
-                        removed_any = true;
-                        outcome.removed += 1;
-                        None
-                    }
-                };
+                    };
 
-                // Index entries follow the document, or an index-backed query
-                // would answer from the future the rewind just undid.
-                if let Some(meta) = collections.get(&collection_id) {
-                    let (newly_multikey, filings) = index::maintain_rewound(
-                        self,
-                        &txn,
-                        meta,
-                        before.as_ref(),
-                        after.as_ref(),
-                        &key,
-                    )?;
-                    // A restored image can hold arrays the current one did not;
-                    // the flag is one-way, so marking is the only safe answer.
-                    index::mark_multikey(&txn, &meta.db, &meta.name, &newly_multikey)?;
-                    // Reported like every other filing, on the move into the
-                    // unkeyed run only; appended below, once the discarded
-                    // future has left the log, or the pass that removes
-                    // everything above the target would remove these too.
-                    if let Some(after) = after.as_ref().filter(|_| !filings.is_empty()) {
-                        let id = crate::docs::extract_id(after)?;
-                        unkeyed.extend(crate::docs::unkeyed_details(meta.id, &id, &filings));
+                    // Index entries follow the document, or an index-backed query
+                    // would answer from the future the rewind just undid.
+                    if let Some(meta) = collections.get(&collection_id) {
+                        let (newly_multikey, filings) = index::maintain_rewound(
+                            self,
+                            &txn,
+                            meta,
+                            before.as_ref(),
+                            after.as_ref(),
+                            &key,
+                        )?;
+                        // A restored image can hold arrays the current one did not;
+                        // the flag is one-way, so marking is the only safe answer.
+                        index::mark_multikey(&txn, &meta.db, &meta.name, &newly_multikey)?;
+                        // Reported like every other filing, on the move into the
+                        // unkeyed run only; appended below, once the discarded
+                        // future has left the log, or the pass that removes
+                        // everything above the target would remove these too.
+                        if let Some(after) = after.as_ref().filter(|_| !filings.is_empty()) {
+                            let id = crate::docs::extract_id(after)?;
+                            unkeyed.extend(crate::docs::unkeyed_details(meta.id, &id, &filings));
+                        }
                     }
                 }
-            }
+            } // close `docs` table guard before vector plan opens it per document
 
+            let (restored_vector_rows, vector_floor) = crate::vector_rewind::apply_vector_plan(
+                self,
+                &txn,
+                until,
+                &collections,
+                vector_plan.docs,
+                &mut outcome,
+                &mut unkeyed,
+            )?;
+            if let Some(vf) = vector_floor {
+                restored_floor = Some(match restored_floor {
+                    Some(floor) => floor.min(vf),
+                    None => vf,
+                });
+            }
+            // RW7 (b): trim removal/refusal records minted strictly above `until` BEFORE the
+            // commit flushes RW7 (a)'s newly noted removals.
+            crate::vector_removal::trim_above(&txn, until, &restored_vector_rows)?;
+
+            let docs = txn.open_table(tables::DOCS)?;
             // The undone future must leave the log as well: an entry describing
             // a change that no longer exists would be shipped to peers, and
             // would undo the rewind on the next anti-entropy round.

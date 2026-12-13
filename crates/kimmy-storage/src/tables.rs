@@ -537,6 +537,15 @@ pub const META_TOMBSTONE_HORIZON: &str = "gc:tombstone_horizon";
 /// empty set is stored.
 pub const META_EMPTY_SETS_COLLECTED_THROUGH: &str = "vs:empty_sets_collected_through";
 
+/// `META`: per-document entries for vectors given up by a point-in-time rewind whose empty set is
+/// owed (`crate::vectors_owed`). Keyed by `vectors_owed:<shadow id hex>:<encoded doc key hex>`.
+/// Paid in batches by `Engine::pay_vectors_owed` after `write_replay_floor` (during restore) or
+/// after `arm_replay` and before serving (during node start) — never inside `Engine::open`.
+pub const META_VECTORS_OWED_PREFIX: &str = "vectors_owed:";
+
+/// The end of [`META_VECTORS_OWED_PREFIX`]'s range: `;` follows `:`.
+pub const META_VECTORS_OWED_END: &str = "vectors_owed;";
+
 /// Every point-in-time rewind this database has taken: its target, and per
 /// origin the newest stamp it discarded (`Engine::rewinds`); under this member's
 /// own origin, no lower than the newest tombstone it minted. A start resumes the

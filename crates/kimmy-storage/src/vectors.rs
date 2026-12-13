@@ -1275,7 +1275,7 @@ impl crate::Engine {
 }
 
 /// What a put of a set came to.
-enum Put {
+pub(crate) enum Put {
     /// The set was stored, over `replaced` vectors of the sets it replaced.
     Stored { stored: usize, replaced: usize },
     /// The set is lower than the one held: nothing of it was stored.
@@ -1324,7 +1324,7 @@ impl WriteScope<'_> {
     /// The lives of `source`'s stored state in `parent`, as this scope's transaction has it: the alive ones, or with
     /// `ended` the ones the state lists that are not alive. None for a `document` collection (it has no lives), for a
     /// document with no record, and for a record that holds no state.
-    fn lives_of_the_stored_state(
+    pub(crate) fn lives_of_the_stored_state(
         &self,
         parent: &CollectionMeta,
         source: &DocId,
@@ -1384,7 +1384,7 @@ impl WriteScope<'_> {
     /// Store one set of one document's records, as the order of sets and the parent's bound allow. `marker` is true
     /// for a cleanup's empty set, which names the lives it found ended and so may name none (see
     /// [`Self::refuse_lives_the_parent_cannot_have`]).
-    fn put_a_set(
+    pub(crate) fn put_a_set(
         &mut self,
         shadow: &CollectionMeta,
         write: VectorWrite,
@@ -1603,7 +1603,13 @@ impl WriteScope<'_> {
                 }
             };
         let doomed = doomed_indices.iter().map(|&i| &held.rows[i]);
-        let removed = self.delete_vector_rows(shadow, source, doomed)?;
+        let removed = self.engine.remove_vector_rows_in(
+            self.txn(),
+            shadow,
+            source,
+            crate::vector_removal::Cause::At(delete.hlc),
+            doomed,
+        )?;
         let empty = VectorRecord::cleanup_marker(source.clone(), delete, delete.hlc, lives);
         let write = VectorWrite::encode(source, &ChunkSource::from(source), &[empty])?;
         let stored_at: std::collections::HashSet<Vec<u8>> =

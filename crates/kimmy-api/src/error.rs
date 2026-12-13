@@ -1325,6 +1325,8 @@ impl From<StorageError> for ApiError {
             e @ StorageError::SwappedNameKeepsNoVectors { .. } => {
                 ApiError::bad_request(e.to_string())
             }
+            // Offline rewind only: never reaches an HTTP route.
+            e @ StorageError::MissingVectors(_) => ApiError::bad_request(e.to_string()),
             // A vector configuration of a name that has a replacing `$out` in flight here: retryable, counted as `swap_in_progress`.
             e @ StorageError::SwapInFlight { .. } => ApiError::swap_in_progress(e.to_string()),
             // A client's put or delete of vectors that this member cannot take until it has the document's version.

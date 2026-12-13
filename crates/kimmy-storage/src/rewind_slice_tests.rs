@@ -86,13 +86,13 @@ fn a_removed_key_with_no_entry_at_or_below_the_target_stops_the_rewind_and_names
     let answer = engine.rewind_to(Hlc::new(crate::physical_now_ms(), 0));
     let message = answer.expect_err("CLAIM: the rewind stops").to_string();
     assert!(
-        message.contains("cannot rewind") && message.contains("#5"),
-        "CLAIM: it stops with today's refusal and names the row's document: {message}"
+        message.contains("cannot rewind") && message.contains("shop.orders 1"),
+        "CLAIM: it stops with a missing-vectors refusal and names the source document: {message}"
     );
 }
 
 #[test]
-fn the_rows_of_two_sets_in_one_record_are_each_put_back_from_the_log() {
+fn of_rows_from_two_sets_in_one_record_only_the_higher_set_is_put_back_from_the_log() {
     let (engine, _dir) = engine();
     let shadow = engine.vector_collection("shop", "orders").unwrap().unwrap();
     let stamp =
@@ -126,8 +126,8 @@ fn the_rows_of_two_sets_in_one_record_are_each_put_back_from_the_log() {
     engine.rewind_to(t).unwrap();
     assert_eq!(
         the_text(&engine),
-        ["zero", "one"],
-        "CLAIM: each row is put back from the log whatever set the record says it was of"
+        ["one"],
+        "CLAIM: document-scoped rewind puts back only the highest set at the target, never rows from two sets"
     );
 }
 

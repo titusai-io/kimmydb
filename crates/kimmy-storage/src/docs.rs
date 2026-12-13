@@ -1881,6 +1881,14 @@ impl Engine {
                 // that contradicts what stands, which must not be served onward. The one the log is owed there is
                 // the delete above.
                 let again = existing.as_ref().is_some_and(|c| c.stamp == entry.stamp);
+                // Distinguish an entry already held in the oplog (brought again, already named on
+                // first arrival) from one never owed to the log because retention already passed
+                // its origin's stamp (must still be named in `VECTOR_REMOVALS`!).
+                let already_in_oplog = position != Position::Hold
+                    && txn
+                        .open_table(tables::OPLOG)?
+                        .get(codec::oplog_key(&entry.stamp).as_slice())?
+                        .is_some();
                 let kept = if again {
                     let released =
                         crate::engine::release_as_it_arrives(txn, &entry.stamp, position)?;
@@ -1892,13 +1900,14 @@ impl Engine {
                 let applied = RemoteApplied::not_applied(kept);
                 // **A row of a vector collection that is not stored says why** (O6): named in the record of this
                 // transaction and the document, or not named with its reason. At the entry door the first name is
-                // enough: a row is named where its entry is appended now; at a page or a converge every refusal is named.
+                // enough: a row already in the oplog is brought again, while one never owed to the log (below its
+                // origin's collected horizon) is still named; at a page or a converge every refusal is named.
                 if let Some(record) = &vector_row {
                     let refusal = if again {
                         crate::vector_removal::Refusal::Unnamed(
                             crate::vector_removal::Unnamed::TheSameWrite,
                         )
-                    } else if position != Position::Hold && !kept.appended {
+                    } else if already_in_oplog {
                         crate::vector_removal::Refusal::Unnamed(
                             crate::vector_removal::Unnamed::BroughtAgain,
                         )

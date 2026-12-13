@@ -112,7 +112,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::Restore { from, until, replace } => {
+        Command::Restore { from, until, replace, allow_missing_vectors } => {
             // Into the configured data directory, at the same filename a node
             // opens, so that starting the node afterwards needs no extra flag.
             let target = config.storage.data_dir.join("kimmy.redb");
@@ -151,14 +151,17 @@ fn main() -> Result<()> {
                 // the rewind reads the oplog the restore just put there.
                 let engine = kimmy_storage::Engine::open_with(&target, &open_options)
                     .with_context(|| format!("opening {} to rewind it", target.display()))?;
+                let options = kimmy_storage::rewind::RewindOptions { allow_missing_vectors };
                 let outcome = engine
-                    .rewind_to(kimmy_core::Hlc::new(until_ms, 0))
+                    .rewind_to_with(kimmy_core::Hlc::new(until_ms, 0), options)
                     .context("rewinding to the requested point in time")?;
                 eprintln!(
                     "rewound to {until_ms}: {} document(s) reverted, {} removed, {} oplog \
                      entries discarded",
                     outcome.reverted, outcome.removed, outcome.oplog_discarded,
                 );
+                print_vectors_given_up_server(&outcome.vectors_given_up_server);
+                print_vectors_given_up_client(&outcome.vectors_given_up_client);
                 eprintln!(
                     "note: a rewound database has had history removed. Do not let it rejoin a \
                      cluster that still holds the undone writes -- anti-entropy would put them \
@@ -178,13 +181,9 @@ fn main() -> Result<()> {
             // Where the first start's replay of the node's own origin begins: the
             // position the backup holds, so what the node made after it is read back
             // from its peers even if a start before it reaches one writes first.
-            let (position, minted) = {
-                let engine = kimmy_storage::Engine::open_with(&target, &open_options)
-                    .with_context(|| {
-                        format!("opening {} to read its position", target.display())
-                    })?;
-                (engine.own_position_at_open(), engine.epoch())
-            };
+            let engine = kimmy_storage::Engine::open_with(&target, &open_options)
+                .with_context(|| format!("opening {} to read its position", target.display()))?;
+            let (position, minted) = (engine.own_position_at_open(), engine.epoch());
             // `--replace` names the epoch this restore minted, and is honoured only for a store on
             // it; a restore without it leaves no such entry behind.
             kimmy_cluster::containment::update_marker_file(&config.storage.data_dir, |held| {
@@ -195,6 +194,10 @@ fn main() -> Result<()> {
             .context("updating the containment file")?;
             kimmy_cluster::catchup::write_replay_floor(&config.storage.data_dir, position)
                 .context("writing the replay floor")?;
+            // Pay any vectors owed by the rewind ONLY AFTER `write_replay_floor`, so the replay
+            // floor was captured before these empty sets are written.
+            engine.pay_vectors_owed().context("paying vectors owed after point-in-time rewind")?;
+            drop(engine);
             eprintln!(
                 "note: this node is marked as catching up (kimmy.catching-up in the data \
                  directory). With clustering and membership on, its start also waits for the \
@@ -286,6 +289,76 @@ fn main() -> Result<()> {
             }
             concluded
         }
+    }
+}
+
+/// Maximum document ids shown inline in Case (b) server-re-embed summaries.
+const SERVER_PREVIEW_IDS: usize = 20;
+
+/// Format the Case (b) restore notice for server-embedded collections whose vectors at the target
+/// could not be put back, grouped per collection.
+fn format_vectors_given_up_server(
+    docs: &[kimmy_storage::rewind::MissingVectorDoc],
+) -> Option<String> {
+    use std::collections::BTreeMap;
+    use std::fmt::Write as _;
+
+    if docs.is_empty() {
+        return None;
+    }
+    let mut by_coll: BTreeMap<(&str, &str), Vec<&kimmy_core::DocId>> = BTreeMap::new();
+    for doc in docs {
+        by_coll.entry((doc.db.as_str(), doc.collection.as_str())).or_default().push(&doc.id);
+    }
+    let mut out = String::new();
+    for ((db, coll), ids) in by_coll {
+        let count = ids.len();
+        let preview: Vec<String> =
+            ids.iter().take(SERVER_PREVIEW_IDS).map(|id| id.to_string()).collect();
+        let more = count.saturating_sub(preview.len());
+        let _ = writeln!(
+            out,
+            "note: {db}.{coll}: vectors at the target could not be put back for at least \
+             {count} document(s) on this member (documents given up on other members add to the \
+             cost). Their vectors have been deleted, and the embedding provider will be asked \
+             again once the cluster runs. They are missing from vector search until then, and \
+             vectors a client put by hand for these documents are replaced. Affected (first {}): \
+             {}{}",
+            preview.len(),
+            preview.join(", "),
+            if more > 0 { format!(" and {more} more") } else { String::new() }
+        );
+    }
+    Some(out)
+}
+
+fn print_vectors_given_up_server(docs: &[kimmy_storage::rewind::MissingVectorDoc]) {
+    if let Some(text) = format_vectors_given_up_server(docs) {
+        eprint!("{text}");
+    }
+}
+
+/// Format the Case (c) notice when `--allow-missing-vectors` was passed: every affected document,
+/// one per line, headed "left without vectors on every member".
+fn format_vectors_given_up_client(
+    docs: &[kimmy_storage::rewind::MissingVectorDoc],
+) -> Option<String> {
+    use std::fmt::Write as _;
+
+    if docs.is_empty() {
+        return None;
+    }
+    let mut out =
+        format!("note: left without vectors on every member ({} document(s)):\n", docs.len());
+    for doc in docs {
+        let _ = writeln!(out, "  {}.{} {}", doc.db, doc.collection, doc.id);
+    }
+    Some(out)
+}
+
+fn print_vectors_given_up_client(docs: &[kimmy_storage::rewind::MissingVectorDoc]) {
+    if let Some(text) = format_vectors_given_up_client(docs) {
+        eprint!("{text}");
     }
 }
 

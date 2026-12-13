@@ -929,6 +929,9 @@ async fn start_and_serve(
                 .context("writing the catching-up marker for a parked write")?;
         }
     }
+    // Pay any vectors owed by a prior point-in-time rewind after `arm_replay` (so the replay floor
+    // was captured before these empty sets are written) and before anything is served.
+    engine.pay_vectors_owed().context("paying vectors owed after point-in-time rewind")?;
     engine.set_multi_chunk_docs(config.storage.multi_chunk_docs);
     apply_clock_bound(&engine, &config.storage);
     apply_purge_deferral(&engine, &config.server);
