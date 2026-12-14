@@ -4425,6 +4425,24 @@ where
             // (ADR-202). Only a scope of `None` marks: a repair's snapshot of one
             // collection is the ordinary machinery on a member that is current.
             if scope.is_none() {
+                let begins = stalls.whole_pull_would_begin(their_node);
+                if let Some(catch_up) = &stalls.catch_up {
+                    let now = std::time::Instant::now();
+                    let marked = if begins {
+                        catch_up.pull_begins(now)
+                    } else {
+                        catch_up.mark_again_if_unwritten(now)
+                    };
+                    if let Err(e) = marked {
+                        warn!(
+                            error = %e,
+                            "could not write the catching-up marker for a snapshot; failing the join"
+                        );
+                        return Err(ProtocolError::Local(format!(
+                            "could not write the catching-up marker for a snapshot: {e}"
+                        )));
+                    }
+                }
                 if let Some((collection, planned_repair)) = repair {
                     match planned_repair {
                         Repair::Register => {
@@ -4469,25 +4487,6 @@ where
                     });
                 }
                 stalls.sync_whole_progress_metadata_from_store(engine, their_node);
-
-                let begins = stalls.whole_pull_would_begin(their_node);
-                if let Some(catch_up) = &stalls.catch_up {
-                    let now = std::time::Instant::now();
-                    let marked = if begins {
-                        catch_up.pull_begins(now)
-                    } else {
-                        catch_up.mark_again_if_unwritten(now)
-                    };
-                    if let Err(e) = marked {
-                        warn!(
-                            error = %e,
-                            "could not write the catching-up marker for a snapshot; failing the join"
-                        );
-                        return Err(ProtocolError::Local(format!(
-                            "could not write the catching-up marker for a snapshot: {e}"
-                        )));
-                    }
-                }
                 stalls.whole_database_takes_over(their_node);
                 if begins {
                     stalls.hold_begins(their_node);
