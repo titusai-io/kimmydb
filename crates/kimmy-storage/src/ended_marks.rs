@@ -458,26 +458,46 @@ pub(crate) fn record_database_drop_in(
 }
 
 /// `by_database` of the collections a database's tombstone follows to a newer stamp, for every id whose own tombstone was at the
-/// previous drop's stamp: the same expansion the tombstone itself makes. Only the marks that already carry the previous drop move.
+/// previous drop's stamp: the same expansion the tombstone itself makes. Only marks whose effective tombstone is still `*previous`
+/// move — an id that holds a newer collection-own drop fact, another newer mark, or a register mark does not move.
 pub(crate) fn move_database_marks(
     txn: &redb::WriteTransaction,
     previous: &Stamp,
     stamp: &Stamp,
 ) -> Result<()> {
+    let facts_table = txn.open_table(tables::DROP_FACTS)?;
     let mut table = txn.open_table(tables::ENDED_MARKS)?;
     let mut moved = Vec::new();
     for row in table.iter()? {
         let (id, raw) = row?;
         let marks = Marks::decode(raw.value())?;
-        if marks.by_database == Some(*previous) {
-            moved.push((CollectionId(id.value()), marks));
+        if marks.by_database == Some(*previous) && marks.by_register.is_none() {
+            let cid = CollectionId(id.value());
+            let other_newer =
+                [marks.by_parent, marks.by_floor].into_iter().flatten().any(|s| s > *previous);
+            let fact_newer =
+                facts_in(&facts_table, cid)?.into_iter().any(|fact| fact.stamp > *previous);
+            if !other_newer && !fact_newer {
+                moved.push((cid, marks));
+            }
         }
     }
+    drop(facts_table);
     for (id, mut marks) in moved {
         marks.by_database = Some(*stamp);
         store_marks(&mut table, id, &marks)?;
     }
     Ok(())
+}
+
+/// Whether `DROP_FACTS` already records `id` as a database drop (`DATABASE_DROP_NAME`).
+pub(crate) fn is_recorded_database_drop_id(
+    txn: &redb::ReadTransaction,
+    id: CollectionId,
+) -> Result<bool> {
+    Ok(drop_facts_of(txn, id)?.into_iter().any(|fact| {
+        fact.names.as_ref().is_some_and(|(_, name)| name == kimmy_core::DATABASE_DROP_NAME)
+    }))
 }
 
 // -- What a reader asks ------------------------------------------------------------------------------------------------------

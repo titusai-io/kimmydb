@@ -125,6 +125,7 @@ fn every_file_that_writes_a_document_record_is_a_route_the_audit_names() {
         "late_drop.rs", // a drop's bare tombstones, stamped by the (collection-level) drop entry
         "modify.rs", // a local update's write
         "rewind.rs", // a local rewind of this member's own records
+        "vector_rewind.rs", // a local rewind of this member's own vector records
         "snapshot.rs", // the bare tombstone (document policy only: a field tombstone is joined behind the choke point)
     ]
     .into_iter()

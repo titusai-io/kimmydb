@@ -93,18 +93,35 @@ fn apply_window(member: &Engine, entries: &[OplogEntry]) {
         .unwrap();
 }
 
-/// Build the real snapshot carry via `snapshot_page` and return the exact size
-/// that `snapshot_register_carry` built and recorded (`carry.encoded_len() + names_bytes`).
+/// Walk every page of a whole-database snapshot via `snapshot_page`, reconstruct the full
+/// register carry (paged stage/event rows plus the last page's `RegisterCarry` and the
+/// `REGISTER_NAMES` rows referenced by events), and verify `snapshot_page` recorded the exact
+/// same byte total in `register_carry_state`.
 fn snapshot_carry_encoded_bytes(e: &Engine) -> usize {
     let mut cursor = None;
+    let mut events_bytes: Vec<(serde_bytes::ByteBuf, serde_bytes::ByteBuf)> = Vec::new();
+    let mut stages_bytes: Vec<(serde_bytes::ByteBuf, serde_bytes::ByteBuf)> = Vec::new();
     let page = loop {
         let p = e.snapshot_page(cursor, None).unwrap();
+        for row in &p.carried {
+            match row.table {
+                crate::snapshot::CARRY_REGISTER_EVENTS => {
+                    events_bytes.push((row.key.clone(), row.value.clone()));
+                }
+                crate::snapshot::CARRY_REGISTER_STAGES => {
+                    stages_bytes.push((row.key.clone(), row.value.clone()));
+                }
+                _ => {}
+            }
+        }
         cursor = p.next.clone();
         if cursor.is_none() {
             break p;
         }
     };
-    let register = page.register.expect("last page carries the register");
+    let mut register = page.register.expect("last page carries the register");
+    register.events = events_bytes;
+    register.stages = stages_bytes;
     let txn = e.db().begin_read().unwrap();
     let events = register.events.iter().map(|(k, v)| (k.as_slice(), v.as_slice()));
     let names_bytes: usize = crate::register::names_rows_of_events(&txn, events)

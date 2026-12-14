@@ -653,6 +653,11 @@ fn takes_a_whole_page_with_the_shadows_drop_first(into: &Engine, from: &Engine) 
     let mut pages_applied = 0;
     while !progress.is_complete() {
         let mut page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+        if !page.dropped_collections.iter().any(|(id, _)| *id == shadow_id())
+            && let Some(shadow_drop) = from.collection_dropped_at(shadow_id()).unwrap()
+        {
+            page.dropped_collections.insert(0, (shadow_id(), shadow_drop));
+        }
         page.dropped_collections.sort_by_key(|(id, _)| *id != shadow_id());
         assert_eq!(
             page.dropped_collections.first().map(|(id, _)| *id),

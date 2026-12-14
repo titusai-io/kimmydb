@@ -577,6 +577,7 @@ mod tests {
         ("late_drop.rs", "Why::Dropped", 3),
         ("rewind.rs", "Why::Rewound", 2),
         ("snapshot.rs", "Why::NeverLive", 1),
+        ("vector_rewind.rs", "rewind_removal_case(", 1),
         ("vector_set.rs", "row.removal_case(", 1),
     ];
 
@@ -625,6 +626,7 @@ mod tests {
                         "Why::Collected",
                         "Why::Rewound",
                         "Why::NeverLive",
+                        "rewind_removal_case(",
                         "row.removal_case(",
                     ]
                     .into_iter()

@@ -257,6 +257,7 @@ pub(crate) fn measure_register_carry_in(
 
     if let Some(table) = &stages {
         let collections = open_optional(txn, tables::COLLECTIONS)?;
+        let mut not_alive_ids: Vec<Vec<u8>> = Vec::new();
         for row in table.iter()? {
             let (key, value) = row?;
             let k = key.value();
@@ -272,7 +273,12 @@ pub(crate) fn measure_register_carry_in(
             };
             if !alive {
                 bytes += k.len() + CARRY_ROW_FRAME;
+                not_alive_ids.push(k.to_vec());
             }
+        }
+        if !not_alive_ids.is_empty() {
+            let newest = crate::register::not_alive_stage_newest_events(txn, &not_alive_ids)?;
+            bytes += newest.len() * (8 + kimmy_core::Stamp::KEY_LEN + CARRY_ROW_FRAME);
         }
     }
 

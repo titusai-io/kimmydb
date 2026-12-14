@@ -1756,6 +1756,7 @@ mod tests {
     /// vectors of the same shape `setup` writes.
     fn add_collection(engine: &Engine, name: &str, count: usize) -> CollectionMeta {
         let shadow = empty_collection(engine, name);
+        let source_hlc = shadow.created.successor();
         for i in 0..count {
             let source = DocId::Int64(i as i64);
             engine
@@ -1765,12 +1766,12 @@ mod tests {
                     &[VectorRecord {
                         source: source.clone(),
                         chunk: 0,
-                        source_hlc: Hlc::new(1, 0),
+                        source_hlc,
                         source_node: kimmy_core::NodeId::from_bytes([0; 16]),
                         source_epoch: kimmy_core::Epoch::ZERO,
                         source_lives: Vec::new(),
                         marker: false,
-                        set: Hlc::new(1, 0),
+                        set: source_hlc,
                         source_oldest: None,
                         vector: vec![i as f32, 1.0, 0.0, 0.0],
                         text: "t".into(),

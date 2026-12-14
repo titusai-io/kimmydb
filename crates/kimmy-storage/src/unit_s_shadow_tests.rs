@@ -358,7 +358,8 @@ fn s3_a_page_of_documents_of_the_swapped_identity_is_superseded_and_leaves_the_h
     );
     let rows = m.rows_under(orders_id()).unwrap();
     assert!(rows > 0, "premise: rows stand under the held id");
-    let low = lower_the_tombstones(&m, &w.author, &[orders_id()]);
+    let _low = lower_the_tombstones(&m, &w.author, &[orders_id()]);
+    let ended_before = m.collection_dropped_at(orders_id()).unwrap();
     let (a, _da) = a_sender(&[1, 2, 3], false);
 
     let (progress, applied) = apply_the_pages(&m, &a);
@@ -376,7 +377,11 @@ fn s3_a_page_of_documents_of_the_swapped_identity_is_superseded_and_leaves_the_h
         rows,
         "the rows under the held id are what they were"
     );
-    assert_eq!(m.collection_dropped_at(orders_id()).unwrap(), Some(low), "and so is its tombstone");
+    assert_eq!(
+        m.collection_dropped_at(orders_id()).unwrap(),
+        ended_before,
+        "and so is its ended mark"
+    );
 }
 
 // ---- S13: before the flip, the identity's own shadow is legitimate ---------------------------------------------------------------------------

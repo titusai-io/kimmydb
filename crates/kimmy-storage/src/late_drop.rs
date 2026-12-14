@@ -544,7 +544,8 @@ impl Engine {
                         .get(standing.id.0)?
                         .map_or(0, |count| count.value())
                         .saturating_sub((chunk.removed + chunk.killed) as u64);
-                    live == 0
+                    redated
+                        && live == 0
                         && !stamped_after
                         && !kept_by_the_page
                         && !holds_a_definition_stamped_after(&standing, dropped.hlc)
@@ -2223,8 +2224,10 @@ mod tests {
         d.insert(&on_d, doc! { "_id": 3i64 }).unwrap();
         let page = a.snapshot_page(None, None).unwrap();
         assert!(
-            page.dropped_collections.iter().any(|(id, _)| *id == on_a.id),
-            "premise: the page carries the collection's tombstone"
+            page.dropped_collections
+                .iter()
+                .any(|(id, _)| *id == kimmy_core::database_drop_id("shop")),
+            "premise: the page carries the database's drop fact"
         );
         d.apply_snapshot_page(a.node_id(), &mut crate::SnapshotProgress::whole_database(), &page)
             .unwrap();

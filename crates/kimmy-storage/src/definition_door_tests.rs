@@ -557,24 +557,27 @@ fn a_validator_carried_by_a_creation_names_the_collection_that_creation_made_not
         .filter(|e| e.collection == CollectionId::derive(DB, "orders"))
         .collect();
     assert_eq!(creation.len(), 1, "premise: its one creation entry");
-    // The first delivery finds no collection of that name (the identity is buried) and makes one, validator and all, in one transaction.
-    // That never takes the path under test. The creation met again finds the name held, and applies the validator it carries as a change
-    // to the collection that creation made, by name: it must not land on the stage the name answers from.
+    // The buried identity's creation is refused as history (no zombie identity collection is made),
+    // and the validator it carried never lands on the stage the swapped name answers from — neither
+    // on the first delivery nor on a redelivery.
     window(&pair.q, &creation);
-    let made = pair
-        .q
-        .get_collection(DB, "orders")
-        .expect("premise: the first delivery made the creation's collection, which the name does not answer from");
-    assert!(made.validator.is_some(), "premise: it holds the validator the creation carried");
+    assert!(
+        pair.q.get_collection(DB, "orders").is_err(),
+        "the creation of the buried identity is history and does not recreate it"
+    );
     assert_eq!(
         pair.q.resolve(DB, "orders").expect("premise: the name still resolves").physical,
         BOUND,
         "premise: the name still answers from the stage"
     );
+    assert!(
+        pair.q.get_collection(DB, BOUND).expect("the stage is held").validator.is_none(),
+        "the creation's validator did not land on the stage on first delivery"
+    );
     window(&pair.q, &creation);
     assert!(
         pair.q.get_collection(DB, BOUND).expect("the stage is held").validator.is_none(),
-        "the creation's validator did not land on the stage the name answers from"
+        "the creation's validator did not land on the stage on redelivery"
     );
 }
 

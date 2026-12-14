@@ -465,9 +465,12 @@ fn w3_a_stages_names_and_options_rows_are_kept_while_a_tombstone_covers_it_and_c
         "premise: the database's tombstone is collected"
     );
     assert_eq!(
-        m.collection_dropped_at(id_of(STAGE)).unwrap(),
+        {
+            let txn = m.db().begin_read().unwrap();
+            crate::ended_marks::drops_floor_at(&txn, id_of(STAGE)).unwrap()
+        },
         None,
-        "premise: the stage's own tombstone is collected"
+        "premise: the stage's collectible drop tombstones are gone (its register mark stays)"
     );
     assert!(
         has_names_row(&m, STAGE),

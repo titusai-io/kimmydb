@@ -1271,6 +1271,8 @@ impl Drop for Leading<'_> {
 /// question this exists to answer is how many times a write path reaches the
 /// disk. Derefs to the redb transaction, so `open_table` and the rest are
 /// unchanged at the call sites.
+type PendingBurial = (String, String, Burial, Option<BuryCause>);
+
 pub(crate) struct WriteTxn<'a> {
     /// `None` only once `commit` or `abort` has taken it; `Drop` handles the
     /// transaction that was neither, which redb aborts.
@@ -1341,7 +1343,7 @@ pub(crate) struct WriteTxn<'a> {
     /// The bound-out burials the register made in this transaction (ADR-272, decision 5): finished by [`Self::commit`] once the
     /// inner commit has succeeded (their entry, if any, published; the rows handed to the purger; each announced once, under the buried
     /// physical's name), and by nothing else.
-    burials: parking_lot::Mutex<Vec<(String, String, Burial, BuryCause)>>,
+    burials: parking_lot::Mutex<Vec<PendingBurial>>,
     /// The swaps the settle passes of this transaction saw take effect (`kimmy_out_swaps_total`): added to the engine's count by
     /// [`Self::commit`] once the inner commit has succeeded, and by nothing else, so an aborted or dropped transaction adds none.
     swaps: parking_lot::Mutex<u64>,
@@ -1620,8 +1622,10 @@ impl WriteTxn<'_> {
                 // burial mints no entry, so this is all the vector cache and a stream of the collection are told. The cause is this
                 // member's own, as the count's is, and is added here if a consumer asks for it
                 crate::database_tombstone::Notify::Each.buried(engine, &db, &name, &ids);
-                engine.out_buried[cause as usize]
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some(cause) = cause {
+                    engine.out_buried[cause as usize]
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             // ... and what the joins of their flips found: published and counted now, the violations reported once the writer is let go
             let joined = std::mem::take(&mut *self.joined.lock());
@@ -5123,6 +5127,32 @@ impl Engine {
         Ok(Self::stored_snapshot_scope(&table, peer)? == Some(scope))
     }
 
+    /// Whether a stored snapshot progress row for `(peer, scope)` holds carried register fact
+    /// notes that a zero-write restarted page 1 must clear on disk.
+    pub(crate) fn snapshot_progress_has_carried_facts(
+        &self,
+        peer: NodeId,
+        scope: Option<CollectionId>,
+    ) -> Result<bool> {
+        let txn = self.db.begin_read()?;
+        let Ok(table) = txn.open_table(tables::SNAPSHOT_PROGRESS) else { return Ok(false) };
+        let Some(raw) = table.get(peer.to_bytes().as_slice())? else { return Ok(false) };
+        let Ok(stored) = serde_json::from_slice::<crate::snapshot::SnapshotProgress>(raw.value())
+        else {
+            return Ok(false);
+        };
+        Ok(stored.scope() == scope && !stored.carried_facts().is_empty())
+    }
+
+    /// Whether any pending register repair record stands in `REGISTER_REPAIR_RECORDS`.
+    pub(crate) fn has_pending_register_repair_records(&self) -> Result<bool> {
+        let txn = self.db.begin_read()?;
+        let Ok(table) = txn.open_table(tables::REGISTER_REPAIR_RECORDS) else {
+            return Ok(false);
+        };
+        Ok(table.first()?.is_some())
+    }
+
     /// Clear a recorded snapshot pull with `peer` scoped to `scope`, and what it staged of the carry, in a transaction of its own. For
     /// a final page that wrote nothing, which has no page transaction to ride in, and for the cluster layer, which forgets a pull it has
     /// abandoned (ADR-272: the retention pass collects no options row while a pull is stored, so a pull nobody resumes must not
@@ -7587,7 +7617,11 @@ impl Engine {
         }
 
         let floor = definition_floor;
-        let mut to_bury: Vec<(String, Stamp, BuryCause, bool)> = Vec::new();
+        let has_swap_event = answer
+            .register
+            .iter()
+            .any(|(_, event)| matches!(event, FoldEvent::Bind { .. } | FoldEvent::Recreate { .. }));
+        let mut to_bury: Vec<(String, Stamp, BuryCause, bool, bool)> = Vec::new();
         if !answer.register.is_empty()
             && !matches!(visible, Visible::Identity)
             && let Some(Some(at)) = answer.superseded.get(logical)
@@ -7597,7 +7631,10 @@ impl Engine {
             } else {
                 BuryCause::BoundOut
             };
-            to_bury.push((logical.to_string(), *at, cause, true));
+            // A plain identity buried by a drop when the name has no swap event (only an unbound
+            // stage) is not a swap burial and is not counted in `out_buried`.
+            let count_as_swap = has_swap_event || cause != BuryCause::Drop;
+            to_bury.push((logical.to_string(), *at, cause, true, count_as_swap));
         }
         for (physical, at) in &answer.dead {
             let has_own_event = answer.register.iter().any(|(_, event)| {
@@ -7607,18 +7644,19 @@ impl Engine {
                         if p == physical
                 )
             });
-            let cause = if !has_own_event {
-                BuryCause::Doomed
-            } else if matches!(visible, Visible::Dropped { .. }) {
+            let cause = if matches!(visible, Visible::Dropped { .. }) {
                 BuryCause::Drop
+            } else if !has_own_event {
+                BuryCause::Doomed
             } else {
                 BuryCause::BoundOut
             };
-            to_bury.push((physical.clone(), *at, cause, has_own_event));
+            to_bury.push((physical.clone(), *at, cause, has_own_event, true));
         }
 
         let mut row_written = false;
-        for (physical, at, cause, has_own_event) in to_bury {
+        let mut buried_dropped_stage = false;
+        for (physical, at, cause, has_own_event, count_as_swap) in to_bury {
             let (meta, shadow) = {
                 let collections = txn.open_table(tables::COLLECTIONS)?;
                 let read = |name: &str| -> Result<Option<CollectionMeta>> {
@@ -7644,6 +7682,9 @@ impl Engine {
                 _ => None,
             };
             let dropping = cause == BuryCause::Drop && matches!(&visible, Visible::Dropped { .. });
+            if dropping && meta.stage.is_some() {
+                buried_dropped_stage = true;
+            }
             let held = match &join_into {
                 Some(_) if has_own_event => Some(Self::read_held(txn, meta.clone())?),
                 _ if dropping && has_own_event => Some(Self::read_held(txn, meta.clone())?),
@@ -7697,9 +7738,15 @@ impl Engine {
                 );
                 crate::register::write_post_row(txn, db, logical, &row)?;
             }
-            txn.burials.lock().push((db.to_string(), physical, buried, cause));
+            let counted = count_as_swap.then_some(cause);
+            txn.burials.lock().push((db.to_string(), physical, buried, counted));
             changed = true;
         }
+        #[cfg(test)]
+        if buried_dropped_stage {
+            crate::sync::race_hooks::before_stage_burial_commit()?;
+        }
+        let _ = buried_dropped_stage;
 
         let reads_absent_for_post_row = match &visible {
             Visible::Dropped { .. } => true,
@@ -10223,14 +10270,24 @@ mod tests {
 
         assert!(engine.list_collections("shop").unwrap().is_empty(), "the orphan survived");
         assert!(!engine.database_exists("shop").unwrap());
-        // Its own replicated entry, naming the shadow: a peer holding the same
-        // orphan drops it through the ordinary sync arm.
+        // A database drop replicates as its single database-drop entry: a peer holding the same
+        // orphan shadow sweeps and drops it when that entry arrives.
         let entries =
             engine.entries_for_peer(Hlc::ZERO, 100, crate::WalkScope::Background).unwrap().entries;
         assert!(
-            entries.iter().any(|e| e.kind == OpKind::DropCollection && e.collection == orphan.id),
-            "no DropCollection entry names the orphan shadow"
+            entries.iter().any(|e| e.kind == OpKind::DropCollection
+                && e.collection == kimmy_core::database_drop_id("shop")),
+            "no database DropCollection entry was logged"
         );
+        let (peer, _peer_dir) = self::engine();
+        peer.create_system_collection("shop", &vector_meta::shadow_name("docs")).unwrap();
+        assert_eq!(peer.list_collections("shop").unwrap().len(), 1, "premise: peer holds orphan");
+        peer.apply_batch(&entries).unwrap();
+        assert!(
+            peer.list_collections("shop").unwrap().is_empty(),
+            "the peer's orphan shadow was dropped by the replicated database drop"
+        );
+        let _ = orphan;
         assert!(!engine.drop_database("shop").unwrap(), "already gone");
     }
 
@@ -10596,6 +10653,9 @@ mod tests {
 
         for path in paths {
             let name = path.strip_prefix(&src).unwrap().to_string_lossy().to_string();
+            if name.ends_with("_tests.rs") {
+                continue;
+            }
             let whole = std::fs::read_to_string(&path).unwrap();
             // Tests build fixtures; the invariant is about write paths. Cut
             // at the test *module*, not at any `#[cfg(test)]` — an earlier

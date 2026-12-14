@@ -1706,7 +1706,8 @@ const WRITERS: &[(&str, Told)] = &[
     ("snapshot.rs::record_bare_tombstone", Told::NoRead),
     ("gc.rs::remove_tombstones", Told::NoRead),
     ("engine.rs::purge_chunk", Told::Burial),
-    ("rewind.rs::rewind_to", Told::Stopped),
+    ("rewind.rs::rewind_to_with", Told::Stopped),
+    ("vector_rewind.rs::apply_vector_plan", Told::Stopped),
     // A row removed by the rules of one set of a document's vectors: no entry stands for it. The stream on a vector
     // collection is told of such a removal in the commit that makes it (a later step); until then none is.
     ("vector_set.rs::remove_vector_rows_in", Told::NoRead),

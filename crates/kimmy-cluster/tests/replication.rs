@@ -752,6 +752,27 @@ async fn the_repair_of_a_collection_a_member_has_swept_applies_at_a_member_that_
 
     let theirs = b.engine.version_vector().unwrap();
     c.engine.apply_peer_batch(&theirs, &[], Hlc::ZERO, true).unwrap();
+    // Advance C's tombstone horizon above A's drop so the register detector's drop comparison is
+    // bounded above the drop (the case where ADR-235's Converge -> FloorBelow -> scoped snapshot
+    // route heals the missed drop rather than a whole-database register repair).
+    {
+        let scratch = c.engine.create_collection("shop", "horizon_tick").unwrap();
+        let tmp = c.engine.insert(&scratch, doc! { "_id": "tick" }).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(c.engine.delete(&scratch, &tmp).unwrap());
+        c.engine
+            .collect_garbage_at(
+                kimmy_storage::physical_now_ms() + 10_000,
+                kimmy_storage::RetentionPolicy::new(u64::MAX, 0),
+            )
+            .unwrap();
+        assert!(
+            c.engine.tombstone_horizon().unwrap().is_some_and(|h| {
+                h >= b.engine.get_collection("shop", "orders").unwrap().incarnation_floor.unwrap()
+            }),
+            "premise: C's tombstone horizon stands above A's drop"
+        );
+    }
     let cc = c.engine.get_collection("shop", "orders").expect("C holds the collection");
     assert!(c.engine.get(&cc, &x).unwrap().is_some(), "premise: C still holds X");
     assert!(cc.incarnation_floor.is_none(), "premise: C has no floor");

@@ -1505,7 +1505,7 @@ fn the_floor_is_read_directly_only_where_the_list_says() {
             "snapshot.rs",
             "let adopted = state.incarnation_floor.filter(|floor| hlc_is_named(*floor, versions));",
         ),
-        ("snapshot.rs", "state.incarnation_floor,"),
+        ("snapshot.rs", "[state.merge_policy_at, state.incarnation_floor, state.definition_floor]"),
         (
             "snapshot.rs",
             "state.incarnation_floor.filter(|floor| hlc_is_named(*floor, &page.versions))",

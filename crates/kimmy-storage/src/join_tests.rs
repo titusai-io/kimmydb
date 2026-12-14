@@ -2775,16 +2775,21 @@ fn a_snapshot_page_of_a_swapped_name_older_than_its_databases_drop_is_refused_an
         .expect("reads")
         .expect("premise: the database holds its tombstone");
     let id = CollectionId::derive(DB, "orders");
+    let by_database_of = |engine: &Engine| -> Option<Stamp> {
+        use redb::ReadableDatabase;
+        let txn = engine.db().begin_read().expect("a read");
+        crate::ended_marks::marks_of(&txn, id).expect("marks read").by_database
+    };
     assert_ne!(
-        m.collection_dropped_at(id).expect("reads"),
+        by_database_of(&m),
         Some(dropped),
-        "premise: the name's own tombstone is not yet at the database's drop"
+        "premise: the name's database refusal mark is not yet at the database's drop"
     );
     apply_the_pages(&m, &a);
     assert_eq!(
-        m.collection_dropped_at(id).expect("reads"),
+        by_database_of(&m),
         Some(dropped),
-        "the refusal leaves the collection's tombstone at the database's drop"
+        "the refusal leaves the collection's database mark at the database's drop"
     );
 }
 

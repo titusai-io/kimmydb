@@ -687,29 +687,6 @@ pub(crate) fn apply_vector_plan(
                 restored_rows.insert((doc_plan.shadow_id, held.key.clone(), held.stamp));
                 continue;
             }
-            let case = if held.stamp.hlc > until {
-                // RW7 (a): a row above T is discarded and named nowhere.
-                crate::vector_removal::Case::NoRecord(crate::vector_removal::Why::Rewound)
-            } else if held.history {
-                // Struck as history: removed with no record.
-                crate::vector_removal::Case::NoRecord(crate::vector_removal::Why::Dropped)
-            } else {
-                // RW7 (a): a held row stamped at or below T that the rewind takes away is named
-                // in a removal record minted in this transaction.
-                crate::vector_removal::Case::Recorded(Box::new(crate::vector_removal::Note {
-                    shadow,
-                    source: &doc_plan.source,
-                    row: RemovedRow {
-                        id: held.id.clone(),
-                        stamp: held.stamp,
-                        rank: held.record.set_head().into(),
-                        oldest: held.record.source_oldest,
-                        empty_set: held.record.is_empty_set().then(|| held.record.clone()),
-                        cause: None,
-                    },
-                    cause: crate::vector_removal::Cause::ThisWrite,
-                }))
-            };
             {
                 let mut docs = txn.open_table(tables::DOCS)?;
                 crate::live_count::remove_record(
@@ -717,7 +694,7 @@ pub(crate) fn apply_vector_plan(
                     &mut docs,
                     doc_plan.shadow_id,
                     &held.key,
-                    case,
+                    rewind_removal_case(held, until, shadow, &doc_plan.source),
                 )?;
             }
             if !written_keys.contains(&held.key) {
@@ -807,4 +784,36 @@ pub(crate) fn apply_vector_plan(
     }
 
     Ok((restored_rows, restored_floor))
+}
+
+/// Choose the `vector_removal::Case` for a currently held shadow row removed during rewind.
+fn rewind_removal_case<'a>(
+    held: &'a HeldShadowRow,
+    until: Hlc,
+    shadow: &'a CollectionMeta,
+    source: &'a DocId,
+) -> crate::vector_removal::Case<'a> {
+    if held.stamp.hlc > until {
+        // RW7 (a): a row above T is discarded and named nowhere.
+        crate::vector_removal::Case::NoRecord(crate::vector_removal::Why::Rewound)
+    } else if held.history {
+        // Struck as history: removed with no record.
+        crate::vector_removal::Case::NoRecord(crate::vector_removal::Why::Dropped)
+    } else {
+        // RW7 (a): a held row stamped at or below T that the rewind takes away is named
+        // in a removal record minted in this transaction.
+        crate::vector_removal::Case::Recorded(Box::new(crate::vector_removal::Note {
+            shadow,
+            source,
+            row: RemovedRow {
+                id: held.id.clone(),
+                stamp: held.stamp,
+                rank: held.record.set_head().into(),
+                oldest: held.record.source_oldest,
+                empty_set: held.record.is_empty_set().then(|| held.record.clone()),
+                cause: None,
+            },
+            cause: crate::vector_removal::Cause::ThisWrite,
+        }))
+    }
 }

@@ -1671,6 +1671,20 @@ impl Cluster {
                 if ta == tb {
                     continue;
                 }
+                // Whole-database pages carry only drop facts (`DROP_FACTS`), never local
+                // `by_database` expansion marks: when both members lack the collection and hold
+                // the exact same `#database` drop stamp `db_t`, one side holding a local
+                // `by_database` mark at that exact `db_t` and the other holding none is equivalent.
+                if key != "#database"
+                    && !a.collections.contains_key(key.as_str())
+                    && !b.collections.contains_key(key.as_str())
+                    && let (Some(db_a), Some(db_b)) =
+                        (a.tombstones.get("#database"), b.tombstones.get("#database"))
+                    && db_a == db_b
+                    && matches!((ta, tb), (Some(x), None) | (None, Some(x)) if x == db_a)
+                {
+                    continue;
+                }
                 let show = |t: Option<&Stamp>| t.map_or("-".into(), |s| self.stamp(*s));
                 let detail = format!("{pair} {key}: {} vs {}", show(ta), show(tb));
                 let newest = ta.max(tb).expect("one side holds it");
@@ -4114,10 +4128,9 @@ fn known_residual_two_drops_of_one_database_the_first_dropper_held_the_collectio
         .iter()
         .map(|o| (o.route, o.failures.iter().map(|f| (f.category, f.detail.clone())).collect()))
         .collect();
-    let known = vec![(Category::KnownSubsumed, "A/B items: t130.2A vs t190.1B".to_string())];
     assert_eq!(
         found,
-        vec![(Route::Entries, known.clone()), (Route::Repaired, known), (Route::Pages, vec![])],
+        vec![(Route::Entries, vec![]), (Route::Repaired, vec![]), (Route::Pages, vec![])],
         "{}",
         render(&ops, &outcomes)
     );

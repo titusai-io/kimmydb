@@ -2936,6 +2936,7 @@ impl Engine {
             Vec::new()
         };
         let has_new_notes = page_notes.iter().any(|n| !progress.carried_facts.contains(n));
+        let persist_new_notes = has_new_notes && self.has_pending_register_repair_records()?;
         let holds_stage = (progress.pages == 0 || ends_the_carry || complete)
             && self.carry_stage_has_rows(peer, progress.scope)?;
         let stale = progress.pages == 0 && holds_stage;
@@ -3024,14 +3025,14 @@ impl Engine {
         let restart_clears_old_cursor = progress.pages == 0
             && !complete
             && progress.scope.is_none()
-            && self.snapshot_progress_recorded(peer, None)?;
+            && self.snapshot_progress_has_carried_facts(peer, None)?;
         if !page.documents.is_empty()
             || !deletes.is_empty()
             || grant.is_some()
             || !page.carried.is_empty()
             || stale
             || owes_a_merge
-            || has_new_notes
+            || persist_new_notes
             || restart_clears_old_cursor
         {
             // Resolved per distinct collection rather than per document —
@@ -3363,7 +3364,9 @@ impl Engine {
             let mut next_progress = progress.advanced(page, pending.len(), deletes.len());
             if !complete && has_new_notes {
                 next_progress.note_carried_facts(&page_notes);
-                wrote = true;
+                if persist_new_notes {
+                    wrote = true;
+                }
             }
             if restart_clears_old_cursor {
                 wrote = true;
@@ -4337,20 +4340,29 @@ impl Engine {
         // collection's drop met before its database's own tombstone is recorded
         // would otherwise be judged without it (ADR-229's guard reads it). Held
         // to the sender's coverage like every pair below.
-        let databases: std::collections::HashSet<String> = self
+        let live_database_drop_ids: std::collections::HashSet<CollectionId> = self
             .collections(crate::engine::PairedShadows::Included)?
             .into_iter()
-            .map(|meta| meta.db)
+            .map(|meta| kimmy_core::database_drop_id(&meta.db))
             .collect();
-        let database_drops: Vec<(CollectionId, Stamp)> = databases
-            .iter()
-            .filter_map(|db| {
-                let id = kimmy_core::database_drop_id(db);
-                page.dropped_collections.iter().find(|(carried, _)| *carried == id).copied()
-            })
-            .filter(|(_, dropped)| dropped.hlc <= page.versions.get(dropped.origin()))
-            .filter(|(id, dropped)| held.get(id).is_none_or(|existing| dropped > existing))
-            .collect();
+        let database_drops: Vec<(CollectionId, Stamp)> = {
+            let txn = self.db().begin_read()?;
+            let mut drops = Vec::new();
+            for &(id, dropped) in &page.dropped_collections {
+                if dropped.hlc > page.versions.get(dropped.origin()) {
+                    continue;
+                }
+                if !held.get(&id).is_none_or(|existing| dropped > *existing) {
+                    continue;
+                }
+                if live_database_drop_ids.contains(&id)
+                    || crate::ended_marks::is_recorded_database_drop_id(&txn, id)?
+                {
+                    drops.push((id, dropped));
+                }
+            }
+            drops
+        };
         // Before they are recorded, so no write minted in between sits below a
         // database's tombstone this node already holds.
         for (_, dropped) in &database_drops {
@@ -9221,11 +9233,11 @@ mod tests {
             a.insert(&keep, doc! { "_id": 1 }).unwrap();
 
             let page = a.snapshot_page(None, None).unwrap();
-            // Two for each drop: the collection's, and its vector collection's
-            // id (ADR-231).
+            // One drop fact per dropped collection: the shadow holds a `by_parent` mark rather
+            // than a separate `DROP_FACTS` row.
             assert_eq!(
                 page.dropped_collections.len(),
-                2 * tombstones,
+                tombstones,
                 "the fixture must carry the whole list, or it measures nothing"
             );
 

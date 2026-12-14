@@ -112,6 +112,7 @@ impl Run {
     ) -> Run {
         let seeds =
             seeds.iter().map(|p| format!("\"127.0.0.1:{p}\"")).collect::<Vec<_>>().join(", ");
+        let cooldown_secs = wait_secs.max(600);
         let tail = format!(
             r#"
 [cluster]
@@ -122,6 +123,7 @@ cluster_secret = "a-lifecycle-harness-cluster-secret"
 sync_interval_secs = 1
 discovery_interval_secs = 2
 catch_up_wait_secs = {wait_secs}
+register_repair_cooldown_secs = {cooldown_secs}
 "#
         );
         Run::spawn_full(dir, name, 0, &[], "", None, false, &tail)
@@ -3364,6 +3366,7 @@ cluster_secret = "a-lifecycle-harness-cluster-secret"
 sync_interval_secs = 1
 discovery_interval_secs = 2
 catch_up_wait_secs = 3600
+register_repair_cooldown_secs = 3600
 "#,
         cluster = ports::choose()
     );

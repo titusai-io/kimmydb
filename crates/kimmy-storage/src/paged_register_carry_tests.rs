@@ -918,9 +918,20 @@ mod inner {
         }
 
         // Write a new stage + bind on sender BETWEEN page 1 and page 2 (above grant).
+        // Advance `maker`'s clock past `prev_wall` (earlier synthetic bind entries pushed
+        // `sender.versions[maker]` ahead of wall clock) so `c_late` is strictly above `page1`'s grant.
         let late_stage = "grp0.__stg.late";
+        maker.advance_clock_past(&Stamp::new(
+            Hlc::new(prev_wall + 100, 0),
+            maker.node_id(),
+            maker.epoch(),
+        ));
         maker.create_stage(DB, late_stage, MergePolicy::Document, deadline).unwrap();
         let c_late = creation_entry(&maker, DB, late_stage);
+        assert!(
+            c_late.stamp.hlc > page1.versions.get(c_late.stamp.origin()),
+            "premise: late stage creation is strictly above page 1's grant"
+        );
         let b_late = bind_entry(&maker, DB, "grp0", late_stage, c_late.stamp.hlc.wall_ms + 5);
         sender.apply_batch(&[c_late]).unwrap();
         apply_window(&sender, &[b_late]);
