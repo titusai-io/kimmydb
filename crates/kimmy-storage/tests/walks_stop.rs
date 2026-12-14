@@ -206,6 +206,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "a prefix range of the collections table that reads at most its first row: the first collection whose name begins with the stage mark of one logical name, asked inside the transaction of a drop (ADR-272, decision 6)",
     ),
     (
+        "register::alive_stage_rows",
+        "the stage rows of ONE member, read whole in the read transaction of the restart scan's question, which a wake of the abandon gate asks and no client waits on: one row per stage the member has met, bounded by its own register, as the carry's read of the same table is; a stop is answered by the scan's next wake (ADR-272, decision 9)",
+    ),
+    (
         "register::not_alive_stage_ids",
         "the stage rows of ONE member, read whole in the same read transaction as the carry's tables, in a whole-database snapshot's last page: one row per stage the member has met, bounded by its own register, which the carry measures too (ADR-272; Q6.6, unit D)",
     ),
