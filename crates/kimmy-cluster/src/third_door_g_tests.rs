@@ -122,7 +122,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnCapture {
 }
 
 fn with_warn_capture<T>(f: impl FnOnce(&Arc<Mutex<Vec<(Level, String)>>>) -> T) -> T {
-    let _guard = a_second_dispatcher();
+    let _not_alone = a_second_dispatcher();
     let capture = WarnCapture::default();
     let lines = Arc::clone(&capture.0);
     let sub = tracing_subscriber::registry().with(capture);
@@ -1005,7 +1005,7 @@ async fn d40g_and_qe5_three_strikes_own_failures_and_non_strikes() {
         // Initial refusal at t0.
         run_round(&w.member, &w.holder, Some(&members), &mut stalls).await.unwrap();
 
-        let _guard = a_second_dispatcher();
+        let _not_alone = a_second_dispatcher();
         let capture = WarnCapture::default();
         let lines = Arc::clone(&capture.0);
         let sub = tracing_subscriber::registry().with(capture);
