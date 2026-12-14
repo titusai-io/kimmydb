@@ -243,9 +243,14 @@ impl Engine {
     /// The first commit of a database drop: the tombstone and the entry that
     /// carries it (ADR-229). Minted under the writer (ADR-148), so its stamp
     /// sorts with the commit order and every entry this node serves after it
-    /// is contiguous for its origin.
+    /// is contiguous for its origin. Through the register function it is a
+    /// drop of every swapped name in `db`, so it is a swap's mint: its commit
+    /// is flushed on its own (`WriteTxn::commits_flushed`). The burials that
+    /// follow are this member's own effects, and a start that finds the
+    /// record makes them again (`reconcile_database_tombstones`).
     pub(crate) fn record_database_drop(&self, db: &str) -> Result<Stamp> {
-        let txn = self.begin_write(WriterHolder::Ddl)?;
+        let mut txn = self.begin_write(WriterHolder::Ddl)?;
+        txn.commits_flushed();
         // Mint above every collection currently standing in `db`, so each burial stamped at `stamp` is strictly above
         // the life it ends (`ADR-236`) and no per-collection drop entry above `stamp` is needed.
         let floor = {
