@@ -2677,13 +2677,28 @@ fn stalled(state: &kimmy_api::SharedState) -> (Option<u64>, Option<u64>) {
     (stalled_by(state, "waiting"), stalled_by(state, "unreachable"))
 }
 
-/// A pass on `state`, as `me`, in a view where another member is live and owns the subscription `id`. CLAIM (setup
-/// read): the pass skips it as another member's.
+/// The view of a pass that does not own the subscription `id`: the member the pass runs as, and the one live member,
+/// which owns `id`. Of two members exactly one owns a subscription, so the pass runs as `me` beside a fixed other member
+/// where that member ranks above `me` for `id`, and as the other member beside `me` where `me` ranks above it. That
+/// holds for every id, and the server gives a registration a random one. The dispatcher asks which member it runs as
+/// only to answer who owns what, so the pass is the same pass either way.
+fn not_the_owner(me: NodeId, id: &str) -> (NodeId, BTreeSet<NodeId>) {
+    let other = if me == node(0x01) { node(0x02) } else { node(0x01) };
+    if kimmy_api::ownership::owns(id, me, &BTreeSet::from([other])) {
+        (other, BTreeSet::from([me]))
+    } else {
+        (me, BTreeSet::from([other]))
+    }
+}
+
+/// A pass on `state`, as `me` or as the member beside it ([`not_the_owner`]), in a view where another member is live
+/// and owns the subscription `id`. CLAIM (setup read): the pass skips it as another member's.
 async fn pass_as_not_the_owner(state: &kimmy_api::SharedState, me: NodeId, id: &str) {
-    let members = (1..=u8::MAX)
-        .map(|byte| BTreeSet::from([node(byte)]))
-        .find(|members| !kimmy_api::ownership::owns(id, me, members))
-        .expect("premise: some member is ranked above this one for the subscription");
+    let (me, members) = not_the_owner(me, id);
+    assert!(
+        !kimmy_api::ownership::owns(id, me, &members),
+        "premise: the live member is ranked above the one the pass runs as, for the subscription"
+    );
     let client =
         reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
     let outcome = dispatch::dispatch_once(
@@ -2700,6 +2715,39 @@ async fn pass_as_not_the_owner(state: &kimmy_api::SharedState, me: NodeId, id: &
         outcome.skipped_not_owner, 1,
         "CLAIM (setup read): the pass skips the subscription as another member's: {outcome:?}"
     );
+}
+
+/// [`not_the_owner`] over 10,000 ids made as the server makes them (`wh_` and 32 hex digits), spread by a fixed odd
+/// multiplier so the run is the same every time, for each member the tests pass as and for the fixed other member
+/// itself. CLAIM: the pass's member does not own the id and the live member does, for every id. PREMISE: the ids include
+/// ones for which none of node(1) to node(255) ranks above node(0xAA), the case a search of those members missed.
+#[test]
+fn a_pass_as_not_the_owner_has_another_owner_for_every_id() {
+    let ids: Vec<String> = (0..10_000u128)
+        .map(|n| n.wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835))
+        .map(|n| format!("wh_{}", uuid::Uuid::from_u128(n).simple()))
+        .collect();
+    let ranked_first = |me: NodeId, id: &str| {
+        (1..=u8::MAX).all(|byte| kimmy_api::ownership::owns(id, me, &BTreeSet::from([node(byte)])))
+    };
+    assert!(
+        ids.iter().any(|id| ranked_first(node(0xAA), id)),
+        "premise: some id ranks node(0xAA) above node(1) to node(255)"
+    );
+    for me in [node(0xAA), node(0xBB), node(0x01)] {
+        for id in &ids {
+            let (pass_as, live) = not_the_owner(me, id);
+            let mut both = live.clone();
+            both.insert(pass_as);
+            assert!(
+                both.len() == 2
+                    && both.contains(&me)
+                    && !kimmy_api::ownership::owns(id, pass_as, &live)
+                    && kimmy_api::ownership::owner(id, &both) == live.first().copied(),
+                "CLAIM: as {pass_as} beside {live:?}, another member owns {id}"
+            );
+        }
+    }
 }
 
 /// The world of a wait, before it begins: W makes document 1; A holds the subscription `id`, takes W's write and
