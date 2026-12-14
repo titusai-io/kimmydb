@@ -9,6 +9,7 @@ use std::rc::Rc;
 
 use kimmy_core::merge_state::{
     JoinOptions, LossAt, LossValue, MStamp, MergeState, Path, Value, Writer, join, join_counted,
+    loss_cut,
 };
 
 use crate::entry::*;
@@ -264,12 +265,17 @@ pub fn rendered_loss(v: &LossValue) -> String {
 /// deletes and the losers its join recorded (`MergeState.losses`: a loss record names a write whose cell the state no
 /// longer holds). `only`: restrict to the cells of one write (an entry's own write); with `None` every late cell (a page
 /// version, ASSUMED: evaluated cell by cell, design note 1.4).
-pub fn late_cells(st: &MergeState, after: Stamp, only: Option<Stamp>) -> Vec<LateCell> {
+///
+/// A cell's value is the one its loss record keeps, cut as Q7 cuts a record's value (`loss_cut`, `cut`): a register's value or a
+/// life's field order read from the state renders as the record of the same cell in a joined state's `losses` does, so a record's
+/// body is a function of its key whichever member mints it, and from whichever of the two it reads the cell.
+pub fn late_cells(st: &MergeState, after: Stamp, only: Option<Stamp>, cut: usize) -> Vec<LateCell> {
     let want = |s: &MStamp| *s > after && only.is_none_or(|o| o == *s);
     let mut out: BTreeMap<(Option<Path>, Stamp), String> = BTreeMap::new();
     for ((_, path), r) in st.regs.iter() {
         if want(&r.stamp) && !is_marker(&r.value) {
-            out.entry((Some(path.clone()), r.stamp)).or_insert_with(|| render(&r.value));
+            out.entry((Some(path.clone()), r.stamp))
+                .or_insert_with(|| render_loss(&loss_cut::cut_value(&r.value, cut)));
         }
     }
     for ((_, path, _, _), s) in st.slots.iter() {
@@ -281,7 +287,8 @@ pub fn late_cells(st: &MergeState, after: Stamp, only: Option<Stamp>) -> Vec<Lat
     // list); a life's stamp is the insert's stamp
     for (ls, life) in st.lives.iter() {
         if want(ls) {
-            out.entry((None, *ls)).or_insert_with(|| format!("{:?}", life.order));
+            out.entry((None, *ls))
+                .or_insert_with(|| render_loss(&loss_cut::cut_fields(&life.order, cut)));
         }
     }
     for d in st.deletes.keys() {

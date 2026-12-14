@@ -861,7 +861,7 @@ impl Member {
                         for c in v
                             .state
                             .as_ref()
-                            .map(|st| crate::field::late_cells(st, ks, None))
+                            .map(|st| crate::field::late_cells(st, ks, None, w.cell_cut()))
                             .unwrap_or_default()
                         {
                             self.report_cell(w, *k, &c, name);

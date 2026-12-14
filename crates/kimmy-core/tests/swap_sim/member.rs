@@ -72,8 +72,11 @@ pub struct Member {
     /// received records whose write's physical is not buried here yet
     pub loss_pending: OMap<LKey, Body>,
     pub loss_phys: HashMap<LKey, String>,
-    /// `field` with `K`: records this member entered and then dropped past `K` (never entered again)
-    pub dropped_loss: HashSet<LKey>,
+    /// `field` with `K`: the keys refused at entry (outranked by `K` held keys) and the records evicted past `K`
+    pub k_refused: usize,
+    pub k_evicted: usize,
+    /// the keys this member evicted, read only by the mutant `m-field-k-evicted-reenters`
+    pub evicted_ever: HashSet<LKey>,
     /// the entries this member appended: the only ones it serves onward
     pub appended: BTreeSet<EntryId>,
     /// (phys, key, stamp) of page records held as an unfinished join's state, out of position
@@ -154,7 +157,9 @@ impl Member {
             loss: OMap::new(),
             loss_pending: OMap::new(),
             loss_phys: HashMap::new(),
-            dropped_loss: HashSet::new(),
+            k_refused: 0,
+            k_evicted: 0,
+            evicted_ever: HashSet::new(),
             appended: BTreeSet::new(),
             held_records: HashSet::new(),
             state_held: HashMap::new(),
@@ -452,7 +457,7 @@ impl Member {
             self.inv.insert("write_accepted_while_info_superseded");
         }
         let h = self.next_hlc(w);
-        let mark = format!("{}:{}", self.name, w.clock);
+        let mark = format!("{}:{}{}", self.name, w.clock, ".".repeat(w.value_pad));
         let counter = w.field_counters && (w.clock + self.id as i64) % 2 == 1;
         let st = crate::field::local_write(
             self.id,

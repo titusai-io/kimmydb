@@ -39,13 +39,13 @@ pub struct World {
     pub policy: Policy,
     /// `field`: mint Q7's loss records as entries in the relay (V6M2, as the Q7 sim does); off for the comparison runs
     pub q7_entries: bool,
-    /// `field`: `K` records per document (`outReplaced` and Q7's together); `None`: unbounded (the harness' default)
+    /// `field`: `K` `outReplaced` records per document, beside Q7's own `K` (K of each kind); `None`: unbounded (the harness' default)
     pub k: Option<usize>,
-    /// the run has converged and `K` is applied (see `Member::enforce_k`)
-    pub k_final: bool,
     /// `field`: an update is a `$set` or an `$inc` by the clock's parity (default); off, every update is a `$set` of `v` (the replay
     /// of the model's traces)
     pub field_counters: bool,
+    /// `field`: bytes of padding after each write's mark, so values outgrow a small cut (`Cfg::value_pad`)
+    pub value_pad: usize,
     /// the `document` policy also witnesses the stamps of the page versions it joins (off: the model's behaviour; on: the
     /// metamorphic runs, so both policies' clocks agree)
     pub witness_pages: bool,
@@ -131,14 +131,20 @@ pub struct World {
 }
 
 impl World {
+    /// The cut a member renders a late cell it reads from a state at: the collection's, as Q7 cuts a record's value (the oracle
+    /// always reads at it). Under `m-field-double-cut` the value is rendered whole, and only the record's body cuts the string.
+    pub fn cell_cut(&self) -> usize {
+        if self.f.fm_double_cut { usize::MAX } else { self.fopts.loss_cut() }
+    }
+
     pub fn new(names: Vec<String>, f: Flags, rng: Rng, d: i64, trace: bool) -> Self {
         let n = names.len();
         Self {
             policy: Policy::Document,
             q7_entries: true,
             k: None,
-            k_final: false,
             field_counters: true,
+            value_pad: 0,
             witness_pages: false,
             fopts: JoinOptions::new(1_000_000_000, i64::MAX).expect("a valid bound"),
             paths: Vec::new(),

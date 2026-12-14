@@ -106,7 +106,10 @@ pub struct Flags {
     /// Rust-only mutants of `K` (read only with `Cfg::k` set)
     pub fm_k_drop_newest: bool,
     pub fm_k_plus_one: bool,
-    pub fm_k_ignore_q7: bool,
+    pub fm_k_evicted_reenters: bool,
+    /// Rust-only mutant of the cut (read only with `Cfg::loss_cut` below the values' length): a late cell read from a state renders
+    /// its value whole, and only the record's body cuts it, as a string
+    pub fm_double_cut: bool,
     /// Rust-only mutant of the product routes: `doc_hold` also delivers register events out of position
     pub fm_register_ahead: bool,
     /// Rust-only mutants of the product routes (R1: no excluded route carries a Q6 kind): `doc_hold` also delivers creates,
@@ -168,8 +171,14 @@ pub const K_MUTANTS: [&str; 3] = [
     "m-field-k-drop-newest",
     // the window keeps `K + 1`
     "m-field-k-plus-one",
-    // the window counts `outReplaced`'s records only, not Q7's beside them
-    "m-field-k-ignore-q7",
+    // a key this member evicted enters again, past the window
+    "m-field-k-evicted-reenters",
+];
+
+/// The Rust-only mutants of the cut (graded on the field grid with `K = 4` at the smallest cut).
+pub const CUT_MUTANTS: [&str; 1] = [
+    // a late cell read from a state renders its value whole; the record's body then cuts that string
+    "m-field-double-cut",
 ];
 
 /// The Rust-only mutants of the `field` policy (a deliberate fault in its apply or loss path); the Document-vs-Field
@@ -372,7 +381,8 @@ fn apply_mutant(f: &mut Flags, name: &str, arg: Option<i64>) -> bool {
         "m-field-witness-off" => f.fm_witness_off = true,
         "m-field-k-drop-newest" => f.fm_k_drop_newest = true,
         "m-field-k-plus-one" => f.fm_k_plus_one = true,
-        "m-field-k-ignore-q7" => f.fm_k_ignore_q7 = true,
+        "m-field-k-evicted-reenters" => f.fm_k_evicted_reenters = true,
+        "m-field-double-cut" => f.fm_double_cut = true,
         "m-register-ahead" => f.fm_register_ahead = true,
         "m-restore-replay-raise" => f.fm_restore_raise = true,
         "m-restore-own-mark-parked" => f.fm_restore_mark_parked = true,
@@ -434,7 +444,8 @@ mod tests {
 
     #[test]
     fn every_field_mutant_name_is_known_and_changes_a_flag() {
-        for m in FIELD_MUTANTS.into_iter().chain(K_MUTANTS).chain(ROUTE_MUTANTS) {
+        for m in FIELD_MUTANTS.into_iter().chain(K_MUTANTS).chain(CUT_MUTANTS).chain(ROUTE_MUTANTS)
+        {
             let base = flags_for("v6", "v6");
             let f = flags_for(m, "v6");
             assert_ne!(format!("{base:?}"), format!("{f:?}"), "{m} changes nothing");
