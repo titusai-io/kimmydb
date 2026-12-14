@@ -1341,12 +1341,11 @@ where
                              stays owed and asks again next contact"
                         ),
                         crate::catchup::Horizon::Again => {}
-                        crate::catchup::Horizon::GaveUp => warn!(
+                        crate::catchup::Horizon::PlanStatePull => warn!(
                             ?peer,
                             "the peer has answered this member's replay with a horizon for the \
-                             whole catch-up wait; the replay stops asking it (the members may \
-                             keep the oplog for different times: storage.oplog_retention_secs \
-                             should be the same on every member)"
+                             whole catch-up wait; the peer stays owing and a whole-database \
+                             snapshot pull from it will answer the replay"
                         ),
                     }
                     write_frame(
@@ -2621,6 +2620,35 @@ async fn replay_own_origin<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    replay_own_origin_at(
+        engine,
+        stream,
+        peer,
+        their_node,
+        theirs,
+        catch_up,
+        deadline,
+        clock,
+        std::time::Instant::now(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn replay_own_origin_at<S>(
+    engine: &Engine,
+    stream: &mut S,
+    peer: SocketAddr,
+    their_node: kimmy_core::NodeId,
+    theirs: &VersionVector,
+    catch_up: &crate::catchup::CatchUp,
+    deadline: Instant,
+    clock: &RoundClock,
+    now: std::time::Instant,
+) -> Result<(), ProtocolError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let me = engine.node_id();
     let mut from = catch_up.replay_from(their_node, me);
     // The peer holds nothing of this member's node after where the replay starts:
@@ -2659,7 +2687,7 @@ where
                 continue;
             }
             Message::BeyondHorizon {} => {
-                match catch_up.replay_beyond_horizon(their_node, std::time::Instant::now()) {
+                match catch_up.replay_beyond_horizon(their_node, now) {
                     crate::catchup::Horizon::First => warn!(
                         %peer,
                         "the peer cannot serve the oplog this member's replay asks from (it was \
@@ -2668,13 +2696,11 @@ where
                          stays owed and asks again next round"
                     ),
                     crate::catchup::Horizon::Again => {}
-                    crate::catchup::Horizon::GaveUp => warn!(
+                    crate::catchup::Horizon::PlanStatePull => warn!(
                         %peer,
                         "the peer has answered this member's replay with a horizon for the whole \
-                         catch-up wait; the replay stops asking it (either the members keep the \
-                         oplog for different times, so storage.oplog_retention_secs should be the \
-                         same on every member, or the peer holds that history only as the state a \
-                         snapshot gave it: its own log says which)"
+                         catch-up wait; the peer stays owing and a whole-database snapshot pull \
+                         from it is planned to answer the replay"
                     ),
                 }
                 return Ok(());
@@ -3696,25 +3722,27 @@ where
     // because the vector this member holds has moved past it (this run's own
     // writes, or the start before it). A peer that is behind on this origin
     // settles nothing for the peer that is not.
-    if let Some(catch_up) = stalls.catch_up.clone()
-        && catch_up.replay_armed()
-        && !catch_up.replay_answered(their_node)
-    {
-        replay_own_origin(
-            engine,
-            stream,
-            peer,
-            their_node,
-            &theirs,
-            &catch_up,
-            snapshot_deadline,
-            clock,
-        )
-        .await?;
-        #[cfg(test)]
-        if let Some(hook) = TEST_AFTER_THE_REPLAY.with(|slot| slot.borrow_mut().take()) {
-            hook();
+    if let Some(catch_up) = stalls.catch_up.clone() {
+        if catch_up.replay_armed() && !catch_up.replay_answered(their_node) {
+            let now = stalls.hold_now();
+            replay_own_origin_at(
+                engine,
+                stream,
+                peer,
+                their_node,
+                &theirs,
+                &catch_up,
+                snapshot_deadline,
+                clock,
+                now,
+            )
+            .await?;
+            #[cfg(test)]
+            if let Some(hook) = TEST_AFTER_THE_REPLAY.with(|slot| slot.borrow_mut().take()) {
+                hook();
+            }
         }
+        stalls.sync_replay_beyond_horizon_plans(&catch_up);
     }
 
     // What this round's own replay stopped behind, where it stopped behind a parked event.
@@ -3793,7 +3821,8 @@ where
                 | Repair::Converge
                 | Repair::Definitions
                 | Repair::Register
-                | Repair::HiddenPhysicalWhole,
+                | Repair::HiddenPhysicalWhole
+                | Repair::ReplayBeyondHorizon,
             )),
         ) => Some(behind.unwrap_or(Hlc::ZERO)),
         (_, None) => entries_threshold(&mine, &theirs, &marked),
@@ -3920,10 +3949,13 @@ where
             | Repair::Converge
             | Repair::Definitions
             | Repair::Register
-            | Repair::HiddenPhysicalWhole),
+            | Repair::HiddenPhysicalWhole
+            | Repair::ReplayBeyondHorizon),
         )) => {
             let scope = match snapshot {
-                Repair::Register | Repair::HiddenPhysicalWhole => None,
+                Repair::Register | Repair::HiddenPhysicalWhole | Repair::ReplayBeyondHorizon => {
+                    None
+                }
                 _ => Some(collection),
             };
             if stalls.snapshot_resumes(their_node, scope, snapshot.policy()) {
@@ -3945,6 +3977,12 @@ where
                     collection = %collection,
                     "repairing: pulling the peer's whole-database snapshot for a confirmed count \
                      divergence on a held hidden physical collection"
+                );
+            } else if snapshot == Repair::ReplayBeyondHorizon {
+                warn!(
+                    %peer,
+                    "repairing: pulling the peer's whole-database snapshot to answer a replay \
+                     refused beyond its horizon"
                 );
             } else if snapshot == Repair::Converge {
                 warn!(
@@ -4387,7 +4425,11 @@ where
                 return Ok(SyncOutcome::default());
             }
             let scope = match repair {
-                Some((_, Repair::Register | Repair::HiddenPhysicalWhole)) | None => None,
+                Some((
+                    _,
+                    Repair::Register | Repair::HiddenPhysicalWhole | Repair::ReplayBeyondHorizon,
+                ))
+                | None => None,
                 Some((collection, _)) => Some(collection),
             };
             let policy = repair.map_or(kimmy_storage::SnapshotPolicy::All, |(_, r)| r.policy());
@@ -4477,6 +4519,15 @@ where
                                 engine.attach_snapshot_progress_count_hidden(their_node, collection)
                             });
                         }
+                        Repair::ReplayBeyondHorizon => {
+                            let claimed = stalls.claim_gate_for_planned_pull(
+                                their_node,
+                                crate::whole_pull_gate::PlannedPullKind::ReplayBeyondHorizon,
+                            );
+                            if claimed {
+                                stalls.round.asked_planned_first_page = true;
+                            }
+                        }
                         _ => {}
                     }
                 } else {
@@ -4513,12 +4564,38 @@ where
             }
             window_exhausted = pulled.complete;
             if pulled.complete {
+                let first_asked = if scope.is_none() {
+                    stalls.take_whole_first_page_asked(their_node)
+                } else {
+                    None
+                };
+                let answered_replay = if scope.is_none()
+                    && let Some(first_asked) = first_asked
+                    && let Some(catch_up) = stalls.catch_up.clone()
+                {
+                    catch_up.replay_answered_by_whole_pull(their_node, first_asked)
+                } else {
+                    false
+                };
                 match repair {
                     Some((_, Repair::Register)) => {
                         stalls.on_register_pull_completed(engine, their_node);
+                        if answered_replay {
+                            stalls.on_replay_beyond_horizon_answered(their_node);
+                        }
                     }
                     Some((collection, Repair::HiddenPhysicalWhole)) => {
                         stalls.on_hidden_physical_count_completed(engine, their_node, collection);
+                        if answered_replay {
+                            stalls.on_replay_beyond_horizon_answered(their_node);
+                        }
+                    }
+                    Some((_, Repair::ReplayBeyondHorizon)) => {
+                        stalls.on_replay_beyond_horizon_pull_completed(
+                            engine,
+                            their_node,
+                            answered_replay,
+                        );
                     }
                     Some((collection, _)) => {
                         let origin = stalls.active_snapshot_origin(their_node);
@@ -4531,6 +4608,9 @@ where
                         info!(%peer, collection = %collection, "repair complete: snapshot pulled");
                     }
                     None => {
+                        if answered_replay {
+                            stalls.on_replay_beyond_horizon_answered(their_node);
+                        }
                         // Any completed ordinary whole pull may have discharged pending register
                         // repair records at its grant; refresh planned pulls immediately.
                         stalls.refresh_pending_register_repairs(engine);
@@ -4541,7 +4621,10 @@ where
             // there is nothing to converge to. Not applied, not a stall: the repair ends
             // and takes the cooldown, and the divergence check re-judges the finding.
             if let Some((collection, r)) = repair
-                && !matches!(r, Repair::Register | Repair::HiddenPhysicalWhole)
+                && !matches!(
+                    r,
+                    Repair::Register | Repair::HiddenPhysicalWhole | Repair::ReplayBeyondHorizon
+                )
                 && pulled.sender_dropped
             {
                 stalls.repair_ended_transient(their_node, Transient::Dropped);
@@ -4557,7 +4640,10 @@ where
             // repair ends as a judged end, and the count kind's snapshot of the collection,
             // which buries through ADR-235's route and has its own cooldown, is planned.
             if let Some((collection, r)) = repair
-                && !matches!(r, Repair::Register | Repair::HiddenPhysicalWhole)
+                && !matches!(
+                    r,
+                    Repair::Register | Repair::HiddenPhysicalWhole | Repair::ReplayBeyondHorizon
+                )
                 && pulled.history
             {
                 stalls.repair_finished(their_node);
@@ -5246,6 +5332,9 @@ pub struct PeerStalls {
     marks_withheld: HashMap<NodeId, BTreeSet<kimmy_core::Stamp>>,
     /// Own parked stamps whose release was declined at apply for want of a vouch (`marks_ask_again`).
     marks_declined: HashMap<NodeId, BTreeSet<kimmy_core::Stamp>>,
+    /// Instant page 1 (`after == None`) was asked for each active whole-database pull in this
+    /// run: used so only a whole pull begun at or after a peer's horizon wait ended answers it.
+    whole_first_page_asked_at: HashMap<NodeId, std::time::Instant>,
 }
 
 /// Which route planned a scoped `Repair::Snapshot`, so a `ScopedRegisterAnswer::Physical` reply
@@ -5440,6 +5529,10 @@ pub enum Repair {
     /// Pull the peer's whole-database snapshot (scope `None`, policy `All`) to heal a confirmed
     /// count divergence on a held hidden physical past replay. Governed by `WholePullGate`.
     HiddenPhysicalWhole,
+    /// Pull the peer's whole-database snapshot (scope `None`, policy `All`) to answer a replay
+    /// refused beyond the peer's horizon for the catch-up wait. Governed by `WholePullGate`,
+    /// not gated by `divergence_repair`.
+    ReplayBeyondHorizon,
 }
 
 /// What a repair is for, which keys the planner: the count half's repairs and the
@@ -5487,7 +5580,9 @@ impl Repair {
             Repair::Replay { .. } | Repair::Snapshot => RepairKind::Count,
             Repair::Converge => RepairKind::Digest,
             Repair::Definitions => RepairKind::Definition,
-            Repair::Register | Repair::HiddenPhysicalWhole => RepairKind::Register,
+            Repair::Register | Repair::HiddenPhysicalWhole | Repair::ReplayBeyondHorizon => {
+                RepairKind::Register
+            }
         }
     }
 
@@ -5499,7 +5594,8 @@ impl Repair {
             Repair::Replay { .. }
             | Repair::Snapshot
             | Repair::Register
-            | Repair::HiddenPhysicalWhole => kimmy_storage::SnapshotPolicy::All,
+            | Repair::HiddenPhysicalWhole
+            | Repair::ReplayBeyondHorizon => kimmy_storage::SnapshotPolicy::All,
         }
     }
 }
@@ -6382,8 +6478,43 @@ impl PeerStalls {
                     self.whole_pull_gate.record_dial_failed(*peer);
                 }
             }
-            self.whole_pull_gate
-                .on_round_ended_for_reservation(*peer, round.asked_planned_first_page);
+            self.whole_pull_gate.on_round_ended_for_reservation_at(
+                *peer,
+                round.asked_planned_first_page,
+                ended_at,
+            );
+        }
+        // Replay-beyond-horizon strike accounting: an H-counted failure on an active
+        // `ReplayBeyondHorizon` pull that reached its peer and asked a snapshot page
+        // cools the pull and counts one strike (giving up on the third strike).
+        // Own failures (`Local`/`Stopping`), dial failures before reach, R-1 releases,
+        // join restarts, moot drops, and served-page drops are NOT strikes.
+        if round.asked
+            && let Some(reached_peer) = round.reached
+            && self.whole_pull_gate.active().is_some_and(|a| {
+                a.peer == reached_peer
+                    && a.kind == crate::whole_pull_gate::PlannedPullKind::ReplayBeyondHorizon
+            })
+            && let Err(err) = pulled
+            && !own_failure
+            && !matches!(
+                err,
+                ProtocolError::SelfContact
+                    | ProtocolError::ClockStop(_)
+                    | ProtocolError::Superseded
+                    | ProtocolError::Undecided
+            )
+        {
+            self.whole_pull_gate.fail_active(reached_peer, ended_at);
+            if let Some(catch_up) = self.catch_up.clone()
+                && catch_up.record_horizon_strike(reached_peer, &err.to_string())
+            {
+                self.whole_pull_gate.cancel_at(
+                    reached_peer,
+                    crate::whole_pull_gate::PlannedPullKind::ReplayBeyondHorizon,
+                    ended_at,
+                );
+            }
         }
         if let Some(hold) = round.reached.and_then(|peer| self.holds.get_mut(&peer)) {
             if own.is_some() && !round.moved {
@@ -6973,6 +7104,92 @@ impl PeerStalls {
         );
     }
 
+    /// Synchronise `ReplayBeyondHorizon` planned pulls in `whole_pull_gate` with `catch_up`:
+    /// enqueue newly due peers and drop any unbegun planned pull whose peer served a page or
+    /// answered by another route (not a strike).
+    pub(crate) fn sync_replay_beyond_horizon_plans(&mut self, catch_up: &crate::catchup::CatchUp) {
+        let now = self.hold_now();
+        let due_map = catch_up.advance_horizon_waits(now);
+        for (&peer, &due_at) in &due_map {
+            self.whole_pull_gate.enqueue_replay_beyond_horizon(peer, due_at, now);
+        }
+        for peer in self.whole_pull_gate.planned_replay_beyond_horizon_peers() {
+            if !due_map.contains_key(&peer) {
+                self.whole_pull_gate.drop_unbegun_replay_beyond_horizon(peer, now);
+            }
+        }
+    }
+
+    /// Tick-time replay-beyond-horizon recovery check: promote refusing peers whose wait has
+    /// elapsed (even if no further refusal arrived after an inbound one), sync planned pulls,
+    /// and give up on any peer whose accumulated guard-allowed time reached a catch-up wait
+    /// without a dialled round starting its pull.
+    pub(crate) fn tick_third_door_g(
+        &mut self,
+        catch_up: &crate::catchup::CatchUp,
+        now: std::time::Instant,
+    ) -> Vec<NodeId> {
+        let due_map = catch_up.advance_horizon_waits(now);
+        for (&peer, &due_at) in &due_map {
+            self.whole_pull_gate.enqueue_replay_beyond_horizon(peer, due_at, now);
+        }
+        for peer in self.whole_pull_gate.planned_replay_beyond_horizon_peers() {
+            if !due_map.contains_key(&peer) {
+                self.whole_pull_gate.drop_unbegun_replay_beyond_horizon(peer, now);
+            }
+        }
+        let expired = self.whole_pull_gate.tick_g_unstarted(now, catch_up.wait());
+        for &peer in &expired {
+            catch_up.give_up_horizon_unstarted(peer);
+        }
+        expired
+    }
+
+    /// Note that page 1 (`after == None`) of `peer`'s whole-database snapshot was asked now.
+    pub(crate) fn note_whole_first_page_asked(&mut self, peer: NodeId) {
+        let now = self.hold_now();
+        self.whole_first_page_asked_at.insert(peer, now);
+    }
+
+    /// Take the timestamp when page 1 of `peer`'s whole-database snapshot was asked in this run.
+    fn take_whole_first_page_asked(&mut self, peer: NodeId) -> Option<std::time::Instant> {
+        self.whole_first_page_asked_at.remove(&peer)
+    }
+
+    /// Remove any planned `ReplayBeyondHorizon` pull once `peer`'s replay was answered by a
+    /// completed whole-database pull.
+    fn on_replay_beyond_horizon_answered(&mut self, peer: NodeId) {
+        let now = self.hold_now();
+        self.whole_pull_gate.cancel_at(
+            peer,
+            crate::whole_pull_gate::PlannedPullKind::ReplayBeyondHorizon,
+            now,
+        );
+    }
+
+    /// Complete a `Repair::ReplayBeyondHorizon` pull: if its first page was asked at or after
+    /// the horizon wait ended (`answered_replay == true`), complete and clear the planned pull;
+    /// otherwise free the active slot without cooldown or strike so the next round starts a
+    /// fresh pull from page 1.
+    fn on_replay_beyond_horizon_pull_completed(
+        &mut self,
+        engine: &Engine,
+        peer: NodeId,
+        answered_replay: bool,
+    ) {
+        let now = self.hold_now();
+        if answered_replay {
+            self.whole_pull_gate.complete_active_at(peer, now);
+        } else if let Some(due_at) =
+            self.catch_up.as_ref().and_then(|cu| cu.replay_horizon_due_at(peer))
+        {
+            self.whole_pull_gate.release_active_replay_for_fresh_pull(peer, due_at, now);
+        } else {
+            self.whole_pull_gate.complete_active_at(peer, now);
+        }
+        self.refresh_pending_register_repairs(engine);
+    }
+
     /// Judge a completed hidden-physical count pull once the next count comparison arrives.
     pub(crate) fn judge_hidden_physical_count_finding(
         &mut self,
@@ -7076,6 +7293,7 @@ impl PeerStalls {
             self.snapshots.remove(&peer);
         }
         self.holds.remove(&peer);
+        self.whole_first_page_asked_at.remove(&peer);
     }
 
     /// Read the accumulated register divergence detector counters.
@@ -7116,7 +7334,7 @@ impl PeerStalls {
                     forget_scoped = Some(collection);
                 }
                 Repair::Converge | Repair::Definitions => {}
-                Repair::Register | Repair::HiddenPhysicalWhole => {}
+                Repair::Register | Repair::HiddenPhysicalWhole | Repair::ReplayBeyondHorizon => {}
             }
         }
         if let Some(coll) = forget_scoped
@@ -7978,7 +8196,9 @@ impl PeerStalls {
                 crate::whole_pull_gate::PlannedPullKind::HiddenPhysicalCount(coll) => {
                     Some((coll, Repair::HiddenPhysicalWhole))
                 }
-                crate::whole_pull_gate::PlannedPullKind::ReplayBeyondHorizon => None,
+                crate::whole_pull_gate::PlannedPullKind::ReplayBeyondHorizon => {
+                    Some((CollectionId(0), Repair::ReplayBeyondHorizon))
+                }
             };
             if let Some((coll, repair)) = target {
                 self.shelve_or_takeover_for_whole_pull(peer);
@@ -8213,6 +8433,7 @@ impl PeerStalls {
                     | Repair::Converge
                     | Repair::Register
                     | Repair::HiddenPhysicalWhole
+                    | Repair::ReplayBeyondHorizon
             ) || scope == Some(collection))
         {
             repairs.advanced = true;
@@ -8242,6 +8463,9 @@ impl PeerStalls {
     fn snapshot_forgotten(&mut self, peer: NodeId, scope: Option<CollectionId>) {
         if self.snapshots.get(&peer).is_some_and(|p| p.scope() == scope) {
             self.snapshots.remove(&peer);
+            if scope.is_none() {
+                self.whole_first_page_asked_at.remove(&peer);
+            }
             self.forgotten_pulls.push((peer, scope));
         }
     }
@@ -9190,9 +9414,13 @@ where
                 register_answer: None,
             });
         }
+        let asking_first_page = scope.is_none() && after.is_none();
         write_frame(stream, &Message::AskSnapshot { after, collection: scope }).await?;
         if scope.is_none() {
             stalls.round.asked = true;
+            if asking_first_page {
+                stalls.note_whole_first_page_asked(node);
+            }
         }
         let page = match read_frame(stream).await? {
             Message::Snapshot(page) => {

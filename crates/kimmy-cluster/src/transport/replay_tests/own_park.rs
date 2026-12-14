@@ -336,10 +336,20 @@ async fn a_peer_whose_replay_reads_through_releases_the_parked_event_and_brings_
 #[tokio::test]
 async fn after_a_refusing_peer_is_given_up_on_a_holder_releases_and_brings_what_followed() {
     let mut p = Probe::new(Fed::PagesThenAWindow, Duration::from_millis(1500));
+    p.stalls.whole_pull_gate_mut().set_hold_planned_pulls_for_test(true);
     p.the_holder_dials_and_the_binding_is_parked().await;
     p.dials_s().await;
     tokio::time::sleep(Duration::from_millis(1800)).await;
     p.dials_s().await;
+    assert!(
+        !p.catch_up.replay_answered(p.s.node_id()) && p.b.snapshots_to_resume().unwrap().is_empty(),
+        "premise: after one wait under the hold, S still owes and no state pull started"
+    );
+    let given_up = p
+        .stalls
+        .tick_third_door_g(&p.catch_up, std::time::Instant::now() + Duration::from_millis(1800));
+    assert_eq!(given_up, vec![p.s.node_id()], "premise: fallback gave up on S after second wait");
+    assert!(p.b.snapshots_to_resume().unwrap().is_empty(), "premise: no state pull from S started");
     assert_eq!(
         p.state(),
         (true, false, false, true, false),
@@ -1075,14 +1085,34 @@ impl Probe {
         judges_reaching(&self.b, &self.catch_up, of.node_id(), &reached)
     }
 
-    /// E4's world: H dialled once and is gone, and S, which refuses the replay, has been given up on.
+    /// E4's world: H dialled once and is gone, and S, which refuses the replay, has been given up on
+    /// under the planned-pull hold after two waits (no state pull from S started).
     async fn with_the_holder_gone_and_s_given_up_on() -> Probe {
         let mut p = Probe::new(Fed::PagesThenAWindow, Duration::from_millis(1500));
+        p.stalls.whole_pull_gate_mut().set_hold_planned_pulls_for_test(true);
         p.the_holder_dials_and_the_binding_is_parked().await;
         p.dials_s().await;
         tokio::time::sleep(Duration::from_millis(1800)).await;
         p.dials_s().await;
+        assert!(
+            !p.catch_up.replay_answered(p.s.node_id())
+                && p.b.snapshots_to_resume().unwrap().is_empty(),
+            "premise: after one wait under the hold, S still owes and no state pull started"
+        );
+        let given_up = p.stalls.tick_third_door_g(
+            &p.catch_up,
+            std::time::Instant::now() + Duration::from_millis(1800),
+        );
+        assert_eq!(
+            given_up,
+            vec![p.s.node_id()],
+            "premise: fallback gave up on S after second wait"
+        );
         assert!(p.catch_up.replay_answered(p.s.node_id()), "premise: S has been given up on");
+        assert!(
+            p.b.snapshots_to_resume().unwrap().is_empty(),
+            "premise: no state pull from S started"
+        );
         p
     }
 }
@@ -1738,7 +1768,13 @@ async fn what_stood_behind_the_event_in_a_page_is_applied_once_another_member_re
         w.n.oplog_collected().unwrap().get(binding.origin()) > w.b.own_position_at_open(),
         "premise: the holder's retention took entries of this member's above the replay's floor"
     );
-    contact(&w.b, &sender, Some(&w.catch_up), &mut PeerStalls::new(), REQUEST_TIMEOUT).await;
+    let mut stalls = PeerStalls::new();
+    stalls.whole_pull_gate_mut().set_hold_planned_pulls_for_test(true);
+    contact(&w.b, &sender, Some(&w.catch_up), &mut stalls, REQUEST_TIMEOUT).await;
+    assert!(
+        w.b.snapshots_to_resume().unwrap().is_empty(),
+        "premise: no state pull started from the refusing holder"
+    );
     assert!(holds(&w.b, STAGE, 4), "the row is held");
 }
 
@@ -2149,8 +2185,14 @@ async fn what_a_holder_served_behind_the_event_is_held_though_it_refuses_every_r
         }));
     });
     let refusals = w.n.state_held_refusals();
-    let asks = contact_noting_the_asks(&w.b, &w.n, &w.catch_up, &mut PeerStalls::new()).await;
+    let mut stalls = PeerStalls::new();
+    stalls.whole_pull_gate_mut().set_hold_planned_pulls_for_test(true);
+    let asks = contact_noting_the_asks(&w.b, &w.n, &w.catch_up, &mut stalls).await;
     assert!(asks.answered_with_a_window(), "premise: the round's pull was answered with a window");
+    assert!(
+        w.b.snapshots_to_resume().unwrap().is_empty(),
+        "premise: no state pull started from the refusing holder"
+    );
     let (parked, held, witnessed) =
         seen.lock().unwrap().take().expect("premise: the round replayed");
     assert!(parked, "premise: the replay parked the binding");
@@ -2384,6 +2426,7 @@ async fn the_give_up_on_a_peer_lets_it_release_nothing() {
         "premise: the holder's row above the floor and within what B has witnessed: {floor:?} {held:?} {witnessed:?}"
     );
     let mut stalls = PeerStalls::new();
+    stalls.whole_pull_gate_mut().set_hold_planned_pulls_for_test(true);
     let (refused, by_a_window, _) = w.dials_the_holder(&mut stalls, 910).await;
     assert_eq!(
         (refused, by_a_window),
@@ -2410,17 +2453,31 @@ async fn the_give_up_on_a_peer_lets_it_release_nothing() {
     assert_eq!(
         (refused, by_a_window),
         (true, true),
-        "premise: in the round that gives up (the replay refused, the pull answered with a window)"
+        "premise: after one wait under the hold (the replay refused, the pull answered with a window)"
     );
+    assert!(
+        !w.catch_up.replay_answered(w.n.node_id()) && w.b.snapshots_to_resume().unwrap().is_empty(),
+        "premise: under the hold, no state pull started and the holder still owes"
+    );
+    let given_up = stalls
+        .tick_third_door_g(&w.catch_up, std::time::Instant::now() + Duration::from_millis(1800));
+    assert_eq!(given_up, vec![w.n.node_id()], "premise: fallback gave up after second wait");
+    assert!(
+        w.b.snapshots_to_resume().unwrap().is_empty(),
+        "premise: no state pull from the refusing holder started"
+    );
+    let (_, by_a_window_after, naming_after_give_up) = w.dials_the_holder(&mut stalls, 912).await;
+    assert!(by_a_window_after, "premise: next ask answered with a window");
     assert_eq!(
         (
             w.catch_up.replay_answered(w.n.node_id()),
             naming_the_binding,
+            naming_after_give_up,
             is_parked(&w.b),
             holds(&w.b, STAGE, 4)
         ),
-        (true, 0, true, false),
-        "(the holder given up on, marked spans asked that hold the binding, parked, row held)"
+        (true, 0, 0, true, false),
+        "(the holder given up on, marked spans asked on refusal, marked spans asked after give-up, parked, row held)"
     );
 }
 
@@ -2722,12 +2779,25 @@ async fn what_was_kept_and_stops_for_another_cause_holds_the_member_until_it_is_
         ReplayPage::Stalled(ReplayStall::ParkedEvent),
         "premise: stopped behind the binding"
     );
-    // The holder refuses from here on, for the whole wait: it is given up on, and owes nothing.
+    // The holder refuses from here on; under the planned-pull hold, two waits pass to the
+    // fallback so no state pull from the holder starts and it owes nothing.
+    let mut stalls = PeerStalls::new();
+    stalls.whole_pull_gate_mut().set_hold_planned_pulls_for_test(true);
     let (started, wait) = (std::time::Instant::now(), w.catch_up.wait());
     assert_eq!(w.catch_up.replay_beyond_horizon(holder, started), crate::catchup::Horizon::First);
     assert_eq!(
         w.catch_up.replay_beyond_horizon(holder, started + wait),
-        crate::catchup::Horizon::GaveUp
+        crate::catchup::Horizon::PlanStatePull
+    );
+    assert!(stalls.tick_third_door_g(&w.catch_up, started + wait).is_empty());
+    assert_eq!(
+        stalls.tick_third_door_g(&w.catch_up, started + wait + wait),
+        vec![holder],
+        "premise: fallback gave up on holder after second wait under the hold"
+    );
+    assert!(
+        w.catch_up.replay_answered(holder) && w.b.snapshots_to_resume().unwrap().is_empty(),
+        "premise: holder answered by fallback and no state pull started"
     );
     takes_the_whole_state(&w.b, &w.sender);
     assert!(
@@ -2736,7 +2806,6 @@ async fn what_was_kept_and_stops_for_another_cause_holds_the_member_until_it_is_
     );
     w.catch_up.replay_finished(w.sender.node_id());
     let counted_stalled = stalled_here();
-    let mut stalls = PeerStalls::new();
     contact(&w.b, &w.sender, Some(&w.catch_up), &mut stalls, REQUEST_TIMEOUT).await;
     let reached = [crate::catchup::Reached {
         node: w.sender.node_id(),
@@ -2842,7 +2911,13 @@ async fn a_shorter_page_that_stops_again_takes_nothing_from_what_is_kept() {
     takes_the_whole_state(&w.b, &sender);
     assert!(!is_parked(&w.b), "premise: another member's grant releases the binding");
     w.catch_up.replay_finished(sender.node_id());
-    contact(&w.b, &sender, Some(&w.catch_up), &mut PeerStalls::new(), REQUEST_TIMEOUT).await;
+    let mut stalls = PeerStalls::new();
+    stalls.whole_pull_gate_mut().set_hold_planned_pulls_for_test(true);
+    contact(&w.b, &sender, Some(&w.catch_up), &mut stalls, REQUEST_TIMEOUT).await;
+    assert!(
+        w.b.snapshots_to_resume().unwrap().is_empty(),
+        "premise: no state pull started from the refusing holder"
+    );
     let held: Vec<bool> =
         all.iter().map(|entry| w.b.has_oplog_entry(&entry.stamp).unwrap()).collect();
     assert_eq!(held, vec![true; 5], "every entry of the first page held");

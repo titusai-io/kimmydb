@@ -75,6 +75,9 @@ mod register_detector_cluster_tests;
 mod register_scoped_tests;
 
 #[cfg(test)]
+mod third_door_g_tests;
+
+#[cfg(test)]
 mod loop_seam;
 
 #[cfg(test)]

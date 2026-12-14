@@ -430,8 +430,14 @@ struct Replay {
     /// that says it is finished.
     progress: BTreeMap<NodeId, (u64, u64)>,
     /// When each peer began answering `BeyondHorizon` without an answer between:
-    /// the replay gives up on it after the wait.
+    /// once the wait passes, a whole-database pull from the peer answers the replay.
     horizon_since: BTreeMap<NodeId, Instant>,
+    /// When the wait ran out for each peer refusing the replay: a whole-database pull
+    /// from that peer whose first page was asked at or after this instant answers it.
+    horizon_due_at: BTreeMap<NodeId, Instant>,
+    /// In-memory count of H-counted whole-database pull failures for each refusing peer
+    /// in this armed episode (resets when the armed episode ends or on restart).
+    horizon_strikes: BTreeMap<NodeId, u32>,
     /// When the replay was armed; on a member that its guard held, when the guard let it go.
     armed_at: Option<Instant>,
     /// The lowest position the replay would have asked from before the clamp to
@@ -520,6 +526,9 @@ impl Replay {
     /// `peer` has answered: it no longer owes.
     fn answered_by(&mut self, peer: NodeId) {
         self.answered.insert(peer);
+        self.horizon_since.remove(&peer);
+        self.horizon_due_at.remove(&peer);
+        self.horizon_strikes.remove(&peer);
         if self.owing.remove(&peer).is_some() {
             info!(
                 %peer,
@@ -544,6 +553,10 @@ impl Replay {
     }
 }
 
+/// Number of H-counted whole-database pull failures in one armed episode before
+/// giving up on a peer that refuses the replay beyond its horizon.
+pub const REPLAY_HORIZON_MAX_STRIKES: u32 = 3;
+
 /// What a `BeyondHorizon` answer to the replay comes to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Horizon {
@@ -551,9 +564,9 @@ pub enum Horizon {
     First,
     /// The replay stays owed and asks again next round.
     Again,
-    /// The peer has answered `BeyondHorizon` for the whole wait: the replay stops
-    /// asking it, and it counts as settled (it cannot serve those entries).
-    GaveUp,
+    /// The peer has answered `BeyondHorizon` for the whole wait: the peer stays
+    /// owing and a whole-database pull from it is planned to answer the replay.
+    PlanStatePull,
 }
 
 impl std::fmt::Debug for CatchUp {
@@ -1567,6 +1580,9 @@ impl CatchUp {
         replay.loss_reported.clear();
         replay.progress.clear();
         replay.stopped_behind.clear();
+        replay.horizon_since.clear();
+        replay.horizon_due_at.clear();
+        replay.horizon_strikes.clear();
         replay.nobody_read_said = false;
         self.behind.clear();
         Ok(())
@@ -1608,23 +1624,140 @@ impl CatchUp {
 
     /// `peer` answered the replay `BeyondHorizon` at `now`: it cannot tell what it
     /// holds of this member's origin from where the replay asks, so the replay is
-    /// **not** answered and is asked again next round, **until the peer has
-    /// answered it so for the whole wait**, when the replay gives up on it: it
-    /// counts as answered (it cannot serve those entries, and asking again would
-    /// never end). The clamp uses this member's retention and the answer depends
-    /// on the peer's, so members that keep the oplog for different times reach
-    /// this.
+    /// **not** answered and is asked again next round. Once the peer has refused for
+    /// the whole wait, the peer **stays owing** and a whole-database pull from it is
+    /// planned to answer the replay.
     pub fn replay_beyond_horizon(&self, peer: NodeId, now: Instant) -> Horizon {
         // A peer that refuses can no longer be asked for what it read behind a parked write: what
-        // it vouched for is taken back, the give-up among its refusals (ADR-148, amended).
+        // it vouched for is taken back (ADR-148, amended).
         self.behind.drop_range(peer);
         let mut replay = self.replay.lock();
+        if replay.answered.contains(&peer) {
+            return Horizon::Again;
+        }
         let since = *replay.horizon_since.entry(peer).or_insert(now);
         if now.saturating_duration_since(since) >= self.wait {
-            replay.answered_by(peer);
-            return Horizon::GaveUp;
+            let was_new = !replay.horizon_due_at.contains_key(&peer);
+            let due_at = since.checked_add(self.wait).unwrap_or(now).min(now);
+            replay.horizon_due_at.entry(peer).or_insert(due_at);
+            replay.horizon_reported.insert(peer);
+            return if was_new { Horizon::PlanStatePull } else { Horizon::Again };
         }
         if replay.horizon_reported.insert(peer) { Horizon::First } else { Horizon::Again }
+    }
+
+    /// Advance every refusing peer's horizon wait against `now` on a tick (so a peer
+    /// that refused on an inbound contact and sends no further refusal still becomes due
+    /// once the wait elapses), and return the peers whose replay-beyond-horizon state pull
+    /// is currently due along with the instant each wait ran out.
+    pub fn advance_horizon_waits(&self, now: Instant) -> BTreeMap<NodeId, Instant> {
+        let mut replay = self.replay.lock();
+        if !replay.armed {
+            replay.horizon_due_at.clear();
+            return BTreeMap::new();
+        }
+        let wait = self.wait;
+        let mut newly_due = Vec::new();
+        for (&peer, &since) in &replay.horizon_since {
+            if !replay.answered.contains(&peer)
+                && now.saturating_duration_since(since) >= wait
+                && !replay.horizon_due_at.contains_key(&peer)
+            {
+                let due_at = since.checked_add(wait).unwrap_or(now).min(now);
+                newly_due.push((peer, due_at));
+            }
+        }
+        for (peer, due_at) in newly_due {
+            replay.horizon_due_at.insert(peer, due_at);
+        }
+        let answered = replay.answered.clone();
+        let since = replay.horizon_since.clone();
+        replay
+            .horizon_due_at
+            .retain(|peer, _| !answered.contains(peer) && since.contains_key(peer));
+        replay.horizon_due_at.clone()
+    }
+
+    /// The instant `peer`'s horizon wait ran out and its whole-database pull fell due,
+    /// if the replay is armed and `peer` has not answered yet.
+    pub fn replay_horizon_due_at(&self, peer: NodeId) -> Option<Instant> {
+        let replay = self.replay.lock();
+        if !replay.armed || replay.answered.contains(&peer) {
+            return None;
+        }
+        replay.horizon_due_at.get(&peer).copied()
+    }
+
+    /// A whole-database pull from `peer` completed whose first page was asked at
+    /// `first_page_asked_at`: answers `peer`'s refused replay iff the pull's first page
+    /// was asked at or after the instant `peer`'s horizon wait ran out.
+    pub fn replay_answered_by_whole_pull(
+        &self,
+        peer: NodeId,
+        first_page_asked_at: Instant,
+    ) -> bool {
+        let mut replay = self.replay.lock();
+        if !replay.armed || replay.answered.contains(&peer) {
+            return false;
+        }
+        let Some(&due_at) = replay.horizon_due_at.get(&peer) else {
+            return false;
+        };
+        if first_page_asked_at < due_at {
+            return false;
+        }
+        replay.answered_by(peer);
+        true
+    }
+
+    /// Record one H-counted whole-database pull failure against `peer` in this armed
+    /// episode. On the third strike, gives up on `peer` (marks it answered) and logs
+    /// one warning naming `peer` and `cause`, returning `true`.
+    pub fn record_horizon_strike(&self, peer: NodeId, cause: &str) -> bool {
+        let mut replay = self.replay.lock();
+        if !replay.armed || replay.answered.contains(&peer) {
+            return false;
+        }
+        let strikes = replay.horizon_strikes.entry(peer).or_insert(0);
+        *strikes = strikes.saturating_add(1);
+        let count = *strikes;
+        if count >= REPLAY_HORIZON_MAX_STRIKES {
+            replay.answered_by(peer);
+            warn!(
+                %peer,
+                strikes = count,
+                cause,
+                "three whole-database pulls from this peer failed while answering a refused \
+                 replay; giving up on this peer's replay — what only this peer holds of this \
+                 member's origin will not be read back from it"
+            );
+            return true;
+        }
+        false
+    }
+
+    /// Give up on `peer` after no dialled round asked the first page of its planned
+    /// replay-beyond-horizon pull within one catch-up wait of guard-allowed time: marks
+    /// `peer` answered and logs one warning naming `peer` and the residual.
+    pub fn give_up_horizon_unstarted(&self, peer: NodeId) -> bool {
+        let mut replay = self.replay.lock();
+        if !replay.armed || replay.answered.contains(&peer) {
+            return false;
+        }
+        replay.answered_by(peer);
+        warn!(
+            %peer,
+            "no dialled round started a whole-database pull from this peer within a catch-up \
+             wait of its refused replay falling due; giving up on this peer's replay — what \
+             only this peer holds of this member's origin will not be read back from it"
+        );
+        true
+    }
+
+    /// Current in-memory strike count for `peer` in this armed episode.
+    #[cfg(test)]
+    pub(crate) fn horizon_strikes_for_test(&self, peer: NodeId) -> u32 {
+        self.replay.lock().horizon_strikes.get(&peer).copied().unwrap_or(0)
     }
 
     /// Whether a refusal of `peer`'s stands recorded as reported. A read: saying a refusal, as
@@ -1639,6 +1772,7 @@ impl CatchUp {
     pub fn replay_advanced(&self, peer: NodeId, at: kimmy_core::Stamp) {
         let mut replay = self.replay.lock();
         replay.horizon_since.remove(&peer);
+        replay.horizon_due_at.remove(&peer);
         let cursor = replay.cursors.entry(peer).or_insert(at);
         *cursor = (*cursor).max(at);
     }
@@ -1980,6 +2114,9 @@ impl CatchUp {
         }
         if !self.own_flag.load(Relaxed) {
             replay.armed = false;
+            replay.horizon_since.clear();
+            replay.horizon_due_at.clear();
+            replay.horizon_strikes.clear();
             return Settled::Done;
         }
         if replay.nobody_read_said {
@@ -3919,10 +4056,11 @@ mod tests {
         );
     }
 
-    /// A `BeyondHorizon` answer is reported once per peer and is not an answer,
-    /// until the peer has answered it so for the whole wait: then the replay gives
-    /// up on it once, and it counts as settled. An answer in between starts the
-    /// count again.
+    /// A `BeyondHorizon` answer is reported once per peer and is not an answer.
+    /// After the peer refuses for the whole wait, the peer stays owing and a
+    /// whole-database state pull is planned (`Horizon::PlanStatePull`); a later
+    /// refusal changes nothing (`Horizon::Again`), and a page served in between
+    /// starts the count again.
     #[test]
     fn a_horizon_answer_is_reported_once_and_ends_after_the_wait() {
         let f = marked(CatchUpReason::Restored);
@@ -3933,8 +4071,17 @@ mod tests {
         assert_eq!(f.catchup.replay_beyond_horizon(node(1), t0 + wait / 2), Horizon::Again);
         assert!(!f.catchup.replay_answered(node(1)));
         assert_eq!(f.catchup.replay_beyond_horizon(node(2), t0), Horizon::First);
-        assert_eq!(f.catchup.replay_beyond_horizon(node(1), t0 + wait), Horizon::GaveUp);
-        assert!(f.catchup.replay_answered(node(1)), "given up on: it counts as settled");
+        assert_eq!(f.catchup.replay_beyond_horizon(node(1), t0 + wait), Horizon::PlanStatePull);
+        assert!(
+            !f.catchup.replay_answered(node(1)),
+            "peer stays owing until a whole pull or fallback answers it"
+        );
+        assert_eq!(f.catchup.replay_horizon_due_at(node(1)), Some(t0 + wait));
+        assert_eq!(
+            f.catchup.replay_beyond_horizon(node(1), t0 + wait + Duration::from_secs(5)),
+            Horizon::Again,
+            "a later refusal changes nothing once the pull is due"
+        );
         assert!(!f.catchup.replay_answered(node(2)));
 
         // An answer between two horizons starts the count again.
@@ -3950,9 +4097,9 @@ mod tests {
         assert!(!f.catchup.replay_answered(node(2)));
     }
 
-    /// A peer reached that answers a horizon for ever holds the clear only for the
-    /// wait: once the replay gives up on it, the clear is judged as it is for any
-    /// other peer.
+    /// A peer reached that answers a horizon past the wait stays owing until a whole
+    /// pull begun after the wait (or the unstarted/three-strike fallback) answers it;
+    /// once answered, the clear is judged as for any other peer.
     #[test]
     fn a_peer_the_replay_has_given_up_on_no_longer_holds_the_clear() {
         let f = marked(CatchUpReason::Restored);
@@ -3963,7 +4110,13 @@ mod tests {
         f.catchup.arm_replay(kimmy_core::Hlc::new(50, 0), None).unwrap();
         f.catchup.replay_beyond_horizon(node(1), t0);
         assert_eq!(f.catchup.evaluate(&tick(&f.catchup, &one, &mine, None, t0)), Decision::Kept);
-        f.catchup.replay_beyond_horizon(node(1), t0 + wait);
+        assert_eq!(f.catchup.replay_beyond_horizon(node(1), t0 + wait), Horizon::PlanStatePull);
+        assert_eq!(
+            f.catchup.evaluate(&tick(&f.catchup, &one, &mine, None, t0 + wait)),
+            Decision::Kept,
+            "peer still owes until its whole pull or fallback answers"
+        );
+        assert!(f.catchup.give_up_horizon_unstarted(node(1)));
         assert_eq!(
             f.catchup.evaluate(&tick(&f.catchup, &one, &mine, None, t0 + wait)),
             Decision::Cleared("dominance")
@@ -4437,8 +4590,8 @@ mod tests {
         );
     }
 
-    /// A member the replay gave up on after `BeyondHorizon` for the whole
-    /// wait counts as answered.
+    /// A member refusing `BeyondHorizon` for the whole wait stays owing until its
+    /// whole pull or unstarted fallback answers it, at which point it counts as answered.
     #[test]
     fn a_member_given_up_on_after_beyond_horizon_counts_as_answered() {
         let (f, t0) = restored_armed();
@@ -4447,9 +4600,15 @@ mod tests {
         let mine = vector(&[(1, 100), (2, 10), (9, 200)]);
         assert_eq!(f.catchup.replay_beyond_horizon(node(2), t0), Horizon::First);
         assert_eq!(judge(&f.catchup, &live, &both, &mine, t0 + secs(5)), Decision::Kept);
-        assert_eq!(f.catchup.replay_beyond_horizon(node(2), t0 + WAIT), Horizon::GaveUp);
+        assert_eq!(f.catchup.replay_beyond_horizon(node(2), t0 + WAIT), Horizon::PlanStatePull);
         assert_eq!(
             judge(&f.catchup, &live, &both, &mine, t0 + WAIT + secs(1)),
+            Decision::Kept,
+            "still owing until the whole pull or fallback answers"
+        );
+        assert!(f.catchup.replay_answered_by_whole_pull(node(2), t0 + WAIT + secs(1)));
+        assert_eq!(
+            judge(&f.catchup, &live, &both, &mine, t0 + WAIT + secs(2)),
             Decision::Cleared("dominance")
         );
     }

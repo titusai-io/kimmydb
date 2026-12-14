@@ -1243,6 +1243,7 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                 // retention pass keeps every options row while a pull is recorded, so a pull of a member that has gone must not stay
                 // (ADR-272). Nothing is judged without a member list.
                 let live_members = config.members.as_ref().map(|members| members.node_ids());
+                tick_third_door_g_for_config(&mut stalls, &config, Instant::now());
                 forget_pulls_of_unlisted_peers(&engine, &mut stalls, live_members.as_ref());
                 match &config.catch_up {
                     Some(catch_up) => {
@@ -3490,7 +3491,21 @@ thread_local! {
 /// set marker is evaluated against this member's own vectors, the members SWIM
 /// holds, and whether a whole-database snapshot pull from a current member is
 /// still under way, **whichever peers this tick happened to reach**. `since` is
-/// what [`CatchUp::marks_seen`](crate::catchup::CatchUp::marks_seen) gave ahead
+/// Advance replay-beyond-horizon recovery on a tick for `config`: runs unconditionally
+/// regardless of `config.divergence_repair` (replay-beyond-horizon recovery is not gated
+/// by the divergence-repair switch).
+pub(crate) fn tick_third_door_g_for_config(
+    stalls: &mut PeerStalls,
+    config: &ReplicationConfig,
+    now: Instant,
+) -> Vec<NodeId> {
+    match &config.catch_up {
+        Some(catch_up) => stalls.tick_third_door_g(catch_up, now),
+        None => Vec::new(),
+    }
+}
+
+/// What [`CatchUp::marks_seen`](crate::catchup::CatchUp::marks_seen) gave ahead
 /// of the tick's first contact, and the judgement is made at `now`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn judge_catch_up_since(

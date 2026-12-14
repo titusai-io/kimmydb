@@ -158,6 +158,22 @@ impl CarriedTracker {
     }
 }
 
+/// Accumulated guard-allowed time for an unstarted `ReplayBeyondHorizon` pull.
+///
+/// Counts only time when the gate would let this peer's pull start (no other peer holds
+/// the gate, no other pull holds the reservation, and this peer is not cooling; the
+/// test hold switch still counts as guard-allowed time). Accumulates across pauses and
+/// arms afresh when a failed pull's cooldown ends.
+#[derive(Clone, Copy, Debug)]
+struct GUnstartedClock {
+    /// Earliest instant this unstarted stretch became due (horizon wait end or cooldown end).
+    arm_at: Instant,
+    /// Guard-allowed time accumulated across eligible stretches so far.
+    accumulated: Duration,
+    /// Start of the currently running eligible stretch, or `None` while paused.
+    eligible_since: Option<Instant>,
+}
+
 /// One-at-a-time gate, reservation, cooldowns, and silence clock for planned
 /// whole-database repair pulls.
 #[derive(Debug)]
@@ -176,6 +192,10 @@ pub(crate) struct WholePullGate {
     parked_answer_cooldowns: HashMap<(NodeId, RegisterFact), Instant>,
     /// R-2 per-peer cooldown for replay-beyond-horizon recovery pulls.
     g_cooldowns: HashMap<NodeId, Instant>,
+    /// Guard-allowed time clocks for unstarted replay-beyond-horizon pulls.
+    g_unstarted_clocks: BTreeMap<NodeId, GUnstartedClock>,
+    /// Instant the active slot (or an unrelated reservation) most recently became free.
+    gate_became_free_at: Option<Instant>,
     /// R-2 per-(peer, collection) cooldown for hidden-physical count repairs.
     hidden_count_cooldowns: HashMap<(NodeId, CollectionId), Instant>,
     /// Per-peer cooldown expiry for any released planned pull (drives SP exclusion
@@ -211,6 +231,8 @@ impl WholePullGate {
             register_cooldowns: HashMap::new(),
             parked_answer_cooldowns: HashMap::new(),
             g_cooldowns: HashMap::new(),
+            g_unstarted_clocks: BTreeMap::new(),
+            gate_became_free_at: None,
             hidden_count_cooldowns: HashMap::new(),
             cooling_peers: HashMap::new(),
             last_dial_failed: BTreeSet::new(),
@@ -317,6 +339,165 @@ impl WholePullGate {
             .collect()
     }
 
+    /// Peers currently queued for a planned `ReplayBeyondHorizon` pull.
+    pub(crate) fn planned_replay_beyond_horizon_peers(&self) -> Vec<NodeId> {
+        self.planned
+            .keys()
+            .filter(|k| k.kind == PlannedPullKind::ReplayBeyondHorizon)
+            .map(|k| k.peer)
+            .collect()
+    }
+
+    /// Whether the guard would allow `peer`'s `ReplayBeyondHorizon` pull to start at `now`
+    /// (ignoring the test hold switch, which stands in for an undialled peer).
+    fn g_guard_allows(&self, peer: NodeId, now: Instant) -> bool {
+        if self.active.is_some() {
+            return false;
+        }
+        if self.g_cooldowns.get(&peer).is_some_and(|until| now < *until) {
+            return false;
+        }
+        if let Some(res) = self.reservation
+            && (res.peer != peer || res.kind != PlannedPullKind::ReplayBeyondHorizon)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Flush accumulated guard-allowed time on all unstarted G clocks at `now`, pausing any
+    /// peer that is not allowed and starting/resuming any peer that is allowed.
+    fn sync_g_unstarted_clocks(&mut self, now: Instant) {
+        let peers: Vec<NodeId> = self.g_unstarted_clocks.keys().copied().collect();
+        for peer in peers {
+            let allowed = self.g_guard_allows(peer, now);
+            let gate_free = self.gate_became_free_at;
+            if let Some(clock) = self.g_unstarted_clocks.get_mut(&peer) {
+                if allowed {
+                    if let Some(since) = clock.eligible_since {
+                        clock.accumulated =
+                            clock.accumulated.saturating_add(now.saturating_duration_since(since));
+                        clock.eligible_since = Some(now);
+                    } else {
+                        let start =
+                            gate_free.map_or(clock.arm_at, |f| clock.arm_at.max(f)).min(now);
+                        clock.accumulated =
+                            clock.accumulated.saturating_add(now.saturating_duration_since(start));
+                        clock.eligible_since = Some(now);
+                    }
+                } else if let Some(since) = clock.eligible_since.take() {
+                    clock.accumulated =
+                        clock.accumulated.saturating_add(now.saturating_duration_since(since));
+                }
+            }
+        }
+    }
+
+    /// Queue a `ReplayBeyondHorizon` pull for `peer` whose horizon wait ran out at `due_at`,
+    /// arming its unstarted guard-allowed clock if newly queued.
+    pub(crate) fn enqueue_replay_beyond_horizon(
+        &mut self,
+        peer: NodeId,
+        due_at: Instant,
+        now: Instant,
+    ) {
+        let key = PlannedPullKey { peer, kind: PlannedPullKind::ReplayBeyondHorizon };
+        if self.planned.contains_key(&key) {
+            return;
+        }
+        self.enqueue(peer, PlannedPullKind::ReplayBeyondHorizon, []);
+        let is_active = self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.peer == peer && a.kind == PlannedPullKind::ReplayBeyondHorizon);
+        if !is_active {
+            let allowed = self.g_guard_allows(peer, now);
+            let clock = if allowed {
+                let start = self.gate_became_free_at.map_or(due_at, |f| due_at.max(f)).min(now);
+                GUnstartedClock {
+                    arm_at: due_at,
+                    accumulated: now.saturating_duration_since(start),
+                    eligible_since: Some(now),
+                }
+            } else {
+                GUnstartedClock {
+                    arm_at: due_at,
+                    accumulated: Duration::ZERO,
+                    eligible_since: None,
+                }
+            };
+            self.g_unstarted_clocks.insert(peer, clock);
+        }
+    }
+
+    /// Drop an unbegun planned `ReplayBeyondHorizon` pull for `peer` (e.g., when the peer
+    /// served a replay page). Does nothing if the pull is already active.
+    pub(crate) fn drop_unbegun_replay_beyond_horizon(&mut self, peer: NodeId, now: Instant) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.peer == peer && a.kind == PlannedPullKind::ReplayBeyondHorizon)
+        {
+            return;
+        }
+        self.cancel_at(peer, PlannedPullKind::ReplayBeyondHorizon, now);
+    }
+
+    /// Advance every unstarted `ReplayBeyondHorizon` peer's guard-allowed clock at `now`
+    /// and return peers whose accumulated guard-allowed time has reached `wait` without
+    /// any dialled round asking their first page.
+    pub(crate) fn tick_g_unstarted(&mut self, now: Instant, wait: Duration) -> Vec<NodeId> {
+        self.g_unstarted_clocks.retain(|peer, _| {
+            self.planned.contains_key(&PlannedPullKey {
+                peer: *peer,
+                kind: PlannedPullKind::ReplayBeyondHorizon,
+            }) && !self
+                .active
+                .as_ref()
+                .is_some_and(|a| a.peer == *peer && a.kind == PlannedPullKind::ReplayBeyondHorizon)
+        });
+        self.sync_g_unstarted_clocks(now);
+        let expired: Vec<NodeId> = self
+            .g_unstarted_clocks
+            .iter()
+            .filter(|(_, clock)| clock.accumulated >= wait)
+            .map(|(peer, _)| *peer)
+            .collect();
+        for &peer in &expired {
+            self.cancel_at(peer, PlannedPullKind::ReplayBeyondHorizon, now);
+            self.g_cooldowns.remove(&peer);
+        }
+        expired
+    }
+
+    /// Free an active `ReplayBeyondHorizon` pull whose completed cursor predated the
+    /// horizon wait end, leaving it queued without cooldown or strike so the next round
+    /// starts a fresh pull from page 1.
+    pub(crate) fn release_active_replay_for_fresh_pull(
+        &mut self,
+        peer: NodeId,
+        due_at: Instant,
+        now: Instant,
+    ) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.peer == peer && a.kind == PlannedPullKind::ReplayBeyondHorizon)
+        {
+            self.active = None;
+            self.gate_became_free_at = Some(now);
+            self.g_unstarted_clocks.insert(
+                peer,
+                GUnstartedClock {
+                    arm_at: due_at.max(now),
+                    accumulated: Duration::ZERO,
+                    eligible_since: None,
+                },
+            );
+            self.sync_g_unstarted_clocks(now);
+        }
+    }
+
     /// Whether `(peer, kind)` is either currently active or queued in the gate.
     pub(crate) fn has_planned_or_active(&self, peer: NodeId, kind: PlannedPullKind) -> bool {
         self.active.as_ref().is_some_and(|a| a.peer == peer && a.kind == kind)
@@ -364,12 +545,28 @@ impl WholePullGate {
     /// Remove a planned pull (discharged, dropped, or ended). Clears any matching
     /// active hold or reservation immediately.
     pub(crate) fn cancel(&mut self, peer: NodeId, kind: PlannedPullKind) {
+        self.cancel_at(peer, kind, Instant::now());
+    }
+
+    /// Remove a planned pull at `now`, updating unstarted G clocks if the gate or
+    /// reservation became free.
+    pub(crate) fn cancel_at(&mut self, peer: NodeId, kind: PlannedPullKind, now: Instant) {
         self.planned.remove(&PlannedPullKey { peer, kind });
+        if kind == PlannedPullKind::ReplayBeyondHorizon {
+            self.g_unstarted_clocks.remove(&peer);
+        }
+        let mut freed = false;
         if self.active.as_ref().is_some_and(|a| a.peer == peer && a.kind == kind) {
             self.active = None;
+            freed = true;
         }
         if self.reservation.is_some_and(|r| r.peer == peer && r.kind == kind) {
             self.reservation = None;
+            freed = true;
+        }
+        if freed {
+            self.gate_became_free_at = Some(now);
+            self.sync_g_unstarted_clocks(now);
         }
     }
 
@@ -570,6 +767,11 @@ impl WholePullGate {
         if !self.may_start(peer, kind, now) {
             return false;
         }
+        // Flush any running unstarted G clocks before the active slot becomes busy.
+        self.sync_g_unstarted_clocks(now);
+        if kind == PlannedPullKind::ReplayBeyondHorizon {
+            self.g_unstarted_clocks.remove(&peer);
+        }
         let facts = self
             .planned
             .get(&PlannedPullKey { peer, kind })
@@ -578,17 +780,30 @@ impl WholePullGate {
         self.active = Some(ActiveWholePull { peer, kind, facts });
         self.reservation = None;
         self.displacement_wait_since = None;
+        self.sync_g_unstarted_clocks(now);
         true
     }
 
     /// Complete the active planned pull (grant landed): frees the gate and removes the
     /// planned entry.
     pub(crate) fn complete_active(&mut self, peer: NodeId) {
+        self.complete_active_at(peer, Instant::now());
+    }
+
+    /// Complete the active planned pull at `now`: frees the gate, removes the planned entry,
+    /// and resumes any paused unstarted G clocks without resetting their accumulated time.
+    pub(crate) fn complete_active_at(&mut self, peer: NodeId, now: Instant) {
         if let Some(active) = self.active.take()
             && active.peer == peer
         {
             self.planned.remove(&PlannedPullKey { peer: active.peer, kind: active.kind });
+            if active.kind == PlannedPullKind::ReplayBeyondHorizon {
+                self.g_unstarted_clocks.remove(&peer);
+                self.g_cooldowns.remove(&peer);
+            }
             self.cooling_peers.remove(&peer);
+            self.gate_became_free_at = Some(now);
+            self.sync_g_unstarted_clocks(now);
         }
     }
 
@@ -599,6 +814,8 @@ impl WholePullGate {
             && active.peer == peer
         {
             self.cool_and_requeue(active, now);
+            self.gate_became_free_at = Some(now);
+            self.sync_g_unstarted_clocks(now);
         }
     }
 
@@ -609,6 +826,15 @@ impl WholePullGate {
             }
             PlannedPullKind::ReplayBeyondHorizon => {
                 self.cool_replay_beyond_horizon(active.peer, now);
+                // Re-arm the unstarted fallback clock for when cooldown expires.
+                self.g_unstarted_clocks.insert(
+                    active.peer,
+                    GUnstartedClock {
+                        arm_at: now + self.cooldown,
+                        accumulated: Duration::ZERO,
+                        eligible_since: None,
+                    },
+                );
             }
             PlannedPullKind::HiddenPhysicalCount(collection) => {
                 self.cool_hidden_physical_count(active.peer, collection, now);
@@ -659,6 +885,8 @@ impl WholePullGate {
         let peer = released.peer;
         let kind = released.kind;
         self.cool_and_requeue(released, now);
+        self.gate_became_free_at = Some(now);
+        self.sync_g_unstarted_clocks(now);
         Some(ReleaseDecision { peer, kind, count_for_h })
     }
 
@@ -721,6 +949,8 @@ impl WholePullGate {
             });
             if !still_ok {
                 self.reservation = None;
+                self.gate_became_free_at = Some(now);
+                self.sync_g_unstarted_clocks(now);
             }
         }
 
@@ -746,6 +976,7 @@ impl WholePullGate {
             .map(|entry| (entry.peer, entry.kind));
 
         if let Some((peer, kind)) = oldest_startable {
+            self.sync_g_unstarted_clocks(now);
             self.reservation = Some(GateReservation {
                 peer,
                 kind,
@@ -755,6 +986,7 @@ impl WholePullGate {
                 for_displacement_only: false,
             });
             self.displacement_wait_since = None;
+            self.sync_g_unstarted_clocks(now);
             return;
         }
 
@@ -779,6 +1011,7 @@ impl WholePullGate {
                     .last_displaced_at
                     .is_none_or(|last| now.saturating_duration_since(last) >= period);
             if period_passed {
+                self.sync_g_unstarted_clocks(now);
                 self.reservation = Some(GateReservation {
                     peer,
                     kind,
@@ -787,6 +1020,7 @@ impl WholePullGate {
                     lapsed: true,
                     for_displacement_only: true,
                 });
+                self.sync_g_unstarted_clocks(now);
             }
         } else {
             self.displacement_wait_since = None;
@@ -799,6 +1033,15 @@ impl WholePullGate {
     /// first page (whether dial failed, timed out, returned an error, or returned `Ok`
     /// out of step), drop the reservation and send the pull to the back of the order.
     pub(crate) fn on_round_ended_for_reservation(&mut self, peer: NodeId, asked_first_page: bool) {
+        self.on_round_ended_for_reservation_at(peer, asked_first_page, Instant::now());
+    }
+
+    pub(crate) fn on_round_ended_for_reservation_at(
+        &mut self,
+        peer: NodeId,
+        asked_first_page: bool,
+        now: Instant,
+    ) {
         if asked_first_page {
             return;
         }
@@ -819,6 +1062,8 @@ impl WholePullGate {
                 entry.displace_seq = new_seq;
             }
         }
+        self.gate_became_free_at = Some(now);
+        self.sync_g_unstarted_clocks(now);
     }
 
     /// If the reservation has lapsed, schedule its peer for one round in this tick:
