@@ -1,0 +1,6 @@
+# The release whose stores and backups this build upgrades, and the sha256 of its
+# published x86_64 Linux archive, kimmyd-x86_64-unknown-linux-musl.tar.xz. Read by
+# scripts/fetch-previous-release.sh for the upgrade test, and held equal to
+# kimmy_core::build::UPGRADES_FROM_RELEASE by that test. Moved to the release just
+# cut, with its archive's sha256 from the release's sha256.sum, when a release is cut.
+0.63.0 f3381e15351a9853dd7bcdf286fbf24c6c2b4bd3d793dfb7c0190000278a2d9b
