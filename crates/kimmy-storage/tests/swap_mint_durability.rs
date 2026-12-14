@@ -111,11 +111,17 @@ enum Mint {
     RecreationOfASwappedName,
     /// A client's drop of a database that holds a swapped name: through the register function, a drop of the name.
     DatabaseDropOverASwappedName,
+    /// The restart scan's abandon of a stage this member made and never bound.
+    AbandonOfAStage,
 }
 
 /// The mints that are one commit; a database's drop is its record and then a burial per collection, and has a test of its own.
-const ONE_COMMIT_MINTS: [Mint; 3] =
-    [Mint::StageCreation, Mint::DropOfASwappedName, Mint::RecreationOfASwappedName];
+const ONE_COMMIT_MINTS: [Mint; 4] = [
+    Mint::StageCreation,
+    Mint::DropOfASwappedName,
+    Mint::RecreationOfASwappedName,
+    Mint::AbandonOfAStage,
+];
 
 /// A member with `orders` and `events`, and the state `mint` starts from, all made under the default `durable` class.
 fn prepared(mint: Mint, dir: &Path) -> Engine {
@@ -123,6 +129,11 @@ fn prepared(mint: Mint, dir: &Path) -> Engine {
     e.create_collection(DB, "orders").unwrap();
     e.create_collection(DB, "events").unwrap();
     if matches!(mint, Mint::StageCreation) {
+        return e;
+    }
+    if matches!(mint, Mint::AbandonOfAStage) {
+        // a stage made and never bound
+        e.create_stage(DB, STAGE, MergePolicy::Document, deadline()).unwrap();
         return e;
     }
     // a name that was swapped: a stage, and the binding of `orders` to it, taken in a window
@@ -158,6 +169,12 @@ fn make(e: &Engine, mint: Mint) {
         }
         Mint::DatabaseDropOverASwappedName => {
             assert!(e.drop_database(DB).unwrap(), "premise: the database existed");
+        }
+        Mint::AbandonOfAStage => {
+            assert!(
+                e.abandon_stage_of_this_origin(DB, STAGE, &|| true).unwrap(),
+                "premise: the stage is this member's, unbound"
+            );
         }
     }
 }
@@ -240,6 +257,17 @@ fn the_record_of_a_database_drop_under_coalesced_durability_is_flushed_by_its_ow
         m.grouped + 1,
         "one flush of its own (the record's) and one per burial that waited at the barrier ({} waited)",
         m.grouped
+    );
+}
+
+#[test]
+fn an_abandon_under_coalesced_durability_is_flushed_by_its_own_commit() {
+    let m = measured_mint(Mint::AbandonOfAStage);
+    assert_eq!(m.fsyncs, 1, "the abandon reached the disk once");
+    assert!(
+        m.elapsed < PROMPT,
+        "the abandon returned after {:?}: it waited out the {WINDOW:?} window for a shared flush",
+        m.elapsed
     );
 }
 
@@ -364,6 +392,16 @@ fn an_immediate_mint_carries_an_earlier_coalesced_insert_to_the_disk(mint: Mint)
                 served.physical
             );
         }
+        Mint::AbandonOfAStage => {
+            assert!(
+                image.get_collection(DB, STAGE).is_err(),
+                "the abandon is there: the stage is buried"
+            );
+            assert!(
+                everything(&image).iter().any(|x| x.kind == OpKind::AbandonStage),
+                "and its entry"
+            );
+        }
         Mint::DatabaseDropOverASwappedName => unreachable!("taken above"),
     }
     drop(image);
@@ -440,6 +478,11 @@ fn the_recreation_of_a_swapped_name_makes_an_earlier_coalesced_insert_durable() 
 }
 
 #[test]
+fn an_abandon_makes_an_earlier_coalesced_insert_durable() {
+    an_immediate_mint_carries_an_earlier_coalesced_insert_to_the_disk(Mint::AbandonOfAStage);
+}
+
+#[test]
 fn the_record_of_a_database_drop_makes_an_earlier_coalesced_insert_durable() {
     an_immediate_mint_carries_an_earlier_coalesced_insert_to_the_disk(
         Mint::DatabaseDropOverASwappedName,
@@ -454,15 +497,16 @@ fn the_record_of_a_database_drop_makes_an_earlier_coalesced_insert_durable() {
 const FLAG: &str = "commits_flushed";
 
 /// Every function that mints a register kind today, by file: the creation of a stage, the drop of a swapped name, the recreation of one,
-/// the record of a database's drop, each with the function that opens or holds the transaction its mint commits in, which is where the
+/// the record of a database's drop, the abandon of a stage, each with the function that opens or holds the transaction its mint commits in, which is where the
 /// flag is named. A stage is made
-/// through `create_collection_marked`, which flushes only a stage this member makes. Binding, abandon and loss-record mints are added
-/// here, and take the flag, when they are written.
+/// through `create_collection_marked`, which flushes only a stage this member makes. Binding and loss-record mints are added here, and
+/// take the flag, when they are written.
 const MINTS_BY_FILE: &[(&str, &str, &str)] = &[
     ("engine.rs", "create_stage", "create_collection_marked"),
     ("engine.rs", "drop_swapped_name", "drop_swapped_name"),
     ("engine.rs", "recreate_swapped_name", "recreate_swapped_name"),
     ("database_tombstone.rs", "record_database_drop", "record_database_drop"),
+    ("engine.rs", "abandon_stage_of_this_origin", "abandon_stage_of_this_origin"),
 ];
 
 /// What a function does that mints one of the kinds, read in its source: it puts a register event, makes a stage, writes an entry of
@@ -489,7 +533,9 @@ fn function_named_by(code: &str) -> Option<&str> {
         rest = rest.strip_prefix(' ')?;
     }
     loop {
-        if let Some(after) = ["const ", "async ", "unsafe "].iter().find_map(|q| rest.strip_prefix(q)) {
+        if let Some(after) =
+            ["const ", "async ", "unsafe "].iter().find_map(|q| rest.strip_prefix(q))
+        {
             rest = after;
         } else if let Some(after) = rest.strip_prefix("extern \"") {
             rest = after.split_once("\" ")?.1;

@@ -371,6 +371,7 @@ pub const TASKS: &[&str] = &[
     "replication_server",
     "retention_collector",
     "session_invalidator",
+    "stage_abandoner",
     "stall_probe",
     "ttl_expiry",
     "vector_index_invalidator",

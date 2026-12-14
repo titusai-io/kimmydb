@@ -293,6 +293,9 @@ pub mod unbound_stages;
 mod unbound_stages_tests;
 
 #[cfg(test)]
+mod abandon_tests;
+
+#[cfg(test)]
 mod release_effect_tests;
 
 #[cfg(test)]

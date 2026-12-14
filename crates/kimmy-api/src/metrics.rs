@@ -2094,7 +2094,7 @@ impl Metrics {
              # HELP kimmy_out_loss_records_total Loss records of a replacing `$out` that this member minted, by kind: `late_write` (a write that lost to a swap) and `snapshot_delete` (reserved). Both are 0 until the executor builds the mint. An event on this member, not a count of distinct records. Not part of any state, and not replicated.\n\
              # TYPE kimmy_out_loss_records_total counter\n\
              {out_loss_lines}\
-             # HELP kimmy_out_buried_total Physicals of a replacing `$out` that this member buried, by cause: `bound_out` (a later event of the name became visible and the loser rule buried it), `doomed` (a stage no event can make visible, buried with the event that proves it), `orphan` (an abandoned stage; 0 until the abandon is built) and `drop` (a drop of the name or of its database). Counted by the commit that finished the burial, once per physical this member held; a physical it never held counts none. This member's own count. Not part of any state, and not replicated.\n\
+             # HELP kimmy_out_buried_total Physicals of a replacing `$out` that this member buried, by cause: `bound_out` (a later event of the name became visible and the loser rule buried it), `doomed` (a stage no event can make visible, buried with the event that proves it), `orphan` (a stage its creator abandoned before binding it, buried at the abandon) and `drop` (a drop of the name or of its database). Counted by the commit that finished the burial, once per physical this member held; a physical it never held counts none. This member's own count. Not part of any state, and not replicated.\n\
              # TYPE kimmy_out_buried_total counter\n\
              {out_buried_lines}\
              # HELP kimmy_out_vector_config_discarded_total Replicated vector configurations and removals of one that this member discarded because a replacing `$out` has swapped the name (ADR-272, decision 12: a swapped name keeps no vector configuration in this release): one per delivery, so an entry that arrives twice counts twice. A configuration of a name that only has a stage held, or a binding known ahead of its position, is applied and counts none. This member's own count. Not part of any state, and not replicated.\n\
@@ -4008,7 +4008,7 @@ kimmy_out_swaps_total 8201
 # TYPE kimmy_out_loss_records_total counter
 kimmy_out_loss_records_total{kind=\"late_write\"} 8221
 kimmy_out_loss_records_total{kind=\"snapshot_delete\"} 8222
-# HELP kimmy_out_buried_total Physicals of a replacing `$out` that this member buried, by cause: `bound_out` (a later event of the name became visible and the loser rule buried it), `doomed` (a stage no event can make visible, buried with the event that proves it), `orphan` (an abandoned stage; 0 until the abandon is built) and `drop` (a drop of the name or of its database). Counted by the commit that finished the burial, once per physical this member held; a physical it never held counts none. This member's own count. Not part of any state, and not replicated.
+# HELP kimmy_out_buried_total Physicals of a replacing `$out` that this member buried, by cause: `bound_out` (a later event of the name became visible and the loser rule buried it), `doomed` (a stage no event can make visible, buried with the event that proves it), `orphan` (a stage its creator abandoned before binding it, buried at the abandon) and `drop` (a drop of the name or of its database). Counted by the commit that finished the burial, once per physical this member held; a physical it never held counts none. This member's own count. Not part of any state, and not replicated.
 # TYPE kimmy_out_buried_total counter
 kimmy_out_buried_total{cause=\"bound_out\"} 8211
 kimmy_out_buried_total{cause=\"doomed\"} 8212
@@ -4429,6 +4429,7 @@ kimmy_task_retries_total{task=\"replication\"} 0
 kimmy_task_retries_total{task=\"replication_server\"} 0
 kimmy_task_retries_total{task=\"retention_collector\"} 0
 kimmy_task_retries_total{task=\"session_invalidator\"} 0
+kimmy_task_retries_total{task=\"stage_abandoner\"} 0
 kimmy_task_retries_total{task=\"stall_probe\"} 0
 kimmy_task_retries_total{task=\"ttl_expiry\"} 0
 kimmy_task_retries_total{task=\"vector_index_invalidator\"} 0

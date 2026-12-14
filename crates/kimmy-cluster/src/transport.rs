@@ -14977,8 +14977,12 @@ mod tests {
         };
         assert_eq!(
             reason,
-            "this member speaks cluster protocol 6 (KimmyDB 0.64.0); the peer speaks none \
-             (0.52.x or older); every member must run one release"
+            format!(
+                "this member speaks cluster protocol {} (KimmyDB {}); the peer speaks none \
+                 (0.52.x or older); every member must run one release",
+                crate::protocol::PROTOCOL,
+                kimmy_core::build::STAGE_ABANDON_PROTOCOL_RELEASE
+            )
         );
         assert_eq!(answer, Message::Fault(reason));
     }
@@ -15012,7 +15016,8 @@ mod tests {
         let (refused, answer) = tokio::join!(refusing, asking);
         assert!(matches!(refused, Err(ProtocolError::Release(_))), "{refused:?}");
         let Message::Fault(reason) = answer else { panic!("expected a Fault, got {answer:?}") };
-        assert!(reason.contains("protocol 6") && reason.contains("cluster protocol 2"), "{reason}");
+        let ours = format!("protocol {}", crate::protocol::PROTOCOL);
+        assert!(reason.contains(&ours) && reason.contains("cluster protocol 2"), "{reason}");
     }
 
     /// A `Welcome` that names no protocol is refused by the initiator, which

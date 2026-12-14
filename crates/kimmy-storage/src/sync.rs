@@ -3977,11 +3977,10 @@ impl Engine {
                     Ddl::PurgePending(name) => return Ok(DdlOutcome::PurgePending(name)),
                 }
             }
-            // A bind and an abandon are register events and schema changes (ADR-272), decided here so that the bound
+            // A bind and an abandon are register entries and schema changes (ADR-272), decided here so that the bound
             // above is their first step. Their bodies are read now, so that one that does not decode stops the
-            // round, as a malformed body of any other schema change does. What a member does with them (the
-            // register, the burial of a stage) is not in this commit: the entry is appended and served onward, as an
-            // entry that takes no effect is (ADR-236).
+            // round, as a malformed body of any other schema change does. Either is appended and served onward whether
+            // or not it takes effect (ADR-236).
             OpKind::BindCollection => {
                 let bind: kimmy_core::CollectionBind = bson::deserialize_from_slice(body)?;
                 if kimmy_core::swap::logical_of_stage(&bind.physical) != Some(bind.name.as_str()) {
@@ -4011,8 +4010,16 @@ impl Engine {
                     mode,
                 });
             }
+            // An abandon is no event (decision 9). In position it withdraws its stage in the transaction of its own append; with no
+            // window behind it, it is appended and takes no effect, then or at its release (ruled: an abandon the replay returns does
+            // not bury what the replay may yet bind); as a held entry it never arrives (decision 13): refused by name, as a binding is.
             OpKind::AbandonStage => {
                 let _: kimmy_core::StageAbandon = bson::deserialize_from_slice(body)?;
+                if position == crate::engine::Position::Hold {
+                    return Err(crate::StorageError::Corrupt(
+                        "a swap's register event reached a route that holds its entry out of position".into(),
+                    ));
+                }
             }
             _ => {}
         }
@@ -4383,6 +4390,21 @@ impl Engine {
                         &target.db,
                         &target.name,
                         &kimmy_core::StageMeta { created: entry.stamp, info },
+                    )?;
+                }
+                // An abandon in position withdraws its stage here, in the transaction of its own append: the stage's row keeps it
+                // when it is the creator's, and the commit's settle pass buries the stage unless a binding of it sorts below.
+                if entry.kind == OpKind::AbandonStage
+                    && matches!(position, crate::engine::Position::InWindow(_))
+                    && let Some(body) = &entry.body
+                    && let Ok(abandon) =
+                        bson::deserialize_from_slice::<kimmy_core::StageAbandon>(body)
+                {
+                    crate::register::note_abandon(
+                        &txn,
+                        &abandon.db,
+                        &abandon.physical,
+                        entry.stamp,
                     )?;
                 }
                 // A register event is decided in the transaction of its own append, so that a member never holds the entry

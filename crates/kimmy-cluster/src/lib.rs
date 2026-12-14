@@ -34,6 +34,7 @@ pub mod protocol;
 pub mod register_repair;
 pub mod repair_ledger;
 mod said_once;
+pub mod stage_scan;
 pub mod tls;
 pub mod transport;
 pub(crate) mod whole_pull_gate;
