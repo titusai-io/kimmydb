@@ -76,7 +76,14 @@ pub(super) async fn raw_hello(
     probe: bool,
 ) -> Vec<u8> {
     let challenge = nonce(peer);
-    let hello = Message::Hello { node: peer, nonce: challenge.clone(), protocol, epoch, probe };
+    let hello = Message::Hello {
+        node: peer,
+        nonce: challenge.clone(),
+        protocol,
+        epoch,
+        probe,
+        schema: Some(crate::protocol::SCHEMA),
+    };
     write_frame(ours, &hello).await.unwrap();
     challenge
 }
@@ -396,6 +403,7 @@ async fn a_welcome_with_no_epoch_is_refused_by_name_by_the_dialler() {
             nonce: nonce(peer),
             proof: vec![0; 32],
             protocol: Some(crate::protocol::PROTOCOL),
+            schema: Some(crate::protocol::SCHEMA),
             epoch: None,
             guard: None,
         };
