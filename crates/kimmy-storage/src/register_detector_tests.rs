@@ -1913,6 +1913,319 @@ mod tests {
         }
     }
 
+    /// Rewrite the standing row of `db.name` on `engine` with `change`, and hand back the bytes it
+    /// held, for [`put_raw_meta`] to restore.
+    fn rewrite_meta(
+        engine: &Engine,
+        db: &str,
+        name: &str,
+        change: impl FnOnce(&mut crate::meta::CollectionMeta),
+    ) -> Vec<u8> {
+        let txn = engine.begin_write(WriterHolder::Ddl).unwrap();
+        let mut colls = txn.open_table(crate::tables::COLLECTIONS).unwrap();
+        let raw = colls.get((db, name)).unwrap().unwrap().value().to_vec();
+        let mut meta: crate::meta::CollectionMeta = serde_json::from_slice(&raw).unwrap();
+        change(&mut meta);
+        let updated = serde_json::to_vec(&meta).unwrap();
+        colls.insert((db, name), updated.as_slice()).unwrap();
+        drop(colls);
+        txn.commit().unwrap();
+        raw
+    }
+
+    fn put_raw_meta(engine: &Engine, db: &str, name: &str, raw: &[u8]) {
+        let txn = engine.begin_write(WriterHolder::Ddl).unwrap();
+        txn.open_table(crate::tables::COLLECTIONS).unwrap().insert((db, name), raw).unwrap();
+        txn.commit().unwrap();
+    }
+
+    /// Run `check` at the burial point (`Race::Burial`, a collection read and the writer not yet
+    /// taken) after `burials` burials on this thread have passed it.
+    fn at_burial_after(burials: usize, check: Box<dyn FnOnce()>) {
+        use crate::sync::race_hooks::{Race, at};
+        if burials == 0 {
+            at(Race::Burial, check);
+        } else {
+            at(Race::Burial, move || at_burial_after(burials - 1, check));
+        }
+    }
+
+    fn compared(
+        reply: &RegisterDetectorReplyWithState,
+    ) -> crate::register_detector::RegisterStateComparison {
+        match &reply.state {
+            RegisterStateReply::Compared(cmp) => cmp.clone(),
+            other => panic!("expected Compared, got {other:?}"),
+        }
+    }
+
+    const GONE: &str = "gone";
+    const GONE_COLLECTIONS: [&str; 5] = ["byo", "docs", "load", "probe", "scratch"];
+    const KEPT: &str = "kept";
+    const STAYS: &str = "stays";
+
+    /// `author` holding `GONE` with five collections, a document in each, and `KEPT.stays`; and
+    /// the entries that made them.
+    fn five_collections_and_a_kept_database() -> (Engine, tempfile::TempDir, Vec<OplogEntry>) {
+        let (author, dir) = open_engine();
+        for name in GONE_COLLECTIONS {
+            let coll = author.create_collection(GONE, name).unwrap();
+            author.insert(&coll, doc! { "_id": 1, "name": name }).unwrap();
+        }
+        let stays = author.create_collection(KEPT, STAYS).unwrap();
+        author.insert(&stays, doc! { "_id": 1 }).unwrap();
+        let entries = all_entries(&author);
+        (author, dir, entries)
+    }
+
+    fn standing_in(engine: &Engine, db: &str) -> usize {
+        engine.list_collections(db).unwrap().len()
+    }
+
+    /// What the state check saw at a burial point, in both directions, with a genuine difference
+    /// in `KEPT` made and taken away again in between.
+    struct MidDrop {
+        standing: usize,
+        same_witnessed: bool,
+        raw_differs: bool,
+        clean: [RegisterDetectorReplyWithState; 2],
+        asker_gone: Option<RegisterStateDbHash>,
+        kept_differs: [RegisterDetectorReplyWithState; 2],
+    }
+
+    /// The check `mid` and `settled` run at a burial point of `mid`'s apply of a database drop.
+    fn check_mid_drop(mid: &Engine, settled: &Engine) -> MidDrop {
+        let standing = standing_in(mid, GONE);
+        let same_witnessed = mid.witnessed_vector().unwrap() == settled.witnessed_vector().unwrap();
+        let raw_differs = mid.register_state_hash_ignoring_sweep_for_test(GONE).unwrap()
+            != settled.register_state_hash_ignoring_sweep_for_test(GONE).unwrap();
+        let (ask, from_mid) = exchange_with_state(mid, settled);
+        let asker_gone = ask.state_by_db.as_ref().and_then(|m| m.get(GONE)).copied();
+        let (_, from_settled) = exchange_with_state(settled, mid);
+        // A genuine difference in a database no drop touches is still counted, mid-drop.
+        let raw = rewrite_meta(mid, KEPT, STAYS, |meta| {
+            meta.definition_floor = Some(Hlc::new(777_777, 0));
+        });
+        let (_, kept_from_mid) = exchange_with_state(mid, settled);
+        let (_, kept_from_settled) = exchange_with_state(settled, mid);
+        put_raw_meta(mid, KEPT, STAYS, &raw);
+        MidDrop {
+            standing,
+            same_witnessed,
+            raw_differs,
+            clean: [from_mid, from_settled],
+            asker_gone,
+            kept_differs: [kept_from_mid, kept_from_settled],
+        }
+    }
+
+    fn assert_mid_drop(seen: &MidDrop, standing: usize, label: &str) {
+        assert_eq!(
+            seen.standing, standing,
+            "{label} premise: the drop is partway through its burials"
+        );
+        assert!(
+            seen.same_witnessed,
+            "{label} premise: both members are at the same witnessed vector"
+        );
+        assert!(
+            seen.raw_differs,
+            "{label} premise: the standing collections differ in a hashed field"
+        );
+        assert_eq!(
+            seen.asker_gone,
+            Some(RegisterStateDbHash::OwedSweep),
+            "{label}: a database partway through its drop's burials is not hashed"
+        );
+        for (reply, direction) in seen.clean.iter().zip(["mid asks", "settled asks"]) {
+            let cmp = compared(reply);
+            assert!(
+                cmp.differs.is_empty(),
+                "{label}, {direction}: a database partway through its drop is counted as differing: {cmp:?}"
+            );
+            assert_eq!(
+                cmp.skipped_owed_sweep, 1,
+                "{label}, {direction}: the dropped database is skipped"
+            );
+            assert_eq!(
+                cmp.compared, 1,
+                "{label}, {direction}: the untouched database is still compared"
+            );
+        }
+        for (reply, direction) in seen.kept_differs.iter().zip(["mid asks", "settled asks"]) {
+            let cmp = compared(reply);
+            assert_eq!(
+                cmp.differs,
+                vec![KEPT.to_string()],
+                "{label}, {direction}: a genuine difference outside the drop is still counted"
+            );
+            assert_eq!(cmp.skipped_owed_sweep, 1, "{label}, {direction}");
+        }
+    }
+
+    fn assert_settled_after(a: &Engine, b: &Engine, label: &str) {
+        assert_eq!(standing_in(a, GONE), 0, "{label}: every burial landed");
+        assert_eq!(standing_in(b, GONE), 0, "{label}: every burial landed");
+        for (lhs, rhs) in [(a, b), (b, a)] {
+            let (ask, reply) = exchange_with_state(lhs, rhs);
+            assert!(ask.witnessed_equals_cut, "{label}: equal cut after the drop");
+            let cmp = compared(&reply);
+            assert!(
+                cmp.differs.is_empty(),
+                "{label}: nothing differs once the drop is done: {cmp:?}"
+            );
+            assert_eq!(
+                cmp.skipped_owed_sweep, 0,
+                "{label}: nothing is skipped once the drop is done"
+            );
+            assert_eq!(cmp.compared, 1, "{label}: the untouched database is compared");
+        }
+    }
+
+    /// D16 (a database's drop between its burials, on a member that applies it): the drop's
+    /// entry is witnessed in the commit that records the database's tombstone, and the collections
+    /// it covers are buried after it, one commit each. A state check that meets the member
+    /// between two of those commits finds it at the same witnessed vector as a member that has
+    /// finished, still holding collections the other no longer holds. The database is not
+    /// compared then (it answers `OwedSweep`), a genuine difference in another database is
+    /// still counted, and once the burials are done the two compare equal.
+    #[test]
+    fn d16_state_hash_skips_a_database_between_its_drops_burials_on_a_receiver() {
+        let (author, _da, before) = five_collections_and_a_kept_database();
+        let (settled, _ds) = open_engine();
+        let (mid, _dm) = open_engine();
+        let vv = author.version_vector().unwrap();
+        apply_in_window(&settled, &before, &vv);
+        apply_in_window(&mid, &before, &vv);
+
+        assert!(author.drop_database(GONE).unwrap());
+        let held: BTreeSet<Stamp> = before.iter().map(|e| e.stamp).collect();
+        let drop_entries: Vec<OplogEntry> =
+            all_entries(&author).into_iter().filter(|e| !held.contains(&e.stamp)).collect();
+        assert!(
+            drop_entries.iter().any(|e| e.collection == database_drop_id(GONE)),
+            "premise: the database's drop is an entry"
+        );
+        let vv = author.version_vector().unwrap();
+        apply_in_window(&settled, &drop_entries, &vv);
+        assert_eq!(standing_in(&settled, GONE), 0, "premise: the settled member buried them all");
+
+        // `mid` applies the same drop, and the check runs after two of its five burials.
+        let mid = std::rc::Rc::new(mid);
+        let settled = std::rc::Rc::new(settled);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+        {
+            let (mid, settled, seen) = (mid.clone(), settled.clone(), seen.clone());
+            at_burial_after(
+                2,
+                Box::new(move || *seen.borrow_mut() = Some(check_mid_drop(&mid, &settled))),
+            );
+        }
+        apply_in_window(&mid, &drop_entries, &vv);
+        let seen = seen.borrow_mut().take().expect("the check ran between two burials");
+        assert_mid_drop(&seen, 3, "receiver");
+        assert_settled_after(&mid, &settled, "receiver");
+    }
+
+    /// D16 (a database's drop between its burials, on the member that makes it): the same window
+    /// on the dropper, whose drop commits its tombstone and entry first and then buries each
+    /// collection in a commit of its own, checked against a member that took the drop whole.
+    #[test]
+    fn d16_state_hash_skips_a_database_between_its_drops_burials_on_the_dropper() {
+        let (author, _da, before) = five_collections_and_a_kept_database();
+        let (settled, _ds) = open_engine();
+        let vv = author.version_vector().unwrap();
+        apply_in_window(&settled, &before, &vv);
+
+        let author = std::rc::Rc::new(author);
+        let settled = std::rc::Rc::new(settled);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+        {
+            let (author, settled, seen) = (author.clone(), settled.clone(), seen.clone());
+            let held: BTreeSet<Stamp> = before.iter().map(|e| e.stamp).collect();
+            at_burial_after(
+                3,
+                Box::new(move || {
+                    // The peer takes the drop whole while the dropper is between its burials.
+                    let drop_entries: Vec<OplogEntry> = all_entries(&author)
+                        .into_iter()
+                        .filter(|e| !held.contains(&e.stamp))
+                        .collect();
+                    apply_in_window(&settled, &drop_entries, &author.version_vector().unwrap());
+                    *seen.borrow_mut() = Some(check_mid_drop(&author, &settled));
+                }),
+            );
+        }
+        assert!(author.drop_database(GONE).unwrap());
+        let seen = seen.borrow_mut().take().expect("the check ran between two burials");
+        assert_mid_drop(&seen, 2, "dropper");
+        assert_settled_after(&author, &settled, "dropper");
+    }
+
+    /// D16 (the skip is no wider than the burials a database's drop still owes): a database
+    /// whose drop is done holds the drop's tombstone, and a life made after it stands. A genuine
+    /// difference in that database is counted. So it is when the standing life is dated at the
+    /// drop with its floor at the drop, which no burial of that drop touches.
+    #[test]
+    fn d16_state_hash_counts_a_difference_in_a_database_whose_drop_is_done() {
+        const AGAIN: &str = "again";
+        const NAME: &str = "a";
+        let (author, _da) = open_engine();
+        let first = author.create_collection(AGAIN, NAME).unwrap();
+        author.insert(&first, doc! { "_id": 1 }).unwrap();
+        assert!(author.drop_database(AGAIN).unwrap());
+        author.finish_purges_now().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let again = author.create_collection(AGAIN, NAME).unwrap();
+        author.insert(&again, doc! { "_id": 2 }).unwrap();
+        let entries = all_entries(&author);
+        let vv = author.version_vector().unwrap();
+
+        let (m1, _d1) = open_engine();
+        let (m2, _d2) = open_engine();
+        // The drop's purge is done on each member before the name is made again there.
+        let at = entries.iter().position(|e| e.collection == database_drop_id(AGAIN)).unwrap();
+        for member in [&m1, &m2] {
+            apply_in_window(member, &entries[..=at], &vv);
+            member.finish_purges_now().unwrap();
+            apply_in_window(member, &entries[at + 1..], &vv);
+        }
+        let dropped = m1.database_dropped_at(AGAIN).unwrap().expect("premise: tombstone held");
+        assert_eq!(m2.database_dropped_at(AGAIN).unwrap(), Some(dropped));
+        let meta_of = |member: &Engine| {
+            member.list_collections(AGAIN).unwrap().into_iter().find(|c| c.name == NAME).unwrap()
+        };
+        assert!(meta_of(&m1).created > dropped.hlc, "premise: a life made after the drop");
+
+        let (_, clean) = exchange_with_state(&m1, &m2);
+        let cmp = compared(&clean);
+        assert_eq!((cmp.compared, cmp.skipped_owed_sweep), (1, 0), "{cmp:?}");
+        assert!(cmp.differs.is_empty(), "{cmp:?}");
+
+        rewrite_meta(&m2, AGAIN, NAME, |meta| meta.definition_floor = Some(Hlc::new(777_777, 0)));
+        for (lhs, rhs) in [(&m1, &m2), (&m2, &m1)] {
+            let (_, reply) = exchange_with_state(lhs, rhs);
+            let cmp = compared(&reply);
+            assert_eq!(cmp.skipped_owed_sweep, 0, "a life made after the drop owes it nothing");
+            assert_eq!(cmp.differs, vec![AGAIN.to_string()], "a genuine difference is counted");
+        }
+
+        // Dated at the drop, with its floor at the drop: the drop's burial leaves it standing.
+        for member in [&m1, &m2] {
+            rewrite_meta(member, AGAIN, NAME, |meta| {
+                meta.created = dropped.hlc;
+                meta.incarnation_floor = Some(dropped.hlc);
+            });
+            assert!(crate::sync::aims_at_a_previous_incarnation(&meta_of(member), dropped.hlc));
+        }
+        for (lhs, rhs) in [(&m1, &m2), (&m2, &m1)] {
+            let (_, reply) = exchange_with_state(lhs, rhs);
+            let cmp = compared(&reply);
+            assert_eq!(cmp.skipped_owed_sweep, 0, "a life the drop's burial leaves is compared");
+            assert_eq!(cmp.differs, vec![AGAIN.to_string()], "a genuine difference is counted");
+        }
+    }
+
     /// Storage helpers for hidden-physical stops:
     /// - `ScopedRegisterAnswer::Physical` carries `recreation_logical: Some(logical_id)` for a
     ///   recreation physical and `None` for a stage physical.

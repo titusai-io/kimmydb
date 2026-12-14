@@ -138,7 +138,8 @@ pub enum RegisterStateDbHash {
     /// seat-independent applied name answers.
     Hash([u8; 16]),
     /// At least one standing collection in this database currently owes a sweep (`sweep_owed`,
-    /// `source_walk_owed`, or `owes_a_sweep`); this database is not compared.
+    /// `source_walk_owed`, or `owes_a_sweep`), or still awaits the burial its database's drop owes
+    /// it; this database is not compared.
     OwedSweep,
 }
 
@@ -1046,8 +1047,21 @@ fn hash_db_state(
     Ok(hasher.digest128().to_be_bytes())
 }
 
+/// Whether `collection` still stands only because the burials its database's drop (`dropped`, the
+/// database's tombstone, read inside the same transaction) owes it have not all landed: the drop
+/// is witnessed in the commit that records the tombstone, and the collections it covers are
+/// buried after that commit, one commit each, on the member that drops the database and on every
+/// member that applies the drop. Between two of those commits this member is at the witnessed
+/// vector of a member that has finished and still holds collections that member no longer holds.
+/// The rule is the burial's own: a life the drop does not aim at a previous incarnation of.
+fn awaits_database_burial(collection: &CollectionMeta, dropped: Option<Stamp>) -> bool {
+    dropped.is_some_and(|dropped| {
+        !crate::sync::aims_at_a_previous_incarnation(collection, dropped.hlc)
+    })
+}
+
 /// Compute per-database applied state hashes (or `OwedSweep` for any database holding a standing
-/// collection that owes a sweep) inside `txn`.
+/// collection that owes a sweep, or that its database's drop has still to bury) inside `txn`.
 fn compute_state_by_db(
     engine: &Engine,
     txn: &redb::ReadTransaction,
@@ -1072,8 +1086,9 @@ fn compute_state_by_db(
         let standing = standing_by_db.get(&db);
         let mut owes = false;
         if let Some(colls) = standing {
+            let dropped = ended_marks::ended_at(txn, database_drop_id(&db))?;
             for meta in colls.values() {
-                if collection_owes_sweep_read(txn, meta)? {
+                if awaits_database_burial(meta, dropped) || collection_owes_sweep_read(txn, meta)? {
                     owes = true;
                     break;
                 }
