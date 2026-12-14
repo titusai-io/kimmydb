@@ -5,12 +5,65 @@
 //! still decode does not need rewriting because the meaning of a key changed
 //! around it, which is the situation schema 6 marks.
 //!
-//! This build writes one schema and opens only a store of that schema. A store
-//! of another schema is refused by name, with nothing written: an older one
-//! because this build does not upgrade stores, a newer one because a newer
-//! build wrote it.
+//! This build writes one schema, [`SCHEMA_VERSION`], and opens a store of that
+//! schema or of the previous release's, [`UPGRADES_FROM`]. A store of the previous
+//! release's schema is upgraded at its open, and a backup of it at its restore, by
+//! the steps in [`STEPS`], each in the one transaction that records the new schema.
+//! A store of any other schema is refused by name, with nothing written: an older
+//! one because only the previous release's is upgraded, a newer one because a
+//! newer build wrote it.
+//!
+//! # Adding a step
+//!
+//! A change that changes what is stored, or what a stored row means, raises
+//! [`SCHEMA_VERSION`] by one and appends a [`Step`] to that number, which brings the
+//! rows of the schema before it to the new form. [`UPGRADES_FROM`] stays the previous
+//! release's schema, so every step of a release runs, in order, on the store that
+//! release upgrades. A step runs inside one write transaction, the one that records
+//! the new schema, and is a function of what the store holds: a crash before that
+//! commit leaves the store at its old schema, and the next start runs every step
+//! again. The upgrade test (`crates/kimmyd/tests/upgrade.rs`) seeds a store with
+//! the previous release's binary; a step adds the rows it changes to that seed and
+//! checks them after the upgrade. When a release is cut, [`UPGRADES_FROM`] becomes
+//! its schema and its steps are removed: a build upgrades one release back.
+//!
+//! **What applying an entry produces is stored data too.** Members are stopped
+//! for an upgrade at different points of the log, and one applies under the new
+//! build an entry another applied under the old one. A change to what applying a
+//! stored or arriving entry produces is therefore a data-changing change: it
+//! raises the schema, and its step brings a store that applied the entry under
+//! the old rule to what the new rule produces. A change whose step cannot do that
+//! needs a design, not a step. A step that changes the form of an entry rewrites
+//! `OPLOG` too: the log is what members serve each other, for as long as it
+//! keeps an entry.
+//!
+//! **What a step never does.** It writes no identity row and no row a restore
+//! skips (the epoch, the founding epoch, the peers met, the halt, the redb
+//! version, the tombstone horizon), and appends no entry to the log: a step has
+//! no clock and no origin. It runs on two shapes of store: at the open every
+//! table exists, and at a restore only the tables a backup carries do, so it
+//! treats an uncarried table it finds missing or empty as normal. The restore's
+//! row handlers run before it, on the previous release's rows, and keep
+//! accepting their form. A step that rewrites rows sets [`Step::rewrites`], and
+//! the open then checks that the volume has room for a second copy of the store.
+//!
+//! **Each upgrade also forgets every snapshot pull a member had in flight**
+//! (`SNAPSHOT_PROGRESS` and the carry it staged): a pull resumed across the
+//! upgrade would go on from a cursor the sender's previous build wrote. The
+//! member starts the pull again at its first page.
+//!
+//! **A redb minor bump is not a step: it is its own copy-out/copy-in upgrade.** A
+//! build opens only a store its own redb minor wrote, so the upgrade copies every
+//! table out of the old file into a new one, as a restore writes a store. A change
+//! that cannot run in one transaction is the same: it copies out and in, and is not
+//! chunked in place.
+//!
+//! **At the next release's cut**, [`no_upgrade`] tells a store of this release's
+//! previous release (one release too old, but upgradable) to start this release
+//! on it first, and only a store older than that to be wiped.
 
 use redb::{Database, ReadableDatabase, ReadableTable};
+use tracing::info;
 
 use crate::error::{RefusedKind, Result, StorageError};
 use crate::tables;
@@ -77,14 +130,173 @@ use crate::tables;
 /// Durable pending register repair records (`register_repair_records`, the table `REGISTER_REPAIR_RECORDS`, backup tag 25) are of the
 /// same schema: created at confirmation of a register finding or hidden-physical stop, carried by backups, and cleared at the grant
 /// of a whole-database pull that brings every named fact.
-pub const SCHEMA_VERSION: u8 = 13;
+///
+/// **14 (ADR-286) is the first schema a build reaches by upgrading a store.** Its step changes no row: it records that a build of
+/// 0.64.0 opened the store, so that 0.63.x refuses it from then on as a store a newer build wrote. A store and a backup of schema 13
+/// are upgraded at the open and at the restore.
+pub const SCHEMA_VERSION: u8 = 14;
 
-/// What a refusal of a store or backup of an older schema tells the operator.
+/// The oldest schema this build upgrades: the schema of the previous release, 0.63.x (every patch of it). A store or backup of this schema, or of any
+/// between it and [`SCHEMA_VERSION`], is brought to [`SCHEMA_VERSION`] by [`STEPS`]; an older one is refused.
+pub const UPGRADES_FROM: u8 = 13;
+
+// A build upgrades a schema older than its own.
+const _: () = assert!(UPGRADES_FROM < SCHEMA_VERSION);
+
+/// One step of an upgrade: what brings a store of schema `to - 1` to schema `to`.
+pub(crate) struct Step {
+    /// The schema the step brings the store to.
+    pub(crate) to: u8,
+    /// What the step changes, for the line the open logs.
+    pub(crate) what: &'static str,
+    /// Whether the step rewrites rows: the open checks first that the volume has room for a second copy of the store, since
+    /// redb keeps every page the transaction replaces until it commits.
+    pub(crate) rewrites: bool,
+    /// The step, inside the transaction that records the new schema.
+    pub(crate) run: fn(&redb::WriteTransaction) -> Result<()>,
+}
+
+/// The steps from [`UPGRADES_FROM`] to [`SCHEMA_VERSION`], one for each schema above the first, in order.
+pub(crate) const STEPS: &[Step] = &[Step {
+    to: 14,
+    what: "records that 0.64.0 opened the store; no row changes",
+    rewrites: false,
+    run: |_| Ok(()),
+}];
+
+/// Whether a build of `build`'s versions upgrades a store or backup of schema `found`.
+pub(crate) fn upgrades(found: u8, build: &crate::format::BuildVersions) -> bool {
+    (build.upgrades_from..build.schema).contains(&found)
+}
+
+/// The steps from `found` to `build`'s schema, in order; a gap is refused.
+fn steps_from(found: u8, build: &crate::format::BuildVersions) -> Result<Vec<&'static Step>> {
+    (found + 1..=build.schema)
+        .map(|to| {
+            STEPS.iter().find(|step| step.to == to).ok_or_else(|| {
+                StorageError::Database(format!(
+                    "this build has no step to storage schema {to}, so a store of schema {found} is not upgraded"
+                ))
+            })
+        })
+        .collect()
+}
+
+/// Run every step above `found`, up to `build`'s schema, in `txn`, forget every snapshot pull the store had in flight, and record
+/// the new schema there. A store of `build`'s schema is left alone. A schema this build does not upgrade, and a gap in the steps, are
+/// refused, and the transaction is the caller's to drop.
+pub(crate) fn upgrade_in(
+    txn: &redb::WriteTransaction,
+    found: u8,
+    build: &crate::format::BuildVersions,
+) -> Result<()> {
+    if found == build.schema {
+        return Ok(());
+    }
+    if !upgrades(found, build) {
+        return Err(StorageError::Database(format!(
+            "storage schema {found} is not one this build upgrades (from {} to {})",
+            build.upgrades_from, build.schema
+        )));
+    }
+    for step in steps_from(found, build)? {
+        info!(from = step.to - 1, to = step.to, what = step.what, "upgrading the store");
+        (step.run)(txn)?;
+    }
+    // A pull in flight starts again at its first page: its stored cursor is the meaning the sender's previous build gave it, and the
+    // carry it staged goes with it, as every forgetting of a pull takes it. A purge the pull's carry holds is released by the grant of
+    // the pull that starts again, as after any pull that is forgotten. A restored store holds neither table.
+    txn.delete_table(tables::SNAPSHOT_PROGRESS)?;
+    txn.delete_table(tables::SNAPSHOT_CARRY_STAGE)?;
+    txn.open_table(tables::META)?.insert(tables::META_FORMAT_VERSION, [build.schema].as_slice())?;
+    Ok(())
+}
+
+/// Refuse to begin an upgrade whose steps rewrite rows on a volume without room for a second copy of the store: redb keeps every
+/// page the transaction replaces until it commits. `available` is what the volume has free, `None` where it cannot be read, which
+/// is not refused.
+fn refuse_without_room(path: &std::path::Path, stored: u64, available: Option<u64>) -> Result<()> {
+    match available {
+        Some(available) if available < stored => Err(StorageError::RefusedStore {
+            kind: RefusedKind::Other,
+            why: format!(
+                "upgrading {} rewrites rows, and redb keeps the pages it replaces until the upgrade commits: it needs about \
+                 {stored} bytes free on the volume and {available} are. Nothing was changed; free the space and start again",
+                path.display()
+            ),
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// Bytes available to an unprivileged writer on the volume that holds `path`, `None` where they cannot be read.
+fn available_bytes(path: &std::path::Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        let dir = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+        // SAFETY: `statvfs` writes only into the struct handed to it, which is zeroed and lives for the call, and `dir` is a
+        // NUL-terminated string.
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(dir.as_ptr(), &mut stat) } != 0 {
+            return None;
+        }
+        // The widths differ by platform.
+        #[allow(clippy::useless_conversion)]
+        Some(u64::from(stat.f_bavail).saturating_mul(u64::from(stat.f_frsize)))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Upgrade a store of an older schema this build upgrades, at its open: `raise` records the new schema in the store's sidecar first,
+/// so the build that wrote the store refuses it from here on, and then one transaction runs every step and records the schema. A crash
+/// before its commit leaves the store's rows as they were, under a sidecar that says the new schema, and the next start runs the
+/// steps again. Returns the schema the store was upgraded from, if it was.
+pub(crate) fn upgrade(
+    db: &Database,
+    path: &std::path::Path,
+    build: &crate::format::BuildVersions,
+    raise: &dyn Fn(u8) -> Result<()>,
+) -> Result<Option<u8>> {
+    let Some(found) = stored_version(db)? else { return Ok(None) };
+    if !upgrades(found, build) {
+        return Ok(None);
+    }
+    // Refused before anything is written, the sidecar included.
+    if steps_from(found, build)?.iter().any(|step| step.rewrites) {
+        refuse_without_room(path, std::fs::metadata(path)?.len(), available_bytes(path))?;
+    }
+    crate::open_progress::set_open_phase(crate::open_progress::OpenPhase::Upgrading);
+    info!(from = found, to = build.schema, "upgrading the store to this build's storage schema");
+    raise(build.schema)?;
+    #[cfg(test)]
+    if hooks::STOP_AFTER_RAISE.with(|s| s.get()) {
+        return Err(StorageError::Database("stopped after the sidecar's raise".into()));
+    }
+    let txn = db.begin_write()?;
+    upgrade_in(&txn, found, build)?;
+    txn.commit()?;
+    crate::open_progress::set_open_phase(crate::open_progress::OpenPhase::Opening);
+    info!(from = found, to = build.schema, "upgraded the store");
+    Ok(Some(found))
+}
+
+/// What a refusal of a store or backup of an older schema tells the operator. It names the previous release's line (`0.63.x`): every
+/// patch of it writes [`UPGRADES_FROM`], and its first, `UPGRADES_FROM_RELEASE`, is the floor.
 pub(crate) fn no_upgrade() -> String {
+    let release = kimmy_core::build::UPGRADES_FROM_RELEASE;
+    let line = release.rsplit_once('.').map_or(release, |(line, _)| line);
     format!(
-        "{} does not upgrade stores; stop every member, wipe this data directory, start on an \
-         empty one and reseed.",
-        kimmy_core::build::SCHEMA_13_RELEASE
+        "This build upgrades a store or backup that {line}.x wrote (storage schema {UPGRADES_FROM}), and none older: stop every \
+         member, wipe this data directory, start on an empty one and reseed."
     )
 }
 
@@ -115,38 +327,45 @@ pub(crate) fn no_upgrade_for(reserved: &[String]) -> String {
     )
 }
 
-/// Stamp a fresh database, or refuse one of another schema. `raise` records in
+/// Stamp a fresh database with `schema`, the build's, or refuse one of another schema. `raise` records in
 /// the store's sidecar that its schema is about to be written (ADR-190),
 /// before a fresh store's version is written. `path` is the store's file.
 pub(crate) fn run(
     db: &Database,
     path: &std::path::Path,
+    schema: u8,
     raise: &dyn Fn(u8) -> Result<()>,
 ) -> Result<()> {
     match stored_version(db)? {
         // A fresh database: nothing to migrate, just stamp it.
         None => {
-            raise(SCHEMA_VERSION)?;
-            write_version(db, SCHEMA_VERSION)
+            raise(schema)?;
+            write_version(db, schema)
         }
-        Some(SCHEMA_VERSION) => Ok(()),
+        Some(found) if found == schema => Ok(()),
         // Unreachable through `Engine::open`, which refuses any other schema in
-        // `refuse_other_schema` first; kept as a guard for a caller that does not.
-        Some(found) => Err(refuse_schema(found, path, &[])),
+        // `refuse_other_schema` and upgrades an older one it upgrades first; kept
+        // as a guard for a caller that does not.
+        Some(found) => Err(refuse_schema(found, schema, path, &[])),
     }
 }
 
-/// The refusal of a store whose schema is `found`, not this build's, read from
+/// The refusal of a store whose schema is `found`, not the build's `schema` nor one it upgrades, read from
 /// its META: the sidecar that names the writing build is not there to read.
-fn refuse_schema(found: u8, path: &std::path::Path, reserved: &[String]) -> StorageError {
-    if found > SCHEMA_VERSION {
-        return StorageError::UnsupportedFormat { found, expected: SCHEMA_VERSION };
+fn refuse_schema(
+    found: u8,
+    schema: u8,
+    path: &std::path::Path,
+    reserved: &[String],
+) -> StorageError {
+    if found > schema {
+        return StorageError::UnsupportedFormat { found, expected: schema };
     }
     StorageError::RefusedStore {
         kind: RefusedKind::Older,
         why: format!(
             "{} was written by a build that left no kimmy.format, with storage schema {found} \
-             (this build: {SCHEMA_VERSION}). {}",
+             (this build: {schema}). {}",
             path.display(),
             no_upgrade_for(reserved)
         ),
@@ -232,8 +451,8 @@ pub(crate) fn stored_version(db: &Database) -> Result<Option<u8>> {
 }
 
 /// Refuse a store of another schema, reading only, before the ensure-tables
-/// commit (ADR-190): a newer or an older schema, or another redb minor recorded
-/// in META. The check before the open already refused every store it could read.
+/// commit (ADR-190): a newer schema, an older one this build does not upgrade, or
+/// another redb minor recorded in META. The check before the open already refused every store it could read.
 /// What reaches here is a dirty store with no sidecar, which redb has just
 /// repaired: the repair wrote, which is the gap ADR-190 documents, but the
 /// session stops here, and META still says which schema and redb wrote the store.
@@ -243,13 +462,13 @@ pub(crate) fn refuse_other_schema(
     build: &crate::format::BuildVersions,
 ) -> Result<()> {
     match stored_version(db)? {
-        Some(found) if found != SCHEMA_VERSION => {
+        Some(found) if found != build.schema && !upgrades(found, build) => {
             // an older store is read for the names it holds that this build reserves, in a read transaction: nothing is written
             let reserved = match db.begin_read() {
-                Ok(txn) if found < SCHEMA_VERSION => crate::format::reserved_names_in(&txn),
+                Ok(txn) if found < build.schema => crate::format::reserved_names_in(&txn),
                 _ => Vec::new(),
             };
-            return Err(refuse_schema(found, path, &reserved));
+            return Err(refuse_schema(found, build.schema, path, &reserved));
         }
         _ => {}
     }
@@ -284,6 +503,15 @@ fn stored_redb_version(db: &Database) -> Result<Option<String>> {
     Ok(meta
         .get(crate::format::META_REDB_VERSION)?
         .and_then(|v| std::str::from_utf8(v.value()).ok().map(str::to_string)))
+}
+
+/// Test hooks for the upgrade at the open.
+#[cfg(test)]
+pub(crate) mod hooks {
+    thread_local! {
+        /// Stop the open after the sidecar's raise and before the upgrade's transaction: a crash between the two.
+        pub(crate) static STOP_AFTER_RAISE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 }
 
 fn write_version(db: &Database, version: u8) -> Result<()> {
@@ -361,7 +589,7 @@ mod tests {
             Err(StorageError::RefusedStore { kind: RefusedKind::Older, why }) => {
                 assert!(why.contains("0.52.0"), "{why}");
                 assert!(why.contains("storage schema 5"), "{why}");
-                assert!(why.contains("does not upgrade stores"), "{why}");
+                assert!(why.contains(&no_upgrade()), "{why}");
                 assert!(why.contains("nothing in it was changed"), "{why}");
             }
             Err(other) => panic!("refused with the wrong error: {other}"),
@@ -389,7 +617,7 @@ mod tests {
                 .unwrap();
         }
         let db = Database::create(&path).unwrap();
-        write_version(&db, SCHEMA_VERSION - 1).unwrap();
+        write_version(&db, UPGRADES_FROM - 1).unwrap();
         match refuse_other_schema(&db, &path, &crate::format::BuildVersions::ours()) {
             Err(StorageError::RefusedStore { kind: RefusedKind::Older, why }) => {
                 assert!(why.contains(&no_upgrade()), "{why}");
@@ -418,7 +646,7 @@ mod tests {
             Err(StorageError::RefusedStore { kind: RefusedKind::Older, why }) => {
                 assert!(why.contains("0.57.0"), "{why}");
                 assert!(why.contains("storage schema 6"), "{why}");
-                assert!(why.contains("0.63.0 does not upgrade stores"), "{why}");
+                assert!(why.contains(&no_upgrade()), "{why}");
             }
             Err(other) => panic!("refused with the wrong error: {other}"),
             Ok(_) => panic!("opened a schema 6 store"),
@@ -444,7 +672,7 @@ mod tests {
             Err(StorageError::RefusedStore { kind: RefusedKind::Older, why }) => {
                 assert!(why.contains("0.60.0"), "{why}");
                 assert!(why.contains("storage schema 7"), "{why}");
-                assert!(why.contains("0.63.0 does not upgrade stores"), "{why}");
+                assert!(why.contains(&no_upgrade()), "{why}");
             }
             Err(other) => panic!("refused with the wrong error: {other}"),
             Ok(_) => panic!("opened a schema 7 store"),
@@ -470,7 +698,7 @@ mod tests {
             Err(StorageError::RefusedStore { kind: RefusedKind::Older, why }) => {
                 assert!(why.contains("0.61.0"), "{why}");
                 assert!(why.contains(&format!("storage schema {n}")), "{why}");
-                assert!(why.contains("0.63.0 does not upgrade stores"), "{why}");
+                assert!(why.contains(&no_upgrade()), "{why}");
             }
             Err(other) => panic!("refused with the wrong error: {other}"),
             Ok(_) => panic!("opened a schema {n} store"),
@@ -505,6 +733,12 @@ mod tests {
         assert_a_release_build_schema_is_refused(11);
     }
 
+    /// Schema 12 is 0.62.0's, one release before the release this build upgrades.
+    #[test]
+    fn a_schema_12_store_is_refused_by_name_and_nothing_is_written() {
+        assert_a_release_build_schema_is_refused(12);
+    }
+
     /// With no sidecar the read-only fallback reads META: the same refusal.
     #[test]
     fn a_schema_5_store_with_no_sidecar_is_refused_by_name_and_nothing_is_written() {
@@ -514,7 +748,7 @@ mod tests {
         match Engine::open(&path) {
             Err(StorageError::RefusedStore { kind: RefusedKind::Older, why }) => {
                 assert!(why.contains("storage schema 5"), "{why}");
-                assert!(why.contains("does not upgrade stores"), "{why}");
+                assert!(why.contains(&no_upgrade()), "{why}");
             }
             Err(other) => panic!("refused with the wrong error: {other}"),
             Ok(_) => panic!("opened a schema 5 store"),
@@ -533,7 +767,7 @@ mod tests {
             match refuse_other_schema(&db, &path, &BuildVersions::ours()) {
                 Err(StorageError::RefusedStore { kind: RefusedKind::Older, why }) => {
                     assert!(why.contains("storage schema 5"), "{why}");
-                    assert!(why.contains("does not upgrade stores"), "{why}");
+                    assert!(why.contains(&no_upgrade()), "{why}");
                 }
                 other => panic!("expected an older-store refusal, got {other:?}"),
             }
@@ -548,8 +782,291 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("kimmy.redb");
         drop(Engine::open(&path).unwrap());
-        assert_eq!(SCHEMA_VERSION, 13);
+        assert_eq!(SCHEMA_VERSION, 14);
         let db = Database::create(&path).unwrap();
         assert_eq!(stored_version(&db).unwrap(), Some(SCHEMA_VERSION));
+    }
+
+    // --- the upgrade from the previous release (ADR-286) ---
+
+    /// The versions of a build of the previous release: its schema, and no upgrade of its own.
+    fn previous() -> BuildVersions {
+        BuildVersions {
+            schema: UPGRADES_FROM,
+            upgrades_from: UPGRADES_FROM,
+            written_by: kimmy_core::build::UPGRADES_FROM_RELEASE.into(),
+            ..BuildVersions::ours()
+        }
+    }
+
+    /// A closed store a build of the previous release wrote, holding one document.
+    fn a_previous_release_store() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kimmy.redb");
+        {
+            let engine = Engine::open_as(&path, None, &previous()).unwrap();
+            let c = engine.create_collection("shop", "orders").unwrap();
+            engine.insert(&c, bson::doc! { "_id": 1, "kept": true }).unwrap();
+        }
+        let sidecar = read_sidecar(&path).expect("a sidecar");
+        assert_eq!(sidecar.schema, UPGRADES_FROM, "premise: the store is the previous release's");
+        assert_eq!(sidecar.written_by, kimmy_core::build::UPGRADES_FROM_RELEASE, "premise");
+        (dir, path)
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn meta_schema(path: &std::path::Path) -> Option<u8> {
+        let db = Database::create(path).unwrap();
+        stored_version(&db).unwrap()
+    }
+
+    #[test]
+    fn the_steps_run_from_the_previous_release_to_this_schema_one_at_a_time() {
+        let to: Vec<u8> = STEPS.iter().map(|step| step.to).collect();
+        let want: Vec<u8> = (UPGRADES_FROM + 1..=SCHEMA_VERSION).collect();
+        assert_eq!(to, want, "one step to each schema above the previous release's, in order");
+    }
+
+    #[test]
+    fn a_store_of_the_previous_release_is_upgraded_at_the_open_and_keeps_its_documents() {
+        let (_dir, path) = a_previous_release_store();
+        {
+            let engine = Engine::open(&path).expect("the previous release's store opens");
+            let c = engine.get_collection("shop", "orders").unwrap();
+            let kept = engine.get(&c, &kimmy_core::DocId::Int64(1)).unwrap();
+            assert_eq!(
+                kept.map(|d| d.get_bool("kept").unwrap()),
+                Some(true),
+                "the document is kept"
+            );
+        }
+        assert_eq!(meta_schema(&path), Some(SCHEMA_VERSION), "META records this build's schema");
+        let sidecar = read_sidecar(&path).unwrap();
+        assert_eq!(sidecar.schema, SCHEMA_VERSION, "and so does the sidecar");
+        assert_eq!(sidecar.written_by, kimmy_core::build::VERSION, "naming this build");
+        // A second open finds nothing to do.
+        drop(Engine::open(&path).unwrap());
+        assert_eq!(meta_schema(&path), Some(SCHEMA_VERSION));
+    }
+
+    /// No downgrade: the previous release refuses an upgraded store as a newer build's, and writes nothing to it.
+    #[test]
+    fn the_previous_release_refuses_an_upgraded_store_and_writes_nothing() {
+        let (_dir, path) = a_previous_release_store();
+        drop(Engine::open(&path).unwrap());
+        let before = snapshot(&path);
+        match Engine::open_as(&path, None, &previous()) {
+            Err(StorageError::RefusedStore { kind: RefusedKind::Newer, why }) => {
+                assert!(why.contains(&format!("storage schema {SCHEMA_VERSION}")), "{why}");
+            }
+            Err(other) => panic!("refused with the wrong error: {other}"),
+            Ok(_) => panic!("the previous release opened an upgraded store"),
+        }
+        assert!(snapshot(&path) == before, "the store or its sidecar changed");
+    }
+
+    /// A stop between the sidecar's raise and the upgrade's commit leaves the rows of the old schema under a sidecar of the new one:
+    /// the previous release refuses it, the writer it names is still the previous release (the tombstone horizon's evidence), and the
+    /// next start upgrades it.
+    #[test]
+    fn a_stop_after_the_raise_is_refused_by_the_previous_release_and_finished_by_the_next_start() {
+        let (_dir, path) = a_previous_release_store();
+        hooks::STOP_AFTER_RAISE.with(|s| s.set(true));
+        let stopped = Engine::open(&path);
+        hooks::STOP_AFTER_RAISE.with(|s| s.set(false));
+        assert!(stopped.is_err(), "the hook stops the open");
+        drop(stopped);
+        assert_eq!(meta_schema(&path), Some(UPGRADES_FROM), "no step committed");
+        let sidecar = read_sidecar(&path).unwrap();
+        assert_eq!(sidecar.schema, SCHEMA_VERSION, "the sidecar was raised first");
+        assert_eq!(
+            sidecar.written_by,
+            kimmy_core::build::UPGRADES_FROM_RELEASE,
+            "the raise keeps the writer the horizon's reset is decided from"
+        );
+        assert!(
+            matches!(
+                Engine::open_as(&path, None, &previous()),
+                Err(StorageError::RefusedStore { kind: RefusedKind::Newer, .. })
+            ),
+            "the previous release refuses a store whose upgrade has begun"
+        );
+        let engine = Engine::open(&path).expect("the next start finishes the upgrade");
+        let c = engine.get_collection("shop", "orders").unwrap();
+        assert!(engine.get(&c, &kimmy_core::DocId::Int64(1)).unwrap().is_some());
+        drop(engine);
+        assert_eq!(meta_schema(&path), Some(SCHEMA_VERSION));
+    }
+
+    /// With no sidecar, the store's META says the previous release's schema, and the store is upgraded all the same.
+    #[test]
+    fn a_previous_release_store_with_no_sidecar_is_upgraded() {
+        let (_dir, path) = a_previous_release_store();
+        std::fs::remove_file(sidecar_path(&path)).unwrap();
+        drop(Engine::open(&path).expect("opened through the read-only check"));
+        assert_eq!(meta_schema(&path), Some(SCHEMA_VERSION));
+        assert_eq!(read_sidecar(&path).unwrap().schema, SCHEMA_VERSION);
+    }
+
+    /// A backup the previous release wrote is restored by this build at this build's schema, through the same steps.
+    #[test]
+    fn a_backup_of_the_previous_release_restores_at_this_schema() {
+        let (_dir, path) = a_previous_release_store();
+        let mut backup = Vec::new();
+        {
+            let engine = Engine::open_as(&path, None, &previous()).unwrap();
+            engine.backup_to(&mut backup, crate::WalkScope::Request).unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let restored = dir.path().join("kimmy.redb");
+        crate::backup::restore(&restored, &mut backup.as_slice()).expect("restored");
+        assert_eq!(
+            meta_schema(&restored),
+            Some(SCHEMA_VERSION),
+            "META records this build's schema"
+        );
+        assert_eq!(
+            read_sidecar(&restored).unwrap().schema,
+            SCHEMA_VERSION,
+            "and so does the sidecar"
+        );
+        let engine = Engine::open(&restored).unwrap();
+        let c = engine.get_collection("shop", "orders").unwrap();
+        assert!(
+            engine.get(&c, &kimmy_core::DocId::Int64(1)).unwrap().is_some(),
+            "the document is kept"
+        );
+    }
+
+    /// A schema with no step to it is refused, and nothing is committed: the store keeps its schema.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn an_upgrade_with_no_step_to_a_schema_is_refused_and_commits_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kimmy.redb");
+        drop(Engine::open(&path).unwrap());
+        let ahead = BuildVersions {
+            schema: SCHEMA_VERSION + 1,
+            upgrades_from: SCHEMA_VERSION,
+            ..BuildVersions::ours()
+        };
+        let db = Database::create(&path).unwrap();
+        let refused = upgrade(&db, &path, &ahead, &|_| Ok(()));
+        assert!(
+            matches!(&refused, Err(StorageError::Database(why)) if why.contains(&format!("no step to storage schema {}", SCHEMA_VERSION + 1))),
+            "{refused:?}"
+        );
+        assert_eq!(stored_version(&db).unwrap(), Some(SCHEMA_VERSION), "nothing committed");
+    }
+
+    /// A previous-release store with no sidecar, stopped between the raise and the upgrade's commit: the raise names no build, so
+    /// the next start still reads the store's writer as unknown and resets the tombstone horizon.
+    #[test]
+    fn a_raise_over_no_sidecar_names_no_build() {
+        let (_dir, path) = a_previous_release_store();
+        std::fs::remove_file(sidecar_path(&path)).unwrap();
+        hooks::STOP_AFTER_RAISE.with(|s| s.set(true));
+        let stopped = Engine::open(&path);
+        hooks::STOP_AFTER_RAISE.with(|s| s.set(false));
+        assert!(stopped.is_err(), "the hook stops the open");
+        drop(stopped);
+        let sidecar = read_sidecar(&path).unwrap();
+        assert_eq!((sidecar.schema, sidecar.written_by.as_str()), (SCHEMA_VERSION, "unknown"));
+        drop(Engine::open(&path).expect("the next start finishes the upgrade"));
+        assert_eq!(meta_schema(&path), Some(SCHEMA_VERSION));
+    }
+
+    /// The upgrade forgets every snapshot pull the store had in flight, with the carry it staged: the pull starts again at its first
+    /// page under this build.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn the_upgrade_forgets_every_snapshot_pull_in_flight() {
+        let (_dir, path) = a_previous_release_store();
+        let peer = kimmy_core::NodeId::generate();
+        {
+            let db = Database::create(&path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut progress = txn.open_table(tables::SNAPSHOT_PROGRESS).unwrap();
+                progress.insert(peer.to_bytes().as_slice(), b"a cursor".as_slice()).unwrap();
+                let mut staged = txn.open_table(tables::SNAPSHOT_CARRY_STAGE).unwrap();
+                staged
+                    .insert(
+                        [peer.to_bytes().as_slice(), &[0, 1, 2]].concat().as_slice(),
+                        b"row".as_slice(),
+                    )
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        let engine = Engine::open(&path).unwrap();
+        assert!(!engine.snapshot_progress_recorded(peer, None).unwrap(), "no pull is resumed");
+        drop(engine);
+        let db = Database::create(&path).unwrap();
+        let txn = db.begin_read().unwrap();
+        for (name, table) in [
+            ("progress", tables::SNAPSHOT_PROGRESS),
+            ("staged carry", tables::SNAPSHOT_CARRY_STAGE),
+        ] {
+            match txn.open_table(table) {
+                Ok(rows) => assert!(rows.first().unwrap().is_none(), "the {name} is forgotten"),
+                Err(redb::TableError::TableDoesNotExist(_)) => {}
+                Err(e) => panic!("{name}: {e}"),
+            }
+        }
+    }
+
+    /// A step that rewrites rows is refused, before anything is written, on a volume without room for a second copy of the store;
+    /// a volume whose free space cannot be read is not refused.
+    #[test]
+    fn an_upgrade_that_rewrites_needs_room_for_a_second_copy() {
+        let path = std::path::Path::new("/data/kimmy.redb");
+        match refuse_without_room(path, 1_000, Some(999)) {
+            Err(StorageError::RefusedStore { kind: RefusedKind::Other, why }) => {
+                assert!(why.contains("1000 bytes free") && why.contains("999 are"), "{why}");
+                assert!(why.contains("Nothing was changed"), "{why}");
+            }
+            other => panic!("not refused: {other:?}"),
+        }
+        assert!(refuse_without_room(path, 1_000, Some(1_000)).is_ok());
+        assert!(refuse_without_room(path, 1_000, None).is_ok());
+        assert!(available_bytes(&std::env::temp_dir().join("x")).is_some_and(|n| n > 0));
+    }
+
+    /// A backup that records no schema is refused, and nothing is written: nothing would say which steps it needs.
+    #[test]
+    fn a_backup_that_records_no_schema_is_refused() {
+        let (_dir, path) = a_previous_release_store();
+        let mut backup = Vec::new();
+        {
+            let engine = Engine::open(&path).unwrap();
+            engine.backup_to(&mut backup, crate::WalkScope::Request).unwrap();
+        }
+        // magic (8), format (1), node (16), time (8); then records of a tag and two length-prefixed chunks, META first. The schema's
+        // record is renamed, so the backup holds no schema and is otherwise whole.
+        let mut at = 8 + 1 + 16 + 8;
+        let chunk = |bytes: &[u8], at: usize| {
+            (at + 4, u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize)
+        };
+        loop {
+            let (key, key_len) = chunk(&backup, at + 1);
+            let (value, value_len) = chunk(&backup, key + key_len);
+            if &backup[key..key + key_len] == tables::META_FORMAT_VERSION.as_bytes() {
+                backup[key] = b'F';
+                break;
+            }
+            at = value + value_len;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let restored = dir.path().join("kimmy.redb");
+        match crate::backup::restore(&restored, &mut backup.as_slice()) {
+            Err(StorageError::Database(why)) => {
+                assert!(why.contains("records no storage schema"), "{why}")
+            }
+            other => panic!("not refused: {other:?}"),
+        }
+        let left: Vec<_> =
+            std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(left.is_empty(), "nothing is written: {left:?}");
     }
 }

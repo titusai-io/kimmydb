@@ -2094,6 +2094,17 @@ impl Engine {
         // a dirty store with no sidecar that a newer redb wrote.
         crate::migrate::refuse_other_schema(&db, path, &cleared.build)?;
 
+        // A store of the previous release's schema is upgraded here, before any
+        // other commit of this open: the sidecar is raised to this build's schema
+        // first, so the build that wrote the store refuses it from then on, and
+        // one transaction runs every step and records the schema (ADR-286).
+        {
+            let build = cleared.build.clone();
+            crate::migrate::upgrade(&db, path, &cleared.build, &|schema| {
+                crate::format::raise_schema(path, schema, &build)
+            })?;
+        }
+
         // Ensure every table exists up front so that read transactions never
         // have to handle a missing table.
         let txn = db.begin_write()?;
@@ -2169,7 +2180,7 @@ impl Engine {
 
         // A fresh store is stamped with this build's schema.
         let build = cleared.build.clone();
-        crate::migrate::run(&db, path, &|schema| {
+        crate::migrate::run(&db, path, build.schema, &|schema| {
             crate::format::raise_schema(path, schema, &build)
         })?;
         #[cfg(test)]

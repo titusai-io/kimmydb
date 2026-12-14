@@ -39,15 +39,20 @@ pub enum OpenPhase {
     /// Burying what a database's drop covers (ADR-229): `done` of `total`
     /// databases, before the node serves.
     Reconciling = 6,
+    /// Upgrading a store the previous release wrote to this build's storage
+    /// schema (ADR-286): one transaction, no count, at the first start of a
+    /// new release only.
+    Upgrading = 7,
 }
 
 impl OpenPhase {
     /// Every phase a probe reports, `Idle` (no open running) left out. A test
     /// holds this to the numbering and to the phases the OpenAPI document lists.
-    pub const fn reported() -> [OpenPhase; 6] {
+    pub const fn reported() -> [OpenPhase; 7] {
         [
             Self::Repairing,
             Self::Opening,
+            Self::Upgrading,
             Self::Verifying,
             Self::Counting,
             Self::Starting,
@@ -64,6 +69,7 @@ impl OpenPhase {
             Self::Counting => "counting",
             Self::Starting => "starting",
             Self::Reconciling => "reconciling",
+            Self::Upgrading => "upgrading",
         }
     }
 
@@ -75,6 +81,7 @@ impl OpenPhase {
             4 => Self::Counting,
             5 => Self::Starting,
             6 => Self::Reconciling,
+            7 => Self::Upgrading,
             _ => Self::Idle,
         }
     }
