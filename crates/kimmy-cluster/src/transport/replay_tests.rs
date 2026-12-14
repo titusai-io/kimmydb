@@ -21,6 +21,9 @@ const BINDING: &[u8] = b"a-replay-inbound-binding";
 /// A parked event of the member's own origin, and what may release it.
 mod own_park;
 
+/// The restart scan against a writer that stopped or was put back under the epoch it kept.
+mod abandon_scan;
+
 fn addr() -> SocketAddr {
     "127.0.0.1:7199".parse().unwrap()
 }
