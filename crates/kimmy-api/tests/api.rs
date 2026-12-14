@@ -12026,6 +12026,8 @@ async fn the_metrics_body_exposes_exactly_these_series_in_exactly_this_order() {
         "kimmy_process_resident_peak_bytes",
         "kimmy_up",
         "kimmy_uptime_seconds",
+        // One per supervised task (`kimmy_task::TASKS`).
+        "kimmy_task_retries_total",
         "kimmy_task_retries_total",
         "kimmy_task_retries_total",
         "kimmy_task_retries_total",

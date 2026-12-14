@@ -2800,4 +2800,91 @@ mod tests {
             }
         }
     }
+
+    /// The abandon's residual, and that the detector SEES it (ADR-272, decision 9). A writer put back to a copy of its store from before it
+    /// bound a stage, whose own-origin replay settled without the binding, abandons the stage; the abandon is final there, and when the
+    /// binding reaches it later the stage stays buried. A replica stands for that member here: it takes the stage's abandon and then the
+    /// binding stamped below it, while another takes them in stamp order. The two hold the same facts at the same cut, so no fact differs
+    /// and nothing is repaired; the first serves the identity and the second the stage, and the observe-only state check counts the
+    /// database as differing (`kimmy_register_state_differs_total`). It stays so when the binding is delivered again.
+    #[test]
+    fn a_member_that_applied_an_abandon_before_the_binding_below_it_differs_in_state_and_the_state_check_sees_it()
+     {
+        let (w, _dw) = open_engine();
+        let orders = w.create_collection(DB, ORDERS).unwrap();
+        w.insert(&orders, doc! { "_id": 1 }).unwrap();
+        w.create_stage(DB, STAGE, MergePolicy::Document, future_deadline()).unwrap();
+        let made = all_entries(&w);
+        let above = made.iter().map(|e| e.stamp.hlc.wall_ms).max().unwrap();
+        let stamp = |wall_ms: u64| Stamp::new(Hlc::new(wall_ms, 0), w.node_id(), w.epoch());
+        let bound = OplogEntry {
+            stamp: stamp(above + 5),
+            kind: OpKind::BindCollection,
+            collection: CollectionId::derive(DB, ORDERS),
+            doc_id: None,
+            body: Some(
+                bson::serialize_to_vec(&CollectionBind {
+                    db: DB.into(),
+                    name: ORDERS.into(),
+                    physical: STAGE.into(),
+                })
+                .unwrap(),
+            ),
+            meta: None,
+        };
+        let abandoned = OplogEntry {
+            stamp: stamp(above + 10),
+            kind: OpKind::AbandonStage,
+            collection: CollectionId::derive(DB, ORDERS),
+            doc_id: None,
+            body: Some(
+                bson::serialize_to_vec(&kimmy_core::StageAbandon {
+                    db: DB.into(),
+                    physical: STAGE.into(),
+                })
+                .unwrap(),
+            ),
+            meta: None,
+        };
+        let mut all = w.version_vector().unwrap();
+        let all = {
+            all.observe(bound.stamp);
+            all.observe(abandoned.stamp);
+            all
+        };
+        let (lost, _dl) = open_engine();
+        let (kept, _dk) = open_engine();
+        for (member, order) in [(&lost, [&abandoned, &bound]), (&kept, [&bound, &abandoned])] {
+            apply_in_window(member, &made, &all);
+            for entry in order {
+                apply_in_window(member, std::slice::from_ref(entry), &all);
+            }
+        }
+        let served = |m: &Engine| m.resolve(DB, ORDERS).map(|r| r.physical.clone()).ok();
+        assert_eq!(served(&lost), Some(ORDERS.to_string()), "premise: the abandon is final there");
+        assert_eq!(served(&kept), Some(STAGE.to_string()), "premise: the other serves the stage");
+
+        for round in ["at once", "after the binding is delivered again"] {
+            let (ask, reply) = exchange_with_state(&lost, &kept);
+            assert!(ask.witnessed_equals_cut, "{round}: premise: the two are at one cut");
+            assert!(
+                reply.facts.uncollected_differing.is_empty(),
+                "{round}: the facts agree, so no fact differs and nothing is repaired: {:?}",
+                reply.facts.uncollected_differing
+            );
+            match &reply.state {
+                RegisterStateReply::Compared(cmp) => {
+                    assert_eq!(
+                        cmp.differs,
+                        vec![DB.to_string()],
+                        "{round}: the state check sees it"
+                    )
+                }
+                other => panic!("{round}: expected Compared, got {other:?}"),
+            }
+            // the binding delivered again settles the name again on the member where the abandon took effect: it stays buried
+            apply_in_window(&lost, std::slice::from_ref(&bound), &all);
+            assert_eq!(served(&lost), Some(ORDERS.to_string()), "{round}: the abandon stays final");
+        }
+    }
 }

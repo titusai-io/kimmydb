@@ -55,7 +55,7 @@ pub struct RepairsAtOpen {
 
 /// Why a swap's physical was buried, in the order `kimmy_out_buried_total{cause}` renders them: `bound_out` (a later event of the name
 /// became visible and the loser rule buried it), `doomed` (a stage that can never be visible, buried with the event that proves it),
-/// `orphan` (an abandoned stage; counted when Q6.7 builds the abandon) and `drop` (a drop of the name or of its database).
+/// `orphan` (a stage its creator abandoned, `AbandonStage`) and `drop` (a drop of the name or of its database).
 pub const OUT_BURIAL_CAUSES: [&str; 4] = ["bound_out", "doomed", "orphan", "drop"];
 /// The values of the `within_grant` label of `kimmy_snapshot_documents_skipped_total`, in the order it
 /// renders them: whether the stamp of a document a snapshot page carried and this member skipped is at
@@ -72,8 +72,7 @@ pub(crate) enum BuryCause {
     BoundOut = 0,
     /// A stage no event can make visible, buried with the event that proves it.
     Doomed = 1,
-    /// An abandoned stage (counted when Q6.7 builds the abandon).
-    #[allow(dead_code)]
+    /// A stage its creator abandoned before any binding of it (`AbandonStage`), buried at the abandon's stamp.
     Orphan = 2,
     /// A logical drop of the name is visible, or a database's drop buried a stage whole.
     Drop = 3,
@@ -399,6 +398,12 @@ pub struct Engine {
     /// Burials of a swap's physicals by cause (`kimmy_out_buried_total{cause}`, [`OUT_BURIAL_CAUSES`]): added by the commit that
     /// finished them, never by the settle pass, which can still abort. Per member, since start, in no state and no digest.
     out_buried: [std::sync::atomic::AtomicU64; 4],
+    /// How many times the abandon's mint has asked, under the writer, whether it may abandon a stage
+    /// ([`Engine::abandon_rechecks`]).
+    abandon_rechecks: std::sync::atomic::AtomicU64,
+    /// The stages this run has made, by database and physical name: each is its own `$out`'s to bind or abandon, and never the
+    /// restart scan's ([`Engine::stage_made_this_run`]).
+    stages_made_this_run: parking_lot::Mutex<std::collections::BTreeSet<(String, String)>>,
     /// The mark's lock (`crate::collection_mark`): a marking commit's mint-to-commit and an open's read-to-mint.
     pub(crate) mark_lock: parking_lot::Mutex<()>,
     /// Wakes every open stream to read again when a mark rises (plan 1.5).
@@ -2465,6 +2470,8 @@ impl Engine {
             #[cfg(any(test, feature = "test-hooks"))]
             index_builds: std::sync::atomic::AtomicU64::new(0),
             out_buried: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+            abandon_rechecks: std::sync::atomic::AtomicU64::new(0),
+            stages_made_this_run: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
             out_loss_records: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
             writer_gate: WriterGate::new(),
             writer_hold: Arc::new(crate::writer_hold::WriterHoldWord::new()),
@@ -6768,6 +6775,10 @@ impl Engine {
     /// caller passes. `physical` must be a stage's name ([`kimmy_core::is_stage_name`]), which the system path does not
     /// validate (it can exceed a client's 120 bytes) and no client can reach.
     ///
+    /// A stage's name is unique for all time: the register keeps a stage's row for good, its stage standing or buried, and a name it
+    /// keeps one for is refused here. Whatever makes stages (the replacing `$out`) must choose a name never used before, not merely one
+    /// no collection holds now.
+    ///
     /// Like every schema change this fails closed (`503`) while this member's own stamps would be refused.
     pub fn create_stage(
         &self,
@@ -6785,23 +6796,30 @@ impl Engine {
             ))
             .into());
         }
+        // a stage this run makes is its own `$out`'s to bind or abandon, never the restart scan's: noted before it is minted, so that
+        // no pass of the scan finds it unnoted. A creation refused is no stage of this run's: the note goes, so that a stage of the name
+        // an earlier run made and never bound stays the scan's
+        let noted = (db.to_string(), physical.to_string());
+        let fresh = self.stages_made_this_run.lock().insert(noted.clone());
         let field = policy.fixed_for(physical) == kimmy_core::MergePolicy::Field;
-        Ok(self
-            .create_collection_marked(
-                db,
-                physical,
-                true,
-                None,
-                &|_| false,
-                None,
-                None,
-                None,
-                policy,
-                field.then(|| self.default_join_retention_ms()),
-                field.then(|| self.default_loss_limits()),
-                Some(StageArg { info: kimmy_core::StageInfo { deadline }, created: None }),
-            )?
-            .expect("a creation that judges nothing history always creates"))
+        let created = self.create_collection_marked(
+            db,
+            physical,
+            true,
+            None,
+            &|_| false,
+            None,
+            None,
+            None,
+            policy,
+            field.then(|| self.default_join_retention_ms()),
+            field.then(|| self.default_loss_limits()),
+            Some(StageArg { info: kimmy_core::StageInfo { deadline }, created: None }),
+        );
+        if created.is_err() && fresh {
+            self.stages_made_this_run.lock().remove(&noted);
+        }
+        Ok(created?.expect("a creation that judges nothing history always creates"))
     }
 
     /// Every creation of a `field` collection carries its join retention `R`, whichever route made it: a
@@ -6999,6 +7017,15 @@ impl Engine {
         // arrived from another member (`created` is its entry's stamp) is applied, not minted
         if stage.as_ref().is_some_and(|stage| stage.created.is_none()) {
             txn.commits_flushed();
+            // A stage's name is made once: one the register keeps a row for, its stage standing or buried, is refused, so that a
+            // stage's creation is never minted twice and no binding or abandon of the first can be read as the second's.
+            if crate::register::stage_row(&txn, CollectionId::derive(db, name))?.is_some() {
+                txn.abort()?;
+                return Err(CoreError::Unsupported(format!(
+                    "the stage {db}.{name} was made before: a stage's name is made once"
+                ))
+                .into());
+            }
         }
         // A client's creation of a name that has register events is a recreate (decision 6; Q6.4 item 1c): a new physical collection
         // named by its own event and a `Create` event of the logical name, in this one transaction
@@ -7631,6 +7658,87 @@ impl Engine {
         Ok(Some(true))
     }
 
+    /// Abandon the stage `physical` of `db` (`AbandonStage`, ADR-272 decision 9): a stage this member made under its current origin, that
+    /// stands here (an abandon this member kept would have buried it), and that no binding known here names, in effect or parked. A stage
+    /// of an earlier epoch is never this origin's, so a member restored, rewound or wiped and rejoined abandons none of them. All of it is
+    /// asked again here, under the writer, whatever the caller read before: a binding can arrive between the two. The entry is minted above the
+    /// stage's creation and flushed before it is visible; in its own transaction the stage's row keeps it, and the commit's settle pass
+    /// buries the stage (`kimmy_out_buried_total{cause="orphan"}`). Answers whether it abandoned the stage.
+    ///
+    /// `may_run` is the caller's gate (the replay of this origin settled, no catching-up marker, no guard hold), read here under the
+    /// writer immediately before the mint: a shut gate abandons nothing, and neither does a member whose own stamps peers would refuse
+    /// ([`Self::own_stamps_refusal`]), as it makes no schema change a client asks for. What remains is the time between that read and the commit, in
+    /// which a tick can set the marker or the guard can hold the member without the writer; anything a pull or the replay applies takes
+    /// the writer, so it lands after the abandon, as it would had it arrived a moment later.
+    pub fn abandon_stage_of_this_origin(
+        &self,
+        db: &str,
+        physical: &str,
+        may_run: &dyn Fn() -> bool,
+    ) -> Result<bool> {
+        let Some(logical) = kimmy_core::swap::logical_of_stage(physical) else {
+            return Err(CoreError::Unsupported(format!(
+                "{physical} is not a stage's name (it carries no {})",
+                kimmy_core::STAGE_NAME_MARK
+            ))
+            .into());
+        };
+        let id = CollectionId::derive(db, physical);
+        let mut txn = self.begin_write_as(WriterHolder::Ddl, Continuing::No)?;
+        // an abandon is a swap's mint
+        txn.commits_flushed();
+        self.abandon_rechecks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Some(row) = crate::register::stage_row_named(&txn, id)? else {
+            txn.abort()?;
+            return Ok(false);
+        };
+        let standing = txn.open_table(tables::COLLECTIONS)?.get((db, physical))?.is_some();
+        let bound = |timeline: kimmy_core::register_state::Timeline| {
+            timeline.earliest_binding_of(physical).is_some()
+        };
+        // a member whose own stamps peers would refuse mints no abandon, as it makes no schema change a client asks for: the peers
+        // would hold it back
+        if !may_run()
+            || self.own_stamps_refusal().is_some()
+            || row.meta.created.origin() != self.origin()
+            || !standing
+            || bound(crate::register::timeline(&txn, db, logical)?)
+            || bound(crate::register::parked(&txn, db, logical)?)
+        {
+            txn.abort()?;
+            return Ok(false);
+        }
+        let stamp = self.next_stamp_above(Some(row.meta.created));
+        crate::register::note_abandon(&txn, db, physical, stamp)?;
+        let entry = ddl_entry(
+            stamp,
+            OpKind::AbandonStage,
+            CollectionId::derive(db, logical),
+            &kimmy_core::StageAbandon { db: db.to_string(), physical: physical.to_string() },
+        )?;
+        append_oplog(&txn, &entry)?;
+        txn.commit()?;
+        self.publish(vec![entry]);
+        info!(
+            db,
+            stage = physical,
+            "abandoned a stage of this member's origin that no binding names"
+        );
+        Ok(true)
+    }
+
+    /// Whether this run made the stage `physical` of `db` ([`Self::create_stage`]): such a stage is its `$out`'s to bind or abandon, and
+    /// the restart scan leaves it. A stage of an earlier run, or one the replay or a pull brought back, is the scan's.
+    pub fn stage_made_this_run(&self, db: &str, physical: &str) -> bool {
+        self.stages_made_this_run.lock().contains(&(db.to_string(), physical.to_string()))
+    }
+
+    /// How many times [`Self::abandon_stage_of_this_origin`] has asked under the writer whether it may abandon: a caller's own read
+    /// is never the one the mint decides by.
+    pub fn abandon_rechecks(&self) -> u64 {
+        self.abandon_rechecks.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The stages of the logical name `logical` this member holds alive, each with the deadline its creation reads as
     /// ([`kimmy_core::StageInfo::effective_deadline`]): a prefix range of the collections table, the handful of stages a name has.
     fn held_stages_in_txn(
@@ -7808,7 +7916,13 @@ impl Engine {
                         if p == physical
                 )
             });
-            let cause = if matches!(visible, Visible::Dropped { .. }) {
+            // a stage the function ends at the stamp of the abandon its row keeps is the abandon's: an orphan, whatever is visible
+            let abandoned =
+                crate::register::stage_row_named(txn, CollectionId::derive(db, physical))?
+                    .and_then(|row| row.abandoned);
+            let cause = if abandoned == Some(*at) {
+                BuryCause::Orphan
+            } else if matches!(visible, Visible::Dropped { .. }) {
                 BuryCause::Drop
             } else if !has_own_event {
                 BuryCause::Doomed

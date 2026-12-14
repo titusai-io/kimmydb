@@ -48,6 +48,11 @@ pub const PROTOCOL_5_RELEASE: &str = "0.63.0";
 /// through its door. A peer of an earlier release is refused at the handshake, by this name.
 pub const PROTOCOL_6_RELEASE: &str = "0.64.0";
 
+/// The release that introduced the cluster protocol in which a stage's row, carried in a snapshot page's register, keeps the abandon of the
+/// stage that took effect on the member (`AbandonStage`), and a member reads its stages' rows with it: the protocol this build speaks
+/// (`kimmy_cluster::protocol::PROTOCOL`, which holds its number). A peer of an earlier release is refused at the handshake, by this name.
+pub const STAGE_ABANDON_PROTOCOL_RELEASE: &str = "0.65.0";
+
 /// The release that introduced storage schema 10, and with it the refusal of a
 /// store or backup an older build wrote. Schema 10 changes how an index keys a
 /// path through arrays (a missing field, a scalar element and an empty array

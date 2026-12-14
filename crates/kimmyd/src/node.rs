@@ -1465,6 +1465,8 @@ async fn start_and_serve(
         spawn_collector(Arc::clone(&engine), &config, shutdown.clone(), Arc::clone(&catch_up));
     state.metrics.set_purge_counters(engine.purge_counters());
     let purger_handle = spawn_drop_purger(Arc::clone(&engine), shutdown.clone());
+    let abandoner_handle =
+        spawn_stage_abandoner(Arc::clone(&engine), shutdown.clone(), Arc::clone(&catch_up));
     let cluster = spawn_cluster(
         Arc::clone(&engine),
         Arc::clone(&state),
@@ -1987,6 +1989,7 @@ async fn start_and_serve(
         worker_handle,
         gc_handle,
         Some(purger_handle),
+        Some(abandoner_handle),
         expiry_handle,
         Some(webhook_handle),
     ]
@@ -3564,6 +3567,51 @@ fn spawn_drop_purger(
                 Box::pin(Arc::clone(engine).run_drop_purger())
             })
             .await;
+    })
+}
+
+/// Start the scan that abandons the stages of this member's own origin that no binding names (ADR-272, decision 9): a writer that stopped
+/// or crashed between a stage's creation and its binding leaves one. It runs only while the catch-up says abandons may run: this run has
+/// decided the replay of its own origin and that replay has settled (or clustering is off), the catching-up marker is clear, and the guard
+/// does not hold the member. A writer put back to an earlier copy of its store under the same epoch finds a stage it bound unbound until
+/// the replay brings the binding back, and an abandon before that would bury a stage every other member serves. It runs again at every
+/// wake of the gate, since a replay or a whole-database pull can bring back a stage the store did not hold at the open. It leaves a
+/// stage this run made: that is a `$out` of this process, which binds or abandons it itself. Each abandon asks again under the writer,
+/// and reads the gate there, immediately before its mint.
+fn spawn_stage_abandoner(
+    engine: Arc<Engine>,
+    shutdown: kimmy_task::Shutdown,
+    catch_up: Arc<kimmy_cluster::catchup::CatchUp>,
+) -> tokio::task::JoinHandle<()> {
+    kimmy_task::supervise("stage_abandoner", shutdown, async move {
+        let mut gate = catch_up.subscribe_abandon_gate();
+        loop {
+            catch_up.abandons_allowed().await;
+            // a wake during the scan runs it again
+            gate.borrow_and_update();
+            let (scanned, gated) = (Arc::clone(&engine), Arc::clone(&catch_up));
+            match kimmy_storage::blocking(move || {
+                kimmy_cluster::stage_scan::abandon_unbound_stages(&scanned, &gated)
+            }) {
+                Ok(0) => {}
+                Ok(abandoned) => {
+                    info!(
+                        abandoned,
+                        "abandoned stages of this member's origin that no binding names"
+                    )
+                }
+                Err(kimmy_storage::StorageError::Stopping(reason)) => {
+                    debug!(%reason, "the stage scan ended: this node is shutting down");
+                }
+                Err(e) => {
+                    warn!(error = %e, "the scan for unbound stages failed; it runs again at the gate's next wake")
+                }
+            }
+            if gate.changed().await.is_err() {
+                // the catch-up outlives every task; were it gone, nothing would wake this scan again
+                std::future::pending::<()>().await;
+            }
+        }
     })
 }
 

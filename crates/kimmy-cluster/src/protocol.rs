@@ -59,13 +59,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// release: a `Hello` or `Welcome` that does not name this protocol is refused
 /// ([`release_fault`]).
 ///
-/// Protocol 6 adds the storage schema to the handshake ([`SCHEMA`]): a peer that names
+/// Protocol 6 added the storage schema to the handshake ([`SCHEMA`]): a peer that names
 /// another schema, or none, is refused by name ([`schema_fault`]). It guards a release that
 /// raises the schema without raising the protocol (ADR-286). It does not guard a copy of a
 /// member's old store put back on that member alone and started on this build: the copy is
 /// upgraded again and keeps its epoch, so set-aside copies go back on every member together,
-/// on the old release.
-pub const PROTOCOL: u32 = 6;
+/// on the old release. Protocol 7 carries a stage's abandon in the stage's row of a snapshot
+/// page's register.
+pub const PROTOCOL: u32 = 7;
 
 /// The storage schema this build keeps, named in its `Hello` and `Welcome`. A peer that names
 /// another one is refused ([`schema_fault`]).
@@ -80,7 +81,7 @@ pub fn release_fault(theirs: Option<u32>) -> String {
     };
     format!(
         "this member speaks cluster protocol {PROTOCOL} (KimmyDB {}); the peer speaks {peer}; every member must run one release",
-        kimmy_core::build::PROTOCOL_6_RELEASE
+        kimmy_core::build::STAGE_ABANDON_PROTOCOL_RELEASE
     )
 }
 
@@ -103,14 +104,15 @@ pub fn schema_fault(theirs: Option<u8>) -> Option<String> {
 }
 
 /// What a member says to a peer whose `Hello` or `Welcome` names this protocol and carries no epoch
-/// (and is not a probe): a handshake as a build from before the epoch was added to it writes (D13
-/// containment, ADR-274), which cannot be contained.
+/// (and is not a probe). Every build of this protocol sends its epoch: the epoch has been in the
+/// handshake since containment (ADR-274, 0.62.0), and only a build from before it left it out. A
+/// peer that names this protocol without one is not a build of it, and cannot be contained.
 pub fn pre_containment_fault() -> String {
     format!(
         "this member speaks cluster protocol {PROTOCOL} (KimmyDB {}) and needs the peer's epoch in \
-         the handshake; the peer's handshake carries none, as a build from before containment's does; every member \
-         must run one release",
-        kimmy_core::build::PROTOCOL_6_RELEASE
+         the handshake; the peer names protocol {PROTOCOL} and sends no epoch, as only a build from \
+         before containment did; every member must run one release",
+        kimmy_core::build::STAGE_ABANDON_PROTOCOL_RELEASE
     )
 }
 
