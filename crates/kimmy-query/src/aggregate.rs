@@ -202,6 +202,11 @@ pub enum Stage {
     /// caller, which owns the embedding provider and the index: the stage
     /// replaces the collection scan, so it is only ever first.
     VectorSearch(VectorSearch),
+    /// Literal documents as the pipeline's source, in place of a collection: the expression is
+    /// evaluated once, with no input document, to an array of documents ([`documents`]).
+    /// Executed by the caller, and only ever first, in a database-level pipeline or a
+    /// `$unionWith` sub-pipeline with no collection.
+    Documents(Box<Expr>),
     /// Join against another collection. Executed by the caller — see the module
     /// documentation.
     Lookup {
@@ -261,8 +266,9 @@ pub enum Stage {
 /// The fields of a `$unionWith` stage.
 #[derive(Clone, Debug)]
 pub struct UnionWith {
-    /// The collection, in the database the pipeline runs in.
-    pub coll: String,
+    /// The collection, in the database the pipeline runs in; `None` where the sub-pipeline's
+    /// source is its own `$documents`.
+    pub coll: Option<String>,
     /// Run over that collection's documents before they are appended.
     pub stages: Vec<Stage>,
 }
@@ -479,6 +485,7 @@ impl Stage {
             Stage::Count(_) => "$count",
             Stage::Lookup { .. } => "$lookup",
             Stage::VectorSearch(_) => "$vectorSearch",
+            Stage::Documents(_) => "$documents",
             Stage::Facet(_) => "$facet",
             Stage::Bucket { .. } => "$bucket",
             Stage::BucketAuto { .. } => "$bucketAuto",
@@ -520,8 +527,10 @@ pub fn foreign_collections(stages: &[Stage]) -> Vec<&str> {
                     out.push(&spec.from);
                 }
                 Stage::UnionWith(spec) => {
-                    if !out.contains(&spec.coll.as_str()) {
-                        out.push(&spec.coll);
+                    if let Some(coll) = &spec.coll
+                        && !out.contains(&coll.as_str())
+                    {
+                        out.push(coll);
                     }
                     walk(&spec.stages, out);
                 }
@@ -559,6 +568,36 @@ pub fn parse_with_vars(pipeline: &[Document], vars: &[String]) -> Result<Vec<Sta
     parse_pipeline(pipeline, vars, Placement::TOP)
 }
 
+/// Parse a database-level pipeline: one with no collection, whose first stage is `$documents`.
+pub fn parse_database(pipeline: &[Document]) -> Result<Vec<Stage>> {
+    let _budget = crate::filter::RegexBudget::open();
+    let _clock = crate::expr::RequestClock::open();
+    parse_pipeline(pipeline, &[], Placement { documents: true, ..Placement::TOP })
+}
+
+/// The documents a `$documents` stage gives: its expression, evaluated once with no input
+/// document and the names in `vars`, which must be an array of documents.
+pub fn documents(expr: &Expr, vars: &[Binding<'_>]) -> Result<Vec<Document>> {
+    let empty = Document::new();
+    match expr.eval_in(&Scope::with_bindings(&empty, vars))? {
+        Bson::Array(items) => items
+            .into_iter()
+            .enumerate()
+            .map(|(i, item)| match item {
+                Bson::Document(doc) => Ok(doc),
+                other => Err(Error::InvalidQuery(format!(
+                    "$documents gives an array of documents; element {i} is {}",
+                    type_name(&other)
+                ))),
+            })
+            .collect(),
+        other => Err(Error::InvalidQuery(format!(
+            "$documents takes an array of documents, or an expression that gives one; it gave {}",
+            type_name(&other)
+        ))),
+    }
+}
+
 /// Where a pipeline sits, for the one rule that depends on it.
 ///
 /// A `$match` reads the same filter language in both places; the difference
@@ -578,16 +617,31 @@ struct Placement {
     /// Anywhere under a `$unionWith` sub-pipeline, where `$out`, `$merge` and
     /// `$vectorSearch` are refused.
     in_union: bool,
+    /// This pipeline has no collection, so its first stage is `$documents`: a database-level
+    /// pipeline, or a `$unionWith` sub-pipeline with no `coll`. Never inherited by a pipeline
+    /// nested in it.
+    documents: bool,
 }
 
 impl Placement {
-    const TOP: Placement = Placement { sub: false, in_facet: false, in_union: false };
+    const TOP: Placement =
+        Placement { sub: false, in_facet: false, in_union: false, documents: false };
 }
+
+/// Where `$documents` may stand, for its refusals.
+const DOCUMENTS_PLACE: &str = "$documents is the first stage of a database-level pipeline \
+     (POST /v1/db/{db}/aggregate) or of a $unionWith pipeline with no `coll`, and is not taken \
+     inside a $facet or a $lookup sub-pipeline at any depth";
 
 fn parse_pipeline(pipeline: &[Document], vars: &[String], at: Placement) -> Result<Vec<Stage>> {
     let weight = pipeline_weight(pipeline);
     if weight > MAX_PIPELINE_STAGES {
         return Err(too_many_stages(weight));
+    }
+    if at.documents && !pipeline.first().is_some_and(|stage| stage.contains_key("$documents")) {
+        return Err(Error::InvalidQuery(format!(
+            "a pipeline with no collection begins with $documents, its source; {DOCUMENTS_PLACE}"
+        )));
     }
     let mut stages = pipeline
         .iter()
@@ -896,6 +950,14 @@ fn parse_stage(stage: &Document, vars: &[String], at: Placement, index: usize) -
             }
             parse_vector_search(as_document(name, value)?)
         }
+        "$documents" => {
+            // Inside a `$facet` or a `$lookup` sub-pipeline it is refused at any depth, a
+            // `$unionWith` with no `coll` under one included.
+            if !at.documents || index != 0 || at.in_facet || at.sub {
+                return Err(Error::InvalidQuery(DOCUMENTS_PLACE.into()));
+            }
+            Ok(Stage::Documents(Box::new(Expr::parse_with_vars(value, vars)?)))
+        }
         "$merge" | "$out" => {
             if at.in_facet || at.sub || at.in_union {
                 return Err(Error::InvalidQuery(format!(
@@ -1120,8 +1182,10 @@ fn parse_facet(spec: &Document, vars: &[String], at: Placement) -> Result<Stage>
                 Ok(doc.clone())
             })
             .collect::<Result<Vec<_>>>()?;
-        facets
-            .push((name.clone(), parse_pipeline(&raw, vars, Placement { in_facet: true, ..at })?));
+        facets.push((
+            name.clone(),
+            parse_pipeline(&raw, vars, Placement { in_facet: true, documents: false, ..at })?,
+        ));
     }
     Ok(Stage::Facet(facets))
 }
@@ -1539,24 +1603,18 @@ fn parse_replace_root(spec: &Document, vars: &[String]) -> Result<Stage> {
 /// refused anywhere under it. A `$facet` is allowed in it, as the reference allows one.
 fn parse_union_with(value: &Bson, vars: &[String], at: Placement) -> Result<Stage> {
     let (coll, raw) = match value {
-        Bson::String(coll) => (coll.clone(), None),
+        Bson::String(coll) => (Some(coll.clone()), None),
         Bson::Document(spec) => {
             deny_unknown_keys("$unionWith", spec, &["coll", "pipeline"])?;
             let coll = match spec.get("coll") {
-                Some(Bson::String(coll)) => coll.clone(),
+                Some(Bson::String(coll)) => Some(coll.clone()),
                 Some(other) => {
                     return Err(Error::InvalidQuery(format!(
                         "$unionWith `coll` is a collection name, found {}",
                         type_name(other)
                     )));
                 }
-                None => {
-                    return Err(Error::InvalidQuery(
-                        "$unionWith needs `coll`, the collection to read: {$unionWith: {coll: \
-                         <name>, pipeline: [..]}}"
-                            .into(),
-                    ));
-                }
+                None => None,
             };
             let raw = match spec.get("pipeline") {
                 None => None,
@@ -1568,6 +1626,19 @@ fn parse_union_with(value: &Bson, vars: &[String], at: Placement) -> Result<Stag
                     )));
                 }
             };
+            if coll.is_none() && raw.is_none() {
+                return Err(Error::InvalidQuery(
+                    "$unionWith needs `coll`, the collection to read, or a `pipeline` that begins \
+                     with $documents: {$unionWith: {coll: <name>, pipeline: [..]}}"
+                        .into(),
+                ));
+            }
+            if coll.is_none() && (at.in_facet || at.sub) {
+                return Err(Error::InvalidQuery(format!(
+                    "$unionWith without `coll` reads its own $documents, which is not taken inside \
+                     a $facet or a $lookup sub-pipeline; {DOCUMENTS_PLACE}"
+                )));
+            }
             (coll, raw)
         }
         other => {
@@ -1577,7 +1648,7 @@ fn parse_union_with(value: &Bson, vars: &[String], at: Placement) -> Result<Stag
             )));
         }
     };
-    if coll.is_empty() {
+    if coll.as_deref() == Some("") {
         return Err(Error::InvalidQuery("$unionWith needs a non-empty collection name".into()));
     }
     let stages = match raw {
@@ -1594,7 +1665,12 @@ fn parse_union_with(value: &Bson, vars: &[String], at: Placement) -> Result<Stag
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            parse_pipeline(&raw, vars, Placement { in_union: true, ..at })?
+            // With no collection, the sub-pipeline's source is its own `$documents`.
+            parse_pipeline(
+                &raw,
+                vars,
+                Placement { in_union: true, documents: coll.is_none(), ..at },
+            )?
         }
     };
     Ok(Stage::UnionWith(Box::new(UnionWith { coll, stages })))
@@ -2227,7 +2303,11 @@ fn parse_lookup(spec: &Document, vars: &[String], at: Placement) -> Result<Stage
             in_scope.extend(let_vars.iter().map(|(name, _)| name.clone()));
             // A sub-pipeline is one whether or not this `$lookup` has a
             // `let`, and wherever the `$lookup` itself sits.
-            let stages = parse_pipeline(&raw_stages, &in_scope, Placement { sub: true, ..at })?;
+            let stages = parse_pipeline(
+                &raw_stages,
+                &in_scope,
+                Placement { sub: true, documents: false, ..at },
+            )?;
             let lead = match stages.first() {
                 Some(Stage::Match(f)) => Lead::analyze(f, &in_scope).map(Box::new),
                 _ => None,
@@ -2464,6 +2544,17 @@ pub fn apply_charged(
                  holds the vector index, not by the pure pipeline"
                     .into(),
             ));
+        }
+        // A source, and only ever first: its input is the empty one a pipeline with no
+        // collection starts from.
+        Stage::Documents(expr) => {
+            let out = documents(expr, vars)?;
+            check_limit("$documents", out.len(), limits)?;
+            for doc in &out {
+                ticker.tick()?;
+                held.output.charge_doc(doc)?;
+            }
+            out
         }
         Stage::Facet(facets) => {
             if stage.needs_storage() {

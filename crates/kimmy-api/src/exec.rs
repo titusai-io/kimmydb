@@ -2769,6 +2769,43 @@ pub(crate) async fn aggregate_run_stats(
     Ok((answer.into_value(), stats))
 }
 
+/// A database-level pipeline (`POST /v1/db/{db}/aggregate`): it reads no collection, and its source is the
+/// `$documents` that begins it. Authorized as a read of the database; a stage that reads a collection is
+/// authorized for it, as on the collection route.
+pub async fn aggregate_database_held(
+    state: &SharedState,
+    auth: &Auth,
+    db: &str,
+    pipeline: &Value,
+) -> Result<(Answer, kimmy_query::budget::Lease), ApiError> {
+    use tracing::Instrument;
+    let limits = state.aggregate_limits();
+    let (answer, _, hold) = async {
+        kimmy_core::Error::validate_name(db)?;
+        auth.require(Action::Read, db, None)?;
+        let all_stages = parse_database_pipeline(pipeline)?;
+        let sink = plan_sink(state, auth, db, "", &all_stages)?;
+        let body = all_stages.len() - usize::from(sink.is_some());
+        let sink =
+            sink.map(|sink| (sink, all_stages.last().expect("a sink is a stage of the pipeline")));
+        let _memo = resolve_memo::Scope::begin_bare();
+        finish_pipeline(
+            state,
+            auth,
+            db,
+            &all_stages[..body],
+            Vec::new(),
+            &limits,
+            sink,
+            None,
+            Shape::Body,
+        )
+    }
+    .instrument(op_span("aggregate", db, None))
+    .await?;
+    Ok((answer, hold.unwrap_or_else(|| limits.buffer.lease("the answer"))))
+}
+
 /// [`aggregate_run_stats`], also answering the lease that holds the answer, for a pipeline that
 /// answers documents (a sink answers counts and holds nothing).
 async fn aggregate_run_held(
@@ -3632,12 +3669,19 @@ fn write_sink(
 }
 
 pub(crate) fn parse_pipeline(pipeline: &Value) -> Result<Vec<aggregate::Stage>, ApiError> {
+    Ok(aggregate::parse(&pipeline_documents(pipeline)?)?)
+}
+
+/// [`parse_pipeline`] for a database-level pipeline, which begins with `$documents`.
+pub(crate) fn parse_database_pipeline(pipeline: &Value) -> Result<Vec<aggregate::Stage>, ApiError> {
+    Ok(aggregate::parse_database(&pipeline_documents(pipeline)?)?)
+}
+
+fn pipeline_documents(pipeline: &Value) -> Result<Vec<bson::Document>, ApiError> {
     let Some(array) = pipeline.as_array() else {
         return Err(ApiError::bad_request("pipeline must be an array of stages"));
     };
-    let stages: Vec<bson::Document> =
-        array.iter().map(json_to_document).collect::<Result<_, _>>()?;
-    Ok(aggregate::parse(&stages)?)
+    array.iter().map(json_to_document).collect()
 }
 
 /// The second authorization point of a stage that reads another collection (`$lookup`,
@@ -3947,52 +3991,57 @@ fn union_with(
     held: &mut Lease,
 ) -> Result<Vec<bson::Document>, ApiError> {
     deadline::check()?;
-    let name = spec.coll.as_str();
-    kimmy_core::Error::validate_name(name)?;
-    // Resolved the way `$lookup` and `$graphLookup` resolve theirs (see
-    // [`foreign_collection`]): the `404` with the retry hint on a node with peers, an
-    // empty read on one with none.
-    let meta = foreign_collection(state, auth, db, name)?;
-    let (lead, rest) = match aggregate::leading_match(&spec.stages) {
-        Some((filter, consumed)) => (Some(filter), &spec.stages[consumed..]),
-        None => (None, &spec.stages[..]),
-    };
-    // What is read is held to the document limit, as `$lookup`'s foreign read is, and to
-    // nothing in bytes: a scan is not what the pipeline holds.
-    let mut foreign_held = limits.buffer.lease("the foreign documents $unionWith reads");
-    let foreign = match &meta {
-        None => Vec::new(),
-        Some(meta) => read_foreign(
-            state,
-            meta,
-            limits,
-            &mut foreign_held,
-            |doc| {
-                // Per document read (ADR-266): the walk ticks per row too, but the
-                // leading `$match` can cost more than the row.
-                deadline::tick()?;
-                match &lead {
-                    Some(lead) => Ok(filter::matches_with(lead, doc, vars)?),
-                    None => Ok(true),
-                }
-            },
-            |max| {
-                format!(
-                    "$unionWith reads `{name}` whole, which has more than {max} documents that \
-                     reach the sub-pipeline, the pipeline limit. Narrow it with a leading \
-                     $match in the sub-pipeline"
-                )
-            },
-        )?,
-    };
-    // The sub-pipeline's first stage charges what it is given, and what is appended is
-    // charged below as part of the output, so the read gives its bytes back as the
-    // documents are handed on.
-    foreign_held.release(foreign_held.bytes());
-    let appended = if rest.is_empty() {
-        foreign
-    } else {
-        run_stages(state, auth, db, rest, foreign, limits, vars, SUB_OUTPUT)?
+    let appended = match spec.coll.as_deref() {
+        // The sub-pipeline's own `$documents` is its source.
+        None => run_stages(state, auth, db, &spec.stages, Vec::new(), limits, vars, SUB_OUTPUT)?,
+        Some(name) => {
+            kimmy_core::Error::validate_name(name)?;
+            // Resolved the way `$lookup` and `$graphLookup` resolve theirs (see
+            // [`foreign_collection`]): the `404` with the retry hint on a node with peers, an
+            // empty read on one with none.
+            let meta = foreign_collection(state, auth, db, name)?;
+            let (lead, rest) = match aggregate::leading_match(&spec.stages) {
+                Some((filter, consumed)) => (Some(filter), &spec.stages[consumed..]),
+                None => (None, &spec.stages[..]),
+            };
+            // What is read is held to the document limit, as `$lookup`'s foreign read is, and to
+            // nothing in bytes: a scan is not what the pipeline holds.
+            let mut foreign_held = limits.buffer.lease("the foreign documents $unionWith reads");
+            let foreign = match &meta {
+                None => Vec::new(),
+                Some(meta) => read_foreign(
+                    state,
+                    meta,
+                    limits,
+                    &mut foreign_held,
+                    |doc| {
+                        // Per document read (ADR-266): the walk ticks per row too, but the
+                        // leading `$match` can cost more than the row.
+                        deadline::tick()?;
+                        match &lead {
+                            Some(lead) => Ok(filter::matches_with(lead, doc, vars)?),
+                            None => Ok(true),
+                        }
+                    },
+                    |max| {
+                        format!(
+                            "$unionWith reads `{name}` whole, which has more than {max} documents that \
+                             reach the sub-pipeline, the pipeline limit. Narrow it with a leading \
+                             $match in the sub-pipeline"
+                        )
+                    },
+                )?,
+            };
+            // The sub-pipeline's first stage charges what it is given, and what is appended is
+            // charged below as part of the output, so the read gives its bytes back as the
+            // documents are handed on.
+            foreign_held.release(foreign_held.bytes());
+            if rest.is_empty() {
+                foreign
+            } else {
+                run_stages(state, auth, db, rest, foreign, limits, vars, SUB_OUTPUT)?
+            }
+        }
     };
     // What the stage appends is what the pipeline then holds and answers: held to the
     // size a stored document may be, `413` at the document that passes it.

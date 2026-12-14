@@ -775,7 +775,7 @@ fn redact_run_inside_a_facet_sees_the_facets_input() {
 
 fn union_of(stage: &Stage) -> (&str, usize) {
     let Stage::UnionWith(spec) = stage else { panic!("not a $unionWith: {stage:?}") };
-    (&spec.coll, spec.stages.len())
+    (spec.coll.as_deref().expect("a collection"), spec.stages.len())
 }
 
 #[test]
@@ -798,7 +798,7 @@ fn union_with_parses_both_forms() {
 #[test]
 fn union_with_refuses_what_it_cannot_honour() {
     let cases: Vec<(Bson, &str)> = vec![
-        (Bson::Document(doc! {"pipeline": [{"$match": {}}]}), "needs `coll`"),
+        (Bson::Document(doc! {"pipeline": [{"$match": {}}]}), "begins with $documents"),
         (Bson::Document(doc! {}), "needs `coll`"),
         (Bson::Document(doc! {"coll": "a", "extra": 1}), "does not accept `extra`"),
         (Bson::Document(doc! {"coll": "a", "pipeline": {"$match": {}}}), "`pipeline` is an array"),

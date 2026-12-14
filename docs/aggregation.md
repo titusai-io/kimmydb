@@ -15,12 +15,17 @@ costs: **put `$match` first**, so every later stage sees less — and so an inde
 can answer it, which only a *leading* `$match` gets (see
 [Performance](#performance)).
 
+A pipeline that starts from documents it gives, and reads no collection first, runs on the
+database: `POST /v1/db/{db}/aggregate`, with the same body, and a first stage of
+[`$documents`](#documents).
+
 ---
 
 ## Stages
 
 | Stage | Notes |
 |---|---|
+| `$documents` | The documents a pipeline on the database starts from, given in the stage. **First stage of a database pipeline, or of the sub-pipeline of a `$unionWith` with no `coll`, only**. [Below](#documents) |
 | `$match` | The same filter language as `find` — every operator it has, `$expr`, `$mod` and `$jsonSchema` included. **Planned like `find` when it is the first stage** |
 | `$project` | The same [projection language](query-language.md#sort-and-projection) as `find`, a path through an array included, **plus computed fields**. Below |
 | `$addFields`, `$set` | Add computed fields, keeping everything else. Two names for one stage |
@@ -372,6 +377,40 @@ strings has the same effect. `$$CLUSTER_TIME`, `$$USER_ROLES` and `$$SEARCH_META
 **refused** everywhere, by name. `$cond` takes both its forms, the array
 `[if, then, else]` and the named `{if, then, else}`.
 
+### `$documents`
+
+```
+POST /v1/db/{db}/aggregate
+{ "pipeline": [ { "$documents": [ { "sku": "a", "qty": 2 }, { "sku": "b", "qty": 5 } ] },
+                { "$lookup": { "from": "prices", "localField": "sku", "foreignField": "sku", "as": "price" } } ] }
+```
+
+is the source of a pipeline that reads no collection first: the documents it gives, in
+order, are the pipeline's input.
+
+- **Its operand** is an array of documents, or an expression that gives one, evaluated
+  once with no input document (`$$NOW`, `$range` and a `$map` over it are fine; a field
+  path reads nothing). A value that is not an array, and an element that is not a
+  document, are `400`. An empty array is a pipeline over nothing.
+- **The documents of an array are expressions too**: a string that begins with `$` is a
+  field path, so `{"p": "$5"}` reads the field `5` of no document and leaves `p` out, and
+  `$$name` is a variable (an unknown one is `400`). Write a string that begins with `$` as
+  `{"$literal": "$5"}`.
+- **Where it may be**: first in a pipeline sent to the database route, and first in the
+  sub-pipeline of a `$unionWith` with no `coll`. A database pipeline that does not begin
+  with it is `400`, and so is `$documents` anywhere else: later in a pipeline, on the
+  collection route, and anywhere inside a `$facet` or a `$lookup` sub-pipeline, at any
+  depth, a `$unionWith` with no `coll` under one included (a `$lookup` without `from` is
+  refused too; see the [deviations register](deviations.md)).
+- **Bounded like a collection's read**: the documents count against the pipeline's
+  document limit (100,000, `400`) and its memory (`413`), as the documents read from a
+  collection do.
+- **Authorized on the database**: the route needs `read` on the database. Every
+  collection a later stage reads (`$lookup`, `$graphLookup`, `$unionWith`) is in that
+  database, so the `read` the route needs already covers it, and the check each stage
+  makes, as on the collection route, never refuses here. A pipeline ending in `$merge` or `$out` writes
+  under the same rules as on the collection route, and `explain: true` plans it.
+
 ### `$unionWith`
 
 ```json
@@ -382,9 +421,12 @@ strings has the same effect. `$$CLUSTER_TIME`, `$$USER_ROLES` and `$$SEARCH_META
 outputs every input document, **then** the documents of `coll` in the pipeline's database,
 run through `pipeline` if there is one ([ADR-263](decisions.md)). It has an answer when the
 input is empty (the other collection's). A `coll` that does not exist reads as empty on a node with no peers; on a node in a cluster it is `404` with the retry hint `elsewhere`, since another member may have just created it. `$lookup` and `$graphLookup` follow the same rule (the [deviations register](deviations.md)).
-The operand is a collection name or `{coll, pipeline}`; a missing `coll` (the reference's
-pipeline-only form, which needs a document source this build does not have), another
-key, a `pipeline` that is not an array of stage documents and an empty name are `400`.
+The operand is a collection name or `{coll, pipeline}`. Without a `coll` it appends what its
+`pipeline` gives, and that pipeline must begin with [`$documents`](#documents):
+`{"$unionWith": {"pipeline": [{"$documents": [{"a": 1}]}]}}` appends `{a: 1}`. Neither
+`coll` nor `pipeline`, another key, a `pipeline` that is not an array of stage documents and
+an empty name are `400`, and so is the form without `coll` inside a `$facet` or a `$lookup`
+sub-pipeline, at any depth.
 
 - **Authorized separately**: `read` on the named collection, as for `$lookup`, checked
   before the collection is looked at, so a denied caller learns nothing about whether it
@@ -2543,7 +2585,8 @@ that needs longer than 30 s needs the setting raised.
 | | Why |
 |---|---|
 | System variables other than `$$ROOT`, `$$CURRENT`, `$$NOW` and `$$REMOVE` — `$$CLUSTER_TIME`, `$$USER_ROLES`, `$$SEARCH_META`; and `$$DESCEND`, `$$PRUNE`, `$$KEEP` outside a `$redact` | Not built, or valid only inside `$redact`. Refused with a message saying so, rather than as an unknown name |
-| `$unionWith` without a `coll`, and `$out`, `$merge` and `$vectorSearch` inside its sub-pipeline | Refused, `400`. See [`$unionWith`](#unionwith) |
+| `$out`, `$merge` and `$vectorSearch` inside a `$unionWith` sub-pipeline | Refused, `400`. See [`$unionWith`](#unionwith) |
+| `$lookup` without `from` (a sub-pipeline that begins with `$documents`) | Refused, `400`. Put the documents in the `$lookup`'s `let` and read them with an expression, or join from a `$documents` pipeline on the database. See [`$documents`](#documents) |
 | `$lookup` with both `localField`/`foreignField` and `pipeline` | Refused, by decision ([ADR-217](decisions.md#adr-217--the-refusals-and-differences-ruled-to-stay-are-recorded-as-a-set)). Join on the key, then `$filter`/`$map` the attached array in the next stage |
 | Date arithmetic with a `Decimal128` | Refused, `400` (`$add needs numbers or one date, found a Decimal128`) |
 | `$merge` with `on` other than `_id`, `whenMatched`/`whenNotMatched: "fail"`, a pipeline `whenMatched`, `let`; `$out` into a collection that holds documents, `$out` with `timeseries` | Refused, `400`, each naming what and why. [`$merge`](#merge), [`$out`](#out), and the [deviations register](deviations.md) |

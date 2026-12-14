@@ -19003,6 +19003,247 @@ async fn union_with_needs_read_on_both_collections_and_reads_a_missing_one_as_em
 }
 
 #[tokio::test]
+async fn a_database_pipeline_starts_from_its_documents_and_joins_collections() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&token), json!({"name": "prices"})).await;
+    server
+        .post("/v1/db/shop/coll/prices/docs", Some(&token), json!({"_id": "a", "price": 3}))
+        .await;
+    server
+        .post("/v1/db/shop/coll/prices/docs", Some(&token), json!({"_id": "b", "price": 7}))
+        .await;
+    let run = |pipeline: Value| {
+        let server = &server;
+        let token = &token;
+        async move {
+            server.post("/v1/db/shop/aggregate", Some(token), json!({"pipeline": pipeline})).await
+        }
+    };
+
+    let res = run(json!([
+        {"$documents": [{"sku": "b", "qty": 2}, {"sku": "a", "qty": 5}]},
+        {"$lookup": {"from": "prices", "localField": "sku", "foreignField": "_id", "as": "p"}},
+        {"$project": {"_id": 0, "sku": 1, "total": {"$multiply": ["$qty", {"$first": "$p.price"}]}}}
+    ]))
+    .await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+    assert_eq!(
+        res.body["documents"],
+        json!([{"sku": "b", "total": 14}, {"sku": "a", "total": 15}])
+    );
+    assert_eq!(res.body["count"], 2);
+
+    // An expression, evaluated once; a `$unionWith` of a collection and of more documents.
+    let res = run(json!([
+        {"$documents": {"$map": {"input": {"$range": [0, 2]}, "as": "i", "in": {"_id": "$$i"}}}},
+        {"$unionWith": "prices"},
+        {"$unionWith": {"pipeline": [{"$documents": [{"_id": "z"}]}]}},
+        {"$project": {"price": 0}}
+    ]))
+    .await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+    assert_eq!(
+        res.body["documents"],
+        json!([{"_id": 0}, {"_id": 1}, {"_id": "a"}, {"_id": "b"}, {"_id": "z"}])
+    );
+
+    // The pipeline-only `$unionWith` on the collection route.
+    let res = server
+        .post(
+            "/v1/db/shop/coll/prices/aggregate",
+            Some(&token),
+            json!({"pipeline": [{"$match": {"_id": "a"}},
+                                {"$unionWith": {"pipeline": [{"$documents": [{"_id": "x"}]}]}}]}),
+        )
+        .await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+    assert_eq!(res.body["documents"], json!([{"_id": "a", "price": 3}, {"_id": "x"}]));
+
+    // The refusals.
+    for (pipeline, says) in [
+        (json!([{"$match": {}}]), "begins with $documents"),
+        (json!([]), "begins with $documents"),
+        (json!([{"$documents": {"a": 1}}]), "an array of documents"),
+        (json!([{"$documents": [1]}]), "element 0 is"),
+        (json!([{"$documents": []}, {"$documents": []}]), "first stage"),
+        (json!([{"$documents": []}, {"$lookup": {"pipeline": [], "as": "j"}}]), "from"),
+    ] {
+        let res = run(pipeline.clone()).await;
+        assert_eq!(res.status, 400, "{pipeline}: {:?}", res.body);
+        assert!(
+            res.body["message"].as_str().unwrap_or_default().contains(says),
+            "{pipeline}: {:?}",
+            res.body
+        );
+    }
+    let res = server
+        .post(
+            "/v1/db/shop/coll/prices/aggregate",
+            Some(&token),
+            json!({"pipeline": [{"$documents": [{"a": 1}]}]}),
+        )
+        .await;
+    assert_eq!(res.status, 400, "{:?}", res.body);
+
+    // The plan.
+    let res = server
+        .post(
+            "/v1/db/shop/aggregate",
+            Some(&token),
+            json!({"pipeline": [{"$documents": [{"a": 1}]}, {"$match": {"a": 1}}], "explain": true}),
+        )
+        .await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+    assert!(res.body.get("documents").is_none(), "{:?}", res.body);
+    assert_eq!(res.body["explain"]["source"]["strategy"], "documents", "{:?}", res.body);
+    assert_eq!(res.body["explain"]["executed"], false, "{:?}", res.body);
+    // A plan is refused as a run is: the pipeline begins with `$documents`.
+    let res = server
+        .post(
+            "/v1/db/shop/aggregate",
+            Some(&token),
+            json!({"pipeline": [{"$match": {}}], "explain": true}),
+        )
+        .await;
+    assert_eq!(res.status, 400, "{:?}", res.body);
+    assert!(
+        res.body["message"].as_str().unwrap_or_default().contains("begins with $documents"),
+        "{:?}",
+        res.body
+    );
+    // An unknown variable, and `$documents` under a `$facet` or a `$lookup`, at any depth.
+    for pipeline in [
+        json!([{"$documents": "$$unknown"}]),
+        json!([{"$documents": []},
+               {"$facet": {"f": [{"$unionWith": {"pipeline": [{"$documents": [{"a": 1}]}]}}]}}]),
+        json!([{"$documents": [{"k": 1}]},
+               {"$lookup": {"from": "prices", "let": {"x": [{"a": 1}]}, "as": "j",
+                            "pipeline": [{"$unionWith": {"pipeline": [{"$documents": "$$x"}]}}]}}]),
+    ] {
+        let res = run(pipeline.clone()).await;
+        assert_eq!(res.status, 400, "{pipeline}: {:?}", res.body);
+    }
+}
+
+#[tokio::test]
+async fn a_database_pipeline_is_held_and_refused_as_the_collection_route_is() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&token), json!({"name": "orders"})).await;
+    server.post("/v1/db/shop/coll/orders/docs", Some(&token), json!({"_id": 1, "k": "o"})).await;
+
+    // The memory limit holds what `$documents` gives.
+    server.state.set_aggregate_memory(kimmy_api::AggregateMemory::new(64 << 10, 64 << 20));
+    let pad = "x".repeat(1024);
+    let docs: Vec<Value> = (0..200).map(|i| json!({"_id": i, "pad": pad})).collect();
+    let res = server
+        .post("/v1/db/shop/aggregate", Some(&token), json!({"pipeline": [{"$documents": docs}]}))
+        .await;
+    assert_eq!(res.status, 413, "{:?}", res.body);
+    assert_eq!(res.body["error"], "answer_too_large", "{:?}", res.body);
+    assert!(
+        res.body["message"].as_str().unwrap().contains("over the limit of 65536 bytes"),
+        "{:?}",
+        res.body
+    );
+    assert_eq!(server.state.aggregate_memory().pool().used(), 0, "nothing is held afterwards");
+    server.state.set_aggregate_memory(kimmy_api::AggregateMemory::new(64 << 20, 128 << 20));
+
+    // A write into a collection the pipeline reads is refused before anything is read.
+    for pipeline in [
+        json!([{"$documents": [{"k": "o"}]},
+               {"$lookup": {"from": "orders", "localField": "k", "foreignField": "k", "as": "j"}},
+               {"$merge": {"into": "orders"}}]),
+        json!([{"$documents": [{"_id": 2}]}, {"$unionWith": "orders"}, {"$out": "orders"}]),
+    ] {
+        let res =
+            server.post("/v1/db/shop/aggregate", Some(&token), json!({"pipeline": pipeline})).await;
+        assert_eq!(res.status, 400, "{pipeline}: {:?}", res.body);
+    }
+    assert_eq!(sink_dump(&server, &token, "shop", "orders").await.len(), 1);
+
+    // `$out` to a target that does not exist needs `ddl` as well as `write`.
+    server
+        .post(
+            "/v1/users",
+            Some(&token),
+            json!({"user": "writer", "password": "writer-password-long",
+                   "grants": [{"db": "shop", "actions": ["read", "write"]}]}),
+        )
+        .await;
+    let writer = server.login("writer", "writer-password-long").await;
+    let out = json!({"pipeline": [{"$documents": [{"_id": 1}]}, {"$out": "brand_new"}]});
+    let res = server.post("/v1/db/shop/aggregate", Some(&writer), out).await;
+    assert_eq!(res.status, 403, "{:?}", res.body);
+    let res = server.get("/v1/db/shop/collections", Some(&token)).await;
+    assert!(
+        !format!("{:?}", res.body).contains("brand_new"),
+        "nothing was created: {:?}",
+        res.body
+    );
+
+    // A `$merge` into another database.
+    let merge = json!({"pipeline": [{"$documents": [{"_id": 7, "n": 1}]},
+                                    {"$merge": {"into": {"db": "other", "coll": "t"}}}]});
+    let res = server.post("/v1/db/shop/aggregate", Some(&token), merge).await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+    assert_eq!(res.body["merge"]["inserted"], 1, "{:?}", res.body);
+    assert_eq!(sink_dump(&server, &token, "other", "t").await, vec![json!({"_id": 7, "n": 1})]);
+}
+
+#[tokio::test]
+async fn a_database_pipeline_needs_read_on_the_database_and_writes_as_the_collection_route() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&token), json!({"name": "orders"})).await;
+    server
+        .post(
+            "/v1/users",
+            Some(&token),
+            json!({"user": "one", "password": "one-password-long",
+                   "grants": [{"db": "shop", "collection": "orders", "actions": ["read"]}]}),
+        )
+        .await;
+    server
+        .post(
+            "/v1/users",
+            Some(&token),
+            json!({"user": "reader", "password": "reader-password-long",
+                   "grants": [{"db": "shop", "actions": ["read"]}]}),
+        )
+        .await;
+    let one = server.login("one", "one-password-long").await;
+    let reader = server.login("reader", "reader-password-long").await;
+    let docs = json!({"pipeline": [{"$documents": [{"_id": 1}]}]});
+    for body in [docs.clone(), json!({"pipeline": [{"$documents": [{"_id": 1}]}], "explain": true})]
+    {
+        // A grant on one collection is not a read of the database.
+        let res = server.post("/v1/db/shop/aggregate", Some(&one), body.clone()).await;
+        assert_eq!(res.status, 403, "{body}: {:?}", res.body);
+        let res = server.post("/v1/db/shop/aggregate", Some(&reader), body.clone()).await;
+        assert_eq!(res.status, 200, "{body}: {:?}", res.body);
+    }
+    let res = server.post("/v1/db/shop/aggregate", None, docs).await;
+    assert_eq!(res.status, 401, "{:?}", res.body);
+
+    // A write needs `write` on its target, and `ddl` to create it.
+    let merge = json!({"pipeline": [{"$documents": [{"_id": 1, "n": 1}, {"_id": 2, "n": 2}]},
+                                    {"$merge": {"into": "orders"}}]});
+    let res = server.post("/v1/db/shop/aggregate", Some(&reader), merge.clone()).await;
+    assert_eq!(res.status, 403, "{:?}", res.body);
+    let res = server.post("/v1/db/shop/aggregate", Some(&token), merge).await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+    assert_eq!(res.body["merge"]["inserted"], 2, "{:?}", res.body);
+    assert_eq!(sink_dump(&server, &token, "shop", "orders").await.len(), 2);
+    let out = json!({"pipeline": [{"$documents": [{"_id": 9}]}, {"$out": "fresh"}]});
+    let res = server.post("/v1/db/shop/aggregate", Some(&token), out).await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+    assert_eq!(res.body["out"]["inserted"], 1, "{:?}", res.body);
+    assert_eq!(sink_dump(&server, &token, "shop", "fresh").await, vec![json!({"_id": 9})]);
+}
+
+#[tokio::test]
 async fn the_small_stages_run_end_to_end() {
     // ADR-263: `$sortByCount`, `$replaceWith`, `$unset`, `$sample`, `$redact`.
     let server = Server::start().await;
@@ -23936,6 +24177,25 @@ async fn a_merge_into_a_name_whose_replacement_the_member_knows_of_is_refused_50
             "/v1/db/shop/coll/src/aggregate",
             Some(&token),
             json!({ "pipeline": [{ "$merge": { "into": "orders" } }] }),
+        )
+        .await;
+    assert_eq!(refused.status, 503, "{:?}", refused.body);
+    assert_eq!(refused.body["error"], "swap_in_progress", "{:?}", refused.body);
+    let count = server.post("/v1/db/shop/coll/orders/count", Some(&token), json!({})).await;
+    assert_eq!((count.status, &count.body["count"]), (200, &json!(0)), "{:?}", count.body);
+}
+
+/// A database pipeline's `$merge` into a name whose replacement the member knows of is refused as the collection route's is, with
+/// nothing written (ADR-272, decision 7).
+#[tokio::test]
+async fn a_database_pipeline_merging_into_a_name_whose_replacement_the_member_knows_of_is_refused_503()
+ {
+    let (server, token) = a_member_that_knows_of_a_binding_it_has_not_made_visible().await;
+    let refused = server
+        .post(
+            "/v1/db/shop/aggregate",
+            Some(&token),
+            json!({ "pipeline": [{ "$documents": [{ "_id": 1 }] }, { "$merge": { "into": "orders" } }] }),
         )
         .await;
     assert_eq!(refused.status, 503, "{:?}", refused.body);

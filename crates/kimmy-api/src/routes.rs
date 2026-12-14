@@ -258,6 +258,7 @@ fn timed_routes() -> Router<SharedState> {
         .route("/v1/databases", get(list_databases))
         .route("/v1/db/{db}/collections", get(list_collections).post(create_collection))
         .route("/v1/db/{db}", delete(drop_database))
+        .route("/v1/db/{db}/aggregate", post(aggregate_database))
         .route("/v1/db/{db}/coll/{coll}", delete(drop_collection))
         .route("/v1/db/{db}/coll/{coll}/docs", post(insert_doc).get(find_docs))
         .route("/v1/db/{db}/coll/{coll}/bulk", post(bulk_insert_docs))
@@ -1287,6 +1288,29 @@ async fn aggregate_docs(
     // (ADR-269): the lease rides in the response body. The answer is written once, as the body
     // itself, and counted as it was written.
     let (answer, hold) = exec::aggregate_held(&state, &auth, &db, &coll, &body.pipeline).await?;
+    aggregate_response(answer, hold)
+}
+
+/// A database-level pipeline: no collection, its source the `$documents` that begins it.
+async fn aggregate_database(
+    State(state): State<SharedState>,
+    auth: Auth,
+    Path(db): Path<String>,
+    JsonBody(body): JsonBody<AggregateRequest>,
+) -> Result<Response, ApiError> {
+    if body.explain {
+        let plan = crate::explain::database_explain(&state, &auth, &db, &body.pipeline)?;
+        return Ok(Json(plan).into_response());
+    }
+    let (answer, hold) = exec::aggregate_database_held(&state, &auth, &db, &body.pipeline).await?;
+    aggregate_response(answer, hold)
+}
+
+/// An aggregation's answer, its bytes held to the node's pool until the body has been sent.
+fn aggregate_response(
+    answer: exec::Answer,
+    hold: kimmy_query::budget::Lease,
+) -> Result<Response, ApiError> {
     // A pipeline that answers documents is already written, once, as the body; a sink's
     // counts are a small value, written here.
     let payload = match answer {

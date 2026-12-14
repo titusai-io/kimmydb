@@ -1671,6 +1671,32 @@ async fn every_documented_operation_answers_as_the_specification_says() {
     assert_eq!(merged["count"], 0, "{merged}");
     assert_eq!(merged["merge"]["matched"], 0, "{merged}");
     assert!(merged["merge"]["inserted"].as_u64().unwrap_or(0) > 0, "{merged}");
+    // A database pipeline: its source is the `$documents` that begins it.
+    let literal = c
+        .check(
+            "POST",
+            "/v1/db/{db}/aggregate",
+            "/v1/db/shop/aggregate",
+            Some(&root),
+            Some(json!({ "pipeline": [
+                { "$documents": [{ "sku": "a" }, { "sku": "z" }] },
+                { "$lookup": { "from": "orders", "localField": "sku", "foreignField": "sku", "as": "j" } },
+            ] })),
+            200,
+        )
+        .await;
+    assert_eq!(literal["count"], 2, "{literal}");
+    let plan = c
+        .check(
+            "POST",
+            "/v1/db/{db}/aggregate",
+            "/v1/db/shop/aggregate",
+            Some(&root),
+            Some(json!({ "pipeline": [{ "$documents": [{ "sku": "a" }] }], "explain": true })),
+            200,
+        )
+        .await;
+    assert!(plan.get("documents").is_none(), "{plan}");
     c.check(
         "POST",
         "/v1/db/{db}/coll/{coll}/update",
