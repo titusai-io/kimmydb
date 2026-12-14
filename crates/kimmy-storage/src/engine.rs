@@ -1399,6 +1399,23 @@ pub(crate) struct WriteTxn<'a> {
 }
 
 impl WriteTxn<'_> {
+    /// Make this transaction's commit flush to the disk on its own, whatever the durability class (ADR-272, ADR-088): it does not
+    /// wait at the coalescing barrier, and it is visible to a reader, and so to a peer, only once it is durable. Every local commit
+    /// that mints one of a swap's kinds (a stage's creation, a binding, an abandon, the drop or the recreation of a swapped name,
+    /// a database's drop, a loss record) asks for it: a peer could otherwise hold a swap entry that this member then loses in a crash, and a member
+    /// that lost its own entry goes on writing under the same epoch above it. An immediate commit also carries every earlier
+    /// coalesced commit to the disk.
+    pub(crate) fn commits_flushed(&mut self) {
+        if self.coalesced {
+            self.txn
+                .as_mut()
+                .expect("a transaction is flushed before it is committed")
+                .set_durability(redb::Durability::Immediate)
+                .expect("an immediate commit is always allowed");
+            self.coalesced = false;
+        }
+    }
+
     /// Hold every burial's purge in this transaction at `u64::MAX` in `PURGE_NOT_BEFORE` until the
     /// snapshot grant transaction releases carry-held purges.
     pub(crate) fn set_hold_purge(&self) {
@@ -6972,7 +6989,12 @@ impl Engine {
         // A creation over a dropped life's rows is refused inside the
         // transaction, below: see `create_collection_in_txn` (ADR-189).
 
-        let txn = self.begin_write(WriterHolder::Ddl)?;
+        let mut txn = self.begin_write(WriterHolder::Ddl)?;
+        // A stage this member makes is a swap's mint: its commit is flushed on its own (`WriteTxn::commits_flushed`). A stage that
+        // arrived from another member (`created` is its entry's stamp) is applied, not minted
+        if stage.as_ref().is_some_and(|stage| stage.created.is_none()) {
+            txn.commits_flushed();
+        }
         // A client's creation of a name that has register events is a recreate (decision 6; Q6.4 item 1c): a new physical collection
         // named by its own event and a `Create` event of the logical name, in this one transaction
         if log
@@ -7477,7 +7499,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn recreate_swapped_name(
         &self,
-        txn: WriteTxn<'_>,
+        mut txn: WriteTxn<'_>,
         db: &str,
         name: &str,
         validator: Option<(&kimmy_core::ValidatorSpec, Option<Stamp>)>,
@@ -7486,6 +7508,8 @@ impl Engine {
         loss_limits: Option<kimmy_core::LossLimits>,
     ) -> Result<Option<CollectionMeta>> {
         use kimmy_core::register_state::Ready;
+        // a recreation is a swap's mint
+        txn.commits_flushed();
         let (timeline, ready) = Self::register_view_in_txn(&txn, db, name)?;
         let visible = timeline.visible(|p| ready.get(p).copied().unwrap_or(Ready::Buried));
         if visible.physical(name).is_some_and(|p| ready.get(p) == Some(&Ready::Alive)) {
@@ -7558,7 +7582,9 @@ impl Engine {
             }
         }
         use kimmy_core::register_state::{Ready, Visible};
-        let txn = self.begin_write_as(WriterHolder::Ddl, Continuing::No)?;
+        let mut txn = self.begin_write_as(WriterHolder::Ddl, Continuing::No)?;
+        // the drop of a swapped name is a swap's mint
+        txn.commits_flushed();
         if !crate::register::is_swapped_in(&txn, db, name)? {
             txn.abort()?;
             return Ok(None);

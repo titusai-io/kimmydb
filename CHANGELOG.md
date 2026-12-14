@@ -10,6 +10,12 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
+## Unreleased
+
+### Changed
+
+- **The record of a database's drop is flushed by its own commit** under coalesced durability, as the other records a swap mints are.
+
 ## 0.64.0 - 2026-12-15
 
 **Read before upgrading**
