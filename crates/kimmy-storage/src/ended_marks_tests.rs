@@ -1858,7 +1858,7 @@ fn the_register_module_holds_the_count_of_functions_that_take_a_raw_transaction_
 }
 
 /// Lines of `register.rs` that declare a raw transaction parameter.
-const RAW_TRANSACTION_PARAMETERS: usize = 99;
+const RAW_TRANSACTION_PARAMETERS: usize = 100;
 
 #[test]
 fn the_schema_documentation_names_the_stored_forms_of_what_ended_a_collection() {

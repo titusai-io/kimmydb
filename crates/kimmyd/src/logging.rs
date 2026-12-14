@@ -717,6 +717,7 @@ impl TelemetryGuard {
         task_retries!("kimmy.task.retries.replication_server", "replication_server");
         task_retries!("kimmy.task.retries.retention_collector", "retention_collector");
         task_retries!("kimmy.task.retries.session_invalidator", "session_invalidator");
+        task_retries!("kimmy.task.retries.stage_abandoner", "stage_abandoner");
         task_retries!("kimmy.task.retries.stall_probe", "stall_probe");
         task_retries!("kimmy.task.retries.ttl_expiry", "ttl_expiry");
         task_retries!("kimmy.task.retries.vector_index_invalidator", "vector_index_invalidator");

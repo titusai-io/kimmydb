@@ -393,16 +393,37 @@ fn a_physical_this_member_never_held_is_not_counted_as_buried() {
 }
 
 #[test]
-fn the_swap_and_loss_series_nothing_mints_yet_stay_at_zero() {
+fn the_loss_series_nothing_mints_yet_stays_at_zero() {
     let w = world();
     let (m, _d) = member_with(&[&w.s2]);
     window(&m, std::slice::from_ref(&w.bind_s2));
     assert_eq!(
         m.out_loss_records(),
         vec![("late_write", 0), ("snapshot_delete", 0)],
-        "no code mints a swap's loss record before Q6.7"
+        "no code mints a swap's loss record yet"
     );
-    assert_eq!(buried(&m)[2], 0, "and nothing abandons a stage before Q6.7: `orphan` stays 0");
+    assert_eq!(buried(&m)[2], 0, "a binding abandons nothing: `orphan` stays 0");
+}
+
+/// A stage its creator abandons is buried at the abandon: `orphan` moves by one on the writer and by one on a member that meets the abandon
+/// in position, and no other cause moves.
+#[test]
+fn an_abandoned_stage_moves_kimmy_out_buried_total_orphan_by_one() {
+    let (a, _da) = engine();
+    a.create_stage(DB, S2, MergePolicy::Document, Hlc::new(physical_now_ms() + 60_000, 0)).unwrap();
+    let (m, _dm) = engine();
+    window(&m, &everything(&a));
+    assert!(
+        a.abandon_stage_of_this_origin(DB, S2, &|| true).unwrap(),
+        "premise: the writer abandons its stage"
+    );
+    assert_eq!(buried(&a), [0, 0, 1, 0], "one orphan on the writer");
+    let abandon: Vec<OplogEntry> =
+        everything(&a).into_iter().filter(|e| e.kind == OpKind::AbandonStage).collect();
+    window(&m, &abandon);
+    assert_eq!(buried(&m), [0, 0, 1, 0], "one orphan on the member that met it in position");
+    window(&m, &abandon);
+    assert_eq!(buried(&m), [0, 0, 1, 0], "delivered again, counted once");
 }
 
 // -- A database's drop buries a held stage whole (late_drop.rs) ---------------------------------------------------------------------------

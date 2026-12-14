@@ -427,10 +427,53 @@ pub(crate) struct StageRow {
     pub meta: StageMeta,
     pub db: String,
     pub physical: String,
+    /// The stamp of the abandon of the stage that took effect on this member (`AbandonStage`, ADR-272 decision 9): from the stage's
+    /// creator, met in position, the earliest kept. The register function reads it as the stage's withdrawal.
+    pub abandoned: Option<Stamp>,
 }
 
 /// Bytes of a stage row before its names: the creation's stamp key and the deadline.
 const STAGE_ROW_FIXED: usize = Stamp::KEY_LEN + HLC_ENCODED_LEN;
+
+/// The byte between a stage row's physical name and the stamp key of the abandon that took effect here, when one did. No collection's
+/// name holds it (`CoreError::validate_name` refuses it, and a stage's name is the swap's own), so the physical ends at the first one; a
+/// row without it is a stage no abandon has withdrawn here, which is every row a store before the abandon holds.
+const STAGE_ROW_ABANDONED: u8 = 0;
+
+/// A stage row's physical name and abandon, from the row's bytes after its database name.
+fn physical_and_abandon(rest: &[u8]) -> std::result::Result<(&[u8], Option<Stamp>), &'static str> {
+    match rest.iter().position(|&byte| byte == STAGE_ROW_ABANDONED) {
+        None => Ok((rest, None)),
+        Some(at) => {
+            let stamp: [u8; Stamp::KEY_LEN] = rest[at + 1..]
+                .try_into()
+                .map_err(|_| "a stage row whose abandon is of the wrong length")?;
+            Ok((&rest[..at], Some(Stamp::from_key_bytes(stamp))))
+        }
+    }
+}
+
+/// The bytes of a stage row: the creation, the names, and the abandon that took effect here, if one did.
+fn stage_row_bytes(
+    db: &str,
+    physical: &str,
+    stage: &StageMeta,
+    abandoned: Option<Stamp>,
+) -> Vec<u8> {
+    let mut value =
+        Vec::with_capacity(STAGE_ROW_FIXED + 3 + db.len() + physical.len() + Stamp::KEY_LEN);
+    value.extend_from_slice(&stage.created.to_key_bytes());
+    value.extend_from_slice(&stage.info.deadline.to_bytes());
+    // `db` is length-prefixed; `physical` runs to the abandon's mark or to the end
+    value.extend_from_slice(&(db.len() as u16).to_be_bytes());
+    value.extend_from_slice(db.as_bytes());
+    value.extend_from_slice(physical.as_bytes());
+    if let Some(abandoned) = abandoned {
+        value.push(STAGE_ROW_ABANDONED);
+        value.extend_from_slice(&abandoned.to_key_bytes());
+    }
+    value
+}
 
 /// Keep a stage's creation. Written in the transaction of the creation itself and never removed. Whatever rebuilds a stage's row from
 /// its creation entry rebuilds the names with it: they are the entry's own `db` and `name`.
@@ -440,15 +483,13 @@ pub(crate) fn write_stage_row(
     physical: &str,
     stage: &StageMeta,
 ) -> Result<()> {
-    let mut value = Vec::with_capacity(STAGE_ROW_FIXED + 2 + db.len() + physical.len());
-    value.extend_from_slice(&stage.created.to_key_bytes());
-    value.extend_from_slice(&stage.info.deadline.to_bytes());
-    // `db` is length-prefixed; `physical` is the rest
-    value.extend_from_slice(&(db.len() as u16).to_be_bytes());
-    value.extend_from_slice(db.as_bytes());
-    value.extend_from_slice(physical.as_bytes());
+    let id = CollectionId::derive(db, physical);
+    // a repeat of the creation keeps the abandon the row holds
+    let abandoned =
+        named_in(&txn.open_table(tables::REGISTER_STAGES)?, id)?.and_then(|row| row.abandoned);
+    let value = stage_row_bytes(db, physical, stage, abandoned);
     txn.open_table(tables::REGISTER_STAGES)?
-        .insert(CollectionId::derive(db, physical).0.to_be_bytes().as_slice(), value.as_slice())?;
+        .insert(id.0.to_be_bytes().as_slice(), value.as_slice())?;
     // the stage's physical and the name it belongs to are nameable from its creation on
     if let Some(logical) = kimmy_core::swap::logical_of_stage(physical) {
         note_names(txn, db, logical, physical)?;
@@ -474,6 +515,35 @@ pub(crate) fn stage_row_named(
     named_in(&txn.open_table(tables::REGISTER_STAGES)?, physical)
 }
 
+/// An abandon of the stage `physical` of `db` stamped `stamp`, met in position (ADR-272, decision 9): its stage's row keeps it when it is
+/// the stage creator's and the earliest met, and the name is noted for the commit's settle pass, which buries the stage unless a binding
+/// of it sorts below the abandon. Answers whether the row now holds it. A stage this member never met keeps nothing: its creation is
+/// of the abandon's origin and sorts below it, so in position it is met first.
+pub(crate) fn note_abandon(
+    txn: &redb::WriteTransaction,
+    db: &str,
+    physical: &str,
+    stamp: Stamp,
+) -> Result<bool> {
+    let id = CollectionId::derive(db, physical);
+    let Some(row) = named_in(&txn.open_table(tables::REGISTER_STAGES)?, id)? else {
+        return Ok(false);
+    };
+    if row.meta.created.origin() != stamp.origin() {
+        return Ok(false);
+    }
+    if row.abandoned.is_some_and(|held| held <= stamp) {
+        return Ok(true);
+    }
+    let value = stage_row_bytes(&row.db, &row.physical, &row.meta, Some(stamp));
+    txn.open_table(tables::REGISTER_STAGES)?
+        .insert(id.0.to_be_bytes().as_slice(), value.as_slice())?;
+    if let Some(logical) = kimmy_core::swap::logical_of_stage(physical) {
+        crate::ended_marks::note_name(db, logical);
+    }
+    Ok(true)
+}
+
 /// [`stage_row_named`] in a read transaction, for a test that reads what the register keeps of a stage.
 #[cfg(test)]
 pub(crate) fn stage_row_named_read(
@@ -496,10 +566,12 @@ fn named_in(
             .map(str::to_string)
             .map_err(|_| corrupt("a stage row with a name that is not text"))
     };
+    let (physical, abandoned) = physical_and_abandon(&rest[2 + db_len..]).map_err(corrupt)?;
     Ok(Some(StageRow {
         meta,
         db: text(&rest[2..2 + db_len])?,
-        physical: text(&rest[2 + db_len..])?,
+        physical: text(physical)?,
+        abandoned,
     }))
 }
 
@@ -1416,7 +1488,7 @@ pub(crate) fn stage_row_names(
             .map_err(|_| "a stage row with a name that is not text")
     };
     let db = text(&value[STAGE_ROW_FIXED + 2..STAGE_ROW_FIXED + 2 + db_len])?;
-    let physical = text(&value[STAGE_ROW_FIXED + 2 + db_len..])?;
+    let physical = text(physical_and_abandon(&value[STAGE_ROW_FIXED + 2 + db_len..])?.0)?;
     if CollectionId::derive(&db, &physical).0.to_be_bytes().as_slice() != key {
         return Err("a stage row whose names derive another key than its own");
     }
@@ -1429,6 +1501,8 @@ pub(crate) fn stage_row_meta(
     value: &[u8],
 ) -> std::result::Result<StageRow, &'static str> {
     let (db, physical) = stage_row_names(key, value)?;
+    let db_len = u16::from_be_bytes([value[STAGE_ROW_FIXED], value[STAGE_ROW_FIXED + 1]]) as usize;
+    let abandoned = physical_and_abandon(&value[STAGE_ROW_FIXED + 2 + db_len..])?.1;
     let created: [u8; Stamp::KEY_LEN] = value[..Stamp::KEY_LEN].try_into().expect("checked length");
     let deadline: [u8; HLC_ENCODED_LEN] =
         value[Stamp::KEY_LEN..STAGE_ROW_FIXED].try_into().expect("checked length");
@@ -1439,6 +1513,7 @@ pub(crate) fn stage_row_meta(
         },
         db,
         physical,
+        abandoned,
     })
 }
 
@@ -2434,9 +2509,23 @@ pub(crate) fn apply_carried_stages_in(
             continue;
         }
         let held = stages.get(key.as_slice())?.map(|raw| raw.value().to_vec());
-        if held.is_none() {
-            stages.insert(key.as_slice(), value.as_slice())?;
-            wrote = true;
+        // an abandon is held to the grant as the row is; of the carried abandon and the one held here, the earliest is kept
+        let carried = parsed.abandoned.filter(|at| at.hlc <= granted.get(at.origin()));
+        match &held {
+            None => {
+                let value = stage_row_bytes(&parsed.db, &parsed.physical, &parsed.meta, carried);
+                stages.insert(key.as_slice(), value.as_slice())?;
+                wrote = true;
+            }
+            Some(raw) => {
+                let mine = stage_row_meta(key, raw).map_err(damaged)?;
+                let earliest = [mine.abandoned, carried].into_iter().flatten().min();
+                if earliest != mine.abandoned {
+                    let value = stage_row_bytes(&mine.db, &mine.physical, &mine.meta, earliest);
+                    stages.insert(key.as_slice(), value.as_slice())?;
+                    wrote = true;
+                }
+            }
         }
         if let Some(logical) = kimmy_core::swap::logical_of_stage(&parsed.physical) {
             let id = CollectionId::derive(&parsed.db, logical).0;
@@ -3229,7 +3318,9 @@ pub(crate) fn check_restored(txn: &redb::WriteTransaction) -> Result<()> {
                 .map_err(|_| damaged("a stage row does not decode: a name that is not text"))
         };
         let db = text(&value[STAGE_ROW_FIXED + 2..STAGE_ROW_FIXED + 2 + db_len])?;
-        let physical = text(&value[STAGE_ROW_FIXED + 2 + db_len..])?;
+        let (physical, _) = physical_and_abandon(&value[STAGE_ROW_FIXED + 2 + db_len..])
+            .map_err(|why| damaged(&format!("a stage row does not decode: {why}")))?;
+        let physical = text(physical)?;
         if CollectionId::derive(&db, &physical).0.to_be_bytes().as_slice() != key.as_slice() {
             return Err(damaged(&format!(
                 "a stage row whose names derive another key than its own: {db}.{physical}"

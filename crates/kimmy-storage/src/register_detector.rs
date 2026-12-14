@@ -473,7 +473,14 @@ impl StoreSnapshot {
                     .or_insert((parked, stage_created));
             };
 
-        // 1. Stage creations (`REGISTER_STAGES`, never parked).
+        // 1. Stage creations (`REGISTER_STAGES`, never parked). A stage is hashed by its creation alone, never by the abandon its row
+        //    keeps (`AbandonStage`, ADR-272 decision 9), by design. What a row keeps depends on the route the abandon took, not on the
+        //    facts held: only an abandon met in window is kept, and one that comes back to its writer with no window behind it is
+        //    appended with no effect. So a writer whose own abandon came back that way mints another and keeps that one while the
+        //    others keep the first, and a writer whose binding came back keeps none while the others keep the abandon as history
+        //    above the binding. Each pair has the same effect, and hashing the kept stamp would make each a finding that never
+        //    clears. A stage buried on one member and served on another is the effect that matters; the applied-state hash counts
+        //    it (`kimmy_register_state_differs_total`).
         for stage in &self.register.stages {
             if !covered_by_cut(&stage.meta.created, cut) {
                 continue;

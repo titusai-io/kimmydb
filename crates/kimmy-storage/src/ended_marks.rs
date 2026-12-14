@@ -1360,6 +1360,10 @@ pub(crate) fn fold_of_what_is_held(
             stage.meta.created,
             FoldKind::StageCreate { physical: stage.physical.clone(), stage: stage.meta.info },
         );
+        // the stage's withdrawal by its creator, as the row keeps it (the earliest met in position)
+        if let Some(abandoned) = stage.abandoned {
+            facts.insert(abandoned, FoldKind::Abandon { physical: stage.physical.clone() });
+        }
     }
     for (stamp, event) in &inputs.events {
         match event {
@@ -1407,22 +1411,41 @@ pub(crate) fn write_settled_marks_and_drops(
     physicals: &BTreeSet<String>,
 ) -> Result<()> {
     let mut ids = BTreeMap::new();
+    // The abandon each stage's row keeps, by the ids of the stage and its shadow. A row keeps an abandon of the stage's creator met in
+    // position whether or not it took effect: one above a binding is history and buried nothing. Only a stage row's id can be here,
+    // so the identity's never is.
+    let mut abandoned_at = BTreeMap::new();
     for physical in physicals {
         let stamp = if physical == logical {
             answer.superseded.get(physical).copied().flatten()
         } else {
             answer.dead.get(physical).copied()
         };
-        ids.insert(CollectionId::derive(db, physical), stamp);
+        let id = CollectionId::derive(db, physical);
+        ids.insert(id, stamp);
+        let abandoned = crate::register::stage_row_named(txn, id)?.and_then(|row| row.abandoned);
+        if let Some(at) = abandoned {
+            abandoned_at.insert(id, at);
+        }
         if let Some(shadow) = shadow_id(db, physical) {
             ids.insert(shadow, stamp);
+            if let Some(at) = abandoned {
+                abandoned_at.insert(shadow, at);
+            }
         }
     }
     {
         let mut table = txn.open_table(tables::ENDED_MARKS)?;
         for (id, stamp) in &ids {
             let mut marks = marks_in(&table, *id)?;
-            if marks.by_register == *stamp {
+            // A stage this member buried at its abandon stays buried: its mark is the abandon its row keeps. A binding below the
+            // abandon that reaches it later makes the abandon history in the function, which then says the stage stands, but the
+            // abandon is final here and does not bring back what this member buried (ADR-272, decision 9). Any other mark follows the
+            // function, a stage's whose row keeps an abandon that was history when it came included.
+            if marks.by_register == *stamp
+                || (stamp.is_none()
+                    && marks.by_register.is_some_and(|mark| abandoned_at.get(id) == Some(&mark)))
+            {
                 continue;
             }
             marks.by_register = *stamp;
