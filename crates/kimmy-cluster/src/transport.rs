@@ -1813,7 +1813,7 @@ pub(crate) async fn accept_handshake<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let Message::Hello { node, nonce: their_nonce, protocol, epoch: claimed, probe } =
+    let Message::Hello { node, nonce: their_nonce, protocol, epoch: claimed, probe, schema } =
         read_frame(stream).await?
     else {
         return Err(ProtocolError::Malformed("expected Hello".into()));
@@ -1821,6 +1821,12 @@ where
     if protocol != Some(crate::protocol::PROTOCOL) {
         // Logged once, with the peer's address, by the serve-failure line.
         let reason = crate::protocol::release_fault(protocol);
+        let _ = write_frame(stream, &Message::Fault(reason.clone())).await;
+        return Err(ProtocolError::Release(reason));
+    }
+    // A member of this release on another storage schema was upgraded, or put back, apart from
+    // the rest (ADR-286). Logged as the release refusal is.
+    if let Some(reason) = crate::protocol::schema_fault(schema) {
         let _ = write_frame(stream, &Message::Fault(reason.clone())).await;
         return Err(ProtocolError::Release(reason));
     }
@@ -1858,6 +1864,7 @@ where
             nonce: ours.clone(),
             proof: prove(secret, &their_nonce, binding),
             protocol: Some(crate::protocol::PROTOCOL),
+            schema: Some(crate::protocol::SCHEMA),
             epoch: undecided.is_none().then(|| engine.epoch()),
             guard: members
                 .filter(|_| probe || undecided.is_some())
@@ -2197,13 +2204,15 @@ pub(crate) async fn probe_answer(
             node: own,
             nonce: challenge.clone(),
             protocol: Some(crate::protocol::PROTOCOL),
+            schema: Some(crate::protocol::SCHEMA),
             epoch: None,
             probe: true,
         };
         write_frame(&mut stream, &hello).await.ok()?;
         match read_frame(&mut stream).await.ok()? {
-            Message::Welcome { node, proof, protocol, guard, .. }
+            Message::Welcome { node, proof, protocol, guard, schema, .. }
                 if protocol == Some(crate::protocol::PROTOCOL)
+                    && crate::protocol::schema_fault(schema).is_none()
                     && proof_is_valid(secret, &challenge, &binding, &proof) =>
             {
                 Some((node, guard))
@@ -9802,6 +9811,7 @@ where
             node: engine.node_id(),
             nonce: ours.clone(),
             protocol: Some(crate::protocol::PROTOCOL),
+            schema: Some(crate::protocol::SCHEMA),
             epoch: Some(engine.epoch()),
             probe: false,
         },
@@ -9809,9 +9819,14 @@ where
     .await?;
 
     let (their_node, their_nonce, proof, their_epoch) = match read_frame(stream).await? {
-        Message::Welcome { node, nonce, proof, protocol, epoch, guard } => {
+        Message::Welcome { node, nonce, proof, protocol, epoch, guard, schema } => {
             if protocol != Some(crate::protocol::PROTOCOL) {
                 let reason = crate::protocol::release_fault(protocol);
+                warn!(peer = ?node, "refusing a peer: {reason}");
+                let _ = write_frame(stream, &Message::Fault(reason.clone())).await;
+                return Err(ProtocolError::Release(reason));
+            }
+            if let Some(reason) = crate::protocol::schema_fault(schema) {
                 warn!(peer = ?node, "refusing a peer: {reason}");
                 let _ = write_frame(stream, &Message::Fault(reason.clone())).await;
                 return Err(ProtocolError::Release(reason));
@@ -14881,6 +14896,7 @@ mod tests {
                     node: peer.node_id(),
                     nonce: nonce(peer.node_id()),
                     protocol: Some(crate::protocol::PROTOCOL),
+                    schema: Some(crate::protocol::SCHEMA),
                     epoch: Some(peer.epoch()),
                     probe: false,
                 },
@@ -14903,15 +14919,24 @@ mod tests {
         writer: &mut W,
         message: &Message,
     ) {
+        write_frame_without(writer, message, "protocol").await;
+    }
+
+    /// Writes `message` as a build whose frame has no `field` writes it.
+    async fn write_frame_without<W: AsyncWrite + Unpin>(
+        writer: &mut W,
+        message: &Message,
+        field: &str,
+    ) {
         use tokio::io::AsyncWriteExt;
         let mut document = bson::serialize_to_document(message).unwrap();
         let mut removed = false;
         for (_, variant) in document.iter_mut() {
             if let bson::Bson::Document(fields) = variant {
-                removed |= fields.remove("protocol").is_some();
+                removed |= fields.remove(field).is_some();
             }
         }
-        assert!(removed, "the message carries a protocol field to leave out");
+        assert!(removed, "the message carries a {field} field to leave out");
         let body = bson::serialize_to_vec(&document).unwrap();
         writer.write_all(&(body.len() as u32).to_be_bytes()).await.unwrap();
         writer.write_all(&body).await.unwrap();
@@ -14935,6 +14960,7 @@ mod tests {
                     node: peer,
                     nonce: nonce(peer),
                     protocol: Some(0),
+                    schema: Some(crate::protocol::SCHEMA),
                     epoch: None,
                     probe: false,
                 },
@@ -14951,7 +14977,7 @@ mod tests {
         };
         assert_eq!(
             reason,
-            "this member speaks cluster protocol 5 (KimmyDB 0.63.0); the peer speaks none \
+            "this member speaks cluster protocol 6 (KimmyDB 0.64.0); the peer speaks none \
              (0.52.x or older); every member must run one release"
         );
         assert_eq!(answer, Message::Fault(reason));
@@ -14974,6 +15000,7 @@ mod tests {
                     node: peer,
                     nonce: nonce(peer),
                     protocol: Some(2),
+                    schema: Some(crate::protocol::SCHEMA),
                     epoch: None,
                     probe: false,
                 },
@@ -14985,7 +15012,7 @@ mod tests {
         let (refused, answer) = tokio::join!(refusing, asking);
         assert!(matches!(refused, Err(ProtocolError::Release(_))), "{refused:?}");
         let Message::Fault(reason) = answer else { panic!("expected a Fault, got {answer:?}") };
-        assert!(reason.contains("protocol 5") && reason.contains("cluster protocol 2"), "{reason}");
+        assert!(reason.contains("protocol 6") && reason.contains("cluster protocol 2"), "{reason}");
     }
 
     /// A `Welcome` that names no protocol is refused by the initiator, which
@@ -15013,6 +15040,7 @@ mod tests {
                     nonce: nonce(peer),
                     proof: prove(SECRET, &asked, BINDING),
                     protocol: Some(0),
+                    schema: Some(crate::protocol::SCHEMA),
                     epoch: None,
                     guard: None,
                 },
@@ -15026,6 +15054,105 @@ mod tests {
         };
         assert!(reason.contains("the peer speaks none (0.52.x or older)"), "{reason}");
         assert_eq!(answer, Message::Fault(reason));
+    }
+
+    /// A `Hello` of this protocol naming another storage schema, or none, is refused by name: a
+    /// member upgraded, or put back to a copy of its old store, apart from the rest (ADR-286).
+    #[tokio::test]
+    async fn a_hello_naming_another_schema_or_none_is_refused_naming_both() {
+        const SECRET: &str = "a-release-secret";
+        const BINDING: &[u8] = b"a-release-binding";
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        for (theirs, says) in [
+            (Some(crate::protocol::SCHEMA - 1), "the peer keeps storage schema 13"),
+            (None, "the peer names none"),
+        ] {
+            let (mut ours, mut theirs_end) = tokio::io::duplex(MAX_FRAME);
+            let peer = kimmy_core::NodeId::generate();
+            let refusing = accept_handshake(&engine, &mut theirs_end, SECRET, BINDING, None);
+            let asking = async {
+                let hello = Message::Hello {
+                    node: peer,
+                    nonce: nonce(peer),
+                    protocol: Some(crate::protocol::PROTOCOL),
+                    schema: theirs.or(Some(0)),
+                    epoch: Some(kimmy_core::Epoch::from_u64(1)),
+                    probe: false,
+                };
+                if theirs.is_some() {
+                    write_frame(&mut ours, &hello).await.unwrap();
+                } else {
+                    write_frame_without(&mut ours, &hello, "schema").await;
+                }
+                read_frame(&mut ours).await.unwrap()
+            };
+            let (refused, answer) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(refusing, asking)
+            })
+            .await
+            .expect("the refusal ends the handshake");
+            let Err(ProtocolError::Release(reason)) = refused else {
+                panic!("expected a release refusal, got {refused:?}");
+            };
+            assert!(
+                reason.starts_with("this member keeps storage schema 14 (KimmyDB 0.64.0)"),
+                "{reason}"
+            );
+            assert!(reason.contains(says), "{reason}");
+            assert_eq!(answer, Message::Fault(reason));
+            assert_eq!(
+                engine.newest_epoch(peer).unwrap(),
+                kimmy_core::Epoch::ZERO,
+                "nothing was recorded"
+            );
+        }
+    }
+
+    /// The dialler refuses a `Welcome` naming another storage schema the same way, before it
+    /// answers the challenge, and says so to the peer.
+    #[tokio::test]
+    async fn a_welcome_naming_another_schema_is_refused_by_the_dialler() {
+        const SECRET: &str = "a-release-secret";
+        const BINDING: &[u8] = b"a-release-binding";
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        let (mut ours, mut theirs) = tokio::io::duplex(MAX_FRAME);
+        let peer = kimmy_core::NodeId::generate();
+        let refusing = open_handshake(&engine, &mut theirs, SECRET, BINDING);
+        let answering = async {
+            let Message::Hello { nonce: asked, schema, .. } = read_frame(&mut ours).await.unwrap()
+            else {
+                panic!("expected a Hello");
+            };
+            assert_eq!(schema, Some(crate::protocol::SCHEMA), "the dialler names its schema");
+            write_frame(
+                &mut ours,
+                &Message::Welcome {
+                    node: peer,
+                    nonce: nonce(peer),
+                    proof: prove(SECRET, &asked, BINDING),
+                    protocol: Some(crate::protocol::PROTOCOL),
+                    schema: Some(crate::protocol::SCHEMA + 1),
+                    epoch: Some(kimmy_core::Epoch::from_u64(1)),
+                    guard: None,
+                },
+            )
+            .await
+            .unwrap();
+            read_frame(&mut ours).await.unwrap()
+        };
+        let (refused, answer) = tokio::join!(refusing, answering);
+        let Err(ProtocolError::Release(reason)) = refused else {
+            panic!("expected a release refusal, got {refused:?}");
+        };
+        assert!(reason.contains("the peer keeps storage schema 15"), "{reason}");
+        assert_eq!(answer, Message::Fault(reason));
+        assert_eq!(
+            engine.newest_epoch(peer).unwrap(),
+            kimmy_core::Epoch::ZERO,
+            "nothing was recorded"
+        );
     }
 
     #[tokio::test]

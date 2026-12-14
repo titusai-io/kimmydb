@@ -58,7 +58,18 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// The cluster protocol this build speaks. Every member must run one
 /// release: a `Hello` or `Welcome` that does not name this protocol is refused
 /// ([`release_fault`]).
-pub const PROTOCOL: u32 = 5;
+///
+/// Protocol 6 adds the storage schema to the handshake ([`SCHEMA`]): a peer that names
+/// another schema, or none, is refused by name ([`schema_fault`]). It guards a release that
+/// raises the schema without raising the protocol (ADR-286). It does not guard a copy of a
+/// member's old store put back on that member alone and started on this build: the copy is
+/// upgraded again and keeps its epoch, so set-aside copies go back on every member together,
+/// on the old release.
+pub const PROTOCOL: u32 = 6;
+
+/// The storage schema this build keeps, named in its `Hello` and `Welcome`. A peer that names
+/// another one is refused ([`schema_fault`]).
+pub const SCHEMA: u8 = kimmy_storage::migrate::SCHEMA_VERSION;
 
 /// What a member says to a peer whose handshake named `theirs` instead of
 /// [`PROTOCOL`], naming both.
@@ -69,19 +80,37 @@ pub fn release_fault(theirs: Option<u32>) -> String {
     };
     format!(
         "this member speaks cluster protocol {PROTOCOL} (KimmyDB {}); the peer speaks {peer}; every member must run one release",
-        kimmy_core::build::PROTOCOL_5_RELEASE
+        kimmy_core::build::PROTOCOL_6_RELEASE
     )
 }
 
+/// What a member says to a peer whose handshake names `theirs` as its storage schema instead
+/// of [`SCHEMA`], naming both; `None` when the two agree. The cluster runs one schema,
+/// upgraded all at once.
+pub fn schema_fault(theirs: Option<u8>) -> Option<String> {
+    if theirs == Some(SCHEMA) {
+        return None;
+    }
+    let peer = match theirs {
+        None => "names none".to_string(),
+        Some(n) => format!("keeps storage schema {n}"),
+    };
+    Some(format!(
+        "this member keeps storage schema {SCHEMA} (KimmyDB {}); the peer {peer}; every member \
+         must run one release on one schema, upgraded together",
+        kimmy_core::build::PROTOCOL_6_RELEASE
+    ))
+}
+
 /// What a member says to a peer whose `Hello` or `Welcome` names this protocol and carries no epoch
-/// (and is not a probe): a build from before the epoch was added to the handshake (D13 containment,
-/// ADR-274), which cannot be contained.
+/// (and is not a probe): a handshake as a build from before the epoch was added to it writes (D13
+/// containment, ADR-274), which cannot be contained.
 pub fn pre_containment_fault() -> String {
     format!(
         "this member speaks cluster protocol {PROTOCOL} (KimmyDB {}) and needs the peer's epoch in \
-         the handshake; the peer speaks protocol {PROTOCOL} from before containment; every member \
+         the handshake; the peer's handshake carries none, as a build from before containment's does; every member \
          must run one release",
-        kimmy_core::build::PROTOCOL_5_RELEASE
+        kimmy_core::build::PROTOCOL_6_RELEASE
     )
 }
 
@@ -400,6 +429,9 @@ pub enum Message {
         /// it. Carries no epoch, and the probed side records nothing and acts on nothing.
         #[serde(default)]
         probe: bool,
+        /// The dialler's storage schema ([`SCHEMA`]), refused when it is not this member's.
+        #[serde(default)]
+        schema: Option<u8>,
     },
     /// Answers the challenge, and issues one of my own.
     Welcome {
@@ -416,6 +448,9 @@ pub enum Message {
         /// dialler while the responder is undecided.
         #[serde(default)]
         guard: Option<Box<GuardAnswer>>,
+        /// The responder's storage schema ([`SCHEMA`]), refused when it is not the dialler's.
+        #[serde(default)]
+        schema: Option<u8>,
     },
     /// Answers the responder's challenge. The handshake is complete after this.
     Confirm { proof: Vec<u8> },
@@ -1196,6 +1231,44 @@ mod tests {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
+    /// The handshake names the schema this build keeps, and a peer is refused only when it names
+    /// another one or none (a handshake of protocol 5 carried none).
+    #[test]
+    fn the_schema_fault_names_both_schemas_and_is_none_when_they_agree() {
+        assert_eq!(SCHEMA, kimmy_storage::migrate::SCHEMA_VERSION);
+        assert_eq!(schema_fault(Some(SCHEMA)), None);
+        let older = schema_fault(Some(SCHEMA - 1)).expect("refused");
+        assert!(
+            older.contains(&format!(
+                "keeps storage schema {SCHEMA} (KimmyDB {})",
+                kimmy_core::build::PROTOCOL_6_RELEASE
+            )),
+            "{older}"
+        );
+        assert!(
+            older.contains(&format!("the peer keeps storage schema {}", SCHEMA - 1)),
+            "{older}"
+        );
+        assert!(schema_fault(None).expect("refused").contains("the peer names none"));
+        let hello = Message::Hello {
+            node: NodeId::generate(),
+            nonce: vec![1],
+            protocol: Some(PROTOCOL),
+            epoch: Some(Epoch::from_u64(1)),
+            probe: false,
+            schema: Some(SCHEMA),
+        };
+        let mut document = bson::serialize_to_document(&hello).unwrap();
+        let fields = document.get_document_mut("Hello").unwrap();
+        assert_eq!(fields.get("schema").and_then(bson::Bson::as_i32), Some(i32::from(SCHEMA)));
+        fields.remove("schema");
+        let read: Message = bson::deserialize_from_document(document).unwrap();
+        assert!(
+            matches!(read, Message::Hello { schema: None, .. }),
+            "a frame without one reads as none: {read:?}"
+        );
+    }
+
     /// RFC 4231 test case 2, against the primitive these functions are built
     /// on. A dependency bump that changed what `Hmac<Sha256>` computes would
     /// re-tag every datagram on the wire and invalidate every webhook
@@ -1348,6 +1421,7 @@ mod tests {
                 node: NodeId::generate(),
                 nonce: vec![1, 2, 3],
                 protocol: Some(PROTOCOL),
+                schema: Some(crate::protocol::SCHEMA),
                 epoch: Some(kimmy_core::Epoch::from_u64(7)),
                 probe: false,
             },
@@ -1355,6 +1429,7 @@ mod tests {
                 node: NodeId::generate(),
                 nonce: vec![1, 2, 3],
                 protocol: Some(PROTOCOL),
+                schema: Some(crate::protocol::SCHEMA),
                 epoch: None,
                 probe: true,
             },
@@ -1363,6 +1438,7 @@ mod tests {
                 nonce: vec![4, 5],
                 proof: vec![6],
                 protocol: Some(PROTOCOL),
+                schema: Some(crate::protocol::SCHEMA),
                 epoch: Some(kimmy_core::Epoch::from_u64(8)),
                 guard: None,
             },
@@ -1371,6 +1447,7 @@ mod tests {
                 nonce: vec![4, 5],
                 proof: vec![6],
                 protocol: Some(PROTOCOL),
+                schema: Some(crate::protocol::SCHEMA),
                 epoch: None,
                 guard: Some(Box::new(a_guard_answer(Standing::Undecided))),
             },

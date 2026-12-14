@@ -153,6 +153,7 @@ impl Fake {
                         nonce: nonce(says.node),
                         proof: prove(SECRET, &asked, &binding),
                         protocol: Some(crate::protocol::PROTOCOL),
+                        schema: Some(crate::protocol::SCHEMA),
                         epoch: Some(Epoch::from_u64(1)),
                         guard: Some(Box::new(says.answer)),
                     };
