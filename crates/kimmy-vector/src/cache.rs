@@ -2082,6 +2082,7 @@ mod tests {
         let before = engine.vector_generation(shadow.id);
 
         let source = DocId::Int64(99);
+        let write_hlc = shadow.created.successor().successor();
         engine
             .put_vectors(
                 &shadow,
@@ -2089,12 +2090,12 @@ mod tests {
                 &[VectorRecord {
                     source: source.clone(),
                     chunk: 0,
-                    source_hlc: Hlc::new(2, 0),
+                    source_hlc: write_hlc,
                     source_node: kimmy_core::NodeId::from_bytes([0; 16]),
                     source_epoch: kimmy_core::Epoch::ZERO,
                     source_lives: Vec::new(),
                     marker: false,
-                    set: Hlc::new(2, 0),
+                    set: write_hlc,
                     source_oldest: None,
                     vector: vec![1.0, 0.0, 0.0, 0.0],
                     text: "new".into(),
@@ -2113,7 +2114,7 @@ mod tests {
                 &shadow,
                 &source,
                 kimmy_core::Stamp::new(
-                    Hlc::new(10, 0),
+                    write_hlc.successor(),
                     kimmy_core::NodeId::from_bytes([0; 16]),
                     Epoch::ZERO,
                 ),
@@ -2146,15 +2147,16 @@ mod tests {
         // engine has never heard from, into the shadow collection by id.
         let source = DocId::Int64(999);
         let chunk_id = VectorRecord::id(&kimmy_core::ChunkSource::from(&source), 0);
+        let write_hlc = shadow.created.successor().successor();
         let record = VectorRecord {
             source: source.clone(),
             chunk: 0,
-            source_hlc: Hlc::new(2, 0),
+            source_hlc: write_hlc,
             source_node: kimmy_core::NodeId::from_bytes([0; 16]),
             source_epoch: kimmy_core::Epoch::ZERO,
             source_lives: Vec::new(),
             marker: false,
-            set: Hlc::new(2, 0),
+            set: write_hlc,
             source_oldest: None,
             vector: vec![1.0, 0.0, 0.0, 0.0],
             text: "replicated".into(),
@@ -2220,6 +2222,7 @@ mod tests {
 
         // A write makes the cached index stale.
         let source = DocId::Int64(999);
+        let write_hlc = shadow.created.successor().successor();
         engine
             .put_vectors(
                 &shadow,
@@ -2227,12 +2230,12 @@ mod tests {
                 &[VectorRecord {
                     source: source.clone(),
                     chunk: 0,
-                    source_hlc: Hlc::new(2, 0),
+                    source_hlc: write_hlc,
                     source_node: kimmy_core::NodeId::from_bytes([0; 16]),
                     source_epoch: kimmy_core::Epoch::ZERO,
                     source_lives: Vec::new(),
                     marker: false,
-                    set: Hlc::new(2, 0),
+                    set: write_hlc,
                     source_oldest: None,
                     vector: vec![1.0, 0.0, 0.0, 0.0],
                     text: "new".into(),
@@ -2375,6 +2378,7 @@ mod tests {
             panic!("the snapshot should have been adopted");
         };
         let source = DocId::Int64(7);
+        let write_hlc = shadow.created.successor().successor();
         engine
             .put_vectors(
                 &shadow,
@@ -2382,12 +2386,12 @@ mod tests {
                 &[VectorRecord {
                     source: source.clone(),
                     chunk: 0,
-                    source_hlc: Hlc::new(5, 0),
+                    source_hlc: write_hlc,
                     source_node: kimmy_core::NodeId::from_bytes([0; 16]),
                     source_epoch: kimmy_core::Epoch::ZERO,
                     source_lives: Vec::new(),
                     marker: false,
-                    set: Hlc::new(5, 0),
+                    set: write_hlc,
                     source_oldest: None,
                     vector: vec![-1000.0, -1000.0, 7.0, 7.0],
                     text: "edited".into(),
@@ -2436,6 +2440,7 @@ mod tests {
         drop(engine);
         let (engine, shadow) = reopen(&dir);
         let source = DocId::Int64(7);
+        let write_hlc = shadow.created.successor().successor();
         engine
             .put_vectors(
                 &shadow,
@@ -2443,12 +2448,12 @@ mod tests {
                 &[VectorRecord {
                     source: source.clone(),
                     chunk: 0,
-                    source_hlc: Hlc::new(5, 0),
+                    source_hlc: write_hlc,
                     source_node: kimmy_core::NodeId::from_bytes([0; 16]),
                     source_epoch: kimmy_core::Epoch::ZERO,
                     source_lives: Vec::new(),
                     marker: false,
-                    set: Hlc::new(5, 0),
+                    set: write_hlc,
                     source_oldest: None,
                     vector: vec![-1000.0, -1000.0, 7.0, 7.0],
                     text: "edited".into(),
@@ -2622,6 +2627,7 @@ mod tests {
         // rather than rebuilt, since a rebuild would already hold 61.
         let (engine, shadow) = reopen(&dir);
         let source = DocId::Int64(999);
+        let write_hlc = shadow.created.successor().successor();
         engine
             .put_vectors(
                 &shadow,
@@ -2629,12 +2635,12 @@ mod tests {
                 &[VectorRecord {
                     source: source.clone(),
                     chunk: 0,
-                    source_hlc: Hlc::new(2, 0),
+                    source_hlc: write_hlc,
                     source_node: kimmy_core::NodeId::from_bytes([0; 16]),
                     source_epoch: kimmy_core::Epoch::ZERO,
                     source_lives: Vec::new(),
                     marker: false,
-                    set: Hlc::new(2, 0),
+                    set: write_hlc,
                     source_oldest: None,
                     vector: vec![1.0, 0.0, 0.0, 0.0],
                     text: "written while down".into(),
@@ -2938,6 +2944,7 @@ mod tests {
         // The write: document 0's one chunk replaced by one chunk. The count
         // is unchanged; the generation is not.
         let source = DocId::Int64(0);
+        let write_hlc = docs.created.successor().successor();
         engine
             .put_vectors(
                 &docs,
@@ -2945,12 +2952,12 @@ mod tests {
                 &[VectorRecord {
                     source: source.clone(),
                     chunk: 0,
-                    source_hlc: Hlc::new(2, 0),
+                    source_hlc: write_hlc,
                     source_node: kimmy_core::NodeId::from_bytes([0; 16]),
                     source_epoch: kimmy_core::Epoch::ZERO,
                     source_lives: Vec::new(),
                     marker: false,
-                    set: Hlc::new(2, 0),
+                    set: write_hlc,
                     source_oldest: None,
                     vector: vec![0.0, 0.0, 0.0, 1.0],
                     text: "moved".into(),
@@ -3427,6 +3434,7 @@ mod tests {
 
         // A write makes it stale, and the clock says the window has passed.
         let source = DocId::Int64(999);
+        let write_hlc = a.created.successor().successor();
         engine
             .put_vectors(
                 &a,
@@ -3434,12 +3442,12 @@ mod tests {
                 &[VectorRecord {
                     source: source.clone(),
                     chunk: 0,
-                    source_hlc: Hlc::new(2, 0),
+                    source_hlc: write_hlc,
                     source_node: kimmy_core::NodeId::from_bytes([0; 16]),
                     source_epoch: kimmy_core::Epoch::ZERO,
                     source_lives: Vec::new(),
                     marker: false,
-                    set: Hlc::new(2, 0),
+                    set: write_hlc,
                     source_oldest: None,
                     vector: vec![1.0, 0.0, 0.0, 0.0],
                     text: "new".into(),
@@ -3847,6 +3855,7 @@ mod tests {
 
         // Force A to rebuild: a write, and an aged entry.
         let source = DocId::Int64(999);
+        let write_hlc = a.created.successor().successor();
         engine
             .put_vectors(
                 &a,
@@ -3854,12 +3863,12 @@ mod tests {
                 &[VectorRecord {
                     source: source.clone(),
                     chunk: 0,
-                    source_hlc: Hlc::new(2, 0),
+                    source_hlc: write_hlc,
                     source_node: kimmy_core::NodeId::from_bytes([0; 16]),
                     source_epoch: kimmy_core::Epoch::ZERO,
                     source_lives: Vec::new(),
                     marker: false,
-                    set: Hlc::new(2, 0),
+                    set: write_hlc,
                     source_oldest: None,
                     vector: vec![1.0, 0.0, 0.0, 0.0],
                     text: "new".into(),
@@ -3909,6 +3918,7 @@ mod tests {
         assert!(!cache.contains(a.id));
 
         let source = DocId::Int64(999);
+        let write_hlc = a.created.successor().successor();
         engine
             .put_vectors(
                 &a,
@@ -3916,12 +3926,12 @@ mod tests {
                 &[VectorRecord {
                     source: source.clone(),
                     chunk: 0,
-                    source_hlc: Hlc::new(2, 0),
+                    source_hlc: write_hlc,
                     source_node: kimmy_core::NodeId::from_bytes([0; 16]),
                     source_epoch: kimmy_core::Epoch::ZERO,
                     source_lives: Vec::new(),
                     marker: false,
-                    set: Hlc::new(2, 0),
+                    set: write_hlc,
                     source_oldest: None,
                     vector: vec![1.0, 0.0, 0.0, 0.0],
                     text: "new".into(),
