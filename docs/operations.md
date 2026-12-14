@@ -2969,7 +2969,7 @@ to the release, and no more than that: it sits beside the archive, and whoever
 could replace one could replace both.
 
 ```bash
-V=0.62.0; A=kimmyd-x86_64-unknown-linux-musl.tar.xz
+V=0.63.0; A=kimmyd-x86_64-unknown-linux-musl.tar.xz
 curl -LO "https://github.com/titusai-io/kimmydb/releases/download/v$V/$A"
 curl -LO "https://github.com/titusai-io/kimmydb/releases/download/v$V/$A.sha256"
 shasum -a 256 -c "$A.sha256"
@@ -2989,7 +2989,7 @@ signing key, because there is none to copy. `gh` performs the check:
 gh attestation verify kimmyd-x86_64-unknown-linux-musl.tar.xz -R titusai-io/kimmydb
 
 # The container image, by tag or by digest
-gh attestation verify oci://ghcr.io/titusai-io/kimmydb:0.62.0 -R titusai-io/kimmydb
+gh attestation verify oci://ghcr.io/titusai-io/kimmydb:0.63.0 -R titusai-io/kimmydb
 ```
 
 A successful verification prints the workflow that produced the artifact and
@@ -3051,8 +3051,8 @@ is refused by name too. Every member must run one release.
 
 **Cluster protocol 5.** 0.63.0 speaks 5, and refuses a peer that speaks 4 at the handshake as
 protocol 4 did one that spoke 3. A vector record carries the id of its set, `set`, and the whole stamp of the version of the document it
-was made from (`source_hlc`, `source_node`, `source_epoch`), in the rows that travel in entries and in snapshot
-pages, and a record without them does not decode. Every member must run one release.
+was made from (`source_hlc`, `source_node`, `source_epoch`) and its `source_lives`, in the rows that travel in entries and in snapshot
+pages, and a record without them does not decode; snapshot replies also carry paged register carry, `name_swapped`, and register-divergence exchange fields. Every member must run one release.
 
 **Upgrading from 0.52.x or older to 0.53.0: stop all, wipe, start all, reseed.**
 1. Stop every member.
@@ -3132,12 +3132,14 @@ The stamps and the resume tokens that clients hold change with it: a stamp (`if_
 across the upgrade must discard it. **Rolling back:** stop every member, then start 0.60.x on
 the data directories moved aside at the upgrade.
 
-**Upgrading from 0.62.x to 0.63.0: stop all, wipe, start all, reseed.** **The storage schema is 13
-and the cluster protocol is 5, so 0.63.0 refuses a 0.62 store and a 0.62 backup by name, and writes
+**Upgrading from 0.62.x to 0.63.0: stop all, wipe, start all, reseed.** **The storage schema is 13,
+the cluster protocol is 5, and the storage engine is redb 5.0.1 (upgraded from redb 4.6.0, a storage
+engine boundary under ADR-190), so 0.63.0 refuses a 0.62 store and a 0.62 backup by name, and writes
 nothing to them: wipe first.** There is no migration code, and (ADR-127) no mixed-version cluster:
 stop every member before starting any on 0.63.0. A vector record carries the id of its set, so the
-vectors of 0.62 are not read. Rolling back: stop every member, then start 0.62.x on the data
-directories moved aside at the upgrade.
+vectors of 0.62 are not read. There is no in-place rollback once wiped and started on 0.63.0:
+rolling back requires stopping every member and restoring the pre-wipe 0.62.x data directories moved
+aside at the upgrade (or restoring a 0.62.x backup on 0.62.x).
 1. Stop every member.
 2. Move each data directory aside (it is the rollback) and create an empty one
    with the same owner.
