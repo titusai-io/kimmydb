@@ -10,6 +10,12 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
+## Unreleased
+
+**Read before upgrading**
+
+- **0.64.0 upgrades a 0.63.0 store in place: stop every member, copy each data directory aside, start every member on 0.64.0. No wipe, no reseed** ([ADR-286](docs/decisions.md#adr-286--a-store-and-a-backup-of-the-previous-release-are-upgraded-where-they-lie)). The storage schema is **14**, the cluster protocol is **6**, and the storage engine stays **redb 5.0**. Each member upgrades its store at its first start (`/readyz` phase `upgrading`, then the log line `upgraded the store`), and `kimmyd restore` upgrades a 0.63.0 backup the same way. A store or backup written by 0.62 or older is refused, by name. There is no downgrade: 0.63.0 refuses an upgraded store, and rolling back means putting back the copies on every member together and starting them on 0.63.0, which loses every write made after the upgrade. Never put a copy back on one member alone, under any build: to redo one member, wipe it and let it rejoin, or `kimmyd restore` a backup. A member refuses a peer that speaks protocol 5 or keeps another storage schema. A resume token issued by 0.63.0 resumes on 0.64.0. See [Upgrades](docs/operations.md#upgrades).
+
 ## 0.63.0 - 2026-12-14
 
 0.63.0 moves vector storage to whole-set versioning with per-life tracking and point-in-time rewind/restore support, unifies swap-register arrivals, drop facts, ended marks, and vector-shadow standing under the register function, adds a register divergence detector with an observe-only applied state hash, hidden-physical repair, and whole-database state pulls on sustained own-origin replay `BeyondHorizon` answers, and upgrades the embedded storage engine to redb 5.0.1. Its storage schema, storage engine major version, and cluster protocol all change, so it is a `0.MINOR` bump and a wipe release.

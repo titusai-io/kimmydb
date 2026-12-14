@@ -593,6 +593,8 @@ length, and a start that used to be killed and begun again for ever, because
 nothing listened until the open finished and Kubernetes' defaults restart a
 container after about 30 seconds of failed liveness checks, now finishes. What
 the open is doing is on `/readyz`: `phase` is one of `repairing`, `opening`,
+`upgrading` (the first start of a release on a store the previous release wrote, one
+transaction with no count, see [Upgrades](#upgrades)),
 `verifying` (`done` of `total` oplog rows), `counting`, `starting` and `reconciling` (`done` of `total` databases whose
 drop the node is burying before it serves, [ADR-229](decisions.md), or collections it is sweeping of what a
 drop that reached them late left behind, [ADR-231](decisions.md); absent when
@@ -3014,19 +3016,24 @@ and the CLI it installed is not currently distributed ([ADR-193](decisions.md)).
 
 ## Upgrades
 
-KimmyDB runs one version in a cluster, and an upgrade that changes data wipes the
-data. The on-disk **storage schema** is checked on open, and 0.63.0 and later open only
-schema **13** (0.62.x opens only schema 12; 0.61.x opens only schema 11; 0.58.0 to 0.60.x open only schema 7):
+KimmyDB runs one version in a cluster. **From 0.64.0 an upgrade keeps the data:** a
+release opens the store and the backups of the release before it and upgrades them, one
+release at a time ([ADR-286](decisions.md)). The on-disk **storage schema** is checked on
+open. 0.64.0 writes schema **14**, opens a store of schema 14, and upgrades a store of
+schema **13**, 0.63.0's (0.63.x opens only schema 13; 0.62.x only 12; 0.61.x only 11):
 
 | Stored version | Behaviour |
 |---|---|
-| Older than this build | **Refused to start**, by name: the message names the build that wrote the store and says `0.63.0 does not upgrade stores; stop every member, wipe this data directory, start on an empty one and reseed.` If the store holds collections under names 0.62 reserves (a name that contains `.__stg.` or `.__rc.`, which 0.61 let a client make), the message also **lists them** (twenty, then how many more) and says what to do: 0.61.0 has no rename, so copy each collection to a new name and drop the original **on 0.61.0, before you wipe**, or the reseed will refuse the name. The list is read from the store without writing to it; a store that cannot be opened read-only (it needs repair) gets the message without the list, and the refusal of an older **backup** cannot list names at all. A store of this schema is never scanned: its stages and recreations hold such names legitimately. Nothing is written to the store |
+| The previous release's (schema 13, 0.63.x) | **Upgraded at the first start.** `kimmy.format` is raised to this build's schema first, so the previous release refuses the store from then on, and then one transaction brings the store to this build's schema; the start logs `upgrading the store` for each step (`from`, `to` and what it changes) and `upgraded the store` once. A stop before that commit leaves the store's rows as they were, and the next start upgrades it again |
+| Older than the previous release's | **Refused to start**, by name: the message names the build that wrote the store and says `This build upgrades a store or backup that 0.63.0 wrote (storage schema 13), and none older: stop every member, wipe this data directory, start on an empty one and reseed.` If the store holds collections under names 0.62 reserves (a name that contains `.__stg.` or `.__rc.`, which 0.61 let a client make), the message also **lists them** (twenty, then how many more) and says what to do: 0.61.0 has no rename, so copy each collection to a new name and drop the original **on 0.61.0, before you wipe**, or the reseed will refuse the name. The list is read from the store without writing to it; a store that cannot be opened read-only (it needs repair) gets the message without the list, and the refusal of an older **backup** cannot list names at all. A store of this schema is never scanned: its stages and recreations hold such names legitimately. Nothing is written to the store |
 | Equal | Opens normally |
 | Newer | **Refuses to start** |
 
 The check reads `kimmy.format` before the database is opened, and runs again
 after the open. `kimmyd restore` applies the same rule to a backup's schema: a
-backup written by 0.52 or older is refused. 0.53.0 has no schema 1 to 5
+backup of the previous release is restored and upgraded in the restore's own
+transaction, so the store it writes is this build's schema, and an older or a newer
+backup is refused with nothing written. 0.53.0 has no schema 1 to 5
 migration (it was removed with [ADR-251](decisions.md#adr-251--binary-_id-subtypes)),
 because a schema-5 store's binary `_id` keys mean something else, and a build
 cannot know that a layout it never wrote is safe to guess at.
@@ -3053,6 +3060,13 @@ is refused by name too. Every member must run one release.
 protocol 4 did one that spoke 3. A vector record carries the id of its set, `set`, and the whole stamp of the version of the document it
 was made from (`source_hlc`, `source_node`, `source_epoch`) and its `source_lives`, in the rows that travel in entries and in snapshot
 pages, and a record without them does not decode; snapshot replies also carry paged register carry, `name_swapped`, and register-divergence exchange fields. Every member must run one release.
+
+**Cluster protocol 6.** 0.64.0 speaks 6, and refuses a peer that speaks 5. The handshake
+also names each member's storage schema, and a member refuses a peer that keeps another
+schema, by name: `refusing a peer: this member keeps storage schema 14 …`. The schema
+guards a release that raises the schema without raising the protocol; between 0.63.0 and
+0.64.0 the protocol alone tells them apart. Neither guards a copy of a member's store put
+back on that member alone and started on 0.64.0 (see [Upgrades](#upgrades)).
 
 **Upgrading from 0.52.x or older to 0.53.0: stop all, wipe, start all, reseed.**
 1. Stop every member.
@@ -3132,6 +3146,65 @@ The stamps and the resume tokens that clients hold change with it: a stamp (`if_
 across the upgrade must discard it. **Rolling back:** stop every member, then start 0.60.x on
 the data directories moved aside at the upgrade.
 
+**Upgrading from 0.63.x to 0.64.0: stop all, start all. No wipe.** 0.64.0 opens a
+0.63.0 store and upgrades it to storage schema 14 at its first start, and restores a
+0.63.0 backup the same way. There is no mixed-version cluster: stop every member
+before starting any on 0.64.0.
+1. Take a backup of each member while it runs (`GET /v1/admin/backup`), as a second
+   way back.
+2. Stop every member.
+3. Copy each data directory aside, the whole directory, `kimmy.redb` with
+   `kimmy.format`, while the member is stopped: it is the rollback. Copy it; never
+   move it or hard-link it, since the upgrade rewrites the store in place and a link
+   shares the rewritten file.
+4. Start every member on 0.64.0. Each logs `upgrading the store` and then `upgraded
+   the store` with `from=13` and `to=14` once. Check `/readyz` on each and that
+   `/v1/topology` lists every member live.
+
+**The first start takes longer than a usual one.** The upgrade itself is one write
+transaction, and `/readyz` reports it as the phase `upgrading`. A step that rewrites rows
+first checks the volume has room for a second copy of the store, and refuses to begin,
+changing nothing, if it has not (0.64.0's step rewrites none). After the upgrade the
+first start of a new build re-derives what a store keeps beside its rows, the live counts
+and digests (`counting`) and the checks over the oplog (`verifying`), over the whole
+store: longer the larger it is. A stop at any moment is safe: the next start on 0.64.0
+finishes the upgrade, and 0.63.0 refuses the store from the moment the upgrade begins.
+Give the first start the time it needs: a supervisor or orchestrator that restarts a member
+whose open is slow (a liveness probe on `/readyz`, a start timeout) begins the upgrade again
+each time and never lets a long one finish. `/healthz` answers while the store opens.
+
+**There is no downgrade.** 0.63.0 refuses a store 0.64.0 has opened, as a store a newer
+build wrote (`storage schema 14`), and writes nothing to it; it refuses a backup 0.64.0
+took the same way. A backup restores on the release that took it and on the next one, and
+on no other.
+
+**Rolling back puts back every member together, on 0.63.0, and loses every write made
+after the upgrade:** stop every member, put back the data directories copied aside at
+step 3 in place of each one, and start every member on 0.63.0. What was written on 0.64.0
+is in none of them, and no member brings it back. A 0.63.0 backup restored on 0.63.0 is
+the other way back.
+
+**Never put a set-aside copy back on one member alone, under any build.** Started on
+0.64.0, the copy is upgraded again and rejoins under the epoch it kept: the writes that
+member made after the copy are lost to the other members, while what it tells them it
+holds says they are not. Started on 0.63.0, it is refused by the members on 0.64.0. To
+redo one member, wipe its data directory and let it rejoin, or restore a backup with
+`kimmyd restore`, which gives the member a new epoch.
+
+**A stream client or webhook receiver can be ahead of a rolled-back cluster.** It was sent
+writes made on 0.64.0 that the cluster no longer holds, and nothing retracts them: re-read
+what it keeps from the cluster after a rollback.
+
+A resume token issued after the upgrade names entries no member holds, so it cannot resume
+where it stood: expect it to be refused (`410 resume_token_expired`) or to wait (`503
+resume_not_yet`). Open a new stream from a fresh read instead. A webhook receiver that
+keeps its own place (`receiverToken`) holds such a token too; one that keeps no place goes
+back with the store to where its webhook stood at the upgrade, keeps what it was sent on
+0.64.0, and is then sent every new write.
+
+0.64.0 is built on redb 5.0, as 0.63.0 is: a release that moves to another redb minor says
+so here, and how its store crosses it.
+
 **Upgrading from 0.62.x to 0.63.0: stop all, wipe, start all, reseed.** **The storage schema is 13,
 the cluster protocol is 5, and the storage engine is redb 5.0.1 (upgraded from redb 4.6.0, a storage
 engine boundary under ADR-190), so 0.63.0 refuses a 0.62 store and a 0.62 backup by name, and writes
@@ -3191,8 +3264,11 @@ built on. 0.54.0 moved from redb 4.3 to 4.4, so it refuses a store 0.53.0 wrote
 (`stop every member, wipe this data directory, start on an empty one and
 reseed`), as 0.53.0 refuses one 0.54.0 wrote. The database and its sidecar are
 left byte for byte as they were, and nothing re-stamps an older record as the
-build's. A redb *patch* alone is not a boundary. A store of an older schema is
-refused the same way ([Upgrades](#upgrades)).
+build's. A redb *patch* alone is not a boundary. A store of a schema older than the
+previous release's is refused the same way, and one of the previous release's is
+upgraded ([Upgrades](#upgrades)): from the moment its upgrade begins, the release
+that wrote it refuses it, so the way back is the data directory copied aside before
+the upgrade.
 
 **A store is locked while a node has it open**, and a second start on the same
 data directory is refused as in use with nothing written, before the start
@@ -3222,9 +3298,10 @@ you move or copy a data directory.
 **A logical backup is the way out of a redb refusal.** A backup (`GET
 /v1/admin/backup`) holds documents and definitions, not redb's pages, and a
 restore (`kimmyd restore`) builds a new file with the restoring build's own
-redb. A backup of a different storage schema is refused before the restore
-creates any file. A restore writes a fresh `kimmy.format` for the build that
-ran it.
+redb. A backup of a newer storage schema, or of one older than the previous
+release's, is refused before the restore creates any file; one of the previous
+release's is upgraded as it is restored. A restore writes a fresh `kimmy.format`
+for the build that ran it.
 
 The start after a refusal still reports the run before it. See
 [What a shutdown logs](#what-a-shutdown-logs-and-what-a-start-says-about-the-last-one).

@@ -32978,3 +32978,54 @@ a subscription behind retention:* the receiver is the one that has to act, and i
   wait, a drop that is lost with its member, a receiver that had moved before a repair, a drop with no token, a rewound
   member that leaves or stops before the others learn of its rewind, two rewinds of one node with cluster membership
   off, a repair of the progress collection itself, and a read from a member that lags.
+
+## ADR-286 — A store and a backup of the previous release are upgraded where they lie
+
+**Status:** accepted, for 0.64.0. Amends [ADR-190](#adr-190--a-store-is-checked-before-it-is-opened-for-writing): from 0.64.0 an upgrade is stop all,
+start all, with no wipe. What an operator does is in [Operations](operations.md#upgrades); the contributor rule is in
+[Storage](storage.md#changing-what-is-stored-contributor-rule).
+
+**The case.** Every release from 0.53.0 to 0.63.0 that changed a stored form refused the stores and backups of the one
+before it, and the upgrade was stop all, wipe, start all, reseed. An operator with no outside copy of the data could not
+upgrade at all.
+
+**Decision.**
+1. **A build upgrades the stores and backups of the previous release, and refuses anything older.** `migrate.rs` holds
+   the storage schema (`SCHEMA_VERSION`, 14 in 0.64.0), the schema it upgrades from (`UPGRADES_FROM`, 13: 0.63.0's), and
+   one step to each schema between. 0.64.0's step to 14 changes no row: it is there so the path is run from the first
+   upgrading release. A store or backup of an older schema is refused, by name, before anything is written.
+2. **The upgrade is one write transaction, at the open and in the restore.** Before it begins the sidecar is raised to
+   the new schema, so the previous release refuses the store from that moment; a stop anywhere is finished by the next
+   start of the new build. The transaction runs the steps, forgets every snapshot pull in flight with the carry it
+   staged, and records the schema. A restore runs it after the backup's rows are written and before anything is
+   derived from them. A backup that records no schema is refused.
+3. **What applying an entry produces is stored data.** A step that changes the form of a row an entry writes rewrites
+   the entries in the oplog that would write the old form.
+4. **Cluster protocol 6 names the storage schema in the handshake,** and a member refuses a peer that keeps another
+   schema. It guards a release that raises the schema without raising the protocol; between 0.63.0 and 0.64.0 the
+   protocol alone tells the releases apart. It does not guard a copy put back on one member: started on the new build,
+   the copy is upgraded again and rejoins under the epoch it kept, with every write it made after the copy lost to the
+   others while its vectors claim them. **A set-aside copy goes back only on every member together, on the old
+   release; never on one member alone, under any build.** To redo one member, wipe it and let it rejoin, or restore a
+   backup with `kimmyd restore`, which mints a new epoch.
+5. **A resume token of the previous release is read,** as well as this release's, so a stream client or a webhook
+   receiver goes on across the upgrade.
+6. **The upgrade test seeds a store with the previous release's published binary,** pinned with its digest in
+   `scripts/previous-release`, upgrades it and a backup of it, and compares every row and the answers of a set of
+   requests before and after. It runs in CI.
+7. **redb stays at its minor version** (5.0.x for 0.64.0). A redb minor bump is not a step: it is its own
+   copy-out/copy-in upgrade, which copies every table out of the old file into a new one, as a restore writes a store.
+
+**Alternatives rejected.** *An upgrade that resumes from a marker in the store:* one transaction cannot leave half an
+upgrade, and redb keeps every page it replaces until the commit, which the check for room before a rewriting step
+covers. *A mixed-release cluster during a rolling upgrade:* every member would have to speak two protocols and read two
+forms of each row; stop all, start all stays the rule ([ADR-062](#adr-062--pre-10-semver-minors-may-break-patches-never-do-and-there-is-one-version)). *Upgrading from any older release:* each
+release carries one hop, and an operator two releases behind starts the release between first.
+
+**Costs.**
+- **No downgrade.** The previous release refuses an upgraded store and a backup of it. The way back is the copy of
+  each data directory taken while every member was stopped, put back on every member together and started on the
+  previous release, which loses every write made after the upgrade.
+- **The first start after an upgrade re-derives** the counts, digests and oplog checks a store keeps beside its rows,
+  over the whole store.
+- **A release that changes a stored form carries a step and its test,** and a release behind by two is refused.
