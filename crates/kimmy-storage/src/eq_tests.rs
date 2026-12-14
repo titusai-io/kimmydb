@@ -85,6 +85,7 @@ enum Kind {
     Stage,
     Bind,
     Recreate,
+    Abandon,
 }
 
 type Kinds = BTreeSet<Kind>;
@@ -101,6 +102,7 @@ fn kinds_of(facts: &[FoldFact]) -> Kinds {
             FoldKind::StageCreate { .. } => Some(Kind::Stage),
             FoldKind::Bind { .. } => Some(Kind::Bind),
             FoldKind::Recreate { .. } => Some(Kind::Recreate),
+            FoldKind::Abandon { .. } => Some(Kind::Abandon),
         })
         .collect()
 }
@@ -114,6 +116,7 @@ const CONVERTED: &[Kind] = &[
     Kind::Stage,
     Kind::Bind,
     Kind::Recreate,
+    Kind::Abandon,
 ];
 
 // -- What lifts a pin ------------------------------------------------------------------------

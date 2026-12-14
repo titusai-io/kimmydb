@@ -1,8 +1,8 @@
 //! The register of a logical name as a function of its facts: `kimmy_core::register_function`.
 //!
 //! `table.rs` holds the definition's answers for sets of facts (named rows, drawn sets, and three constructed families: of the dead binding,
-//! of the second binding of a stage (of a stage's valid bindings only the earliest is an event), and of an unbound stage whose
-//! deadline falls between a stage's two bindings;
+//! of the second binding of a stage (of a stage's valid bindings only the earliest is an event), of an unbound stage whose
+//! deadline falls between a stage's two bindings, and of a stage's withdrawal by its creator;
 //! generated from `u14_fold.py`, its sha in the table's header), so that the product's function and the definition cannot drift. Every
 //! case is in exactly one of three groups by the facts it holds, one test each: no stage fact (`plain`), stage facts and no database drop
 //! (`staged`), and both (`dbdrop`). The named rows are a second look at cases that are already in those groups. The rest: a database
@@ -10,8 +10,6 @@
 //! one `hlc` is the drop's, the rows of `tie_rows.rs` and the cases of `tie_table.rs` say what two facts at one `hlc` come to (the
 //! table has none), a set no cluster can write is still answered, and which entry kinds are a touch.
 
-// no case holds a stage's withdrawal (`Kind::Abandon`): it is in the table's types so that their form does not change with its rule
-#[allow(dead_code)]
 mod table;
 mod tie_rows;
 mod tie_table;
@@ -45,7 +43,7 @@ fn fact(f: &Fact) -> FoldFact {
         Kind::Bind => FoldKind::Bind { physical: physical() },
         Kind::Recreate => FoldKind::Recreate { physical: physical() },
         Kind::Touch => FoldKind::Touch,
-        Kind::Abandon => panic!("no case holds a stage's withdrawal: it has no rule yet"),
+        Kind::Abandon => FoldKind::Abandon { physical: physical() },
     };
     FoldFact { stamp: st(f.hlc, f.origin), kind }
 }
@@ -174,7 +172,7 @@ fn is_dbdrop(case: &Case) -> bool {
 
 #[test]
 fn the_partition_covers_every_case_once() {
-    assert_eq!(MODEL_SHA, "dd821284ee315720", "the definition the table was generated from");
+    assert_eq!(MODEL_SHA, "1e10a495b853f3d8", "the definition the table was generated from");
     let mut counts = [0usize; 3];
     for (i, case) in CASES.iter().enumerate() {
         let of = [is_plain(case), is_staged(case), is_dbdrop(case)];
@@ -268,6 +266,126 @@ fn a_later_binding_of_a_stage_changes_nothing() {
         );
     }
     assert!(compared >= 80, "{compared} cases hold a later binding of a stage");
+}
+
+/// The abandons of `case` its `invalid` column does not list: from the stage's creator.
+fn abandons(case: &Case) -> Vec<&Fact> {
+    case.facts
+        .iter()
+        .enumerate()
+        .filter(|(i, f)| f.kind == Kind::Abandon && !case.invalid.contains(i))
+        .map(|(_, f)| f)
+        .collect()
+}
+
+/// Whether a binding of `abandon`'s stage, one `invalid` does not list, is stamped below it.
+fn bound_below(case: &Case, abandon: &Fact) -> bool {
+    case.facts.iter().enumerate().any(|(i, f)| {
+        f.kind == Kind::Bind
+            && f.name == abandon.name
+            && f.hlc < abandon.hlc
+            && !case.invalid.contains(&i)
+    })
+}
+
+/// The facts of `case` without the ones `out` holds.
+fn facts_without(case: &Case, out: &[&Fact]) -> Vec<FoldFact> {
+    case.facts.iter().filter(|f| !out.iter().any(|o| std::ptr::eq(*o, *f))).map(fact).collect()
+}
+
+/// An abandon with a binding of its stage below it is history: the function answers as it does without it, in every column but
+/// `invalid` (which lists neither).
+#[test]
+fn an_abandon_above_a_binding_of_its_stage_changes_nothing() {
+    let mut compared = 0;
+    for (i, case) in CASES.iter().enumerate() {
+        let above: Vec<&Fact> =
+            abandons(case).into_iter().filter(|a| bound_below(case, a)).collect();
+        if above.is_empty() {
+            continue;
+        }
+        compared += 1;
+        assert_eq!(
+            fold(IDENTITY, &facts_of(case)),
+            fold(IDENTITY, &facts_without(case, &above)),
+            "case {i} {:?}: with and without the abandons above a binding of their stage",
+            case.tag
+        );
+    }
+    assert!(compared >= 25, "{compared} cases hold an abandon above a binding of its stage");
+}
+
+/// No abandon changes what is served, the register, `superseded` or the floor, or ends anything but its own stage: the function
+/// answers the case without its abandons alike but for the abandoned stages' `alive` and `dead`.
+#[test]
+fn an_abandon_ends_its_own_stage_and_nothing_else() {
+    let (mut compared, mut ended) = (0, 0);
+    for (i, case) in CASES.iter().enumerate() {
+        let all: Vec<&Fact> = case.facts.iter().filter(|f| f.kind == Kind::Abandon).collect();
+        if all.is_empty() {
+            continue;
+        }
+        compared += 1;
+        let names: BTreeSet<&str> = all.iter().map(|f| f.name).collect();
+        let (with, without) =
+            (fold(IDENTITY, &facts_of(case)), fold(IDENTITY, &facts_without(case, &all)));
+        let other = |answer: &Answer| {
+            let alive: BTreeMap<String, Hlc> = answer
+                .alive
+                .iter()
+                .filter(|(p, _)| !names.contains(p.as_str()))
+                .map(|(p, h)| (p.clone(), *h))
+                .collect();
+            let dead: BTreeMap<String, Stamp> = answer
+                .dead
+                .iter()
+                .filter(|(p, _)| !names.contains(p.as_str()))
+                .map(|(p, s)| (p.clone(), *s))
+                .collect();
+            (
+                answer.serves.clone(),
+                answer.floor,
+                answer.identity_stands,
+                alive,
+                dead,
+                answer.register.clone(),
+                answer.superseded.clone(),
+            )
+        };
+        assert_eq!(
+            other(&with),
+            other(&without),
+            "case {i} {:?}: an abandon changed more than its stage",
+            case.tag
+        );
+        // the stage ends at the abandon's own stamp: without it the stage stands, or ends later (its doom, a drop above)
+        ended += usize::from(
+            abandons(case).iter().any(|a| with.dead.get(a.name) == Some(&st(a.hlc, a.origin))),
+        );
+    }
+    assert!(compared >= 200, "{compared} cases hold an abandon");
+    // the table's class `an_abandon_that_buries_its_stage`
+    assert!(ended >= 80, "{ended} cases hold an abandon that ends its stage");
+}
+
+/// A binding of a stage stamped above that stage's abandon in effect is history (the definition's rule): its creator never binds a stage
+/// it abandoned, so no cluster writes one, and the table never draws it. The function answers as it does without the binding.
+#[test]
+fn a_binding_above_its_stages_abandon_is_history() {
+    let f =
+        |kind, hlc, deadline| Fact { kind, origin: 0, hlc, name: "S20", deadline, db_entry: None };
+    let created = Fact { name: IDENTITY, ..f(Kind::Create, 10, 0) };
+    let facts =
+        [created, f(Kind::StageCreate, 20, 100), f(Kind::Abandon, 30, 0), f(Kind::Bind, 40, 0)];
+    let with: Vec<FoldFact> = facts.iter().map(fact).collect();
+    let answer = fold(IDENTITY, &with);
+    assert_eq!(
+        answer,
+        fold(IDENTITY, &with[..3]),
+        "the binding above the abandon changed the answer"
+    );
+    assert_eq!(answer.serves, Serves::Identity, "the abandoned stage is not served");
+    assert_eq!(answer.dead.get("S20"), Some(&st(30, 0)), "the stage ends at its abandon");
 }
 
 /// A small deterministic generator.
@@ -444,6 +562,26 @@ fn the_function_table_exercises_every_branch_it_is_meant_to() {
                 _ => false,
             }
         })
+    });
+    // the constructed family of the abandon (200 cases, 40 of each shape)
+    at_least("an abandon from another origin than its stage's creation", 33, &|c| {
+        c.invalid.iter().any(|&i| c.facts[i].kind == Kind::Abandon)
+    });
+    at_least("an abandon above a binding of its stage", 25, &|c| {
+        abandons(c).into_iter().any(|a| bound_below(c, a))
+    });
+    at_least("an abandon and another stage's binding", 33, &|c| {
+        let ours: BTreeSet<&str> = abandons(c).iter().map(|a| a.name).collect();
+        !ours.is_empty()
+            && c.facts.iter().enumerate().any(|(i, f)| {
+                f.kind == Kind::Bind && !ours.contains(f.name) && !c.invalid.contains(&i)
+            })
+    });
+    at_least("an abandon above a database drop", 19, &|c| {
+        abandons(c).into_iter().any(|a| database_drops(c).any(|d| d.hlc < a.hlc))
+    });
+    at_least("an abandon below a database drop", 17, &|c| {
+        abandons(c).into_iter().any(|a| database_drops(c).any(|d| d.hlc > a.hlc))
     });
     at_least("a case that begins with no collection", 120, &|c| {
         !c.facts.iter().any(|f| f.kind == Kind::Create && f.hlc == 0)
