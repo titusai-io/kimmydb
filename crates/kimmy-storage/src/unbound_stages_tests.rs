@@ -1,0 +1,156 @@
+//! The stages of this member's own origin that no binding names (ADR-272, decision 9): the question the restart scan asks before it
+//! abandons. A stage is listed only while it is alive here, made under this member's current origin, and named by no binding known
+//! here, in effect or parked.
+
+use kimmy_core::{CollectionBind, CollectionId, Hlc, MergePolicy, OpKind, OplogEntry, Stamp};
+
+use crate::Engine;
+use crate::gone_arm_guard_tests::{engine, everything, window};
+use crate::physical_now_ms;
+
+const DB: &str = "app";
+const STAGE: &str = "orders.__stg.a1";
+const LATER: &str = "orders.__stg.a2";
+
+fn creation_of(by: &Engine, stage: &str) -> OplogEntry {
+    let id = CollectionId::derive(DB, stage);
+    everything(by)
+        .into_iter()
+        .find(|e| e.kind == OpKind::CreateCollection && e.collection == id)
+        .expect("the stage's creation is in the oplog")
+}
+
+/// The binding of `orders` to `physical`, by `by`, stamped just above `above`.
+fn bind_above(by: &Engine, above: &OplogEntry, physical: &str) -> OplogEntry {
+    OplogEntry {
+        stamp: Stamp::new(Hlc::new(above.stamp.hlc.wall_ms + 1, 0), by.node_id(), by.epoch()),
+        kind: OpKind::BindCollection,
+        collection: CollectionId::derive(DB, "orders"),
+        doc_id: None,
+        body: Some(
+            bson::serialize_to_vec(&CollectionBind {
+                db: DB.into(),
+                name: "orders".into(),
+                physical: physical.into(),
+            })
+            .unwrap(),
+        ),
+        meta: None,
+    }
+}
+
+fn listed(e: &Engine) -> Vec<String> {
+    e.unbound_stages_of_this_origin().unwrap().into_iter().map(|s| s.physical).collect()
+}
+
+fn a_minute_away() -> Hlc {
+    Hlc::new(physical_now_ms() + 60_000, 0)
+}
+
+#[test]
+fn a_stage_this_origin_made_and_never_bound_is_listed_and_once_bound_it_is_not() {
+    let (e, _d) = engine();
+    e.create_collection(DB, "orders").unwrap();
+    e.create_stage(DB, STAGE, MergePolicy::Document, a_minute_away()).unwrap();
+    let stages = e.unbound_stages_of_this_origin().unwrap();
+    assert_eq!(stages.len(), 1, "the question lists a stage it holds: {stages:?}");
+    let stage = &stages[0];
+    assert_eq!(
+        (stage.db.as_str(), stage.logical.as_str(), stage.physical.as_str()),
+        (DB, "orders", STAGE)
+    );
+    assert_eq!(stage.created, creation_of(&e, STAGE).stamp);
+
+    window(&e, &[bind_above(&e, &creation_of(&e, STAGE), STAGE)]);
+    assert_eq!(
+        e.resolve(DB, "orders").unwrap().physical,
+        STAGE,
+        "premise: the binding is in effect"
+    );
+    assert!(listed(&e).is_empty(), "a bound stage is not listed");
+}
+
+/// A binding known ahead of its position (a replay that brought it back with no window behind it) counts as a binding: the stage is
+/// not listed while the binding is parked, and not after it takes effect either.
+#[test]
+fn a_parked_binding_of_a_stage_of_this_origin_counts_as_a_binding() {
+    let (e, _d) = engine();
+    e.create_collection(DB, "orders").unwrap();
+    e.create_stage(DB, STAGE, MergePolicy::Document, a_minute_away()).unwrap();
+    let bind = bind_above(&e, &creation_of(&e, STAGE), STAGE);
+    e.apply_batch(std::slice::from_ref(&bind)).unwrap();
+    {
+        let txn = e.begin_write(crate::WriterHolder::Ddl).unwrap();
+        let parked = crate::register::parked(&txn, DB, "orders").unwrap();
+        let held = crate::register::timeline(&txn, DB, "orders").unwrap();
+        txn.abort().unwrap();
+        assert_eq!(
+            parked.earliest_binding_of(STAGE),
+            Some(bind.stamp),
+            "premise: the binding is parked"
+        );
+        assert_eq!(held.earliest_binding_of(STAGE), None, "premise: and not in effect");
+    }
+    assert_eq!(
+        e.resolve(DB, "orders").unwrap().physical,
+        "orders",
+        "premise: the name still serves the identity"
+    );
+    assert!(listed(&e).is_empty(), "a stage whose binding is parked is not listed");
+
+    window(&e, &[bind]);
+    assert_eq!(
+        e.resolve(DB, "orders").unwrap().physical,
+        STAGE,
+        "the release puts the stage in view"
+    );
+    assert!(listed(&e).is_empty());
+}
+
+/// A stage another origin made is not this member's to abandon, though it holds it unbound; the member that made it lists it.
+#[test]
+fn a_stage_another_origin_made_is_not_listed() {
+    let (a, _da) = engine();
+    let (b, _db) = engine();
+    b.create_collection(DB, "orders").unwrap();
+    b.create_stage(DB, STAGE, MergePolicy::Document, a_minute_away()).unwrap();
+    window(&a, &everything(&b));
+    assert!(a.get_collection(DB, STAGE).is_ok(), "premise: the stage is held here, unbound");
+    assert!(listed(&a).is_empty(), "another origin's stage is not listed");
+    assert_eq!(listed(&b), vec![STAGE.to_string()], "its maker lists it");
+}
+
+/// A stage an earlier epoch of this node made is another origin's: after a rewind and the open that mints a new epoch, the stage is
+/// alive and not listed. The node alone does not make the origin.
+#[test]
+fn a_stage_an_earlier_epoch_of_this_node_made_is_not_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kimmy.redb");
+    let (node, epoch) = {
+        let e = Engine::open(&path).unwrap();
+        e.create_collection(DB, "orders").unwrap();
+        e.create_stage(DB, STAGE, MergePolicy::Document, a_minute_away()).unwrap();
+        assert_eq!(listed(&e), vec![STAGE.to_string()], "premise: its maker lists it");
+        let above = everything(&e).iter().map(|x| x.stamp.hlc).max().unwrap();
+        e.rewind_to(above).unwrap();
+        (e.node_id(), e.epoch())
+    };
+    let e = Engine::open(&path).unwrap();
+    assert_eq!(e.node_id(), node, "premise: the same node");
+    assert_ne!(e.epoch(), epoch, "premise: the open after the rewind minted a new epoch");
+    assert!(e.get_collection(DB, STAGE).is_ok(), "the stage is alive");
+    assert!(listed(&e).is_empty(), "and made under another origin, so not listed");
+}
+
+/// A buried stage is not listed: a stage whose deadline is its own creation, doomed when a later stage of the name is bound above it.
+#[test]
+fn a_buried_stage_of_this_origin_is_not_listed() {
+    let (e, _d) = engine();
+    e.create_collection(DB, "orders").unwrap();
+    e.create_stage(DB, STAGE, MergePolicy::Document, Hlc::ZERO).unwrap();
+    e.create_stage(DB, LATER, MergePolicy::Document, a_minute_away()).unwrap();
+    assert_eq!(listed(&e).len(), 2, "premise: both stages are listed while alive and unbound");
+    window(&e, &[bind_above(&e, &creation_of(&e, LATER), LATER)]);
+    assert!(e.get_collection(DB, STAGE).is_err(), "premise: the earlier stage was buried");
+    assert!(listed(&e).is_empty(), "a buried stage and a bound one: nothing is listed");
+}

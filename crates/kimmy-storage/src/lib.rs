@@ -287,6 +287,11 @@ mod rule_b_tests;
 #[cfg(test)]
 mod one_binding_tests;
 
+pub mod unbound_stages;
+
+#[cfg(test)]
+mod unbound_stages_tests;
+
 #[cfg(test)]
 mod release_effect_tests;
 

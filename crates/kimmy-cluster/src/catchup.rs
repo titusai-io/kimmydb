@@ -358,6 +358,13 @@ pub struct CatchUp {
     /// counting peer reached that closes a gate the wait had opened. What an open
     /// change stream waits on to end when the member starts refusing.
     changes: tokio::sync::watch::Sender<u64>,
+    /// Whether this run has decided what it does about the replay of its own origin: armed it ([`Self::arm_replay`]) or
+    /// forgotten it ([`Self::forget_replay`]). Until then "not armed" says nothing, so the abandon of this member's own
+    /// unbound stages waits for it (ADR-272, decision 9).
+    replay_decided: AtomicBool,
+    /// Bumped whenever the abandon of this member's own unbound stages may have become allowed: the replay settled or was
+    /// forgotten, the marker was cleared, the guard let go. What the restart scan waits on ([`Self::abandons_allowed`]).
+    abandon_gate: tokio::sync::watch::Sender<u64>,
     /// The replay of this member's own origin (ADR-202): armed at the start of a
     /// clustered member, answered by each peer once per run.
     replay: Mutex<Replay>,
@@ -685,6 +692,8 @@ impl CatchUp {
             counting_ms: AtomicU64::new(0),
             ticked: AtomicBool::new(false),
             changes: tokio::sync::watch::channel(0).0,
+            replay_decided: AtomicBool::new(false),
+            abandon_gate: tokio::sync::watch::channel(0).0,
             replay: Mutex::new(Replay::default()),
             state: Mutex::new(State {
                 marker: None,
@@ -829,8 +838,43 @@ impl CatchUp {
         self.restart_replay_clocks(Instant::now());
         self.guard_hold.store(false, std::sync::atomic::Ordering::SeqCst);
         *self.guard_waits.lock() = None;
-        // Wakes what waits for it ([`Self::guard_released`]).
+        // Wakes what waits for it ([`Self::guard_released`], [`Self::abandons_allowed`]).
         self.changes.send_modify(|n| *n += 1);
+        self.abandon_gate.send_modify(|n| *n += 1);
+    }
+
+    /// Whether this member may abandon the stages of its own origin that no binding names (ADR-272, decision 9): this run has
+    /// decided its replay, the replay of its own origin is settled, the catching-up marker is clear, and the guard does not hold
+    /// it. No time bound of its own: a clustered member that reaches no peer never gets here, and its stages wait for the name's
+    /// next event. So a clustered member whose seeds name only itself, and that SWIM shows no peer, never has its replay answered,
+    /// and the scan abandons none of its orphaned stages; with clustering off the replay is forgotten at the start and the scan runs. A member that answered
+    /// the replay with nothing settles it as one that held the binding would, and a member absent for the dwell no longer owes it:
+    /// a binding only such a member holds is not waited for (`docs/operations.md`, the residual of a volume rollback). A writer restored to an earlier copy of its store under the same epoch finds a stage it bound unbound until the
+    /// replay brings the binding back, and an abandon before that would bury a stage the other members serve; a marker set by a
+    /// whole-database pull holds it until the grant has carried the register.
+    pub fn abandons_may_run(&self) -> bool {
+        self.replay_decided.load(Relaxed)
+            && !self.held_by_guard()
+            && !self.replay_armed()
+            && !self.is_set()
+    }
+
+    /// Wait until [`Self::abandons_may_run`]: at once where it already may. It never returns while the gate is shut: a closed
+    /// channel (which `self` holding its sender rules out) waits for ever rather than open it.
+    pub async fn abandons_allowed(&self) {
+        // Subscribed before the gate is read, so that a change between the two is seen.
+        let mut changed = self.abandon_gate.subscribe();
+        while !self.abandons_may_run() {
+            if changed.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    /// A receiver that is woken whenever [`Self::abandons_may_run`] may have become true. The restart scan runs again at each
+    /// wake, since a replay or a whole-database pull can bring back a stage of this origin that the store did not hold at the open.
+    pub fn subscribe_abandon_gate(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.abandon_gate.subscribe()
     }
 
     /// Start again, at `now`, what the arming of the replay started the clock of (ADR-212): the
@@ -1476,6 +1520,7 @@ impl CatchUp {
         self.page_moving.store(false, Relaxed);
         drop(state);
         info!(how, "the catching-up marker was cleared");
+        self.abandon_gate.send_modify(|n| *n += 1);
     }
 
     /// The operator's clear: deleting the file takes effect live. Called every
@@ -1567,6 +1612,7 @@ impl CatchUp {
         replay.origins.extend(named.iter().copied());
         replay.pass_names = named;
         replay.armed = true;
+        self.replay_decided.store(true, Relaxed);
         replay.floor = floor;
         replay.floor_unclamped = lowest;
         replay.floor_existed = existing.is_some();
@@ -2152,6 +2198,7 @@ impl CatchUp {
                     "every member that can answer has answered the replay of this member's own \
                      origin"
                 );
+                self.abandon_gate.send_modify(|n| *n += 1);
             }
             Settled::NobodyRead { event, floor, floor_above, answered } => {
                 // All of it in the message: the event, the floor, and who answered.
@@ -2184,6 +2231,8 @@ impl CatchUp {
             replay.owing.clear();
         }
         kimmy_storage::blocking(|| remove_replay_floor(&file));
+        self.replay_decided.store(true, Relaxed);
+        self.abandon_gate.send_modify(|n| *n += 1);
     }
 
     fn replay_floor_path(&self) -> PathBuf {
@@ -6658,5 +6707,171 @@ mod tests {
         f.catchup.clear("a rule");
         prove(&f.catchup, 5).unwrap();
         assert_eq!(end(&f, Instant::now()), marked_as(CatchUpReason::Restored));
+    }
+
+    // -- the gate the restart scan's abandon waits on (ADR-272, decision 9) -------------------------------------------------
+
+    /// A clustered start: the replay of its own origin armed, then settled by the one member there is. Until the settle the gate
+    /// is shut; at the settle it opens and wakes what waits on it, with nothing else poking it.
+    #[test]
+    fn the_abandon_gate_is_shut_until_the_replay_of_this_origin_is_settled_and_wakes_at_the_settle()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let catchup = CatchUp::open(dir.path(), Duration::from_secs(120));
+        assert!(
+            !catchup.abandons_may_run(),
+            "before this run has decided its replay, \"not armed\" proves nothing"
+        );
+        let t0 = Instant::now();
+        catchup.arm_replay_at(kimmy_core::Hlc::new(50, 0), None, t0).unwrap();
+        assert!(catchup.replay_armed(), "premise: the replay is armed");
+        assert!(!catchup.abandons_may_run(), "armed and not settled");
+        let mut gate = catchup.subscribe_abandon_gate();
+        gate.mark_unchanged();
+        note(&catchup, &[1, 9], &[1], t0);
+        catchup.replay_finished(node(1));
+        catchup.replay_settle();
+        assert!(!catchup.replay_armed(), "premise: the replay settled");
+        assert!(catchup.abandons_may_run(), "settled, no marker, no guard");
+        assert!(gate.has_changed().unwrap(), "and the settle woke what waits on the gate");
+    }
+
+    /// A clustered member that never reaches a peer keeps its replay armed however long it runs, past the wait and the dwell: no
+    /// time bound opens the gate, so it abandons nothing.
+    #[test]
+    fn a_member_that_reaches_no_peer_never_opens_the_abandon_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let catchup = CatchUp::open(dir.path(), Duration::from_secs(120));
+        let t0 = Instant::now();
+        catchup.arm_replay_at(kimmy_core::Hlc::new(50, 0), None, t0).unwrap();
+        let late = t0 + catchup.dwell() + Duration::from_secs(3600);
+        for at in [t0, t0 + catchup.dwell(), late] {
+            note(&catchup, &[9], &[], at);
+            catchup.replay_settle();
+            assert!(catchup.replay_armed(), "nobody has answered at {:?}", at - t0);
+            assert!(!catchup.abandons_may_run(), "the gate stays shut at {:?}", at - t0);
+        }
+    }
+
+    /// Clustering off: the replay is forgotten at the start, and the gate opens at once.
+    #[test]
+    fn with_clustering_off_the_abandon_gate_opens_when_the_replay_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let catchup = CatchUp::open(dir.path(), Duration::from_secs(120));
+        let mut gate = catchup.subscribe_abandon_gate();
+        gate.mark_unchanged();
+        catchup.forget_replay();
+        assert!(catchup.abandons_may_run());
+        assert!(gate.has_changed().unwrap(), "the decision woke what waits on the gate");
+    }
+
+    /// The marker holds the gate shut after the replay has settled, also where the member is not gated (the wait has run out),
+    /// and its clear opens it and wakes what waits.
+    #[test]
+    fn the_catching_up_marker_holds_the_abandon_gate_shut_and_its_clear_opens_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let catchup = CatchUp::open(dir.path(), Duration::from_millis(1));
+        catchup.forget_replay();
+        catchup.mark(CatchUpReason::Snapshot).unwrap();
+        assert!(catchup.is_set(), "premise: the marker is set");
+        assert!(!catchup.abandons_may_run(), "the marker holds the gate");
+        catchup.first_tick(Instant::now());
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            !catchup.gated(Instant::now()),
+            "premise: the wait has run out, so the member is not gated"
+        );
+        assert!(!catchup.abandons_may_run(), "and the marker still holds the gate");
+        let mut gate = catchup.subscribe_abandon_gate();
+        gate.mark_unchanged();
+        catchup.clear("a rule");
+        assert!(catchup.abandons_may_run(), "cleared");
+        assert!(gate.has_changed().unwrap(), "and the clear woke what waits on the gate");
+    }
+
+    /// The mistaken-restore guard's hold shuts the gate, and its release opens it.
+    #[test]
+    fn the_guard_hold_shuts_the_abandon_gate_until_its_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let catchup = CatchUp::open(dir.path(), Duration::from_secs(120));
+        catchup.forget_replay();
+        catchup.hold_for_guard();
+        assert!(!catchup.abandons_may_run());
+        let mut gate = catchup.subscribe_abandon_gate();
+        gate.mark_unchanged();
+        catchup.release_guard_hold();
+        assert!(catchup.abandons_may_run());
+        assert!(gate.has_changed().unwrap());
+    }
+
+    /// What the scan awaits returns on the settle alone, unpoked, within a bounded time.
+    #[test]
+    fn a_waiter_on_the_abandon_gate_returns_at_the_settle_unpoked() {
+        let dir = tempfile::tempdir().unwrap();
+        let catchup = Arc::new(CatchUp::open(dir.path(), Duration::from_secs(120)));
+        let t0 = Instant::now();
+        catchup.arm_replay_at(kimmy_core::Hlc::new(50, 0), None, t0).unwrap();
+        let waiter = {
+            let catchup = Arc::clone(&catchup);
+            std::thread::spawn(move || {
+                let rt =
+                    tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+                rt.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(10), catchup.abandons_allowed())
+                        .await
+                        .is_ok()
+                })
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!waiter.is_finished(), "the waiter waits while the replay is armed");
+        note(&catchup, &[1, 9], &[1], t0);
+        catchup.replay_finished(node(1));
+        catchup.replay_settle();
+        assert!(waiter.join().unwrap(), "the waiter returned at the settle, before its bound");
+    }
+
+    /// Two peers: one answers the replay with nothing, the other is gone and stays gone. Past the dwell the absent one no longer
+    /// owes, the replay settles on the empty answer, and the gate opens and wakes its waiter: what the product does, and the
+    /// residual `docs/operations.md` names (a binding only the absent peer holds is not waited for).
+    #[test]
+    fn with_one_peer_answering_empty_and_the_other_gone_past_the_dwell_the_abandon_gate_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let catchup = Arc::new(CatchUp::open(dir.path(), Duration::from_secs(120)));
+        let t0 = Instant::now();
+        catchup.arm_replay_at(kimmy_core::Hlc::new(50, 0), None, t0).unwrap();
+        let dwell = catchup.dwell();
+        let waiter = {
+            let catchup = Arc::clone(&catchup);
+            std::thread::spawn(move || {
+                let rt =
+                    tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+                rt.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(10), catchup.abandons_allowed())
+                        .await
+                        .is_ok()
+                })
+            })
+        };
+        note(&catchup, &[1, 2, 9], &[1], t0);
+        catchup.replay_finished(node(1));
+        catchup.replay_settle();
+        assert!(!catchup.abandons_may_run(), "member 2 is listed and has not answered");
+        let t1 = t0 + Duration::from_secs(5);
+        for at in [t1, t1 + dwell - Duration::from_secs(1)] {
+            note(&catchup, &[1, 9], &[], at);
+            catchup.replay_settle();
+            assert!(!catchup.abandons_may_run(), "member 2 has not been gone for the dwell");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!waiter.is_finished(), "the waiter waits while member 2 owes");
+        note(&catchup, &[1, 9], &[], t1 + dwell);
+        catchup.replay_settle();
+        assert!(
+            !catchup.replay_armed(),
+            "member 2 has left, and the empty answer settles the replay"
+        );
+        assert!(catchup.abandons_may_run(), "the gate opens");
+        assert!(waiter.join().unwrap(), "and the waiter returned at the settle, unpoked");
     }
 }

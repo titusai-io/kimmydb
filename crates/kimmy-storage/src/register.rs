@@ -2332,6 +2332,22 @@ pub(crate) fn not_alive_stage_ids(txn: &redb::ReadTransaction) -> Result<Vec<Vec
     Ok(out)
 }
 
+/// The stage rows this member holds whose collection is alive here: what the restart scan's question reads (ADR-272, decision 9,
+/// `Engine::unbound_stages_of_this_origin`). A buried stage's row outlives its collection, and is not listed.
+pub(crate) fn alive_stage_rows(txn: &redb::ReadTransaction) -> Result<Vec<StageRow>> {
+    let stages = txn.open_table(tables::REGISTER_STAGES)?;
+    let collections = txn.open_table(tables::COLLECTIONS)?;
+    let mut out = Vec::new();
+    for row in stages.iter()? {
+        let (key, value) = row?;
+        let stage = stage_row_meta(key.value(), value.value()).map_err(corrupt)?;
+        if collections.get((stage.db.as_str(), stage.physical.as_str()))?.is_some() {
+            out.push(stage);
+        }
+    }
+    Ok(out)
+}
+
 /// Name the ids in `unnamed` (the ids of logical names, which a register event is keyed by) from the names table: a row held under the id
 /// whose physical is the logical name itself names the identity. An id with no such row stays unnamed. The table is looked for before it is
 /// opened, since opening a table in a write transaction creates it.
