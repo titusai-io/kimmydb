@@ -10,6 +10,12 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
+## Unreleased
+
+### Added
+
+- **A pipeline on the database that starts from `$documents`: `POST /v1/db/{db}/aggregate`.** Its first stage is `$documents`, an array of documents or an expression that gives one, and the rest is any pipeline the collection route takes: a `$lookup` or `$unionWith` reads collections of the database, and a `$merge` or `$out` writes. It needs `read` on the database, and the documents count against the pipeline's document and memory limits. `$unionWith` takes its pipeline-only form, with no `coll`, when that pipeline begins with `$documents`. `$documents` is refused anywhere else, inside a `$facet` and a `$lookup` sub-pipeline included, and a `$lookup` without `from` stays refused. See [`$documents`](docs/aggregation.md#documents).
+
 ## 0.63.1 - 2026-12-14
 
 A no-wipe patch: the storage schema stays **13** and the cluster protocol stays **5**. Stop every member and start them all on the new build; a cluster still runs one release.

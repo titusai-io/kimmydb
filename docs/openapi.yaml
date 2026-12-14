@@ -1853,6 +1853,121 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
 
+  /v1/db/{db}/aggregate:
+    parameters:
+      - $ref: "#/components/parameters/Db"
+    post:
+      tags: [documents]
+      operationId: aggregateDatabase
+      summary: Run a pipeline that begins with `$documents`, or plan it.
+      description: |
+        A pipeline that reads no collection first: it **must begin with
+        `$documents`**, and any other first stage is `400`. `$documents` takes
+        an array of documents, or an expression evaluated with no input
+        document that gives one; a value that is not an array, or an element
+        that is not a document, is `400`. The documents count against
+        `aggregate.max_documents` and the pipeline's memory like a
+        collection's. See `docs/aggregation.md`.
+
+        Later stages are the ones the collection route takes. A `$lookup`
+        reads its `from` collection in this database; a `$unionWith` with a
+        `coll` reads that collection, and one without a `coll` runs its
+        pipeline, which must then begin with `$documents`. Inside a `$facet` or a
+        `$lookup` sub-pipeline, at any depth, `$documents` and a `$unionWith`
+        without `coll` are `400`. The documents of an array are expressions: a
+        string that begins with `$` is a field path, so write one as
+        `{"$literal": "$5"}`.
+
+        The route needs `read` on the database. Every collection the pipeline
+        reads is in that database, so that `read` covers it, and the check each
+        stage makes, as on the collection route, never refuses here.
+        `explain: true` plans the pipeline and runs nothing. A pipeline whose
+        last stage is `$merge` or `$out` writes, with the rules of the
+        collection route: `write` on the target, `ddl` on a target that does
+        not exist yet, and the write is not atomic.
+      x-kimmy-action: read on the database, which covers every collection it reads (plus write on the target, and ddl to create it, when the pipeline ends in `$merge` or `$out`)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [pipeline]
+              properties:
+                pipeline:
+                  type: array
+                  items: { $ref: "#/components/schemas/Document" }
+                explain:
+                  type: boolean
+                  default: false
+                  description: |
+                    Plan the pipeline and answer with the plan only. Any other
+                    type, `null` included, is `422`.
+      responses:
+        "200":
+          description: "The pipeline's output, or its plan under `explain: true`."
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    required: [documents, count]
+                    properties:
+                      documents:
+                        type: array
+                        items: { $ref: "#/components/schemas/Document" }
+                      count:
+                        type: integer
+                      merge:
+                        type: object
+                        description: Present when the last stage is `$merge`, as on the collection route.
+                        required: [matched, inserted, replaced, merged, kept, discarded, commits]
+                        properties:
+                          matched: { type: integer }
+                          inserted: { type: integer }
+                          replaced: { type: integer }
+                          merged: { type: integer }
+                          kept: { type: integer }
+                          discarded: { type: integer }
+                          commits: { type: integer }
+                      out:
+                        type: object
+                        description: Present when the last stage is `$out`, as on the collection route.
+                        required: [inserted, commits]
+                        properties:
+                          inserted: { type: integer }
+                          commits: { type: integer }
+                  - type: object
+                    required: [explain]
+                    properties:
+                      explain: { $ref: "#/components/schemas/PipelineExplain" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "422": { $ref: "#/components/responses/WrongShape" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413":
+          description: |
+            `answer_too_large`: the pipeline holds more than
+            `aggregate.memory_limit_bytes`, as on the collection route.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "500": { $ref: "#/components/responses/PartiallyApplied" }
+        "503":
+          description: |
+            `timeout`, `retry: wait`, `Retry-After: 1`: the node's aggregation memory
+            pool is in use, as on the collection route.
+          headers:
+            Retry-After:
+              schema: { type: integer }
+              description: Seconds to wait before retrying.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
   /v1/db/{db}/coll/{coll}/update:
     parameters:
       - $ref: "#/components/parameters/Db"
@@ -4256,7 +4371,9 @@ components:
             collection's vector configuration (`configured`, `dimension`,
             `metric`, `embedsServerSide`) and `queryUsable`, whether a run would
             accept the query as sent. It reads no stored vector, so whether any
-            exist is not checked.
+            exist is not checked. For `$documents` (`POST /v1/db/{db}/aggregate`):
+            `strategy: documents`, `stages` (1), `maxDocuments` and `holds`; the
+            expression is not evaluated.
           required: [strategy]
           properties:
             strategy:

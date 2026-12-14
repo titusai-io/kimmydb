@@ -114,6 +114,51 @@ pub fn aggregate_explain_with_limits(
     }))
 }
 
+/// Plan a database-level pipeline (`POST /v1/db/{db}/aggregate`) without running it: its source is the
+/// `$documents` that begins it, which is not evaluated.
+pub fn database_explain(
+    state: &SharedState,
+    auth: &Auth,
+    db: &str,
+    pipeline: &Value,
+) -> Result<Value, ApiError> {
+    let _span = exec::op_span("aggregate_explain", db, None).entered();
+    kimmy_core::Error::validate_name(db)?;
+    auth.require(kimmy_auth::Action::Read, db, None)?;
+    let stages = exec::parse_database_pipeline(pipeline)?;
+    for from in aggregate::foreign_collections(&stages) {
+        exec::authorize(state, auth, kimmy_auth::Action::Read, db, from)?;
+    }
+    let sink = exec::plan_sink(state, auth, db, "", &stages)?.is_some();
+    let body = stages.len() - usize::from(sink);
+    let mut rest = describe_in(&stages[1..body], 0, false);
+    if sink {
+        let runs = Runs { hold: Hold::Blocks, folded: None };
+        rest.push(describe(&stages[body], false, Some(runs)));
+    }
+    Ok(json!({
+        "explain": {
+            "executed": false,
+            "planner": "read the parsed pipeline and the definitions of the collections it \
+                        names; no document, index entry or provider was touched, and the \
+                        $documents expression was not evaluated",
+            "source": {
+                "strategy": "documents",
+                "stages": 1,
+                "maxDocuments": state.aggregate_limits().max_documents,
+                "holds": "the documents its expression gives, held whole and handed to the \
+                          first stage",
+            },
+            "stages": rest,
+            "memory": {
+                "limitBytes": state.aggregate_limits().buffer.cap(),
+                "poolBytes": state.aggregate_memory().pool().cap(),
+                "poolUsedBytes": state.aggregate_memory().pool().used(),
+            },
+        }
+    }))
+}
+
 /// What the read of a filtered source holds, from the same predicates the executor asks
 /// (`scan_pipeline`): whether the first stage of `chain`, the stages after the leading `$match`,
 /// takes the source a document at a time ([`pipeline::streams_source`]), what the pipeline
@@ -359,6 +404,12 @@ fn describe(stage: &Stage, per_input: bool, runs: Option<Runs>) -> Value {
         }
         // Only ever first, where it is the source; described here for completeness.
         Stage::VectorSearch(_) => "ranks the vector index; a source, only ever first".into(),
+        Stage::Documents(_) => {
+            out["runs"] = json!("documents");
+            "gives the documents its expression evaluates to, with no input; a source, only ever \
+             first, and its documents count against the pipeline's document limit"
+                .into()
+        }
         Stage::GraphLookup(spec) => {
             out["from"] = json!(spec.from);
             out["as"] = json!(spec.as_field);
@@ -372,6 +423,13 @@ fn describe(stage: &Stage, per_input: bool, runs: Option<Runs>) -> Value {
             "scans the foreign collection once, files it in memory by connectToField and walks \
              it per input document, each document at most once; what is reached counts against \
              the pipeline's document limit"
+                .into()
+        }
+        Stage::UnionWith(spec) if spec.coll.is_none() => {
+            out["runs"] = json!("documents");
+            out["stages"] = json!(describe_in(&spec.stages, 0, false));
+            "emits every document that reaches it, then the documents the sub-pipeline's \
+             $documents gives, run through the rest of it; no collection is read"
                 .into()
         }
         Stage::UnionWith(spec) => {
