@@ -655,7 +655,7 @@ impl World {
     ///
     /// **(ii) `early`, which joined before the creator took the write, takes it as history and is level.** Its sender's grant did not
     /// reach the write, and a whole page leaves out the tombstones of the ids the register owns, so it holds neither the
-    /// identity nor a tombstone of it. The gone arm asks the register as well (G-d1, leg one): the register's mark under the id says
+    /// identity nor a tombstone of it. The gone arm asks the register as well: the register's mark under the id says
     /// the identity is ended, and the write is history at any stamp, as it is on every member that held the identity when the
     /// event took effect. It stopped at the write for good before that, and with it everything behind the write from every origin.
     ///
@@ -2717,7 +2717,7 @@ fn is_a_floor_reader(cell: &str) -> bool {
         .any(|reader| cell.contains(&format!("member {reader}")))
 }
 
-/// **PageFloor, measured (M3), the identity served.** A member that met `D`, a drop of the identity, as an entry before the name was
+/// **PageFloor, measured, the identity served.** A member that met `D`, a drop of the identity, as an entry before the name was
 /// swapped holds it as a fact; the joiner that took its pages does not (the page's burial of an id the register owns is deferred). With
 /// the identity served (a stage made and not bound) every reader of it, the function's whole answer and the documents each of four writes
 /// to the identity leaves are the same on both.
@@ -2726,7 +2726,7 @@ fn the_readers_of_a_served_identity_agree_whether_the_pre_swap_drop_came_as_an_e
     assert_eq!(where_the_pair_differs(false), Vec::<String>::new());
 }
 
-/// **PageFloor, measured (M3), the identity buried (bound).** What the pair still agrees on: the end the gone arm asks, the documents each
+/// **PageFloor, measured, the identity buried (bound).** What the pair still agrees on: the end the gone arm asks, the documents each
 /// of the four writes leaves, and every column of the function's answer but its floor: `serves`, `identity_stands`, `alive`, `dead`,
 /// `register`, `superseded` and `invalid`. The function's own `floor` is the one column that differs (the member's facts hold `D` and the
 /// joiner's do not), and no caller reads it: the readers of a floor are presence first, and agree (the next row).
@@ -3753,8 +3753,8 @@ fn the_rounds_after_the_stop(
     (delivered, behind_before, positions_before, out)
 }
 
-/// **PageFloor, liveness (M3), the identity buried (bound).** A page joiner J that meets a write to the buried identity (a
-/// collection it holds no row of, its burial deferred by the page, and the register's mark its only word on it: G-d1 leg one) is not stuck: within three full rounds of [`entries_bringing`] its round
+/// **PageFloor, liveness, the identity buried (bound).** A page joiner J that meets a write to the buried identity (a
+/// collection it holds no row of, its burial deferred by the page, and the register's mark its only word on it) is not stuck: within three full rounds of [`entries_bringing`] its round
 /// answers `Ok` and not the stop at an entry of an unknown collection, J is level with M (behind nowhere), the identity's documents are
 /// equal, and J's position for every origin M holds has reached M's and never moved back between rounds. The write is below `D`, above
 /// it, or a delete above it.
@@ -3802,7 +3802,7 @@ fn a_page_joiner_gets_past_a_write_to_the_buried_identity_within_three_rounds() 
         let (delivered, behind_before, before, rounds) =
             the_rounds_after_the_stop(true, make, !behind_expected, 3);
         assert!(delivered[0] == "taken", "{probe}: premise: M took it: {delivered:?}");
-        // a held probe is given to J as well, which takes it as history (G-d1 leg one); a fresh one is for J's pull alone to bring
+        // a held probe is given to J as well, which takes it as history; a fresh one is for J's pull alone to bring
         let given = if behind_expected { "not delivered" } else { "taken" };
         assert_eq!(delivered[1], given, "{probe}: premise: what J was given: {delivered:?}");
         let level = |positions: &[(Origin, Hlc, Hlc)]| positions.iter().all(|(_, j, m)| j >= m);
@@ -4704,7 +4704,7 @@ fn a_snapshot_settle_that_raises_definition_floor_bumps_collections_generation()
     );
 }
 
-/// D12 (late write after F2's first row):
+/// D12 (late write into a bound-out identity repaired by whole-database pull):
 /// C writes a late document into the bound-out identity `orders` after B created and bound
 /// `orders` to a stage (and A received it) while C had not yet learned of the binding; then C
 /// and B are repaired via whole-database pulls and the cluster quiesces.

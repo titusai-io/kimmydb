@@ -579,7 +579,7 @@ fn timeline_from(
         let stage = stage_for(&event)?;
         match timeline.insert(stamp, event, stage.as_ref().map(|s| (&s.created, &s.info))) {
             Put::Stored => {}
-            // a store written before one binding per stage (REG-1b) may hold a second binding of a stage as a row: it is history, and
+            // a store written before the single-binding-per-stage rule may hold a second binding of a stage as a row: it is history, and
             // not an event. The rows are read oldest first, so an earlier one is never displaced; a binding that is, is no event either.
             Put::History | Put::Displaced(_) => {}
             other => return Err(corrupt(&format!("a stored event is now {other:?}"))),
@@ -709,7 +709,7 @@ pub(crate) fn park(
     if in_effect.events().iter().any(|(held, _)| *held == stamp) {
         return Ok(Put::Duplicate);
     }
-    // a binding of a stage that an earlier binding already names in effect is history, and is not parked either (REG-1b)
+    // a binding of a stage that an earlier binding already names in effect is history, and is not parked either
     if let RegisterEvent::Bind { physical } = &event
         && in_effect.earliest_binding_of(physical).is_some_and(|earliest| earliest < stamp)
     {
@@ -772,7 +772,7 @@ fn store(
         let id = CollectionId::derive(db, logical);
         let key = row_key(id, &stamp);
         let mut rows = txn.open_table(table)?;
-        // an earlier binding of a stage that a later one named takes the event from it: the later binding's row goes (REG-1b)
+        // an earlier binding of a stage that a later one named takes the event from it: the later binding's row goes
         if let Put::Displaced(displaced) = put {
             rows.remove(row_key(id, &displaced).as_slice())?;
         }

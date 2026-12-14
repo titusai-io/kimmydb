@@ -132,7 +132,7 @@ impl Engine {
     /// gone from here too, which is what `tombstone_retention_secs` means.
     pub fn collection_tombstones(&self) -> Result<BTreeMap<CollectionId, Hlc>> {
         // The derived answers, not the old table: for an id the register decides, two members that met the same drops in two orders
-        // hold two tombstones for good, and a check that compared them would report a divergence that is not one (F2-b-div).
+        // hold two tombstones for good, and a check that compared them would report a divergence that is not one.
         Ok(self.ended_ids()?.into_iter().map(|(id, stamp)| (id, stamp.hlc)).collect())
     }
 

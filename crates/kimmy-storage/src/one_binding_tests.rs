@@ -1,4 +1,4 @@
-//! One binding per stage (REG-1b): of a stage's valid bindings only the EARLIEST is a register event. A later binding of an already-bound
+//! One binding per stage: of a stage's valid bindings only the EARLIEST is a register event. A later binding of an already-bound
 //! stage is history: kept as an entry, no event, and it changes nothing (what the name serves, what is buried or doomed, what is
 //! superseded, what the function answers). The register is a function of the SET of events, so the order in which the events take effect
 //! on a member must not show: the rows here are the order of effect (`bind-order`, on the engine), a stage bound twice and nothing else
@@ -101,7 +101,7 @@ fn a_second_binding_of_a_stage_is_refused_at_the_door_as_history_and_the_first_i
 
 #[test]
 fn a_store_that_holds_a_second_binding_of_a_stage_reads_it_as_history() {
-    // a store written before REG-1b may hold the row; it is not an event on rebuild, and the pass that settles the name does not read it
+    // a store written before the single-binding-per-stage rule may hold the row; it is not an event on rebuild, and the pass that settles the name does not read it
     let (e, _dir) = with_a_stage();
     assert_eq!(take(&e, by(&e, 10), bind()), Put::Stored);
     crate::register::write_event_row_for_test(&e, DB, "orders", by(&e, 20), &bind());
@@ -316,7 +316,7 @@ const C_STAGE: &str = "orders.__stg.pc";
 /// (ii) the register repair restores the buried stage; (iii) no writer ever writes a second binding of a stage, so this stays latent and needs
 /// only a guard. It must be closed before any writer binds a stage twice; no writer does today, so no client can reach it.
 #[test]
-#[ignore = "open until a writer binds a stage twice: REG-1b-d"]
+#[ignore = "no production writer binds a stage twice"]
 fn a_member_that_lost_the_earlier_binding_and_gets_it_back_by_repair_ends_as_the_member_that_never_lost_it()
  {
     let (a, _da) = engine();

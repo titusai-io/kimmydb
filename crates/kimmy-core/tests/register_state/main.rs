@@ -272,7 +272,7 @@ fn offer(t: &mut Timeline, hlc: u64, origin: usize, event: RegisterEvent) -> Put
 
 #[test]
 fn the_served_physical_is_never_buried_even_when_two_events_name_it() {
-    // REG-1b, alone: a stage bound twice (a writer that binds again). Of a stage's valid bindings only the earliest is a register event;
+    // Earliest valid binding per stage, alone: a stage bound twice (a writer that binds again). Of a stage's valid bindings only the earliest is a register event;
     // the later is history, refused by the door and changing nothing: the physical is born at, and served from, its earliest binding
     let mut t = Timeline::new("orders");
     assert_eq!(offer(&mut t, 10, 0, bind("a")), Put::Stored);
@@ -296,7 +296,7 @@ fn the_served_physical_is_never_buried_even_when_two_events_name_it() {
 
 #[test]
 fn a_later_binding_that_arrives_first_is_displaced_by_the_earlier_one_that_arrives_after_it() {
-    // REG-1b, order independence (bind-park at layer 2): 20 then 10 ends as 10 then 20 does
+    // Earliest valid binding per stage, order independence (bind-park at layer 2): 20 then 10 ends as 10 then 20 does
     let mut t = Timeline::new("orders");
     assert_eq!(offer(&mut t, 20, 0, bind("a")), Put::Stored);
     assert_eq!(

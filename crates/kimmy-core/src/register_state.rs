@@ -155,7 +155,7 @@ pub enum Put {
     /// A binding of a stage whose creation the caller does not know: never stored. On every route the stage's creation
     /// comes before the binding that names it.
     UnknownStage,
-    /// A later binding of a stage that an earlier valid binding already names (REG-1b): of a stage's valid bindings only the earliest is
+    /// A later binding of a stage that an earlier valid binding already names: of a stage's valid bindings only the earliest is
     /// a register event. The later is history on every member, kept as an entry and never an event, and changes nothing. Never stored.
     History,
     /// An earlier binding of a stage that a later one already named: the earlier takes the event, and the later, the stamp this carries, is
@@ -197,7 +197,7 @@ impl Timeline {
     /// recreation or a logical drop. Idempotent:
     /// an event under a stamp already held changes nothing and is [`Put::Duplicate`].
     ///
-    /// **One binding per stage (REG-1b).** Of a stage's valid bindings only the EARLIEST is an event, whatever the order they come
+    /// **One binding per stage.** Of a stage's valid bindings only the EARLIEST is an event, whatever the order they come
     /// in. A binding of a stage that an earlier binding already names is [`Put::History`] and changes nothing. One that arrives after
     /// a later binding of its stage takes the event from it: it is [`Put::Displaced`], and the later binding is no event from then on.
     /// The events are so a function of the set of bindings that were offered, and not of the order.
@@ -236,7 +236,7 @@ impl Timeline {
         Put::Stored
     }
 
-    /// The stamp of the earliest binding of the stage `physical` in effect, if there is one: the one event a stage has (REG-1b).
+    /// The stamp of the earliest binding of the stage `physical` in effect, if there is one: the one event a stage has.
     pub fn earliest_binding_of(&self, physical: &str) -> Option<Stamp> {
         self.events
             .iter()

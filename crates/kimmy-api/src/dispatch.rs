@@ -4520,7 +4520,7 @@ pub(crate) mod tests {
         NodeId::from_bytes([byte; 16])
     }
 
-    /// **M3 R3, under lag: a removal time that goes DOWN after it was told.** A swapped name's removal time T is the newest time its
+    /// **Under lag: a removal time that goes DOWN after it was told.** A swapped name's removal time T is the newest time its
     /// identity's life ended (its burial or a later drop), and a member that learns a lower event after a higher one lowers it (the register's
     /// value moves down when an earlier drop arrives). Told at `high`, T lowered to `low`: no `invalidate` is owed (what was told is above
     /// it, and the member is "behind" the told drop, so a read-again it builds says "tell the drop again"); a later drop above `high` is

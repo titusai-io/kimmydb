@@ -1,7 +1,7 @@
 //! The register of a logical name as a function of its facts: `kimmy_core::register_function`.
 //!
 //! `table.rs` holds the definition's answers for sets of facts (named rows, drawn sets, and three constructed families: of the dead binding,
-//! of the second binding of a stage (REG-1b: of a stage's valid bindings only the earliest is an event), and of an unbound stage whose
+//! of the second binding of a stage (of a stage's valid bindings only the earliest is an event), and of an unbound stage whose
 //! deadline falls between a stage's two bindings;
 //! generated from `u14_fold.py`, its sha in the table's header), so that the product's function and the definition cannot drift. Every
 //! case is in exactly one of three groups by the facts it holds, one test each: no stage fact (`plain`), stage facts and no database drop
@@ -229,7 +229,7 @@ fn a_db_entry_fact_changes_nothing() {
 }
 
 /// The valid bindings of a stage in `case` that are not its earliest valid one (the table's `invalid` says which bindings are valid): history by
-/// REG-1b, and in no column of the answer.
+/// the single-binding-per-stage rule, and in no column of the answer.
 fn later_bindings(case: &Case) -> Vec<&Fact> {
     let mut bound: Vec<&Fact> = case
         .facts
@@ -243,7 +243,7 @@ fn later_bindings(case: &Case) -> Vec<&Fact> {
     bound.into_iter().filter(|f| !seen.insert(f.name)).collect()
 }
 
-/// A later binding of a stage changes nothing: the function over a case's facts answers as it does over the case without them (REG-1b), in
+/// A later binding of a stage changes nothing: the function over a case's facts answers as it does over the case without them, in
 /// every column, the `invalid` one included (a later binding is valid and is not listed there).
 #[test]
 fn a_later_binding_of_a_stage_changes_nothing() {
@@ -397,7 +397,7 @@ fn the_function_table_exercises_every_branch_it_is_meant_to() {
     );
     at_least("two database drops", 100, &|c| database_drops(c).count() >= 2);
     at_least("more than one stage", 360, &|c| stages(c).count() >= 2);
-    // REG-1b: a later binding of a stage, and one with each of the four events between the two bindings (a binding alone is not enough)
+    // Earliest valid binding per stage: a later binding of a stage, and one with each of the four events between the two bindings (a binding alone is not enough)
     at_least("a later binding of a stage", 70, &|c| !later_bindings(c).is_empty());
     for (what, of) in [
         ("a drop", Kind::Drop),

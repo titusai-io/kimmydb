@@ -20,7 +20,7 @@
 //!
 //! A `Drop` fact with `db_entry: Some(D)` is the database drop at `D`'s own per-collection drop entry (flagged, acting as of `D`): it is in the set and changes NOTHING in any expected column.
 //! METAMORPHIC PROPERTY, asserted by the generator and to be asserted in Rust: a case with such facts has the same expected columns as the same case without them.
-//! REG-1b (ruled Dec 10, F2 milestone M2b): of a stage's valid bindings only the EARLIEST is a register event; a later one is history, kept as a fact, no event, and changes nothing. The same METAMORPHIC PROPERTY: a case with a later binding of a stage has the same expected columns as the same case without it (`invalid` does not list it: it is valid). The drawn family puts a drop, a recreation, a database drop or another stage's binding between the two bindings.
+//! Earliest valid binding per stage: of a stage's valid bindings only the EARLIEST is a register event; a later one is history, kept as a fact, no event, and changes nothing. The same METAMORPHIC PROPERTY: a case with a later binding of a stage has the same expected columns as the same case without it (`invalid` does not list it: it is valid). The drawn family puts a drop, a recreation, a database drop or another stage's binding between the two bindings.
 //! `Kind::Abandon` is a replicated entry from its stage's creator only; no case has one (unit 16's rule is in no model): the kind is here so that the table's format does not change when unit 16 adds rows.
 //! The Python fold SORTS the facts by stamp, so its answer is the same in every order of the facts BY CONSTRUCTION; the order independence is asserted in Rust, on the facts shuffled.
 //! Non-vacuity counts of the generated cases (the named rows included):
@@ -698,7 +698,7 @@ pub const CASES: &[Case] = &[
         late: &[],
     },
     Case {
-        tag: "REG-1b-alone",
+        tag: "one-binding-alone",
         facts: &[
             Fact { kind: Kind::Create, origin: 0, hlc: 0, name: "", deadline: 0, db_entry: None },
             Fact {
@@ -722,7 +722,7 @@ pub const CASES: &[Case] = &[
         late: &[("I", 35, true), ("S20", 45, false)],
     },
     Case {
-        tag: "REG-1b-drop-between",
+        tag: "one-binding-drop-between",
         facts: &[
             Fact { kind: Kind::Create, origin: 0, hlc: 0, name: "", deadline: 0, db_entry: None },
             Fact {
@@ -747,7 +747,7 @@ pub const CASES: &[Case] = &[
         late: &[("S20", 45, true)],
     },
     Case {
-        tag: "REG-1b-recreate-between",
+        tag: "one-binding-recreate-between",
         facts: &[
             Fact { kind: Kind::Create, origin: 0, hlc: 0, name: "", deadline: 0, db_entry: None },
             Fact {
@@ -779,7 +779,7 @@ pub const CASES: &[Case] = &[
         late: &[("S20", 45, true)],
     },
     Case {
-        tag: "REG-1b-dbdrop-between",
+        tag: "one-binding-dbdrop-between",
         facts: &[
             Fact { kind: Kind::Create, origin: 0, hlc: 0, name: "", deadline: 0, db_entry: None },
             Fact {
@@ -804,7 +804,7 @@ pub const CASES: &[Case] = &[
         late: &[("S20", 45, true)],
     },
     Case {
-        tag: "REG-1b-other-binding-between",
+        tag: "one-binding-other-binding-between",
         facts: &[
             Fact { kind: Kind::Create, origin: 0, hlc: 0, name: "", deadline: 0, db_entry: None },
             Fact {
@@ -837,7 +837,7 @@ pub const CASES: &[Case] = &[
         late: &[("S20", 45, true)],
     },
     Case {
-        tag: "REG-1b-dead-then-second",
+        tag: "one-binding-dead-then-second",
         facts: &[
             Fact { kind: Kind::Create, origin: 0, hlc: 0, name: "", deadline: 0, db_entry: None },
             Fact {
@@ -862,7 +862,7 @@ pub const CASES: &[Case] = &[
         late: &[("S20", 35, true)],
     },
     Case {
-        tag: "REG-1b-an-invalid-first-is-no-first",
+        tag: "one-binding-an-invalid-first-is-no-first",
         facts: &[
             Fact { kind: Kind::Create, origin: 0, hlc: 0, name: "", deadline: 0, db_entry: None },
             Fact {
@@ -886,7 +886,7 @@ pub const CASES: &[Case] = &[
         late: &[],
     },
     Case {
-        tag: "REG-1b-unbound-deadline-between",
+        tag: "one-binding-unbound-deadline-between",
         facts: &[
             Fact { kind: Kind::Create, origin: 0, hlc: 0, name: "", deadline: 0, db_entry: None },
             Fact {

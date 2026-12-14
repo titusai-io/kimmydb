@@ -268,7 +268,7 @@ impl World {
                 if stored {
                     self.took("bind");
                 }
-                // a later binding of a stage that is already bound is history (REG-1b): taken, no event, and no pass is run for it
+                // a later binding of a stage that is already bound is history: taken, no event, and no pass is run for it
                 (format!("bind {} at {wall}", self.stages[k].name), taken && stored)
             }
             5 => {

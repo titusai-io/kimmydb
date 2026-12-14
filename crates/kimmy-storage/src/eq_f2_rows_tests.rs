@@ -77,7 +77,7 @@ fn drop_stage_bind_and_a_creation_above() -> World {
     world
 }
 
-/// **EQ-derived (M3).** Two members drop the name, each meeting the other's drop after its own, then a stage above both is bound: the
+/// **Concurrent drops before binding.** Two members drop the name, each meeting the other's drop after its own, then a stage above both is bound: the
 /// members meet the two drops in different orders, so what their raw marks and facts hold differs (the first drop met), and what ended the
 /// id, derived (the newest of what each holds), does not. No member may differ in [`Column::Ended`], whichever of the seed's lines are
 /// still pinned: a view built on the raw marks or the raw facts reports one at once.

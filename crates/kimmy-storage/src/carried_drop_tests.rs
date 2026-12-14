@@ -2077,7 +2077,7 @@ fn a_name_bound_to_a_stage_the_member_no_longer_holds_answers_not_found_from_its
     let (a, _da) = engine();
     let deadline = Hlc::new(physical_now_ms() + 60_000, 0);
     a.create_stage(DB, STAGE1, MergePolicy::Document, deadline).unwrap();
-    // the second binding is of a stage of its own: of one stage only the earliest binding is an event (REG-1b)
+    // the second binding is of a stage of its own: of one stage only the earliest binding is an event
     a.create_stage(DB, STAGE2, MergePolicy::Document, deadline).unwrap();
     let creation = creation_of(&a, STAGE1);
     let (m, _dm) = engine();

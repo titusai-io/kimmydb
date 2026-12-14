@@ -715,7 +715,7 @@ fn assert_alike(world: &str, ids: &[(&str, CollectionId)], a: (&str, &Engine), b
     }
 }
 
-/// F2-b, world 1: one drop of `orders`. B takes it by entries and C, which never held `orders`, by a whole page. B holds the drop as the
+/// Shadow drop world 1: one drop of `orders`. B takes it by entries and C, which never held `orders`, by a whole page. B holds the drop as the
 /// parent mark of the shadow and no fact; C holds a fact under the shadow with no names.
 struct OneDrop {
     b: Engine,
@@ -743,7 +743,7 @@ fn world_one_ids() -> [(&'static str, CollectionId); 3] {
     ]
 }
 
-/// F2-b-1: the two answer alike, or a reader that asks after the floor of the shadow is told two different things by two members that
+/// Shadow drop agreement: the two answer alike, or a reader that asks after the floor of the shadow is told two different things by two members that
 /// met one drop.
 #[test]
 fn one_drop_by_entries_and_by_a_whole_page_answers_the_same_end_and_floor_under_every_id() {
@@ -753,7 +753,7 @@ fn one_drop_by_entries_and_by_a_whole_page_answers_the_same_end_and_floor_under_
     assert!(floor.is_some(), "premise: the shadow has a floor to agree on");
 }
 
-/// F2-b, world 2: a shadow ended by a database's drop. P refuses the creation of the shadow as history of that drop (`by_parent`), and Q
+/// Shadow drop world 2: a shadow ended by a database's drop. P refuses the creation of the shadow as history of that drop (`by_parent`), and Q
 /// holds the collection and sweeps it and its shadow by the drop (`by_database`).
 struct ShadowBothWays {
     p: Engine,
@@ -808,7 +808,7 @@ fn a_shadow_refused_by_a_database_drop_and_one_swept_by_it_answer_the_same_end_a
     assert!(floor.is_some(), "premise: the shadow has a floor to agree on");
 }
 
-/// F2-b-3: after retention collects past the drop, the two members of each world still answer alike. A mark kept with no fact, or a fact
+/// Shadow drop retention: after retention collects past the drop, the two members of each world still answer alike. A mark kept with no fact, or a fact
 /// with no mark, is a member that is ended (or floored) where its peer is not.
 #[test]
 fn the_members_of_each_f2b_world_answer_alike_after_retention_collects_past_the_drop() {
@@ -825,7 +825,7 @@ fn the_members_of_each_f2b_world_answer_alike_after_retention_collects_past_the_
     assert_alike("shadow, after retention", &world_two_ids(), ("P", &two.p), ("Q", &two.q));
 }
 
-/// F2-b-4: the same after a backup and restore of each member: a restored member answers what it answered, and the two answer alike.
+/// Shadow drop backup/restore: the same after a backup and restore of each member: a restored member answers what it answered, and the two answer alike.
 #[test]
 fn the_members_of_each_f2b_world_answer_alike_after_a_backup_and_restore_of_each() {
     let one = one_drop_by_entries_and_by_a_whole_page();
@@ -1053,7 +1053,7 @@ fn two_drops_met_in_either_order_by_pages_are_read_alike_by_every_reader() {
     );
 }
 
-/// F2-b-5, the entries variant: the same two drops, met as entries and not as pages. Every reader answers alike on all four members for
+/// Shadow drop entries variant: the same two drops, met as entries and not as pages. Every reader answers alike on all four members for
 /// the ids the register owns.
 #[test]
 fn two_drops_met_in_either_order_by_entries_are_read_alike_by_every_reader() {
@@ -1199,7 +1199,7 @@ fn a_write_between_two_drops_is_judged_alike_by_members_that_met_the_drops_in_ei
     assert_eq!(vx.4, vy.4, "the floors, after the write");
 }
 
-/// F2-b-div: the divergence check is quiet in that world. Its local state reads the ends this member holds: for two members that met the
+/// Shadow drop divergence check: the divergence check is quiet in that world. Its local state reads the ends this member holds: for two members that met the
 /// same drops in two orders it must be one answer, and a peer's collection is then judged against the same drop on both.
 #[test]
 fn the_divergence_check_is_quiet_between_members_that_met_the_drops_in_either_order() {
@@ -1407,7 +1407,7 @@ fn u_presence_stays_through_retention_of_a_plain_drop_below_the_stage() {
 }
 
 /// U-presence-stays, the retention leg, world 2: drop@6, stage S16, stage S18 (its deadline between the bindings), bind S16@25 and bind
-/// S16@33, with retention past 6. The second binding of S16 is history (REG-1b), so `superseded` is the FIRST binding's, and retention of
+/// S16@33, with retention past 6. The second binding of S16 is history, so `superseded` is the FIRST binding's, and retention of
 /// the drop leaves it, and the identity's mark, as they were.
 #[test]
 fn u_presence_stays_through_retention_with_a_stage_bound_twice() {
@@ -1466,7 +1466,7 @@ fn u_presence_through_retention(two_stages_and_two_bindings: bool) {
         .expect("premise: the identity is superseded");
     assert_eq!(
         stamp, bindings[0],
-        "premise: the FIRST binding supersedes the identity (REG-1b: the second binding of S16 is history)"
+        "premise: the FIRST binding supersedes the identity (the second binding of S16 is history)"
     );
     assert_eq!(
         marks(e, id("orders")).by_register,
@@ -1511,7 +1511,7 @@ fn a_write_to(name: &str, wall_ms: u64) -> kimmy_core::OplogEntry {
     entry
 }
 
-/// G-d1, leg one: an entry for a collection this member does not hold, whose id the register has put a mark under (the identity of a swapped
+/// Register-mark gone arm: an entry for a collection this member does not hold, whose id the register has put a mark under (the identity of a swapped
 /// name that is bound out), is history at ANY stamp: above the mark's stamp and below it alike, with no tombstone to find and no stop. The
 /// mark's presence decides, never its value. A plain name keeps the old arms: with a tombstone it is history by the tombstone, with neither
 /// the batch stops at it.

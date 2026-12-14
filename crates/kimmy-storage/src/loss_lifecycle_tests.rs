@@ -147,7 +147,7 @@ fn the_purge_of_a_dropped_collection_removes_the_records_parked_from_entries_at_
     );
 }
 
-/// **M3 R2.** The purge of a collection whose id the register has buried (its mark is present) removes EVERY record parked for it,
+/// **Buried-collection purge.** The purge of a collection whose id the register has buried (its mark is present) removes EVERY record parked for it,
 /// whatever the stamp of the entry it came from: the id is ended for all time, and a record parked above the drop's stamp is not a later
 /// life's (the register's identity never lives again). Its control is the row above, where no mark is present and the one parked from an
 /// entry stamped far above the drop stays.

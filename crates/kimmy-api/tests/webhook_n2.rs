@@ -17585,7 +17585,7 @@ async fn a_pass_that_cannot_write_the_rewind_sends_nothing_and_the_next_one_tell
     );
 }
 
-// -- M3 R3: the removal time of a swapped name's buried identity ----------------------------------------------------------------
+// -- The removal time of a swapped name's buried identity -------------------------------------------------------------------------
 //
 // A swapped name's identity is buried by the register: at a binding (a stage becomes the name's physical) or at a drop. Its removal time
 // T is the newest time the identity's life ended, its burial or a later drop of the name (`removal_floor_at`), a finite stamp. A T that
