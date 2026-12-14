@@ -69,6 +69,12 @@ pub const SCHEMA_12_RELEASE: &str = "0.62.0";
 /// all, reseed. The one place the storage refusals name it.
 pub const SCHEMA_13_RELEASE: &str = "0.63.0";
 
+/// The release whose stores and backups this build upgrades: the previous one, whose storage schema is
+/// `kimmy_storage::migrate::UPGRADES_FROM`. A store or backup it wrote is upgraded at the open and at the restore
+/// (ADR-286); an older one is refused, by this name. `scripts/previous-release` names the same release, for the
+/// upgrade test that seeds a store with its published binary.
+pub const UPGRADES_FROM_RELEASE: &str = "0.63.0";
+
 /// Short commit hash, with no decoration; `unknown` without git.
 pub const COMMIT: &str = env!("KIMMY_BUILD_COMMIT");
 

@@ -482,18 +482,23 @@ fn restore_to_temp(
             *tag == T_META && key.as_slice() == tables::META_FORMAT_VERSION.as_bytes()
         })
         .and_then(|(_, _, value)| value.first().copied());
-    if let Some(found) = schema
-        && found > build.schema
-    {
-        return Err(StorageError::UnsupportedFormat { found, expected: build.schema });
+    // Every backup a build writes records its schema, and one with none is damaged or was not made by a build: nothing would
+    // say which steps it needs.
+    let Some(schema) = schema else {
+        return Err(StorageError::Database(
+            "the backup records no storage schema, so it was not written by a KimmyDB build or is damaged; \
+             nothing was restored"
+                .into(),
+        ));
+    };
+    if schema > build.schema {
+        return Err(StorageError::UnsupportedFormat { found: schema, expected: build.schema });
     }
-    if let Some(found) = schema
-        && found < build.schema
-    {
+    if schema < build.schema && !crate::migrate::upgrades(schema, build) {
         return Err(StorageError::RefusedStore {
             kind: crate::error::RefusedKind::Older,
             why: format!(
-                "the backup was written under storage schema {found} (this build: {}), and \
+                "the backup was written under storage schema {schema} (this build: {}), and \
                  nothing was restored. {}",
                 build.schema,
                 crate::migrate::no_upgrade()
@@ -707,7 +712,17 @@ fn restore_to_temp(
                     }
                 }
             }
-
+        }
+        // A backup of the previous release's schema is upgraded here, by the steps an open of its store runs, in the same
+        // transaction and before anything below decodes a row, so the held marks and the checks read the rows this build reads,
+        // and the store is published at this build's schema (ADR-286). The row handlers above run before it, on the previous
+        // release's rows, and accept them as they are. A step meets a store that holds only the carried tables, and treats an
+        // uncarried table it finds missing or empty as normal.
+        crate::migrate::upgrade_in(&txn, schema, build)?;
+        {
+            let versions = txn.open_table(tables::OPLOG_VERSIONS)?;
+            let oplog = txn.open_table(tables::OPLOG)?;
+            let mut meta = txn.open_table(tables::META)?;
             // The held marks, re-derived from the backup's own vector (ADR-244).
             // A backup does not carry `OPLOG_HELD`, and the open's walk raises
             // both vectors over every unmarked entry, so without this a row the
