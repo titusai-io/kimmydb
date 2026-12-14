@@ -13,7 +13,8 @@
 //! (a binding of a stage that was not created below it, a recreation with no stage created below it, a touch of a name that was never
 //! created).
 //!
-//! Nothing in storage reads this yet.
+//! Storage folds what a member holds of a name through it (`ended_marks::fold_of_what_is_held`) and writes what it answers: the marks,
+//! the register's drop rows, and the burials of the settle pass.
 //!
 //! **Two facts at one `hlc`** (two origins can mint them). The facts are applied in full [`Stamp`] order, and "below" between two facts
 //! is that order: a drop is logical when a stage's creation sorts below it, and two events at one `hlc` are both in the register. Three
@@ -27,6 +28,11 @@
 //! set. A binding or a recreation whose physical a database drop ended, with that drop below it in [`Stamp`] order, is a drop at its
 //! own stamp: layer 2 is given a logical drop there, and this module says itself that a write to the ended physical above that stamp
 //! is late.
+//!
+//! **A stage's withdrawal by its creator** (`AbandonStage`) is a fact and never an event. From another origin than the stage's creation's it
+//! is history. When a valid binding of the stage sorts below it, it is history too and changes nothing; otherwise it ends the stage, if it
+//! stands, at its own stamp. A binding of the stage stamped above it is history (no cluster writes one: a writer never binds a stage it
+//! abandoned). An unbound stage is named by no event, so its end changes nothing that is served.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,7 +48,7 @@ pub struct FoldFact {
     pub kind: FoldKind,
 }
 
-/// What a [`FoldFact`] says. A stage's withdrawal by its creator is not one: it has no rule yet.
+/// What a [`FoldFact`] says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FoldKind {
     /// An ordinary creation of the collection.
@@ -58,6 +64,9 @@ pub enum FoldKind {
     Bind { physical: String },
     /// A recreation of a once-swapped name, as the new physical.
     Recreate { physical: String },
+    /// A stage's withdrawal by its creator (`AbandonStage`): history from another origin than the stage's creation's, and above a valid
+    /// binding of the stage; otherwise it ends the stage, if it stands, at its own stamp.
+    Abandon { physical: String },
     /// Something of the collection: an entry of one of the kinds [`is_a_touch`] names. **The caller must hold a creation of the name
     /// before it folds a touch:** with no creation and no floor a touch makes nothing, so a member that knows a creation was seen,
     /// although it no longer holds the entry, supplies the [`FoldKind::Create`] fact itself.
@@ -152,6 +161,7 @@ pub fn fold(identity: &str, facts: &[FoldFact]) -> Answer {
         register: BTreeMap::new(),
         ended_when_named: BTreeMap::new(),
         bound_once: BTreeSet::new(),
+        abandoned: BTreeSet::new(),
     };
     for fact in in_order {
         match &fact.kind {
@@ -164,6 +174,7 @@ pub fn fold(identity: &str, facts: &[FoldFact]) -> Answer {
             FoldKind::StageCreate { physical, .. } => name.stage_created(physical, &fact.stamp),
             FoldKind::Bind { physical } => name.bound(physical, fact.stamp),
             FoldKind::Recreate { physical } => name.recreated(physical, fact.stamp),
+            FoldKind::Abandon { physical } => name.abandoned(physical, fact.stamp),
         }
     }
     name.answer(facts)
@@ -197,6 +208,8 @@ struct Name<'a> {
     ended_when_named: BTreeMap<String, Stamp>,
     /// The stages a valid binding has named, whether it is an event or a drop at its own stamp: a later binding of one is history.
     bound_once: BTreeSet<String>,
+    /// The stages an abandon in effect withdrew: a binding of one stamped above its abandon is history.
+    abandoned: BTreeSet<String>,
 }
 
 impl Name<'_> {
@@ -280,6 +293,10 @@ impl Name<'_> {
     fn bound(&mut self, physical: &str, stamp: Stamp) {
         let stage = self.stages.get(physical).copied();
         let valid = stage.is_some_and(|stage| valid_binding(&stamp, &stage.created, &stage.info));
+        if valid && self.abandoned.contains(physical) {
+            // its creator abandoned the stage below this binding: history (a writer never binds a stage it abandoned)
+            return;
+        }
         let first = !valid || self.bound_once.insert(physical.to_string());
         let label = FoldEvent::Bind { physical: physical.to_string() };
         let dead = stage.is_some_and(|stage| {
@@ -295,6 +312,25 @@ impl Name<'_> {
             }
         } else {
             self.enter(stamp, RegisterEvent::Bind { physical: physical.to_string() }, stage, label);
+        }
+    }
+
+    /// A stage's withdrawal by its creator. From another origin it is history; with a valid binding of the stage below it (the facts
+    /// are applied in stamp order, so one is already named) it is history and changes nothing. Otherwise it ends the stage at its own
+    /// stamp, if the stage stands, and is no event: no settle follows, since an unbound stage is named by none. An abandon of a stage
+    /// that is not among the facts is answered on a set no cluster can write, and changes nothing.
+    fn abandoned(&mut self, physical: &str, stamp: Stamp) {
+        let Some(stage) = self.stages.get(physical) else { return };
+        if stage.created.origin() != stamp.origin() {
+            self.invalid.insert(stamp);
+            return;
+        }
+        if self.bound_once.contains(physical) {
+            return;
+        }
+        self.abandoned.insert(physical.to_string());
+        if self.alive.remove(physical).is_some() {
+            self.dead.insert(physical.to_string(), stamp);
         }
     }
 

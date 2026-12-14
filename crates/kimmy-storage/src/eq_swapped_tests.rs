@@ -3983,7 +3983,7 @@ const EVERY_CHANGE: [Change; 8] = [
 ];
 
 /// Every kind of fact.
-const EVERY_KIND: [Kind; 7] = [
+const EVERY_KIND: [Kind; 8] = [
     Kind::Create,
     Kind::Touch,
     Kind::Drop,
@@ -3991,6 +3991,7 @@ const EVERY_KIND: [Kind; 7] = [
     Kind::Stage,
     Kind::Bind,
     Kind::Recreate,
+    Kind::Abandon,
 ];
 
 // -- Arrival conversion contract rows -------------------------------------------------------------------------------
