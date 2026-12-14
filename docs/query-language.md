@@ -1822,7 +1822,7 @@ than as an `$or` of one `$regex` each.
 | `$binarySize`, `$bsonSize` | ✅ Built — see [Sizes and timestamps](aggregation.md#sizes-and-timestamps) |
 | `$tsSecond`, `$tsIncrement` | ✅ Built — see [Sizes and timestamps](aggregation.md#sizes-and-timestamps) |
 | `$rand`, `$sampleRate` | ✅ Built — see [Random numbers and `$sampleRate`](aggregation.md#random-numbers-and-samplerate) and [`$sampleRate`](#samplerate) |
-| `$documents` (a pipeline that starts from literal documents, with no collection) | ⏳ Not built |
+| `$documents` (a pipeline that starts from literal documents, with no collection) | ✅ Built — see [`$documents`](aggregation.md#documents) |
 | `$collStats`, `$indexStats` | ⏳ Not built |
 | `$accumulator`, `$function` | ⛔ Never — JavaScript execution, as `$where` |
 | `$meta` | ⛔ Not applicable — there is no text or Atlas Search score to read; see [vector and hybrid search](vectors.md) |

@@ -63,6 +63,7 @@ has been incomplete before.
 | `POST` | `/v1/db/{db}/coll/{coll}/find_and_modify` | `write` |
 | `POST` | `/v1/db/{db}/coll/{coll}/delete` | `write` |
 | `POST` | `/v1/db/{db}/coll/{coll}/aggregate` | `read` (and `search`, implied by it, for a `$vectorSearch` stage; and `write` on the target, with `ddl` when it is created, for a `$merge` or `$out` last stage) — see [Aggregation](aggregation.md) |
+| `POST` | `/v1/db/{db}/aggregate` | `read` on the database, which covers every collection a stage reads (each is in that database, so the per-collection check never refuses here), and the grants of a `$merge` or `$out` last stage, as above; the pipeline begins with `$documents` — see [`$documents`](aggregation.md#documents) |
 | `GET` | `/v1/db/{db}/coll/{coll}/describe` | `read` |
 | `POST` | `/v1/db/{db}/coll/{coll}/vector` | `ddl` — configure embedding ([Vectors](vectors.md)) |
 | `GET` `PUT` `DELETE` | `/v1/db/{db}/coll/{coll}/docs/{id}/vectors` | `read` / `write` / `write` |

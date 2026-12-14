@@ -16,6 +16,10 @@ breaking changes and says so here; a `0.x.PATCH` bump never does.
 
 - **0.64.0 upgrades a 0.63.x store in place: stop every member, copy each data directory aside, start every member on 0.64.0. No wipe, no reseed** ([ADR-286](docs/decisions.md#adr-286--a-store-and-a-backup-of-the-previous-release-are-upgraded-where-they-lie)). The storage schema is **14**, the cluster protocol is **6**, and the storage engine stays **redb 5.0**. Each member upgrades its store at its first start (`/readyz` phase `upgrading`, then the log line `upgraded the store`), and `kimmyd restore` upgrades a 0.63.x backup the same way. A store or backup written by 0.62 or older is refused, by name. There is no downgrade: 0.63.x refuses an upgraded store, and rolling back means putting back the copies on every member together and starting them on 0.63.x, which loses every write made after the upgrade. Never put a copy back on one member alone, under any build: to redo one member, wipe it and let it rejoin, or `kimmyd restore` a backup. A member refuses a peer that speaks protocol 5 or keeps another storage schema. A resume token issued by 0.63.x resumes on 0.64.0. See [Upgrades](docs/operations.md#upgrades).
 
+### Added
+
+- **A pipeline on the database that starts from `$documents`: `POST /v1/db/{db}/aggregate`.** Its first stage is `$documents`, an array of documents or an expression that gives one, and the rest is any pipeline the collection route takes: a `$lookup` or `$unionWith` reads collections of the database, and a `$merge` or `$out` writes. It needs `read` on the database, and the documents count against the pipeline's document and memory limits. `$unionWith` takes its pipeline-only form, with no `coll`, when that pipeline begins with `$documents`. `$documents` is refused anywhere else, inside a `$facet` and a `$lookup` sub-pipeline included, and a `$lookup` without `from` stays refused. See [`$documents`](docs/aggregation.md#documents).
+
 ## 0.63.2 - 2026-12-14
 
 A no-wipe patch: the storage schema stays **13** and the cluster protocol stays **5**. Stop every member and start them all on the new build; a cluster still runs one release.

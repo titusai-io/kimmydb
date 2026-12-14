@@ -46,13 +46,22 @@ impl Scope {
     /// Begin the request's memo with its source, which the request resolved when it authorized the read. Joins a memo already begun
     /// (the pipeline is run from a scan and from a finish, one inside the other).
     pub(super) fn begin(db: &str, name: &str, meta: &CollectionMeta) -> Scope {
+        Self::open(vec![Entry { db: db.into(), name: name.into(), meta: meta.clone() }])
+    }
+
+    /// [`Self::begin`] for a request with no source collection (a database-level pipeline): nothing is resolved yet.
+    pub(super) fn begin_bare() -> Scope {
+        Self::open(Vec::new())
+    }
+
+    fn open(entries: Vec<Entry>) -> Scope {
         MEMO.with(|memo| {
             let mut memo = memo.borrow_mut();
             let thread = std::thread::current().id();
             if memo.is_some() {
                 return Scope { owner: false, thread, _not_send: std::marker::PhantomData };
             }
-            *memo = Some(vec![Entry { db: db.into(), name: name.into(), meta: meta.clone() }]);
+            *memo = Some(entries);
             Scope { owner: true, thread, _not_send: std::marker::PhantomData }
         })
     }

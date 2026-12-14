@@ -146,6 +146,27 @@ fn a_sink_about_to_write_finds_a_physical_the_request_read_buried_and_writes_not
     assert!(format!("{refused:?}").contains("SwapInProgress"), "{refused:?}");
 }
 
+/// A database pipeline (`$documents` first) has no source collection: its memo is begun bare, and the names its stages read are
+/// remembered in it, resolved once, and checked by its sink as any request's are.
+#[test]
+fn a_bare_memo_resolves_each_name_once_and_its_sink_finds_a_physical_buried() {
+    let (state, _dir) = state_with_orders();
+    let _scope = Scope::begin_bare();
+    assert!(resolve_memo::end_check(&state).is_ok(), "nothing has been read");
+    let first = foreign_collection(&state, &root(), "app", "orders").unwrap().unwrap();
+    let stage = flip(&state);
+    let second = foreign_collection(&state, &root(), "app", "orders").unwrap().unwrap();
+    assert_eq!(
+        (first.name.as_str(), second.name.as_str()),
+        ("orders", "orders"),
+        "the second use answers from the memo, not from {stage}"
+    );
+    let refused =
+        resolve_memo::end_check(&state).expect_err("the physical the request read is gone");
+    assert_eq!(refused.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(format!("{refused:?}").contains("SwapInProgress"), "{refused:?}");
+}
+
 #[test]
 fn a_read_only_request_is_never_refused_for_a_physical_that_was_buried_after_its_last_read() {
     let (state, _dir) = state_with_orders();
@@ -171,6 +192,11 @@ fn the_memo_is_begun_in_both_entries_and_the_sink_checks_before_it_writes() {
         run.matches("resolve_memo::Scope::begin(").count(),
         2,
         "the memo is begun after the `$vectorSearch` await and before the scan"
+    );
+    assert_eq!(
+        body("aggregate_database_held").matches("resolve_memo::Scope::begin_bare()").count(),
+        1,
+        "a database pipeline begins its memo bare, before its stages run"
     );
     let sink = body("write_sink");
     let check = sink
