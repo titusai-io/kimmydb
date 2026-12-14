@@ -770,9 +770,10 @@ mod tests {
         }
     }
 
-    /// `K = 4` on the field grid (design note 1.4, rule 2; `outReplaced` and Q7's records share one per-document `K`): 0 problems
-    /// under the relaxed required set (up to `K` per document, the newest by loser stamp), no member holds a record that `K` newer
-    /// ones push out, and the run is not vacuous (records are dropped, heads exempted). The default of the harness is `K` off.
+    /// `K = 4` on the field grid (ADR-272 decision 8: `K` of each kind, the `outReplaced` records' own window judged at entry): 0
+    /// problems under the relaxed required set (up to `K` per document, the greatest by loser stamp and path), no member holds a record
+    /// that `K` held ones outrank, the replays apply `K` as the members do, and the run is not vacuous (records are refused or evicted,
+    /// heads exempted). The default of the harness is `K` off.
     #[test]
     fn the_field_grid_with_k_4_is_clean() {
         let seeds = env_u64("Q6_K_RUNS", 40);
@@ -809,6 +810,40 @@ mod tests {
             let p = s.problems();
             eprintln!("{m:28} {} kinds: {:?}", p.len(), p.keys().collect::<Vec<_>>());
             assert!(!p.is_empty(), "{m} survived the K = 4 grid");
+        }
+    }
+
+    /// `K = 4` on the field grid at the smallest cut a collection takes (64 bytes): each write's value is padded past it, so records are cut, and a
+    /// record's body is judged where its two sources can part (a cell a member reads from a state, against the same cell's record in
+    /// a joined state's losses). 0 problems, not vacuous (records are cut and dropped past `K`), and the double cut is killed by the
+    /// body check.
+    #[test]
+    fn the_field_grid_with_k_4_at_the_smallest_cut_is_clean_and_kills_the_double_cut() {
+        let seeds = env_u64("Q6_K_RUNS", 40);
+        let mut cfgs = grid(&[2, 3, 4, 5], &[1, 2, 3], &[3, 4, 5]);
+        for c in cfgs.iter_mut() {
+            c.policy = crate::world::Policy::Field;
+            c.k = Some(4);
+            c.loss_cut = Some(kimmy_core::merge_state::MIN_LOSS_CUT);
+            c.value_pad = kimmy_core::merge_state::MIN_LOSS_CUT;
+        }
+        let s = run_grid("v6", "v6", &cfgs, 0, seeds, threads());
+        eprintln!(
+            "field grid with K = 4 at a cut of {} bytes: {} runs; records cut {}, records dropped {}",
+            kimmy_core::merge_state::MIN_LOSS_CUT,
+            s.runs,
+            s.get("cnt_loss_cut"),
+            s.get("cnt_k_dropped")
+        );
+        let p = s.problems();
+        assert!(p.is_empty(), "problems on the K = 4 field grid at the smallest cut: {p:?}");
+        assert!(s.get("cnt_loss_cut") > 0, "vacuous: no record was cut");
+        assert!(s.get("cnt_k_dropped") > 0, "vacuous: no record was dropped past K");
+        for m in crate::flags::CUT_MUTANTS {
+            let s = run_grid(m, "v6", &cfgs, 0, seeds, threads());
+            let p = s.problems();
+            eprintln!("{m:28} {} kinds: {:?}", p.len(), p.keys().collect::<Vec<_>>());
+            assert!(p.contains_key("loss_body_mismatch"), "{m} survived the body check: {p:?}");
         }
     }
 
@@ -1654,15 +1689,9 @@ mod tests {
                             .map(|k| (k.key, k.path, k.stamp.map(|s| s.hlc.wall_ms)))
                             .collect();
                         ks.sort();
-                        let mut dr: Vec<_> = mm
-                            .dropped_loss
-                            .iter()
-                            .map(|k| (k.key, k.path, k.stamp.map(|s| s.hlc.wall_ms)))
-                            .collect();
-                        dr.sort();
                         eprintln!(
-                            "RECORDS {} vanished={} kept {ks:?} dropped {dr:?}",
-                            mm.name, mm.vanished
+                            "RECORDS {} vanished={} kept {ks:?} refused {} evicted {}",
+                            mm.name, mm.vanished, mm.k_refused, mm.k_evicted
                         );
                     }
                 }

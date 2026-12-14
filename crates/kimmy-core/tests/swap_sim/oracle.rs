@@ -193,7 +193,7 @@ fn writes_of(w: &mut World, e: &Entry, required: bool) -> Vec<(Option<u16>, Stam
     let cells = e
         .fstate
         .as_ref()
-        .map(|s| crate::field::late_cells(s, neg(), Some(e.stamp)))
+        .map(|s| crate::field::late_cells(s, neg(), Some(e.stamp), w.fopts.loss_cut()))
         .unwrap_or_default();
     // REQUIRED: an insert's own fields are covered by the whole-insert write (Q7 D10 (1): "the insert's own fields are
     // covered by (1)"); once its life is superseded the state keeps only that record. ALLOWED keeps every cell.
@@ -493,10 +493,8 @@ fn bk(m: &Member) -> HashSet<HeadKey> {
 /// `finish`: every check, as a map of named counts (0 = clean), as the model's `res`.
 pub fn finish(w: &mut World, ms: &mut [Member]) -> Res {
     let o = oracle(w);
-    // the replays (two fresh replicas that receive every entry) keep every record they receive: with `K` on, a replica's Q7 side
-    // of the window holds the records it detected itself, which no member has, so it would drop what the cluster keeps. They
-    // still check that every required head is present and nothing but allowed records is
-    let k_final = std::mem::replace(&mut w.k_final, false);
+    // the replays (two fresh replicas that receive every entry) apply `K` as every member does: the window counts the out-records
+    // alone, judged at entry, so a replica holds what the members hold
     let mut res: Res = BTreeMap::new();
     let live: Vec<usize> = (0..ms.len()).filter(|&i| !ms[i].vanished).collect();
     let first = live[0];
@@ -561,9 +559,9 @@ pub fn finish(w: &mut World, ms: &mut [Member]) -> Res {
         })
         .map(|(k, _)| *k)
         .collect();
-    // `K` (field collections only; ASSUMED rules in design note 1.4): a required head (or any late write) is exempt iff at least `K` records of its
-    // document have later loser stamps: the records minted (a loss entry exists for each, dropped or not), the required heads,
-    // and Q7's records of the document in the live members' head states (one family, one window)
+    // `K` (field collections only; ADR-272 decision 8, K of each kind): a required head (or any late write) is exempt iff at least `K`
+    // out-records of its document rank above it: the records minted (a loss entry exists for each, evicted or not) and the required
+    // heads. Q7's records are not counted
     let (heads, exempt): (HashSet<HeadKey>, HashSet<HeadKey>) = match w.k {
         Some(kk) if w.policy == Policy::Field => {
             let minted: HashSet<HeadKey> = w
@@ -573,23 +571,9 @@ pub fn finish(w: &mut World, ms: &mut [Member]) -> Res {
                 .filter_map(|x| x.lkey.map(|k| k.head()))
                 .chain(heads.iter().copied())
                 .collect();
-            let mut q7: HashSet<(u32, Stamp, String)> = HashSet::new();
-            for &i in &live {
-                if let Some(sp) = ms[i].serving().and_then(|s| ms[i].phys.get(&s)) {
-                    for (id, v) in sp.docs.iter() {
-                        if let Some(st) = &v.state {
-                            q7.extend(
-                                st.losses.keys().map(|lk| (*id, lk.stamp, format!("{lk:?}"))),
-                            );
-                        }
-                    }
-                }
-            }
-            // the window's total order (as `Member::enforce_k`): loser stamp, then path for `outReplaced`'s records; a Q7 record is
-            // older than an `outReplaced` one of the same stamp
+            // the window's total order (as `Member::outranked`): loser stamp, then path
             let later = |h: &HeadKey| {
                 minted.iter().filter(|g| g.0 == h.0 && (g.2, g.1) > (h.2, h.1)).count()
-                    + q7.iter().filter(|g| g.0 == h.0 && Some(g.1) > h.2).count()
             };
             // every key of the required pool is judged (a non-head dropped everywhere is not an unreported one either)
             let exempt: HashSet<HeadKey> =
@@ -602,28 +586,20 @@ pub fn finish(w: &mut World, ms: &mut [Member]) -> Res {
     };
     res.insert("k_exempt_heads".into(), exempt.len() as i64);
     if let Some(kk) = w.k.filter(|_| w.policy == Policy::Field) {
-        // no member holds an `outReplaced` record of a document that `K` or more records of it (both families, in its own
-        // view: its records and Q7's in its serving physical's state) are newer than
+        // no member holds an `outReplaced` record of a document that `K` or more of its held records outrank
         let over = live.iter().any(|&i| {
             ms[i].loss.keys().any(|k| {
-                let Some(s) = k.stamp else { return false };
-                let q7 = ms[i]
-                    .serving()
-                    .and_then(|sv| ms[i].phys.get(&sv))
-                    .and_then(|sp| sp.docs.get(&k.key))
-                    .and_then(|v| v.state.as_ref())
-                    .map_or(0, |st| st.losses.keys().filter(|lk| lk.stamp > s).count());
                 let mine = ms[i]
                     .loss
                     .keys()
-                    .filter(|o| o.key == k.key && (o.stamp, o.path) > (Some(s), k.path))
+                    .filter(|o| o.key == k.key && (o.stamp, o.path) > (k.stamp, k.path))
                     .count();
-                mine + q7 >= kk
+                mine >= kk
             })
         });
         res.insert(
             "cnt_k_dropped".into(),
-            live.iter().map(|&i| ms[i].dropped_loss.len() as i64).sum(),
+            live.iter().map(|&i| (ms[i].k_refused + ms[i].k_evicted) as i64).sum(),
         );
         res.insert("k_exceeded".into(), over as i64);
     }
@@ -1265,6 +1241,5 @@ pub fn finish(w: &mut World, ms: &mut [Member]) -> Res {
     // the verdicts of the two replays before the exclusion (HB-2's two-replay sub-case: they must agree)
     res.insert("raw_div_replay".into(), div_replay_raw as i64);
     res.insert("raw_div_replay_interleaved".into(), div_interleaved_raw as i64);
-    w.k_final = k_final;
     res
 }

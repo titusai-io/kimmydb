@@ -7,6 +7,9 @@ use crate::oracle::finish;
 use crate::scenario::Sc;
 use crate::world::Policy;
 
+/// The cut of the harness' join options: nothing it writes is cut.
+const CUT: usize = kimmy_core::merge_state::MAX_LOSS_CUT;
+
 fn opts() -> kimmy_core::merge_state::JoinOptions {
     kimmy_core::merge_state::JoinOptions::new(1_000_000_000, i64::MAX).unwrap()
 }
@@ -42,22 +45,22 @@ fn the_late_cells_of_a_state_are_its_registers_slots_lives_deletes_and_recorded_
     let c = local_write(0, Some(&b), DocOp::Update, 11, "m11", &o, true).unwrap().unwrap(); // inc n
     let d = local_write(0, Some(&c), DocOp::Delete, 13, "m13", &o, false).unwrap().unwrap();
     // an entry's own write: the cells stamped with its stamp
-    let own = late_cells(&b, neg(), Some(stamp(9, 0)));
+    let own = late_cells(&b, neg(), Some(stamp(9, 0)), CUT);
     assert_eq!(own.len(), 1);
     assert_eq!(own[0].path.as_ref().map(|p| p.segments().join(".")).as_deref(), Some("v"));
-    let own = late_cells(&c, neg(), Some(stamp(11, 0)));
+    let own = late_cells(&c, neg(), Some(stamp(11, 0)), CUT);
     assert_eq!(own.len(), 1, "an increment is one slot");
     assert_eq!(own[0].path.as_ref().unwrap().segments(), ["n"]);
     // an insert is a write of the field and of the whole document
-    let ins = late_cells(&a, neg(), Some(stamp(5, 0)));
+    let ins = late_cells(&a, neg(), Some(stamp(5, 0)), CUT);
     assert_eq!(ins.len(), 2);
     assert!(ins.iter().any(|c| c.path.is_none()) && ins.iter().any(|c| c.path.is_some()));
     // a delete is the document-level write, and the dead life's cells are gone from the state
-    let del = late_cells(&d, neg(), Some(stamp(13, 0)));
+    let del = late_cells(&d, neg(), Some(stamp(13, 0)), CUT);
     assert_eq!(del.len(), 1);
     assert_eq!((del[0].path.clone(), del[0].value.as_str()), (None, "deleted"));
     // a page version: every cell after the event
-    let all = late_cells(&c, stamp(6, 0), None);
+    let all = late_cells(&c, stamp(6, 0), None, CUT);
     assert!(all.iter().all(|c| c.stamp > stamp(6, 0)) && all.len() == 2, "{all:?}");
 }
 

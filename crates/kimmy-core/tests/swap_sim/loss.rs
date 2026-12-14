@@ -4,7 +4,11 @@ use crate::coverage::CoverageOf;
 use crate::entry::*;
 use crate::member::Member;
 use crate::world::World;
-use std::collections::HashSet;
+
+/// The order of a document's out-records in its `K` window: loser stamp, then path.
+fn rank(k: &LKey) -> (Option<Stamp>, Option<u16>) {
+    (k.stamp, k.path)
+}
 
 impl Member {
     pub fn report(&mut self, w: &mut World, key: u32, stamp: Stamp, body: Body, phys: &str) {
@@ -38,10 +42,12 @@ impl Member {
         if f.record_per_minter {
             k = LKey { key, path, stamp: Some(stamp), minter: Some(self.id) }; // MUTANT: the minter is part of the key
         }
-        if self.loss.contains_key(&k)
-            || self.dropped_loss.contains(&k)
-            || (f.pending_dedup && self.loss_pending.contains_key(&k))
-        {
+        if self.loss.contains_key(&k) || (f.pending_dedup && self.loss_pending.contains_key(&k)) {
+            return;
+        }
+        if self.outranked(w, &k) {
+            // `K` held keys of the document outrank the cell: they are entries every member will hold, so it is refused there too
+            self.k_refused += 1;
             return;
         }
         if self.vanished {
@@ -77,7 +83,7 @@ impl Member {
     /// v3fix (F3): a record is an ordinary entry and replicates, but it enters this member's state (and emits its
     /// outReplaced event) only once the physical of the lost write is buried HERE.
     pub fn merge_loss(&mut self, w: &mut World, k: LKey, body: Body, phys: &str) {
-        if self.loss.contains_key(&k) || self.dropped_loss.contains(&k) {
+        if self.loss.contains_key(&k) {
             return;
         }
         self.loss_phys.insert(k, phys.to_string());
@@ -92,68 +98,60 @@ impl Member {
         self.loss_pending.remove(&k);
     }
 
-    /// A record first enters this member's state: its outReplaced event is emitted, once per record key.
+    /// A record first enters this member's state: its outReplaced event is emitted, once per record key. With `K`, a key that `K`
+    /// held keys of its document outrank is refused (no row, no event, counted), and one that enters evicts the least past `K`.
     pub fn enter_loss(&mut self, w: &World, k: LKey, body: Body) {
+        if self.outranked(w, &k) {
+            self.k_refused += 1;
+            return;
+        }
         self.loss.insert(k, body);
         *self.events_emitted.entry(k.head()).or_insert(0) += 1;
-        self.enforce_k(w, k.key);
+        self.evict_past_k(w, k);
     }
 
-    /// `K` (`field` collections, L34-B, design note 1.4 rule 2): per `_id` the member keeps the `K` newest
-    /// records by loser stamp across both families, `outReplaced`'s (`self.loss`) and Q7's (`MergeState.losses` of the head
-    /// physical's state, ASSUMED here to be the serving physical's state at the end of the run) and drops the older `outReplaced` ones: a dropped record
-    /// is reported at most once (its event was emitted on entry; `dropped_loss` refuses it a second entry). Q7's own records
-    /// are never dropped here (`merge_state` has no `K`; Step 4).
-    pub fn enforce_k(&mut self, w: &World, id: u32) {
-        // the window is applied once the run has converged (`World::k_final`): the Q7 side of it is the head physical's state, which
-        // is only the same at every member then; an early drop is irreversible
-        let Some(kk) = w.k.filter(|_| w.k_final) else { return };
-        if w.policy != crate::world::Policy::Field {
-            return;
+    /// `K` (`field` collections, ADR-272 decision 8, K of each kind): for one document, the records in effect are the `K` greatest by
+    /// (loser stamp, then path) of the keys this member holds in effect. Q7's records are not counted: they have a window of their own.
+    /// Judged at entry, with nothing judged later: the keys held only grow, so a key `K` held keys outrank stays outranked.
+    pub fn outranked(&self, w: &World, k: &LKey) -> bool {
+        let Some(kk) = self.k_of(w) else { return false };
+        if w.f.fm_k_evicted_reenters && self.evicted_ever.contains(k) {
+            return false; // MUTANT (`m-field-k-evicted-reenters`): a key this member evicted enters again
         }
-        // the window's total order, the same at every member: loser stamp, then the family (Q7's records are older than an
-        // `outReplaced` one of the same stamp), then the path
-        type Order = (Stamp, u8, Option<u16>);
-        let mut recs: Vec<(Order, Option<LKey>)> = self
-            .loss
-            .keys()
-            .filter(|k| k.key == id)
-            .filter_map(|k| k.stamp.map(|s| ((s, 1, k.path), Some(*k))))
-            .collect();
-        if !w.f.fm_k_ignore_q7 {
-            // MUTANT (`m-field-k-ignore-q7`): Q7's records are not in the window. Otherwise: the records of the document in
-            // the serving (head) physical's state, which at the end of a run is the converged one
-            let q7: HashSet<_> = self
-                .serving()
-                .and_then(|s| self.phys.get(&s))
-                .and_then(|p| p.docs.get(&id))
-                .and_then(|v| v.state.as_ref())
-                .map(|st| st.losses.keys().cloned().collect())
-                .unwrap_or_default();
-            recs.extend(q7.iter().map(|lk| ((lk.stamp, 0, None), None)));
-        }
-        recs.sort_by_key(|a| std::cmp::Reverse(a.0)); // newest first
-        if w.f.fm_k_drop_newest {
-            recs.reverse(); // MUTANT: the oldest are kept
-        }
-        let kk = if w.f.fm_k_plus_one { kk + 1 } else { kk }; // MUTANT
-        for (_, k) in recs.into_iter().skip(kk) {
-            if let Some(k) = k {
-                self.loss.remove(&k);
-                self.dropped_loss.insert(k);
+        let past = |o: &&LKey| {
+            if w.f.fm_k_drop_newest {
+                rank(o) < rank(k) // MUTANT: the window keeps the oldest
+            } else {
+                rank(o) > rank(k)
             }
-        }
+        };
+        self.loss.keys().filter(|o| o.key == k.key).filter(past).count() >= kk
     }
 
-    pub fn enforce_k_all(&mut self, w: &World) {
-        if w.k.is_none() {
-            return;
+    /// `K` for this run, where it applies.
+    fn k_of(&self, w: &World) -> Option<usize> {
+        let kk = w.k.filter(|_| w.policy == crate::world::Policy::Field)?;
+        Some(if w.f.fm_k_plus_one { kk + 1 } else { kk }) // MUTANT `m-field-k-plus-one`
+    }
+
+    /// After `k` entered: evict the least of its document's records past `K`. No tombstone is kept: a key evicted here is outranked
+    /// by `K` held keys, and stays so, so it is refused if it comes again.
+    fn evict_past_k(&mut self, w: &World, k: LKey) {
+        let Some(kk) = self.k_of(w) else { return };
+        if w.f.fm_k_evicted_reenters && self.evicted_ever.contains(&k) {
+            return; // MUTANT: the key that entered again evicts nothing
         }
-        let mut ids: Vec<u32> = self.loss.keys().map(|k| k.key).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        for id in ids {
-            self.enforce_k(w, id);
+        loop {
+            let mut ours: Vec<LKey> =
+                self.loss.keys().filter(|o| o.key == k.key).copied().collect();
+            if ours.len() <= kk {
+                return;
+            }
+            ours.sort_by_key(rank);
+            let out = if w.f.fm_k_drop_newest { *ours.last().unwrap() } else { ours[0] };
+            self.loss.remove(&out);
+            self.k_evicted += 1;
+            self.evicted_ever.insert(out);
         }
     }
 

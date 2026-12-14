@@ -13,7 +13,7 @@ impl Member {
                 let k = e.lkey.expect("a loss entry has a key");
                 self.loss.contains_key(&k)
                     || self.loss_pending.contains_key(&k)
-                    || self.dropped_loss.contains(&k)
+                    || self.outranked(w, &k)
             }
             Kind::Create => self.phys.contains_key(&e.phys),
             Kind::Abandon => match self.phys.get(&e.phys) {
@@ -504,12 +504,12 @@ impl Member {
             let mut cells = e
                 .fstate
                 .as_ref()
-                .map(|s| crate::field::late_cells(s, ks, Some(e.stamp)))
+                .map(|s| crate::field::late_cells(s, ks, Some(e.stamp), w.cell_cut()))
                 .unwrap_or_default();
             if w.f.fm_no_page_loss {
                 // MUTANT: a retained page version's late cells are not reported
             } else if let Some(ps) = self.page_states.get(&e.idx).cloned() {
-                for c in crate::field::late_cells(&ps, ks, None) {
+                for c in crate::field::late_cells(&ps, ks, None, w.cell_cut()) {
                     if !cells.contains(&c) {
                         cells.push(c);
                     }

@@ -24,10 +24,14 @@ pub struct Cfg {
     pub policy: Policy,
     /// `field`: mint Q7's loss records as entries (default on)
     pub q7_entries: bool,
-    /// `field`: `K` records per document, both families together (off by default)
+    /// `field`: `K` out-records per document, a window of their own beside Q7's records (off by default)
     pub k: Option<usize>,
+    /// `field`: the bytes a loss record's value keeps (`JoinOptions::with_loss_limits`; the default is the largest cut)
+    pub loss_cut: Option<usize>,
     /// `field`: updates alternate `$set` and `$inc` by the clock's parity (default); off, every update is a `$set`
     pub field_counters: bool,
+    /// `field`: bytes of padding after each write's mark, so a value outgrows a small `loss_cut` (default 0)
+    pub value_pad: usize,
     /// the `document` policy witnesses page versions' stamps too (the metamorphic runs; see `World::witness_pages`)
     pub witness_pages: bool,
     /// the route probes (`Q6_F`, `Q6_ROUTES`): a share of the window steps are a route step instead (the model's hold and repair
@@ -96,7 +100,9 @@ impl Cfg {
             policy: Policy::Document,
             q7_entries: true,
             k: None,
+            loss_cut: None,
             field_counters: true,
+            value_pad: 0,
             witness_pages: false,
             routes: None,
             lww_workload: None,
@@ -249,6 +255,13 @@ pub fn run(mode: &str, base: &str, seed: u64, cfg: Cfg, trace: bool) -> RunOut {
     w.policy = cfg.policy;
     w.q7_entries = cfg.q7_entries;
     w.k = cfg.k;
+    if let Some(cut) = cfg.loss_cut {
+        w.fopts = w
+            .fopts
+            .clone()
+            .with_loss_limits(w.fopts.loss_cap(), cut)
+            .expect("a cut within the bounds");
+    }
     w.in_order = cfg.routes.is_none_or(|rt| !rt.hold && !rt.repair);
     w.reg_in_position_check = w.in_order;
     w.held_uncovered = cfg.routes.is_some_and(|rt| rt.doc_hold || rt.doc_repair);
@@ -257,6 +270,7 @@ pub fn run(mode: &str, base: &str, seed: u64, cfg: Cfg, trace: bool) -> RunOut {
     w.strict_holders = cfg.strict_holders;
     w.state_survives = cfg.state_survives;
     w.field_counters = cfg.field_counters;
+    w.value_pad = cfg.value_pad;
     w.witness_pages = cfg.witness_pages;
     w.product_marks = cfg.product_marks;
     w.drop_late_marks = cfg.drop_late_marks;
@@ -659,7 +673,6 @@ pub fn run(mode: &str, base: &str, seed: u64, cfg: Cfg, trace: bool) -> RunOut {
                 })
                 .collect();
     }
-    w.k_final = true;
     for &i in &live {
         ms[i].settle(&mut w);
         ms[i].check_inv(&w);
