@@ -10,7 +10,7 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
-## Unreleased
+## 0.64.1 - 2026-12-15
 
 A no-wipe patch: the storage schema stays **14**, the cluster protocol stays **6**, and the storage engine stays **redb 5.0**. Stop every member and start them all on the new build; a cluster still runs one release. It adds log lines and changes nothing a member stores, sends or answers. See [Upgrades](docs/operations.md#upgrades).
 
