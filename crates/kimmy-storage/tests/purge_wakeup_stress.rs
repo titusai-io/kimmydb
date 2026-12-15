@@ -95,6 +95,7 @@ async fn the_purger_never_parks_while_an_id_owes_rows() {
     let max_us = env("PW_MAX_US", 50_000).max(1);
     let mut worst_age = Duration::ZERO;
     let mut total = Duration::ZERO;
+    let mut dropped_rows = 0usize;
     for iteration in 0..iterations {
         let dir = tempfile::tempdir().unwrap();
         let engine = Arc::new(
@@ -105,6 +106,8 @@ async fn the_purger_never_parks_while_an_id_owes_rows() {
         engine.drop_collection("shop", "a").unwrap();
         engine.drop_collection("shop", "b").unwrap();
         let counters = engine.purge_counters();
+        // Counted before the purger starts: every row the drops left, which its INFO lines must account for.
+        dropped_rows += engine.rows_under(a).unwrap() + engine.rows_under(b).unwrap();
         let purger = tokio::spawn(Arc::clone(&engine).run_drop_purger());
 
         let done = Arc::new(AtomicBool::new(false));
@@ -178,6 +181,26 @@ async fn the_purger_never_parks_while_an_id_owes_rows() {
         .filter(|l| l.contains("the drop purger left an id") && l.contains("ended=\"jumped\""))
         .count();
     let entered = log.lines().filter(|l| l.contains("the drop purger takes an id")).count();
+    // The INFO side: no idle wait said an id it began still owed rows, and the purges it reported finished account
+    // for every row the drops left, however many segments the creations cut them into.
+    let owed_lines: Vec<&str> = log.lines().filter(|l| l.contains("still owes rows")).collect();
+    let finished_rows: usize = log
+        .lines()
+        .filter(|l| l.contains("the drop purger finished an id"))
+        .filter_map(|l| {
+            l.split_whitespace()
+                .find_map(|field| field.strip_prefix("rows=")?.parse::<usize>().ok())
+        })
+        .sum();
+    println!(
+        "PW info: owed_lines={} finished_rows={finished_rows} dropped_rows={dropped_rows}",
+        owed_lines.len()
+    );
+    assert!(owed_lines.is_empty(), "INFO said an id still owed rows:\n{}", owed_lines.join("\n"));
+    assert_eq!(
+        finished_rows, dropped_rows,
+        "the finished lines account for every row the drops left"
+    );
     println!(
         "PW total_secs={:.1} worst_age_ms={} idle_waits={} parked_while_owed={} entries={} jumped_returns={}",
         total.as_secs_f64(),
