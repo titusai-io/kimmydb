@@ -1063,18 +1063,20 @@ The drop purger removes what a dropped collection held, a chunk at a time
 ([ADR-189](decisions.md)). Beside the lines its row under
 [A gauge is only as fresh as its writer](#a-gauge-is-only-as-fresh-as-its-writer)
 names, from 0.64.1 it reports each purge it begins at `INFO`, under the target
-`kimmy_storage::purge`, and never once per chunk. Each of the three lines
-below carries the collection id and the purge's totals since the purger first
-took it up:
+`kimmy_storage::purge`, and never once per chunk: one line when the purge
+ends, one a minute while a long one runs, and one when it is found idle with
+rows still owed. Each of the three lines below carries the collection id and
+the purge's totals since the purger first took it up:
 - `rows`, `chunks`;
 - `entries`: how many times the purger took the id up;
 - `jumped`: how many times it set the id aside for a creation waiting on
   another id;
-- `owed_idle_waits`;
+- `owed_idle_waits`: how many of its idle waits found the id still owing rows;
 - `elapsed_ms`, and where that time went: `warm_ms` (reading a chunk's rows
   before taking the writer), `wait_ms` (waiting for the writer), `held_ms`
-  (holding it), and `between_ms` (what those three do not account for: the
-  time between chunks and between turns).
+  (holding it, up to the chunk's commit), and `between_ms` (what those three
+  do not account for: the time between chunks and between turns, and the
+  remake of a name created again while the purge ran).
 
 A `wait_ms` that grows is a purge queued behind other writers, and
 `kimmy_write_lock_held_seconds` says which. A `between_ms` that grows is a
@@ -1082,8 +1084,8 @@ purger that is neither reading nor writing.
 
 | Line | Level | When | What to do |
 |---|---|---|---|
-| `the drop purger is still removing an id` | `INFO` | At most once a minute per id while a purge runs. A purge that ends within a minute does not log it | Nothing. It says how far a long purge has got |
-| `the drop purger finished an id` | `INFO` | Once per purge that removed rows, when it ends | Nothing |
+| `the drop purger is still removing an id` | `INFO` | At most once a minute per id, from a chunk of a purge that is running. A purge that ends within a minute does not log it, and an idle purger never does | Nothing. It says how far a long purge has got |
+| `removed what a dropped collection held` | `INFO` | Once per purge that removed rows, when it ends. Before 0.64.1 it gave `rows` and `elapsed_ms` for the purge's last stretch only, after the last time a creation set the id aside; it now gives the totals over the whole purge | Nothing |
 | `the drop purger is waiting idle while an id it began still owes rows` | `INFO` | At most once a minute per id, at an idle wait, with `queued` (whether the id is in the purger's queue) | **Unexpected.** The purger should never go idle while a purge it began has rows left. Report it, with the drop purger's lines around it and `kimmy_task_progress_age_seconds{task="drop_purger"}` over the same minutes |
 
 At `DEBUG` (`RUST_LOG=info,kimmy_storage::purge=debug`), the purger also logs
@@ -1644,7 +1646,7 @@ completions, so an ordinary slow pass does not fire it.
 | `yield_evaluator` | every `kimmy_owner_class_*`, `kimmy_yield_*`, `kimmy_runtime_responsive` and `kimmy_writer_*` series, which report what it last decided | 10 s: two evaluator ticks. A member whose evaluator is older than that advertises every class as `unknown` and is no target |
 | `webhook_dispatcher` | `kimmy_webhook_backlog_seconds` | 24 s: 2 × (10 s, the longest one delivery may take, the lookup of its host included, + 2 s between passes). A pass delivers `webhooks.max_concurrent_deliveries` at a time, so each further round of that many deliveries in one pass adds 10 s to the gap |
 | `embedding_worker` | the `kimmy_embed_*` counters: flat is only "nothing to embed" while this is fresh | 150 s: 2 × (5 s between idle turns + 10 s, the lookup of the endpoint's host before the call, + 60 s, the provider call's timeout). A backfill after a vector configuration change resets it with each batch it stores, so a long one does not trip it |
-| `drop_purger` | none of its own: it bounds how long what a collection drop held stays on disk, and how long a creation of that name answers `503 collection_purging`. **A physical a `$out` swap or a drop of a swapped name buried is not purged at once** (0.62.0 makes no swap, so it buries none): its rows are left for `server.request_timeout_secs` after the burial (the longest a request that resolved the name before the swap can still be reading it), on this member's own clock; the purger holds those ids back, does not count them as work, and takes them at their instant. **The window is member-local**: the instant is a row (`purge_not_before`) written in the burial's own transaction from this member's clock and `server.request_timeout_secs`, it is not replicated, a member configured with another timeout defers for its own, and a restart inside the window keeps it. It is why a buried physical's rows are still on disk after a swap. The purger logs the start (`a collection drop left rows behind; the drop purger is removing them`, with the collection id) and the end (`removed what a dropped collection held`, with `rows` and `elapsed_ms`) at `info`, and reports each purge it begins as [What the drop purger logs](#what-the-drop-purger-logs) describes; there is no metric of completed purges, and `kimmy_storage_bytes` is the file's length, which falls only when freed pages happen to lie at the tail of the file | 15 s: 2 × (5 s between idle turns + 2.5 s for one chunk and one owed check). Its wait for the storage writer is held out of the age, so a purger queued behind an index build reads fresh; a writer that is never released shows on `kimmy_write_lock_wait_seconds` instead ([ADR-189](decisions.md)) |
+| `drop_purger` | none of its own: it bounds how long what a collection drop held stays on disk, and how long a creation of that name answers `503 collection_purging`. **A physical a `$out` swap or a drop of a swapped name buried is not purged at once** (0.62.0 makes no swap, so it buries none): its rows are left for `server.request_timeout_secs` after the burial (the longest a request that resolved the name before the swap can still be reading it), on this member's own clock; the purger holds those ids back, does not count them as work, and takes them at their instant. **The window is member-local**: the instant is a row (`purge_not_before`) written in the burial's own transaction from this member's clock and `server.request_timeout_secs`, it is not replicated, a member configured with another timeout defers for its own, and a restart inside the window keeps it. It is why a buried physical's rows are still on disk after a swap. The purger logs the start (`a collection drop left rows behind; the drop purger is removing them`, with the collection id) and the end (`removed what a dropped collection held`, with the purge's `rows`, `elapsed_ms` and the rest of its totals) at `info`, and reports each purge it begins as [What the drop purger logs](#what-the-drop-purger-logs) describes; there is no metric of completed purges, and `kimmy_storage_bytes` is the file's length, which falls only when freed pages happen to lie at the tail of the file | 15 s: 2 × (5 s between idle turns + 2.5 s for one chunk and one owed check). Its wait for the storage writer is held out of the age, so a purger queued behind an index build reads fresh; a writer that is never released shows on `kimmy_write_lock_wait_seconds` instead ([ADR-189](decisions.md)) |
 
 For the embedding worker, **a provider outage holds this age up**. That shows
 as `kimmy_embed_failures_total` climbing beside an age that climbs too. Every
