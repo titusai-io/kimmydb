@@ -17332,7 +17332,14 @@ async fn a_write_that_cannot_get_the_writer_in_time_is_a_503_timeout() {
         "{:?}",
         refused.body
     );
-    assert!(started.elapsed() >= timeout, "refused before the budget: {:?}", started.elapsed());
+    // The writer wait is parking_lot's `try_lock_for`, which keeps its own deadline
+    // and can time out marginally before a clock read around it reaches the budget.
+    let early = std::time::Duration::from_millis(5);
+    assert!(
+        started.elapsed() + early >= timeout,
+        "refused before the budget: {:?}",
+        started.elapsed()
+    );
     assert_eq!(server.state.engine.writer_wait_timeouts(), 1, "the refusal is counted");
     drop(hold);
 

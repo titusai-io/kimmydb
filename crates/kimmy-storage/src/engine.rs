@@ -12670,8 +12670,12 @@ mod tests {
             .await
             .unwrap()
         };
+        // parking_lot's `try_lock_for` keeps its own deadline and can time out
+        // marginally before the wait measured around it reaches the budget, so the
+        // wait is checked against the budget less this much.
+        let early = std::time::Duration::from_millis(5);
         assert!(
-            matches!(refused, Err(StorageError::WriterBusy { waited }) if waited >= budget),
+            matches!(refused, Err(StorageError::WriterBusy { waited }) if waited + early >= budget),
             "expected WriterBusy after the budget, got {refused:?}"
         );
         assert_eq!(engine.writer_wait_timeouts(), 1);
