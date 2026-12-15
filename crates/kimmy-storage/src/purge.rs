@@ -49,10 +49,19 @@ pub const OWED_CHECK: Duration = Duration::from_secs(60);
 /// that its idle wait found a purge it began still owing rows.
 pub const PURGE_REPORT: Duration = Duration::from_secs(60);
 
-/// How far past this member's own deferral (`server.request_timeout_secs`) an id's instant may lie before the purger
-/// reports the hold at INFO: an instant the register's burial wrote is at most the deferral ahead, so one further ahead
-/// than this (or the carry's hold with no instant at all) is a hold that the clock alone will not end soon.
+/// When the purger reports a hold at INFO: an id's instant further than this past this member's own deferral
+/// (`server.request_timeout_secs`) ahead (an instant the register's burial wrote is at most the deferral ahead, so one
+/// further is a hold the clock alone will not end soon; the carry's hold has no instant at all), or an id held back
+/// for longer than this without a break, however near its instant is (a hold that a burial running again keeps moving
+/// later).
 pub const LONG_HOLD: Duration = Duration::from_secs(60);
+
+/// What the purger knows of an id it holds back: since when it has, without a break, and when it last said so at INFO.
+#[derive(Clone, Copy)]
+struct Held {
+    since: Instant,
+    last_line: Option<Instant>,
+}
 
 /// What the purger has done for one id since it first took it, for its INFO lines: kept from the first `purge_one`
 /// of the id to the one that finishes it, across every segment a creation cut short.
@@ -114,8 +123,8 @@ pub(crate) struct Purges {
     pub(crate) phases: ChunkPhases,
     /// Per id the purger has begun and not finished: what it did, for its INFO lines.
     tallies: parking_lot::Mutex<std::collections::HashMap<CollectionId, Tally>>,
-    /// Per id held back past [`LONG_HOLD`]: when the purger last said so at INFO (`report_held_back`).
-    held_lines: parking_lot::Mutex<std::collections::HashMap<CollectionId, Instant>>,
+    /// Per id the purger holds back for its deferral instant (`report_held_back`), forgotten at the first turn that does not.
+    held: parking_lot::Mutex<std::collections::HashMap<CollectionId, Held>>,
     /// A test's hold on this engine's purge chunks.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) gate: PurgeGate,
@@ -362,7 +371,7 @@ impl Engine {
                 }
             }
             // A hold that will not end soon is said at INFO (`report_held_back`); nothing is read while none is held.
-            if !held_back.is_empty() || !self.purges.held_lines.lock().is_empty() {
+            if !held_back.is_empty() || !self.purges.held.lock().is_empty() {
                 crate::blocking(|| self.report_held_back(&held_back));
             }
 
@@ -602,28 +611,41 @@ impl Engine {
         }
     }
 
-    /// At the purger's idle wait, every id it holds back for its deferral instant (`held_back`, with the instant): one
-    /// whose instant is indefinite (the carry's hold) or more than [`LONG_HOLD`] past this member's own deferral ahead,
-    /// and that still owes rows, is said at INFO, at most once per [`PURGE_REPORT`] per id. A short hold is the
-    /// deferral working as meant and says nothing; so does an id that owes nothing, or whose lookup fails. Ids no longer
-    /// held back are forgotten.
+    /// At each turn of the purger, every id it holds back for its deferral instant (`held_back`, with the instant). One
+    /// that still owes rows is said at INFO, at most once per [`PURGE_REPORT`] per id, when its instant is indefinite
+    /// (the carry's hold) or more than [`LONG_HOLD`] past this member's own deferral ahead, or when the purger has held
+    /// it back for longer than [`LONG_HOLD`] without a break, however near its instant (a hold kept moving later). A
+    /// short hold that clears is the deferral working as meant and says nothing; so does an id that owes nothing, or
+    /// whose lookup fails. An id the turn does not hold back is forgotten, and a later hold of it starts again.
     fn report_held_back(&self, held_back: &[(CollectionId, u64)]) {
-        self.purges.held_lines.lock().retain(|id, _| held_back.iter().any(|(held, _)| held == id));
+        let held: Vec<(CollectionId, u64, Held)> = {
+            let mut known = self.purges.held.lock();
+            known.retain(|id, _| held_back.iter().any(|(held, _)| held == id));
+            let since = Instant::now();
+            held_back
+                .iter()
+                .map(|&(id, until)| {
+                    (id, until, *known.entry(id).or_insert(Held { since, last_line: None }))
+                })
+                .collect()
+        };
         let now = self.clock_bound_now_ms();
-        let long = self.purge_deferral_ms().saturating_add(LONG_HOLD.as_millis() as u64);
-        for &(id, until) in held_back {
+        let far = self.purge_deferral_ms().saturating_add(LONG_HOLD.as_millis() as u64);
+        for (id, until, seen) in held {
             let ahead = until.saturating_sub(now);
-            if until != u64::MAX && ahead <= long {
+            let held_for = seen.since.elapsed();
+            if until != u64::MAX && ahead <= far && held_for <= LONG_HOLD {
                 continue;
             }
-            if self.purges.held_lines.lock().get(&id).is_some_and(|at| at.elapsed() < PURGE_REPORT)
-            {
+            if seen.last_line.is_some_and(|at| at.elapsed() < PURGE_REPORT) {
                 continue;
             }
             if !matches!(self.purge_pending(id), Ok(true)) {
                 continue;
             }
-            self.purges.held_lines.lock().insert(id, Instant::now());
+            if let Some(seen) = self.purges.held.lock().get_mut(&id) {
+                seen.last_line = Some(Instant::now());
+            }
             let ahead_ms =
                 if until == u64::MAX { "indefinite".to_string() } else { ahead.to_string() };
             let queued = self.purges.queue.lock().contains(&id);
@@ -631,6 +653,7 @@ impl Engine {
             info!(
                 collection = %id,
                 ahead_ms = %ahead_ms,
+                held_for_ms = held_for.as_millis() as u64,
                 queued,
                 begun,
                 "the drop purger is holding back an id that still owes rows"
@@ -1187,6 +1210,7 @@ mod tests {
         };
 
         assert_eq!(said(&[(id, now + 30_000)]), 0, "inside the deferral");
+        assert_eq!(said(&[]), 0, "the hold clears");
         assert_eq!(said(&[(id, now + 60_000 + 50_000)]), 0, "inside the deferral and LONG_HOLD");
         let long = crate::log_capture::logs_of(|| engine.report_held_back(&[(id, now + 600_000)]));
         assert_eq!(long.matches(HELD).count(), 1, "{long}");
@@ -1201,6 +1225,49 @@ mod tests {
         assert_eq!(said(&[(id, u64::MAX)]), 1, "held back again, indefinitely");
         let none = CollectionId::derive("shop", "never_held_rows");
         assert_eq!(said(&[(none, u64::MAX)]), 0, "an id that owes nothing");
+    }
+
+    /// A hold that a burial running again keeps moving later is near on every turn, and still a hold the purger is
+    /// stuck behind: held back without a break for longer than [`LONG_HOLD`], the id is said, with how long; a short
+    /// hold that clears is not, and one held again starts from the new hold.
+    #[test]
+    fn a_hold_kept_a_few_seconds_ahead_is_said_once_it_has_lasted_long_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(&dir);
+        engine.set_purge_deferral(Duration::from_secs(60));
+        let id = a_large_collection(&engine, "orders");
+        engine.drop_collection("shop", "orders").unwrap();
+        let soon = |engine: &Engine| engine.clock_bound_now_ms() + 5_000;
+        let said = |held: &[(CollectionId, u64)]| {
+            crate::log_capture::logs_of(|| engine.report_held_back(held))
+        };
+        // The purger has held it back without a break since `ago`.
+        let backdate = |ago: Duration| {
+            engine.purges.held.lock().get_mut(&id).unwrap().since =
+                Instant::now().checked_sub(ago).unwrap();
+        };
+
+        assert!(!said(&[(id, soon(&engine))]).contains(HELD), "a short hold, just begun");
+        backdate(Duration::from_secs(30));
+        assert!(!said(&[(id, soon(&engine))]).contains(HELD), "refreshed, inside LONG_HOLD");
+        backdate(LONG_HOLD + Duration::from_secs(1));
+        let long = said(&[(id, soon(&engine))]);
+        assert_eq!(long.matches(HELD).count(), 1, "{long}");
+        let held_for: u64 = long
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("held_for_ms=")?.parse().ok())
+            .expect("a number of milliseconds");
+        assert!(held_for > 60_000, "{long}");
+        let ahead: u64 = long
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("ahead_ms=")?.parse().ok())
+            .expect("a number of milliseconds");
+        assert!(ahead <= 5_000, "the instant is near:\n{long}");
+        assert!(!said(&[(id, soon(&engine))]).contains(HELD), "at most once a minute");
+
+        // A hold that clears is forgotten: held again, it is a short hold again.
+        assert!(!said(&[]).contains(HELD));
+        assert!(!said(&[(id, soon(&engine))]).contains(HELD), "a new short hold");
     }
 
     /// The purger's own loop: a dropped collection held back indefinitely is said at its idle wait, and one held for
