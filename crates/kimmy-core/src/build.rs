@@ -51,6 +51,8 @@ pub const PROTOCOL_6_RELEASE: &str = "0.64.0";
 /// The release that introduced the cluster protocol in which a stage's row, carried in a snapshot page's register, keeps the abandon of the
 /// stage that took effect on the member (`AbandonStage`), and a member reads its stages' rows with it: the protocol this build speaks
 /// (`kimmy_cluster::protocol::PROTOCOL`, which holds its number). A peer of an earlier release is refused at the handshake, by this name.
+/// It introduced storage schema 15 with it, which a stage's row that holds an abandon needs, and the refusal of a peer that keeps
+/// another schema names it too.
 pub const STAGE_ABANDON_PROTOCOL_RELEASE: &str = "0.65.0";
 
 /// The release that introduced storage schema 10, and with it the refusal of a
@@ -77,14 +79,15 @@ pub const SCHEMA_12_RELEASE: &str = "0.62.0";
 /// The release that introduced storage schema 13 and its wipe: a stored vector row carries the id of its set (`set`), a
 /// document's vectors are one set at a time, an empty set is a live row, and a removal of rows is no tombstone. A store
 /// or backup of an older schema holds none of it and is refused, by this name, with the upgrade stop all, wipe, start
-/// all, reseed. The one place the storage refusals name it.
+/// all, reseed. The storage refusals name it in two places: that wipe's, and the refusal of a store or backup of schema 13
+/// itself, which is sent to the previous release's line to be upgraded there first, with nothing wiped.
 pub const SCHEMA_13_RELEASE: &str = "0.63.0";
 
 /// The first release of the line whose stores and backups this build upgrades: the previous minor, every patch of which
 /// writes storage schema `kimmy_storage::migrate::UPGRADES_FROM`. A store or backup any of them wrote is upgraded at the
-/// open and at the restore (ADR-286); an older one is refused, naming this line (`0.63.x`). `scripts/previous-release`
+/// open and at the restore (ADR-286); an older one is refused, naming this line (`0.64.x`). `scripts/previous-release`
 /// names the newest patch of the line, for the upgrade test that seeds a store with its published binary.
-pub const UPGRADES_FROM_RELEASE: &str = "0.63.0";
+pub const UPGRADES_FROM_RELEASE: &str = "0.64.0";
 
 /// Short commit hash, with no decoration; `unknown` without git.
 pub const COMMIT: &str = env!("KIMMY_BUILD_COMMIT");

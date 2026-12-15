@@ -4,4 +4,4 @@
 # line of kimmy_core::build::UPGRADES_FROM_RELEASE (that line's first release, the floor)
 # and no older. Moved to the release just cut, with its archive's sha256 from the
 # release's sha256.sum, when a release is cut.
-0.63.2 f35c95bbecc00aebbd3545f59c93564c1103da3fefa199f1b72c7d3e8c81301e
+0.64.0 c48950a9420b02cf3bff1df8a13d559a1995316dfe274de41fb8a24bbc86fc2a

@@ -12,6 +12,10 @@ breaking changes and says so here; a `0.x.PATCH` bump never does.
 
 ## Unreleased
 
+**Read before upgrading**
+
+- **0.65.0 upgrades a 0.64.x store in place: stop every member, copy each data directory aside, start every member on 0.65.0. No wipe, no reseed.** The storage schema is **15** and the cluster protocol is **7**. A stage's row in the register can hold the abandon that took effect on the member, which 0.64.x would read as part of the stage's name; the step to 15 changes no row (the vector records held aside included) and makes 0.64.x refuse the upgraded store, and a backup taken after the upgrade, as a newer build's, writing nothing to it. A store or backup written by 0.63 or older is refused, by name: start 0.64.x on it first. A member refuses a peer that speaks protocol 6 or keeps schema 14. See [Upgrades](docs/operations.md#upgrades).
+
 ### Added
 
 - **A writer abandons a stage of a replacing `$out` that it never bound ([ADR-272](docs/decisions.md), decision 9).** A member that stopped or crashed between a stage's creation and its binding abandons the stage after its next start, once the replay of its own origin has settled, if that start keeps the member's epoch. A stage of an earlier epoch is never abandoned: `kimmyd restore`, a rewind, and a wipe and rejoin each start the member under a new epoch, and the stages it made before are left as they are. Every member that meets the abandon in position with no binding of the stage below it buries the stage, and `kimmy_out_buried_total{cause="orphan"}` counts it. A stage's name is made once, for all time: the register keeps a stage's row for good, and creating a stage under a name it keeps one for is refused. A member stops minting abandons, as it stops a client's schema changes, while its own stamps would be refused. The cluster protocol moves to **7**, and a member refuses a peer that speaks an earlier one. A member put back by rolling back its volume, which keeps its epoch, can abandon a stage the others serve if every member that holds its binding is away for the replay's dwell; [operations](docs/operations.md) says what that looks like and how to recover.
