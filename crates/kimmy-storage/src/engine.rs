@@ -3554,6 +3554,11 @@ impl Engine {
         self.purge_deferral_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// The deferral [`Self::set_purge_deferral`] set, in milliseconds.
+    pub(crate) fn purge_deferral_ms(&self) -> u64 {
+        self.purge_deferral_ms.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Set the bound U1 holds a replicated `field` entry or state to. Set from configuration at
     /// startup; the configuration refuses zero, so a zero here is clamped to one millisecond
     /// rather than refusing every entry from a peer whose clock is a tick ahead.

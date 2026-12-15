@@ -49,6 +49,11 @@ pub const OWED_CHECK: Duration = Duration::from_secs(60);
 /// that its idle wait found a purge it began still owing rows.
 pub const PURGE_REPORT: Duration = Duration::from_secs(60);
 
+/// How far past this member's own deferral (`server.request_timeout_secs`) an id's instant may lie before the purger
+/// reports the hold at INFO: an instant the register's burial wrote is at most the deferral ahead, so one further ahead
+/// than this (or the carry's hold with no instant at all) is a hold that the clock alone will not end soon.
+pub const LONG_HOLD: Duration = Duration::from_secs(60);
+
 /// What the purger has done for one id since it first took it, for its INFO lines: kept from the first `purge_one`
 /// of the id to the one that finishes it, across every segment a creation cut short.
 #[derive(Default, Clone, Copy)]
@@ -109,6 +114,8 @@ pub(crate) struct Purges {
     pub(crate) phases: ChunkPhases,
     /// Per id the purger has begun and not finished: what it did, for its INFO lines.
     tallies: parking_lot::Mutex<std::collections::HashMap<CollectionId, Tally>>,
+    /// Per id held back past [`LONG_HOLD`]: when the purger last said so at INFO (`report_held_back`).
+    held_lines: parking_lot::Mutex<std::collections::HashMap<CollectionId, Instant>>,
     /// A test's hold on this engine's purge chunks.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) gate: PurgeGate,
@@ -335,11 +342,11 @@ impl Engine {
             let mut purged_any = false;
             // The physicals the register buried that are still inside their deferral (decision 5): left for now, taken again at
             // their instant, and not counted as work the purger is failing at
-            let mut held_back: Vec<CollectionId> = Vec::new();
+            let mut held_back: Vec<(CollectionId, u64)> = Vec::new();
             let mut due: Option<u64> = None;
             while let Some(id) = self.next_purge() {
                 if let Some(until) = crate::blocking(|| self.purge_deferred_until(id))? {
-                    held_back.push(id);
+                    held_back.push((id, until));
                     due = Some(due.map_or(until, |earliest| earliest.min(until)));
                     continue;
                 }
@@ -348,11 +355,15 @@ impl Engine {
             }
             if !held_back.is_empty() {
                 let mut queue = self.purges.queue.lock();
-                for id in &held_back {
+                for (id, _) in &held_back {
                     if !queue.contains(id) {
                         queue.push_back(*id);
                     }
                 }
+            }
+            // A hold that will not end soon is said at INFO (`report_held_back`); nothing is read while none is held.
+            if !held_back.is_empty() || !self.purges.held_lines.lock().is_empty() {
+                crate::blocking(|| self.report_held_back(&held_back));
             }
 
             // An idle turn is progress only when there is truly nothing to do; ids held back for their instant are not work.
@@ -383,7 +394,8 @@ impl Engine {
             // A purge begun and not finished that the wait leaves owing rows is reported at INFO (`report_unfinished`).
             // Nothing is read while no purge is unfinished, which is the state at rest.
             if !self.purges.tallies.lock().is_empty() {
-                crate::blocking(|| self.report_unfinished());
+                let held: Vec<CollectionId> = held_back.iter().map(|(id, _)| *id).collect();
+                crate::blocking(|| self.report_unfinished(&held));
             }
             let woke_by = tokio::select! {
                 () = &mut woken => "notify",
@@ -466,7 +478,12 @@ impl Engine {
                         let at = queue.len().min(1);
                         queue.insert(at, id);
                     }
-                    queue.iter().copied().collect::<Vec<_>>()
+                    // For the DEBUG line only: no copy of the queue when it is off.
+                    if tracing::enabled!(tracing::Level::DEBUG) {
+                        queue.iter().copied().collect::<Vec<_>>()
+                    } else {
+                        Vec::new()
+                    }
                 };
                 Self::segment_line(id, started, removed, chunks, segment_us, "jumped", &queued);
                 if let Some(tally) = self.purges.tallies.lock().get_mut(&id) {
@@ -476,6 +493,12 @@ impl Engine {
             }
         }
         Self::segment_line(id, started, removed, chunks, segment_us, "done", &[]);
+        // A short chunk is not always the end: one also comes back empty when a deferral has come to stand over the id
+        // since it was taken. Rows still owed (or a look that failed) keep the tally, and `report_unfinished` says at the
+        // next idle wait whether the purge has ended. One read, outside the writer.
+        if !matches!(crate::blocking(|| self.purge_pending(id)), Ok(false)) {
+            return Ok(());
+        }
         // The one INFO line of a finished purge, with its totals over every segment. The tally is there: this segment
         // made or found it, and only this task removes it.
         let finished = self.purges.tallies.lock().remove(&id);
@@ -532,11 +555,15 @@ impl Engine {
 
     /// At the purger's idle wait, every purge it has begun and not finished: one that still owes rows is a purge it is
     /// not running, said at INFO at most once per [`PURGE_REPORT`] per id, with its totals and the count of such waits
-    /// (and not as still removing: nothing is); one that owes nothing has ended elsewhere, and its tally goes with the
-    /// finished line. A lookup that fails leaves the tally for the next wait.
-    fn report_unfinished(&self) {
+    /// (and not as still removing: nothing is); one that owes nothing has ended, and its tally goes with the finished
+    /// line. An id in `held_back` is left to `report_held_back`: its deferral is why it is not running. A lookup that
+    /// fails leaves the tally for the next wait.
+    fn report_unfinished(&self, held_back: &[CollectionId]) {
         let ids: Vec<CollectionId> = self.purges.tallies.lock().keys().copied().collect();
         for id in ids {
+            if held_back.contains(&id) {
+                continue;
+            }
             let Ok(owed) = self.purge_pending(id) else { continue };
             let mut tallies = self.purges.tallies.lock();
             if !owed {
@@ -571,6 +598,42 @@ impl Engine {
                 held_ms,
                 between_ms,
                 "the drop purger is waiting idle while an id it began still owes rows"
+            );
+        }
+    }
+
+    /// At the purger's idle wait, every id it holds back for its deferral instant (`held_back`, with the instant): one
+    /// whose instant is indefinite (the carry's hold) or more than [`LONG_HOLD`] past this member's own deferral ahead,
+    /// and that still owes rows, is said at INFO, at most once per [`PURGE_REPORT`] per id. A short hold is the
+    /// deferral working as meant and says nothing; so does an id that owes nothing, or whose lookup fails. Ids no longer
+    /// held back are forgotten.
+    fn report_held_back(&self, held_back: &[(CollectionId, u64)]) {
+        self.purges.held_lines.lock().retain(|id, _| held_back.iter().any(|(held, _)| held == id));
+        let now = self.clock_bound_now_ms();
+        let long = self.purge_deferral_ms().saturating_add(LONG_HOLD.as_millis() as u64);
+        for &(id, until) in held_back {
+            let ahead = until.saturating_sub(now);
+            if until != u64::MAX && ahead <= long {
+                continue;
+            }
+            if self.purges.held_lines.lock().get(&id).is_some_and(|at| at.elapsed() < PURGE_REPORT)
+            {
+                continue;
+            }
+            if !matches!(self.purge_pending(id), Ok(true)) {
+                continue;
+            }
+            self.purges.held_lines.lock().insert(id, Instant::now());
+            let ahead_ms =
+                if until == u64::MAX { "indefinite".to_string() } else { ahead.to_string() };
+            let queued = self.purges.queue.lock().contains(&id);
+            let begun = self.purges.tallies.lock().contains_key(&id);
+            info!(
+                collection = %id,
+                ahead_ms = %ahead_ms,
+                queued,
+                begun,
+                "the drop purger is holding back an id that still owes rows"
             );
         }
     }
@@ -1031,5 +1094,139 @@ mod tests {
         let purger = tokio::spawn(Arc::clone(&engine).run_drop_purger());
         eventually("the purge after the restart", || engine.rows_under(id).unwrap() == 0).await;
         purger.abort();
+    }
+
+    /// Hold `id`'s purge until `until` on this member's clock (`u64::MAX` is the carry's hold), as a burial does; `None`
+    /// takes the hold away.
+    fn hold(engine: &Engine, id: CollectionId, until: Option<u64>) {
+        let txn = engine.begin_write(crate::engine::WriterHolder::Ddl).unwrap();
+        {
+            let mut rows = txn.open_table(crate::tables::PURGE_NOT_BEFORE).unwrap();
+            match until {
+                Some(until) => {
+                    rows.insert(id.0, until).unwrap();
+                }
+                None => {
+                    rows.remove(id.0).unwrap();
+                }
+            }
+        }
+        txn.commit().unwrap();
+    }
+
+    /// Run `body` on a runtime of this thread, so that what it logs is this thread's to capture.
+    fn on_this_thread<T>(body: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(body)
+    }
+
+    const IDLE_OWED: &str = "the drop purger is waiting idle while an id it began still owes rows";
+    const HELD: &str = "the drop purger is holding back an id that still owes rows";
+
+    /// A deferral that comes to stand over an id part way through its purge empties the next chunk: the segment ends
+    /// "done" with rows still owed. That is not the end of the purge, and is not reported as it; the idle wait says the
+    /// id still owes rows, and the purge, once it really ends, says so in one line with every row it removed.
+    #[test]
+    fn a_purge_a_deferral_stops_part_way_is_reported_finished_once_when_it_ends() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(&dir);
+        let id = a_large_collection(&engine, "orders");
+        engine.drop_collection("shop", "orders").unwrap();
+        let rows = engine.rows_under(id).unwrap();
+
+        // One chunk, and a creation moves another id ahead.
+        let first = crate::log_capture::logs_of(|| {
+            engine.purges.jumped.store(true, Relaxed);
+            on_this_thread(engine.purge_one(id)).unwrap();
+        });
+        assert!(!first.contains(FINISHED), "{first}");
+
+        hold(&engine, id, Some(u64::MAX));
+        let stopped = crate::log_capture::logs_of(|| {
+            on_this_thread(engine.purge_one(id)).unwrap();
+            engine.report_unfinished(&[]);
+        });
+        assert!(engine.rows_under(id).unwrap() > 0, "premise: the hold left rows owed");
+        assert!(!stopped.contains(FINISHED), "an emptied chunk is not the end:\n{stopped}");
+        assert!(stopped.contains(IDLE_OWED), "{stopped}");
+
+        // Held back for its deferral, the id is the held-back line's, not the idle line's.
+        let held = crate::log_capture::logs_of(|| {
+            engine.report_held_back(&[(id, u64::MAX)]);
+            engine.report_unfinished(&[id]);
+        });
+        assert_eq!(held.matches(HELD).count(), 1, "{held}");
+        assert!(held.contains("ahead_ms=indefinite") && held.contains("begun=true"), "{held}");
+        assert!(!held.contains(IDLE_OWED), "{held}");
+
+        hold(&engine, id, None);
+        engine.purges.jumped.store(false, Relaxed);
+        let ended = crate::log_capture::logs_of(|| {
+            on_this_thread(engine.purge_one(id)).unwrap();
+            engine.report_unfinished(&[]);
+        });
+        assert_eq!(engine.rows_under(id).unwrap(), 0);
+        assert_eq!(ended.matches(FINISHED).count(), 1, "one finished line:\n{ended}");
+        assert!(ended.contains(&format!(" rows={rows} ")), "every row the drop left:\n{ended}");
+        assert!(engine.purges.tallies.lock().is_empty());
+    }
+
+    /// The held-back line is for a hold the clock will not end soon: the carry's hold, or an instant more than
+    /// [`LONG_HOLD`] past this member's deferral ahead. A hold inside that says nothing, the line comes at most once a
+    /// minute per id, and an id that owes nothing says nothing.
+    #[test]
+    fn a_long_or_indefinite_hold_is_said_once_a_minute_and_a_short_one_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(&dir);
+        engine.set_purge_deferral(Duration::from_secs(60));
+        let id = a_large_collection(&engine, "orders");
+        engine.drop_collection("shop", "orders").unwrap();
+        let now = engine.clock_bound_now_ms();
+        let said = |held: &[(CollectionId, u64)]| {
+            crate::log_capture::logs_of(|| engine.report_held_back(held)).matches(HELD).count()
+        };
+
+        assert_eq!(said(&[(id, now + 30_000)]), 0, "inside the deferral");
+        assert_eq!(said(&[(id, now + 60_000 + 50_000)]), 0, "inside the deferral and LONG_HOLD");
+        let long = crate::log_capture::logs_of(|| engine.report_held_back(&[(id, now + 600_000)]));
+        assert_eq!(long.matches(HELD).count(), 1, "{long}");
+        let ahead: u64 = long
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("ahead_ms=")?.parse().ok())
+            .expect("a number of milliseconds");
+        assert!((590_000..=600_000).contains(&ahead) && long.contains("queued=true"), "{long}");
+        assert_eq!(said(&[(id, now + 600_000)]), 0, "at most once a minute");
+        assert_eq!(said(&[(id, u64::MAX)]), 0, "the same id, within the minute");
+        assert_eq!(said(&[]), 0, "no longer held back: forgotten");
+        assert_eq!(said(&[(id, u64::MAX)]), 1, "held back again, indefinitely");
+        let none = CollectionId::derive("shop", "never_held_rows");
+        assert_eq!(said(&[(none, u64::MAX)]), 0, "an id that owes nothing");
+    }
+
+    /// The purger's own loop: a dropped collection held back indefinitely is said at its idle wait, and one held for
+    /// less than the deferral is not.
+    #[test]
+    fn the_purger_says_when_it_holds_back_an_id_indefinitely_and_not_for_a_short_hold() {
+        let run = |until: &dyn Fn(&Engine) -> u64| {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = open(&dir);
+            engine.set_purge_deferral(Duration::from_secs(60));
+            let id = a_large_collection(&engine, "orders");
+            engine.drop_collection("shop", "orders").unwrap();
+            hold(&engine, id, Some(until(&engine)));
+            let log = crate::log_capture::logs_of(|| {
+                on_this_thread(async {
+                    let purger = Arc::clone(&engine).run_drop_purger();
+                    let _ = tokio::time::timeout(Duration::from_millis(300), purger).await;
+                });
+            });
+            assert!(engine.rows_under(id).unwrap() > 0, "premise: the hold kept the rows");
+            log
+        };
+        let indefinite = run(&|_| u64::MAX);
+        assert_eq!(indefinite.matches(HELD).count(), 1, "{indefinite}");
+        assert!(indefinite.contains("ahead_ms=indefinite"), "{indefinite}");
+        let short = run(&|engine| engine.clock_bound_now_ms() + 30_000);
+        assert!(!short.contains(HELD), "{short}");
     }
 }
