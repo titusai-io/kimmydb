@@ -8933,14 +8933,19 @@ impl Engine {
         #[cfg(any(test, feature = "test-hooks"))]
         self.purges.gate.pass()?;
         // Before the writer: see `warm_purge_chunk`.
+        let warm_from = std::time::Instant::now();
         self.warm_purge_chunk(id)?;
+        let warm = warm_from.elapsed();
         // The wait for the writer, and only the wait, is what the drop
         // purger's age holds through (ADR-189).
         let counters = self.purge_counters();
         counters.waiting_for_writer(true);
+        let wait_from = std::time::Instant::now();
         let txn = self.begin_write(WriterHolder::Drop);
+        let wait = wait_from.elapsed();
         counters.waiting_for_writer(false);
         let txn = txn?;
+        let held_from = std::time::Instant::now();
         #[cfg(any(test, feature = "test-hooks"))]
         self.purges.holding_gate.pass()?;
         let mut row_to_forget = false;
@@ -9062,6 +9067,8 @@ impl Engine {
                 warn!(collection = %id, %error, "the purge completed, and making the collection again from its row failed");
             }
         }
+        // For the purger's DEBUG lines (`purge::ChunkPhases`).
+        self.purges.phases.note(warm, wait, held_from.elapsed());
         Ok(removed)
     }
 

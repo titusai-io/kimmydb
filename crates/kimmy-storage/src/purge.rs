@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use kimmy_core::CollectionId;
 use redb::{ReadableDatabase, ReadableTable};
-use tracing::info;
+use tracing::{debug, info};
 
 use crate::engine::{DROP_PURGE_CHUNK, Engine};
 use crate::error::Result;
@@ -61,12 +61,44 @@ pub(crate) struct Purges {
     /// purger's loop, so a restart by `Retry` after a failure does not look
     /// again at once and call that progress.
     last_owed_check: parking_lot::Mutex<Option<Instant>>,
+    /// Where the chunks of the segment in progress spent their time, for the
+    /// purger's DEBUG lines: the read ahead, the wait for the writer, and the
+    /// hold. Microseconds, moved by `purge_chunk` and taken by `purge_one`.
+    pub(crate) phases: ChunkPhases,
     /// A test's hold on this engine's purge chunks.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) gate: PurgeGate,
     /// A test's hold inside a chunk, after it has taken the writer.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) holding_gate: PurgeGate,
+}
+
+/// Where a segment's chunks spent their time (`Purges::phases`), in microseconds.
+#[derive(Default)]
+pub(crate) struct ChunkPhases {
+    warm_us: std::sync::atomic::AtomicU64,
+    wait_us: std::sync::atomic::AtomicU64,
+    held_us: std::sync::atomic::AtomicU64,
+}
+
+impl ChunkPhases {
+    /// Add one chunk's read ahead, writer wait and hold.
+    pub(crate) fn note(&self, warm: Duration, wait: Duration, held: Duration) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.warm_us.fetch_add(warm.as_micros() as u64, Relaxed);
+        self.wait_us.fetch_add(wait.as_micros() as u64, Relaxed);
+        self.held_us.fetch_add(held.as_micros() as u64, Relaxed);
+    }
+
+    /// The totals since the last take, in milliseconds, and zero them.
+    fn take_ms(&self) -> (u64, u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.warm_us.swap(0, Relaxed) / 1_000,
+            self.wait_us.swap(0, Relaxed) / 1_000,
+            self.held_us.swap(0, Relaxed) / 1_000,
+        )
+    }
 }
 
 /// What `/metrics` reads of the purger.
@@ -290,10 +322,25 @@ impl Engine {
                 }
                 None => IDLE_TICK,
             };
-            tokio::select! {
-                () = &mut woken => {}
-                () = tokio::time::sleep(wait) => {}
+            // What the idle wait leaves behind: an id still owed rows here is a purge the purger is not
+            // running. Looked up only when the line is wanted (two seeks per dropped id).
+            if tracing::enabled!(tracing::Level::DEBUG) {
+                let queued = self.purges.queue.lock().len();
+                let owed = crate::blocking(|| self.owed_purges());
+                debug!(
+                    queued,
+                    held_back = held_back.len(),
+                    owed = owed.as_ref().map_or(-1, |owed| owed.len() as i64),
+                    owed_ids = ?owed.ok(),
+                    wait_ms = wait.as_millis() as u64,
+                    "the drop purger waits"
+                );
             }
+            let woke_by = tokio::select! {
+                () = &mut woken => "notify",
+                () = tokio::time::sleep(wait) => "tick",
+            };
+            debug!(woke_by, "the drop purger woke");
         }
     }
 
@@ -315,6 +362,14 @@ impl Engine {
     async fn purge_one(&self, id: CollectionId) -> Result<()> {
         let started = Instant::now();
         let mut removed = 0usize;
+        let mut chunks = 0usize;
+        // A segment's phases start from zero: what an earlier segment left (one that failed) is not this one's.
+        let _ = self.purges.phases.take_ms();
+        debug!(
+            collection = %id,
+            queued = self.purges.queue.lock().len(),
+            "the drop purger takes an id"
+        );
         loop {
             // On entering the chunk, so a purger queued at the writer starts
             // from a fresh mark (the wait itself is held by `at_writer`).
@@ -334,6 +389,7 @@ impl Engine {
             self.purges.counters.failing.store(false, std::sync::atomic::Ordering::Relaxed);
             self.purges.counters.progressed();
             removed += chunk;
+            chunks += 1;
             // Short of a full chunk: the ranges are exhausted, or a collection
             // stands under the id again and the chunk's guard removed nothing.
             if chunk < DROP_PURGE_CHUNK {
@@ -343,14 +399,19 @@ impl Engine {
             // is waiting on another id gets it next.
             tokio::task::yield_now().await;
             if self.purges.jumped.load(std::sync::atomic::Ordering::Relaxed) {
-                let mut queue = self.purges.queue.lock();
-                if !queue.contains(&id) {
-                    let at = queue.len().min(1);
-                    queue.insert(at, id);
-                }
+                let queued = {
+                    let mut queue = self.purges.queue.lock();
+                    if !queue.contains(&id) {
+                        let at = queue.len().min(1);
+                        queue.insert(at, id);
+                    }
+                    queue.iter().copied().collect::<Vec<_>>()
+                };
+                self.segment_line(id, started, removed, chunks, "jumped", &queued);
                 return Ok(());
             }
         }
+        self.segment_line(id, started, removed, chunks, "done", &[]);
         if removed > 0 {
             info!(
                 collection = %id,
@@ -360,6 +421,34 @@ impl Engine {
             );
         }
         Ok(())
+    }
+
+    /// The DEBUG line a segment of `purge_one` ends with: how it ended, and where its time went. `between_ms` is what the
+    /// chunks do not account for: the deferral look, the yield between chunks and the task's wait to run again.
+    fn segment_line(
+        &self,
+        id: CollectionId,
+        started: Instant,
+        rows: usize,
+        chunks: usize,
+        ended: &str,
+        queued: &[CollectionId],
+    ) {
+        let (warm_ms, wait_ms, held_ms) = self.purges.phases.take_ms();
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        debug!(
+            collection = %id,
+            ended,
+            rows,
+            chunks,
+            elapsed_ms,
+            warm_ms,
+            wait_ms,
+            held_ms,
+            between_ms = elapsed_ms.saturating_sub(warm_ms + wait_ms + held_ms),
+            queued = ?queued,
+            "the drop purger left an id"
+        );
     }
 
     /// Log each owed id at start, without purging: the purger finishes them
