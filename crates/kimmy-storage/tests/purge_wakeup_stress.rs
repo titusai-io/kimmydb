@@ -10,6 +10,9 @@
 //! default 50000: quiet stretches longer than a chunk, so an id the purger lost is
 //! seen idle before the next move puts it back).
 
+// It reads the purger through the engine's test hooks, so it is built only with them.
+#![cfg(feature = "test-hooks")]
+
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

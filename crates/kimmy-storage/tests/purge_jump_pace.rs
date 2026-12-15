@@ -1,5 +1,5 @@
 //! The drop purger's pace while a creation of the dropped name is retried, and while
-//! another collection takes small writes (round 0670's D2, at the storage layer).
+//! another collection takes small writes, measured at the storage layer.
 //!
 //! Ignored: a measurement, not a gate. Run in release with test-hooks:
 //!   cargo test -p kimmy-storage --release --features test-hooks --test purge_jump_pace -- --ignored --nocapture
@@ -8,8 +8,12 @@
 //! PJ_CACHE_MB (redb cache, default 8), PJ_PAGE_US (delay per page read the cache misses, default 0),
 //! PJ_MODES (comma list of modes, default "none,prio,create,stream,create+stream").
 //! A mode names what runs beside the purge: `prio` calls prioritise_purge every PJ_JUMP_MS (default 1000),
-//! `create` tries the creation every PJ_JUMP_MS (the real 503 path, which prioritises), `stream` inserts one
-//! document into another collection every PJ_STREAM_MS (default 125: two streams of 0.25 s).
+//! `create` tries the creation every PJ_JUMP_MS (the path of a creation refused while the name's purge
+//! runs, which moves the id to the front), `stream` inserts one document into another collection every
+//! PJ_STREAM_MS (default 125: two streams of 0.25 s).
+
+// It reads the purger through the engine's test hooks, so it is built only with them.
+#![cfg(feature = "test-hooks")]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
