@@ -3,7 +3,7 @@
 //! - S1: a page whose shadow is newer than the buried shadow waits on nothing, and makes neither the shadow nor the identity;
 //! - S2: after the purge, a page makes no shadow beside the swapped name and reports it orphaned;
 //! - S3 (a guard): a page of documents of the swapped identity is superseded and leaves the held rows untouched;
-//! - S6-S8: an entry that changes the schema of a stage (an index dropped, a vector configuration, a validator) is refused, by the member that holds the stage and by the one that does not (S5, the index creation, lands with Q6.7 unit 1: below);
+//! - S5-S8: an entry that changes the schema of a stage (an index created or dropped, a vector configuration, a validator) is refused, by the member that holds the stage and by the one that does not;
 //! - S9, S10: a page whose state is a stage does not configure vectors on it (S9) and still builds its index (S10, a guard);
 //! - S11: a client cannot create a database or a collection whose name ends with the shadow suffix, by any creation door (a guard beside them: a name that only resembles the suffix stays valid).
 
@@ -577,7 +577,6 @@ fn s12_a_shadow_whose_parent_name_is_swapped_before_the_writer_is_not_made() {
 /// The four entry arms a definition reaches the stage by. Decision 15: a schema change addressed to a stage is refused on the name alone; the honest traffic addresses the LOGICAL name, so the refusal is not a carve-out.
 #[derive(Clone, Copy, Debug)]
 enum Arm {
-    #[allow(dead_code, reason = "built by S5, which lands with Q6.7 unit 1 (below)")]
     CreateIndex,
     DropIndex,
     ConfigureVectors,
@@ -727,20 +726,13 @@ fn an_entry_addressed_to_a_recreation_is_refused_and_changes_nothing(arm: Arm) {
     );
 }
 
-/// Q6.7 unit 1: lands with the creation entry carrying the definitions. A stage's indexes are copied into it by the writer's creation entry (Q67-prebuild
-/// unit 1, point 1, which rules separate stage-addressed CreateIndex entries out), and until unit 1 builds that, the join and floor tests make the copy
-/// by hand as a replicated CreateIndex addressed to the stage (23 of them). The refusal of that arm, and so S5, land with it, and with them the test
-/// that pins today's UnknownCollection for a physical the member never held (`join_tests::a_definition_entry_addressed_to_a_physical_the_member_never_held_...`).
-#[cfg(any())]
-mod q67_unit_1 {
-    use super::*;
-
-    #[test]
-    fn s5_a_create_index_addressed_to_a_stage_is_refused_by_the_member_that_holds_it_and_by_the_one_that_does_not()
-     {
-        an_entry_addressed_to_a_hidden_physical_is_refused_and_changes_nothing(Arm::CreateIndex);
-        an_entry_addressed_to_a_recreation_is_refused_and_changes_nothing(Arm::CreateIndex);
-    }
+/// A stage's definitions ride in its creation entry (ADR-272), so a `CreateIndex` addressed to a stage is no honest traffic and is refused
+/// on the name, as the drop and the vector configuration below are.
+#[test]
+fn s5_a_create_index_addressed_to_a_stage_is_refused_by_the_member_that_holds_it_and_by_the_one_that_does_not()
+ {
+    an_entry_addressed_to_a_hidden_physical_is_refused_and_changes_nothing(Arm::CreateIndex);
+    an_entry_addressed_to_a_recreation_is_refused_and_changes_nothing(Arm::CreateIndex);
 }
 
 #[test]

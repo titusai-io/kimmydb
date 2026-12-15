@@ -256,6 +256,50 @@ fn member(w: &World) -> (Arc<Engine>, tempfile::TempDir) {
     (m, d)
 }
 
+/// [`member`], with the creation of `stage` carrying `indexes`: the target's definitions the writer copied into it.
+fn member_carrying(
+    w: &World,
+    stage: &str,
+    indexes: Vec<IndexMeta>,
+) -> (Arc<Engine>, tempfile::TempDir) {
+    let (m, d) = engine();
+    m.apply_batch(&w.life).expect("the lives apply");
+    m.apply_batch(&carrying(&w.stages, stage, indexes)).expect("the stages apply");
+    let held = m.get_collection(DB, "orders").expect("premise: the second life is held");
+    assert_eq!(held.incarnation_floor, Some(w.t), "premise: the identity's incarnation floor is T");
+    (m, d)
+}
+
+/// `stages`, the creation of `stage` carrying `indexes` as the target's definitions.
+fn carrying(stages: &[OplogEntry], stage: &str, indexes: Vec<IndexMeta>) -> Vec<OplogEntry> {
+    stages
+        .iter()
+        .map(|e| {
+            if e.collection == CollectionId::derive(DB, stage) {
+                crate::engine::stage_creation_carrying(e, indexes.clone())
+            } else {
+                e.clone()
+            }
+        })
+        .collect()
+}
+
+/// The definition `name` on `path`, made by the author at `wall_ms`, as a stage's creation carries it.
+fn carried(w: &World, name: &str, path: &str, wall_ms: u64) -> IndexMeta {
+    crate::engine::carried_index(
+        name,
+        path,
+        Stamp::new(Hlc::new(wall_ms, 0), w._author.0.node_id(), w._author.0.epoch()),
+    )
+}
+
+/// The copy of the target's definitions a stage's creation carries in these tests: `x` (`INDEX`, on `t`) stamped at `x_wall`, and `kept`
+/// (on `v`) above everything.
+fn the_copy(w: &World, x_wall: u64) -> Vec<IndexMeta> {
+    let wall = w.bind_first.stamp.hlc.wall_ms;
+    vec![carried(w, INDEX, "t", x_wall), carried(w, "kept", "v", wall + 7)]
+}
+
 fn index_on(m: &Engine, physical: &str) -> bool {
     m.get_collection(DB, physical).expect("the physical is held").index(INDEX).is_some()
 }
@@ -420,9 +464,8 @@ fn a_flip_over_an_identity_that_never_had_a_floor_leaves_the_stage_with_none() {
     assert_eq!(floor_of(&m, FIRST), None, "a floor is carried, never made up");
 }
 
-/// The creation of the index `INDEX` on a stage as Q6.7's creation entry will carry it: a replicated `CreateIndex` addressed to the stage,
-/// stamped at `wall_ms` by the author `by`.
-fn stage_index_entry(by: &Engine, stage: &str, wall_ms: u64) -> OplogEntry {
+/// A replicated creation of the index `INDEX` addressed to `collection`, stamped at `wall_ms` by the author `by`.
+fn index_entry(by: &Engine, collection: &str, wall_ms: u64) -> OplogEntry {
     let index = IndexMeta {
         id: IndexMeta::derive_id(INDEX),
         name: INDEX.into(),
@@ -437,11 +480,15 @@ fn stage_index_entry(by: &Engine, stage: &str, wall_ms: u64) -> OplogEntry {
     OplogEntry {
         stamp: Stamp::new(Hlc::new(wall_ms, 0), by.node_id(), by.epoch()),
         kind: OpKind::CreateIndex,
-        collection: CollectionId::derive(DB, stage),
+        collection: CollectionId::derive(DB, collection),
         doc_id: None,
         body: Some(
-            bson::serialize_to_vec(&IndexCreate { db: DB.into(), collection: stage.into(), index })
-                .expect("the creation body encodes"),
+            bson::serialize_to_vec(&IndexCreate {
+                db: DB.into(),
+                collection: collection.into(),
+                index,
+            })
+            .expect("the creation body encodes"),
         ),
         meta: None,
     }
@@ -449,16 +496,17 @@ fn stage_index_entry(by: &Engine, stage: &str, wall_ms: u64) -> OplogEntry {
 
 #[test]
 fn the_join_carries_no_definition_at_or_below_the_floor_of_the_physical_it_leaves() {
-    // the first stage holds, by hand, an index stamped below `T` (nothing has given it a floor yet); the first flip gives it the floor and
+    // the first stage's creation carries an index stamped below `T` (nothing has given it a floor yet); the first flip gives it the floor and
     // floors its own copy at it, so nothing at or below the floor is left for the second flip to carry (the join's own floor, which would
     // refuse it, is a second line of defence that no product state reaches while the flip floors the new physical itself)
     let w = world();
-    let (m, _d) = member(&w);
-    let author = &w._author.0;
-    let below = stage_index_entry(author, FIRST, w.t.wall_ms.saturating_sub(1));
-    assert!(below.stamp.hlc < w.t, "premise: the index is stamped below T");
-    window(&m, std::slice::from_ref(&below));
-    assert!(index_on(&m, FIRST), "premise: the stage holds the index, built over its rows");
+    let below = carried(&w, INDEX, "t", w.t.wall_ms.saturating_sub(1));
+    assert!(
+        below.created.is_some_and(|created| created.hlc < w.t),
+        "premise: the index is stamped below T"
+    );
+    let (m, _d) = member_carrying(&w, FIRST, vec![below]);
+    assert!(index_on(&m, FIRST), "premise: the stage holds the index");
     window(&m, std::slice::from_ref(&w.bind_first));
     assert_eq!(floor_of(&m, FIRST), Some(w.t), "premise: the first flip gave the stage the floor");
     assert!(
@@ -539,7 +587,7 @@ fn a_definition_between_the_floor_and_a_later_drop_that_the_standing_physical_ho
     let (m, _d) = member(&w);
     let wall = w.bind_first.stamp.hlc.wall_ms;
     let drop = drop_of(&w._author.0, wall - 5);
-    let between = stage_index_entry(&w._author.0, "orders", wall - 7);
+    let between = index_entry(&w._author.0, "orders", wall - 7);
     assert!(
         between.stamp.hlc > w.t && between.stamp.hlc < drop.stamp.hlc,
         "premise: the definition is stamped between the floor and the drop"
@@ -583,7 +631,7 @@ fn the_join_floors_at_the_greater_of_the_drop_and_the_floor_of_the_physical_it_l
     let (m, _d) = member(&w);
     let wall = w.bind_first.stamp.hlc.wall_ms;
     let drop = drop_of(&w._author.0, wall - 5);
-    let between = stage_index_entry(&w._author.0, "orders", wall - 3);
+    let between = index_entry(&w._author.0, "orders", wall - 3);
     assert!(between.stamp.hlc > drop.stamp.hlc, "premise: the definition is above the drop");
     window(&m, std::slice::from_ref(&drop));
     window(&m, std::slice::from_ref(&w.bind_first));
@@ -609,11 +657,10 @@ fn the_join_floors_at_the_greater_of_the_drop_and_the_floor_of_the_physical_it_l
     );
 }
 
-/// An index on `physical`, named `name` on `path`, as Q6.7's creation entry will carry it: a replicated `CreateIndex` addressed to the
-/// physical, stamped at `wall_ms` by the author `by`.
+/// A replicated `CreateIndex` of `name` on `path` addressed to `collection`, stamped at `wall_ms` by the author `by`.
 fn named_index_entry(
     by: &Engine,
-    physical: &str,
+    collection: &str,
     name: &str,
     path: &str,
     wall_ms: u64,
@@ -632,12 +679,12 @@ fn named_index_entry(
     OplogEntry {
         stamp: Stamp::new(Hlc::new(wall_ms, 0), by.node_id(), by.epoch()),
         kind: OpKind::CreateIndex,
-        collection: CollectionId::derive(DB, physical),
+        collection: CollectionId::derive(DB, collection),
         doc_id: None,
         body: Some(
             bson::serialize_to_vec(&IndexCreate {
                 db: DB.into(),
-                collection: physical.into(),
+                collection: collection.into(),
                 index,
             })
             .expect("the creation body encodes"),
@@ -725,9 +772,8 @@ fn index_by_hand(m: &Engine, w: &World, physical: &str, name: &str, path: &str, 
     .expect("the index is made by hand");
 }
 
-/// [`first_stage_with_a_copy`] for a stage that stands under a drop already in effect, where the arm refuses `x` (at or below the drop):
-/// the documents arrive by the window and the two indexes are made by hand.
-fn first_stage_with_a_copy_by_hand(m: &Engine, w: &World, x_wall: u64) {
+/// The rows of the first stage's copy: three documents, built under the copy (`x` and `kept`, [`the_copy`]) its creation carried.
+fn rows_under_the_first_stages_copy(m: &Engine, w: &World) {
     let wall = w.bind_first.stamp.hlc.wall_ms;
     window(
         m,
@@ -735,28 +781,6 @@ fn first_stage_with_a_copy_by_hand(m: &Engine, w: &World, x_wall: u64) {
             doc_on(w, FIRST, 201, wall - 8),
             doc_on(w, FIRST, 202, wall - 8),
             doc_on(w, FIRST, 203, wall - 8),
-        ],
-    );
-    index_by_hand(m, w, FIRST, INDEX, "t", x_wall);
-    index_by_hand(m, w, FIRST, "kept", "v", wall + 7);
-    assert!(entries_of_index(m, FIRST, INDEX) > 0, "premise: x is on the first stage with entries");
-    assert!(
-        entries_of_index(m, FIRST, "kept") > 0,
-        "premise: the index above the floor is on it with entries"
-    );
-}
-
-/// The first stage's own copy, by hand: three documents and two indexes, `x` at `x_wall` and `kept` above everything.
-fn first_stage_with_a_copy(m: &Engine, w: &World, x_wall: u64) {
-    let wall = w.bind_first.stamp.hlc.wall_ms;
-    window(
-        m,
-        &[
-            doc_on(w, FIRST, 201, wall - 8),
-            doc_on(w, FIRST, 202, wall - 8),
-            doc_on(w, FIRST, 203, wall - 8),
-            named_index_entry(&w._author.0, FIRST, INDEX, "t", x_wall),
-            named_index_entry(&w._author.0, FIRST, "kept", "v", wall + 7),
         ],
     );
     assert!(entries_of_index(m, FIRST, INDEX) > 0, "premise: x is on the first stage with entries");
@@ -769,17 +793,17 @@ fn first_stage_with_a_copy(m: &Engine, w: &World, x_wall: u64) {
 #[test]
 fn a_flip_floors_the_new_physicals_own_copy_at_the_floor_it_was_assigned_even_with_no_drop_in_effect()
  {
-    // The identity's own floor `T2` (set before anything else, as an ordinary drop of the identity at `T2` leaves it). The first stage
-    // carries a copy of the target's definitions, by hand (as Q6.7's creation entry will): `x` stamped in `T2`'s own hlc, and `kept`
-    // above it. The flip assigns the stage the floor, and the stage itself must not keep what its floor calls history.
+    // The identity's own floor `T2` (as an ordinary drop of the identity at `T2` leaves it). The first stage's creation carries a copy of
+    // the target's definitions: `x` stamped in `T2`'s own hlc, and `kept` above it. The flip assigns the stage the floor, and the stage
+    // itself must not keep what its floor calls history.
     let w = world();
-    let (m, _d) = member(&w);
     let wall = w.bind_first.stamp.hlc.wall_ms;
     let t2 = Hlc::new(wall - 2, 0);
+    let (m, _d) = member_carrying(&w, FIRST, the_copy(&w, t2.wall_ms));
     let mut identity = m.get_collection(DB, "orders").expect("the identity is held");
     identity.incarnation_floor = Some(t2);
     put_meta(&m, &identity);
-    first_stage_with_a_copy(&m, &w, t2.wall_ms);
+    rows_under_the_first_stages_copy(&m, &w);
     assert_eq!(floor_of(&m, FIRST), None, "premise: the stage has no floor before the flip");
     assert_eq!(logical_drops_in_effect(&m), 0, "premise: no logical drop is in effect");
     window(&m, std::slice::from_ref(&w.bind_first));
@@ -802,9 +826,9 @@ fn two_members_that_meet_the_floor_before_the_flip_and_after_it_end_with_the_sam
     // logical drop below the visible stage. Each is asserted absolutely: no x, and the index above `T2` is present with entries.
     for floor_first in [true, false] {
         let w = world();
-        let (m, _d) = member(&w);
         let wall = w.bind_first.stamp.hlc.wall_ms;
         let t2 = Hlc::new(wall - 2, 0);
+        let (m, _d) = member_carrying(&w, FIRST, the_copy(&w, t2.wall_ms));
         let order = if floor_first {
             "the floor, then the flip"
         } else {
@@ -815,7 +839,7 @@ fn two_members_that_meet_the_floor_before_the_flip_and_after_it_end_with_the_sam
             identity.incarnation_floor = Some(t2);
             put_meta(&m, &identity);
         }
-        first_stage_with_a_copy(&m, &w, t2.wall_ms);
+        rows_under_the_first_stages_copy(&m, &w);
         window(&m, std::slice::from_ref(&w.bind_first));
         assert_eq!(served(&m), FIRST, "premise: the flip ({order})");
         if !floor_first {
@@ -835,16 +859,9 @@ fn two_members_that_meet_the_floor_before_the_flip_and_after_it_end_with_the_sam
 fn a_flip_over_a_drop_in_effect_floors_the_stages_copy_at_the_drop_and_not_at_the_lesser_floor() {
     // The identity's floor `T` (from the life it replaced) is below the drop `d` in effect: a copy stamped between them is the dropped life's
     let w = world();
-    let (m, _d) = member(&w);
     let wall = w.bind_first.stamp.hlc.wall_ms;
-    window(
-        &m,
-        &[
-            doc_on(&w, FIRST, 201, wall - 8),
-            doc_on(&w, FIRST, 202, wall - 8),
-            named_index_entry(&w._author.0, FIRST, INDEX, "t", wall - 7),
-        ],
-    );
+    let (m, _d) = member_carrying(&w, FIRST, vec![carried(&w, INDEX, "t", wall - 7)]);
+    window(&m, &[doc_on(&w, FIRST, 201, wall - 8), doc_on(&w, FIRST, 202, wall - 8)]);
     let drop = drop_of(&w._author.0, wall - 5);
     assert!(
         w.t < drop.stamp.hlc && Hlc::new(wall - 7, 0) > w.t,
@@ -886,7 +903,7 @@ fn logical_drops_in_effect(m: &Engine) -> usize {
 // member does: built WITHOUT the stages, so the drop at `T` is an ordinary drop (no stage is held, so `drop_is_a_logical_drop` says no), and
 // then the stage, its copy and the binding arrive. The copy is written by hand: no product route gives a stage a copy before Q6.7. They run
 // against today's seed (register.rs:698); the F3 fix will change how the drop is judged while the name's only events are parked, and so
-// the setup of these tests, which is a known future change and not a defect of theirs.
+// the setup of these tests, which is a known future change and not a defect of theirs. The copy rides in the first stage's creation.
 
 #[derive(Clone, Copy, Debug)]
 enum Shape {
@@ -897,8 +914,8 @@ enum Shape {
 }
 
 fn stage_copy_and_flip(m: &Engine, w: &World) {
-    m.apply_batch(&w.stages).expect("the stages apply");
-    first_stage_with_a_copy(m, w, w.t.wall_ms);
+    m.apply_batch(&carrying(&w.stages, FIRST, the_copy(w, w.t.wall_ms))).expect("the stages apply");
+    rows_under_the_first_stages_copy(m, w);
     window(m, std::slice::from_ref(&w.bind_first));
     assert_eq!(served(m), FIRST, "premise: the flip");
 }
@@ -969,15 +986,12 @@ fn shapes_end_as_the_flip_first_member(w: &World, below: bool) {
                 );
             }
         }
-        m.apply_batch(&w.stages).expect("the stages apply");
+        // the copy rides in the first stage's creation, so it is on the stage whether or not the drop is in effect once the stages are here
+        // (it is when they were created below it: the seed, or the shape's own recreation)
+        m.apply_batch(&carrying(&w.stages, FIRST, the_copy(w, w.t.wall_ms)))
+            .expect("the stages apply");
         let before = logical_drops_in_effect(&m);
-        if below {
-            // the stages were created below the drop: the drop is in effect once they are here (the seed, or the shape's own recreation), and
-            // the arm refuses `x` after it, so the stage's copy is made by hand
-            first_stage_with_a_copy_by_hand(&m, w, w.t.wall_ms);
-        } else {
-            first_stage_with_a_copy(&m, w, w.t.wall_ms);
-        }
+        rows_under_the_first_stages_copy(&m, w);
         window(&m, std::slice::from_ref(&w.bind_first));
         assert_eq!(served(&m), FIRST, "premise: the flip ({shape:?})");
         let after = logical_drops_in_effect(&m);
@@ -1154,11 +1168,13 @@ fn release_bindings(m: &Engine, bindings: &[&OplogEntry], how: Release) {
     }
 }
 
-/// A member that holds the first life of the name and both stages, and has not met the drop at `T` or the second life.
-fn member_of_the_first_life(w: &World) -> (Arc<Engine>, tempfile::TempDir) {
+/// A member that holds the first life of the name and both stages, the creation of `copied` carrying [`the_copy`] with `x` in the drop's
+/// own `hlc`, and has not met the drop at `T` or the second life.
+fn member_of_the_first_life(w: &World, copied: &str) -> (Arc<Engine>, tempfile::TempDir) {
     let (m, d) = engine();
     m.apply_batch(std::slice::from_ref(&w.life[0])).expect("the first life applies");
-    m.apply_batch(&w.stages).expect("the stages apply");
+    m.apply_batch(&carrying(&w.stages, copied, the_copy(w, w.t.wall_ms)))
+        .expect("the stages apply");
     let held = m.get_collection(DB, "orders").expect("premise: the first life is held");
     assert!(held.created < w.t, "premise: the life the drop ends was created below it");
     for stage in [FIRST, SECOND] {
@@ -1168,8 +1184,8 @@ fn member_of_the_first_life(w: &World) -> (Arc<Engine>, tempfile::TempDir) {
     (m, d)
 }
 
-/// A copy of the target's definitions on `stage`, by hand (no product route gives a stage one before Q6.7): three documents, `x` stamped in
-/// the drop's own `hlc` (history once the stage is floored at the drop), and `kept` above everything.
+/// The rows of the copy of the target's definitions on `stage`, whose creation carried it ([`the_copy`], `x` stamped in the drop's own `hlc`,
+/// history once the stage is floored at the drop, and `kept` above everything): three documents, built under both.
 fn copy_on(m: &Engine, w: &World, stage: &str) {
     let wall = w.bind_first.stamp.hlc.wall_ms;
     window(
@@ -1178,8 +1194,6 @@ fn copy_on(m: &Engine, w: &World, stage: &str) {
             doc_on(w, stage, 201, wall - 8),
             doc_on(w, stage, 202, wall - 8),
             doc_on(w, stage, 203, wall - 8),
-            named_index_entry(&w._author.0, stage, INDEX, "t", w.t.wall_ms),
-            named_index_entry(&w._author.0, stage, "kept", "v", wall + 7),
         ],
     );
     assert!(entries_of_index(m, stage, INDEX) > 0, "premise: x is on {stage} with entries");
@@ -1203,7 +1217,7 @@ fn a_drop_judged_ordinary_while_the_only_binding_is_parked_still_floors_the_new_
  {
     for how in RELEASES {
         let w = world();
-        let (m, _d) = member_of_the_first_life(&w);
+        let (m, _d) = member_of_the_first_life(&w, FIRST);
         m.apply_batch(std::slice::from_ref(&w.bind_first)).expect("the binding is stored ahead");
         assert_eq!(
             logical_drops_in_effect(&m),
@@ -1234,8 +1248,8 @@ fn a_drop_judged_ordinary_while_the_only_binding_is_parked_still_floors_the_new_
 fn a_drop_arriving_between_two_parked_bindings_floors_both_physicals() {
     for how in RELEASES {
         let w = world_two_writers();
-        let (m, _d) = member_of_the_first_life(&w);
-        // before anything makes the drop in effect: the copy is the stage's own and lands as it was made (the arm refuses it afterwards)
+        let (m, _d) = member_of_the_first_life(&w, SECOND);
+        // before anything makes the drop in effect: the copy's rows (the copy itself rode in the stage's creation)
         copy_on(&m, &w, SECOND);
         m.apply_batch(std::slice::from_ref(&w.bind_first))
             .expect("the first binding is stored ahead");
@@ -1267,8 +1281,8 @@ fn the_drop_first_and_the_binding_parked_after_it_floors_the_new_physical_as_it_
     // the symmetric order: the seed fires when the binding is parked, so the release finds the drop in effect
     for how in RELEASES {
         let w = world();
-        let (m, _d) = member_of_the_first_life(&w);
-        // before anything makes the drop in effect: the copy is the stage's own and lands as it was made (the arm refuses it afterwards)
+        let (m, _d) = member_of_the_first_life(&w, FIRST);
+        // before anything makes the drop in effect: the copy's rows (the copy itself rode in the stage's creation)
         copy_on(&m, &w, FIRST);
         window(&m, std::slice::from_ref(&w.life[1]));
         assert!(
@@ -1296,8 +1310,9 @@ fn a_stage_created_below_a_drop_judged_ordinary_makes_it_logical_when_it_arrives
         );
         let (m, _d) = engine();
         m.apply_batch(std::slice::from_ref(&w.life[0])).expect("the first life applies");
-        m.apply_batch(&w.stages[1..]).expect("the second stage's creation applies");
-        // before anything makes the drop in effect: the copy is the stage's own and lands as it was made (the arm refuses it afterwards)
+        m.apply_batch(&carrying(&w.stages[1..], SECOND, the_copy(&w, w.t.wall_ms)))
+            .expect("the second stage's creation applies, carrying the copy");
+        // before anything makes the drop in effect: the copy's rows (the copy itself rode in the stage's creation)
         copy_on(&m, &w, SECOND);
         m.apply_batch(std::slice::from_ref(&w.bind_second)).expect("the binding is stored ahead");
         window(&m, std::slice::from_ref(&w.life[1]));
@@ -1348,7 +1363,7 @@ fn a_drop_arriving_after_both_bindings_are_parked_floors_the_physical_that_is_se
     // runs at the release of the first of them, the only route to it
     for how in RELEASES {
         let w = world_two_writers();
-        let (m, _d) = member_of_the_first_life(&w);
+        let (m, _d) = member_of_the_first_life(&w, SECOND);
         m.apply_batch(&[w.bind_first.clone(), w.bind_second.clone()])
             .expect("both bindings are stored ahead");
         window(&m, std::slice::from_ref(&w.life[1]));
@@ -1412,6 +1427,22 @@ fn coverage_to(w: &World, wall_ms: u64) -> VersionVector {
     vector
 }
 
+/// Definitions that reach the receiver's hidden `FIRST` after its floor: a second sender's whole page, whose `FIRST` holds `indexes` (its
+/// creation carried them) and no floor. A page is the route a hidden stage takes a peer's definitions by after its creation: an entry
+/// addressed to it is refused on the name.
+fn definitions_by_a_later_page(m: &Engine, w: &World, indexes: Vec<IndexMeta>) {
+    let (s, _ds) = engine();
+    s.apply_batch(&carrying(&w.stages, FIRST, indexes)).expect("the stages apply");
+    let page = s.snapshot_page(None, None).expect("the second sender's page");
+    assert!(page.next.is_none(), "premise: whole snapshot fits in one page");
+    assert_eq!(
+        stage_state(&page).definition_floor,
+        None,
+        "premise: the second page names no floor"
+    );
+    apply_whole_page(m, &s, &page);
+}
+
 #[test]
 fn a_definition_floor_named_by_the_senders_coverage_is_adopted_and_judges_what_arrives_after() {
     let w = world();
@@ -1432,9 +1463,14 @@ fn a_definition_floor_named_by_the_senders_coverage_is_adopted_and_judges_what_a
         None,
         "and never as its incarnation floor"
     );
-    let at_the_floor = named_index_entry(&w._author.0, FIRST, "at_floor", "t", w.t.wall_ms);
-    let above = named_index_entry(&w._author.0, FIRST, "above_floor", "v", w.t.wall_ms + 3);
-    window(&m, &[at_the_floor, above]);
+    definitions_by_a_later_page(
+        &m,
+        &w,
+        vec![
+            carried(&w, "at_floor", "t", w.t.wall_ms),
+            carried(&w, "above_floor", "v", w.t.wall_ms + 3),
+        ],
+    );
     assert!(!the_stage_holds(&m, "at_floor"), "a definition at the floor is history on the stage");
     assert!(
         the_stage_holds(&m, "above_floor"),
@@ -1466,8 +1502,7 @@ fn a_definition_floor_the_senders_coverage_does_not_name_is_not_adopted() {
         None,
         "and is not the incarnation floor either"
     );
-    let at_the_floor = named_index_entry(&w._author.0, FIRST, "at_floor", "t", w.t.wall_ms);
-    window(&m, &[at_the_floor]);
+    definitions_by_a_later_page(&m, &w, vec![carried(&w, "at_floor", "t", w.t.wall_ms)]);
     assert!(
         the_stage_holds(&m, "at_floor"),
         "nothing was floored: a definition at that floor is applied"
@@ -1477,7 +1512,7 @@ fn a_definition_floor_the_senders_coverage_does_not_name_is_not_adopted() {
 #[test]
 fn a_page_floor_floors_the_copy_the_receiver_already_holds_entry_rows_and_all() {
     let w = world();
-    let (m, _d) = member(&w);
+    let (m, _d) = member_carrying(&w, FIRST, the_copy(&w, w.t.wall_ms));
     copy_on(&m, &w, FIRST);
     let (s, _ds) = a_sender_whose_stage_holds_a_floor(&w, w.t);
     let page = s.snapshot_page(None, None).expect("the sender's page");
@@ -1503,7 +1538,7 @@ fn a_page_floor_floors_the_copy_the_receiver_already_holds_entry_rows_and_all() 
 #[test]
 fn a_page_floor_above_the_floor_the_receiver_holds_raises_it_and_floors_the_copy() {
     let w = world();
-    let (m, _d) = member(&w);
+    let (m, _d) = member_carrying(&w, FIRST, the_copy(&w, w.t.wall_ms));
     let mut stage = m.get_collection(DB, FIRST).expect("the stage is held");
     stage.definition_floor = Some(Hlc::new(w.t.wall_ms - 5, 0));
     put_meta(&m, &stage);
@@ -1611,7 +1646,8 @@ fn a_join_from_a_buried_losing_stage_into_an_already_served_physical_floors_it_a
     let w = world();
     // Receiver M holds both stages, binds SECOND first so SECOND is ALREADY served, and holds NO drop fact >= T.
     let (m, _dm) = engine();
-    m.apply_batch(&w.stages).expect("the stages apply");
+    m.apply_batch(&carrying(&w.stages, SECOND, the_copy(&w, w.t.wall_ms)))
+        .expect("the stages apply");
     copy_on(&m, &w, SECOND);
     window(&m, std::slice::from_ref(&w.bind_second));
     assert_eq!(served(&m), SECOND, "premise: SECOND is already served");
@@ -1869,18 +1905,24 @@ fn a_drop_that_is_no_register_event_arriving_below_a_served_stage_floors_it_by_e
         db_drop_hlc < w.bind_first.stamp.hlc,
         "premise: the database drop is below the stage's binding"
     );
-    // Build a copy index stamped at db_drop_hlc (at or below the database drop) and a kept index above it.
-    let copy_at_drop = named_index_entry(&w._author.0, FIRST, INDEX, "t", db_drop_hlc.wall_ms);
-    let copy_above = named_index_entry(&w._author.0, FIRST, "kept", "k", db_drop_hlc.wall_ms + 5);
+    // The first stage's creation carries a copy index stamped at db_drop_hlc (at or below the database drop) and a kept index above it.
+    let stages = carrying(
+        &w.stages,
+        FIRST,
+        vec![
+            carried(&w, INDEX, "t", db_drop_hlc.wall_ms),
+            carried(&w, "kept", "k", db_drop_hlc.wall_ms + 5),
+        ],
+    );
 
     // Leg 1: by entry.
     {
         let (m, _dm) = engine();
         m.create_collection(DB, "orders").expect("orders");
-        m.apply_batch(&w.stages).expect("stages");
+        m.apply_batch(&stages).expect("stages");
         let first = m.get_collection(DB, FIRST).expect("FIRST");
         m.insert(&first, doc! { "_id": 1i64, "t": 1i64, "k": 1i64 }).expect("doc");
-        window(&m, &[copy_at_drop.clone(), copy_above.clone(), w.bind_first.clone()]);
+        window(&m, std::slice::from_ref(&w.bind_first));
         assert_eq!(served(&m), FIRST, "premise (entry): FIRST served");
         assert!(index_on(&m, FIRST), "premise (entry): x held before drop");
         assert_eq!(floor_of(&m, FIRST), None, "premise (entry): no floor yet");
@@ -1902,10 +1944,10 @@ fn a_drop_that_is_no_register_event_arriving_below_a_served_stage_floors_it_by_e
     {
         let (m, _dm) = engine();
         m.create_collection(DB, "orders").expect("orders");
-        m.apply_batch(&w.stages).expect("stages");
+        m.apply_batch(&stages).expect("stages");
         let first = m.get_collection(DB, FIRST).expect("FIRST");
         m.insert(&first, doc! { "_id": 1i64, "t": 1i64, "k": 1i64 }).expect("doc");
-        window(&m, &[copy_at_drop, copy_above, w.bind_first.clone()]);
+        window(&m, std::slice::from_ref(&w.bind_first));
         assert_eq!(served(&m), FIRST, "premise (page): FIRST served");
         assert!(index_on(&m, FIRST), "premise (page): x held before page");
         assert_eq!(floor_of(&m, FIRST), None, "premise (page): no floor yet");
@@ -1959,8 +2001,8 @@ fn a_floored_flip_keeps_its_floor_through_retention_and_passes_it_to_the_next_fl
         "the physical's definition_floor survives retention"
     );
 
-    // A definition at T arriving by entry is still history on FIRST.
-    let late_at_t = named_index_entry(&w._author.0, FIRST, "late_entry", "t", w.t.wall_ms);
+    // A definition at T arriving by entry (addressed to the name, which FIRST serves) is still history on FIRST.
+    let late_at_t = named_index_entry(&w._author.0, "orders", "late_entry", "t", w.t.wall_ms);
     window(&m, std::slice::from_ref(&late_at_t));
     assert!(
         !the_stage_holds(&m, "late_entry"),
@@ -1969,9 +2011,8 @@ fn a_floored_flip_keeps_its_floor_through_retention_and_passes_it_to_the_next_fl
 
     // A definition at T arriving by page is still history on FIRST.
     let (s, _ds) = engine();
-    s.apply_batch(&w.stages).expect("sender stages");
-    let page_idx = named_index_entry(&w._author.0, FIRST, "late_page", "p", w.t.wall_ms);
-    window(&s, std::slice::from_ref(&page_idx));
+    s.apply_batch(&carrying(&w.stages, FIRST, vec![carried(&w, "late_page", "p", w.t.wall_ms)]))
+        .expect("sender stages, its FIRST's creation carrying the index at T");
     let page = s.snapshot_page(None, None).expect("sender page");
     assert!(page.next.is_none(), "premise: whole snapshot fits in one page");
     assert!(
@@ -1993,7 +2034,7 @@ fn a_floored_flip_keeps_its_floor_through_retention_and_passes_it_to_the_next_fl
         Some(w.t),
         "SECOND inherits the definition_floor from FIRST even after the drop fact was collected"
     );
-    let late_on_second = named_index_entry(&w._author.0, SECOND, "late_second", "t", w.t.wall_ms);
+    let late_on_second = named_index_entry(&w._author.0, "orders", "late_second", "t", w.t.wall_ms);
     window(&m, std::slice::from_ref(&late_on_second));
     assert!(
         m.get_collection(DB, SECOND).expect("SECOND held").index("late_second").is_none(),

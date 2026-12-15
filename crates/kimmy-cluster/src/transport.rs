@@ -12016,6 +12016,8 @@ mod tests {
                     join_retention_ms: None,
                     loss_limits: None,
                     stage: None,
+                    indexes: Vec::new(),
+                    validator_changed: None,
                 })
                 .unwrap(),
             ),
@@ -17410,6 +17412,8 @@ mod tests {
                     join_retention_ms: None,
                     loss_limits: None,
                     stage: None,
+                    indexes: Vec::new(),
+                    validator_changed: None,
                 })
                 .unwrap(),
             ),

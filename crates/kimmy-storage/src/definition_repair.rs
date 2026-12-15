@@ -231,8 +231,11 @@ impl crate::Engine {
                 continue;
             };
             // The one rule a definition is judged by on every route (ADR-236): the floor,
-            // or a drop tombstone of the collection or its database this member holds.
-            if self.definition_of_an_ended_life(&standing, created)? {
+            // or a drop tombstone of the collection or its database this member holds. A
+            // repair is a page and takes the page's form of it; a scoped page never defines
+            // a stage, so the form the page route gives a stage no binding names is kept in
+            // step here rather than relied on.
+            if self.definition_of_an_ended_life_on_a_page(&standing, created)? {
                 out.history += 1;
                 leave(left, "history", &index.name);
                 continue;
@@ -277,7 +280,7 @@ impl crate::Engine {
         // Judged again under the writer, where a drop that landed since the check wins.
         let vetoed_by: Cell<Option<&'static str>> = Cell::new(None);
         let veto = |standing: &CollectionMeta, dropped: Option<Stamp>| -> Result<bool> {
-            let reason = if self.definition_of_an_ended_life(standing, created)? {
+            let reason = if self.definition_of_an_ended_life_on_a_page(standing, created)? {
                 Some("history")
             } else if dropped.is_some_and(|at| created < at) {
                 Some("tombstoned")

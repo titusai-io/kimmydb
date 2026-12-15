@@ -23932,7 +23932,8 @@ async fn a_server_holding_a_stage() -> (Server, String) {
         .create_stage(
             "shop",
             "orders.__stg.real",
-            kimmy_core::MergePolicy::Document,
+            // a stage takes its target's policy, and a collection made through the API is `field`
+            kimmy_core::MergePolicy::Field,
             kimmy_core::Hlc::new(kimmy_storage::physical_now_ms() + 60_000, 0),
         )
         .unwrap();

@@ -631,6 +631,8 @@ fn create_entry(db: &str, name: &str, at: Stamp) -> kimmy_core::OplogEntry {
             join_retention_ms: None,
             loss_limits: None,
             stage: None,
+            indexes: Vec::new(),
+            validator_changed: None,
         },
     )
     .unwrap()

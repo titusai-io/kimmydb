@@ -466,36 +466,63 @@ fn a_replicated_validator_addressed_to_a_swapped_name_lands_on_the_bound_physica
 }
 
 #[test]
-fn a_replicated_index_creation_addressed_to_a_stage_lands_on_that_stage() {
-    // A STAND-IN, built by hand. Q6.7 carries the writer's copy of a definition in the stage's CREATION ENTRY (Q67-prebuild unit 1, point 1),
-    // and a separate CreateIndex entry addressed to the stage is what that design rules out; until unit 1 builds it this entry stands in
-    // for the copy: a name with no register event of its own, found as a physical is.
+fn a_stages_creation_carries_the_definitions_of_the_physical_its_name_answers_from_and_they_land_on_that_stage_alone()
+ {
+    // A writer's copy of the target's definitions rides in the stage's CREATION ENTRY, each with its own stamp. On a swapped name the
+    // target is the physical the name answers from (here the bound stage), found as a read finds it. A separate `CreateIndex` addressed to
+    // a stage is no honest traffic: refused on the name, it lands nowhere.
     let pair = two_flipped_members();
-    let index = kimmy_core::IndexMeta {
-        id: kimmy_core::IndexMeta::derive_id("v_1"),
-        name: "v_1".into(),
-        fields: vec![IndexField::ascending("v")],
-        unique: false,
-        enforcement: Enforcement::Local,
-        multikey: false,
-        expire_after_secs: None,
-        partial_filter: None,
-        created: None,
-    };
-    let stamp = Stamp::new(Hlc::new(physical_now_ms() + 10, 0), pair.p.node_id(), pair.p.epoch());
-    let entry = crate::engine::ddl_entry(
-        stamp,
+    let made = pair
+        .p
+        .create_index(DB, "orders", vec![IndexField::ascending("v")], false, None)
+        .expect("premise: the door finds the name");
+    let next = "orders.__stg.a2";
+    let deadline = Hlc::new(physical_now_ms() + 60_000, 0);
+    pair.p.create_stage(DB, next, MergePolicy::Document, deadline).expect("the next stage is made");
+    let creation: Vec<OplogEntry> = entries_of(&pair.p, OpKind::CreateCollection)
+        .into_iter()
+        .filter(|e| e.collection == CollectionId::derive(DB, next))
+        .collect();
+    assert_eq!(creation.len(), 1, "premise: the next stage's one creation entry");
+    window(&pair.q, &creation);
+    assert_eq!(
+        pair.q.get_collection(DB, next).unwrap().index("v_1").map(|i| i.created),
+        Some(made.created),
+        "the definition rode in the stage's creation and landed on it with its original stamp"
+    );
+    assert!(
+        pair.q.get_collection(DB, BOUND).unwrap().index("v_1").is_none(),
+        "and on no other physical: the member never received the index's own entry"
+    );
+    assert!(pair.q.get_collection(DB, UNBOUND).unwrap().index("v_1").is_none(), "nor this one");
+    let addressed_to_a_stage = crate::engine::ddl_entry(
+        Stamp::new(Hlc::new(physical_now_ms() + 10, 0), pair.p.node_id(), pair.p.epoch()),
         OpKind::CreateIndex,
         CollectionId::derive(DB, UNBOUND),
-        &kimmy_core::IndexCreate { db: DB.into(), collection: UNBOUND.into(), index },
+        &kimmy_core::IndexCreate {
+            db: DB.into(),
+            collection: UNBOUND.into(),
+            index: kimmy_core::IndexMeta {
+                id: kimmy_core::IndexMeta::derive_id("t_1"),
+                name: "t_1".into(),
+                fields: vec![IndexField::ascending("t")],
+                unique: false,
+                enforcement: Enforcement::Local,
+                multikey: false,
+                expire_after_secs: None,
+                partial_filter: None,
+                created: None,
+            },
+        },
     )
     .unwrap();
-    window(&pair.q, std::slice::from_ref(&entry));
-    assert!(
-        pair.q.get_collection(DB, UNBOUND).unwrap().index("v_1").is_some(),
-        "the definition addressed to the stage landed on the stage"
-    );
-    assert!(pair.q.get_collection(DB, BOUND).unwrap().index("v_1").is_none(), "and on no other");
+    window(&pair.q, std::slice::from_ref(&addressed_to_a_stage));
+    for physical in [UNBOUND, BOUND, next] {
+        assert!(
+            pair.q.get_collection(DB, physical).unwrap().index("t_1").is_none(),
+            "an index creation addressed to a stage is refused and lands nowhere ({physical})"
+        );
+    }
 }
 
 #[test]

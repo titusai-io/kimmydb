@@ -140,6 +140,8 @@ fn field_body(r: u64, k: LossLimits) -> CollectionCreate {
         join_retention_ms: Some(r),
         loss_limits: Some(k),
         stage: None,
+        indexes: Vec::new(),
+        validator_changed: None,
     }
 }
 
@@ -223,6 +225,8 @@ fn tie_two_creations_at_one_hlc_with_another_r_k_or_stage_leave_the_greater_enco
         join_retention_ms: None,
         loss_limits: None,
         stage: Some(StageInfo { deadline: Hlc::new(deadline_ms, 0) }),
+        indexes: Vec::new(),
+        validator_changed: None,
     };
     let k4 = LossLimits { cap: 4, cut_bytes: 64 };
     let k8 = LossLimits { cap: 8, cut_bytes: 128 };
