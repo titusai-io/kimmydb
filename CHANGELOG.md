@@ -24,6 +24,7 @@ breaking changes and says so here; a `0.x.PATCH` bump never does.
 
 ### Fixed
 
+- **The operations guide now names a replicated creation held behind the drop purger as a reason the divergence check is skipped** ([ADR-189](docs/decisions.md)). Every contact skips the check until the purge is done, those that end `caught_up` included, so `kimmy_sync_divergence_check_age_seconds` climbs for as long as the purge runs, minutes for a large collection on a slow disk, and the age alert fires. The guide says what that looks like and that it ends with the purge. Documentation only.
 - **A vector set of a `field` document is no longer lost when it arrives before the write of the life it was made from.** It used to be judged against a state that did not name that life and refused for good. It now waits aside, and is offered to the ordinary order in the commit that writes the document's state, or at the next retention pass ([ADR-287](docs/decisions.md)). A set a 0.63.x member refused or lost before the upgrade is not judged again; putting that document's vectors again through the client route heals it, as on 0.63.x.
 - **A set ranked below the one held that names a life the held set does not also waits aside,** until the winning set goes, a set naming both lives is stored, the lives end, or the collection goes.
 - **A first insert that loses to a newer one now takes the set of its life with it,** as a delete's cleanup does.
