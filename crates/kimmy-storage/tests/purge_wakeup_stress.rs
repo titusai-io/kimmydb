@@ -182,11 +182,12 @@ async fn the_purger_never_parks_while_an_id_owes_rows() {
         .count();
     let entered = log.lines().filter(|l| l.contains("the drop purger takes an id")).count();
     // The INFO side: no idle wait said an id it began still owed rows, and the purges it reported finished account
-    // for every row the drops left, however many segments the creations cut them into.
+    // for every row the drops left, however many segments the creations cut them into, in one line per purge.
     let owed_lines: Vec<&str> = log.lines().filter(|l| l.contains("still owes rows")).collect();
-    let finished_rows: usize = log
-        .lines()
-        .filter(|l| l.contains("the drop purger finished an id"))
+    let finished: Vec<&str> =
+        log.lines().filter(|l| l.contains("removed what a dropped collection held")).collect();
+    let finished_rows: usize = finished
+        .iter()
         .filter_map(|l| {
             l.split_whitespace()
                 .find_map(|field| field.strip_prefix("rows=")?.parse::<usize>().ok())
@@ -200,6 +201,11 @@ async fn the_purger_never_parks_while_an_id_owes_rows() {
     assert_eq!(
         finished_rows, dropped_rows,
         "the finished lines account for every row the drops left"
+    );
+    assert!(
+        finished.len() <= 2 * iterations as usize,
+        "more than one finished line per purge:\n{}",
+        finished.join("\n")
     );
     println!(
         "PW total_secs={:.1} worst_age_ms={} idle_waits={} parked_while_owed={} entries={} jumped_returns={}",

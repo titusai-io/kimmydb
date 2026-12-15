@@ -9049,10 +9049,15 @@ impl Engine {
         };
         // Nothing removed, nothing to commit: the collection came back, or a
         // concurrent purge of the same id got there first.
-        if removed == 0 && !row_to_forget {
-            txn.abort()?;
-        } else {
+        let committed = removed > 0 || row_to_forget;
+        if committed {
             txn.commit()?;
+        } else {
+            txn.abort()?;
+        }
+        // The hold ends with the commit: the remake below takes the writer again, and its wait is not this chunk's.
+        let held = held_from.elapsed();
+        if committed {
             // The chunk that emptied the id's ranges completes the purge (P10): the one place that knows the dropped life's rows
             // are gone. A plain name whose options row is above its floor (a creation of it was seen while the rows stood, and waited
             // for this purge) is made again from the row, with no entry to offer again: the creation's life, dated by the row, unmarked.
@@ -9067,8 +9072,8 @@ impl Engine {
                 warn!(collection = %id, %error, "the purge completed, and making the collection again from its row failed");
             }
         }
-        // For the purger's DEBUG lines (`purge::ChunkPhases`).
-        self.purges.phases.note(warm, wait, held_from.elapsed());
+        // For the purger's DEBUG and INFO lines (`purge::ChunkPhases`).
+        self.purges.phases.note(warm, wait, held);
         Ok(removed)
     }
 

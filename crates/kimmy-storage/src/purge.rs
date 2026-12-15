@@ -45,8 +45,8 @@ pub const IDLE_TICK: Duration = Duration::from_secs(5);
 /// before a restart, or rows whose tombstone an older collector removed.
 pub const OWED_CHECK: Duration = Duration::from_secs(60);
 
-/// How often the purger reports at INFO on a purge it has begun and not finished, and at most how often it says that
-/// its idle wait found such a purge still owing rows.
+/// How often the purger reports at INFO on a purge it is running and has not finished, and at most how often it says
+/// that its idle wait found a purge it began still owing rows.
 pub const PURGE_REPORT: Duration = Duration::from_secs(60);
 
 /// What the purger has done for one id since it first took it, for its INFO lines: kept from the first `purge_one`
@@ -64,6 +64,27 @@ struct Tally {
     warm_us: u64,
     wait_us: u64,
     held_us: u64,
+}
+
+/// The INFO line of a purge that has ended, once per purge that removed rows, with its totals over every segment.
+const FINISHED: &str = "removed what a dropped collection held";
+
+impl Tally {
+    /// `elapsed_ms` since the purger first took the id, then `warm_ms`, `wait_ms` and `held_ms`, and `between_ms`, what
+    /// those three do not account for: waits between chunks and between segments, idle waits included, and the remake
+    /// of a name created again while the purge ran.
+    fn times_ms(&self) -> [u64; 5] {
+        let elapsed_ms = self.first.map_or(0, |at| at.elapsed().as_millis() as u64);
+        let (warm_ms, wait_ms, held_ms) =
+            (self.warm_us / 1_000, self.wait_us / 1_000, self.held_us / 1_000);
+        [
+            elapsed_ms,
+            warm_ms,
+            wait_ms,
+            held_ms,
+            elapsed_ms.saturating_sub(warm_ms + wait_ms + held_ms),
+        ]
+    }
 }
 
 /// The purger's shared state, one per engine.
@@ -455,17 +476,11 @@ impl Engine {
             }
         }
         Self::segment_line(id, started, removed, chunks, segment_us, "done", &[]);
+        // The one INFO line of a finished purge, with its totals over every segment. The tally is there: this segment
+        // made or found it, and only this task removes it.
         let finished = self.purges.tallies.lock().remove(&id);
         if let Some(tally) = finished.filter(|tally| tally.rows > 0) {
-            Self::tally_line(id, &tally, "the drop purger finished an id");
-        }
-        if removed > 0 {
-            info!(
-                collection = %id,
-                rows = removed,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "removed what a dropped collection held"
-            );
+            Self::tally_line(id, &tally, FINISHED);
         }
         Ok(())
     }
@@ -516,9 +531,9 @@ impl Engine {
     }
 
     /// At the purger's idle wait, every purge it has begun and not finished: one that still owes rows is a purge it is
-    /// not running, said at INFO (at most once per [`PURGE_REPORT`] per id, with the count of such waits), and reported
-    /// as unfinished when that is due; one that owes nothing has ended elsewhere, and its tally goes. A lookup that fails
-    /// leaves the tally for the next wait.
+    /// not running, said at INFO at most once per [`PURGE_REPORT`] per id, with its totals and the count of such waits
+    /// (and not as still removing: nothing is); one that owes nothing has ended elsewhere, and its tally goes with the
+    /// finished line. A lookup that fails leaves the tally for the next wait.
     fn report_unfinished(&self) {
         let ids: Vec<CollectionId> = self.purges.tallies.lock().keys().copied().collect();
         for id in ids {
@@ -528,43 +543,42 @@ impl Engine {
                 let ended = tallies.remove(&id);
                 drop(tallies);
                 if let Some(tally) = ended.filter(|tally| tally.rows > 0) {
-                    Self::tally_line(id, &tally, "the drop purger finished an id");
+                    Self::tally_line(id, &tally, FINISHED);
                 }
                 continue;
             }
             let Some(tally) = tallies.get_mut(&id) else { continue };
             tally.owed_idle_waits += 1;
-            let say_owed = tally.last_owed_line.is_none_or(|at| at.elapsed() >= PURGE_REPORT);
-            if say_owed {
-                tally.last_owed_line = Some(Instant::now());
+            if tally.last_owed_line.is_some_and(|at| at.elapsed() < PURGE_REPORT) {
+                continue;
             }
-            let due = tally.last_report.is_some_and(|at| at.elapsed() >= PURGE_REPORT);
-            if due {
-                tally.last_report = Some(Instant::now());
-            }
+            tally.last_owed_line = Some(Instant::now());
             let tally = *tally;
             let queued = self.purges.queue.lock().contains(&id);
             drop(tallies);
-            if say_owed {
-                info!(
-                    collection = %id,
-                    queued,
-                    owed_idle_waits = tally.owed_idle_waits,
-                    "the drop purger is waiting idle while an id it began still owes rows"
-                );
-            }
-            if due {
-                Self::tally_line(id, &tally, "the drop purger is still removing an id");
-            }
+            let [elapsed_ms, warm_ms, wait_ms, held_ms, between_ms] = tally.times_ms();
+            info!(
+                collection = %id,
+                queued,
+                rows = tally.rows,
+                chunks = tally.chunks,
+                entries = tally.entries,
+                jumped = tally.jumped,
+                owed_idle_waits = tally.owed_idle_waits,
+                elapsed_ms,
+                warm_ms,
+                wait_ms,
+                held_ms,
+                between_ms,
+                "the drop purger is waiting idle while an id it began still owes rows"
+            );
         }
     }
 
-    /// The INFO line of a purge's tally: everything since the purger first took the id. `between_ms` is what its chunks
-    /// do not account for: waits between chunks and between segments, idle waits included.
+    /// The INFO line of a purge's tally, finished ([`FINISHED`]) or still removing: everything since the purger first
+    /// took the id.
     fn tally_line(id: CollectionId, tally: &Tally, message: &'static str) {
-        let elapsed_ms = tally.first.map_or(0, |at| at.elapsed().as_millis() as u64);
-        let (warm_ms, wait_ms, held_ms) =
-            (tally.warm_us / 1_000, tally.wait_us / 1_000, tally.held_us / 1_000);
+        let [elapsed_ms, warm_ms, wait_ms, held_ms, between_ms] = tally.times_ms();
         info!(
             collection = %id,
             rows = tally.rows,
@@ -576,7 +590,7 @@ impl Engine {
             warm_ms,
             wait_ms,
             held_ms,
-            between_ms = elapsed_ms.saturating_sub(warm_ms + wait_ms + held_ms),
+            between_ms,
             "{message}"
         );
     }
