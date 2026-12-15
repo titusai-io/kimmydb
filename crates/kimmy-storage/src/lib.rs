@@ -314,6 +314,9 @@ mod ldrop_tests;
 mod stage_name_tests;
 
 #[cfg(test)]
+mod stage_copy_tests;
+
+#[cfg(test)]
 mod resolve_tests;
 
 #[cfg(test)]

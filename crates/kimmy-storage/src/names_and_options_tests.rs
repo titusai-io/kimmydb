@@ -288,6 +288,8 @@ fn creation(by: &Engine, wall_ms: u64) -> OplogEntry {
                 join_retention_ms: None,
                 loss_limits: None,
                 stage: None,
+                indexes: Vec::new(),
+                validator_changed: None,
             })
             .expect("the creation encodes"),
         ),
@@ -1862,6 +1864,8 @@ fn field_creation(
             join_retention_ms: r,
             loss_limits: k,
             stage: None,
+            indexes: Vec::new(),
+            validator_changed: None,
         },
     )
     .expect("the creation encodes")

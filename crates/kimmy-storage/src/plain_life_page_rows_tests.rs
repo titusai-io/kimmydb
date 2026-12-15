@@ -127,6 +127,8 @@ fn creation(by: &Engine, wall_ms: u64, policy: MergePolicy) -> OplogEntry {
         join_retention_ms: field.then_some(60_000),
         loss_limits: field.then_some(LossLimits::DEFAULT),
         stage: None,
+        indexes: Vec::new(),
+        validator_changed: None,
     };
     OplogEntry {
         stamp: Stamp::new(Hlc::new(wall_ms, 0), by.node_id(), by.epoch()),

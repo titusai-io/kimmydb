@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 use axum::Json;
 use axum::extract::{Path, State};
-use kimmy_core::{CollectionId, Hlc, NodeId, OpKind, OplogEntry, Stamp};
+use kimmy_core::{CollectionId, Hlc, NodeId, OpKind};
 
 use super::resolve_memo_tests::{flip, state_with_orders};
 use super::*;
@@ -125,41 +125,6 @@ async fn removing_the_validator_of_a_swapped_name_reports_that_it_removed_one() 
     assert_eq!(answer["removed"], serde_json::json!(true), "it had one: {answer}");
 }
 
-/// The creation of a TTL index on `stage`, as a peer's entry would carry it (nothing mints one for a stage until the executor copies the
-/// target's definitions, Q6.7): addressed to the stage by its own name.
-fn a_ttl_index_entry_for(stage: &str, by: &kimmy_storage::Engine) -> OplogEntry {
-    let index = kimmy_storage::IndexMeta {
-        id: kimmy_storage::IndexMeta::derive_id("ttl_t"),
-        name: "ttl_t".into(),
-        fields: vec![kimmy_storage::IndexField::ascending("t")],
-        unique: false,
-        enforcement: kimmy_storage::Enforcement::Local,
-        multikey: false,
-        expire_after_secs: Some(60),
-        partial_filter: None,
-        created: None,
-    };
-    OplogEntry {
-        stamp: Stamp::new(
-            Hlc::new(kimmy_storage::physical_now_ms() + 10, 0),
-            by.node_id(),
-            by.epoch(),
-        ),
-        kind: OpKind::CreateIndex,
-        collection: CollectionId::derive("app", stage),
-        doc_id: None,
-        body: Some(
-            bson::serialize_to_vec(&kimmy_core::IndexCreate {
-                db: "app".into(),
-                collection: stage.into(),
-                index,
-            })
-            .expect("the creation body encodes"),
-        ),
-        meta: None,
-    }
-}
-
 #[test]
 fn the_ttl_sweep_expires_the_bound_physical_and_a_plain_collection_and_leaves_an_unbound_stage() {
     let (state, _dir) = state_with_orders();
@@ -184,7 +149,8 @@ fn the_ttl_sweep_expires_the_bound_physical_and_a_plain_collection_and_leaves_an
     engine
         .insert(&bound_meta, bson::doc! { "_id": 1, "t": old })
         .expect("premise: the bound stage takes an expired document");
-    // an unbound stage of the same name, with a TTL index delivered as a peer's entry would and an expired document
+    // an unbound stage of the same name, made after the TTL index: its creation carries the index from the physical the name answers
+    // from. And an expired document
     let other = "orders.__stg.other";
     engine
         .create_stage(
@@ -194,9 +160,6 @@ fn the_ttl_sweep_expires_the_bound_physical_and_a_plain_collection_and_leaves_an
             Hlc::new(kimmy_storage::physical_now_ms() + 60_000, 0),
         )
         .expect("premise: a second stage is created and left unbound");
-    engine
-        .apply_batch(&[a_ttl_index_entry_for(other, engine)])
-        .expect("premise: the peer's TTL index entry applies to the unbound stage");
     let other_meta =
         engine.get_collection("app", other).expect("premise: the unbound stage is held");
     assert!(other_meta.index("ttl_t").is_some(), "premise: the unbound stage holds a TTL index");

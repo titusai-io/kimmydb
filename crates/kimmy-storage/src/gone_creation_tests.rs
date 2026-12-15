@@ -734,6 +734,8 @@ fn a_recreation_whose_own_append_rewrites_its_row_is_taken_when_its_creation_com
             join_retention_ms: None,
             loss_limits: None,
             stage: None,
+            indexes: Vec::new(),
+            validator_changed: None,
         },
     )
     .unwrap();
