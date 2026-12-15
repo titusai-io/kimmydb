@@ -50,6 +50,12 @@ const PAST_THE_DOOR: &[(&str, &str, usize, &str)] = &[
     ),
     (".resolve(", "validator.rs", 1, "a validator's removal: whether one was set"),
     (
+        ".resolve(",
+        "watch.rs",
+        1,
+        "which physical a name answers from, to name a scoped stream's event as a listing does; reads nothing of it",
+    ),
+    (
         ".resolve_for_write(",
         "exec.rs",
         2,

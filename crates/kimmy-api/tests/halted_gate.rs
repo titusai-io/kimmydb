@@ -165,22 +165,24 @@ async fn a_halted_host_refuses_every_routed_request_and_says_why() {
     }
 }
 
-/// A WebSocket upgrade is an ordinary GET to the gate: a halted host opens no stream.
+/// A WebSocket upgrade is an ordinary GET to the gate: a halted host opens no stream, of any scope.
 #[tokio::test]
 async fn a_halted_host_opens_no_change_stream() {
     let member = member().await;
     member.halt();
-    let upgrade = reqwest::Client::new()
-        .get(format!("{}/v1/db/shop/coll/orders/watch", member.base))
-        .bearer_auth(&member.token)
-        .header("connection", "upgrade")
-        .header("upgrade", "websocket")
-        .header("sec-websocket-version", "13")
-        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(upgrade.status(), 503);
+    for path in ["/v1/db/shop/coll/orders/watch", "/v1/db/shop/watch", "/v1/watch"] {
+        let upgrade = reqwest::Client::new()
+            .get(format!("{}{path}", member.base))
+            .bearer_auth(&member.token)
+            .header("connection", "upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(upgrade.status(), 503, "{path}");
+    }
 }
 
 /// The host stays up and observable: liveness answers 200, so an orchestrator

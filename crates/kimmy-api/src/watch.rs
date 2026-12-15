@@ -32,7 +32,7 @@ enum StreamScope {
     /// A single collection stream (`/v1/db/{db}/coll/{coll}/watch`).
     Collection,
     /// A database-wide stream (`/v1/db/{db}/watch`).
-    Database { db: String },
+    Database,
     /// A cluster-wide stream (`/v1/watch`). System-database events are delivered only
     /// when `principal` is authorized to watch them (ADR-079).
     Cluster { principal: Principal },
@@ -69,7 +69,9 @@ pub async fn watch_database(
     // Database-wide watch requires a grant covering `db.*` (`collection: None` in RBAC),
     // and `__kimmy` never matches a wildcard (ADR-079).
     auth.require(Action::Watch, &db, None)?;
-    open_watch(state, upgrade, WatchScope::Database(db.clone()), q, StreamScope::Database { db })
+    // A database that does not exist yet is not refused, deliberately: a stream opened before
+    // the database is created delivers its first collection's writes once there are any.
+    open_watch(state, upgrade, WatchScope::Database(db), q, StreamScope::Database)
 }
 
 pub async fn watch_cluster(
@@ -142,8 +144,6 @@ async fn pump(
     stream_scope: StreamScope,
 ) {
     let mut namespaces: HashMap<CollectionId, (String, String)> = HashMap::new();
-    let users_id = CollectionId::derive(kimmy_auth::SYSTEM_DB, kimmy_auth::USERS_COLLECTION);
-    let roles_id = CollectionId::derive(kimmy_auth::SYSTEM_DB, kimmy_auth::ROLES_COLLECTION);
     // Woken when this member may have started refusing requests (ADR-202): a
     // stream that stayed open would go on delivering from a store that is now
     // known to be behind. No timer: the pump polls none (0.40.2).
@@ -200,35 +200,21 @@ async fn pump(
             }
             event = stream.next(&state.engine) => {
                 let Some(event) = event else { break };
-                // Resolve namespace for multi-collection scopes before rendering, and enforce
-                // ADR-079 system-database isolation on cluster streams.
+                // Name the collection on the scopes that span several, before rendering, and
+                // enforce ADR-079 system-database isolation on the cluster scope.
                 let namespace = match (&stream_scope, &event) {
                     (StreamScope::Collection, _) | (_, ChangeEvent::Invalidate { .. }) => None,
-                    (
-                        StreamScope::Database { db },
-                        ChangeEvent::Change { entry, .. },
-                    ) => {
-                        let resolved = resolve_namespace(
-                            &state.engine,
-                            &mut namespaces,
-                            entry.collection,
-                        );
-                        match resolved {
-                            Some((resolved_db, coll)) => Some((resolved_db, Some(coll))),
-                            None => Some((db.clone(), None)),
+                    (StreamScope::Database, ChangeEvent::Change { entry, .. }) => {
+                        match name_of(&state.engine, &mut namespaces, entry.collection) {
+                            Named::As(db, coll) => Some((db, Some(coll))),
+                            // A collection no client can name now: storage attributes no
+                            // dropped collection to a database either.
+                            Named::Hidden | Named::Unknown => continue,
                         }
                     }
-                    (
-                        StreamScope::Cluster { principal },
-                        ChangeEvent::Change { entry, .. },
-                    ) => {
-                        let resolved = resolve_namespace(
-                            &state.engine,
-                            &mut namespaces,
-                            entry.collection,
-                        );
-                        match resolved {
-                            Some((db, coll)) => {
+                    (StreamScope::Cluster { principal }, ChangeEvent::Change { entry, .. }) => {
+                        match name_of(&state.engine, &mut namespaces, entry.collection) {
+                            Named::As(db, coll) => {
                                 if db == kimmy_auth::SYSTEM_DB
                                     && !principal.can(Action::Watch, &db, Some(&coll))
                                 {
@@ -236,12 +222,13 @@ async fn pump(
                                 }
                                 Some((db, Some(coll)))
                             }
-                            None => {
-                                let is_known_system =
-                                    entry.collection == users_id || entry.collection == roles_id;
-                                if is_known_system
-                                    && !principal.can(Action::Watch, kimmy_auth::SYSTEM_DB, None)
-                                {
+                            Named::Hidden => continue,
+                            // A collection this member cannot name (one dropped since, say) may be
+                            // one of the system database's: it is shown only to a caller who may
+                            // watch all of `__kimmy`, so that nothing of it reaches another
+                            // caller whatever the lookup answers (ADR-079).
+                            Named::Unknown => {
+                                if !principal.can(Action::Watch, kimmy_auth::SYSTEM_DB, None) {
                                     continue;
                                 }
                                 None
@@ -282,18 +269,51 @@ async fn pump(
     debug!("change stream socket closed");
 }
 
-fn resolve_namespace(
+/// What a database- or cluster-scoped stream names an event's collection by.
+enum Named {
+    /// The database and the name a client uses for it.
+    As(String, String),
+    /// A hidden physical collection (a stage, or a recreated name's physical, ADR-272) that is
+    /// not the one its logical name serves: no client can name it, so it is not shown.
+    Hidden,
+    /// A collection this member cannot name (one dropped since, say).
+    Unknown,
+}
+
+/// Name the collection `id` as a listing does (`Engine::list_logical_collections`): by its own
+/// name, or for a hidden physical by the logical name, where the register makes it the physical
+/// that name serves. `cache` keeps each collection's database and physical name, which never
+/// change; whether a hidden physical is served is asked at every event, because a bind or a
+/// recreation can make it so, or end it, while the stream is open.
+fn name_of(
     engine: &kimmy_storage::Engine,
     cache: &mut HashMap<CollectionId, (String, String)>,
     id: CollectionId,
-) -> Option<(String, String)> {
-    if let Some(found) = cache.get(&id) {
-        return Some(found.clone());
+) -> Named {
+    let (db, physical) = match cache.get(&id) {
+        Some(found) => found.clone(),
+        None => {
+            let Some(meta) = engine.collection_by_id(id).ok().flatten() else {
+                return Named::Unknown;
+            };
+            cache.insert(id, (meta.db.clone(), meta.name.clone()));
+            (meta.db, meta.name)
+        }
+    };
+    if !kimmy_core::is_hidden_name(&physical) {
+        return Named::As(db, physical);
     }
-    let meta = engine.collection_by_id(id).ok().flatten()?;
-    let pair = (meta.db, meta.name);
-    cache.insert(id, pair.clone());
-    Some(pair)
+    let logical = kimmy_core::swap::logical_of_stage(&physical)
+        .or_else(|| kimmy_core::logical_of_recreation(&physical));
+    match logical {
+        Some(logical)
+            if engine.resolve(&db, logical).is_ok_and(|served| served.physical == physical) =>
+        {
+            let logical = logical.to_string();
+            Named::As(db, logical)
+        }
+        _ => Named::Hidden,
+    }
 }
 
 /// Going away, and another member serves: the close a client reads as

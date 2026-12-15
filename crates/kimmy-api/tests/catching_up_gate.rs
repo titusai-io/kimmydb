@@ -185,18 +185,20 @@ async fn a_gated_member_refuses_every_routed_request_and_says_why() {
         )
         .await;
         assert_eq!(login.status, 503, "{reason:?}: a login is a data route: {}", login.text);
-        // A WebSocket upgrade is an ordinary GET to the gate.
-        let upgrade = reqwest::Client::new()
-            .get(format!("{}/v1/db/shop/coll/orders/watch", member.base))
-            .bearer_auth(&member.token)
-            .header("connection", "upgrade")
-            .header("upgrade", "websocket")
-            .header("sec-websocket-version", "13")
-            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(upgrade.status(), 503, "{reason:?}");
+        // A WebSocket upgrade is an ordinary GET to the gate, on every scope's route.
+        for path in ["/v1/db/shop/coll/orders/watch", "/v1/db/shop/watch", "/v1/watch"] {
+            let upgrade = reqwest::Client::new()
+                .get(format!("{}{path}", member.base))
+                .bearer_auth(&member.token)
+                .header("connection", "upgrade")
+                .header("upgrade", "websocket")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(upgrade.status(), 503, "{reason:?} {path}");
+        }
     }
 }
 

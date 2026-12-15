@@ -32,9 +32,34 @@ Database- and cluster-scoped streams include `"database"` and `"collection"` on
 each change event so the consumer knows which collection changed. Dropping a
 single collection does not invalidate a database- or cluster-scoped stream.
 Database scope requires `watch` over `db.*` (`collection: "*"`), and cluster
-scope requires `watch` over `*.*` (or `admin`). On cluster scope, events from
-the system database `__kimmy` are omitted unless the caller is authorized to
-watch `__kimmy` ([ADR-079](decisions.md)).
+scope requires `watch` over `*.*` (or `admin`). A database that does not exist
+yet can be watched, deliberately: the stream opens, and delivers the database's
+writes once there are any.
+
+- **The system database.** On cluster scope, events from `__kimmy` are omitted
+  unless the caller is authorized to watch `__kimmy`
+  ([ADR-079](decisions.md)), and so are events of a collection the member can no
+  longer name (one dropped since), unless the caller may watch all of
+  `__kimmy`. Database scope leaves out a collection it can no longer name.
+- **Names a client uses.** An event is named by the name a client uses for its
+  collection, as a listing names it. Where a name is served by a hidden physical
+  collection (the stage a replacing `$out` bound to it, or the physical
+  collection of a recreated name, [ADR-272](decisions.md)), its events carry the
+  name, not the physical one. A hidden collection that does not serve its name
+  (a stage not yet bound, or one bound away) is not shown.
+- **Vectors.** A vector collection's (`<collection>.__vectors`) events are
+  carried, including while it is settling, when a read of it by its name is
+  refused `503 vectors_settling`.
+- **Not ended by a collection's mark.** A collection's stream ends when the
+  member changes the collection with no event it was handed (a sweep, a
+  snapshot page, a repair: `Invalidate{StateApplied}` or
+  `Invalidate{CollectionDropped}`, [below](#a-change-a-stream-was-never-handed-ends-it)).
+  A database or cluster stream is not ended by it, so its watcher can miss state
+  that arrived without events. A client that must hold what the member holds
+  resyncs when it has reason to doubt its copy: it opens a new stream, reads the
+  collections again, then applies the stream's events. One that must be told
+  watches each collection instead, and resyncs that collection when its stream
+  ends.
 
 Each event is one JSON text frame:
 
