@@ -15072,8 +15072,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
         for (theirs, says) in [
-            (Some(crate::protocol::SCHEMA - 1), "the peer keeps storage schema 13"),
-            (None, "the peer names none"),
+            (
+                Some(crate::protocol::SCHEMA - 1),
+                format!("the peer keeps storage schema {}", crate::protocol::SCHEMA - 1),
+            ),
+            (None, "the peer names none".to_string()),
         ] {
             let (mut ours, mut theirs_end) = tokio::io::duplex(MAX_FRAME);
             let peer = kimmy_core::NodeId::generate();
@@ -15103,10 +15106,14 @@ mod tests {
                 panic!("expected a release refusal, got {refused:?}");
             };
             assert!(
-                reason.starts_with("this member keeps storage schema 14 (KimmyDB 0.64.0)"),
+                reason.starts_with(&format!(
+                    "this member keeps storage schema {} (KimmyDB {})",
+                    crate::protocol::SCHEMA,
+                    kimmy_core::build::STAGE_ABANDON_PROTOCOL_RELEASE
+                )),
                 "{reason}"
             );
-            assert!(reason.contains(says), "{reason}");
+            assert!(reason.contains(&says), "{reason}");
             assert_eq!(answer, Message::Fault(reason));
             assert_eq!(
                 engine.newest_epoch(peer).unwrap(),
@@ -15153,7 +15160,13 @@ mod tests {
         let Err(ProtocolError::Release(reason)) = refused else {
             panic!("expected a release refusal, got {refused:?}");
         };
-        assert!(reason.contains("the peer keeps storage schema 15"), "{reason}");
+        assert!(
+            reason.contains(&format!(
+                "the peer keeps storage schema {}",
+                crate::protocol::SCHEMA + 1
+            )),
+            "{reason}"
+        );
         assert_eq!(answer, Message::Fault(reason));
         assert_eq!(
             engine.newest_epoch(peer).unwrap(),

@@ -3121,13 +3121,15 @@ and the CLI it installed is not currently distributed ([ADR-193](decisions.md)).
 KimmyDB runs one version in a cluster. **From 0.64.0 an upgrade keeps the data:** a
 release opens the store and the backups of the release before it and upgrades them, one
 release at a time ([ADR-286](decisions.md)). The on-disk **storage schema** is checked on
-open. 0.64.0 writes schema **14**, opens a store of schema 14, and upgrades a store of
-schema **13**, 0.63.x's (0.63.x opens only schema 13; 0.62.x only 12; 0.61.x only 11):
+open. 0.65.0 writes schema **15**, opens a store of schema 15, and upgrades a store of
+schema **14**, 0.64.x's (0.64.x upgrades schema 13; 0.63.x opens only 13; 0.62.x only 12;
+0.61.x only 11):
 
 | Stored version | Behaviour |
 |---|---|
-| The previous release's (schema 13, 0.63.x) | **Upgraded at the first start.** `kimmy.format` is raised to this build's schema first, so the previous release refuses the store from then on, and then one transaction brings the store to this build's schema; the start logs `upgrading the store` for each step (`from`, `to` and what it changes) and `upgraded the store` once. A stop before that commit leaves the store's rows as they were, and the next start upgrades it again |
-| Older than the previous release's | **Refused to start**, by name: the message names the build that wrote the store and says `This build upgrades a store or backup that 0.63.x wrote (storage schema 13), and none older: stop every member, wipe this data directory, start on an empty one and reseed.` If the store holds collections under names 0.62 reserves (a name that contains `.__stg.` or `.__rc.`, which 0.61 let a client make), the message also **lists them** (twenty, then how many more) and says what to do: 0.61.0 has no rename, so copy each collection to a new name and drop the original **on 0.61.0, before you wipe**, or the reseed will refuse the name. The list is read from the store without writing to it; a store that cannot be opened read-only (it needs repair) gets the message without the list, and the refusal of an older **backup** cannot list names at all. A store of this schema is never scanned: its stages and recreations hold such names legitimately. Nothing is written to the store |
+| The previous release's (schema 14, 0.64.x) | **Upgraded at the first start.** `kimmy.format` is raised to this build's schema first, so the previous release refuses the store from then on, and then one transaction brings the store to this build's schema; the start logs `upgrading the store` for each step (`from`, `to` and what it changes) and `upgraded the store` once. A stop before that commit leaves the store's rows as they were, and the next start upgrades it again |
+| The release before's (schema 13, 0.63.x) | **Refused to start**, by name, with nothing written, and **not wiped**: the message says `This one is 0.63.x's (storage schema 13), which 0.64.x upgrades: stop every member, start each on 0.64.x until it logs `upgraded the store` (restore a backup with 0.64.x and start it there), then start every member on this build. Nothing is wiped.` |
+| Older than that | **Refused to start**, by name: the message names the build that wrote the store and says `This build upgrades a store or backup that 0.64.x wrote (storage schema 14), and none older: stop every member, wipe this data directory, start on an empty one and reseed.` If the store holds collections under names 0.62 reserves (a name that contains `.__stg.` or `.__rc.`, which 0.61 let a client make), the message also **lists them** (twenty, then how many more) and says what to do: 0.61.0 has no rename, so copy each collection to a new name and drop the original **on 0.61.0, before you wipe**, or the reseed will refuse the name. The list is read from the store without writing to it; a store that cannot be opened read-only (it needs repair) gets the message without the list, and the refusal of an older **backup** cannot list names at all. A store of this schema is never scanned: its stages and recreations hold such names legitimately. Nothing is written to the store |
 | Equal | Opens normally |
 | Newer | **Refuses to start** |
 
@@ -3173,6 +3175,12 @@ back on that member alone and started on 0.64.0 (see [Upgrades](#upgrades)).
 **Cluster protocol 7.** 0.65.0 speaks 7, and refuses a peer that speaks 6 (0.64.x) at the handshake as protocol 6 did one that
 spoke 5. A stage's row in a snapshot page's register keeps the earliest abandon of the stage from its creator that the member that
 sends it met in position, and a row that holds one does not decode on an earlier release. Every member must run one release.
+
+**Storage schema 15.** 0.65.0 writes schema 15. Its step changes no row: a 0.64.x store holds no stage row
+with an abandon, and is upgraded at the first start as 0.64.0 upgraded a 0.63.x store. A stage's row this
+build writes can hold an abandon, which 0.64.x would read as part of the stage's name; 0.64.x refuses the
+upgraded store, and a backup 0.65.0 took, as a newer build's, and writes nothing to it. The handshake says
+`this member keeps storage schema 15 (KimmyDB 0.65.0)` to a peer that keeps 14.
 
 **Upgrading from 0.52.x or older to 0.53.0: stop all, wipe, start all, reseed.**
 1. Stop every member.
@@ -3251,6 +3259,13 @@ The stamps and the resume tokens that clients hold change with it: a stamp (`if_
 0.60 is refused as malformed, naming what was sent. A client that keeps a stamp or a token
 across the upgrade must discard it. **Rolling back:** stop every member, then start 0.60.x on
 the data directories moved aside at the upgrade.
+
+**Upgrading from 0.64.x to 0.65.0: stop all, start all. No wipe.** The steps are those
+of 0.63.x to 0.64.0 below, with 0.64.x in place of 0.63.x and storage schema 15 in place
+of 14: 0.65.0 upgrades a 0.64.x store at its first start and a 0.64.x backup in the
+restore, 0.64.x refuses the upgraded store and a backup 0.65.0 took, and rolling back puts
+every member back on 0.64.x together. A member still on 0.63.x is started on 0.64.x first,
+until it logs `upgraded the store`, and then on 0.65.0.
 
 **Upgrading from 0.64.0 to 0.64.1: stop all, start all. No wipe.** The storage schema
 stays 14 and the cluster protocol stays 6, so 0.64.1 opens a 0.64.0 store and backup as they

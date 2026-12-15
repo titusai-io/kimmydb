@@ -1,4 +1,5 @@
-//! A store and a backup written at storage schema 12 (0.62.0) are refused by a build that upgrades schema 13 and none older.
+//! A store and a backup written at storage schema 12 (0.62.0) are refused by a build that upgrades only the previous release's schema
+//! (14 since 0.65.0) and none older.
 //!
 //! A schema-12 store is refused at the open and a schema-12 backup at the restore, each naming the release whose stores the
 //! build upgrades and the way out ("stop every member, wipe this data directory, start on an empty one and reseed"), and
@@ -18,7 +19,7 @@ use kimmy_storage::{Engine, RefusedKind, StorageError, WalkScope};
 
 /// What a refusal of an older schema must tell the operator, by the release that refuses it.
 const REFUSAL: &str =
-    "This build upgrades a store or backup that 0.63.x wrote (storage schema 13), and none older";
+    "This build upgrades a store or backup that 0.64.x wrote (storage schema 14), and none older";
 
 /// The bytes of the store and of its sidecar.
 fn bytes_of(path: &Path) -> (Vec<u8>, Vec<u8>) {

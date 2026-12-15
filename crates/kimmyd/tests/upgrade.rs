@@ -94,8 +94,8 @@ const MAY_DIFFER: &[(u8, &str)] = &[(T_META, "format_version"), (T_META, "gc:tom
 /// store was founded with (ADR-274).
 const RESTORE_MAY_DIFFER: &[(u8, &str)] = &[(T_META, "epoch"), (T_META, "founding_epoch")];
 
-/// The backup records the steps rewrite, by table tag and key prefix. Each is checked by [`check_steps`]. None yet: the step
-/// to schema 14 changes no row.
+/// The backup records the steps rewrite, by table tag and key prefix. Each is checked by [`check_steps`]. None: the step to
+/// schema 15 changes no row.
 const STEP_CHANGES: &[(u8, &[u8])] = &[];
 
 /// The tables the single node's seed must leave rows in, by backup tag, so that the comparison covers each (vectors are
@@ -137,10 +137,16 @@ const NOT_SEEDED: &[(u8, &str)] = &[
     ),
     (23, "the register's drop rows, as 13"),
     (25, "register repair records: written for a register finding between members"),
+    (
+        26,
+        "vector records held aside: a member holds a set aside when it arrives before the write of its life, or ranks below \
+         the set of another life that stands, which a single node's own writes never do",
+    ),
+    (27, "the documents with vector records aside, as 26"),
 ];
 
 /// Every tag a backup of the previous release can carry (backup.rs; 9 was never used).
-const BACKUP_TAGS: std::ops::RangeInclusive<u8> = 1..=25;
+const BACKUP_TAGS: std::ops::RangeInclusive<u8> = 1..=27;
 
 #[test]
 fn every_backup_table_is_seeded_or_named_as_not() {
@@ -1055,21 +1061,22 @@ fn check_seed(answers: &[(String, u16, Value)]) {
 }
 
 /// The checks of the rows each step changes, from the backup before the upgrade and the one after it (or after a restore of
-/// the one before). The step to 14 changes no row; the vector side it brings starts empty, since the previous release
-/// holds nothing aside.
+/// the one before). The step to 15 changes no row: the vector records held aside, which the previous release keeps (tags 26
+/// and 27, of schema 14), are carried as they were, as every other row is. On the single node's seed the previous release
+/// holds no set aside, so that equality holds with nothing in either: what guards those rows, as every other, is the diff of
+/// the whole backup before the upgrade and after it.
 fn check_steps(before: &Backup, after: &Backup) {
     for (tag, what) in [
         (T_VECTOR_ASIDE, "records held aside"),
         (T_VECTOR_ASIDE_DOCS, "documents with records aside"),
     ] {
-        assert!(
-            !before.records.iter().any(|(t, _, _)| *t == tag),
-            "premise: the previous release's backup holds no {what} (tag {tag})"
-        );
-        assert!(
-            !after.records.iter().any(|(t, _, _)| *t == tag),
-            "the upgraded store holds no {what} (tag {tag})"
-        );
+        let rows = |backup: &Backup| {
+            let mut rows: Vec<_> =
+                backup.records.iter().filter(|(t, _, _)| *t == tag).cloned().collect();
+            rows.sort();
+            rows
+        };
+        assert_eq!(rows(after), rows(before), "the {what} (tag {tag}) are carried as they were");
     }
 }
 

@@ -447,7 +447,7 @@ fn check_sidecar(database: &Path, sidecar: &Sidecar, build: &BuildVersions) -> R
                 sidecar.written_by,
                 sidecar.schema,
                 build.schema,
-                crate::migrate::no_upgrade_for(&reserved_names_of_file(database))
+                crate::migrate::no_upgrade_for(sidecar.schema, &reserved_names_of_file(database))
             ),
         ));
     }
@@ -611,7 +611,7 @@ fn read_only_fallback(database: &Path, build: &BuildVersions, zero_sidecar: bool
                         "{} with storage schema {schema} (this build: {}). {}",
                         who_wrote(zero_sidecar),
                         build.schema,
-                        crate::migrate::no_upgrade_for(&reserved)
+                        crate::migrate::no_upgrade_for(schema, &reserved)
                     ),
                 ));
             }
@@ -1799,7 +1799,7 @@ mod tests {
         let (_dir, path) = a_store();
         let schema = crate::migrate::SCHEMA_VERSION;
         with_sidecar(&path, |s| {
-            s.schema = crate::migrate::UPGRADES_FROM - 1;
+            s.schema = crate::migrate::UPGRADES_FROM - 2;
             s.written_by = "0.61.0".into();
         });
         assert_eq!(
@@ -1808,7 +1808,7 @@ mod tests {
                 "{} is not opened by this build, and nothing in it was changed: it was written by 0.61.0 with storage schema {} \
                  (this build: {schema}). {}",
                 path.display(),
-                crate::migrate::UPGRADES_FROM - 1,
+                crate::migrate::UPGRADES_FROM - 2,
                 crate::migrate::no_upgrade()
             )
         );
@@ -1869,7 +1869,7 @@ mod tests {
     fn an_older_store_with_a_sidecar_is_refused_naming_the_collections_held_under_reserved_names() {
         let (_dir, path) = a_store_with_a_stage();
         with_sidecar(&path, |s| {
-            s.schema = crate::migrate::UPGRADES_FROM - 1;
+            s.schema = crate::migrate::UPGRADES_FROM - 2;
             s.written_by = "0.61.0".into();
         });
         let before = snapshot(&path);
@@ -1890,7 +1890,7 @@ mod tests {
     #[test]
     fn the_names_a_refusal_lists_are_capped_and_counted() {
         let names: Vec<String> = (0..25).map(|i| format!("shop.c{i:02}.__stg.x")).collect();
-        let note = crate::migrate::no_upgrade_for(&names);
+        let note = crate::migrate::no_upgrade_for(11, &names);
         assert!(note.contains("25 collection"), "it counts them all: {note}");
         assert!(
             note.contains("shop.c00.__stg.x") && note.contains("shop.c19.__stg.x"),
@@ -1899,7 +1899,7 @@ mod tests {
         assert!(!note.contains("shop.c20.__stg.x"), "and stops there: {note}");
         assert!(note.contains("and 5 more"), "and says how many it left out: {note}");
         assert!(
-            crate::migrate::no_upgrade_for(&[]) == crate::migrate::no_upgrade(),
+            crate::migrate::no_upgrade_for(11, &[]) == crate::migrate::no_upgrade(),
             "a store with none is told what it always was"
         );
     }
