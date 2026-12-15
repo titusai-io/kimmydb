@@ -3675,8 +3675,11 @@ paths:
         does not exist yet can be watched. An event is named by the name a
         client uses: a name served by a hidden physical collection (ADR-272)
         carries the name, and a hidden collection that serves none is not
-        shown. A collection's mark does not end this stream (ADR-276); see
-        change-streams.md.
+        shown. Neither a collection's mark (ADR-276) nor a swap (a replacing
+        `$out`'s bind, a recreation) ends this stream, and neither sends an
+        event: a client that must hold what the member holds resyncs by opening
+        a new stream, reading the collections again, then applying the stream's
+        events. See change-streams.md.
       x-kimmy-action: watch over `db.*`
       parameters:
         - name: resume_after
@@ -3740,8 +3743,11 @@ paths:
         name (one dropped since) unless the caller may watch all of `__kimmy`.
         An event is named by the name a client uses: a name served by a hidden
         physical collection (ADR-272) carries the name, and a hidden collection
-        that serves none is not shown. A collection's mark does not end this
-        stream (ADR-276); see change-streams.md.
+        that serves none is not shown. Neither a collection's mark (ADR-276)
+        nor a swap (a replacing `$out`'s bind, a recreation) ends this stream,
+        and neither sends an event: a client that must hold what the member
+        holds resyncs by opening a new stream, reading the collections again,
+        then applying the stream's events. See change-streams.md.
       x-kimmy-action: watch over `*`
       parameters:
         - name: resume_after

@@ -46,20 +46,29 @@ writes once there are any.
   collection (the stage a replacing `$out` bound to it, or the physical
   collection of a recreated name, [ADR-272](decisions.md)), its events carry the
   name, not the physical one. A hidden collection that does not serve its name
-  (a stage not yet bound, or one bound away) is not shown.
+  (a stage not yet bound, or one bound away) is not shown. **A swap changes the
+  name's contents with no event on these streams:** when a replacing `$out` binds
+  its stage, or a recreation's physical collection takes the name, the documents
+  the name served before are gone and the stage's are there, and a database or
+  cluster stream says neither. The stage's writes made before its bind reach a
+  stream opened or resumed after the bind, under the name; a stream already open
+  across the bind never gets them, and goes on with the writes made to the name
+  after it.
 - **Vectors.** A vector collection's (`<collection>.__vectors`) events are
   carried, including while it is settling, when a read of it by its name is
   refused `503 vectors_settling`.
-- **Not ended by a collection's mark.** A collection's stream ends when the
-  member changes the collection with no event it was handed (a sweep, a
+- **Not ended by a collection's mark, or by a swap.** A collection's stream ends
+  when the member changes the collection with no event it was handed (a sweep, a
   snapshot page, a repair: `Invalidate{StateApplied}` or
   `Invalidate{CollectionDropped}`, [below](#a-change-a-stream-was-never-handed-ends-it)).
-  A database or cluster stream is not ended by it, so its watcher can miss state
-  that arrived without events. A client that must hold what the member holds
-  resyncs when it has reason to doubt its copy: it opens a new stream, reads the
-  collections again, then applies the stream's events. One that must be told
-  watches each collection instead, and resyncs that collection when its stream
-  ends.
+  A database or cluster stream is not ended by it, nor by a swap (above), so its
+  watcher can miss state that arrived without events, and a stream open across a
+  swap is in the same position as one open across a mark. A client that must
+  hold what the member holds resyncs when it has reason to doubt its copy (after
+  a replacing `$out` into a collection it holds, say): it opens a new stream,
+  reads the collections again, then applies the stream's events. One that must
+  be told of a mark watches each collection instead, and resyncs that collection
+  when its stream ends.
 
 Each event is one JSON text frame:
 
