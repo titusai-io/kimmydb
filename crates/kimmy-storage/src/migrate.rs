@@ -139,11 +139,18 @@ use crate::tables;
 /// same schema. A store or backup of schema 13 holds none, and the upgrade leaves both empty, the state of a member with nothing
 /// aside: no row changes. A set a 0.63.x member refused or lost before the upgrade is not judged again; a client re-putting the
 /// document's vectors heals it, as it did on 0.63.x.
-pub const SCHEMA_VERSION: u8 = 14;
+///
+/// **15 (ADR-272, decision 9) lets a stage's row hold the abandon of the stage that took effect on the member.** The row keeps the
+/// abandon's stamp after a zero byte, which no collection name holds, and a row without one reads as before: a store of schema 14 holds
+/// nothing the new form changes, and the step to 15 changes no row. 0.64.x would read a row that holds an abandon as a longer name, so
+/// the step records that a build of 0.65.0 opened the store, and 0.64.x refuses it, and a backup taken of it, from then on as a newer
+/// build's. The vector records held aside (backup tags 26 and 27) are kept as they are, like every other row. This build upgrades a
+/// store or backup of schema 14 only: one of schema 13 is upgraded by starting 0.64.x on it first.
+pub const SCHEMA_VERSION: u8 = 15;
 
-/// The oldest schema this build upgrades: the schema of the previous release, 0.63.x (every patch of it). A store or backup of this schema, or of any
+/// The oldest schema this build upgrades: the schema of the previous release, 0.64.x (every patch of it). A store or backup of this schema, or of any
 /// between it and [`SCHEMA_VERSION`], is brought to [`SCHEMA_VERSION`] by [`STEPS`]; an older one is refused.
-pub const UPGRADES_FROM: u8 = 13;
+pub const UPGRADES_FROM: u8 = 14;
 
 // A build upgrades a schema older than its own.
 const _: () = assert!(UPGRADES_FROM < SCHEMA_VERSION);
@@ -163,8 +170,9 @@ pub(crate) struct Step {
 
 /// The steps from [`UPGRADES_FROM`] to [`SCHEMA_VERSION`], one for each schema above the first, in order.
 pub(crate) const STEPS: &[Step] = &[Step {
-    to: 14,
-    what: "records that 0.64.0 opened the store, with no vector record held aside; no row changes",
+    to: 15,
+    what: "records that 0.65.0 opened the store, whose stage rows can hold an abandon; no row changes, the vector records held aside \
+           included",
     rewrites: false,
     run: |_| Ok(()),
 }];
@@ -294,7 +302,7 @@ pub(crate) fn upgrade(
     Ok(Some(found))
 }
 
-/// What a refusal of a store or backup of an older schema tells the operator. It names the previous release's line (`0.63.x`): every
+/// What a refusal of a store or backup of an older schema tells the operator. It names the previous release's line (`0.64.x`): every
 /// patch of it writes [`UPGRADES_FROM`], and its first, `UPGRADES_FROM_RELEASE`, is the floor.
 pub(crate) fn no_upgrade() -> String {
     let release = kimmy_core::build::UPGRADES_FROM_RELEASE;
@@ -305,6 +313,27 @@ pub(crate) fn no_upgrade() -> String {
     )
 }
 
+/// What a refusal of a store or backup of schema `found`, older than this build upgrades, tells the operator. A store of the schema
+/// before the previous release's is the release before's, which the previous release upgrades: it is started there first, and
+/// nothing is wiped. Any older one is told [`no_upgrade`].
+pub(crate) fn no_upgrade_of(found: u8) -> String {
+    if found.checked_add(1) != Some(UPGRADES_FROM) {
+        return no_upgrade();
+    }
+    let line = |release: &'static str| release.rsplit_once('.').map_or(release, |(line, _)| line);
+    let previous = line(kimmy_core::build::UPGRADES_FROM_RELEASE);
+    let before = line(kimmy_core::build::SCHEMA_13_RELEASE);
+    format!(
+        "This build upgrades a store or backup that {previous}.x wrote (storage schema {UPGRADES_FROM}), and none older. This one is \
+         {before}.x's (storage schema {found}), which {previous}.x upgrades: stop every member, start each on {previous}.x until it \
+         logs `upgraded the store` (restore a backup with {previous}.x and start it there), then start every member on this build. \
+         Nothing is wiped."
+    )
+}
+
+// The release that wrote the schema before the previous release's, named by `no_upgrade_of`.
+const _: () = assert!(UPGRADES_FROM - 1 == 13);
+
 /// How many reserved names a refusal lists before it says how many more there are.
 const RESERVED_LISTED: usize = 20;
 
@@ -312,9 +341,9 @@ const RESERVED_LISTED: usize = 20;
 /// (ADR-272): a name that carries `.__stg.` or `.__rc.` is the hidden collection of a replacing `$out`, no client can make one here, and
 /// the reseed would refuse it. 0.61.0 has no rename, so what to do about each is done there, before the wipe. A store with none is told
 /// what it always was.
-pub(crate) fn no_upgrade_for(reserved: &[String]) -> String {
-    if reserved.is_empty() {
-        return no_upgrade();
+pub(crate) fn no_upgrade_for(found: u8, reserved: &[String]) -> String {
+    if reserved.is_empty() || found.checked_add(1) == Some(UPGRADES_FROM) {
+        return no_upgrade_of(found);
     }
     let listed =
         reserved.iter().take(RESERVED_LISTED).map(String::as_str).collect::<Vec<_>>().join(", ");
@@ -372,7 +401,7 @@ fn refuse_schema(
             "{} was written by a build that left no kimmy.format, with storage schema {found} \
              (this build: {schema}). {}",
             path.display(),
-            no_upgrade_for(reserved)
+            no_upgrade_for(found, reserved)
         ),
     }
 }
@@ -622,7 +651,7 @@ mod tests {
                 .unwrap();
         }
         let db = Database::create(&path).unwrap();
-        write_version(&db, UPGRADES_FROM - 1).unwrap();
+        write_version(&db, UPGRADES_FROM - 2).unwrap();
         match refuse_other_schema(&db, &path, &crate::format::BuildVersions::ours()) {
             Err(StorageError::RefusedStore { kind: RefusedKind::Older, why }) => {
                 assert!(why.contains(&no_upgrade()), "{why}");
@@ -787,7 +816,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("kimmy.redb");
         drop(Engine::open(&path).unwrap());
-        assert_eq!(SCHEMA_VERSION, 14);
+        assert_eq!(SCHEMA_VERSION, 15);
         let db = Database::create(&path).unwrap();
         assert_eq!(stored_version(&db).unwrap(), Some(SCHEMA_VERSION));
     }
@@ -901,6 +930,176 @@ mod tests {
         assert!(engine.get(&c, &kimmy_core::DocId::Int64(1)).unwrap().is_some());
         drop(engine);
         assert_eq!(meta_schema(&path), Some(SCHEMA_VERSION));
+    }
+
+    /// A store of the schema before the previous release's is told to start on the previous release first, and nothing is wiped; an
+    /// older one, and one of that schema that holds reserved names, keeps the wipe's message or the wipe's message with its list.
+    #[test]
+    fn a_store_one_release_too_old_is_sent_to_the_previous_release_and_an_older_one_to_the_wipe() {
+        let one_back = no_upgrade_of(UPGRADES_FROM - 1);
+        assert!(one_back.contains(&format!("storage schema {}", UPGRADES_FROM - 1)), "{one_back}");
+        assert!(one_back.contains("start each on 0.64.x"), "{one_back}");
+        assert!(one_back.contains("Nothing is wiped"), "{one_back}");
+        assert!(!one_back.contains("wipe this data directory"), "{one_back}");
+        assert_eq!(
+            no_upgrade_for(UPGRADES_FROM - 1, &["shop.a.__stg.x".into()]),
+            one_back,
+            "its stages are its own"
+        );
+        assert_eq!(no_upgrade_of(UPGRADES_FROM - 2), no_upgrade(), "two releases back is wiped");
+        assert!(no_upgrade().contains("wipe this data directory"));
+    }
+
+    /// A closed store a build of the schema before the previous release's leaves: META and the sidecar at that schema, the sidecar
+    /// naming the release that wrote it.
+    fn a_store_one_release_too_old() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kimmy.redb");
+        let one_back = BuildVersions {
+            schema: UPGRADES_FROM - 1,
+            upgrades_from: UPGRADES_FROM - 1,
+            written_by: kimmy_core::build::SCHEMA_13_RELEASE.into(),
+            ..BuildVersions::ours()
+        };
+        {
+            let engine = Engine::open_as(&path, None, &one_back).unwrap();
+            let c = engine.create_collection("shop", "orders").unwrap();
+            engine.insert(&c, bson::doc! { "_id": 1 }).unwrap();
+        }
+        (dir, path)
+    }
+
+    /// A store of the schema before the previous release's is refused at the open, naming the release that upgrades it, and nothing is
+    /// written.
+    #[test]
+    fn a_store_one_release_too_old_is_refused_at_the_open_naming_the_release_that_upgrades_it() {
+        let (_dir, path) = a_store_one_release_too_old();
+        let before = snapshot(&path);
+        match Engine::open(&path) {
+            Err(StorageError::RefusedStore { kind: RefusedKind::Older, why }) => {
+                assert!(why.contains(&no_upgrade_of(UPGRADES_FROM - 1)), "{why}");
+            }
+            Err(other) => panic!("refused with the wrong error: {other}"),
+            Ok(_) => panic!("a store of schema {} opened", UPGRADES_FROM - 1),
+        }
+        assert!(snapshot(&path) == before, "the store or its sidecar changed");
+    }
+
+    /// With no sidecar the read-only fallback reads META: the same refusal, and nothing is written.
+    #[test]
+    fn a_store_one_release_too_old_with_no_sidecar_is_refused_naming_the_release_that_upgrades_it()
+    {
+        let (_dir, path) = a_store_one_release_too_old();
+        std::fs::remove_file(sidecar_path(&path)).unwrap();
+        let before = snapshot(&path);
+        match Engine::open(&path) {
+            Err(StorageError::RefusedStore { kind: RefusedKind::Older, why }) => {
+                assert!(why.contains(&format!("storage schema {}", UPGRADES_FROM - 1)), "{why}");
+                assert!(why.contains(&no_upgrade_of(UPGRADES_FROM - 1)), "{why}");
+            }
+            Err(other) => panic!("refused with the wrong error: {other}"),
+            Ok(_) => panic!("a store of schema {} opened", UPGRADES_FROM - 1),
+        }
+        assert!(snapshot(&path) == before, "the store or its sidecar changed");
+    }
+
+    /// The check after the open, which a dirty store with no sidecar reaches: it reads META only, refuses the same way, and writes
+    /// nothing (redb's own open, before it, is the write ADR-190 documents).
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn the_check_after_the_open_refuses_a_store_one_release_too_old_naming_the_release_that_upgrades_it()
+     {
+        let (_dir, path) = a_store_one_release_too_old();
+        std::fs::remove_file(sidecar_path(&path)).unwrap();
+        let db = Database::create(&path).unwrap();
+        let before = snapshot(&path);
+        match refuse_other_schema(&db, &path, &BuildVersions::ours()) {
+            Err(StorageError::RefusedStore { kind: RefusedKind::Older, why }) => {
+                assert!(why.contains("left no kimmy.format"), "{why}");
+                assert!(why.contains(&no_upgrade_of(UPGRADES_FROM - 1)), "{why}");
+            }
+            other => panic!("expected an older-store refusal, got {other:?}"),
+        }
+        assert!(snapshot(&path) == before, "the refusal changed the store or wrote a sidecar");
+        assert_eq!(stored_version(&db).unwrap(), Some(UPGRADES_FROM - 1));
+    }
+
+    // --- schema 15: a stage's row can hold its abandon ---
+
+    const STAGE: &str = "orders.__stg.s15";
+
+    /// The stage's row as `engine` keeps it: `None` with no row, else the abandon it holds.
+    fn the_stage_row(engine: &Engine) -> Option<Option<kimmy_core::Stamp>> {
+        let txn = engine.db().begin_read().unwrap();
+        crate::register::stage_row_named_read(&txn, kimmy_core::CollectionId::derive("shop", STAGE))
+            .unwrap()
+            .map(|row| row.abandoned)
+    }
+
+    fn with_a_stage(engine: &Engine) {
+        engine.create_collection("shop", "orders").unwrap();
+        let deadline = kimmy_core::Hlc::new(crate::physical_now_ms() + 60_000, 0);
+        engine.create_stage("shop", STAGE, kimmy_core::MergePolicy::Document, deadline).unwrap();
+    }
+
+    /// A store of schema 14 holding a stage's row is upgraded with the row as it was, and the stage's abandon is kept in it after.
+    #[test]
+    fn a_schema_14_store_holding_a_stage_is_upgraded_with_its_row_as_it_was_and_keeps_an_abandon_after()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kimmy.redb");
+        {
+            let engine = Engine::open_as(&path, None, &previous()).unwrap();
+            with_a_stage(&engine);
+            assert_eq!(
+                the_stage_row(&engine),
+                Some(None),
+                "premise: the stage's row, holding no abandon"
+            );
+        }
+        assert_eq!(meta_schema(&path), Some(14), "premise: a store of schema 14");
+        let engine = Engine::open(&path).expect("a store of schema 14 is upgraded");
+        assert_eq!(
+            stored_version(engine.db()).unwrap(),
+            Some(SCHEMA_VERSION),
+            "to this build's schema"
+        );
+        assert_eq!(
+            the_stage_row(&engine),
+            Some(None),
+            "the step changes no row: the stage's row reads as it did"
+        );
+        assert!(
+            engine.abandon_stage_of_this_origin("shop", STAGE, &|| true).unwrap(),
+            "the stage is abandoned after"
+        );
+        assert!(the_stage_row(&engine).flatten().is_some(), "and its row holds the abandon");
+    }
+
+    /// A build of schema 14 never opens a store whose stage rows can hold an abandon: it refuses one this build wrote, holding one, as a
+    /// newer build's, and writes nothing to it.
+    #[test]
+    fn a_schema_14_build_refuses_a_store_holding_an_abandoned_stage_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kimmy.redb");
+        {
+            let engine = Engine::open(&path).unwrap();
+            with_a_stage(&engine);
+            assert!(engine.abandon_stage_of_this_origin("shop", STAGE, &|| true).unwrap());
+            assert!(
+                the_stage_row(&engine).flatten().is_some(),
+                "premise: the stage's row holds its abandon"
+            );
+        }
+        let before = snapshot(&path);
+        match Engine::open_as(&path, None, &previous()) {
+            Err(StorageError::RefusedStore { kind: RefusedKind::Newer, why }) => {
+                assert!(why.contains(&format!("storage schema {SCHEMA_VERSION}")), "{why}");
+            }
+            Err(other) => panic!("refused with the wrong error: {other}"),
+            Ok(_) => panic!("a build of schema 14 opened a store of schema 15"),
+        }
+        assert!(snapshot(&path) == before, "the store or its sidecar changed");
     }
 
     /// With no sidecar, the store's META says the previous release's schema, and the store is upgraded all the same.

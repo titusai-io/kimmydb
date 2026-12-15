@@ -515,7 +515,7 @@ fn restore_to_temp(
                 "the backup was written under storage schema {schema} (this build: {}), and \
                  nothing was restored. {}",
                 build.schema,
-                crate::migrate::no_upgrade()
+                crate::migrate::no_upgrade_of(schema)
             ),
         });
     }
@@ -1517,5 +1517,40 @@ mod tests {
         let err =
             restore(&dest.path().join("r.redb"), &mut buf.as_slice()).unwrap_err().to_string();
         assert!(err.contains("format version"), "unhelpful error: {err}");
+    }
+
+    /// A backup of the schema before the previous release's is refused, sent to the previous release's line to be restored and
+    /// upgraded there, and neither the target nor its temporary file is left.
+    #[test]
+    fn a_backup_one_release_too_old_is_refused_naming_the_release_that_upgrades_it_and_nothing_is_restored()
+     {
+        let one_back = crate::migrate::UPGRADES_FROM - 1;
+        let dir = tempfile::tempdir().unwrap();
+        let build = crate::format::BuildVersions {
+            schema: one_back,
+            upgrades_from: one_back,
+            written_by: kimmy_core::build::SCHEMA_13_RELEASE.into(),
+            ..crate::format::BuildVersions::ours()
+        };
+        let engine = Engine::open_as(&dir.path().join("kimmy.redb"), None, &build).unwrap();
+        let c = engine.create_collection("shop", "orders").unwrap();
+        engine.insert(&c, doc! { "_id": 1 }).unwrap();
+        let mut buf = Vec::new();
+        engine.backup_to(&mut buf, crate::WalkScope::Request).unwrap();
+        drop(engine);
+
+        let dest = tempfile::tempdir().unwrap();
+        let target = dest.path().join("r.redb");
+        match restore(&target, &mut buf.as_slice()) {
+            Err(StorageError::RefusedStore { kind: crate::error::RefusedKind::Older, why }) => {
+                assert!(why.contains(&format!("storage schema {one_back}")), "{why}");
+                assert!(why.contains(&crate::migrate::no_upgrade_of(one_back)), "{why}");
+                assert!(why.contains("nothing was restored"), "{why}");
+            }
+            other => panic!("expected an older-backup refusal, got {other:?}"),
+        }
+        let left: Vec<_> =
+            std::fs::read_dir(dest.path()).unwrap().map(|e| e.unwrap().path()).collect();
+        assert!(left.is_empty(), "the restore left {left:?}");
     }
 }

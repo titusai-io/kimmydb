@@ -99,7 +99,7 @@ pub fn schema_fault(theirs: Option<u8>) -> Option<String> {
     Some(format!(
         "this member keeps storage schema {SCHEMA} (KimmyDB {}); the peer {peer}; every member \
          must run one release on one schema, upgraded together",
-        kimmy_core::build::PROTOCOL_6_RELEASE
+        kimmy_core::build::STAGE_ABANDON_PROTOCOL_RELEASE
     ))
 }
 
@@ -1243,7 +1243,7 @@ mod tests {
         assert!(
             older.contains(&format!(
                 "keeps storage schema {SCHEMA} (KimmyDB {})",
-                kimmy_core::build::PROTOCOL_6_RELEASE
+                kimmy_core::build::STAGE_ABANDON_PROTOCOL_RELEASE
             )),
             "{older}"
         );
