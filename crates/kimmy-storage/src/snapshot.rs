@@ -5425,9 +5425,11 @@ impl Engine {
                 state.join_retention_ms,
                 state.loss_limits,
                 // a stage is made with its creation and its row in this one transaction, as the creation arm makes it
+                // the page carries the stage's definitions as it carries any collection's, so the creation makes none
                 state.stage.map(|stage| crate::engine::StageArg {
                     info: stage.info,
                     created: Some(stage.created),
+                    indexes: Vec::new(),
                 }),
             ) {
                 Ok(Some(_)) => {
@@ -5502,7 +5504,7 @@ impl Engine {
         let of_the_life_before =
             |standing: &CollectionMeta, created: Option<Stamp>| -> Result<bool> {
                 match created {
-                    Some(created) => self.definition_of_an_ended_life(standing, created),
+                    Some(created) => self.definition_of_an_ended_life_on_a_page(standing, created),
                     None => Ok(earlier(standing)),
                 }
             };
@@ -5637,7 +5639,7 @@ impl Engine {
             }
         }
         let validator_of_the_life_before = match state.validator_changed {
-            Some(changed) => self.definition_of_an_ended_life(&standing, changed)?,
+            Some(changed) => self.definition_of_an_ended_life_on_a_page(&standing, changed)?,
             None => false,
         };
         if !validator_of_the_life_before
@@ -5821,7 +5823,7 @@ impl Engine {
             &state.name,
             state.validator.clone(),
             crate::validator::Validated::FromSnapshot(stamp),
-            &|standing| self.definition_of_an_ended_life(standing, stamp),
+            &|standing| self.definition_of_an_ended_life_on_a_page(standing, stamp),
         );
         match crate::sync::settle(applied)? {
             crate::sync::Ddl::Applied(_) => Ok(Restored::Done(0)),

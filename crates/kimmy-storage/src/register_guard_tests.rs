@@ -203,7 +203,8 @@ fn a_rewind_to_before_a_flip_is_refused_on_a_member_that_joined_after_it() {
 
 // ---- The floor a flip hands on, after a database's drop ------------------------------------------------------------------------------
 
-fn index_entry_of(by: &Engine, stage: &str, wall_ms: u64) -> OplogEntry {
+/// A replicated creation of the index `x` addressed to `collection`, stamped at `wall_ms` by `by`.
+fn index_entry_of(by: &Engine, collection: &str, wall_ms: u64) -> OplogEntry {
     let index = IndexMeta {
         id: IndexMeta::derive_id("x"),
         name: "x".into(),
@@ -218,11 +219,15 @@ fn index_entry_of(by: &Engine, stage: &str, wall_ms: u64) -> OplogEntry {
     OplogEntry {
         stamp: stamp_at(by, wall_ms),
         kind: OpKind::CreateIndex,
-        collection: CollectionId::derive(DB, stage),
+        collection: CollectionId::derive(DB, collection),
         doc_id: None,
         body: Some(
-            bson::serialize_to_vec(&IndexCreate { db: DB.into(), collection: stage.into(), index })
-                .unwrap(),
+            bson::serialize_to_vec(&IndexCreate {
+                db: DB.into(),
+                collection: collection.into(),
+                index,
+            })
+            .unwrap(),
         ),
         meta: None,
     }
@@ -258,13 +263,14 @@ fn after_a_flip_that_follows_a_database_drop_a_definition_at_or_below_the_drop_i
         floor.is_some_and(|floor| floor >= drop.stamp.hlc),
         "the new physical's definition floor is at or above the database's drop: {floor:?}"
     );
-    let at_the_drop = index_entry_of(&a, STAGE, drop.stamp.hlc.wall_ms);
+    // addressed to the name, which the new physical serves (an entry addressed to the stage is refused on the name)
+    let at_the_drop = index_entry_of(&a, "orders", drop.stamp.hlc.wall_ms);
     window(&m, std::slice::from_ref(&at_the_drop));
     assert!(
         m.get_collection(DB, STAGE).unwrap().index("x").is_none(),
         "a definition at the drop is history on the new physical"
     );
-    let above = index_entry_of(&a, STAGE, wall + 1);
+    let above = index_entry_of(&a, "orders", wall + 1);
     window(&m, std::slice::from_ref(&above));
     assert!(
         m.get_collection(DB, STAGE).unwrap().index("x").is_some(),

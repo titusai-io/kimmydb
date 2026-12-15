@@ -128,6 +128,8 @@ fn recreate_of(by: &Engine, wall_ms: u64) -> OplogEntry {
             join_retention_ms: None,
             loss_limits: None,
             stage: None,
+            indexes: Vec::new(),
+            validator_changed: None,
         },
     )
     .unwrap()

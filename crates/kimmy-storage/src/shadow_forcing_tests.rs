@@ -82,6 +82,8 @@ fn creation_of_the_shadow(at: Stamp, field: bool) -> OplogEntry {
                 join_retention_ms: field.then_some(R),
                 loss_limits: field.then_some(LossLimits::DEFAULT),
                 stage: None,
+                indexes: Vec::new(),
+                validator_changed: None,
             })
             .expect("the creation encodes"),
         ),

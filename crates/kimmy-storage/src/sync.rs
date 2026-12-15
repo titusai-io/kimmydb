@@ -2012,6 +2012,44 @@ impl Engine {
         standing: &CollectionMeta,
         stamp: Stamp,
     ) -> Result<bool> {
+        self.definition_judged(standing, stamp, true)
+    }
+
+    /// [`Self::definition_of_an_ended_life`] for a definition a snapshot page carries. A stage that no binding in effect names is not
+    /// judged by its name's logical drop: its definitions are what its creation carried, and the creation's entry makes the stage with
+    /// them whether or not the member holds the drop, so a page leaves them as the entry does. The flip that makes the stage visible
+    /// floors them at the drop on every member. Every other judgment is the same, and a stage a binding in effect names, a served
+    /// physical and any collection that is not a stage are judged exactly as on the entries route.
+    pub(crate) fn definition_of_an_ended_life_on_a_page(
+        &self,
+        standing: &CollectionMeta,
+        stamp: Stamp,
+    ) -> Result<bool> {
+        let by_the_names_drop = !self.is_a_stage_no_binding_in_effect_names(standing)?;
+        self.definition_judged(standing, stamp, by_the_names_drop)
+    }
+
+    /// Whether `standing` is a stage that no binding in effect names: one that has not flipped here (a binding parked ahead of its
+    /// position has not), so that its definitions are still the ones its creation carried.
+    fn is_a_stage_no_binding_in_effect_names(&self, standing: &CollectionMeta) -> Result<bool> {
+        if standing.stage.is_none() {
+            return Ok(false);
+        }
+        let Some(logical) = kimmy_core::swap::logical_of_stage(&standing.name) else {
+            return Ok(false);
+        };
+        let txn = self.db().begin_read()?;
+        Ok(crate::register::timeline_read(&txn, &standing.db, logical)?
+            .earliest_binding_of(&standing.name)
+            .is_none())
+    }
+
+    fn definition_judged(
+        &self,
+        standing: &CollectionMeta,
+        stamp: Stamp,
+        by_the_names_drop: bool,
+    ) -> Result<bool> {
         if below_floor(standing, stamp) {
             return Ok(true);
         }
@@ -2025,6 +2063,9 @@ impl Engine {
         let drops = [self.ended_at(standing.id)?, self.database_dropped_at(&standing.db)?];
         if drops.into_iter().flatten().any(|dropped| stamp.hlc <= dropped.hlc) {
             return Ok(true);
+        }
+        if !by_the_names_drop {
+            return Ok(false);
         }
         // The newest logical drop in effect for the name this physical belongs to (decision 6, rule 4): a stage or a recreation that became
         // visible has no tombstone of its own and no incarnation floor, and what the register ended is history on it as it was on the
@@ -3103,12 +3144,18 @@ impl Engine {
         if self.refuse_the_next_adopted_validator.swap(false, std::sync::atomic::Ordering::SeqCst) {
             return Ok(Err(DdlOutcome::Refused));
         }
+        // A stage's validator keeps its target's stamp, which its creation carries, on this route too: a creation met again
+        // over the stage it made (or over the stage a page made) leaves the validator's stamp where it was
+        let at = target.validator_changed.unwrap_or(entry.stamp);
+        // Judged by the entries route's rule, the name's logical drop included, though a page spares a stage no binding names it: a
+        // stage that stands already holds this validator at this stamp from its creation, so the drop has nothing here to refuse,
+        // and once the stage is served its definition floor refuses first.
         let applied = settle(self.set_validator_inner(
             &target.db,
             &target.name,
             Some(spec.clone()),
-            crate::validator::Validated::FromCreation(entry.stamp),
-            &|standing| self.definition_of_an_ended_life(standing, entry.stamp),
+            crate::validator::Validated::FromCreation(at),
+            &|standing| self.definition_of_an_ended_life(standing, at),
         ))?;
         Ok(match applied {
             Ddl::Applied(row) => Ok(JudgedStanding { name, row: Some(row) }),
@@ -3356,13 +3403,18 @@ impl Engine {
                             &|dropped_at| creation_is_history(entry.stamp.hlc, dropped_at.hlc),
                             None,
                             None,
-                            target.validator.as_ref().map(|spec| (spec, Some(entry.stamp))),
+                            // A stage's validator keeps its target's stamp, which its creation carries; any other creation's
+                            // validator is stamped by the creation
+                            target.validator.as_ref().map(|spec| {
+                                (spec, Some(target.validator_changed.unwrap_or(entry.stamp)))
+                            }),
                             target.merge_policy,
                             target.join_retention_ms,
                             target.loss_limits,
                             target.stage.map(|info| crate::engine::StageArg {
                                 info,
                                 created: Some(entry.stamp),
+                                indexes: target.indexes.clone(),
                             }),
                         ) {
                             Ok(Some(_)) => {
@@ -3586,9 +3638,15 @@ impl Engine {
             }
             OpKind::CreateIndex => {
                 let target: kimmy_core::IndexCreate = bson::deserialize_from_slice(body)?;
-                // NOT refused here yet (S5): a stage's indexes are copied into it by its CREATION ENTRY (Q6.7 unit 1), and until that
-                // is built the join and floor tests make the copy by hand as a CreateIndex addressed to the stage. The refusal of this arm lands
-                // with unit 1, with `refuse_a_schema_change_of_a_hidden_physical` as for the three below.
+                // A schema change addressed to a hidden physical is refused on the name alone, as the arms below refuse theirs: a
+                // stage's definitions ride in its creation entry (ADR-272), and honest traffic names the LOGICAL name (decision 15).
+                if self.refuse_a_schema_change_of_a_hidden_physical(
+                    &target.db,
+                    &target.collection,
+                    "a replicated index creation",
+                ) {
+                    return Ok(DdlOutcome::Refused);
+                }
                 match settle(self.apply_remote_index(&target, entry))? {
                     // Built or settled with its entry in the same commit, and
                     // witnessed and published already: nothing is left to
@@ -4041,9 +4099,9 @@ impl Engine {
     /// Whether a replicated schema change addressed to `db.name` is refused because the name is a HIDDEN physical, a stage's or a recreation's:
     /// made by the swap alone, and named by no honest entry (they address the logical name). The name alone decides, by the predicate every
     /// local schema door asks (`Error::refuse_stage_name`), so a member that holds the stage and one that does not answer alike, and a local
-    /// and a replicated change cannot disagree about what is hidden. Asked by three of the four schema arms (`DropIndex`, `ConfigureVectors`
-    /// and `ConfigureValidator`); the fourth, `CreateIndex`, asks it when Q6.7 unit 1 carries a stage's definitions in its creation entry. Warned
-    /// of; counted by the `Refused` the caller returns (`kimmy_sync_ddl_refused_total`).
+    /// and a replicated change cannot disagree about what is hidden. Asked by all four schema arms (`CreateIndex`, `DropIndex`,
+    /// `ConfigureVectors` and `ConfigureValidator`): a stage's definitions ride in its creation entry. Warned of; counted by the `Refused`
+    /// the caller returns (`kimmy_sync_ddl_refused_total`).
     fn refuse_a_schema_change_of_a_hidden_physical(
         &self,
         db: &str,

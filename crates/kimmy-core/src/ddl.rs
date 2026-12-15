@@ -170,6 +170,17 @@ pub struct CollectionCreate {
     /// bytes of an ordinary creation are what they always were.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<crate::swap::StageInfo>,
+    /// On a swap's stage only: the target's index definitions as they stood when the job began, each with its own `created` stamp and
+    /// none of the target's index tombstones (ADR-272). The stage is made with them, empty, on every member, so no row of the job is
+    /// staged without them, and a definition keeps the stamp it was made with, so a drop of it made during the job still outranks it.
+    /// Empty, and absent from the bytes, on every other creation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub indexes: Vec<IndexMeta>,
+    /// On a swap's stage only: the stamp of the target's validator (its `validator_changed`), which the stage keeps as its own, so that
+    /// a change of the target's validator made during the job is judged against the same stamp everywhere. Absent from every other
+    /// creation, whose validator is stamped by the creation itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validator_changed: Option<crate::Stamp>,
 }
 
 /// The reserved collection name a database's drop is filed under (ADR-229).
@@ -250,6 +261,8 @@ mod tests {
             join_retention_ms: None,
             loss_limits: None,
             stage: None,
+            indexes: Vec::new(),
+            validator_changed: None,
         };
         let doc: bson::Document =
             bson::deserialize_from_slice(&bson::serialize_to_vec(&ordinary).unwrap()).unwrap();
@@ -276,6 +289,8 @@ mod tests {
             join_retention_ms: Some(86_400_000),
             loss_limits: Some(LossLimits::DEFAULT),
             stage: None,
+            indexes: Vec::new(),
+            validator_changed: None,
         };
         let bytes = bson::serialize_to_vec(&with).unwrap();
         assert_eq!(bson::deserialize_from_slice::<CollectionCreate>(&bytes).unwrap(), with);

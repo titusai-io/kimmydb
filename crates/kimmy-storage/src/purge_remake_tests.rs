@@ -180,6 +180,8 @@ fn a_purge_that_completes_for_a_name_the_register_held_makes_nothing() {
                 join_retention_ms: None,
                 loss_limits: None,
                 stage: None,
+                indexes: Vec::new(),
+                validator_changed: None,
             })
             .expect("the creation encodes"),
         ),

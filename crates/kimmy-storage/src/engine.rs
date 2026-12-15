@@ -6772,7 +6772,9 @@ impl Engine {
     /// Create a swap's stage (ADR-272): the hidden physical collection a replacing `$out` writes into before it binds
     /// the logical name to it. It is an ordinary `CreateCollection` entry whose body also carries the stage's deadline
     /// (`stage`), made and replicated as a collection is; the stage inherits the target's merge policy, which the
-    /// caller passes. `physical` must be a stage's name ([`kimmy_core::is_stage_name`]), which the system path does not
+    /// caller passes, and a policy that differs from the target's is refused. The creation carries what the target holds
+    /// here when the job begins: its index definitions with their own stamps, its validator with its stamp, and for a
+    /// `field` target its `R` and `K`. With no target the stage is made with none and this member's defaults. `physical` must be a stage's name ([`kimmy_core::is_stage_name`]), which the system path does not
     /// validate (it can exceed a client's 120 bytes) and no client can reach.
     ///
     /// A stage's name is unique for all time: the register keeps a stage's row for good, its stage standing or buried, and a name it
@@ -6796,12 +6798,42 @@ impl Engine {
             ))
             .into());
         }
+        // The target is what the name serves here when the job begins: the stage is made with its definitions (each index with
+        // its own stamp, none of its index tombstones, the validator with its stamp) and, for a `field` target, its `R` and `K`. A change
+        // of the target made after this read is the bind's to judge (the target comparison before the binding).
+        let logical = kimmy_core::swap::logical_of_stage(physical)
+            .expect("a stage's name names its logical one");
+        let target = match self.resolve(db, logical) {
+            Ok(resolved) => Some(resolved.meta),
+            Err(StorageError::Core(CoreError::CollectionNotFound { .. })) => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(target) = &target
+            && target.merge_policy != policy
+        {
+            return Err(CoreError::Unsupported(format!(
+                "the stage {db}.{physical} is made {policy:?} and its target {db}.{logical} is {:?}: a stage takes its target's policy",
+                target.merge_policy
+            ))
+            .into());
+        }
+        let field = policy.fixed_for(physical) == kimmy_core::MergePolicy::Field;
+        let (join_retention_ms, loss_limits) = match &target {
+            Some(target) if field => (target.join_retention_ms, target.loss_limits),
+            _ => (
+                field.then(|| self.default_join_retention_ms()),
+                field.then(|| self.default_loss_limits()),
+            ),
+        };
+        let validator = target.as_ref().and_then(|target| {
+            target.validator.as_ref().map(|spec| (spec, target.validator_changed))
+        });
+        let indexes = target.as_ref().map(|target| target.indexes.clone()).unwrap_or_default();
         // a stage this run makes is its own `$out`'s to bind or abandon, never the restart scan's: noted before it is minted, so that
         // no pass of the scan finds it unnoted. A creation refused is no stage of this run's: the note goes, so that a stage of the name
         // an earlier run made and never bound stays the scan's
         let noted = (db.to_string(), physical.to_string());
         let fresh = self.stages_made_this_run.lock().insert(noted.clone());
-        let field = policy.fixed_for(physical) == kimmy_core::MergePolicy::Field;
         let created = self.create_collection_marked(
             db,
             physical,
@@ -6810,11 +6842,11 @@ impl Engine {
             &|_| false,
             None,
             None,
-            None,
+            validator,
             policy,
-            field.then(|| self.default_join_retention_ms()),
-            field.then(|| self.default_loss_limits()),
-            Some(StageArg { info: kimmy_core::StageInfo { deadline }, created: None }),
+            join_retention_ms,
+            loss_limits,
+            Some(StageArg { info: kimmy_core::StageInfo { deadline }, created: None, indexes }),
         );
         if created.is_err() && fresh {
             self.stages_made_this_run.lock().remove(&noted);
@@ -7074,6 +7106,7 @@ impl Engine {
             stage,
         ) {
             Ok(InTxn::Created(mut meta, logged)) => {
+                let stage_info = meta.stage.map(|kept| kept.info);
                 let mut changed = false;
                 // The floor a snapshot page names, adopted with the creation, so a member
                 // that takes the life by snapshot can pass the evidence on: its own pages
@@ -7091,7 +7124,6 @@ impl Engine {
                 // The creation's policy stamp, when the creation is a page's: the page's own, and not `created`, which for a life a
                 // drop re-dated is the drop's successor, an invented stamp above the creation's. Set here, in the creation's own transaction,
                 // so no stop leaves the collection standing with the other.
-                let stage_info = stage.map(|stage| stage.info);
                 if let Some(at) = policy_at {
                     if meta.merge_policy_at != Some(at) {
                         meta.merge_policy_at = Some(at);
@@ -7372,12 +7404,31 @@ impl Engine {
             meta.join_retention_ms =
                 join_retention_ms.filter(|_| policy == kimmy_core::MergePolicy::Field);
             meta.loss_limits = loss_limits.filter(|_| policy == kimmy_core::MergePolicy::Field);
+            // What a stage's creation carries of its target is judged by the floor this life takes, as the sweep of a drop met after the
+            // stage judges it: one stamped at or below the floor (the database's drop, a drop of this id) is of a life that ended, and the
+            // stage is not made with it. So a member that met the drop first and one that met the stage first hold the same definitions.
+            // A logical drop of the name is not judged here: a hidden stage keeps its copy under one on every route (this entry, met
+            // before the drop or after it, and a page, which judges a stage no binding names as the entry does), and the flip that makes
+            // the stage visible floors the copy at the drop on every member.
+            let carried_floor = stage.as_ref().and(incarnation_floor);
+            let ended = |at: Stamp| carried_floor.is_some_and(|floor| at.hlc <= floor);
+            let validator = validator.filter(|(_, at)| !ended(at.unwrap_or(stamp)));
             // A stage's creation (its stamp and deadline) is fixed for the life (ADR-272), and the register keeps it for longer
             // than the collection lives.
-            meta.stage = stage.map(|arg| kimmy_core::StageMeta {
-                created: arg.created.unwrap_or(stamp),
-                info: arg.info,
-            });
+            if let Some(arg) = stage {
+                meta.stage = Some(kimmy_core::StageMeta {
+                    created: arg.created.unwrap_or(stamp),
+                    info: arg.info,
+                });
+                // The target's definitions, made with the stage: it is empty, so they build over nothing, and every staged row keeps
+                // them. Whether an indexed field has held an array is this collection's own observation, which starts fresh.
+                meta.indexes = arg
+                    .indexes
+                    .into_iter()
+                    .filter(|index| !index.created.is_some_and(ended))
+                    .map(|index| kimmy_core::IndexMeta { multikey: false, ..index })
+                    .collect();
+            }
             if let Some(kept) = &meta.stage {
                 crate::register::write_stage_row(txn, db, name, kept)?;
             }
@@ -7456,6 +7507,10 @@ impl Engine {
                     join_retention_ms: meta.join_retention_ms,
                     loss_limits: meta.loss_limits,
                     stage: meta.stage.map(|kept| kept.info),
+                    // a stage's definitions, and its validator's own stamp, ride in its creation; an ordinary creation's bytes are
+                    // what they always were
+                    indexes: if meta.stage.is_some() { meta.indexes.clone() } else { Vec::new() },
+                    validator_changed: meta.stage.and(meta.validator_changed),
                 },
             )?;
             append_oplog(txn, &entry)?;
@@ -9352,10 +9407,12 @@ pub struct Resolved {
 
 /// A stage's creation, as the creating route knows it: what the entry carries, and the creation's own stamp when the route
 /// has the entry (a replicated creation); a local creation takes the stamp it mints.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct StageArg {
     pub(crate) info: kimmy_core::StageInfo,
     pub(crate) created: Option<Stamp>,
+    /// The target's index definitions the stage is made with, each with its own stamp (the entry's `indexes`).
+    pub(crate) indexes: Vec<kimmy_core::IndexMeta>,
 }
 
 /// What creating a collection inside a caller's transaction found.
@@ -9388,6 +9445,42 @@ pub(crate) fn ddl_entry<T: serde::Serialize>(
         body: Some(bson::serialize_to_vec(payload)?),
         meta: None,
     })
+}
+
+/// A stage's creation entry carrying `indexes` as the target's definitions, as a writer whose target held them would have made it:
+/// `creation` (a stage's `CreateCollection`) with its body's `indexes` replaced, its stamp and everything else unchanged. Tests use it to
+/// give a stage definitions stamped where the test needs them, through the one route a stage's definitions take.
+#[cfg(test)]
+pub(crate) fn stage_creation_carrying(
+    creation: &OplogEntry,
+    indexes: Vec<kimmy_core::IndexMeta>,
+) -> OplogEntry {
+    assert_eq!(creation.kind, OpKind::CreateCollection, "premise: a creation entry");
+    let mut body: kimmy_core::CollectionCreate =
+        bson::deserialize_from_slice(creation.body.as_deref().expect("a creation has a body"))
+            .expect("the creation body decodes");
+    assert!(body.stage.is_some(), "premise: the creation of a stage");
+    body.indexes = indexes;
+    OplogEntry {
+        body: Some(bson::serialize_to_vec(&body).expect("the creation body encodes")),
+        ..creation.clone()
+    }
+}
+
+/// An ascending single-field index named `name` on `path`, made at `created`: a definition as a stage's creation carries it.
+#[cfg(test)]
+pub(crate) fn carried_index(name: &str, path: &str, created: Stamp) -> kimmy_core::IndexMeta {
+    kimmy_core::IndexMeta {
+        id: kimmy_core::IndexMeta::derive_id(name),
+        name: name.into(),
+        fields: vec![kimmy_core::IndexField::ascending(path)],
+        unique: false,
+        enforcement: kimmy_core::Enforcement::Local,
+        multikey: false,
+        expire_after_secs: None,
+        partial_filter: None,
+        created: Some(created),
+    }
 }
 
 fn decode_hlc(bytes: &[u8]) -> Result<Hlc> {

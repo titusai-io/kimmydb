@@ -4447,6 +4447,8 @@ fn a_recreation_and_database_drop_at_the_same_hlc_converge_in_both_orders() {
                 join_retention_ms: None,
                 loss_limits: None,
                 stage: None,
+                indexes: Vec::new(),
+                validator_changed: None,
             })
             .unwrap(),
         ),

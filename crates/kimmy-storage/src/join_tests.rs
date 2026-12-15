@@ -6,8 +6,8 @@
 //!
 //! The fixture is the swap of `definition_door_tests`, here with documents in the stage (the stage's own rows are what a join builds
 //! over) and a member that has not heard of the swap (`x`), whose definitions reach the others as entries addressed to the logical name.
-//! A stage's own definitions are written by hand through the entries Q6.7's creation will carry: a replicated `CreateIndex` addressed to
-//! the stage, which builds over the stage's rows as a creation does.
+//! A stage's own definitions are the target's the writer copied, carried by the stage's creation entry with their original stamps (the one
+//! route a stage's definitions take: an entry addressed to the stage is refused), each test choosing the stamps it needs.
 
 use std::sync::Arc;
 
@@ -130,17 +130,66 @@ fn world() -> World {
 /// A member holding `orders` with two documents and both stages' creations; the stage `BOUND` holds three documents of its own (the
 /// output of the job). The binding is not known to it.
 fn member(w: &World) -> (Arc<Engine>, tempfile::TempDir) {
+    let (m, d) = the_identity();
+    take_the_stages(&m, &w.creations);
+    (m, d)
+}
+
+/// [`member`], with the creation of `stage` carrying `indexes`: the target's definitions the writer copied into it.
+fn member_carrying(
+    w: &World,
+    stage: &str,
+    indexes: Vec<kimmy_core::IndexMeta>,
+) -> (Arc<Engine>, tempfile::TempDir) {
+    let (m, d) = the_identity();
+    take_the_stages(&m, &creations_carrying(&w.creations, stage, indexes));
+    (m, d)
+}
+
+/// A member holding `orders` with two documents, and no stage yet.
+fn the_identity() -> (Arc<Engine>, tempfile::TempDir) {
     let (m, d) = engine();
     let orders = m.create_collection(DB, "orders").expect("the identity is created");
     m.insert(&orders, doc! { "_id": 1, "v": 1, "t": 1 }).expect("the identity takes a document");
     m.insert(&orders, doc! { "_id": 2, "v": 2, "t": 2 }).expect("the identity takes a document");
-    m.apply_batch(&w.creations).expect("the stages' creations apply");
+    (m, d)
+}
+
+/// The stages' creations reach `m`, and the stage `BOUND` takes the three documents of the job's output.
+fn take_the_stages(m: &Engine, creations: &[OplogEntry]) {
+    m.apply_batch(creations).expect("the stages' creations apply");
     let stage = m.get_collection(DB, BOUND).expect("premise: the bound stage is held");
     for id in 10..13 {
         m.insert(&stage, doc! { "_id": id, "v": id, "t": id })
             .expect("the stage takes a row of the job's output");
     }
-    (m, d)
+}
+
+/// `creations`, the one of `stage` carrying `indexes` as the target's definitions.
+fn creations_carrying(
+    creations: &[OplogEntry],
+    stage: &str,
+    indexes: Vec<kimmy_core::IndexMeta>,
+) -> Vec<OplogEntry> {
+    creations
+        .iter()
+        .map(|e| {
+            if e.collection == CollectionId::derive(DB, stage) {
+                crate::engine::stage_creation_carrying(e, indexes.clone())
+            } else {
+                e.clone()
+            }
+        })
+        .collect()
+}
+
+/// The definition `name` on `path`, made by `by` at `wall_ms`, as a stage's creation carries it.
+fn carried(by: &Engine, name: &str, path: &str, wall_ms: u64) -> kimmy_core::IndexMeta {
+    crate::engine::carried_index(
+        name,
+        path,
+        Stamp::new(Hlc::new(wall_ms, 0), by.node_id(), by.epoch()),
+    )
 }
 
 /// How the binding reaches the member.
@@ -210,9 +259,9 @@ fn validator(tag: &str) -> ValidatorSpec {
     }
 }
 
-/// The creation of an index on a stage as Q6.7's creation entry will carry it: a replicated `CreateIndex` addressed to the stage, minted by
-/// `by` (which holds the stage too) at `wall_ms`; it builds over the stage's rows as any replicated creation does.
-fn stage_index_entry(by: &Engine, stage: &str, name: &str, path: &str, wall_ms: u64) -> OplogEntry {
+/// A replicated `CreateIndex` of `name` on `path` addressed to `collection` (the logical name, unless a test addresses another name to see
+/// what becomes of it), minted by `by` at `wall_ms`.
+fn index_entry(by: &Engine, collection: &str, name: &str, path: &str, wall_ms: u64) -> OplogEntry {
     let index = kimmy_core::IndexMeta {
         id: kimmy_core::IndexMeta::derive_id(name),
         name: name.into(),
@@ -227,11 +276,15 @@ fn stage_index_entry(by: &Engine, stage: &str, name: &str, path: &str, wall_ms: 
     OplogEntry {
         stamp: Stamp::new(Hlc::new(wall_ms, 0), by.node_id(), by.epoch()),
         kind: OpKind::CreateIndex,
-        collection: CollectionId::derive(DB, stage),
+        collection: CollectionId::derive(DB, collection),
         doc_id: None,
         body: Some(
-            bson::serialize_to_vec(&IndexCreate { db: DB.into(), collection: stage.into(), index })
-                .expect("the creation body encodes"),
+            bson::serialize_to_vec(&IndexCreate {
+                db: DB.into(),
+                collection: collection.into(),
+                index,
+            })
+            .expect("the creation body encodes"),
         ),
         meta: None,
     }
@@ -407,13 +460,10 @@ fn an_index_the_stage_was_built_with_is_removed_by_the_join_when_the_identity_dr
  {
     for route in ROUTES {
         let w = world();
-        let (m, _d) = member(&w);
-        // the stage was created with `v_1` (by hand: the entry Q6.7's creation will carry), over its three rows
-        let (author, _da) = engine();
-        author.apply_batch(&w.creations).expect("the author holds the stages");
+        // the stage was created with `v_1`, the target's definition its creation carries, and its three rows are built under it
         let early =
             w.creations.iter().map(|e| e.stamp.hlc.wall_ms).max().expect("two creations") + 1;
-        window(&m, &[stage_index_entry(&author, BOUND, "v_1", "v", early)]);
+        let (m, _d) = member_carrying(&w, BOUND, vec![carried(author(&w), "v_1", "v", early)]);
         assert_eq!(
             entries(&m, BOUND, "v_1"),
             3,
@@ -496,9 +546,8 @@ fn two_differing_definitions_of_one_index_name_go_to_the_later_creation_stamp_wh
     // replicated create is judged by), absolutely, in both directions and with the entries built over the stage's rows.
     for stage_is_later in [false, true] {
         let w = world();
-        let (m, _d) = member(&w);
-        let (author, _da) = engine();
-        author.apply_batch(&w.creations).expect("the author holds the stages");
+        // the identity takes `dup` first, so the stage's creation can carry a definition of it stamped on either side
+        let (m, _d) = the_identity();
         let early =
             w.creations.iter().map(|e| e.stamp.hlc.wall_ms).max().expect("two creations") + 1;
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -507,10 +556,11 @@ fn two_differing_definitions_of_one_index_name_go_to_the_later_creation_stamp_wh
             .expect("the identity gets dup on v");
         let identity_stamp = on_identity.created.expect("a stamped index");
         let stage_wall = if stage_is_later { identity_stamp.hlc.wall_ms + 20 } else { early };
-        let on_stage = stage_index_entry(&author, BOUND, "dup", "t", stage_wall);
-        window(&m, std::slice::from_ref(&on_stage));
+        let on_stage = carried(author(&w), "dup", "t", stage_wall);
+        let on_stage_stamp = on_stage.created.expect("a carried definition keeps its stamp");
+        take_the_stages(&m, &creations_carrying(&w.creations, BOUND, vec![on_stage]));
         assert_eq!(
-            on_stage.stamp > identity_stamp,
+            on_stage_stamp > identity_stamp,
             stage_is_later,
             "premise: the stage's definition is the later one exactly when stage_is_later"
         );
@@ -520,7 +570,7 @@ fn two_differing_definitions_of_one_index_name_go_to_the_later_creation_stamp_wh
             panic!("stage_is_later={stage_is_later}: dup stands on the new physical")
         });
         let (path, stamp) =
-            if stage_is_later { ("t", on_stage.stamp) } else { ("v", identity_stamp) };
+            if stage_is_later { ("t", on_stage_stamp) } else { ("v", identity_stamp) };
         assert_eq!(
             standing.fields.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
             vec![path],
@@ -551,7 +601,8 @@ fn a_tombstone_older_than_the_creation_that_stands_on_the_stage_does_not_end_it_
     assert_eq!(old.len(), 1, "premise: the creation at a");
     std::thread::sleep(std::time::Duration::from_millis(15));
     let w = world();
-    let (m, _d) = member(&w);
+    // the stage's creation, carrying its definition stamped above the tombstone, reaches the member after the drop
+    let (m, _d) = the_identity();
     window(&m, &old);
     assert!(
         m.get_collection(DB, "orders").expect("held").index("t_1").is_some(),
@@ -564,12 +615,11 @@ fn a_tombstone_older_than_the_creation_that_stands_on_the_stage_does_not_end_it_
     );
     let dropped_at =
         tombstone(&m, "orders", "t_1").expect("premise: the tombstone under the identity");
-    let (author, _da) = engine();
-    author.apply_batch(&w.creations).expect("the author holds the stages");
-    let on_stage = stage_index_entry(&author, BOUND, "t_1", "t", dropped_at.hlc.wall_ms + 5);
-    window(&m, std::slice::from_ref(&on_stage));
+    let on_stage = carried(author(&w), "t_1", "t", dropped_at.hlc.wall_ms + 5);
+    let on_stage_stamp = on_stage.created.expect("a carried definition keeps its stamp");
+    take_the_stages(&m, &creations_carrying(&w.creations, BOUND, vec![on_stage]));
     assert!(
-        on_stage.stamp > dropped_at,
+        on_stage_stamp > dropped_at,
         "premise: the stage's creation is stamped above the tombstone"
     );
     assert_eq!(entries(&m, BOUND, "t_1"), 3, "premise: the stage's own t_1 holds its three rows");
@@ -577,7 +627,7 @@ fn a_tombstone_older_than_the_creation_that_stands_on_the_stage_does_not_end_it_
     let on = m.get_collection(DB, BOUND).expect("the bound stage is held");
     assert_eq!(
         on.index("t_1").map(|i| i.created),
-        Some(Some(on_stage.stamp)),
+        Some(Some(on_stage_stamp)),
         "the creation stamped above the older tombstone stands, with its own stamp"
     );
     assert_eq!(
@@ -588,7 +638,7 @@ fn a_tombstone_older_than_the_creation_that_stands_on_the_stage_does_not_end_it_
     window(&m, &old);
     assert_eq!(
         m.get_collection(DB, BOUND).expect("held").index("t_1").map(|i| i.created),
-        Some(Some(on_stage.stamp)),
+        Some(Some(on_stage_stamp)),
         "the creation at a, served again, is history under the stage and replaces nothing"
     );
 }
@@ -654,7 +704,7 @@ fn a_create_and_a_drop_at_one_hlc_by_two_origins_end_the_same_on_the_apply_and_t
         let (creator, dropper) = if create_is_higher { (hi, lo) } else { (lo, hi) };
         let wall = physical_now_ms() + 30;
         let create = {
-            let mut e = stage_index_entry(creator, "orders", "i5", "v", wall);
+            let mut e = index_entry(creator, "orders", "i5", "v", wall);
             e.collection = CollectionId::derive(DB, "orders");
             e
         };
@@ -728,7 +778,7 @@ fn a_recreation_made_visible_before_the_older_drop_arrives_holds_what_the_buried
         ),
         meta: None,
     };
-    let def = stage_index_entry(&a, "orders", "i2", "v", drop_wall + 5);
+    let def = index_entry(&a, "orders", "i2", "v", drop_wall + 5);
     let rc_stamp = Stamp::new(Hlc::new(drop_wall + 10, 0), a.node_id(), a.epoch());
     let physical = kimmy_core::recreation_name("orders", &rc_stamp);
     let recreate = crate::engine::ddl_entry(
@@ -743,6 +793,8 @@ fn a_recreation_made_visible_before_the_older_drop_arrives_holds_what_the_buried
             join_retention_ms: None,
             loss_limits: None,
             stage: None,
+            indexes: Vec::new(),
+            validator_changed: None,
         },
     )
     .expect("the recreation's creation encodes");
@@ -851,7 +903,7 @@ fn a_local_drop_of_a_swapped_name_joins_nothing() {
 
 #[test]
 fn a_stage_that_never_took_effect_is_never_joined_and_builds_nothing_on_the_visible_physical() {
-    // Row b's "never join a stage whose binding never took effect": an unbound stage holding a definition by hand, doomed (deadline below
+    // Row b's "never join a stage whose binding never took effect": an unbound stage whose creation carried a definition, doomed (deadline below
     // the binding), is buried with the flip and contributes nothing: its index is not on the visible physical and no build ran for it.
     let (a, _da) = engine();
     let now = physical_now_ms();
@@ -863,11 +915,9 @@ fn a_stage_that_never_took_effect_is_never_joined_and_builds_nothing_on_the_visi
     let bind = bind_of(&a, now + 20_000, BOUND);
     let (m, _d) = engine();
     m.create_collection(DB, "orders").expect("the identity");
-    m.apply_batch(&creations).expect("the stages' creations apply");
     let early = creations.iter().map(|e| e.stamp.hlc.wall_ms).max().expect("two creations") + 1;
-    let doomed_def = stage_index_entry(&a, UNBOUND, "d_1", "t", early);
-    m.apply_batch(std::slice::from_ref(&doomed_def))
-        .expect("the doomed stage's own definition applies by hand");
+    m.apply_batch(&creations_carrying(&creations, UNBOUND, vec![carried(&a, "d_1", "t", early)]))
+        .expect("the stages' creations apply, the doomed one's carrying its definition");
     assert!(
         m.get_collection(DB, UNBOUND).expect("held").index("d_1").is_some(),
         "premise: the unbound stage holds a definition"
@@ -925,7 +975,7 @@ fn logical_drop(w: &World, offset: u64) -> OplogEntry {
 
 /// An index made to the logical name `orders` by the author at `W + offset`.
 fn definition(w: &World, name: &str, path: &str, offset: u64) -> OplogEntry {
-    stage_index_entry(author(w), "orders", name, path, at(w, offset))
+    index_entry(author(w), "orders", name, path, at(w, offset))
 }
 
 fn validator_entry(w: &World, tag: &str, offset: u64) -> OplogEntry {
@@ -969,9 +1019,15 @@ fn absent(m: &Engine) -> bool {
 /// validator (above d), all landing on the bound stage, which is the physical the name answers from.
 fn flipped_with_definitions(w: &World) -> (Arc<Engine>, tempfile::TempDir) {
     let (m, d) = member(w);
-    flip(&m, &w.bind, Route::Window);
+    flip_with_definitions(w, &m);
+    (m, d)
+}
+
+/// What [`flipped_with_definitions`] does to the member `m`.
+fn flip_with_definitions(w: &World, m: &Engine) {
+    flip(m, &w.bind, Route::Window);
     window(
-        &m,
+        m,
         &[
             definition(w, "early_1", "t", 2),
             definition(w, "late_1", "v", 7),
@@ -983,7 +1039,6 @@ fn flipped_with_definitions(w: &World) -> (Arc<Engine>, tempfile::TempDir) {
         on.index("early_1").is_some() && on.index("late_1").is_some(),
         "premise: both definitions landed on the bound stage"
     );
-    (m, d)
 }
 
 #[test]
@@ -1084,7 +1139,7 @@ fn a_swapped_name_whose_newest_drop_is_only_parked_still_answers_and_a_definitio
 fn a_definition_for_a_collection_nobody_swapped_still_stops_the_batch_as_an_unknown_collection() {
     let w = world();
     let (m, _d) = member(&w);
-    let ghost = stage_index_entry(author(&w), "ghost", "g_1", "t", at(&w, 7));
+    let ghost = index_entry(author(&w), "ghost", "g_1", "t", at(&w, 7));
     let outcome = window(&m, std::slice::from_ref(&ghost));
     assert_eq!(
         outcome.unknown_collection, 1,
@@ -1134,16 +1189,15 @@ fn the_next_physical_that_becomes_visible_takes_the_row_and_deletes_it_and_a_sec
 fn a_stage_created_below_the_drop_and_bound_above_it_takes_the_row_and_its_own_copy_only_above_the_drop()
  {
     let w = world();
-    let (m, _d) = flipped_with_definitions(&w);
+    // the second stage was created WITH an index, stamped below the drop, which its creation carries
+    let (m, _d) =
+        member_carrying(&w, UNBOUND, vec![carried(author(&w), "copy_old_1", "t", at(&w, 1))]);
+    flip_with_definitions(&w, &m);
     let second = m.get_collection(DB, UNBOUND).expect("premise: the second stage is held");
     for id in 20..22 {
         m.insert(&second, doc! { "_id": id, "v": id, "t": id })
             .expect("the second stage takes a row of the job's output");
     }
-    // the second stage was created WITH an index, stamped below the drop (by hand, as the creation entry will carry it)
-    let (author_copy, _dc) = engine();
-    author_copy.apply_batch(&w.creations).expect("the author holds the stages");
-    window(&m, &[stage_index_entry(&author_copy, UNBOUND, "copy_old_1", "t", at(&w, 1))]);
     assert!(
         m.get_collection(DB, UNBOUND).expect("held").index("copy_old_1").is_some(),
         "premise: the stage's own copy holds it"
@@ -1266,6 +1320,8 @@ fn a_recreation_in_effect_while_the_older_drop_is_parked_carries_the_dropped_lif
             join_retention_ms: None,
             loss_limits: None,
             stage: None,
+            indexes: Vec::new(),
+            validator_changed: None,
         },
     )
     .expect("the recreation's creation encodes");
@@ -1332,6 +1388,8 @@ fn recreation(w: &World, offset: u64, validator: Option<ValidatorSpec>) -> (Oplo
             join_retention_ms: None,
             loss_limits: None,
             stage: None,
+            indexes: Vec::new(),
+            validator_changed: None,
         },
     )
     .expect("the recreation's creation encodes");
@@ -1463,16 +1521,16 @@ fn a_drop_that_takes_effect_below_a_bound_stage_removes_the_copied_definitions_a
  {
     for route in ROUTES {
         let w = world();
-        let (m, _d) = member(&w);
         let wall = w.bind.stamp.hlc.wall_ms;
-        // the stage was created below the drop and carries the target's index (by hand, as Q6.7's creation entry will); the target's
-        // validator reaches it the honest way: a ConfigureValidator addressed to the identity `orders` (an entry that names the stage is refused,
-        // ADR-272 decision 6), at `wall - 7` and in the same window, which the flip's join carries onto the stage with its stamp. Rows are
-        // written by explicit entries on both sides of the drop at `wall - 5`
+        // the stage was created below the drop and its creation carries the target's index; the target's validator reaches it the
+        // honest way too: a ConfigureValidator addressed to the identity `orders` (an entry that names the stage is refused,
+        // ADR-272 decision 6), at `wall - 7`, which the flip's join carries onto the stage with its stamp. Rows are written by explicit
+        // entries on both sides of the drop at `wall - 5`
+        let (m, _d) =
+            member_carrying(&w, BOUND, vec![carried(author(&w), "copied", "t", wall - 8)]);
         window(
             &m,
             &[
-                stage_index_entry(author(&w), BOUND, "copied", "t", wall - 8),
                 crate::engine::ddl_entry(
                     Stamp::new(Hlc::new(wall - 7, 0), author(&w).node_id(), author(&w).epoch()),
                     OpKind::ConfigureValidator,
@@ -1521,23 +1579,25 @@ fn a_drop_that_takes_effect_below_a_bound_stage_removes_the_copied_definitions_a
 fn a_flip_then_a_drop_and_a_drop_then_a_flip_end_with_the_same_definitions() {
     let w = world();
     let wall = w.bind.stamp.hlc.wall_ms;
-    let by_hand = |m: &Engine| {
-        window(
-            m,
-            &[
-                stage_index_entry(author(&w), BOUND, "copied", "t", wall - 8),
-                stage_index_entry(author(&w), BOUND, "kept", "v", wall + 7),
+    // the stage's creation carries both, one below the drop and one above it
+    let with_both = || {
+        let (m, d) = member_carrying(
+            &w,
+            BOUND,
+            vec![
+                carried(author(&w), "copied", "t", wall - 8),
+                carried(author(&w), "kept", "v", wall + 7),
             ],
         );
         assert!(
-            entries(m, BOUND, "copied") > 0 && entries(m, BOUND, "kept") > 0,
+            entries(&m, BOUND, "copied") > 0 && entries(&m, BOUND, "kept") > 0,
             "premise: both are on the stage"
         );
+        (m, d)
     };
     let drop = drop_below(&w, 5);
     // the flip first, then the drop
-    let (flip_first, _d1) = member(&w);
-    by_hand(&flip_first);
+    let (flip_first, _d1) = with_both();
     flip(&flip_first, &w.bind, Route::Window);
     assert!(
         holds(&flip_first, BOUND, "copied"),
@@ -1545,8 +1605,7 @@ fn a_flip_then_a_drop_and_a_drop_then_a_flip_end_with_the_same_definitions() {
     );
     window(&flip_first, std::slice::from_ref(&drop));
     // the drop first, then the flip
-    let (drop_first, _d2) = member(&w);
-    by_hand(&drop_first);
+    let (drop_first, _d2) = with_both();
     window(&drop_first, std::slice::from_ref(&drop));
     flip(&drop_first, &w.bind, Route::Window);
     for (m, order) in [(&flip_first, "flip then drop"), (&drop_first, "drop then flip")] {
@@ -1590,10 +1649,10 @@ fn a_definition_in_the_drops_own_hlc_is_the_drops_from_a_node_above_it_and_from_
             flip(&m, &w.bind, Route::Window);
             let drop = logical_drop(&w, 5);
             let (other, _od) = author_sorting(author(&w), above);
-            let tie = stage_index_entry(&other, "orders", "tie_1", "t", drop.stamp.hlc.wall_ms);
+            let tie = index_entry(&other, "orders", "tie_1", "t", drop.stamp.hlc.wall_ms);
             assert_eq!(tie.stamp.hlc, drop.stamp.hlc, "premise: the same hlc");
             assert_eq!(tie.stamp > drop.stamp, above, "premise: the node sorts as the run says");
-            let later = stage_index_entry(&other, "orders", "after_1", "v", at(&w, 7));
+            let later = index_entry(&other, "orders", "after_1", "v", at(&w, 7));
             let run = format!("node above: {above}, before the drop: {before_the_drop}");
             if before_the_drop {
                 let outcome = window(&m, &[tie.clone(), later.clone()]);
@@ -1893,7 +1952,7 @@ fn a_definition_in_the_drops_own_hlc_from_a_node_above_it_is_removed_by_the_re_f
     let (m, _d) = flipped_with_old_and_new(&w);
     let drop = logical_drop(&w, 5);
     let (other, _od) = author_sorting(author(&w), true);
-    let tie = stage_index_entry(&other, "orders", "tie_2", "t", drop.stamp.hlc.wall_ms);
+    let tie = index_entry(&other, "orders", "tie_2", "t", drop.stamp.hlc.wall_ms);
     assert!(
         tie.stamp > drop.stamp && tie.stamp.hlc == drop.stamp.hlc,
         "premise: the same hlc, above the drop's stamp"
@@ -1932,19 +1991,13 @@ fn a_definition_in_the_drops_own_hlc_from_a_node_above_it_is_removed_by_the_re_f
 }
 
 #[test]
-fn a_definition_entry_addressed_to_a_physical_the_member_never_held_stops_the_window_as_an_unknown_collection_today()
+fn a_definition_entry_addressed_to_a_physical_the_member_never_held_is_refused_and_does_not_stop_the_window()
  {
-    // PINS TODAY'S BEHAVIOUR. No route mints such an entry: a local index, drop and validator change are addressed to the LOGICAL name
-    // (rule 1: index.rs:1601, 1921, 2078, validator.rs:235), a recreation's creation carries its validator in the creation entry itself, a
-    // snapshot page carries collection state and no definition entries, and the vector doors refuse a name with a register event, so a
-    // vector entry is never addressed to a swapped name's physical (vectors.rs:389, 571 name `meta.id` of a name that has no event).
-    // Only an entry made by hand reaches it, as Q6.7's stage definitions would if they were separate entries; Q6.7 carries the
-    // stage's definitions in the stage's creation entry (Q67-prebuild unit 1), which the member holds. A stop on an unknown collection
-    // plans a snapshot, which never brings a buried physical: if Q6.7 ever sends such an entry the arm must treat it as history.
-    // ADR-272, decision 15, refuses a replicated DropIndex, ConfigureVectors and ConfigureValidator addressed to a hidden physical,
-    // by its name; its refusal of a CreateIndex (S5) is NOT in place and lands WITH Q6.7 unit 1, which moves the stage's definitions into
-    // its creation entry, so that the stage-addressed CreateIndex entries below are no longer built by hand. When it lands this test
-    // expects Refused (counted, the window going on) and not the stop.
+    // No route mints such an entry: a local index, drop and validator change are addressed to the LOGICAL name, a recreation's
+    // creation carries its validator in the creation entry itself, a stage's creation carries its definitions (ADR-272), a snapshot page
+    // carries collection state and no definition entries, and the vector doors refuse a name with a register event. Only an entry made by
+    // hand reaches it. A stop on an unknown collection would plan a snapshot, which never brings a buried physical; instead the arm
+    // refuses the entry by its hidden name (decision 15), counted, and the window goes on.
     let w = world();
     let (m, _d) = member(&w);
     flip(&m, &w.bind, Route::Window);
@@ -1955,12 +2008,13 @@ fn a_definition_entry_addressed_to_a_physical_the_member_never_held_stops_the_wi
     window(&m, std::slice::from_ref(&r1));
     assert!(m.get_collection(DB, &p1).is_err(), "premise: the losing recreation is not held here");
     assert_eq!(served(&m), p2, "premise: the winner serves");
-    let by_hand = stage_index_entry(author(&w), &p1, "r1_idx", "t", at(&w, 12));
+    let by_hand = index_entry(author(&w), &p1, "r1_idx", "t", at(&w, 12));
     let outcome = window(&m, std::slice::from_ref(&by_hand));
     assert!(
-        outcome.stopped() && outcome.unknown_collection == 1,
-        "an entry addressed to a physical this member never held is an unknown collection and stops the window (today)"
+        !outcome.stopped() && outcome.unknown_collection == 0 && outcome.ddl_refused == 1,
+        "an entry addressed to a hidden physical is refused by its name and does not stop the window: {outcome:?}"
     );
+    assert!(m.get_collection(DB, &p1).is_err(), "and nothing is made under that name");
 }
 
 // -- The arms' floor (ADR-272, decision 6, rule 4; Q6.5-4) --------------------------------------------------------------------------------
@@ -2008,15 +2062,15 @@ fn a_definition_at_or_below_the_drop_arriving_after_the_recreation_is_visible_is
         let (m, _d, physical, drop) = recreation_visible_over_the_drop_in_effect(&w);
         let (other, _od) = author_sorting(author(&w), above);
         let old = if tie {
-            stage_index_entry(&other, "orders", "old_1", "t", drop.stamp.hlc.wall_ms)
+            index_entry(&other, "orders", "old_1", "t", drop.stamp.hlc.wall_ms)
         } else {
-            stage_index_entry(&other, "orders", "old_1", "t", at(&w, 3))
+            index_entry(&other, "orders", "old_1", "t", at(&w, 3))
         };
         if tie {
             assert_eq!(old.stamp.hlc, drop.stamp.hlc, "premise: the same hlc ({run})");
             assert_eq!(old.stamp > drop.stamp, above, "premise: the node sorts as the run says");
         }
-        let later = stage_index_entry(&other, "orders", "after_1", "v", at(&w, 11));
+        let later = index_entry(&other, "orders", "after_1", "v", at(&w, 11));
         let outcome = window(&m, &[old.clone(), later.clone()]);
         if outcome.stopped() {
             failures.push(format!("the entries are judged, not a stop ({run})"));
@@ -2302,8 +2356,8 @@ fn a_definition_at_or_below_the_drop_arriving_after_the_bound_stage_took_it_is_h
     window(&m, std::slice::from_ref(&drop_below(&w, 5)));
     assert_eq!(served(&m), BOUND, "premise: the bound stage still serves, over a drop below it");
     let wall = w.bind.stamp.hlc.wall_ms;
-    let old = stage_index_entry(author(&w), "orders", "old_1", "t", wall - 6);
-    let later = stage_index_entry(author(&w), "orders", "later_1", "v", wall - 3);
+    let old = index_entry(author(&w), "orders", "old_1", "t", wall - 6);
+    let later = index_entry(author(&w), "orders", "later_1", "v", wall - 3);
     let outcome = window(&m, &[old, later]);
     assert!(!outcome.stopped(), "the entries are judged, not a stop");
     assert!(
@@ -2325,8 +2379,8 @@ fn a_definition_between_two_logical_drops_in_effect_is_history_by_the_newer() {
     assert_eq!(served(&m), BOUND, "premise: the bound stage still serves over both drops");
     assert_eq!(logical_drops_in_register(&m), 2, "premise: both drops are in effect");
     let wall = w.bind.stamp.hlc.wall_ms;
-    let between = stage_index_entry(author(&w), "orders", "between_1", "t", wall - 6);
-    let after = stage_index_entry(author(&w), "orders", "after_1", "v", wall - 3);
+    let between = index_entry(author(&w), "orders", "between_1", "t", wall - 6);
+    let after = index_entry(author(&w), "orders", "after_1", "v", wall - 3);
     let outcome = window(&m, &[between, after]);
     assert!(!outcome.stopped(), "the entries are judged, not a stop");
     assert!(
