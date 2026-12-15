@@ -10,6 +10,18 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
+## Unreleased
+
+A no-wipe patch: the storage schema stays **14**, the cluster protocol stays **6**, and the storage engine stays **redb 5.0**. Stop every member and start them all on the new build; a cluster still runs one release. It adds log lines and changes nothing a member stores, sends or answers. See [Upgrades](docs/operations.md#upgrades).
+
+### Added
+
+- **The drop purger reports each purge it begins at `INFO`,** under the target `kimmy_storage::purge`. Each line names the collection id and gives the purge's totals since the purger first took it up: `rows`, `chunks`, `entries` (how many times it took the id up), `jumped` (how many times it set the id aside for a creation waiting on another), `owed_idle_waits`, `elapsed_ms`, and where that time went: `warm_ms` (reading a chunk's rows before taking the writer), `wait_ms` (waiting for the writer), `held_ms` (holding it), and `between_ms`, what those three do not account for (the time between chunks and between turns). Nothing is logged per chunk, and no metric changes. See [What the drop purger logs](docs/operations.md#what-the-drop-purger-logs).
+  - `the drop purger finished an id`: once per purge that removed rows, when it ends.
+  - `the drop purger is still removing an id`: at most once a minute per id while a purge runs, so a long purge says how far it has got. A purge that ends within a minute logs only the finish.
+  - `the drop purger is waiting idle while an id it began still owes rows`: at most once a minute per id, with `queued` (whether the id is in the purger's queue). The purger should never go idle while a purge it began has rows left, so this line is **unexpected and worth reporting**, with the drop purger's lines around it and `kimmy_task_progress_age_seconds{task="drop_purger"}` over the same minutes.
+- **`DEBUG` lines under `kimmy_storage::purge` for each turn of the drop purger:** `the drop purger waits` at its idle wait (`queued`, `held_back`, `owed`, `owed_ids`, `wait_ms`), `the drop purger woke` (`woke_by`: `tick` or `notify`), `the drop purger takes an id` (`queued`), and `the drop purger left an id` (`ended`: `jumped` or `done`, with `rows`, `chunks` and the same split of time as above). They are off at the default level; `RUST_LOG=info,kimmy_storage::purge=debug` turns them on. While on, each idle wait looks up the dropped collections the member still owes rows for.
+
 ## 0.64.0 - 2026-12-15
 
 **Read before upgrading**
