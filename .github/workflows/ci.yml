@@ -423,6 +423,22 @@ jobs:
           KIMMY_TEST_NODE_LOGS: ${{ runner.temp }}/node-logs
         run: cargo test -p kimmyd --features lab-hooks --test cluster -- --ignored --test-threads=1 lab_hook_
 
+      # The upgrade from the previous release (ADR-286): its published binary, pinned with
+      # its digest in scripts/previous-release, seeds a store and a cluster, and this build
+      # upgrades them and a backup, every row kept. The downloaded archive is checked
+      # against the digest before it is unpacked.
+      - name: Fetch the previous release
+        id: previous
+        # Assigned first: a failure inside a substitution in echo's argument would not fail the step.
+        run: |
+          kimmyd="$(scripts/fetch-previous-release.sh "${{ runner.temp }}/previous")"
+          echo "kimmyd=$kimmyd" >> "$GITHUB_OUTPUT"
+
+      - name: Upgrade from the previous release
+        env:
+          KIMMY_PREVIOUS_KIMMYD: ${{ steps.previous.outputs.kimmyd }}
+        run: cargo test -p kimmyd --test upgrade -- --include-ignored --test-threads=1
+
       # Every node of a failed cluster test, as the nodes logged it: which
       # peer refused what, and any panic in a connection task. Without it a
       # red harness can only be rerun, not read.
