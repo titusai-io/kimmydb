@@ -10,8 +10,10 @@
 //!   the drop facts and ended marks, the vectors and their removal records, users),
 //!   in one canonical byte form. The backup this build takes after the upgrade is
 //!   compared with the one the previous release took before it, record by record.
-//!   A record may differ only where [`MAY_DIFFER`] names it, or where a step says
-//!   it rewrites it ([`STEP_CHANGES`]).
+//!   A record may differ only where [`MAY_DIFFER`] names it, where a step says
+//!   it rewrites it ([`STEP_CHANGES`]), or where it is the write a start of a build
+//!   of another version makes to name itself in the node registry
+//!   ([`without_the_registration`]).
 //! - **What a client reads.** The same requests ([`probes`]) are answered the same
 //!   before and after: every document of every collection, the index definitions and
 //!   the index each query uses, every document's vectors and a vector search, the
@@ -71,6 +73,13 @@ const POLL: Duration = Duration::from_millis(200);
 
 /// The backup's META table.
 const T_META: u8 = 1;
+
+/// The backup tags of the documents, the log, its arrival order (by sequence, then by key) and the version vectors.
+const T_DOCS: u8 = 4;
+const T_OPLOG: u8 = 6;
+const T_OPLOG_ARRIVAL: u8 = 7;
+const T_OPLOG_ARRIVAL_SEQ: u8 = 8;
+const T_OPLOG_VERSIONS: u8 = 10;
 
 /// The backup tags of the vector records held aside (ADR-287): the records, and the documents that have any.
 const T_VECTOR_ASIDE: u8 = 26;
@@ -673,6 +682,121 @@ fn shown(bytes: &[u8]) -> String {
     }
 }
 
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|window| window == needle)
+}
+
+/// `after`, less the write a start of a build of another version makes on its own: the node's record in the client
+/// topology's registry (`__kimmy.__nodes`) names the build it runs, and a start rewrites it when that differs. The write
+/// is an ordinary one: the record, one log entry and its two arrival-order rows, the node's version vector entry, and
+/// the position of each log consumer that has read the entry. Each is checked to be that write's, then given back
+/// its value from `before` (or left out, where `before` has none), so that every other row is still held to the
+/// previous release's. A build of the previous release's own version writes nothing, and `after` is returned whole.
+fn without_the_registration(before: &Backup, after: &Backup, release: &str) -> Backup {
+    let this = kimmy_core::build::VERSION;
+    let whole = Backup { node: after.node, records: after.records.clone() };
+    if this == release {
+        return whole;
+    }
+    let node = &before.node;
+    let hex: String = node.iter().map(|b| format!("{b:02x}")).collect();
+    let node_id =
+        format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]);
+    let record = |backup: &Backup| {
+        let (_, key, value) = backup
+            .records
+            .iter()
+            .find(|(tag, key, value)| {
+                *tag == T_DOCS
+                    && contains(key, node_id.as_bytes())
+                    && contains(value, b"\x02endpoint\x00")
+            })
+            .unwrap_or_else(|| panic!("the registry holds a record of node {node_id}"));
+        let at = value.windows(5).position(|w| w == b"\x02_id\x00").expect("an _id") - 4;
+        let document = bson::Document::from_reader(&mut &value[at..]).expect("a document");
+        (key.clone(), value.clone(), document)
+    };
+    let (key, was, was_doc) = record(before);
+    let (key_after, now, now_doc) = record(after);
+    assert_eq!(key_after, key, "the same record");
+    assert_eq!(
+        was_doc.get_str("version").unwrap(),
+        release,
+        "premise: {release} registered: {was_doc}"
+    );
+    assert_eq!(now_doc.get_str("version").unwrap(), this, "the start registered {this}: {now_doc}");
+    assert_eq!(
+        now_doc.get_str("endpoint").unwrap(),
+        was_doc.get_str("endpoint").unwrap(),
+        "the same endpoint"
+    );
+    assert_eq!(
+        now_doc.keys().collect::<Vec<_>>(),
+        was_doc.keys().collect::<Vec<_>>(),
+        "the same fields"
+    );
+
+    let mut rows = after.keyed();
+    let before_rows = before.keyed();
+    // The node's version vector entry moved to the write's stamp, which the record carries.
+    let moved: Vec<_> = rows
+        .iter()
+        .filter(|((tag, key), value)| {
+            *tag == T_OPLOG_VERSIONS && before_rows.get(&(*tag, key.clone())) != Some(*value)
+        })
+        .map(|((_, key), value)| (key.clone(), value.clone()))
+        .collect();
+    let [(versions_key, stamp)] = moved.as_slice() else {
+        panic!("the registration moves one version vector entry: {moved:?}")
+    };
+    assert!(versions_key.starts_with(node), "the entry is the node's own");
+    assert!(
+        contains(&now, stamp) && !contains(&was, stamp),
+        "the record was written at {stamp:02x?}"
+    );
+    rows.insert((T_DOCS, key), was);
+    rows.insert(
+        (T_OPLOG_VERSIONS, versions_key.clone()),
+        before_rows[&(T_OPLOG_VERSIONS, versions_key.clone())].clone(),
+    );
+    // Its log entry and the entry's two arrival-order rows: the only rows of the log that are new.
+    // An entry's key starts with its stamp; the arrival order by sequence holds the key as its value.
+    for (tag, key_in_value) in
+        [(T_OPLOG, false), (T_OPLOG_ARRIVAL, true), (T_OPLOG_ARRIVAL_SEQ, false)]
+    {
+        let new: Vec<_> = rows
+            .iter()
+            .filter(|((t, key), _)| *t == tag && !before_rows.contains_key(&(tag, key.clone())))
+            .map(|((_, key), value)| (key.clone(), value.clone()))
+            .collect();
+        let [(new_key, new_value)] = new.as_slice() else {
+            panic!("the registration adds one row to tag {tag}: {new:?}")
+        };
+        let entry = if key_in_value { new_value } else { new_key };
+        assert!(entry.starts_with(stamp), "tag {tag}'s new row is the registration's entry");
+        rows.remove(&(tag, new_key.clone()));
+    }
+    // A consumer of the log that has read the entry: its position is the entry.
+    for ((tag, key), value) in rows.iter_mut() {
+        if *tag == T_META
+            && key.starts_with(b"consumer_position:")
+            && let Some(was) = before_rows.get(&(*tag, key.clone())).filter(|was| **was != *value)
+        {
+            let position = std::str::from_utf8(value).ok().and_then(|token| {
+                kimmy_core::ResumeToken::decode(token).ok().map(|token| token.hlc.to_bytes())
+            });
+            assert_eq!(
+                position.as_ref().map(|hlc| hlc.as_slice()),
+                Some(stamp.as_slice()),
+                "{} moved to the registration's entry only",
+                shown(key)
+            );
+            *value = was.clone();
+        }
+    }
+    Backup { node: after.node, records: rows.into_iter().map(|((t, k), v)| (t, k, v)).collect() }
+}
+
 /// Write, through the previous release, one of each thing the store holds.
 async fn seed(api: &Api) {
     let doc = |db: &str, coll: &str| format!("/v1/db/{db}/coll/{coll}/docs");
@@ -1015,6 +1139,7 @@ async fn a_store_and_a_backup_of_the_previous_release_upgrade_with_every_row_kep
     let api = node.api().await;
     let (_, after) = api.settled_backup().await;
     assert_eq!(after.node, before.node, "the same node");
+    let after = without_the_registration(&before, &after, &release);
     assert_eq!(after.meta("format_version"), Some([schema].as_slice()), "the upgrade's mark");
     let diff = before.diff(&after, MAY_DIFFER);
     assert!(diff.is_empty(), "the upgrade changed rows no step names:\n{diff}");
