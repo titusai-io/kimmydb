@@ -2970,7 +2970,7 @@ to the release, and no more than that: it sits beside the archive, and whoever
 could replace one could replace both.
 
 ```bash
-V=0.63.1; A=kimmyd-x86_64-unknown-linux-musl.tar.xz
+V=0.63.2; A=kimmyd-x86_64-unknown-linux-musl.tar.xz
 curl -LO "https://github.com/titusai-io/kimmydb/releases/download/v$V/$A"
 curl -LO "https://github.com/titusai-io/kimmydb/releases/download/v$V/$A.sha256"
 shasum -a 256 -c "$A.sha256"
@@ -2990,7 +2990,7 @@ signing key, because there is none to copy. `gh` performs the check:
 gh attestation verify kimmyd-x86_64-unknown-linux-musl.tar.xz -R titusai-io/kimmydb
 
 # The container image, by tag or by digest
-gh attestation verify oci://ghcr.io/titusai-io/kimmydb:0.63.1 -R titusai-io/kimmydb
+gh attestation verify oci://ghcr.io/titusai-io/kimmydb:0.63.2 -R titusai-io/kimmydb
 ```
 
 A successful verification prints the workflow that produced the artifact and
@@ -3132,6 +3132,14 @@ The stamps and the resume tokens that clients hold change with it: a stamp (`if_
 0.60 is refused as malformed, naming what was sent. A client that keeps a stamp or a token
 across the upgrade must discard it. **Rolling back:** stop every member, then start 0.60.x on
 the data directories moved aside at the upgrade.
+
+**Upgrading from 0.63.0 or 0.63.1 to 0.63.2: stop all, start all. No wipe.** The storage schema
+stays 13 and the cluster protocol stays 5, so 0.63.2 opens a 0.63.0 or 0.63.1 store and backup as they
+are. A cluster still runs one release (ADR-127): stop every member before starting any on 0.63.2.
+Rolling back to 0.63.1 or 0.63.0 is the same: stop every member and start them all on that release.
+1. Stop every member.
+2. Start every member on 0.63.2, check `/readyz` on each and that `/v1/topology`
+   lists every member live.
 
 **Upgrading from 0.63.0 to 0.63.1: stop all, start all. No wipe.** The storage schema stays 13
 and the cluster protocol stays 5, so 0.63.1 opens a 0.63.0 store and a 0.63.0 backup as they are.

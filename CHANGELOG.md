@@ -10,7 +10,7 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
-## Unreleased
+## 0.63.2 - 2026-12-14
 
 A no-wipe patch: the storage schema stays **13** and the cluster protocol stays **5**. Stop every member and start them all on the new build; a cluster still runs one release.
 
