@@ -169,6 +169,7 @@ async fn a_dialler_records_nothing_of_an_answerer_that_says_it_is_undecided() {
             nonce: nonce(dialler.node_id()),
             proof: prove(SECRET, &asked, BINDING),
             protocol: Some(crate::protocol::PROTOCOL),
+            schema: Some(crate::protocol::SCHEMA),
             epoch: Some(newer),
             guard: Some(Box::new(answer)),
         };
