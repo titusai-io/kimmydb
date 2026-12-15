@@ -262,8 +262,23 @@ const SINGLE_STAMP_LEN: usize = Stamp::KEY_LEN;
 /// The first byte of an issued token. A single-stamp token has no version
 /// byte, and is told apart by its length, which no issued token can have.
 /// Version 4 carried the retention pass (fault 18); version 5 adds, after the delivered vector, a flag byte and the
-/// v5 fields it names. One version is read at a time.
+/// v5 fields it names. Two versions are read: this one and [`PREVIOUS_RELEASE_VERSION`].
 const ISSUED_VERSION: u8 = 5;
+
+/// The issued version the previous release wrote, which this build reads as well as its own (ADR-286): a stream client or
+/// webhook receiver upgraded with its cluster resumes where it stood. A build that raises [`ISSUED_VERSION`] sets this to
+/// the version it replaces and keeps a decode of it, for one release.
+const PREVIOUS_RELEASE_VERSION: u8 = 5;
+
+/// The first bytes of an issued token [`ResumeToken::decode`] reads.
+const READS: [u8; 2] = [PREVIOUS_RELEASE_VERSION, ISSUED_VERSION];
+
+// [`ResumeToken::decode`] has one decoder, for the layout of [`ISSUED_VERSION`]. A build that raises the version adds a
+// decoder for the one it replaces, branching on the version byte, and drops this.
+const _: () = assert!(
+    PREVIOUS_RELEASE_VERSION == ISSUED_VERSION,
+    "a token of the previous release's version needs its own decoder"
+);
 
 /// The flag byte's bits: which of the v5 fields follow, in this order, then `endedThrough`, then the vector of what
 /// was told of state held (`heldTold`) and the vector of mark times told, each a count and its origins as `h` is.
@@ -458,7 +473,7 @@ impl ResumeToken {
         if raw.len() == SINGLE_STAMP_LEN {
             return Ok(Self::new(hlc_at(&raw, 0), origin_at(&raw, HLC_ENCODED_LEN)));
         }
-        if raw.len() < ISSUED_HEADER_LEN || raw[0] != ISSUED_VERSION {
+        if raw.len() < ISSUED_HEADER_LEN || !READS.contains(&raw[0]) {
             return Err(Error::MalformedResumeToken);
         }
         let hlc = hlc_at(&raw, 1);
@@ -618,6 +633,25 @@ mod tests {
 
     fn token() -> ResumeToken {
         ResumeToken::new(Hlc::new(1_700_000_000_000, 42), origin(9, 4))
+    }
+
+    /// A token the previous release issued, to a change stream of one collection: what a client upgraded with its cluster
+    /// hands back.
+    const PREVIOUS_RELEASE_TOKEN: &str = concat!(
+        "BQAAAaJ1nT3eAADfoQdFy8VC0b6fZM0gc8r2AAABonWdPDIAANv1Bx0izaWO36EHRcvFQtG-n2TNIHPK9gAAAaJ1nTwyAADb",
+        "9QcdIs2ljgAAAAAAAAAAAAHfoQdFy8VC0b6fZM0gc8r2AAABonWdPDIAANv1Bx0izaWOAAABonWdPdsAAAcAAAGidZ093QAA",
+        "AAABonWdPd4AAAAB36EHRcvFQtG-n2TNIHPK9gAAAaJ1nTwyAADb9QcdIs2ljgAAAaJ1nT3eAAA",
+    );
+
+    /// A token the previous release issued is read, and reads as what this build would issue for it (ADR-286).
+    #[test]
+    fn a_token_the_previous_release_issued_is_read() {
+        let token = ResumeToken::decode_client(PREVIOUS_RELEASE_TOKEN)
+            .expect("the previous release's token");
+        assert!(READS.contains(&PREVIOUS_RELEASE_VERSION) && READS.contains(&ISSUED_VERSION));
+        let issued = token.issued.as_ref().expect("an issued token");
+        assert_eq!(issued.by, token.origin, "issued by the member that wrote its entry");
+        assert_eq!(token.encode(), PREVIOUS_RELEASE_TOKEN, "read whole");
     }
 
     #[test]
