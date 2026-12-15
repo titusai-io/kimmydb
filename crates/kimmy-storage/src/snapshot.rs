@@ -2580,6 +2580,8 @@ impl Engine {
         // and no further, once, before anything below reads it (see `believed_page`).
         let believed = self.believed_page(page);
         let page = believed.as_ref().unwrap_or(page);
+        // A page restores state its coverage is granted for only when the snapshot completes: no state check hashes while one applies.
+        let _fence = self.register_apply_fence().enter();
         // The pull is IN FLIGHT from before the first row of its first page is judged (ADR-272): a row the member already holds is judged
         // not news and not staged, and the pull relies on the copy staying until it completes, so the collector of the options rows leaves
         // every row alone while a pull is registered. In memory only: a pull a restart interrupts is sent again from page one.

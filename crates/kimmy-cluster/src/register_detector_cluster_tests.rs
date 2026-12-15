@@ -2269,8 +2269,8 @@ async fn d39b_recreation_door_and_d39c_g_loss_record_stop() {
 /// - Contact when asker is ahead of cut (`witnessed_equals_cut == false`) leaves `state_compared`
 ///   unchanged (`NotAtCut`).
 /// - Differing applied state at exact cut over the wire (`AskDivergence` -> `Divergence`) returns
-///   `RegisterStateReply::Compared { compared > 0, differs: [DB] }`, increments `state_compared`
-///   and `state_differs`, and is strictly observe-only (zero findings, zero pending records, zero
+///   `RegisterStateReply::Compared { compared > 0, differs: [DB] }`, increments `state_compared`,
+///   and `state_differs` once the next comparison confirms it, and is strictly observe-only (zero findings, zero pending records, zero
 ///   repairs planned).
 #[tokio::test]
 async fn d16_cluster_wire_state_hash_observe_only_counts_and_plans_nothing() {
@@ -2351,6 +2351,18 @@ async fn d16_cluster_wire_state_hash_observe_only_counts_and_plans_nothing() {
         reg_reply.state_reply.as_ref(),
         &wire_ask.asked_facts,
     );
+    let first = stalls.register_detector_counts();
+    assert_eq!(first.state_differs, 0, "D16: a first difference is only a suspect");
+    // The next comparison with this peer still differs: confirmed and counted.
+    stalls.process_register_reply(
+        &member.engine,
+        sender_id,
+        &peer_vv,
+        &detector_ask,
+        &facts_reply,
+        reg_reply.state_reply.as_ref(),
+        &wire_ask.asked_facts,
+    );
     let c2 = stalls.register_detector_counts();
     assert!(c2.state_compared > c1.state_compared, "D16: state_compared incremented");
     assert_eq!(c2.state_differs, 1, "D16: state_differs incremented for differing DB");
@@ -2376,4 +2388,493 @@ async fn d16_cluster_wire_state_hash_observe_only_counts_and_plans_nothing() {
         "D16: asker ahead of cut must not compare state hashes"
     );
     assert_eq!(c3.state_differs, c2.state_differs);
+}
+
+// The state check's count: a difference at an equal cut counts only when the next comparison with
+// the same peer confirms it, and no comparison runs on a member between the commits of an apply.
+
+fn state_ask(
+    engine: &Engine,
+    state: &[(&str, kimmy_storage::register_detector::RegisterStateDbHash)],
+) -> kimmy_storage::register_detector::RegisterDetectorAsk {
+    let mut ask = engine
+        .register_detector_ask(&engine.witnessed_vector().unwrap(), None, &PassedMarks::default())
+        .unwrap();
+    ask.state_by_db = Some(state.iter().map(|(db, hash)| (db.to_string(), *hash)).collect());
+    ask
+}
+
+fn state_compared(dbs: &[&str]) -> Option<kimmy_storage::register_detector::RegisterStateReply> {
+    state_compared_skipping(dbs, 0)
+}
+
+/// A comparison that names `dbs` differing and skipped `skipped` databases for an owed sweep.
+fn state_compared_skipping(
+    dbs: &[&str],
+    skipped: u64,
+) -> Option<kimmy_storage::register_detector::RegisterStateReply> {
+    Some(kimmy_storage::register_detector::RegisterStateReply::Compared(
+        kimmy_storage::register_detector::RegisterStateComparison {
+            compared: 1,
+            skipped_owed_sweep: skipped,
+            differs: dbs.iter().map(|db| db.to_string()).collect(),
+        },
+    ))
+}
+
+/// Fold one state reply from `peer` into `state`, as a settled contact does.
+fn fold_state(
+    state: &mut crate::register_repair::RegisterDivergenceState,
+    engine: &Engine,
+    peer: NodeId,
+    ask: &kimmy_storage::register_detector::RegisterDetectorAsk,
+    reply: Option<kimmy_storage::register_detector::RegisterStateReply>,
+    live: Option<&BTreeSet<NodeId>>,
+) {
+    fold_state_at(state, engine, peer, ask, reply, live, Instant::now());
+}
+
+/// [`fold_state`] at `now`.
+fn fold_state_at(
+    state: &mut crate::register_repair::RegisterDivergenceState,
+    engine: &Engine,
+    peer: NodeId,
+    ask: &kimmy_storage::register_detector::RegisterDetectorAsk,
+    reply: Option<kimmy_storage::register_detector::RegisterStateReply>,
+    live: Option<&BTreeSet<NodeId>>,
+    now: Instant,
+) {
+    let mut gate = crate::whole_pull_gate::WholePullGate::new(Duration::from_secs(600));
+    let facts = kimmy_storage::register_detector::RegisterDetectorReply {
+        uncollected_differing: BTreeMap::new(),
+        drops: kimmy_storage::register_detector::DropCompareReply::Compared {
+            differing: BTreeMap::new(),
+        },
+        fact_answers: Vec::new(),
+    };
+    state
+        .process_reply(
+            engine,
+            &mut gate,
+            peer,
+            &engine.version_vector().unwrap(),
+            ask,
+            &facts,
+            reply.as_ref(),
+            &[],
+            &PassedMarks::default(),
+            live,
+            now,
+        )
+        .unwrap();
+}
+
+fn peer_id(n: u8) -> NodeId {
+    NodeId::from_bytes([n; 16])
+}
+
+const HASHED: kimmy_storage::register_detector::RegisterStateDbHash =
+    kimmy_storage::register_detector::RegisterStateDbHash::Hash([7; 16]);
+
+#[test]
+fn state_difference_is_counted_only_when_the_next_comparison_with_the_peer_confirms_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+    let mut state = crate::register_repair::RegisterDivergenceState::default();
+    let peer = peer_id(1);
+    let ask = state_ask(&engine, &[("a", HASHED), ("b", HASHED)]);
+
+    fold_state(&mut state, &engine, peer, &ask, state_compared(&["a"]), None);
+    assert_eq!(state.counts().state_differs, 0, "a first difference is a suspect");
+    assert_eq!(state.counts().state_compared, 1);
+    fold_state(&mut state, &engine, peer, &ask, state_compared(&["a"]), None);
+    assert_eq!(state.counts().state_differs, 1, "the next comparison confirms it");
+    fold_state(&mut state, &engine, peer, &ask, state_compared(&["a"]), None);
+    assert_eq!(state.counts().state_differs, 2, "a lasting difference counts at each comparison");
+
+    // An equal comparison clears the suspect: a difference after it starts again.
+    fold_state(&mut state, &engine, peer, &ask, state_compared(&[]), None);
+    fold_state(&mut state, &engine, peer, &ask, state_compared(&["a"]), None);
+    assert_eq!(state.counts().state_differs, 2, "cleared by the equal comparison");
+    // One database's suspect is not another's.
+    fold_state(&mut state, &engine, peer, &ask, state_compared(&["b"]), None);
+    assert_eq!(state.counts().state_differs, 2, "b is a first difference");
+    assert_eq!(
+        state.state_suspects_for_test().get(&peer),
+        Some(&BTreeSet::from(["b".to_string()])),
+        "a, compared equal here, is cleared"
+    );
+}
+
+#[test]
+fn a_comparison_that_did_not_run_or_skipped_the_database_leaves_its_suspect() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+    let mut state = crate::register_repair::RegisterDivergenceState::default();
+    let peer = peer_id(1);
+    let hashed = state_ask(&engine, &[("a", HASHED)]);
+    let owed = state_ask(
+        &engine,
+        &[("a", kimmy_storage::register_detector::RegisterStateDbHash::OwedSweep)],
+    );
+    let not_at_cut = Some(kimmy_storage::register_detector::RegisterStateReply::NotAtCut);
+
+    fold_state(&mut state, &engine, peer, &hashed, state_compared(&["a"]), None);
+    fold_state(&mut state, &engine, peer, &hashed, not_at_cut, None);
+    fold_state(&mut state, &engine, peer, &hashed, None, None);
+    fold_state(&mut state, &engine, peer, &owed, state_compared_skipping(&[], 1), None);
+    assert_eq!(state.counts().state_differs, 0);
+    fold_state(&mut state, &engine, peer, &hashed, state_compared(&["a"]), None);
+    assert_eq!(
+        state.counts().state_differs,
+        1,
+        "the suspect stood through what did not compare it"
+    );
+}
+
+#[test]
+fn state_suspects_are_per_peer_and_bounded_by_the_topology_and_the_databases() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+    let mut state = crate::register_repair::RegisterDivergenceState::default();
+    let (one, two) = (peer_id(1), peer_id(2));
+    let ask = state_ask(&engine, &[("a", HASHED)]);
+
+    fold_state(&mut state, &engine, one, &ask, state_compared(&["a"]), None);
+    fold_state(&mut state, &engine, two, &ask, state_compared(&["a"]), None);
+    assert_eq!(state.counts().state_differs, 0, "one peer's suspect is not another's confirmation");
+
+    // A peer that leaves the topology takes its suspects with it after the member grace: one
+    // absence, broken by a listing, is a flap, and an empty list says nothing of who left.
+    let start = Instant::now();
+    let live = BTreeSet::from([two]);
+    let both = BTreeSet::from([one, two]);
+    let empty = BTreeSet::new();
+    let has_one = |state: &crate::register_repair::RegisterDivergenceState| {
+        state.state_suspects_for_test().contains_key(&one)
+    };
+    fold_state_at(&mut state, &engine, two, &ask, None, Some(&live), start);
+    assert!(has_one(&state), "absent for less than the grace");
+    fold_state_at(
+        &mut state,
+        &engine,
+        two,
+        &ask,
+        None,
+        Some(&both),
+        start + Duration::from_secs(1),
+    );
+    let flap_over = start + crate::transport::MEMBER_GRACE;
+    fold_state_at(&mut state, &engine, two, &ask, None, Some(&live), flap_over);
+    assert!(has_one(&state), "listed again in between: the grace begins again");
+    fold_state_at(&mut state, &engine, two, &ask, None, Some(&empty), flap_over);
+    let grace_over = flap_over + crate::transport::MEMBER_GRACE;
+    fold_state_at(&mut state, &engine, two, &ask, None, Some(&empty), grace_over);
+    assert!(has_one(&state), "an empty list drops nothing and keeps no clock");
+    fold_state_at(&mut state, &engine, two, &ask, None, Some(&live), grace_over);
+    assert!(has_one(&state), "the clock began again after the empty list");
+    let gone = grace_over + crate::transport::MEMBER_GRACE;
+    fold_state_at(&mut state, &engine, one, &ask, None, Some(&live), gone);
+    assert!(has_one(&state), "the peer whose comparison is folded keeps its suspects");
+    fold_state_at(&mut state, &engine, two, &ask, None, Some(&live), gone);
+    assert!(!has_one(&state), "a peer absent for the grace loses its suspects");
+    fold_state(&mut state, &engine, one, &ask, state_compared(&["a"]), None);
+    assert_eq!(state.counts().state_differs, 0, "begun again");
+
+    // A database this member no longer holds, which the peer does not hold differently, goes.
+    let dropped = state_ask(&engine, &[]);
+    fold_state(&mut state, &engine, two, &dropped, state_compared(&[]), None);
+    assert!(
+        !state.state_suspects_for_test().contains_key(&two),
+        "a dropped database's suspect goes"
+    );
+}
+
+#[test]
+fn a_peer_that_skipped_a_database_this_member_hashed_clears_no_suspect() {
+    use kimmy_storage::register_detector::RegisterStateDbHash::OwedSweep;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+    let mut state = crate::register_repair::RegisterDivergenceState::default();
+    let peer = peer_id(1);
+    let hashed = state_ask(&engine, &[("a", HASHED), ("b", HASHED)]);
+    let owed_b = state_ask(&engine, &[("a", HASHED), ("b", OwedSweep)]);
+
+    fold_state(&mut state, &engine, peer, &hashed, state_compared(&["a"]), None);
+    // The peer owes a sweep of `a`: skipped, not named, and not equal.
+    fold_state(&mut state, &engine, peer, &hashed, state_compared_skipping(&[], 1), None);
+    assert_eq!(state.state_suspects_for_test().len(), 1, "a skip by the peer leaves the suspect");
+    fold_state(&mut state, &engine, peer, &hashed, state_compared(&["a"]), None);
+    assert_eq!(state.counts().state_differs, 1, "confirmed after the peer's skip");
+
+    // Skips this member's own map accounts for say nothing of the peer: an equal `a` clears.
+    fold_state(&mut state, &engine, peer, &owed_b, state_compared_skipping(&[], 1), None);
+    assert!(state.state_suspects_for_test().is_empty(), "compared equal by both: cleared");
+    fold_state(&mut state, &engine, peer, &hashed, state_compared(&["a"]), None);
+    assert_eq!(state.counts().state_differs, 1, "a first difference again");
+}
+
+#[test]
+fn a_state_suspect_goes_with_its_database_incarnation_and_its_age() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+    let mut state = crate::register_repair::RegisterDivergenceState::default();
+    let peer = peer_id(1);
+    let ask = state_ask(&engine, &[("a", HASHED)]);
+
+    // Dropped here between the two comparisons: the second is of another incarnation.
+    fold_state(&mut state, &engine, peer, &ask, state_compared(&["a"]), None);
+    engine.create_collection("a", "c").unwrap();
+    assert!(engine.drop_database("a").unwrap());
+    assert!(engine.database_dropped_at("a").unwrap().is_some(), "premise: a drop's stamp");
+    fold_state(&mut state, &engine, peer, &ask, state_compared(&["a"]), None);
+    assert_eq!(state.counts().state_differs, 0, "a suspect of another incarnation goes");
+    fold_state(&mut state, &engine, peer, &ask, state_compared(&["a"]), None);
+    assert_eq!(state.counts().state_differs, 1, "confirmed within one incarnation");
+
+    // Not seen differing for the bound: a later difference starts again.
+    let start = Instant::now();
+    let max_age = crate::register_repair::STATE_SUSPECT_MAX_AGE;
+    let owed = state_ask(
+        &engine,
+        &[("a", kimmy_storage::register_detector::RegisterStateDbHash::OwedSweep)],
+    );
+    fold_state_at(&mut state, &engine, peer, &ask, state_compared(&["a"]), None, start);
+    assert_eq!(state.counts().state_differs, 2);
+    let later = start + max_age - Duration::from_secs(1);
+    fold_state_at(&mut state, &engine, peer, &owed, state_compared_skipping(&[], 1), None, later);
+    let aged = start + max_age;
+    fold_state_at(&mut state, &engine, peer, &ask, state_compared(&["a"]), None, aged);
+    assert_eq!(state.counts().state_differs, 2, "aged out through the skips");
+    let next = aged + Duration::from_secs(1);
+    fold_state_at(&mut state, &engine, peer, &ask, state_compared(&["a"]), None, next);
+    assert_eq!(state.counts().state_differs, 3, "a difference seen again is confirmed again");
+}
+
+/// The class, end to end. A scripted mix of schema changes on `author`: creations, an index
+/// build and drop, a vector configuration with its shadow, a validator, a stage and its binding
+/// (a swap), a collection's drop and a whole database's drop. `mid` applies them one window per
+/// entry, and after EVERY commit it lands the state check runs between it and `peer`, brought to
+/// `mid`'s witnessed vector, both ways, through the count a contact keeps. Nothing is counted,
+/// though with the fence set aside `mid` differs from `peer` between commits on several paths.
+/// Between windows the check compares. Then one difference that lasts is counted, on the
+/// comparison after the one that first sees it.
+#[test]
+fn the_state_check_counts_nothing_through_a_schema_change_mix_and_counts_a_lasting_difference() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let open = || {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        (engine, dir)
+    };
+    let (author, _da) = open();
+    let (mid, _dm) = open();
+    let (peer, _dp) = open();
+
+    let plain = author.create_collection(DB, "plain").unwrap();
+    author.insert(&plain, doc! { "_id": 1, "k": 1, "title": "t" }).unwrap();
+    author
+        .create_index(
+            DB,
+            "plain",
+            vec![kimmy_core::IndexField::ascending("k")],
+            false,
+            Some("by_k".into()),
+        )
+        .unwrap();
+    author
+        .configure_vectors(
+            DB,
+            "plain",
+            kimmy_core::VectorConfig {
+                fields: vec!["title".into()],
+                provider: kimmy_core::ProviderConfig::Byo {},
+                dim: 4,
+                metric: Default::default(),
+                document_prefix: None,
+                query_prefix: None,
+                chunk: Default::default(),
+            },
+        )
+        .unwrap();
+    author
+        .set_validator(
+            DB,
+            "plain",
+            Some(kimmy_core::ValidatorSpec {
+                schema: doc! { "bsonType": "object" },
+                action: Default::default(),
+                level: Default::default(),
+            }),
+        )
+        .unwrap();
+    author.drop_index(DB, "plain", "by_k").unwrap();
+    let scratch = author.create_collection(DB, "scratch").unwrap();
+    author.insert(&scratch, doc! { "_id": 1 }).unwrap();
+    assert!(author.drop_collection(DB, "scratch").unwrap());
+    author.create_collection(DB, "orders").unwrap();
+    author
+        .create_stage(DB, "orders.__stg.s1", MergePolicy::Document, Hlc::new(now_ms() + 120_000, 0))
+        .unwrap();
+    let bind_ms = author.version_vector().unwrap().get(author.origin()).wall_ms.max(now_ms()) + 10;
+    apply_window(&author, &[make_bind_entry(&author, DB, "orders", "orders.__stg.s1", bind_ms)]);
+    std::thread::sleep(Duration::from_millis(20));
+    for name in ["x", "y", "z"] {
+        let coll = author.create_collection("gone", name).unwrap();
+        author.insert(&coll, doc! { "_id": 1 }).unwrap();
+    }
+    assert!(author.drop_database("gone").unwrap());
+    let entries = full_oplog(&author);
+    for kind in [
+        OpKind::CreateCollection,
+        OpKind::CreateIndex,
+        OpKind::DropIndex,
+        OpKind::ConfigureVectors,
+        OpKind::ConfigureValidator,
+        OpKind::DropCollection,
+        OpKind::BindCollection,
+    ] {
+        assert!(entries.iter().any(|e| e.kind == kind), "premise: the mix holds a {kind:?}");
+    }
+
+    struct Seen {
+        mid_view: crate::register_repair::RegisterDivergenceState,
+        peer_view: crate::register_repair::RegisterDivergenceState,
+        applied_to_peer: usize,
+        applying: Option<OpKind>,
+        unfenced_differs: BTreeSet<String>,
+        checks_inside: usize,
+    }
+    let mid = Rc::new(mid);
+    let peer = Rc::new(peer);
+    let entries = Rc::new(entries);
+    let seen = Rc::new(RefCell::new(Seen {
+        mid_view: Default::default(),
+        peer_view: Default::default(),
+        applied_to_peer: 0,
+        applying: None,
+        unfenced_differs: BTreeSet::new(),
+        checks_inside: 0,
+    }));
+    // Bring `peer` to `mid`'s witnessed vector, then run the check both ways and fold it in.
+    let check = {
+        let (mid, peer, entries, seen) = (mid.clone(), peer.clone(), entries.clone(), seen.clone());
+        move |inside: bool| {
+            let mut s = seen.borrow_mut();
+            let witnessed = mid.witnessed_vector().unwrap();
+            let upto = entries
+                .iter()
+                .take_while(|e| e.stamp.hlc <= witnessed.get(e.stamp.origin()))
+                .count();
+            if upto > s.applied_to_peer {
+                apply_window(&peer, &entries[s.applied_to_peer..upto]);
+                s.applied_to_peer = upto;
+            }
+            if inside {
+                s.checks_inside += 1;
+                mid.ignore_state_check_fence_for_test(true);
+                let ask = mid
+                    .register_detector_ask(
+                        &peer.witnessed_vector().unwrap(),
+                        None,
+                        &PassedMarks::default(),
+                    )
+                    .unwrap();
+                let reply = peer
+                    .register_detector_reply_with_state(
+                        &ask.cut,
+                        ask.drop_bound,
+                        &ask.hashes,
+                        &[],
+                        ask.witnessed_equals_cut,
+                        ask.state_by_db.as_ref(),
+                    )
+                    .unwrap();
+                mid.ignore_state_check_fence_for_test(false);
+                if let kimmy_storage::register_detector::RegisterStateReply::Compared(cmp) =
+                    reply.state
+                    && !cmp.differs.is_empty()
+                {
+                    let kind = s.applying.map(|k| format!("{k:?}")).unwrap_or_default();
+                    s.unfenced_differs.insert(kind);
+                }
+            }
+            for (asker, answerer, mine) in [(&*mid, &*peer, true), (&*peer, &*mid, false)] {
+                let ask = asker
+                    .register_detector_ask(
+                        &answerer.witnessed_vector().unwrap(),
+                        None,
+                        &PassedMarks::default(),
+                    )
+                    .unwrap();
+                let reply = answerer
+                    .register_detector_reply_with_state(
+                        &ask.cut,
+                        ask.drop_bound,
+                        &ask.hashes,
+                        &[],
+                        ask.witnessed_equals_cut,
+                        ask.state_by_db.as_ref(),
+                    )
+                    .unwrap();
+                let (view, other) = if mine {
+                    (&mut s.mid_view, answerer.node_id())
+                } else {
+                    (&mut s.peer_view, answerer.node_id())
+                };
+                fold_state(view, asker, other, &ask, Some(reply.state), None);
+            }
+        }
+    };
+    let check = Rc::new(check);
+
+    let mut compared_between = 0;
+    for entry in entries.iter() {
+        seen.borrow_mut().applying = Some(entry.kind);
+        {
+            let check = check.clone();
+            kimmy_storage::register_detector::commit_hooks::after_each_commit(move || check(true));
+        }
+        apply_window(&mid, std::slice::from_ref(entry));
+        kimmy_storage::register_detector::commit_hooks::clear();
+        seen.borrow_mut().applying = None;
+        let before = seen.borrow().mid_view.counts().state_compared;
+        check(false);
+        compared_between += seen.borrow().mid_view.counts().state_compared - before;
+        let s = seen.borrow();
+        assert_eq!(
+            (s.mid_view.counts().state_differs, s.peer_view.counts().state_differs),
+            (0, 0),
+            "counted a difference applying {:?}",
+            entry.kind
+        );
+    }
+    {
+        let s = seen.borrow();
+        assert!(s.checks_inside > entries.len(), "premise: the check ran between commits");
+        for kind in ["CreateCollection", "ConfigureVectors", "ConfigureValidator"] {
+            assert!(
+                s.unfenced_differs.contains(kind),
+                "premise: applying a {kind} differs between its commits with the fence set aside \
+                 (seen: {:?})",
+                s.unfenced_differs
+            );
+        }
+    }
+    assert!(
+        compared_between >= entries.len(),
+        "the check compares between windows: {compared_between} for {} windows",
+        entries.len()
+    );
+
+    // One difference that lasts: counted on the comparison after the one that first sees it.
+    mid.set_definition_floor_for_test(DB, "plain", Some(Hlc::new(777_777, 0))).unwrap();
+    check(false);
+    assert_eq!(seen.borrow().mid_view.counts().state_differs, 0, "a first difference is a suspect");
+    check(false);
+    let s = seen.borrow();
+    assert_eq!(s.mid_view.counts().state_differs, 1, "a lasting difference is counted");
+    assert_eq!(s.peer_view.counts().state_differs, 1, "and by the peer as well");
 }

@@ -10,6 +10,14 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
+## Unreleased
+
+A no-wipe patch: the storage schema stays **13** and the cluster protocol stays **5**. Stop every member and start them all on the new build; a cluster still runs one release.
+
+### Fixed
+
+- **`kimmy_register_state_differs_total` no longer counts a member caught in the middle of applying a change.** A replicated schema change (a collection's creation, a vector configuration and the shadow collection it makes, a validator, an index drop, a collection's drop) commits its effect before the commit that records it as seen, so a member in between sits at the same coverage as a member that has not begun it, holding a different state; 0.63.1 fixed the reverse case for a database's drop only. Two guards now cover the whole class. A member does not run the state check while it applies a sync window or batch that holds a schema change, a snapshot pull (including one a restart left part way through), or a local database drop; a window of document writes alone does not hold it back. Such skips are counted in the new `kimmy_register_state_skipped_busy_total` (`kimmy.register.state_skipped_busy` on OTLP). And a difference is counted, with its `WARN`, only when the next comparison with the same peer still finds that database different: a first difference is logged at `DEBUG` and cleared only by a comparison in which both members hashed that database and found it equal. A skip for an owed sweep, on either side, or a check that does not run leaves it; it lapses when the database is dropped here, after an hour with no comparison finding it different, or when the peer has been gone from the member list for the member grace. A real, lasting difference is still counted, one comparison later. Observe-only: no data was affected and no repair was planned.
+
 ## 0.63.1 - 2026-12-14
 
 A no-wipe patch: the storage schema stays **13** and the cluster protocol stays **5**. Stop every member and start them all on the new build; a cluster still runs one release.

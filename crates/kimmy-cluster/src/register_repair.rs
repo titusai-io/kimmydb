@@ -2,23 +2,24 @@
 //! dead-cursor tick sweep, and held whole-pull age readings.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kimmy_core::{CollectionId, Hlc, NodeId, Stamp, VersionVector};
 use kimmy_storage::Engine;
 use kimmy_storage::register_detector::{
     DropCompareReply, ListedRegisterFact, MissingRegisterFact, PassedMarks, RegisterDetectorAsk,
     RegisterDetectorFinding, RegisterDetectorReply, RegisterFact, RegisterFactAnswer,
-    RegisterFactKind, RegisterStateReply, fact_eligible_for_peer_record,
+    RegisterFactKind, RegisterStateComparison, RegisterStateDbHash, RegisterStateReply,
+    fact_eligible_for_peer_record,
 };
 use kimmy_storage::register_repair::PendingRegisterRepairRecord;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::protocol::{
     MAX_REGISTER_ASK_FACTS, RegisterAsk, RegisterDropsReply, RegisterFactCursor, RegisterFactPage,
     RegisterReply,
 };
-use crate::transport::PeerStalls;
+use crate::transport::{MEMBER_GRACE, PeerStalls};
 use crate::whole_pull_gate::{PlannedPullKind, WholePullGate};
 
 /// Maximum continuation pages an asker will read in one register divergence exchange.
@@ -37,7 +38,8 @@ pub struct RegisterDetectorCounts {
     pub not_compared: usize,
     /// Databases whose applied register state hashes were compared at exact equal cut.
     pub state_compared: usize,
-    /// Databases whose applied register state hashes differed at exact equal cut (observe-only).
+    /// Databases whose applied register state hashes differed at exact equal cut on two
+    /// comparisons in a row with one peer (observe-only).
     pub state_differs: usize,
 }
 
@@ -216,6 +218,19 @@ pub fn select_asked_facts(
     selected
 }
 
+/// How long a state suspect waits for the comparison that confirms it, from the last comparison
+/// that saw the database differ: a suspect kept through a long stretch of comparisons that do not
+/// compare the database confirms nothing found far later.
+pub(crate) const STATE_SUSPECT_MAX_AGE: Duration = Duration::from_secs(3600);
+
+/// One database whose applied state hash differed from a peer's: when it last differed, and the
+/// incarnation of the database here then (its drop's stamp, if it was ever dropped).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StateSuspect {
+    pub(crate) seen: Instant,
+    pub(crate) incarnation: Option<Stamp>,
+}
+
 /// In-memory per-peer state for register divergence detection, confirmation, candidate
 /// selection, and hidden-physical door confirmations.
 #[derive(Debug)]
@@ -233,6 +248,12 @@ pub(crate) struct RegisterDivergenceState {
     existence_records: HashMap<(NodeId, CollectionId), u64>,
     hidden_count_before: HashMap<(NodeId, CollectionId), u64>,
     hidden_count_awaiting_judge: HashSet<(NodeId, CollectionId)>,
+    /// Databases whose applied state hash differed from a peer's at the last comparison with that
+    /// peer that compared them: counted when the next comparison still differs.
+    state_suspects: HashMap<NodeId, BTreeMap<String, StateSuspect>>,
+    /// When each peer holding suspects was first seen absent from a live member list that is not
+    /// empty, until it is listed again: its suspects go after [`MEMBER_GRACE`].
+    state_suspects_absent_since: HashMap<NodeId, Instant>,
     counts: RegisterDetectorCounts,
     max_ask_facts: usize,
     max_reply_page_facts: usize,
@@ -255,6 +276,8 @@ impl Default for RegisterDivergenceState {
             existence_records: HashMap::new(),
             hidden_count_before: HashMap::new(),
             hidden_count_awaiting_judge: HashSet::new(),
+            state_suspects: HashMap::new(),
+            state_suspects_absent_since: HashMap::new(),
             counts: RegisterDetectorCounts::default(),
             max_ask_facts: MAX_REGISTER_ASK_FACTS,
             max_reply_page_facts: MAX_REGISTER_ASK_FACTS,
@@ -304,6 +327,110 @@ impl RegisterDivergenceState {
     #[cfg(test)]
     pub(crate) fn known_peer_horizon_for_test(&self, peer: NodeId) -> Option<Hlc> {
         self.known_peer_horizon.get(&peer).copied()
+    }
+
+    /// Fold one state comparison with `peer` into the suspects, and answer the databases it
+    /// confirms: those that differed at the comparison before it with this peer and differ again.
+    ///
+    /// A difference at an equal cut can be a member met between the commits of one apply, and a
+    /// later comparison meets it with that apply done; a difference that holds is a divergence. So
+    /// a first difference only makes the database a suspect. A comparison that does not name it
+    /// differing clears it only when both members hashed it. Not when this member did not
+    /// (`OwedSweep`), nor when the peer skipped databases this member hashed: the comparison counts
+    /// the peer's skips without naming them, and skipped is not equal. A comparison that did not
+    /// run (`NotAtCut`) leaves every suspect. A database this member no longer holds and the peer
+    /// does not hold differently goes with the comparison that shows it. A suspect goes when the
+    /// database here is dropped (another incarnation), and when no comparison has seen it differ
+    /// for [`STATE_SUSPECT_MAX_AGE`].
+    fn confirm_state_differs(
+        &mut self,
+        engine: &Engine,
+        peer: NodeId,
+        asked: Option<&BTreeMap<String, RegisterStateDbHash>>,
+        cmp: &RegisterStateComparison,
+        now: Instant,
+    ) -> kimmy_storage::Result<Vec<String>> {
+        let differs = &cmp.differs;
+        let mut incarnations = BTreeMap::new();
+        let held = self.state_suspects.get(&peer).into_iter().flat_map(BTreeMap::keys);
+        for db in held.chain(differs.iter()) {
+            if !incarnations.contains_key(db) {
+                incarnations.insert(db.clone(), engine.database_dropped_at(db)?);
+            }
+        }
+        let owed_here = asked.map_or(0, |state| {
+            state.values().filter(|hash| matches!(hash, RegisterStateDbHash::OwedSweep)).count()
+        });
+        let peer_skipped = cmp.skipped_owed_sweep as usize > owed_here;
+
+        let suspects = self.state_suspects.entry(peer).or_default();
+        suspects.retain(|db, suspect| {
+            now.saturating_duration_since(suspect.seen) < STATE_SUSPECT_MAX_AGE
+                && incarnations.get(db) == Some(&suspect.incarnation)
+        });
+        let mut confirmed = Vec::new();
+        for db in differs {
+            if suspects.contains_key(db) {
+                confirmed.push(db.clone());
+            } else {
+                debug!(
+                    %peer,
+                    db,
+                    "register applied state hash differs at equal cut once; counted only if the next comparison with this peer \
+                     still differs"
+                );
+            }
+        }
+        suspects.retain(|db, _| {
+            peer_skipped
+                || differs.contains(db)
+                || matches!(
+                    asked.and_then(|state| state.get(db)),
+                    Some(RegisterStateDbHash::OwedSweep)
+                )
+        });
+        for db in differs {
+            let incarnation = incarnations.get(db).copied().flatten();
+            suspects.insert(db.clone(), StateSuspect { seen: now, incarnation });
+        }
+        if suspects.is_empty() {
+            self.state_suspects.remove(&peer);
+        }
+        Ok(confirmed)
+    }
+
+    /// Drop the suspects of peers absent from the live member list `live` for [`MEMBER_GRACE`]
+    /// without a break, never `processed`'s, whose comparison is the one being folded. `None`, or
+    /// an EMPTY list, drops nothing and keeps no clock, as for the pulls of unlisted peers: a node
+    /// that has just started has no list, and an empty one says nothing of who has left.
+    fn prune_state_suspects(
+        &mut self,
+        processed: NodeId,
+        live: Option<&BTreeSet<NodeId>>,
+        now: Instant,
+    ) {
+        let Some(live) = live.filter(|live| !live.is_empty()) else {
+            self.state_suspects_absent_since.clear();
+            return;
+        };
+        let absent_since = &mut self.state_suspects_absent_since;
+        absent_since.retain(|peer, _| !live.contains(peer));
+        self.state_suspects.retain(|peer, _| {
+            if *peer == processed || live.contains(peer) {
+                return true;
+            }
+            let since = *absent_since.entry(*peer).or_insert(now);
+            now.saturating_duration_since(since) < MEMBER_GRACE
+        });
+        absent_since.retain(|peer, _| self.state_suspects.contains_key(peer));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn state_suspects_for_test(&self) -> HashMap<NodeId, BTreeSet<String>> {
+        self.state_suspects
+            .iter()
+            .map(|(peer, suspects)| (*peer, suspects.keys().cloned().collect()))
+            .collect()
     }
 
     /// Build the initial [`RegisterAsk`] for a settled contact with `peer`.
@@ -356,16 +483,20 @@ impl RegisterDivergenceState {
         // Observe-only applied state hash counts (never plans a repair).
         if let Some(RegisterStateReply::Compared(cmp)) = state_reply {
             self.counts.state_compared += cmp.compared as usize;
-            self.counts.state_differs += cmp.differs.len();
-            if !cmp.differs.is_empty() {
+            let confirmed =
+                self.confirm_state_differs(engine, peer, ask.state_by_db.as_ref(), cmp, now)?;
+            self.counts.state_differs += confirmed.len();
+            if !confirmed.is_empty() {
                 warn!(
                     %peer,
-                    databases = ?cmp.differs,
+                    databases = ?confirmed,
                     compared = cmp.compared,
-                    "register applied state hash differs at equal cut (observe-only; no repair planned)"
+                    "register applied state hash differs at equal cut, on this comparison and the one before it with this peer \
+                     (observe-only; no repair planned)"
                 );
             }
         }
+        self.prune_state_suspects(peer, listed_live, now);
 
         let mut explicitly_answered: HashSet<RegisterFact> = HashSet::new();
         for (fact, answer) in asked_facts.iter().zip(reply.fact_answers.iter()) {

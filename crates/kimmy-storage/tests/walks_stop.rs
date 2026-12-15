@@ -536,6 +536,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
     ("engine::Engine::lower_vectors_in", "`kimmyd rewind`, which runs on a stopped node"),
     ("engine::Engine::snapshots_to_resume", "one row per peer a snapshot is under way with"),
     (
+        "register_detector::snapshot_pull_part_applied",
+        "one row per peer a snapshot is under way with, read inside the state check's read transaction and stopping at the first that has a page applied",
+    ),
+    (
         "engine::collection_stands_under",
         "the collection registry: one row per collection, however many documents",
     ),

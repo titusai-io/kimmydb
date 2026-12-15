@@ -1448,6 +1448,12 @@ impl Engine {
             (outcome.unknown_collection, outcome.deferred, outcome.purge_pending);
         let (clock, clock_at) = (outcome.clock_refused, outcome.clock_refused_at.clone());
         let parked = (outcome.parked_stop, outcome.parked_stop_at);
+        // A schema change is applied over more than one commit, its effect before its witness: no state check hashes while a batch
+        // that holds one runs. A batch of document writes alone changes nothing the check hashes, and takes no guard.
+        let _fence = entries
+            .iter()
+            .any(|entry| entry.kind.is_ddl())
+            .then(|| self.register_apply_fence().enter());
         let mut run = Run::default();
         let applied = self.apply_batch_run(entries, introduced, outcome, &mut run);
         let refused = std::mem::take(&mut run.refused);
@@ -4813,6 +4819,9 @@ pub(crate) mod race_hooks {
         /// An open has made every check of where its stream starts and has not yet returned the stream: a
         /// sweep's chunk or a page can commit in between.
         OpenEnd,
+        /// The state check has hashed what its read transaction holds and has not yet asked the fence whether an apply
+        /// began or ended meanwhile: not a race, a point at which a test runs an apply.
+        StateHashed,
     }
 
     type Hook = Box<dyn FnOnce()>;

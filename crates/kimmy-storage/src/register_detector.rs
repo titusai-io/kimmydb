@@ -1101,7 +1101,27 @@ fn compute_state_by_db(
             out.insert(db, RegisterStateDbHash::Hash(digest));
         }
     }
+    #[cfg(test)]
+    crate::sync::race_hooks::reach(crate::sync::race_hooks::Race::StateHashed);
     Ok(out)
+}
+
+/// Whether a snapshot pull has written a page here and not its last, read in `txn`: each page
+/// that writes records the pull's progress in `SNAPSHOT_PROGRESS` in its own commit, and the page
+/// that completes the pull removes the row in its commit, so a row with a page applied marks
+/// restored state above the witnessed vector. The row outlives a restart, which the in-memory
+/// pulls in flight do not, and stays while a pull is abandoned or held. A row that does not parse
+/// counts as one.
+fn snapshot_pull_part_applied(txn: &redb::ReadTransaction) -> Result<bool> {
+    let Ok(table) = txn.open_table(tables::SNAPSHOT_PROGRESS) else { return Ok(false) };
+    for row in table.iter()? {
+        let (_, raw) = row?;
+        match serde_json::from_slice::<crate::snapshot::SnapshotProgress>(raw.value()) {
+            Ok(progress) if progress.pages() == 0 => {}
+            _ => return Ok(true),
+        }
+    }
+    Ok(false)
 }
 
 /// Compare two per-database applied state maps when both sides are at exact `cut`.
@@ -1140,6 +1160,109 @@ pub fn compare_state_hashes(
     result
 }
 
+/// The applies in flight on this member that can change the applied register state the
+/// observe-only state check hashes, over more than one commit.
+///
+/// A replicated schema change commits its effect before the commit that appends its entry and
+/// raises the witnessed vector (`apply_ddl`, then `append_replicated_ddl_recording`), and a
+/// database's drop raises the witnessed vector before its burials. Between those commits a member
+/// sits at the witnessed vector of one that has finished, or of one that has not begun, while
+/// holding a different applied state. Whatever the kind of change, every such apply runs inside
+/// a window or batch that holds a schema change, a snapshot page, or a local database drop, and
+/// each of those holds a guard of this fence for as long as it runs; a window of document writes
+/// alone holds none, since a document write changes nothing hashed. The check hashes only when
+/// no guard was held from before its read transaction opened until it finished.
+#[derive(Debug, Default)]
+pub(crate) struct ApplyFence {
+    in_flight: std::sync::atomic::AtomicU64,
+    /// Bumped as each guard is taken and again as it is let go.
+    seq: std::sync::atomic::AtomicU64,
+    /// A test's: the check hashes whatever is in flight, to look at the layer behind the fence.
+    #[cfg(any(test, feature = "test-hooks"))]
+    ignored: std::sync::atomic::AtomicBool,
+}
+
+/// A test's hook run after every commit a thread lands, to look at a member between the commits
+/// of one apply.
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod commit_hooks {
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnMut()>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Run `hook` after every commit this thread lands until [`clear`]. Not inside itself: a
+    /// commit the hook makes runs nothing.
+    pub fn after_each_commit(hook: impl FnMut() + 'static) {
+        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub fn clear() {
+        HOOK.with(|h| *h.borrow_mut() = None);
+    }
+
+    pub(crate) fn after_commit() {
+        let Some(mut hook) = HOOK.with(|h| h.borrow_mut().take()) else {
+            return;
+        };
+        hook();
+        HOOK.with(|h| {
+            let mut h = h.borrow_mut();
+            if h.is_none() {
+                *h = Some(hook);
+            }
+        });
+    }
+}
+
+/// One apply in flight, held for as long as it runs: see [`ApplyFence`].
+#[derive(Debug)]
+pub(crate) struct ApplyFenceGuard<'a>(&'a ApplyFence);
+
+/// What the fence read before a state check's read transaction opened.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FenceReading {
+    seq: u64,
+    in_flight: u64,
+    /// A snapshot pull was in flight: its pages restore state whose coverage is granted only when
+    /// the last one lands, so between two pages the member holds state above its witnessed vector.
+    pulling: bool,
+}
+
+impl ApplyFence {
+    pub(crate) fn enter(&self) -> ApplyFenceGuard<'_> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.in_flight.fetch_add(1, SeqCst);
+        self.seq.fetch_add(1, SeqCst);
+        ApplyFenceGuard(self)
+    }
+
+    /// Read before the read transaction opens: the sequence first, so a guard taken between the
+    /// two reads shows as in flight, and one taken after both moves the sequence.
+    pub(crate) fn read(&self) -> FenceReading {
+        use std::sync::atomic::Ordering::SeqCst;
+        let seq = self.seq.load(SeqCst);
+        let in_flight = self.in_flight.load(SeqCst);
+        FenceReading { seq, in_flight, pulling: false }
+    }
+
+    /// Whether nothing was in flight at `before` and no guard was taken or let go since.
+    pub(crate) fn quiet_since(&self, before: FenceReading) -> bool {
+        before.in_flight == 0 && self.seq.load(std::sync::atomic::Ordering::SeqCst) == before.seq
+    }
+}
+
+impl Drop for ApplyFenceGuard<'_> {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.0.seq.fetch_add(1, SeqCst);
+        self.0.in_flight.fetch_sub(1, SeqCst);
+    }
+}
+
 impl Engine {
     /// Build the asker's register-detector ask in **one** read transaction.
     ///
@@ -1156,6 +1279,7 @@ impl Engine {
         known_peer_horizon: Option<Hlc>,
         passed_marks: &PassedMarks,
     ) -> Result<RegisterDetectorAsk> {
+        let fence = self.state_fence_read();
         let txn = self.db().begin_read()?;
         let snap = read_store_snapshot(&txn)?;
         let cut = snap.witnessed.meet(peer_witnessed);
@@ -1169,8 +1293,14 @@ impl Engine {
         let uncollected = snap.uncollected_at_cut(&cut, Some(passed_marks));
         let drops = snap.drops_in_range(&cut, drop_bound, Some(passed_marks));
         let hashes = StoreSnapshot::hashes_for(&uncollected, &drops);
-        let state_by_db =
-            if witnessed_equals_cut { Some(compute_state_by_db(self, &txn, &snap)?) } else { None };
+        let state_by_db = if witnessed_equals_cut {
+            let state = compute_state_by_db(self, &txn, &snap)?;
+            // Hashed while an apply was in flight here: no state goes with the ask, and the peer
+            // answers `NotAtCut`.
+            self.state_if_quiet(fence, &txn, state)?
+        } else {
+            None
+        };
         Ok(RegisterDetectorAsk { cut, drop_bound, witnessed_equals_cut, hashes, state_by_db })
     }
 
@@ -1207,7 +1337,9 @@ impl Engine {
     ///   (`OPLOG_VERSIONS`).
     /// - Compares applied state hashes only when `asker_witnessed_equals_cut` is true AND this
     ///   member's own witnessed vector read in the same transaction equals `cut`; any database
-    ///   where either side owes a sweep answers `OwedSweep` and is skipped.
+    ///   where either side owes a sweep answers `OwedSweep` and is skipped. Not compared at all
+    ///   (`NotAtCut`) when an apply that can change the hashed state was in flight here while it
+    ///   was hashed ([`ApplyFence`]), counted in `kimmy_register_state_skipped_busy_total`.
     pub fn register_detector_reply_with_state(
         &self,
         cut: &VersionVector,
@@ -1217,6 +1349,7 @@ impl Engine {
         asker_witnessed_equals_cut: bool,
         asker_state_by_db: Option<&BTreeMap<String, RegisterStateDbHash>>,
     ) -> Result<RegisterDetectorReplyWithState> {
+        let fence = self.state_fence_read();
         let txn = self.db().begin_read()?;
         let snap = read_store_snapshot(&txn)?;
 
@@ -1272,7 +1405,12 @@ impl Engine {
         let state = if asker_witnessed_equals_cut && peer_witnessed_equals_cut {
             if let Some(asker_state) = asker_state_by_db {
                 let own_state = compute_state_by_db(self, &txn, &snap)?;
-                RegisterStateReply::Compared(compare_state_hashes(asker_state, &own_state))
+                match self.state_if_quiet(fence, &txn, own_state)? {
+                    Some(own_state) => {
+                        RegisterStateReply::Compared(compare_state_hashes(asker_state, &own_state))
+                    }
+                    None => RegisterStateReply::NotAtCut,
+                }
             } else {
                 RegisterStateReply::NotAtCut
             }
@@ -1412,6 +1550,76 @@ impl Engine {
         let txn = self.db().begin_read()?;
         let snap = read_store_snapshot(&txn)?;
         Ok(asked_facts.iter().map(|fact| snap.answer_fact(fact)).collect())
+    }
+
+    /// [`ApplyFence::read`], and whether a snapshot pull is in flight, read before a state
+    /// check's read transaction opens.
+    fn state_fence_read(&self) -> FenceReading {
+        let reading = self.register_apply_fence().read();
+        FenceReading { pulling: !self.pulls_in_flight.lock().is_empty(), ..reading }
+    }
+
+    /// `state`, hashed in `txn`, when no apply that can change it was in flight from `before`
+    /// until now, no snapshot pull then or now, and no pull's pages part applied in `txn`;
+    /// otherwise `None`, counted as a comparison skipped busy.
+    fn state_if_quiet(
+        &self,
+        before: FenceReading,
+        txn: &redb::ReadTransaction,
+        state: BTreeMap<String, RegisterStateDbHash>,
+    ) -> Result<Option<BTreeMap<String, RegisterStateDbHash>>> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if self.register_apply_fence().ignored.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(Some(state));
+        }
+        if !before.pulling
+            && self.register_apply_fence().quiet_since(before)
+            && self.pulls_in_flight.lock().is_empty()
+            && !snapshot_pull_part_applied(txn)?
+        {
+            Ok(Some(state))
+        } else {
+            self.record_state_skipped_busy();
+            Ok(None)
+        }
+    }
+
+    /// A test's: take a guard of the state check's fence and let it go, as an apply that begins
+    /// and ends while a check hashes.
+    #[cfg(test)]
+    pub(crate) fn pass_through_the_state_check_fence_for_test(&self) {
+        drop(self.register_apply_fence().enter());
+    }
+
+    /// A test's: whether the state check on this member hashes whatever apply is in flight, to look
+    /// at what the fence keeps from it.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn ignore_state_check_fence_for_test(&self, ignore: bool) {
+        self.register_apply_fence().ignored.store(ignore, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// A test's: set the definition floor of the standing row of `db.name` here alone, a field the
+    /// state check hashes, with no entry and no change to the witnessed vector: a difference that
+    /// lasts.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_definition_floor_for_test(
+        &self,
+        db: &str,
+        name: &str,
+        floor: Option<Hlc>,
+    ) -> Result<()> {
+        let txn = self.begin_write(crate::engine::WriterHolder::Ddl)?;
+        {
+            let mut collections = txn.open_table(tables::COLLECTIONS)?;
+            let raw = collections
+                .get((db, name))?
+                .map(|row| row.value().to_vec())
+                .ok_or_else(|| StorageError::Corrupt(format!("no collection {db}.{name}")))?;
+            let mut meta: CollectionMeta = serde_json::from_slice(&raw)?;
+            meta.definition_floor = floor;
+            collections.insert((db, name), serde_json::to_vec(&meta)?.as_slice())?;
+        }
+        txn.commit()
     }
 
     /// Compute the raw applied state hash for `db` ignoring the owed-sweep gate (test-only helper

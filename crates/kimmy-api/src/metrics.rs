@@ -216,6 +216,9 @@ pub struct StorageReadings {
     /// Replicated vector configurations this member discarded for a swapped name since start (`Engine::out_vector_config_discarded`): the
     /// series `kimmy_out_vector_config_discarded_total`.
     pub out_vector_config_discarded: u64,
+    /// State checks this member did not run because it was applying a change that can alter the applied register state
+    /// (`Engine::state_skipped_busy`): the series `kimmy_register_state_skipped_busy_total`.
+    pub register_state_skipped_busy: u64,
     /// Documents a snapshot page carried that this member skipped, by `within_grant`
     /// (`Engine::snapshot_documents_skipped`): the series
     /// `kimmy_snapshot_documents_skipped_total{within_grant}`.
@@ -730,8 +733,11 @@ pub struct MetricsSnapshot {
     pub register_not_compared: u64,
     /// Databases whose applied register state hash was compared at an equal cut.
     pub register_state_compared: u64,
-    /// Databases whose applied register state hash differed at an equal cut (observe-only).
+    /// Databases whose applied register state hash differed at an equal cut on two comparisons in a row with one peer
+    /// (observe-only).
     pub register_state_differs: u64,
+    /// State checks this member did not run because it was applying a change that can alter the applied register state.
+    pub register_state_skipped_busy: u64,
     /// Count-repair fallbacks on a held hidden physical refused without a scoped snapshot.
     pub sync_count_repair_hidden_refused: u64,
     /// Sync ticks scheduled by a reset rather than by `sync_interval_secs`
@@ -1845,6 +1851,7 @@ impl Metrics {
             register_not_compared: self.get(&self.register_not_compared),
             register_state_compared: self.get(&self.register_state_compared),
             register_state_differs: self.get(&self.register_state_differs),
+            register_state_skipped_busy: readings.register_state_skipped_busy,
             sync_count_repair_hidden_refused: self.get(&self.sync_count_repair_hidden_refused),
             sync_reset_ticks: self.get(&self.sync_reset_ticks),
             sync_pulls: *self.sync_pulls.lock(),
@@ -2399,9 +2406,12 @@ impl Metrics {
              # HELP kimmy_register_state_compared_total Databases whose applied register state hash was compared at an equal cut by the observe-only state check.\n\
              # TYPE kimmy_register_state_compared_total counter\n\
              kimmy_register_state_compared_total {register_state_compared}\n\
-             # HELP kimmy_register_state_differs_total Databases whose applied register state hash differed at an equal cut in the observe-only state check. Expected 0; plans no repair.\n\
+             # HELP kimmy_register_state_differs_total Databases whose applied register state hash differed at an equal cut in the observe-only state check on two comparisons in a row with one peer; a first difference is only a suspect. Expected 0; plans no repair.\n\
              # TYPE kimmy_register_state_differs_total counter\n\
              kimmy_register_state_differs_total {register_state_differs}\n\
+             # HELP kimmy_register_state_skipped_busy_total State checks this member did not run because it was applying a change that can alter the applied register state (a window or batch holding a schema change, a snapshot pull including one a restart left part way through, or a local database drop) while it hashed, as asker or as answerer. Rising under schema-change load is expected; rising with nothing applying points at a snapshot pull left unfinished.\n\
+             # TYPE kimmy_register_state_skipped_busy_total counter\n\
+             kimmy_register_state_skipped_busy_total {register_state_skipped_busy}\n\
              # HELP kimmy_sync_reset_ticks_total Sync ticks scheduled by a reset rather than by cluster.sync_interval_secs: the previous tick ended a peer's contact still draining and this one resumed it at once instead of waiting out the rest of the interval. Rising steadily, tick after tick, is a peer with a backlog deep enough to fill every tick's budget; it stops once that peer catches up or the contact instead hits the pull ceiling, which is never resumed this way.\n\
              # TYPE kimmy_sync_reset_ticks_total counter\n\
              kimmy_sync_reset_ticks_total {sync_reset_ticks}\n\
@@ -2762,6 +2772,7 @@ impl Metrics {
             register_not_compared = self.get(&self.register_not_compared),
             register_state_compared = self.get(&self.register_state_compared),
             register_state_differs = self.get(&self.register_state_differs),
+            register_state_skipped_busy = readings.register_state_skipped_busy,
             sync_reset_ticks = self.get(&self.sync_reset_ticks),
             sync_pulled_entries = pulls.entries,
             sync_entry_wait_ahead = pulls.entry_wait_ahead,
@@ -3842,6 +3853,7 @@ mod tests {
             ],
             out_loss_records: vec![("late_write", 8_221), ("snapshot_delete", 8_222)],
             out_vector_config_discarded: 8_231,
+            register_state_skipped_busy: 8_232,
             snapshot_documents_skipped: vec![("true", 8_241), ("false", 8_242)],
             snapshot_register_carry_bytes: 8_251,
             snapshot_pull_ages_ms: Vec::new(),
@@ -4724,9 +4736,12 @@ kimmy_register_not_compared_total 844
 # HELP kimmy_register_state_compared_total Databases whose applied register state hash was compared at an equal cut by the observe-only state check.
 # TYPE kimmy_register_state_compared_total counter
 kimmy_register_state_compared_total 855
-# HELP kimmy_register_state_differs_total Databases whose applied register state hash differed at an equal cut in the observe-only state check. Expected 0; plans no repair.
+# HELP kimmy_register_state_differs_total Databases whose applied register state hash differed at an equal cut in the observe-only state check on two comparisons in a row with one peer; a first difference is only a suspect. Expected 0; plans no repair.
 # TYPE kimmy_register_state_differs_total counter
 kimmy_register_state_differs_total 866
+# HELP kimmy_register_state_skipped_busy_total State checks this member did not run because it was applying a change that can alter the applied register state (a window or batch holding a schema change, a snapshot pull including one a restart left part way through, or a local database drop) while it hashed, as asker or as answerer. Rising under schema-change load is expected; rising with nothing applying points at a snapshot pull left unfinished.
+# TYPE kimmy_register_state_skipped_busy_total counter
+kimmy_register_state_skipped_busy_total 8232
 # HELP kimmy_sync_reset_ticks_total Sync ticks scheduled by a reset rather than by cluster.sync_interval_secs: the previous tick ended a peer's contact still draining and this one resumed it at once instead of waiting out the rest of the interval. Rising steadily, tick after tick, is a peer with a backlog deep enough to fill every tick's budget; it stops once that peer catches up or the contact instead hits the pull ceiling, which is never resumed this way.
 # TYPE kimmy_sync_reset_ticks_total counter
 kimmy_sync_reset_ticks_total 1
@@ -5483,6 +5498,10 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
         expect(&format!("kimmy_register_not_compared_total {}\n", s.register_not_compared));
         expect(&format!("kimmy_register_state_compared_total {}\n", s.register_state_compared));
         expect(&format!("kimmy_register_state_differs_total {}\n", s.register_state_differs));
+        expect(&format!(
+            "kimmy_register_state_skipped_busy_total {}\n",
+            s.register_state_skipped_busy
+        ));
         expect(&format!("kimmy_sync_reset_ticks_total {}\n", s.sync_reset_ticks));
         expect(&format!("kimmy_sync_pulled_entries_total {}\n", s.sync_pulls.entries));
         expect(&format!("kimmy_sync_entry_wait_ahead_total {}\n", s.sync_pulls.entry_wait_ahead));
@@ -5842,8 +5861,8 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             // Register detector counters (`kimmy_register_findings_total`,
             // `kimmy_register_repair_failed_total`, `kimmy_register_peer_lacks_total`,
             // `kimmy_register_not_compared_total`, `kimmy_register_state_compared_total`,
-            // `kimmy_register_state_differs_total`).
-            + 6
+            // `kimmy_register_state_differs_total`, `kimmy_register_state_skipped_busy_total`).
+            + 7
             // Since ADR-272, the one `origin="other"` sample of `kimmy_register_waiting_for_stage`.
             + 1
             // Since ADR-272 (Q6.6, the resolve row), the scalar `kimmy_register_resolve_fallback_total`.

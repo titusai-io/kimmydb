@@ -2110,7 +2110,10 @@ mod tests {
         apply_in_window(&settled, &drop_entries, &vv);
         assert_eq!(standing_in(&settled, GONE), 0, "premise: the settled member buried them all");
 
-        // `mid` applies the same drop, and the check runs after two of its five burials.
+        // `mid` applies the same drop, and the check runs after two of its five burials. The fence
+        // keeps the check from hashing while the drop applies; this looks at the drop's own skip
+        // behind it.
+        mid.ignore_state_check_fence_for_test(true);
         let mid = std::rc::Rc::new(mid);
         let settled = std::rc::Rc::new(settled);
         let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -2137,6 +2140,8 @@ mod tests {
         let vv = author.version_vector().unwrap();
         apply_in_window(&settled, &before, &vv);
 
+        // The drop's own skip, behind the fence its drop holds (as on the receiver).
+        author.ignore_state_check_fence_for_test(true);
         let author = std::rc::Rc::new(author);
         let settled = std::rc::Rc::new(settled);
         let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -2224,6 +2229,310 @@ mod tests {
             assert_eq!(cmp.skipped_owed_sweep, 0, "a life the drop's burial leaves is compared");
             assert_eq!(cmp.differs, vec![AGAIN.to_string()], "a genuine difference is counted");
         }
+    }
+
+    /// The entries `author` has that `held` does not name.
+    fn entries_after(author: &Engine, held: &[OplogEntry]) -> Vec<OplogEntry> {
+        let held: BTreeSet<Stamp> = held.iter().map(|e| e.stamp).collect();
+        all_entries(author).into_iter().filter(|e| !held.contains(&e.stamp)).collect()
+    }
+
+    fn byo_vectors() -> kimmy_core::VectorConfig {
+        kimmy_core::VectorConfig {
+            fields: vec!["title".into()],
+            provider: kimmy_core::ProviderConfig::Byo {},
+            dim: 4,
+            metric: Default::default(),
+            document_prefix: None,
+            query_prefix: None,
+            chunk: Default::default(),
+        }
+    }
+
+    /// Whether a state reply counted `db` as differing.
+    fn counted_differing(reply: &RegisterDetectorReplyWithState, db: &str) -> bool {
+        matches!(&reply.state, RegisterStateReply::Compared(cmp) if cmp.differs.iter().any(|d| d == db))
+    }
+
+    /// A vector configuration on `author`, as a member applies it: the shadow's creation entry
+    /// first, its effect in a commit of its own and its witness in the next, then the
+    /// configuration. A check between `mid`, met between the shadow's two commits, and `behind`,
+    /// which has not begun, finds them at one witnessed vector with `mid` holding the shadow: the
+    /// difference the state check counted on a member applying a vector configuration. Not
+    /// compared, and not counted, in either direction; the two compare equal once both are done.
+    #[test]
+    fn d16_state_check_does_not_compare_a_member_between_a_shadows_creation_and_its_witness() {
+        const VEC: &str = "vec";
+        let (author, _da) = open_engine();
+        let docs = author.create_collection(VEC, "docs").unwrap();
+        author.insert(&docs, doc! { "_id": 1, "title": "t" }).unwrap();
+        let before = all_entries(&author);
+        let vv = author.version_vector().unwrap();
+        let (mid, _dm) = open_engine();
+        let (behind, _db) = open_engine();
+        apply_in_window(&mid, &before, &vv);
+        apply_in_window(&behind, &before, &vv);
+
+        author.configure_vectors(VEC, "docs", byo_vectors()).unwrap();
+        let configure = entries_after(&author, &before);
+        let shadow = kimmy_core::vector_meta::shadow_name("docs");
+        assert_eq!(
+            configure.first().map(|e| (e.kind, e.collection)),
+            Some((OpKind::CreateCollection, CollectionId::derive(VEC, &shadow))),
+            "premise: the shadow's creation is the configuration's first entry"
+        );
+
+        let mid = std::rc::Rc::new(mid);
+        let behind = std::rc::Rc::new(behind);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+        {
+            let (mid, behind, seen) = (mid.clone(), behind.clone(), seen.clone());
+            let shadow = shadow.clone();
+            crate::sync::race_hooks::at(crate::sync::race_hooks::Race::DdlAppend, move || {
+                let holds = mid.get_collection(VEC, &shadow).is_ok();
+                let same_witnessed =
+                    mid.witnessed_vector().unwrap() == behind.witnessed_vector().unwrap();
+                let (_, from_mid) = exchange_with_state(&mid, &behind);
+                let (_, from_behind) = exchange_with_state(&behind, &mid);
+                *seen.borrow_mut() = Some((holds, same_witnessed, from_mid, from_behind));
+            });
+        }
+        let vv = author.version_vector().unwrap();
+        apply_in_window(&mid, &configure, &vv);
+        let (holds, same_witnessed, from_mid, from_behind) =
+            seen.borrow_mut().take().expect("the check ran between the shadow's two commits");
+        assert!(holds, "premise: the shadow's creation has committed on `mid`");
+        assert!(same_witnessed, "premise: its witness has not, so the two are at one cut");
+        assert!(
+            !counted_differing(&from_mid, VEC),
+            "a member between a shadow's creation and its witness is counted as differing: {:?}",
+            from_mid.state
+        );
+        assert!(
+            !counted_differing(&from_behind, VEC),
+            "a member between a shadow's creation and its witness is counted as differing: {:?}",
+            from_behind.state
+        );
+
+        apply_in_window(&behind, &configure, &vv);
+        for (lhs, rhs) in [(&*mid, &*behind), (&*behind, &*mid)] {
+            let (_, reply) = exchange_with_state(lhs, rhs);
+            let cmp = compared(&reply);
+            assert!(cmp.compared >= 1 && cmp.differs.is_empty(), "{cmp:?}");
+        }
+    }
+
+    /// The fence the shadow's window meets: with it set aside the same check counts the
+    /// difference (the window is real), and with it the member asks with no state, answers
+    /// `NotAtCut`, and counts each such check in `kimmy_register_state_skipped_busy_total`.
+    #[test]
+    fn d16_state_check_skips_busy_while_a_schema_change_applies() {
+        const VEC: &str = "vec";
+        let (author, _da) = open_engine();
+        let docs = author.create_collection(VEC, "docs").unwrap();
+        author.insert(&docs, doc! { "_id": 1, "title": "t" }).unwrap();
+        let before = all_entries(&author);
+        let vv = author.version_vector().unwrap();
+        let (mid, _dm) = open_engine();
+        let (behind, _db) = open_engine();
+        apply_in_window(&mid, &before, &vv);
+        apply_in_window(&behind, &before, &vv);
+        author.configure_vectors(VEC, "docs", byo_vectors()).unwrap();
+        let configure = entries_after(&author, &before);
+
+        let mid = std::rc::Rc::new(mid);
+        let behind = std::rc::Rc::new(behind);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+        {
+            let (mid, behind, seen) = (mid.clone(), behind.clone(), seen.clone());
+            crate::sync::race_hooks::at(crate::sync::race_hooks::Race::DdlAppend, move || {
+                mid.ignore_state_check_fence_for_test(true);
+                let (_, unfenced) = exchange_with_state(&mid, &behind);
+                mid.ignore_state_check_fence_for_test(false);
+                let busy_before = mid.state_skipped_busy();
+                let (ask, from_mid) = exchange_with_state(&mid, &behind);
+                let (_, from_behind) = exchange_with_state(&behind, &mid);
+                let busy = mid.state_skipped_busy() - busy_before;
+                *seen.borrow_mut() = Some((unfenced, ask, from_mid, from_behind, busy));
+            });
+        }
+        let vv = author.version_vector().unwrap();
+        apply_in_window(&mid, &configure, &vv);
+        let (unfenced, ask, from_mid, from_behind, busy) =
+            seen.borrow_mut().take().expect("the check ran inside the apply");
+        assert!(counted_differing(&unfenced, VEC), "premise: the window is real: {unfenced:?}");
+        assert!(ask.witnessed_equals_cut, "premise: at one cut");
+        assert!(ask.state_by_db.is_none(), "a busy asker sends no state");
+        assert_eq!(from_mid.state, RegisterStateReply::NotAtCut);
+        assert_eq!(
+            from_behind.state,
+            RegisterStateReply::NotAtCut,
+            "a busy answerer compares nothing"
+        );
+        assert_eq!(busy, 2, "one skipped check as asker and one as answerer");
+        assert_eq!(behind.state_skipped_busy(), 0, "a member applying nothing is not busy");
+
+        // Once the window is applied the fence is down and the members compare.
+        apply_in_window(&behind, &configure, &vv);
+        let quiet = mid.state_skipped_busy();
+        let (_, reply) = exchange_with_state(&mid, &behind);
+        assert!(compared(&reply).compared >= 1);
+        assert_eq!(mid.state_skipped_busy(), quiet);
+    }
+
+    /// A window of document writes alone takes no guard: a check between two of its runs, at one
+    /// witnessed vector, compares and is not skipped busy. Under a steady write load the check
+    /// still sees what it should.
+    #[test]
+    fn d16_state_check_runs_while_a_window_of_documents_alone_applies() {
+        let (author, _da) = open_engine();
+        let orders = author.create_collection(DB, ORDERS).unwrap();
+        author.insert(&orders, doc! { "_id": 0 }).unwrap();
+        let before = all_entries(&author);
+        let vv = author.version_vector().unwrap();
+        let (mid, _dm) = open_engine();
+        let (other, _do) = open_engine();
+        apply_in_window(&mid, &before, &vv);
+        apply_in_window(&other, &before, &vv);
+        for i in 1..=20 {
+            author.insert(&orders, doc! { "_id": i, "v": i }).unwrap();
+        }
+        let writes = entries_after(&author, &before);
+        assert!(writes.iter().all(|e| e.kind.is_document()), "premise: documents alone");
+
+        let mid = std::rc::Rc::new(mid);
+        let other = std::rc::Rc::new(other);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+        {
+            let (mid, other, seen) = (mid.clone(), other.clone(), seen.clone());
+            crate::sync::race_hooks::at(crate::sync::race_hooks::Race::DocumentRun, move || {
+                let (ask, reply) = exchange_with_state(&mid, &other);
+                *seen.borrow_mut() =
+                    Some((ask.witnessed_equals_cut, reply, mid.state_skipped_busy()));
+            });
+        }
+        let vv = author.version_vector().unwrap();
+        apply_in_window(&mid, &writes, &vv);
+        let (at_cut, reply, busy) =
+            seen.borrow_mut().take().expect("the check ran inside the window");
+        assert!(at_cut, "premise: at one cut inside the window");
+        let cmp = compared(&reply);
+        assert!(cmp.compared >= 1, "the check compares inside a window of documents: {cmp:?}");
+        assert!(cmp.differs.is_empty(), "{cmp:?}");
+        assert_eq!(busy, 0, "a window of documents alone is not busy");
+    }
+
+    /// A snapshot pull restores state whose coverage is granted only when its last page lands:
+    /// between two pages the member holds collections a member at its witnessed vector does not.
+    /// Not compared until the pull is done.
+    #[test]
+    fn d16_state_check_skips_busy_between_a_snapshot_pulls_pages() {
+        let (sender, _ds) = open_engine();
+        let orders = sender.create_collection(DB, ORDERS).unwrap();
+        let docs: Vec<_> =
+            (0..(crate::SNAPSHOT_PAGE as i64 + 15)).map(|i| doc! { "_id": i }).collect();
+        sender.insert_many(&orders, docs).unwrap();
+        let (mid, _dm) = open_engine();
+        let (other, _do) = open_engine();
+        let mut progress = SnapshotProgress::whole_database();
+        let page = sender.snapshot_page(progress.after().cloned(), None).unwrap();
+        mid.apply_snapshot_page(sender.node_id(), &mut progress, &page).unwrap();
+        assert!(!progress.is_complete(), "premise: the pull is between two pages");
+        assert_eq!(mid.witnessed_vector().unwrap(), other.witnessed_vector().unwrap());
+
+        mid.ignore_state_check_fence_for_test(true);
+        let (_, unfenced) = exchange_with_state(&mid, &other);
+        mid.ignore_state_check_fence_for_test(false);
+        assert!(counted_differing(&unfenced, DB), "premise: the pages hold state: {unfenced:?}");
+        for (lhs, rhs) in [(&mid, &other), (&other, &mid)] {
+            let (_, reply) = exchange_with_state(lhs, rhs);
+            assert_eq!(reply.state, RegisterStateReply::NotAtCut, "compared between two pages");
+        }
+        assert_eq!(mid.state_skipped_busy(), 2);
+
+        while !progress.is_complete() {
+            let page = sender.snapshot_page(progress.after().cloned(), None).unwrap();
+            mid.apply_snapshot_page(sender.node_id(), &mut progress, &page).unwrap();
+        }
+        let (_, reply) = exchange_with_state(&mid, &sender);
+        let cmp = compared(&reply);
+        assert!(cmp.compared >= 1 && cmp.differs.is_empty(), "{cmp:?}");
+    }
+
+    /// A restart between two pages of a pull: the pull in flight is gone with the process, and
+    /// its pages stand above the witnessed vector. The progress row the pages wrote marks the
+    /// member busy, read in the check's own transaction, until the pull completes.
+    #[test]
+    fn d16_state_check_skips_busy_after_a_restart_between_a_snapshot_pulls_pages() {
+        let (sender, _ds) = open_engine();
+        let orders = sender.create_collection(DB, ORDERS).unwrap();
+        let docs: Vec<_> =
+            (0..(crate::SNAPSHOT_PAGE as i64 + 15)).map(|i| doc! { "_id": i }).collect();
+        sender.insert_many(&orders, docs).unwrap();
+        let (mid, dir) = open_engine();
+        let (other, _do) = open_engine();
+        let mut progress = SnapshotProgress::whole_database();
+        let page = sender.snapshot_page(progress.after().cloned(), None).unwrap();
+        mid.apply_snapshot_page(sender.node_id(), &mut progress, &page).unwrap();
+        assert!(!progress.is_complete(), "premise: the pull is between two pages");
+        drop(mid);
+        let mid = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        assert!(
+            mid.pulls_in_flight.lock().is_empty(),
+            "premise: no pull in flight after a restart"
+        );
+        assert_eq!(mid.witnessed_vector().unwrap(), other.witnessed_vector().unwrap());
+
+        mid.ignore_state_check_fence_for_test(true);
+        let (_, unfenced) = exchange_with_state(&mid, &other);
+        mid.ignore_state_check_fence_for_test(false);
+        assert!(counted_differing(&unfenced, DB), "premise: the pages hold state: {unfenced:?}");
+        let (ask, reply) = exchange_with_state(&mid, &other);
+        assert!(ask.witnessed_equals_cut, "premise: at one cut");
+        assert!(ask.state_by_db.is_none(), "a member part way through a pull sends no state");
+        assert_eq!(reply.state, RegisterStateReply::NotAtCut);
+        let (_, reply) = exchange_with_state(&other, &mid);
+        assert_eq!(reply.state, RegisterStateReply::NotAtCut, "compared part way through a pull");
+        assert_eq!(mid.state_skipped_busy(), 2);
+
+        while !progress.is_complete() {
+            let page = sender.snapshot_page(progress.after().cloned(), None).unwrap();
+            mid.apply_snapshot_page(sender.node_id(), &mut progress, &page).unwrap();
+        }
+        let (_, reply) = exchange_with_state(&mid, &sender);
+        let cmp = compared(&reply);
+        assert!(cmp.compared >= 1 && cmp.differs.is_empty(), "{cmp:?}");
+    }
+
+    /// An apply that begins and ends while the check hashes, with nothing in flight when the
+    /// check read the fence: the fence's sequence shows it, and the check skips busy.
+    #[test]
+    fn d16_state_check_skips_busy_when_an_apply_begins_and_ends_while_it_hashes() {
+        let (author, _da) = open_engine();
+        let orders = author.create_collection(DB, ORDERS).unwrap();
+        author.insert(&orders, doc! { "_id": 1 }).unwrap();
+        let entries = all_entries(&author);
+        let vv = author.version_vector().unwrap();
+        let (mid, _dm) = open_engine();
+        let (other, _do) = open_engine();
+        apply_in_window(&mid, &entries, &vv);
+        apply_in_window(&other, &entries, &vv);
+        let (ask, reply) = exchange_with_state(&mid, &other);
+        assert!(ask.state_by_db.is_some(), "premise: a quiet member sends its state");
+        assert!(compared(&reply).compared >= 1, "premise: {reply:?}");
+
+        let mid = std::rc::Rc::new(mid);
+        {
+            let mid = mid.clone();
+            crate::sync::race_hooks::at(crate::sync::race_hooks::Race::StateHashed, move || {
+                mid.pass_through_the_state_check_fence_for_test();
+            });
+        }
+        let (ask, reply) = exchange_with_state(&mid, &other);
+        assert!(ask.witnessed_equals_cut, "premise: at one cut");
+        assert!(ask.state_by_db.is_none(), "an apply that came and went while hashing is busy");
+        assert_eq!(reply.state, RegisterStateReply::NotAtCut);
+        assert_eq!(mid.state_skipped_busy(), 1);
     }
 
     /// Storage helpers for hidden-physical stops:

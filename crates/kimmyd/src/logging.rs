@@ -2622,8 +2622,15 @@ impl TelemetryGuard {
             u64_observable_counter,
             "kimmy.register.state_differs",
             "{database}",
-            "Databases whose applied register state hash differed at an equal cut in the observe-only state check. Expected 0; plans no repair.",
+            "Databases whose applied register state hash differed at an equal cut in the observe-only state check on two comparisons in a row with one peer; a first difference is only a suspect. Expected 0; plans no repair.",
             register_state_differs
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.register.state_skipped_busy",
+            "{check}",
+            "State checks this member did not run because it was applying a change that can alter the applied register state (a window or batch holding a schema change, a snapshot pull including one a restart left part way through, or a local database drop) while it hashed, as asker or as answerer. Rising under schema-change load is expected; rising with nothing applying points at a snapshot pull left unfinished.",
+            register_state_skipped_busy
         );
         observe!(
             u64_observable_counter,

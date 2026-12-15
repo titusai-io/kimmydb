@@ -12236,6 +12236,7 @@ async fn the_metrics_body_exposes_exactly_these_series_in_exactly_this_order() {
         "kimmy_register_not_compared_total",
         "kimmy_register_state_compared_total",
         "kimmy_register_state_differs_total",
+        "kimmy_register_state_skipped_busy_total",
         "kimmy_sync_reset_ticks_total",
         "kimmy_sync_pulled_entries_total",
         "kimmy_sync_entry_wait_ahead_total",

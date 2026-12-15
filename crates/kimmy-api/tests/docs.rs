@@ -563,6 +563,7 @@ fn nothing_the_endpoint_exposes_depends_on_the_engine_readings() {
         out_buried: Vec::new(),
         out_loss_records: Vec::new(),
         out_vector_config_discarded: 0,
+        register_state_skipped_busy: 0,
         snapshot_documents_skipped: Vec::new(),
         snapshot_register_carry_bytes: 0,
         snapshot_pull_ages_ms: vec![("peer".to_string(), 12_500)],

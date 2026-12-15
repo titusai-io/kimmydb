@@ -368,6 +368,12 @@ pub struct Engine {
     /// Replicated vector configurations (and removals of one) this member discarded because a replacing `$out` has swapped the name
     /// (`kimmy_out_vector_config_discarded_total`, ADR-272, decision 12): one per delivery. Per member, since start, in no state and no digest.
     out_vector_config_discarded: std::sync::atomic::AtomicU64,
+    /// The applies in flight that can change the applied register state the observe-only state check hashes
+    /// ([`crate::register_detector::ApplyFence`]). In memory only.
+    register_apply_fence: crate::register_detector::ApplyFence,
+    /// State checks this member did not run because such an apply was in flight while it hashed
+    /// (`kimmy_register_state_skipped_busy_total`). Per member, since start, in no state and no digest.
+    state_skipped_busy: std::sync::atomic::AtomicU64,
     /// Index backfills run on this engine, counted where one starts, whatever transaction it runs in: what a test reads to assert that a
     /// build ran, or that none did. Per instance, so parallel tests do not share it. Test builds and `test-hooks` only.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -1603,6 +1609,8 @@ impl WriteTxn<'_> {
                 });
             }
             engine.commits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(any(test, feature = "test-hooks"))]
+            crate::register_detector::commit_hooks::after_commit();
             // The rows a door removed that no stored row reports: the index is told once the commit has landed, never before.
             for shadow in std::mem::take(&mut *self.vector_removed_shadows.lock()) {
                 engine.bump_vector_generation(shadow);
@@ -2338,6 +2346,8 @@ impl Engine {
             conflicts_resolved: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
             out_swaps: std::sync::atomic::AtomicU64::new(0),
             out_vector_config_discarded: std::sync::atomic::AtomicU64::new(0),
+            register_apply_fence: crate::register_detector::ApplyFence::default(),
+            state_skipped_busy: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
             index_builds: std::sync::atomic::AtomicU64::new(0),
             out_buried: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
@@ -3347,6 +3357,21 @@ impl Engine {
     /// (`kimmy_out_vector_config_discarded_total`): one for each delivery, a configuration and a removal alike. This member's own count.
     pub fn out_vector_config_discarded(&self) -> u64 {
         self.out_vector_config_discarded.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// State checks this member did not run because an apply that can change the applied register state was in flight while it
+    /// hashed (`kimmy_register_state_skipped_busy_total`): one per ask or answer. This member's own count.
+    pub fn state_skipped_busy(&self) -> u64 {
+        self.state_skipped_busy.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_state_skipped_busy(&self) {
+        self.state_skipped_busy.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The fence the observe-only state check reads ([`crate::register_detector::ApplyFence`]).
+    pub(crate) fn register_apply_fence(&self) -> &crate::register_detector::ApplyFence {
+        &self.register_apply_fence
     }
 
     /// One replicated vector configuration discarded for a swapped name, counted where the arm consumes it: per delivery.
@@ -6361,6 +6386,8 @@ impl Engine {
     /// the parent's transaction; a shadow with no parent (ADR-138) is dropped
     /// on its own afterwards, so nothing in the database survives the answer.
     pub fn drop_database(&self, name: &str) -> Result<bool> {
+        // Its witness lands with the first commit and its burials after it: no state check hashes until it is done.
+        let _fence = self.register_apply_fence().enter();
         self.refuse_ddl_if_own_stamps_would_be_refused()?; // U1 (b): a schema change fails closed when this member's stamps will be refused
         // Answer "did it exist" up front: dropping the last collection removes
         // the row, so the removal below finds nothing on the common path.
