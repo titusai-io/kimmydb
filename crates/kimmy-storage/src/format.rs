@@ -90,6 +90,8 @@ const DAMAGED_WAY_OUT: &str = "Restore it from a backup, or on a cluster member 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuildVersions {
     pub schema: u8,
+    /// The oldest schema the build upgrades at an open or a restore: the previous release's.
+    pub upgrades_from: u8,
     pub redb: (u64, u64),
     pub file_format: u8,
     pub written_by: String,
@@ -100,6 +102,7 @@ impl BuildVersions {
     pub fn ours() -> Self {
         BuildVersions {
             schema: crate::migrate::SCHEMA_VERSION,
+            upgrades_from: crate::migrate::UPGRADES_FROM,
             redb: REDB_MAJOR_MINOR,
             file_format: REDB_FILE_FORMAT,
             written_by: kimmy_core::build::VERSION.to_string(),
@@ -430,8 +433,12 @@ fn check_sidecar(database: &Path, sidecar: &Sidecar, build: &BuildVersions) -> R
     // (`stamp(0)`, ahead of redb laying the file out): a stop between that and
     // the schema's own commit leaves it beside a store with no schema in META,
     // which the next open finishes. It is no older build's: the oldest schema
-    // that was ever written is 1, and `refuse_other_schema` reads META's.
-    if sidecar.schema < build.schema && sidecar.schema != 0 {
+    // that was ever written is 1, and `refuse_other_schema` reads META's. A
+    // schema the build upgrades is opened, and upgraded after the open.
+    if sidecar.schema < build.schema
+        && sidecar.schema != 0
+        && !crate::migrate::upgrades(sidecar.schema, build)
+    {
         return Err(refused(
             database,
             RefusedKind::Older,
@@ -583,7 +590,9 @@ fn read_only_fallback(database: &Path, build: &BuildVersions, zero_sidecar: bool
                     Err(e) => return Err(e.into()),
                 };
                 // an older store is read for the names it holds that this build reserves, for its refusal to list (nothing is written)
-                let reserved = if schema.is_some_and(|found| found < build.schema) {
+                let not_upgraded =
+                    |found: u8| found < build.schema && !crate::migrate::upgrades(found, build);
+                let reserved = if schema.is_some_and(not_upgraded) {
                     reserved_names_in(&txn)
                 } else {
                     Vec::new()
@@ -593,6 +602,7 @@ fn read_only_fallback(database: &Path, build: &BuildVersions, zero_sidecar: bool
             drop(db);
             if let Some(schema) = schema
                 && schema < build.schema
+                && !crate::migrate::upgrades(schema, build)
             {
                 return Err(refused(
                     database,
@@ -1062,6 +1072,12 @@ pub(crate) fn read_sidecar(database: &Path) -> Option<Sidecar> {
 /// Raise the sidecar's schema to `schema`, never lowering it: `migrate` calls
 /// this immediately before the first write of a migration, so an older build
 /// refuses a store whose migration has begun (ADR-190).
+///
+/// **`written_by` keeps the value it had**, as [`Cleared::sidecar_before_open`]
+/// keeps it, and is `unknown` where there was no sidecar: the raise comes before
+/// the open's first commit, and the tombstone horizon's reset is decided from it
+/// at the next start if a stop falls between the two. [`reconcile_after_open`]
+/// names this build once the open is done.
 pub(crate) fn raise_schema(database: &Path, schema: u8, build: &BuildVersions) -> Result<()> {
     let current = read_sidecar(database);
     if current.as_ref().is_some_and(|s| s.schema >= schema) {
@@ -1074,7 +1090,7 @@ pub(crate) fn raise_schema(database: &Path, schema: u8, build: &BuildVersions) -
             schema,
             redb_version: format!("{}.{}", build.redb.0, build.redb.1),
             redb_file_format: build.file_format,
-            written_by: build.written_by.clone(),
+            written_by: current.map_or_else(|| UNKNOWN_BUILD.to_string(), |s| s.written_by),
         },
     )
 }
@@ -1701,15 +1717,18 @@ mod tests {
         drop(engine);
         let dir = tempfile::tempdir().unwrap();
         let restored = dir.path().join("kimmy.redb");
-        let ahead =
-            BuildVersions { schema: crate::migrate::SCHEMA_VERSION + 1, ..BuildVersions::ours() };
+        let ahead = BuildVersions {
+            schema: crate::migrate::SCHEMA_VERSION + 1,
+            upgrades_from: crate::migrate::SCHEMA_VERSION + 1,
+            ..BuildVersions::ours()
+        };
         match crate::backup::restore_with(&restored, &mut backup.as_slice(), &ahead) {
             Err(StorageError::RefusedStore { kind: RefusedKind::Older, why }) => {
                 assert!(
                     why.contains(&format!("schema {}", crate::migrate::SCHEMA_VERSION)),
                     "{why}"
                 );
-                assert!(why.contains("does not upgrade stores"), "{why}");
+                assert!(why.contains(&crate::migrate::no_upgrade()), "{why}");
             }
             Err(other) => panic!("refused with the wrong error: {other}"),
             Ok(_) => panic!("restored an older schema"),
@@ -1736,7 +1755,11 @@ mod tests {
         let (_dir, path) = a_store();
         std::fs::remove_file(sidecar_path(&path)).unwrap();
         let schema = crate::migrate::SCHEMA_VERSION;
-        let ahead = BuildVersions { schema: schema + 1, ..BuildVersions::ours() };
+        let ahead = BuildVersions {
+            schema: schema + 1,
+            upgrades_from: schema + 1,
+            ..BuildVersions::ours()
+        };
         assert_eq!(
             older_refusal(&path, "no sidecar", &ahead),
             format!(
@@ -1754,7 +1777,11 @@ mod tests {
         let (_dir, path) = a_store();
         with_sidecar(&path, |s| s.schema = 0);
         let schema = crate::migrate::SCHEMA_VERSION;
-        let ahead = BuildVersions { schema: schema + 1, ..BuildVersions::ours() };
+        let ahead = BuildVersions {
+            schema: schema + 1,
+            upgrades_from: schema + 1,
+            ..BuildVersions::ours()
+        };
         assert_eq!(
             older_refusal(&path, "schema 0 sidecar", &ahead),
             format!(
@@ -1772,7 +1799,7 @@ mod tests {
         let (_dir, path) = a_store();
         let schema = crate::migrate::SCHEMA_VERSION;
         with_sidecar(&path, |s| {
-            s.schema = schema - 1;
+            s.schema = crate::migrate::UPGRADES_FROM - 1;
             s.written_by = "0.61.0".into();
         });
         assert_eq!(
@@ -1781,7 +1808,7 @@ mod tests {
                 "{} is not opened by this build, and nothing in it was changed: it was written by 0.61.0 with storage schema {} \
                  (this build: {schema}). {}",
                 path.display(),
-                schema - 1,
+                crate::migrate::UPGRADES_FROM - 1,
                 crate::migrate::no_upgrade()
             )
         );
@@ -1827,8 +1854,11 @@ mod tests {
     {
         let (_dir, path) = a_store_with_a_stage();
         std::fs::remove_file(sidecar_path(&path)).unwrap();
-        let ahead =
-            BuildVersions { schema: crate::migrate::SCHEMA_VERSION + 1, ..BuildVersions::ours() };
+        let ahead = BuildVersions {
+            schema: crate::migrate::SCHEMA_VERSION + 1,
+            upgrades_from: crate::migrate::SCHEMA_VERSION + 1,
+            ..BuildVersions::ours()
+        };
         let before = snapshot(&path);
         let why = older_refusal(&path, "no sidecar", &ahead);
         assert_it_lists_the_reserved_names(&why, "no sidecar");
@@ -1838,9 +1868,8 @@ mod tests {
     #[test]
     fn an_older_store_with_a_sidecar_is_refused_naming_the_collections_held_under_reserved_names() {
         let (_dir, path) = a_store_with_a_stage();
-        let schema = crate::migrate::SCHEMA_VERSION;
         with_sidecar(&path, |s| {
-            s.schema = schema - 1;
+            s.schema = crate::migrate::UPGRADES_FROM - 1;
             s.written_by = "0.61.0".into();
         });
         let before = snapshot(&path);
@@ -1884,7 +1913,11 @@ mod tests {
         drop(engine);
         let dir = tempfile::tempdir().unwrap();
         let schema = crate::migrate::SCHEMA_VERSION;
-        let ahead = BuildVersions { schema: schema + 1, ..BuildVersions::ours() };
+        let ahead = BuildVersions {
+            schema: schema + 1,
+            upgrades_from: schema + 1,
+            ..BuildVersions::ours()
+        };
         match crate::backup::restore_with(
             &dir.path().join("kimmy.redb"),
             &mut backup.as_slice(),

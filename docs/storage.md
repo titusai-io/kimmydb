@@ -544,12 +544,43 @@ table in Compatibility. This table is the engine's side of the same facts.
 
 `FORMAT_VERSION` is `1`; a record or an entry that carries a merge state is version `2`, and nothing else is read. Two independent checks:
 
-1. **On open** — `meta.format_version` must match, or `Engine::open` fails with
-   `UnsupportedFormat` rather than misreading records.
+1. **On open** — `meta.format_version` is the storage schema (`kimmy_storage::migrate::SCHEMA_VERSION`). A store of
+   this build's schema opens; one of the previous release's schema (`UPGRADES_FROM`) is upgraded in place first
+   ([ADR-286](decisions.md)); any other is refused, by name, before anything is written.
 2. **Per record** — every `DocRecord` and `OplogEntry` leads with its version.
 
 Refusing to open is the right failure. Silently misinterpreting a data directory
 written by a different build corrupts it further.
+
+### Changing what is stored (contributor rule)
+
+From 0.64.0 a release upgrades the stores and backups of the one before it, in place, so a change to a stored form is a
+step, not a wipe. The steps live in `crates/kimmy-storage/src/migrate.rs`, whose "Adding a step" section is the full
+rule; in short:
+
+- **A change to any stored form raises `SCHEMA_VERSION` by one and adds a step to it**, even when no row changes (the
+  step is then a no-op that records the schema). The step runs in the one write transaction that raises `META`'s
+  schema, at the open and in the restore, before anything else reads the rows.
+- **What applying an entry produces is stored data too.** A change to what a document, index, vector or register row
+  looks like after an oplog entry is applied changes the form of the entries that produce it: the step that rewrites
+  those rows also rewrites the `OPLOG` entries that would write the old form, or a member that replays or ships an old
+  entry writes a row of the old form under the new schema. The same holds for the wire: an entry of the old form must not
+  reach a peer.
+- **A step writes no identity rows and no row a restore skips**, appends nothing to the oplog, and is written for both
+  shapes of the store a step meets: an open store and a restore's transcription. The list of those rows is in
+  `migrate.rs`, "What a step never does".
+- **A step that rewrites rows says so** (`rewrites: true`), and the upgrade then refuses to begin on a volume without
+  room for a second copy of the store.
+- **A redb minor version bump is not a step: it is its own copy-out/copy-in upgrade.** A build opens only a store its
+  own redb minor wrote, so the upgrade copies every table out of the old file into a new one, as a restore writes a
+  store. Until one exists, redb stays pinned to its minor version (5.0.x for 0.64.0).
+- **The upgrade test runs every step on a store the previous release wrote.** `crates/kimmyd/tests/upgrade.rs` seeds a
+  store with the published binary that `scripts/previous-release` pins, upgrades it, and compares every row; a step that
+  changes rows names what it changes there, in `STEP_CHANGES` and `check_steps`.
+- **Each release moves `UPGRADES_FROM` to the release before it**, with `UPGRADES_FROM_RELEASE` (that
+  release's first patch, the floor: every patch of it writes the one schema) and `scripts/previous-release` (its newest
+  patch, which a patch release moves). A store two releases old is refused, and the refusal tells the operator to start the
+  release between first: the release after 0.64.0 tells a store of 0.63.x to start 0.64.x on it first.
 
 ---
 

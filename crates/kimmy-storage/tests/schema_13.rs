@@ -1,9 +1,9 @@
-//! A store and a backup written at storage schema 12 (0.62.0) are refused by a build that writes schema 13.
+//! A store and a backup written at storage schema 12 (0.62.0) are refused by a build that upgrades schema 13 and none older.
 //!
-//! 0.63.0 does not upgrade stores. A schema-12 store is refused at the open and a schema-12 backup at the restore, each
-//! by the build's name and the way out ("stop every member, wipe this data directory, start on an empty one and
-//! reseed"), and nothing is written: the store's file and its sidecar are the same bytes after the refusal, and a
-//! refused restore leaves no file in the directory.
+//! A schema-12 store is refused at the open and a schema-12 backup at the restore, each naming the release whose stores the
+//! build upgrades and the way out ("stop every member, wipe this data directory, start on an empty one and reseed"), and
+//! nothing is written: the store's file and its sidecar are the same bytes after the refusal, and a refused restore leaves
+//! no file in the directory.
 //!
 //! The fixtures say "schema 12" themselves (the META record and the sidecar, or the backup's META record), so they stay
 //! a schema-12 store and backup whatever schema the build under test writes.
@@ -17,7 +17,8 @@ use kimmy_storage::format::{Sidecar, sidecar_path};
 use kimmy_storage::{Engine, RefusedKind, StorageError, WalkScope};
 
 /// What a refusal of an older schema must tell the operator, by the release that refuses it.
-const REFUSAL: &str = "0.63.0 does not upgrade stores";
+const REFUSAL: &str =
+    "This build upgrades a store or backup that 0.63.x wrote (storage schema 13), and none older";
 
 /// The bytes of the store and of its sidecar.
 fn bytes_of(path: &Path) -> (Vec<u8>, Vec<u8>) {
@@ -88,7 +89,10 @@ fn a_store_written_at_schema_12_is_refused_at_the_open_by_the_release_that_wipes
     let opened = Engine::open(&path);
     match opened {
         Err(StorageError::RefusedStore { kind: RefusedKind::Older, why }) => {
-            assert!(why.contains(REFUSAL), "CLAIM: the refusal names 0.63.0: {why}");
+            assert!(
+                why.contains(REFUSAL),
+                "CLAIM: the refusal names the release it upgrades: {why}"
+            );
         }
         Err(other) => panic!("CLAIM: refused as an older store, by name: {other:?}"),
         Ok(_) => {
@@ -110,7 +114,10 @@ fn a_backup_written_at_schema_12_is_refused_at_the_restore_and_nothing_is_writte
     let restored = kimmy_storage::backup::restore(&path, &mut backup.as_slice());
     match restored {
         Err(StorageError::RefusedStore { kind: RefusedKind::Older, why }) => {
-            assert!(why.contains(REFUSAL), "CLAIM: the refusal names 0.63.0: {why}");
+            assert!(
+                why.contains(REFUSAL),
+                "CLAIM: the refusal names the release it upgrades: {why}"
+            );
         }
         Err(other) => panic!("CLAIM: refused as an older backup, by name: {other:?}"),
         Ok(info) => {
