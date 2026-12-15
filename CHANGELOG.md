@@ -24,7 +24,7 @@ breaking changes and says so here; a `0.x.PATCH` bump never does.
 
 ### Fixed
 
-- **A vector set of a `field` document is no longer lost when it arrives before the write of the life it was made from.** It used to be judged against a state that did not name that life and refused for good. It now waits aside, and is offered to the ordinary order in the commit that writes the document's state, or at the next retention pass ([ADR-287](docs/decisions.md)).
+- **A vector set of a `field` document is no longer lost when it arrives before the write of the life it was made from.** It used to be judged against a state that did not name that life and refused for good. It now waits aside, and is offered to the ordinary order in the commit that writes the document's state, or at the next retention pass ([ADR-287](docs/decisions.md)). A set a 0.63.x member refused or lost before the upgrade is not judged again; putting that document's vectors again through the client route heals it, as on 0.63.x.
 - **A set ranked below the one held that names a life the held set does not also waits aside,** until the winning set goes, a set naming both lives is stored, the lives end, or the collection goes.
 - **A first insert that loses to a newer one now takes the set of its life with it,** as a delete's cleanup does.
 - **The side can be non-empty at rest.** Where two lives of a document both stand (two upserts' lives do), the lower set stays aside, so `kimmy_vector_rows_aside` can read non-zero with nothing wrong. While a record waits aside, a search on that member serves the document's older set, if it holds one.

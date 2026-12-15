@@ -3206,6 +3206,13 @@ keeps its own place (`receiverToken`) holds such a token too; one that keeps no 
 back with the store to where its webhook stood at the upgrade, keeps what it was sent on
 0.64.0, and is then sent every new write.
 
+**A vector set a 0.63.x member lost before the upgrade stays lost.** Under `field`, 0.63.x
+could leave a lagging member without a document's vectors (a delete, a re-insert of the
+same `_id`, and another member making the new vectors first). 0.64.0 holds such a set aside
+instead ([ADR-287](decisions.md)), but the upgrade does not judge again what 0.63.x refused:
+the side starts empty. Put that document's vectors again through the client route to heal
+it across the cluster, as on 0.63.x.
+
 0.64.0 is built on redb 5.0, as 0.63.x is: a release that moves to another redb minor says
 so here, and how its store crosses it.
 

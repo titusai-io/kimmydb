@@ -534,6 +534,11 @@ removed. A row of the side that does not decode is logged, skipped and counted
 in `kimmy_vector_aside_unreadable_total`, which reads 0 unless a side row is
 damaged.
 
+A set a member refused or lost this way under 0.63.x, before its upgrade to
+0.64.0, is not judged again: the upgrade starts the side empty. Putting that
+document's vectors again through the client route heals it across the cluster,
+as it did on 0.63.x.
+
 The version does the work of a queue:
 
 - **Staleness is a comparison, not a state machine.** If a document's current

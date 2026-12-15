@@ -43,8 +43,9 @@ pub const PROTOCOL_4_RELEASE: &str = "0.62.0";
 pub const PROTOCOL_5_RELEASE: &str = "0.63.0";
 
 /// The release that introduced cluster protocol 6: the handshake names the storage schema, and a peer that keeps another
-/// one is refused, so a member upgraded or put back apart from the rest is told apart from them (ADR-286). A peer of an
-/// earlier release is refused at the handshake, by this name.
+/// one is refused, so a member upgraded or put back apart from the rest is told apart from them (ADR-286). A whole
+/// snapshot page carries the vector records held aside as stored rows (ADR-287), which an earlier release would apply
+/// through its door. A peer of an earlier release is refused at the handshake, by this name.
 pub const PROTOCOL_6_RELEASE: &str = "0.64.0";
 
 /// The release that introduced storage schema 10, and with it the refusal of a

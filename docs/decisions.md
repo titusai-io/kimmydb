@@ -33032,8 +33032,8 @@ release carries one hop, and an operator two releases behind starts the release 
 
 ## ADR-287 — A vector record of a life the member has not heard of is held aside
 
-**Status:** accepted. Amends the order of sets of a document's vectors and the cleanup after a delete under merge policy
-`field`. What an operator sees is in [Vectors](vectors.md) and [Operations](operations.md).
+**Status:** accepted, for 0.64.0. Amends the order of sets of a document's vectors and the cleanup after a delete under
+merge policy `field`. What an operator sees is in [Vectors](vectors.md) and [Operations](operations.md).
 
 **The case.** Under merge policy `field` a document can have more than one life, and each set of its vectors names the
 lives it was made from. A member that lags can meet two sets of one document it cannot rank. In the race: A deletes the
@@ -33107,4 +33107,15 @@ parent's, and a retention pass between the two pages took them.
   `field` document with vectors that ends a life reads its held set.
 - **A record aside is not searched.** Until its life is heard of, a search on this member does not find the document's
   newer vectors; the set it holds, if any, is the older one.
-- **Two tables, carried by backups** (tags 26 and 27), and a storage schema step that creates them.
+- **Two tables, carried by backups** (tags 26 and 27), under storage schema 14 and cluster protocol 6, shared with
+  [ADR-286](#adr-286--a-store-and-a-backup-of-the-previous-release-are-upgraded-where-they-lie) in 0.64.0: no schema or
+  protocol number of their own. Schema 14's step changes no row: a 0.63.x store or backup holds nothing aside, and an
+  upgraded one starts with both tables empty.
+- **The protocol counts it.** A whole snapshot page carries the rows aside as stored rows, in an unchanged encoding, and
+  a member of an older release would apply them through its door without an error. Protocol 6 refuses such a peer at
+  the handshake, though a cluster runs one release.
+- **What a 0.63.x member lost is not judged again.** A vector set a member refused or lost under the old rule before
+  the upgrade stays so; a client re-putting the document's vectors heals it, as 0.63.0 documented for this limit. This
+  keeps the contributor rule ([Storage](storage.md#changing-what-is-stored-contributor-rule), `migrate.rs`): no stored
+  row changes form or meaning, the old rule's outcomes are 0.63.0's documented limit with its client heal, and no step
+  could derive them again, since the refusals were named and served to peers and the entries may be collected.

@@ -72,6 +72,10 @@ const POLL: Duration = Duration::from_millis(200);
 /// The backup's META table.
 const T_META: u8 = 1;
 
+/// The backup tags of the vector records held aside (ADR-287): the records, and the documents that have any.
+const T_VECTOR_ASIDE: u8 = 26;
+const T_VECTOR_ASIDE_DOCS: u8 = 27;
+
 /// The META rows a start of another build writes on its own, and so the only records of a backup that may differ across
 /// the upgrade: the schema (the upgrade's own mark), and the tombstone horizon, which a start under another build than the
 /// one that last wrote the store resets to the start's time (it never lowers).
@@ -927,8 +931,23 @@ fn check_seed(answers: &[(String, u16, Value)]) {
 }
 
 /// The checks of the rows each step changes, from the backup before the upgrade and the one after it (or after a restore of
-/// the one before): none yet.
-fn check_steps(_before: &Backup, _after: &Backup) {}
+/// the one before). The step to 14 changes no row; the vector side it brings starts empty, since the previous release
+/// holds nothing aside.
+fn check_steps(before: &Backup, after: &Backup) {
+    for (tag, what) in [
+        (T_VECTOR_ASIDE, "records held aside"),
+        (T_VECTOR_ASIDE_DOCS, "documents with records aside"),
+    ] {
+        assert!(
+            !before.records.iter().any(|(t, _, _)| *t == tag),
+            "premise: the previous release's backup holds no {what} (tag {tag})"
+        );
+        assert!(
+            !after.records.iter().any(|(t, _, _)| *t == tag),
+            "the upgraded store holds no {what} (tag {tag})"
+        );
+    }
+}
 
 /// The checks of what a client reads where a step changes it on purpose: none yet.
 async fn check_step_answers(_api: &Api) {}

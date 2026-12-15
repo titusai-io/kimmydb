@@ -134,6 +134,11 @@ use crate::tables;
 /// **14 (ADR-286) is the first schema a build reaches by upgrading a store.** Its step changes no row: it records that a build of
 /// 0.64.0 opened the store, so that 0.63.x refuses it from then on as a store a newer build wrote. A store and a backup of schema 13
 /// are upgraded at the open and at the restore.
+///
+/// The vector records held aside (ADR-287: the tables `VECTOR_ASIDE` and `VECTOR_ASIDE_DOCS`, backup tags 26 and 27) are of the
+/// same schema. A store or backup of schema 13 holds none, and the upgrade leaves both empty, the state of a member with nothing
+/// aside: no row changes. A set a 0.63.x member refused or lost before the upgrade is not judged again; a client re-putting the
+/// document's vectors heals it, as it did on 0.63.x.
 pub const SCHEMA_VERSION: u8 = 14;
 
 /// The oldest schema this build upgrades: the schema of the previous release, 0.63.x (every patch of it). A store or backup of this schema, or of any
@@ -159,7 +164,7 @@ pub(crate) struct Step {
 /// The steps from [`UPGRADES_FROM`] to [`SCHEMA_VERSION`], one for each schema above the first, in order.
 pub(crate) const STEPS: &[Step] = &[Step {
     to: 14,
-    what: "records that 0.64.0 opened the store; no row changes",
+    what: "records that 0.64.0 opened the store, with no vector record held aside; no row changes",
     rewrites: false,
     run: |_| Ok(()),
 }];
