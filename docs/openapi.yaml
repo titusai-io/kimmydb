@@ -3671,7 +3671,12 @@ paths:
 
         Requires `watch` over `db.*` (`collection: "*"`), or `admin`. A grant
         scoped to individual collections is refused `403`. The system database
-        `__kimmy` never matches a wildcard grant (ADR-079).
+        `__kimmy` never matches a wildcard grant (ADR-079). A database that
+        does not exist yet can be watched. An event is named by the name a
+        client uses: a name served by a hidden physical collection (ADR-272)
+        carries the name, and a hidden collection that serves none is not
+        shown. A collection's mark does not end this stream (ADR-276); see
+        change-streams.md.
       x-kimmy-action: watch over `db.*`
       parameters:
         - name: resume_after
@@ -3731,7 +3736,12 @@ paths:
 
         Requires `watch` over `*.*`, or `admin`. Events from the system database
         `__kimmy` are omitted unless the caller is authorized to watch `__kimmy`
-        (ADR-079).
+        (ADR-079), and so are events of a collection this member can no longer
+        name (one dropped since) unless the caller may watch all of `__kimmy`.
+        An event is named by the name a client uses: a name served by a hidden
+        physical collection (ADR-272) carries the name, and a hidden collection
+        that serves none is not shown. A collection's mark does not end this
+        stream (ADR-276); see change-streams.md.
       x-kimmy-action: watch over `*`
       parameters:
         - name: resume_after

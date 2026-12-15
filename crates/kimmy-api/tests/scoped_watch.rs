@@ -15,6 +15,7 @@ const ROOT_PASSWORD: &str = "root-password";
 
 struct Server {
     base: String,
+    engine: Arc<Engine>,
     _dir: tempfile::TempDir,
 }
 
@@ -53,7 +54,7 @@ impl Server {
             .await;
         });
 
-        Self { base: format!("http://{addr}"), _dir: dir }
+        Self { base: format!("http://{addr}"), engine, _dir: dir }
     }
 
     async fn request(
@@ -149,6 +150,21 @@ impl Server {
             .and_then(|s| s.parse::<u16>().ok())
             .expect("handshake status");
         (status, head, stream)
+    }
+
+    /// A handshake the server refuses: its status and its JSON body.
+    async fn refused(&self, path: &str, token: &str) -> (u16, Value) {
+        let (status, head, mut stream) = self.handshake(path, token).await;
+        let length = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().ok())?
+            })
+            .unwrap_or(0usize);
+        let mut body = vec![0u8; length];
+        stream.read_exact(&mut body).await.expect("the body");
+        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
     }
 
     async fn open_watch(&self, path: &str, token: &str) -> TcpStream {
@@ -441,4 +457,215 @@ async fn request_deadline_does_not_apply_to_database_or_cluster_watch() {
         (&cl_ev["database"], &cl_ev["collection"], &cl_ev["documentKey"]["_id"]),
         (&json!("shop"), &json!("orders"), &json!(5))
     );
+}
+
+/// A token whose next entry retention has collected is `410 resume_token_expired` on both
+/// scopes, before the upgrade, as on a collection's stream: the stream is opened before the
+/// socket is, so a gap is an answer and not a socket that closes unexplained.
+#[tokio::test]
+async fn a_resume_past_a_collected_entry_is_refused_410_on_database_and_cluster_scope() {
+    let server = Server::start().await;
+    let root = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "orders"})).await;
+
+    let mut socket = server.open_watch("/v1/watch", &root).await;
+    for id in [1, 2] {
+        let r = server.post("/v1/db/shop/coll/orders/docs", Some(&root), json!({"_id": id})).await;
+        assert_eq!(r.status, 200, "{:?}", r.body);
+    }
+    let first = read_event(&mut socket).await;
+    assert_eq!(first["documentKey"]["_id"], 1, "{first}");
+    let token = first["resumeToken"].as_str().expect("a resume token").to_string();
+    drop(socket);
+
+    // Retention collects the log from its oldest entry on: here through the second insert, past the token.
+    let orders = server.engine.get_collection("shop", "orders").unwrap();
+    let entries = server
+        .engine
+        .entries_for_peer(kimmy_core::Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+        .unwrap()
+        .entries;
+    let second = entries
+        .iter()
+        .find(|e| e.collection == orders.id && e.doc_id == Some(kimmy_core::DocId::Int64(2)))
+        .expect("the second insert's entry")
+        .stamp;
+    for entry in entries.iter().filter(|e| e.stamp <= second) {
+        server.engine.collect_oplog_entry_for_test(&entry.stamp);
+    }
+
+    for path in ["/v1/db/shop/watch", "/v1/watch"] {
+        let (status, body) = server.refused(&format!("{path}?resume_after={token}"), &root).await;
+        assert_eq!(
+            (status, &body["error"]),
+            (410, &json!("resume_token_expired")),
+            "{path}: {body}"
+        );
+    }
+}
+
+/// A stage of a replacing `$out` is a hidden collection (ADR-272): no client can name it, so
+/// neither scope shows its creation or its writes. The write to the collection a client can
+/// name, after them, is the first event either stream delivers.
+#[tokio::test]
+async fn a_hidden_collection_is_left_out_of_database_and_cluster_streams() {
+    let server = Server::start().await;
+    let root = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "orders"})).await;
+
+    let mut database = server.open_watch("/v1/db/shop/watch", &root).await;
+    let mut cluster = server.open_watch("/v1/watch", &root).await;
+    let deadline = kimmy_core::Hlc::new(kimmy_storage::physical_now_ms() + 60_000, 0);
+    let orders = server.engine.get_collection("shop", "orders").unwrap();
+    let stage = server
+        .engine
+        .create_stage("shop", "orders.__stg.t1", orders.merge_policy, deadline)
+        .expect("a stage");
+    server.engine.insert(&stage, bson::doc! { "_id": 1, "staged": true }).expect("a staged write");
+    let r = server.post("/v1/db/shop/coll/orders/docs", Some(&root), json!({"_id": 2})).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+
+    for (scope, socket) in [("database", &mut database), ("cluster", &mut cluster)] {
+        let event = read_event(socket).await;
+        assert_eq!(
+            (&event["collection"], &event["documentKey"]["_id"]),
+            (&json!("orders"), &json!(2)),
+            "{scope}: the stage's creation or write was shown: {event}"
+        );
+    }
+}
+
+/// A name whose served physical is a bound stage (ADR-272: a peer's stage, then its
+/// `BindCollection`) is named by that name on both scopes, as a listing and the name's own
+/// stream name it. The streams are open before the stage arrives, so each meets the stage
+/// while it is hidden first, and names it by the logical name once the bind serves it.
+#[tokio::test]
+async fn a_bound_name_s_writes_reach_database_and_cluster_streams_under_the_name() {
+    use kimmy_core::{
+        CollectionBind, CollectionId, Hlc, MergePolicy, OpKind, OplogEntry, Stamp, VersionVector,
+    };
+    const STAGE: &str = "orders.__stg.p1";
+    let server = Server::start().await;
+    let root = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "orders"})).await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "other"})).await;
+    let mut database = server.open_watch("/v1/db/shop/watch", &root).await;
+    let mut cluster = server.open_watch("/v1/watch", &root).await;
+
+    let peer_dir = tempfile::tempdir().unwrap();
+    let peer = Engine::open(&peer_dir.path().join("kimmy.redb")).unwrap();
+    let deadline = Hlc::new(kimmy_storage::physical_now_ms() + 60_000, 0);
+    peer.create_stage("shop", STAGE, MergePolicy::Document, deadline).unwrap();
+    let creation = peer
+        .entries_for_peer(Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+        .unwrap()
+        .entries
+        .into_iter()
+        .find(|e| {
+            e.kind == OpKind::CreateCollection
+                && e.collection == CollectionId::derive("shop", STAGE)
+        })
+        .unwrap();
+    server.engine.apply_batch(std::slice::from_ref(&creation)).unwrap();
+    let life = server.engine.get_collection("shop", "orders").unwrap().created.wall_ms;
+    let wall = [life, creation.stamp.hlc.wall_ms, kimmy_storage::physical_now_ms()]
+        .into_iter()
+        .max()
+        .unwrap()
+        + 1;
+    let bind = OplogEntry {
+        stamp: Stamp::new(Hlc::new(wall, 0), peer.node_id(), peer.epoch()),
+        kind: OpKind::BindCollection,
+        collection: CollectionId::derive("shop", "orders"),
+        doc_id: None,
+        body: Some(
+            bson::serialize_to_vec(&CollectionBind {
+                db: "shop".into(),
+                name: "orders".into(),
+                physical: STAGE.into(),
+            })
+            .unwrap(),
+        ),
+        meta: None,
+    };
+    let mut theirs = VersionVector::default();
+    theirs.observe(bind.stamp);
+    let mine = server.engine.witnessed_vector().unwrap();
+    server
+        .engine
+        .apply_peer_window_into(
+            &theirs,
+            Some(&mine),
+            std::slice::from_ref(&bind),
+            kimmy_storage::PeerWindow {
+                scanned_to: bind.stamp.hlc,
+                exhausted: true,
+                passed_through: None,
+                asked_partial: false,
+            },
+            &mut kimmy_storage::SyncOutcome::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        server.engine.resolve("shop", "orders").unwrap().physical,
+        STAGE,
+        "premise: the bind is visible"
+    );
+
+    let mut collection = server.open_watch("/v1/db/shop/coll/orders/watch", &root).await;
+    let r = server.post("/v1/db/shop/coll/orders/docs", Some(&root), json!({"_id": 7})).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    let r = server.post("/v1/db/shop/coll/other/docs", Some(&root), json!({"_id": 99})).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    let event = read_event(&mut collection).await;
+    assert_eq!(event["documentKey"]["_id"], 7, "premise: the name's own stream: {event}");
+    for (scope, socket) in [("database", &mut database), ("cluster", &mut cluster)] {
+        let event = read_event(socket).await;
+        assert_eq!(
+            (&event["database"], &event["collection"], &event["documentKey"]["_id"]),
+            (&json!("shop"), &json!("orders"), &json!(7)),
+            "{scope}: the write to the bound name was not delivered under it: {event}"
+        );
+    }
+}
+
+/// ADR-079, failing closed: an event of a collection this member can no longer name (here a
+/// dropped collection of the system database) is not shown on the cluster scope to a caller
+/// with `watch` over every database, and is shown to one who may watch all of `__kimmy`.
+#[tokio::test]
+async fn an_unnamed_collection_s_events_reach_only_a_caller_who_may_watch_the_system_database() {
+    let server = Server::start().await;
+    let root = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "orders"})).await;
+    let watcher = server
+        .create_user(
+            &root,
+            "watcher",
+            "watcher-password-long",
+            json!([{"db": "*", "actions": ["watch"]}]),
+        )
+        .await;
+    let probe = server
+        .engine
+        .create_system_collection(kimmy_auth::SYSTEM_DB, "probe")
+        .expect("a system collection");
+    server.engine.insert(&probe, bson::doc! { "_id": "leak", "secret": "s" }).expect("a write");
+    assert!(server.engine.drop_collection(kimmy_auth::SYSTEM_DB, "probe").unwrap());
+
+    let mut watching = server.open_watch("/v1/watch?from_start=true", &watcher).await;
+    let mut admin = server.open_watch("/v1/watch?from_start=true", &root).await;
+    let r =
+        server.post("/v1/db/shop/coll/orders/docs", Some(&root), json!({"_id": "sentinel"})).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    for (who, socket, shown) in [("watcher", &mut watching, false), ("admin", &mut admin, true)] {
+        let mut seen = false;
+        loop {
+            let event = read_event(socket).await;
+            seen |= event["documentKey"]["_id"] == json!("leak");
+            if event["documentKey"]["_id"] == json!("sentinel") {
+                break;
+            }
+        }
+        assert_eq!(seen, shown, "{who}: the dropped system collection's write");
+    }
 }

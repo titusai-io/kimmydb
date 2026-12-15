@@ -25642,10 +25642,13 @@ async fn watch_answer(base: &str, path: &str, token: &str) -> (String, Value) {
     (head, serde_json::from_slice(&body).unwrap_or(Value::Null))
 }
 
-/// A client shown, on another member, a write of X this member lacks resumes here. `listed` says what
-/// this member's cluster list holds: `None`, no list (not clustered); `Some(true)`, a list with the other member in it;
-/// `Some(false)`, a list without it. Answers the response head, its body, and the other member's node id.
-async fn a_resume_here_behind_another_member(listed: Option<bool>) -> (String, Value, String) {
+/// A client shown, on another member, a write of X this member lacks resumes here, on the watch route `route`. `listed`
+/// says what this member's cluster list holds: `None`, no list (not clustered); `Some(true)`, a list with the other
+/// member in it; `Some(false)`, a list without it. Answers the response head, its body, and the other member's node id.
+async fn a_resume_here_behind_another_member(
+    listed: Option<bool>,
+    route: &str,
+) -> (String, Value, String) {
     use kimmy_storage::{ChangeEvent, Engine, WalkScope, WatchOptions, WatchScope};
 
     let server = Server::start().await;
@@ -25697,20 +25700,41 @@ async fn a_resume_here_behind_another_member(listed: Option<bool>) -> (String, V
         "premise: this member lacks u"
     );
 
-    let (head, body) = watch_answer(
-        &server.base,
-        &format!("/v1/db/shop/coll/c/watch?resume_after={resume}"),
-        &token,
-    )
-    .await;
+    let (head, body) =
+        watch_answer(&server.base, &format!("{route}?resume_after={resume}"), &token).await;
     (head, body, other.node_id().to_string())
+}
+
+/// The collection's watch route of [`a_resume_here_behind_another_member`].
+const COLLECTION_WATCH: &str = "/v1/db/shop/coll/c/watch";
+
+/// The database's and the cluster's watch routes open their stream as the collection's does, and answer a resume
+/// behind what another member showed the same way: `503 resume_not_yet`, retry `wait`, a `Retry-After`, and the member
+/// it waits for named.
+#[tokio::test]
+async fn a_resume_behind_another_member_is_answered_not_yet_on_database_and_cluster_scope() {
+    for route in ["/v1/db/shop/watch", "/v1/watch"] {
+        let (head, body, other) = a_resume_here_behind_another_member(None, route).await;
+        let status: u16 = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        assert_eq!(
+            (
+                status,
+                body["error"].clone(),
+                body["retry"].clone(),
+                head.to_ascii_lowercase().contains("retry-after:"),
+                body.to_string().contains(&other)
+            ),
+            (503, json!("resume_not_yet"), json!("wait"), true, true),
+            "{route}: {head} {body}"
+        );
+    }
 }
 
 /// The answer's form through the route: `503`, code `resume_not_yet`, retry `wait`, a
 /// `Retry-After`, and the member it waits for named.
 #[tokio::test]
 async fn a_resume_on_a_member_behind_what_it_was_shown_is_answered_not_yet() {
-    let (head, body, other) = a_resume_here_behind_another_member(None).await;
+    let (head, body, other) = a_resume_here_behind_another_member(None, COLLECTION_WATCH).await;
 
     let status: u16 = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
     let named = body.to_string().contains(&other);
@@ -25734,7 +25758,7 @@ async fn a_resume_on_a_member_behind_what_it_was_shown_is_answered_not_yet() {
 async fn a_not_yet_answer_says_whether_the_member_list_has_the_member_it_waits_for() {
     let mut answered = Vec::new();
     for listed in [Some(true), Some(false), None] {
-        let (_, body, other) = a_resume_here_behind_another_member(listed).await;
+        let (_, body, other) = a_resume_here_behind_another_member(listed, COLLECTION_WATCH).await;
         answered.push((body["behind"].clone(), other));
     }
 
