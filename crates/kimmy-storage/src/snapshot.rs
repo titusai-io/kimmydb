@@ -2306,6 +2306,14 @@ impl Engine {
         // signal.
         let walk = self.walk(WalkScope::Background);
         let docs = open_walk_table(&txn, tables::DOCS, walk)?;
+        // The records this member holds aside (AS-4): walked beside the documents, a row of the side sorting right after
+        // the stored row of its chunk, so a page carries them in the form of stored rows and its cursor covers both. A
+        // whole snapshot grants this member's coverage, which covers their entries: a page that left them out would
+        // lose them for the receiver, which no member sends them again.
+        let side = open_walk_table(&txn, tables::VECTOR_ASIDE, walk)?;
+        // Only a whole-database walk grants coverage, so only it carries the side: a scoped page, a converge's
+        // included, grants nothing, and an entry still brings what it leaves out.
+        let carries_the_side = scope.is_none();
         // The collections that stand (the scoped one, for a scoped walk): a
         // drop's rows lie under their id for as long as its purge runs, so this
         // is an ordinary state, not a narrow one. Read in the walk's own
@@ -2392,11 +2400,45 @@ impl Engine {
                     Some(next) => Bound::Excluded((next, [].as_slice())),
                     None => Bound::Unbounded,
                 };
-                for row in docs.range((start, end))? {
-                    let (key, value) = row?;
-                    let (collection, doc_key) = key.value();
+                // The rows aside of a key sort right after its stored row (`tables::VECTOR_ASIDE`), so a walk resumed
+                // after a key resumes the side after every set of it. An empty key is no key: a cursor that names where
+                // a collection's walk begins, which resumes the side from its first row.
+                let side_after = after_key
+                    .as_deref()
+                    .filter(|key| !key.is_empty())
+                    .map(crate::vector_aside::past_every_set);
+                let side_start = match &side_after {
+                    Some(key) => Bound::Excluded((id, key.as_slice())),
+                    None => Bound::Included((id, [].as_slice())),
+                };
+                let mut stored = docs.range((start, end))?;
+                let mut aside = side.range((side_start, end))?;
+                // The next row of each walk, read ahead and owned: its key in the collection and its value. A row that
+                // does not read is the walk's error, taken with `?` here.
+                macro_rules! ahead {
+                    ($rows:expr) => {{
+                        let row = $rows.next().transpose()?;
+                        row.map(|(key, value)| (key.value().1.to_vec(), value.value().to_vec()))
+                    }};
+                }
+                let mut next_stored: Option<(Vec<u8>, Vec<u8>)> = ahead!(stored);
+                let mut next_aside: Option<(Vec<u8>, Vec<u8>)> =
+                    if carries_the_side { ahead!(aside) } else { None };
+                loop {
+                    let stored_key = next_stored.as_ref().map(|(key, _)| key.clone());
+                    let side_key = next_aside
+                        .as_ref()
+                        .map(|(key, _)| crate::vector_aside::chunk_key_of(key).to_vec());
+                    // The next key of the two walks, and **every row at it, the stored row and the rows aside, as one
+                    // unit a page never cuts**: the cursor names a key, and a promotion between two pages moves a row
+                    // from the side to the stored row of its own key, so a page cut inside a key would lose it.
+                    let doc_key = match (stored_key, side_key) {
+                        (None, None) => break,
+                        (Some(key), None) | (None, Some(key)) => key,
+                        (Some(left), Some(right)) => left.min(right),
+                    };
                     // A scoped snapshot ends at the last key it had when it began.
-                    if until.as_deref().is_some_and(|until| doc_key > until) {
+                    if until.as_deref().is_some_and(|until| doc_key.as_slice() > until) {
                         break;
                     }
                     if out.len() + deleted.len() >= SNAPSHOT_PAGE {
@@ -2406,53 +2448,85 @@ impl Engine {
                         // worth end here rather than with an empty page after it.
                         return Ok((out, deleted, resumed(&resume), RowsWalk { used, end: None }));
                     }
-                    let record = codec::decode_doc_record_with_meta(value.value())?;
-                    // A tombstone travels by KEY (ADR-167): it has no `_id` to
-                    // recover, so it cannot be a `SnapshotDoc`, and a receiver
-                    // below this node's horizon may well hold the document.
-                    let (bytes, item) = if !record.is_live() {
-                        let bytes = doc_key.len()
-                            + record.meta.as_ref().map_or(0, Vec::len)
-                            + TOMBSTONE_OVERHEAD;
-                        let tombstone = SnapshotTombstone {
-                            collection: CollectionId(collection),
-                            key: doc_key.to_vec(),
-                            stamp: record.stamp,
-                            id: record.tombstone_id(),
-                            meta: record.meta,
-                        };
-                        (bytes, PageRow::Tombstone(tombstone))
-                    } else {
-                        let Some(document) = record.document()? else {
+                    let mut unit: Vec<(usize, PageRow)> = Vec::new();
+                    if next_stored.as_ref().is_some_and(|(key, _)| *key == doc_key) {
+                        let (_, value) = next_stored.take().expect("read ahead");
+                        next_stored = ahead!(stored);
+                        let record = codec::decode_doc_record_with_meta(&value)?;
+                        // A tombstone travels by KEY (ADR-167): it has no `_id` to
+                        // recover, so it cannot be a `SnapshotDoc`, and a receiver
+                        // below this node's horizon may well hold the document.
+                        if !record.is_live() {
+                            let bytes = doc_key.len()
+                                + record.meta.as_ref().map_or(0, Vec::len)
+                                + TOMBSTONE_OVERHEAD;
+                            let tombstone = SnapshotTombstone {
+                                collection: CollectionId(id),
+                                key: doc_key.clone(),
+                                stamp: record.stamp,
+                                id: record.tombstone_id(),
+                                meta: record.meta,
+                            };
+                            unit.push((bytes, PageRow::Tombstone(tombstone)));
+                        } else if let Some(document) = record.document()?
+                            && let Some(value) = document.get(crate::ID_FIELD)
+                        {
+                            let doc_id = DocId::try_from_bson(value)?;
+                            let bytes = record.body.len()
+                                + record.meta.as_ref().map_or(0, Vec::len)
+                                + id_wire_len(&doc_id)
+                                + DOCUMENT_OVERHEAD;
+                            let document = SnapshotDoc {
+                                collection: CollectionId(id),
+                                id: doc_id,
+                                stamp: record.stamp,
+                                body: Some(record.body),
+                                meta: record.meta,
+                            };
+                            unit.push((bytes, PageRow::Document(document)));
+                        }
+                    }
+                    // The rows aside at the key (AS-4), in the form of stored rows: the receiver puts each through its
+                    // own door.
+                    while next_aside.as_ref().is_some_and(|(key, _)| {
+                        crate::vector_aside::chunk_key_of(key) == doc_key.as_slice()
+                    }) {
+                        let (_, value) = next_aside.take().expect("read ahead");
+                        next_aside = ahead!(aside);
+                        let entry = crate::vector_aside::decode_row(&value)?;
+                        let (Some(doc_id), Some(body)) = (entry.doc_id, entry.body) else {
                             continue;
                         };
-                        let id = match document.get(crate::ID_FIELD) {
-                            Some(value) => DocId::try_from_bson(value)?,
-                            None => continue,
-                        };
-                        let bytes = record.body.len()
-                            + record.meta.as_ref().map_or(0, Vec::len)
-                            + id_wire_len(&id)
+                        let bytes = body.len()
+                            + entry.meta.as_ref().map_or(0, Vec::len)
+                            + id_wire_len(&doc_id)
                             + DOCUMENT_OVERHEAD;
                         let document = SnapshotDoc {
-                            collection: CollectionId(collection),
-                            id,
-                            stamp: record.stamp,
-                            body: Some(record.body),
-                            meta: record.meta,
+                            collection: CollectionId(id),
+                            id: doc_id,
+                            stamp: entry.stamp,
+                            body: Some(body),
+                            meta: entry.meta,
                         };
-                        (bytes, PageRow::Document(document))
-                    };
-                    // With the cursor the page cuts if it ends at this row, whose
+                        unit.push((bytes, PageRow::Document(document)));
+                    }
+                    let bytes: usize = unit.iter().map(|(bytes, _)| bytes).sum();
+                    // With the cursor the page cuts if it ends at this key, whose
                     // key crosses as an array: one cursor a page, so reserved with
-                    // each row and not added up.
+                    // each key and not added up.
                     let reserved =
                         cursor_reserve(doc_key.len(), until.as_ref().map_or(0, Vec::len));
-                    if used + bytes + reserved > room {
+                    if !unit.is_empty() && used + bytes + reserved > room {
                         if out.is_empty() && deleted.is_empty() && !first {
-                            let what = match &item {
-                                PageRow::Document(document) => format!(
+                            let what = match &unit[0].1 {
+                                PageRow::Document(document) if unit.len() == 1 => format!(
                                     "document with {} of collection {}",
+                                    id_name(&document.id),
+                                    document.collection
+                                ),
+                                PageRow::Document(document) => format!(
+                                    "the {} rows of a vector record with {} of collection {}, held and aside",
+                                    unit.len(),
                                     id_name(&document.id),
                                     document.collection
                                 ),
@@ -2470,11 +2544,13 @@ impl Engine {
                         return Ok((out, deleted, resumed(&resume), RowsWalk { used, end: None }));
                     }
                     used += bytes;
-                    match item {
-                        PageRow::Document(document) => out.push(document),
-                        PageRow::Tombstone(tombstone) => deleted.push(tombstone),
+                    for (_, item) in unit {
+                        match item {
+                            PageRow::Document(document) => out.push(document),
+                            PageRow::Tombstone(tombstone) => deleted.push(tombstone),
+                        }
                     }
-                    resume = Some((collection, doc_key.to_vec()));
+                    resume = Some((id, doc_key));
                 }
             }
             // The collection's rows are done: on to the next.

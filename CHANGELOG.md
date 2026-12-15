@@ -19,6 +19,17 @@ breaking changes and says so here; a `0.x.PATCH` bump never does.
 ### Added
 
 - **A pipeline on the database that starts from `$documents`: `POST /v1/db/{db}/aggregate`.** Its first stage is `$documents`, an array of documents or an expression that gives one, and the rest is any pipeline the collection route takes: a `$lookup` or `$unionWith` reads collections of the database, and a `$merge` or `$out` writes. It needs `read` on the database, and the documents count against the pipeline's document and memory limits. `$unionWith` takes its pipeline-only form, with no `coll`, when that pipeline begins with `$documents`. `$documents` is refused anywhere else, inside a `$facet` and a `$lookup` sub-pipeline included, and a `$lookup` without `from` stays refused. See [`$documents`](docs/aggregation.md#documents).
+- **`kimmy_vector_rows_aside` and `kimmy_vector_aside_total{outcome}`** (OTLP `kimmy.vector.rows_aside` and `kimmy.vector.aside.{held,stored,refused,collected}`): the vector records a member holds aside, and what became of them ([ADR-287](docs/decisions.md)).
+- **`kimmy_vector_aside_unreadable_total`** (OTLP `kimmy.vector.aside_unreadable`): rows of the vector side that did not decode and were skipped. Expected 0.
+
+### Fixed
+
+- **A vector set of a `field` document is no longer lost when it arrives before the write of the life it was made from.** It used to be judged against a state that did not name that life and refused for good. It now waits aside, and is offered to the ordinary order in the commit that writes the document's state, or at the next retention pass ([ADR-287](docs/decisions.md)).
+- **A set ranked below the one held that names a life the held set does not also waits aside,** until the winning set goes, a set naming both lives is stored, the lives end, or the collection goes.
+- **A first insert that loses to a newer one now takes the set of its life with it,** as a delete's cleanup does.
+- **The side can be non-empty at rest.** Where two lives of a document both stand (two upserts' lives do), the lower set stays aside, so `kimmy_vector_rows_aside` can read non-zero with nothing wrong. While a record waits aside, a search on that member serves the document's older set, if it holds one.
+- **A whole-database snapshot and a backup carry the side;** a scoped snapshot and a converge do not. A restore starts each record's time aside again. A rewind removes the records stamped above its target and never stores a set of a life unheard of at the target.
+- **The retention pass collects a record aside** with its collection, below the history bound, or, for a document the member holds no state of, once it has been aside on the member longer than the join retention plus the clock bound with no pull in flight. The records of one document are judged by the newest of them and go together. A drop of the collection removes what it held aside.
 
 ## 0.63.2 - 2026-12-14
 
@@ -35,7 +46,6 @@ A no-wipe patch: the storage schema stays **13** and the cluster protocol stays 
 ### Fixed
 
 - **`kimmy_register_state_differs_total` no longer counts a database whose drop is still being applied.** A database's drop is witnessed in the commit that records its tombstone, and the collections it covers are then buried one commit each, on the member that drops the database and on every member that applies the drop. A state check that met a member between two of those commits found it at the same witnessed vector as a member that had finished, still holding collections the other no longer held, and counted the database as differing, against the metric's documented "Expected 0". Such a database is now skipped as one owing a sweep is, until its burials are done; a difference in any other database, or in a database whose drop is done, is still counted. Observe-only: no data was affected and no repair was planned.
-
 ## 0.63.0 - 2026-12-14
 
 0.63.0 moves vector storage to whole-set versioning with per-life tracking and point-in-time rewind/restore support, unifies swap-register arrivals, drop facts, ended marks, and vector-shadow standing under the register function, adds a register divergence detector with an observe-only applied state hash, hidden-physical repair, and whole-database state pulls on sustained own-origin replay `BeyondHorizon` answers, and upgrades the embedded storage engine to redb 5.0.1. Its storage schema, storage engine major version, and cluster protocol all change, so it is a `0.MINOR` bump and a wipe release.

@@ -258,7 +258,9 @@ pub struct VectorRecord {
     pub marker: bool,
     /// The id of the write this record belongs to: one stamp minted for the write, the same on every record of it
     /// (a set of chunks), and never reused. A document's sets are ordered by the whole stamp of the version of the
-    /// document a set was made from, then by this id ([`SetHead::cmp_set`]), and a member holds the records of one set of a document at a time.
+    /// document a set was made from, then by this id ([`SetHead::cmp_set`]), and a member stores the records of one set of a document at a time.
+    /// Under merge policy `field` a set of a life the member has not heard of, or one below the stored set that names a
+    /// life the stored set does not, waits aside and is not stored (ADR-287).
     /// A record that lacks it does not decode.
     pub set: Hlc,
     /// The embedding itself.
@@ -319,7 +321,8 @@ pub struct VectorRecord {
 /// stamp than a set `N` of a new life, together with a marker `M` naming only the old life, forms
 /// a cycle `S > N > M > S`. That cycle cannot be reached outside the documented delete/re-insert
 /// race (a lagging member that lacks the delete and sees both lives' sets), so no guard is added
-/// here.
+/// here. A member that has not heard of the new life holds `N` aside (ADR-287), and orders it against
+/// nothing until it has.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SetHead {
     /// The whole stamp of the version of the document the set was made from.

@@ -1792,8 +1792,28 @@ impl Engine {
             past_the_cutoff,
         ) = match Self::vector_record_of(coll, entry) {
             Some(record) => {
-                let (door, removed) =
-                    self.ask_the_set_door(txn, coll, &record, &key, entry.stamp.hlc)?;
+                // **AS-1: a record that names a life this member has not heard of is held aside** (`vector_aside`),
+                // before the order is asked: it is compared with nothing and removes nothing. Its entry is kept as a
+                // refused row's is, so this member serves it onward and its vectors cover it.
+                let judged = self.judge_aside_in(txn, coll, &id, &record)?;
+                if judged.aside {
+                    let kept = crate::engine::keep_unapplied(txn, entry, position)?;
+                    self.witness(&entry.stamp);
+                    let refused = self.hold_aside_in(txn, coll, entry, &record)?;
+                    return Ok(if refused {
+                        RemoteApplied::Refused { released: kept.released }
+                    } else {
+                        RemoteApplied::Written { released: kept.released }
+                    });
+                }
+                let (door, removed) = self.ask_the_set_door(
+                    txn,
+                    coll,
+                    &record,
+                    &key,
+                    entry.stamp.hlc,
+                    judged.life_state,
+                )?;
                 match door {
                     crate::vector_set::Door::Open { forced } => {
                         let past = record.is_empty_set()
@@ -1807,6 +1827,17 @@ impl Engine {
                     }
                     crate::vector_set::Door::EndedLives => {
                         (false, false, true, removed, Some(record), false)
+                    }
+                    // AS-6: lower than the set held, and of a life it does not name: held aside, as AS-1 holds one.
+                    crate::vector_set::Door::Aside => {
+                        let kept = crate::engine::keep_unapplied(txn, entry, position)?;
+                        self.witness(&entry.stamp);
+                        let refused = self.hold_aside_in(txn, coll, entry, &record)?;
+                        return Ok(if refused {
+                            RemoteApplied::Refused { released: kept.released }
+                        } else {
+                            RemoteApplied::Written { released: kept.released }
+                        });
                     }
                 }
             }
@@ -2473,7 +2504,7 @@ impl Engine {
                 }),
             )?;
         }
-        let (joined, previous, kept_id) = {
+        let (joined, previous, kept_id, ends_a_life) = {
             let mut docs = txn.open_table(tables::DOCS)?;
             let existing = match docs.get((coll.id.0, key.as_slice()))? {
                 Some(raw) => Some(codec::decode_doc_record_with_meta(raw.value())?),
@@ -2488,6 +2519,16 @@ impl Engine {
                 (Some(prior), Some(floor)) => prior.drop_at_or_below(floor.cut()),
                 _ => false,
             };
+            // AS-7: the lives the state held dead, and its deletes, before the join, where the document has vectors, to
+            // tell a life the join ends with no delete (an insert lost to a newer first insert). A life a delete ends is
+            // marked dead too, and the cleanup after the delete owes its set a marker: a join that brings a delete is
+            // left to it.
+            let dead_before = coll.vector.is_some().then(|| match prior.as_ref() {
+                Some(state) => {
+                    (state.dead.clone(), state.deletes.keys().copied().collect::<Vec<_>>())
+                }
+                None => Default::default(),
+            });
             let joined = field_write::join(self.field_writer(coll)?, prior, &other)?;
             self.count_loss_refusals(&crate::loss_pending::Refusals::of_join(&joined.loss_counts));
             if !joined.changed && !prior_thinned && existing.is_some() {
@@ -2522,8 +2563,19 @@ impl Engine {
                 &key,
                 &codec::encode_doc_record(&record),
             )?;
-            (joined, previous, kept_id)
+            let ends_a_life = match &dead_before {
+                Some((dead, deletes)) if joined.changed => {
+                    let after = field_write::load(Some(&joined.meta))?;
+                    after.dead.iter().any(|life| !dead.contains(life))
+                        && after.deletes.keys().all(|delete| deletes.contains(delete))
+                }
+                _ => false,
+            };
+            (joined, previous, kept_id, ends_a_life)
         };
+        if ends_a_life && let Some(source) = &kept_id {
+            self.end_the_set_of_lives_ended_without_a_delete_in(txn, coll, source)?;
+        }
         // A record the join put into the state, by a writer's entry, a snapshot page or a repair (and the fold above,
         // which went through the incoming state): an entry of this member's own for it. A snapshot document is state
         // and not history, but the member's own loss entry is its own, so it is appended whatever the position.

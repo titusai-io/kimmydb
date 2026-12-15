@@ -176,6 +176,7 @@ pub(crate) fn plan_vector_documents(
     earliest_after_by_doc: &HashMap<(u64, Vec<u8>), Vec<VectorAfterEntry>>,
     memo: &mut crate::sync::Memo,
     parent_state: impl Fn(&CollectionMeta, &DocId, &[u8]) -> Result<ParentAtTarget>,
+    unheard_at_target: impl Fn(&CollectionMeta, &[u8], &VectorRecord) -> Result<bool>,
     unrecoverable: &mut Vec<(u64, String)>,
 ) -> Result<VectorRewindPlan> {
     let collections_by_name: HashMap<(&str, &str), &CollectionMeta> =
@@ -408,10 +409,21 @@ pub(crate) fn plan_vector_documents(
         let mut refused_list: Vec<Candidate> = Vec::new();
         let mut guard_list: Vec<SetHead> = Vec::new();
 
+        // A record of a life the parent, as the rewind leaves it, has not heard of is never a candidate: this member
+        // held it aside (`crate::vector_aside`), and a set of such a life is never stored.
+        let aside_at_target = |record: &VectorRecord| -> Result<bool> {
+            match parent {
+                Some(parent) if !record.marker && !record.source_lives.is_empty() => {
+                    unheard_at_target(parent, &source_key, record)
+                }
+                _ => Ok(false),
+            }
+        };
+
         // Unapplied oplog entries <= T (history already struck during oplog scan).
         if let Some(entries) = doc_log {
             for item in entries {
-                if !item.never_applied {
+                if !item.never_applied || aside_at_target(&item.record)? {
                     continue;
                 }
                 let Some(id) = &item.entry.doc_id else { continue };
@@ -484,6 +496,11 @@ pub(crate) fn plan_vector_documents(
                         continue;
                     }
                     let Ok(key) = crate::docs::doc_key(&row.id) else { continue };
+                    if let Some(logged) = log_by_key_stamp.get(&(key.clone(), row.stamp))
+                        && aside_at_target(&logged.record)?
+                    {
+                        continue;
+                    }
                     let row_source = resolve_source(&key, row.stamp, row.empty_set.as_ref());
                     let is_empty_set = row.empty_set.is_some()
                         || log_by_key_stamp

@@ -1076,6 +1076,8 @@ const LISTED_DECODERS: &[&str] = &[
     "kimmy-storage/src/empty_collector.rs::empty_set_of",
     "kimmy-storage/src/late_drop.rs::walk_the_shadows_sources",
     "kimmy-storage/src/rewind.rs::rewind_to_with",
+    "kimmy-storage/src/vector_aside.rs::read_row",
+    "kimmy-storage/src/vector_aside.rs::vector_records_aside",
     "kimmy-storage/src/vector_rewind.rs::entry_source",
     "kimmy-storage/src/vector_rewind.rs::plan_vector_documents",
     "kimmy-storage/src/vector_set.rs::read_run_in",

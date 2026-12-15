@@ -98,6 +98,42 @@ const STOP_AWARE_WALKS: &[&str] = &[
 /// `(file::function, why it cannot hold a stop up)`.
 const BOUNDED_READS: &[(&str, &str)] = &[
     (
+        "vector_aside::side_rows_of_in",
+        "the records one document holds aside, one run of the side: at most one set per list of lives of the document, each of its chunks (ADR-287)",
+    ),
+    (
+        "vector_aside::Engine::vector_records_aside",
+        "the records one document holds aside, one run of the side, as side_rows_of_in reads them (ADR-287)",
+    ),
+    (
+        "vector_aside::Engine::collect_aside_chunk",
+        "one chunk of the retention pass's walk of the side: at most ASIDE_COLLECT_CHUNK rows from the pass's resume cursor, one transaction of the retention writer, let go between two, and the run of each document whose records it judges by their time aside, which go together; the pass asks check_walk first and visits at most ASIDE_SCAN_BUDGET rows (ADR-151, ADR-287)",
+    ),
+    (
+        "vector_aside::shadow_by_id_in",
+        "the collection registry: one row per collection, however many documents, read once per vector collection in a chunk of the retention pass (ADR-287)",
+    ),
+    (
+        "vector_aside::Engine::rewind_vector_aside_in",
+        "the side, read once in a rewind, an offline operation that serves no client; bounded as the side is (ADR-287)",
+    ),
+    (
+        "vector_aside::remove_collection_chunk",
+        "one chunk of a drop's purge: at most the chunk's limit of rows, as the purge reads every other table (ADR-287)",
+    ),
+    (
+        "vector_aside::holds_rows_of",
+        "one row of each side table: the first at or after the collection's key, to say whether a purge is owed them (ADR-287)",
+    ),
+    (
+        "vector_widen_tests::an_unreadable_row_of_the_documents_aside_is_skipped",
+        "test code rewriting the documents aside of a store it wrote itself: one document",
+    ),
+    (
+        "vector_widen_tests::live_rows",
+        "test code counting the stored rows of one vector collection of a store it wrote itself: a handful",
+    ),
+    (
         "cut_origin_tests::dropped_index_stamps",
         "test code reading the dropped-index records of one collection in a store it wrote itself",
     ),

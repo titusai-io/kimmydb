@@ -542,6 +542,18 @@ impl Engine {
         }
 
         let vector_plan = {
+            // The record each `field` parent document this rewind changes is left with (`None`: no row), so a vector
+            // record is judged against the lives the parent will hold.
+            let planned_field_records: HashMap<DocKey, Option<&kimmy_core::DocRecord>> = plan
+                .iter()
+                .filter_map(|(key, change)| match change {
+                    Planned::Field(FieldTarget::Gone) => Some((key.clone(), None)),
+                    Planned::Field(FieldTarget::Record { record, .. }) => {
+                        Some((key.clone(), Some(record)))
+                    }
+                    Planned::Entry(_) => None,
+                })
+                .collect();
             let read_txn = self.db().begin_read()?;
             let docs_table = read_txn.open_table(tables::DOCS)?;
             crate::vector_rewind::plan_vector_documents(
@@ -569,6 +581,25 @@ impl Engine {
                         }
                         None => Ok(crate::vector_rewind::ParentAtTarget::Absent),
                     }
+                },
+                |parent, source_key, record| {
+                    if parent.merge_policy != MergePolicy::Field {
+                        return Ok(false);
+                    }
+                    let state = match planned_field_records.get(&(parent.id.0, source_key.to_vec()))
+                    {
+                        Some(None) => None,
+                        Some(Some(at_target)) => self.life_state_of_record(parent, at_target)?,
+                        None => match docs_table.get((parent.id.0, source_key))? {
+                            Some(raw) => self.life_state_of_record(
+                                parent,
+                                &codec::decode_doc_record_with_meta(raw.value())?,
+                            )?,
+                            None => None,
+                        },
+                    };
+                    // No state of the document at the target: none of its lives is heard of.
+                    Ok(state.is_none_or(|state| state.unheard(&record.source_lives)))
                 },
                 &mut unrecoverable,
             )?
@@ -819,6 +850,8 @@ impl Engine {
             // RW7 (b): trim removal/refusal records minted strictly above `until` BEFORE the
             // commit flushes RW7 (a)'s newly noted removals.
             crate::vector_removal::trim_above(&txn, until, &restored_vector_rows)?;
+            // The records aside stamped above the target go with their entries, removed below.
+            self.rewind_vector_aside_in(&txn, until)?;
 
             let docs = txn.open_table(tables::DOCS)?;
             // The undone future must leave the log as well: an entry describing

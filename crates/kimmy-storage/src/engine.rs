@@ -241,7 +241,7 @@ pub struct Engine {
     /// How far ahead of this member's physical clock a replicated entry or state of a `field`
     /// collection may be, in milliseconds (U1, `storage.max_clock_skew_secs`). Set from
     /// configuration at startup; a local setting, not replicated.
-    max_clock_skew_ms: std::sync::atomic::AtomicU64,
+    pub(crate) max_clock_skew_ms: std::sync::atomic::AtomicU64,
     /// How long after a burial by the register the purger leaves the buried physical's rows alone, in milliseconds
     /// (`server.request_timeout_secs`, ADR-272 decision 5): what a request that resolved the name before the burial may still read.
     /// Local to this member, never replicated. Zero removes nothing from the purger's schedule.
@@ -254,6 +254,24 @@ pub struct Engine {
     /// Wakes the embedding worker when a chunk stored over a tombstone marks a document's cleanup
     /// due in [`tables::VECTOR_CLEANUP_DUE`].
     vector_cleanup_wake: tokio::sync::Notify,
+    /// The records [`tables::VECTOR_ASIDE`] holds, as the last commit left it (`crate::vector_aside`): read at open
+    /// and moved by each commit that holds or takes one. While it is zero, a write notes no document for promotion.
+    aside_rows: std::sync::atomic::AtomicI64,
+    /// What became of the records held aside since this member opened (`kimmy_vector_aside_total`), moved by each
+    /// commit once it has landed.
+    pub(crate) aside_counts: crate::vector_aside::Counts,
+    /// The rows of the side that did not decode and were skipped, since this member opened.
+    pub(crate) aside_unreadable: std::sync::atomic::AtomicU64,
+    /// Where the retention pass's walk of the side resumes: the last row it visited, or `None` to start from the top.
+    /// In memory, as `gc_scan_cursor` is.
+    pub(crate) aside_scan_cursor: parking_lot::Mutex<Option<(u64, Vec<u8>)>>,
+    /// Test-only: a commit offers nothing aside to the door, so a test can see the retention pass promote.
+    #[cfg(test)]
+    pub(crate) promotion_at_commit_off: std::sync::atomic::AtomicBool,
+    /// Test-only: a retention pass over the side begins a pull once it has walked this many chunks (0: never), so a
+    /// test can see each chunk read the pulls again.
+    #[cfg(test)]
+    pub(crate) aside_chunks_before_a_pull: std::sync::atomic::AtomicUsize,
     /// `K` and the cut a `field` collection created HERE takes at creation (`storage.loss_records_per_document`,
     /// `storage.loss_value_cut_bytes`): local configuration, read at creation only, like `R`.
     default_loss_cap: std::sync::atomic::AtomicU32,
@@ -1318,6 +1336,17 @@ pub(crate) struct WriteTxn<'a> {
     /// that ended a set and was not stored): their generation moves once the commit has landed, as a stored row's does
     /// ([`Engine::report_remote_write`]).
     vector_removed_shadows: parking_lot::Mutex<std::collections::BTreeSet<CollectionId>>,
+    /// The documents, as (collection id, key), whose stored record this transaction wrote while the side held a record
+    /// or this transaction held one: [`Self::commit`] offers the records aside of each to the door
+    /// (`crate::vector_aside`, AS-2). Noted by every write of the documents table ([`crate::live_count::put_record`]).
+    states_written: parking_lot::Mutex<std::collections::BTreeSet<(u64, Vec<u8>)>>,
+    /// How many records this transaction put on the side less those it took off, and whether it touched the side at
+    /// all: the engine's count moves by it once the commit has landed.
+    aside_rows: std::sync::atomic::AtomicI64,
+    aside_touched: std::sync::atomic::AtomicBool,
+    /// What became of the records aside this transaction held, stored, refused or collected: the engine's counts move by
+    /// it once the commit has landed, and an abort or a failed commit counts nothing.
+    aside_outcomes: crate::vector_aside::Counts,
     /// The vector rows this transaction removed, by document, for [`Self::commit`] to name in one removal record each,
     /// after the last row (`crate::vector_removal`).
     vector_removals: parking_lot::Mutex<crate::vector_removal::Pending>,
@@ -1468,6 +1497,37 @@ impl WriteTxn<'_> {
         self.engine
     }
 
+    /// Whether a write of a document's stored record must be noted for promotion: the side holds a record, or this
+    /// transaction put one there. One load on every write of the documents table, and nothing more while the side is
+    /// empty, which is the state at rest.
+    pub(crate) fn watches_the_side(&self) -> bool {
+        self.aside_touched.load(std::sync::atomic::Ordering::Relaxed)
+            || self.engine.aside_rows.load(std::sync::atomic::Ordering::Relaxed) > 0
+    }
+
+    /// Note that this transaction wrote the stored record at `key` of `collection` ([`Self::states_written`]).
+    pub(crate) fn note_state_written(&self, collection: u64, key: &[u8]) {
+        #[cfg(test)]
+        crate::vector_aside::side_work::note();
+        self.states_written.lock().insert((collection, key.to_vec()));
+    }
+
+    /// The documents noted by [`Self::note_state_written`], taken.
+    pub(crate) fn take_states_written(&self) -> std::collections::BTreeSet<(u64, Vec<u8>)> {
+        std::mem::take(&mut *self.states_written.lock())
+    }
+
+    /// Note that this transaction moved the side's count by `delta` records.
+    pub(crate) fn note_aside_rows(&self, delta: i64) {
+        self.aside_touched.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.aside_rows.fetch_add(delta, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Note what became of one record aside in this transaction ([`Self::aside_outcomes`]).
+    pub(crate) fn note_aside_outcome(&self, outcome: crate::vector_aside::Outcome) {
+        self.aside_outcomes.note(outcome, 1);
+    }
+
     /// The pending removal records of this transaction (`crate::vector_removal`).
     pub(crate) fn vector_removals(&self) -> &parking_lot::Mutex<crate::vector_removal::Pending> {
         &self.vector_removals
@@ -1516,6 +1576,11 @@ impl WriteTxn<'_> {
         // configured a collector, and if none is configured this is the same
         // disabled-span check every other `tracing` call site already pays.
         let _span = tracing::info_span!("storage.commit").entered();
+        // The records aside whose lives this transaction made heard of go to the door first (AS-2): what they store and
+        // remove is still work for the marks and the removal records below.
+        self.engine.promote_aside_in(&self)?;
+        let aside_moved = self.aside_rows.load(std::sync::atomic::Ordering::Relaxed);
+        let aside_outcomes = self.aside_outcomes.read();
         // Still work: it reads documents and vectors and writes the marks, after every row the transaction stores.
         let rows = std::mem::take(&mut *self.replicated_vector_rows.lock());
         for (db, collection, source) in &rows {
@@ -1611,6 +1676,15 @@ impl WriteTxn<'_> {
             engine.commits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             #[cfg(any(test, feature = "test-hooks"))]
             crate::register_detector::commit_hooks::after_commit();
+            // Moved once the inner commit has landed, when what it held and took off the side is visible: the gauge and
+            // the counts say what a reader sees. A commit that fails before it lands moves neither. A coalesced commit
+            // that has landed moves both, and can still answer `OutcomeUnknown` below, when the flush that was to make
+            // it durable fails: the storage has failed then, and a reopen counts the side again from the table
+            // (ADR-188).
+            if aside_moved != 0 {
+                engine.aside_rows.fetch_add(aside_moved, std::sync::atomic::Ordering::Relaxed);
+            }
+            engine.aside_counts.add(aside_outcomes);
             // The rows a door removed that no stored row reports: the index is told once the commit has landed, never before.
             for shadow in std::mem::take(&mut *self.vector_removed_shadows.lock()) {
                 engine.bump_vector_generation(shadow);
@@ -2158,6 +2232,8 @@ impl Engine {
             crate::register::open_tables(&txn)?;
             let _ = txn.open_table(tables::PURGE_NOT_BEFORE)?;
             let _ = txn.open_table(tables::VECTOR_CLEANUP_DUE)?;
+            let _ = txn.open_table(tables::VECTOR_ASIDE)?;
+            let _ = txn.open_table(tables::VECTOR_ASIDE_DOCS)?;
             let _ = txn.open_table(tables::REGISTER_REPAIR_RECORDS)?;
             // The first write of a start that decided the rebuild is forced:
             // from here the store says "rebuild required" whatever any exit
@@ -2273,6 +2349,8 @@ impl Engine {
                 .min()
                 .unwrap_or(if minted { Hlc::ZERO } else { epoch.start_hlc() })
         };
+        let aside_rows_at_open =
+            i64::try_from(crate::vector_aside::rows_at_open(&db)?).unwrap_or(i64::MAX);
         let engine = Self {
             db,
             health,
@@ -2315,6 +2393,14 @@ impl Engine {
                 crate::field_write::DEFAULT_JOIN_RETENTION_MS,
             ),
             vector_cleanup_wake: tokio::sync::Notify::new(),
+            aside_rows: std::sync::atomic::AtomicI64::new(aside_rows_at_open),
+            aside_counts: Default::default(),
+            aside_unreadable: std::sync::atomic::AtomicU64::new(0),
+            aside_scan_cursor: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            promotion_at_commit_off: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            aside_chunks_before_a_pull: std::sync::atomic::AtomicUsize::new(0),
             default_loss_cap: std::sync::atomic::AtomicU32::new(
                 kimmy_core::LossLimits::DEFAULT.cap.into(),
             ),
@@ -6086,6 +6172,10 @@ impl Engine {
             replicated_vector_rows: Default::default(),
             replicated_vector_chunks: Default::default(),
             vector_removed_shadows: Default::default(),
+            states_written: Default::default(),
+            aside_rows: std::sync::atomic::AtomicI64::new(0),
+            aside_touched: std::sync::atomic::AtomicBool::new(false),
+            aside_outcomes: Default::default(),
             vector_removals: Default::default(),
             state_applied: Default::default(),
             for_webhooks_noted: Default::default(),
@@ -6099,6 +6189,11 @@ impl Engine {
             settled_changed: std::sync::atomic::AtomicBool::new(false),
             hold_purge: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// The records the side holds, as the last commit left them (`crate::vector_aside`).
+    pub(crate) fn aside_rows(&self) -> u64 {
+        u64::try_from(self.aside_rows.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0)
     }
 
     /// The durability class this engine commits under (ADR-088).
@@ -8809,7 +8904,11 @@ impl Engine {
             return Ok(false);
         }
         let indexes = txn.open_table(tables::INDEX_ENTRIES)?;
-        Ok(indexes.range(index_range(id))?.next().is_none())
+        if indexes.range(index_range(id))?.next().is_some() {
+            return Ok(false);
+        }
+        // The vector records held aside under its id, as a vector collection or as a parent (`vector_aside`).
+        Ok(!crate::vector_aside::holds_rows_of(&txn, id.0)?)
     }
 
     /// One chunk of a purge: at most [`DROP_PURGE_CHUNK`] rows in one
@@ -8892,6 +8991,12 @@ impl Engine {
                 // What was recorded of the collected entries of its documents goes with the collection, in
                 // chunks like the documents (`missing.rs`).
                 removed += crate::missing::remove_collection_chunk(
+                    &txn,
+                    id.0,
+                    DROP_PURGE_CHUNK.saturating_sub(removed),
+                )?;
+                // The vector records held aside under its id, as a vector collection or as a parent (`vector_aside`).
+                removed += crate::vector_aside::remove_collection_chunk(
                     &txn,
                     id.0,
                     DROP_PURGE_CHUNK.saturating_sub(removed),

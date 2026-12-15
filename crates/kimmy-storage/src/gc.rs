@@ -142,6 +142,8 @@ impl Engine {
         self.collect_vector_removals(oplog_cutoff)?;
         // The empty sets of the vector collections go when the tombstone horizon reaches their set id.
         self.collect_empty_sets(tombstone_cutoff)?;
+        // The records held aside whose lives never came, or whose collection went (AS-5).
+        self.collect_vector_aside(now_ms)?;
         if oplog_removed > 0 {
             self.trim_violation_rows()?;
         }

@@ -186,6 +186,14 @@ pub struct StorageReadings {
     pub vector_source_refusals: u64,
     /// Documents whose client-written vectors were removed for it (`Engine::client_vectors_removed`; ADR-231).
     pub vector_client_vectors_removed: u64,
+    /// Vector records held aside now (`Engine::vector_rows_aside`; ADR-287): the gauge `kimmy_vector_rows_aside`.
+    pub vector_rows_aside: u64,
+    /// What became of the records held aside since start (`Engine::vector_aside_counts`; ADR-287): the series
+    /// `kimmy_vector_aside_total{outcome}`.
+    pub vector_aside: kimmy_storage::vector_aside::AsideCounts,
+    /// Rows of the side that did not decode and were skipped, since start (`Engine::vector_aside_unreadable`;
+    /// ADR-287): the series `kimmy_vector_aside_unreadable_total`. A monotonic count; expected 0.
+    pub vector_aside_unreadable: u64,
     /// Standing lives the register buried, by the route that buried them (`Engine::register_life_burials`): the series
     /// `kimmy_register_life_burials_total{by}`. A monotonic count; expected 0.
     pub register_life_burials: Vec<(&'static str, u64)>,
@@ -765,6 +773,12 @@ pub struct MetricsSnapshot {
     pub embed_removed_text_not_sent: u64,
     pub vector_source_refusals: u64,
     pub vector_client_vectors_removed: u64,
+    /// `kimmy_vector_rows_aside`: vector records held aside now (ADR-287).
+    pub vector_rows_aside: u64,
+    /// `kimmy_vector_aside_total{outcome}`, in the order of `kimmy_storage::vector_aside::ASIDE_OUTCOMES`.
+    pub vector_aside: [u64; 4],
+    /// `kimmy_vector_aside_unreadable_total`: rows of the side skipped as undecodable (ADR-287).
+    pub vector_aside_unreadable: u64,
     pub embed_failures: u64,
     /// Transport failures among `embed_failures`, in the order connect,
     /// timeout, reset, other.
@@ -1887,6 +1901,9 @@ impl Metrics {
                 .map_or(0, |c| c.removed_text_not_sent.load(Ordering::Relaxed)),
             vector_source_refusals: readings.vector_source_refusals,
             vector_client_vectors_removed: readings.vector_client_vectors_removed,
+            vector_rows_aside: readings.vector_rows_aside,
+            vector_aside: readings.vector_aside.by_outcome(),
+            vector_aside_unreadable: readings.vector_aside_unreadable,
             embed_failures: self
                 .vector_counters
                 .get()
@@ -2459,6 +2476,15 @@ impl Metrics {
              # HELP kimmy_vector_client_vectors_removed_total Documents whose client-written vectors this member removed because they were made from what a drop of the collection removed. Each has no vector until its client writes one again.\n\
              # TYPE kimmy_vector_client_vectors_removed_total counter\n\
              kimmy_vector_client_vectors_removed_total {vector_client_vectors_removed}\n\
+             # HELP kimmy_vector_rows_aside Vector records this member holds aside: records from another member, of a document of merge policy field, that name a life of the document this member has not heard of, or that rank below the stored set and name a life it does not. Each is stored once its lives are heard of, refused and named, or collected. It can be non-zero at rest: where two lives of a document both stand, the lower set stays aside. It holds at most one set per list of lives of a document, and only until the winning set goes, a set naming both lives is stored, the lives end, or the collection goes.\n\
+             # TYPE kimmy_vector_rows_aside gauge\n\
+             kimmy_vector_rows_aside {vector_rows_aside}\n\
+             # HELP kimmy_vector_aside_total Vector records this member held aside, and what became of them: held when one went aside, stored when its lives were heard of and the door stored it, refused when it was refused and named, collected when it was removed without being stored, by the retention pass (its collection gone, history, or its lives never heard of) or by a drop's purge.\n\
+             # TYPE kimmy_vector_aside_total counter\n\
+             {vector_aside_lines}\
+             # HELP kimmy_vector_aside_unreadable_total Rows of the vector side, records held aside or the documents that name them, that did not decode and were skipped, counted each time a read skips one, since start. Expected 0: a non-zero value means a damaged side row was skipped. The record it held is neither stored nor collected by time; a drop of its collection removes it. Each skip is logged at WARN.\n\
+             # TYPE kimmy_vector_aside_unreadable_total counter\n\
+             kimmy_vector_aside_unreadable_total {vector_aside_unreadable}\n\
              # HELP kimmy_embed_failures_total Failed provider calls, including each retry, and calls whose endpoint lookup failed before any request was made. Climbing while embed_documents stays flat is a provider outage.\n\
              # TYPE kimmy_embed_failures_total counter\n\
              kimmy_embed_failures_total {embed_failures}\n\
@@ -2660,6 +2686,13 @@ impl Metrics {
             snapshot_listed_stage_left = readings.snapshot_listed_stages_left,
             vector_source_refusals = readings.vector_source_refusals,
             vector_client_vectors_removed = readings.vector_client_vectors_removed,
+            vector_rows_aside = readings.vector_rows_aside,
+            vector_aside_lines = kimmy_storage::vector_aside::ASIDE_OUTCOMES
+                .iter()
+                .zip(readings.vector_aside.by_outcome())
+                .map(|(outcome, n)| format!("kimmy_vector_aside_total{{outcome=\"{outcome}\"}} {n}\n"))
+                .collect::<String>(),
+            vector_aside_unreadable = readings.vector_aside_unreadable,
             register_hidden_creations = readings.register_hidden_creations,
             sync_reserved_names_refused = readings.sync_reserved_names_refused,
             register_life_burial_lines = kimmy_storage::LIFE_BURIAL_LABELS
@@ -3823,6 +3856,14 @@ mod tests {
             snapshot_listed_stages_left: 8_263,
             vector_source_refusals: 8_401,
             vector_client_vectors_removed: 8_402,
+            vector_rows_aside: 8_403,
+            vector_aside: kimmy_storage::vector_aside::AsideCounts {
+                held: 8_404,
+                stored: 8_405,
+                refused: 8_406,
+                collected: 8_407,
+            },
+            vector_aside_unreadable: 8_408,
             register_life_burials: vec![("seed", 8_264), ("drop", 8_265)],
             register_hidden_creations: 8_267,
             sync_reserved_names_refused: 8_266,
@@ -4789,6 +4830,18 @@ kimmy_vector_source_refusals_total 8401
 # HELP kimmy_vector_client_vectors_removed_total Documents whose client-written vectors this member removed because they were made from what a drop of the collection removed. Each has no vector until its client writes one again.
 # TYPE kimmy_vector_client_vectors_removed_total counter
 kimmy_vector_client_vectors_removed_total 8402
+# HELP kimmy_vector_rows_aside Vector records this member holds aside: records from another member, of a document of merge policy field, that name a life of the document this member has not heard of, or that rank below the stored set and name a life it does not. Each is stored once its lives are heard of, refused and named, or collected. It can be non-zero at rest: where two lives of a document both stand, the lower set stays aside. It holds at most one set per list of lives of a document, and only until the winning set goes, a set naming both lives is stored, the lives end, or the collection goes.
+# TYPE kimmy_vector_rows_aside gauge
+kimmy_vector_rows_aside 8403
+# HELP kimmy_vector_aside_total Vector records this member held aside, and what became of them: held when one went aside, stored when its lives were heard of and the door stored it, refused when it was refused and named, collected when it was removed without being stored, by the retention pass (its collection gone, history, or its lives never heard of) or by a drop's purge.
+# TYPE kimmy_vector_aside_total counter
+kimmy_vector_aside_total{outcome=\"held\"} 8404
+kimmy_vector_aside_total{outcome=\"stored\"} 8405
+kimmy_vector_aside_total{outcome=\"refused\"} 8406
+kimmy_vector_aside_total{outcome=\"collected\"} 8407
+# HELP kimmy_vector_aside_unreadable_total Rows of the vector side, records held aside or the documents that name them, that did not decode and were skipped, counted each time a read skips one, since start. Expected 0: a non-zero value means a damaged side row was skipped. The record it held is neither stored nor collected by time; a drop of its collection removes it. Each skip is logged at WARN.
+# TYPE kimmy_vector_aside_unreadable_total counter
+kimmy_vector_aside_unreadable_total 8408
 # HELP kimmy_embed_failures_total Failed provider calls, including each retry, and calls whose endpoint lookup failed before any request was made. Climbing while embed_documents stays flat is a provider outage.
 # TYPE kimmy_embed_failures_total counter
 kimmy_embed_failures_total 306
@@ -5568,6 +5621,11 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             "kimmy_vector_client_vectors_removed_total {}\n",
             s.vector_client_vectors_removed
         ));
+        expect(&format!("kimmy_vector_rows_aside {}\n", s.vector_rows_aside));
+        for (outcome, n) in kimmy_storage::vector_aside::ASIDE_OUTCOMES.iter().zip(s.vector_aside) {
+            expect(&format!("kimmy_vector_aside_total{{outcome=\"{outcome}\"}} {n}\n"));
+        }
+        expect(&format!("kimmy_vector_aside_unreadable_total {}\n", s.vector_aside_unreadable));
         expect(&format!("kimmy_embed_failures_total {}\n", s.embed_failures));
         expect(&format!("kimmy_embed_provider_requests_total {}\n", s.embed_provider_requests));
         expect(&format!("kimmy_embed_provider_tokens_total {}\n", s.embed_provider_tokens));
@@ -5694,6 +5752,11 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             "kimmy_vector_client_vectors_removed_total {}\n",
             s.vector_client_vectors_removed
         ));
+        expect(&format!("kimmy_vector_rows_aside {}\n", s.vector_rows_aside));
+        for (outcome, n) in kimmy_storage::vector_aside::ASIDE_OUTCOMES.iter().zip(s.vector_aside) {
+            expect(&format!("kimmy_vector_aside_total{{outcome=\"{outcome}\"}} {n}\n"));
+        }
+        expect(&format!("kimmy_vector_aside_unreadable_total {}\n", s.vector_aside_unreadable));
         expect(&format!("kimmy_embed_failures_total {}\n", s.embed_failures));
         for (kind, failures) in kimmy_vector::TransportKind::ALL.iter().zip(s.embed_transport) {
             expect(&format!(
@@ -5922,6 +5985,10 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
                 + 1
                 // Vectors made from what a drop removed (ADR-231): not sent to be made, refused, and a client's removed.
                 + 3
+                // The vector records held aside, what became of them, by outcome, and the rows skipped (ADR-287).
+                + 1
+                + kimmy_storage::vector_aside::ASIDE_OUTCOMES.len()
+                + 1
                 // Peer connections this node failed to serve, by reason.
                 + kimmy_cluster::ServeFailure::COUNT
                 // Accept errors a listener had, by listener.

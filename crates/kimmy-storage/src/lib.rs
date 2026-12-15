@@ -89,6 +89,7 @@ pub mod tables;
 pub mod test_pull;
 mod tombstone_horizon;
 pub mod validator;
+pub mod vector_aside;
 mod vector_removal;
 mod vector_rewind;
 mod vector_set;
@@ -667,6 +668,10 @@ mod st_s2_tests;
 #[cfg(test)]
 mod st_v1_tests;
 #[cfg(test)]
+mod vector_aside_tests;
+#[cfg(test)]
 mod vector_cutoff_tests;
 #[cfg(test)]
 mod vector_lives_tests;
+#[cfg(test)]
+mod vector_widen_tests;

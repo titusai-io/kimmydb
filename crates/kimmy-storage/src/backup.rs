@@ -116,6 +116,10 @@ const T_REGISTER_DROPS: u8 = 23;
 const T_VECTOR_REMOVALS: u8 = 24;
 // Durable pending register repair records created at confirmation of a register finding or door stop.
 const T_REGISTER_REPAIR_RECORDS: u8 = 25;
+// The vector records held aside and the documents they are of (`vector_aside`): their entries are covered by this member's
+// vectors, so no member sends them again, and a restore that dropped them would lose them for good.
+const T_VECTOR_ASIDE: u8 = 26;
+const T_VECTOR_ASIDE_DOCS: u8 = 27;
 
 /// What a backup or restore moved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -238,6 +242,16 @@ impl Engine {
         simple!(T_VECTOR_REMOVALS, tables::VECTOR_REMOVALS, <[u8]>::to_vec);
         simple!(T_REGISTER_REPAIR_RECORDS, tables::REGISTER_REPAIR_RECORDS, |k: u64| {
             k.to_be_bytes().to_vec()
+        });
+        simple!(T_VECTOR_ASIDE, tables::VECTOR_ASIDE, |k: (u64, &[u8])| {
+            let mut out = k.0.to_be_bytes().to_vec();
+            out.extend_from_slice(k.1);
+            out
+        });
+        simple!(T_VECTOR_ASIDE_DOCS, tables::VECTOR_ASIDE_DOCS, |k: (u64, &[u8])| {
+            let mut out = k.0.to_be_bytes().to_vec();
+            out.extend_from_slice(k.1);
+            out
         });
         // An index tombstone travels for the reason a collection's does: a
         // restore that forgot it would rebuild the index on the next replay
@@ -533,6 +547,8 @@ fn restore_to_temp(
             let mut unapplied = txn.open_table(tables::OPLOG_UNAPPLIED)?;
             let mut removals = txn.open_table(tables::VECTOR_REMOVALS)?;
             let mut repair_records = txn.open_table(tables::REGISTER_REPAIR_RECORDS)?;
+            let mut aside = txn.open_table(tables::VECTOR_ASIDE)?;
+            let mut documents_aside = txn.open_table(tables::VECTOR_ASIDE_DOCS)?;
             crate::register::open_tables(&txn)?;
             crate::ended_marks::open_tables(&txn)?;
 
@@ -595,6 +611,16 @@ fn restore_to_temp(
                     T_MISSING_THROUGH => {
                         let (id, rest) = split_u64(&key)?;
                         missing.insert((id, rest), value.as_slice())?;
+                    }
+                    T_VECTOR_ASIDE => {
+                        let (id, rest) = split_u64(&key)?;
+                        let row =
+                            crate::vector_aside::restored_row(&value, crate::physical_now_ms())?;
+                        aside.insert((id, rest), row.as_slice())?;
+                    }
+                    T_VECTOR_ASIDE_DOCS => {
+                        let (id, rest) = split_u64(&key)?;
+                        documents_aside.insert((id, rest), value.as_slice())?;
                     }
                     T_INDEX_ENTRIES => {
                         let (coll, rest) = split_u64(&key)?;
@@ -889,6 +915,8 @@ mod tests {
         "REGISTER_DROPS",
         "VECTOR_REMOVALS",
         "REGISTER_REPAIR_RECORDS",
+        "VECTOR_ASIDE",
+        "VECTOR_ASIDE_DOCS",
     ];
 
     /// The tables it does not, and why. Each is node-local or derived; the doc

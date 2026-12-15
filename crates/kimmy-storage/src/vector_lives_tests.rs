@@ -16,7 +16,7 @@ use kimmy_core::{
 
 use crate::{CollectionMeta, Engine, WalkScope};
 
-fn config() -> VectorConfig {
+pub(crate) fn config() -> VectorConfig {
     VectorConfig {
         fields: vec!["text".into()],
         provider: ProviderConfig::Byo {},
@@ -28,43 +28,43 @@ fn config() -> VectorConfig {
     }
 }
 
-fn later() {
+pub(crate) fn later() {
     std::thread::sleep(Duration::from_millis(10));
 }
 
-struct Member {
-    engine: Arc<Engine>,
+pub(crate) struct Member {
+    pub(crate) engine: Arc<Engine>,
     _dir: tempfile::TempDir,
 }
 
-fn member() -> Member {
+pub(crate) fn member() -> Member {
     let dir = tempfile::tempdir().unwrap();
     let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
     Member { engine, _dir: dir }
 }
 
-fn orders(e: &Engine) -> CollectionMeta {
+pub(crate) fn orders(e: &Engine) -> CollectionMeta {
     e.get_collection("shop", "orders").unwrap()
 }
 
-fn shadow(e: &Engine) -> CollectionMeta {
+pub(crate) fn shadow(e: &Engine) -> CollectionMeta {
     e.vector_collection("shop", "orders").unwrap().expect("premise: a vector collection")
 }
 
-fn one() -> DocId {
+pub(crate) fn one() -> DocId {
     DocId::Int64(1)
 }
 
-fn everything(e: &Engine) -> Vec<OplogEntry> {
+pub(crate) fn everything(e: &Engine) -> Vec<OplogEntry> {
     e.entries_for_peer(Hlc::ZERO, 10_000, WalkScope::Background).unwrap().entries
 }
 
-fn takes(m: &Member, entries: &[OplogEntry]) {
+pub(crate) fn takes(m: &Member, entries: &[OplogEntry]) {
     m.engine.apply_batch(entries).expect("premise: the batch is applied");
 }
 
 /// What `m` wrote itself of kind `kind`, in the collection of the documents.
-fn own(m: &Member, kind: OpKind) -> Vec<OplogEntry> {
+pub(crate) fn own(m: &Member, kind: OpKind) -> Vec<OplogEntry> {
     let orders = orders(&m.engine).id;
     everything(&m.engine)
         .into_iter()
@@ -72,7 +72,7 @@ fn own(m: &Member, kind: OpKind) -> Vec<OplogEntry> {
         .collect()
 }
 
-fn the_life_of(m: &Member) -> Stamp {
+pub(crate) fn the_life_of(m: &Member) -> Stamp {
     let read = m.engine.read_source(&orders(&m.engine), &one(), &[]).unwrap().expect("premise");
     assert_eq!(read.lives.len(), 1, "premise: one life stands: {read:?}");
     read.lives[0]
@@ -119,7 +119,7 @@ fn a_set_that_names(x: &Member, lives: Vec<Stamp>, from: Stamp) -> Vec<OplogEntr
         .collect()
 }
 
-fn texts(e: &Engine) -> Vec<String> {
+pub(crate) fn texts(e: &Engine) -> Vec<String> {
     e.get_vectors(&shadow(e), &one()).unwrap().into_iter().map(|r| r.text).collect()
 }
 
@@ -178,9 +178,9 @@ fn two_alive_lives(u2_first: bool) -> Lives {
 }
 
 /// LF-d, first leg. A set that names two alive lives arrives at a member that holds the delete and one of them (ended by
-/// the delete) and not the other. The cleanup after the delete keeps it: it is made from a life this member has not heard
-/// of, which a delete it holds cannot have ended. The set's version is the tombstone's stamp, so a bound that reads the
-/// stamp alone removes it.
+/// the delete) and not the other. It is made from a life this member has not heard of, which a delete it holds cannot
+/// have ended: it goes aside (`vector_aside`), and the cleanup after the delete, which reads the stored rows, leaves it
+/// there. The set's version is the tombstone's stamp, so a bound that reads the stamp alone would remove it.
 #[test]
 fn a_cleanup_keeps_a_set_that_names_a_life_the_member_has_not_heard_of() {
     let w = two_alive_lives(false);
@@ -194,18 +194,24 @@ fn a_cleanup_keeps_a_set_that_names_a_life_the_member_has_not_heard_of() {
         "premise: the set's version is at or below the tombstone's stamp"
     );
     takes(&w.x, &w.the_set);
-    assert_eq!(texts(&w.x.engine), ["zero", "one"], "premise: X holds the set");
+    assert!(texts(&w.x.engine).is_empty(), "premise: X stores none of the set");
+    assert_eq!(set_aside(&w.x), w.the_set.len(), "premise: X holds the set aside");
     let (parent, shadow) = (orders(&w.x.engine), shadow(&w.x.engine));
     w.x.engine.delete_vectors_of_a_gone_document(&parent, &shadow, &one()).unwrap();
     assert_eq!(
-        texts(&w.x.engine),
-        ["zero", "one"],
+        set_aside(&w.x),
+        w.the_set.len(),
         "CLAIM (LF-d): the cleanup keeps a set made from a life it has not heard of"
     );
 }
 
+/// How many records of the document `m` holds aside.
+fn set_aside(m: &Member) -> usize {
+    m.engine.vector_records_aside(&shadow(&m.engine), &one()).unwrap().len()
+}
+
 /// LF-d, second leg, the stamps the other way round: the life X holds is the newer, and the set's version is above the
-/// tombstone's. It is kept whichever way the cleanup reads it, and stays kept when the cleanup reads lives.
+/// tombstone's. It goes aside, and the cleanup keeps it there.
 #[test]
 fn a_set_above_the_tombstone_that_names_an_unheard_of_life_is_kept_by_the_cleanup() {
     let w = two_alive_lives(true);
@@ -221,7 +227,7 @@ fn a_set_above_the_tombstone_that_names_an_unheard_of_life_is_kept_by_the_cleanu
     takes(&w.x, &w.the_set);
     let (parent, shadow) = (orders(&w.x.engine), shadow(&w.x.engine));
     w.x.engine.delete_vectors_of_a_gone_document(&parent, &shadow, &one()).unwrap();
-    assert_eq!(texts(&w.x.engine), ["zero", "one"], "CLAIM (LF-d, second leg): the set is kept");
+    assert_eq!(set_aside(&w.x), w.the_set.len(), "CLAIM (LF-d, second leg): the set is kept aside");
 }
 
 /// What a source read gives is of one moment: the lives are the ones alive in the state whose stamp and document it
@@ -580,7 +586,7 @@ fn a_late_chunk_of_a_life_dropped_below_the_horizon_is_removed_by_cleanup() {
 
 // -- The cleanup marker names the lives it ended ---------------------------------------------------------------------
 
-fn own_vector_entries(m: &Member) -> Vec<OplogEntry> {
+pub(crate) fn own_vector_entries(m: &Member) -> Vec<OplogEntry> {
     let shadow_id = shadow(&m.engine).id;
     let mut entries: Vec<OplogEntry> = everything(&m.engine)
         .into_iter()
@@ -592,7 +598,7 @@ fn own_vector_entries(m: &Member) -> Vec<OplogEntry> {
     entries
 }
 
-fn first_stored_record(m: &Member) -> Option<VectorRecord> {
+pub(crate) fn first_stored_record(m: &Member) -> Option<VectorRecord> {
     let key = VectorRecord::id(&ChunkSource::from(&one()), 0);
     m.engine
         .get(&shadow(&m.engine), &key)
@@ -602,8 +608,9 @@ fn first_stored_record(m: &Member) -> Option<VectorRecord> {
 
 /// X first held S (life L1) and cleaned it up after delete d + concurrent edit W on L1, so
 /// X holds a cleanup marker naming `[L1]` stamped with W's high stamp. Set N (new life L2, source
-/// stamp LOWER than the marker's) arrives at X: because the marker does not name L2, N replaces
-/// the marker and stands whole on X.
+/// stamp LOWER than the marker's) arrives at X before X hears of L2, and goes aside; when X hears of
+/// L2 it is offered to the door, and because the marker does not name L2, N replaces the marker and
+/// stands whole on X.
 #[test]
 fn a_set_of_a_life_not_named_by_the_held_marker_replaces_it_even_at_a_lower_stamp() {
     let (a, b, x) = (member(), member(), member());
@@ -645,14 +652,20 @@ fn a_set_of_a_life_not_named_by_the_held_marker_replaces_it_even_at_a_lower_stam
     assert_eq!(marker.source_lives, vec![l1], "premise: marker names only L1");
     assert!(marker.source_stamp() > n_from, "premise: marker stamp is above N's source stamp");
 
-    // N arrives at X (lower stamp, naming L2).
+    // N arrives at X (lower stamp, naming L2), which has not heard of L2: it goes aside.
     let n_entries = a_set_that_names(&x, vec![l2], n_from);
     takes(&x, &n_entries);
+    assert!(texts(&x.engine).is_empty(), "premise: X stores none of N before it hears of L2");
+    assert_eq!(set_aside(&x), n_entries.len(), "premise: N is aside on X");
+
+    // X hears of L2: N is offered to the door, against the marker.
+    takes(&x, &own(&a, OpKind::Insert));
     assert_eq!(
         texts(&x.engine),
         ["zero", "one"],
         "CLAIM: N replaces the marker and stands whole on X because the marker does not name L2"
     );
+    assert_eq!(set_aside(&x), 0, "CLAIM: X's side is empty");
 }
 
 /// X holds set S (naming L1) and has NOT received the delete. The cleanup marker of another
@@ -1082,14 +1095,62 @@ fn a_local_put_removes_held_ended_chunks_and_refuses_ended_life_chunks() {
     assert_eq!(stored[0].source_lives, vec![l2]);
 }
 
-/// Delete/re-insert race heal check: build the real end state of the race where member B holds
-/// only the cleanup marker for the old life while members A and C hold the new life's set N (a
-/// fixed point under anti-entropy, because B refused N's entries while lagging behind the delete).
-/// A client then puts the document's vectors again on A — the hardest member for the heal, because
-/// A is already healthy and the damaged member B must heal purely through replication — followed
-/// by a full anti-entropy exchange. Every member must end holding the new set whole.
-#[test]
-fn a_client_re_put_after_the_delete_reinsert_race_heals_every_member() {
+/// An anti-entropy exchange from `from` to `to`: only the entries above the receiver's witnessed vector.
+pub(crate) fn sync_from(to: &Member, from: &Member) {
+    let vv = to.engine.witnessed_vector().unwrap();
+    let batch: Vec<OplogEntry> = everything(&from.engine)
+        .into_iter()
+        .filter(|e| {
+            let origin = kimmy_core::Origin::new(e.stamp.node, e.stamp.epoch);
+            e.stamp.hlc > vv.get(origin)
+        })
+        .collect();
+    if !batch.is_empty() {
+        takes(to, &batch);
+    }
+}
+
+/// A client's set of two chunks for the document as `m` reads it now, put on `m`.
+pub(crate) fn a_client_puts(m: &Member, texts: [&str; 2], lean: f32) {
+    let read = m.engine.read_source(&orders(&m.engine), &one(), &[]).unwrap().unwrap();
+    let set = m.engine.new_vector_set();
+    let records: Vec<VectorRecord> = [0u32, 1]
+        .into_iter()
+        .map(|chunk| VectorRecord {
+            source: one(),
+            chunk,
+            source_hlc: read.stamp.hlc,
+            source_node: read.stamp.node,
+            source_epoch: read.stamp.epoch,
+            source_lives: read.lives.clone(),
+            marker: false,
+            set,
+            vector: vec![chunk as f32, lean, 1.0 - lean, 0.0],
+            text: texts[chunk as usize].to_string(),
+            config: None,
+            source_oldest: read.oldest,
+            text_fp: None,
+        })
+        .collect();
+    m.engine
+        .put_vectors_of_a_client(&orders(&m.engine), &shadow(&m.engine), &one(), &records)
+        .unwrap();
+}
+
+/// The delete/re-insert race, set up to the moment B meets it. A creates the document (life L1), and every member
+/// takes it. A deletes it (d) and inserts the `_id` again (life L2). D takes A's d and L2 and a client puts set N on D
+/// (lives [L2], new zero / new one). C, unaware of d, edits L1 at a stamp above N's version and a client puts set S on
+/// C (lives [L1], old zero / old one). B has taken nothing since the first insert.
+pub(crate) struct Race {
+    pub(crate) a: Member,
+    pub(crate) b: Member,
+    pub(crate) c: Member,
+    pub(crate) d: Member,
+    pub(crate) l1: Stamp,
+    pub(crate) l2: Stamp,
+}
+
+pub(crate) fn the_race() -> Race {
     let (a, b, c, d) = (member(), member(), member(), member());
     a.engine.create_collection_with_policy("shop", "orders", MergePolicy::Field, None).unwrap();
     a.engine.configure_vectors("shop", "orders", config()).unwrap();
@@ -1099,24 +1160,6 @@ fn a_client_re_put_after_the_delete_reinsert_race_heals_every_member() {
     takes(&b, &base);
     takes(&c, &base);
     takes(&d, &base);
-
-    // Realistic anti-entropy exchange: deliver only entries above the receiver's witnessed vector.
-    let sync_from = |to: &Member, from: &Member| {
-        let vv = to.engine.witnessed_vector().unwrap();
-        let batch: Vec<OplogEntry> = everything(&from.engine)
-            .into_iter()
-            .filter(|e| {
-                let origin = kimmy_core::Origin::new(e.stamp.node, e.stamp.epoch);
-                e.stamp.hlc > vv.get(origin)
-            })
-            .collect();
-        if !batch.is_empty() {
-            takes(to, &batch);
-        }
-    };
-
-    // A deletes L1 and re-inserts L2 (stamp T1). Third member D learns L2 and makes set N naming [L2]
-    // (origin D, distinct from A's delete/re-insert origin).
     later();
     a.engine.delete(&orders(&a.engine), &one()).unwrap();
     later();
@@ -1124,154 +1167,49 @@ fn a_client_re_put_after_the_delete_reinsert_race_heals_every_member() {
     let l2 = the_life_of(&a);
     sync_from(&d, &a);
     let n_read = d.engine.read_source(&orders(&d.engine), &one(), &[]).unwrap().unwrap();
-    let n_set_id = d.engine.new_vector_set();
-    let n_records: Vec<VectorRecord> = [(0u32, "new zero"), (1, "new one")]
-        .into_iter()
-        .map(|(chunk, text)| VectorRecord {
-            source: one(),
-            chunk,
-            source_hlc: n_read.stamp.hlc,
-            source_node: n_read.stamp.node,
-            source_epoch: n_read.stamp.epoch,
-            source_lives: n_read.lives.clone(),
-            marker: false,
-            set: n_set_id,
-            vector: vec![chunk as f32, 1.0, 0.0, 0.0],
-            text: text.to_string(),
-            config: None,
-            source_oldest: n_read.oldest,
-            text_fp: None,
-        })
-        .collect();
-    d.engine
-        .put_vectors_of_a_client(&orders(&d.engine), &shadow(&d.engine), &one(), &n_records)
-        .unwrap();
-
-    // C (lagging, unaware of A's delete) edits L1 at a HIGHER stamp T2 > T1 and puts set S naming [L1].
+    a_client_puts(&d, ["new zero", "new one"], 1.0);
     later();
     c.engine
         .replace(&orders(&c.engine), &one(), doc! { "_id": 1i64, "text": "old edit" }, false)
         .unwrap();
     let s_read = c.engine.read_source(&orders(&c.engine), &one(), &[]).unwrap().unwrap();
     assert!(s_read.stamp > n_read.stamp, "premise: S has a higher source stamp than N");
-    let s_set_id = c.engine.new_vector_set();
-    let s_records: Vec<VectorRecord> = [(0u32, "old zero"), (1, "old one")]
-        .into_iter()
-        .map(|(chunk, text)| VectorRecord {
-            source: one(),
-            chunk,
-            source_hlc: s_read.stamp.hlc,
-            source_node: s_read.stamp.node,
-            source_epoch: s_read.stamp.epoch,
-            source_lives: s_read.lives.clone(),
-            marker: false,
-            set: s_set_id,
-            vector: vec![chunk as f32, 0.0, 1.0, 0.0],
-            text: text.to_string(),
-            config: None,
-            source_oldest: s_read.oldest,
-            text_fp: None,
-        })
-        .collect();
-    c.engine
-        .put_vectors_of_a_client(&orders(&c.engine), &shadow(&c.engine), &one(), &s_records)
-        .unwrap();
+    a_client_puts(&c, ["old zero", "old one"], 0.0);
+    Race { a, b, c, d, l1, l2 }
+}
 
-    // Drive the delete/re-insert race on B:
-    // 1. B syncs from C (takes edit + S while still lacking A's delete).
-    sync_from(&b, &c);
-    assert_eq!(
-        texts(&b.engine),
-        ["old zero", "old one"],
-        "premise: B holds S before seeing delete"
-    );
-    // 2. B takes N's vector entries (origin D) while still lacking A's delete -> B refuses N
-    //    (S > N by stamp) and witnesses D's entries!
-    takes(&b, &own_vector_entries(&d));
-    assert_eq!(
-        texts(&b.engine),
-        ["old zero", "old one"],
-        "premise: B refused N while still holding S without the delete"
-    );
-    // 3. B now syncs from A (receives delete + L2) and cleans up after the delete -> B removes S
-    //    and writes ONLY the cleanup marker for L1.
-    let delete_a = own(&a, OpKind::Delete);
-    sync_from(&b, &a);
-    b.engine
-        .delete_vectors_a_delete_ends(
-            &orders(&b.engine),
-            &shadow(&b.engine),
-            &one(),
-            delete_a[0].stamp,
-        )
-        .unwrap();
-
-    // Full anti-entropy exchange across A, B, C, D: race end state is a fixed point where A and C
-    // (and D) hold N while B holds ONLY the cleanup marker for old life L1.
+/// Every member pulls from every other, three rounds over.
+pub(crate) fn exchange_all(members: &[&Member]) {
     for _ in 0..3 {
-        for (to, from) in [
-            (&a, &d),
-            (&c, &a),
-            (&c, &d),
-            (&a, &c),
-            (&a, &b),
-            (&c, &b),
-            (&d, &b),
-            (&b, &a),
-            (&b, &c),
-            (&b, &d),
-        ] {
-            sync_from(to, from);
+        for to in members {
+            for from in members {
+                if !std::ptr::eq(*to, *from) {
+                    sync_from(to, from);
+                }
+            }
         }
     }
-    let b_row = first_stored_record(&b).expect("premise: B holds the marker for L1");
-    assert!(
-        b_row.marker && b_row.is_empty_set() && b_row.source_lives == vec![l1],
-        "premise: race end state on B — only the marker for old life L1: {b_row:?}"
-    );
-    assert!(texts(&b.engine).is_empty(), "premise: B holds no vector chunks in race end state");
-    assert_eq!(texts(&a.engine), ["new zero", "new one"], "premise: A holds N");
-    assert_eq!(texts(&c.engine), ["new zero", "new one"], "premise: C holds N");
+}
 
-    // Heal: a client puts the document's vectors again on A (the hardest member: A is already
-    // healthy holding N, so the damaged member B must heal purely via replication).
+/// LF-heal, after the cure: the race no longer damages B (the rows that pin that are `vector_aside_tests`), and a
+/// client's re-put of a document's vectors on any member still converges every member on the new set.
+#[test]
+fn a_client_re_put_after_the_delete_reinsert_race_converges_every_member() {
+    let Race { a, b, c, d, l2, .. } = the_race();
+    sync_from(&b, &c);
+    takes(&b, &own_vector_entries(&d));
+    sync_from(&b, &a);
+    exchange_all(&[&a, &b, &c, &d]);
+    assert_eq!(texts(&b.engine), ["new zero", "new one"], "premise: B holds N after the race");
+
     later();
     let heal_read = a.engine.read_source(&orders(&a.engine), &one(), &[]).unwrap().unwrap();
     assert_eq!(heal_read.lives, vec![l2], "premise: L2 is the sole alive life");
-    let heal_set_id = a.engine.new_vector_set();
-    let heal_records: Vec<VectorRecord> = [(0u32, "healed zero"), (1, "healed one")]
-        .into_iter()
-        .map(|(chunk, text)| VectorRecord {
-            source: one(),
-            chunk,
-            source_hlc: heal_read.stamp.hlc,
-            source_node: heal_read.stamp.node,
-            source_epoch: heal_read.stamp.epoch,
-            source_lives: heal_read.lives.clone(),
-            marker: false,
-            set: heal_set_id,
-            vector: vec![chunk as f32, 1.0, 0.0, 0.0],
-            text: text.to_string(),
-            config: None,
-            source_oldest: heal_read.oldest,
-            text_fp: None,
-        })
-        .collect();
-    a.engine
-        .put_vectors_of_a_client(&orders(&a.engine), &shadow(&a.engine), &one(), &heal_records)
-        .unwrap();
-
-    // Full anti-entropy exchange across A, B, C, D.
-    for _ in 0..2 {
-        for (to, from) in [(&b, &a), (&c, &a), (&d, &a), (&a, &b), (&c, &b), (&a, &c), (&b, &c)] {
-            sync_from(to, from);
-        }
-    }
+    a_client_puts(&a, ["healed zero", "healed one"], 1.0);
+    exchange_all(&[&a, &b, &c, &d]);
 
     let expected = vec!["healed zero".to_string(), "healed one".to_string()];
-    assert_eq!(
-        (texts(&a.engine), texts(&b.engine), texts(&c.engine)),
-        (expected.clone(), expected.clone(), expected),
-        "CLAIM: every member holds the new set after a client re-put on A and full exchange"
-    );
+    for (name, m) in [("A", &a), ("B", &b), ("C", &c), ("D", &d)] {
+        assert_eq!(texts(&m.engine), expected, "CLAIM: {name} holds the re-put set");
+    }
 }

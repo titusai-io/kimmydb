@@ -319,6 +319,10 @@ impl AppState {
             snapshot_listed_stages_left: self.engine.snapshot_listed_stages_left(),
             vector_source_refusals: self.engine.vector_source_refusals(),
             vector_client_vectors_removed: self.engine.client_vectors_removed(),
+            // The vector records held aside now, and what became of those held since start.
+            vector_rows_aside: self.engine.vector_rows_aside(),
+            vector_aside: self.engine.vector_aside_counts(),
+            vector_aside_unreadable: self.engine.vector_aside_unreadable(),
             register_life_burials: self.engine.register_life_burials(),
             register_hidden_creations: self.engine.register_hidden_creations(),
             sync_reserved_names_refused: self.engine.sync_reserved_names_refused(),

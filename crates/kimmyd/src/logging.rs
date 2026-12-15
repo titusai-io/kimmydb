@@ -2700,6 +2700,49 @@ impl TelemetryGuard {
             vector_client_vectors_removed
         );
         observe!(
+            u64_observable_gauge,
+            "kimmy.vector.rows_aside",
+            "{record}",
+            "Vector records held aside: from another member, naming a life of a field document this member has not heard of, or below the stored set and naming a life it does not.",
+            vector_rows_aside
+        );
+        // `kimmy_vector_aside_total{outcome}` (ADR-287): one instrument per outcome, as the other labelled series are carried.
+        observe!(
+            u64_observable_counter,
+            "kimmy.vector.aside.held",
+            "{record}",
+            "Vector records that went aside.",
+            |s| s.vector_aside[0]
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.vector.aside.stored",
+            "{record}",
+            "Vector records aside that were stored once their lives were heard of.",
+            |s| s.vector_aside[1]
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.vector.aside.refused",
+            "{record}",
+            "Vector records aside that were refused and named.",
+            |s| s.vector_aside[2]
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.vector.aside.collected",
+            "{record}",
+            "Vector records aside that the retention pass collected, their lives never heard of.",
+            |s| s.vector_aside[3]
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.vector.aside_unreadable",
+            "{row}",
+            "Rows of the vector side that did not decode and were skipped; non-zero means a damaged side row was skipped.",
+            vector_aside_unreadable
+        );
+        observe!(
             u64_observable_counter,
             "kimmy.embed.failures",
             "{document}",
@@ -3686,6 +3729,29 @@ mod tests {
                 "{name} does not read slot {slot}, the slot of `{label}`: {call}"
             );
         }
+    }
+
+    #[test]
+    fn each_aside_instrument_reads_the_slot_of_its_own_outcome() {
+        for (slot, outcome) in kimmy_storage::vector_aside::ASIDE_OUTCOMES.iter().enumerate() {
+            let name = format!("kimmy.vector.aside.{outcome}");
+            let call = instrument_call(&name);
+            let want = format!("|s|s.vector_aside[{slot}]");
+            assert!(
+                call.ends_with(&want),
+                "{name} does not read slot {slot}, the slot of `{outcome}`: {call}"
+            );
+        }
+        let call = instrument_call("kimmy.vector.rows_aside");
+        assert!(
+            call.ends_with("vector_rows_aside"),
+            "kimmy.vector.rows_aside reads the side's count: {call}"
+        );
+        let call = instrument_call("kimmy.vector.aside_unreadable");
+        assert!(
+            call.ends_with("vector_aside_unreadable"),
+            "kimmy.vector.aside_unreadable reads the count of rows skipped: {call}"
+        );
     }
 
     #[test]

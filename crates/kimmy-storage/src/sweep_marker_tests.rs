@@ -1937,6 +1937,11 @@ fn a_vectors_source_is_judged_only_where_the_list_says() {
         ),
         // A replicated entry into a standing vector collection.
         ("sync.rs", "&& self.refuses_chunk_of_history(&collection, body)?"),
+        // The retention pass over the records held aside (AS-5).
+        (
+            "vector_aside.rs",
+            "if crate::vector_source::chunk_record_is_history(&record, bounds[&shadow_id]) {",
+        ),
         // Shadow remake under a standing parent.
         ("remake.rs", "match crate::vector_source::classify_vector_body(body, parent_bound) {"),
         // A page's row, and a converge page's.
@@ -2134,13 +2139,17 @@ fn a_document_thinned_ahead_of_the_sweep(config: VectorConfig) -> ThinnedAhead {
     chunk[0].source_oldest = read.oldest;
     chunk[0].source_lives = read.lives.clone();
     assert_eq!(a.put_vectors(&new_vectors, &id, &chunk).unwrap(), 1, "premise");
+    // The fillers' document is written after the drop, so every member that takes them has heard of its life: a vector
+    // of a life a member has not heard of is held aside there (`vector_aside`), and would not fill the collection.
+    let fill = DocId::Int64(FILLER_VECTORS);
+    a.insert(&on_a, doc! { "_id": FILLER_VECTORS, "text": "filler" }).unwrap();
+    let filler_read = a.read_source(&on_a, &fill, &["text".to_string()]).unwrap().expect("premise");
     let mut fillers = chunks_of(FILLER_VECTORS, SHADOW_ROWS);
     for filler in &mut fillers {
         filler.source_hlc = Hlc::new(dropped.hlc.wall_ms + 60_000, 0);
         filler.source_oldest = None;
-        filler.source_lives = a_life_nobody_holds();
+        filler.source_lives = filler_read.lives.clone();
     }
-    let fill = DocId::Int64(FILLER_VECTORS);
     assert_eq!(a.put_vectors(&new_vectors, &fill, &fillers).unwrap(), SHADOW_ROWS, "premise");
 
     m.apply_batch(&before_the_drop).unwrap();
@@ -2683,10 +2692,11 @@ fn a_walk_owed_travels_in_no_page_and_no_digest() {
 
 // -- A held row of a live document, made from what the bound ended ------------------------------------------------
 
-/// M holds a vector of document 1 made from the dropped life's text, taken before M heard of the drop, and a document 1
-/// of its own, written since the drop, which no sweep rewrites. M then hears the drop, and its sweep is stopped once the
-/// vector collection's own sweep is done, **ahead of the pass over it:** so what takes the vector is the vector
-/// collection's sweep, which finds a live document of that id.
+/// M is offered a vector of document 1 made from the dropped life's text before it hears of the drop, and holds a
+/// document 1 of its own, written since the drop, which no sweep rewrites. The vector names a life M has not heard of,
+/// so it is held aside and never stored. M then hears the drop, and its sweep is stopped once the vector collection's own
+/// sweep is done, ahead of the pass over it: no row of the removed text is held, and the retention pass collects the
+/// record aside, which the drop's bound makes history.
 #[test]
 fn a_vector_collections_own_sweep_takes_a_row_of_a_live_document_made_from_removed_text() {
     let vectors = shadow_name("orders");
@@ -2695,7 +2705,14 @@ fn a_vector_collections_own_sweep_takes_a_row_of_a_live_document_made_from_remov
     let on_m = m.get_collection("shop", "orders").unwrap();
     m.insert(&on_m, doc! { "_id": 1_i64, "text": "written after the drop" }).unwrap();
     m.apply_batch(&world.the_vector).unwrap();
-    assert_eq!(vectors_held_of(m, 1), 1, "premise: M takes the vector, having heard of no drop");
+    // The vector names the life the drop ended, which M never heard of: it holds its own life of document 1. The vector
+    // goes aside (`vector_aside`), and is never stored here.
+    assert_eq!(
+        vectors_held_of(m, 1),
+        0,
+        "premise: M does not store a vector of a life it has not heard of"
+    );
+    assert_eq!(m.vector_rows_aside(), 1, "premise: M holds it aside");
     m.stop_walks();
     let heard = m.apply_batch(std::slice::from_ref(the_drop));
     assert!(matches!(heard, Err(crate::StorageError::Stopping(_))), "premise: {heard:?}");
@@ -2715,7 +2732,17 @@ fn a_vector_collections_own_sweep_takes_a_row_of_a_live_document_made_from_remov
         (Some(doc! { "_id": 1_i64, "text": "written after the drop" }), true),
         "premise: the document stands, and the pass is still owed"
     );
-    assert_eq!(vectors_held_of(m, 1), 0, "CLAIM: the vector collection's own sweep took the row");
+    assert_eq!(vectors_held_of(m, 1), 0, "CLAIM: no row of the removed text is held");
+    m.collect_garbage_at(
+        crate::physical_now_ms(),
+        crate::RetentionPolicy::new(365 * 86_400, 365 * 86_400),
+    )
+    .unwrap();
+    assert_eq!(
+        m.vector_rows_aside(),
+        0,
+        "CLAIM: the record aside, made from what the drop ended, is collected"
+    );
 }
 
 // -- Every writer of a drop record names the vector collection too (ADR-231) --------------------------------------

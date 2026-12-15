@@ -33029,3 +33029,82 @@ release carries one hop, and an operator two releases behind starts the release 
 - **The first start after an upgrade re-derives** the counts, digests and oplog checks a store keeps beside its rows,
   over the whole store.
 - **A release that changes a stored form carries a step and its test,** and a release behind by two is refused.
+
+## ADR-287 — A vector record of a life the member has not heard of is held aside
+
+**Status:** accepted. Amends the order of sets of a document's vectors and the cleanup after a delete under merge policy
+`field`. What an operator sees is in [Vectors](vectors.md) and [Operations](operations.md).
+
+**The case.** Under merge policy `field` a document can have more than one life, and each set of its vectors names the
+lives it was made from. A member that lags can meet two sets of one document it cannot rank. In the race: A deletes the
+document and inserts the `_id` again (life L2), D's client puts set N of L2, and C, which has not heard of the delete,
+edits the first life L1 above N's version and its client puts set S of L1. A member that meets S and N before the delete
+ranks S above N by version, so N is refused or removed there; when the delete arrives S is cleaned up, and nothing offers
+N again. The member ends with no vectors for the document, and stays so. The member could not judge N when it arrived: it
+had not heard of N's life. The same happens with no delete at all: of two first inserts of one `_id`, the older life is
+lost when the newer one is heard of, and an upsert's life is not.
+
+**Decision.**
+1. **AS-1. The side.** A non-marker record that reaches a door from another member (an entry, a page row, a converge row)
+   and names a life of its `field` document that this member has not heard of goes to a table of its own
+   (`vector_aside`), not to the vector collection. It is compared with nothing and removes nothing, and its entry joins
+   the log as a refused row's does: kept, marked as never applied, and served onward. A life is heard of when the stored
+   state holds it, alive or ended, or when it is absent and older than the state's horizon. A member with no state of the
+   document has heard of none of its lives. "Any" life unheard, not "every": a record that names one life this member
+   lacks cannot be judged against what it holds. A client's put never goes aside.
+2. **AS-2. Promotion, at the commit.** Every transaction that writes the stored state of a document with a record aside
+   offers each record whose lives are now all heard of to the ordinary door, in that transaction, as if it had just
+   arrived. It leaves the side whatever the door says, unless the door puts it back (6). A commit with nothing aside reads
+   one counter and does nothing more.
+3. **AS-3. One set per list of lives.** The side holds one set of a document for each list of lives; the lower of two is
+   refused and named `LowerThanTheSetHeld`.
+4. **AS-4. Whole snapshots carry the side.** A whole-database snapshot grants coverage of every entry below its vector
+   without sending the entry, so its pages carry the records aside, as stored rows, and a backup carries both tables.
+   The walk is one walk over both tables in key order, and **a page never ends inside one key**: the stored row and the
+   rows aside at it travel together, and a promotion between two pages moves a row only to the stored row of the same
+   key, so a page cut cannot lose it. Scoped, converge and definitions pages grant no coverage and do not carry it.
+5. **AS-5. Collection, never by the clock of a life.** The retention pass removes a record aside whose collection or
+   parent is gone or that is history by the drop bound, and promotes one whose lives are heard of. Of a document this
+   member holds no state of, it removes one only after it has been aside **on this member** longer than the join
+   retention and the clock bound, with no snapshot pull in flight or stored to resume, and names it
+   `MadeFromEndedLives`. Each row keeps its own arrival time, which a restore starts again. The records of one document
+   are judged together, by the newest arrival among them, and removed together in one transaction, wherever a chunk of
+   the pass ends: a chunk of a set removed alone would leave the rest to be stored alone when the document's state
+   arrives, and the removed chunk's entry, applied and covered on this member, is never sent again. While a pull is in
+   flight it asks only whether the collection stands and whether the record is history. The pass walks the side in
+   chunks of their own transactions with a budget per pass, resuming where it stopped (ADR-151). **A record of a
+   document whose state this member holds is never collected by its time aside**: the life it names is above the
+   state's horizon, which says the life may yet arrive (a partition longer than `R` and the clock bound is not proof it
+   never will, and a client's vectors cannot be made again). It waits until the document is written again, its
+   collection goes or it is history; this cost is bounded as the side is (3).
+6. **AS-6. The loser of two sets of different lives is kept.** Where the order picks between two sets whose lives
+   differ, the lower is held aside, not refused or removed, unless its lives are a subset of the higher's. It is offered
+   again at the next write of the document's state, when the higher set's life may have ended; a promotion that finds
+   the door would keep it aside again leaves it as it is, counted once.
+7. **AS-7. A life that ends with no delete.** A write of the state that ends a life with no delete (an insert lost to a
+   newer first insert) removes a held non-marker set whose lives are all ended, as the cleanup after a delete does,
+   and writes no marker.
+8. **A rewind** removes the records aside stamped above its target with their entries, and those it restores as
+   stored, and never stores a set of a life the document, as the rewind leaves it, has not heard of.
+9. **The converge's door asks first.** Where the vector collection owes a sweep, the converge's door leaves or refuses
+   a row before AS-1 or AS-6 is asked, as it does any row it does not take; a converge grants no coverage, so the
+   entry still arrives by the log and meets the side there.
+
+**Alternatives rejected.** *Ranking sets by their lives before their versions:* a member that lacks a life cannot
+compare it with one it holds. *Refusing and asking again later:* nothing asks again; the entry is covered by the
+member's vector. *Every life unheard, not any:* a set made from a life the member holds and one it lacks would be ranked
+against what it holds on the strength of a life it has not heard of; the model was checked under "any", and a test pins
+the difference (a set that names a life not yet heard of and ranks above the set held waits aside). *Carrying the side on every page that
+carries rows:* only a whole snapshot grants coverage without the entries, so only it must. *Collecting a record of a
+document with no state by its stamp:* a member that joins by snapshot takes a vector collection's rows before the
+parent's, and a retention pass between the two pages took them.
+
+**Costs.**
+- **The side is not empty at rest** (6): it holds at most one set per list of lives of a document, and only until the
+  winning set goes, a set naming both lives is stored, the lives end, or the collection goes.
+  `kimmy_vector_rows_aside` counts it and `kimmy_vector_aside_total{outcome}` says what became of each record.
+- **Every write of a document with a record aside reads the side of that document** at its commit, and a write of a
+  `field` document with vectors that ends a life reads its held set.
+- **A record aside is not searched.** Until its life is heard of, a search on this member does not find the document's
+  newer vectors; the set it holds, if any, is the older one.
+- **Two tables, carried by backups** (tags 26 and 27), and a storage schema step that creates them.

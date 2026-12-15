@@ -417,11 +417,12 @@ fn a_non_marker_field_record_naming_no_life_is_refused_at_put_a_set() {
     );
 }
 
-/// A replicated vector record naming a life the receiver has not learned yet is applied at the
-/// arrival door, does not stall replication, and converges once both members exchange the rest of
-/// their logs. The local lives check guards local puts only, never replication arrival.
+/// A replicated vector record naming a life the receiver has not learned yet is taken at the
+/// arrival door and held aside, not stored or served, does not stall replication, and converges
+/// once both members exchange the rest of their logs. The local lives check guards local puts only,
+/// never replication arrival.
 #[test]
-fn a_replicated_record_naming_a_life_the_receiver_has_not_learned_is_applied_and_converges() {
+fn a_replicated_record_naming_a_life_the_receiver_has_not_learned_is_held_aside_and_converges() {
     let dir_a = tempfile::tempdir().unwrap();
     let dir_b = tempfile::tempdir().unwrap();
     let a = Member {
@@ -463,10 +464,12 @@ fn a_replicated_record_naming_a_life_the_receiver_has_not_learned_is_applied_and
     b.engine.apply_batch(&vector_entries).expect(
         "CLAIM: arrival applies a replicated record naming an unlearned life without stalling",
     );
+    assert!(stored_lives(&b).is_empty(), "CLAIM: B stores none of the records, and serves none");
+    let aside = b.engine.vector_records_aside(&shadow(&b.engine), &one()).unwrap();
     assert_eq!(
-        stored_lives(&b),
-        vec![(false, vec![a_life(life_a[0])]); 2],
-        "CLAIM: B stores the replicated vector records with their unlearned life intact"
+        aside.iter().map(|e| e.stamp).collect::<Vec<_>>(),
+        vector_entries.iter().map(|e| e.stamp).collect::<Vec<_>>(),
+        "CLAIM: B holds both records aside, as the entries they arrived as"
     );
 
     // Replication is not stalled: a subsequent write on A and full exchange converge both members
@@ -490,4 +493,10 @@ fn a_replicated_record_naming_a_life_the_receiver_has_not_learned_is_applied_and
         b.engine.get(&orders(&b.engine), &DocId::Int64(2)).unwrap().is_some(),
         "CLAIM: later replicated writes arrived after the unlearned-life vectors (no stall)"
     );
+    assert_eq!(
+        stored_lives(&b),
+        vec![(false, vec![a_life(life_a[0])]); 2],
+        "CLAIM: B stores the records with their life intact once it learns it"
+    );
+    assert_eq!(b.engine.vector_rows_aside(), 0, "CLAIM: B's side is empty");
 }

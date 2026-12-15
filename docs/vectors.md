@@ -471,11 +471,68 @@ field the route does not define is), and the vectors of a client are
 stored with the lives of the document as the server reads it. Like `text_fp`, a
 record without the field does not read.
 
-Under the `field` merge policy, a concurrent race can leave a lagging member
-without a document's vectors (a delete, a re-insert of the same `_id`, and a
-third member writing the new vectors before the lagging member has received the
-delete). Putting that document's vectors again through the client route heals it
-across the cluster.
+**A vector record of a life this member has not heard of is held aside**
+([ADR-287](decisions.md)). Under the `field` merge policy a member that lags
+can meet two sets of one document that it cannot rank: a set made from a life
+it holds, and a set made from a life that began after a delete or an insert it
+has not received yet. The order of sets would rank them by version, and the set
+of the life the member lacks could lose there and never be offered again. So a
+record that arrives from another member, by an entry, a snapshot page or a
+converge, and names a life this member has not heard of is not stored: it is
+kept aside, with its entry, which this member serves onward. It is not searched
+and it removes nothing; only the rules below take it off the side. While it
+waits, a search on this member serves the document's older set, if it holds
+one. A life is heard of when the stored
+state of the document holds it, alive or ended, or when it is older than what
+the state still records. A member that holds no state of the document has heard
+of none of its lives. A client's put on this member is never held aside.
+
+- **Once every life it names is heard of,** in the same commit as the write
+  that brought them or at the next retention pass, a record aside is offered to
+  the vector collection as if it had just arrived: it is stored, or it is
+  refused and named, and it leaves the side either way, unless it would be kept
+  aside again (below).
+- **The side holds one set of a document for each list of lives:** a lower set
+  of the same lives is refused and named `LowerThanTheSetHeld`.
+- **A whole-database snapshot carries the side,** in the form of stored rows,
+  and so does a backup. A page never ends between a stored row and the rows aside
+  at its key. A scoped snapshot and a converge do not carry it; they grant no
+  coverage of the entries.
+- **The retention pass**, in short transactions and a bounded number of rows a
+  pass, stores what can be stored, and removes a record aside whose collection
+  or parent is gone or that is made from what a drop ended. While a snapshot
+  pull is in flight it does only the latter. Of a document this member holds no
+  state of, it removes one only after it has been aside on this member longer
+  than the join retention and the clock bound, with no snapshot pull in flight,
+  and names it `MadeFromEndedLives`; its time aside starts again at a restore.
+  The records of one document are judged by the newest arrival among them and
+  removed together, so no part of a set is left to be stored alone.
+  It never judges a life by its stamp. A record of a document whose state this
+  member holds, naming a life newer than what the state has dropped, waits
+  until the document is written again, its collection goes, or a drop makes it
+  history: that life may yet arrive.
+- **A drop** of the vector collection, its parent or the database removes what
+  it held aside.
+- **A rewind** removes the records aside stamped above its target, and those it
+  restores as stored, and never stores a set of a life the document, as the
+  rewind leaves it, has not heard of.
+
+Where two sets name different lives and neither's lives are a subset of the
+other's, the lower is kept aside too, and offered again at the next write of the
+document, when the higher one's life may have ended. A write that ends a life
+with no delete (of two first inserts of one `_id`, the older is lost) removes a
+held set whose lives are all ended, with no marker. **The side is therefore not
+empty at rest:** while both lives stand, as two upserts' lives do for good, the
+lower set stays aside. It holds at most one set per list of lives of a
+document, and only until the winning set goes, a set naming both lives is
+stored, the lives end, or the collection goes. `kimmy_vector_rows_aside` counts
+it, so a member can read non-zero with nothing wrong, and
+`kimmy_vector_aside_total{outcome}` says what became of each record:
+`collected` counts the records the retention pass removed (their collection or
+parent gone, history, or their lives never heard of) and those a drop's purge
+removed. A row of the side that does not decode is logged, skipped and counted
+in `kimmy_vector_aside_unreadable_total`, which reads 0 unless a side row is
+damaged.
 
 The version does the work of a queue:
 

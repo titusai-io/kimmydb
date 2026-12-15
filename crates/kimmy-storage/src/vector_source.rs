@@ -153,6 +153,21 @@ impl DocumentLifeState {
         })
     }
 
+    /// Whether a record naming `lives` names a life this member has not heard of (AS-1): one absent from the stored
+    /// state with an HLC at or above the state's horizon. A life the state holds, alive or dead, is heard of, and so is
+    /// an absent one below the horizon, which [`Self::ended_by`] reads as ended.
+    ///
+    /// "Any" and not "every": a record that names one life this member lacks cannot be judged against what it holds,
+    /// whatever else it names. The lives one set names need not end together: of two first inserts, the newer ends the
+    /// older with no delete (AS-7), so a set of both an upsert's life and a lost insert's can rank above or below a set
+    /// this member holds on what the life it lacks turns out to be.
+    pub(crate) fn unheard(&self, lives: &[Stamp]) -> bool {
+        let horizon = self.state.horizon(&self.options);
+        lives
+            .iter()
+            .any(|&stamp| !self.state.lives.contains_key(&mstamp_of(stamp)) && stamp.hlc >= horizon)
+    }
+
     /// The lives alive in this stored state, in stamp order.
     pub(crate) fn alive_lives(&self) -> Vec<Stamp> {
         self.state.alive(&self.options).into_iter().map(life_stamp).collect()
@@ -782,6 +797,19 @@ impl Engine {
             return Ok(None);
         };
         let record = codec::decode_doc_record_with_meta(raw.value())?;
+        self.life_state_of_record(parent, &record)
+    }
+
+    /// The life state a stored record of the `field` collection `parent` carries; `None` for a record with none. A
+    /// rewind asks it of the record it will leave, before writing it.
+    pub(crate) fn life_state_of_record(
+        &self,
+        parent: &CollectionMeta,
+        record: &kimmy_core::DocRecord,
+    ) -> Result<Option<DocumentLifeState>> {
+        if parent.merge_policy != MergePolicy::Field {
+            return Ok(None);
+        }
         let Some(meta) = record.meta.as_deref() else {
             return Ok(None);
         };

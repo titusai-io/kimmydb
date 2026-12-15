@@ -222,6 +222,12 @@ pub(crate) fn put_record(
     let mut pending = txn.live_counts().lock();
     pending.moved(collection, before.as_ref().is_some_and(|v| v.live), after.live);
     pending.wrote(collection, key, before.as_ref(), Some(&after));
+    drop(pending);
+    // A document's stored state is written here and nowhere else, so a record aside whose lives it makes heard of
+    // is found from here (`crate::vector_aside`, AS-2).
+    if txn.watches_the_side() {
+        txn.note_state_written(collection, key);
+    }
     Ok(())
 }
 

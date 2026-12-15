@@ -637,6 +637,21 @@ pub const PURGE_NOT_BEFORE: TableDefinition<u64, u64> = TableDefinition::new("pu
 pub const VECTOR_CLEANUP_DUE: TableDefinition<(u64, &[u8]), &[u8]> =
     TableDefinition::new("vector_cleanup_due");
 
+/// `(vector collection id, encoded key of the chunk's _id ‖ the set id's 10 bytes) -> its arrival on this member (8
+/// bytes, milliseconds) ‖ the parent collection's id (8) ‖ the entry's oplog key ‖ the encoded entry`: the vector records this member holds **aside** (AS-1, `crate::vector_aside`). Under merge policy
+/// `field`, a record from another member that names a life of its document this member has not heard of is not stored
+/// in the vector collection, compared or served: it is kept here, whole, as the entry or page row it arrived as, until
+/// this member hears every life it names, and then it is offered to the ordinary door. A chunk's key is a string's, which
+/// no other key begins with, so a row here sorts right after the vector collection's row of the same chunk and before
+/// the next one: a snapshot page walks the two tables as one. Written and removed with [`VECTOR_ASIDE_DOCS`].
+pub const VECTOR_ASIDE: TableDefinition<(u64, &[u8]), &[u8]> = TableDefinition::new("vector_aside");
+
+/// `(parent collection id, encoded document key) -> encoded { id, db, shadow }`: the documents [`VECTOR_ASIDE`] holds
+/// records of, so that a write of a document's stored state, which knows only its key, finds them. One row for as long as
+/// the document has a record aside, written and removed in the transactions that write and remove those records.
+pub const VECTOR_ASIDE_DOCS: TableDefinition<(u64, &[u8]), &[u8]> =
+    TableDefinition::new("vector_aside_docs");
+
 /// `record_id (u64) -> JSON-encoded PendingRegisterRepairRecord`:
 /// durable pending repair records created at confirmation of a register finding or hidden-physical
 /// door stop. Carried by backups and never retired by the tombstone horizon; cleared only in a

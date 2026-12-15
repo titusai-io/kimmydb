@@ -90,6 +90,25 @@ pub(crate) enum Door {
     /// Under merge policy `field`, every life the arriving record names is ended on this member:
     /// it is refused before the set order is asked.
     EndedLives,
+    /// Under merge policy `field`, the record is lower than the set held and names a life the held set does not
+    /// (AS-6): it is held aside (`vector_aside`), and offered again at the next write of the document's state.
+    Aside,
+}
+
+/// **AS-6**: whether the loser of two sets, naming `loser`, is kept aside against a winner naming `winner`: where its
+/// lives are not a subset of the winner's. A set of the same lives, or of fewer, is refused or removed as before.
+pub(crate) fn kept_aside(loser: &[kimmy_core::Stamp], winner: &[kimmy_core::Stamp]) -> bool {
+    !loser.is_empty() && !loser.iter().all(|life| winner.contains(life))
+}
+
+/// **AS-6** at the door, of a record `incoming` that ranks below `highest`, the highest set of `held`: whether it is
+/// kept aside, not refused. The door asks it, and so does a promotion before it takes a record off the side, so that a
+/// record the door would put back stays as it is.
+fn lower_and_kept_aside(held: &Held, highest: &SetHead, incoming: &VectorRecord) -> bool {
+    !incoming.marker
+        && held
+            .record_of(highest)
+            .is_some_and(|winner| kept_aside(&incoming.source_lives, &winner.source_lives))
 }
 
 /// What the converge's door says of a row of a vector collection.
@@ -114,6 +133,15 @@ impl Held {
         self.rows.iter().filter_map(RunRow::head).max_by(SetHead::cmp_set)
     }
 
+    /// A named record of the set `head`, where one is held.
+    fn record_of(&self, head: &SetHead) -> Option<&VectorRecord> {
+        self.rows
+            .iter()
+            .filter(|row| row.named)
+            .filter_map(|row| row.record.as_ref())
+            .find(|record| record.set_head().cmp_set(head).is_eq())
+    }
+
     /// The named records that are not an empty set, counted.
     pub fn chunks(&self) -> usize {
         self.rows
@@ -129,7 +157,10 @@ impl Held {
 }
 
 /// The parent collection of a vector shadow, read inside `txn`.
-fn parent_in_txn(txn: &WriteTxn<'_>, shadow: &CollectionMeta) -> Result<Option<CollectionMeta>> {
+pub(crate) fn parent_in_txn(
+    txn: &WriteTxn<'_>,
+    shadow: &CollectionMeta,
+) -> Result<Option<CollectionMeta>> {
     let Some(base) = kimmy_core::vector_meta::base_name(&shadow.name) else {
         return Ok(None);
     };
@@ -141,7 +172,7 @@ fn parent_in_txn(txn: &WriteTxn<'_>, shadow: &CollectionMeta) -> Result<Option<C
 }
 
 /// The bound that ends what a vector collection's parent held, as `txn` has it: the bound its sources are judged by.
-fn bound_in_txn(
+pub(crate) fn bound_in_txn(
     txn: &WriteTxn<'_>,
     shadow: &CollectionMeta,
 ) -> Result<Option<crate::ended_marks::Floor>> {
@@ -307,10 +338,15 @@ impl crate::Engine {
         incoming: &VectorRecord,
         stored_at: &[u8],
         arrived_at: Hlc,
+        known: Option<Option<crate::vector_source::DocumentLifeState>>,
     ) -> Result<(Door, bool)> {
-        let life_state = match parent_in_txn(txn, shadow)? {
-            Some(parent) => self.document_life_state_in(txn, &parent, &incoming.source)?,
-            None => None,
+        // The state the AS-1 test read for this record, where it read one: the transaction has written nothing since.
+        let life_state = match known {
+            Some(state) => state,
+            None => match parent_in_txn(txn, shadow)? {
+                Some(parent) => self.document_life_state_in(txn, &parent, &incoming.source)?,
+                None => None,
+            },
         };
         let held = self.read_run_in(txn, shadow, &incoming.source)?;
         let (held, mut removed) = if held.any_named() {
@@ -334,10 +370,73 @@ impl crate::Engine {
             Door::EndedLives
         } else {
             let incoming_head = incoming.set_head();
+            // AS-6 is asked only of a document whose state this member holds: one it holds none of sends every record
+            // aside before the door (AS-1).
+            let keeps = life_state.is_some();
             match held.highest() {
                 None => Door::Open { forced: false },
-                Some(highest) if incoming_head.cmp_set(&highest).is_lt() => Door::Shut,
+                Some(highest) if incoming_head.cmp_set(&highest).is_lt() => {
+                    if keeps && lower_and_kept_aside(&held, &highest, incoming) {
+                        Door::Aside
+                    } else {
+                        Door::Shut
+                    }
+                }
                 Some(highest) if incoming_head.cmp_set(&highest).is_gt() => {
+                    // AS-6: the set it displaces, where that names a life the record does not, goes aside before it is
+                    // removed, as an entry of its own rows.
+                    if keeps
+                        && let Some(loser) = held.record_of(&highest)
+                        && !loser.marker
+                        && kept_aside(&loser.source_lives, &incoming.source_lives)
+                    {
+                        let loser_head = loser.set_head();
+                        for row in held.rows.iter().filter(|row| {
+                            row.named
+                                && row
+                                    .record
+                                    .as_ref()
+                                    .is_some_and(|r| r.set_head().cmp_set(&loser_head).is_eq())
+                        }) {
+                            let (Some(record), Some(id)) = (
+                                row.record.as_ref(),
+                                row.document
+                                    .get("_id")
+                                    .and_then(|id| DocId::try_from_bson(id).ok()),
+                            ) else {
+                                continue;
+                            };
+                            // The entry that wrote the row, as the log holds it; where retention has taken it, one
+                            // made of the row, a replace at its stamp.
+                            let logged = txn
+                                .open_table(tables::OPLOG)?
+                                .get(codec::oplog_key(&row.stamp).as_slice())?
+                                .map(|raw| {
+                                    codec::decode_oplog_entry(
+                                        &codec::oplog_key(&row.stamp),
+                                        raw.value(),
+                                    )
+                                })
+                                .transpose()?
+                                .filter(|entry| {
+                                    entry.collection == shadow.id
+                                        && entry.doc_id.as_ref() == Some(&id)
+                                        && entry.body.is_some()
+                                });
+                            let entry = match logged {
+                                Some(entry) => entry,
+                                None => kimmy_core::OplogEntry {
+                                    stamp: row.stamp,
+                                    kind: kimmy_core::OpKind::Replace,
+                                    collection: shadow.id,
+                                    doc_id: Some(id),
+                                    body: Some(bson::serialize_to_vec(&row.document)?),
+                                    meta: None,
+                                },
+                            };
+                            self.hold_aside_in(txn, shadow, &entry, record)?;
+                        }
+                    }
                     removed.extend(self.remove_vector_rows_in(
                         txn,
                         shadow,
@@ -363,6 +462,43 @@ impl crate::Engine {
             txn.note_vector_rows_removed(shadow.id);
         }
         Ok((door, !removed.is_empty()))
+    }
+
+    /// Whether the door would hold `incoming` aside again (AS-6), asked of `txn` as it stands and changing nothing: the
+    /// held set as the door would leave it (history and sets of ended lives gone), and the record below its highest.
+    pub(crate) fn door_keeps_aside_in(
+        &self,
+        txn: &WriteTxn<'_>,
+        shadow: &CollectionMeta,
+        incoming: &VectorRecord,
+        state: &crate::vector_source::DocumentLifeState,
+    ) -> Result<bool> {
+        if incoming.marker || state.ended_by(&incoming.source_lives) {
+            return Ok(false);
+        }
+        let held = self.read_run_in(txn, shadow, &incoming.source)?;
+        if !held.any_named() {
+            return Ok(false);
+        }
+        let (_, kept) = self.split_held_history_in(txn, shadow, held)?;
+        let kept = Held {
+            rows: kept
+                .rows
+                .into_iter()
+                .filter(|row| {
+                    !(row.named
+                        && row.record.as_ref().is_some_and(|record| {
+                            !record.marker && state.ended_by(&record.source_lives)
+                        }))
+                })
+                .collect(),
+        };
+        Ok(match kept.highest() {
+            Some(highest) if incoming.set_head().cmp_set(&highest).is_lt() => {
+                lower_and_kept_aside(&kept, &highest, incoming)
+            }
+            _ => false,
+        })
     }
 
     /// **The converge's door for a row of a vector collection.** A converge page is a repair, and it must not
