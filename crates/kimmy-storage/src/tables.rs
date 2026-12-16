@@ -626,15 +626,17 @@ pub const REGISTER_VISIBLE: TableDefinition<&[u8], &[u8]> =
 /// (44) || the record's entry, as the oplog stores it` (ADR-272, decision 8): a swap's loss records IN EFFECT on this member, keyed by
 /// what they collapse by (`crate::out_loss`; the digests are of the document's key encoding and of the place in the document, all zero
 /// for a `document` collection's record, which names the document whole). A record is in effect once it is held in position and the
-/// physical its write was addressed to is buried here (or was never alive here). Carried by a backup, and by a whole-database pull
-/// within its grant. Made by its first row. Written only by `crate::out_loss`.
+/// register here knows the physical its write was addressed to, and that physical is buried here (or was never alive here). Carried by a
+/// backup, and by a whole-database pull within its grant. Made by its first row. Written only by `crate::out_loss`.
 pub const OUT_LOSS_RECORDS: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("out_loss_records");
 
 /// `physical collection id (8) || the key of an [`OUT_LOSS_RECORDS`] row -> its value`: the swap's loss records this member holds in
-/// position whose physical is still alive here. Not in effect: no event is made of one, and a burial of the physical moves its rows to
-/// [`OUT_LOSS_RECORDS`] in the burial's own transaction. A member does not mint a record it holds here. Carried by a backup. Made by its
-/// first row. Written only by `crate::out_loss`.
+/// position whose physical is still alive here, or not known to the register here yet. Not in effect: no event is made of one, and a
+/// burial of the physical moves its rows to [`OUT_LOSS_RECORDS`] in the burial's own transaction (as does the settle pass of a name
+/// whose physical the register comes to know and is not alive here). A member does not mint a record it holds here. Carried by a
+/// backup, and by a whole-database pull within its grant, judged again by the receiver. Made by its first row. Written only by
+/// `crate::out_loss`.
 pub const OUT_LOSS_PENDING: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("out_loss_pending");
 

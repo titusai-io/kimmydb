@@ -4160,6 +4160,88 @@ impl Engine {
         }
     }
 
+    /// A swap's loss record that reaches this member (ADR-272, decision 8), its body judged first. It takes effect only in position:
+    /// - **in a window** it is appended and enters this member's state in the same transaction (in effect and told, or waiting for its
+    ///   physical's burial; one held already is not entered again);
+    /// - **with no window behind it** it is information: appended under a held mark, which raises neither of this member's vectors,
+    ///   and in no state, so it suppresses no mint of this member's own. A window this member serves can hold the entry, and the
+    ///   receiver defers it there: it is above the vector the window is served under. The window that later brings it releases the
+    ///   mark and enters it, in one transaction, and so does a grant that covers it;
+    /// - **in a window that finds it held and unmarked** it enters this member's state if it is not there (the release of a mark that
+    ///   did not enter it); one held already is left, and no writer is taken;
+    /// - **on a route that holds its entry** it never arrives (decision 13): refused by name, nothing appended.
+    pub(crate) fn apply_out_loss_entry(
+        &self,
+        entry: &OplogEntry,
+        position: crate::engine::Position,
+    ) -> Result<DdlOutcome> {
+        use crate::engine::Position;
+        if position == Position::Hold {
+            return Err(crate::StorageError::Corrupt(
+                "a swap's loss record reached a route that holds its entry out of position".into(),
+            ));
+        }
+        let record = crate::out_loss::Record::of_entry(entry)?;
+        let key = crate::codec::oplog_key(&entry.stamp);
+        let sent = crate::codec::encode_oplog_entry(entry);
+        // held and nothing for a window to do: not in position, or unmarked with the record already in this member's state
+        let settled = {
+            let txn = self.db().begin_read()?;
+            held_as_sent(&txn.open_table(crate::tables::OPLOG)?, &key, &sent)?
+                && match position {
+                    Position::InWindow(_) => {
+                        txn.open_table(crate::tables::OPLOG_HELD)?.get(key.as_slice())?.is_none()
+                            && crate::out_loss::holds_read(&txn, &record)?
+                    }
+                    _ => true,
+                }
+        };
+        let outcome = if settled {
+            DdlOutcome::Held
+        } else {
+            let txn = self.begin_write(WriterHolder::Replication)?;
+            let held = held_as_sent(&txn.open_table(crate::tables::OPLOG)?, &key, &sent)?;
+            match position {
+                Position::InWindow(window) if held => {
+                    let marked =
+                        txn.open_table(crate::tables::OPLOG_HELD)?.get(key.as_slice())?.is_some();
+                    // a marked entry enters once its mark is released in position; an unmarked one, whose mark was released without
+                    // entering it, enters now
+                    let wrote = if marked {
+                        let released =
+                            crate::engine::release_held_in_position(&txn, &entry.stamp, &window)?;
+                        if released {
+                            crate::out_loss::enter_in_txn(&txn, &record)?;
+                        }
+                        released
+                    } else {
+                        crate::out_loss::enter_in_txn(&txn, &record)?
+                            != crate::out_loss::Entered::Held
+                    };
+                    if wrote {
+                        txn.commit()?;
+                    } else {
+                        txn.abort()?;
+                    }
+                }
+                Position::InWindow(_) => {
+                    crate::engine::append_oplog_at(&txn, entry, position)?;
+                    crate::out_loss::enter_in_txn(&txn, &record)?;
+                    txn.commit()?;
+                }
+                _ if held => txn.abort()?,
+                _ => {
+                    crate::engine::append_oplog_at(&txn, entry, Position::Hold)?;
+                    txn.commit()?;
+                }
+            }
+            if held { DdlOutcome::Held } else { DdlOutcome::Applied }
+        };
+        self.witness(&entry.stamp);
+        self.publish(vec![entry.clone()]);
+        Ok(outcome)
+    }
+
     /// Append a replicated schema change's originating entry, unless this
     /// node already holds it as sent. -> `Applied` when it committed the
     /// entry, `Held` when there was nothing to commit.
@@ -4208,66 +4290,6 @@ impl Engine {
     /// Held, the entry is still witnessed and published: both are in memory
     /// and cost nothing, and the publish covers an arrival whose first apply
     /// committed and then failed before it woke the streams.
-    /// A swap's loss record that reaches this member (ADR-272, decision 8), its body judged first. It takes effect only in position:
-    /// - **in a window** it is appended and enters this member's state in the same transaction (in effect and told, or waiting for its
-    ///   physical's burial; one held already is not entered again);
-    /// - **with no window behind it** it is information: appended under a held mark, served to no peer, and in no state, so it
-    ///   suppresses no mint of this member's own. The window that later brings it releases the mark and enters it, in one transaction;
-    /// - **on a route that holds its entry** it never arrives (decision 13): refused by name, nothing appended.
-    pub(crate) fn apply_out_loss_entry(
-        &self,
-        entry: &OplogEntry,
-        position: crate::engine::Position,
-    ) -> Result<DdlOutcome> {
-        use crate::engine::Position;
-        if position == Position::Hold {
-            return Err(crate::StorageError::Corrupt(
-                "a swap's loss record reached a route that holds its entry out of position".into(),
-            ));
-        }
-        let record = crate::out_loss::Record::of_entry(entry)?;
-        let key = crate::codec::oplog_key(&entry.stamp);
-        let sent = crate::codec::encode_oplog_entry(entry);
-        let (held, marked) = {
-            let txn = self.db().begin_read()?;
-            let held = held_as_sent(&txn.open_table(crate::tables::OPLOG)?, &key, &sent)?;
-            let marked = held
-                && matches!(position, Position::InWindow(_))
-                && txn.open_table(crate::tables::OPLOG_HELD)?.get(key.as_slice())?.is_some();
-            (held, marked)
-        };
-        let outcome = if held && !marked {
-            DdlOutcome::Held
-        } else {
-            let txn = self.begin_write(WriterHolder::Replication)?;
-            let held = held_as_sent(&txn.open_table(crate::tables::OPLOG)?, &key, &sent)?;
-            match position {
-                Position::InWindow(window) if held => {
-                    if crate::engine::release_held_in_position(&txn, &entry.stamp, &window)? {
-                        crate::out_loss::enter_in_txn(&txn, &record)?;
-                        txn.commit()?;
-                    } else {
-                        txn.abort()?;
-                    }
-                }
-                Position::InWindow(_) => {
-                    crate::engine::append_oplog_at(&txn, entry, position)?;
-                    crate::out_loss::enter_in_txn(&txn, &record)?;
-                    txn.commit()?;
-                }
-                _ if held => txn.abort()?,
-                _ => {
-                    crate::engine::append_oplog_at(&txn, entry, Position::Hold)?;
-                    txn.commit()?;
-                }
-            }
-            if held { DdlOutcome::Held } else { DdlOutcome::Applied }
-        };
-        self.witness(&entry.stamp);
-        self.publish(vec![entry.clone()]);
-        Ok(outcome)
-    }
-
     fn append_replicated_ddl(
         &self,
         entry: &OplogEntry,

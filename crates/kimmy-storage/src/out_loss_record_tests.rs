@@ -4,9 +4,10 @@
 //! A record is minted under this member's origin in the transaction that found the late write, and counted once that transaction
 //! commits. A member mints no record it holds in effect or holds until its physical is buried. A replicated record takes effect only in
 //! position: in a window it enters the state (or waits for its physical's burial); ahead of its position it is appended as information
-//! and suppresses nothing until a window releases it; a route that holds its entry out of position refuses it by name. A record enters
-//! the state in effect only once its physical is buried here, or was never alive here: in the burial's own transaction, and again at an
-//! open for a physical already buried.
+//! and suppresses nothing until a window or a grant releases it, which enters it; a route that holds its entry out of position refuses
+//! it by name. A record enters the state in effect only once the register here knows its physical and that physical is buried here, or
+//! was never alive here: in the burial's own transaction, in the settle pass of a name whose physical the register comes to know, and
+//! again at an open that is not halted.
 
 use bson::doc;
 use kimmy_core::{CollectionId, DocId, Epoch, Hlc, NodeId, OpKind, OplogEntry, OutLoss, Stamp};
@@ -363,40 +364,320 @@ fn a_burial_that_does_not_commit_puts_no_record_in_effect() {
     assert!(b.get_collection(DB, NAME).is_ok(), "premise: the burial did not land");
 }
 
-/// Paired: an open puts in effect a waiting record whose physical is not alive here, told once, however often the store is opened; a
-/// waiting record whose physical is alive here still waits.
+/// Paired: an open puts in effect a waiting record whose physical the register here knows and is not alive here, told once, however
+/// often the store is opened; a waiting record whose physical is alive here, or not known here, still waits.
 #[test]
 fn an_open_puts_in_effect_a_waiting_record_whose_physical_is_buried() {
     let dir = tempfile::tempdir().unwrap();
-    let gone = Record::of_entry(&record_entry(
-        100,
-        CollectionId::derive(DB, "orders.__stg.gone"),
-        lost(50),
+    let gone =
+        Record::of_entry(&record_entry(100, CollectionId::derive(DB, STAGE), lost(50))).unwrap();
+    let alive = Record::of_entry(&record_entry(101, identity(), lost(51))).unwrap();
+    let unknown = Record::of_entry(&record_entry(
+        102,
+        CollectionId::derive(DB, "orders.__stg.unknown"),
+        lost(52),
     ))
     .unwrap();
-    let alive = Record::of_entry(&record_entry(101, identity(), lost(51))).unwrap();
     {
         let e = engine_at(dir.path());
         let orders = e.create_collection(DB, NAME).unwrap();
         e.insert(&orders, doc! { "_id": 7i64 }).unwrap();
-        let txn = e.begin_write(WriterHolder::Ddl).unwrap();
-        let mut table = txn.open_table(crate::tables::OUT_LOSS_PENDING).unwrap();
-        for record in [&gone, &alive] {
-            table.insert(record.pending_key().as_slice(), record.value().as_slice()).unwrap();
+        stage_made_and_buried(&e);
+        for record in [&gone, &alive, &unknown] {
+            hold_waiting(&e, record);
         }
-        drop(table);
-        txn.commit().unwrap();
     }
     for open in 0..2 {
         let e = engine_at(dir.path());
         assert_eq!(rows(&e, Carried::Records), vec![gone.clone()], "open {open}");
-        assert_eq!(rows(&e, Carried::Pending), vec![alive.clone()], "open {open}");
+        let mut waiting = vec![alive.clone(), unknown.clone()];
+        waiting.sort_by_key(|record| record.pending_key());
+        assert_eq!(
+            rows(&e, Carried::Pending),
+            waiting,
+            "open {open}: alive here, or not known here"
+        );
         assert_eq!(
             told(&e),
             vec![(gone.entry.doc_id.clone(), gone.entry.body.clone())],
             "open {open}: told once"
         );
     }
+}
+
+/// A whole-database pull of `from` into `to`, page by page until it completes.
+fn pull(from: &Engine, to: &Engine) {
+    let mut progress = crate::SnapshotProgress::whole_database();
+    while !progress.is_complete() {
+        let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+        to.apply_snapshot_page(from.node_id(), &mut progress, &page).expect("the page applies");
+    }
+}
+
+/// Whether `e` holds the entry stamped `stamp` under a held mark (`OPLOG_HELD`).
+fn marked(e: &Engine, stamp: &Stamp) -> bool {
+    let txn = e.db().begin_read().unwrap();
+    txn.open_table(crate::tables::OPLOG_HELD)
+        .unwrap()
+        .get(crate::codec::oplog_key(stamp).as_slice())
+        .unwrap()
+        .is_some()
+}
+
+/// The records `e` holds in `which`, as two members' tables are compared: each record's key and body, and not the entry it came in.
+fn table(e: &Engine, which: Carried) -> Vec<([u8; crate::out_loss::RECORD_KEY_LEN], OutLoss)> {
+    rows(e, which).into_iter().map(|record| (record.key, record.loss)).collect()
+}
+
+/// Paired with the join row of `out_loss_tests`: a record that waits at the sender for its physical's burial reaches a joiner, which
+/// judges its own physical (alive there too, so it waits). Once both bury the physical, both hold it in effect, told once each, and
+/// their tables are equal.
+#[test]
+fn a_record_waiting_at_the_sender_reaches_a_joiner_and_both_put_it_in_effect_at_the_burial() {
+    let (a, _da) = engine();
+    let (s, _ds) = holding_orders();
+    let from_a = mint(&a, loss(identity(), lost(50))).unwrap();
+    window(&s, std::slice::from_ref(&from_a));
+    assert_eq!(rows(&s, Carried::Pending).len(), 1, "premise: the record waits at the sender");
+    let (r, _dr) = engine();
+    pull(&s, &r);
+    assert!(
+        r.version_vector().unwrap().get(from_a.stamp.origin()) >= from_a.stamp.hlc,
+        "premise: the joiner covers the record's entry"
+    );
+    assert!(of_kind(&r, OpKind::OutLossRecord).is_empty(), "premise: it never received the entry");
+    assert_eq!(table(&r, Carried::Pending), table(&s, Carried::Pending), "it waits at the joiner");
+    assert!(told(&r).is_empty());
+    assert!(s.drop_collection(DB, NAME).unwrap());
+    assert!(r.drop_collection(DB, NAME).unwrap());
+    assert_eq!(table(&s, Carried::Records).len(), 1, "the sender holds it in effect");
+    assert_eq!(table(&r, Carried::Records), table(&s, Carried::Records), "and so does the joiner");
+    assert!(rows(&r, Carried::Pending).is_empty());
+    assert_eq!(told(&r).len(), 1);
+}
+
+/// A record this member holds only as information enters its state when a grant covers its entry: the pull's grant releases the mark,
+/// and the record waits for its physical's burial here as one taken in a window would. A re-delivery changes nothing, and once both
+/// members bury the physical their tables are equal.
+#[test]
+fn information_released_by_a_grant_is_entered() {
+    let (a, _da) = engine();
+    let (s, _ds) = holding_orders();
+    let from_a = mint(&a, loss(identity(), lost(50))).unwrap();
+    window(&s, std::slice::from_ref(&from_a));
+    let (r, _dr) = engine();
+    r.apply_batch(std::slice::from_ref(&from_a)).unwrap();
+    assert!(marked(&r, &from_a.stamp), "premise: information under a mark");
+    pull(&s, &r);
+    assert!(!marked(&r, &from_a.stamp), "the grant released the mark");
+    assert_eq!(table(&r, Carried::Pending), table(&s, Carried::Pending), "and the record waits");
+    window(&r, std::slice::from_ref(&from_a));
+    assert!(s.drop_collection(DB, NAME).unwrap());
+    assert!(r.drop_collection(DB, NAME).unwrap());
+    assert_eq!(table(&s, Carried::Records).len(), 1);
+    assert_eq!(table(&r, Carried::Records), table(&s, Carried::Records));
+    assert_eq!(told(&r).len(), 1, "told once");
+}
+
+/// The same with no carry: a grant absorbed on its own that covers information enters it, in effect here (its physical was never
+/// alive here) and told once, without this member minting its own.
+#[test]
+fn information_a_grant_covers_enters_the_state_told_once() {
+    let (a, _da) = engine();
+    let from_a = mint(&a, loss(identity(), lost(50))).unwrap();
+    let (r, _dr) = engine();
+    r.apply_batch(std::slice::from_ref(&from_a)).unwrap();
+    assert!(marked(&r, &from_a.stamp), "premise: information under a mark");
+    let mut granted = kimmy_core::VersionVector::default();
+    granted.observe(from_a.stamp);
+    r.absorb_version_vector(&granted).unwrap();
+    assert!(!marked(&r, &from_a.stamp), "the grant released the mark");
+    assert_eq!(rows(&r, Carried::Records), vec![Record::of_entry(&from_a).unwrap()]);
+    assert_eq!(told(&r), vec![(from_a.doc_id.clone(), from_a.body.clone())]);
+    assert_eq!(of_kind(&r, OpKind::OutLossRecord), vec![from_a], "no record of this member's own");
+    assert_eq!(late_writes(&r), 0);
+}
+
+/// Information a window releases enters this member's state, told once, without this member minting its own; the window that brings
+/// it again changes nothing.
+#[test]
+fn information_a_window_releases_enters_told_once_without_a_mint_of_this_members_own() {
+    let (a, _da) = engine();
+    let from_a = mint(&a, loss(identity(), lost(50))).unwrap();
+    let (b, _db) = engine();
+    b.apply_batch(std::slice::from_ref(&from_a)).unwrap();
+    window(&b, std::slice::from_ref(&from_a));
+    assert!(!marked(&b, &from_a.stamp), "the window released the mark");
+    assert_eq!(rows(&b, Carried::Records), vec![Record::of_entry(&from_a).unwrap()]);
+    assert_eq!(told(&b), vec![(from_a.doc_id.clone(), from_a.body.clone())], "told once");
+    assert_eq!(of_kind(&b, OpKind::OutLossRecord), vec![from_a.clone()], "no record of b's own");
+    assert_eq!(late_writes(&b), 0);
+    window(&b, std::slice::from_ref(&from_a));
+    assert_eq!(told(&b).len(), 1);
+}
+
+/// A record with no window behind it is held under a mark and does not raise the vector this member serves from.
+#[test]
+fn information_is_marked_held_and_raises_no_vector() {
+    let (a, _da) = engine();
+    let from_a = mint(&a, loss(identity(), lost(50))).unwrap();
+    let (b, _db) = engine();
+    b.apply_batch(std::slice::from_ref(&from_a)).unwrap();
+    assert!(marked(&b, &from_a.stamp), "held under a mark");
+    assert!(
+        b.version_vector().unwrap().get(from_a.stamp.origin()) < from_a.stamp.hlc,
+        "the vector it serves from is not raised over it"
+    );
+}
+
+/// A window that finds a record's entry held and unmarked, and the record in no table here (its mark was released without entering it),
+/// enters it, told once; one held in a table already is left.
+#[test]
+fn a_window_that_finds_a_record_held_and_unmarked_enters_it() {
+    let (a, _da) = engine();
+    let from_a = mint(&a, loss(identity(), lost(50))).unwrap();
+    let (b, _db) = engine();
+    b.apply_batch(std::slice::from_ref(&from_a)).unwrap();
+    release_without_entering(&b, &from_a.stamp);
+    assert!(!marked(&b, &from_a.stamp) && rows(&b, Carried::Records).is_empty(), "premise");
+    window(&b, std::slice::from_ref(&from_a));
+    assert_eq!(rows(&b, Carried::Records), vec![Record::of_entry(&from_a).unwrap()]);
+    assert_eq!(told(&b).len(), 1);
+    window(&b, std::slice::from_ref(&from_a));
+    assert_eq!(told(&b).len(), 1, "taken again, told no more");
+}
+
+/// `e` releases the mark on the entry stamped `stamp` and raises its vectors over it, as a grant released a record's mark before it
+/// entered the record: a store such a release left behind.
+fn release_without_entering(e: &Engine, stamp: &Stamp) {
+    let txn = e.begin_write(WriterHolder::Replication).unwrap();
+    txn.open_table(crate::tables::OPLOG_HELD)
+        .unwrap()
+        .remove(crate::codec::oplog_key(stamp).as_slice())
+        .unwrap();
+    crate::engine::raise_version(&txn, crate::tables::OPLOG_VERSIONS, stamp).unwrap();
+    crate::engine::raise_version(&txn, crate::tables::OPLOG_WITNESSED, stamp).unwrap();
+    txn.commit().unwrap();
+}
+
+/// The sweep of covered marks drops a mark only of a document write superseded at its key: a record's entry names a document but is
+/// not one of its writes, so its mark stays when the vector covers it and the document holds a newer write, and the window that brings
+/// the record then enters it.
+#[test]
+fn the_superseded_sweep_leaves_a_records_mark() {
+    let (a, _da) = engine();
+    let from_a = mint(&a, loss(identity(), lost(50))).unwrap();
+    let (r, _dr) = engine();
+    let orders = r.create_collection(DB, NAME).unwrap();
+    r.advance_clock_past(&from_a.stamp);
+    r.insert(&orders, doc! { "_id": 7i64, "v": "newer" }).unwrap();
+    r.apply_batch(std::slice::from_ref(&from_a)).unwrap();
+    assert!(marked(&r, &from_a.stamp), "premise: information under a mark");
+    a.create_collection(DB, "other").unwrap();
+    let next: Vec<OplogEntry> = everything(&a)
+        .into_iter()
+        .filter(|e| e.stamp > from_a.stamp && e.stamp.origin() == a.origin())
+        .collect();
+    assert!(!next.is_empty());
+    window(&r, &next);
+    assert!(
+        r.version_vector().unwrap().get(from_a.stamp.origin()) >= from_a.stamp.hlc,
+        "premise: the vector covers the record's entry"
+    );
+    assert!(marked(&r, &from_a.stamp), "the sweep left the record's mark");
+    window(&r, std::slice::from_ref(&from_a));
+    assert!(!marked(&r, &from_a.stamp));
+    assert_eq!(rows(&r, Carried::Pending), vec![Record::of_entry(&from_a).unwrap()], "it waits");
+}
+
+/// A record of a physical the register here does not know waits until it knows it: it is not taken as never alive here. The stage
+/// created here afterwards lives with its loss untold, and its burial tells it once.
+#[test]
+fn a_record_of_a_stage_not_known_here_waits_and_is_not_told_while_the_stage_lives() {
+    let (a, _da) = engine();
+    let (r, _dr) = holding_orders();
+    let from_a = mint(&a, loss(CollectionId::derive(DB, STAGE), lost(50))).unwrap();
+    window(&r, std::slice::from_ref(&from_a));
+    assert_eq!(rows(&r, Carried::Pending).len(), 1, "it waits");
+    assert!(rows(&r, Carried::Records).is_empty() && told(&r).is_empty(), "untold");
+    r.create_stage(
+        DB,
+        STAGE,
+        kimmy_core::MergePolicy::Document,
+        Hlc::new(crate::physical_now_ms() + 60_000, 0),
+    )
+    .unwrap();
+    assert!(r.get_collection(DB, STAGE).is_ok(), "premise: the stage lives here");
+    assert!(told(&r).is_empty(), "not told while the stage lives");
+    assert!(r.abandon_stage_of_this_origin(DB, STAGE, &|| true).unwrap());
+    assert_eq!(rows(&r, Carried::Records), vec![Record::of_entry(&from_a).unwrap()]);
+    assert_eq!(told(&r).len(), 1);
+}
+
+/// A record that waits for a physical the register here does not know enters the state when a pull brings this member to know it as a
+/// physical never alive here: a stage the sender made and gave up, which this member never held.
+#[test]
+fn a_record_waiting_for_an_unknown_stage_enters_when_a_pull_names_the_stage_buried() {
+    let (a, _da) = engine();
+    let (s, _ds) = holding_orders();
+    s.create_stage(
+        DB,
+        STAGE,
+        kimmy_core::MergePolicy::Document,
+        Hlc::new(crate::physical_now_ms() + 60_000, 0),
+    )
+    .unwrap();
+    assert!(s.abandon_stage_of_this_origin(DB, STAGE, &|| true).unwrap());
+    let (r, _dr) = engine();
+    let from_a = mint(&a, loss(CollectionId::derive(DB, STAGE), lost(50))).unwrap();
+    window(&r, std::slice::from_ref(&from_a));
+    assert_eq!(rows(&r, Carried::Pending).len(), 1, "premise: it waits for a stage not known here");
+    pull(&s, &r);
+    assert!(r.get_collection(DB, STAGE).is_err(), "premise: the stage never lived here");
+    assert_eq!(rows(&r, Carried::Records), vec![Record::of_entry(&from_a).unwrap()]);
+    assert!(rows(&r, Carried::Pending).is_empty());
+    assert_eq!(told(&r).len(), 1);
+}
+
+/// A store that opens halted writes nothing, so a record that waits for a physical buried here waits on until a open that is not
+/// halted.
+#[test]
+fn a_store_that_opens_halted_puts_no_waiting_record_in_effect() {
+    let dir = tempfile::tempdir().unwrap();
+    let gone =
+        Record::of_entry(&record_entry(100, CollectionId::derive(DB, STAGE), lost(50))).unwrap();
+    {
+        let e = engine_at(dir.path());
+        stage_made_and_buried(&e);
+        hold_waiting(&e, &gone);
+        e.halt(kimmy_core::Epoch::new(Hlc::new(crate::physical_now_ms() + 1_000, 0), [6; 8]))
+            .unwrap();
+    }
+    let e = engine_at(dir.path());
+    assert!(e.halted().is_some(), "premise: it opens halted");
+    assert_eq!(rows(&e, Carried::Pending), vec![gone]);
+    assert!(rows(&e, Carried::Records).is_empty() && told(&e).is_empty());
+}
+
+/// `e` makes the stage `STAGE` of `orders` and gives it up: the register here knows a physical that is not alive here.
+fn stage_made_and_buried(e: &Engine) {
+    e.create_stage(
+        DB,
+        STAGE,
+        kimmy_core::MergePolicy::Document,
+        Hlc::new(crate::physical_now_ms() + 60_000, 0),
+    )
+    .unwrap();
+    assert!(e.abandon_stage_of_this_origin(DB, STAGE, &|| true).unwrap());
+}
+
+/// `e` holds `record` waiting, written into the table as a store that a burial did not reach holds it.
+fn hold_waiting(e: &Engine, record: &Record) {
+    let txn = e.begin_write(WriterHolder::Ddl).unwrap();
+    let mut table = txn.open_table(crate::tables::OUT_LOSS_PENDING).unwrap();
+    table.insert(record.pending_key().as_slice(), record.value().as_slice()).unwrap();
+    drop(table);
+    txn.commit().unwrap();
 }
 
 /// A record's entry, stamped at `wall_ms` by another member, of the write stamped `loser` to document 7 addressed to `physical`.

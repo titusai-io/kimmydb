@@ -361,13 +361,18 @@ pub const CARRY_REGISTER_DROPS: u8 = 5;
 pub const CARRY_NAMES: u8 = 6;
 /// The tag of the base options table (`COLLECTION_BASE_OPTIONS`) on the wire.
 pub const CARRY_OPTIONS: u8 = 7;
+/// The tag of a swap's loss records waiting for their physical's burial (`OUT_LOSS_PENDING`) on the wire. Walked before the records in
+/// effect: a burial on the sender between two pages moves a row from this table to that one, which the walk then still reaches.
+pub const CARRY_OUT_LOSS_PENDING: u8 = 8;
 /// The tag of a swap's loss records in effect (`OUT_LOSS_RECORDS`) on the wire.
-pub const CARRY_OUT_LOSS_RECORDS: u8 = 8;
+pub const CARRY_OUT_LOSS_RECORDS: u8 = 9;
 
 /// Whether a carry wire tag belongs to the portion that stays staged until the grant: the register and its facts, and a swap's loss
-/// records, which the grant judges by what it covers.
+/// records, waiting or in effect, which the grant judges by what it covers.
 pub(crate) const fn is_register_carry_tag(tag: u8) -> bool {
-    (tag >= CARRY_REGISTER_STAGES && tag <= CARRY_REGISTER_DROPS) || tag == CARRY_OUT_LOSS_RECORDS
+    (tag >= CARRY_REGISTER_STAGES && tag <= CARRY_REGISTER_DROPS)
+        || tag == CARRY_OUT_LOSS_PENDING
+        || tag == CARRY_OUT_LOSS_RECORDS
 }
 
 /// On a scoped snapshot request for an id owned by the swap register, what kind of register id
@@ -3048,7 +3053,8 @@ impl Engine {
             let total_rows = work.stages.len()
                 + work.drop_facts.len()
                 + work.register_drops.len()
-                + work.events.len();
+                + work.events.len()
+                + work.out_loss.len();
             if total_rows > chunk {
                 // Ensure names/options from this page are merged before chunked register apply
                 // resolves unnamed groups.

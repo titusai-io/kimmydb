@@ -960,7 +960,7 @@ mod tests {
     /// its tests read, so all three are exempt as files.
     const AUDITED_FILES: [&str; 3] =
         ["faults.rs", "key_walk_tests.rs", "violations_table_tests.rs"];
-    const AUDITED_FNS: [(&str, &str); 17] = [
+    const AUDITED_FNS: [(&str, &str); 18] = [
         ("engine.rs", "append_row"),
         ("engine.rs", "decide_violations_ready"),
         ("violations_table.rs", "record_violations_backfill"),
@@ -981,6 +981,8 @@ mod tests {
         // the register's one door (ADR-272): `store` writes a row of REGISTER or REGISTER_INFO, the table passed in as a parameter;
         // neither is the oplog, a version vector or a held mark, and the entry that carries a swap's event is appended by `append_oplog_at`
         ("register.rs", "store"),
+        // test code: takes a mark off and raises the vectors over its entry in the same transaction, as a grant's release does
+        ("out_loss_record_tests.rs", "release_without_entering"),
     ];
 
     /// `body` with its `#[cfg(test)]` modules blanked, line for line, so the

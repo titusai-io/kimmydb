@@ -24,7 +24,7 @@ const DIGEST_LEN: usize = 16;
 pub(crate) const RECORD_KEY_LEN: usize = 8 + DIGEST_LEN + Stamp::KEY_LEN + DIGEST_LEN;
 
 /// The length of a pending row's key: the physical's id, then the record's key.
-const PENDING_KEY_LEN: usize = 8 + RECORD_KEY_LEN;
+pub(crate) const PENDING_KEY_LEN: usize = 8 + RECORD_KEY_LEN;
 
 /// A record, as a row holds it: its key, its entry and the entry's body.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -221,16 +221,48 @@ pub(crate) fn holds(
     Ok(txn.open_table(tables::OUT_LOSS_PENDING)?.get(pending.as_slice())?.is_some())
 }
 
-/// Whether the physical a record's write was addressed to is alive on this member: the identity is the logical name itself, any other
-/// physical is named by its names row. A physical nothing here names was never alive here.
-fn physical_alive(txn: &redb::WriteTransaction, loss: &OutLoss) -> Result<bool> {
+/// Whether this member holds the record `record` in effect or waiting, read without the writer: what a window that finds the record's
+/// entry held asks before it takes the writer.
+pub(crate) fn holds_read(txn: &redb::ReadTransaction, record: &Record) -> Result<bool> {
+    for (table, key) in [
+        (tables::OUT_LOSS_RECORDS, record.key.as_slice()),
+        (tables::OUT_LOSS_PENDING, record.pending_key().as_slice()),
+    ] {
+        let held = match txn.open_table(table) {
+            Ok(table) => table.get(key)?.is_some(),
+            Err(redb::TableError::TableDoesNotExist(_)) => false,
+            Err(e) => return Err(e.into()),
+        };
+        if held {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Where the physical a record's write was addressed to stands on this member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PhysicalHere {
+    /// A collection stands under its names here.
+    Alive,
+    /// The register here does not know it: a physical other than the identity, with no names row. It may yet be created here.
+    Unknown,
+    /// The register knows it and no collection stands under its names: buried here, or never alive here.
+    Gone,
+}
+
+/// Where the physical a record's write was addressed to stands here: the identity is the logical name itself, which the register knows
+/// from the start; any other physical is known by its names row.
+fn physical_here(txn: &redb::WriteTransaction, loss: &OutLoss) -> Result<PhysicalHere> {
     let named = if loss.physical == CollectionId::derive(&loss.db, &loss.name) {
         Some(loss.name.clone())
     } else {
         crate::register::physical_named(txn, loss.physical, &loss.db, &loss.name)?
     };
-    let Some(physical) = named else { return Ok(false) };
-    Ok(txn.open_table(tables::COLLECTIONS)?.get((loss.db.as_str(), physical.as_str()))?.is_some())
+    let Some(physical) = named else { return Ok(PhysicalHere::Unknown) };
+    let alive =
+        txn.open_table(tables::COLLECTIONS)?.get((loss.db.as_str(), physical.as_str()))?.is_some();
+    Ok(if alive { PhysicalHere::Alive } else { PhysicalHere::Gone })
 }
 
 /// Where a record stands once [`enter_in_txn`] has judged it.
@@ -238,19 +270,20 @@ fn physical_alive(txn: &redb::WriteTransaction, loss: &OutLoss) -> Result<bool> 
 pub(crate) enum Entered {
     /// This member held it already, in effect or waiting: nothing was written.
     Held,
-    /// Its physical is alive here: it waits for that physical's burial, untold.
+    /// Its physical is alive here, or not known here yet: it waits for that physical's burial, untold.
     Waiting,
     /// It is in effect, told by an observation of this member's own.
     InEffect,
 }
 
-/// A record enters this member's state (decision 8): in effect, told once, if the physical its write was addressed to is buried here or
-/// was never alive here; else it waits for that physical's burial. One this member holds already, either way, is not entered again.
+/// A record enters this member's state (decision 8): in effect, told once, if the register here knows the physical its write was
+/// addressed to and it is buried here or was never alive here; else it waits for that physical's burial, which a physical the register
+/// does not know yet may still come to. One this member holds already, either way, is not entered again.
 pub(crate) fn enter_in_txn(txn: &WriteTxn<'_>, record: &Record) -> Result<Entered> {
     if holds(txn, &record.key, record.loss.physical)? {
         return Ok(Entered::Held);
     }
-    if physical_alive(txn, &record.loss)? {
+    if physical_here(txn, &record.loss)? != PhysicalHere::Gone {
         txn.open_table(tables::OUT_LOSS_PENDING)?
             .insert(record.pending_key().as_slice(), record.value().as_slice())?;
         return Ok(Entered::Waiting);
@@ -302,6 +335,35 @@ pub(crate) fn promote_buried_in(txn: &WriteTxn<'_>, physical: CollectionId) -> R
     Ok(())
 }
 
+/// The records waiting for a physical of `db.logical` that the register here now knows and that no collection stands under (it came to
+/// know a physical never alive here, or one a burial elsewhere in the transaction left) enter this member's state, each told once.
+/// Asked by the settle pass of every name it settles; reads nothing when no record waits.
+pub(crate) fn promote_known_of(txn: &WriteTxn<'_>, db: &str, logical: &str) -> Result<()> {
+    if !has_table(txn, tables::OUT_LOSS_PENDING)? {
+        return Ok(());
+    }
+    let name = CollectionId::derive(db, logical).0.to_be_bytes();
+    let waiting: Vec<(Vec<u8>, Vec<u8>)> = {
+        let table = txn.open_table(tables::OUT_LOSS_PENDING)?;
+        let mut rows = Vec::new();
+        for row in table.iter()? {
+            let (key, value) = row?;
+            // a pending key is the physical's id, then the record's, which starts with the logical name's id
+            if key.value().get(8..16) == Some(name.as_slice()) {
+                rows.push((key.value().to_vec(), value.value().to_vec()));
+            }
+        }
+        rows
+    };
+    for (key, value) in waiting {
+        let record = judge_pending_row(&key, &value)?;
+        if physical_here(txn, &record.loss)? == PhysicalHere::Gone {
+            promote(txn, &key, &value)?;
+        }
+    }
+    Ok(())
+}
+
 /// A waiting row's record enters the state in effect: the row goes, and the record is put in effect unless it is held there already.
 fn promote(txn: &WriteTxn<'_>, key: &[u8], value: &[u8]) -> Result<()> {
     let record = judge_pending_row(key, value)?;
@@ -312,8 +374,9 @@ fn promote(txn: &WriteTxn<'_>, key: &[u8], value: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Merge the records a whole-database pull carried, at its grant: each one whose entry the grant covers enters this member's state as a
-/// record taken in position does ([`enter_in_txn`]). A record whose entry the grant does not cover is not this pull's to bring: the entry
+/// Merge the records a whole-database pull carried, at its grant, those the sender held in effect and those it held waiting alike: each
+/// one whose entry the grant covers enters this member's state as a record taken in position does ([`enter_in_txn`]), judged by where
+/// its physical stands here. A record whose entry the grant does not cover is not this pull's to bring: the entry
 /// reaches this member on its own route. Returns whether a row was written.
 pub(crate) fn merge_granted(
     txn: &WriteTxn<'_>,
@@ -363,8 +426,9 @@ impl crate::Engine {
         Ok(Some(entry))
     }
 
-    /// At an open: the records waiting for a physical that is not alive here enter this member's state, each told once (a burial puts
-    /// them in effect in its own transaction; this is for one it did not reach, a restored store's). Takes no writer when none waits.
+    /// At an open: the records waiting for a physical the register here knows and that is not alive here enter this member's state, each
+    /// told once (a burial puts them in effect in its own transaction; this is for one it did not reach, a restored store's). Takes no
+    /// writer when none waits. Not asked of a store that opens halted, which writes nothing.
     pub(crate) fn promote_waiting_out_loss_at_open(&self) -> Result<()> {
         use redb::ReadableDatabase as _;
         let waiting = {
@@ -378,7 +442,7 @@ impl crate::Engine {
         let mut promoted = false;
         for (key, value) in waiting {
             let record = judge_pending_row(&key, &value)?;
-            if !physical_alive(&txn, &record.loss)? {
+            if physical_here(&txn, &record.loss)? == PhysicalHere::Gone {
                 promote(&txn, &key, &value)?;
                 promoted = true;
             }
