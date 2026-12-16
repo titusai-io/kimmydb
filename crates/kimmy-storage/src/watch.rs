@@ -487,6 +487,12 @@ impl Engine {
             WatchScope::Collection(_) => Some(self.marked.subscribe()),
             _ => None,
         };
+        // A database or cluster stream drops what it knows of which physical a name answers from at every
+        // burial notice: a burial ends a physical's time as the one its name answers from.
+        let burials = match &scope {
+            WatchScope::Collection(_) => None,
+            _ => Some(self.subscribe_buried()),
+        };
 
         // Step 2: find where the stream starts. A resume on a member that did
         // not issue the token walks the arrival index, and with a large oplog
@@ -507,6 +513,7 @@ impl Engine {
             passes_drops_below,
             chain,
             one_read_at,
+            bound_at,
         } = resolved?;
 
         // **Pair C's boundary is the WAKE-UP reader's, whatever its scope** (plan 3.5.7): the embedding worker
@@ -552,7 +559,9 @@ impl Engine {
             incarnation_floor,
             floor_in_force,
             passes_drops_below,
-            db_of_collection: HashMap::new(),
+            bound_at,
+            served: HashMap::new(),
+            burials,
             finished: false,
             chain,
             marked,
@@ -726,6 +735,19 @@ impl Engine {
         // vector says whether a token's client was told: a token at or below it, by
         // `Hlc`, a tie the drop's, is refused, this member's or another's.
         let floor_in_force = standing.as_ref().and_then(|live| live.floor_in_force());
+        // **The binding's clamp** (ADR-272, decision 10): a stream on the hidden physical its name answers from
+        // begins above the event that made it so, as a stream on a life begins after the drop before it. What the
+        // physical held at or below that event (a stage's creation and its staged rows) was never the name's, so a
+        // token at or below it is refused as a token from before a drop is.
+        let bound_at = match &standing {
+            Some(row) => self.made_visible_at(row)?,
+            None => None,
+        };
+        if let (Some(at), Some(token)) = (bound_at, &options.resume_after)
+            && token.to_stamp() <= at
+        {
+            return Err(expired());
+        }
         // **R3 (plan 2): a token whose chain delivered something at or below the floor in force is refused**,
         // this member's or another's, by `Hlc`, a tie the floor's: what it delivered may be what that floor took away.
         // Both in [`below_the_floor`], which a keeping webhook's verdict reads too.
@@ -769,6 +791,7 @@ impl Engine {
             passes_drops_below,
             chain,
             one_read_at,
+            bound_at,
         })
     }
 
@@ -1824,6 +1847,8 @@ struct Resolved {
     chain: Option<Chain>,
     /// The next arrival position the resume's one read found, for every resume.
     one_read_at: Option<u64>,
+    /// See `ChangeStream::bound_at`.
+    bound_at: Option<Stamp>,
 }
 
 /// What a stream's resolve of where it starts did, for [`report_resolve`].
@@ -2135,8 +2160,14 @@ pub struct ChangeStream {
     /// delivered a change at or before the drop holds history of the life the drop ended,
     /// and ends.
     passes_drops_below: Option<Hlc>,
-    /// Cache for database-scoped filtering.
-    db_of_collection: HashMap<CollectionId, String>,
+    /// For a collection stream opened on the hidden physical its name answers from: the stamp of the event that made
+    /// it so. Every entry stamped at or below it is passed over (the binding's clamp). Read at the open.
+    bound_at: Option<Stamp>,
+    /// For a database or cluster stream: what [`Engine::served_of`] said of each collection met, by id. Dropped at
+    /// each batch read and at every burial notice, so that it is never older than the batch it judges.
+    served: HashMap<CollectionId, Served>,
+    /// For a database or cluster stream: the burial notices, each of which drops `served`.
+    burials: Option<broadcast::Receiver<Arc<crate::database_tombstone::Buried>>>,
     finished: bool,
     /// A collection stream's chain: its `opened`, the mark and `created` its open read (R2).
     chain: Option<Chain>,
@@ -2265,6 +2296,7 @@ impl ChangeStream {
                         self.next_replay_from = Some(last + 1);
                     }
                     if !batch.is_empty() {
+                        self.served.clear();
                         self.batch_spares_documents =
                             self.spares_documents_from.is_some_and(|boundary| from >= boundary);
                         self.replay = batch.into_iter();
@@ -2374,8 +2406,14 @@ impl ChangeStream {
         position: u64,
         entry: Arc<OplogEntry>,
     ) -> Option<ChangeEvent> {
-        if !self.in_scope(engine, &entry) {
-            return None;
+        match self.in_scope(engine, &entry) {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(e) => {
+                debug!(error = %e, "the read of what a name answers from failed; ending stream");
+                self.finished = true;
+                return None;
+            }
         }
 
         // A loss record is told to a client by the member that minted it, once: the entry of its OWN, appended in the transaction
@@ -2401,6 +2439,12 @@ impl ChangeStream {
         // entry's node. Set for a collection stream alone, and `in_scope` has already
         // dropped every other collection's entry.
         if self.floor_in_force.is_some_and(|floor| entry.stamp.hlc <= floor) {
+            return None;
+        }
+
+        // At or below the event that made the watched hidden physical the one its name answers from: a collection
+        // stream alone, like the floor above.
+        if self.bound_at.is_some_and(|at| entry.stamp <= at) {
             return None;
         }
 
@@ -2569,28 +2613,57 @@ impl ChangeStream {
         row.merge_policy == MergePolicy::Field
     }
 
-    fn in_scope(&mut self, engine: &Engine, entry: &OplogEntry) -> bool {
-        match &self.scope {
-            WatchScope::Cluster => true,
-            WatchScope::Collection(id) => entry.collection == *id,
-            WatchScope::Database(db) => {
-                // Resolving the owning database needs a lookup, so cache it;
-                // a collection's database never changes.
-                if let Some(known) = self.db_of_collection.get(&entry.collection) {
-                    return known == db;
-                }
-                match engine.database_of_collection(entry.collection) {
-                    Ok(Some(owner)) => {
-                        let matched = owner == *db;
-                        self.db_of_collection.insert(entry.collection, owner);
-                        matched
+    /// Whether `entry` is this stream's. A collection stream takes its collection's entries. A database or cluster
+    /// stream takes an entry only where the register says it is a change of what a name answers from on this member
+    /// ([`Served`]), and a database stream only of a collection of its database.
+    fn in_scope(&mut self, engine: &Engine, entry: &OplogEntry) -> Result<bool> {
+        if let WatchScope::Collection(id) = self.scope {
+            return Ok(entry.collection == id);
+        }
+        let served = self.served(engine, entry)?;
+        let delivered = match &served {
+            Served::Plain(_) | Served::Unnamed(_) => true,
+            Served::Above(_, at) => entry.stamp > *at,
+            Served::Never(_) => false,
+        };
+        Ok(match &self.scope {
+            WatchScope::Database(db) => delivered && served.database() == Some(db.as_str()),
+            _ => delivered,
+        })
+    }
+
+    /// What the register says of `entry`'s collection, for a database or cluster stream: [`Engine::served_of`],
+    /// kept in `served` until the next batch read or burial notice. Every entry of a batch was applied before the
+    /// batch was read and every answer is read after it, so an answer is never older than the entries it judges; a
+    /// burial notice drops what is kept as soon as it is met. A binding and an abandon are the register's own
+    /// entries and never a change.
+    fn served(&mut self, engine: &Engine, entry: &OplogEntry) -> Result<Served> {
+        if let Some(burials) = &mut self.burials {
+            loop {
+                match burials.try_recv() {
+                    Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => self.served.clear(),
+                    Err(broadcast::error::TryRecvError::Empty) => break,
+                    Err(broadcast::error::TryRecvError::Closed) => {
+                        self.burials = None;
+                        break;
                     }
-                    // A dropped collection has no owner; its trailing events
-                    // are not attributable to a database.
-                    _ => false,
                 }
             }
         }
+        if matches!(entry.kind, OpKind::BindCollection | OpKind::AbandonStage) {
+            return Ok(Served::Never(None));
+        }
+        if let Some(known) = self.served.get(&entry.collection) {
+            return Ok(known.clone());
+        }
+        let named = self.named.get(&entry.collection).cloned();
+        let (served, found) =
+            crate::engine::blocking(|| engine.served_of(entry.collection, named.as_ref()))?;
+        if let Some(found) = found {
+            self.named.insert(entry.collection, found);
+        }
+        self.served.insert(entry.collection, served.clone());
+        Ok(served)
     }
 
     /// The token to resume from, reflecting everything delivered so far.
@@ -2942,18 +3015,101 @@ impl Engine {
         })
     }
 
-    /// Which database owns a collection id.
-    pub(crate) fn database_of_collection(&self, id: CollectionId) -> Result<Option<String>> {
+    /// What the register says of the entries of the collection `id` on this member, for a database or cluster stream
+    /// (ADR-272, decision 10), with the collection's database and name where they were read from its row. `named`
+    /// is its database and name where the stream knows them, which never change for an id: the row is then a point
+    /// read, and a walk of the catalogue otherwise.
+    ///
+    /// - A collection that stands and is not hidden: [`Served::Plain`].
+    /// - A hidden one (a stage, a recreation's physical): [`Served::Above`] the event that made it the physical its
+    ///   name answers from here, where it is that physical, and [`Served::Never`] where it is not: a stage being
+    ///   filled, one that lost, one bound away.
+    /// - None stands under the id: [`Served::Never`] where the register buried it (presence of its mark decides, and
+    ///   a buried physical is never alive again), and [`Served::Unnamed`] otherwise (a collection dropped).
+    pub(crate) fn served_of(
+        &self,
+        id: CollectionId,
+        named: Option<&(String, String)>,
+    ) -> Result<(Served, Option<(String, String)>)> {
         let txn = self.db().begin_read()?;
-        let collections = txn.open_table(tables::COLLECTIONS)?;
-        for entry in collections.iter()? {
-            let (_, value) = entry?;
-            let meta: crate::meta::CollectionMeta = serde_json::from_slice(value.value())?;
-            if meta.id == id {
-                return Ok(Some(meta.db));
+        let row = {
+            let rows = txn.open_table(tables::COLLECTIONS)?;
+            match named {
+                Some((db, name)) => match rows.get((db.as_str(), name.as_str()))? {
+                    Some(raw) => Some(serde_json::from_slice::<CollectionMeta>(raw.value())?),
+                    None => None,
+                },
+                None => row_by_id_in(&rows, id)?,
             }
+        };
+        let Some(row) = row else {
+            let db = named.map(|(db, _)| db.clone());
+            return Ok(match crate::ended_marks::register_mark_present(&txn, id)? {
+                true => (Served::Never(db), None),
+                false => (Served::Unnamed(db), None),
+            });
+        };
+        let found = Some((row.db.clone(), row.name.clone()));
+        if !kimmy_core::is_hidden_name(&row.name) {
+            return Ok((Served::Plain(row.db), found));
         }
-        Ok(None)
+        Ok(match self.made_visible_in(&txn, &row)? {
+            Some(at) => (Served::Above(row.db, at), found),
+            None => (Served::Never(Some(row.db)), found),
+        })
+    }
+
+    /// For the hidden physical `row`: the stamp of the event that made it the physical its name answers from on this
+    /// member, or `None` where it is not that physical. `None` too for a collection that is not hidden.
+    fn made_visible_at(&self, row: &CollectionMeta) -> Result<Option<Stamp>> {
+        if !kimmy_core::is_hidden_name(&row.name) {
+            return Ok(None);
+        }
+        let txn = self.db().begin_read()?;
+        self.made_visible_in(&txn, row)
+    }
+
+    fn made_visible_in(
+        &self,
+        txn: &redb::ReadTransaction,
+        row: &CollectionMeta,
+    ) -> Result<Option<Stamp>> {
+        let Some(logical) = kimmy_core::swap::logical_of_stage(&row.name)
+            .or_else(|| kimmy_core::logical_of_recreation(&row.name))
+        else {
+            return Ok(None);
+        };
+        match self.resolve_in(txn, &row.db, logical) {
+            Ok(served) if served.physical == row.name => Ok(served.visible),
+            Ok(_) | Err(StorageError::Core(kimmy_core::Error::CollectionNotFound { .. })) => {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// What the register says of a collection's entries on a database or cluster stream ([`Engine::served_of`]). Each
+/// names the collection's database where it is known.
+#[derive(Clone, Debug)]
+pub(crate) enum Served {
+    /// A collection that is not hidden: every entry.
+    Plain(String),
+    /// A hidden physical its name answers from here: the entries stamped above the event that made it so.
+    Above(String, Stamp),
+    /// None: a hidden physical its name does not answer from, or one the register buried.
+    Never(Option<String>),
+    /// No collection stands under the id and the register buried none (one dropped): every entry, as before the
+    /// register.
+    Unnamed(Option<String>),
+}
+
+impl Served {
+    fn database(&self) -> Option<&str> {
+        match self {
+            Served::Plain(db) | Served::Above(db, _) => Some(db),
+            Served::Never(db) | Served::Unnamed(db) => db.as_deref(),
+        }
     }
 }
 

@@ -728,11 +728,9 @@ const BOUNDED_READS: &[(&str, &str)] = &[
     ),
     (
         "watch::row_by_id_in",
-        "the collection registry: one row per collection, however many documents; read by a SHOWN stream once per collection it meets and has not named (unit ST, S2)",
-    ),
-    (
-        "watch::Engine::database_of_collection",
-        "the collection registry: one row per collection, however many documents",
+        "the collection registry: one row per collection, however many documents; read by a SHOWN stream once per \
+         collection it meets and has not named (unit ST, S2), and by a database or cluster stream once per collection \
+         it meets and has not named, to ask what the register says of its entries",
     ),
     (
         "watch::Engine::read_arrival_from",

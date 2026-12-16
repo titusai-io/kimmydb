@@ -47,30 +47,31 @@ writes once there are any.
   collection, as a listing names it. Where a name is served by a hidden physical
   collection (the stage a replacing `$out` bound to it, or the physical
   collection of a recreated name, [ADR-272](decisions.md)), its events carry the
-  name, not the physical one. A hidden collection that does not serve its name
-  (a stage not yet bound, or one bound away) is not shown. A collection whose
-  definition is gone (one dropped, an abandoned stage, or the collection a bind
-  or a recreation replaced, once buried) is one the member can no longer name
-  (above) to a stream that first meets it after that, as a replay does: a
-  database stream leaves its events out, and a cluster stream sends them only to
-  a caller who may watch all of `__kimmy`, with no `"database"` or
-  `"collection"`. A stream keeps the name of a collection that is not hidden
-  from when it first meets it, so one that met such a collection before it was
-  buried may go on delivering the events it reads of it afterwards under that
-  name. A hidden one is asked again at each event, so once it is buried (a
-  stage bound away by a later replacing `$out`, say) a stream leaves out the
-  events it reads of it afterwards, one that named it while it served included,
-  even for a caller who may watch `__kimmy`. Resync as below. **A swap changes the name's contents with no event on these
-  streams:** when a replacing `$out` binds its stage, or a recreation's
-  physical collection takes the name, the documents the name served before are
-  gone and the stage's are there, and a database or cluster stream says
-  neither. The stage's writes made before its bind are named
-  when a stream reads them, not when they were made: any stream that reads them
-  after the bind gets them under the name, one already open included. A stream
-  open across the bind gets those it reads after the bind, which may be some,
-  all or none of them (a pull often brings a stage's last writes and its bind
-  together), and goes on with the writes made to the name after it. Resync as
-  below.
+  name, not the physical one. A collection whose definition is gone (one
+  dropped) is one the member can no longer name (above) to a stream that first
+  meets it after that, as a replay does: a database stream leaves its events
+  out, and a cluster stream sends them only to a caller who may watch all of
+  `__kimmy`, with no `"database"` or `"collection"`. A stream keeps the name of
+  a collection that is not hidden from when it first meets it, so one that met
+  such a collection before it was dropped may go on delivering the events it
+  reads of it afterwards under that name.
+- **Staging traffic is never delivered.** A database or cluster stream delivers
+  an entry of a hidden physical collection only while it is the one its name is
+  served by on this member, and only one stamped above the event that made it so
+  (the bind, or the recreation). A stage being filled, a stage that never serves
+  its name (one that lost, one abandoned) and one bound away by a later `$out`
+  say nothing, and neither do a stage's writes made before its bind, whenever a
+  stream reads them: before the bind, after it, or in a replay. A bind or an
+  abandon is never an event. Nor does the collection a bind or a recreation
+  replaced say anything once the member has made it so: what a stream reads of
+  it after that, a write made to it just before included, is left out, even for
+  a caller who may watch `__kimmy`. Each member judges by its own state, so two
+  members' streams differ while one has made a bind visible and the other has
+  not. **A swap changes the name's contents with no event on these streams:**
+  when a replacing `$out` binds its stage, or a recreation's physical collection
+  takes the name, the documents the name served before are gone and the stage's
+  are there, and a database or cluster stream says neither; it goes on with the
+  writes made to the name after it. Resync as below.
 - **Vectors.** A vector collection's (`<collection>.__vectors`) events are
   carried, including while it is settling, when a read of it by its name is
   refused `503 vectors_settling`.
@@ -441,6 +442,14 @@ may hold no tombstone to say so. So, on a collection stream:
   `start_at`, not a resume the member accepts.
 - While a member is still removing what a drop ended, the time it is removing up
   to counts as the floor.
+
+**A collection stream on a name a replacing `$out` bound begins above the bind**
+([ADR-272](decisions.md)). The stream follows the stage the name is bound to, and
+nothing the stage held at or below the bind (its creation, its staged writes) is
+the name's: `from_start` begins with the first write above the bind, and a resume
+token stamped at or below it is `410 resume_token_expired`, as a token from
+before a drop is. A token from a stream of the collection the bind replaced is
+one of these: read the collection again and open a new stream.
 
 **Another member's token resumes past a drop tombstone only where it is stamped
 after the drop.** Before 0.62.0 it also resumed where its record of what had been

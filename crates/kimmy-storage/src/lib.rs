@@ -308,6 +308,9 @@ mod parked_stop_tests;
 mod staging_row_tests;
 
 #[cfg(test)]
+mod staging_delivery_tests;
+
+#[cfg(test)]
 mod ldrop_tests;
 
 #[cfg(test)]

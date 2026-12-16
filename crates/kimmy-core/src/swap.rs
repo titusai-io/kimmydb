@@ -24,10 +24,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::hlc::{Hlc, Stamp};
 
-/// What a stage's physical name contains: `{name}.__stg.{node}{epoch}{hlc}` (ADR-272). A name that contains it is hidden:
-/// not addressable through the API and left out of listings, MCP, database-scoped streams and wildcard grants. The epoch
-/// is part of the name because two epochs of one node can resume an HLC. The name can exceed the 120-byte limit a client's
-/// name has, which is allowed because the system path skips `validate_name` and a replicated creation does not validate.
+/// What a stage's physical name contains: `{name}.__stg.{node}{epoch}{hlc}` (ADR-272). A name that contains it is
+/// hidden: not addressable through the API and left out of listings, MCP and wildcard grants. A database or cluster
+/// stream delivers an entry of it only while it is the physical its name answers from on the member, and only one
+/// stamped above the event that made it so (decision 10). The epoch is part of the name because two epochs of one node
+/// can resume an HLC. The name can exceed the 120-byte limit a client's name has, which is allowed because the system
+/// path skips `validate_name` and a replicated creation does not validate.
 pub const STAGE_NAME_MARK: &str = ".__stg.";
 
 /// Whether `name` is a stage's physical name.

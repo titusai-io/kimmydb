@@ -694,7 +694,8 @@ async fn a_staging_write_superseded_on_arrival_is_marked() {
     window(&b, std::slice::from_ref(&e1));
 
     assert!(marked(&b, &e1.stamp), "CLAIM: the superseded staged row is logged, marked");
-    let handed = replayed(&b, WatchScope::Cluster).await;
+    // The stage's own stream: a database or cluster stream is handed no row of a stage that serves no name.
+    let handed = replayed(&b, WatchScope::Collection(coll.id)).await;
     assert!(handed.contains(&e2.stamp), "premise: the replay reaches the newer row");
     assert!(!handed.contains(&e1.stamp), "CLAIM: and no stream or worker is handed it");
 }

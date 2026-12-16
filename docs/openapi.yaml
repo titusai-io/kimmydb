@@ -3564,6 +3564,11 @@ paths:
         stream — an expired resume token is a `410` rather than an
         unexplained socket close after a successful handshake.
 
+        On a name a replacing `$out` bound (ADR-272), the stream follows the
+        stage the name is bound to and begins above the bind: nothing the
+        stage held at or below it is sent, and a resume token stamped at or
+        below it is `410 resume_token_expired`, as one from before a drop is.
+
         Every event carries `resumeToken` and `clusterTime`. `fullDocument` is
         included only when asked for, and is dropped from an oversized event
         rather than dropping the event.
@@ -3675,12 +3680,14 @@ paths:
         does not exist yet can be watched. An event is named by the name a
         client uses: a name served by a hidden physical collection (ADR-272)
         carries the name, and a hidden collection that serves none is not
-        shown. A collection buried or dropped since is left out by a stream
-        that first meets it after that; one that met it before may go on
-        naming it as it did then, unless it is hidden, whose events are left
-        out once it is buried. A stage's writes made before its bind reach any
-        stream that reads them after the bind, under the name, an open one
-        included. Neither a collection's mark (ADR-276) nor a swap (a replacing
+        shown. A collection dropped since is left out by a stream that first
+        meets it after that; one that met it before may go on naming it as it
+        did then. Staging traffic is never delivered: an entry of a hidden
+        collection is sent only while it serves its name on this member, and
+        only one stamped above the bind or recreation that made it so, so a
+        stage's writes made before its bind never are, and nothing of the
+        collection a bind or a recreation replaced is sent once it is
+        replaced. Neither a collection's mark (ADR-276) nor a swap (a replacing
         `$out`'s bind, a recreation) ends this stream, and neither sends an
         event: a client that must hold what the member holds resyncs by opening
         a new stream, reading the collections again, then applying the stream's
@@ -3748,13 +3755,15 @@ paths:
         name (one dropped since) unless the caller may watch all of `__kimmy`.
         An event is named by the name a client uses: a name served by a hidden
         physical collection (ADR-272) carries the name, and a hidden collection
-        that serves none is not shown. A collection buried or dropped since is
-        one this member can no longer name to a stream that first meets it
-        after that; one that met it before may go on naming it as it did then,
-        unless it is hidden, whose events are left out once it is buried, even
-        for a caller who may watch `__kimmy`. A stage's writes made before its
-        bind reach any stream that reads them after the bind, under the name,
-        an open one included. Neither a collection's mark (ADR-276) nor a swap
+        that serves none is not shown. A collection dropped since is one this
+        member can no longer name to a stream that first meets it after that;
+        one that met it before may go on naming it as it did then. Staging
+        traffic is never delivered, even to a caller who may watch `__kimmy`:
+        an entry of a hidden collection is sent only while it serves its name
+        on this member, and only one stamped above the bind or recreation that
+        made it so, so a stage's writes made before its bind never are, and
+        nothing of the collection a bind or a recreation replaced is sent once
+        it is replaced. Neither a collection's mark (ADR-276) nor a swap
         (a replacing `$out`'s bind, a recreation) ends this stream, and neither
         sends an event: a client that must hold what the member holds resyncs
         by opening a new stream, reading the collections again, then applying
