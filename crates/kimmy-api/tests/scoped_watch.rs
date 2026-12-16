@@ -506,8 +506,9 @@ async fn a_resume_past_a_collected_entry_is_refused_410_on_database_and_cluster_
 
 /// A stage of a replacing `$out` is a hidden collection (ADR-272): no client can name it, so
 /// neither scope shows its creation or its writes. The write to the collection a client can
-/// name, after them, is the first event either stream delivers.
-#[tokio::test]
+/// name, after them, is the first event either stream delivers. On a runtime of several workers,
+/// as a server's is, so the pump's reads of the store run under `block_in_place`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hidden_collection_is_left_out_of_database_and_cluster_streams() {
     let server = Server::start().await;
     let root = server.root().await;
