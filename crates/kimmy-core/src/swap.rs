@@ -191,6 +191,33 @@ pub struct OutLoss {
     pub cut: bool,
 }
 
+/// The image a `document` collection's loss record keeps of a lost post-image, and whether it was cut (ADR-272, decision 8): the
+/// post-image's leading whole top-level fields, in stored order, as many as the BSON encoding of the document they make fits in
+/// [`crate::merge_state::MAX_LOSS_CUT`] bytes. `cut` is whether any field was left out; when not even the first field fits, the image
+/// is the empty document, cut. The cut is a constant, the same for every `document` physical and every member, so two members that
+/// mint the record of one lost write give it equal bytes: a member's own loss limits are its configuration, not a fact of the
+/// collection. `None` when `post_image` is not a BSON document.
+pub fn document_image(post_image: &[u8]) -> Option<(Vec<u8>, bool)> {
+    const EMPTY: usize = 5;
+    let whole: bson::Document = bson::deserialize_from_slice(post_image).ok()?;
+    let mut kept = bson::Document::new();
+    let mut size = EMPTY;
+    let mut cut = false;
+    for (key, value) in &whole {
+        let mut alone = bson::Document::new();
+        alone.insert(key.clone(), value.clone());
+        // a field's own bytes in a document: its encoding alone, less the frame of a document
+        let field = bson::serialize_to_vec(&alone).ok()?.len() - EMPTY;
+        if size + field > crate::merge_state::MAX_LOSS_CUT {
+            cut = true;
+            break;
+        }
+        size += field;
+        kept.insert(key.clone(), value.clone());
+    }
+    Some((bson::serialize_to_vec(&kept).ok()?, cut))
+}
+
 /// One event of a logical name's timeline (ADR-272, decision 1).
 ///
 /// The register holds the name's whole timeline: the state of the name on a member is the newest
@@ -282,7 +309,76 @@ impl RegisterEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::merge_state::MAX_LOSS_CUT;
     use crate::{Epoch, NodeId};
+
+    /// A string field `key` whose encoding in a document takes exactly `bytes` bytes (type, name, length, text, terminator).
+    fn field_of(key: &str, bytes: usize) -> (String, bson::Bson) {
+        let text = "x".repeat(bytes - (1 + key.len() + 1) - 4 - 1);
+        (key.to_owned(), bson::Bson::String(text))
+    }
+
+    fn doc_of(fields: &[(String, bson::Bson)]) -> Vec<u8> {
+        let mut doc = bson::Document::new();
+        for (key, value) in fields {
+            doc.insert(key.clone(), value.clone());
+        }
+        bson::serialize_to_vec(&doc).unwrap()
+    }
+
+    /// A post-image within the cut is kept whole, byte for byte, and is not cut.
+    #[test]
+    fn a_document_image_within_the_cut_is_whole() {
+        let small = doc_of(&[("_id".into(), bson::Bson::Int64(7)), field_of("v", 100)]);
+        assert_eq!(document_image(&small), Some((small.clone(), false)));
+        // exactly the cut, frame included, is within it
+        let full = doc_of(&[field_of("_id", 2_000), field_of("a", MAX_LOSS_CUT - 5 - 2_000)]);
+        assert_eq!(full.len(), MAX_LOSS_CUT, "premise");
+        assert_eq!(document_image(&full), Some((full.clone(), false)));
+    }
+
+    /// A post-image over the cut keeps its leading whole fields, in stored order, as many as fit: never a part of a field, and never a
+    /// later field that fits once a larger one before it did not.
+    #[test]
+    fn a_document_image_over_the_cut_keeps_its_leading_whole_fields() {
+        let leading = [field_of("_id", 1_000), field_of("a", MAX_LOSS_CUT - 5 - 1_000)];
+        let post = doc_of(&[leading[0].clone(), leading[1].clone(), field_of("b", 20)]);
+        assert_eq!(
+            document_image(&post),
+            Some((doc_of(&leading), true)),
+            "cut at a field boundary, the cut filled"
+        );
+        let post =
+            doc_of(&[field_of("_id", 20), field_of("big", MAX_LOSS_CUT), field_of("small", 20)]);
+        assert_eq!(
+            document_image(&post),
+            Some((doc_of(&[field_of("_id", 20)]), true)),
+            "the field after one that does not fit is left out though it would fit"
+        );
+    }
+
+    /// When not even the first field fits, the image is the empty document, cut.
+    #[test]
+    fn a_document_image_whose_first_field_is_over_the_cut_is_empty_and_cut() {
+        let post = doc_of(&[field_of("_id", MAX_LOSS_CUT), field_of("v", 10)]);
+        assert_eq!(document_image(&post), Some((doc_of(&[]), true)));
+        assert_eq!(document_image(b"not a document"), None);
+    }
+
+    /// Two members that hold one post-image, whichever way its bytes reached them, give its image equal bytes: the cut is a function
+    /// of the post-image alone.
+    #[test]
+    fn two_members_give_one_lost_post_image_equal_image_bytes() {
+        let fields =
+            [("_id".to_owned(), bson::Bson::Int64(7)), field_of("a", 3_000), field_of("b", 3_000)];
+        let from_the_entry = doc_of(&fields);
+        let read_back: bson::Document = bson::deserialize_from_slice(&from_the_entry).unwrap();
+        let from_the_row = bson::serialize_to_vec(&read_back).unwrap();
+        let (one, cut) = document_image(&from_the_entry).unwrap();
+        assert!(cut, "premise: cut");
+        assert_eq!(document_image(&from_the_row), Some((one.clone(), true)));
+        assert_eq!(one, doc_of(&fields[..2]));
+    }
 
     fn stamp() -> Stamp {
         Stamp::new(Hlc::new(1_700_000_000_000, 7), NodeId::from_bytes([9; 16]), Epoch::from_u64(3))
