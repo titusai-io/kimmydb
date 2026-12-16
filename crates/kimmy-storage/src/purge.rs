@@ -56,11 +56,12 @@ pub const PURGE_REPORT: Duration = Duration::from_secs(60);
 /// later).
 pub const LONG_HOLD: Duration = Duration::from_secs(60);
 
-/// What the purger knows of an id it holds back: since when it has, without a break, and when it last said so at INFO.
+/// What the purger knows of an id it holds back: since when it has, without a break, and when it last looked whether the
+/// id owes rows to say so at INFO (the look and the line are each at most once per [`PURGE_REPORT`]).
 #[derive(Clone, Copy)]
 struct Held {
     since: Instant,
-    last_line: Option<Instant>,
+    last_look: Option<Instant>,
 }
 
 /// What the purger has done for one id since it first took it, for its INFO lines: kept from the first `purge_one`
@@ -78,6 +79,12 @@ struct Tally {
     warm_us: u64,
     wait_us: u64,
     held_us: u64,
+    /// Turns of the purger that found the id held back for its deferral.
+    held_turns: usize,
+    /// Time the id was held back, from one such turn to the next while the hold lasted (`report_held_back`).
+    held_back_us: u64,
+    /// The last turn that found the id held back, while the hold lasts.
+    held_seen: Option<Instant>,
 }
 
 /// The INFO line of a purge that has ended, once per purge that removed rows, with its totals over every segment.
@@ -564,9 +571,11 @@ impl Engine {
 
     /// At the purger's idle wait, every purge it has begun and not finished: one that still owes rows is a purge it is
     /// not running, said at INFO at most once per [`PURGE_REPORT`] per id, with its totals and the count of such waits
-    /// (and not as still removing: nothing is); one that owes nothing has ended, and its tally goes with the finished
-    /// line. An id in `held_back` is left to `report_held_back`: its deferral is why it is not running. A lookup that
-    /// fails leaves the tally for the next wait.
+    /// (and not as still removing: nothing is), and with `ahead_ms`, the deferral that stands over the id if one does
+    /// (one read when the line is due): a deferral that came to stand over a purge it was running stops it, and leaves
+    /// the id out of the queue until an owed check puts it back. One that owes nothing has ended, and its tally goes
+    /// with the finished line. An id in `held_back` is left to `report_held_back`: the purger holds it back in its
+    /// queue. A lookup that fails leaves the tally for the next wait.
     fn report_unfinished(&self, held_back: &[CollectionId]) {
         let ids: Vec<CollectionId> = self.purges.tallies.lock().keys().copied().collect();
         for id in ids {
@@ -592,15 +601,24 @@ impl Engine {
             let tally = *tally;
             let queued = self.purges.queue.lock().contains(&id);
             drop(tallies);
+            let ahead_ms = match self.purge_deferred_until(id) {
+                Ok(None) => "none".to_string(),
+                Ok(Some(u64::MAX)) => "indefinite".to_string(),
+                Ok(Some(until)) => until.saturating_sub(self.clock_bound_now_ms()).to_string(),
+                Err(_) => "unknown".to_string(),
+            };
             let [elapsed_ms, warm_ms, wait_ms, held_ms, between_ms] = tally.times_ms();
             info!(
                 collection = %id,
                 queued,
+                ahead_ms = %ahead_ms,
                 rows = tally.rows,
                 chunks = tally.chunks,
                 entries = tally.entries,
                 jumped = tally.jumped,
                 owed_idle_waits = tally.owed_idle_waits,
+                held_turns = tally.held_turns,
+                held_back_ms = tally.held_back_us / 1_000,
                 elapsed_ms,
                 warm_ms,
                 wait_ms,
@@ -611,40 +629,59 @@ impl Engine {
         }
     }
 
-    /// At each turn of the purger, every id it holds back for its deferral instant (`held_back`, with the instant). One
-    /// that still owes rows is said at INFO, at most once per [`PURGE_REPORT`] per id, when its instant is indefinite
-    /// (the carry's hold) or more than [`LONG_HOLD`] past this member's own deferral ahead, or when the purger has held
-    /// it back for longer than [`LONG_HOLD`] without a break, however near its instant (a hold kept moving later). A
-    /// short hold that clears is the deferral working as meant and says nothing; so does an id that owes nothing, or
-    /// whose lookup fails. An id the turn does not hold back is forgotten, and a later hold of it starts again.
+    /// At each turn of the purger, every id it holds back for its deferral instant (`held_back`, with the instant; an id
+    /// the turn met more than once counts once, at its earliest instant). One that still owes rows is said at INFO when
+    /// its instant is indefinite (the carry's hold) or more than [`LONG_HOLD`] past this member's own deferral ahead,
+    /// or when the purger has held it back for longer than [`LONG_HOLD`] without a break, however near its instant (a
+    /// hold kept moving later); the look whether it owes rows, and so the line, is at most once per [`PURGE_REPORT`]
+    /// per id. A short hold that clears is the deferral working as meant and says nothing; so does an id that owes
+    /// nothing, or whose lookup fails. An id the turn does not hold back is forgotten, and a later hold of it starts
+    /// again. A purge the purger has begun counts the turn and the time in its tally (`held_turns`, `held_back_ms`).
     fn report_held_back(&self, held_back: &[(CollectionId, u64)]) {
-        let held: Vec<(CollectionId, u64, Held)> = {
-            let mut known = self.purges.held.lock();
-            known.retain(|id, _| held_back.iter().any(|(held, _)| held == id));
-            let since = Instant::now();
-            held_back
-                .iter()
-                .map(|&(id, until)| {
-                    (id, until, *known.entry(id).or_insert(Held { since, last_line: None }))
-                })
-                .collect()
-        };
+        let mut ids: Vec<(CollectionId, u64)> = Vec::with_capacity(held_back.len());
+        for &(id, until) in held_back {
+            match ids.iter_mut().find(|(seen, _)| *seen == id) {
+                Some((_, earliest)) => *earliest = (*earliest).min(until),
+                None => ids.push((id, until)),
+            }
+        }
+        let turn = Instant::now();
+        {
+            let mut tallies = self.purges.tallies.lock();
+            for (id, tally) in tallies.iter_mut() {
+                if ids.iter().any(|(held, _)| held == id) {
+                    tally.held_turns += 1;
+                    if let Some(seen) = tally.held_seen {
+                        tally.held_back_us +=
+                            turn.saturating_duration_since(seen).as_micros() as u64;
+                    }
+                    tally.held_seen = Some(turn);
+                } else {
+                    tally.held_seen = None;
+                }
+            }
+        }
+        self.purges.held.lock().retain(|id, _| ids.iter().any(|(held, _)| held == id));
         let now = self.clock_bound_now_ms();
         let far = self.purge_deferral_ms().saturating_add(LONG_HOLD.as_millis() as u64);
-        for (id, until, seen) in held {
+        for (id, until) in ids {
             let ahead = until.saturating_sub(now);
-            let held_for = seen.since.elapsed();
-            if until != u64::MAX && ahead <= far && held_for <= LONG_HOLD {
-                continue;
-            }
-            if seen.last_line.is_some_and(|at| at.elapsed() < PURGE_REPORT) {
-                continue;
-            }
+            // Decided and marked under the lock, so the look is at most once per PURGE_REPORT per id.
+            let held_for = {
+                let mut known = self.purges.held.lock();
+                let seen = known.entry(id).or_insert(Held { since: turn, last_look: None });
+                let held_for = seen.since.elapsed();
+                if until != u64::MAX && ahead <= far && held_for <= LONG_HOLD {
+                    continue;
+                }
+                if seen.last_look.is_some_and(|at| at.elapsed() < PURGE_REPORT) {
+                    continue;
+                }
+                seen.last_look = Some(Instant::now());
+                held_for
+            };
             if !matches!(self.purge_pending(id), Ok(true)) {
                 continue;
-            }
-            if let Some(seen) = self.purges.held.lock().get_mut(&id) {
-                seen.last_line = Some(Instant::now());
             }
             let ahead_ms =
                 if until == u64::MAX { "indefinite".to_string() } else { ahead.to_string() };
@@ -672,6 +709,8 @@ impl Engine {
             entries = tally.entries,
             jumped = tally.jumped,
             owed_idle_waits = tally.owed_idle_waits,
+            held_turns = tally.held_turns,
+            held_back_ms = tally.held_back_us / 1_000,
             elapsed_ms,
             warm_ms,
             wait_ms,
@@ -1163,6 +1202,12 @@ mod tests {
             on_this_thread(engine.purge_one(id)).unwrap();
         });
         assert!(!first.contains(FINISHED), "{first}");
+        // Idle with rows owed and no hold over the id: the unexpected case, and the line says there is no hold.
+        let parked = crate::log_capture::logs_of(|| engine.report_unfinished(&[]));
+        assert!(parked.contains(IDLE_OWED) && parked.contains("ahead_ms=none"), "{parked}");
+        let idle_waits = |engine: &Engine| engine.purges.tallies.lock()[&id].owed_idle_waits;
+        assert_eq!(idle_waits(&engine), 1);
+        engine.purges.tallies.lock().get_mut(&id).unwrap().last_owed_line = None;
 
         hold(&engine, id, Some(u64::MAX));
         let stopped = crate::log_capture::logs_of(|| {
@@ -1171,16 +1216,27 @@ mod tests {
         });
         assert!(engine.rows_under(id).unwrap() > 0, "premise: the hold left rows owed");
         assert!(!stopped.contains(FINISHED), "an emptied chunk is not the end:\n{stopped}");
-        assert!(stopped.contains(IDLE_OWED), "{stopped}");
+        // Taken, not held back: the idle line, which names the hold that stopped it.
+        assert!(
+            stopped.contains(IDLE_OWED) && stopped.contains("ahead_ms=indefinite"),
+            "{stopped}"
+        );
+        assert_eq!(idle_waits(&engine), 2);
+        engine.purges.tallies.lock().get_mut(&id).unwrap().last_owed_line = None;
 
-        // Held back for its deferral, the id is the held-back line's, not the idle line's.
+        // Held back for its deferral, the id is the held-back line's, not the idle line's, and its waits are not
+        // counted as idle ones; its tally counts the turns that held it back.
         let held = crate::log_capture::logs_of(|| {
+            engine.report_held_back(&[(id, u64::MAX)]);
+            engine.report_unfinished(&[id]);
             engine.report_held_back(&[(id, u64::MAX)]);
             engine.report_unfinished(&[id]);
         });
         assert_eq!(held.matches(HELD).count(), 1, "{held}");
         assert!(held.contains("ahead_ms=indefinite") && held.contains("begun=true"), "{held}");
         assert!(!held.contains(IDLE_OWED), "{held}");
+        assert_eq!(idle_waits(&engine), 2, "a held-back id's waits are not idle ones");
+        assert_eq!(engine.purges.tallies.lock()[&id].held_turns, 2);
 
         hold(&engine, id, None);
         engine.purges.jumped.store(false, Relaxed);
@@ -1191,7 +1247,32 @@ mod tests {
         assert_eq!(engine.rows_under(id).unwrap(), 0);
         assert_eq!(ended.matches(FINISHED).count(), 1, "one finished line:\n{ended}");
         assert!(ended.contains(&format!(" rows={rows} ")), "every row the drop left:\n{ended}");
+        assert!(ended.contains(" held_turns=2 ") && ended.contains(" held_back_ms="), "{ended}");
         assert!(engine.purges.tallies.lock().is_empty());
+    }
+
+    /// One turn can meet a held id more than once: a refused creation puts it back on the queue while another id's
+    /// purge keeps the turn going. It is still one id, said at most once a minute.
+    #[test]
+    fn an_id_a_turn_holds_back_more_than_once_is_said_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(&dir);
+        let id = a_large_collection(&engine, "orders");
+        engine.drop_collection("shop", "orders").unwrap();
+        let said = |held: &[(CollectionId, u64)]| {
+            crate::log_capture::logs_of(|| engine.report_held_back(held)).matches(HELD).count()
+        };
+        assert_eq!(
+            said(&[(id, u64::MAX), (id, u64::MAX), (id, u64::MAX)]),
+            1,
+            "one line for one id"
+        );
+        assert_eq!(said(&[(id, u64::MAX), (id, u64::MAX)]), 0, "and not again within the minute");
+        // The turn's earliest instant for the id is the one that counts: here a short hold, which says nothing.
+        let other = a_large_collection(&engine, "lines");
+        engine.drop_collection("shop", "lines").unwrap();
+        let near = engine.clock_bound_now_ms() + 1_000;
+        assert_eq!(said(&[(other, u64::MAX), (other, near)]), 0, "{other:?}");
     }
 
     /// The held-back line is for a hold the clock will not end soon: the carry's hold, or an instant more than
@@ -1241,10 +1322,15 @@ mod tests {
         let said = |held: &[(CollectionId, u64)]| {
             crate::log_capture::logs_of(|| engine.report_held_back(held))
         };
+        // A host up for less than this cannot hold an `Instant` that far back: nothing to show there.
+        if Instant::now().checked_sub(LONG_HOLD + Duration::from_secs(1)).is_none() {
+            return;
+        }
         // The purger has held it back without a break since `ago`.
         let backdate = |ago: Duration| {
-            engine.purges.held.lock().get_mut(&id).unwrap().since =
-                Instant::now().checked_sub(ago).unwrap();
+            if let Some(since) = Instant::now().checked_sub(ago) {
+                engine.purges.held.lock().get_mut(&id).unwrap().since = since;
+            }
         };
 
         assert!(!said(&[(id, soon(&engine))]).contains(HELD), "a short hold, just begun");
