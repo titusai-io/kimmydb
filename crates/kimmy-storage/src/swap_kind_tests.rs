@@ -69,6 +69,7 @@ fn the_swap_entries(wall_ms: u64) -> Vec<(&'static str, OplogEntry)> {
                 bson::serialize_to_vec(&OutLoss {
                     db: "shop".into(),
                     name: "orders".into(),
+                    physical: CollectionId::derive("shop", "orders"),
                     loser: Stamp::new(
                         Hlc::new(wall_ms.saturating_sub(1_000), 0),
                         NodeId::from_bytes([8; 16]),

@@ -146,6 +146,11 @@ use crate::tables;
 /// the step records that a build of 0.65.0 opened the store, and 0.64.x refuses it, and a backup taken of it, from then on as a newer
 /// build's. The vector records held aside (backup tags 26 and 27) are kept as they are, like every other row. This build upgrades a
 /// store or backup of schema 14 only: one of schema 13 is upgraded by starting 0.64.x on it first.
+///
+/// The same schema holds a swap's loss records (ADR-272, decision 8): the records in effect (`OUT_LOSS_RECORDS`, backup tag 28), the
+/// ones held until their physical is buried (`OUT_LOSS_PENDING`, tag 29) and how far this member has judged its late writes
+/// (`OUT_LATE_FROM`, not carried). Each table is made by its first row. A store of schema 14 holds no loss record a member reported,
+/// since nothing before 0.65.0 mints one, so the step leaves the three tables absent, which reads as empty: no row changes.
 pub const SCHEMA_VERSION: u8 = 15;
 
 /// The oldest schema this build upgrades: the schema of the previous release, 0.64.x (every patch of it). A store or backup of this schema, or of any
@@ -171,8 +176,8 @@ pub(crate) struct Step {
 /// The steps from [`UPGRADES_FROM`] to [`SCHEMA_VERSION`], one for each schema above the first, in order.
 pub(crate) const STEPS: &[Step] = &[Step {
     to: 15,
-    what: "records that 0.65.0 opened the store, whose stage rows can hold an abandon; no row changes, the vector records held aside \
-           included",
+    what: "records that 0.65.0 opened the store, whose stage rows can hold an abandon and whose swap loss records have tables of \
+           their own, made by their first row; no row changes, the vector records held aside included",
     rewrites: false,
     run: |_| Ok(()),
 }];

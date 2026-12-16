@@ -2084,6 +2084,8 @@ pub(crate) enum CarriedRowKind {
         physical: String,
     },
     Options(BaseOptions),
+    /// A swap's loss record in effect on the sender (`OUT_LOSS_RECORDS`), merged at the grant when the grant covers its entry.
+    OutLoss(Box<crate::out_loss::Record>),
 }
 
 /// Judge one row of the carry as its table's own door would: `table` is the snapshot's wire tag, and the key must derive from the names the
@@ -2134,6 +2136,9 @@ pub(crate) fn judge_carried_row(table: u8, key: &[u8], value: &[u8]) -> Result<C
                 ));
             }
             Ok(CarriedRowKind::Options(options))
+        }
+        crate::snapshot::CARRY_OUT_LOSS_RECORDS => {
+            Ok(CarriedRowKind::OutLoss(Box::new(crate::out_loss::judge_row(key, value)?)))
         }
         _ => Err(corrupt("a carried row of a table the carry does not name")),
     }
@@ -2214,6 +2219,9 @@ impl<'txn> CarryTables<'txn> {
                     Some(held) if held == value => Ok(false),
                     Some(_) => Err(corrupt("a names row is held under an id other names derive")),
                 }
+            }
+            CarriedRowKind::OutLoss(record) => {
+                Ok(!crate::out_loss::holds_in_effect(self.txn, &record.key)?)
             }
             CarriedRowKind::Options(options) => {
                 let Some(table) = &self.options else { return Ok(true) };
@@ -2326,7 +2334,9 @@ pub(crate) fn database_and_name_of<'a>(
     named
 }
 
-/// The length of the longest key of the carry: a register or drop-fact row key (`id || stamp`).
+/// The length of the longest key of the carry but a swap's loss record's: a register or drop-fact row key (`id || stamp`). The page
+/// reserves room for a cursor of this length; a loss record's longer key is charged the difference on each of its rows
+/// ([`carry_rows`]).
 pub(crate) const CARRY_KEY_LEN: usize = ROW_KEY_LEN;
 
 /// One row of the carry as a table stores it: the wire tag, the key and the value.
@@ -2337,7 +2347,8 @@ pub(crate) type CarryRows = (Vec<(u8, Vec<u8>, Vec<u8>)>, usize, Option<(u8, Vec
 
 /// The rows of the carry a page holds, in the order of the carry: register stages, register events,
 /// parked register events, drop facts, register drop rows, then the names table and base options,
-/// each in key order, strictly after the row `after` names and within `room` bytes.
+/// then a swap's loss records in effect, each in key order, strictly after the row `after` names and
+/// within `room` bytes.
 pub(crate) fn carry_rows(
     txn: &redb::ReadTransaction,
     after: Option<(u8, &[u8])>,
@@ -2347,7 +2358,7 @@ pub(crate) fn carry_rows(
     let mut rows: Vec<(u8, Vec<u8>, Vec<u8>)> = Vec::new();
     let mut used = 0usize;
     type RawBytesTable = redb::TableDefinition<'static, &'static [u8], &'static [u8]>;
-    let table_order: [(u8, Option<RawBytesTable>); 7] = [
+    let table_order: [(u8, Option<RawBytesTable>); 8] = [
         (crate::snapshot::CARRY_REGISTER_STAGES, Some(tables::REGISTER_STAGES)),
         (crate::snapshot::CARRY_REGISTER_EVENTS, Some(tables::REGISTER)),
         (crate::snapshot::CARRY_REGISTER_PARKED, Some(tables::REGISTER_INFO)),
@@ -2355,6 +2366,7 @@ pub(crate) fn carry_rows(
         (crate::snapshot::CARRY_REGISTER_DROPS, None),
         (crate::snapshot::CARRY_NAMES, Some(tables::REGISTER_NAMES)),
         (crate::snapshot::CARRY_OPTIONS, Some(tables::COLLECTION_BASE_OPTIONS)),
+        (crate::snapshot::CARRY_OUT_LOSS_RECORDS, Some(tables::OUT_LOSS_RECORDS)),
     ];
     for (tag, definition) in table_order {
         let from: Option<&[u8]> = match after {
@@ -2375,11 +2387,18 @@ pub(crate) fn carry_rows(
             Err(redb::TableError::TableDoesNotExist(_)) => continue,
             Err(e) => return Err(e.into()),
         };
+        // a cursor that cuts the carry at a loss record names its longer key: the room the page reserved for a cursor is short of it by this
+        let longer_cursor = if tag == crate::snapshot::CARRY_OUT_LOSS_RECORDS {
+            crate::snapshot::cursor_reserve(crate::out_loss::RECORD_KEY_LEN, 0)
+                .saturating_sub(crate::snapshot::cursor_reserve(CARRY_KEY_LEN, 0))
+        } else {
+            0
+        };
         let start = from.map_or(Bound::Unbounded, Bound::Excluded);
         for row in table.range((start, Bound::Unbounded))? {
             let (key, value) = row?;
             let cost = key.value().len() + value.value().len() + crate::snapshot::CARRIED_ROW_FRAME;
-            if !rows.is_empty() && used + cost > room {
+            if !rows.is_empty() && used + cost + longer_cursor > room {
                 let last = rows.last().map(|(tag, key, _)| (*tag, key.clone()));
                 return Ok((rows, used, last));
             }
@@ -2486,6 +2505,8 @@ pub(crate) struct StagedRegisterWork {
     pub(crate) drop_facts: Vec<crate::ended_marks::DropFact>,
     pub(crate) register_drops: Vec<(CollectionId, Stamp, u8)>,
     pub(crate) posts: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The swap's loss records the pull carried, merged in the grant's transaction once its register work is settled.
+    pub(crate) out_loss: Vec<crate::out_loss::Record>,
 }
 
 /// Apply one chunk of carried stage rows (held to `granted`), recording names and returning

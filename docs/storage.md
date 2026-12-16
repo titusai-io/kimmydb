@@ -104,15 +104,19 @@ erDiagram
 | `snapshot_progress` | peer node id (16 bytes) | The resume cursor of a snapshot pull in flight |
 | `vector_aside` | `(u64, &[u8])` — (vector collection id, chunk key \|\| set id) | A vector record held aside: its arrival time on this member, its parent's collection id, its oplog key and its entry ([ADR-287](decisions.md)). A row sorts right after the stored row of its chunk |
 | `vector_aside_docs` | `(u64, &[u8])` — (parent collection id, encoded `_id`) | The documents with a record aside, so a write of the parent finds them |
+| `out_loss_records` | name id, `_id` digest, lost stamp, place digest | A swap's loss record in effect: its entry |
+| `out_loss_pending` | physical id, then the record's key | A loss record held until its physical is buried |
+| `out_late_from` | physical id | How far the member has judged the writes a swap made late |
 
-**A backup carries twenty-six of these:** `meta`, `databases`, `collections`,
+**A backup carries twenty-eight of these:** `meta`, `databases`, `collections`,
 `docs`, `index_entries`, `oplog`, `oplog_arrival`, `oplog_arrival_seq`,
 `oplog_versions`, `oplog_unapplied`, `oplog_figure`, `indexes_dropped`,
 `missing_through`, `collection_base_options`, `drop_facts`, `ended_marks`,
 `register`, `register_info`, `register_stages`, `register_post`,
 `register_names`, `register_drops`, `register_repair_records`,
 `vector_removals`, `vector_aside` (each row's arrival time set to the
-restore's) and `vector_aside_docs`. The other sixteen are **node-local or
+restore's), `vector_aside_docs`, `out_loss_records` and `out_loss_pending`
+(each row judged at the restore). The other seventeen are **node-local or
 derived and absent from a backup**: a restored node re-derives them, when the
 database is opened or, for `oplog_held`, in the restore itself, from the vector
 the backup carries (ADR-244), rather than carrying them across. A unit test in

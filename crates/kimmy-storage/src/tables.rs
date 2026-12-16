@@ -622,6 +622,29 @@ pub const COLLECTION_BASE_OPTIONS: TableDefinition<&[u8], &[u8]> =
 pub const REGISTER_VISIBLE: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("register_visible");
 
+/// `logical collection id (8) || document digest (16) || lost write's stamp key (44) || place digest (16) -> the record's entry stamp key
+/// (44) || the record's entry, as the oplog stores it` (ADR-272, decision 8): a swap's loss records IN EFFECT on this member, keyed by
+/// what they collapse by (`crate::out_loss`; the digests are of the document's key encoding and of the place in the document, all zero
+/// for a `document` collection's record, which names the document whole). A record is in effect once it is held in position and the
+/// physical its write was addressed to is buried here (or was never alive here). Carried by a backup, and by a whole-database pull
+/// within its grant. Made by its first row. Written only by `crate::out_loss`.
+pub const OUT_LOSS_RECORDS: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("out_loss_records");
+
+/// `physical collection id (8) || the key of an [`OUT_LOSS_RECORDS`] row -> its value`: the swap's loss records this member holds in
+/// position whose physical is still alive here. Not in effect: no event is made of one, and a burial of the physical moves its rows to
+/// [`OUT_LOSS_RECORDS`] in the burial's own transaction. A member does not mint a record it holds here. Carried by a backup. Made by its
+/// first row. Written only by `crate::out_loss`.
+pub const OUT_LOSS_PENDING: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("out_loss_pending");
+
+/// `physical collection id -> the stamp key (44) above which a write to it is late here || the stamp key from which its writes were judged
+/// || where the walk of its stored rows stands` (ADR-272, decision 8): for each physical a register event superseded on this member, how
+/// far the judgement of its late writes has gone. Its "scan owed" part holds the physical's purge. **Member-local and not carried by a
+/// backup**: a restored member judges every buried physical it holds again, which the collapse of the records makes harmless. Made by its
+/// first row.
+pub const OUT_LATE_FROM: TableDefinition<u64, &[u8]> = TableDefinition::new("out_late_from");
+
 /// `buried physical collection id -> this member's wall clock, in milliseconds, before which the purger leaves its rows alone`
 /// (ADR-272, decision 5): the burial's wall time plus `server.request_timeout_secs`, written in the burial's own transaction, so a
 /// request that resolved the name before the swap finishes reading what it resolved. **Member-local, never replicated and not

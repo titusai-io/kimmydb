@@ -178,6 +178,9 @@ pub struct OutLoss {
     pub db: String,
     /// The logical name the lost write was addressed to.
     pub name: String,
+    /// The physical collection the lost write was addressed to: a member that receives the record
+    /// holds it unreported until that physical is buried there (ADR-272, decision 8).
+    pub physical: crate::CollectionId,
     /// The lost write's stamp.
     pub loser: Stamp,
     /// The lost post-image, cut at the collection's cut; `None` for a lost delete.
@@ -336,6 +339,7 @@ mod tests {
         let cut = OutLoss {
             db: "d".into(),
             name: "n".into(),
+            physical: crate::CollectionId(u64::MAX - 1),
             loser: stamp(),
             image: Some(vec![1, 2, 3]),
             cut: true,
@@ -343,7 +347,12 @@ mod tests {
         let bytes = bson::serialize_to_vec(&cut).unwrap();
         assert_eq!(bson::deserialize_from_slice::<OutLoss>(&bytes).unwrap(), cut);
         let doc: bson::Document = bson::deserialize_from_slice(&bytes).unwrap();
-        assert_eq!(doc.keys().collect::<Vec<_>>(), ["db", "name", "loser", "image", "cut"]);
+        assert_eq!(
+            doc.keys().collect::<Vec<_>>(),
+            ["db", "name", "physical", "loser", "image", "cut"]
+        );
+        // The physical's id is its bits as a signed 64-bit integer, as every id is in BSON.
+        assert_eq!(doc.get("physical"), Some(&bson::Bson::Int64(-2)));
         // The image is BSON binary, not an array of int32s (the reason `serde_bytes` is on it).
         assert!(matches!(doc.get("image"), Some(bson::Bson::Binary(_))));
         let delete = OutLoss { image: None, cut: false, ..cut };
