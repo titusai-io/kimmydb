@@ -127,3 +127,79 @@ fn the_grading_reads_lateness_from_the_writes_and_not_from_the_records() {
         Err(OracleFailure::NotAllowed { member: 0, record: (1, st(15, 2)) })
     );
 }
+
+fn stage_created(physical: &str, hlc: u64, origin: u8, deadline: u64) -> FoldFact {
+    FoldFact {
+        stamp: st(hlc, origin),
+        kind: FoldKind::StageCreate {
+            physical: physical.into(),
+            stage: StageInfo { deadline: Hlc::new(deadline, 0) },
+        },
+    }
+}
+
+fn fact(hlc: u64, origin: u8, kind: FoldKind) -> FoldFact {
+    FoldFact { stamp: st(hlc, origin), kind }
+}
+
+/// A stage created at or below a drop of its database and bound above it: a write through the name after the binding is late, and
+/// the stage's own rows, staged on either side of the drop and below the binding, are not. The identity was created at 10, the stage
+/// at 40 (deadline 100), the database dropped at 50, the stage bound at 60; `W@65` is the client's write after the flip.
+#[test]
+fn a_stage_a_database_drop_ended_loses_the_write_above_its_binding_and_not_its_staged_rows() {
+    let facts = vec![
+        fact(10, 1, FoldKind::Create),
+        stage_created(STAGE, 40, 1, 100),
+        fact(50, 2, FoldKind::DatabaseDrop),
+        fact(60, 1, FoldKind::Bind { physical: STAGE.into() }),
+    ];
+    let answer = kimmy_core::register_function::fold(IDENTITY, &facts);
+    assert!(answer.is_late(STAGE, &st(65, 1)), "W@65 is late: {:?}", answer.superseded);
+    assert!(!answer.is_late(STAGE, &st(45, 1)), "the staged row at 45 is not late");
+    assert!(!answer.is_late(STAGE, &st(55, 1)), "the staged row at 55 is not late");
+    let writes = vec![
+        write(STAGE, 1, 45, 1, true),
+        write(STAGE, 2, 55, 1, true),
+        write(STAGE, 3, 65, 1, true),
+    ];
+    let late = late_writes(IDENTITY, &facts, &writes);
+    assert_eq!(late.allowed, set(&[(3, 65, 1)]));
+    assert_eq!(late.required, set(&[(3, 65, 1)]));
+}
+
+/// An ordinary creation of a swapped and dropped name, made by a member that did not know of the swap: its write is late, whether the
+/// drop was the name's or its database's. The identity was created at 10, a stage at 20 and bound at 30, the name dropped at 50; the
+/// creation at 60 is history and `W1@65` was written into what it made.
+#[test]
+fn a_write_into_an_ordinary_creation_of_a_swapped_and_dropped_name_is_late() {
+    for drop in [FoldKind::Drop { database_drop: None }, FoldKind::DatabaseDrop] {
+        let facts = vec![
+            fact(10, 1, FoldKind::Create),
+            stage_created(STAGE, 20, 1, 100),
+            fact(30, 1, FoldKind::Bind { physical: STAGE.into() }),
+            fact(50, 2, drop.clone()),
+            fact(60, 3, FoldKind::Create),
+        ];
+        let answer = kimmy_core::register_function::fold(IDENTITY, &facts);
+        assert!(answer.is_late(IDENTITY, &st(65, 3)), "{drop:?}: W1 is late");
+        let late = late_writes(IDENTITY, &facts, &[write(IDENTITY, 1, 65, 3, true)]);
+        assert_eq!(late.required, set(&[(1, 65, 3)]), "{drop:?}");
+    }
+}
+
+/// A stage's own row stamped below its binding is not late, though an event naming another physical lies between the stage's creation
+/// and the row: the stage is born at its binding. A write to the identity at the same `hlc`, in the same run, is late.
+#[test]
+fn a_stages_row_below_its_binding_is_not_late_and_a_write_to_the_old_physical_beside_it_is() {
+    let other = "L.__stg.b";
+    let facts = vec![
+        stage_created(STAGE, 20, 1, 100),
+        stage_created(other, 22, 2, 100),
+        fact(25, 2, FoldKind::Bind { physical: other.into() }),
+        fact(40, 1, FoldKind::Bind { physical: STAGE.into() }),
+    ];
+    let writes = vec![write(STAGE, 1, 30, 1, true), write(IDENTITY, 1, 30, 3, true)];
+    let late = late_writes(IDENTITY, &facts, &writes);
+    assert_eq!(late.allowed, set(&[(1, 30, 3)]));
+    assert_eq!(late.required, set(&[(1, 30, 3)]));
+}
