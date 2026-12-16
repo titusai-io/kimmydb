@@ -497,16 +497,18 @@ fn the_record_of_a_database_drop_makes_an_earlier_coalesced_insert_durable() {
 const FLAG: &str = "commits_flushed";
 
 /// Every function that mints a register kind today, by file: the creation of a stage, the drop of a swapped name, the recreation of one,
-/// the record of a database's drop, the abandon of a stage, each with the function that opens or holds the transaction its mint commits in, which is where the
-/// flag is named. A stage is made
-/// through `create_collection_marked`, which flushes only a stage this member makes. Binding and loss-record mints are added here, and
-/// take the flag, when they are written.
+/// the record of a database's drop, the abandon of a stage, a swap's loss record, each with the function that opens or holds the transaction its mint commits in,
+/// which is where the flag is named. A stage is made
+/// through `create_collection_marked`, which flushes only a stage this member makes. A loss record is minted in the transaction that found
+/// its late write, which the mint owes the flag (`owe_commits_flushed`, taken by the commit). Binding mints are added here, and take the
+/// flag, when they are written.
 const MINTS_BY_FILE: &[(&str, &str, &str)] = &[
     ("engine.rs", "create_stage", "create_collection_marked"),
     ("engine.rs", "drop_swapped_name", "drop_swapped_name"),
     ("engine.rs", "recreate_swapped_name", "recreate_swapped_name"),
     ("database_tombstone.rs", "record_database_drop", "record_database_drop"),
     ("engine.rs", "abandon_stage_of_this_origin", "abandon_stage_of_this_origin"),
+    ("out_loss.rs", "mint_out_loss_in_txn", "mint_out_loss_in_txn"),
 ];
 
 /// What a function does that mints one of the kinds, read in its source: it puts a register event, makes a stage, writes an entry of

@@ -158,6 +158,18 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "the keep test of a drop, run through the writer's transaction of the drop: one seek (whether a collection with no digest row holds any record at all, ADR-236), and the other reads are keyed gets (ADR-272, unit P)",
     ),
     (
+        "out_loss::carried_rows",
+        "every row of one table of a swap's loss records, in a read transaction: the backup's (whose walk of the store asks check_walk between its tables) and the open's, before the node serves; a table holds one row per lost write of a once-swapped name (ADR-272, decision 8)",
+    ),
+    (
+        "out_loss::promote_buried_in",
+        "a range of one physical's waiting loss records, inside the write transaction of that physical's burial: the records taken in position of the writes lost to its burial (ADR-272, decision 8)",
+    ),
+    (
+        "out_loss_record_tests::oplog",
+        "test code reading the whole oplog of a store it wrote itself, a few entries (ADR-272, decision 8)",
+    ),
+    (
         "remake_loss_tests::parked",
         "test code counting the parked loss records of one document in a store it wrote itself (ADR-272, unit P)",
     ),
