@@ -46,14 +46,22 @@ writes once there are any.
   collection (the stage a replacing `$out` bound to it, or the physical
   collection of a recreated name, [ADR-272](decisions.md)), its events carry the
   name, not the physical one. A hidden collection that does not serve its name
-  (a stage not yet bound, or one bound away) is not shown. **A swap changes the
+  (a stage not yet bound, or one bound away) is not shown while the member holds
+  its definition. Once the definition is gone, as when an abandoned stage, or the
+  collection a bind or a recreation replaced, is buried, its events are those of
+  a collection the member can no longer name (above): a database stream leaves
+  them out, and a cluster stream sends them only to a caller who may watch all
+  of `__kimmy`, with no `"database"` or `"collection"`. **A swap changes the
   name's contents with no event on these streams:** when a replacing `$out` binds
   its stage, or a recreation's physical collection takes the name, the documents
   the name served before are gone and the stage's are there, and a database or
-  cluster stream says neither. The stage's writes made before its bind reach a
-  stream opened or resumed after the bind, under the name; a stream already open
-  across the bind never gets them, and goes on with the writes made to the name
-  after it.
+  cluster stream says neither. The stage's writes made before its bind are named
+  when a stream reads them, not when they were made: any stream that reads them
+  after the bind gets them under the name, one already open included. A stream
+  open across the bind gets those it reads after the bind, which may be some,
+  all or none of them (a pull often brings a stage's last writes and its bind
+  together), and goes on with the writes made to the name after it. Resync as
+  below.
 - **Vectors.** A vector collection's (`<collection>.__vectors`) events are
   carried, including while it is settling, when a read of it by its name is
   refused `503 vectors_settling`.

@@ -555,37 +555,20 @@ async fn events_until(socket: &mut TcpStream, sentinel: &str) -> Vec<String> {
     }
 }
 
-/// A name whose served physical is a bound stage (ADR-272: a peer's stage, filled, then its
-/// `BindCollection`). Before the bind the live streams meet the stage's creation and writes and
-/// show none of them (a sentinel write after them proves they were met); after it, a write to the
-/// name reaches both under the name, so whether the stage serves the name is asked again and not
-/// kept from the first meeting. A stream opened after the bind replays the stage's earlier writes
-/// under the name; the live ones never get them.
-#[tokio::test]
-async fn a_bound_name_s_writes_reach_database_and_cluster_streams_under_the_name() {
-    use kimmy_core::{
-        CollectionBind, CollectionId, Hlc, MergePolicy, OpKind, OplogEntry, Stamp, VersionVector,
-    };
-    const STAGE: &str = "orders.__stg.p1";
-    let server = Server::start().await;
-    let root = server.root().await;
-    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "orders"})).await;
-    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "other"})).await;
-    let r = server
-        .post("/v1/db/shop/coll/orders/docs", Some(&root), json!({"_id": 1, "v": "old"}))
-        .await;
-    assert_eq!(r.status, 200, "{:?}", r.body);
-    let mut database = server.open_watch("/v1/db/shop/watch", &root).await;
-    let mut cluster = server.open_watch("/v1/watch", &root).await;
+const STAGE: &str = "orders.__stg.p1";
 
-    // The peer's stage, filled, arrives: hidden, and met by both live streams.
+/// A peer's stage `STAGE` of a replacing `$out` into `shop.orders`, filled with `_id` 1 and 2
+/// (`v` "new"): its creation and two writes, as this member would pull them. The peer is kept
+/// for the bind it makes.
+fn a_peer_s_filled_stage() -> (tempfile::TempDir, Engine, Vec<kimmy_core::OplogEntry>) {
+    use kimmy_core::{CollectionId, Hlc, MergePolicy};
     let peer_dir = tempfile::tempdir().unwrap();
     let peer = Engine::open(&peer_dir.path().join("kimmy.redb")).unwrap();
     let deadline = Hlc::new(kimmy_storage::physical_now_ms() + 60_000, 0);
     let stage = peer.create_stage("shop", STAGE, MergePolicy::Document, deadline).unwrap();
     peer.insert(&stage, bson::doc! { "_id": 1, "v": "new" }).unwrap();
     peer.insert(&stage, bson::doc! { "_id": 2, "v": "new" }).unwrap();
-    let staged: Vec<OplogEntry> = peer
+    let staged: Vec<kimmy_core::OplogEntry> = peer
         .entries_for_peer(Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
         .unwrap()
         .entries
@@ -593,15 +576,13 @@ async fn a_bound_name_s_writes_reach_database_and_cluster_streams_under_the_name
         .filter(|e| e.collection == CollectionId::derive("shop", STAGE))
         .collect();
     assert_eq!(staged.len(), 3, "premise: the stage's creation and its two writes");
-    server.engine.apply_batch(&staged).unwrap();
-    let r = server.post("/v1/db/shop/coll/other/docs", Some(&root), json!({"_id": "s1"})).await;
-    assert_eq!(r.status, 200, "{:?}", r.body);
-    for (scope, socket) in [("database", &mut database), ("cluster", &mut cluster)] {
-        let shown = events_until(socket, "s1").await;
-        assert!(shown.is_empty(), "{scope}: the unbound stage was shown: {shown:?}");
-    }
+    (peer_dir, peer, staged)
+}
 
-    // The bind makes the stage the physical `orders` serves.
+/// The peer's `BindCollection` of `STAGE` to `shop.orders`, applied to `server` as a pull's
+/// window would bring it after `staged`, which `server` already holds.
+fn bind_the_stage(server: &Server, peer: &Engine, staged: &[kimmy_core::OplogEntry]) {
+    use kimmy_core::{CollectionBind, CollectionId, Hlc, OpKind, OplogEntry, Stamp, VersionVector};
     let last = staged.iter().map(|e| e.stamp.hlc.wall_ms).max().unwrap();
     let life = server.engine.get_collection("shop", "orders").unwrap().created.wall_ms;
     let wall = [life, last, kimmy_storage::physical_now_ms()].into_iter().max().unwrap() + 1;
@@ -621,7 +602,7 @@ async fn a_bound_name_s_writes_reach_database_and_cluster_streams_under_the_name
         meta: None,
     };
     let mut theirs = VersionVector::default();
-    for entry in &staged {
+    for entry in staged {
         theirs.observe(entry.stamp);
     }
     theirs.observe(bind.stamp);
@@ -646,9 +627,49 @@ async fn a_bound_name_s_writes_reach_database_and_cluster_streams_under_the_name
         STAGE,
         "premise: the bind is visible"
     );
+}
+
+/// A name whose served physical is a bound stage (ADR-272: a peer's stage, filled, then its
+/// `BindCollection`). Before the bind the live streams meet the stage's creation and writes and
+/// show none of them (a sentinel write after them proves they were met); after it, a write to the
+/// name reaches both under the name, so whether the stage serves the name is asked again and not
+/// kept from the first meeting. A stream opened after the bind replays the stage's earlier writes
+/// under the name; the live ones, which read them before it, do not get them again.
+///
+/// The collection the name served before the bind is buried by it, so its definition is gone and
+/// its write (`_id` 1 "old") is one of a collection this member can no longer name: a database's
+/// replay leaves it out, and the node's, to a caller who may watch the system database, carries it
+/// with no `database` or `collection`.
+#[tokio::test]
+async fn a_bound_name_s_writes_reach_database_and_cluster_streams_under_the_name() {
+    let server = Server::start().await;
+    let root = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "orders"})).await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "other"})).await;
+    let r = server
+        .post("/v1/db/shop/coll/orders/docs", Some(&root), json!({"_id": 1, "v": "old"}))
+        .await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    let mut database = server.open_watch("/v1/db/shop/watch", &root).await;
+    let mut cluster = server.open_watch("/v1/watch", &root).await;
+
+    // The peer's stage, filled, arrives: hidden, and met by both live streams.
+    let (_peer_dir, peer, staged) = a_peer_s_filled_stage();
+    server.engine.apply_batch(&staged).unwrap();
+    let r = server.post("/v1/db/shop/coll/other/docs", Some(&root), json!({"_id": "s1"})).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    for (scope, socket) in [("database", &mut database), ("cluster", &mut cluster)] {
+        let shown = events_until(socket, "s1").await;
+        assert!(shown.is_empty(), "{scope}: the unbound stage was shown: {shown:?}");
+    }
+
+    // The bind makes the stage the physical `orders` serves.
+    bind_the_stage(&server, &peer, &staged);
 
     let mut replay =
         server.open_watch("/v1/db/shop/watch?from_start=true&full_document=true", &root).await;
+    let mut replay_all =
+        server.open_watch("/v1/watch?from_start=true&full_document=true", &root).await;
     let r = server
         .post("/v1/db/shop/coll/orders/docs", Some(&root), json!({"_id": 3, "v": "after"}))
         .await;
@@ -671,6 +692,55 @@ async fn a_bound_name_s_writes_reach_database_and_cluster_streams_under_the_name
         vec!["shop.orders insert 1 new".to_string(), "shop.orders insert 2 new".to_string()],
         "a stream opened after the bind replays the stage's writes under the name"
     );
+    let replayed: Vec<String> = events_until(&mut replay_all, "s1")
+        .await
+        .into_iter()
+        .filter(|event| !event.starts_with("__kimmy."))
+        .collect();
+    assert_eq!(
+        replayed,
+        vec![
+            "-.- insert 1 -".to_string(),
+            "shop.orders insert 1 new".to_string(),
+            "shop.orders insert 2 new".to_string(),
+        ],
+        "the node's replay, to a caller who may watch the system database: the buried physical's \
+         write unnamed, then the stage's under the name"
+    );
+}
+
+/// A stage's writes made before its bind are named when a stream reads them, not when they were
+/// made: a stream open across the bind that reads them only after it gets them under the name, as
+/// a stream opened after it does. A pull often brings a stage's last writes and its bind in one
+/// window. Here the streams cannot read between the stage's arrival and the bind (the test's
+/// runtime runs one task at a time, and nothing is awaited between the two).
+#[tokio::test]
+async fn an_open_stream_that_reads_a_stage_s_writes_after_its_bind_gets_them_under_the_name() {
+    let server = Server::start().await;
+    let root = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "orders"})).await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "other"})).await;
+    let r = server
+        .post("/v1/db/shop/coll/orders/docs", Some(&root), json!({"_id": 1, "v": "old"}))
+        .await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    let mut database = server.open_watch("/v1/db/shop/watch?full_document=true", &root).await;
+    let mut cluster = server.open_watch("/v1/watch?full_document=true", &root).await;
+
+    let (_peer_dir, peer, staged) = a_peer_s_filled_stage();
+    server.engine.apply_batch(&staged).unwrap();
+    bind_the_stage(&server, &peer, &staged);
+
+    let r = server.post("/v1/db/shop/coll/other/docs", Some(&root), json!({"_id": "s1"})).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    for (scope, socket) in [("database", &mut database), ("cluster", &mut cluster)] {
+        let shown = events_until(socket, "s1").await;
+        assert_eq!(
+            shown,
+            vec!["shop.orders insert 1 new".to_string(), "shop.orders insert 2 new".to_string()],
+            "{scope}: the stage's writes, read after the bind, under the name"
+        );
+    }
 }
 
 /// ADR-079, failing closed: an event of a collection this member can no longer name (here a

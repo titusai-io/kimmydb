@@ -3675,11 +3675,13 @@ paths:
         does not exist yet can be watched. An event is named by the name a
         client uses: a name served by a hidden physical collection (ADR-272)
         carries the name, and a hidden collection that serves none is not
-        shown. Neither a collection's mark (ADR-276) nor a swap (a replacing
-        `$out`'s bind, a recreation) ends this stream, and neither sends an
-        event: a client that must hold what the member holds resyncs by opening
-        a new stream, reading the collections again, then applying the stream's
-        events. See change-streams.md.
+        shown, nor, once it is buried, are its events. A stage's writes made
+        before its bind reach any stream that reads them after the bind, under
+        the name, an open one included. Neither a collection's mark (ADR-276)
+        nor a swap (a replacing `$out`'s bind, a recreation) ends this stream,
+        and neither sends an event: a client that must hold what the member
+        holds resyncs by opening a new stream, reading the collections again,
+        then applying the stream's events. See change-streams.md.
       x-kimmy-action: watch over `db.*`
       parameters:
         - name: resume_after
@@ -3743,7 +3745,10 @@ paths:
         name (one dropped since) unless the caller may watch all of `__kimmy`.
         An event is named by the name a client uses: a name served by a hidden
         physical collection (ADR-272) carries the name, and a hidden collection
-        that serves none is not shown. Neither a collection's mark (ADR-276)
+        that serves none is not shown; once it is buried, its events are those
+        of a collection this member can no longer name. A stage's writes made
+        before its bind reach any stream that reads them after the bind, under
+        the name, an open one included. Neither a collection's mark (ADR-276)
         nor a swap (a replacing `$out`'s bind, a recreation) ends this stream,
         and neither sends an event: a client that must hold what the member
         holds resyncs by opening a new stream, reading the collections again,
@@ -5382,10 +5387,18 @@ components:
                 oversized event — the event still goes.
             database:
               type: string
-              description: Present on database- and cluster-scoped streams.
+              description: |
+                Present on database- and cluster-scoped streams, except on a
+                cluster-scoped event of a collection this member can no longer
+                name (sent only to a caller who may watch all of `__kimmy`),
+                which carries neither `database` nor `collection`.
             collection:
               type: string
-              description: Present on database- and cluster-scoped streams when the collection is known.
+              description: |
+                Present on database- and cluster-scoped streams, except on a
+                cluster-scoped event of a collection this member can no longer
+                name (sent only to a caller who may watch all of `__kimmy`),
+                which carries neither `database` nor `collection`.
         - type: object
           title: uniqueViolation
           description: |
