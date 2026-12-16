@@ -920,7 +920,11 @@ mod inner {
         // Write a new stage + bind on sender BETWEEN page 1 and page 2 (above grant).
         // Advance `maker`'s clock past `prev_wall` (earlier synthetic bind entries pushed
         // `sender.versions[maker]` ahead of wall clock) so `c_late` is strictly above `page1`'s grant.
-        let late_stage = "grp0.__stg.late";
+        // The stage is of a name no earlier stage lives under: a bind of `grp0` would bury a stage the first page read,
+        // above its grant, and the join restarts for that by design, its new grant covering the late stage. Both entries
+        // cross in a window: with no window, an entry of `maker`'s stamped above the parked bind stands behind it and is
+        // not applied, so whether the sender held the late stage at all turned on the wall time since `c_park`.
+        let late_stage = "fresh.__stg.late";
         maker.advance_clock_past(&Stamp::new(
             Hlc::new(prev_wall + 100, 0),
             maker.node_id(),
@@ -932,9 +936,9 @@ mod inner {
             c_late.stamp.hlc > page1.versions.get(c_late.stamp.origin()),
             "premise: late stage creation is strictly above page 1's grant"
         );
-        let b_late = bind_entry(&maker, DB, "grp0", late_stage, c_late.stamp.hlc.wall_ms + 5);
-        sender.apply_batch(&[c_late]).unwrap();
-        apply_window(&sender, &[b_late]);
+        let b_late = bind_entry(&maker, DB, "fresh", late_stage, c_late.stamp.hlc.wall_ms + 5);
+        let late_window = apply_window(&sender, &[c_late, b_late]);
+        assert_eq!(late_window.ddl, 2, "premise: the sender takes the late stage and its bind");
 
         // Simulate crash/resume by round-tripping `SnapshotProgress` through BSON.
         let saved = bson::serialize_to_vec(&progress).unwrap();
@@ -952,10 +956,22 @@ mod inner {
                 break;
             }
             let page = sender.snapshot_page(resumed.after().cloned(), None).unwrap();
-            joiner.apply_snapshot_page(sender.node_id(), &mut resumed, &page).unwrap();
+            let applied =
+                joiner.apply_snapshot_page(sender.node_id(), &mut resumed, &page).unwrap();
+            assert_eq!(
+                applied.restarts, 0,
+                "premise: the late stage buries nothing the first page read"
+            );
         }
         assert!(resumed.is_complete(), "resumed pull completed");
         assert!(resumed.carried_facts().is_empty(), "carried_facts cleared on grant");
+        sender.set_snapshot_room_for_test(None);
+        assert!(
+            carried_ids_of_table(&sender, CARRY_REGISTER_STAGES)
+                .contains(&CollectionId::derive(DB, late_stage)),
+            "premise: the sender carries the late stage"
+        );
+        sender.set_snapshot_room_for_test(Some(900));
         assert!(
             !carried_ids_of_table(&joiner, CARRY_REGISTER_STAGES)
                 .contains(&CollectionId::derive(DB, late_stage)),
