@@ -1073,7 +1073,11 @@ it up:
 - `jumped`: how many times it set the id aside for a creation waiting on
   another id;
 - `owed_idle_waits`: how many of its idle waits found the id still owing rows,
-  not counting those while it held the id back for its deferral;
+  not counting those while it held the id back in its queue for its deferral;
+- `held_turns` and `held_back_ms`: how many of its turns found the id held
+  back for its deferral, and for how long in all, from one such turn to the
+  next while each hold lasted (so a hold that lapses and is renewed still
+  adds up here);
 - `elapsed_ms`, and where that time went: `warm_ms` (reading a chunk's rows
   before taking the writer), `wait_ms` (waiting for the writer), `held_ms`
   (holding it, up to the chunk's commit), and `between_ms` (what those three
@@ -1089,7 +1093,9 @@ from the purge's last chunk. When an idle wait is the first to find that a
 purge the purger began has nothing left (its own chunks did not see the
 end), the line comes from that wait, and `elapsed_ms` then runs to it. A
 chunk that comes back empty because a deferral now stands over the id is not
-the end: the purge still owes rows.
+the end: the purge still owes rows. The purger then has the id out of its
+queue until its next owed check puts it back, and its idle line says which
+deferral stopped it.
 
 A fourth line is about the deferral, not a purge's totals: the purger leaves
 the rows of a physical a `$out` swap buried for `server.request_timeout_secs`
@@ -1111,7 +1117,7 @@ member's purger has held the id back without a break), `queued`, and `begun`
 |---|---|---|---|
 | `the drop purger is still removing an id` | `INFO` | At most once a minute per id, from a chunk of a purge that is running. A purge that ends within a minute does not log it, and an idle purger never does | Nothing. It says how far a long purge has got |
 | `removed what a dropped collection held` | `INFO` | Once per purge that removed rows, when it ends, from its last chunk or from the idle wait after it. Before 0.64.1 it gave `rows` and `elapsed_ms` for the purge's last stretch only, after the last time a creation set the id aside; it now gives the totals over the whole purge | Nothing |
-| `the drop purger is waiting idle while an id it began still owes rows` | `INFO` | At most once a minute per id, at an idle wait, with `queued` (whether the id is in the purger's queue) | **Unexpected.** The purger should never go idle while a purge it began has rows left. Report it, with the drop purger's lines around it and `kimmy_task_progress_age_seconds{task="drop_purger"}` over the same minutes |
+| `the drop purger is waiting idle while an id it began still owes rows` | `INFO` | At most once a minute per id, at an idle wait, with `queued` (whether the id is in the purger's queue) and `ahead_ms`: how far ahead a deferral that stands over the id is, `indefinite` for a register carry's hold, `none` when no deferral stands over it (`unknown` if the look failed) | With `ahead_ms=none`, **unexpected**: the purger should never go idle while a purge it began has rows left and nothing holds it. Report it, with the drop purger's lines around it and `kimmy_task_progress_age_seconds{task="drop_purger"}` over the same minutes. With a deferral, the hold stopped the purge part way, and it resumes when the hold ends; read it as the held-back line below |
 | `the drop purger is holding back an id that still owes rows` | `INFO` | At most once a minute per id, at an idle wait, for a hold with no instant, one more than `server.request_timeout_secs` plus a minute ahead, or one that has lasted more than a minute without a break | A hold that is not ending, and a creation of that name answers `503 collection_purging` until it does. A near `ahead_ms` with a `held_for_ms` that keeps growing is a hold renewed again and again: something keeps burying the id. `indefinite` is the hold a register carry puts on its burials until the carry's snapshot is granted; one said for more than a few minutes is **unexpected**: report it with the drop purger's lines around it. A finite `ahead_ms` well past the deferral is a clock that stepped back; check the member's clock |
 
 At `DEBUG` (`RUST_LOG=info,kimmy_storage::purge=debug`), the purger also logs
