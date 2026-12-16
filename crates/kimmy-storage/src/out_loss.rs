@@ -226,20 +226,8 @@ pub(crate) fn holds(
 fn physical_alive(txn: &redb::WriteTransaction, loss: &OutLoss) -> Result<bool> {
     let named = if loss.physical == CollectionId::derive(&loss.db, &loss.name) {
         Some(loss.name.clone())
-    } else if has_table(txn, tables::REGISTER_NAMES)? {
-        let key = loss.physical.0.to_be_bytes();
-        let names = txn.open_table(tables::REGISTER_NAMES)?;
-        let row = names.get(key.as_slice())?.map(|held| held.value().to_vec());
-        match row {
-            Some(value) => {
-                let (db, logical, physical) = crate::register::names_of(&key, &value)
-                    .map_err(|why| StorageError::Corrupt(why.into()))?;
-                (db == loss.db && logical == loss.name).then_some(physical)
-            }
-            None => None,
-        }
     } else {
-        None
+        crate::register::physical_named(txn, loss.physical, &loss.db, &loss.name)?
     };
     let Some(physical) = named else { return Ok(false) };
     Ok(txn.open_table(tables::COLLECTIONS)?.get((loss.db.as_str(), physical.as_str()))?.is_some())
@@ -368,6 +356,8 @@ impl crate::Engine {
         };
         let record = Record::of_entry(&entry)?;
         crate::engine::append_oplog(txn, &entry)?;
+        // a swap's mint: the finding transaction's commit is flushed on its own
+        txn.owe_commits_flushed();
         txn.note_out_loss_minted(entry.clone());
         enter_in_txn(txn, &record)?;
         Ok(Some(entry))

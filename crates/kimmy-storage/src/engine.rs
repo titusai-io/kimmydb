@@ -1606,11 +1606,16 @@ impl WriteTxn<'_> {
         self.loss_minted.lock()[kind.index()] += 1;
     }
 
-    /// Note a swap's loss record this member minted in this transaction: the commit flushes on its own, counts it once it has landed
-    /// and publishes its entry.
+    /// [`Self::commits_flushed`], for a mint that holds the transaction by a shared reference: the commit flushes on its own, after
+    /// its settle pass, whose mints are owed the same.
+    pub(crate) fn owe_commits_flushed(&self) {
+        self.flush_owed.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Note a swap's loss record this member minted in this transaction: the commit counts it once it has landed and publishes its
+    /// entry.
     pub(crate) fn note_out_loss_minted(&self, entry: OplogEntry) {
         self.out_loss_minted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.flush_owed.store(true, std::sync::atomic::Ordering::Relaxed);
         self.out_loss_written.lock().push(entry);
     }
 

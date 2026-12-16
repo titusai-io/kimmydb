@@ -2916,6 +2916,26 @@ pub(crate) fn name_inputs(
     Ok(NameInputs { stages, events })
 }
 
+/// The physical the names row under `id` holds, if that row names it a physical of `logical` in `db`. Asked without making the table.
+pub(crate) fn physical_named(
+    txn: &redb::WriteTransaction,
+    id: CollectionId,
+    db: &str,
+    logical: &str,
+) -> Result<Option<String>> {
+    if !names_table_exists(txn)? {
+        return Ok(None);
+    }
+    let key = id.0.to_be_bytes();
+    let row = txn
+        .open_table(tables::REGISTER_NAMES)?
+        .get(key.as_slice())?
+        .map(|held| held.value().to_vec());
+    let Some(value) = row else { return Ok(None) };
+    let (held_db, held_logical, physical) = names_of(&key, &value).map_err(corrupt)?;
+    Ok((held_db == db && held_logical == logical).then_some(physical))
+}
+
 /// Whether the names table exists in this transaction: it is created by its first write, and a read must not create it.
 fn names_table_exists(txn: &redb::WriteTransaction) -> Result<bool> {
     use redb::TableHandle as _;
