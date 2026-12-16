@@ -861,6 +861,76 @@ async fn a_stage_bound_away_after_a_stream_named_it_is_left_out_of_that_stream()
     }
 }
 
+/// A stream names a collection a client can name from what it kept when it first met it, and does
+/// not ask again. One that met `items` goes on naming the events it reads of it after a plain drop
+/// as `shop.items`, here a write made just before the drop and read after it. A replay opened after
+/// the drop meets the collection only then and cannot name it: the database stream leaves it out,
+/// and the cluster stream shows it unnamed, to a caller who may watch the system database alone.
+#[tokio::test]
+async fn an_open_stream_names_a_collection_dropped_after_it_met_it_as_it_did_then() {
+    let server = Server::start().await;
+    let root = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "items"})).await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "other"})).await;
+    let watcher = server
+        .create_user(
+            &root,
+            "watcher",
+            "watcher-password-long",
+            json!([{"db": "*", "actions": ["watch"]}]),
+        )
+        .await;
+    let mut database = server.open_watch("/v1/db/shop/watch", &root).await;
+    let mut cluster = server.open_watch("/v1/watch", &root).await;
+    let r = server.post("/v1/db/shop/coll/items/docs", Some(&root), json!({"_id": 1})).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    let r = server.post("/v1/db/shop/coll/other/docs", Some(&root), json!({"_id": "s0"})).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    for (scope, socket) in [("database", &mut database), ("cluster", &mut cluster)] {
+        let shown = events_until(socket, "s0").await;
+        assert_eq!(shown, vec!["shop.items insert 1 -".to_string()], "{scope}: met `items`");
+    }
+
+    // With nothing awaited, the streams read none of this before the drop.
+    let items = server.engine.get_collection("shop", "items").unwrap();
+    server.engine.insert(&items, bson::doc! { "_id": 9 }).unwrap();
+    assert!(server.engine.drop_collection("shop", "items").unwrap());
+
+    let mut replays = [
+        ("database replay", server.open_watch("/v1/db/shop/watch?from_start=true", &root).await),
+        ("cluster replay", server.open_watch("/v1/watch?from_start=true", &root).await),
+        ("watcher's replay", server.open_watch("/v1/watch?from_start=true", &watcher).await),
+    ];
+    let r = server.post("/v1/db/shop/coll/other/docs", Some(&root), json!({"_id": "s1"})).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    for (scope, socket) in [("database", &mut database), ("cluster", &mut cluster)] {
+        let shown = events_until(socket, "s1").await;
+        assert_eq!(
+            shown,
+            vec!["shop.items insert 9 -".to_string()],
+            "{scope}: the dropped collection's write under the name the stream met it by"
+        );
+    }
+    for (who, socket) in &mut replays {
+        let mut shown = Vec::new();
+        for sentinel in ["s0", "s1"] {
+            let events: Vec<String> = events_until(socket, sentinel)
+                .await
+                .into_iter()
+                .filter(|event| !event.starts_with("__kimmy."))
+                .collect();
+            shown.push(events);
+        }
+        let expected: Vec<Vec<String>> = match *who {
+            "cluster replay" => {
+                vec![vec!["-.- insert 1 -".to_string()], vec!["-.- insert 9 -".to_string()]]
+            }
+            _ => vec![vec![], vec![]],
+        };
+        assert_eq!(shown, expected, "{who}: the collection dropped before it opened");
+    }
+}
+
 /// ADR-079, failing closed: an event of a collection this member can no longer name (here a
 /// dropped collection of the system database) is not shown on the cluster scope to a caller
 /// with `watch` over every database, and is shown to one who may watch all of `__kimmy`.
