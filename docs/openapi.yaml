@@ -3677,13 +3677,14 @@ paths:
         carries the name, and a hidden collection that serves none is not
         shown. A collection buried or dropped since is left out by a stream
         that first meets it after that; one that met it before may go on
-        naming it as it did then. A stage's writes made
-        before its bind reach any stream that reads them after the bind, under
-        the name, an open one included. Neither a collection's mark (ADR-276)
-        nor a swap (a replacing `$out`'s bind, a recreation) ends this stream,
-        and neither sends an event: a client that must hold what the member
-        holds resyncs by opening a new stream, reading the collections again,
-        then applying the stream's events. See change-streams.md.
+        naming it as it did then, unless it is hidden, whose events are left
+        out once it is buried. A stage's writes made before its bind reach any
+        stream that reads them after the bind, under the name, an open one
+        included. Neither a collection's mark (ADR-276) nor a swap (a replacing
+        `$out`'s bind, a recreation) ends this stream, and neither sends an
+        event: a client that must hold what the member holds resyncs by opening
+        a new stream, reading the collections again, then applying the stream's
+        events. See change-streams.md.
       x-kimmy-action: watch over `db.*`
       parameters:
         - name: resume_after
@@ -3749,14 +3750,15 @@ paths:
         physical collection (ADR-272) carries the name, and a hidden collection
         that serves none is not shown. A collection buried or dropped since is
         one this member can no longer name to a stream that first meets it
-        after that; one that met it before may go on naming it as it did then.
-        A stage's writes made
-        before its bind reach any stream that reads them after the bind, under
-        the name, an open one included. Neither a collection's mark (ADR-276)
-        nor a swap (a replacing `$out`'s bind, a recreation) ends this stream,
-        and neither sends an event: a client that must hold what the member
-        holds resyncs by opening a new stream, reading the collections again,
-        then applying the stream's events. See change-streams.md.
+        after that; one that met it before may go on naming it as it did then,
+        unless it is hidden, whose events are left out once it is buried, even
+        for a caller who may watch `__kimmy`. A stage's writes made before its
+        bind reach any stream that reads them after the bind, under the name,
+        an open one included. Neither a collection's mark (ADR-276) nor a swap
+        (a replacing `$out`'s bind, a recreation) ends this stream, and neither
+        sends an event: a client that must hold what the member holds resyncs
+        by opening a new stream, reading the collections again, then applying
+        the stream's events. See change-streams.md.
       x-kimmy-action: watch over `*`
       parameters:
         - name: resume_after

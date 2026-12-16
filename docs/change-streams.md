@@ -54,12 +54,13 @@ writes once there are any.
   (above) to a stream that first meets it after that, as a replay does: a
   database stream leaves its events out, and a cluster stream sends them only to
   a caller who may watch all of `__kimmy`, with no `"database"` or
-  `"collection"`. A stream keeps the name of a collection a client can name from
-  when it first meets it, so one that met the collection before it was buried
-  may go on delivering the events it reads of it afterwards under that name, and
-  one that met a hidden collection before it was buried goes on leaving out the
-  events it reads of it afterwards, even for a caller who may watch `__kimmy`.
-  Resync as below. **A swap changes the name's contents with no event on these
+  `"collection"`. A stream keeps the name of a collection that is not hidden
+  from when it first meets it, so one that met such a collection before it was
+  buried may go on delivering the events it reads of it afterwards under that
+  name. A hidden one is asked again at each event, so once it is buried (a
+  stage bound away by a later replacing `$out`, say) a stream leaves out the
+  events it reads of it afterwards, one that named it while it served included,
+  even for a caller who may watch `__kimmy`. Resync as below. **A swap changes the name's contents with no event on these
   streams:** when a replacing `$out` binds its stage, or a recreation's
   physical collection takes the name, the documents the name served before are
   gone and the stage's are there, and a database or cluster stream says

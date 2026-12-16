@@ -558,34 +558,35 @@ async fn events_until(socket: &mut TcpStream, sentinel: &str) -> Vec<String> {
 
 const STAGE: &str = "orders.__stg.p1";
 
-/// A peer's stage `STAGE` of a replacing `$out` into `shop.orders`, filled with `_id` 1 and 2
+/// A peer's stage `stage` of a replacing `$out` into `shop.orders`, filled with `_id` 1 and 2
 /// (`v` "new"): its creation and two writes, as this member would pull them. The peer is kept
 /// for the bind it makes.
-fn a_peer_s_filled_stage() -> (tempfile::TempDir, Engine, Vec<kimmy_core::OplogEntry>) {
+fn a_peer_s_filled_stage(stage: &str) -> (tempfile::TempDir, Engine, Vec<kimmy_core::OplogEntry>) {
     use kimmy_core::{CollectionId, Hlc, MergePolicy};
     let peer_dir = tempfile::tempdir().unwrap();
     let peer = Engine::open(&peer_dir.path().join("kimmy.redb")).unwrap();
     let deadline = Hlc::new(kimmy_storage::physical_now_ms() + 60_000, 0);
-    let stage = peer.create_stage("shop", STAGE, MergePolicy::Document, deadline).unwrap();
-    peer.insert(&stage, bson::doc! { "_id": 1, "v": "new" }).unwrap();
-    peer.insert(&stage, bson::doc! { "_id": 2, "v": "new" }).unwrap();
+    let made = peer.create_stage("shop", stage, MergePolicy::Document, deadline).unwrap();
+    peer.insert(&made, bson::doc! { "_id": 1, "v": "new" }).unwrap();
+    peer.insert(&made, bson::doc! { "_id": 2, "v": "new" }).unwrap();
     let staged: Vec<kimmy_core::OplogEntry> = peer
         .entries_for_peer(Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
         .unwrap()
         .entries
         .into_iter()
-        .filter(|e| e.collection == CollectionId::derive("shop", STAGE))
+        .filter(|e| e.collection == CollectionId::derive("shop", stage))
         .collect();
     assert_eq!(staged.len(), 3, "premise: the stage's creation and its two writes");
     (peer_dir, peer, staged)
 }
 
-/// The peer's `BindCollection` of `STAGE` to `shop.orders`, applied to `server` as a pull's
+/// The peer's `BindCollection` of `stage` to `shop.orders`, applied to `server` as a pull's
 /// window would bring it after `staged`, which `server` already holds.
-fn bind_the_stage(server: &Server, peer: &Engine, staged: &[kimmy_core::OplogEntry]) {
+fn bind_the_stage(server: &Server, peer: &Engine, staged: &[kimmy_core::OplogEntry], stage: &str) {
     use kimmy_core::{CollectionBind, CollectionId, Hlc, OpKind, OplogEntry, Stamp, VersionVector};
     let last = staged.iter().map(|e| e.stamp.hlc.wall_ms).max().unwrap();
-    let life = server.engine.get_collection("shop", "orders").unwrap().created.wall_ms;
+    let served = server.engine.resolve("shop", "orders").unwrap();
+    let life = served.meta.created.wall_ms.max(served.visible.map_or(0, |v| v.hlc.wall_ms));
     let wall = [life, last, kimmy_storage::physical_now_ms()].into_iter().max().unwrap() + 1;
     let bind = OplogEntry {
         stamp: Stamp::new(Hlc::new(wall, 0), peer.node_id(), peer.epoch()),
@@ -596,7 +597,7 @@ fn bind_the_stage(server: &Server, peer: &Engine, staged: &[kimmy_core::OplogEnt
             bson::serialize_to_vec(&CollectionBind {
                 db: "shop".into(),
                 name: "orders".into(),
-                physical: STAGE.into(),
+                physical: stage.into(),
             })
             .unwrap(),
         ),
@@ -625,7 +626,7 @@ fn bind_the_stage(server: &Server, peer: &Engine, staged: &[kimmy_core::OplogEnt
         .unwrap();
     assert_eq!(
         server.engine.resolve("shop", "orders").unwrap().physical,
-        STAGE,
+        stage,
         "premise: the bind is visible"
     );
 }
@@ -655,7 +656,7 @@ async fn a_bound_name_s_writes_reach_database_and_cluster_streams_under_the_name
     let mut cluster = server.open_watch("/v1/watch", &root).await;
 
     // The peer's stage, filled, arrives: hidden, and met by both live streams.
-    let (_peer_dir, peer, staged) = a_peer_s_filled_stage();
+    let (_peer_dir, peer, staged) = a_peer_s_filled_stage(STAGE);
     server.engine.apply_batch(&staged).unwrap();
     let r = server.post("/v1/db/shop/coll/other/docs", Some(&root), json!({"_id": "s1"})).await;
     assert_eq!(r.status, 200, "{:?}", r.body);
@@ -665,7 +666,7 @@ async fn a_bound_name_s_writes_reach_database_and_cluster_streams_under_the_name
     }
 
     // The bind makes the stage the physical `orders` serves.
-    bind_the_stage(&server, &peer, &staged);
+    bind_the_stage(&server, &peer, &staged, STAGE);
 
     let mut replay =
         server.open_watch("/v1/db/shop/watch?from_start=true&full_document=true", &root).await;
@@ -728,9 +729,9 @@ async fn an_open_stream_that_reads_a_stage_s_writes_after_its_bind_gets_them_und
     let mut database = server.open_watch("/v1/db/shop/watch?full_document=true", &root).await;
     let mut cluster = server.open_watch("/v1/watch?full_document=true", &root).await;
 
-    let (_peer_dir, peer, staged) = a_peer_s_filled_stage();
+    let (_peer_dir, peer, staged) = a_peer_s_filled_stage(STAGE);
     server.engine.apply_batch(&staged).unwrap();
-    bind_the_stage(&server, &peer, &staged);
+    bind_the_stage(&server, &peer, &staged, STAGE);
 
     let r = server.post("/v1/db/shop/coll/other/docs", Some(&root), json!({"_id": "s1"})).await;
     assert_eq!(r.status, 200, "{:?}", r.body);
@@ -770,9 +771,9 @@ async fn an_open_stream_names_a_collection_buried_after_it_met_it_as_it_did_then
     // With nothing awaited, the streams read none of this before the bind buries `orders`.
     let orders = server.engine.get_collection("shop", "orders").unwrap();
     server.engine.insert(&orders, bson::doc! { "_id": 9, "v": "old" }).unwrap();
-    let (_peer_dir, peer, staged) = a_peer_s_filled_stage();
+    let (_peer_dir, peer, staged) = a_peer_s_filled_stage(STAGE);
     server.engine.apply_batch(&staged).unwrap();
-    bind_the_stage(&server, &peer, &staged);
+    bind_the_stage(&server, &peer, &staged, STAGE);
 
     let mut replay = server.open_watch("/v1/watch?from_start=true", &root).await;
     let r = server.post("/v1/db/shop/coll/other/docs", Some(&root), json!({"_id": "s1"})).await;
@@ -814,6 +815,61 @@ async fn an_open_stream_names_a_collection_buried_after_it_met_it_as_it_did_then
         ],
         "the replay after the first sentinel"
     );
+}
+
+/// Whether a hidden physical serves its name is asked at every event, also once it has: a stage
+/// that served `orders`, met by both streams while it did, is buried by a second replacing `$out`'s
+/// bind, and a write to it read after that bind is left out on both scopes, to root too. The
+/// second stage's writes arrive under the name.
+#[tokio::test]
+async fn a_stage_bound_away_after_a_stream_named_it_is_left_out_of_that_stream() {
+    const SECOND: &str = "orders.__stg.p2";
+    let server = Server::start().await;
+    let root = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "orders"})).await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "other"})).await;
+    let mut database = server.open_watch("/v1/db/shop/watch", &root).await;
+    let mut cluster = server.open_watch("/v1/watch", &root).await;
+    let (_first_dir, first, staged) = a_peer_s_filled_stage(STAGE);
+    server.engine.apply_batch(&staged).unwrap();
+    bind_the_stage(&server, &first, &staged, STAGE);
+    let r = server.post("/v1/db/shop/coll/orders/docs", Some(&root), json!({"_id": 3})).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    let r = server.post("/v1/db/shop/coll/other/docs", Some(&root), json!({"_id": "s1"})).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    for (scope, socket) in [("database", &mut database), ("cluster", &mut cluster)] {
+        let shown = events_until(socket, "s1").await;
+        assert_eq!(
+            shown,
+            vec![
+                "shop.orders insert 1 -".to_string(),
+                "shop.orders insert 2 -".to_string(),
+                "shop.orders insert 3 -".to_string(),
+            ],
+            "{scope}: the first stage met while it serves the name"
+        );
+    }
+
+    // A write to the first stage, then the second stage and its bind, with nothing awaited
+    // between, so the streams read the write after the first stage is bound away.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let served = server.engine.resolve("shop", "orders").unwrap();
+    assert_eq!(served.physical, STAGE, "premise: the first stage serves the name");
+    server.engine.insert(&served.meta, bson::doc! { "_id": 7 }).unwrap();
+    let (_second_dir, second, staged) = a_peer_s_filled_stage(SECOND);
+    server.engine.apply_batch(&staged).unwrap();
+    bind_the_stage(&server, &second, &staged, SECOND);
+
+    let r = server.post("/v1/db/shop/coll/other/docs", Some(&root), json!({"_id": "s2"})).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    for (scope, socket) in [("database", &mut database), ("cluster", &mut cluster)] {
+        let shown = events_until(socket, "s2").await;
+        assert_eq!(
+            shown,
+            vec!["shop.orders insert 1 -".to_string(), "shop.orders insert 2 -".to_string()],
+            "{scope}: the second stage's writes under the name, and not the first stage's write"
+        );
+    }
 }
 
 /// ADR-079, failing closed: an event of a collection this member can no longer name (here a
