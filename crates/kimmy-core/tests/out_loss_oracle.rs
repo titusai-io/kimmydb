@@ -106,7 +106,31 @@ fn every_member_holds_every_head_and_nothing_outside_the_late_writes() {
     let late = late_writes(IDENTITY, &swap(), &writes());
     // a record of a late write that is not a head, and one of a write held by no live member, are both allowed
     let full = set(&[(1, 25, 2), (1, 30, 3), (1, 35, 2), (2, 40, 3)]);
-    assert_eq!(grade(&late, &[((), late.required.clone()), ((), full)]), Ok(()));
+    assert_eq!(grade(&late, &[((), full.clone()), ((), full)]), Ok(()));
+    assert_eq!(grade(&late, &[((), late.required.clone()), ((), late.required.clone())]), Ok(()));
+}
+
+/// Converged members hold one table: two members that each hold every head, and nothing outside the late writes, still fail when one
+/// holds a record the other does not.
+#[test]
+fn members_whose_record_tables_differ_fail_the_grading() {
+    // w1@25 and w2@30 late to the identity, both held: the head is w2
+    let late = late_writes(
+        IDENTITY,
+        &swap(),
+        &[write(IDENTITY, 1, 25, 2, true), write(IDENTITY, 1, 30, 3, true)],
+    );
+    let both = set(&[(1, 25, 2), (1, 30, 3)]);
+    let head = set(&[(1, 30, 3)]);
+    assert_eq!(late.required, head, "premise: each table holds the head");
+    assert_eq!(
+        grade(&late, &[((), both.clone()), ((), head.clone())]),
+        Err(OracleFailure::RecordsDiffer { member: 1 })
+    );
+    assert_eq!(
+        grade(&late, &[((), head), ((), both)]),
+        Err(OracleFailure::RecordsDiffer { member: 1 })
+    );
 }
 
 /// The oracle is graded from the test's writes and never from what the members hold: members that hold no record at all fail on a

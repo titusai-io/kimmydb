@@ -91,11 +91,14 @@ pub enum OracleFailure<K> {
     HeadMissing { member: usize, missing: LateKey<K> },
     /// Member `member` holds a record of `record`, which is not a late write.
     NotAllowed { member: usize, record: LateKey<K> },
+    /// Member `member` holds other records than member 0: converged members hold the same records.
+    RecordsDiffer { member: usize },
 }
 
 /// Grade the records each live member holds in effect against `late`. Each member is given with its converged state `S` (whatever
 /// the test compares to show the members agree, its served documents or its vectors); every member's must equal the first's before a
-/// record is read. Then every required head must be held by every member, and no member may hold a record outside the allowed set.
+/// record is read. Then every required head must be held by every member, no member may hold a record outside the allowed set, and every
+/// member must hold the same records as the first: converged members hold one table.
 pub fn grade<K: Ord + Clone + Debug, S: PartialEq>(
     late: &LateWrites<K>,
     members: &[(S, BTreeSet<LateKey<K>>)],
@@ -114,6 +117,10 @@ pub fn grade<K: Ord + Clone + Debug, S: PartialEq>(
         if let Some(record) = records.iter().find(|record| !late.allowed.contains(*record)) {
             return Err(OracleFailure::NotAllowed { member, record: record.clone() });
         }
+    }
+    let first = &members[0].1;
+    if let Some(member) = members.iter().position(|(_, records)| records != first) {
+        return Err(OracleFailure::RecordsDiffer { member });
     }
     Ok(())
 }
