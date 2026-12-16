@@ -287,6 +287,15 @@ pub mod document_read_seam {
     }
 }
 
+/// Test seam: every id a database or cluster stream on this thread read [`Engine::served_of`] for, in order.
+#[cfg(test)]
+pub(crate) mod served_seam {
+    thread_local! {
+        pub(crate) static READS: std::cell::RefCell<Vec<kimmy_core::CollectionId>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+}
+
 /// Test seams (S2): how many reads of a stored document, on this thread, made an event (FS-9; the count is
 /// [`document_read_seam`]'s, named here as before); and a hook run once, the next time a stream on this thread has read a
 /// batch and is about to make the event of an entry of it, ahead of any read of that entry's document (ST-31).
@@ -487,12 +496,6 @@ impl Engine {
             WatchScope::Collection(_) => Some(self.marked.subscribe()),
             _ => None,
         };
-        // A database or cluster stream drops what it knows of which physical a name answers from at every
-        // burial notice: a burial ends a physical's time as the one its name answers from.
-        let burials = match &scope {
-            WatchScope::Collection(_) => None,
-            _ => Some(self.subscribe_buried()),
-        };
 
         // Step 2: find where the stream starts. A resume on a member that did
         // not issue the token walks the arrival index, and with a large oplog
@@ -561,7 +564,7 @@ impl Engine {
             passes_drops_below,
             bound_at,
             served: HashMap::new(),
-            burials,
+            served_at: 0,
             finished: false,
             chain,
             marked,
@@ -735,23 +738,29 @@ impl Engine {
         // vector says whether a token's client was told: a token at or below it, by
         // `Hlc`, a tie the drop's, is refused, this member's or another's.
         let floor_in_force = standing.as_ref().and_then(|live| live.floor_in_force());
+        let lowest = chain.as_ref().and_then(|chain| chain.lowest);
         // **The binding's clamp** (ADR-272, decision 10): a stream on the hidden physical its name answers from
         // begins above the event that made it so, as a stream on a life begins after the drop before it. What the
         // physical held at or below that event (a stage's creation and its staged rows) was never the name's, so a
-        // token at or below it is refused as a token from before a drop is.
+        // token at or below it is refused as a token from before a drop is. So is a token whose chain began, or
+        // delivered something, at or below it: that chain followed what the name answered from before, the
+        // collection the binding replaced, though its last entry be stamped above the binding.
         let bound_at = match &standing {
             Some(row) => self.made_visible_at(row)?,
             None => None,
         };
-        if let (Some(at), Some(token)) = (bound_at, &options.resume_after)
-            && token.to_stamp() <= at
-        {
-            return Err(expired());
+        if let (Some(at), Some(token)) = (bound_at, &options.resume_after) {
+            let opened = chain.as_ref().map(|chain| chain.opened);
+            if token.to_stamp() <= at
+                || opened.is_some_and(|opened| opened <= at.hlc)
+                || lowest.is_some_and(|lowest| lowest <= at.hlc)
+            {
+                return Err(expired());
+            }
         }
         // **R3 (plan 2): a token whose chain delivered something at or below the floor in force is refused**,
         // this member's or another's, by `Hlc`, a tie the floor's: what it delivered may be what that floor took away.
         // Both in [`below_the_floor`], which a keeping webhook's verdict reads too.
-        let lowest = chain.as_ref().and_then(|chain| chain.lowest);
         if let Some(token) = &options.resume_after
             && below_the_floor(token.to_stamp().hlc, lowest, floor_in_force)
         {
@@ -2163,11 +2172,12 @@ pub struct ChangeStream {
     /// For a collection stream opened on the hidden physical its name answers from: the stamp of the event that made
     /// it so. Every entry stamped at or below it is passed over (the binding's clamp). Read at the open.
     bound_at: Option<Stamp>,
-    /// For a database or cluster stream: what [`Engine::served_of`] said of each collection met, by id. Dropped at
-    /// each batch read and at every burial notice, so that it is never older than the batch it judges.
+    /// For a database or cluster stream: what [`Engine::served_of`] said of each collection met, by id, read at the
+    /// register generation `served_at`. Dropped as soon as the generation is found moved: valid across batches while
+    /// the register is quiet, so a stream reads each collection once.
     served: HashMap<CollectionId, Served>,
-    /// For a database or cluster stream: the burial notices, each of which drops `served`.
-    burials: Option<broadcast::Receiver<Arc<crate::database_tombstone::Buried>>>,
+    /// The `Engine::register_generation` `served` was read at, read before any of it.
+    served_at: u64,
     finished: bool,
     /// A collection stream's chain: its `opened`, the mark and `created` its open read (R2).
     chain: Option<Chain>,
@@ -2296,7 +2306,6 @@ impl ChangeStream {
                         self.next_replay_from = Some(last + 1);
                     }
                     if !batch.is_empty() {
-                        self.served.clear();
                         self.batch_spares_documents =
                             self.spares_documents_from.is_some_and(|boundary| from >= boundary);
                         self.replay = batch.into_iter();
@@ -2633,22 +2642,15 @@ impl ChangeStream {
     }
 
     /// What the register says of `entry`'s collection, for a database or cluster stream: [`Engine::served_of`],
-    /// kept in `served` until the next batch read or burial notice. Every entry of a batch was applied before the
-    /// batch was read and every answer is read after it, so an answer is never older than the entries it judges; a
-    /// burial notice drops what is kept as soon as it is met. A binding and an abandon are the register's own
-    /// entries and never a change.
+    /// kept in `served` while the register generation is the one it was read at. The generation is read before the
+    /// read it tags and bumped after every commit that can change an answer (a creation and a drop are schema changes,
+    /// and move it too), so a kept answer is never older than the state of the register when it is used. A binding and
+    /// an abandon are the register's own entries and never a change.
     fn served(&mut self, engine: &Engine, entry: &OplogEntry) -> Result<Served> {
-        if let Some(burials) = &mut self.burials {
-            loop {
-                match burials.try_recv() {
-                    Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => self.served.clear(),
-                    Err(broadcast::error::TryRecvError::Empty) => break,
-                    Err(broadcast::error::TryRecvError::Closed) => {
-                        self.burials = None;
-                        break;
-                    }
-                }
-            }
+        let generation = engine.register_generation.load(std::sync::atomic::Ordering::SeqCst);
+        if generation != self.served_at {
+            self.served.clear();
+            self.served_at = generation;
         }
         if matches!(entry.kind, OpKind::BindCollection | OpKind::AbandonStage) {
             return Ok(Served::Never(None));
@@ -2657,6 +2659,8 @@ impl ChangeStream {
             return Ok(known.clone());
         }
         let named = self.named.get(&entry.collection).cloned();
+        #[cfg(test)]
+        served_seam::READS.with(|reads| reads.borrow_mut().push(entry.collection));
         let (served, found) =
             crate::engine::blocking(|| engine.served_of(entry.collection, named.as_ref()))?;
         if let Some(found) = found {
@@ -3069,18 +3073,21 @@ impl Engine {
         self.made_visible_in(&txn, row)
     }
 
+    /// A hidden physical's vector shadow (`{physical}.__vectors`) is its parent's: it answers where the parent does,
+    /// above the same event.
     fn made_visible_in(
         &self,
         txn: &redb::ReadTransaction,
         row: &CollectionMeta,
     ) -> Result<Option<Stamp>> {
-        let Some(logical) = kimmy_core::swap::logical_of_stage(&row.name)
-            .or_else(|| kimmy_core::logical_of_recreation(&row.name))
+        let physical = kimmy_core::vector_meta::base_name(&row.name).unwrap_or(&row.name);
+        let Some(logical) = kimmy_core::swap::logical_of_stage(physical)
+            .or_else(|| kimmy_core::logical_of_recreation(physical))
         else {
             return Ok(None);
         };
         match self.resolve_in(txn, &row.db, logical) {
-            Ok(served) if served.physical == row.name => Ok(served.visible),
+            Ok(served) if served.physical == physical => Ok(served.visible),
             Ok(_) | Err(StorageError::Core(kimmy_core::Error::CollectionNotFound { .. })) => {
                 Ok(None)
             }

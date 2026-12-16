@@ -3567,7 +3567,9 @@ paths:
         On a name a replacing `$out` bound (ADR-272), the stream follows the
         stage the name is bound to and begins above the bind: nothing the
         stage held at or below it is sent, and a resume token stamped at or
-        below it is `410 resume_token_expired`, as one from before a drop is.
+        below it, or from a stream that began or delivered anything at or
+        below it (every token of the collection the bind replaced), is
+        `410 resume_token_expired`, as one from before a drop is.
 
         Every event carries `resumeToken` and `clusterTime`. `fullDocument` is
         included only when asked for, and is dropped from an oversized event

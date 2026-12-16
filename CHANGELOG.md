@@ -24,7 +24,7 @@ breaking changes and says so here; a `0.x.PATCH` bump never does.
 
 ### Changed
 
-- **A collection's stream on a name a replacing `$out` bound begins above the bind** ([change streams](docs/change-streams.md)): nothing the stage held at or below the bind is sent, `from_start` included, and a resume token stamped at or below the bind is `410 resume_token_expired`, as one from before a drop is.
+- **A collection's stream on a name a replacing `$out` bound begins above the bind** ([change streams](docs/change-streams.md)): nothing the stage held at or below the bind is sent, `from_start` included, and a resume token stamped at or below the bind, or from a stream that began or delivered anything at or below it (every token of the collection the bind replaced), is `410 resume_token_expired`, as one from before a drop is.
 - **The record of a database's drop is flushed by its own commit** under coalesced durability, as the other records a swap mints are.
 
 ## 0.64.1 - 2026-12-15

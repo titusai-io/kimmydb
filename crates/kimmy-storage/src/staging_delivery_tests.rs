@@ -454,3 +454,295 @@ async fn a_plain_collection_s_stream_is_unchanged() {
         );
     }
 }
+
+// -- A token of the collection the binding replaced ------------------------------------------------------------------
+
+/// A client watched `orders` from before the `$out`, while the collection the binding replaced served it, and its last
+/// event is a write this member took before it met the binding, stamped above it. Its token is refused on the bound
+/// stage though its own stamp is above the binding: the chain that issued it began, and delivered, below it.
+#[tokio::test]
+async fn a_token_of_the_replaced_collection_s_stream_is_refused_on_the_bound_stage() {
+    let (m, _d) = member(true);
+    let author = Author::new();
+    let mut old = tail(&m, &WatchScope::Collection(id("orders")));
+    write_to_name(&m, "orders", "early");
+    match old.next(&m).await {
+        Some(ChangeEvent::Change { entry, .. }) if entry.doc_id == text("early") => {}
+        other => panic!("premise: the identity's stream delivers its write: {other:?}"),
+    }
+    later();
+    window(&m, &author.filled(FIRST));
+    later();
+    let bind = author.bind(FIRST, &m);
+    later();
+    write_to_name(&m, "orders", "late");
+    let token = match old.next(&m).await {
+        Some(ChangeEvent::Change { entry, token, .. }) if entry.doc_id == text("late") => token,
+        other => panic!("premise: the identity's stream delivers the late write: {other:?}"),
+    };
+    assert!(token.to_stamp() > bind.stamp, "premise: the token is stamped above the binding");
+    window(&m, std::slice::from_ref(&bind));
+    assert_eq!(m.resolve(DB, "orders").unwrap().physical, FIRST, "premise: the binding is visible");
+    let reopened = m.watch(
+        WatchScope::Collection(id(FIRST)),
+        WatchOptions { resume_after: Some(token), ..Default::default() },
+    );
+    assert!(
+        matches!(reopened, Err(StorageError::Core(kimmy_core::Error::ResumeTokenExpired))),
+        "a token of the replaced collection's stream resumed on the stage: {:?}",
+        reopened.map(|_| ())
+    );
+}
+
+// -- The register moving while a batch is judged ---------------------------------------------------------------------
+
+/// A stage bound away between two entries of one batch: the second, judged after the binding that buried it, says
+/// nothing. The batch's first entry is delivered before the binding; the second is the write to the name, which the
+/// stage served when it was made.
+#[tokio::test]
+async fn a_stage_bound_away_in_the_middle_of_a_batch_says_nothing_after_it() {
+    let (m, _d) = member(true);
+    let m = std::sync::Arc::new(m);
+    let author = Author::new();
+    bound(&author, &m, FIRST);
+    window(&m, &author.filled(SECOND));
+    later();
+    let mut stream = tail(&m, &WatchScope::Database(DB.into()));
+    write_to_name(&m, "orders", "a1");
+    write_to_name(&m, "orders", "a2");
+    match stream.next(&m).await {
+        Some(ChangeEvent::Change { entry, .. }) => assert_eq!(entry.doc_id, text("a1"), "premise"),
+        other => panic!("premise: {other:?}"),
+    }
+    let bind = author.bind(SECOND, &m);
+    let held = m.clone();
+    crate::watch::shown_seam::run_before_the_next_document_read(move || {
+        window(&held, std::slice::from_ref(&bind));
+        assert_eq!(held.resolve(DB, "orders").unwrap().physical, SECOND, "premise: bound away");
+        later();
+        held.insert(&held.get_collection(DB, "other").unwrap(), doc! { "_id": "s1" }).unwrap();
+    });
+    assert_eq!(
+        before(&mut stream, &m, "s1").await,
+        [],
+        "an entry of the stage bound away in the middle of the batch was delivered"
+    );
+}
+
+/// A binding of a name that had no collection buries nothing, and still moves what the stream knows: a staged write
+/// stamped above the binding, taken before it in the same batch as the stage's earlier rows, is delivered once the
+/// binding has made the stage the name's, though the stream judged those rows of the stage before it.
+#[tokio::test]
+async fn a_binding_that_buries_nothing_in_the_middle_of_a_batch_is_seen_by_the_rest_of_it() {
+    let (m, _d) = member(false);
+    let m = std::sync::Arc::new(m);
+    let author = Author::new();
+    let mut stream = tail(&m, &WatchScope::Database(DB.into()));
+    window(&m, &author.filled(FIRST));
+    m.insert(&m.get_collection(DB, "other").unwrap(), doc! { "_id": "a1" }).unwrap();
+    let bind = author.bind(FIRST, &m);
+    later();
+    let stage = author.e.get_collection(DB, FIRST).unwrap();
+    author.e.insert(&stage, doc! { "_id": "w1" }).expect("a staged write above the binding");
+    let above = everything(&author.e).into_iter().last().expect("the staged write's entry");
+    assert!(above.stamp > bind.stamp, "premise: stamped above the binding");
+    window(&m, std::slice::from_ref(&above));
+    match stream.next(&m).await {
+        Some(ChangeEvent::Change { entry, .. }) => assert_eq!(entry.doc_id, text("a1"), "premise"),
+        other => panic!("premise: {other:?}"),
+    }
+    let held = m.clone();
+    crate::watch::shown_seam::run_before_the_next_document_read(move || {
+        window(&held, std::slice::from_ref(&bind));
+        assert_eq!(held.resolve(DB, "orders").unwrap().physical, FIRST, "premise: bound");
+        later();
+        held.insert(&held.get_collection(DB, "other").unwrap(), doc! { "_id": "s1" }).unwrap();
+    });
+    assert_eq!(
+        before(&mut stream, &m, "s1").await,
+        [(OpKind::Insert, id(FIRST), text("w1"))],
+        "the staged write above the binding, judged after it"
+    );
+}
+
+/// On a register that does not move, a stream reads what the register says of each collection once, however many
+/// batches its entries span: a plain collection, a stage that never serves its name, and a collection dropped before
+/// the stream opened, which has no row. Every one spans more than one batch of a replay from the start.
+#[tokio::test]
+async fn a_quiet_register_is_read_once_per_collection_across_batches() {
+    let (m, _d) = member(true);
+    let author = Author::new();
+    author.filled(SECOND);
+    let unbound = author.e.get_collection(DB, SECOND).unwrap();
+    let rows = || (10..1_510).map(|n| doc! { "_id": n }).collect::<Vec<_>>();
+    author.e.insert_many(&unbound, rows()).unwrap();
+    let staged: Vec<OplogEntry> =
+        everything(&author.e).into_iter().filter(|entry| entry.collection == id(SECOND)).collect();
+    window(&m, &staged);
+    let gone = m.create_collection(DB, "gone").unwrap();
+    m.insert_many(&gone, rows()).unwrap();
+    assert!(m.drop_collection(DB, "gone").unwrap());
+    m.insert_many(&m.get_collection(DB, "other").unwrap(), rows()).unwrap();
+    later();
+    write_to_name(&m, "orders", "s1");
+    for scope in scopes() {
+        let mut replay = from_start(&m, &scope);
+        crate::watch::served_seam::READS.with(|reads| reads.borrow_mut().clear());
+        before(&mut replay, &m, "s1").await;
+        let reads = crate::watch::served_seam::READS.with(|reads| reads.borrow().clone());
+        for collection in [id(SECOND), id("gone"), id("other"), id("orders")] {
+            assert_eq!(
+                reads.iter().filter(|read| **read == collection).count(),
+                1,
+                "{scope:?}: {collection:?} read other than once: {reads:?}"
+            );
+        }
+        let distinct: std::collections::BTreeSet<_> = reads.iter().map(|read| read.0).collect();
+        assert_eq!(distinct.len(), reads.len(), "{scope:?}: a collection read twice: {reads:?}");
+    }
+}
+
+// -- A recreated name -------------------------------------------------------------------------------------------------
+
+/// `orders`, bound to a stage, dropped by its name and made again: the recreation's physical.
+fn recreated(author: &Author, m: &Engine) -> String {
+    bound(author, m, FIRST);
+    assert!(m.drop_collection(DB, "orders").expect("the logical drop"));
+    m.create_collection(DB, "orders").expect("the recreation");
+    let physical = m.resolve(DB, "orders").unwrap().physical;
+    assert!(kimmy_core::is_recreation_name(&physical), "premise: {physical}");
+    later();
+    physical
+}
+
+/// A recreated name's write reaches both scopes, and nothing of the logical drop or the recreation does.
+#[tokio::test]
+async fn a_recreated_name_s_writes_are_delivered_above_the_recreation() {
+    let (m, _d) = member(true);
+    let author = Author::new();
+    bound(&author, &m, FIRST);
+    let mut streams: Vec<ChangeStream> = scopes().iter().map(|scope| tail(&m, scope)).collect();
+    assert!(m.drop_collection(DB, "orders").expect("the logical drop"));
+    m.create_collection(DB, "orders").expect("the recreation");
+    let physical = m.resolve(DB, "orders").unwrap().physical;
+    assert!(kimmy_core::is_recreation_name(&physical), "premise: {physical}");
+    later();
+    write_to_name(&m, "orders", "r1");
+    m.insert(&m.get_collection(DB, "other").unwrap(), doc! { "_id": "s1" }).unwrap();
+    for (scope, stream) in scopes().iter().zip(&mut streams) {
+        assert_eq!(
+            before(stream, &m, "s1").await,
+            [(OpKind::Insert, id(&physical), text("r1"))],
+            "{scope:?}: the recreated name's write, and nothing of the logical drop or the recreation"
+        );
+    }
+}
+
+/// A collection stream opened from the start on the recreation's physical begins above the recreation.
+#[tokio::test]
+async fn a_collection_stream_from_the_start_on_a_recreated_name_begins_above_it() {
+    let (m, _d) = member(true);
+    let author = Author::new();
+    let physical = recreated(&author, &m);
+    write_to_name(&m, "orders", "r1");
+    write_to_name(&m, "orders", "s1");
+    let mut stream = from_start(&m, &WatchScope::Collection(id(&physical)));
+    assert_eq!(
+        before(&mut stream, &m, "s1").await,
+        [(OpKind::Insert, id(&physical), text("r1"))],
+        "the first event is the first write above the recreation"
+    );
+}
+
+/// Once the recreated name is dropped again, a replay from the start opened after it says nothing of `orders` on
+/// either scope: no physical of the name serves it any longer.
+#[tokio::test]
+async fn a_replay_after_a_second_logical_drop_says_nothing_of_the_name() {
+    let (m, _d) = member(true);
+    let author = Author::new();
+    let physical = recreated(&author, &m);
+    write_to_name(&m, "orders", "r1");
+    assert!(m.drop_collection(DB, "orders").expect("the second logical drop"));
+    m.insert(&m.get_collection(DB, "other").unwrap(), doc! { "_id": "s1" }).unwrap();
+    for scope in scopes() {
+        let mut replay = from_start(&m, &scope);
+        let seen: Seen = before(&mut replay, &m, "s1")
+            .await
+            .into_iter()
+            .filter(|(_, collection, _)| {
+                [id("orders"), id(FIRST), id(&physical)].contains(collection)
+            })
+            .collect();
+        assert_eq!(seen, [], "{scope:?}: something of the dropped name was delivered");
+    }
+}
+
+// -- Vector shadows ---------------------------------------------------------------------------------------------------
+
+/// A hidden physical's vector shadow is delivered exactly where its parent is: the bound stage's shadow, made and
+/// written above the binding, on both scopes; the shadow of a stage that never serves its name, nowhere.
+#[tokio::test]
+async fn a_hidden_physical_s_vector_shadow_is_delivered_exactly_where_its_parent_is() {
+    let (m, _d) = member(true);
+    let author = Author::new();
+    bound(&author, &m, FIRST);
+    window(&m, &author.filled(SECOND));
+    later();
+    let mut streams: Vec<ChangeStream> = scopes().iter().map(|scope| tail(&m, scope)).collect();
+    let served = kimmy_core::vector_meta::shadow_name(FIRST);
+    let shadow = m.create_system_collection(DB, &served).expect("the bound stage's shadow");
+    m.insert(&shadow, doc! { "_id": "v1" }).unwrap();
+    let unserved = kimmy_core::vector_meta::shadow_name(SECOND);
+    let shadow = m.create_system_collection(DB, &unserved).expect("the unbound stage's shadow");
+    m.insert(&shadow, doc! { "_id": "v2" }).unwrap();
+    m.insert(&m.get_collection(DB, "other").unwrap(), doc! { "_id": "s1" }).unwrap();
+    for (scope, stream) in scopes().iter().zip(&mut streams) {
+        assert_eq!(
+            before(stream, &m, "s1").await,
+            [
+                (OpKind::CreateCollection, id(&served), None),
+                (OpKind::Insert, id(&served), text("v1"))
+            ],
+            "{scope:?}: the bound stage's shadow, and nothing of the other's"
+        );
+    }
+}
+
+// -- A plain collection made again ------------------------------------------------------------------------------------
+
+/// A database stream that first met a peer's collection after the member had dropped it could not tell its database,
+/// and left it out; once the peer makes it again and writes to it, the stream delivers the creation and the write: the
+/// creation is a schema change, which moves the register generation, so the stream asks again.
+#[tokio::test]
+async fn a_collection_a_peer_makes_again_is_delivered_on_a_database_stream_that_met_it_dropped() {
+    let (m, _d) = member(true);
+    let (peer, _dp) = engine();
+    let first = peer.create_collection(DB, "gone").unwrap();
+    peer.insert(&first, doc! { "_id": "g1" }).unwrap();
+    assert!(peer.drop_collection(DB, "gone").unwrap());
+    window(&m, &everything(&peer));
+    assert!(m.get_collection(DB, "gone").is_err(), "premise: dropped here");
+    m.finish_purges_now().expect("this member's purge of the first life");
+    later();
+    write_to_name(&m, "orders", "s1");
+    let mut replay = from_start(&m, &WatchScope::Database(DB.into()));
+    let seen: Seen = before(&mut replay, &m, "s1")
+        .await
+        .into_iter()
+        .filter(|(_, collection, _)| *collection == id("gone"))
+        .collect();
+    assert_eq!(seen, [], "premise: the dropped collection is not this database's to the stream");
+
+    let held = everything(&peer).len();
+    peer.finish_purges_now().expect("the peer's purge of the first life");
+    let again = peer.create_collection(DB, "gone").unwrap();
+    peer.insert(&again, doc! { "_id": "g2" }).unwrap();
+    window(&m, &everything(&peer)[held..]);
+    assert!(m.get_collection(DB, "gone").is_ok(), "premise: made again here");
+    write_to_name(&m, "orders", "s2");
+    assert_eq!(
+        before(&mut replay, &m, "s2").await,
+        [(OpKind::CreateCollection, id("gone"), None), (OpKind::Insert, id("gone"), text("g2"))],
+        "the collection made again, and its write"
+    );
+}

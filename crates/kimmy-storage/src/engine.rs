@@ -151,6 +151,12 @@ pub struct Engine {
     /// holds: a schema change that writes metadata alone, a creation or a
     /// burial. The sweep's memo is valid only at the generation it was made at.
     pub(crate) collections_generation: std::sync::atomic::AtomicU64,
+    /// Bumped once a commit that can change what the register says of a collection has landed: one that
+    /// settled a swapped name (a stage's creation, a binding, an abandon, a logical drop, a recreation),
+    /// changed the catalogue or buried a physical; and by every burial notice ([`Self::send_buried`]). What
+    /// a database or cluster stream keeps of the register (`watch::Served`) is valid only at the generation
+    /// it was read at, read before the read.
+    pub(crate) register_generation: std::sync::atomic::AtomicU64,
     /// Bumped whenever a collection's vectors change.
     ///
     /// An in-memory vector index is built from a snapshot and cannot see later
@@ -1397,6 +1403,10 @@ pub(crate) struct WriteTxn<'a> {
     /// Whether any call to [`Engine::settle_noted_names_in_txn`] during this transaction changed collection metadata or
     /// buried a physical, so [`Self::commit`] still bumps `collections_generation` when a caller settled early.
     settled_changed: std::sync::atomic::AtomicBool,
+    /// Whether any call to [`Engine::settle_noted_names_in_txn`] during this transaction settled a swapped
+    /// name, so that [`Self::commit`] bumps `register_generation` though nothing of the catalogue changed (a
+    /// binding that buries nothing).
+    settled_a_name: std::sync::atomic::AtomicBool,
     /// When set (during bounded prefix chunk apply of a paged register carry), burials written by
     /// `settle_register_from_fold_in_txn` hold purges indefinitely (`u64::MAX` in `PURGE_NOT_BEFORE`)
     /// until released by `Engine::release_carry_purge_holds_in_txn` in the grant transaction.
@@ -1678,6 +1688,8 @@ impl WriteTxn<'_> {
         // A burial or a definition-floor raise by the register changes the catalogue from a window or a grant, which are not DDL transactions
         let changes_collections =
             self.holder == WriterHolder::Ddl || !self.burials.lock().is_empty() || settled_changed;
+        let changes_register =
+            changes_collections || self.settled_a_name.load(std::sync::atomic::Ordering::Relaxed);
         // The fsync (or the wait at the barrier) is the blocking part; see
         // [`blocking`] for why it must not happen on an async worker.
         blocking(move || {
@@ -1770,6 +1782,9 @@ impl WriteTxn<'_> {
             }
             if changes_collections {
                 engine.collections_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            if changes_register {
+                engine.register_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             // A commit by a class task is a local success and a beat (ADR-213).
             crate::class_step::commit_ok();
@@ -2385,6 +2400,7 @@ impl Engine {
             buried: broadcast::channel(EVENT_BUFFER).0,
             swept: Mutex::new(Default::default()),
             collections_generation: std::sync::atomic::AtomicU64::new(0),
+            register_generation: std::sync::atomic::AtomicU64::new(0),
             vector_generations: Mutex::new(Default::default()),
             answered_absent: Mutex::new(Default::default()),
             answered_name_swapped: Mutex::new(Default::default()),
@@ -6216,6 +6232,7 @@ impl Engine {
             joined: Default::default(),
             took_effect: Default::default(),
             settled_changed: std::sync::atomic::AtomicBool::new(false),
+            settled_a_name: std::sync::atomic::AtomicBool::new(false),
             hold_purge: std::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -7834,6 +7851,7 @@ impl Engine {
         if names.is_empty() {
             return Ok(false);
         }
+        txn.settled_a_name.store(true, std::sync::atomic::Ordering::Relaxed);
         let effects = std::mem::take(&mut *txn.took_effect.lock());
         let mut changed = false;
         for (db, logical) in names {

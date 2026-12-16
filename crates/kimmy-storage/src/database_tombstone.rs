@@ -227,9 +227,11 @@ impl Engine {
     }
 
     /// Announce collections buried without an entry. Nobody listening is not an
-    /// error.
+    /// error. Every caller has committed the burial, so the register generation is
+    /// bumped here too: a burial by a sweep's own commit bumps nothing else.
     pub(crate) fn send_buried(&self, collections: Vec<BuriedCollection>) {
         if !collections.is_empty() {
+            self.register_generation.fetch_add(1, Ordering::SeqCst);
             let _ = self.buried.send(Arc::new(Buried { collections }));
         }
     }

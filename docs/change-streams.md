@@ -63,15 +63,20 @@ writes once there are any.
   say nothing, and neither do a stage's writes made before its bind, whenever a
   stream reads them: before the bind, after it, or in a replay. A bind or an
   abandon is never an event. Nor does the collection a bind or a recreation
-  replaced say anything once the member has made it so: what a stream reads of
-  it after that, a write made to it just before included, is left out, even for
-  a caller who may watch `__kimmy`. Each member judges by its own state, so two
-  members' streams differ while one has made a bind visible and the other has
-  not. **A swap changes the name's contents with no event on these streams:**
-  when a replacing `$out` binds its stage, or a recreation's physical collection
-  takes the name, the documents the name served before are gone and the stage's
-  are there, and a database or cluster stream says neither; it goes on with the
-  writes made to the name after it. Resync as below.
+  replaced say anything once the bind or the recreation is visible on this
+  member: what a stream reads of it after that is left out, even for a caller
+  who may watch `__kimmy`, and that includes its writes stamped below the bind.
+  Streams deliver the entries of the physical collection the name is served by,
+  and of no other. So whether such a write was delivered depends on whether this
+  member read it before it applied the bind: read before, it was; read after, it
+  is not. A later release tells a client to resync here with a `replaced`
+  invalidate; until then, resync as below. Each member judges by its own state,
+  so two members' streams differ while one has made a bind visible and the other
+  has not. **A swap changes the name's contents with no event on these
+  streams:** when a replacing `$out` binds its stage, or a recreation's physical
+  collection takes the name, the documents the name served before are gone and
+  the stage's are there, and a database or cluster stream says neither; it goes
+  on with the writes made to the name after it. Resync as below.
 - **Vectors.** A vector collection's (`<collection>.__vectors`) events are
   carried, including while it is settling, when a read of it by its name is
   refused `503 vectors_settling`.
@@ -447,9 +452,11 @@ may hold no tombstone to say so. So, on a collection stream:
 ([ADR-272](decisions.md)). The stream follows the stage the name is bound to, and
 nothing the stage held at or below the bind (its creation, its staged writes) is
 the name's: `from_start` begins with the first write above the bind, and a resume
-token stamped at or below it is `410 resume_token_expired`, as a token from
-before a drop is. A token from a stream of the collection the bind replaced is
-one of these: read the collection again and open a new stream.
+token is `410 resume_token_expired`, as a token from before a drop is, where it is
+stamped at or below the bind or its stream began or delivered anything at or
+below it. Every token from a stream of the collection the bind replaced is one of
+these, even one stamped above the bind: read the collection again and open a new
+stream.
 
 **Another member's token resumes past a drop tombstone only where it is stamped
 after the drop.** Before 0.62.0 it also resumed where its record of what had been
