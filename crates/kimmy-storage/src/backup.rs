@@ -120,6 +120,10 @@ const T_REGISTER_REPAIR_RECORDS: u8 = 25;
 // vectors, so no member sends them again, and a restore that dropped them would lose them for good.
 const T_VECTOR_ASIDE: u8 = 26;
 const T_VECTOR_ASIDE_DOCS: u8 = 27;
+// A swap's loss records (ADR-272, decision 8): the ones in effect and the ones held in position until their physical is buried here,
+// each judged at the restore. A restored member reports what this one reported, and no more.
+const T_OUT_LOSS_RECORDS: u8 = 28;
+const T_OUT_LOSS_PENDING: u8 = 29;
 
 /// What a backup or restore moved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -272,6 +276,16 @@ impl Engine {
             (T_COLLECTION_BASE_OPTIONS, crate::register::Carried::Options),
         ] {
             for (key, value) in crate::register::carried_rows(&txn, which)? {
+                bytes += write_record(out, tag, &key, &value)?;
+                records += 1;
+            }
+        }
+
+        for (tag, which) in [
+            (T_OUT_LOSS_RECORDS, crate::out_loss::Carried::Records),
+            (T_OUT_LOSS_PENDING, crate::out_loss::Carried::Pending),
+        ] {
+            for (key, value) in crate::out_loss::carried_rows(&txn, which)? {
                 bytes += write_record(out, tag, &key, &value)?;
                 records += 1;
             }
@@ -721,6 +735,18 @@ fn restore_to_temp(
                         &key,
                         &value,
                     )?,
+                    T_OUT_LOSS_RECORDS => crate::out_loss::restore_row(
+                        &txn,
+                        crate::out_loss::Carried::Records,
+                        &key,
+                        &value,
+                    )?,
+                    T_OUT_LOSS_PENDING => crate::out_loss::restore_row(
+                        &txn,
+                        crate::out_loss::Carried::Pending,
+                        &key,
+                        &value,
+                    )?,
                     T_REGISTER_REPAIR_RECORDS => crate::register_repair::restore_repair_record_row(
                         &mut repair_records,
                         &mut meta,
@@ -917,6 +943,8 @@ mod tests {
         "REGISTER_REPAIR_RECORDS",
         "VECTOR_ASIDE",
         "VECTOR_ASIDE_DOCS",
+        "OUT_LOSS_RECORDS",
+        "OUT_LOSS_PENDING",
     ];
 
     /// The tables it does not, and why. Each is node-local or derived; the doc
@@ -954,6 +982,10 @@ mod tests {
         (
             "VECTOR_VERIFIED",
             "the record that the vector covers the oplog, which a restore can break",
+        ),
+        (
+            "OUT_LATE_FROM",
+            "this member's own judgement of its late writes (ADR-272, decision 8): a restored member judges every buried physical it holds again",
         ),
         (
             "SNAPSHOT_PROGRESS",
@@ -1032,6 +1064,16 @@ mod tests {
                 "backup_to does not write the ended marks' Carried::{variant}"
             );
         }
+        // The two tables of a swap's loss records are read by `out_loss::carried_rows` through its own `Carried::table`, the same way.
+        let losses = include_str!("out_loss.rs");
+        let from = losses.find("impl Carried {").unwrap();
+        let loss_reads = &losses[from..from + losses[from..].find("\n}\n").unwrap()];
+        for variant in ["Records", "Pending"] {
+            assert!(
+                write_side.contains(&format!("out_loss::Carried::{variant}),")),
+                "backup_to does not write the loss records' Carried::{variant}"
+            );
+        }
         let opened = |text: &str, name: &str| {
             text.match_indices(&format!("tables::{name}")).any(|(at, found)| {
                 !text[at + found.len()..]
@@ -1043,6 +1085,7 @@ mod tests {
             .filter(|name| {
                 write_side.contains(&format!("tables::{name},"))
                     || carried_reads.contains(&format!("tables::{name},"))
+                    || loss_reads.contains(&format!("tables::{name},"))
                     || opened(ended_reads, name)
             })
             .collect();

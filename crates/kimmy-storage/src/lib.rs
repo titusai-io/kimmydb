@@ -65,6 +65,9 @@ pub mod migrate;
 mod missing;
 pub mod modify;
 pub mod open_progress;
+mod out_loss;
+#[cfg(test)]
+mod out_loss_tests;
 pub mod purge;
 pub mod refusal_hint;
 mod register;

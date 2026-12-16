@@ -361,10 +361,13 @@ pub const CARRY_REGISTER_DROPS: u8 = 5;
 pub const CARRY_NAMES: u8 = 6;
 /// The tag of the base options table (`COLLECTION_BASE_OPTIONS`) on the wire.
 pub const CARRY_OPTIONS: u8 = 7;
+/// The tag of a swap's loss records in effect (`OUT_LOSS_RECORDS`) on the wire.
+pub const CARRY_OUT_LOSS_RECORDS: u8 = 8;
 
-/// Whether a carry wire tag belongs to the register/facts portion that stays staged until the grant.
+/// Whether a carry wire tag belongs to the portion that stays staged until the grant: the register and its facts, and a swap's loss
+/// records, which the grant judges by what it covers.
 pub(crate) const fn is_register_carry_tag(tag: u8) -> bool {
-    tag >= CARRY_REGISTER_STAGES && tag <= CARRY_REGISTER_DROPS
+    (tag >= CARRY_REGISTER_STAGES && tag <= CARRY_REGISTER_DROPS) || tag == CARRY_OUT_LOSS_RECORDS
 }
 
 /// On a scoped snapshot request for an id owned by the swap register, what kind of register id
@@ -1677,7 +1680,8 @@ fn fact_notes_of_page(page: &SnapshotPage, carry_rows: &[Judged<'_>]) -> Vec<Car
                 }
             }
             crate::register::CarriedRowKind::Names { .. }
-            | crate::register::CarriedRowKind::Options(_) => {}
+            | crate::register::CarriedRowKind::Options(_)
+            | crate::register::CarriedRowKind::OutLoss(_) => {}
         }
     }
     if let Some(reg) = &page.register {
@@ -3364,6 +3368,10 @@ impl Engine {
                     crate::ended_marks::note_name(db, logical);
                 }
                 wrote |= self.settle_noted_names_in_txn(&txn)?;
+                // The swap's loss records the pull carried, once the grant's register work is settled: those whose entry it covers
+                if let Some(work) = &final_register_work {
+                    wrote |= crate::out_loss::merge_granted(&txn, &work.out_loss, granted)?;
+                }
                 // The stages the sender lists as not alive, after the grant's events took effect and the passes ran: each is asked of this
                 // member's own tests, and a tombstone is recorded for the ones they bury and this member holds no collection of (D-1)
                 if let Some(carry) = &page.register {
@@ -4820,6 +4828,7 @@ impl Engine {
         let mut events: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut drop_facts: Vec<crate::ended_marks::DropFact> = Vec::new();
         let mut register_drops: Vec<(CollectionId, Stamp, u8)> = Vec::new();
+        let mut out_loss: Vec<crate::out_loss::Record> = Vec::new();
         let mut push_kind = |kind: crate::register::CarriedRowKind| match kind {
             crate::register::CarriedRowKind::Stage { raw_key, raw_value, .. } => {
                 stages.push((raw_key, raw_value));
@@ -4834,6 +4843,7 @@ impl Engine {
             crate::register::CarriedRowKind::RegisterDrop { id, stamp, kind } => {
                 register_drops.push((id, stamp, kind));
             }
+            crate::register::CarriedRowKind::OutLoss(record) => out_loss.push(*record),
             crate::register::CarriedRowKind::Names { .. }
             | crate::register::CarriedRowKind::Options(_) => {}
         };
@@ -4867,6 +4877,7 @@ impl Engine {
             drop_facts,
             register_drops,
             posts,
+            out_loss,
         })
     }
 
@@ -4955,6 +4966,7 @@ impl Engine {
             drop_facts: Vec::new(),
             register_drops: Vec::new(),
             posts: work.posts,
+            out_loss: work.out_loss,
         };
         Ok((remaining, settled_names))
     }

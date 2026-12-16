@@ -4379,6 +4379,7 @@ fn binding_door_and_carry_refuse_mismatched_or_unnamed_bindings() {
         drop_facts: Vec::new(),
         register_drops: Vec::new(),
         posts: Vec::new(),
+        out_loss: Vec::new(),
     };
     let mut granted = VersionVector::new();
     granted.observe(bad_stamp);
