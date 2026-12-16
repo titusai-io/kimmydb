@@ -225,6 +225,9 @@ pub struct Oracle {
     /// holds the write's entry. A record that names such a write is legitimate: the write was lost to the swap and the record
     /// is its report, and the record proves the write reached a member that has since vanished.
     pub allowed: BTreeSet<LateKey>,
+    /// The `document` policy's heads, as `kimmy_core::out_loss_oracle` names them: of each document of each physical, the newest
+    /// late write some live member holds.
+    pub heads: BTreeSet<(u32, kimmy_core::Stamp)>,
     pub lingering: BTreeSet<String>,
 }
 
@@ -254,13 +257,6 @@ pub fn oracle(w: &mut World) -> Oracle {
         .cloned()
         .collect();
     ev.sort_by_key(|e| e.stamp);
-    let mut birth: HashMap<String, Stamp> = HashMap::new();
-    birth.insert(L.to_string(), neg());
-    for e in &ev {
-        if matches!(e.kind, Kind::Bind | Kind::Lcreate) {
-            birth.entry(e.phys.clone()).or_insert(e.stamp);
-        }
-    }
     let top = ev.last().cloned();
     let (head, mut alive): (Option<String>, BTreeSet<String>) = match &top {
         None => (Some(L.to_string()), [L.to_string()].into_iter().collect()),
@@ -304,15 +300,12 @@ pub fn oracle(w: &mut World) -> Oracle {
         }
     }
     let served: BTreeMap<u32, Ver> = docs.into_iter().filter(|(_, v)| v.body.is_some()).collect();
-    let late = |e: &Entry, events: &[EntryRef]| -> bool {
-        let Some(b) = birth.get(&e.phys) else { return false };
-        events.iter().any(|x| {
-            *b < x.stamp && x.stamp < e.stamp && (x.kind == Kind::Ldrop || x.phys != e.phys)
-        })
-    };
+    // lateness is the product's one rule (`kimmy_core::out_loss_oracle`), over the reachable valid events and the stages' creations
+    let late = late_writes_of(w, &allx, &ev);
+    let is_late = |e: &Entry| late.allowed.contains(&(e.key, product_stamp(&e.stamp)));
     let mut loss: BTreeMap<LateKey, Body> = BTreeMap::new();
     for e in &allx {
-        if e.kind == Kind::Doc && !e.staging && late(e, &ev) {
+        if e.kind == Kind::Doc && !e.staging && is_late(e) {
             for (path, stamp, body) in writes_of(w, e, true) {
                 loss.insert((e.key, path, stamp), body);
             }
@@ -320,12 +313,8 @@ pub fn oracle(w: &mut World) -> Oracle {
     }
     // ALLOWED: the whole write log (held or not), judged over the REACHABLE valid events only: an event whose entry
     // or whose origin's earlier entries died with a vanished member before any live member covered it makes nothing late
-    let log: Vec<EntryRef> = w
-        .all
-        .iter()
-        .filter(|e| e.kind == Kind::Doc && !e.staging && late(e, &ev))
-        .cloned()
-        .collect();
+    let log: Vec<EntryRef> =
+        w.all.iter().filter(|e| e.kind == Kind::Doc && !e.staging && is_late(e)).cloned().collect();
     let mut allowed: BTreeSet<LateKey> = BTreeSet::new();
     let mut lost_late: std::collections::HashSet<(u32, Stamp)> = std::collections::HashSet::new();
     for e in &log {
@@ -363,7 +352,68 @@ pub fn oracle(w: &mut World) -> Oracle {
     for l in &lingering {
         alive.insert(l.clone());
     }
-    Oracle { top, alive, served, loss, allowed, lingering }
+    let heads = late.required;
+    Oracle { top, alive, served, loss, allowed, heads, lingering }
+}
+
+/// A model stamp as the product's: `hlc ‖ node ‖ epoch` in both, so the order is the same.
+pub fn product_stamp(s: &Stamp) -> kimmy_core::Stamp {
+    kimmy_core::Stamp::new(s.hlc, s.writer.node, s.writer.epoch)
+}
+
+/// The late writes among the world's document writes, by `kimmy_core::out_loss_oracle`: the register facts are the stages' creations
+/// and the reachable valid events `ev` (the swap's register events: a binding, a recreation, a logical drop); a write is held when it is
+/// in `held` (`allx`: some live member holds it). Staging writes are left out, as the model leaves them: they are below their stage's
+/// binding, and never late.
+fn late_writes_of(
+    w: &World,
+    held: &[EntryRef],
+    ev: &[EntryRef],
+) -> kimmy_core::out_loss_oracle::LateWrites<u32> {
+    use kimmy_core::register_function::{FoldFact, FoldKind};
+    let stages = w.all.iter().filter(|e| e.kind == Kind::Create).map(|e| FoldFact {
+        stamp: product_stamp(&e.stamp),
+        kind: FoldKind::StageCreate {
+            physical: e.phys.clone(),
+            stage: kimmy_core::StageInfo { deadline: kimmy_core::Hlc::new(e.dl as u64, 0) },
+        },
+    });
+    let events = ev.iter().map(|e| FoldFact {
+        stamp: product_stamp(&e.stamp),
+        kind: match e.kind {
+            Kind::Bind => FoldKind::Bind { physical: e.phys.clone() },
+            Kind::Lcreate => FoldKind::Recreate { physical: e.phys.clone() },
+            Kind::Ldrop => FoldKind::Drop { database_drop: None },
+            other => unreachable!("not a register event: {other:?}"),
+        },
+    });
+    // the model's name is a swapped name from its start, so each of its drops is a logical drop: the fold is told so by a stage of the
+    // name created below every fact, never bound (it names no event and supersedes nothing)
+    let swapped = FoldFact {
+        stamp: kimmy_core::Stamp::new(
+            kimmy_core::Hlc::ZERO,
+            kimmy_core::NodeId::from_bytes([0; 16]),
+            kimmy_core::Epoch::ZERO,
+        ),
+        kind: FoldKind::StageCreate {
+            physical: format!("{L}.__stg.swapped"),
+            stage: kimmy_core::StageInfo { deadline: kimmy_core::Hlc::ZERO },
+        },
+    };
+    let facts: Vec<FoldFact> = std::iter::once(swapped).chain(stages).chain(events).collect();
+    let held: HashSet<EntryId> = held.iter().map(|e| e.idx).collect();
+    let writes: Vec<kimmy_core::out_loss_oracle::OracleWrite<u32>> = w
+        .all
+        .iter()
+        .filter(|e| e.kind == Kind::Doc && !e.staging)
+        .map(|e| kimmy_core::out_loss_oracle::OracleWrite {
+            physical: e.phys.clone(),
+            key: e.key,
+            stamp: product_stamp(&e.stamp),
+            held: held.contains(&e.idx),
+        })
+        .collect();
+    kimmy_core::out_loss_oracle::late_writes(L, &facts, &writes)
 }
 
 pub type Res = BTreeMap<String, i64>;
@@ -513,18 +563,6 @@ pub fn finish(w: &mut World, ms: &mut [Member]) -> Res {
     }
     let okeys: HashSet<HeadKey> = o.loss.keys().map(|(k, p, s)| (*k, *p, Some(*s))).collect();
     let allowed: HashSet<HeadKey> = o.allowed.iter().map(|(k, p, s)| (*k, *p, Some(*s))).collect();
-    let mut newest: HashMap<(String, u32), Stamp> = HashMap::new();
-    for x in w.all.iter() {
-        if x.kind == Kind::Doc
-            && !x.staging
-            && !w.lost_struct.as_ref().unwrap_or(&w.lost).contains(&x.idx)
-        {
-            let kk = (x.phys.clone(), x.key);
-            if newest.get(&kk).is_none_or(|&n| x.stamp > n) {
-                newest.insert(kk, x.stamp);
-            }
-        }
-    }
     // the late writes some live member can mint: (head key, the entry that made the write)
     let mut late_writes: Vec<(HeadKey, EntryRef)> = Vec::new();
     for x in w.all.iter().filter(|x| x.kind == Kind::Doc && !x.staging).cloned().collect::<Vec<_>>()
@@ -538,13 +576,14 @@ pub fn finish(w: &mut World, ms: &mut [Member]) -> Res {
     }
     let late_by_key: HashMap<HeadKey, EntryRef> =
         late_writes.iter().map(|(k, x)| (*k, x.clone())).collect();
-    // the head of a lost write: `document` policy, the newest version of the key in its physical; `field` policy, Q7's
+    // the head of a lost write: `document` policy, the newest version of the key in its physical some live member holds
+    // (`kimmy_core::out_loss_oracle`'s required set); `field` policy, Q7's
     // head: no other late write on the same path is causally after it (its entry's version vector covers the write)
     let heads: HashSet<HeadKey> = late_writes
         .iter()
         .filter(|(hk, x)| {
             if w.policy == Policy::Document {
-                return newest.get(&(x.phys.clone(), x.key)) == Some(&x.stamp);
+                return o.heads.contains(&(x.key, product_stamp(&x.stamp)));
             }
             let s = hk.2.unwrap();
             !late_writes.iter().any(|(hk2, y)| {
