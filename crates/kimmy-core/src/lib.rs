@@ -25,6 +25,7 @@ pub mod matching;
 pub mod merge_state;
 pub mod oplog;
 pub mod origin;
+pub mod out_loss_oracle;
 pub mod partial;
 pub mod path;
 pub mod record;
