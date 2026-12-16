@@ -2585,10 +2585,6 @@ impl Engine {
         // built them: a restore carries the entries and not the table.
         engine.rebuild_loss_pending_if_needed()?;
 
-        // The swap loss records that wait for a physical this member no longer holds enter its state: a burial does it in its own
-        // transaction, and this is for a store whose burial did not (a restored one's)
-        engine.promote_waiting_out_loss_at_open()?;
-
         // Whether the violations table is complete: after the reports above, so
         // the tail it is compared with includes them (ADR-200).
         if Self::decide_violations_ready(engine.db())? {
@@ -2607,6 +2603,11 @@ impl Engine {
         // through `begin_write`) are not refused by a halt that was in force when the store was
         // closed (ADR-274).
         engine.load_halt_row()?;
+        // The swap loss records that wait for a physical this member no longer holds enter its state: a burial does it in its own
+        // transaction, and this is for a store whose burial did not (a restored one's). A store that opens halted writes nothing.
+        if engine.halted().is_none() {
+            engine.promote_waiting_out_loss_at_open()?;
+        }
         engine.load_newest_epochs()?;
         engine.load_met_peer()?;
 
@@ -5639,6 +5640,7 @@ impl Engine {
         let mut held = txn.open_table(tables::OPLOG_HELD)?;
         let mut released = false;
         let mut after: Option<Vec<u8>> = None;
+        let mut records: Vec<OplogEntry> = Vec::new();
         loop {
             let mut covered: Vec<Vec<u8>> = Vec::new();
             let mut last = None;
@@ -5683,6 +5685,19 @@ impl Engine {
             for (db, logical, released) in crate::register::release_covered(txn, &stamps)? {
                 txn.note_register_effect(&db, &logical, released);
             }
+            // A swap's loss record among them that was only information enters this member's state once the marks are released, as
+            // one a window releases does (ADR-272, decisions 3 and 8).
+            if !covered.is_empty() {
+                let oplog = txn.open_table(tables::OPLOG)?;
+                for key in &covered {
+                    if let Some(raw) = oplog.get(key.as_slice())? {
+                        let entry = codec::decode_oplog_entry(key.as_slice(), raw.value())?;
+                        if entry.kind == OpKind::OutLossRecord {
+                            records.push(entry);
+                        }
+                    }
+                }
+            }
             // A held database drop that had no `REGISTER_INFO` row when it arrived (e.g. `Position::Hold` before a
             // stage in that database arrived) must still settle every swapped name in its database once released.
             if !covered.is_empty() {
@@ -5702,10 +5717,15 @@ impl Engine {
             }
             released |= !covered.is_empty();
             if exhausted {
-                return Ok(released);
+                break;
             }
             after = last;
         }
+        drop(held);
+        for entry in &records {
+            crate::out_loss::enter_in_txn(txn, &crate::out_loss::Record::of_entry(entry)?)?;
+        }
+        Ok(released)
     }
 
     /// The highest `Hlc` retention has removed from the oplog.
@@ -7901,6 +7921,8 @@ impl Engine {
                 definition_floor,
                 took_effect,
             )?;
+            // the swap's loss records that wait for a physical of the name the register here has come to know, and that is not alive here
+            crate::out_loss::promote_known_of(txn, &db, &logical)?;
         }
         if changed {
             txn.settled_changed.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -10203,21 +10225,24 @@ pub(crate) fn drop_superseded_covered_marks(txn: &redb::WriteTransaction) -> Res
             let Some(id) = entry.doc_id.as_ref() else {
                 continue;
             };
+            // Only a document write is superseded at its key: another kind that names a document (a swap's loss record names the
+            // document it reports) is left to the path that releases it.
+            if !entry.kind.is_document() {
+                continue;
+            }
             // L-DROP (ADR-272 decision 4, ADR-169 widened): a document entry addressed to a physical that is not alive on this
             // member is history here, whatever its kind of collection and whether or not it is superseded at its key
-            if entry.kind.is_document() {
-                let stands = match alive.get(&entry.collection) {
-                    Some(stands) => *stands,
-                    None => {
-                        let stands = physical_is_alive(txn, entry.collection)?;
-                        alive.insert(entry.collection, stands);
-                        stands
-                    }
-                };
-                if !stands {
-                    drop_keys.push(key.value().to_vec());
-                    continue;
+            let stands = match alive.get(&entry.collection) {
+                Some(stands) => *stands,
+                None => {
+                    let stands = physical_is_alive(txn, entry.collection)?;
+                    alive.insert(entry.collection, stands);
+                    stands
                 }
+            };
+            if !stands {
+                drop_keys.push(key.value().to_vec());
+                continue;
             }
             // An entry of a `field` collection carries a merge state: the stamp of the record
             // that stands says nothing about whether the entry's own writes are in it, so its

@@ -166,6 +166,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "a range of one physical's waiting loss records, inside the write transaction of that physical's burial: the records taken in position of the writes lost to its burial (ADR-272, decision 8)",
     ),
     (
+        "out_loss::promote_known_of",
+        "the waiting loss records, inside the write transaction of a settle pass, which reads nothing when none waits: a table holds a row per write lost to a swap and taken in position here while its physical lives or is not known here (ADR-272, decision 8)",
+    ),
+    (
         "out_loss_record_tests::oplog",
         "test code reading the whole oplog of a store it wrote itself, a few entries (ADR-272, decision 8)",
     ),
