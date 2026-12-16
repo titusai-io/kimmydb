@@ -744,6 +744,78 @@ async fn an_open_stream_that_reads_a_stage_s_writes_after_its_bind_gets_them_und
     }
 }
 
+/// A stream names a collection a client can name from what it kept when it first met it, and does
+/// not ask again. One that met `orders` before a bind buried it goes on naming the events it reads
+/// of it afterwards as `shop.orders`, here a write made just before the bind and read after it; a
+/// stream that first meets the buried collection after the bind, as a replay does, cannot name it.
+#[tokio::test]
+async fn an_open_stream_names_a_collection_buried_after_it_met_it_as_it_did_then() {
+    let server = Server::start().await;
+    let root = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "orders"})).await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "other"})).await;
+    let mut database = server.open_watch("/v1/db/shop/watch", &root).await;
+    let mut cluster = server.open_watch("/v1/watch", &root).await;
+    let r = server
+        .post("/v1/db/shop/coll/orders/docs", Some(&root), json!({"_id": 1, "v": "old"}))
+        .await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    let r = server.post("/v1/db/shop/coll/other/docs", Some(&root), json!({"_id": "s0"})).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    for (scope, socket) in [("database", &mut database), ("cluster", &mut cluster)] {
+        let shown = events_until(socket, "s0").await;
+        assert_eq!(shown, vec!["shop.orders insert 1 -".to_string()], "{scope}: met `orders`");
+    }
+
+    // With nothing awaited, the streams read none of this before the bind buries `orders`.
+    let orders = server.engine.get_collection("shop", "orders").unwrap();
+    server.engine.insert(&orders, bson::doc! { "_id": 9, "v": "old" }).unwrap();
+    let (_peer_dir, peer, staged) = a_peer_s_filled_stage();
+    server.engine.apply_batch(&staged).unwrap();
+    bind_the_stage(&server, &peer, &staged);
+
+    let mut replay = server.open_watch("/v1/watch?from_start=true", &root).await;
+    let r = server.post("/v1/db/shop/coll/other/docs", Some(&root), json!({"_id": "s1"})).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    for (scope, socket) in [("database", &mut database), ("cluster", &mut cluster)] {
+        let shown = events_until(socket, "s1").await;
+        assert_eq!(
+            shown,
+            vec![
+                "shop.orders insert 9 -".to_string(),
+                "shop.orders insert 1 -".to_string(),
+                "shop.orders insert 2 -".to_string(),
+            ],
+            "{scope}: the buried collection's write under the name the stream met it by, then \
+             the stage's under the name"
+        );
+    }
+    let replayed: Vec<String> = events_until(&mut replay, "s0")
+        .await
+        .into_iter()
+        .filter(|event| !event.starts_with("__kimmy."))
+        .collect();
+    assert_eq!(
+        replayed,
+        vec!["-.- insert 1 -".to_string()],
+        "a stream that first meets the buried collection after the bind cannot name it"
+    );
+    let replayed: Vec<String> = events_until(&mut replay, "s1")
+        .await
+        .into_iter()
+        .filter(|event| !event.starts_with("__kimmy."))
+        .collect();
+    assert_eq!(
+        replayed,
+        vec![
+            "-.- insert 9 -".to_string(),
+            "shop.orders insert 1 -".to_string(),
+            "shop.orders insert 2 -".to_string(),
+        ],
+        "the replay after the first sentinel"
+    );
+}
+
 /// ADR-079, failing closed: an event of a collection this member can no longer name (here a
 /// dropped collection of the system database) is not shown on the cluster scope to a caller
 /// with `watch` over every database, and is shown to one who may watch all of `__kimmy`.

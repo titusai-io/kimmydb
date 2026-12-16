@@ -40,22 +40,30 @@ writes once there are any.
   unless the caller is authorized to watch `__kimmy`
   ([ADR-079](decisions.md)), and so are events of a collection the member can no
   longer name (one dropped since), unless the caller may watch all of
-  `__kimmy`. Database scope leaves out a collection it can no longer name.
+  `__kimmy`. Database scope leaves out a collection it can no longer name. A
+  stream that met a collection before it was dropped may go on naming the events
+  it reads of it afterwards by the name it had then (below).
 - **Names a client uses.** An event is named by the name a client uses for its
   collection, as a listing names it. Where a name is served by a hidden physical
   collection (the stage a replacing `$out` bound to it, or the physical
   collection of a recreated name, [ADR-272](decisions.md)), its events carry the
   name, not the physical one. A hidden collection that does not serve its name
-  (a stage not yet bound, or one bound away) is not shown while the member holds
-  its definition. Once the definition is gone, as when an abandoned stage, or the
-  collection a bind or a recreation replaced, is buried, its events are those of
-  a collection the member can no longer name (above): a database stream leaves
-  them out, and a cluster stream sends them only to a caller who may watch all
-  of `__kimmy`, with no `"database"` or `"collection"`. **A swap changes the
-  name's contents with no event on these streams:** when a replacing `$out` binds
-  its stage, or a recreation's physical collection takes the name, the documents
-  the name served before are gone and the stage's are there, and a database or
-  cluster stream says neither. The stage's writes made before its bind are named
+  (a stage not yet bound, or one bound away) is not shown. A collection whose
+  definition is gone (one dropped, an abandoned stage, or the collection a bind
+  or a recreation replaced, once buried) is one the member can no longer name
+  (above) to a stream that first meets it after that, as a replay does: a
+  database stream leaves its events out, and a cluster stream sends them only to
+  a caller who may watch all of `__kimmy`, with no `"database"` or
+  `"collection"`. A stream keeps the name of a collection a client can name from
+  when it first meets it, so one that met the collection before it was buried
+  may go on delivering the events it reads of it afterwards under that name, and
+  one that met a hidden collection before it was buried goes on leaving out the
+  events it reads of it afterwards, even for a caller who may watch `__kimmy`.
+  Resync as below. **A swap changes the name's contents with no event on these
+  streams:** when a replacing `$out` binds its stage, or a recreation's
+  physical collection takes the name, the documents the name served before are
+  gone and the stage's are there, and a database or cluster stream says
+  neither. The stage's writes made before its bind are named
   when a stream reads them, not when they were made: any stream that reads them
   after the bind gets them under the name, one already open included. A stream
   open across the bind gets those it reads after the bind, which may be some,

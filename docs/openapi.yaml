@@ -3675,7 +3675,9 @@ paths:
         does not exist yet can be watched. An event is named by the name a
         client uses: a name served by a hidden physical collection (ADR-272)
         carries the name, and a hidden collection that serves none is not
-        shown, nor, once it is buried, are its events. A stage's writes made
+        shown. A collection buried or dropped since is left out by a stream
+        that first meets it after that; one that met it before may go on
+        naming it as it did then. A stage's writes made
         before its bind reach any stream that reads them after the bind, under
         the name, an open one included. Neither a collection's mark (ADR-276)
         nor a swap (a replacing `$out`'s bind, a recreation) ends this stream,
@@ -3745,8 +3747,10 @@ paths:
         name (one dropped since) unless the caller may watch all of `__kimmy`.
         An event is named by the name a client uses: a name served by a hidden
         physical collection (ADR-272) carries the name, and a hidden collection
-        that serves none is not shown; once it is buried, its events are those
-        of a collection this member can no longer name. A stage's writes made
+        that serves none is not shown. A collection buried or dropped since is
+        one this member can no longer name to a stream that first meets it
+        after that; one that met it before may go on naming it as it did then.
+        A stage's writes made
         before its bind reach any stream that reads them after the bind, under
         the name, an open one included. Neither a collection's mark (ADR-276)
         nor a swap (a replacing `$out`'s bind, a recreation) ends this stream,
