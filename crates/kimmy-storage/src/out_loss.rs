@@ -13,6 +13,7 @@
 use kimmy_core::{CollectionId, OpKind, OplogEntry, OutLoss, Stamp, VersionVector};
 use redb::{ReadableTable, TableDefinition};
 
+use crate::engine::WriteTxn;
 use crate::error::{Result, StorageError};
 use crate::tables;
 
@@ -182,21 +183,152 @@ pub(crate) fn restore_row(
     Ok(())
 }
 
+/// Whether `txn` holds the table `table` (a table of a swap's loss records is made by its first row: an absent one is empty, and asking
+/// does not make it).
+fn has_table(
+    txn: &redb::WriteTransaction,
+    table: TableDefinition<'static, &'static [u8], &'static [u8]>,
+) -> Result<bool> {
+    use redb::TableHandle as _;
+    let name = table.name();
+    Ok(txn.list_tables()?.any(|held| held.name() == name))
+}
+
 /// Whether this member holds the record keyed `key` in effect.
 pub(crate) fn holds_in_effect(txn: &redb::WriteTransaction, key: &[u8]) -> Result<bool> {
-    use redb::TableHandle as _;
-    let name = tables::OUT_LOSS_RECORDS.name();
-    if !txn.list_tables()?.any(|held| held.name() == name) {
+    if !has_table(txn, tables::OUT_LOSS_RECORDS)? {
         return Ok(false);
     }
     Ok(txn.open_table(tables::OUT_LOSS_RECORDS)?.get(key)?.is_some())
 }
 
-/// Merge the records a whole-database pull carried, at its grant: each one whose entry the grant covers and that this member does not
-/// hold already. A record whose entry the grant does not cover is not this pull's to bring: the entry reaches this member on its own
-/// route. Returns whether a row was written.
-pub(crate) fn merge_granted(
+/// Whether this member holds the record keyed `key`, of a write addressed to `physical`, in effect or waiting for that physical's burial:
+/// the collapse. A record held only as an entry of the oplog, taken ahead of its position, is not held.
+pub(crate) fn holds(
     txn: &redb::WriteTransaction,
+    key: &[u8; RECORD_KEY_LEN],
+    physical: CollectionId,
+) -> Result<bool> {
+    if holds_in_effect(txn, key)? {
+        return Ok(true);
+    }
+    if !has_table(txn, tables::OUT_LOSS_PENDING)? {
+        return Ok(false);
+    }
+    let mut pending = [0u8; PENDING_KEY_LEN];
+    pending[..8].copy_from_slice(&physical.0.to_be_bytes());
+    pending[8..].copy_from_slice(key);
+    Ok(txn.open_table(tables::OUT_LOSS_PENDING)?.get(pending.as_slice())?.is_some())
+}
+
+/// Whether the physical a record's write was addressed to is alive on this member: the identity is the logical name itself, any other
+/// physical is named by its names row. A physical nothing here names was never alive here.
+fn physical_alive(txn: &redb::WriteTransaction, loss: &OutLoss) -> Result<bool> {
+    let named = if loss.physical == CollectionId::derive(&loss.db, &loss.name) {
+        Some(loss.name.clone())
+    } else if has_table(txn, tables::REGISTER_NAMES)? {
+        let key = loss.physical.0.to_be_bytes();
+        let names = txn.open_table(tables::REGISTER_NAMES)?;
+        let row = names.get(key.as_slice())?.map(|held| held.value().to_vec());
+        match row {
+            Some(value) => {
+                let (db, logical, physical) = crate::register::names_of(&key, &value)
+                    .map_err(|why| StorageError::Corrupt(why.into()))?;
+                (db == loss.db && logical == loss.name).then_some(physical)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    let Some(physical) = named else { return Ok(false) };
+    Ok(txn.open_table(tables::COLLECTIONS)?.get((loss.db.as_str(), physical.as_str()))?.is_some())
+}
+
+/// Where a record stands once [`enter_in_txn`] has judged it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Entered {
+    /// This member held it already, in effect or waiting: nothing was written.
+    Held,
+    /// Its physical is alive here: it waits for that physical's burial, untold.
+    Waiting,
+    /// It is in effect, told by an observation of this member's own.
+    InEffect,
+}
+
+/// A record enters this member's state (decision 8): in effect, told once, if the physical its write was addressed to is buried here or
+/// was never alive here; else it waits for that physical's burial. One this member holds already, either way, is not entered again.
+pub(crate) fn enter_in_txn(txn: &WriteTxn<'_>, record: &Record) -> Result<Entered> {
+    if holds(txn, &record.key, record.loss.physical)? {
+        return Ok(Entered::Held);
+    }
+    if physical_alive(txn, &record.loss)? {
+        txn.open_table(tables::OUT_LOSS_PENDING)?
+            .insert(record.pending_key().as_slice(), record.value().as_slice())?;
+        return Ok(Entered::Waiting);
+    }
+    put_in_effect(txn, record)?;
+    Ok(Entered::InEffect)
+}
+
+/// Put `record` in effect and tell of it: its row, and the `OutReplaced` observation, under this member's origin and in the caller's
+/// transaction, published once that transaction commits.
+fn put_in_effect(txn: &WriteTxn<'_>, record: &Record) -> Result<()> {
+    txn.open_table(tables::OUT_LOSS_RECORDS)?
+        .insert(record.key.as_slice(), record.value().as_slice())?;
+    let told = OplogEntry {
+        stamp: txn.engine().next_stamp(),
+        kind: OpKind::OutReplaced,
+        collection: record.entry.collection,
+        doc_id: record.entry.doc_id.clone(),
+        body: record.entry.body.clone(),
+        meta: None,
+    };
+    crate::engine::append_oplog(txn, &told)?;
+    txn.note_out_loss_written(told);
+    Ok(())
+}
+
+/// The records waiting for `physical`, now buried here, enter this member's state in the burial's own transaction: each one told
+/// once. Called by every burial ([`crate::Engine::bury_standing_in_txn`]).
+pub(crate) fn promote_buried_in(txn: &WriteTxn<'_>, physical: CollectionId) -> Result<()> {
+    if !has_table(txn, tables::OUT_LOSS_PENDING)? {
+        return Ok(());
+    }
+    let from = physical.0.to_be_bytes();
+    let waiting: Vec<(Vec<u8>, Vec<u8>)> = {
+        let table = txn.open_table(tables::OUT_LOSS_PENDING)?;
+        let mut rows = Vec::new();
+        for row in table.range(from.as_slice()..)? {
+            let (key, value) = row?;
+            if !key.value().starts_with(&from) {
+                break;
+            }
+            rows.push((key.value().to_vec(), value.value().to_vec()));
+        }
+        rows
+    };
+    for (key, value) in waiting {
+        promote(txn, &key, &value)?;
+    }
+    Ok(())
+}
+
+/// A waiting row's record enters the state in effect: the row goes, and the record is put in effect unless it is held there already.
+fn promote(txn: &WriteTxn<'_>, key: &[u8], value: &[u8]) -> Result<()> {
+    let record = judge_pending_row(key, value)?;
+    txn.open_table(tables::OUT_LOSS_PENDING)?.remove(key)?;
+    if !holds_in_effect(txn, &record.key)? {
+        put_in_effect(txn, &record)?;
+    }
+    Ok(())
+}
+
+/// Merge the records a whole-database pull carried, at its grant: each one whose entry the grant covers enters this member's state as a
+/// record taken in position does ([`enter_in_txn`]). A record whose entry the grant does not cover is not this pull's to bring: the entry
+/// reaches this member on its own route. Returns whether a row was written.
+pub(crate) fn merge_granted(
+    txn: &WriteTxn<'_>,
     records: &[Record],
     granted: &VersionVector,
 ) -> Result<bool> {
@@ -205,12 +337,62 @@ pub(crate) fn merge_granted(
         if record.entry.stamp.hlc > granted.get(record.entry.stamp.origin()) {
             continue;
         }
-        if holds_in_effect(txn, &record.key)? {
-            continue;
-        }
-        txn.open_table(tables::OUT_LOSS_RECORDS)?
-            .insert(record.key.as_slice(), record.value().as_slice())?;
-        wrote = true;
+        wrote |= enter_in_txn(txn, record)? != Entered::Held;
     }
     Ok(wrote)
+}
+
+impl crate::Engine {
+    /// Mint the record of a late write this member found, in the transaction that found it (ADR-272, decision 8): under this member's
+    /// origin, above everything it has witnessed, appended and served onward, and entered into this member's state. A record this member
+    /// holds already, in effect or waiting for its physical's burial, is not minted again: `None`. The transaction's commit flushes on
+    /// its own, as every swap mint's does, and counts the record (`kimmy_out_loss_records_total{kind="late_write"}`) once it has landed.
+    pub(crate) fn mint_out_loss_in_txn(
+        &self,
+        txn: &WriteTxn<'_>,
+        id: &kimmy_core::DocId,
+        loss: OutLoss,
+    ) -> Result<Option<OplogEntry>> {
+        let name = CollectionId::derive(&loss.db, &loss.name);
+        let key = record_key(name, &crate::docs::doc_key(id)?, &[], &loss.loser);
+        if holds(txn, &key, loss.physical)? {
+            return Ok(None);
+        }
+        let entry = OplogEntry {
+            stamp: self.next_stamp(),
+            kind: OpKind::OutLossRecord,
+            collection: name,
+            doc_id: Some(id.clone()),
+            body: Some(bson::serialize_to_vec(&loss)?),
+            meta: None,
+        };
+        let record = Record::of_entry(&entry)?;
+        crate::engine::append_oplog(txn, &entry)?;
+        txn.note_out_loss_minted(entry.clone());
+        enter_in_txn(txn, &record)?;
+        Ok(Some(entry))
+    }
+
+    /// At an open: the records waiting for a physical that is not alive here enter this member's state, each told once (a burial puts
+    /// them in effect in its own transaction; this is for one it did not reach, a restored store's). Takes no writer when none waits.
+    pub(crate) fn promote_waiting_out_loss_at_open(&self) -> Result<()> {
+        use redb::ReadableDatabase as _;
+        let waiting = {
+            let txn = self.db().begin_read()?;
+            carried_rows(&txn, Carried::Pending)?
+        };
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        let txn = self.begin_write(crate::WriterHolder::Ddl)?;
+        let mut promoted = false;
+        for (key, value) in waiting {
+            let record = judge_pending_row(&key, &value)?;
+            if !physical_alive(&txn, &record.loss)? {
+                promote(&txn, &key, &value)?;
+                promoted = true;
+            }
+        }
+        if promoted { txn.commit() } else { txn.abort().map_err(Into::into) }
+    }
 }

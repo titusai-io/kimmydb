@@ -2896,15 +2896,12 @@ impl Engine {
 
         // A swap's loss record (ADR-272) is a kind of its own: it merges into no document, it is not a schema change,
         // and it is not one of Q7's loss records, whose bytes are merge state. The bound is its first step, as it is
-        // for a schema change: a stamp far ahead would move this member's clock when witnessed. What it does once
-        // taken (the report, the event) is not in this commit: the entry is read, appended and served onward.
+        // for a schema change: a stamp far ahead would move this member's clock when witnessed. Taken, it enters this
+        // member's state by its position (`apply_out_loss_entry`), and it is served onward.
         if entry.kind.is_out_loss_record() {
             self.refuse_if_past_the_bound(&entry.stamp, None)?;
             self.commit_run(run)?;
-            if let Some(body) = &entry.body {
-                let _: kimmy_core::OutLoss = bson::deserialize_from_slice(body)?;
-            }
-            if let DdlOutcome::Applied = self.append_replicated_ddl(entry, position)? {
+            if let DdlOutcome::Applied = self.apply_out_loss_entry(entry, position)? {
                 outcome.applied += 1;
             }
             return Ok(Step::Taken);
@@ -4211,6 +4208,66 @@ impl Engine {
     /// Held, the entry is still witnessed and published: both are in memory
     /// and cost nothing, and the publish covers an arrival whose first apply
     /// committed and then failed before it woke the streams.
+    /// A swap's loss record that reaches this member (ADR-272, decision 8), its body judged first. It takes effect only in position:
+    /// - **in a window** it is appended and enters this member's state in the same transaction (in effect and told, or waiting for its
+    ///   physical's burial; one held already is not entered again);
+    /// - **with no window behind it** it is information: appended under a held mark, served to no peer, and in no state, so it
+    ///   suppresses no mint of this member's own. The window that later brings it releases the mark and enters it, in one transaction;
+    /// - **on a route that holds its entry** it never arrives (decision 13): refused by name, nothing appended.
+    pub(crate) fn apply_out_loss_entry(
+        &self,
+        entry: &OplogEntry,
+        position: crate::engine::Position,
+    ) -> Result<DdlOutcome> {
+        use crate::engine::Position;
+        if position == Position::Hold {
+            return Err(crate::StorageError::Corrupt(
+                "a swap's loss record reached a route that holds its entry out of position".into(),
+            ));
+        }
+        let record = crate::out_loss::Record::of_entry(entry)?;
+        let key = crate::codec::oplog_key(&entry.stamp);
+        let sent = crate::codec::encode_oplog_entry(entry);
+        let (held, marked) = {
+            let txn = self.db().begin_read()?;
+            let held = held_as_sent(&txn.open_table(crate::tables::OPLOG)?, &key, &sent)?;
+            let marked = held
+                && matches!(position, Position::InWindow(_))
+                && txn.open_table(crate::tables::OPLOG_HELD)?.get(key.as_slice())?.is_some();
+            (held, marked)
+        };
+        let outcome = if held && !marked {
+            DdlOutcome::Held
+        } else {
+            let txn = self.begin_write(WriterHolder::Replication)?;
+            let held = held_as_sent(&txn.open_table(crate::tables::OPLOG)?, &key, &sent)?;
+            match position {
+                Position::InWindow(window) if held => {
+                    if crate::engine::release_held_in_position(&txn, &entry.stamp, &window)? {
+                        crate::out_loss::enter_in_txn(&txn, &record)?;
+                        txn.commit()?;
+                    } else {
+                        txn.abort()?;
+                    }
+                }
+                Position::InWindow(_) => {
+                    crate::engine::append_oplog_at(&txn, entry, position)?;
+                    crate::out_loss::enter_in_txn(&txn, &record)?;
+                    txn.commit()?;
+                }
+                _ if held => txn.abort()?,
+                _ => {
+                    crate::engine::append_oplog_at(&txn, entry, Position::Hold)?;
+                    txn.commit()?;
+                }
+            }
+            if held { DdlOutcome::Held } else { DdlOutcome::Applied }
+        };
+        self.witness(&entry.stamp);
+        self.publish(vec![entry.clone()]);
+        Ok(outcome)
+    }
+
     fn append_replicated_ddl(
         &self,
         entry: &OplogEntry,

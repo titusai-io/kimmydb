@@ -101,6 +101,8 @@ fn a_record_is_keyed_by_its_name_document_and_lost_write_and_not_by_its_entry() 
 #[test]
 fn a_restore_keeps_the_records_in_effect_and_pending_and_not_one_held_only_as_an_entry() {
     let (a, _da) = engine();
+    // the physical the waiting record's write was addressed to is alive here, so it waits on the restored store too
+    a.create_collection(DB, NAME).unwrap();
     let in_effect = hold(&a, Carried::Records, &record_entry(st(100, 1), 1, st(50, 3)));
     let pending = hold(&a, Carried::Pending, &record_entry(st(101, 1), 2, st(51, 3)));
     let information = record_entry(st(102, 1), 3, st(52, 3));

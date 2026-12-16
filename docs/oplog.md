@@ -311,7 +311,13 @@ its `$out` writes only into a new or empty collection. A later release's replaci
 |---|---|---|
 | `BindCollection` (15) | `{ db, name, physical }`: the logical `name` is bound to the physical collection | the schema-change dispatch, as a schema change |
 | `AbandonStage` (16) | `{ db, physical }`: the writer gives up a stage it never bound | the schema-change dispatch, as a schema change |
-| `OutLossRecord` (17) | `{ db, name, loser, image, cut }`: a write the swap made late is lost and reported; `image` is the lost post-image cut at the collection's cut (absent for a lost delete) and `cut` says whether it was cut; the entry's `collection` is the logical name's id and its `doc_id` the document's `_id` | its own arm of the batch step: not a schema change, not a document write, and not a `LossRecord` |
+| `OutLossRecord` (17) | `{ db, name, physical, loser, image, cut }`: a write the swap made late is lost and reported; `physical` is the id of the physical collection the write was addressed to, `image` is the lost post-image cut at the collection's cut (absent for a lost delete) and `cut` says whether it was cut; the entry's `collection` is the logical name's id and its `doc_id` the document's `_id` | its own arm of the batch step: not a schema change, not a document write, and not a `LossRecord`. It takes effect only in position: in a window it enters the member's state, with no window behind it it is held as information, and a route that holds its entry refuses it |
+
+One more kind tells of these records and is never carried between members: `OutReplaced` (18, storage schema
+15), a member's own observation, like `UnkeyedDocument`, written under its own stamp in the transaction where a record
+enters its state (its own mint, a record taken in position, or the burial of the physical a record waited for). Its
+body is the record's, and its `collection` and `doc_id` are the record's. A replicated record's arrival is never what
+tells of it.
 
 A stage is created by an ordinary `CreateCollection` whose body also carries `stage: { deadline }`: the hidden
 physical's creation, with the target's merge policy, and the deadline a binding of it may not pass. No new kind.

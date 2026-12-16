@@ -377,6 +377,10 @@ fn render(event: &ChangeEvent, full_document: bool) -> Option<Value> {
             if !entry.kind.is_document() && !entry.kind.is_local_observation() {
                 return None;
             }
+            // This member's own telling that a swap's loss record entered its state (ADR-272, decision 8): no event yet.
+            if entry.kind == kimmy_core::OpKind::OutReplaced {
+                return None;
+            }
             // A document an index could not key, filed unkeyed on this member
             // (ADR-258). The document is in the body: the entry names none.
             if entry.kind == kimmy_core::OpKind::UnkeyedDocument {
@@ -460,6 +464,7 @@ fn operation_name(kind: kimmy_core::OpKind) -> &'static str {
         kimmy_core::OpKind::BindCollection => "bindCollection",
         kimmy_core::OpKind::AbandonStage => "abandonStage",
         kimmy_core::OpKind::OutLossRecord => "outLossRecord",
+        kimmy_core::OpKind::OutReplaced => "outReplaced",
     }
 }
 
@@ -548,12 +553,18 @@ mod tests {
     }
 
     /// A swap's entries (ADR-272) are no document change either, and a swap's loss record, which names a document, is
-    /// not rendered as a `conflictResolved` (Q7's) or as anything else.
+    /// not rendered as a `conflictResolved` (Q7's) or as anything else. Nor, until the stream has its event, is this member's
+    /// own observation that a record entered its state.
     #[test]
     fn a_swaps_entries_are_not_rendered() {
         let token =
             ResumeToken::from_stamp(Stamp::new(Hlc::new(5, 0), NodeId::generate(), Epoch::ZERO));
-        for kind in [OpKind::BindCollection, OpKind::AbandonStage, OpKind::OutLossRecord] {
+        for kind in [
+            OpKind::BindCollection,
+            OpKind::AbandonStage,
+            OpKind::OutLossRecord,
+            OpKind::OutReplaced,
+        ] {
             let swap = entry(kind, DocId::Int64(1), Some(vec![1, 2, 3]));
             assert!(
                 render(

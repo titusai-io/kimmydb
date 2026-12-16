@@ -5939,10 +5939,12 @@ pub(crate) mod tests {
             OpKind::UnkeyedDocument,
             OpKind::LossRecord,
             // A swap's entries (ADR-272): a register event is a schema change and its loss record is a record of
-            // its own, whose bytes a `conflictResolved` consumer would read as merge state.
+            // its own, whose bytes a `conflictResolved` consumer would read as merge state. The observation that a
+            // record entered this member's state is not delivered until a subscription can list it.
             OpKind::BindCollection,
             OpKind::AbandonStage,
             OpKind::OutLossRecord,
+            OpKind::OutReplaced,
         ] {
             assert!(!wanted(&entry(kind, 1, 1), 1, &[]), "{kind:?} must not be delivered");
             assert!(
