@@ -1,0 +1,394 @@
+//! A swap's loss record on one member (ADR-272, decision 8): its mint, its collapse by key, its position, and its entry into the
+//! member's state, told once by an `OutReplaced` observation of the member's own.
+//!
+//! A record is minted under this member's origin in the transaction that found the late write, and counted once that transaction
+//! commits. A member mints no record it holds in effect or holds until its physical is buried. A replicated record takes effect only in
+//! position: in a window it enters the state (or waits for its physical's burial); ahead of its position it is appended as information
+//! and suppresses nothing until a window releases it; a route that holds its entry out of position refuses it by name. A record enters
+//! the state in effect only once its physical is buried here, or was never alive here: in the burial's own transaction, and again at an
+//! open for a physical already buried.
+
+use bson::doc;
+use kimmy_core::{CollectionId, DocId, Epoch, Hlc, NodeId, OpKind, OplogEntry, OutLoss, Stamp};
+use redb::{ReadableDatabase, ReadableTable};
+
+use crate::engine::Position;
+use crate::gone_arm_guard_tests::{everything, window};
+use crate::out_loss::{Carried, Record};
+use crate::{Engine, WriterHolder};
+
+const DB: &str = "app";
+const NAME: &str = "orders";
+const STAGE: &str = "orders.__stg.a1";
+
+fn engine_at(path: &std::path::Path) -> Engine {
+    Engine::open(&path.join("kimmy.redb")).unwrap()
+}
+
+fn engine() -> (Engine, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    (engine_at(dir.path()), dir)
+}
+
+fn identity() -> CollectionId {
+    CollectionId::derive(DB, NAME)
+}
+
+/// The stamp of a lost write, from an origin none of the members here is.
+fn lost(wall_ms: u64) -> Stamp {
+    Stamp::new(Hlc::new(wall_ms, 0), NodeId::from_bytes([3; 16]), Epoch::ZERO)
+}
+
+/// The record of the write stamped `loser`, addressed to `physical`, of `app.orders`.
+fn loss(physical: CollectionId, loser: Stamp) -> OutLoss {
+    OutLoss {
+        db: DB.into(),
+        name: NAME.into(),
+        physical,
+        loser,
+        image: Some(bson::serialize_to_vec(&doc! { "_id": 7i64, "v": "late" }).unwrap()),
+        cut: false,
+    }
+}
+
+/// `e` mints the record of `found` for document 7 in a transaction of its own, which commits.
+fn mint(e: &Engine, found: OutLoss) -> Option<OplogEntry> {
+    let txn = e.begin_write(WriterHolder::Replication).unwrap();
+    let minted = e.mint_out_loss_in_txn(&txn, &DocId::Int64(7), found).unwrap();
+    txn.commit().unwrap();
+    minted
+}
+
+/// Every entry of `e`'s oplog, its own observations included (a peer is served none of them).
+fn oplog(e: &Engine) -> Vec<OplogEntry> {
+    let txn = e.db().begin_read().unwrap();
+    let table = txn.open_table(crate::tables::OPLOG).unwrap();
+    table
+        .iter()
+        .unwrap()
+        .map(|row| {
+            let (key, value) = row.unwrap();
+            crate::codec::decode_oplog_entry(key.value(), value.value()).unwrap()
+        })
+        .collect()
+}
+
+fn of_kind(e: &Engine, kind: OpKind) -> Vec<OplogEntry> {
+    oplog(e).into_iter().filter(|entry| entry.kind == kind).collect()
+}
+
+/// The records `e` holds in `which`, each row judged.
+fn rows(e: &Engine, which: Carried) -> Vec<Record> {
+    let txn = e.db().begin_read().unwrap();
+    crate::out_loss::carried_rows(&txn, which)
+        .unwrap()
+        .into_iter()
+        .map(|(key, value)| match which {
+            Carried::Records => crate::out_loss::judge_row(&key, &value).unwrap(),
+            Carried::Pending => crate::out_loss::judge_pending_row(&key, &value).unwrap(),
+        })
+        .collect()
+}
+
+/// `kimmy_out_loss_records_total{kind="late_write"}` on `e`.
+fn late_writes(e: &Engine) -> u64 {
+    e.out_loss_records().into_iter().find(|(kind, _)| *kind == "late_write").unwrap().1
+}
+
+/// The observation `e` wrote for each record that entered its state, as (document, body).
+fn told(e: &Engine) -> Vec<(Option<DocId>, Option<Vec<u8>>)> {
+    of_kind(e, OpKind::OutReplaced).into_iter().map(|entry| (entry.doc_id, entry.body)).collect()
+}
+
+/// A member that holds `orders` with document 7 in it: the identity is alive here.
+fn holding_orders() -> (Engine, tempfile::TempDir) {
+    let (e, dir) = engine();
+    let orders = e.create_collection(DB, NAME).unwrap();
+    e.insert(&orders, doc! { "_id": 7i64, "v": "kept" }).unwrap();
+    (e, dir)
+}
+
+/// A late write found here mints one record: under this member's origin, keyed by the name, the document and the lost write, with the
+/// body it was found with. It enters this member's state at once (its physical is not alive here), told by exactly one observation of
+/// this member's own, and `kimmy_out_loss_records_total{kind="late_write"}` moves by one when the finding transaction commits, not
+/// before. Another lost write of the same document is a record of its own.
+#[test]
+fn a_late_write_found_here_mints_one_record_in_effect_told_once_and_counted_at_the_commit() {
+    let (a, _da) = engine();
+    let found = loss(identity(), lost(50));
+    let txn = a.begin_write(WriterHolder::Replication).unwrap();
+    let minted = a
+        .mint_out_loss_in_txn(&txn, &DocId::Int64(7), found.clone())
+        .unwrap()
+        .expect("a record is minted");
+    assert_eq!(late_writes(&a), 0, "counted when the transaction commits, and not before");
+    txn.commit().unwrap();
+    assert_eq!(late_writes(&a), 1, "counted once the transaction commits");
+
+    assert_eq!(minted.kind, OpKind::OutLossRecord);
+    assert_eq!(minted.stamp.origin(), a.origin(), "minted under this member's origin");
+    assert_eq!((minted.collection, minted.doc_id.clone()), (identity(), Some(DocId::Int64(7))));
+    let body: OutLoss = bson::deserialize_from_slice(minted.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body, found, "the body is the record as found");
+    assert!(everything(&a).contains(&minted), "the record's entry is served to a peer");
+
+    let held = rows(&a, Carried::Records);
+    assert_eq!(
+        held,
+        vec![Record::of_entry(&minted).unwrap()],
+        "one record in effect, keyed by its entry's body"
+    );
+    assert!(rows(&a, Carried::Pending).is_empty());
+    let observed = of_kind(&a, OpKind::OutReplaced);
+    assert_eq!(observed.len(), 1, "exactly one observation");
+    assert_eq!(
+        (observed[0].collection, &observed[0].doc_id, &observed[0].body),
+        (identity(), &minted.doc_id, &minted.body),
+        "it names the record's name and document, and carries its body"
+    );
+    assert_eq!(observed[0].stamp.origin(), a.origin());
+    assert!(observed[0].stamp > minted.stamp, "minted after the record");
+    assert!(!everything(&a).contains(&observed[0]), "an observation is never served to a peer");
+
+    let other = mint(&a, loss(identity(), lost(51))).expect("another lost write is another record");
+    assert_eq!(rows(&a, Carried::Records).len(), 2);
+    assert_eq!(told(&a).len(), 2);
+    assert_eq!(late_writes(&a), 2);
+    assert_ne!(Record::of_entry(&other).unwrap().key, held[0].key);
+}
+
+/// Two members that find the same late write each mint a record of it; once each holds the other's in a window, each holds one record
+/// of that key in effect, of the same body, told once, and each serves a record of that key.
+#[test]
+fn two_members_that_find_one_late_write_hold_one_record_of_it_each() {
+    let (a, _da) = engine();
+    let (b, _db) = engine();
+    let from_a = mint(&a, loss(identity(), lost(50))).unwrap();
+    let from_b = mint(&b, loss(identity(), lost(50))).unwrap();
+    window(&a, std::slice::from_ref(&from_b));
+    window(&b, std::slice::from_ref(&from_a));
+    for (member, e) in [("a", &a), ("b", &b)] {
+        let held = rows(e, Carried::Records);
+        assert_eq!(held.len(), 1, "{member}: one record in effect");
+        assert_eq!(held[0].key, Record::of_entry(&from_a).unwrap().key, "{member}");
+        assert_eq!(held[0].loss, loss(identity(), lost(50)), "{member}: the same body");
+        assert_eq!(told(e).len(), 1, "{member}: told once");
+        let served: Vec<OplogEntry> =
+            everything(e).into_iter().filter(|x| x.kind == OpKind::OutLossRecord).collect();
+        assert_eq!(served.len(), 2, "{member}: both members' entries are served on");
+    }
+}
+
+/// A record that reaches this member in a window enters its state and suppresses its own mint of that key: the late write found after
+/// it mints nothing, and nothing is counted.
+#[test]
+fn a_record_taken_in_a_window_suppresses_this_members_own_mint() {
+    let (a, _da) = engine();
+    let (b, _db) = engine();
+    let from_a = mint(&a, loss(identity(), lost(50))).unwrap();
+    window(&b, std::slice::from_ref(&from_a));
+    assert_eq!(rows(&b, Carried::Records), vec![Record::of_entry(&from_a).unwrap()]);
+    assert_eq!(told(&b).len(), 1, "the record entered b's state, told by b's own observation");
+    assert!(mint(&b, loss(identity(), lost(50))).is_none(), "b mints no record it holds in effect");
+    assert_eq!(
+        of_kind(&b, OpKind::OutLossRecord),
+        vec![from_a],
+        "b's oplog holds a's record alone"
+    );
+    assert_eq!(late_writes(&b), 0);
+    assert_eq!(told(&b).len(), 1);
+}
+
+/// A record known only ahead of its position is information: appended, not in this member's state, and no suppression, so the member
+/// mints its own. When a window releases the first one, the two collapse to one key in effect, told once.
+#[test]
+fn a_record_ahead_of_its_position_does_not_suppress_and_collapses_when_released() {
+    let (a, _da) = engine();
+    let (b, _db) = engine();
+    let from_a = mint(&a, loss(identity(), lost(50))).unwrap();
+    b.apply_batch(std::slice::from_ref(&from_a)).unwrap();
+    assert_eq!(of_kind(&b, OpKind::OutLossRecord), vec![from_a.clone()], "appended as information");
+    assert!(rows(&b, Carried::Records).is_empty() && rows(&b, Carried::Pending).is_empty());
+    assert!(told(&b).is_empty(), "information is not told");
+    let own = mint(&b, loss(identity(), lost(50))).expect("information does not suppress the mint");
+    assert_eq!(late_writes(&b), 1);
+    window(&b, std::slice::from_ref(&from_a));
+    let held = rows(&b, Carried::Records);
+    assert_eq!(held.len(), 1, "one key in effect");
+    assert_eq!(held[0], Record::of_entry(&own).unwrap(), "the record that entered first stays");
+    assert_eq!(told(&b).len(), 1, "told once");
+    assert_eq!(of_kind(&b, OpKind::OutLossRecord).len(), 2, "both entries are held");
+}
+
+/// A route that holds its entry out of position never delivers a record (decision 13): it is refused by name, and nothing is appended.
+#[test]
+fn a_route_that_holds_its_entry_refuses_a_record_by_name() {
+    let (a, _da) = engine();
+    let (b, _db) = engine();
+    let from_a = mint(&a, loss(identity(), lost(50))).unwrap();
+    match b.apply_out_loss_entry(&from_a, Position::Hold) {
+        Err(crate::StorageError::Corrupt(why)) => {
+            assert!(why.contains("holds its entry out of position"), "{why}")
+        }
+        other => panic!("expected a refusal by name, got {other:?}"),
+    }
+    assert!(of_kind(&b, OpKind::OutLossRecord).is_empty(), "nothing was appended");
+    assert!(rows(&b, Carried::Records).is_empty() && rows(&b, Carried::Pending).is_empty());
+}
+
+/// A record taken in a window whose physical is alive here is held until that physical is buried here: not in effect and not told.
+/// The burial puts it in effect, told by exactly one observation; the record taken again later changes nothing.
+#[test]
+fn a_record_of_a_physical_alive_here_waits_for_its_burial_and_is_told_once() {
+    let (a, _da) = engine();
+    let (b, _db) = holding_orders();
+    let from_a = mint(&a, loss(identity(), lost(50))).unwrap();
+    window(&b, std::slice::from_ref(&from_a));
+    let record = Record::of_entry(&from_a).unwrap();
+    assert_eq!(
+        rows(&b, Carried::Pending),
+        vec![record.clone()],
+        "held until its physical is buried"
+    );
+    assert!(rows(&b, Carried::Records).is_empty(), "not in effect");
+    assert!(told(&b).is_empty(), "not told");
+
+    assert!(b.drop_collection(DB, NAME).unwrap(), "premise: the identity is buried here");
+    assert_eq!(rows(&b, Carried::Records), vec![record], "in effect at the burial");
+    assert!(rows(&b, Carried::Pending).is_empty());
+    assert_eq!(told(&b), vec![(from_a.doc_id.clone(), from_a.body.clone())], "told once");
+
+    window(&b, std::slice::from_ref(&from_a));
+    assert_eq!(told(&b).len(), 1, "taken again, told no more");
+}
+
+/// The same, for a stage the register buries: the record of a write addressed to the stage waits for the stage's burial, made by its
+/// creator's abandon, and enters this member's state in that transaction.
+#[test]
+fn a_record_of_a_stage_enters_the_state_when_the_register_buries_the_stage() {
+    let (a, _da) = engine();
+    let (b, _db) = holding_orders();
+    b.create_stage(
+        DB,
+        STAGE,
+        kimmy_core::MergePolicy::Document,
+        Hlc::new(crate::physical_now_ms() + 60_000, 0),
+    )
+    .unwrap();
+    let from_a = mint(&a, loss(CollectionId::derive(DB, STAGE), lost(50))).unwrap();
+    window(&b, std::slice::from_ref(&from_a));
+    assert_eq!(rows(&b, Carried::Pending).len(), 1, "the stage is alive here");
+    assert!(
+        b.abandon_stage_of_this_origin(DB, STAGE, &|| true).unwrap(),
+        "premise: the stage is buried"
+    );
+    assert_eq!(rows(&b, Carried::Records), vec![Record::of_entry(&from_a).unwrap()]);
+    assert!(rows(&b, Carried::Pending).is_empty());
+    assert_eq!(told(&b).len(), 1);
+}
+
+/// A record held until its physical's burial is not minted again: the late write found here while it waits mints nothing.
+#[test]
+fn a_record_waiting_for_its_burial_is_not_minted_again() {
+    let (a, _da) = engine();
+    let (b, _db) = holding_orders();
+    let from_a = mint(&a, loss(identity(), lost(50))).unwrap();
+    window(&b, std::slice::from_ref(&from_a));
+    assert_eq!(rows(&b, Carried::Pending).len(), 1, "premise: the record waits");
+    assert!(mint(&b, loss(identity(), lost(50))).is_none(), "not minted again");
+    assert_eq!(of_kind(&b, OpKind::OutLossRecord), vec![from_a]);
+    assert_eq!(late_writes(&b), 0);
+    assert!(told(&b).is_empty());
+}
+
+/// The record is minted in the transaction that found the late write: when that transaction does not commit, there is no record, no
+/// entry, no observation and no count.
+#[test]
+fn a_finding_transaction_that_does_not_commit_leaves_no_record() {
+    let (a, _da) = engine();
+    let txn = a.begin_write(WriterHolder::Replication).unwrap();
+    let minted =
+        a.mint_out_loss_in_txn(&txn, &DocId::Int64(7), loss(identity(), lost(50))).unwrap();
+    let key = Record::of_entry(&minted.expect("minted in the transaction")).unwrap().key;
+    assert!(
+        crate::out_loss::holds_in_effect(&txn, &key).unwrap(),
+        "premise: in effect in the transaction"
+    );
+    txn.abort().unwrap();
+    assert!(rows(&a, Carried::Records).is_empty());
+    assert!(of_kind(&a, OpKind::OutLossRecord).is_empty(), "no entry");
+    assert!(told(&a).is_empty(), "no observation");
+    assert_eq!(late_writes(&a), 0, "no count");
+}
+
+/// A waiting record enters the state in the burial's own transaction: the burial's transaction holds it in effect, and when that
+/// transaction does not commit, the record still waits, untold, and the physical stands.
+#[test]
+fn a_burial_that_does_not_commit_puts_no_record_in_effect() {
+    let (a, _da) = engine();
+    let (b, _db) = holding_orders();
+    let from_a = mint(&a, loss(identity(), lost(50))).unwrap();
+    window(&b, std::slice::from_ref(&from_a));
+    let record = Record::of_entry(&from_a).unwrap();
+    let meta = b.get_collection(DB, NAME).unwrap();
+    let txn = b.begin_write(WriterHolder::Ddl).unwrap();
+    b.bury_standing_in_txn(&txn, DB, NAME, meta, None, None, crate::ended_marks::Cause::Drop)
+        .unwrap();
+    assert!(
+        crate::out_loss::holds_in_effect(&txn, &record.key).unwrap(),
+        "in effect in the burial's transaction"
+    );
+    txn.abort().unwrap();
+    assert_eq!(rows(&b, Carried::Pending), vec![record], "it still waits");
+    assert!(rows(&b, Carried::Records).is_empty());
+    assert!(told(&b).is_empty());
+    assert!(b.get_collection(DB, NAME).is_ok(), "premise: the burial did not land");
+}
+
+/// Paired: an open puts in effect a waiting record whose physical is not alive here, told once, however often the store is opened; a
+/// waiting record whose physical is alive here still waits.
+#[test]
+fn an_open_puts_in_effect_a_waiting_record_whose_physical_is_buried() {
+    let dir = tempfile::tempdir().unwrap();
+    let gone = Record::of_entry(&record_entry(
+        100,
+        CollectionId::derive(DB, "orders.__stg.gone"),
+        lost(50),
+    ))
+    .unwrap();
+    let alive = Record::of_entry(&record_entry(101, identity(), lost(51))).unwrap();
+    {
+        let e = engine_at(dir.path());
+        let orders = e.create_collection(DB, NAME).unwrap();
+        e.insert(&orders, doc! { "_id": 7i64 }).unwrap();
+        let txn = e.begin_write(WriterHolder::Ddl).unwrap();
+        let mut table = txn.open_table(crate::tables::OUT_LOSS_PENDING).unwrap();
+        for record in [&gone, &alive] {
+            table.insert(record.pending_key().as_slice(), record.value().as_slice()).unwrap();
+        }
+        drop(table);
+        txn.commit().unwrap();
+    }
+    for open in 0..2 {
+        let e = engine_at(dir.path());
+        assert_eq!(rows(&e, Carried::Records), vec![gone.clone()], "open {open}");
+        assert_eq!(rows(&e, Carried::Pending), vec![alive.clone()], "open {open}");
+        assert_eq!(
+            told(&e),
+            vec![(gone.entry.doc_id.clone(), gone.entry.body.clone())],
+            "open {open}: told once"
+        );
+    }
+}
+
+/// A record's entry, stamped at `wall_ms` by another member, of the write stamped `loser` to document 7 addressed to `physical`.
+fn record_entry(wall_ms: u64, physical: CollectionId, loser: Stamp) -> OplogEntry {
+    OplogEntry {
+        stamp: Stamp::new(Hlc::new(wall_ms, 0), NodeId::from_bytes([1; 16]), Epoch::ZERO),
+        kind: OpKind::OutLossRecord,
+        collection: identity(),
+        doc_id: Some(DocId::Int64(7)),
+        body: Some(bson::serialize_to_vec(&loss(physical, loser)).unwrap()),
+        meta: None,
+    }
+}

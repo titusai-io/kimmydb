@@ -408,8 +408,8 @@ pub struct Engine {
     pub(crate) mark_lock: parking_lot::Mutex<()>,
     /// Wakes every open stream to read again when a mark rises (plan 1.5).
     pub(crate) marked: broadcast::Sender<()>,
-    /// Loss records of a swap minted on this member (`kimmy_out_loss_records_total{kind}`, [`OUT_LOSS_KINDS`]). Nothing mints one yet
-    /// (Q6.7), so both stay 0.
+    /// Loss records of a swap minted on this member (`kimmy_out_loss_records_total{kind}`, [`OUT_LOSS_KINDS`]): moved by the commit of
+    /// a transaction that minted one ([`WriteTxn::note_out_loss_minted`]). `snapshot_delete` is reserved.
     out_loss_records: [std::sync::atomic::AtomicU64; 2],
     /// The queue for the single writer (ADR-151). Taken before redb's own
     /// writer lock, held for the life of the [`WriteTxn`], and released when
@@ -1380,6 +1380,15 @@ pub(crate) struct WriteTxn<'a> {
     /// The loss entries of its own this transaction minted, by kind (`LossKind::index`): added to the engine's counters by
     /// [`Self::commit`] once the inner commit has succeeded, and by nothing else, so an aborted or dropped transaction adds none.
     loss_minted: parking_lot::Mutex<[u64; 6]>,
+    /// The swap loss records this transaction minted (ADR-272, decision 8): added to `kimmy_out_loss_records_total{kind="late_write"}`
+    /// by [`Self::commit`] once the inner commit has succeeded, and by nothing else, so an aborted or dropped transaction adds none.
+    out_loss_minted: std::sync::atomic::AtomicU64,
+    /// Whether this transaction minted a swap entry where it could not ask for its own flush: a mint inside the commit's settle pass
+    /// holds the transaction by a shared reference. [`Self::commit`] flushes it on its own then ([`Self::commits_flushed`]).
+    flush_owed: std::sync::atomic::AtomicBool,
+    /// The entries of a swap's loss records this transaction wrote, its records minted and its observations of records that entered
+    /// this member's state: published by [`Self::commit`] once the inner commit has succeeded, and by nothing else.
+    out_loss_written: parking_lot::Mutex<Vec<OplogEntry>>,
     /// The bound-out burials the register made in this transaction (ADR-272, decision 5): finished by [`Self::commit`] once the
     /// inner commit has succeeded (their entry, if any, published; the rows handed to the purger; each announced once, under the buried
     /// physical's name), and by nothing else.
@@ -1585,6 +1594,19 @@ impl WriteTxn<'_> {
         self.loss_minted.lock()[kind.index()] += 1;
     }
 
+    /// Note a swap's loss record this member minted in this transaction: the commit flushes on its own, counts it once it has landed
+    /// and publishes its entry.
+    pub(crate) fn note_out_loss_minted(&self, entry: OplogEntry) {
+        self.out_loss_minted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.flush_owed.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.out_loss_written.lock().push(entry);
+    }
+
+    /// Note an entry about a swap's loss record this transaction wrote, for the commit to publish once it has landed.
+    pub(crate) fn note_out_loss_written(&self, entry: OplogEntry) {
+        self.out_loss_written.lock().push(entry);
+    }
+
     pub(crate) fn commit(mut self) -> Result<()> {
         // The one span in this crate, at the one place a write reaches the
         // disk. `commits_are_counted_at_one_chokepoint` already proves this is
@@ -1659,6 +1681,10 @@ impl WriteTxn<'_> {
         // burials, post-drop row, definition floor, and visibility row commit with the facts they were computed from.
         let settled_changed = self.engine.settle_noted_names_in_txn(&self)?
             || self.settled_changed.load(std::sync::atomic::Ordering::Relaxed);
+        // A swap mint made where the transaction was held by a shared reference, the settle pass's included: flushed on its own
+        if self.flush_owed.load(std::sync::atomic::Ordering::Relaxed) {
+            self.commits_flushed();
+        }
         let txn = self.txn.take().expect("a transaction is taken once");
         // The live counts and their mark, once for the whole transaction and
         // inside it (ADR-174's addendum). Before the inner commit, so this is
@@ -1767,6 +1793,17 @@ impl WriteTxn<'_> {
                     engine.conflicts_resolved[kind]
                         .fetch_add(*minted, std::sync::atomic::Ordering::Relaxed);
                 }
+            }
+            // ... and so are the swap loss records it minted, which are published with the observations of records that entered
+            // this member's state
+            let out_loss_minted = self.out_loss_minted.load(std::sync::atomic::Ordering::Relaxed);
+            if out_loss_minted > 0 {
+                engine.out_loss_records[0]
+                    .fetch_add(out_loss_minted, std::sync::atomic::Ordering::Relaxed);
+            }
+            let out_loss_written = std::mem::take(&mut *self.out_loss_written.lock());
+            if !out_loss_written.is_empty() {
+                engine.publish(out_loss_written);
             }
             if changes_collections {
                 engine.collections_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2542,6 +2579,10 @@ impl Engine {
         // The loss records parked for documents that have no row, rebuilt from the oplog when this store has not
         // built them: a restore carries the entries and not the table.
         engine.rebuild_loss_pending_if_needed()?;
+
+        // The swap loss records that wait for a physical this member no longer holds enter its state: a burial does it in its own
+        // transaction, and this is for a store whose burial did not (a restored one's)
+        engine.promote_waiting_out_loss_at_open()?;
 
         // Whether the violations table is complete: after the reports above, so
         // the tail it is compared with includes them (ADR-200).
@@ -6211,6 +6252,9 @@ impl Engine {
             witnessed_before: Default::default(),
             live_counts: Default::default(),
             loss_minted: Default::default(),
+            out_loss_minted: std::sync::atomic::AtomicU64::new(0),
+            flush_owed: std::sync::atomic::AtomicBool::new(false),
+            out_loss_written: Default::default(),
             burials: Default::default(),
             swaps: Default::default(),
             joined: Default::default(),
@@ -8886,6 +8930,7 @@ impl Engine {
         cause: crate::ended_marks::Cause,
     ) -> Result<Burial> {
         let log = replicated.is_none();
+        let meta_id = meta.id;
         // Under the writer, as `create_collection_inner` mints (ADR-148), and a
         // local drop **above the life it buries**, whatever the clock says
         // (ADR-236), as a change to a stamped thing is minted above its stamp
@@ -8970,6 +9015,9 @@ impl Engine {
         } else {
             None
         };
+        // The swap loss records that waited for this physical's burial enter this member's state in the burial's own transaction
+        // (ADR-272, decision 8)
+        crate::out_loss::promote_buried_in(txn, meta_id)?;
         Ok(Burial { shadow: shadow.map(|s| s.name), buried, logged })
     }
 

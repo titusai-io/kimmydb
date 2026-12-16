@@ -768,6 +768,7 @@ fn a_touch_is_a_document_write_a_delete_or_a_change_of_definitions() {
         (OpKind::BindCollection, false),
         (OpKind::AbandonStage, false),
         (OpKind::OutLossRecord, false),
+        (OpKind::OutReplaced, false),
     ] {
         assert_eq!(is_a_touch(kind), touch, "{kind:?}");
     }

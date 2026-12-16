@@ -2220,8 +2220,9 @@ impl<'txn> CarryTables<'txn> {
                     Some(_) => Err(corrupt("a names row is held under an id other names derive")),
                 }
             }
+            // a record this member holds in effect or waiting for its physical's burial is not entered again
             CarriedRowKind::OutLoss(record) => {
-                Ok(!crate::out_loss::holds_in_effect(self.txn, &record.key)?)
+                Ok(!crate::out_loss::holds(self.txn, &record.key, record.loss.physical)?)
             }
             CarriedRowKind::Options(options) => {
                 let Some(table) = &self.options else { return Ok(true) };

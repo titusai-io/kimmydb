@@ -269,6 +269,7 @@ impl Engine {
                         OpKind::UniqueViolation
                         | OpKind::UnkeyedDocument
                         | OpKind::OutLossRecord
+                        | OpKind::OutReplaced
                         | OpKind::LossRecord => continue,
                         OpKind::CreateCollection
                         | OpKind::DropCollection
@@ -369,8 +370,11 @@ impl Engine {
 
                 match entry.kind {
                     // Not a mutation, and not something a rewind has to undo. A swap's loss record is the
-                    // report of a write already lost, not a write.
-                    OpKind::UniqueViolation | OpKind::UnkeyedDocument | OpKind::OutLossRecord => {
+                    // report of a write already lost, not a write, and so is this member's telling of one.
+                    OpKind::UniqueViolation
+                    | OpKind::UnkeyedDocument
+                    | OpKind::OutLossRecord
+                    | OpKind::OutReplaced => {
                         continue;
                     }
                     OpKind::CreateCollection
