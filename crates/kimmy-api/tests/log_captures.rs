@@ -30,7 +30,7 @@ const SECOND: [&str; 2] = [
 ];
 
 /// Every function that installs a global subscriber: its file under `crates/`, its name, and why a global is right there.
-const GLOBAL_INSTALLS: [(&str, &str, &str); 9] = [
+const GLOBAL_INSTALLS: [(&str, &str, &str); 10] = [
     (
         "kimmy-api/tests/webhook_n2.rs",
         "logs",
@@ -40,6 +40,11 @@ const GLOBAL_INSTALLS: [(&str, &str, &str); 9] = [
         "kimmy-storage/src/log_capture.rs",
         "install",
         "the one global of the storage library's tests, writing to a buffer for each thread",
+    ),
+    (
+        "kimmy-storage/tests/purge_wakeup_stress.rs",
+        "the_purger_never_parks_while_an_id_owes_rows",
+        "a stress run by hand, the only test of its binary, which must hear the drop purger's own task threads",
     ),
     (
         "kimmy-storage/tests/live_walk_stop.rs",
