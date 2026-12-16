@@ -205,7 +205,10 @@ async fn pump(
                 let namespace = match (&stream_scope, &event) {
                     (StreamScope::Collection, _) | (_, ChangeEvent::Invalidate { .. }) => None,
                     (StreamScope::Database, ChangeEvent::Change { entry, .. }) => {
-                        match name_of(&state.engine, &mut namespaces, entry.collection) {
+                        let named = kimmy_storage::blocking(|| {
+                            name_for_stream(&state.engine, &mut namespaces, entry.collection)
+                        });
+                        match named {
                             Named::As(db, coll) => Some((db, Some(coll))),
                             // A collection no client can name now: storage attributes no
                             // dropped collection to a database either.
@@ -213,7 +216,10 @@ async fn pump(
                         }
                     }
                     (StreamScope::Cluster { principal }, ChangeEvent::Change { entry, .. }) => {
-                        match name_of(&state.engine, &mut namespaces, entry.collection) {
+                        let named = kimmy_storage::blocking(|| {
+                            name_for_stream(&state.engine, &mut namespaces, entry.collection)
+                        });
+                        match named {
                             Named::As(db, coll) => {
                                 if db == kimmy_auth::SYSTEM_DB
                                     && !principal.can(Action::Watch, &db, Some(&coll))
@@ -285,7 +291,11 @@ enum Named {
 /// that name serves. `cache` keeps each collection's database and physical name, which never
 /// change; whether a hidden physical is served is asked at every event, because a bind or a
 /// recreation can make it so, or end it, while the stream is open.
-fn name_of(
+///
+/// Both are reads of the store, and the first a walk of every collection's definition, so the
+/// pump calls this only under `kimmy_storage::blocking`, which `walks_leave_the_worker.rs` holds
+/// it to.
+fn name_for_stream(
     engine: &kimmy_storage::Engine,
     cache: &mut HashMap<CollectionId, (String, String)>,
     id: CollectionId,

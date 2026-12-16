@@ -96,8 +96,11 @@ const WALKS: [&str; 28] = [
 /// Functions that walk, matched as a name of their own and not where they are
 /// defined: a vector search with no graph to use scores every stored vector,
 /// as does one while its graph is built (`vector_search_until`, ADR-245), and
-/// a keyword search reads every chunk's text.
-const WALKING_FUNCTIONS: [&str; 9] = [
+/// a keyword search reads every chunk's text. A database- or cluster-scoped
+/// change stream names an event's collection by walking every collection's
+/// definition for an id it has not met, and asks the register at every event of
+/// a hidden physical collection (`name_for_stream`, `watch.rs`).
+const WALKING_FUNCTIONS: [&str; 10] = [
     "vector_search(",
     "vector_search_until(",
     "keyword_search(",
@@ -107,6 +110,7 @@ const WALKING_FUNCTIONS: [&str; 9] = [
     "read_belief(",
     "read_coverage(",
     "start_from_token(",
+    "name_for_stream(",
 ];
 
 /// Walks allowed outside a `blocking(` in their own file, per file, each
