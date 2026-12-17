@@ -353,6 +353,8 @@ mod seed_asymmetry_tests;
 mod seed_door_tests;
 
 #[cfg(test)]
+mod out_bind_tests;
+#[cfg(test)]
 mod out_counter_tests;
 
 #[cfg(test)]
@@ -571,12 +573,15 @@ pub use engine::{
     SNAPSHOT_SKIP_LABELS,
 };
 pub use engine::{
-    CacheReading, DurabilityClass, Engine, NotClosed, OpenOptions, RepairsAtOpen, Resolved,
-    WRITER_HOLD_BUCKETS_US, WRITER_HOLD_WARN, WRITER_WAIT_BUCKETS_US, WriterHoldSnapshot,
+    CacheReading, DurabilityClass, Engine, NotClosed, OpenOptions, PendingBind, RepairsAtOpen,
+    Resolved, WRITER_HOLD_BUCKETS_US, WRITER_HOLD_WARN, WRITER_WAIT_BUCKETS_US, WriterHoldSnapshot,
     WriterHolder, WriterWaitSnapshot, blocking, metered_writer_wait, with_write_wait_budget,
 };
 pub use engine::{parse_test_clock_offset_secs, physical_now_ms, set_test_clock_offset_secs};
-pub use error::{Applied, RefusedKind, Result, StopReason, StorageError};
+pub use error::{
+    Applied, OUT_TARGET_CHANGE_KINDS, OutTargetChange, RefusedKind, Result, StopReason,
+    StorageError,
+};
 pub use expiry::{ExpiryOutcome, MAX_EXPIRED_PER_PASS, ttl_indexes};
 pub use gc::{GcOutcome, RetentionPolicy};
 pub use hold_meter::{

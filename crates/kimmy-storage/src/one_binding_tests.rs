@@ -316,7 +316,7 @@ const C_STAGE: &str = "orders.__stg.pc";
 /// (ii) the register repair restores the buried stage; (iii) no writer ever writes a second binding of a stage, so this stays latent and needs
 /// only a guard. It must be closed before any writer binds a stage twice; no writer does today, so no client can reach it.
 #[test]
-#[ignore = "no production writer binds a stage twice"]
+#[ignore = "no writer can bind a stage twice: the bind function refuses it"]
 fn a_member_that_lost_the_earlier_binding_and_gets_it_back_by_repair_ends_as_the_member_that_never_lost_it()
  {
     let (a, _da) = engine();
