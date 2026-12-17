@@ -580,7 +580,10 @@ replacing `$out` binds a new physical collection under the logical name
 token, whatever `operations` lists — is sent one `invalidate` with reason
 `CollectionReplaced` and `clusterTime` set to the bind's HLC, after any
 remaining changes of the replaced collection and alone in its delivery. Writes
-made into a hidden stage before it is bound are never delivered. The
+made into a hidden stage before it is bound are never delivered, and neither
+is a write to the replaced collection that is stamped above the bind, however
+late it reaches the delivering node: it is not a change of the collection the
+name answers with ([ADR-272](decisions.md), decision 8). The
 subscription goes on: writes to the visible replacement collection after the
 bind are delivered under the logical collection name, and a subsequent
 replacement sends another `CollectionReplaced`. A subscription registered after

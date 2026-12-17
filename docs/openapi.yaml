@@ -5562,6 +5562,9 @@ components:
             **A client must act on this rather than reconnect blindly.**
             `CollectionDropped` means there is nothing left to watch, or that
             a sweep changed the collection under the stream;
+            `CollectionReplaced` that a replacing `$out` bound a new
+            collection under the name, so the client reads the collection it
+            now answers with and opens a new stream;
             `ConsumerLagged` and `ResumeTokenExpired` mean events existed and
             cannot be read, and `StateApplied` that the collection changed
             with no event, so whatever the client missed is a gap it has to
@@ -5570,10 +5573,11 @@ components:
             Resuming from a token taken *before* the invalidate is allowed and
             replays up to it — the token is a position in a log that still
             exists, so it invalidates again at the same place. An invalidate
-            ends a stream; it is not a permanent wall. The exception is a
-            change the stream was never handed (a sweep, or `StateApplied`): a
-            token of that stream's chain is then refused as expired, and the
-            client reads the collection again.
+            ends a stream; it is not a permanent wall. The exceptions are a
+            change the stream was never handed (a sweep, or `StateApplied`)
+            and a replacement: a token of that stream's chain is then refused
+            as expired, because the chain followed the collection the bind
+            replaced, and the client reads the collection again.
 
             **A webhook** is sent this event too, in a delivery's `events`,
             whatever its `operations` list. There it does not end the
@@ -5601,7 +5605,8 @@ components:
               type: string
               description: |
                 Webhooks only. An HLC, in the form every event's `clusterTime`
-                has. For a dropped collection, the time of the drop. For a
+                has. For a dropped collection, the time of the drop; for a
+                replaced one, the time of the bind. For a
                 read-again that tells of state the member holds without its
                 changes, or of a rewind, the time of the newest such write;
                 else the time the member took the state in, where no such write
@@ -5614,7 +5619,7 @@ components:
                 | Value | Meaning |
                 |---|---|
                 | `CollectionDropped` | The collection being watched was dropped, or a sweep of a drop changed it under the stream. Only streams scoped to it end; a node that learns of the drop by replication ends its streams too. A webhook is sent it after the dropped collection's last changes, and its subscription goes on. A receiver that keeps a token can be sent it a second time for one drop, with the same `clusterTime` and another `eventId`, and reads again both times |
-                | `CollectionReplaced` | A replacing `$out` bound a new collection under this name. A collection stream watching the replaced collection ends with this single event and receives no raw bind entry; database and cluster streams keep going. Every webhook subscription on the name is sent it after the replaced collection's last changes, and its subscription goes on with writes to the replacement collection |
+                | `CollectionReplaced` | A replacing `$out` bound a new collection under this name. A collection stream watching the replaced collection ends with this single event and receives no raw bind entry; database and cluster streams keep going. Every webhook subscription on the name is sent it after the replaced collection's last changes, and its subscription goes on with writes to the replacement collection. The reason is the member's own: a member that learned of a later drop of the name before it told the end says `CollectionDropped` for the same bind, so two members can tell one end differently; the client reads again either way |
                 | `EventsNotRetained` | Webhooks only. The events after the receiver's place can no longer be read |
                 | `ConsumerLagged` | Retention collected the range this stream was about to read |
                 | `ResumeTokenExpired` | The resume point has been collected from the oplog |
