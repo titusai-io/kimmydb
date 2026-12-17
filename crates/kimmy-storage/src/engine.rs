@@ -180,6 +180,9 @@ pub struct Engine {
     /// apply on the last page of a whole-database snapshot. `0` means use the default chunk size.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) register_apply_chunk_for_test: std::sync::atomic::AtomicUsize,
+    /// Test hook: how many staged version rows each chunk of a grant's merge of the carried versions held, in order.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) staged_version_chunks_for_test: Mutex<Vec<usize>>,
     /// Where the database file lives, kept so that size can be reported
     /// without the caller having to remember what it opened.
     path: std::path::PathBuf,
@@ -2458,6 +2461,8 @@ impl Engine {
             answered_name_swapped: Mutex::new(Default::default()),
             #[cfg(any(test, feature = "test-hooks"))]
             register_apply_chunk_for_test: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
+            staged_version_chunks_for_test: Mutex::new(Vec::new()),
             path: path.to_path_buf(),
             unique_violations: std::sync::atomic::AtomicU64::new(0),
             unkeyed_writes: std::sync::atomic::AtomicU64::new(0),
@@ -8398,6 +8403,12 @@ impl Engine {
     pub fn set_register_apply_chunk_for_test(&self, chunk: Option<usize>) {
         self.register_apply_chunk_for_test
             .store(chunk.unwrap_or(0), std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test hook: the size of each chunk of staged version rows a grant has merged since the last call, and forget them.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn take_staged_version_chunks_for_test(&self) -> Vec<usize> {
+        std::mem::take(&mut *self.staged_version_chunks_for_test.lock())
     }
 
     /// A doomed burial is never taken from another member (ADR-272, decision 9). The last page of a whole-database snapshot

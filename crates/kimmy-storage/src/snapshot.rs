@@ -382,6 +382,13 @@ pub(crate) const fn is_register_carry_tag(tag: u8) -> bool {
         || tag == CARRY_OUT_KEPT_ENTRY
 }
 
+/// Whether a carry wire tag is a version of a buried physical's document (a page's version kept, or an entry kept as never applied): the
+/// rows of a pull that can be as many as a member keeps of a late load, so a grant reads them from the stage a chunk at a time and never
+/// all at once.
+pub(crate) const fn is_version_carry_tag(tag: u8) -> bool {
+    tag == CARRY_OUT_RETAINED || tag == CARRY_OUT_KEPT_ENTRY
+}
+
 /// On a scoped snapshot request for an id owned by the swap register, what kind of register id
 /// it is: a swapped identity (where covered writes are history) or a stage/recreation physical
 /// (where the answer carries its creation stamp and whether the sender holds it parked, and never
@@ -1500,11 +1507,36 @@ fn read_register_stage(
         let Some(&tag) = key.get(prefix.len()) else {
             return Err(crate::StorageError::Corrupt("a staged carry row with no table".into()));
         };
-        if is_register_carry_tag(tag) {
+        if is_register_carry_tag(tag) && !is_version_carry_tag(tag) {
             out.push((tag, key[prefix.len() + 1..].to_vec(), value.value().to_vec()));
         }
     }
     Ok(out)
+}
+
+/// The versions the pull's earlier pages staged, read `chunk` rows at a time from strictly after `after` (the staged key of the last
+/// row of the chunk before): the rows themselves, as (staged key, value), at most `chunk` of them.
+fn staged_version_chunk(
+    txn: &redb::WriteTransaction,
+    prefix: &[u8],
+    tag: u8,
+    after: Option<&[u8]>,
+    chunk: usize,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    use std::ops::Bound;
+    let table = txn.open_table(tables::SNAPSHOT_CARRY_STAGE)?;
+    let begin = carry_stage_key(prefix, tag, &[]);
+    let end = carry_stage_key(prefix, tag + 1, &[]);
+    let start = after.map_or(Bound::Included(begin.as_slice()), Bound::Excluded);
+    let mut rows = Vec::new();
+    for row in table.range((start, Bound::Excluded(end.as_slice())))? {
+        let (key, value) = row?;
+        rows.push((key.value().to_vec(), value.value().to_vec()));
+        if rows.len() >= chunk {
+            break;
+        }
+    }
+    Ok(rows)
 }
 
 /// The rows staged for one pull, removed from the staging and returned as (wire tag, key, value), in the order of the carry.
@@ -3404,8 +3436,20 @@ impl Engine {
                 // The swap's loss records the pull carried, once the grant's register work is settled: those whose entry it covers
                 if let Some(work) = &final_register_work {
                     wrote |= crate::out_loss::merge_granted(&txn, &work.out_loss, granted)?;
+                    // Then the versions: those of the last page, which a page bounds, and those the earlier pages staged, which are
+                    // read a chunk at a time. A joiner's own record of a late write it mints for a version it has not yet merged is
+                    // the same entry the carried record names, so the order costs no more than the one extra entry.
                     wrote |=
                         crate::out_retained::merge_granted(self, &txn, &work.versions, granted)?;
+                    if progress.pages > 0 {
+                        wrote |= self.merge_staged_versions_in(
+                            &txn,
+                            peer,
+                            progress.scope,
+                            granted,
+                            self.register_apply_chunk(),
+                        )?;
+                    }
                 }
                 // The stages the sender lists as not alive, after the grant's events took effect and the passes ran: each is asked of this
                 // member's own tests, and a tombstone is recorded for the ones they bury and this member holds no collection of (D-1)
@@ -4886,6 +4930,54 @@ impl Engine {
             }
         }
         REGISTER_APPLY_CHUNK
+    }
+
+    /// Merge the versions the pull's earlier pages staged (`CARRY_OUT_RETAINED` and `CARRY_OUT_KEPT_ENTRY`), in the grant's transaction
+    /// after the records, as the rows of the last page are: each is judged and kept as a page version is, when the grant covers it.
+    /// They are read from the stage `chunk` rows at a time, so a joiner pulling a late load held for a superseded physical never holds
+    /// them all in memory, and merged in the order of their keys. A row is judged on its own and a version already held is not kept
+    /// again, so a pull that restarts merges the rest and repeats nothing.
+    fn merge_staged_versions_in(
+        &self,
+        txn: &crate::engine::WriteTxn<'_>,
+        peer: NodeId,
+        scope: Option<CollectionId>,
+        granted: &VersionVector,
+        chunk: usize,
+    ) -> Result<bool> {
+        if !holds_table(txn, tables::SNAPSHOT_CARRY_STAGE)? {
+            return Ok(false);
+        }
+        let prefix = carry_stage_prefix(peer, scope);
+        let mut wrote = false;
+        for tag in [CARRY_OUT_RETAINED, CARRY_OUT_KEPT_ENTRY] {
+            let mut after: Option<Vec<u8>> = None;
+            loop {
+                let rows = staged_version_chunk(txn, &prefix, tag, after.as_deref(), chunk.max(1))?;
+                let Some((last, _)) = rows.last() else { break };
+                let last = last.clone();
+                let mut versions = Vec::with_capacity(rows.len());
+                for (key, value) in &rows {
+                    match crate::register::judge_carried_row(tag, &key[prefix.len() + 1..], value)?
+                    {
+                        crate::register::CarriedRowKind::Version(entry) => versions.push(*entry),
+                        _ => {
+                            return Err(crate::StorageError::Corrupt(
+                                "a staged version row that is no version".into(),
+                            ));
+                        }
+                    }
+                }
+                #[cfg(any(test, feature = "test-hooks"))]
+                self.staged_version_chunks_for_test.lock().push(rows.len());
+                wrote |= crate::out_retained::merge_granted(self, txn, &versions, granted)?;
+                if rows.len() < chunk.max(1) {
+                    break;
+                }
+                after = Some(last);
+            }
+        }
+        Ok(wrote)
     }
 
     /// Combine staged register carry rows (`1..=5`), register rows on the final page, and any

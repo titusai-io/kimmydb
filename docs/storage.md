@@ -380,7 +380,8 @@ body is empty) keeps none, still hides its document, and is carried with no `_id
 **Versions a joiner keeps of a collection a swap buried.** A snapshot page can bring a version of a document of a collection that a
 replacing `$out` has replaced and this member has buried. Such a version is history and is not applied, but a write the swap made late
 must still be reported, so the member keeps it in `out_retained_versions`, judges it at once and again at each later event that makes
-more of the collection's writes late, carries it onward on its own pages, and backs it up. Two limits hold. **A version is kept only for a
+more of the collection's writes late, carries it onward on its own pages, and backs it up. A joiner merges the versions earlier pages of a pull brought a chunk of rows at a
+time when the pull's grant lands, so a late load that left many of them is never held in memory whole. Two limits hold. **A version is kept only for a
 collection that is buried on this member**; a member that has not buried it has no late write to judge. **A page reads at most 4096 rows
 of the entries this member keeps as never applied** when it looks for the ones that are writes to a buried collection, so a page of a
 very large log carries them over several pages, with a cursor that resumes after the last row read. Retention collects a kept version

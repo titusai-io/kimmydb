@@ -736,3 +736,40 @@ fn a_room_that_cuts_the_kept_versions_carry_loses_no_row_and_repeats_none() {
         .collect();
     assert_eq!(arrived, wanted, "every kept version arrives once, in order, over pages of one row");
 }
+
+/// The versions earlier pages of a pull staged are merged at the grant a chunk at a time, not all at once: a joiner pulling the kept
+/// versions of a late load holds one chunk of them in memory, and every one is judged and kept.
+#[test]
+fn a_grant_merges_the_versions_earlier_pages_staged_a_chunk_at_a_time() {
+    const CHUNK: usize = 2;
+    let l = lowering();
+    let (s, _ds) = engine();
+    let versions: Vec<OplogEntry> =
+        (150..158).map(|ms| write_to(&l.w, identity(), l.at + ms)).collect();
+    apply(&l.m, &s, &page_of(&s, versions.iter().map(doc_of).collect(), Vec::new()));
+    assert_eq!(retained(&l.m).len(), versions.len(), "premise");
+    let (r, _dr) = unflipped(&l.w);
+    window(&r, std::slice::from_ref(&bind_at(&l.w, l.at + 100)));
+    l.m.set_snapshot_room_for_test(Some(900));
+    r.set_register_apply_chunk_for_test(Some(CHUNK));
+    let mut pages = 0;
+    let mut progress = crate::SnapshotProgress::whole_database();
+    while !progress.is_complete() {
+        let page = l.m.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+        r.apply_snapshot_page(l.m.node_id(), &mut progress, &page).expect("the page applies");
+        pages += 1;
+    }
+    assert!(
+        pages > 2,
+        "premise: the room makes the carry several pages, so earlier pages stage rows"
+    );
+
+    let chunks = r.take_staged_version_chunks_for_test();
+    assert!(chunks.len() >= 2, "the staged versions are read in more than one chunk: {chunks:?}");
+    assert!(
+        chunks.iter().all(|rows| *rows <= CHUNK),
+        "no chunk holds more than the chunk size: {chunks:?}"
+    );
+    assert_eq!(retained(&r).len(), versions.len(), "every version is kept");
+    assert_eq!(records(&r).len(), versions.len(), "and judged: each is a late write to the joiner");
+}
