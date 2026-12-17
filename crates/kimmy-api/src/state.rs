@@ -229,8 +229,9 @@ impl AppState {
         // are: a gauge that lags is a gauge an alert fires late on.
         let memory = crate::metrics::ProcessMemory::read();
         let subscriptions = crate::dispatch::subscription_counts(self)?;
-        let unbound_stages =
-            self.engine.unbound_stages_summary(kimmy_storage::WalkScope::Background)?;
+        // Read from what the member last measured, never measured here: the age is this member's clock past the earliest deadline
+        // held, so it still rises between two measures.
+        let unbound_stages = self.engine.unbound_stages_summary();
         Ok(crate::metrics::StorageReadings {
             databases: databases.len() as u64,
             collections,

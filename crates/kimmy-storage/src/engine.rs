@@ -518,6 +518,9 @@ pub struct Engine {
     /// Size of the swap register carry and independent hourly warning trackers
     /// (`kimmy_snapshot_register_carry_bytes`, quarter and half of [`crate::register_limit()`]).
     pub(crate) register_carry_state: crate::register_carry::RegisterCarryState,
+    /// Who this member's alive unbound stages are and the bytes each holds, as last measured (ADR-272, decision 15): what the
+    /// three gauges read, so that a scrape measures nothing.
+    pub(crate) unbound_stages: crate::unbound_stages::UnboundStagesState,
     /// Resolutions of a swapped name that found the stored visibility row stale and computed the answer from the events
     /// (`kimmy_register_resolve_fallback_total`). Expected 0.
     pub(crate) register_resolve_fallbacks: std::sync::atomic::AtomicU64,
@@ -1829,6 +1832,17 @@ impl WriteTxn<'_> {
             } else {
                 engine.fsyncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
+            // The commit that changed the register, durable and with the writer let go: who the unbound stages are is measured
+            // again, here and not on a scrape (ADR-272, decision 15). Every route of a stage's creation, binding, burial or abandon
+            // ends in this commit, a peer's window and a snapshot's grant as well as a local `$out`, so a member that no leader
+            // told reads the same as the one that made the stage. The bytes each stage holds are kept, not measured again.
+            if changes_register {
+                engine.refresh_unbound_stages_or_warn(
+                    crate::walk::WalkScope::Background,
+                    false,
+                    "after a commit that changed the register",
+                );
+            }
             Ok(())
         })
     }
@@ -2528,6 +2542,7 @@ impl Engine {
             marked: broadcast::channel(EVENT_BUFFER).0,
             snapshot_documents_skipped: Default::default(),
             register_carry_state: crate::register_carry::RegisterCarryState::new(),
+            unbound_stages: crate::unbound_stages::UnboundStagesState::default(),
             register_resolve_fallbacks: std::sync::atomic::AtomicU64::new(0),
             snapshot_restarted: Mutex::new(std::collections::HashMap::new()),
             pulls_in_flight: Mutex::new(std::collections::HashSet::new()),
@@ -2576,6 +2591,10 @@ impl Engine {
         if let Err(error) = engine.refresh_register_carry_at(physical_now_ms()) {
             warn!(%error, "could not measure the swap register at open; its size reads 0 until the next retention pass");
         }
+
+        // Who the unbound stages are and the bytes they hold, for the gauges: a store that cannot be measured still opens and
+        // reads no stage until a retention pass or a commit that changes the register measures it.
+        engine.refresh_unbound_stages_or_warn(crate::walk::WalkScope::Background, true, "at open");
 
         // Last, so that the open's own transactions above (the rebuild of the loss records goes
         // through `begin_write`) are not refused by a halt that was in force when the store was

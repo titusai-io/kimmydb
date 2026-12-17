@@ -169,6 +169,9 @@ async fn metrics_and_describe_report_unbound_stages_and_clear_on_bind_and_abando
         .unwrap();
     state_a.engine.insert(&stage2, doc! { "_id": "s2a", "sku": "washer", "qty": 30 }).unwrap();
 
+    // The bytes of a stage are measured at open and in each retention pass; here, once, as the pass would.
+    state_a.engine.measure_unbound_stages().unwrap();
+
     let s1_created = creation_stamp(&state_a.engine, "shop", stage1_name);
     let s2_created = creation_stamp(&state_a.engine, "shop", stage2_name);
 
@@ -219,7 +222,9 @@ async fn metrics_and_describe_report_unbound_stages_and_clear_on_bind_and_abando
     assert!(b2 > 0);
     assert_eq!(
         listed[1]["removal"],
-        format!("removed by the next `$out` or drop of `orders` stamped after `{s2_deadline}`")
+        format!(
+            "removed by the next `$out` or drop of `orders` stamped after `{s2_deadline}`"
+        )
     );
     assert_eq!(total_bytes, b1 + b2, "gauge bytes equals sum of unbound stage bytes");
 
@@ -279,4 +284,68 @@ async fn metrics_and_describe_report_unbound_stages_and_clear_on_bind_and_abando
     assert_eq!(status, StatusCode::OK);
     assert_eq!(desc_a_done["collection"], "orders");
     assert!(desc_a_done.get("unboundStages").is_none());
+}
+
+async fn metrics_status(st: &SharedState) -> StatusCode {
+    let app = router(Arc::clone(st));
+    let req = Request::builder().method(Method::GET).uri("/metrics").body(Body::empty()).unwrap();
+    app.oneshot(req).await.unwrap().status()
+}
+
+/// A scrape reads what the member measured and measures nothing: two scrapes move no measure, and a held stage with one record that
+/// does not decode, or a node that is draining, leaves the page answering.
+#[tokio::test]
+async fn a_scrape_measures_no_stage_and_is_not_failed_by_a_held_stage_or_a_drain() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = state_for(&dir);
+    let orders = st.engine.create_collection("shop", "orders").unwrap();
+    st.engine.insert(&orders, doc! { "_id": "o1" }).unwrap();
+    let now_ms = kimmy_storage::physical_now_ms();
+    let stage = st
+        .engine
+        .create_stage(
+            "shop",
+            "orders.__stg.rv4",
+            orders.merge_policy,
+            Hlc::new(now_ms + 600_000, 0),
+        )
+        .unwrap();
+    st.engine.insert(&stage, doc! { "_id": "s1" }).unwrap();
+    st.engine.store_undecodable_doc_for_test(&stage, b"\x00broken");
+
+    let measured = st.engine.unbound_stages_measurements();
+    let (status, page) = get_text(&st, "/metrics").await;
+    assert_eq!(status, StatusCode::OK, "one bad stage record fails no page");
+    assert_eq!(gauge_value(&page, "kimmy_out_unbound_stages"), 1);
+    get_text(&st, "/metrics").await;
+    assert_eq!(st.engine.unbound_stages_measurements(), measured, "two scrapes measured no stage");
+
+    st.engine.stop_walks();
+    assert_eq!(
+        metrics_status(&st).await,
+        StatusCode::OK,
+        "the stop signal fails no scrape while a stage is held"
+    );
+}
+
+/// The age gauge is measured from the stage's deadline: a stage within its deadline reads 0, however long it has existed.
+#[tokio::test]
+async fn the_age_gauge_reads_zero_for_a_stage_within_its_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = state_for(&dir);
+    let orders = st.engine.create_collection("shop", "orders").unwrap();
+    let now_ms = kimmy_storage::physical_now_ms();
+    st.engine
+        .create_stage(
+            "shop",
+            "orders.__stg.rv2",
+            orders.merge_policy,
+            Hlc::new(now_ms + 600_000, 0),
+        )
+        .unwrap();
+    let (_, page) = get_text(&st, "/metrics").await;
+    assert_eq!(gauge_value(&page, "kimmy_out_unbound_stages"), 1);
+    assert_eq!(gauge_value(&page, "kimmy_out_oldest_unbound_stage_age_seconds"), 0);
+    let (_, d) = get_json(&st, "/v1/db/shop/coll/orders/describe").await;
+    assert_eq!(d["unboundStages"][0]["agePastDeadlineSeconds"], 0, "{d}");
 }

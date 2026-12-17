@@ -39,7 +39,9 @@ const STOP_AWARE_WALKS: &[&str] = &[
     // A client's backup: the whole store.
     "backup::Engine::backup_to",
     // Request scans of documents and of the oplog.
-    "docs::Engine::collection_doc_stats_in",
+    "docs::Engine::collection_doc_bytes_in",
+    // The collections table, read whole to find the stages that stand: the unbound stages' measure, which serves no client.
+    "unbound_stages::stage_physicals_in",
     "docs::Engine::for_each_doc_or_undecodable",
     "docs::Engine::for_each_version_after",
     // One document's vector chunks, its run and its 0.50 ids, in one read
@@ -207,8 +209,16 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "a prefix range of the collections table that reads at most its first row: the first collection whose name begins with the stage mark of one logical name, asked inside the transaction of a drop (ADR-272, decision 6)",
     ),
     (
-        "register::alive_stage_rows",
-        "the stage rows of ONE member, read whole in the read transaction of the restart scan's question, which a wake of the abandon gate asks and no client waits on: one row per stage the member has met, bounded by its own register, as the carry's read of the same table is; a stop is answered by the scan's next wake (ADR-272, decision 9)",
+        "register::binding_of_stage_stored_read",
+        "the register's rows of ONE logical name, a range of its 8-byte id from a stage's creation to its deadline: the name's events of the stage's own hour, which a describe, a commit that changed the register and a retention pass ask to judge whether the stage is bound (ADR-272, decision 15)",
+    ),
+    (
+        "unbound_stages_tests::stored_bytes_of",
+        "test code summing the stored bytes of one stage of a store it wrote itself: a handful of rows",
+    ),
+    (
+        "unbound_stages::stages_of_the_name_in",
+        "a prefix range of the collections table that reads the stages of ONE logical name, a handful, in the read transaction of a describe of that name (ADR-272, decision 15)",
     ),
     (
         "register::not_alive_stage_ids",

@@ -544,8 +544,7 @@ pub(crate) fn note_abandon(
     Ok(true)
 }
 
-/// [`stage_row_named`] in a read transaction, for a test that reads what the register keeps of a stage.
-#[cfg(test)]
+/// [`stage_row_named`] in a read transaction: what the register keeps of a stage, by one point read.
 pub(crate) fn stage_row_named_read(
     txn: &redb::ReadTransaction,
     physical: CollectionId,
@@ -698,6 +697,36 @@ pub(crate) fn newest_logical_drop_read(
         .map(|(stamp, _)| *stamp)
         .max();
     Ok((computed, true))
+}
+
+/// Whether `table` (the register or its information table) holds a binding of the stage `physical` under `logical`, read in a read
+/// transaction by the range of the name's rows that only a binding of this stage can fall in: from the stage's creation, which its own
+/// origin cannot bind before, to its effective deadline, above which a binding is invalid and is never stored
+/// ([`kimmy_core::register_state::valid_binding`]). So it reads the name's events of the stage's own hour, never its history, however
+/// many replacing `$out`s the name has had.
+pub(crate) fn binding_of_stage_stored_read(
+    txn: &redb::ReadTransaction,
+    table: redb::TableDefinition<&'static [u8], &'static [u8]>,
+    db: &str,
+    logical: &str,
+    physical: &str,
+    stage: &StageMeta,
+) -> Result<bool> {
+    let id = CollectionId::derive(db, logical);
+    let deadline = stage.info.effective_deadline(&stage.created);
+    let lo = row_key(id, &stage.created);
+    let mut top = [0xFFu8; Stamp::KEY_LEN];
+    top[..kimmy_core::HLC_ENCODED_LEN].copy_from_slice(&deadline.to_bytes());
+    let hi = row_key(id, &Stamp::from_key_bytes(top));
+    let rows = txn.open_table(table)?;
+    for row in rows.range(lo.as_slice()..=hi.as_slice())? {
+        let (_, value) = row?;
+        let event = RegisterEvent::decode(value.value()).map_err(|e| corrupt(&e.to_string()))?;
+        if matches!(&event, RegisterEvent::Bind { physical: held } if held == physical) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The register events of `logical` known ahead of their position, read in a read transaction.
@@ -2402,22 +2431,6 @@ pub(crate) fn not_alive_stage_ids(txn: &redb::ReadTransaction) -> Result<Vec<Vec
         let (db, physical) = stage_row_names(key.value(), value.value()).map_err(corrupt)?;
         if collections.get((db.as_str(), physical.as_str()))?.is_none() {
             out.push(key.value().to_vec());
-        }
-    }
-    Ok(out)
-}
-
-/// The stage rows this member holds whose collection is alive here: what the restart scan's question reads (ADR-272, decision 9,
-/// `Engine::unbound_stages_of_this_origin`). A buried stage's row outlives its collection, and is not listed.
-pub(crate) fn alive_stage_rows(txn: &redb::ReadTransaction) -> Result<Vec<StageRow>> {
-    let stages = txn.open_table(tables::REGISTER_STAGES)?;
-    let collections = txn.open_table(tables::COLLECTIONS)?;
-    let mut out = Vec::new();
-    for row in stages.iter()? {
-        let (key, value) = row?;
-        let stage = stage_row_meta(key.value(), value.value()).map_err(corrupt)?;
-        if collections.get((stage.db.as_str(), stage.physical.as_str()))?.is_some() {
-            out.push(stage);
         }
     }
     Ok(out)
