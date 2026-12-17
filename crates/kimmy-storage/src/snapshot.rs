@@ -4156,19 +4156,27 @@ impl Engine {
                 tombstone.collection,
                 tombstone.stamp,
             )? {
-                // a delete of a physical a register event buried here is a late write too, when it names its document
-                if let Some(id) = &tombstone.id {
-                    recorded += usize::from(self.retain_page_version_in(
-                        txn,
-                        &OplogEntry {
-                            stamp: tombstone.stamp,
-                            kind: OpKind::Delete,
-                            collection: tombstone.collection,
-                            doc_id: Some(id.clone()),
-                            body: None,
-                            meta: None,
-                        },
-                    )?);
+                // a delete of a physical a register event buried here is a late write too, when it names its document: the `_id`
+                // the sender kept, if it encodes to the key the delete is of (as at the other sites that read it)
+                match &tombstone.id {
+                    Some(id) if crate::docs::doc_key(id)? == tombstone.key => {
+                        recorded += usize::from(self.retain_page_version_in(
+                            txn,
+                            &OplogEntry {
+                                stamp: tombstone.stamp,
+                                kind: OpKind::Delete,
+                                collection: tombstone.collection,
+                                doc_id: Some(id.clone()),
+                                body: None,
+                                meta: None,
+                            },
+                        )?);
+                    }
+                    Some(_) => warn!(
+                        collection = %tombstone.collection,
+                        "a carried delete's _id does not encode to the key it is stored under; it is not kept as a late write"
+                    ),
+                    None => {}
                 }
                 *superseded += 1;
                 continue;

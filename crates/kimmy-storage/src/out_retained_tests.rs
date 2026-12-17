@@ -440,3 +440,29 @@ fn a_version_the_grant_does_not_cover_is_not_this_pulls_to_bring() {
     assert!(!wrote);
     assert!(retained(&r).is_empty() && records(&r).is_empty());
 }
+
+/// A page's delete of a buried physical whose `_id` does not derive the tombstone's key. The site that stores a page's
+/// tombstone (`record_bare_tombstone`) refuses to trust such an `_id`; the site that keeps and judges the late delete does not, and
+/// mints a record for a document the delete is not of.
+#[test]
+fn a_page_delete_whose_id_is_not_its_keys_mints_no_record_for_another_document() {
+    let w = world();
+    let (m, _d, bind) = flipped(&w);
+    let (s, _ds) = engine();
+    let at = bind.stamp.hlc.wall_ms + 5;
+    let mismatched = SnapshotTombstone {
+        collection: identity(),
+        key: crate::docs::doc_key(&DocId::Int64(3)).unwrap(),
+        stamp: Stamp::new(Hlc::new(at, 0), w.a.node_id(), w.a.epoch()),
+        meta: None,
+        id: Some(DocId::Int64(4)),
+    };
+
+    apply(&m, &s, &page_of(&s, Vec::new(), vec![mismatched]));
+
+    let named: Vec<_> = records(&m).into_iter().map(|r| r.entry.doc_id).collect();
+    assert!(
+        !named.contains(&Some(DocId::Int64(4))),
+        "a record names document 4, which the page's delete (key of document 3) is not of: {named:?}"
+    );
+}
