@@ -756,6 +756,12 @@ from other systems' version of the stage:
   into its own source is allowed.
 - **A missing target is created, which needs `ddl` on it in addition to `write`.**
   An ordinary insert never creates a collection here.
+- **Orphaned staging copies of a replacing `$out`.** A replacing `$out` whose member is
+  lost for good can leave a hidden staging copy on each member. It is never listed or
+  served. It is removed by the next `$out` or drop of the collection made after the
+  stage's deadline (at most one hour plus five minutes after the failed `$out`); a drop
+  within that window leaves it until a later replace or drop. Unlike the reference's
+  `tmp.agg_out` collection, it cannot be dropped by name.
 
 **To close:** none planned. A matching key other than `_id` would need uniqueness
 enforced across members ([ADR-006](decisions.md)).
