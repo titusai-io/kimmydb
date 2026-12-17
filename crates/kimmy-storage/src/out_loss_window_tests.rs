@@ -1,8 +1,8 @@
 //! The window of `K` of a `field` document's loss records (ADR-272, decision 8, `K` of each kind): for one document and one `K`, the
-//! records in effect are the `K` greatest by (lost write's stamp, place), judged where a record enters the table, on every route, and
-//! never again. A key that `K` held keys outrank is refused (no row, no observation, counted); one that enters a full window evicts the
-//! least, with no tombstone; so the members, whatever order the records reach them in, end with the same rows, and a key that was
-//! refused or evicted is refused again if it comes back.
+//! records in effect are one cell of each lost write before a second of any, the newest writes first, judged where a record enters the
+//! table, on every route, and never again. A key the window leaves out is refused (no row, no observation, counted); one that enters a
+//! full window evicts what it no longer keeps, with no tombstone; so the members, whatever order the records reach them in, end with the
+//! same rows, and a key that was refused or evicted is refused again if it comes back.
 
 use bson::doc;
 use kimmy_core::merge_state::{LossAt, LossValue, Path, Value};
@@ -79,26 +79,31 @@ fn a_cell_that_k_held_cells_outrank_is_minted_by_no_member_and_told_by_none() {
     assert_eq!((dropped(&a, "outranked"), dropped(&a, "evicted")), (2, 0));
 }
 
-/// The rank of a cell is its lost write's stamp and then its place, so two cells of one write are two records and the greater place
-/// ranks higher; and a cell of another document, or of another `K`, is in a window of its own.
+/// A window keeps one cell of each lost write before a second of any, and within a write the whole document first and then the fields by
+/// name; a cell of another document, or of another `K`, is in a window of its own.
 #[test]
-fn a_window_is_one_document_and_one_k_and_ranks_by_stamp_then_place() {
+fn a_window_is_one_document_and_one_k_and_keeps_the_document_cell_of_a_write_first() {
     let (a, _da) = engine();
     for place in ["a", "b", "c", "d"] {
         mint(&a, cell_of(identity(), 50, &at(place), K)).unwrap();
     }
     assert_eq!(held(&a), vec![50, 50, 50, 50]);
+    mint(&a, cell_of(identity(), 50, &LossAt::Document, K))
+        .expect("the whole document is the first place of its write: it enters and evicts `d`");
+    let places = || -> Vec<LossAt> {
+        let mut places: Vec<LossAt> = rows(&a, Carried::Records)
+            .iter()
+            .map(|r| r.loss.cell.as_ref().unwrap().parts().unwrap().0)
+            .collect();
+        places.sort_by_key(|at| (matches!(at, LossAt::Field(_)), at.clone()));
+        places
+    };
+    assert_eq!(places(), vec![LossAt::Document, at("a"), at("b"), at("c")]);
     assert!(
-        mint(&a, cell_of(identity(), 50, &LossAt::Document, K)).is_none(),
-        "the whole document sorts before every field that is not named `_`: outranked by four"
+        mint(&a, cell_of(identity(), 50, &at("e"), K)).is_none(),
+        "a fifth place is outranked by four"
     );
-    mint(&a, cell_of(identity(), 50, &at("e"), K)).expect("a greater place enters and evicts `a`");
-    let places: Vec<LossAt> = rows(&a, Carried::Records)
-        .iter()
-        .map(|r| r.loss.cell.as_ref().unwrap().parts().unwrap().0)
-        .collect();
-    assert_eq!(places.len(), 4);
-    assert!(!places.contains(&at("a")) && places.contains(&at("e")), "{places:?}");
+    assert_eq!(places().len(), 4);
     // another `K` of the same document is a window of its own
     for wall in 1..=3 {
         mint(&a, cell_of(identity(), wall, &at("v"), 8)).unwrap();

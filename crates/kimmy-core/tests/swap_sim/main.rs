@@ -771,8 +771,8 @@ mod tests {
     }
 
     /// `K = 4` on the field grid (ADR-272 decision 8: `K` of each kind, the `outReplaced` records' own window judged at entry): 0
-    /// problems under the relaxed required set (up to `K` per document, the greatest by loser stamp and path), no member holds a record
-    /// that `K` held ones outrank, the replays apply `K` as the members do, and the run is not vacuous (records are refused or evicted,
+    /// problems under the relaxed required set (up to `K` per document: one cell of each lost write before a second of any), no member holds a
+    /// record the window of what it holds leaves out, the replays apply `K` as the members do, and the run is not vacuous (records are refused or evicted,
     /// heads exempted). The default of the harness is `K` off.
     #[test]
     fn the_field_grid_with_k_4_is_clean() {

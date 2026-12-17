@@ -229,31 +229,35 @@ fn a_stages_row_below_its_binding_is_not_late_and_a_write_to_the_old_physical_be
 }
 
 #[test]
-fn a_window_is_the_k_greatest_of_everything_that_reached_it_in_whatever_order() {
+fn a_window_keeps_one_cell_of_each_write_before_a_second_of_any_in_whatever_order() {
     use kimmy_core::out_loss_oracle::{outranked, window};
-    let ranks = [(5u64, 2u8), (9, 1), (7, 3), (9, 0), (2, 2)];
-    let top: BTreeSet<_> = window(&ranks, 3);
-    assert_eq!(top, BTreeSet::from([(9, 1), (9, 0), (7, 3)]), "the stamp, then the place");
-    let mut backwards = ranks;
-    backwards.reverse();
-    assert_eq!(window(&backwards, 3), top, "the order the records reached it in changes nothing");
-    assert_eq!(window(&ranks, 9).len(), 5, "fewer than `k` ranks are all held");
+    // (write, place): the places of a write are its cells in order, the whole document first
+    let cells = [(5u64, 2u8), (9, 1), (7, 0), (9, 0), (2, 2), (9, 2), (5, 0)];
+    let top: BTreeSet<_> = window(&cells, 4);
     assert_eq!(
-        window(&[(1u64, 1u8), (1, 1)], 4).len(),
-        1,
-        "a rank that reached it twice is one record"
+        top,
+        BTreeSet::from([(9, 0), (7, 0), (5, 0), (2, 2)]),
+        "the first cell of each of the newest writes: a write's places count among the cells that reached it, so `(2, 2)` is its first"
     );
-    // a rank is out of the window exactly when `k` others rank above it
-    for rank in ranks {
-        assert_eq!(!top.contains(&rank), outranked(&rank, &ranks, 3), "{rank:?}");
+    let mut backwards = cells;
+    backwards.reverse();
+    assert_eq!(window(&backwards, 4), top, "the order the records reached it in changes nothing");
+    assert_eq!(window(&cells, 9).len(), 7, "fewer than `k` cells are all held");
+    assert_eq!(window(&[(1u64, 1u8), (1, 1)], 4).len(), 1, "a cell that reached it twice is one");
+    // a write's places are counted among the cells that reached the window: a cell that was the third is the second without the second
+    assert!(window(&[(9u64, 0u8), (9, 5), (8, 0)], 3).contains(&(9, 5)));
+    assert_eq!(
+        window(&[(9u64, 0u8), (9, 5), (8, 0), (7, 0)], 3),
+        BTreeSet::from([(9, 0), (8, 0), (7, 0)])
+    );
+    // a cell is out of the window exactly when the window of all of them leaves it out
+    for cell in cells {
+        assert_eq!(!top.contains(&cell), outranked(&cell, &cells, 4), "{cell:?}");
     }
-    assert!(!outranked(&(9, 1), &ranks, 3), "nothing ranks above the greatest");
-    assert!(outranked(&(2, 2), &ranks, 4), "four rank above it");
-    assert!(!outranked(&(5, 2), &ranks, 4), "three rank above it");
-    let twice: Vec<(u64, u64)> = vec![(9, 1), (9, 1), (8, 1), (7, 1)];
+    let twice = [(9u64, 0u8), (9, 0), (8, 0), (7, 0)];
     assert!(
         !outranked(&(2, 2), &twice, 4),
-        "three distinct ranks above it, one of them given twice"
+        "three distinct cells ahead: a window of four keeps it"
     );
     assert!(outranked(&(2, 2), &twice, 3), "and three is enough for a window of three");
 }

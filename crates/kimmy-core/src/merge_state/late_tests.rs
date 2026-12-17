@@ -149,3 +149,91 @@ fn a_cell_lost_under_two_q7_kinds_at_one_place_and_stamp_reads_as_one_cell_with_
     let from_reg = late_cells(&held, &neg(), None, 64);
     assert_eq!(from_reg[0].value, Some(LossValue::Value(s("abc"))));
 }
+
+fn stamp(wall: u64) -> crate::hlc::Stamp {
+    crate::hlc::Stamp::new(
+        crate::hlc::Hlc::new(wall, 0),
+        crate::NodeId::from_bytes([1; 16]),
+        crate::Epoch::ZERO,
+    )
+}
+
+fn cell(wall: u64, at: &LossAt) -> (crate::hlc::Stamp, LossAt) {
+    (stamp(wall), at.clone())
+}
+
+fn field(name: &str) -> LossAt {
+    LossAt::Field(p(name))
+}
+
+/// A window keeps one cell of each lost write before a second cell of any: the newest writes first, and within a write the whole
+/// document and then the fields by name, whatever `LossAt`'s own order says of a field that starts with a capital.
+#[test]
+fn a_window_keeps_one_cell_of_each_write_before_a_second_of_any() {
+    let doc = LossAt::Document;
+    // a late insert of `Z`, `a`, `b`, `c`, `d`: the insert, then the first fields by name
+    let insert: Vec<_> = [doc.clone(), field("Z"), field("a"), field("b"), field("c"), field("d")]
+        .iter()
+        .map(|at| cell(10, at))
+        .collect();
+    assert_eq!(
+        window_keeps(insert, 4),
+        [cell(10, &doc), cell(10, &field("Z")), cell(10, &field("a")), cell(10, &field("b"))]
+            .into()
+    );
+    // three older one-field writes and a newer write of six cells: one cell of each of the four
+    let mut cells = vec![cell(1, &field("x")), cell(2, &field("x")), cell(3, &field("x"))];
+    cells.extend(["a", "b", "c", "d", "e", "f"].iter().map(|name| cell(9, &field(name))));
+    let kept = window_keeps(cells, 4);
+    for wall in [1, 2, 3, 9] {
+        assert!(
+            kept.iter().any(|(s, _)| *s == stamp(wall)),
+            "the write at {wall} has a cell: {kept:?}"
+        );
+    }
+    // a four-field update over an older delete keeps the delete
+    let mut cells = vec![cell(5, &doc)];
+    cells.extend(["a", "b", "c", "d"].iter().map(|name| cell(8, &field(name))));
+    assert!(window_keeps(cells, 4).contains(&cell(5, &doc)));
+    // fewer than the window: all of them, and a cell given twice is one
+    assert_eq!(window_keeps([cell(1, &doc), cell(1, &doc)], 4).len(), 1);
+}
+
+/// The cells a member holds are the window of what reached it, whatever the order: `window_keeps(window_keeps(a) + b)` is
+/// `window_keeps(a + b)`, so a member that applies the rule to what it holds and what arrives ends where one that saw everything at once
+/// does; and a cell the window refused is refused again on any larger set.
+#[test]
+fn a_window_over_a_window_and_more_cells_is_the_window_of_all_of_them() {
+    let ats = [LossAt::Document, field("a"), field("b")];
+    let all: Vec<_> =
+        (1..=3u64).flat_map(|wall| ats.iter().map(move |at| cell(wall, at))).collect();
+    let subset = |mask: usize| -> Vec<_> {
+        all.iter().enumerate().filter(|(n, _)| mask >> n & 1 == 1).map(|(_, c)| c.clone()).collect()
+    };
+    for cap in [1usize, 2, 4] {
+        for a in 0..1usize << all.len() {
+            let kept_a = window_keeps(subset(a), cap);
+            for b in (0..1usize << all.len()).step_by(7) {
+                let both: Vec<_> = subset(a).into_iter().chain(subset(b)).collect();
+                let again: Vec<_> = kept_a.iter().cloned().chain(subset(b)).collect();
+                let want = window_keeps(both.clone(), cap);
+                assert_eq!(window_keeps(again, cap), want, "cap {cap}, sets {a} and {b}");
+                for refused in subset(a).iter().filter(|c| !kept_a.contains(*c)) {
+                    assert!(!want.contains(refused), "a refused cell stays refused: {refused:?}");
+                }
+            }
+        }
+    }
+}
+
+/// `_id` is no cell of a late write: every event names the document by its key. An insert of `_id` alone is still the document.
+#[test]
+fn the_id_of_a_late_insert_is_no_cell_of_it() {
+    let o = JoinOptions::default();
+    let mut m = Mem::new('A', &o);
+    m.ins(&[("_id", i(1)), ("v", s("x"))], 0).unwrap();
+    let cells = late_cells(&m.w.state, &neg(), None, 4096);
+    let at: Vec<&LossAt> = cells.iter().map(|c| &c.at).collect();
+    assert!(!at.contains(&&LossAt::Field(p("_id"))), "{at:?}");
+    assert!(at.contains(&&LossAt::Document) && at.contains(&&LossAt::Field(p("v"))), "{at:?}");
+}

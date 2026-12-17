@@ -454,3 +454,86 @@ fn a_late_write_that_only_sets_an_empty_document_is_reported_and_one_that_sets_c
         "CLAIM: the marker above a cell that was set is not a cell of its own"
     );
 }
+
+/// A late insert of a document with five fields is told as its insert and the first of its fields by name, not as the last four fields
+/// with no insert, and `_id` is no cell of it.
+#[test]
+fn a_late_insert_of_five_fields_is_told_as_the_insert_and_the_first_fields_by_name() {
+    let w = world_of(MergePolicy::Field);
+    let wr = writer();
+    pause();
+    let known = everything(&wr.e);
+    wr.e.insert(
+        &wr.orders,
+        doc! { "_id": 2_i64, "Z": 0_i64, "a": 1_i64, "b": 2_i64, "c": 3_i64, "d": 4_i64 },
+    )
+    .unwrap();
+    let late = wr.made_since(&known);
+    let bind = bind_below(&w, &late);
+    let (m, _d) = member(&w, &wr);
+    window(&m, std::slice::from_ref(&bind));
+    window(&m, &late);
+    let stamp = late[0].stamp;
+    let mut want = vec![
+        (LossAt::Document, stamp),
+        (field("Z"), stamp),
+        (field("a"), stamp),
+        (field("b"), stamp),
+    ];
+    want.sort();
+    assert_eq!(
+        cells(&m),
+        want,
+        "the insert, then the fields by name: no `_id`, and a capital does not rank below the insert"
+    );
+    let dropped = m.out_loss_dropped().into_iter().find(|(r, _)| *r == "outranked").unwrap().1;
+    assert_eq!(dropped, 2, "`c` and `d`");
+}
+
+/// Two late writes of one document, one of them touching more fields than the window holds, are each told by a cell: the larger write
+/// does not hide the older one. A member that takes them in the other order holds the same cells.
+#[test]
+fn a_large_late_write_does_not_hide_an_older_one_and_the_order_the_writes_arrive_in_changes_nothing()
+ {
+    let w = world_of(MergePolicy::Field);
+    let wr = writer();
+    pause();
+    let known = everything(&wr.e);
+    wr.e.replace(
+        &wr.orders,
+        &DocId::Int64(1),
+        doc! { "_id": 1_i64, "v": "older", "w": 1_i64 },
+        false,
+    )
+    .unwrap();
+    let older = wr.made_since(&known);
+    pause();
+    let known = everything(&wr.e);
+    wr.e.replace(
+        &wr.orders,
+        &DocId::Int64(1),
+        doc! { "_id": 1_i64, "v": "newer", "w": 2_i64, "x": 1_i64, "y": 1_i64, "z": 1_i64 },
+        false,
+    )
+    .unwrap();
+    let newer = wr.made_since(&known);
+    let all: Vec<OplogEntry> = older.iter().chain(&newer).cloned().collect();
+    let bind = bind_below(&w, &all);
+    let held = |first: &[OplogEntry], second: &[OplogEntry]| {
+        let (m, d) = member(&w, &wr);
+        window(&m, std::slice::from_ref(&bind));
+        window(&m, first);
+        window(&m, second);
+        (cells(&m), d)
+    };
+    let (one, _a) = held(&older, &newer);
+    let (other, _b) = held(&newer, &older);
+    assert_eq!(one, other, "the same cells in either order");
+    assert_eq!(one.len(), 4);
+    for (name, entries) in [("older", &older), ("newer", &newer)] {
+        assert!(
+            one.iter().any(|(_, s)| *s == entries[0].stamp),
+            "the {name} write has a cell: {one:?}"
+        );
+    }
+}

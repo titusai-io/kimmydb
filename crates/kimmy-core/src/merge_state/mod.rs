@@ -138,7 +138,7 @@ mod work_tests;
 pub use codec::{DecodeError, V1CannotHold};
 pub use counter::Num;
 pub use join::{InvalidIntBound, InvalidLossLimits, JoinOptions, LossCounts, join, join_counted};
-pub use late::{LateCell, late_cells};
+pub use late::{LateCell, late_cells, window_keeps};
 pub use ord::{
     Cand, FieldOrd, Floor, OrdAt, OrdEvent, OrdMode, OrderedValue, ord_events, ord_join,
 };

@@ -5,9 +5,22 @@ use crate::entry::*;
 use crate::member::Member;
 use crate::world::World;
 
-/// The order of a document's out-records in its `K` window: loser stamp, then path.
-fn rank(k: &LKey) -> (Option<Stamp>, Option<u16>) {
-    (k.stamp, k.path)
+/// The records of one document's `K` window: one cell of each lost write before a second of any (the oracle's rule,
+/// `out_loss_oracle::window`: a write's cells are its places in the order of the path ids, the whole document `None` first).
+fn window_of(keys: &[LKey], kk: usize, oldest_first: bool) -> Vec<LKey> {
+    if oldest_first {
+        // MUTANT (`m-field-k-drop-newest`): the window keeps the oldest writes
+        let all: Vec<_> = keys.iter().map(|k| (std::cmp::Reverse(k.stamp), k.path)).collect();
+        let kept = kimmy_core::out_loss_oracle::window(&all, kk);
+        return keys
+            .iter()
+            .filter(|k| kept.contains(&(std::cmp::Reverse(k.stamp), k.path)))
+            .copied()
+            .collect();
+    }
+    let all: Vec<_> = keys.iter().map(|k| (k.stamp, k.path)).collect();
+    let kept = kimmy_core::out_loss_oracle::window(&all, kk);
+    keys.iter().filter(|k| kept.contains(&(k.stamp, k.path))).copied().collect()
 }
 
 impl Member {
@@ -110,22 +123,17 @@ impl Member {
         self.evict_past_k(w, k);
     }
 
-    /// `K` (`field` collections, ADR-272 decision 8, K of each kind): for one document, the records in effect are the `K` greatest by
-    /// (loser stamp, then path) of the keys this member holds in effect. Q7's records are not counted: they have a window of their own.
+    /// `K` (`field` collections, ADR-272 decision 8, K of each kind): for one document, the records in effect are the window of `K` of
+    /// the keys this member holds in effect: one cell of each lost write before a second of any, the newest writes first. Q7's records are not counted: they have a window of their own.
     /// Judged at entry, with nothing judged later: the keys held only grow, so a key `K` held keys outrank stays outranked.
     pub fn outranked(&self, w: &World, k: &LKey) -> bool {
         let Some(kk) = self.k_of(w) else { return false };
         if w.f.fm_k_evicted_reenters && self.evicted_ever.contains(k) {
             return false; // MUTANT (`m-field-k-evicted-reenters`): a key this member evicted enters again
         }
-        let past = |o: &&LKey| {
-            if w.f.fm_k_drop_newest {
-                rank(o) < rank(k) // MUTANT: the window keeps the oldest
-            } else {
-                rank(o) > rank(k)
-            }
-        };
-        self.loss.keys().filter(|o| o.key == k.key).filter(past).count() >= kk
+        let mut all: Vec<LKey> = self.loss.keys().filter(|o| o.key == k.key).copied().collect();
+        all.push(*k);
+        !window_of(&all, kk, w.f.fm_k_drop_newest).contains(k)
     }
 
     /// `K` for this run, where it applies.
@@ -141,14 +149,9 @@ impl Member {
         if w.f.fm_k_evicted_reenters && self.evicted_ever.contains(&k) {
             return; // MUTANT: the key that entered again evicts nothing
         }
-        loop {
-            let mut ours: Vec<LKey> =
-                self.loss.keys().filter(|o| o.key == k.key).copied().collect();
-            if ours.len() <= kk {
-                return;
-            }
-            ours.sort_by_key(rank);
-            let out = if w.f.fm_k_drop_newest { *ours.last().unwrap() } else { ours[0] };
+        let ours: Vec<LKey> = self.loss.keys().filter(|o| o.key == k.key).copied().collect();
+        let kept = window_of(&ours, kk, w.f.fm_k_drop_newest);
+        for out in ours.into_iter().filter(|o| !kept.contains(o)) {
             self.loss.remove(&out);
             self.k_evicted += 1;
             self.evicted_ever.insert(out);

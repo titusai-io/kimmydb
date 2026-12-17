@@ -125,19 +125,39 @@ pub fn grade<K: Ord + Clone + Debug, S: PartialEq>(
     Ok(())
 }
 
-/// The window of one `field` document's loss records (ADR-272, decision 8, `K` of each kind): of the ranks that reached it, the `k`
-/// greatest. Judged at entry over keys that only grow, so whatever order the records reached a member in, its table is this set over
-/// every record that any member minted. A rank is a record's (lost write's stamp, place), or whatever a test orders them by.
-pub fn window<R: Ord + Clone>(ranks: &[R], k: usize) -> BTreeSet<R> {
-    let mut all: Vec<&R> = ranks.iter().collect();
-    all.sort();
-    all.dedup();
-    all.into_iter().rev().take(k).cloned().collect()
+/// The window of one `field` document's loss records (ADR-272, decision 8, `K` of each kind): of the cells that reached it, `(write,
+/// place)`, **one cell of each write before a second of any**, `k` in all. A cell's place in its write is its index among the cells of
+/// that write that reached the window, in the order of `P` (the whole document first, then the fields by name: a test orders its places
+/// so); of the cells of one place the newest write's come first. Judged at entry over cells that only grow, so whatever order the
+/// records reached a member in, its table is this set over every record that any member minted. This is the oracle's own spelling of
+/// the rule, not a call of the product's.
+pub fn window<W: Ord + Clone, P: Ord + Clone>(cells: &[(W, P)], k: usize) -> BTreeSet<(W, P)> {
+    let mut writes: BTreeMap<&W, BTreeSet<&P>> = BTreeMap::new();
+    for (write, place) in cells {
+        writes.entry(write).or_default().insert(place);
+    }
+    let mut ranked: Vec<(usize, std::cmp::Reverse<&W>, &P)> = Vec::new();
+    for (write, places) in &writes {
+        for (index, place) in places.iter().enumerate() {
+            ranked.push((index, std::cmp::Reverse(*write), *place));
+        }
+    }
+    ranked.sort();
+    ranked
+        .into_iter()
+        .take(k)
+        .map(|(_, std::cmp::Reverse(write), place)| (write.clone(), (*place).clone()))
+        .collect()
 }
 
-/// Whether `rank` is out of a window of `k`: at least `k` DISTINCT ranks among the `others` of its document rank above it (a rank given
-/// twice is one). Such a record is made by no member, so a test requires none of it, and a member that holds one has more than the
-/// window allows.
-pub fn outranked<R: Ord>(rank: &R, others: &[R], k: usize) -> bool {
-    others.iter().filter(|other| *other > rank).collect::<BTreeSet<_>>().len() >= k
+/// Whether `cell` is out of a window of `k` over the `others` of its document and itself: the window leaves it out. Such a record is made
+/// by no member, so a test requires none of it, and a member that holds one has more than the window allows. A cell given twice is one.
+pub fn outranked<W: Ord + Clone, P: Ord + Clone>(
+    cell: &(W, P),
+    others: &[(W, P)],
+    k: usize,
+) -> bool {
+    let mut all = others.to_vec();
+    all.push(cell.clone());
+    !window(&all, k).contains(cell)
 }

@@ -13,9 +13,11 @@
 //! **The window.** A `document` physical's records are unbounded: its key's window is `0`. A `field` physical's records are one per
 //! lost cell, and a document holds at most `K` of them in effect, `K` being the loss cap of the physical the lost write was addressed
 //! to: the window of its key. So one document's rows of one `K` are one range of the table, at most `K` rows long, and a name whose
-//! physicals mix policies or `K`s keeps one window for each. The window is judged where a record enters the table (see
-//! [`put_in_effect`]), on every route, and never again: the keys a member has held only grow, so a key that `K` held keys outrank stays
-//! outranked, and a key that is refused or evicted is refused again if it comes back.
+//! physicals mix policies or `K`s keeps one window for each. **What a window keeps is one cell of each lost write before a second cell of
+//! any** ([`kimmy_core::merge_state::window_keeps`]): the newest writes' first cells, then their second cells, the whole document of a
+//! write first and its fields by name. The window is judged where a record enters the table (see [`put_in_effect`]), on every route, and
+//! never again: the cells a member has held only grow, and more cells can only push a cell to a later place, so a cell that is refused or
+//! evicted is refused again if it comes back.
 
 use kimmy_core::merge_state::LossAt;
 use kimmy_core::{CollectionId, OpKind, OplogEntry, OutLoss, Stamp, VersionVector};
@@ -49,10 +51,17 @@ pub(crate) struct Record {
     pub(crate) loss: OutLoss,
 }
 
-/// Where a record ranks in its document's window: the lost write's stamp, then the place in the document. The same order on every member:
-/// the model's `rank` and the oracle's.
+/// A record's cell in its document's window: the lost write's stamp and the place in the document. What a window keeps of its cells is not
+/// an order of single cells: it is [`kimmy_core::merge_state::window_keeps`], the same on every member, as the model's and the oracle's.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Rank(Stamp, LossAt);
+
+impl Rank {
+    /// The cell the rank is of: the lost write's stamp and the place in the document.
+    fn cell(&self) -> (Stamp, LossAt) {
+        (self.0, self.1.clone())
+    }
+}
 
 impl Record {
     /// The record an `OutLossRecord` entry is: its body must be an [`OutLoss`] whose names derive the entry's collection, and it must
@@ -431,19 +440,27 @@ fn window_rows(txn: &WriteTxn<'_>, window: &Window) -> Result<Vec<([u8; RECORD_K
     Ok(rows)
 }
 
-/// What a window says of a record that would enter it, read: `Err` when `K` rows in effect outrank it, else the rows it would put out
-/// (the least ones past `K`, once it is in).
+/// What a window says of a record that would enter it, read: `Err` when the window's `K` cells, with this one among them, leave it out
+/// ([`kimmy_core::merge_state::window_keeps`]: one cell of each lost write before a second of any), else the rows it would put out
+/// (those the window no longer keeps, once it is in).
 fn judge_window(
     txn: &WriteTxn<'_>,
     window: &Window,
 ) -> Result<std::result::Result<Vec<[u8; RECORD_KEY_LEN]>, Dropped>> {
-    let mut rows = window_rows(txn, window)?;
-    if rows.iter().filter(|(_, held)| *held > window.rank).count() >= window.cap {
+    let rows = window_rows(txn, window)?;
+    let mine = window.rank.cell();
+    let kept = kimmy_core::merge_state::window_keeps(
+        rows.iter().map(|(_, held)| held.cell()).chain([mine.clone()]),
+        window.cap,
+    );
+    if !kept.contains(&mine) {
         return Ok(Err(Dropped::Outranked));
     }
-    rows.sort_by(|a, b| a.1.cmp(&b.1));
-    let out = rows.len().saturating_sub(window.cap.saturating_sub(1));
-    Ok(Ok(rows.into_iter().take(out).map(|(key, _)| key).collect()))
+    Ok(Ok(rows
+        .into_iter()
+        .filter(|(_, held)| !kept.contains(&held.cell()))
+        .map(|(key, _)| key)
+        .collect()))
 }
 
 /// Put `record` in effect and tell of it, if its window keeps it: its row, and the `OutReplaced` observation, under this member's
@@ -1069,9 +1086,10 @@ impl crate::Engine {
     }
 
     /// Mint the records of the late writes this member found, in the transaction that found them (see [`Self::mint_out_loss_in_txn`]).
-    /// The cells of one document that one window judges are minted from the one that ranks highest down, and only `K` of them: the
-    /// others are outranked by `K` cells that are entries every member will hold, so no member keeps them whichever way they come, and
-    /// a late insert of a hundred fields is `K` records, not a hundred (the rest are counted as refused).
+    /// The cells of one document that one window judges are minted newest write first, and only those the window keeps of them and of the
+    /// cells it holds ([`kimmy_core::merge_state::window_keeps`]): the others are outranked by cells that are entries every member will
+    /// hold, so no member keeps them whichever way they come, and a late insert of a hundred fields is `K` records, not a hundred (the
+    /// rest are counted as refused). A cell found twice counts once.
     fn mint_found(
         &self,
         txn: &WriteTxn<'_>,
@@ -1096,20 +1114,36 @@ impl crate::Engine {
             // window. The copies are equal, a record's body being a function of its key.
             ranked.dedup_by(|a, b| a.1.is_some() && a.0 == b.0 && a.1 == b.1);
             let mut kept: Vec<(kimmy_core::DocId, OutLoss)> = Vec::with_capacity(ranked.len());
-            let mut run: Option<([u8; WINDOW_LEN], usize)> = None;
-            for (_, window, id, loss) in ranked {
-                if let Some(window) = &window {
-                    let seen = match run {
-                        Some((prefix, seen)) if prefix == window.prefix => seen,
-                        _ => 0,
-                    };
-                    run = Some((window.prefix, seen + 1));
-                    if seen >= window.cap {
+            let mut ranked = ranked.into_iter().peekable();
+            while let Some(first) = ranked.next() {
+                let same = |a: &(Vec<u8>, Option<Window>, _, _),
+                            b: &(Vec<u8>, Option<Window>, _, _)| {
+                    a.0 == b.0 && a.1.as_ref().map(|w| w.prefix) == b.1.as_ref().map(|w| w.prefix)
+                };
+                let mut group = vec![first];
+                while let Some(next) = ranked.next_if(|next| same(&group[0], next)) {
+                    group.push(next);
+                }
+                let Some(window) = group[0].1.clone() else {
+                    kept.extend(group.into_iter().map(|(_, _, id, loss)| (id, loss)));
+                    continue;
+                };
+                // the document's window as this member holds it, with the cells found: what the window keeps of them is what is made,
+                // and the rest are outranked by cells every member will hold, whichever way they come
+                let keep = kimmy_core::merge_state::window_keeps(
+                    window_rows(txn, &window)?
+                        .iter()
+                        .map(|(_, held)| held.cell())
+                        .chain(group.iter().filter_map(|g| g.1.as_ref().map(|w| w.rank.cell()))),
+                    window.cap,
+                );
+                for (_, found_window, id, loss) in group {
+                    if found_window.is_some_and(|w| keep.contains(&w.rank.cell())) {
+                        kept.push((id, loss));
+                    } else {
                         txn.note_out_loss_dropped(Dropped::Outranked);
-                        continue;
                     }
                 }
-                kept.push((id, loss));
             }
             found = kept;
         }

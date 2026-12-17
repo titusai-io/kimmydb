@@ -610,11 +610,11 @@ pub fn finish(w: &mut World, ms: &mut [Member]) -> Res {
                 .filter_map(|x| x.lkey.map(|k| k.head()))
                 .chain(heads.iter().copied())
                 .collect();
-            // the window's total order (as `Member::outranked`): loser stamp, then path
+            // the window's rule (as `Member::outranked`): one cell of each lost write before a second of any
             let outranked = |h: &HeadKey| {
-                let ranks: Vec<_> =
+                let cells: Vec<_> =
                     minted.iter().filter(|g| g.0 == h.0).map(|g| (g.2, g.1)).collect();
-                kimmy_core::out_loss_oracle::outranked(&(h.2, h.1), &ranks, kk)
+                kimmy_core::out_loss_oracle::outranked(&(h.2, h.1), &cells, kk)
             };
             // every key of the required pool is judged (a non-head dropped everywhere is not an unreported one either)
             let exempt: HashSet<HeadKey> = okeys.iter().filter(|h| outranked(h)).copied().collect();
@@ -626,15 +626,17 @@ pub fn finish(w: &mut World, ms: &mut [Member]) -> Res {
     };
     res.insert("k_exempt_heads".into(), exempt.len() as i64);
     if let Some(kk) = w.k.filter(|_| w.policy == Policy::Field) {
-        // no member holds an `outReplaced` record of a document that `K` or more of its held records outrank
+        // no member holds more than `K` records of a document in effect, and none the window of what it holds leaves out
         let over = live.iter().any(|&i| {
             ms[i].loss.keys().any(|k| {
-                let mine = ms[i]
+                let ours: Vec<_> = ms[i]
                     .loss
                     .keys()
-                    .filter(|o| o.key == k.key && (o.stamp, o.path) > (k.stamp, k.path))
-                    .count();
-                mine >= kk
+                    .filter(|o| o.key == k.key)
+                    .map(|o| (o.stamp, o.path))
+                    .collect();
+                ours.len() > kk
+                    || kimmy_core::out_loss_oracle::outranked(&(k.stamp, k.path), &ours, kk)
             })
         });
         res.insert(
