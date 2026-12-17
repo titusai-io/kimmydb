@@ -18184,3 +18184,42 @@ async fn a_lowered_removal_time_after_being_told_does_not_loop_and_still_tells_a
         "CLAIM ({leg}, 4): drop_again cleared once T rose above told"
     );
 }
+
+/// A first delivery behind more than one window of writes the subscription does not take rewrites its own record (the
+/// registration's seed) with the coverage of what it scanned. That rewrite keeps the baseline: the receiver is told of no
+/// drop from before it registered, though the quiet passes wrote the record again.
+#[tokio::test]
+async fn a_first_delivery_behind_a_long_run_after_a_drop_and_a_remake_is_told_of_no_drop_before_it_registered() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    document_orders(&state);
+    insert(&state, 1);
+    later();
+    drop_orders(&state);
+    later();
+    document_orders(&state);
+    let (keeper, _id) = order_world_registered_through_the_api(&state, true).await;
+    state.engine.create_collection("shop", "elsewhere").unwrap();
+    let elsewhere = state.engine.get_collection("shop", "elsewhere").unwrap();
+    for i in 0..600i64 {
+        state.engine.insert(&elsewhere, doc! { "_id": i }).unwrap();
+    }
+    for _ in 0..4 {
+        fresh_pass(&state, node(0xAA)).await;
+    }
+    later();
+    insert(&state, 2);
+    for _ in 0..3 {
+        fresh_pass(&state, node(0xAA)).await;
+    }
+    assert!(
+        invalidates_sent(&keeper).is_empty(),
+        "nothing is sent for the drop: {:?}",
+        order_world_requests(&keeper)
+    );
+    assert!(
+        keeper.seen().iter().any(|s| s.status == 200 && ids_in(s) == vec!["2".to_string()]),
+        "control: 2 is delivered: {:?}",
+        order_world_requests(&keeper)
+    );
+}
