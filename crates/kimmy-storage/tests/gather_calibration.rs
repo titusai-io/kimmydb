@@ -164,6 +164,7 @@ fn gather(
         index_id,
         ranges: vec![(key(0).unwrap(), key(range - 1).unwrap())],
         both_bounds: false,
+        exact: false,
     };
     let probe = Probe { first: Default::default() };
     // Once unmeasured, so that the pages the range reads are in redb's cache and what is

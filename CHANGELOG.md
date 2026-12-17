@@ -24,6 +24,7 @@ breaking changes and says so here; a `0.x.PATCH` bump never does.
 
 ### Changed
 
+- **Exact index plans in `update`, `delete`, and `find_and_modify` now stream candidates inside the write transaction ([ADR-270](docs/decisions.md), second addendum, item 11(b)).** An equality pinning every field of a secondary index (such as a queue claim `{status: "pending"}` on `{status: 1}`), or a `$in` on its last field behind equalities on the rest, now streams document keys in `_id` order straight off the index without gathering all keys upfront or drawing from the aggregation memory pool, stopping at `stop_after` or the chunk limit and seeking past the last `_id` on subsequent chunks of a `multi` write. Inexact index ranges keep the bounded gather behavior.
 - **The record of a database's drop is flushed by its own commit** under coalesced durability, as the other records a swap mints are.
 
 ## 0.64.1 - 2026-12-15

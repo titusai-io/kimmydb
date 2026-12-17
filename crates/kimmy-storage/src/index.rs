@@ -1043,6 +1043,144 @@ pub(crate) fn scan_range_in_write(
     scan_table(&table, coll, index_id, lower, upper, unkeyed, hold)
 }
 
+/// Stream candidate document keys of an **exact** index plan inside a write
+/// transaction, in ascending document-key order strictly after `after`, without
+/// gathering keys upfront (ADR-270, second addendum, item 11(b)).
+///
+/// Every range in `ranges` pins a complete index key, so its entries are
+/// already sorted by document key and hold each document at most once. Any
+/// non-empty sentinel run (`UNKEYED`) is merged in as one more exact run. The
+/// walk stops as soon as `visit` returns `Ok(false)` and honours the engine's
+/// stop and the request's deadline on every row (`WalkScope::Request`).
+pub(crate) fn visit_exact_keys_in_write<F>(
+    engine: &crate::Engine,
+    txn: &redb::WriteTransaction,
+    coll: CollectionId,
+    index_id: u32,
+    ranges: &[(Vec<u8>, Vec<u8>)],
+    after: Option<&[u8]>,
+    visit: F,
+) -> Result<()>
+where
+    F: FnMut(&[u8]) -> Result<bool>,
+{
+    if ranges.is_empty() {
+        return Ok(());
+    }
+    let table = open_walk_table_in(txn, tables::INDEX_ENTRIES, engine.walk(WalkScope::Request))?;
+    let mut effective: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(ranges.len() + SENTINELS.len());
+    for sentinel in SENTINELS {
+        if has_entries_at(&table, coll, index_id, sentinel)? {
+            effective.push((sentinel.to_vec(), sentinel.to_vec()));
+        }
+    }
+    effective.extend(ranges.iter().map(|(lower, upper)| {
+        let lower = if lower.is_empty() { ABOVE_SENTINELS.to_vec() } else { lower.clone() };
+        (lower, upper.clone())
+    }));
+    if effective.len() == 1 {
+        exact_one_run_in_write(&table, coll, index_id, &effective[0], after, visit)
+    } else {
+        exact_merged_runs_in_write(&table, coll, index_id, &effective, after, visit)
+    }
+}
+
+/// One exact probe inside a write transaction: already in document-key order,
+/// seeking strictly past `after` and stopping as soon as `visit` returns false.
+fn exact_one_run_in_write<F>(
+    table: &WalkTable<'_, redb::Table<'_, tables::IndexKey<'static>, ()>>,
+    coll: CollectionId,
+    index_id: u32,
+    range: &(Vec<u8>, Vec<u8>),
+    after: Option<&[u8]>,
+    mut visit: F,
+) -> Result<()>
+where
+    F: FnMut(&[u8]) -> Result<bool>,
+{
+    use std::ops::Bound;
+    let (lower, upper) = range;
+    let start = match after {
+        Some(bound) => Bound::Excluded((coll.0, index_id, lower.as_slice(), bound)),
+        None => Bound::Included((coll.0, index_id, lower.as_slice(), [].as_slice())),
+    };
+    for entry in table.range((start, Bound::Unbounded))? {
+        let (found, _) = entry?;
+        let (c, i, k, doc_key) = found.value();
+        if c != coll.0 || i != index_id || k > upper.as_slice() {
+            break;
+        }
+        if !visit(doc_key)? {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// Several exact probes (a `$in` union and/or a non-empty `UNKEYED` run)
+/// merged in ascending document-key order inside a write transaction, holding
+/// one head per probe and deduplicating adjacent identical document keys.
+fn exact_merged_runs_in_write<F>(
+    table: &WalkTable<'_, redb::Table<'_, tables::IndexKey<'static>, ()>>,
+    coll: CollectionId,
+    index_id: u32,
+    ranges: &[(Vec<u8>, Vec<u8>)],
+    after: Option<&[u8]>,
+    mut visit: F,
+) -> Result<()>
+where
+    F: FnMut(&[u8]) -> Result<bool>,
+{
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    use std::ops::Bound;
+
+    let mut runs = Vec::with_capacity(ranges.len());
+    for (lower, _) in ranges {
+        let start = match after {
+            Some(bound) => Bound::Excluded((coll.0, index_id, lower.as_slice(), bound)),
+            None => Bound::Included((coll.0, index_id, lower.as_slice(), [].as_slice())),
+        };
+        runs.push(table.range((start, Bound::Unbounded))?);
+    }
+
+    let mut next = |i: usize| -> Result<Option<Vec<u8>>> {
+        let upper = ranges[i].1.as_slice();
+        match runs[i].next().transpose()? {
+            Some((found, _)) => {
+                let (c, ix, k, doc_key) = found.value();
+                if c != coll.0 || ix != index_id || k > upper {
+                    return Ok(None);
+                }
+                Ok(Some(doc_key.to_vec()))
+            }
+            None => Ok(None),
+        }
+    };
+
+    let mut heads = BinaryHeap::new();
+    for i in 0..ranges.len() {
+        if let Some(key) = next(i)? {
+            heads.push(Reverse((key, i)));
+        }
+    }
+
+    let mut last: Option<Vec<u8>> = None;
+    while let Some(Reverse((key, i))) = heads.pop() {
+        if let Some(following) = next(i)? {
+            heads.push(Reverse((following, i)));
+        }
+        if last.as_deref() == Some(key.as_slice()) {
+            continue;
+        }
+        if !visit(&key)? {
+            return Ok(());
+        }
+        last = Some(key);
+    }
+    Ok(())
+}
+
 /// [`scan_range`] inside a caller-held transaction, for scans that must share
 /// a snapshot with something else — see
 /// [`crate::Engine::index_candidates_unless_multikey`].
