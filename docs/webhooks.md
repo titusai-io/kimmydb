@@ -331,7 +331,8 @@ the margin of `storage.oplog_retention_secs`, or names nothing for a node
 whose writes it has looked through (once for each such node, for example
 just after a node joins and takes a subscription over); a failed one is
 retried under backoff like any delivery. On a quiet pass the node also
-records how far it looked from the token the receiver holds (`coverage`,
+records how far it looked from the token the receiver holds and, before
+its first delivery, how far it looked from nothing (`coverage`,
 below), so that the node that delivers next plans from there and does not
 look through it again: at every pass while a long run of writes the
 subscription does not want lies ahead, and once per progress heartbeat once
@@ -351,7 +352,8 @@ also records, after a quiet pass, `coverage`: `{ of, through }`, where `of`
 is the first 8 bytes of the SHA-256 of the token the receiver holds, in hex,
 and `through` is how far the node looked from it, keyed as `delivered` is.
 Every node's coverage of the token a receiver holds counts; a coverage of any
-other token is ignored. The collection also holds one document for each rewind of
+other token is ignored. Before a first delivery, `of` names no token, and only the node
+that wrote it reads it. The collection also holds one document for each rewind of
 a node, `_id` `rewind:<origin>`, with no other field, where `<origin>` is the origin
 the rewound database writes under, keyed as `delivered` is. It is never replaced,
 and removing a subscription leaves it: about 80 bytes for each rewind, for good.

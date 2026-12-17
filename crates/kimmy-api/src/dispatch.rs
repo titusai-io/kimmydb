@@ -1376,8 +1376,10 @@ struct FromToken {
     /// The arrival boundary in force for this pass (N2-D): entries that arrived below it are judged. `None`: none.
     boundary: Option<u64>,
     /// What quiet passes scanned from the token planned from: the join of every member's coverage
-    /// of it ([`read_coverage`]). Empty for the first delivery. The pass plans from the token's delivered vector joined
-    /// with it, lowered to the cap.
+    /// of it ([`read_coverage`]). For the first delivery, which has no token, only what this member's own record covers
+    /// of nothing ([`own_coverage_of`]): a shared coverage of nothing would let one member's scan cover another's
+    /// observation of a write lost to a swap, which no member is ever sent. The pass plans from the token's delivered
+    /// vector joined with it, lowered to the cap.
     coverage: VersionVector,
     /// **What the place covers of this member's own writes by another member's account**, for a subscription that lists
     /// `outReplaced`: at each of this node's origins, where the token's delivered vector joined with the coverage (under the
@@ -1560,6 +1562,10 @@ fn start_from_token(
         // position as it takes its cap.
         let (position, cap) = state.engine.position_and_witnessed()?;
         let delivered = records.place(&cap);
+        // **How far this member itself looked from nothing:** the coverage of the empty token, read from its OWN record
+        // only, never `read_coverage`. No other member writes it, so none adopts it, and no member's scan can cover another
+        // member's observation of a write lost to a swap here.
+        let coverage = own_coverage_of(state, &job.id, &belief.place)?.unwrap_or_default();
         return Ok(KeepingStart::Plan(FromToken {
             belief,
             place: None,
@@ -1568,7 +1574,7 @@ fn start_from_token(
             h: VersionVector::new(),
             lowest: None,
             boundary: recorded,
-            coverage: VersionVector::new(),
+            coverage,
             covered_elsewhere: VersionVector::new(),
             told_here: VersionVector::new(),
             rewrote_record: false,
@@ -3539,7 +3545,7 @@ pub async fn dispatch_once_owned(
                     from.rewinds.clone(),
                 ),
                 Some(from) => (
-                    from.delivered.clone(),
+                    from.planned_place(),
                     from.cap.clone(),
                     from.told,
                     from.union.clone(),
@@ -3976,9 +3982,6 @@ pub async fn dispatch_once_owned(
                     planned.push(read_again(state, job, keeping, scan, reason, &pays));
                     continue;
                 }
-                if keeping.place.is_none() {
-                    continue;
-                }
                 // **The empty delivery:** the token is moved by an empty delivery where it is old and the scan is not.
                 if sends_empty_delivery(keeping, &scan, &job, backoff, limits, now_ms) {
                     planned.push(empty_delivery(state, job, keeping, &scan));
@@ -4006,7 +4009,8 @@ pub async fn dispatch_once_owned(
                         &keeping.delivered,
                         keeping.boundary,
                         Some((keeping.belief.place.as_str(), &scan)),
-                        None,
+                        // A first delivery's rewrite keeps the registration's baseline, as `take_boundary` does
+                        keeping.place.is_none().then_some(keeping.told).flatten(),
                     ) {
                         Ok(()) => {
                             local_oks += 1;
@@ -11891,6 +11895,49 @@ pub(crate) mod tests {
             "CLAIM: within six passes at the default heartbeat, document 2 is the next body applied: {:?}",
             summary(&receiver.heard())
         );
+    }
+
+    /// W18-walk, THE FIRST DELIVERY: the same walk for a subscription whose receiver holds no token yet. One member, A, a keeping
+    /// subscription registered with its seed, then 1,000 entries written to ANOTHER collection, then document 2. PREMISES: the unwanted
+    /// run is more than three windows (`BATCH * 4` = 256 each); the receiver holds nothing and has heard nothing; the heartbeat is the
+    /// default 60 s. A passes six times, one backoff, well inside a heartbeat. CLAIM: document 2 is the first body applied and the
+    /// receiver then holds a token: the run is walked a window a pass, not stood behind until retention collects it.
+    #[tokio::test]
+    async fn a_first_delivery_behind_a_long_unwanted_run_delivers_within_a_few_passes_at_the_default_heartbeat()
+     {
+        const RUN: i64 = 1_000;
+        const _: () = assert!(
+            RUN as usize > 3 * BATCH * 4,
+            "premise: the unwanted run is more than three windows"
+        );
+        let subscription = "wh_1c_w18n";
+        let (_dir, a, receiver) = a_member_keeping(subscription).await;
+        let elsewhere = a.engine.get_collection("shop", "elsewhere").unwrap();
+        for id in 0..RUN {
+            a.engine.insert(&elsewhere, bson::doc! { "_id": id }).unwrap();
+        }
+        write_of(&a, 2, "a");
+        let limits = Limits::default();
+        assert_eq!(
+            limits.progress_heartbeat,
+            Duration::from_secs(60),
+            "premise: the heartbeat is the default 60 s"
+        );
+        assert!(
+            receiver.held().is_none() && receiver.heard().is_empty(),
+            "premise: the receiver holds nothing and has heard nothing"
+        );
+        let mut backoff = Backoff::default();
+        for _ in 0..6 {
+            a_pass_under(&a, node(0xAA), &mut backoff, limits).await;
+        }
+        assert_eq!(
+            receiver.applied().first().map(|e| e["documentKey"]["_id"].clone()),
+            Some(serde_json::json!(2)),
+            "CLAIM: within six passes at the default heartbeat, document 2 is the first body applied: {:?}",
+            summary(&receiver.heard())
+        );
+        assert!(receiver.held().is_some(), "CLAIM: the receiver then holds a token");
     }
 
     /// W18-walk, THE FOREIGN-TOKEN LEG: the same walk where the member plans from a token ANOTHER member issued, so every
