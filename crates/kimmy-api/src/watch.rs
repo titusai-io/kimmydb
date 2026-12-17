@@ -282,7 +282,10 @@ enum Named {
 
 /// Name the collection `id` as a listing does (`Engine::list_logical_collections`): by its own
 /// name, or for a hidden physical by the logical name, where the register makes it the physical
-/// that name serves. `cache` keeps each collection's database and physical name, which never
+/// that name serves. A hidden physical's vector shadow (`<physical>.__vectors`) is named as its
+/// parent is, and is the shadow of the logical name (`<logical>.__vectors`) where the parent is
+/// served, as an ordinary collection's shadow is named by its own name; where the parent is not
+/// served the shadow is hidden too. `cache` keeps each collection's database and physical name, which never
 /// change; whether a hidden physical is served is asked at every event, because a bind or a
 /// recreation can make it so, or end it, while the stream is open.
 ///
@@ -323,14 +326,19 @@ fn name_from_store(
     if !kimmy_core::is_hidden_name(&physical) {
         return Named::As(db, physical);
     }
-    let logical = kimmy_core::swap::logical_of_stage(&physical)
-        .or_else(|| kimmy_core::logical_of_recreation(&physical));
+    let base = kimmy_core::vector_meta::base_name(&physical);
+    let parent = base.unwrap_or(&physical);
+    let logical = kimmy_core::swap::logical_of_stage(parent)
+        .or_else(|| kimmy_core::logical_of_recreation(parent));
     match logical {
         Some(logical)
-            if engine.resolve(&db, logical).is_ok_and(|served| served.physical == physical) =>
+            if engine.resolve(&db, logical).is_ok_and(|served| served.physical == parent) =>
         {
-            let logical = logical.to_string();
-            Named::As(db, logical)
+            let named = match base {
+                Some(_) => kimmy_core::vector_meta::shadow_name(logical),
+                None => logical.to_string(),
+            };
+            Named::As(db, named)
         }
         _ => Named::Hidden,
     }

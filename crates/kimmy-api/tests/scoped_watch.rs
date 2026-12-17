@@ -706,6 +706,51 @@ async fn a_bound_name_s_writes_reach_database_and_cluster_streams_under_the_name
     }
 }
 
+/// A served stage's vector shadow is named as its parent is, and as an ordinary collection's shadow
+/// is: a write to `orders.__stg.p1.__vectors` reaches both streams as `orders.__vectors`, where the
+/// stage serves `orders`, beside `other.__vectors` under its own name. The shadow of a stage that
+/// serves no name is hidden, as the stage is.
+#[tokio::test]
+async fn a_served_stage_s_vector_shadow_is_named_for_its_logical_collection() {
+    use kimmy_core::vector_meta::shadow_name;
+    const UNBOUND: &str = "orders.__stg.p2";
+    let server = Server::start().await;
+    let root = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "orders"})).await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "other"})).await;
+    let (_peer_dir, peer, staged) = a_peer_s_filled_stage(STAGE);
+    server.engine.apply_batch(&staged).unwrap();
+    bind_the_stage(&server, &peer, &staged, STAGE);
+    let mut database = server.open_watch("/v1/db/shop/watch", &root).await;
+    let mut cluster = server.open_watch("/v1/watch", &root).await;
+
+    let deadline = kimmy_core::Hlc::new(kimmy_storage::physical_now_ms() + 60_000, 0);
+    server
+        .engine
+        .create_stage("shop", UNBOUND, kimmy_core::MergePolicy::Document, deadline)
+        .expect("a stage that serves no name");
+    for (physical, id) in [(shadow_name(STAGE), "v1"), (shadow_name(UNBOUND), "v2")] {
+        let shadow = server.engine.create_system_collection("shop", &physical).expect("a shadow");
+        server.engine.insert(&shadow, bson::doc! { "_id": id }).unwrap();
+    }
+    let shadow = server.engine.create_system_collection("shop", "other.__vectors").unwrap();
+    server.engine.insert(&shadow, bson::doc! { "_id": "v3" }).unwrap();
+    let r = server.post("/v1/db/shop/coll/other/docs", Some(&root), json!({"_id": "s1"})).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+
+    for (scope, socket) in [("database", &mut database), ("cluster", &mut cluster)] {
+        let shown = events_until(socket, "s1").await;
+        assert_eq!(
+            shown,
+            vec![
+                "shop.orders.__vectors insert \"v1\" -".to_string(),
+                "shop.other.__vectors insert \"v3\" -".to_string(),
+            ],
+            "{scope}: the served stage's shadow under its parent's name, the unbound stage's not at all"
+        );
+    }
+}
+
 /// A stage's writes made before its bind are never delivered, also to a stream open across the bind
 /// that reads them only after it: they are stamped below the bind. A pull often brings a stage's
 /// last writes and its bind in one window. Here the streams cannot read between the stage's
