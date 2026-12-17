@@ -2,7 +2,8 @@
 //!
 //! # What it is, and why that is enough
 //!
-//! The encoded document key of the last row of a page. Nothing else.
+//! The encoded document key of the last row of a page. On a name a replacing `$out`
+//! has replaced, also the stamp of the replacement the name was served by (below).
 //!
 //! That works because [`crate::keyenc`] is **order-preserving**: the byte order
 //! of two encoded keys is the canonical BSON order of the `_id`s they came
@@ -20,7 +21,7 @@
 //!
 //! # Why it is portable between nodes
 //!
-//! It carries no server state — no cursor id, no session, nothing a particular
+//! It holds nothing on the server — no cursor id, no session, nothing a particular
 //! node holds. Two nodes that hold the same document agree on its key, because
 //! the encoding is a pure function of the `_id`. So a page fetched from one
 //! node continues correctly on another, which matters because a client fails
@@ -29,6 +30,13 @@
 //! Change-stream resume tokens already have this property and it has been
 //! verified on a real cluster; this inherits it by construction rather than by
 //! arrangement.
+//!
+//! # Bound to a replacement
+//!
+//! On a name a replacing `$out` has replaced, the visible binding's stamp is part of the token, so
+//! a member refuses a token issued on another replacement instead of continuing from a key of
+//! another collection. Every member serving the same replacement agrees on the stamp, so the
+//! token is still portable between them. A collection with no replacement keeps the key alone.
 //!
 
 use base64::Engine as _;
