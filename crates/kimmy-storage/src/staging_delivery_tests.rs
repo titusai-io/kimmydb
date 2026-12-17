@@ -8,6 +8,8 @@
 //! Every "nothing" is read up to a sentinel: a write delivered after the thing that must not be, on the same stream, so
 //! that silence is read as silence and not as a stream that would have delivered nothing anyway.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bson::doc;
@@ -599,6 +601,73 @@ async fn a_quiet_register_is_read_once_per_collection_across_batches() {
         }
         let distinct: std::collections::BTreeSet<_> = reads.iter().map(|read| read.0).collect();
         assert_eq!(distinct.len(), reads.len(), "{scope:?}: a collection read twice: {reads:?}");
+    }
+}
+
+/// A collection the late-drop sweep buries in the commit of its last chunk: that commit moves no register generation
+/// of its own, so the notice of the burial does, and a stream that kept what the register said of the collection reads
+/// it again at the collection's next entry.
+#[tokio::test]
+async fn a_burial_a_late_drop_sweep_commits_makes_a_stream_read_the_register_again() {
+    let (peer, _dp) = engine();
+    let late = peer.create_collection(DB, "late").unwrap();
+    peer.insert(&late, doc! { "_id": "l1" }).unwrap();
+    let held = everything(&peer).len();
+    later();
+    assert!(peer.drop_collection(DB, "late").unwrap());
+    let dropping = everything(&peer)[held..].to_vec();
+    assert!(!dropping.is_empty(), "premise: the drop makes an entry");
+    for scope in scopes() {
+        let (m, _d) = member(false);
+        let m = Arc::new(m);
+        window(&m, &everything(&peer)[..held]);
+        later();
+        let mut stream = from_start(&m, &scope);
+        m.insert(&m.get_collection(DB, "other").unwrap(), doc! { "_id": "s1" }).unwrap();
+        crate::watch::served_seam::READS.with(|reads| reads.borrow_mut().clear());
+        before(&mut stream, &m, "s1").await;
+        let reads = |collection: CollectionId| {
+            crate::watch::served_seam::READS
+                .with(|reads| reads.borrow().iter().filter(|read| **read == collection).count())
+        };
+        assert_eq!(reads(id("late")), 1, "{scope:?}: premise: the stream read `late` once");
+
+        // The member holds nothing it can tell is above the drop, so the sweep walks `late`, removes what is left
+        // of it in chunks, and buries it in the last.
+        {
+            let txn = m.begin_write(crate::WriterHolder::Ddl).unwrap();
+            let late = m.get_collection(DB, "late").unwrap();
+            txn.open_table(crate::tables::LIVE_DIGESTS).unwrap().remove(late.id.0).unwrap();
+            txn.commit().unwrap();
+        }
+        // The generation as the last chunk's commit leaves it, before the notice of the burial is sent.
+        let after_the_chunk = Arc::new(AtomicU64::new(0));
+        let (engine, at) = (Arc::clone(&m), Arc::clone(&after_the_chunk));
+        crate::late_drop::hooks::run_after_the_next_chunk(move || {
+            at.store(engine.register_generation.load(Ordering::SeqCst), Ordering::SeqCst);
+        });
+        let mut notices = m.subscribe_buried();
+        window(&m, &dropping);
+        m.finish_purges_now().unwrap();
+        assert!(m.get_collection(DB, "late").is_err(), "{scope:?}: premise: the sweep buried it");
+        assert!(
+            notices.try_recv().is_ok_and(|notice| notice.names(id("late"))),
+            "{scope:?}: premise: the burial was announced by notice, not by an entry"
+        );
+        let after_the_chunk = after_the_chunk.load(Ordering::SeqCst);
+        assert!(after_the_chunk > 0, "{scope:?}: premise: the burial was in a chunk's commit");
+        assert!(
+            m.register_generation.load(Ordering::SeqCst) > after_the_chunk,
+            "{scope:?}: the notice of the burial moved the generation"
+        );
+        later();
+        m.insert(&m.get_collection(DB, "other").unwrap(), doc! { "_id": "s2" }).unwrap();
+        before(&mut stream, &m, "s2").await;
+        assert_eq!(
+            reads(id("late")),
+            2,
+            "{scope:?}: the stream read the register again for the collection the sweep buried"
+        );
     }
 }
 
