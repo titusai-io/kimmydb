@@ -453,10 +453,12 @@ mod tests {
             Bson::Document(doc! {"a": 1}),
             Bson::Array(vec![Bson::MaxKey]),
         ]);
-        assert!(
-            TAG_MAX_KEY < crate::cursor::BOUND_CURSOR_MAGIC,
-            "the highest tag, {TAG_MAX_KEY:#04x}, is below the frame's byte"
-        );
+        const {
+            assert!(
+                TAG_MAX_KEY < crate::cursor::BOUND_CURSOR_MAGIC,
+                "the highest tag is below the frame's byte"
+            );
+        }
         for value in values {
             let key = encode(&value).unwrap();
             assert!(
