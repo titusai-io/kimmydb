@@ -342,6 +342,9 @@ pub enum InvalidateReason {
     ///
     /// [ADR-031]: ../../../docs/decisions.md
     CollectionDropped,
+    /// The physical collection being watched was replaced by a replacing `$out`
+    /// binding its logical name to a newer physical collection (ADR-272).
+    CollectionReplaced,
     /// State this member applied with no event of its own changed what a read of the watched collection returns: a
     /// snapshot page, or a change delivered again (R2). The client reads again. A collection stream alone.
     StateApplied,
@@ -363,6 +366,7 @@ impl InvalidateReason {
             Self::ConsumerLagged => "ConsumerLagged",
             Self::ResumeTokenExpired => "ResumeTokenExpired",
             Self::CollectionDropped => "CollectionDropped",
+            Self::CollectionReplaced => "CollectionReplaced",
             Self::StateApplied => "StateApplied",
         }
     }
@@ -2380,15 +2384,21 @@ impl ChangeStream {
                     self.finished = true;
                     return None;
                 }
-                // A collection buried with no entry (ADR-229). Ended here as the
+                // A collection buried with no entry (ADR-229, ADR-272). Ended here as the
                 // entry of a drop ends it in `accept`, and for the same reason:
                 // everything the client has is of a collection that is gone.
                 Woken::Buried(Ok(notice)) => {
-                    if self.buried.as_ref().is_some_and(|(id, _)| notice.names(*id)) {
+                    if let Some(cause) =
+                        self.buried.as_ref().and_then(|(id, _)| notice.cause_of(*id))
+                    {
                         self.finished = true;
-                        return Some(ChangeEvent::Invalidate {
-                            reason: InvalidateReason::CollectionDropped,
-                        });
+                        let reason = match cause {
+                            crate::BuryCause::BoundOut => InvalidateReason::CollectionReplaced,
+                            crate::BuryCause::Drop
+                            | crate::BuryCause::Doomed
+                            | crate::BuryCause::Orphan => InvalidateReason::CollectionDropped,
+                        };
+                        return Some(ChangeEvent::Invalidate { reason });
                     }
                 }
                 // Missed notices: which collections they named is unknown, so
@@ -2401,19 +2411,31 @@ impl ChangeStream {
                     // write that moves a standing row's `created` sends a notice, so the stream missed one that
                     // concerned it.
                     let kept = self.chain.as_ref().map(|chain| chain.created);
-                    let gone = match id {
-                        Some(id) => crate::engine::blocking(|| engine.collection_by_id(id))
-                            .map(|found| {
-                                found.is_none_or(|row| kept.is_some_and(|kept| kept != row.created))
+                    let gone_reason = match id {
+                        Some(id) => {
+                            crate::engine::blocking(|| -> Result<Option<InvalidateReason>> {
+                                let found = engine.collection_by_id(id)?;
+                                if found
+                                    .is_none_or(|row| kept.is_some_and(|kept| kept != row.created))
+                                {
+                                    let reason = if engine.was_bound_out_by_replace(id)? {
+                                        InvalidateReason::CollectionReplaced
+                                    } else {
+                                        InvalidateReason::CollectionDropped
+                                    };
+                                    Ok(Some(reason))
+                                } else {
+                                    Ok(None)
+                                }
                             })
-                            .unwrap_or(false),
-                        None => false,
+                            .ok()
+                            .flatten()
+                        }
+                        None => None,
                     };
-                    if gone {
+                    if let Some(reason) = gone_reason {
                         self.finished = true;
-                        return Some(ChangeEvent::Invalidate {
-                            reason: InvalidateReason::CollectionDropped,
-                        });
+                        return Some(ChangeEvent::Invalidate { reason });
                     }
                 }
                 Woken::Buried(Err(broadcast::error::RecvError::Closed)) => self.buried = None,
@@ -2440,6 +2462,13 @@ impl ChangeStream {
                 self.ended_by = Some(e);
                 return None;
             }
+        }
+
+        // Swap register entries (`BindCollection`, `AbandonStage`) are never yielded raw to any
+        // stream: a bound-out collection stream ends with a single `CollectionReplaced`
+        // invalidate from the burial notice.
+        if matches!(entry.kind, OpKind::BindCollection | OpKind::AbandonStage) {
+            return None;
         }
 
         // A loss record is told to a client by the member that minted it, once: the entry of its OWN, appended in the transaction
@@ -3038,6 +3067,32 @@ impl Engine {
         })
     }
 
+    /// Whether `id` was buried by a register replacement (`Visible::Bound` now serving its logical
+    /// name), used when a collection stream lagged behind [`Engine::subscribe_buried`].
+    pub(crate) fn was_bound_out_by_replace(&self, id: CollectionId) -> Result<bool> {
+        let txn = self.db().begin_read()?;
+        if crate::ended_marks::marks_of(&txn, id)?.by_register.is_none() {
+            return Ok(false);
+        }
+        let Ok(names) = txn.open_table(tables::REGISTER_NAMES) else {
+            return Ok(false);
+        };
+        let key = id.0.to_be_bytes();
+        let Some(raw) = names.get(key.as_slice())? else {
+            return Ok(false);
+        };
+        let Ok((db, logical, _physical)) = crate::register::names_of(&key, raw.value()) else {
+            return Ok(false);
+        };
+        drop(raw);
+        drop(names);
+        drop(txn);
+        let view = self.webhook_collection_view(&db, &logical)?;
+        Ok(view.cause == crate::RemovalCause::Replaced
+            && view.visible_id != Some(id)
+            && view.physicals.iter().any(|s| s.id == id))
+    }
+
     /// What the register says of the entries of the collection `id` on this member, for a database or cluster stream
     /// (ADR-272, decision 10), with the collection's database and name where they were read from its row. `named`
     /// is its database and name where the stream knows them, which never change for an id: the row is then a point
@@ -3263,16 +3318,24 @@ mod tests {
         assert_eq!(ConsumerLagged.as_str(), "ConsumerLagged");
         assert_eq!(ResumeTokenExpired.as_str(), "ResumeTokenExpired");
         assert_eq!(CollectionDropped.as_str(), "CollectionDropped");
+        assert_eq!(CollectionReplaced.as_str(), "CollectionReplaced");
         assert_eq!(StateApplied.as_str(), "StateApplied");
 
         // Exhaustive by construction: a new variant does not compile until its
         // wire name is decided, and the names must stay distinguishable —
         // two reasons sharing a string is a client that cannot tell "nothing
         // left to watch" from "events existed and you missed them".
-        let all = [ConsumerLagged, ResumeTokenExpired, CollectionDropped, StateApplied];
+        let all = [
+            ConsumerLagged,
+            ResumeTokenExpired,
+            CollectionDropped,
+            CollectionReplaced,
+            StateApplied,
+        ];
         for reason in all {
             match reason {
-                ConsumerLagged | ResumeTokenExpired | CollectionDropped | StateApplied => {}
+                ConsumerLagged | ResumeTokenExpired | CollectionDropped | CollectionReplaced
+                | StateApplied => {}
             }
         }
         let mut names: Vec<_> = all.iter().map(|r| r.as_str()).collect();

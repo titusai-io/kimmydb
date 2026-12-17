@@ -1557,6 +1557,7 @@ async fn a_stream_that_lagged_the_notices(keep: bool) {
             db: "other".into(),
             name: format!("c{n}"),
             ids: vec![CollectionId::derive("other", &format!("c{n}"))],
+            cause: crate::BuryCause::Drop,
         }]);
     }
     if !keep {

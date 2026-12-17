@@ -1281,7 +1281,7 @@ impl Engine {
     /// a time, and none is kept.
     pub fn held_stamps_through(
         &self,
-        collection: CollectionId,
+        collections: &[CollectionId],
         t: Hlc,
         takes: impl Fn(&OplogEntry) -> bool,
     ) -> Result<Vec<Stamp>> {
@@ -1307,7 +1307,7 @@ impl Engine {
                 continue;
             };
             let entry = crate::codec::decode_oplog_entry(key.value(), value.value())?;
-            if entry.collection == collection
+            if collections.contains(&entry.collection)
                 && !entry.kind.is_local_observation()
                 && takes(&entry)
                 && unapplied.get(key.value())?.is_none()

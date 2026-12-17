@@ -5614,6 +5614,7 @@ components:
                 | Value | Meaning |
                 |---|---|
                 | `CollectionDropped` | The collection being watched was dropped, or a sweep of a drop changed it under the stream. Only streams scoped to it end; a node that learns of the drop by replication ends its streams too. A webhook is sent it after the dropped collection's last changes, and its subscription goes on. A receiver that keeps a token can be sent it a second time for one drop, with the same `clusterTime` and another `eventId`, and reads again both times |
+                | `CollectionReplaced` | A replacing `$out` bound a new collection under this name. A collection stream watching the replaced collection ends with this single event and receives no raw bind entry; database and cluster streams keep going. Every webhook subscription on the name is sent it after the replaced collection's last changes, and its subscription goes on with writes to the replacement collection |
                 | `EventsNotRetained` | Webhooks only. The events after the receiver's place can no longer be read |
                 | `ConsumerLagged` | Retention collected the range this stream was about to read |
                 | `ResumeTokenExpired` | The resume point has been collected from the oplog |

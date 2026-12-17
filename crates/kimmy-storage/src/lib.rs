@@ -549,11 +549,13 @@ pub use engine::Arrival;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use engine::{ARMED_FAULT, FailPoint};
 pub use engine::{
+    BuryCause, LIFE_BURIAL_LABELS, OUT_BURIAL_CAUSES, OUT_LOSS_KINDS, SNAPSHOT_SKIP_LABELS,
+};
+pub use engine::{
     CacheReading, DurabilityClass, Engine, NotClosed, OpenOptions, RepairsAtOpen, Resolved,
     WRITER_HOLD_BUCKETS_US, WRITER_HOLD_WARN, WRITER_WAIT_BUCKETS_US, WriterHoldSnapshot,
     WriterHolder, WriterWaitSnapshot, blocking, metered_writer_wait, with_write_wait_budget,
 };
-pub use engine::{LIFE_BURIAL_LABELS, OUT_BURIAL_CAUSES, OUT_LOSS_KINDS, SNAPSHOT_SKIP_LABELS};
 pub use engine::{parse_test_clock_offset_secs, physical_now_ms, set_test_clock_offset_secs};
 pub use error::{Applied, RefusedKind, Result, StopReason, StorageError};
 pub use expiry::{ExpiryOutcome, MAX_EXPIRED_PER_PASS, ttl_indexes};
@@ -566,7 +568,9 @@ pub use index::{
     CandidateOrder, Dropped, IndexScan, IndexScanOutcome, KeyHold, ScanExtras, UnkeyedPage,
 };
 pub use join::FloorAdopted;
-pub use late_drop::{RemovalPending, RemovalTime};
+pub use late_drop::{
+    RemovalCause, RemovalPending, RemovalTime, ServedPhysical, WebhookCollectionView,
+};
 pub use loss_pending::LossRefusal;
 pub use merge::{SinkCounts, SinkMode, SinkOutcome, WhenMatched};
 pub use meta::{

@@ -750,7 +750,7 @@ mod tests {
             }),
             // covers: sync::Engine::held_stamps_through
             ("held_stamps_through", |e, c| {
-                e.held_stamps_through(c.id, Hlc::new(u64::MAX, 0), |_| true).map(drop)
+                e.held_stamps_through(&[c.id], Hlc::new(u64::MAX, 0), |_| true).map(drop)
             }),
             // covers: snapshot::Engine::snapshot_rows
             ("snapshot_page", |e, _| e.snapshot_page(None, None).map(drop)),

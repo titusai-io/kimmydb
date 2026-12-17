@@ -42,12 +42,14 @@ use crate::meta::CollectionMeta;
 use crate::tables;
 
 /// A collection buried without an entry of its own, and every id that went
-/// with it (its vector shadow's included).
+/// with it (its vector shadow's included), together with this member's local
+/// burial cause.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuriedCollection {
     pub db: String,
     pub name: String,
     pub ids: Vec<CollectionId>,
+    pub cause: crate::BuryCause,
 }
 
 /// One notice on [`Engine::subscribe_buried`]: everything one burial, or one
@@ -62,6 +64,11 @@ impl Buried {
     /// Whether `id` is among the ids this notice buried.
     pub fn names(&self, id: CollectionId) -> bool {
         self.collections.iter().any(|c| c.ids.contains(&id))
+    }
+
+    /// Why this member buried `id`, if this notice names it.
+    pub fn cause_of(&self, id: CollectionId) -> Option<crate::BuryCause> {
+        self.collections.iter().find(|c| c.ids.contains(&id)).map(|c| c.cause)
     }
 }
 
@@ -88,8 +95,23 @@ pub(crate) enum Notify<'a> {
 
 impl Notify<'_> {
     pub(crate) fn buried(self, engine: &Engine, db: &str, name: &str, ids: &[CollectionId]) {
-        let item =
-            BuriedCollection { db: db.to_string(), name: name.to_string(), ids: ids.to_vec() };
+        self.buried_with_cause(engine, db, name, ids, crate::BuryCause::Drop);
+    }
+
+    pub(crate) fn buried_with_cause(
+        self,
+        engine: &Engine,
+        db: &str,
+        name: &str,
+        ids: &[CollectionId],
+        cause: crate::BuryCause,
+    ) {
+        let item = BuriedCollection {
+            db: db.to_string(),
+            name: name.to_string(),
+            ids: ids.to_vec(),
+            cause,
+        };
         match self {
             Self::Each => engine.send_buried(vec![item]),
             Self::Collect(into) => into.push(item),

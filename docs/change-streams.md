@@ -383,8 +383,10 @@ so a stream that deliberately skipped history cannot resurrect it by lagging.
 > after the stream began (or after the batch its resume token came from), is a
 > **gap**: events existed and cannot be read, so the stream emits
 > `ConsumerLagged` rather than skipping it silently. What retention removed
-> before a stream began, it reads over (ADR-275). The collection being dropped is an **end**:
-> there is nothing left to watch, and the stream emits `CollectionDropped`. A
+> before a stream began, it reads over (ADR-275). The collection being dropped
+> or replaced is an **end**: there is nothing left on that collection to watch,
+> and the stream emits `CollectionDropped` for a drop or `CollectionReplaced`
+> when a replacing `$out` binds a new physical collection under the name. A
 > change the stream was never handed (below) is the third: `CollectionDropped`
 > for a sweep, `StateApplied` for state applied with no event.
 >
@@ -483,6 +485,15 @@ It had been invisible because change streams filter schema entries out, so
 invisible the moment a drop became something a stream cares about. The
 cluster harness is what found it: a single node applies its own drop directly,
 so no in-process test could have.
+
+### A replacing `$out` ends collection streams with `CollectionReplaced`
+
+When a replacing `$out` binds a stage to a collection name ([ADR-272](decisions.md)),
+the physical collection that previously served the name is buried as replaced. Any
+open collection stream on that physical collection ends with a single
+`Invalidate{CollectionReplaced}` event and is never handed a raw bind entry. Even if
+the stream lags behind burial notifications, it still ends with `CollectionReplaced`.
+Database- and cluster-scoped streams are not ended by a replacement.
 
 ### A collection a database's drop buries ends streams too
 
