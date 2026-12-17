@@ -1472,6 +1472,8 @@ impl Engine {
     /// Whether `coll` is the collection that stands under its name, read in the caller's write
     /// transaction.
     fn collection_stands(&self, txn: &WriteTxn<'_>, coll: &CollectionMeta) -> Result<bool> {
+        #[cfg(test)]
+        crate::expiry::hooks::liveness_read(self.writer_held_by_expiry());
         let collections = txn.open_table(tables::COLLECTIONS)?;
         Ok(match collections.get((coll.db.as_str(), coll.name.as_str()))? {
             Some(raw) => {
