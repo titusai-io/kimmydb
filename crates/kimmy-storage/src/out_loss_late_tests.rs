@@ -13,7 +13,7 @@ use crate::out_loss::{Carried, Record};
 const DB: &str = "app";
 
 /// The records `e` holds in `which`, as (document, lost write's stamp wall, body).
-fn records(e: &Engine, which: Carried) -> Vec<Record> {
+pub(crate) fn records(e: &Engine, which: Carried) -> Vec<Record> {
     let txn = e.db().begin_read().unwrap();
     crate::out_loss::carried_rows(&txn, which)
         .unwrap()
@@ -25,7 +25,7 @@ fn records(e: &Engine, which: Carried) -> Vec<Record> {
         .collect()
 }
 
-fn of_kind(e: &Engine, kind: OpKind) -> Vec<OplogEntry> {
+pub(crate) fn of_kind(e: &Engine, kind: OpKind) -> Vec<OplogEntry> {
     let txn = e.db().begin_read().unwrap();
     let table = txn.open_table(crate::tables::OPLOG).unwrap();
     table
@@ -39,12 +39,12 @@ fn of_kind(e: &Engine, kind: OpKind) -> Vec<OplogEntry> {
         .collect()
 }
 
-fn late_writes(e: &Engine) -> u64 {
+pub(crate) fn late_writes(e: &Engine) -> u64 {
     e.out_loss_records().into_iter().find(|(kind, _)| *kind == "late_write").unwrap().1
 }
 
 /// A wall time above everything `m` holds: its own writes and the stage's creation.
-fn above_all_of(m: &Engine) -> u64 {
+pub(crate) fn above_all_of(m: &Engine) -> u64 {
     crate::gone_arm_guard_tests::everything(m)
         .iter()
         .map(|entry| entry.stamp.hlc.wall_ms)
@@ -54,7 +54,11 @@ fn above_all_of(m: &Engine) -> u64 {
 }
 
 /// The record `e` holds in effect of the lost write `write`, of document 1 of `app.orders`.
-fn the_record_of(write: &OplogEntry, image: Option<bson::Document>, cut: bool) -> OutLoss {
+pub(crate) fn the_record_of(
+    write: &OplogEntry,
+    image: Option<bson::Document>,
+    cut: bool,
+) -> OutLoss {
     OutLoss {
         db: DB.into(),
         name: "orders".into(),
