@@ -549,9 +549,22 @@ so no in-process test could have.
 When a replacing `$out` binds a stage to a collection name ([ADR-272](decisions.md)),
 the physical collection that previously served the name is buried as replaced. Any
 open collection stream on that physical collection ends with a single
-`Invalidate{CollectionReplaced}` event and is never handed a raw bind entry. Even if
-the stream lags behind burial notifications, it still ends with `CollectionReplaced`.
-Database- and cluster-scoped streams are not ended by a replacement.
+`Invalidate{CollectionReplaced}` event and is never handed a raw bind entry. A stream
+that lagged behind the member's burial notices is judged from the member's register
+instead, and ends with the same reason where the replacement is the name's latest
+removal on that member. Database- and cluster-scoped streams are not ended by a
+replacement.
+
+**The reason is the member's own.** A member tells the end of a stream from what its
+register holds when the stream ends. A member that holds the bind and no later removal
+of the name says `CollectionReplaced`. A member that has also learned of a later drop
+of the name (the replacement dropped, or its database dropped) before it told the end
+says `CollectionDropped`, for the same stream and the same bind. Streams of one
+collection on two members can therefore end with different reasons, and the reason
+carries no more than that. What the client does is the same for both: read the
+collection again, and open a new stream. A resume token from before the end is
+refused as expired (`410 resume_token_expired`), because the stream's chain followed the
+collection the bind replaced.
 
 ### A collection a database's drop buries ends streams too
 
