@@ -110,8 +110,15 @@ struct Lowering {
 }
 
 fn lowering() -> Lowering {
+    lowering_after(|_, _| ())
+}
+
+/// [`lowering`] on a member `before` has been given first: it is run on the member and the world before the member takes the stage's
+/// binding, so what it writes is stamped before the binding is.
+fn lowering_after(before: impl FnOnce(&Engine, &crate::gone_arm_guard_tests::World)) -> Lowering {
     let w = world();
     let (m, dir) = unflipped(&w);
+    before(&m, &w);
     let (b, _db) = engine();
     let other = "orders.__stg.b1";
     let deadline = Hlc::new(crate::physical_now_ms() + 60_000, 0);
@@ -588,4 +595,144 @@ fn a_version_below_the_collected_horizon_is_still_judged_once() {
 
     assert_eq!(retained(&m).len(), 0, "not kept");
     assert_eq!(records(&m).len(), 1, "and reported");
+}
+
+/// The entries this member keeps as never applied that are writes to a buried physical: three versions below the binding, each kept.
+fn three_kept_entries(l: &Lowering) -> Vec<OplogEntry> {
+    let kept: Vec<OplogEntry> =
+        (150..153).map(|ms| write_to(&l.w, identity(), l.at + ms)).collect();
+    for entry in &kept {
+        window(&l.m, std::slice::from_ref(entry));
+    }
+    kept
+}
+
+/// A page's carry reads at most 4096 rows of the entries kept as never applied, wanted or not, and names the last one it read: a log
+/// with more unrelated entries than that before the entries of a buried physical carries none of them on the first page, and all of
+/// them on the next.
+#[test]
+fn a_page_reads_at_most_4096_kept_entries_and_the_next_page_goes_on_from_the_last() {
+    const CAP: usize = 4096;
+    // more unrelated entries than a page reads, stamped before the kept ones: writes to a collection whose drop came later, kept as
+    // history
+    let l = lowering_after(|m, w| {
+        let gone = m.create_collection(DB, "gone").unwrap();
+        let history: Vec<OplogEntry> = (0..CAP as u16 + 64)
+            .map(|i| {
+                let mut old = write_to(w, gone.id, gone.created.wall_ms + 1);
+                old.stamp =
+                    Stamp::new(Hlc::new(gone.created.wall_ms + 1, i), w.a.node_id(), w.a.epoch());
+                old
+            })
+            .collect();
+        let dropped = crate::engine::ddl_entry(
+            crate::gone_arm_guard_tests::stamp_at(&w.a, gone.created.wall_ms + 2),
+            OpKind::DropCollection,
+            gone.id,
+            &kimmy_core::CollectionRef::new(DB, "gone"),
+        )
+        .unwrap();
+        window(m, std::slice::from_ref(&dropped));
+        window(m, &history);
+    });
+    let kept = three_kept_entries(&l);
+    let txn = l.m.db().begin_read().unwrap();
+    let kept_as_never_applied =
+        redb::ReadableTableMetadata::len(&txn.open_table(crate::tables::OPLOG_UNAPPLIED).unwrap())
+            .unwrap();
+    assert!(
+        kept_as_never_applied > (CAP + kept.len()) as u64,
+        "premise: more entries precede the kept ones than a page reads"
+    );
+
+    let mut first = Vec::new();
+    let mut used = 0;
+    let cursor = crate::out_retained::carry_kept_entries(
+        &txn,
+        None,
+        usize::MAX / 2,
+        &mut first,
+        &mut used,
+        0,
+    )
+    .unwrap()
+    .expect("the page stopped at what it read");
+    assert!(first.is_empty(), "the first page carries none of the entries of the buried physical");
+    assert_eq!(cursor.0, crate::snapshot::CARRY_OUT_KEPT_ENTRY);
+
+    let mut next = Vec::new();
+    let end = crate::out_retained::carry_kept_entries(
+        &txn,
+        Some(cursor.1.as_slice()),
+        usize::MAX / 2,
+        &mut next,
+        &mut used,
+        0,
+    )
+    .unwrap();
+    assert!(end.is_none(), "the next page reads the rest");
+    let carried: Vec<Vec<u8>> = next.into_iter().map(|(_, key, _)| key).collect();
+    let wanted: Vec<Vec<u8>> =
+        kept.iter().map(|entry| crate::codec::oplog_key(&entry.stamp).to_vec()).collect();
+    assert_eq!(carried, wanted, "and carries each of them");
+}
+
+/// A carry cut by a page's room names the last row it took, so that the next page begins after that row and every row arrives once.
+#[test]
+fn a_room_that_cuts_the_kept_entries_carry_loses_no_row_and_repeats_none() {
+    let l = lowering();
+    let kept = three_kept_entries(&l);
+    let txn = l.m.db().begin_read().unwrap();
+    let mut arrived: Vec<Vec<u8>> = Vec::new();
+    let mut from: Option<Vec<u8>> = None;
+    for _ in 0..10 {
+        let (mut rows, mut used) = (Vec::new(), 0);
+        let cut = crate::out_retained::carry_kept_entries(
+            &txn,
+            from.as_deref(),
+            1,
+            &mut rows,
+            &mut used,
+            0,
+        )
+        .unwrap();
+        arrived.extend(rows.into_iter().map(|(_, key, _)| key));
+        match cut {
+            Some((_, cursor)) => from = Some(cursor),
+            None => break,
+        }
+    }
+    let wanted: Vec<Vec<u8>> =
+        kept.iter().map(|entry| crate::codec::oplog_key(&entry.stamp).to_vec()).collect();
+    assert_eq!(arrived, wanted, "every kept entry arrives once, in order, over pages of one row");
+}
+
+/// The same for the kept versions a page carries from their table.
+#[test]
+fn a_room_that_cuts_the_kept_versions_carry_loses_no_row_and_repeats_none() {
+    let l = lowering();
+    let (s, _ds) = engine();
+    let versions: Vec<OplogEntry> =
+        (150..153).map(|ms| write_to(&l.w, identity(), l.at + ms)).collect();
+    apply(&l.m, &s, &page_of(&s, versions.iter().map(doc_of).collect(), Vec::new()));
+    assert_eq!(retained(&l.m).len(), 3, "premise");
+    let txn = l.m.db().begin_read().unwrap();
+    let mut arrived: Vec<Vec<u8>> = Vec::new();
+    let mut from: Option<Vec<u8>> = None;
+    for _ in 0..10 {
+        let (mut rows, mut used) = (Vec::new(), 0);
+        let cut =
+            crate::out_retained::carry_retained(&txn, from.as_deref(), 1, &mut rows, &mut used, 0)
+                .unwrap();
+        arrived.extend(rows.into_iter().map(|(_, key, _)| key));
+        match cut {
+            Some((_, cursor)) => from = Some(cursor),
+            None => break,
+        }
+    }
+    let wanted: Vec<Vec<u8>> = versions
+        .iter()
+        .map(|entry| crate::out_retained::key_of(identity(), &entry.stamp).to_vec())
+        .collect();
+    assert_eq!(arrived, wanted, "every kept version arrives once, in order, over pages of one row");
 }
