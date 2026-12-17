@@ -247,3 +247,62 @@ fn a_delete_that_superseded_the_held_entry_drops_its_mark_too() {
     );
     assert!(c.held_marks_covered_by(&c.witnessed_vector().unwrap()).unwrap().is_empty());
 }
+
+/// `held_stamps_through` answers for every collection it is asked about and for no other: a webhook of a name that was bound
+/// to a stage asks about the identity and each stage the name was served by, and the changes of any of them held above the
+/// cap must hold back the removal's `invalidate`. A walk that read one id, or none, would let it go past them.
+#[test]
+fn the_stamps_held_through_a_time_are_those_of_each_collection_asked_about() {
+    let (a, _da) = engine();
+    let (c, _dc) = engine();
+    for name in ["orders", "returns", "refunds"] {
+        a.create_collection("shop", name).unwrap();
+    }
+    let creations = a.entries_for_peer(Hlc::ZERO, 10_000, crate::WalkScope::Background).unwrap();
+    c.apply_batch(&creations.entries).unwrap();
+    let after = creations.entries.last().unwrap().stamp;
+    let held_of = |name: &str, id: i64| {
+        let on_a = a.get_collection("shop", name).unwrap();
+        let on_c = c.get_collection("shop", name).unwrap();
+        later();
+        a.insert(&on_a, doc! { "_id": id, "v": 1 }).unwrap();
+        let entry = a
+            .entries_for_peer(Hlc::ZERO, 10_000, crate::WalkScope::Background)
+            .unwrap()
+            .entries
+            .into_iter()
+            .rfind(|e| e.stamp > after && e.collection == on_a.id)
+            .unwrap();
+        c.apply_held_for_test(&on_c, &entry).unwrap();
+        entry
+    };
+    let orders = held_of("orders", 1);
+    let returns = held_of("returns", 2);
+    let refunds = held_of("refunds", 3);
+    assert_eq!(c.held_len().unwrap(), 3, "premise: three marks, one for each collection");
+    let through =
+        |ids: &[kimmy_core::CollectionId], t: Hlc| c.held_stamps_through(ids, t, |_| true).unwrap();
+    let ids = [orders.collection, returns.collection, refunds.collection];
+    assert_eq!(
+        through(&ids, Hlc::new(u64::MAX, 0)),
+        vec![orders.stamp, returns.stamp, refunds.stamp],
+        "every collection asked about is answered, in stamp order"
+    );
+    assert_eq!(
+        through(&ids[1..], Hlc::new(u64::MAX, 0)),
+        vec![returns.stamp, refunds.stamp],
+        "and the one left out is not"
+    );
+    assert_eq!(through(&ids[..1], Hlc::new(u64::MAX, 0)), vec![orders.stamp]);
+    assert_eq!(
+        through(&[ids[2], ids[0]], Hlc::new(u64::MAX, 0)),
+        vec![orders.stamp, refunds.stamp],
+        "the order the ids are named in does not matter"
+    );
+    assert!(through(&[], Hlc::new(u64::MAX, 0)).is_empty(), "no collection, no stamp");
+    assert_eq!(
+        through(&ids, returns.stamp.hlc),
+        vec![orders.stamp, returns.stamp],
+        "a stamp above the time is left out, one at it is not"
+    );
+}

@@ -1023,3 +1023,73 @@ fn a_drop_below_a_held_stage_of_a_name_whose_identity_is_absent_is_an_ordinary_d
     window(&m, std::slice::from_ref(&drop));
     assert!(register_events(&m).is_empty(), "no register event: the stage is above the drop");
 }
+
+// -- What a webhook's view of a swapped name takes as the name's own (ADR-272, decision 10) -----------------------------------
+
+/// An entry of `id`'s kind and body, as another stamp would have made it.
+fn at_wall(entry: &OplogEntry, wall_ms: u64) -> OplogEntry {
+    OplogEntry {
+        stamp: Stamp::new(Hlc::new(wall_ms, 0), entry.stamp.node, entry.stamp.epoch),
+        ..entry.clone()
+    }
+}
+
+/// The newest insert of `collection` in `e`'s log.
+fn insert_of(e: &Engine, collection: CollectionId) -> OplogEntry {
+    everything(e)
+        .into_iter()
+        .filter(|x| x.collection == collection && x.kind == OpKind::Insert)
+        .max_by_key(|x| x.stamp)
+        .expect("an insert of the collection is in the log")
+}
+
+#[test]
+fn a_view_of_a_flipped_name_takes_the_identity_below_the_bind_and_the_stage_above_it() {
+    let w = world();
+    let (b, _d) = flipped(&w);
+    let (identity, stage) = (CollectionId::derive(DB, "orders"), CollectionId::derive(DB, STAGE));
+    let bind = w.bind.stamp.hlc;
+    let view = b.webhook_collection_view(DB, "orders").unwrap();
+    assert_eq!(
+        (view.removal, view.cause, view.visible_id),
+        (crate::RemovalTime::Complete(bind), crate::RemovalCause::Replaced, Some(stage)),
+        "the removal is the bind's, and the stage serves the name"
+    );
+    // The identity's own write, made here after the flip was known to the author and stamped above the bind: a late write
+    // of a collection that was replaced.
+    let late = insert_of(&b, identity);
+    assert!(late.stamp.hlc > bind, "premise: the identity's write is above the bind");
+    assert!(
+        !view.matches_entry(&late),
+        "a late write of the replaced collection is not the name's"
+    );
+    let early = at_wall(&late, bind.wall_ms - 1);
+    assert!(view.matches_entry(&early), "a write of the replaced collection below the bind is");
+    let at_the_bind = at_wall(&late, bind.wall_ms);
+    assert!(
+        view.matches_entry(&at_the_bind),
+        "and one at the bind is: the bind's own time is the removal's"
+    );
+
+    let on_stage = {
+        let served = b.resolve(DB, "orders").unwrap();
+        b.insert(&served.meta, doc! { "_id": 7, "v": "after" }).unwrap();
+        insert_of(&b, stage)
+    };
+    assert!(
+        view.matches_entry(&on_stage),
+        "a write to the serving stage above the bind is the name's"
+    );
+    assert!(
+        !view.matches_entry(&at_wall(&on_stage, bind.wall_ms)),
+        "a staged write at the bind is not: the stage's creation and its fill are not the name's"
+    );
+    assert!(!view.matches_entry(&at_wall(&on_stage, bind.wall_ms - 1)), "nor one below it");
+    let unbound = OplogEntry {
+        collection: CollectionId::derive(DB, "orders.__stg.other"),
+        ..on_stage.clone()
+    };
+    assert!(!view.matches_entry(&unbound), "an unbound stage's write is never the name's");
+}
+
+

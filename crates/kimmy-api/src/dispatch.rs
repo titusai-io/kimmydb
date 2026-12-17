@@ -13981,4 +13981,139 @@ pub(crate) mod tests {
             post_rx.applied()
         );
     }
+
+    /// A write to the replaced collection that is stamped above the bind and reaches the delivering member after the flip is
+    /// not delivered, to either kind of receiver: the collection the name answers with is the stage, and the late write is
+    /// lost by the flip, as a stream of the name does not hand it either. A write to the stage after the flip, made on the
+    /// same member afterwards, is.
+    #[tokio::test]
+    async fn a_late_write_to_the_replaced_collection_above_the_bind_is_not_delivered_after_the_flip()
+     {
+        let (sd, cd, ad) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let s = crate::state::tests::a_state(&sd);
+        let author = crate::state::tests::a_state(&cd);
+        let unflipped = crate::state::tests::a_state(&ad);
+        s.engine.create_collection("shop", "orders").unwrap();
+        unflipped.engine.create_collection("shop", "orders").unwrap();
+        let (keep_addr, keep_rx) = a_keeping_receiver().await;
+        let (bare_addr, bare_rx) = a_telling_receiver().await;
+        register_seeded(&s, "wh_late_keep", hook_for(keep_addr, true));
+        register_seeded(&s, "wh_late_bare", hook_for(bare_addr, false));
+        let me = node(0x65);
+        let (stage, stage_entries) =
+            replicate_unbound_stage(&s, &author, "orders.__stg.latewrite1", 10, "staged");
+        let bind_at = bind_orders_stage(&s, &author, &stage_entries, &stage.name);
+        run_swap_passes(&s, me).await;
+        // A member that has not heard of the flip writes to the name, above the bind, and its write reaches S.
+        std::thread::sleep(Duration::from_millis(80));
+        let late = write_visible_order(&unflipped, 99, "late");
+        assert!(late.stamp.hlc > bind_at, "premise: the late write is stamped above the bind");
+        assert_ne!(late.collection, stage.id, "premise: it is a write to the replaced collection");
+        apply_author_entries(&s, std::slice::from_ref(&late));
+        run_swap_passes(&s, me).await;
+        a_moment();
+        write_visible_order(&s, 20, "after");
+        run_swap_passes(&s, me).await;
+        for (leg, events) in [("keeping", keep_rx.applied()), ("tokenless", bare_rx.told_from(0))] {
+            assert!(
+                events.iter().any(|e| e["documentKey"]["_id"] == 20),
+                "premise: the {leg} receiver is sent the write to the stage: {events:?}"
+            );
+            assert!(
+                !events.iter().any(|e| e["documentKey"]["_id"] == 99),
+                "the {leg} receiver is not sent the late write to the replaced collection: {events:?}"
+            );
+        }
+    }
+
+    /// **The mark a webhook owes is that of the physical collection the name is served by.** After a flip the identity is
+    /// buried: its mark is gone with it, and a read by the logical name reaches the stage. A page that applies state to the
+    /// serving stage with no event raises its mark, and the receiver is owed it; read from the identity's own row, nothing
+    /// would be.
+    #[tokio::test]
+    async fn the_mark_a_page_raises_on_the_stage_a_flipped_name_is_served_by_is_owed() {
+        let (sd, cd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let s = crate::state::tests::a_state(&sd);
+        let author = crate::state::tests::a_state(&cd);
+        s.engine.create_collection("shop", "orders").unwrap();
+        // a field collection takes a page's document as state, which raises its mark
+        let stage = author
+            .engine
+            .create_stage(
+                "shop",
+                "orders.__stg.marked1",
+                kimmy_core::MergePolicy::Field,
+                Hlc::new(u64::MAX / 2, 0),
+            )
+            .unwrap();
+        author.engine.insert(&stage, bson::doc! { "_id": 10, "v": "staged" }).unwrap();
+        let stage_entries = author
+            .engine
+            .read_oplog_from(Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+            .unwrap();
+        apply_author_entries(&s, &stage_entries);
+        bind_orders_stage(&s, &author, &stage_entries, &stage.name);
+        let job = Job {
+            id: "wh_marked".to_string(),
+            url: String::new(),
+            secret: String::new(),
+            database: "shop".to_string(),
+            collection: "orders".to_string(),
+            collection_id: kimmy_core::CollectionId::derive("shop", "orders").0,
+            operations: Vec::new(),
+            keeps_token: false,
+        };
+        let pays = |s: &SharedState| {
+            pays_of(s, &job, &VersionVector::new(), &SpanTold::default(), false, &[])
+                .expect("the read is answered")
+        };
+        assert!(
+            s.engine.resolve("shop", "orders").unwrap().meta.mark.for_webhooks().is_none(),
+            "premise: the serving stage has no mark yet"
+        );
+        assert!(pays(&s).due.mark.is_none(), "nothing is owed before a page applies state");
+        // The author writes to the stage, and S takes the stage by a page.
+        a_moment();
+        author.engine.insert(&stage, bson::doc! { "_id": 11, "v": "paged" }).unwrap();
+        // S takes a later write of the author's by a page of another collection first, so the document comes under what S has
+        // already witnessed of the author: as state, with no arrival of its own
+        a_moment();
+        let notes = author
+            .engine
+            .create_collection_with_policy("shop", "notes", kimmy_core::MergePolicy::Field, None)
+            .unwrap();
+        author.engine.insert(&notes, bson::doc! { "_id": 1, "n": 1 }).unwrap();
+        by_pages(&s, &author, notes.id);
+        let late: Vec<_> = author
+            .engine
+            .read_oplog_from(Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+            .unwrap()
+            .into_iter()
+            .filter(|e| {
+                e.collection == stage.id && e.kind.is_document() && !stage_entries.contains(e)
+            })
+            .collect();
+        assert_eq!(late.len(), 1, "premise: the document's own entry is the one S lacks");
+        apply_author_entries(&s, &late);
+        let raised = s.engine.resolve("shop", "orders").unwrap().meta.mark.for_webhooks();
+        assert!(raised.is_some(), "premise: the page raised the serving stage's mark");
+        let owed = pays(&s).due.mark;
+        assert_eq!(
+            owed.map(|(member, time)| (member, Some(time))),
+            Some((s.engine.origin(), raised)),
+            "the receiver is owed the serving stage's mark, as this member's"
+        );
+    }
+
+
+
+
+
+
+
+
 }
