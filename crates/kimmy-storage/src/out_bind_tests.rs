@@ -174,10 +174,9 @@ fn no_product_function_but_the_bind_function_builds_a_binding() {
                     .strip_prefix("fn ")
                     .or_else(|| trimmed.strip_prefix("pub fn "))
                     .or_else(|| trimmed.strip_prefix("pub(crate) fn "))
+                    && let Some(fname) = after_fn.split(['(', '<']).next()
                 {
-                    if let Some(fname) = after_fn.split(['(', '<']).next() {
-                        current_fn = fname.to_string();
-                    }
+                    current_fn = fname.to_string();
                 }
                 if trimmed.contains("CollectionBind {")
                     && !trimmed.starts_with("//")
