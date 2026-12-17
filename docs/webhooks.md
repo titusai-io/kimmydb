@@ -574,10 +574,10 @@ that carries one says `readAgain: null`.
 **A drop and state held without its changes** are told by one event, the drop's: no
 `StateApplied` goes beside it.
 
-**Not told yet: a name replaced in one step.** A collection replaced under its
-name in one step ([ADR-272](decisions.md)'s replacing `$out`) is to be told with
-its own reason when that writer comes. Until it comes, `$out` writes only into a
-new or empty collection, and nothing replaces a name that way.
+**Not told with its own reason yet: a name replaced in one step.** A collection
+replaced under its name in one step ([ADR-272](decisions.md)'s replacing `$out`)
+is to be told by one `invalidate` with the reason `CollectionReplaced`, whatever
+the subscription lists, by a later change.
 
 ---
 
