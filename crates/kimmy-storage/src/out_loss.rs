@@ -394,13 +394,17 @@ pub(crate) fn merge_granted(
 }
 
 /// What a row of [`tables::OUT_LATE_FROM`] holds for a physical a register event superseded here: the stamp above which a write to it is
-/// late, and the names of the logical name it is a physical of, which a record of a late write carries.
+/// late, the names of the logical name it is a physical of, which a record of a late write carries, and, while its stored rows are
+/// owed a walk, where that walk stands.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct LateFrom {
     #[serde(with = "serde_bytes")]
     superseded: Vec<u8>,
     db: String,
     name: String,
+    /// The scan owed: the key of the last row of the physical the walk judged, empty before the first. `None` when no walk is owed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    walk: Option<serde_bytes::ByteBuf>,
 }
 
 impl LateFrom {
@@ -409,14 +413,68 @@ impl LateFrom {
     }
 }
 
-fn late_from(txn: &redb::WriteTransaction, physical: CollectionId) -> Result<Option<LateFrom>> {
+fn decode_late_from(raw: &[u8]) -> Result<LateFrom> {
+    bson::deserialize_from_slice(raw).map_err(|_| damaged("a late-from row that does not decode"))
+}
+
+/// Whether the late-from row `raw` says a walk of its physical's stored rows is owed.
+pub(crate) fn walk_owed(raw: &[u8]) -> Result<bool> {
+    Ok(decode_late_from(raw)?.walk.is_some())
+}
+
+fn late_from(txn: &WriteTxn<'_>, physical: CollectionId) -> Result<Option<LateFrom>> {
     let row =
         txn.open_table(tables::OUT_LATE_FROM)?.get(physical.0)?.map(|raw| raw.value().to_vec());
-    row.map(|raw| {
-        bson::deserialize_from_slice(&raw)
-            .map_err(|_| damaged("a late-from row that does not decode"))
+    row.map(|raw| decode_late_from(&raw)).transpose()
+}
+
+fn put_late_from(txn: &WriteTxn<'_>, physical: CollectionId, row: &LateFrom) -> Result<()> {
+    txn.open_table(tables::OUT_LATE_FROM)?
+        .insert(physical.0, bson::serialize_to_vec(row)?.as_slice())?;
+    Ok(())
+}
+
+/// Whether a walk of `physical`'s stored rows is owed, as `txn` sees it.
+pub(crate) fn scan_owed_in(txn: &WriteTxn<'_>, physical: CollectionId) -> Result<bool> {
+    Ok(late_from(txn, physical)?.is_some_and(|row| row.walk.is_some()))
+}
+
+/// What judges the writes of a physical a register event supersedes: that event's arrival, or the open of a store that has no memory of
+/// having judged them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Judging {
+    Event,
+    Open,
+}
+
+/// How many rows of a physical one chunk of the walk judges.
+pub(crate) const LATE_SCAN_CHUNK: usize = 200;
+
+/// Whether retention has collected oplog entries stamped at or above `stamp`, so that the oplog no longer holds every write made to
+/// a physical after it.
+fn retention_collected_above(txn: &WriteTxn<'_>, stamp: &Stamp) -> Result<bool> {
+    let collected = match txn.open_table(tables::META)?.get(tables::META_OPLOG_COLLECTED_THROUGH)? {
+        Some(raw) => crate::codec::decode_oplog_key(raw.value())?.hlc,
+        None => kimmy_core::Hlc::ZERO,
+    };
+    Ok(collected >= stamp.hlc)
+}
+
+/// Whether a record stored for `physical` is stamped at or above `hlc`, by the physical's digest row, which holds the highest record
+/// stamp per origin and never falls, and by what this transaction has yet to write into it. A physical with no digest row may hold one.
+fn stored_at_or_above(
+    txn: &WriteTxn<'_>,
+    physical: CollectionId,
+    hlc: kimmy_core::Hlc,
+) -> Result<bool> {
+    if txn.live_counts().lock().raised_at_or_above(physical.0, hlc) {
+        return Ok(true);
+    }
+    let rows = txn.open_table(tables::LIVE_DIGESTS)?;
+    Ok(match crate::live_digest::kept_row(&rows, physical.0)? {
+        Some(row) => row.maxw.values().any(|stored| *stored >= hlc),
+        None => true,
     })
-    .transpose()
 }
 
 /// The record of the late write `entry` of a `document` collection, a physical of `db.name`: its post-image cut as every minter cuts
@@ -467,6 +525,17 @@ fn loss_of_row(
     ))
 }
 
+/// Where the walk of `physical`'s stored rows stands: `None` when none is owed, else the key of the last row judged (empty before the
+/// first).
+#[cfg(test)]
+pub(crate) fn walk_cursor_for_test(e: &crate::Engine, physical: CollectionId) -> Option<Vec<u8>> {
+    use redb::ReadableDatabase as _;
+    let txn = e.db().begin_read().unwrap();
+    let rows = txn.open_table(tables::OUT_LATE_FROM).unwrap();
+    let raw = rows.get(physical.0).unwrap()?.value().to_vec();
+    decode_late_from(&raw).unwrap().walk.map(|cursor| cursor.into_vec())
+}
+
 /// Keep, for `physical`, the stamp above which a write to it is late, as the settle pass keeps it for a physical a register event
 /// supersedes: a store where that physical is still alive.
 #[cfg(test)]
@@ -481,12 +550,10 @@ pub(crate) fn note_late_from_for_test(
         superseded: crate::codec::oplog_key(superseded).to_vec(),
         db: db.into(),
         name: name.into(),
+        walk: None,
     };
     let txn = e.begin_write(crate::WriterHolder::Ddl).unwrap();
-    txn.open_table(tables::OUT_LATE_FROM)
-        .unwrap()
-        .insert(physical.0, bson::serialize_to_vec(&row).unwrap().as_slice())
-        .unwrap();
+    put_late_from(&txn, physical, &row).unwrap();
     txn.commit().unwrap();
 }
 
@@ -510,39 +577,65 @@ impl crate::Engine {
     }
 
     /// An event's arrival (ADR-272, decision 8): for each physical of `db.logical` that the events in effect here supersede, the stamp
-    /// above which a write to it is late is kept, and when it is new or lower than the one kept, the writes to that physical this member
-    /// holds above it, and not above the one kept (those were judged against it), are judged late and their records minted, in the
-    /// settle pass's transaction. The writes are those of the oplog, applied and kept alike; and when retention has collected entries
-    /// above the stamp, the physical's stored rows too, whose versions are the newest of each document.
+    /// above which a write to it is late is kept, and when it is new or lower than the one kept, the writes to that physical this
+    /// member holds above it, and not above the one kept (those were judged against it), are judged late and their records minted, in
+    /// the settle pass's transaction: the writes of the oplog, applied and kept alike. When retention has collected entries above the
+    /// stamp, the oplog no longer holds every write, and the rows the physical stores are owed a walk: a mark in the physical's row,
+    /// which the purger reads and walks in chunks of their own before it takes the physical. An event that lowers the stamp starts
+    /// the walk again, since it makes late the rows between the two stamps, which a walk already past them has not judged.
     pub(crate) fn judge_superseded_in(
         &self,
         txn: &WriteTxn<'_>,
         db: &str,
         logical: &str,
         answer: &kimmy_core::register_function::Answer,
+        at: Judging,
     ) -> Result<()> {
         for (physical_name, superseded) in &answer.superseded {
             let Some(superseded) = *superseded else { continue };
             let physical = CollectionId::derive(db, physical_name);
-            let held = late_from(txn, physical)?.map(|row| row.superseded()).transpose()?;
+            let kept = late_from(txn, physical)?;
+            let held = kept.as_ref().map(LateFrom::superseded).transpose()?;
             if held.is_some_and(|held| held <= superseded) {
                 continue;
             }
-            let row = LateFrom {
-                superseded: crate::codec::oplog_key(&superseded).to_vec(),
-                db: db.into(),
-                name: logical.into(),
+            // a store that opens with no memory of what it judged holds the oplog as its backup carried it, with the records of what
+            // the source judged: the rows alone are owed
+            let oplog_holds_every_write = match at {
+                Judging::Event => {
+                    self.judge_oplog_above(txn, db, logical, physical, superseded, held)?;
+                    !retention_collected_above(txn, &superseded)?
+                }
+                Judging::Open => false,
             };
-            txn.open_table(tables::OUT_LATE_FROM)?
-                .insert(physical.0, bson::serialize_to_vec(&row)?.as_slice())?;
-            self.judge_held_writes_in(txn, db, logical, physical, superseded, held)?;
+            let rows_to_walk = !oplog_holds_every_write
+                && txn
+                    .open_table(tables::DOCS)?
+                    .range(crate::engine::doc_range(physical))?
+                    .next()
+                    .is_some();
+            let walk = if rows_to_walk {
+                Some(serde_bytes::ByteBuf::new())
+            } else {
+                kept.and_then(|row| row.walk)
+            };
+            put_late_from(
+                txn,
+                physical,
+                &LateFrom {
+                    superseded: crate::codec::oplog_key(&superseded).to_vec(),
+                    db: db.into(),
+                    name: logical.into(),
+                    walk,
+                },
+            )?;
         }
         Ok(())
     }
 
-    /// At the open of a store that had no late-from table (a restored one's: a backup does not carry it): every swapped name's writes
-    /// are judged against the events in effect here, as an event's arrival judges them, so a late write held, or one that arrives
-    /// later, is reported as on any member. Commits nothing when the register names no swapped name.
+    /// At the open of a store that had no late-from table (a restored one's: a backup does not carry it): every swapped name's events
+    /// are judged as their arrival judges them, so each physical they supersede is owed its walk and a late write that arrives later
+    /// is reported as on any member. Walks nothing: the purger does. Commits nothing when the register names no swapped name.
     pub(crate) fn judge_late_writes_at_open(&self) -> Result<()> {
         let txn = self.begin_write(crate::WriterHolder::Ddl)?;
         let names = crate::register::identity_names(&txn)?;
@@ -551,14 +644,16 @@ impl crate::Engine {
         }
         for (db, logical) in &names {
             let (answer, _, _) = crate::ended_marks::fold_of_what_is_held(&txn, db, logical)?;
-            self.judge_superseded_in(&txn, db, logical, &answer)?;
+            self.judge_superseded_in(&txn, db, logical, &answer, Judging::Open)?;
         }
         txn.commit()
     }
 
-    /// The writes to `physical` this member holds stamped above `from` and at or below `through` (all above `from` with none), each
-    /// judged late and its record minted.
-    fn judge_held_writes_in(
+    /// The writes to `physical` this member's oplog holds stamped above `from` and at or below `through` (all above `from` with none),
+    /// each judged late and its record minted. The entries kept as never applied are read first, and always; the others only when
+    /// something stored for the physical is stamped at or above `from`, which the physical's digest row says (or this transaction has
+    /// yet to write into it), or when it has none.
+    fn judge_oplog_above(
         &self,
         txn: &WriteTxn<'_>,
         db: &str,
@@ -568,45 +663,34 @@ impl crate::Engine {
         through: Option<Stamp>,
     ) -> Result<()> {
         use std::ops::Bound;
-        let below = |stamp: &Stamp| through.is_none_or(|through| *stamp <= through);
+        let start = crate::codec::oplog_key(&from);
+        let end = through.map(|through| crate::codec::oplog_key(&through));
+        let upper = || match &end {
+            Some(end) => Bound::Included(end.as_slice()),
+            None => Bound::Unbounded,
+        };
         let mut found: Vec<(kimmy_core::DocId, OutLoss)> = Vec::new();
+        let mut take = |entry: &OplogEntry| {
+            if entry.collection == physical
+                && let (Some(loss), Some(id)) =
+                    (loss_of_write(db, logical, entry), entry.doc_id.clone())
+            {
+                found.push((id, loss));
+            }
+        };
         {
-            let start = crate::codec::oplog_key(&from);
-            let end = through.map(|through| crate::codec::oplog_key(&through));
             let oplog = txn.open_table(tables::OPLOG)?;
-            let upper = match &end {
-                Some(end) => Bound::Included(end.as_slice()),
-                None => Bound::Unbounded,
-            };
-            for row in oplog.range((Bound::Excluded(start.as_slice()), upper))? {
-                let (key, value) = row?;
-                let entry = crate::codec::decode_oplog_entry(key.value(), value.value())?;
-                if entry.collection != physical {
-                    continue;
-                }
-                if let (Some(loss), Some(id)) =
-                    (loss_of_write(db, logical, &entry), entry.doc_id.clone())
-                {
-                    found.push((id, loss));
+            let unapplied = txn.open_table(tables::OPLOG_UNAPPLIED)?;
+            for row in unapplied.range((Bound::Excluded(start.as_slice()), upper()))? {
+                let (key, _) = row?;
+                if let Some(raw) = oplog.get(key.value())? {
+                    take(&crate::codec::decode_oplog_entry(key.value(), raw.value())?);
                 }
             }
-        }
-        // the versions retention has collected are found in the rows the physical stores, each the newest of its document
-        let collected =
-            match txn.open_table(tables::META)?.get(tables::META_OPLOG_COLLECTED_THROUGH)? {
-                Some(raw) => crate::codec::decode_oplog_key(raw.value())?.hlc,
-                None => kimmy_core::Hlc::ZERO,
-            };
-        if collected >= from.hlc {
-            let docs = txn.open_table(tables::DOCS)?;
-            for row in docs.range(crate::engine::doc_range(physical))? {
-                let (_, value) = row?;
-                let record = crate::codec::decode_doc_record_with_meta(value.value())?;
-                if record.stamp > from
-                    && below(&record.stamp)
-                    && let Some(found_here) = loss_of_row(db, logical, physical, &record)
-                {
-                    found.push(found_here);
+            if stored_at_or_above(txn, physical, from.hlc)? {
+                for row in oplog.range((Bound::Excluded(start.as_slice()), upper()))? {
+                    let (key, value) = row?;
+                    take(&crate::codec::decode_oplog_entry(key.value(), value.value())?);
                 }
             }
         }
@@ -614,6 +698,52 @@ impl crate::Engine {
             self.mint_out_loss_in_txn(txn, &id, loss)?;
         }
         Ok(())
+    }
+
+    /// One chunk of the walk of `physical`'s stored rows that its row in [`tables::OUT_LATE_FROM`] says is owed: at most `rows` rows
+    /// from where the last chunk left off, each one stamped above the physical's late-from stamp judged late and its record minted,
+    /// in a transaction of its own. The last chunk clears the mark, which is what lets the purger take the physical. `true` when no
+    /// walk is owed any more. Asks the stop first, and is let go of between chunks.
+    pub(crate) fn scan_chunk(&self, physical: CollectionId, rows: usize) -> Result<bool> {
+        self.check_walk(crate::WalkScope::Background)?;
+        let txn = self.begin_write(crate::WriterHolder::Drop)?;
+        let Some(mut row) = late_from(&txn, physical)? else {
+            txn.abort()?;
+            return Ok(true);
+        };
+        let Some(cursor) = row.walk.take() else {
+            txn.abort()?;
+            return Ok(true);
+        };
+        let from = row.superseded()?;
+        let mut found: Vec<(kimmy_core::DocId, OutLoss)> = Vec::new();
+        let mut last: Option<Vec<u8>> = None;
+        let mut visited = 0usize;
+        {
+            let docs = txn.open_table(tables::DOCS)?;
+            let after = (!cursor.is_empty()).then_some(cursor.as_ref());
+            for entry in docs.range(crate::engine::doc_range_after(physical, after))?.take(rows) {
+                let (key, value) = entry?;
+                visited += 1;
+                last = Some(key.value().1.to_vec());
+                let record = crate::codec::decode_doc_record_with_meta(value.value())?;
+                if record.stamp > from
+                    && let Some(found_here) = loss_of_row(&row.db, &row.name, physical, &record)
+                {
+                    found.push(found_here);
+                }
+            }
+        }
+        for (id, loss) in found {
+            self.mint_out_loss_in_txn(&txn, &id, loss)?;
+        }
+        let done = visited < rows;
+        if !done {
+            row.walk = last.map(serde_bytes::ByteBuf::from);
+        }
+        put_late_from(&txn, physical, &row)?;
+        txn.commit()?;
+        Ok(done)
     }
 
     /// Mint the record of a late write this member found, in the transaction that found it (ADR-272, decision 8): under this member's

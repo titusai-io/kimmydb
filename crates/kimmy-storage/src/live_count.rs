@@ -188,6 +188,11 @@ impl Pending {
     #[cfg(kimmy_bench_no_live_counts)]
     fn bare(&mut self, _collection: u64, _stamp: &kimmy_core::Stamp) {}
 
+    /// Whether this transaction has yet to write into `collection`'s digest row a record stamp of `hlc` or above.
+    pub(crate) fn raised_at_or_above(&self, collection: u64, hlc: kimmy_core::Hlc) -> bool {
+        self.digests.get(&collection).is_some_and(|delta| delta.raised_at_or_above(hlc))
+    }
+
     /// The last chunk of a drop purge of `collection`: its digest row goes
     /// with the flush: the ranges are exhausted, so no record is left under it.
     pub(crate) fn forget_digest(&mut self, collection: u64) {
