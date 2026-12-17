@@ -39,6 +39,7 @@ const STOP_AWARE_WALKS: &[&str] = &[
     // A client's backup: the whole store.
     "backup::Engine::backup_to",
     // Request scans of documents and of the oplog.
+    "docs::Engine::collection_doc_stats_in",
     "docs::Engine::for_each_doc_or_undecodable",
     "docs::Engine::for_each_version_after",
     // One document's vector chunks, its run and its 0.50 ids, in one read

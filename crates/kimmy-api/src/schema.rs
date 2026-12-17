@@ -117,17 +117,19 @@ pub fn describe_collection(
 
     let mut indexes = Vec::with_capacity(meta.indexes.len());
     // Each count walks its run of the index, which can be every document
-    // (ADR-199).
-    kimmy_storage::blocking(|| {
+    // (ADR-199), and any alive unbound stages of this logical name are scanned
+    // for their document count and bytes off the worker (ADR-272, decision 15).
+    let unbound_stages = kimmy_storage::blocking(|| {
+        let _deadline = crate::limits::deadline_scope();
         for index in &meta.indexes {
             indexes.push(index_to_json(index, state.engine.unkeyed_count(&meta, index.id)?));
         }
-        Ok::<_, kimmy_storage::StorageError>(())
+        state.engine.unbound_stages_for(db, coll, kimmy_storage::WalkScope::Request)
     })?;
 
     let mut body = json!({
         "database": db,
-        "collection": meta.name,
+        "collection": coll,
         "documentCount": total,
         "sampled": sampled,
         "fields": described,
@@ -158,6 +160,31 @@ pub fn describe_collection(
     // The validator, and its two policies when there is one (ADR-257).
     if let Value::Object(validator) = crate::validator::describe_json(&meta) {
         body.as_object_mut().expect("an object").extend(validator);
+    }
+    // Alive, unbound staging copies for this logical name on this member (ADR-272, decision 15).
+    if !unbound_stages.is_empty() {
+        let now_ms = kimmy_storage::physical_now_ms();
+        let stages: Vec<Value> = unbound_stages
+            .iter()
+            .map(|stage| {
+                let age_past_deadline_secs = now_ms.saturating_sub(stage.deadline.wall_ms) / 1000;
+                let deadline = stage.deadline.to_string();
+                json!({
+                    "physical": stage.physical,
+                    "node": stage.created.node.to_string(),
+                    "epoch": stage.created.epoch.to_hex(),
+                    "created": stage.created.hlc.to_string(),
+                    "deadline": deadline,
+                    "agePastDeadlineSeconds": age_past_deadline_secs,
+                    "documents": stage.documents,
+                    "bytes": stage.bytes,
+                    "removal": format!(
+                        "removed by the next `$out` or drop of `{coll}` stamped after `{deadline}`"
+                    ),
+                })
+            })
+            .collect();
+        body["unboundStages"] = Value::Array(stages);
     }
     Ok(body)
 }

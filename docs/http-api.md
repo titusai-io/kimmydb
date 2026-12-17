@@ -604,6 +604,17 @@ absent rather than `null`.
 the node, not the collection, and is repeated here so the one call made before
 writing already says what an acknowledged write means.
 
+When this member holds any alive, **unbound staging copies** for the collection
+(in-flight or orphaned replacing `$out` stages that no valid binding known on
+this member names; [ADR-272](decisions.md), decision 15), the answer carries
+`unboundStages`: an array of objects, one per stage, each with `physical` (the
+stage's hidden physical name), `node` and `epoch` (the creating origin),
+`created` (the creation HLC), `deadline` (the clamped deadline HLC),
+`agePastDeadlineSeconds` (whole seconds past `deadline`, `0` before it),
+`documents` (live documents stored in the stage), `bytes` (stored bytes in
+`DOCS`), and `removal` (`removed by the next \`$out\` or drop of \`<name>\` stamped after \`<deadline>\``).
+Absent when this member holds no unbound stage for the collection.
+
 The same information backs the MCP `describe_collection` tool; see
 [MCP](mcp.md).
 

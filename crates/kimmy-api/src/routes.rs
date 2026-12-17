@@ -692,7 +692,7 @@ async fn healthz() -> Json<Value> {
 /// readings and the process counters — so the OTLP bridge and its guard see
 /// every series a scrape does (ADR-142).
 async fn metrics(State(state): State<SharedState>) -> Result<String, ApiError> {
-    let readings = state.storage_readings()?;
+    let readings = kimmy_storage::blocking(|| state.storage_readings())?;
     Ok(state.metrics.render_with(&readings))
 }
 

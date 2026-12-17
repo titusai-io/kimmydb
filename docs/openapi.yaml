@@ -5105,6 +5105,26 @@ components:
           oneOf:
             - $ref: "#/components/schemas/VectorConfig"
             - type: "null"
+        unboundStages:
+          type: array
+          description: |
+            Alive, unbound staging copies of a replacing `$out` held on this
+            member for this logical collection (ADR-272, decision 15). Omitted
+            when none is held.
+          items:
+            type: object
+            required:
+              [physical, node, epoch, created, deadline, agePastDeadlineSeconds, documents, bytes, removal]
+            properties:
+              physical: { type: string }
+              node: { type: string }
+              epoch: { type: string }
+              created: { type: string }
+              deadline: { type: string }
+              agePastDeadlineSeconds: { type: integer }
+              documents: { type: integer }
+              bytes: { type: integer }
+              removal: { type: string }
 
     VectorConfig:
       type: object

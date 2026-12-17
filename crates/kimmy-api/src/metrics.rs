@@ -224,6 +224,15 @@ pub struct StorageReadings {
     /// Replicated vector configurations this member discarded for a swapped name since start (`Engine::out_vector_config_discarded`): the
     /// series `kimmy_out_vector_config_discarded_total`.
     pub out_vector_config_discarded: u64,
+    /// Alive stages on this member that no valid binding known here names (`Engine::unbound_stages_summary`): the gauge
+    /// `kimmy_out_unbound_stages`.
+    pub out_unbound_stages: u64,
+    /// Age, in whole seconds, of the oldest alive unbound stage on this member (`Engine::unbound_stages_summary`): the gauge
+    /// `kimmy_out_oldest_unbound_stage_age_seconds`.
+    pub out_oldest_unbound_stage_age_seconds: u64,
+    /// Total stored bytes held across alive unbound stages on this member (`Engine::unbound_stages_summary`): the gauge
+    /// `kimmy_out_unbound_stage_bytes`.
+    pub out_unbound_stage_bytes: u64,
     /// State checks this member did not run because it was applying a change that can alter the applied register state
     /// (`Engine::state_skipped_busy`): the series `kimmy_register_state_skipped_busy_total`.
     pub register_state_skipped_busy: u64,
@@ -473,6 +482,12 @@ pub struct MetricsSnapshot {
     pub out_loss_records: [u64; kimmy_storage::OUT_LOSS_KINDS.len()],
     /// Replicated vector configurations discarded for a swapped name: the series `kimmy_out_vector_config_discarded_total`.
     pub out_vector_config_discarded: u64,
+    /// Alive unbound stages on this member: the gauge `kimmy_out_unbound_stages`.
+    pub out_unbound_stages: u64,
+    /// Age in whole seconds of the oldest alive unbound stage on this member: the gauge `kimmy_out_oldest_unbound_stage_age_seconds`.
+    pub out_oldest_unbound_stage_age_seconds: u64,
+    /// Stored bytes held across alive unbound stages on this member: the gauge `kimmy_out_unbound_stage_bytes`.
+    pub out_unbound_stage_bytes: u64,
     /// Documents a snapshot page carried that this member skipped, in the order of `kimmy_storage::SNAPSHOT_SKIP_LABELS`: the series
     /// `kimmy_snapshot_documents_skipped_total{within_grant}`.
     pub snapshot_documents_skipped: [u64; kimmy_storage::SNAPSHOT_SKIP_LABELS.len()],
@@ -1694,6 +1709,9 @@ impl Metrics {
             out_buried: labelled(&kimmy_storage::OUT_BURIAL_CAUSES, &readings.out_buried),
             out_loss_records: labelled(&kimmy_storage::OUT_LOSS_KINDS, &readings.out_loss_records),
             out_vector_config_discarded: readings.out_vector_config_discarded,
+            out_unbound_stages: readings.out_unbound_stages,
+            out_oldest_unbound_stage_age_seconds: readings.out_oldest_unbound_stage_age_seconds,
+            out_unbound_stage_bytes: readings.out_unbound_stage_bytes,
             snapshot_documents_skipped: labelled(
                 &kimmy_storage::SNAPSHOT_SKIP_LABELS,
                 &readings.snapshot_documents_skipped,
@@ -2100,6 +2118,15 @@ impl Metrics {
              # HELP kimmy_out_vector_config_discarded_total Replicated vector configurations and removals of one that this member discarded because a replacing `$out` has swapped the name (ADR-272, decision 12: a swapped name keeps no vector configuration in this release): one per delivery, so an entry that arrives twice counts twice. A configuration of a name that only has a stage held, or a binding known ahead of its position, is applied and counts none. This member's own count. Not part of any state, and not replicated.\n\
              # TYPE kimmy_out_vector_config_discarded_total counter\n\
              kimmy_out_vector_config_discarded_total {out_vector_config_discarded}\n\
+             # HELP kimmy_out_unbound_stages Alive staging copies of a replacing `$out` held on this member that no valid binding known here names (ADR-272, decision 15). Per member: a member that holds a valid binding does not count the stage, so read every member. 0 at rest.\n\
+             # TYPE kimmy_out_unbound_stages gauge\n\
+             kimmy_out_unbound_stages {out_unbound_stages}\n\
+             # HELP kimmy_out_oldest_unbound_stage_age_seconds Age, in whole seconds from its creation HLC, of the oldest alive unbound `$out` stage held on this member (ADR-272, decision 15); 0 when none is held. Per member: alert on this rising past a replacing `$out` deadline.\n\
+             # TYPE kimmy_out_oldest_unbound_stage_age_seconds gauge\n\
+             kimmy_out_oldest_unbound_stage_age_seconds {out_oldest_unbound_stage_age_seconds}\n\
+             # HELP kimmy_out_unbound_stage_bytes Total stored bytes held in `DOCS` across alive unbound `$out` stages on this member (ADR-272, decision 15); 0 when none is held. Per member.\n\
+             # TYPE kimmy_out_unbound_stage_bytes gauge\n\
+             kimmy_out_unbound_stage_bytes {out_unbound_stage_bytes}\n\
              # HELP kimmy_commits Durable write transactions committed by the storage engine.\n\
              # TYPE kimmy_commits counter\n\
              kimmy_commits {commits}\n\
@@ -2719,6 +2746,9 @@ impl Metrics {
             },
             out_swaps = readings.out_swaps,
             out_vector_config_discarded = readings.out_vector_config_discarded,
+            out_unbound_stages = readings.out_unbound_stages,
+            out_oldest_unbound_stage_age_seconds = readings.out_oldest_unbound_stage_age_seconds,
+            out_unbound_stage_bytes = readings.out_unbound_stage_bytes,
             // Every kind and every cause always has its sample, from the fixed arrays and never from what has been seen
             out_loss_lines = kimmy_storage::OUT_LOSS_KINDS
                 .iter()
@@ -3894,6 +3924,9 @@ mod tests {
             ],
             out_loss_records: vec![("late_write", 8_221), ("snapshot_delete", 8_222)],
             out_vector_config_discarded: 8_231,
+            out_unbound_stages: 8_233,
+            out_oldest_unbound_stage_age_seconds: 8_234,
+            out_unbound_stage_bytes: 8_235,
             register_state_skipped_busy: 8_232,
             snapshot_documents_skipped: vec![("true", 8_241), ("false", 8_242)],
             snapshot_register_carry_bytes: 8_251,
@@ -4017,6 +4050,15 @@ kimmy_out_buried_total{cause=\"drop\"} 8214
 # HELP kimmy_out_vector_config_discarded_total Replicated vector configurations and removals of one that this member discarded because a replacing `$out` has swapped the name (ADR-272, decision 12: a swapped name keeps no vector configuration in this release): one per delivery, so an entry that arrives twice counts twice. A configuration of a name that only has a stage held, or a binding known ahead of its position, is applied and counts none. This member's own count. Not part of any state, and not replicated.
 # TYPE kimmy_out_vector_config_discarded_total counter
 kimmy_out_vector_config_discarded_total 8231
+# HELP kimmy_out_unbound_stages Alive staging copies of a replacing `$out` held on this member that no valid binding known here names (ADR-272, decision 15). Per member: a member that holds a valid binding does not count the stage, so read every member. 0 at rest.
+# TYPE kimmy_out_unbound_stages gauge
+kimmy_out_unbound_stages 8233
+# HELP kimmy_out_oldest_unbound_stage_age_seconds Age, in whole seconds from its creation HLC, of the oldest alive unbound `$out` stage held on this member (ADR-272, decision 15); 0 when none is held. Per member: alert on this rising past a replacing `$out` deadline.
+# TYPE kimmy_out_oldest_unbound_stage_age_seconds gauge
+kimmy_out_oldest_unbound_stage_age_seconds 8234
+# HELP kimmy_out_unbound_stage_bytes Total stored bytes held in `DOCS` across alive unbound `$out` stages on this member (ADR-272, decision 15); 0 when none is held. Per member.
+# TYPE kimmy_out_unbound_stage_bytes gauge
+kimmy_out_unbound_stage_bytes 8235
 # HELP kimmy_commits Durable write transactions committed by the storage engine.
 # TYPE kimmy_commits counter
 kimmy_commits 44
@@ -5303,6 +5345,12 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             "kimmy_out_vector_config_discarded_total {}\n",
             s.out_vector_config_discarded
         ));
+        expect(&format!("kimmy_out_unbound_stages {}\n", s.out_unbound_stages));
+        expect(&format!(
+            "kimmy_out_oldest_unbound_stage_age_seconds {}\n",
+            s.out_oldest_unbound_stage_age_seconds
+        ));
+        expect(&format!("kimmy_out_unbound_stage_bytes {}\n", s.out_unbound_stage_bytes));
         for (slot, label) in kimmy_storage::LIFE_BURIAL_LABELS.iter().enumerate() {
             expect(&format!(
                 "kimmy_register_life_burials_total{{by=\"{label}\"}} {}\n",
@@ -5944,6 +5992,9 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             + kimmy_storage::SNAPSHOT_SKIP_LABELS.len()
             // Since ADR-272 (Q6.6, C2d), the gauge `kimmy_snapshot_register_carry_bytes`.
             + 1
+            // Since ADR-272 (decision 15), the three unbound-stage gauges (`kimmy_out_unbound_stages`,
+            // `kimmy_out_oldest_unbound_stage_age_seconds`, `kimmy_out_unbound_stage_bytes`).
+            + 3
             // Since Q7 Step 4, `kimmy_loss_records_refused_total` and its six reasons.
             + 6
             // Since Q7 Step 4 (C8), `kimmy_conflicts_resolved_total` and its six kinds.
@@ -6880,6 +6931,18 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
         assert!(
             page.contains("kimmy_out_vector_config_discarded_total 0\n"),
             "no `kimmy_out_vector_config_discarded_total 0` in the page at rest"
+        );
+        assert!(
+            page.contains("kimmy_out_unbound_stages 0\n"),
+            "no `kimmy_out_unbound_stages 0` in the page at rest"
+        );
+        assert!(
+            page.contains("kimmy_out_oldest_unbound_stage_age_seconds 0\n"),
+            "no `kimmy_out_oldest_unbound_stage_age_seconds 0` in the page at rest"
+        );
+        assert!(
+            page.contains("kimmy_out_unbound_stage_bytes 0\n"),
+            "no `kimmy_out_unbound_stage_bytes 0` in the page at rest"
         );
         for label in kimmy_storage::SNAPSHOT_SKIP_LABELS {
             let line =
