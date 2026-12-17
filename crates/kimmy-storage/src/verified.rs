@@ -960,7 +960,7 @@ mod tests {
     /// its tests read, so all three are exempt as files.
     const AUDITED_FILES: [&str; 3] =
         ["faults.rs", "key_walk_tests.rs", "violations_table_tests.rs"];
-    const AUDITED_FNS: [(&str, &str); 18] = [
+    const AUDITED_FNS: [(&str, &str); 19] = [
         ("engine.rs", "append_row"),
         ("engine.rs", "decide_violations_ready"),
         ("violations_table.rs", "record_violations_backfill"),
@@ -983,6 +983,8 @@ mod tests {
         ("register.rs", "store"),
         // test code: takes a mark off and raises the vectors over its entry in the same transaction, as a grant's release does
         ("out_loss_record_tests.rs", "release_without_entering"),
+        // test code: holds an entry as information under a mark, as an entry ahead of its position is
+        ("out_loss_record_tests.rs", "hold_as_information"),
     ];
 
     /// `body` with its `#[cfg(test)]` modules blanked, line for line, so the

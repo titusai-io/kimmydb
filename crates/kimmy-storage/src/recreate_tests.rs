@@ -353,6 +353,80 @@ fn a_grant_that_covers_a_parked_recreate_puts_it_in_effect_and_settles_in_the_sa
     );
 }
 
+/// A record of a recreation this member holds only as information waits, untold: the names row of the recreation says it was named,
+/// and nothing here says it ended. The grant that releases the recreation makes it live here, and its loss is still untold.
+#[test]
+fn a_record_of_a_recreation_held_as_information_waits_and_is_not_told() {
+    let (w, members) = members_then_author(1);
+    let b = &members[0].0;
+    window(b, std::slice::from_ref(&w.bind));
+    window(b, std::slice::from_ref(&w.drop));
+    b.apply_batch(std::slice::from_ref(&w.recreate)).unwrap(); // ahead of its position: information
+    assert!(absent(b), "premise: not in effect");
+    let recreation = physical_of(&w.recreate);
+    let (minter, _dm) = engine();
+    let rec = {
+        let txn = minter.begin_write(WriterHolder::Replication).unwrap();
+        let found = kimmy_core::OutLoss {
+            db: DB.into(),
+            name: "orders".into(),
+            physical: CollectionId::derive(DB, &recreation),
+            loser: Stamp::new(
+                Hlc::new(50, 0),
+                kimmy_core::NodeId::from_bytes([3; 16]),
+                kimmy_core::Epoch::ZERO,
+            ),
+            image: None,
+            cut: false,
+        };
+        let entry = minter.mint_out_loss_in_txn(&txn, &kimmy_core::DocId::Int64(7), found);
+        txn.commit().unwrap();
+        entry.unwrap().expect("a record is minted")
+    };
+    let held = |table| {
+        use redb::ReadableDatabase as _;
+        crate::out_loss::carried_rows(&b.db().begin_read().unwrap(), table).unwrap().len()
+    };
+    let told = || {
+        let mut told = 0;
+        for entry in everything_with_observations(b) {
+            told += usize::from(entry.kind == OpKind::OutReplaced);
+        }
+        told
+    };
+    window(b, std::slice::from_ref(&rec));
+    assert_eq!(
+        (held(crate::out_loss::Carried::Records), held(crate::out_loss::Carried::Pending)),
+        (0, 1),
+        "the record waits"
+    );
+    assert_eq!(told(), 0, "untold");
+    let mut granted = VersionVector::default();
+    granted.observe(w.recreate.stamp);
+    b.absorb_version_vector(&granted).unwrap();
+    assert_eq!(
+        b.resolve(DB, "orders").unwrap().physical,
+        recreation,
+        "premise: the recreation lives"
+    );
+    assert_eq!(told(), 0, "and its loss is not told while it does");
+}
+
+/// Every entry in the oplog of `e`, its own observations included.
+fn everything_with_observations(e: &Engine) -> Vec<OplogEntry> {
+    use redb::{ReadableDatabase as _, ReadableTable as _};
+    let txn = e.db().begin_read().unwrap();
+    let table = txn.open_table(crate::tables::OPLOG).unwrap();
+    table
+        .iter()
+        .unwrap()
+        .map(|row| {
+            let (key, value) = row.unwrap();
+            crate::codec::decode_oplog_entry(key.value(), value.value()).unwrap()
+        })
+        .collect()
+}
+
 // ---- Item 1d: what a client can list is the names it uses ----
 
 fn listed(e: &Engine) -> Vec<String> {

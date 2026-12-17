@@ -1565,4 +1565,148 @@ mod inner {
             violations.join("\n")
         );
     }
+
+    /// A stage's names row crosses a join with no grant filter, while its stage row is held to the grant. A joiner that has the row of
+    /// a stage created at the sender between pages, and not the stage, does not take the stage for ended: a record of it waits, untold,
+    /// and when the stage's creation then arrives the stage lives here with no loss told.
+    #[test]
+    fn a_names_row_that_crosses_a_join_above_the_grant_does_not_tell_a_record_before_its_stage_lives()
+     {
+        let (sender, _ds) = open_engine();
+        let (maker, _dm) = open_engine();
+        let mut prev_wall = now_ms();
+        for i in 0..4 {
+            let logical = format!("grp{i}");
+            let s1 = format!("{logical}.__stg.a1");
+            let s2 = format!("{logical}.__stg.a2");
+            let deadline = Hlc::new(prev_wall + 120_000, 0);
+            maker.create_stage(DB, &s1, MergePolicy::Document, deadline).unwrap();
+            let c1 = creation_entry(&maker, DB, &s1);
+            let w1 = c1.stamp.hlc.wall_ms.max(prev_wall) + 2;
+            let b1 = bind_entry(&maker, DB, &logical, &s1, w1);
+            apply_window(&sender, &[c1, b1]);
+            maker.create_stage(DB, &s2, MergePolicy::Document, deadline).unwrap();
+            let c2 = creation_entry(&maker, DB, &s2);
+            let w2 = c2.stamp.hlc.wall_ms.max(w1) + 2;
+            let b2 = bind_entry(&maker, DB, &logical, &s2, w2);
+            apply_window(&sender, &[c2, b2]);
+            prev_wall = w2 + 2;
+        }
+        sender.set_snapshot_room_for_test(Some(900));
+        let (joiner, _dj) = open_engine();
+        let mut progress = SnapshotProgress::whole_database();
+        let page1 = sender.snapshot_page(progress.after().cloned(), None).unwrap();
+        assert!(page1.next.is_some(), "premise: several pages");
+        assert!(
+            page1.carried.iter().all(|r| r.table != CARRY_NAMES),
+            "premise: page 1 carries no names row"
+        );
+        joiner.apply_snapshot_page(sender.node_id(), &mut progress, &page1).unwrap();
+
+        let late_stage = "fresh.__stg.late";
+        let deadline = Hlc::new(prev_wall + 120_000, 0);
+        maker.advance_clock_past(&Stamp::new(
+            Hlc::new(prev_wall + 100, 0),
+            maker.node_id(),
+            maker.epoch(),
+        ));
+        maker.create_stage(DB, late_stage, MergePolicy::Document, deadline).unwrap();
+        let c_late = creation_entry(&maker, DB, late_stage);
+        assert!(
+            c_late.stamp.hlc > page1.versions.get(c_late.stamp.origin()),
+            "premise: above the grant"
+        );
+        let w = apply_window(&sender, std::slice::from_ref(&c_late));
+        assert_eq!(w.ddl, 1, "premise: the sender takes the late stage");
+        let mut names_carried = 0;
+        for _ in 0..200 {
+            if progress.is_complete() {
+                break;
+            }
+            let page = sender.snapshot_page(progress.after().cloned(), None).unwrap();
+            names_carried += page
+                .carried
+                .iter()
+                .filter(|r| {
+                    r.table == CARRY_NAMES
+                        && r.key.as_slice()
+                            == CollectionId::derive(DB, late_stage).0.to_be_bytes().as_slice()
+                })
+                .count();
+            joiner.apply_snapshot_page(sender.node_id(), &mut progress, &page).unwrap();
+        }
+        assert!(progress.is_complete());
+        assert!(
+            names_carried > 0,
+            "premise: the stage's names row crossed the join after the first page"
+        );
+        assert!(
+            joiner.get_collection(DB, late_stage).is_err(),
+            "premise: the stage was never created at the joiner"
+        );
+        let named = {
+            let txn = joiner.begin_write(crate::WriterHolder::Ddl).unwrap();
+            let named = crate::register::physical_named(
+                &txn,
+                CollectionId::derive(DB, late_stage),
+                DB,
+                "fresh",
+            )
+            .unwrap();
+            txn.abort().unwrap();
+            named
+        };
+        assert_eq!(
+            named.as_deref(),
+            Some(late_stage),
+            "premise: the joiner holds the stage's names row"
+        );
+        // a record of a write lost to the late stage, minted elsewhere, reaches the joiner in a window
+        let (a, _da) = open_engine();
+        let loss = kimmy_core::OutLoss {
+            db: DB.into(),
+            name: "fresh".into(),
+            physical: CollectionId::derive(DB, late_stage),
+            loser: Stamp::new(
+                Hlc::new(50, 0),
+                kimmy_core::NodeId::from_bytes([3; 16]),
+                Epoch::ZERO,
+            ),
+            image: None,
+            cut: false,
+        };
+        let rec = {
+            let txn = a.begin_write(crate::WriterHolder::Replication).unwrap();
+            let e = a.mint_out_loss_in_txn(&txn, &DocId::Int64(7), loss).unwrap().unwrap();
+            txn.commit().unwrap();
+            e
+        };
+        apply_window(&joiner, std::slice::from_ref(&rec));
+        let count = |table| {
+            let txn = joiner.db().begin_read().unwrap();
+            crate::out_loss::carried_rows(&txn, table).unwrap().len()
+        };
+        let told = || {
+            joiner.entries_for_peer(Hlc::ZERO, 100_000, WalkScope::Background).unwrap();
+            let txn = joiner.db().begin_read().unwrap();
+            let t = txn.open_table(tables::OPLOG).unwrap();
+            t.iter()
+                .unwrap()
+                .filter(|r| {
+                    let (k, v) = r.as_ref().unwrap();
+                    crate::codec::decode_oplog_entry(k.value(), v.value()).unwrap().kind
+                        == OpKind::OutReplaced
+                })
+                .count()
+        };
+        assert_eq!(
+            (count(crate::out_loss::Carried::Records), count(crate::out_loss::Carried::Pending)),
+            (0, 1),
+            "the record waits: nothing here says the stage ended"
+        );
+        assert_eq!(told(), 0, "and is untold");
+        apply_window(&joiner, std::slice::from_ref(&c_late));
+        assert!(joiner.get_collection(DB, late_stage).is_ok(), "the stage lives at the joiner");
+        assert_eq!(told(), 0, "not told while the stage lives here");
+    }
 }
