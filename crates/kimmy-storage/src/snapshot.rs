@@ -1569,7 +1569,9 @@ fn staged_version_chunk(
     Ok(rows)
 }
 
-/// The rows staged for one pull, removed from the staging and returned as (wire tag, key, value), in the order of the carry.
+/// The rows staged for one pull, removed from the staging and returned as (wire tag, key, value), in the order of the carry. Only the
+/// tests read the staging back whole; the grant clears it by key ([`clear_carry_stage`]).
+#[cfg(test)]
 fn take_carry_stage(
     txn: &redb::WriteTransaction,
     peer: NodeId,

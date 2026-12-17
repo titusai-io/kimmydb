@@ -178,6 +178,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "the table of kept versions, read whole in the retention pass's own write transaction, which serves no client: a row for each version a join brought of a physical this member has buried, kept only for the oplog window, as trim_violation_rows reads the violations table (ADR-272, decision 8)",
     ),
     (
+        "out_loss::window_rows",
+        "one document's window of loss records, a prefix range of the window's key prefix that holds at most K rows (K is at most 64), read in the write transaction of the entry that enters a record or of the group that mints the cells a scan found (ADR-272, decision 8)",
+    ),
+    (
         "out_loss::carried_rows",
         "every row of one table of a swap's loss records, in a read transaction: the backup's (whose walk of the store asks check_walk between its tables) and the open's, before the node serves; a table holds one row per lost write of a once-swapped name (ADR-272, decision 8)",
     ),
@@ -290,8 +294,12 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "the rows of the names table and the base options one snapshot page carries: a range that stops at the page's byte budget (and reads one row beyond it), the sender's catalogue read in pieces by the pages of a join, in one read transaction (ADR-272, unit N)",
     ),
     (
-        "snapshot::take_carry_stage",
-        "the rows one pull staged of the carry, a range of the prefix of one sender and scope: a row for each collection or swapped name the sender's carry held, merged and removed in the write transaction that completes the join, or emptied by the first page of the next pull (ADR-272, unit N)",
+        "snapshot::carry_stage_is",
+        "the rows one pull staged of the carry, a range of the prefix of one sender and scope, compared with the rows a page carries as it streams: it reads a body only of a row the page names and stops at the first staged row the page's news does not name, so it reads at most one row more than the page carried, in the write transaction of the first page of a pull (ADR-272, unit N)",
+    ),
+    (
+        "snapshot::clear_carry_stage",
+        "the keys of the rows one pull staged of the carry, a range of the prefix of one sender and scope, read 1024 keys at a time and never a body, and removed before the next are read, in the write transaction of the first page of a pull, of the page that ends the carry, of the grant or of the forget; the writes of one transaction are bounded by the close of writes (ADR-192, ADR-272, unit N)",
     ),
     (
         "snapshot::staged_version_chunk",
