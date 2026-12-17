@@ -4126,6 +4126,7 @@ components:
         | `misconfigured` | 500 | elsewhere | This node lacks something it needs, such as an API key named by its vector configuration |
         | `snapshot` | 500 | elsewhere | A vector index snapshot on this node could not be used |
         | `stale` | 409 | no | A conditional write's `if_stamp` did not match: the document is at another version, or is gone. Nothing was written. Re-read, decide again, and send a new request with the current stamp |
+        | `out_target_changed` | 409 | no | A replacing `$out` aborted before binding and abandoned its hidden staging copy because its target collection changed while the stage was built: the target or its database was dropped, the target was created while absent, or its options or indexes changed. Nothing was swapped; inspect the target before deciding whether to run the `$out` again |
         | `collection_purging` | 503 | wait | Creating a collection, or enabling vectors, under a name whose earlier collection's drop is still being removed on this node. Nothing was written, and that removal was moved to the front. Carries `Retry-After` |
         | `swap_in_progress` | 503 | wait | Not answered by 0.62.0, which makes no replacing `$out`; kept for the release that does. A write to a name whose replacement this member knows of and cannot yet make visible (a replacing `$out`, a drop or a recreate): nothing was written, and the refusal ends by itself when the member makes the newer event visible. Reads are not refused. Carries `Retry-After` |
         | `vectors_settling` | 503 | wait | A vector collection (`<collection>.__vectors`) addressed by its name **while this member is making its collection over vectors it already held, or raising the floor that collection is made with over them, and has not yet checked them, or while the vector collection stands here without its collection** ([ADR-231](decisions.md)). It refuses reads of its documents, and subscriptions: nothing is read. (A write by that name is not asked to wait: it is refused as `bad_request`, see above.) It does not refuse a schema change addressed to that name, dropping it among them, which is the way out where its collection never arrives, since nothing bounds how long that lasts. A search and a document's vectors read are answered meanwhile. Carries `Retry-After: 2` (seconds), a hint |
@@ -4164,6 +4165,7 @@ components:
         - not_implemented
         - provider_error
         - stale
+        - out_target_changed
         - timeout
         - collection_purging
         - swap_in_progress

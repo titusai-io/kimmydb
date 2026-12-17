@@ -111,6 +111,9 @@ pub enum ErrorCode {
     /// A write to a name this member knows has been superseded by a register event it cannot yet make visible (ADR-272, decision 7;
     /// D10): `503`, nothing written, retry. The refusal ends when the member makes the newer event visible.
     SwapInProgress,
+    /// A replacing `$out` aborted before binding because its target collection was dropped, created, or had its options or
+    /// indexes changed while the stage was being written (ADR-272): `409`, stage abandoned, nothing swapped, do not retry blindly.
+    OutTargetChanged,
     /// A vector collection was addressed by its name while this member has not yet checked what it held in it before it
     /// made the collection, or while that collection does not stand here (ADR-231): `503`, nothing read or written, retry.
     /// A late drop's sweep on a collection that stands does not set it off.
@@ -244,7 +247,7 @@ impl fmt::Display for LogLevel {
 
 impl ErrorCode {
     /// Every variant, for the tests that hold the specification to this set.
-    pub const ALL: [ErrorCode; 37] = [
+    pub const ALL: [ErrorCode; 38] = [
         Self::BadRequest,
         Self::PayloadTooLarge,
         Self::DocumentTooLarge,
@@ -271,6 +274,7 @@ impl ErrorCode {
         Self::Timeout,
         Self::CollectionPurging,
         Self::SwapInProgress,
+        Self::OutTargetChanged,
         Self::VectorsSettling,
         Self::DocumentNotHere,
         Self::ClockAhead,
@@ -313,6 +317,7 @@ impl ErrorCode {
             Self::Timeout => "timeout",
             Self::CollectionPurging => "collection_purging",
             Self::SwapInProgress => "swap_in_progress",
+            Self::OutTargetChanged => "out_target_changed",
             Self::VectorsSettling => "vectors_settling",
             Self::DocumentNotHere => "document_not_here",
             Self::ClockAhead => "clock_ahead",
@@ -356,7 +361,10 @@ impl ErrorCode {
             // The document moved on. The client re-reads, decides again, and
             // sends a *different* request carrying the new stamp; repeating
             // this one can only fail the same way.
-            | Self::Stale => Retry::No,
+            | Self::Stale
+            // The replacing `$out` target changed while the stage ran (dropped, created, or its options or indexes
+            // changed). Inspect the target before deciding whether to run the `$out` again.
+            | Self::OutTargetChanged => Retry::No,
 
             // `not_implemented` has two sources and takes the conservative
             // answer. `CoreError::Unsupported` is a capability that exists
@@ -476,6 +484,7 @@ impl ErrorCode {
             | Self::ResumeTokenExpired
             | Self::RateLimited
             | Self::Stale
+            | Self::OutTargetChanged
             // Expected, bounded and explained by the response itself; the
             // drop purger's own log lines are the operator's record.
             | Self::CollectionPurging
@@ -1320,6 +1329,13 @@ impl From<StorageError> for ApiError {
             }
             // A write to a name whose replacement this member knows of and cannot yet make visible (D10): nothing was written.
             e @ StorageError::NameSuperseded { .. } => ApiError::swap_in_progress(e.to_string()),
+            // A replacing `$out` whose target changed (dropped, created, options or indexes) while the stage was built:
+            // stage abandoned, nothing swapped, 409 out_target_changed, retry no.
+            e @ StorageError::OutTargetChanged { .. } => {
+                ApiError::new(StatusCode::CONFLICT, ErrorCode::OutTargetChanged, e.to_string())
+            }
+            // A replacing `$out` targeting a collection with a vector configuration (ADR-272, decision 12): 400.
+            e @ StorageError::OutTargetHasVectors { .. } => ApiError::bad_request(e.to_string()),
             // A vector configuration change of a swapped name: permanent for the name, a 400 whose message is the sentence as written (it is
             // not a query, so it does not carry the query refusal's prefix).
             e @ StorageError::SwappedNameKeepsNoVectors { .. } => {
@@ -1591,7 +1607,7 @@ mod tests {
         // Each level is a claim about what an alert on it would mean, and
         // ADR-136 argues them one at a time; this is that argument's fixture.
         use ErrorCode::*;
-        let expected: [(ErrorCode, Option<LogLevel>); 37] = [
+        let expected: [(ErrorCode, Option<LogLevel>); 38] = [
             // The caller's, every one, and answered in full by the response.
             (BadRequest, None),
             (PayloadTooLarge, None),
@@ -1610,6 +1626,7 @@ mod tests {
             (ResumeTokenExpired, None),
             (RateLimited, None),
             (Stale, None),
+            (OutTargetChanged, None),
             (CollectionPurging, None),
             (SwapInProgress, None),
             (VectorsSettling, None),

@@ -135,7 +135,7 @@ fn the_stages_after_the_source_run_under_the_deadline_the_aggregation_sets() {
                     None,
                     Shape::Value,
                 )
-                .map(|(answer, _, _)| match answer {
+                .map(|outcome| match outcome.into_ready().0 {
                     Answer::Json(body) => body,
                     Answer::Body(_) => unreachable!("Shape::Value answers a value"),
                 })
@@ -208,7 +208,7 @@ fn a_write_stage_that_is_not_cut_before_its_target_exists_goes_to_its_end() {
     let plan = plan_sink(&state, &root(), "app", "orders", &stages).unwrap().unwrap();
     let docs = vec![doc! { "_id": 1 }, doc! { "_id": 2 }];
     let _deadline = Deadline::scope(Some(PLENTY));
-    let written = write_sink(&state, plan, stages.last().unwrap(), docs).unwrap();
+    let written = write_sink(&state, plan, stages.last().unwrap(), docs).unwrap().into_done();
     assert_eq!(written["out"]["inserted"], 2);
     assert!(Deadline::is_set(), "the caller's deadline is back");
 }
@@ -539,7 +539,7 @@ fn a_write_stage_sets_the_deadline_aside_for_the_whole_of_its_write() {
         let stages = parse_pipeline(&json!([{ "$out": format!("dest{next}") }])).unwrap();
         let plan = plan_sink(&state, &root(), "app", "orders", &stages).unwrap().unwrap();
         let docs: Vec<bson::Document> = (0..n).map(|i| doc! { "_id": i }).collect();
-        looks(|| write_sink(&state, plan, stages.last().unwrap(), docs).unwrap())
+        looks(|| write_sink(&state, plan, stages.last().unwrap(), docs).unwrap().into_done())
     };
     let (few, many) = (reads(5), reads(60));
     assert_eq!(many - few, 2 * 55, "{few} looks for 5 documents, {many} for 60");

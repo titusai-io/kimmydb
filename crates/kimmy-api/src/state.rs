@@ -338,6 +338,7 @@ impl AppState {
             out_buried: self.engine.out_buried(),
             out_loss_records: self.engine.out_loss_records(),
             out_vector_config_discarded: self.engine.out_vector_config_discarded(),
+            out_target_changed: self.engine.out_target_changed(),
             register_state_skipped_busy: self.engine.state_skipped_busy(),
             snapshot_documents_skipped: self.engine.snapshot_documents_skipped(),
             snapshot_register_carry_bytes: self.engine.snapshot_register_carry_bytes(),
