@@ -4374,6 +4374,7 @@ fn binding_door_and_carry_refuse_mismatched_or_unnamed_bindings() {
     key.extend_from_slice(&unknown_id.0.to_be_bytes());
     key.extend_from_slice(&codec::oplog_key(&bad_stamp));
     let work = crate::register::StagedRegisterWork {
+        versions: Vec::new(),
         stages: Vec::new(),
         events: vec![(key, RegisterEvent::Bind { physical: STAGE.into() }.encode())],
         drop_facts: Vec::new(),

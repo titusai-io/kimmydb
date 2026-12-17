@@ -107,16 +107,17 @@ erDiagram
 | `out_loss_records` | name id, `_id` digest, lost stamp, place digest | A swap's loss record in effect: its entry |
 | `out_loss_pending` | physical id, then the record's key | A loss record held until its physical is buried |
 | `out_late_from` | physical id | How far the member has judged the writes a swap made late |
+| `out_retained_versions` | physical id \|\| stamp key | A document write a snapshot page brought of a physical a swap buried, which was history on arrival: its entry, kept as long as the oplog keeps what stands beside it |
 
-**A backup carries twenty-eight of these:** `meta`, `databases`, `collections`,
+**A backup carries twenty-nine of these:** `meta`, `databases`, `collections`,
 `docs`, `index_entries`, `oplog`, `oplog_arrival`, `oplog_arrival_seq`,
 `oplog_versions`, `oplog_unapplied`, `oplog_figure`, `indexes_dropped`,
 `missing_through`, `collection_base_options`, `drop_facts`, `ended_marks`,
 `register`, `register_info`, `register_stages`, `register_post`,
 `register_names`, `register_drops`, `register_repair_records`,
 `vector_removals`, `vector_aside` (each row's arrival time set to the
-restore's), `vector_aside_docs`, `out_loss_records` and `out_loss_pending`
-(each row judged at the restore). The other seventeen are **node-local or
+restore's), `vector_aside_docs`, `out_loss_records`, `out_loss_pending` and
+`out_retained_versions` (each row judged at the restore). The other seventeen are **node-local or
 derived and absent from a backup**: a restored node re-derives them, when the
 database is opened or, for `oplog_held`, in the restore itself, from the vector
 the backup carries (ADR-244), rather than carrying them across. A unit test in
@@ -370,6 +371,20 @@ A tombstone of a `field` collection with no state is not a valid row and is refu
 Every producer keeps one: the tombstone a late drop's sweep leaves for a field record it removes carries the
 record's version vector as its state, with no life, delete, cell, order entry or loss record, since every cell of
 the record is at or below the drop.
+
+**The `_id` of a tombstone.** A tombstone keeps the `_id` of its document and nothing else of it, whatever the merge policy of
+its collection: a member that holds a document only as a tombstone can still name it, which a record of a write a swap made late
+needs. A snapshot page carries it with the delete. A tombstone written before this release (a `document` collection's, whose
+body is empty) keeps none, still hides its document, and is carried with no `_id`.
+
+**Versions a joiner keeps of a collection a swap buried.** A snapshot page can bring a version of a document of a collection that a
+replacing `$out` has replaced and this member has buried. Such a version is history and is not applied, but a write the swap made late
+must still be reported, so the member keeps it in `out_retained_versions`, judges it at once and again at each later event that makes
+more of the collection's writes late, carries it onward on its own pages, and backs it up. Two limits hold. **A version is kept only for a
+collection that is buried on this member**; a member that has not buried it has no late write to judge. **A page reads at most 4096 rows
+of the entries this member keeps as never applied** when it looks for the ones that are writes to a buried collection, so a page of a
+very large log carries them over several pages, with a cursor that resumes after the last row read. Retention collects a kept version
+with the oplog entries of its stamp.
 
 **Holes of a state with no entry.** A state applied as state (a snapshot page's document, a delete a page carries)
 has no oplog entry, so the writes it holds are a hole in what this member can serve: a peer behind them, pulling

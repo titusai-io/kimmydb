@@ -1481,12 +1481,8 @@ impl Engine {
                 }
                 None => (self.next_stamp(), None),
             };
-            // A tombstone of a `field` collection keeps the `_id` and nothing else of the document.
-            let mut tombstone = if field {
-                DocRecord::field_tombstone(stamp, id)
-            } else {
-                DocRecord::tombstone(stamp)
-            };
+            // A tombstone keeps the `_id` and nothing else of the document.
+            let mut tombstone = DocRecord::tombstone_of(stamp, id);
             tombstone.meta = meta.clone();
             crate::live_count::put_record(
                 txn,
@@ -1768,7 +1764,7 @@ impl Engine {
         let key = doc_key(&id)?;
         let incoming = match &entry.body {
             Some(body) => DocRecord::live(entry.stamp, body.clone()),
-            None => DocRecord::tombstone(entry.stamp),
+            None => DocRecord::tombstone_of(entry.stamp, &id),
         };
 
         // **One set of a document's vectors (`vector_set`).** A row of a vector collection is asked against the set this

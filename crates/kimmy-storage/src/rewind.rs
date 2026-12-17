@@ -779,9 +779,12 @@ impl Engine {
                                 &mut docs,
                                 collection_id,
                                 &key,
-                                &codec::encode_doc_record(&kimmy_core::DocRecord::tombstone(
-                                    entry.stamp,
-                                )),
+                                &codec::encode_doc_record(&match &entry.doc_id {
+                                    Some(id) => {
+                                        kimmy_core::DocRecord::tombstone_of(entry.stamp, id)
+                                    }
+                                    None => kimmy_core::DocRecord::tombstone(entry.stamp),
+                                }),
                             )?;
                             outcome.removed += 1;
                             None

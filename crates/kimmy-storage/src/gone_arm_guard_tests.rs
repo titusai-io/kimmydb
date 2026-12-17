@@ -193,7 +193,7 @@ fn a_late_write_at_or_below_the_binding_to_the_bound_out_identity_is_history() {
 
 /// A stage never bound that a database's drop ended: the stage's own row is what the arm finds, and above the drop only the
 /// database's rule speaks for it.
-fn a_stage_a_database_drop_ended(w: &World) -> (Engine, tempfile::TempDir, OplogEntry) {
+pub(crate) fn a_stage_a_database_drop_ended(w: &World) -> (Engine, tempfile::TempDir, OplogEntry) {
     let (m, d) = engine();
     m.apply_batch(std::slice::from_ref(&w.creation)).unwrap();
     assert!(m.get_collection(DB, STAGE).is_ok(), "premise: the stage is held");

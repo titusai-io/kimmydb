@@ -962,13 +962,8 @@ impl Engine {
             // A tombstone, exactly as an ordinary delete leaves — so a removal
             // through this route replicates and streams like any other delete.
             None => (
-                match &meta {
-                    // A field collection's tombstone keeps the `_id`, and only that.
-                    Some(_) => {
-                        DocRecord::field_tombstone(stamp, &crate::docs::extract_id(&found.doc)?)
-                    }
-                    None => DocRecord::tombstone(stamp),
-                },
+                // A tombstone keeps the `_id`, and only that.
+                DocRecord::tombstone_of(stamp, &crate::docs::extract_id(&found.doc)?),
                 OpKind::Delete,
             ),
         };

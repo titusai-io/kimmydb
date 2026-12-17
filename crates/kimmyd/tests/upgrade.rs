@@ -1080,8 +1080,32 @@ fn check_steps(before: &Backup, after: &Backup) {
     }
 }
 
-/// The checks of what a client reads where a step changes it on purpose: none yet.
-async fn check_step_answers(_api: &Api) {}
+/// The checks of what a client reads or a store keeps where this build changes it on purpose: a delete keeps the `_id` of its
+/// document whatever its collection's merge policy, and the tombstone the previous release left of a deleted document, which
+/// keeps none, still hides it.
+async fn check_step_answers(api: &Api) {
+    let (status, _) = api.call("GET", "/v1/db/shop/coll/orders/docs/7", None).await;
+    assert_eq!(status, 404, "the previous release's tombstone still hides its document");
+    let (_, before) = api.settled_backup().await;
+    api.ok("DELETE", "/v1/db/shop/coll/orders/docs/1", Value::Null).await;
+    let (_, after) = api.settled_backup().await;
+    let held = before.keyed();
+    let changed: Vec<Vec<u8>> = after
+        .keyed()
+        .into_iter()
+        .filter(|((tag, key), value)| {
+            *tag == T_DOCS && held.get(&(*tag, key.clone())) != Some(value)
+        })
+        .map(|(_, value)| value)
+        .collect();
+    let [tombstone] = changed.as_slice() else {
+        panic!("a delete changes one document row: {changed:?}")
+    };
+    assert!(
+        contains(tombstone, b"_id\x00") && !contains(tombstone, b"a-1"),
+        "this build's tombstone keeps the _id and nothing of the document: {tombstone:?}"
+    );
+}
 
 #[tokio::test]
 #[ignore = "needs the previous release's binary: see the module docs"]

@@ -341,7 +341,7 @@ impl Engine {
 
     /// Remove `keys` from the oplog and its arrival index, and record the
     /// horizon they leave behind, in one transaction.
-    fn remove_oplog_entries(&self, keys: &[Vec<u8>]) -> Result<usize> {
+    pub(crate) fn remove_oplog_entries(&self, keys: &[Vec<u8>]) -> Result<usize> {
         let txn = self.begin_write(WriterHolder::Retention)?;
         let mut removed = 0usize;
         // The collections of the document changes removed here that this member never sent: each was held above this
@@ -471,6 +471,8 @@ impl Engine {
             // the same transaction as the removal, so neither can claim more
             // or less was collected than actually was.
             if let Some(highest) = highest {
+                // the page versions of buried physicals, kept for as long as the oplog keeps what they stand beside
+                crate::out_retained::prune_through(&txn, highest)?;
                 let mut meta = txn.open_table(tables::META)?;
                 let previous = match meta.get(tables::META_OPLOG_COLLECTED_THROUGH)? {
                     Some(raw) => codec::decode_oplog_key(raw.value()).ok().map(|s| s.hlc),

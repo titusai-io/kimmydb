@@ -72,6 +72,9 @@ mod out_loss_late_tests;
 mod out_loss_record_tests;
 #[cfg(test)]
 mod out_loss_tests;
+mod out_retained;
+#[cfg(test)]
+mod out_retained_tests;
 pub mod purge;
 pub mod refusal_hint;
 mod register;

@@ -158,6 +158,26 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "the keep test of a drop, run through the writer's transaction of the drop: one seek (whether a collection with no digest row holds any record at all, ADR-236), and the other reads are keyed gets (ADR-272, unit P)",
     ),
     (
+        "out_retained::carried_rows",
+        "every row of the table of page versions kept for buried collections, in a read transaction: the backup's, whose walk of the store asks check_walk between its tables; a row is a version a join brought of a physical this member has buried, kept only for the oplog window and collected with it (ADR-272, decision 8)",
+    ),
+    (
+        "out_retained::carry_retained",
+        "one page of the carry of the kept versions, in a read transaction: it stops at the first row that does not fit the page's room, and the cursor it returns resumes there (ADR-272, decision 8)",
+    ),
+    (
+        "out_retained::carry_kept_entries",
+        "one page of the carry of the entries kept as never applied: one row of OUT_LATE_FROM for each physical buried here, then at most KEPT_ENTRIES_READ_PER_PAGE rows of the oplog's kept entries, wanted or not, with a cursor that resumes after the last one read (ADR-272, decision 8)",
+    ),
+    (
+        "out_retained::read_in",
+        "the kept versions of ONE physical above a stamp and at or below the superseding event, in the write transaction of the settle pass that found the event: a row for each version a join brought of that physical within the oplog window (ADR-272, decision 8)",
+    ),
+    (
+        "out_retained::prune_through",
+        "the table of kept versions, read whole in the retention pass's own write transaction, which serves no client: a row for each version a join brought of a physical this member has buried, kept only for the oplog window, as trim_violation_rows reads the violations table (ADR-272, decision 8)",
+    ),
+    (
         "out_loss::carried_rows",
         "every row of one table of a swap's loss records, in a read transaction: the backup's (whose walk of the store asks check_walk between its tables) and the open's, before the node serves; a table holds one row per lost write of a once-swapped name (ADR-272, decision 8)",
     ),

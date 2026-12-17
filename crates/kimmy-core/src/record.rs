@@ -48,21 +48,28 @@ impl DocRecord {
         Self { stamp, deleted: false, body, meta: None }
     }
 
+    /// A tombstone that names no document: the delete's stamp and an empty body. What a store wrote before a tombstone kept its `_id`
+    /// holds, and what is written where the `_id` is not at hand.
     pub fn tombstone(stamp: Stamp) -> Self {
         Self { stamp, deleted: true, body: Vec::new(), meta: None }
     }
 
-    /// A tombstone of a `field` collection: the delete's stamp and a body of exactly `{_id: <id>}`, never more (a
-    /// tombstone that kept a document would be read as one by whatever finds a non-empty body).
-    pub fn field_tombstone(stamp: Stamp, id: &crate::DocId) -> Self {
+    /// The tombstone of the document `id`, whatever its collection's merge policy: the delete's stamp and a body of exactly
+    /// `{_id: <id>}`, never more (a tombstone that kept a document would be read as one by whatever finds a non-empty body).
+    pub fn tombstone_of(stamp: Stamp, id: &crate::DocId) -> Self {
         let mut body = bson::Document::new();
         body.insert("_id", id.to_bson());
         let body = bson::serialize_to_vec(&body).expect("a document of one id serializes");
         Self { stamp, deleted: true, body, meta: None }
     }
 
-    /// The `_id` a tombstone keeps, if it keeps one: `None` for a record that is live, for a tombstone of a
-    /// `document` collection (its body is empty), and for a body that is not `{_id: ...}`.
+    /// A tombstone of a `field` collection: [`DocRecord::tombstone_of`], which every collection's tombstone now is.
+    pub fn field_tombstone(stamp: Stamp, id: &crate::DocId) -> Self {
+        Self::tombstone_of(stamp, id)
+    }
+
+    /// The `_id` a tombstone keeps, if it keeps one: `None` for a record that is live, for a tombstone written before tombstones kept
+    /// it (its body is empty), and for a body that is not `{_id: ...}`.
     pub fn tombstone_id(&self) -> Option<crate::DocId> {
         if !self.deleted || self.body.is_empty() {
             return None;
@@ -195,10 +202,35 @@ mod field_tombstone_tests {
     }
 
     #[test]
-    fn a_tombstone_of_any_other_collection_keeps_no_id_and_its_body_stays_empty() {
+    fn a_tombstone_of_a_document_keeps_the_id_and_exactly_that_and_hides_the_document() {
+        for id in [DocId::Int64(7), DocId::String("a".into())] {
+            let record = DocRecord::tombstone_of(stamp(), &id);
+            assert!(record.deleted && record.meta.is_none());
+            assert_eq!(record.tombstone_id(), Some(id.clone()));
+            assert_eq!(record.id_for_tombstone(), Some(id.clone()));
+            assert!(!record.is_live(), "it is never read as a document");
+            let body: bson::Document = bson::deserialize_from_slice(&record.body).unwrap();
+            assert_eq!(body.len(), 1, "the id and nothing else");
+        }
+    }
+
+    #[test]
+    fn a_tombstone_that_names_its_document_and_one_that_names_none_merge_as_tombstones_do() {
+        let later = Stamp::new(Hlc::new(200, 0), NodeId::from_bytes([1; 16]), crate::Epoch::ZERO);
+        let named = DocRecord::tombstone_of(later, &DocId::Int64(7));
+        let bare = DocRecord::tombstone(stamp());
+        assert_eq!(bare.clone().merge(named.clone()), named, "the later stamp decides");
+        assert_eq!(named.clone().merge(bare), named);
+        let newest = Stamp::new(Hlc::new(300, 0), NodeId::from_bytes([1; 16]), crate::Epoch::ZERO);
+        let live = DocRecord::live(newest, b"a later write".to_vec());
+        assert!(named.merge(live).is_live(), "a later write over it is the write");
+    }
+
+    #[test]
+    fn a_tombstone_that_names_no_document_keeps_no_id_and_its_body_stays_empty() {
         let record = DocRecord::tombstone(stamp());
 
-        assert!(record.body.is_empty(), "a document collection's tombstone body is empty");
+        assert!(record.body.is_empty(), "a tombstone that names no document has an empty body");
         assert_eq!(record.tombstone_id(), None);
         assert_eq!(record.id_for_tombstone(), None);
     }

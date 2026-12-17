@@ -124,6 +124,7 @@ const T_VECTOR_ASIDE_DOCS: u8 = 27;
 // each judged at the restore. A restored member reports what this one reported, and no more.
 const T_OUT_LOSS_RECORDS: u8 = 28;
 const T_OUT_LOSS_PENDING: u8 = 29;
+const T_OUT_RETAINED_VERSIONS: u8 = 30;
 
 /// What a backup or restore moved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -289,6 +290,11 @@ impl Engine {
                 bytes += write_record(out, tag, &key, &value)?;
                 records += 1;
             }
+        }
+
+        for (key, value) in crate::out_retained::carried_rows(&txn)? {
+            bytes += write_record(out, T_OUT_RETAINED_VERSIONS, &key, &value)?;
+            records += 1;
         }
 
         for (tag, which) in [
@@ -747,6 +753,9 @@ fn restore_to_temp(
                         &key,
                         &value,
                     )?,
+                    T_OUT_RETAINED_VERSIONS => {
+                        crate::out_retained::restore_row(&txn, &key, &value)?
+                    }
                     T_REGISTER_REPAIR_RECORDS => crate::register_repair::restore_repair_record_row(
                         &mut repair_records,
                         &mut meta,
@@ -945,6 +954,7 @@ mod tests {
         "VECTOR_ASIDE_DOCS",
         "OUT_LOSS_RECORDS",
         "OUT_LOSS_PENDING",
+        "OUT_RETAINED_VERSIONS",
     ];
 
     /// The tables it does not, and why. Each is node-local or derived; the doc
@@ -1074,6 +1084,16 @@ mod tests {
                 "backup_to does not write the loss records' Carried::{variant}"
             );
         }
+        // The table of page versions kept for a buried collection is read by `out_retained::carried_rows`, the one module that opens it:
+        // the write side must call it, and the table that function opens is counted as read.
+        let retained = include_str!("out_retained.rs");
+        let from = retained.find("pub(crate) fn carried_rows(").unwrap();
+        let retained_reads =
+            &retained[from..from + retained[from..].find("pub(crate) fn restore_row(").unwrap()];
+        assert!(
+            write_side.contains("out_retained::carried_rows("),
+            "backup_to does not write the kept page versions"
+        );
         let opened = |text: &str, name: &str| {
             text.match_indices(&format!("tables::{name}")).any(|(at, found)| {
                 !text[at + found.len()..]
@@ -1087,6 +1107,7 @@ mod tests {
                     || carried_reads.contains(&format!("tables::{name},"))
                     || loss_reads.contains(&format!("tables::{name},"))
                     || opened(ended_reads, name)
+                    || opened(retained_reads, name)
             })
             .collect();
         read.sort();

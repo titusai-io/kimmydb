@@ -612,6 +612,23 @@ impl crate::Engine {
         Ok(())
     }
 
+    /// A page's version of a document of a physical, that is history here: when a register event here superseded the physical, the version
+    /// is kept as the oplog would keep it ([`crate::out_retained`]) and judged as a write's arrival judges it, and an event that comes
+    /// later judges it again. Asked of every version a page brings that its collection's history refuses. `true` when it wrote a row
+    /// (the version's, or a record's).
+    pub(crate) fn retain_page_version_in(
+        &self,
+        txn: &WriteTxn<'_>,
+        entry: &OplogEntry,
+    ) -> Result<bool> {
+        if !entry.kind.is_document() || late_from(txn, entry.collection)?.is_none() {
+            return Ok(false);
+        }
+        crate::out_retained::retain_in(txn, entry)?;
+        self.judge_late_write_in(txn, entry)?;
+        Ok(true)
+    }
+
     /// An event's arrival (ADR-272, decision 8): for each physical of `db.logical` that the events in effect here supersede, the stamp
     /// above which a write to it is late is kept, and when it is new or lower than the one kept, the writes to that physical this
     /// member holds above it, and not above the one kept (those were judged against it), are judged late and their records minted, in
@@ -729,6 +746,10 @@ impl crate::Engine {
                     take(&crate::codec::decode_oplog_entry(key.value(), value.value())?);
                 }
             }
+        }
+        // the versions pages brought of this physical, which were history on arrival and are no entry of the oplog
+        for entry in crate::out_retained::read_in(txn, physical, &from, through.as_ref())? {
+            take(&entry);
         }
         for (id, loss) in found {
             self.mint_out_loss_in_txn(txn, &id, loss)?;

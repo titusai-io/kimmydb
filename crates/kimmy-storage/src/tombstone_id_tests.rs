@@ -1,6 +1,7 @@
-//! A tombstone of a `field` collection keeps the `_id` of its document, and exactly that: the merge state keeps none
-//! (the join drops the cells of a dead life), and a member that is to name the document in an entry of its own must be
-//! able to, whichever route its state came by.
+//! A tombstone keeps the `_id` of its document, and exactly that, whatever the merge policy of its collection: the merge
+//! state keeps none (the join drops the cells of a dead life), and a member that is to name the document in an entry of its
+//! own must be able to, whichever route its state came by. A tombstone written before tombstones kept the id has an empty body
+//! and goes on hiding its document.
 
 use bson::doc;
 use kimmy_core::{DocId, DocRecord, Hlc, MergePolicy, OplogEntry};
@@ -21,12 +22,20 @@ fn later() {
     std::thread::sleep(std::time::Duration::from_millis(20));
 }
 
-fn field_pair() -> (Engine, Engine, CollectionMeta, [tempfile::TempDir; 2]) {
+fn pair_of(policy: MergePolicy) -> (Engine, Engine, CollectionMeta, [tempfile::TempDir; 2]) {
     let (a, da) = engine();
     let (b, db) = engine();
-    let coll = a.create_collection_with_policy("shop", "orders", MergePolicy::Field, None).unwrap();
+    let coll = a.create_collection_with_policy("shop", "orders", policy, None).unwrap();
     b.apply_batch(&everything(&a)).unwrap();
     (a, b, coll, [da, db])
+}
+
+fn field_pair() -> (Engine, Engine, CollectionMeta, [tempfile::TempDir; 2]) {
+    pair_of(MergePolicy::Field)
+}
+
+fn document_pair() -> (Engine, Engine, CollectionMeta, [tempfile::TempDir; 2]) {
+    pair_of(MergePolicy::Document)
 }
 
 /// The stored record of document `id`.
@@ -78,20 +87,111 @@ fn a_replicated_delete_leaves_the_same_tombstone() {
 }
 
 #[test]
-fn a_tombstone_of_a_document_collection_keeps_an_empty_body() {
-    let (a, _da) = engine();
-    let plain =
-        a.create_collection_with_policy("shop", "plain", MergePolicy::Document, None).unwrap();
-    let id = a.insert(&plain, doc! { "_id": 1, "x": 1 }).unwrap();
+fn a_local_delete_of_a_document_collections_document_keeps_exactly_the_id() {
+    let (a, _b, coll, _d) = document_pair();
+    let id = a.insert(&coll, doc! { "_id": 1, "x": 1, "y": "keep me out" }).unwrap();
 
-    a.delete(&plain, &id).unwrap();
+    assert!(a.delete(&coll, &id).unwrap());
 
-    let record = stored(&a, &plain, &id);
+    let record = stored(&a, &coll, &id);
+    assert!(is_exactly_the_id(&record, &id), "the body is {{_id}} and nothing of the document");
+    assert!(a.get(&coll, &id).unwrap().is_none(), "and it is read as a deleted document");
+}
+
+#[test]
+fn a_replicated_delete_of_a_document_collections_document_keeps_the_id() {
+    let (a, b, coll, _d) = document_pair();
+    let id = a.insert(&coll, doc! { "_id": 1, "x": 1 }).unwrap();
+    b.apply_batch(&everything(&a)).unwrap();
+    later();
+    a.delete(&coll, &id).unwrap();
+
+    b.apply_batch(&everything(&a)).unwrap();
+
+    let cb = b.get_collection("shop", "orders").unwrap();
+    assert!(is_exactly_the_id(&stored(&b, &cb, &id), &id));
+}
+
+#[test]
+fn a_replicated_delete_of_a_document_this_member_never_held_keeps_the_id() {
+    let (a, b, coll, _d) = document_pair();
+    let id = a.insert(&coll, doc! { "_id": 1, "x": 1 }).unwrap();
+    later();
+    a.delete(&coll, &id).unwrap();
+    let deletes: Vec<_> =
+        everything(&a).into_iter().filter(|e| e.kind == kimmy_core::OpKind::Delete).collect();
+    assert_eq!(deletes.len(), 1, "premise");
+
+    b.apply_batch(&deletes).unwrap();
+
+    let cb = b.get_collection("shop", "orders").unwrap();
     assert!(
-        record.deleted && record.body.is_empty(),
-        "a document collection's tombstone is as it always was"
+        is_exactly_the_id(&stored(&b, &cb, &id), &id),
+        "a delete with nothing under it names its document"
     );
-    assert_eq!(record.tombstone_id(), None);
+}
+
+#[test]
+fn a_tombstone_written_before_tombstones_kept_the_id_still_hides_its_document_and_names_none() {
+    let (a, _b, coll, _d) = document_pair();
+    let id = a.insert(&coll, doc! { "_id": 1, "x": 1 }).unwrap();
+    later();
+    a.delete(&coll, &id).unwrap();
+    // the store as the previous release left it: a tombstone of an empty body
+    let old = DocRecord::tombstone(stored(&a, &coll, &id).stamp);
+    a.store_doc_record_for_test(&coll, &id, &old);
+
+    assert!(a.get(&coll, &id).unwrap().is_none());
+    assert_eq!(stored(&a, &coll, &id).tombstone_id(), None);
+    assert_eq!(the_page_id(&a, &coll), None, "a page of it carries no id");
+    // a later write of the same document replaces it, and a later delete keeps the id
+    later();
+    a.insert(&coll, doc! { "_id": 1, "x": 2 }).unwrap();
+    later();
+    a.delete(&coll, &id).unwrap();
+    assert!(is_exactly_the_id(&stored(&a, &coll, &id), &id));
+}
+
+#[test]
+fn a_document_collections_delete_carried_by_a_page_names_its_document_at_a_member_that_never_held_it()
+ {
+    let (a, _b, coll, _d) = document_pair();
+    let id = a.insert(&coll, doc! { "_id": 1, "x": 1 }).unwrap();
+    later();
+    a.delete(&coll, &id).unwrap();
+    assert_eq!(
+        the_page_id(&a, &coll),
+        Some(id.clone()),
+        "the sender fills the page row from the stored body"
+    );
+    let (c, _dc) = engine();
+    let page = a.snapshot_page(None, None).unwrap();
+
+    c.apply_snapshot_page(a.node_id(), &mut SnapshotProgress::whole_database(), &page).unwrap();
+
+    let cc = c.get_collection("shop", "orders").unwrap();
+    assert!(is_exactly_the_id(&stored(&c, &cc, &id), &id));
+    assert_eq!(the_page_id(&c, &cc), Some(id), "and serves it onward");
+}
+
+#[test]
+fn a_page_row_that_names_another_key_than_its_own_is_not_trusted() {
+    let (a, _b, coll, _d) = document_pair();
+    let id = a.insert(&coll, doc! { "_id": 1, "x": 1 }).unwrap();
+    later();
+    a.delete(&coll, &id).unwrap();
+    let mut page = a.snapshot_page(None, None).unwrap();
+    page.deleted_documents[0].id = Some(DocId::Int64(2));
+    let (c, _dc) = engine();
+
+    c.apply_snapshot_page(a.node_id(), &mut SnapshotProgress::whole_database(), &page).unwrap();
+
+    let cc = c.get_collection("shop", "orders").unwrap();
+    let record = stored(&c, &cc, &id);
+    assert!(
+        record.deleted && record.tombstone_id().is_none(),
+        "it still hides the document, naming none"
+    );
 }
 
 #[test]
@@ -228,4 +328,49 @@ fn a_removal_through_a_filtered_write_leaves_a_tombstone_that_keeps_exactly_the_
         is_exactly_the_id(&stored(&a, &coll, &id), &id),
         "the removal's tombstone is {{_id}} and nothing of the document"
     );
+}
+
+#[test]
+fn a_rewind_that_deletes_a_document_collections_document_leaves_a_tombstone_of_exactly_the_id() {
+    let (a, _b, coll, _d) = document_pair();
+    let id = a.insert(&coll, doc! { "_id": 1, "x": 1 }).unwrap();
+    later();
+    a.delete(&coll, &id).unwrap();
+    later();
+    let target = everything(&a).iter().map(|e| e.stamp.hlc).max().unwrap();
+    later();
+    a.insert(&coll, doc! { "_id": 1, "x": 2, "y": "a live document, with a body" }).unwrap();
+
+    a.rewind_to(target).unwrap();
+
+    assert!(is_exactly_the_id(&stored(&a, &coll, &id), &id));
+}
+
+#[test]
+fn a_removal_through_a_filtered_write_of_a_document_collections_document_keeps_exactly_the_id() {
+    let (a, _b, coll, _d) = document_pair();
+    let id = a.insert(&coll, doc! { "_id": 1, "x": 1, "y": "keep me out" }).unwrap();
+
+    let out = a.modify_where(&coll, &crate::Candidates::Scan, &Remove, None).unwrap();
+
+    assert_eq!((out.matched, out.modified), (1, 1), "premise");
+    assert!(is_exactly_the_id(&stored(&a, &coll, &id), &id));
+}
+
+#[test]
+fn a_document_collections_tombstone_keeps_its_id_across_a_backup_and_a_restore() {
+    let (a, _b, coll, _d) = document_pair();
+    let id = a.insert(&coll, doc! { "_id": 1, "x": 1 }).unwrap();
+    later();
+    a.delete(&coll, &id).unwrap();
+    let mut backup = Vec::new();
+    a.backup_to(&mut backup, WalkScope::Request).unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let path = dest.path().join("restored.redb");
+
+    crate::backup::restore(&path, &mut backup.as_slice()).unwrap();
+
+    let restored = Engine::open(&path).unwrap();
+    let rc = restored.get_collection("shop", "orders").unwrap();
+    assert!(is_exactly_the_id(&stored(&restored, &rc, &id), &id));
 }

@@ -648,6 +648,14 @@ pub const OUT_LOSS_PENDING: TableDefinition<&[u8], &[u8]> =
 /// Made at open. Written only by `crate::out_loss`.
 pub const OUT_LATE_FROM: TableDefinition<u64, &[u8]> = TableDefinition::new("out_late_from");
 
+/// `physical collection id (8) || stamp key (44) -> the entry as the oplog stores it` (ADR-272, decision 8): the document writes a
+/// snapshot page brought of a physical a register event superseded here, which were history on arrival and so are not stored and are not
+/// entries of this member's oplog. Kept so that the oplog scan an event makes finds them as it finds the entries of the oplog, and judged
+/// when they arrive and at each later event; collected by retention with the oplog entries of their stamp. Carried by a backup, and by a
+/// whole-database pull within its grant. Made by its first row. Written only by `crate::out_retained` (and collected by retention).
+pub const OUT_RETAINED_VERSIONS: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("out_retained_versions");
+
 /// `buried physical collection id -> this member's wall clock, in milliseconds, before which the purger leaves its rows alone`
 /// (ADR-272, decision 5): the burial's wall time plus `server.request_timeout_secs`, written in the burial's own transaction, so a
 /// request that resolved the name before the swap finishes reading what it resolved. **Member-local, never replicated and not

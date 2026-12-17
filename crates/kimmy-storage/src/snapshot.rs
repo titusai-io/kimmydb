@@ -366,6 +366,11 @@ pub const CARRY_OPTIONS: u8 = 7;
 pub const CARRY_OUT_LOSS_PENDING: u8 = 8;
 /// The tag of a swap's loss records in effect (`OUT_LOSS_RECORDS`) on the wire.
 pub const CARRY_OUT_LOSS_RECORDS: u8 = 9;
+/// The tag of the page versions this member keeps of a buried physical (`OUT_RETAINED_VERSIONS`) on the wire.
+pub const CARRY_OUT_RETAINED: u8 = 10;
+/// The tag of the entries this member keeps as never applied that are writes to a physical a register event superseded, on the wire:
+/// the oplog's own key and value.
+pub const CARRY_OUT_KEPT_ENTRY: u8 = 11;
 
 /// Whether a carry wire tag belongs to the portion that stays staged until the grant: the register and its facts, and a swap's loss
 /// records, waiting or in effect, which the grant judges by what it covers.
@@ -373,6 +378,8 @@ pub(crate) const fn is_register_carry_tag(tag: u8) -> bool {
     (tag >= CARRY_REGISTER_STAGES && tag <= CARRY_REGISTER_DROPS)
         || tag == CARRY_OUT_LOSS_PENDING
         || tag == CARRY_OUT_LOSS_RECORDS
+        || tag == CARRY_OUT_RETAINED
+        || tag == CARRY_OUT_KEPT_ENTRY
 }
 
 /// On a scoped snapshot request for an id owned by the swap register, what kind of register id
@@ -627,14 +634,26 @@ pub struct SnapshotTombstone {
     pub stamp: Stamp,
     /// The merged state a deleted document of a `field` collection keeps (the delete and its
     /// context), as it is stored; `None` for a collection of any other policy, whose tombstone is
-    /// only a stamp. A `field` tombstone without it is not a valid row.
+    /// a stamp and the `_id`. A `field` tombstone without it is not a valid row.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_bytes")]
     pub meta: Option<Vec<u8>>,
-    /// The `_id` of the deleted document of a `field` collection, which its tombstone keeps (the key is one-way and
-    /// the merge state keeps none): a member that holds the document only as this tombstone can still name it. `None`
-    /// for a collection of any other policy.
+    /// The `_id` of the deleted document, which its tombstone keeps whatever its collection's policy (the key is one-way and
+    /// the merge state keeps none): a member that holds the document only as this tombstone can still name it. `None` for a
+    /// tombstone written before tombstones kept it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<DocId>,
+}
+
+/// The write a page's document is, as the entry the sender would have served it as.
+fn page_version(document: &SnapshotDoc) -> OplogEntry {
+    OplogEntry {
+        stamp: document.stamp,
+        kind: OpKind::Replace,
+        collection: document.collection,
+        doc_id: Some(document.id.clone()),
+        body: document.body.clone(),
+        meta: document.meta.clone(),
+    }
 }
 
 /// A delete a received page carries, as the receiver's paths work with it.
@@ -648,7 +667,7 @@ struct CarriedDelete {
     stamp: Stamp,
     /// The state a `field` document's delete keeps.
     meta: Option<Vec<u8>>,
-    /// The `_id` its tombstone kept at the sender, for a `field` collection.
+    /// The `_id` its tombstone kept at the sender, if it kept one.
     id: Option<DocId>,
 }
 
@@ -1686,7 +1705,8 @@ fn fact_notes_of_page(page: &SnapshotPage, carry_rows: &[Judged<'_>]) -> Vec<Car
             }
             crate::register::CarriedRowKind::Names { .. }
             | crate::register::CarriedRowKind::Options(_)
-            | crate::register::CarriedRowKind::OutLoss(_) => {}
+            | crate::register::CarriedRowKind::OutLoss(_)
+            | crate::register::CarriedRowKind::Version(_) => {}
         }
     }
     if let Some(reg) = &page.register {
@@ -3054,7 +3074,8 @@ impl Engine {
                 + work.drop_facts.len()
                 + work.register_drops.len()
                 + work.events.len()
-                + work.out_loss.len();
+                + work.out_loss.len()
+                + work.versions.len();
             if total_rows > chunk {
                 // Ensure names/options from this page are merged before chunked register apply
                 // resolves unnamed groups.
@@ -3169,6 +3190,8 @@ impl Engine {
             }
             // Documents whose stored state moved with the document as it was: written into the transaction.
             let mut state_moved = 0usize;
+            // Versions of a buried physical a page brought that were kept and judged: writes into the transaction.
+            let mut retained = 0usize;
             let mut named_refusals = 0usize;
             for document in &page.documents {
                 let mut collection = self.memo_collection(&mut memo, document.collection)?;
@@ -3249,6 +3272,9 @@ impl Engine {
                     document.collection,
                     document.stamp,
                 )? {
+                    // a version of a physical a register event buried here is a late write, kept and judged
+                    retained +=
+                        usize::from(self.retain_page_version_in(&txn, &page_version(document))?);
                     superseded += 1;
                     continue;
                 }
@@ -3346,6 +3372,7 @@ impl Engine {
             let mut wrote = !pending.is_empty()
                 || recorded > 0
                 || state_moved > 0
+                || retained > 0
                 || named_refusals > 0
                 || merged_before_the_documents;
             if !merges_here && !carry_done_before {
@@ -3377,6 +3404,8 @@ impl Engine {
                 // The swap's loss records the pull carried, once the grant's register work is settled: those whose entry it covers
                 if let Some(work) = &final_register_work {
                     wrote |= crate::out_loss::merge_granted(&txn, &work.out_loss, granted)?;
+                    wrote |=
+                        crate::out_retained::merge_granted(self, &txn, &work.versions, granted)?;
                 }
                 // The stages the sender lists as not alive, after the grant's events took effect and the passes ran: each is asked of this
                 // member's own tests, and a tombstone is recorded for the ones they bury and this member holds no collection of (D-1)
@@ -3646,6 +3675,7 @@ impl Engine {
             // Rows held here whose stored state moved with the document as it was: written into the
             // transaction, and the repair's progress (the state is what the pull exists to move).
             let mut state_moved = 0usize;
+            let mut retained = 0usize;
             let mut named_refusals = 0usize;
             for document in &page.documents {
                 let collection = self.memo_collection(&mut memo, document.collection)?;
@@ -3655,6 +3685,8 @@ impl Engine {
                     document.collection,
                     document.stamp,
                 )? {
+                    retained +=
+                        usize::from(self.retain_page_version_in(&txn, &page_version(document))?);
                     superseded += 1;
                     continue;
                 }
@@ -3816,7 +3848,12 @@ impl Engine {
             )?;
             applied_at_cut += replaced_at_cut
                 + pending[documents_applied..].iter().filter(|p| at_cut(p.entry.stamp)).count();
-            if pending.is_empty() && replaced == 0 && state_moved == 0 && named_refusals == 0 {
+            if pending.is_empty()
+                && replaced == 0
+                && state_moved == 0
+                && retained == 0
+                && named_refusals == 0
+            {
                 txn.abort()?;
             } else {
                 txn.commit()?;
@@ -4119,6 +4156,20 @@ impl Engine {
                 tombstone.collection,
                 tombstone.stamp,
             )? {
+                // a delete of a physical a register event buried here is a late write too, when it names its document
+                if let Some(id) = &tombstone.id {
+                    recorded += usize::from(self.retain_page_version_in(
+                        txn,
+                        &OplogEntry {
+                            stamp: tombstone.stamp,
+                            kind: OpKind::Delete,
+                            collection: tombstone.collection,
+                            doc_id: Some(id.clone()),
+                            body: None,
+                            meta: None,
+                        },
+                    )?);
+                }
                 *superseded += 1;
                 continue;
             }
@@ -4342,7 +4393,13 @@ impl Engine {
         // The bound, on the tombstone's own stamp: the sender's coverage no longer stands ahead of this (C1), so a delete
         // past the bound reaches here, and is the page's stop, as on the live route (`apply_remote_in_txn`).
         self.refuse_if_past_the_bound(&tombstone.stamp, None)?;
-        let record = kimmy_core::DocRecord::tombstone(tombstone.stamp);
+        // The `_id` the sender's tombstone kept, if it names this key: a tombstone this member holds names the document too
+        let record = match &tombstone.id {
+            Some(id) if crate::docs::doc_key(id)? == tombstone.key => {
+                kimmy_core::DocRecord::tombstone_of(tombstone.stamp, id)
+            }
+            _ => kimmy_core::DocRecord::tombstone(tombstone.stamp),
+        };
         let mut docs = txn.open_table(tables::DOCS)?;
         crate::live_count::put_bare_tombstone(
             txn,
@@ -4835,6 +4892,7 @@ impl Engine {
         let mut drop_facts: Vec<crate::ended_marks::DropFact> = Vec::new();
         let mut register_drops: Vec<(CollectionId, Stamp, u8)> = Vec::new();
         let mut out_loss: Vec<crate::out_loss::Record> = Vec::new();
+        let mut versions: Vec<OplogEntry> = Vec::new();
         let mut push_kind = |kind: crate::register::CarriedRowKind| match kind {
             crate::register::CarriedRowKind::Stage { raw_key, raw_value, .. } => {
                 stages.push((raw_key, raw_value));
@@ -4850,6 +4908,7 @@ impl Engine {
                 register_drops.push((id, stamp, kind));
             }
             crate::register::CarriedRowKind::OutLoss(record) => out_loss.push(*record),
+            crate::register::CarriedRowKind::Version(entry) => versions.push(*entry),
             crate::register::CarriedRowKind::Names { .. }
             | crate::register::CarriedRowKind::Options(_) => {}
         };
@@ -4884,6 +4943,7 @@ impl Engine {
             register_drops,
             posts,
             out_loss,
+            versions,
         })
     }
 
@@ -4973,6 +5033,7 @@ impl Engine {
             register_drops: Vec::new(),
             posts: work.posts,
             out_loss: work.out_loss,
+            versions: work.versions,
         };
         Ok((remaining, settled_names))
     }

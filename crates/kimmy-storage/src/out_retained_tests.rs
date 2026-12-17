@@ -1,0 +1,442 @@
+//! The versions of a buried physical's documents that a snapshot page brings (ADR-272, decision 8): history on arrival, so not stored,
+//! and yet late writes. Each is judged as a write's arrival judges it, kept as the oplog would keep it, judged again by each later
+//! event, carried onward, backed up, and collected by retention with the oplog entries of its stamp.
+
+use kimmy_core::{DocId, Hlc, OpKind, OplogEntry, Stamp};
+use redb::{ReadableDatabase, ReadableTable};
+
+use crate::Engine;
+use crate::gone_arm_guard_tests::{
+    a_stage_a_database_drop_ended, bind_at, engine, flipped, identity, stage_id, unflipped, window,
+    world, write_to,
+};
+use crate::out_loss::{Carried, Record};
+use crate::snapshot::{SnapshotDoc, SnapshotPage, SnapshotTombstone};
+
+const DB: &str = "app";
+
+fn records(e: &Engine) -> Vec<Record> {
+    let txn = e.db().begin_read().unwrap();
+    crate::out_loss::carried_rows(&txn, Carried::Records)
+        .unwrap()
+        .into_iter()
+        .map(|(key, value)| crate::out_loss::judge_row(&key, &value).unwrap())
+        .collect()
+}
+
+/// The versions `e` keeps.
+fn retained(e: &Engine) -> Vec<OplogEntry> {
+    let txn = e.db().begin_read().unwrap();
+    crate::out_retained::carried_rows(&txn)
+        .unwrap()
+        .into_iter()
+        .map(|(key, value)| crate::out_retained::judge_row(&key, &value).unwrap())
+        .collect()
+}
+
+fn told(e: &Engine) -> usize {
+    // the log a consumer of this member reads: a peer is never served the observation
+    e.entries_for_delivery(Hlc::ZERO, 10_000, crate::WalkScope::Background)
+        .unwrap()
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == OpKind::OutReplaced)
+        .count()
+}
+
+/// The one page of an empty sender that holds `docs` and `deletes`: what a sender that holds those and nothing else sends.
+fn page_of(
+    sender: &Engine,
+    docs: Vec<SnapshotDoc>,
+    deletes: Vec<SnapshotTombstone>,
+) -> SnapshotPage {
+    let mut page = sender.snapshot_page(None, None).unwrap();
+    // a sender's coverage includes what it sends
+    for stamp in docs.iter().map(|d| d.stamp).chain(deletes.iter().map(|d| d.stamp)) {
+        page.versions.observe(stamp);
+    }
+    page.documents = docs;
+    page.deleted_documents = deletes;
+    page
+}
+
+fn apply(to: &Engine, from: &Engine, page: &SnapshotPage) {
+    let mut progress = crate::SnapshotProgress::whole_database();
+    to.apply_snapshot_page(from.node_id(), &mut progress, page).expect("the page applies");
+}
+
+fn doc_of(write: &OplogEntry) -> SnapshotDoc {
+    SnapshotDoc {
+        collection: write.collection,
+        id: write.doc_id.clone().unwrap(),
+        stamp: write.stamp,
+        body: write.body.clone(),
+        meta: None,
+    }
+}
+
+/// A version of a buried physical a page brings, stamped above the event that buried it, is a late write: this member reports it as it
+/// reports one that arrives as an entry, once, and keeps the version.
+#[test]
+fn a_page_version_above_the_event_is_reported_once_and_kept() {
+    let w = world();
+    let (m, _d, bind) = flipped(&w);
+    let (s, _ds) = engine();
+    let late = write_to(&w, identity(), bind.stamp.hlc.wall_ms + 5);
+    let page = page_of(&s, vec![doc_of(&late)], Vec::new());
+
+    apply(&m, &s, &page);
+
+    let held = records(&m);
+    assert_eq!(held.len(), 1, "one record");
+    assert_eq!(held[0].loss.loser, late.stamp);
+    assert_eq!(held[0].entry.doc_id, Some(DocId::Int64(1)));
+    assert_eq!(told(&m), 1, "told once");
+    assert_eq!(retained(&m).iter().map(|e| e.stamp).collect::<Vec<_>>(), vec![late.stamp]);
+
+    apply(&m, &s, &page);
+    assert_eq!(records(&m).len(), 1, "the same page mints nothing again");
+    assert_eq!(told(&m), 1);
+    assert_eq!(retained(&m).len(), 1, "and keeps the version once");
+}
+
+/// A member that holds `orders` bound out by a binding at `at + 200` of another stage's author's, and so supersedes the identity from
+/// there, with the world's own binding yet to come below it (at `at + 100`).
+struct Lowering {
+    w: crate::gone_arm_guard_tests::World,
+    m: Engine,
+    _dir: tempfile::TempDir,
+    at: u64,
+}
+
+fn lowering() -> Lowering {
+    let w = world();
+    let (m, dir) = unflipped(&w);
+    let (b, _db) = engine();
+    let other = "orders.__stg.b1";
+    let deadline = Hlc::new(crate::physical_now_ms() + 60_000, 0);
+    b.create_stage(DB, other, kimmy_core::MergePolicy::Document, deadline).unwrap();
+    let creation = crate::gone_arm_guard_tests::everything(&b)
+        .into_iter()
+        .find(|e| {
+            e.kind == OpKind::CreateCollection
+                && e.collection == kimmy_core::CollectionId::derive(DB, other)
+        })
+        .unwrap();
+    window(&m, std::slice::from_ref(&creation));
+    let at = crate::gone_arm_guard_tests::everything(&m)
+        .iter()
+        .map(|entry| entry.stamp.hlc.wall_ms)
+        .max()
+        .unwrap()
+        + 5_000;
+    let mut later = bind_at(&w, at + 200);
+    later.stamp = Stamp::new(Hlc::new(at + 200, 0), b.node_id(), b.epoch());
+    later.body = Some(
+        bson::serialize_to_vec(&kimmy_core::CollectionBind {
+            db: DB.into(),
+            name: "orders".into(),
+            physical: other.into(),
+        })
+        .unwrap(),
+    );
+    window(&m, std::slice::from_ref(&later));
+    assert!(m.collection_dropped_at(identity()).unwrap().is_some(), "premise: buried");
+    Lowering { w, m, _dir: dir, at }
+}
+
+/// A version below the event is not late when it arrives, and is kept: the event a lower binding makes later judges it again, as it
+/// judges the entries of the oplog, and reports it.
+#[test]
+fn a_page_version_below_the_event_is_judged_again_by_a_later_event() {
+    let l = lowering();
+    let (s, _ds) = engine();
+    let between = write_to(&l.w, identity(), l.at + 150);
+
+    apply(&l.m, &s, &page_of(&s, vec![doc_of(&between)], Vec::new()));
+
+    assert!(records(&l.m).is_empty(), "premise: below the binding held, not late");
+    assert_eq!(retained(&l.m).len(), 1, "premise: kept");
+    window(&l.m, std::slice::from_ref(&bind_at(&l.w, l.at + 100)));
+    let held = records(&l.m);
+    assert_eq!(held.len(), 1, "the version between the two bindings is late now");
+    assert_eq!(held[0].loss.loser, between.stamp);
+    assert_eq!(told(&l.m), 1);
+}
+
+/// Late is stamped above the event, so a version stamped at the event's own stamp is not late to it, whichever way it is judged.
+#[test]
+fn a_page_version_at_the_events_own_stamp_is_not_late_to_it() {
+    let l = lowering();
+    let (s, _ds) = engine();
+    let at_the_event = write_to(&l.w, identity(), l.at + 100);
+    apply(&l.m, &s, &page_of(&s, vec![doc_of(&at_the_event)], Vec::new()));
+    assert_eq!(retained(&l.m).len(), 1, "premise: kept");
+
+    window(&l.m, std::slice::from_ref(&bind_at(&l.w, l.at + 100)));
+
+    assert!(records(&l.m).is_empty(), "a write at the event's stamp is not above it");
+    assert_eq!(told(&l.m), 0);
+}
+
+/// The page a document repair pulls (a converging snapshot of the one collection) brings the same history, and is judged the same way:
+/// the version is reported once and kept, which the whole-database pull's route does too.
+#[test]
+fn a_repair_page_version_above_the_event_is_reported_once_and_kept() {
+    let w = world();
+    let (m, _d, bind) = flipped(&w);
+    let (s, _ds) = engine();
+    let late = write_to(&w, identity(), bind.stamp.hlc.wall_ms + 5);
+    let page = page_of(&s, vec![doc_of(&late)], Vec::new());
+    let mut cut = kimmy_core::VersionVector::default();
+    cut.observe(late.stamp);
+
+    let mut progress = crate::SnapshotProgress::of_collection_converging(identity(), cut);
+    m.apply_snapshot_page(s.node_id(), &mut progress, &page).expect("the page applies");
+
+    let held = records(&m);
+    assert_eq!(held.len(), 1, "one record");
+    assert_eq!(held[0].loss.loser, late.stamp);
+    assert_eq!(told(&m), 1, "told once");
+    assert_eq!(retained(&m).iter().map(|e| e.stamp).collect::<Vec<_>>(), vec![late.stamp]);
+}
+
+/// A version of a physical that is alive here is no history: it is applied as any page document is, and nothing is kept.
+#[test]
+fn a_page_version_of_a_physical_alive_here_is_applied_and_not_kept() {
+    let w = world();
+    let (m, _d) = unflipped(&w);
+    let (s, _ds) = engine();
+    let newer = write_to(&w, identity(), crate::physical_now_ms() + 10_000);
+
+    apply(&m, &s, &page_of(&s, vec![doc_of(&newer)], Vec::new()));
+
+    assert!(retained(&m).is_empty());
+    assert!(records(&m).is_empty());
+}
+
+/// A version a page brings of a collection that something other than a swap ended here (a database's drop) is history too, and is not
+/// kept: only a physical a register event superseded here has late writes to judge, and a row kept for another would never be judged or
+/// collected by anything that knows why.
+#[test]
+fn a_page_version_of_a_collection_a_database_drop_ended_is_history_and_not_kept() {
+    let w = world();
+    let (m, _d, drop) = a_stage_a_database_drop_ended(&w);
+    let (s, _ds) = engine();
+    let late = write_to(&w, stage_id(), drop.stamp.hlc.wall_ms + 5);
+
+    apply(&m, &s, &page_of(&s, vec![doc_of(&late)], Vec::new()));
+
+    assert!(retained(&m).is_empty(), "nothing is kept for a physical no swap buried");
+    assert!(records(&m).is_empty());
+    assert_eq!(told(&m), 0);
+}
+
+/// A delete a page carries that names its document is a late delete as a delete entry is: reported with no image, and kept. A delete
+/// that names none (a tombstone written before tombstones kept the id) cannot be named in a record, and is not kept.
+#[test]
+fn a_page_delete_above_the_event_is_reported_when_it_names_its_document() {
+    let w = world();
+    let (m, _d, bind) = flipped(&w);
+    let (s, _ds) = engine();
+    let at = bind.stamp.hlc.wall_ms + 5;
+    let named = SnapshotTombstone {
+        collection: identity(),
+        key: crate::docs::doc_key(&DocId::Int64(3)).unwrap(),
+        stamp: Stamp::new(Hlc::new(at, 0), w.a.node_id(), w.a.epoch()),
+        meta: None,
+        id: Some(DocId::Int64(3)),
+    };
+    let unnamed = SnapshotTombstone {
+        key: crate::docs::doc_key(&DocId::Int64(4)).unwrap(),
+        stamp: Stamp::new(Hlc::new(at + 1, 0), w.a.node_id(), w.a.epoch()),
+        id: None,
+        ..named.clone()
+    };
+
+    apply(&m, &s, &page_of(&s, Vec::new(), vec![named.clone(), unnamed]));
+
+    let held = records(&m);
+    assert_eq!(held.len(), 1, "only the delete that names its document");
+    assert_eq!((held[0].loss.loser, held[0].loss.image.clone()), (named.stamp, None));
+    assert_eq!(held[0].entry.doc_id, Some(DocId::Int64(3)));
+    assert_eq!(retained(&m).len(), 1);
+}
+
+/// Retention collects a kept version with the oplog entries of its stamp and no others.
+#[test]
+fn retention_collects_the_versions_at_or_below_what_it_collects() {
+    let l = lowering();
+    let (s, _ds) = engine();
+    let low = write_to(&l.w, identity(), l.at + 150);
+    let at = write_to(&l.w, identity(), l.at + 300);
+    let just_above = write_to(&l.w, identity(), l.at + 301);
+    let high = write_to(&l.w, identity(), l.at + 400);
+    let page = page_of(
+        &s,
+        vec![doc_of(&low), doc_of(&at), doc_of(&just_above), doc_of(&high)],
+        Vec::new(),
+    );
+    apply(&l.m, &s, &page);
+    assert_eq!(retained(&l.m).len(), 4, "premise");
+    let marker = crate::gone_arm_guard_tests::stamp_at(&l.w.a, l.at + 300);
+    let txn = l.m.begin_write(crate::WriterHolder::Retention).unwrap();
+    crate::out_retained::prune_through(&txn, marker.hlc).unwrap();
+    txn.commit().unwrap();
+    assert_eq!(
+        retained(&l.m).iter().map(|e| e.stamp).collect::<Vec<_>>(),
+        vec![just_above.stamp, high.stamp],
+        "what is stamped at the horizon goes with it, and what is above it stays"
+    );
+}
+
+/// The collector of the oplog prunes them in the transaction that records its horizon.
+#[test]
+fn the_oplog_collector_prunes_the_versions_beside_its_horizon() {
+    let l = lowering();
+    let (s, _ds) = engine();
+    let low = write_to(&l.w, identity(), l.at + 150);
+    apply(&l.m, &s, &page_of(&s, vec![doc_of(&low)], Vec::new()));
+    assert_eq!(retained(&l.m).len(), 1, "premise");
+    // an entry of the oplog above the version, which retention then collects
+    let above = crate::gone_arm_guard_tests::everything(&l.m)
+        .into_iter()
+        .find(|e| e.stamp.hlc.wall_ms >= l.at + 200)
+        .expect("the binding");
+    l.m.remove_oplog_entries(&[crate::codec::oplog_key(&above.stamp).to_vec()]).unwrap();
+    assert!(retained(&l.m).is_empty(), "the version at or below the horizon is collected");
+}
+
+/// A backup carries the versions, and a restore keeps them and judges them again: a restored member that gets a lowering event
+/// reports what it kept. A damaged row is refused.
+#[test]
+fn a_backup_carries_the_versions_and_a_restore_judges_them_again() {
+    let l = lowering();
+    let (s, _ds) = engine();
+    let between = write_to(&l.w, identity(), l.at + 150);
+    apply(&l.m, &s, &page_of(&s, vec![doc_of(&between)], Vec::new()));
+    let mut backup = Vec::new();
+    l.m.backup_to(&mut backup, crate::WalkScope::Request).unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let path = dest.path().join("restored.redb");
+
+    crate::backup::restore(&path, &mut backup.as_slice()).unwrap();
+
+    let restored = Engine::open(&path).unwrap();
+    assert_eq!(
+        retained(&restored).iter().map(|e| e.stamp).collect::<Vec<_>>(),
+        vec![between.stamp]
+    );
+    window(&restored, std::slice::from_ref(&bind_at(&l.w, l.at + 100)));
+    assert_eq!(records(&restored).len(), 1, "judged again by the event the restored member takes");
+    assert!(
+        crate::out_retained::judge_row(&[0u8; 9], &[]).is_err(),
+        "a row whose key is the wrong length does not judge"
+    );
+}
+
+fn pull(from: &Engine, to: &Engine) {
+    let mut progress = crate::SnapshotProgress::whole_database();
+    while !progress.is_complete() {
+        let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+        to.apply_snapshot_page(from.node_id(), &mut progress, &page).expect("the page applies");
+    }
+}
+
+/// A member that holds a version that is not late to it carries it onward to a joiner that is judged by an earlier event: the joiner
+/// reports it, which it could not have without the version.
+#[test]
+fn a_kept_version_is_carried_to_a_joiner_that_an_earlier_event_makes_late() {
+    let l = lowering();
+    let (s, _ds) = engine();
+    let between = write_to(&l.w, identity(), l.at + 150);
+    apply(&l.m, &s, &page_of(&s, vec![doc_of(&between)], Vec::new()));
+    assert!(records(&l.m).is_empty(), "premise: not late to the sender");
+    let (r, _dr) = unflipped(&l.w);
+    window(&r, std::slice::from_ref(&bind_at(&l.w, l.at + 100)));
+    assert!(records(&r).is_empty(), "premise: nothing late at the joiner yet");
+
+    pull(&l.m, &r);
+
+    let held = records(&r);
+    assert_eq!(held.len(), 1, "the joiner reports the version");
+    assert_eq!(held[0].loss.loser, between.stamp);
+    assert_eq!(retained(&r).len(), 1, "and keeps it");
+}
+
+/// The entries the sender keeps as never applied that are writes to a buried physical ride the carry too, as its own history of the name.
+#[test]
+fn a_kept_entry_of_a_buried_physical_is_carried_to_a_joiner_that_an_earlier_event_makes_late() {
+    let l = lowering();
+    let between = write_to(&l.w, identity(), l.at + 150);
+    window(&l.m, std::slice::from_ref(&between));
+    assert!(records(&l.m).is_empty(), "premise: not late to the sender, and kept as history");
+    let (r, _dr) = unflipped(&l.w);
+    window(&r, std::slice::from_ref(&bind_at(&l.w, l.at + 100)));
+    assert!(records(&r).is_empty(), "premise");
+
+    pull(&l.m, &r);
+
+    let held = records(&r);
+    assert_eq!(held.len(), 1, "the joiner reports the entry");
+    assert_eq!(held[0].loss.loser, between.stamp);
+}
+
+/// An entry this member keeps as never applied rides the carry only when it is a write to a physical a swap buried here: another
+/// collection's history is not the joiner's to judge, and the page that would carry it is bounded.
+#[test]
+fn a_kept_entry_of_a_collection_no_swap_buried_does_not_ride_the_carry() {
+    let l = lowering();
+    let between = write_to(&l.w, identity(), l.at + 150);
+    window(&l.m, std::slice::from_ref(&between));
+    let gone = l.m.create_collection(DB, "gone").unwrap();
+    l.m.insert(&gone, bson::doc! { "_id": 7 }).unwrap();
+    l.m.drop_collection(DB, "gone").unwrap();
+    let old = write_to(&l.w, gone.id, gone.created.wall_ms);
+    window(&l.m, std::slice::from_ref(&old));
+    let txn = l.m.db().begin_read().unwrap();
+    let kept_as_never_applied = txn
+        .open_table(crate::tables::OPLOG_UNAPPLIED)
+        .unwrap()
+        .get(crate::codec::oplog_key(&old.stamp).as_slice())
+        .unwrap()
+        .is_some();
+    assert!(
+        kept_as_never_applied,
+        "premise: the write to the dropped collection is kept as never applied"
+    );
+
+    let mut rows = Vec::new();
+    let mut used = 0;
+    crate::out_retained::carry_kept_entries(&txn, None, usize::MAX / 2, &mut rows, &mut used, 0)
+        .unwrap();
+
+    let carried: Vec<Vec<u8>> = rows.into_iter().map(|(_, key, _)| key).collect();
+    assert!(
+        carried.contains(&crate::codec::oplog_key(&between.stamp).to_vec()),
+        "premise: the entry of the buried physical rides it"
+    );
+    assert!(
+        !carried.contains(&crate::codec::oplog_key(&old.stamp).to_vec()),
+        "and the entry of the dropped collection does not"
+    );
+}
+
+/// Neither a version nor an entry rides a page that is not within the grant: what the grant does not cover reaches the member on its
+/// own route.
+#[test]
+fn a_version_the_grant_does_not_cover_is_not_this_pulls_to_bring() {
+    let l = lowering();
+    let (s, _ds) = engine();
+    let between = write_to(&l.w, identity(), l.at + 150);
+    apply(&l.m, &s, &page_of(&s, vec![doc_of(&between)], Vec::new()));
+    let (r, _dr) = unflipped(&l.w);
+    window(&r, std::slice::from_ref(&bind_at(&l.w, l.at + 100)));
+    let version = retained(&l.m).remove(0);
+    let none = kimmy_core::VersionVector::default();
+    let txn = r.begin_write(crate::WriterHolder::Replication).unwrap();
+    let wrote = crate::out_retained::merge_granted(&r, &txn, &[version], &none).unwrap();
+    txn.commit().unwrap();
+    assert!(!wrote);
+    assert!(retained(&r).is_empty() && records(&r).is_empty());
+}

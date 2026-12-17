@@ -12,7 +12,7 @@
 //! (`only_this_module_opens_the_register_tables`).
 
 use kimmy_core::register_state::{Put, Refusal, Timeline};
-use kimmy_core::{CollectionId, HLC_ENCODED_LEN, Hlc, RegisterEvent, StageMeta, Stamp};
+use kimmy_core::{CollectionId, HLC_ENCODED_LEN, Hlc, OplogEntry, RegisterEvent, StageMeta, Stamp};
 use redb::ReadableTable;
 
 use crate::error::{Result, StorageError};
@@ -2087,6 +2087,8 @@ pub(crate) enum CarriedRowKind {
     /// A swap's loss record the sender holds waiting for its physical's burial (`OUT_LOSS_PENDING`) or in effect (`OUT_LOSS_RECORDS`),
     /// merged at the grant when the grant covers its entry, by where its physical stands on the receiver.
     OutLoss(Box<crate::out_loss::Record>),
+    /// A write to a physical the sender holds as history, which this member judges and keeps at the grant when it has buried the physical.
+    Version(Box<OplogEntry>),
 }
 
 /// Judge one row of the carry as its table's own door would: `table` is the snapshot's wire tag, and the key must derive from the names the
@@ -2144,6 +2146,12 @@ pub(crate) fn judge_carried_row(table: u8, key: &[u8], value: &[u8]) -> Result<C
         crate::snapshot::CARRY_OUT_LOSS_RECORDS => {
             Ok(CarriedRowKind::OutLoss(Box::new(crate::out_loss::judge_row(key, value)?)))
         }
+        crate::snapshot::CARRY_OUT_RETAINED => {
+            Ok(CarriedRowKind::Version(Box::new(crate::out_retained::judge_row(key, value)?)))
+        }
+        crate::snapshot::CARRY_OUT_KEPT_ENTRY => Ok(CarriedRowKind::Version(Box::new(
+            crate::out_retained::judge_kept_entry(key, value)?,
+        ))),
         _ => Err(corrupt("a carried row of a table the carry does not name")),
     }
 }
@@ -2228,6 +2236,8 @@ impl<'txn> CarryTables<'txn> {
             CarriedRowKind::OutLoss(record) => {
                 Ok(!crate::out_loss::holds(self.txn, &record.key, record.loss.physical)?)
             }
+            // a version is judged at the grant, when this member knows whether it has buried the physical
+            CarriedRowKind::Version(_) => Ok(true),
             CarriedRowKind::Options(options) => {
                 let Some(table) = &self.options else { return Ok(true) };
                 let key = CollectionId::derive(&options.db, &options.name).0.to_be_bytes();
@@ -2363,7 +2373,7 @@ pub(crate) fn carry_rows(
     let mut rows: Vec<(u8, Vec<u8>, Vec<u8>)> = Vec::new();
     let mut used = 0usize;
     type RawBytesTable = redb::TableDefinition<'static, &'static [u8], &'static [u8]>;
-    let table_order: [(u8, Option<RawBytesTable>); 9] = [
+    let table_order: [(u8, Option<RawBytesTable>); 11] = [
         (crate::snapshot::CARRY_REGISTER_STAGES, Some(tables::REGISTER_STAGES)),
         (crate::snapshot::CARRY_REGISTER_EVENTS, Some(tables::REGISTER)),
         (crate::snapshot::CARRY_REGISTER_PARKED, Some(tables::REGISTER_INFO)),
@@ -2373,6 +2383,8 @@ pub(crate) fn carry_rows(
         (crate::snapshot::CARRY_OPTIONS, Some(tables::COLLECTION_BASE_OPTIONS)),
         (crate::snapshot::CARRY_OUT_LOSS_PENDING, Some(tables::OUT_LOSS_PENDING)),
         (crate::snapshot::CARRY_OUT_LOSS_RECORDS, Some(tables::OUT_LOSS_RECORDS)),
+        (crate::snapshot::CARRY_OUT_RETAINED, Some(tables::OUT_RETAINED_VERSIONS)),
+        (crate::snapshot::CARRY_OUT_KEPT_ENTRY, None),
     ];
     for (tag, definition) in table_order {
         let from: Option<&[u8]> = match after {
@@ -2381,9 +2393,21 @@ pub(crate) fn carry_rows(
             _ => None,
         };
         let Some(definition) = definition else {
-            if let Some(last) =
+            let last = if tag == crate::snapshot::CARRY_OUT_KEPT_ENTRY {
+                let longer_cursor = crate::snapshot::cursor_reserve(crate::codec::STAMP_LEN, 0)
+                    .saturating_sub(crate::snapshot::cursor_reserve(CARRY_KEY_LEN, 0));
+                crate::out_retained::carry_kept_entries(
+                    txn,
+                    from,
+                    room,
+                    &mut rows,
+                    &mut used,
+                    longer_cursor,
+                )?
+            } else {
                 crate::ended_marks::carry_table_rows(txn, tag, from, room, &mut rows, &mut used)?
-            {
+            };
+            if let Some(last) = last {
                 return Ok((rows, used, Some(last)));
             }
             continue;
@@ -2397,6 +2421,7 @@ pub(crate) fn carry_rows(
         let longer_key = match tag {
             crate::snapshot::CARRY_OUT_LOSS_PENDING => crate::out_loss::PENDING_KEY_LEN,
             crate::snapshot::CARRY_OUT_LOSS_RECORDS => crate::out_loss::RECORD_KEY_LEN,
+            crate::snapshot::CARRY_OUT_RETAINED => crate::out_retained::RETAINED_KEY_LEN,
             _ => CARRY_KEY_LEN,
         };
         let longer_cursor = crate::snapshot::cursor_reserve(longer_key, 0)
@@ -2514,6 +2539,8 @@ pub(crate) struct StagedRegisterWork {
     pub(crate) posts: Vec<(Vec<u8>, Vec<u8>)>,
     /// The swap's loss records the pull carried, merged in the grant's transaction once its register work is settled.
     pub(crate) out_loss: Vec<crate::out_loss::Record>,
+    /// The writes to buried physicals the pull carried, judged and kept at the grant after the records.
+    pub(crate) versions: Vec<OplogEntry>,
 }
 
 /// Apply one chunk of carried stage rows (held to `granted`), recording names and returning
