@@ -154,6 +154,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "the index tombstones of ONE collection, one row per index name ever dropped on it, which the retention pass collects; read through the writer's transaction of a drop's keep test (ADR-272, unit P)",
     ),
     (
+        "late_drop::Engine::webhook_standing_stages",
+        "the collection index range under ONE name's stage prefix, usually empty, which ends at the first row off the prefix; where a stage is found, one read of the stage rows, which are as many as the stages in flight on the member",
+    ),
+    (
         "late_drop::Engine::what_is_stamped_after",
         "the keep test of a drop, run through the writer's transaction of the drop: one seek (whether a collection with no digest row holds any record at all, ADR-236), and the other reads are keyed gets (ADR-272, unit P)",
     ),

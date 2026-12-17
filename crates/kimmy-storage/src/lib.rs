@@ -588,7 +588,7 @@ pub use index::{
 };
 pub use join::FloorAdopted;
 pub use late_drop::{
-    RemovalCause, RemovalPending, RemovalTime, ServedPhysical, WebhookCollectionView,
+    RemovalCause, RemovalPending, RemovalTime, ServedPhysical, StandingStage, WebhookCollectionView,
 };
 pub use loss_pending::LossRefusal;
 pub use merge::{SinkCounts, SinkMode, SinkOutcome, WhenMatched};

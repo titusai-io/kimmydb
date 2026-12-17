@@ -1092,4 +1092,49 @@ fn a_view_of_a_flipped_name_takes_the_identity_below_the_bind_and_the_stage_abov
     assert!(!view.matches_entry(&unbound), "an unbound stage's write is never the name's");
 }
 
+#[test]
+fn the_stages_of_a_name_that_stand_here_are_listed_with_their_creators_and_the_bindings_in_effect()
+{
+    let w = world();
+    let (m, _d) = member(&w);
+    let stage = CollectionId::derive(DB, STAGE);
+    assert_eq!(
+        m.webhook_standing_stages(DB, "orders").unwrap(),
+        vec![crate::StandingStage { id: stage, creator: w.a.origin(), binding: None }],
+        "an unbound stage: its creator, and no binding"
+    );
+    assert!(
+        m.webhook_standing_stages(DB, "returns").unwrap().is_empty(),
+        "a name with no stage lists none"
+    );
+    window(&m, std::slice::from_ref(&w.bind));
+    assert_eq!(
+        m.webhook_standing_stages(DB, "orders").unwrap(),
+        vec![crate::StandingStage {
+            id: stage,
+            creator: w.a.origin(),
+            binding: Some(w.bind.stamp)
+        }],
+        "after the binding: it is the stage's binding in effect here"
+    );
+}
 
+#[test]
+fn a_stage_its_creator_abandoned_is_not_listed_as_standing() {
+    let w = world();
+    let (m, _d) = member(&w);
+    assert!(
+        w.a.abandon_stage_of_this_origin(DB, STAGE, &|| true).unwrap(),
+        "premise: the creator abandons the stage"
+    );
+    let abandon = everything(&w.a)
+        .into_iter()
+        .find(|e| e.kind == OpKind::AbandonStage)
+        .expect("premise: the abandon is in the creator's log");
+    window(&m, std::slice::from_ref(&abandon));
+    assert!(m.get_collection(DB, STAGE).is_err(), "premise: the stage is buried here");
+    assert!(
+        m.webhook_standing_stages(DB, "orders").unwrap().is_empty(),
+        "a buried stage stands no longer"
+    );
+}
