@@ -236,8 +236,17 @@ fn describe_collection_is_cut_at_a_passed_deadline_and_works_with_time_left() {
     // The sample and the document count both walk the collection (review q8d3, m2).
     let dir = tempfile::tempdir().unwrap();
     let state = state_with_data(&dir);
-    let describe =
-        || crate::schema::describe_collection(&state, &root(), "app", "orders", None, false);
+    let describe = || {
+        crate::schema::describe_collection(
+            &state,
+            &root(),
+            "app",
+            "orders",
+            None,
+            false,
+            crate::schema::Surface::Http,
+        )
+    };
     let late = in_a_request(PAST, describe);
     assert!(is_the_timeout(&late), "{late:?}");
     let body = in_a_request(PLENTY, describe).unwrap();

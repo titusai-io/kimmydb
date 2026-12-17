@@ -52,14 +52,15 @@ pub enum Error {
 
     /// A schema change addressed to a stage physical of a replacing `$out` (ADR-272, decision 15): refused on the name mark alone,
     /// before any lookup, so the answer is the same on every member whether or not the stage exists there. The message is
-    /// pinned by a test: decision 15's wording, the three removals, "after the stage's deadline".
+    /// pinned by a test: decision 15's wording, the three removals, "after the stage's deadline". The removal sentence is
+    /// [`crate::swap::stage_removal_text`], the one text describe's `removal` and the documentation carry as well.
     #[error(
         "`{name}` is a hidden staging copy of the collection `{logical}` made by a replacing `$out`; \
-         no schema change can be addressed to it. It is removed by the next `$out`, drop or creation of `{logical}` \
-         made after the stage's deadline: run the `$out` again; or drop `{logical}`, which removes the stage only if \
+         no schema change can be addressed to it. It is {}: run the `$out` again; or drop `{logical}`, which removes the stage only if \
          the drop is stamped after the stage's deadline (a drop within that window leaves it, and a second drop \
          of a name that is already dropped changes nothing, so then create `{logical}` again or run the `$out` \
-         again); or `$out` `{logical}` onto itself to keep its content."
+         again); or `$out` `{logical}` onto itself to keep its content.",
+        crate::swap::stage_removal_text(.logical, crate::swap::STAGE_DEADLINE_WORDS)
     )]
     StageCollection { name: String, logical: String },
 

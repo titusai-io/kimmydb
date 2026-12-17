@@ -792,6 +792,29 @@ fn extended_json_rows(http_api: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Describe's `removal`, the refusal of a schema change addressed to a stage and the documentation are one text
+/// (ADR-272, decision 15): the sentence is pinned here by its literal, in kimmy-core's refusal test by the same words, and in the
+/// describe test by the same words with the stage's own deadline.
+#[test]
+fn the_removal_sentence_of_a_stage_is_one_text_in_the_docs_and_the_code() {
+    let text = kimmy_core::swap::stage_removal_text("<name>", "`<deadline>`");
+    assert_eq!(
+        text,
+        "removed by the next `$out`, drop or creation of `<name>` made after `<deadline>`"
+    );
+    let collapsed = HTTP_API.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(collapsed.contains(&text), "docs/http-api.md carries the removal sentence: {text}");
+    let refusal = kimmy_core::Error::StageCollection {
+        name: "orders.__stg.x1".into(),
+        logical: "orders".into(),
+    }
+    .to_string();
+    assert!(
+        refusal.contains(&kimmy_core::swap::stage_removal_text("orders", "the stage's deadline")),
+        "the refusal carries it: {refusal}"
+    );
+}
+
 #[test]
 fn the_json_boundary_lists_decimal128_as_read_and_written() {
     // The table is what a client author reads to learn which wrappers the

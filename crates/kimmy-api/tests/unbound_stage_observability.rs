@@ -205,7 +205,7 @@ async fn metrics_and_describe_report_unbound_stages_and_clear_on_bind_and_abando
     assert_eq!(
         listed[0]["removal"],
         format!(
-            "removed by the next `$out` or drop of `orders` stamped after `{}`",
+            "removed by the next `$out`, drop or creation of `orders` made after `{}`",
             s1_created.hlc
         )
     );
@@ -223,7 +223,7 @@ async fn metrics_and_describe_report_unbound_stages_and_clear_on_bind_and_abando
     assert_eq!(
         listed[1]["removal"],
         format!(
-            "removed by the next `$out` or drop of `orders` stamped after `{s2_deadline}`"
+            "removed by the next `$out`, drop or creation of `orders` made after `{s2_deadline}`"
         )
     );
     assert_eq!(total_bytes, b1 + b2, "gauge bytes equals sum of unbound stage bytes");
@@ -326,6 +326,80 @@ async fn a_scrape_measures_no_stage_and_is_not_failed_by_a_held_stage_or_a_drain
         StatusCode::OK,
         "the stop signal fails no scrape while a stage is held"
     );
+}
+
+/// Describe names the logical collection for a plain name, a served stage and a recreation.
+#[tokio::test]
+async fn describe_names_the_logical_collection_and_the_physical_it_is_served_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = state_for(&dir);
+    let orders = st.engine.create_collection("shop", "orders").unwrap();
+    st.engine.insert(&orders, doc! { "_id": "o1" }).unwrap();
+    let (_, d) = get_json(&st, "/v1/db/shop/coll/orders/describe").await;
+    assert_eq!(d["collection"], "orders", "plain name");
+    let plain_id = d["physicalId"].as_str().expect("physicalId").to_string();
+    assert_eq!(plain_id, format!("{:016x}", CollectionId::derive("shop", "orders").0));
+    assert_eq!(plain_id.len(), 16);
+    assert!(
+        plain_id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "lowercase hex: {plain_id}"
+    );
+
+    let stage = "orders.__stg.rv1";
+    let now_ms = kimmy_storage::physical_now_ms();
+    let s = st
+        .engine
+        .create_stage("shop", stage, orders.merge_policy, Hlc::new(now_ms + 600_000, 0))
+        .unwrap();
+    st.engine.insert(&s, doc! { "_id": "s1" }).unwrap();
+    let created = creation_stamp(&st.engine, "shop", stage);
+    apply_entries(&st.engine, &[bind_entry(&st.engine, "shop", "orders", stage, created)]);
+    assert_eq!(st.engine.resolve("shop", "orders").unwrap().physical, stage, "premise: bound");
+    let (status, d) = get_json(&st, "/v1/db/shop/coll/orders/describe").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(d["collection"], "orders", "a served stage: {d}");
+    assert_eq!(d["physicalId"], format!("{:016x}", CollectionId::derive("shop", stage).0));
+    assert_ne!(d["physicalId"], plain_id.as_str(), "a swap changes the id");
+    assert!(
+        d.get("unboundStages").is_none(),
+        "the served stage is bound, so it is not listed: {d}"
+    );
+    let (_, page) = get_text(&st, "/metrics").await;
+    assert_eq!(gauge_value(&page, "kimmy_out_unbound_stages"), 0, "and not counted");
+
+    assert!(st.engine.drop_collection("shop", "orders").unwrap(), "premise: a logical drop");
+    st.engine.create_collection("shop", "orders").unwrap();
+    let phys = st.engine.resolve("shop", "orders").unwrap().physical;
+    assert!(kimmy_core::swap::is_recreation_name(&phys), "premise: a recreation, got {phys}");
+    let (status, d) = get_json(&st, "/v1/db/shop/coll/orders/describe").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(d["collection"], "orders", "a recreation: {d}");
+    assert_eq!(d["physicalId"], format!("{:016x}", CollectionId::derive("shop", &phys).0));
+    assert_ne!(d["physicalId"], plain_id.as_str(), "a recreation changes the id");
+}
+
+/// Two members that serve the same physical report the same id.
+#[tokio::test]
+async fn two_members_serving_the_same_physical_report_the_same_id() {
+    let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b) = (state_for(&dir_a), state_for(&dir_b));
+    let orders = a.engine.create_collection("shop", "orders").unwrap();
+    let now_ms = kimmy_storage::physical_now_ms();
+    a.engine
+        .create_stage(
+            "shop",
+            "orders.__stg.rv9",
+            orders.merge_policy,
+            Hlc::new(now_ms + 600_000, 0),
+        )
+        .unwrap();
+    let created = creation_stamp(&a.engine, "shop", "orders.__stg.rv9");
+    let bind = bind_entry(&a.engine, "shop", "orders", "orders.__stg.rv9", created);
+    apply_entries(&a.engine, &[bind]);
+    apply_entries(&b.engine, &all_oplog(&a.engine));
+    let (_, da) = get_json(&a, "/v1/db/shop/coll/orders/describe").await;
+    let (_, db) = get_json(&b, "/v1/db/shop/coll/orders/describe").await;
+    assert_eq!(da["physicalId"], db["physicalId"]);
 }
 
 /// The age gauge is measured from the stage's deadline: a stage within its deadline reads 0, however long it has existed.

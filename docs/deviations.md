@@ -738,7 +738,7 @@ from other systems' version of the stage:
   An ordinary insert never creates a collection here.
 - **Orphaned staging copies of a replacing `$out`.** A replacing `$out` whose member is
   lost for good can leave a hidden staging copy on each member. It is never listed or
-  served. It is removed by the next `$out` or drop of the collection made after the
+  served. It is removed by the next `$out`, drop or creation of the collection made after the
   stage's deadline (at most one hour plus five minutes after the failed `$out`); a drop
   within that window leaves it until a later replace or drop. Unlike the reference's
   `tmp.agg_out` collection, it cannot be dropped by name.
