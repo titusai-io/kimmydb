@@ -113,7 +113,40 @@ pub fn authorize(
     }
     // A write is refused while this member knows of a register event that supersedes what the name answers from and has not made
     // a newer one visible (ADR-272, decision 7; D10); a read is not
+    collection_via(state, db, coll, action == Action::Write).map(|resolved| resolved.meta)
+}
+
+/// [`authorize`], keeping the full [`kimmy_storage::Resolved`] answer (including the visible
+/// register stamp) so paged cursors bind to the visible replacement (ADR-272, decision 10).
+pub(crate) fn authorize_resolved(
+    state: &SharedState,
+    auth: &Auth,
+    action: Action,
+    db: &str,
+    coll: &str,
+) -> Result<kimmy_storage::Resolved, ApiError> {
+    auth.require(action, db, Some(coll))?;
+    if action == Action::Write && kimmy_core::vector_meta::is_shadow(coll) {
+        return Err(refuse_a_write_by_the_name_of_a_vector_collection(db, coll));
+    }
     collection_via(state, db, coll, action == Action::Write)
+}
+
+/// Refuse a paged cursor whose visible binding stamp no longer matches what `db.coll` serves now
+/// (ADR-272, decision 10).
+pub(crate) fn check_cursor_binding(
+    cursor: &kimmy_core::Cursor,
+    resolved: &kimmy_storage::Resolved,
+    db: &str,
+    coll: &str,
+) -> Result<(), ApiError> {
+    if cursor.bound_at() != resolved.visible {
+        return Err(ApiError::conflict(format!(
+            "collection \"{db}\".\"{coll}\" was replaced since this cursor was issued; \
+             restart paging without a cursor"
+        )));
+    }
+    Ok(())
 }
 
 /// The refusal of a client's write to a vector collection by its name: an insert, a bulk insert, a replace, an update, a
@@ -142,16 +175,17 @@ fn refuse_a_write_by_the_name_of_a_vector_collection(db: &str, coll: &str) -> Ap
 /// the honest hint is `elsewhere`: another member has it, and this one will
 /// shortly. A node with no peers keeps `no` — there is nowhere else.
 pub fn collection(state: &SharedState, db: &str, coll: &str) -> Result<CollectionMeta, ApiError> {
-    collection_via(state, db, coll, false)
+    collection_via(state, db, coll, false).map(|resolved| resolved.meta)
 }
 
-/// [`collection`], resolved for a write when `write` (ADR-272, decision 7; D10).
+/// [`collection`], resolved for a write when `write` (ADR-272, decision 7; D10), returning the
+/// full [`kimmy_storage::Resolved`] record.
 fn collection_via(
     state: &SharedState,
     db: &str,
     coll: &str,
     write: bool,
-) -> Result<CollectionMeta, ApiError> {
+) -> Result<kimmy_storage::Resolved, ApiError> {
     // A stage of a replacing `$out` is never served (ADR-272, decision 15): its name carries the reserved mark, so no collection a client
     // can name is one, and it is answered as an absent collection, whether or not the stage is held on this member.
     if kimmy_core::is_hidden_name(coll) {
@@ -167,15 +201,19 @@ fn collection_via(
     } else {
         state.engine.resolve(db, coll)
     };
-    match resolved.map(|resolved| resolved.meta) {
+    match resolved {
         // A vector shadow is not read by its name while the walk over what its vectors were made from is owed, or
         // while its collection does not stand (ADR-231; a late drop's sweep on a standing collection sets neither):
         // this is the one place every client's read, write and subscription by name passes. A search and the
         // document's vectors read reach the shadow past it, and drop such chunks themselves.
-        Ok(meta) if state.engine.vector_shadow_is_unsettled(&meta.db, &meta.name)? => {
+        Ok(resolved)
+            if state
+                .engine
+                .vector_shadow_is_unsettled(&resolved.meta.db, &resolved.meta.name)? =>
+        {
             Err(ApiError::vectors_settling(db, coll))
         }
-        Ok(meta) => Ok(meta),
+        Ok(resolved) => Ok(resolved),
         Err(kimmy_storage::StorageError::Core(kimmy_core::Error::CollectionNotFound {
             ..
         })) if state.members().is_some_and(|m| !m.is_empty()) => Err(ApiError::not_found(format!(
@@ -381,7 +419,8 @@ pub fn find(
     params: FindParams,
 ) -> Result<Value, ApiError> {
     let _span = op_span("find", db, Some(coll)).entered();
-    let meta = authorize(state, auth, Action::Read, db, coll)?;
+    let resolved = authorize_resolved(state, auth, Action::Read, db, coll)?;
+    let meta = &resolved.meta;
 
     let filter = parse_filter(params.filter.as_ref())?;
     let sort = match &params.sort {
@@ -425,7 +464,9 @@ pub fn find(
                      Sorting by another field still uses `skip`",
                 ));
             }
-            Some(kimmy_core::Cursor::decode(raw)?)
+            let decoded = kimmy_core::Cursor::decode(raw)?;
+            check_cursor_binding(&decoded, &resolved, db, coll)?;
+            Some(decoded)
         }
         None => None,
     };
@@ -492,7 +533,7 @@ pub fn find(
             // keys of every match taken before any is compared (the reference's 16746).
             let stats = visit_matching_versions_until(
                 state,
-                &meta,
+                meta,
                 &filter,
                 Order::Any,
                 None,
@@ -534,7 +575,7 @@ pub fn find(
             };
             let stats = visit_matching_bounded(
                 state,
-                &meta,
+                meta,
                 &filter,
                 Order::ById { after: cursor.as_ref().map(|c| c.key()) },
                 bounds,
@@ -571,8 +612,9 @@ pub fn find(
             (stamps, docs, stats)
         };
 
-    let next =
-        (continuable && page_docs.len() == limit).then(|| next_cursor(last_id.as_ref())).flatten();
+    let next = (continuable && page_docs.len() == limit)
+        .then(|| next_cursor(last_id.as_ref(), resolved.visible))
+        .flatten();
 
     let page: Vec<Value> = page_docs.iter().map(document_to_json).collect();
 
@@ -648,10 +690,13 @@ fn sort_is_id_ascending(sort: &[shape::SortKey]) -> bool {
 ///
 /// Built from the stored key; the token the client is given is its base64
 /// (`kimmy_core::Cursor::encode`).
-fn next_cursor(last: Option<&bson::Bson>) -> Option<kimmy_core::Cursor> {
+fn next_cursor(
+    last: Option<&bson::Bson>,
+    bound_at: Option<kimmy_core::Stamp>,
+) -> Option<kimmy_core::Cursor> {
     let id = DocId::try_from_bson(last?).ok()?;
     let key = kimmy_core::keyenc::encode(&id.to_bson()).ok()?;
-    Some(kimmy_core::Cursor::from_key(key))
+    Some(kimmy_core::Cursor::from_key_bound(key, bound_at))
 }
 
 /// A sort with `_id` ascending as its final key, unless it already sorts by
@@ -2460,17 +2505,22 @@ pub fn unkeyed_documents(
     cursor: Option<&str>,
 ) -> Result<Value, ApiError> {
     let _span = op_span("unkeyed_documents", db, Some(coll)).entered();
-    let meta = authorize(state, auth, Action::Read, db, coll)?;
+    let resolved = authorize_resolved(state, auth, Action::Read, db, coll)?;
+    let meta = &resolved.meta;
     let Some(definition) = meta.index(index) else {
         return Err(ApiError::not_found(format!("no index named {index:?} on {db}.{coll}")));
     };
     let limit = crate::validator::violations_limit(limit)?;
     let after = match cursor {
-        Some(raw) => Some(kimmy_core::Cursor::decode(raw)?),
+        Some(raw) => {
+            let decoded = kimmy_core::Cursor::decode(raw)?;
+            check_cursor_binding(&decoded, &resolved, db, coll)?;
+            Some(decoded)
+        }
         None => None,
     };
     let page = kimmy_storage::blocking(|| {
-        state.engine.unkeyed_documents(&meta, definition, after.as_ref().map(|c| c.key()), limit)
+        state.engine.unkeyed_documents(meta, definition, after.as_ref().map(|c| c.key()), limit)
     })?;
     let rows: Vec<Value> = page
         .rows
@@ -2479,7 +2529,8 @@ pub fn unkeyed_documents(
         .collect();
     let mut body = json!({ "index": index, "unkeyed": rows, "count": rows.len() });
     if let Some(next) = page.next {
-        body["nextCursor"] = json!(kimmy_core::Cursor::from_key(next).encode());
+        body["nextCursor"] =
+            json!(kimmy_core::Cursor::from_key_bound(next, resolved.visible).encode());
     }
     Ok(body)
 }
