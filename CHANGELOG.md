@@ -33,7 +33,7 @@ breaking changes and says so here; a `0.x.PATCH` bump never does.
 
 ### Fixed
 
-- **A webhook whose receiver keeps a token, and has not been sent anything yet, no longer waits behind more than 256 writes it does not take until retention tells it to read again:** it walks past them a window a pass, as it does once it holds a token. Before, a write the subscription takes that came after such a run was not delivered until retention collected the run, and the receiver was then told to read the whole collection again.
+- **A webhook whose receiver keeps a token, and has not been sent anything yet, no longer waits behind more than 256 writes it does not take until retention tells it to read again:** it walks past them a window a pass, as it does once it holds a token. Before, a write the subscription takes that came after such a run was not delivered until retention collected the run, and the receiver was then told to read the whole collection again. The same wait told a receiver that kept a token, and had been sent nothing for a retention period, to read again.
 
 - **A transient read error on the change stream no longer ends the process.** When a storage read failed while the embedding worker was following the change stream, and the node was not stopping, the worker returned as if it had finished and the node exited. It now logs the warning `a background task failed and will retry in place`, naming the storage error that ended the stream, waits with backoff, and reopens the stream from the last position it recorded, so no document is skipped. `kimmy_task_retries_total{task="embedding_worker"}` counts each attempt.
 

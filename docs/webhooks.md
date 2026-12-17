@@ -334,7 +334,8 @@ retried under backoff like any delivery. On a quiet pass the node also
 records how far it looked from the token the receiver holds and, before
 its first delivery, how far it looked from nothing (`coverage`,
 below), so that the node that delivers next plans from there and does not
-look through it again: at every pass while a long run of writes the
+look through it again (what it looked through from the token, that is: how far it looked from nothing is read by the node that wrote it only,
+below): at every pass while a long run of writes the
 subscription does not want lies ahead, and once per progress heartbeat once
 it has looked through to the present.
 
@@ -876,8 +877,8 @@ takes a subscription over, with or without a receiver token, sends its own, what
 of this node's, the new owner still sends this node's observations, and may send once more one the old owner's receiver already heard,
 under the same `eventId`. **A write lost before the subscription was registered is not sent:** the node that registered it recorded
 what it held then, and an observation of this node's at or below that is left out, on a takeover and on a first delivery by a node that
-did not register it. A subscription registered by a build that did not record it sends such an observation, within the retention time. The document writes that owner had delivered are not sent again, except that a first delivery that stops short of the end of
-what the node holds may send some of them once more.
+did not register it. A subscription registered by a build that did not record it sends such an observation, within the retention time. The document writes that owner had delivered are not sent again, except that the new owner's first delivery, if it stops short of the end of
+what the node holds, may send some of them once more.
 
 ## Next
 

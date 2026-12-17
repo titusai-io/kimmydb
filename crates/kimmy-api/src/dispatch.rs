@@ -2022,7 +2022,8 @@ struct Pays {
 
 /// **Read the span, AFTER the pass's cap, and judge what is owed.** `standing` is the place the pass plans from: the
 /// token's delivered vector joined with what quiet passes covered of it and lowered to the cap, or for a receiver with no
-/// token the place planned from; `was` is what it was told. A top is owed where it is above both; a mark time where it
+/// token the place planned from, joined with what the others' account passes at this member's own origins (not the place
+/// lowered there); `was` is what it was told. A top is owed where it is above both; a mark time where it
 /// is above the one told for this member.
 ///
 /// `behind_a_drop` is [`behind_a_told_drop`] for a keeping receiver and `false` for one with no token. It is ASSIGNED,
@@ -3721,12 +3722,20 @@ pub async fn dispatch_once_owned(
             // is accepted. Read before anything moves `progress`: the place the receiver stands at is what was planned
             // from. A keeping receiver whose own removal of the collection is not yet through what it was told of marks
             // the token of every read-again it is sent "tell the drop again".
+            //
+            // **It reads the place unlowered:** the receiver stands at what the others' account passes as well as at what this member
+            // planned from, and a state this member has told is not owed again because the plan went below it.
+            let standing = {
+                let mut place = progress.clone();
+                place.merge(&covered_elsewhere_through);
+                place
+            };
             let pays = or_skip!(
                 job.id,
                 pays_of(
                     state,
                     &job,
-                    &progress,
+                    &standing,
                     &span,
                     keeping.is_some() && behind_a_told_drop(&removal, told),
                     &rewinds
