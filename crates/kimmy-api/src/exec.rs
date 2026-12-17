@@ -107,7 +107,13 @@ pub fn authorize(
     db: &str,
     coll: &str,
 ) -> Result<CollectionMeta, ApiError> {
-    authorize_resolved(state, auth, action, db, coll).map(|resolved| resolved.meta)
+    auth.require(action, db, Some(coll))?;
+    if action == Action::Write && kimmy_core::vector_meta::is_shadow(coll) {
+        return Err(refuse_a_write_by_the_name_of_a_vector_collection(db, coll));
+    }
+    // A write is refused while this member knows of a register event that supersedes what the name answers from and has not made
+    // a newer one visible (ADR-272, decision 7; D10); a read is not
+    collection_via(state, db, coll, action == Action::Write).map(|resolved| resolved.meta)
 }
 
 /// [`authorize`], keeping the full [`kimmy_storage::Resolved`] answer (including the visible
@@ -123,9 +129,7 @@ pub(crate) fn authorize_resolved(
     if action == Action::Write && kimmy_core::vector_meta::is_shadow(coll) {
         return Err(refuse_a_write_by_the_name_of_a_vector_collection(db, coll));
     }
-    // A write is refused while this member knows of a register event that supersedes what the name answers from and has not made
-    // a newer one visible (ADR-272, decision 7; D10); a read is not
-    collection_via_resolved(state, db, coll, action == Action::Write)
+    collection_via(state, db, coll, action == Action::Write)
 }
 
 /// Refuse a paged cursor whose visible binding stamp no longer matches what `db.coll` serves now
@@ -171,12 +175,12 @@ fn refuse_a_write_by_the_name_of_a_vector_collection(db: &str, coll: &str) -> Ap
 /// the honest hint is `elsewhere`: another member has it, and this one will
 /// shortly. A node with no peers keeps `no` — there is nowhere else.
 pub fn collection(state: &SharedState, db: &str, coll: &str) -> Result<CollectionMeta, ApiError> {
-    collection_via_resolved(state, db, coll, false).map(|resolved| resolved.meta)
+    collection_via(state, db, coll, false).map(|resolved| resolved.meta)
 }
 
 /// [`collection`], resolved for a write when `write` (ADR-272, decision 7; D10), returning the
 /// full [`kimmy_storage::Resolved`] record.
-fn collection_via_resolved(
+fn collection_via(
     state: &SharedState,
     db: &str,
     coll: &str,
