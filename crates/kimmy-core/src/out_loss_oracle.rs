@@ -135,8 +135,9 @@ pub fn window<R: Ord + Clone>(ranks: &[R], k: usize) -> BTreeSet<R> {
     all.into_iter().rev().take(k).cloned().collect()
 }
 
-/// Whether `rank` is out of a window of `k`: at least `k` of the `others` of its document rank above it. Such a record is made by no
-/// member and told by none, so a test requires none of it, and a member that holds one has more than the window allows.
+/// Whether `rank` is out of a window of `k`: at least `k` DISTINCT ranks among the `others` of its document rank above it (a rank given
+/// twice is one). Such a record is made by no member, so a test requires none of it, and a member that holds one has more than the
+/// window allows.
 pub fn outranked<R: Ord>(rank: &R, others: &[R], k: usize) -> bool {
-    others.iter().filter(|other| *other > rank).count() >= k
+    others.iter().filter(|other| *other > rank).collect::<BTreeSet<_>>().len() >= k
 }

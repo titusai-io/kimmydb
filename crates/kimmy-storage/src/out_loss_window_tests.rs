@@ -4,11 +4,12 @@
 //! least, with no tombstone; so the members, whatever order the records reach them in, end with the same rows, and a key that was
 //! refused or evicted is refused again if it comes back.
 
+use bson::doc;
 use kimmy_core::merge_state::{LossAt, LossValue, Path, Value};
-use kimmy_core::{CollectionId, OpKind, OplogEntry, OutLoss};
+use kimmy_core::{CollectionId, DocId, Hlc, MergePolicy, OpKind, OplogEntry, OutLoss, Stamp};
 
 use crate::Engine;
-use crate::gone_arm_guard_tests::window;
+use crate::gone_arm_guard_tests::{bind_at, everything, window, world_of};
 use crate::out_loss::Carried;
 use crate::out_loss_record_tests::{
     DB, NAME, engine, identity, late_writes, lost, mint, of_kind, pull, rows, table, told,
@@ -344,4 +345,83 @@ fn a_mixed_table_joins_and_restores_as_the_member_held_it() {
     let restored = Engine::open(&path).unwrap();
     assert_eq!(table(&restored, Carried::Records), table(&b, Carried::Records));
     assert_eq!(held_by_kind(&restored), held_by_kind(&b));
+}
+
+/// A lower event's scan of the oplog reads a kept entry (one never applied) twice, once from the marks of the unapplied and once from the
+/// oplog range, and finds the versions a page brought as whole states. Five late single-cell writes of one document, two stored before
+/// the higher binding and three kept after it; then the lower binding arrives. CLAIM: the member holds the four greatest cells, which no
+/// copy of a cell is counted twice to keep out.
+#[test]
+fn a_lower_events_scan_that_reads_a_kept_entry_twice_still_mints_the_k_greatest() {
+    let w = world_of(MergePolicy::Field);
+    let (b, _db) = engine();
+    let other = "orders.__stg.b1";
+    let deadline = Hlc::new(crate::physical_now_ms() + 60_000, 0);
+    b.create_stage(DB, other, MergePolicy::Field, deadline).unwrap();
+    let other_creation = everything(&b)
+        .into_iter()
+        .find(|e| {
+            e.kind == OpKind::CreateCollection && e.collection == CollectionId::derive(DB, other)
+        })
+        .unwrap();
+    let (wr, _dw) = engine();
+    let orders = wr.create_collection_with_policy(DB, NAME, MergePolicy::Field, None).unwrap();
+    wr.insert(&orders, doc! { "_id": 1_i64, "v": 0_i64 }).unwrap();
+    let early = everything(&wr);
+    pause();
+    let mut lates: Vec<Vec<OplogEntry>> = Vec::new();
+    let mut known = everything(&wr);
+    for i in 1..=5_i64 {
+        wr.replace(&orders, &DocId::Int64(1), doc! { "_id": 1_i64, "v": i }, false).unwrap();
+        let now = everything(&wr);
+        lates.push(now.iter().filter(|e| !known.contains(e)).cloned().collect());
+        known = now;
+        pause();
+    }
+    let all: Vec<OplogEntry> = lates.iter().flatten().cloned().collect();
+    let low = all.iter().map(|e| e.stamp.hlc.wall_ms).min().unwrap();
+    let high = all.iter().map(|e| e.stamp.hlc.wall_ms).max().unwrap();
+
+    let (m, _dm) = engine();
+    m.apply_batch(&early).unwrap();
+    m.apply_batch(std::slice::from_ref(&w.creation)).unwrap();
+    window(&m, std::slice::from_ref(&other_creation));
+    window(&m, &lates[0]);
+    window(&m, &lates[1]);
+    let mut higher = bind_at(&w, high + 200);
+    higher.stamp = Stamp::new(Hlc::new(high + 200, 0), b.node_id(), b.epoch());
+    higher.body = Some(
+        bson::serialize_to_vec(&kimmy_core::CollectionBind {
+            db: DB.into(),
+            name: NAME.into(),
+            physical: other.into(),
+        })
+        .unwrap(),
+    );
+    window(&m, std::slice::from_ref(&higher));
+    assert!(m.collection_dropped_at(identity()).unwrap().is_some(), "premise: buried");
+    window(&m, &lates[2]);
+    window(&m, &lates[3]);
+    window(&m, &lates[4]);
+    assert!(cells(&m).is_empty(), "premise: nothing is late below the binding held");
+
+    window(&m, std::slice::from_ref(&bind_at(&w, low - 1)));
+
+    let want: Vec<(LossAt, Stamp)> = lates[1..].iter().map(|l| (at("v"), l[0].stamp)).collect();
+    assert_eq!(cells(&m), want, "CLAIM: the four greatest of five distinct late cells");
+    assert_eq!(told(&m).len(), 4, "and each is told once");
+}
+
+fn pause() {
+    std::thread::sleep(std::time::Duration::from_millis(6));
+}
+
+/// The places and lost-write stamps of the cell records `e` holds in effect, ascending.
+fn cells(e: &Engine) -> Vec<(LossAt, Stamp)> {
+    let mut held: Vec<(LossAt, Stamp)> = rows(e, Carried::Records)
+        .into_iter()
+        .map(|r| (r.loss.cell.as_ref().expect("a cell record").parts().unwrap().0, r.loss.loser))
+        .collect();
+    held.sort();
+    held
 }

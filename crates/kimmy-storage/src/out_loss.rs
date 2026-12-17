@@ -1101,6 +1101,10 @@ impl crate::Engine {
                     })
                     .then_with(|| b.1.as_ref().map(|w| &w.rank).cmp(&a.1.as_ref().map(|w| &w.rank)))
             });
+            // One cell found twice is one cell: a kept entry is read from the marks of the unapplied and from the oplog range, and a page's
+            // versions of one document repeat each other's cells. Counted twice, a copy would take the place of a cell that belongs in the
+            // window. The copies are equal, a record's body being a function of its key.
+            ranked.dedup_by(|a, b| a.1.is_some() && a.0 == b.0 && a.1 == b.1);
             let mut kept: Vec<(kimmy_core::DocId, OutLoss)> = Vec::with_capacity(ranked.len());
             let mut run: Option<([u8; WINDOW_LEN], usize)> = None;
             for (_, window, id, loss) in ranked {

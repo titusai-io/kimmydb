@@ -250,4 +250,10 @@ fn a_window_is_the_k_greatest_of_everything_that_reached_it_in_whatever_order() 
     assert!(!outranked(&(9, 1), &ranks, 3), "nothing ranks above the greatest");
     assert!(outranked(&(2, 2), &ranks, 4), "four rank above it");
     assert!(!outranked(&(5, 2), &ranks, 4), "three rank above it");
+    let twice: Vec<(u64, u64)> = vec![(9, 1), (9, 1), (8, 1), (7, 1)];
+    assert!(
+        !outranked(&(2, 2), &twice, 4),
+        "three distinct ranks above it, one of them given twice"
+    );
+    assert!(outranked(&(2, 2), &twice, 3), "and three is enough for a window of three");
 }
