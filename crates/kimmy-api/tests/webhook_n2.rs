@@ -17916,7 +17916,7 @@ fn bind_stage_of_orders(
 /// 3. Writes to a live collection (`shop.items`) in the meantime are delivered.
 /// 4. A later drop above `t_high` is told as ONE `CollectionDropped` at its own time.
 #[tokio::test]
-async fn a_lowered_removal_time_after_being_told_does_not_loop_and_still_tells_a_later_drop_and_delivers_live_writes()
+async fn an_earlier_concurrent_binding_arriving_after_a_replacement_was_told_tells_nothing_again_and_a_later_drop_is_told_once()
  {
     let leg = "concurrent swap convergence";
     let (da, db, dc) =
@@ -18185,4 +18185,207 @@ async fn a_lowered_removal_time_after_being_told_does_not_loop_and_still_tells_a
         "CLAIM ({leg}, 4): token ended_through advanced to t_later"
     );
     assert!(!token_at_later.drop_again, "CLAIM ({leg}, 4): drop_again stays clear");
+}
+
+/// Apply `entries` to `state` as one exhausted window, as a peer's window that carries only them would.
+fn window_into(state: &kimmy_api::SharedState, entries: &[kimmy_core::OplogEntry]) {
+    use kimmy_core::VersionVector;
+    let mut theirs = VersionVector::default();
+    for entry in entries {
+        theirs.observe(entry.stamp);
+    }
+    let mine = state.engine.witnessed_vector().unwrap();
+    let mut outcome = kimmy_storage::SyncOutcome::default();
+    state
+        .engine
+        .apply_peer_window_into(
+            &theirs,
+            Some(&mine),
+            entries,
+            kimmy_storage::PeerWindow {
+                scanned_to: entries.last().map_or(Hlc::ZERO, |e| e.stamp.hlc),
+                exhausted: true,
+                passed_through: None,
+                asked_partial: false,
+            },
+            &mut outcome,
+        )
+        .unwrap();
+    state.engine.finish_purges_now().unwrap();
+}
+
+/// End-to-end, on the swap path: a removal time that goes DOWN after it was told. A member holds a name's recreation (a creation
+/// above a drop) before the drop it follows, and its removal time is the creation's, `t_again`; the receiver is told at it. The drop
+/// at `t_drop < t_again` then arrives and the time is the drop's: below what was told. The member is behind the told removal, so the
+/// read-again it builds says "tell the drop again" (`drop_again`), and none of it loops.
+///
+/// CLAIMS:
+/// 1. The receiver is told ONE `CollectionDropped` at `t_again`, and when the drop arrives the member's removal time is
+///    `t_drop`, below it.
+/// 2. Over several dispatch rounds, before and after a `StateApplied` read-again built while the time is below what was told,
+///    there is no repeated `invalidate` and no loop, and the token that read-again hands on says `drop_again`.
+/// 3. A write to the recreated name in the meantime is delivered.
+/// 4. A later drop above `t_again` is told once, at its own time, and clears `drop_again`.
+#[tokio::test]
+async fn a_drop_arriving_after_the_recreation_it_precedes_lowers_the_time_told_and_loops_nothing() {
+    let leg = "drop below a told recreation";
+    let (da, db, dc) =
+        (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b, c) = (state_for(&da), state_for(&db), state_for(&dc));
+    document_orders(&a);
+    insert(&a, 1);
+    let keeper = keeping_receiver(&a, "wh_drop_below_told", &[]).await;
+    fresh_pass(&a, node(0xAA)).await;
+    sync_windows(&b, &a);
+    sync_windows(&c, &a);
+    later();
+    let stage = create_stage_of_orders(&b, "orders.__stg.l1");
+    sync_windows(&a, &b);
+    sync_windows(&c, &b);
+    later();
+    let bind = bind_stage_of_orders(&b, "orders.__stg.l1", &stage, 5);
+    sync_windows(&a, &b);
+    sync_windows(&c, &b);
+    assert_eq!(
+        a.engine.resolve("shop", "orders").unwrap().physical,
+        "orders.__stg.l1",
+        "premise ({leg}): A holds the flip"
+    );
+
+    // B drops the name, C learns of the drop and makes the name again; A is handed only the recreation.
+    later();
+    assert!(b.engine.drop_collection("shop", "orders").unwrap(), "setup ({leg}): the drop");
+    b.engine.finish_purges_now().unwrap();
+    let drop = the_last_drop_of_orders(&b);
+    let t_drop = drop.stamp.hlc;
+    assert!(t_drop > bind.stamp.hlc, "premise ({leg}): the drop is above the bind");
+    sync_windows(&c, &b);
+    later();
+    c.engine.create_collection("shop", "orders").expect("the name is made again");
+    let again = own_entries(&c.engine)
+        .into_iter()
+        .filter(|e| e.kind == kimmy_core::OpKind::CreateCollection && e.stamp > drop.stamp)
+        .max_by_key(|e| e.stamp)
+        .expect("premise: the recreation is logged");
+    let t_again = again.stamp.hlc;
+    window_into(&a, std::slice::from_ref(&again));
+    assert_eq!(
+        a.engine.removal_time("shop", "orders").unwrap(),
+        kimmy_storage::RemovalTime::Complete(t_again),
+        "premise ({leg}): A's removal time is the recreation's, `t_again`"
+    );
+
+    // 1. The receiver is told at `t_again`.
+    for _ in 0..3 {
+        fresh_pass(&a, node(0xAA)).await;
+    }
+    let dropped = |k: &Keeper| -> Vec<Value> {
+        invalidates(k).into_iter().filter(|e| e["reason"] == "CollectionDropped").collect()
+    };
+    let told = dropped(&keeper);
+    assert_eq!(
+        told.len(),
+        1,
+        "CLAIM ({leg}, 1): ONE CollectionDropped at t_again: {:?}",
+        order_world_requests(&keeper)
+    );
+    assert_eq!(told[0]["clusterTime"].as_str(), Some(t_again.to_string().as_str()));
+    let at_again = read_token(keeper.held().as_deref().unwrap_or_default())
+        .expect("premise: the receiver holds a token")
+        .issued
+        .expect("premise: an issued token");
+    assert_eq!(at_again.ended_through, Some(t_again), "premise ({leg}): the token records t_again");
+    assert!(!at_again.drop_again, "premise ({leg}): drop_again is clear");
+
+    // The drop arrives: the removal time is below what was told.
+    window_into(&a, std::slice::from_ref(&drop));
+    assert_eq!(
+        a.engine.removal_time("shop", "orders").unwrap(),
+        kimmy_storage::RemovalTime::Complete(t_drop),
+        "CLAIM ({leg}, 1): A's removal time is the drop's, below the time told"
+    );
+    let seen = keeper.seen().len();
+    for _ in 0..4 {
+        fresh_pass(&a, node(0xAA)).await;
+    }
+    assert_eq!(
+        keeper.seen().len(),
+        seen,
+        "CLAIM ({leg}, 2): nothing is sent again below the time told: {:?}",
+        order_world_requests(&keeper)
+    );
+
+    // 2. A read-again built while the time is below what was told carries `drop_again`.
+    let notes = c
+        .engine
+        .create_collection_with_policy("shop", "notes", kimmy_core::MergePolicy::Field, None)
+        .unwrap();
+    c.engine.insert(&notes, doc! { "_id": 1_i64, "n": 1_i64 }).unwrap();
+    by_pages(&a.engine, &c.engine, notes.id);
+    fresh_pass(&a, node(0xAA)).await;
+    let after_page = read_token(keeper.held().as_deref().unwrap_or_default())
+        .expect("premise: the receiver holds a token after the read-again")
+        .issued
+        .expect("premise: an issued token");
+    assert_eq!(
+        after_page.ended_through,
+        Some(t_again),
+        "CLAIM ({leg}, 2): the read-again keeps what was told"
+    );
+    assert!(
+        after_page.drop_again,
+        "CLAIM ({leg}, 2): a read-again built below the time told says to tell the drop again"
+    );
+    let (seen, sent) = (keeper.seen().len(), invalidates_sent(&keeper).len());
+    assert_eq!(
+        sent, 2,
+        "premise ({leg}): the recreation's `CollectionDropped` and the `StateApplied`"
+    );
+    for _ in 0..4 {
+        fresh_pass(&a, node(0xAA)).await;
+    }
+    assert_eq!(
+        (keeper.seen().len(), invalidates_sent(&keeper).len()),
+        (seen, sent),
+        "CLAIM ({leg}, 2): `drop_again` below the time told does not loop or tell again: {:?}",
+        order_world_requests(&keeper)
+    );
+
+    // 3. A write to the recreated name is delivered.
+    later();
+    let served = a.engine.resolve("shop", "orders").expect("premise: the name answers").meta;
+    a.engine.insert(&served, doc! { "_id": 2_i64, "v": 2_i64 }).unwrap();
+    fresh_pass(&a, node(0xAA)).await;
+    assert!(
+        applied_events(&keeper).iter().any(|e| e["documentKey"]["_id"] == 2),
+        "CLAIM ({leg}, 3): the write to the recreated name is delivered: {:?}",
+        order_world_requests(&keeper)
+    );
+
+    // 4. A later drop above `t_again` is told once, at its own time, and clears `drop_again`.
+    later();
+    assert!(a.engine.drop_collection("shop", "orders").unwrap(), "setup ({leg}): the later drop");
+    a.engine.finish_purges_now().unwrap();
+    let t_later = the_last_drop_of_orders(&a).stamp.hlc;
+    assert!(t_later > t_again, "premise ({leg}): the later drop is above t_again");
+    for _ in 0..3 {
+        fresh_pass(&a, node(0xAA)).await;
+    }
+    let told = dropped(&keeper);
+    assert_eq!(
+        told.len(),
+        2,
+        "CLAIM ({leg}, 4): the later drop is told once more: {:?}",
+        order_world_requests(&keeper)
+    );
+    assert_eq!(told[1]["clusterTime"].as_str(), Some(t_later.to_string().as_str()));
+    let at_later = read_token(keeper.held().as_deref().unwrap_or_default())
+        .expect("premise: the receiver holds a token after the later drop")
+        .issued
+        .expect("premise: an issued token");
+    assert_eq!(at_later.ended_through, Some(t_later), "CLAIM ({leg}, 4): told through t_later");
+    assert!(
+        !at_later.drop_again,
+        "CLAIM ({leg}, 4): `drop_again` cleared once the time rose above what was told"
+    );
 }
