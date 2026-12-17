@@ -1678,9 +1678,10 @@ paths:
             read, when the request deadline passes.
 
             `swap_in_progress`, `retry: wait`, `Retry-After: 2`: the `cursor` was issued by
-            another member on a replacement of the name this member has not made visible yet.
-            Send the same request again; restarting the walk would read the collection the
-            name was served by before.
+            another member on a replacement of the name this member has not made visible yet
+            (or that carries a replacement of a name this member holds none of, which it cannot
+            tell from one it has not heard of). Send the same request again; restarting the
+            walk would read the collection the name was served by before.
           headers:
             Retry-After:
               schema: { type: integer }
