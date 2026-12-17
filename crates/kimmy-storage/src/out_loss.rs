@@ -377,7 +377,7 @@ pub(crate) enum Entered {
     Waiting,
     /// It is in effect, told by an observation of this member's own.
     InEffect,
-    /// Its physical is buried here, and `K` records of its document that outrank it are in effect: it is not entered, and never will
+    /// Its physical is buried here, and the window of its document leaves it out: it is not entered, and never will
     /// be, whatever route brings it again.
     Refused,
 }
@@ -401,9 +401,9 @@ pub(crate) fn enter_in_txn(txn: &WriteTxn<'_>, record: &Record) -> Result<Entere
 /// Why a record that reached its window was not kept, as `kimmy_out_loss_records_dropped_total{reason}` counts it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Dropped {
-    /// The window held `K` records that outrank it, so it was refused at entry.
+    /// The window of `K` leaves it out, so it was refused at entry.
     Outranked,
-    /// A record that outranks it entered a window that was full, and it was the least.
+    /// A record the window prefers entered a window that was full, and this was one the window no longer keeps.
     Evicted,
 }
 
@@ -579,7 +579,8 @@ fn promote(txn: &WriteTxn<'_>, key: &[u8], value: &[u8]) -> Result<()> {
 /// Merge the records a whole-database pull carried, at its grant, those the sender held in effect and those it held waiting alike: each
 /// one whose entry the grant covers enters this member's state as a record taken in position does ([`enter_in_txn`]), judged by where
 /// its physical stands here. A record whose entry the grant does not cover is not this pull's to bring: the entry
-/// reaches this member on its own route. Returns whether a row was written.
+/// reaches this member on its own route. Returns whether the transaction wrote: a row, a waiting record, or a refusal, which moves the
+/// dropped counter the commit applies, as the route of a replicated entry counts it.
 pub(crate) fn merge_granted(
     txn: &WriteTxn<'_>,
     records: &[Record],
@@ -590,7 +591,7 @@ pub(crate) fn merge_granted(
         if record.entry.stamp.hlc > granted.get(record.entry.stamp.origin()) {
             continue;
         }
-        wrote |= matches!(enter_in_txn(txn, record)?, Entered::Waiting | Entered::InEffect);
+        wrote |= enter_in_txn(txn, record)? != Entered::Held;
     }
     Ok(wrote)
 }
@@ -768,7 +769,8 @@ fn cell_losses(
 
 /// The records of the late write or version `entry` of a physical of `db.name` that a register event at `after` superseded: one for a
 /// `document` write, one for each late cell of a `field` write's state, the whole state whether the entry is a write's own or a page's
-/// version of the document. A `field` physical whose options this member does not hold cannot be judged and is logged.
+/// version of the document. A `field` physical whose options this member does not hold cannot be judged: it is logged and skipped
+/// here, and the write is reported only if a member that holds the options judges it and its record reaches this one.
 fn losses_of_entry(
     txn: &WriteTxn<'_>,
     db: &str,

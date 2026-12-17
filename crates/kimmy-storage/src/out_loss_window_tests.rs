@@ -517,3 +517,25 @@ fn the_cells_two_members_hold_in_opposite_orders_are_the_oracles_window() {
     assert_eq!(held_by(&forward), graded, "oldest first");
     assert_eq!(held_by(&backward), graded, "newest first");
 }
+
+/// A grant's merge says it wrote when a record it carried was refused, as the replicated entry's route does: the refusal moves the
+/// counter, which the transaction commits, so the transaction is one that wrote.
+#[test]
+fn a_grant_that_only_refuses_a_carried_record_reports_that_it_wrote() {
+    let (a, _da) = engine();
+    for wall in 10..=15 {
+        mint(&a, cell(wall)).unwrap();
+    }
+    let evicted: Vec<crate::out_loss::Record> = minted_by(&a)[..1]
+        .iter()
+        .map(|entry| crate::out_loss::Record::of_entry(entry).unwrap())
+        .collect();
+    let mut granted = kimmy_core::VersionVector::new();
+    granted.observe(evicted[0].entry.stamp);
+    let before = dropped(&a, "outranked");
+    let txn = a.begin_write(crate::WriterHolder::Replication).unwrap();
+    let wrote = crate::out_loss::merge_granted(&txn, &evicted, &granted).unwrap();
+    txn.commit().unwrap();
+    assert_eq!(dropped(&a, "outranked"), before + 1, "premise: the record was refused and counted");
+    assert!(wrote, "a refusal that moved the counter is a write");
+}

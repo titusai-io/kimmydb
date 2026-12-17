@@ -82,8 +82,9 @@ pub(crate) enum BuryCause {
 pub const OUT_LOSS_KINDS: [&str; 2] = ["late_write", "snapshot_delete"];
 
 /// Why a loss record of a swap's `field` cell was not kept, in the order `kimmy_out_loss_records_dropped_total{reason}` renders them:
-/// `outranked` (its document's window held `K` records that outrank it, so it was refused where it entered, or was never made) and
-/// `evicted` (a record that outranks it entered a full window and it was the least).
+/// `outranked` (its document's window of `K` leaves it out, so it was refused where it entered, or was never made) and `evicted` (a
+/// record the window prefers entered a full window and it was one it no longer keeps). The counter counts judgements: a key judged
+/// again, by another route, is counted again.
 pub const OUT_LOSS_DROP_REASONS: [&str; 2] = ["outranked", "evicted"];
 
 /// What an open reads, or makes, of who this member is; see `Engine::load_identity`.
@@ -426,7 +427,8 @@ pub struct Engine {
     /// a transaction that minted one ([`WriteTxn::note_out_loss_minted`]). `snapshot_delete` is reserved.
     out_loss_records: [std::sync::atomic::AtomicU64; 2],
     /// Loss records of a swap's `field` cells this member did not keep (`kimmy_out_loss_records_dropped_total{reason}`,
-    /// [`OUT_LOSS_DROP_REASONS`]): moved by the commit of a transaction that refused or evicted one ([`WriteTxn::note_out_loss_dropped`]).
+    /// [`OUT_LOSS_DROP_REASONS`]): moved by the commit of a transaction that refused or evicted one ([`WriteTxn::note_out_loss_dropped`]),
+    /// once per judgement.
     out_loss_dropped: [std::sync::atomic::AtomicU64; 2],
     /// The queue for the single writer (ADR-151). Taken before redb's own
     /// writer lock, held for the life of the [`WriteTxn`], and released when
@@ -1634,7 +1636,8 @@ impl WriteTxn<'_> {
     }
 
     /// Note a swap's loss record of a `field` cell that this transaction refused at its window, or evicted from it: the commit counts it
-    /// once it has landed.
+    /// once it has landed. The counter counts judgements: a key refused again, by another route or another pull, is counted again, and a
+    /// row evicted is counted when it is evicted, not each time its entry is seen after.
     pub(crate) fn note_out_loss_dropped(&self, dropped: crate::out_loss::Dropped) {
         self.out_loss_dropped[dropped.index()].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
