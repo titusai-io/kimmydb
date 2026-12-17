@@ -137,16 +137,21 @@ holding unkeyed documents, partial indexes not implied by the filter, and sorts
 whose directions cannot be read uniformly forward or backward fall back
 automatically to in-memory sorting.
 
-A **write** is the exception to "streamed": an `update`, `delete` or `find_and_modify`
-whose filter an index serves matches inside the write transaction, under the node's
-single writer, and gathers the document key of every entry of its range before it reads
-a document (a `multi` write again for each chunk). The first 10,000 keys are not
-charged; past that they, and the documents the write matches, are charged to the same
-pool and refused `413` past the request limit, or `503` at once when the pool is full
-(a write never waits for it). Narrow the filter on the indexed field, in several writes
-if need be ([Operations](operations.md#aggregation-memory)). Streaming an exact range in
-the write transaction, which holds no keys, is planned ([ADR-270](decisions.md), second
-addendum, item 11(b)).
+A **write over an inexact range** is the exception to "streamed": an `update`,
+`delete` or `find_and_modify` whose filter an index serves with an inexact range
+(a `$gt`/`$lt` bound, or a prefix of a compound index) matches inside the write
+transaction, under the node's single writer, and gathers the document key of
+every entry of its range before it reads a document (a `multi` write again for
+each chunk). The first 10,000 keys are not charged; past that they, and the
+documents the write matches, are charged to the same pool and refused `413` past
+the request limit, or `503` at once when the pool is full (a write never waits
+for it). Narrow the filter on the indexed field, in several writes if need be
+([Operations](operations.md#aggregation-memory)). **An exact index plan** — an
+equality pinning every field of the index, or a `$in` on its last field behind
+equalities on the rest — **streams directly inside the write transaction**
+without gathering keys or charging the memory pool, seeking past the previous
+chunk's last `_id` on each chunk of a `multi` write ([ADR-270](decisions.md),
+second addendum, item 11(b)).
 
 It follows that a computed key range may be **too wide, but never too narrow**.
 A wide range costs time; a narrow one silently drops matching documents. Every

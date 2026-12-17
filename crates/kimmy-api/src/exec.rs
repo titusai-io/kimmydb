@@ -1859,6 +1859,7 @@ fn candidates_for(filter: &filter::Filter, meta: &CollectionMeta) -> kimmy_stora
             index_id: p.index_id,
             ranges: p.ranges.clone(),
             both_bounds: p.both_bounds,
+            exact: p.exact,
         },
         None => kimmy_storage::Candidates::Scan,
     }
@@ -1930,12 +1931,13 @@ struct Modify<'a> {
 }
 
 impl<'a> Modify<'a> {
-    /// The hold for the keys `candidates` gathers.
+    /// The hold for the keys `candidates` gathers (inexact index ranges only;
+    /// exact ranges stream directly without holding keys).
     fn keys_for(
         state: &'a SharedState,
         candidates: &kimmy_storage::Candidates,
     ) -> Option<IndexKeys<'a>> {
-        matches!(candidates, kimmy_storage::Candidates::Index { .. })
+        matches!(candidates, kimmy_storage::Candidates::Index { exact: false, .. })
             .then(|| IndexKeys::of_a_write(state.aggregate_memory()))
     }
 }

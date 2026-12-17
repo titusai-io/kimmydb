@@ -853,6 +853,38 @@ mod tests {
                     index_id: index.id,
                     ranges: vec![(Vec::new(), vec![0xFF; 8])],
                     both_bounds: false,
+                    exact: false,
+                };
+                e.modify_where(c, &candidates, &MatchesNothing, None).map(drop)
+            }),
+            // covers: index::exact_one_run_in_write, index::has_entries_at
+            ("a filtered write's exact single probe", |e, c| {
+                let index = c.index("by_n").unwrap();
+                let k = kimmy_core::keyenc::encode(&bson::Bson::Int64(1)).unwrap();
+                let mut hi = k.clone();
+                hi.push(0xFF);
+                let candidates = crate::Candidates::Index {
+                    index_id: index.id,
+                    ranges: vec![(k, hi)],
+                    both_bounds: false,
+                    exact: true,
+                };
+                e.modify_where(c, &candidates, &MatchesNothing, None).map(drop)
+            }),
+            // covers: index::exact_merged_runs_in_write, index::has_entries_at
+            ("a filtered write's exact merged probes", |e, c| {
+                let index = c.index("by_n").unwrap();
+                let probe = |v: i64| {
+                    let k = kimmy_core::keyenc::encode(&bson::Bson::Int64(v)).unwrap();
+                    let mut hi = k.clone();
+                    hi.push(0xFF);
+                    (k, hi)
+                };
+                let candidates = crate::Candidates::Index {
+                    index_id: index.id,
+                    ranges: vec![probe(1), probe(2)],
+                    both_bounds: false,
+                    exact: true,
                 };
                 e.modify_where(c, &candidates, &MatchesNothing, None).map(drop)
             }),

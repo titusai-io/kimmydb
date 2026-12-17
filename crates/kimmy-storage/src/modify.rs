@@ -95,6 +95,13 @@ pub enum Candidates {
         /// losing documents — the same rule the read path follows, and the
         /// reason it must be re-read in the scanning snapshot.
         both_bounds: bool,
+        /// Whether every range pins a complete index key (an equality on every
+        /// field, or a `$in` on the last field behind equalities on the rest).
+        ///
+        /// Exact ranges are streamed straight off `INDEX_ENTRIES` in `_id`
+        /// order inside the write transaction without gathering keys upfront
+        /// or charging `KeyHold` (ADR-270, second addendum, item 11(b)).
+        exact: bool,
     },
 }
 
@@ -792,12 +799,32 @@ impl Engine {
 
         match candidates {
             Candidates::Keys(keys) => lookup(keys.clone(), &mut matches)?,
-            Candidates::Index { index_id, ranges, both_bounds } => {
-                // The multikey flag is re-read here, in the transaction that
-                // scans — a `false` from the caller's earlier read proves
-                // nothing about this snapshot.
-                let sound = !both_bounds || !self.index_is_multikey(txn, coll, *index_id)?;
-                if sound {
+            Candidates::Index { index_id, ranges, both_bounds, exact } => {
+                // Re-read the index definition inside the write transaction: a
+                // dropped index or a concurrent multikey flip (when intersecting
+                // both bounds) falls back to a collection scan.
+                let sound = self.index_usable_in_write(txn, coll, *index_id, *both_bounds)?;
+                if sound && *exact {
+                    index::visit_exact_keys_in_write(
+                        self,
+                        txn,
+                        coll.id,
+                        *index_id,
+                        ranges,
+                        after,
+                        |key| {
+                            let Some(raw) = docs.get((coll.id.0, key))? else {
+                                return Ok(true);
+                            };
+                            let record = codec::decode_doc_record(raw.value())?;
+                            if record.deleted {
+                                return Ok(true);
+                            }
+                            let doc = bson::deserialize_from_slice(&record.body)?;
+                            consider(record, doc, &mut matches)
+                        },
+                    )?;
+                } else if sound {
                     // The keys are let go of when the lookup is done with them, however it
                     // ends.
                     let hold = spec.key_hold();
@@ -830,18 +857,19 @@ impl Engine {
         Ok((matches, examined))
     }
 
-    fn index_is_multikey(
+    fn index_usable_in_write(
         &self,
         txn: &redb::WriteTransaction,
         coll: &CollectionMeta,
         index_id: u32,
+        both_bounds: bool,
     ) -> Result<bool> {
         let collections = txn.open_table(tables::COLLECTIONS)?;
         let Some(raw) = collections.get((coll.db.as_str(), coll.name.as_str()))? else {
             return Ok(false);
         };
         let fresh: CollectionMeta = serde_json::from_slice(raw.value())?;
-        Ok(fresh.index_by_id(index_id).is_none_or(|i| i.multikey))
+        Ok(fresh.index_by_id(index_id).is_some_and(|i| !(both_bounds && i.multikey)))
     }
 
     /// Write the chosen document's new state and return its oplog entry, or
@@ -1280,6 +1308,7 @@ mod tests {
             index_id: index.id,
             ranges: vec![(probe.clone(), probe)],
             both_bounds: false,
+            exact: true,
         };
 
         let out = engine.find_and_modify(&coll, &candidates, &claim()).unwrap();
@@ -1315,6 +1344,7 @@ mod tests {
             index_id: index.id,
             ranges: vec![(probe.clone(), probe.clone())],
             both_bounds: false,
+            exact: true,
         };
 
         // Claim all three pending jobs through the index.
@@ -2356,6 +2386,7 @@ mod tests {
             index_id: coll.index("created_1").unwrap().id,
             ranges: vec![(key(0), key(n.max(1) - 1))],
             both_bounds: false,
+            exact: false,
         };
         (std::sync::Arc::new(engine), coll, candidates, dir)
     }
@@ -2605,6 +2636,7 @@ mod tests {
             index_id: coll.index("ab").unwrap().id,
             ranges: vec![(key(0), key(keyed.max(1) - 1))],
             both_bounds: false,
+            exact: false,
         };
         (std::sync::Arc::new(engine), coll, candidates, dir)
     }
@@ -3284,11 +3316,151 @@ mod tests {
             index_id: index.id,
             ranges: vec![(probe.clone(), probe)],
             both_bounds: false,
+            exact: true,
         };
         let spec = Operators::new(doc! {"$set": {"status": "paid"}});
         for _ in 0..2 {
             let out = engine.modify_where(&coll, &candidates, &spec, None).unwrap();
             assert_eq!((out.matched, out.modified), (1, 0));
         }
+    }
+
+    #[test]
+    fn exact_index_ranges_stream_in_write_without_gathering_keys_and_merge_unkeyed() {
+        let (engine, _coll, _dir) = engine();
+        engine.set_multi_chunk_docs(3);
+        engine
+            .create_index(
+                "app",
+                "jobs",
+                vec![kimmy_core::IndexField::ascending("status")],
+                false,
+                Some("status_1".into()),
+            )
+            .unwrap();
+        let coll = engine.get_collection("app", "jobs").unwrap();
+        let batch: Vec<Document> = (0..10_i64)
+            .map(|id| {
+                let status = if id % 2 == 0 { "open" } else { "retry" };
+                doc! { "_id": id, "status": status, "v": 0_i64 }
+            })
+            .collect();
+        engine.insert_many(&coll, batch).unwrap();
+        let coll = engine.get_collection("app", "jobs").unwrap();
+
+        let index = coll.index("status_1").unwrap();
+        let encode = |s: &str| {
+            let k = kimmy_core::keyenc::encode_compound_ordered(&[(
+                bson::Bson::String(s.into()),
+                false,
+            )])
+            .unwrap();
+            let mut hi = k.clone();
+            hi.push(0xFF);
+            (k, hi)
+        };
+
+        // Phase 1: Single exact probe with NO unkeyed docs (exercises `exact_one_run_in_write`
+        // across multiple chunks, seeking strictly past `after`, taking zero keys from KeyHold).
+        let one = Candidates::Index {
+            index_id: index.id,
+            ranges: vec![encode("open")],
+            both_bounds: false,
+            exact: true,
+        };
+        let hold = KeyLog::new();
+        let spec = Held { inner: Operators::new(doc! { "$inc": { "v": 1_i64 } }), hold: &hold };
+        let out = engine.modify_where(&coll, &one, &spec, None).unwrap();
+        assert_eq!((out.matched, out.modified, out.commits), (5, 5, 2));
+        assert_eq!(hold.takes.get(), 0, "exact single probe must gather zero keys");
+
+        // Phase 2: Insert a multikey doc indexed under both "open" and "retry" (tests dedup in
+        // exact union) and run multi-probe `$in` union (exact): deduplicates id 10 (incremented
+        // ONCE, +10 not +20) across chunks with zero KeyHold takes.
+        engine
+            .insert(&coll, doc! { "_id": 10_i64, "status": ["open", "retry"], "v": 0_i64 })
+            .unwrap();
+        let coll = engine.get_collection("app", "jobs").unwrap();
+        let mut ranges = vec![encode("open"), encode("retry")];
+        ranges.sort();
+        let union =
+            Candidates::Index { index_id: index.id, ranges, both_bounds: false, exact: true };
+        let hold_union = KeyLog::new();
+        let spec_union =
+            Held { inner: Operators::new(doc! { "$inc": { "v": 10_i64 } }), hold: &hold_union };
+        let out_u = engine.modify_where(&coll, &union, &spec_union, None).unwrap();
+        assert_eq!((out_u.matched, out_u.modified, out_u.commits), (11, 11, 4));
+        assert_eq!(hold_union.takes.get(), 0, "exact $in union must gather zero keys");
+        for id in 0..11_i64 {
+            let doc = engine.get(&coll, &DocId::Int64(id)).unwrap().unwrap();
+            let expected = match id {
+                0 | 2 | 4 | 6 | 8 => 11,
+                _ => 10,
+            };
+            assert_eq!(doc.get_i64("v").unwrap(), expected, "id {id}");
+        }
+
+        // Bounded multi-probe `$in` union (limit = 4) updates exact `_id` prefix 0, 1, 2, 3.
+        let hold_lim = KeyLog::new();
+        let spec_lim =
+            Held { inner: Operators::new(doc! { "$inc": { "v": 100_i64 } }), hold: &hold_lim };
+        let out_lim = engine.modify_where(&coll, &union, &spec_lim, Some(4)).unwrap();
+        assert_eq!((out_lim.matched, out_lim.modified), (4, 4));
+        assert_eq!(hold_lim.takes.get(), 0, "bounded exact $in union must gather zero keys");
+        for id in 0..11_i64 {
+            let doc = engine.get(&coll, &DocId::Int64(id)).unwrap().unwrap();
+            let base = match id {
+                0 | 2 | 4 | 6 | 8 => 11,
+                _ => 10,
+            };
+            let expected = if id < 4 { base + 100 } else { base };
+            assert_eq!(doc.get_i64("v").unwrap(), expected, "bounded id {id}");
+        }
+
+        // Phase 3: Replicate an unkeyed doc (>1000 array elements, filed under `UNKEYED`) that
+        // still contains "open", and verify a single exact probe merges `UNKEYED` in `_id` order
+        // and updates it with zero KeyHold takes.
+        let mut too_many: Vec<bson::Bson> = Vec::with_capacity(1005);
+        too_many.push(bson::Bson::String("open".into()));
+        for n in 0..1004 {
+            too_many.push(bson::Bson::String(format!("tag-{n}")));
+        }
+        let unkeyed_doc = doc! { "_id": 11_i64, "status": too_many, "v": 0_i64 };
+        let now =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+                as u64;
+        let replicated = kimmy_core::OplogEntry {
+            stamp: kimmy_core::Stamp::new(
+                kimmy_core::Hlc::new(now + 100_000, 0),
+                kimmy_core::NodeId::generate(),
+                Epoch::ZERO,
+            ),
+            kind: kimmy_core::OpKind::Replace,
+            collection: coll.id,
+            doc_id: Some(DocId::Int64(11)),
+            body: Some(bson::serialize_to_vec(&unkeyed_doc).unwrap()),
+            meta: None,
+        };
+        assert!(engine.apply_remote(&coll, &replicated).unwrap());
+        let coll = engine.get_collection("app", "jobs").unwrap();
+        assert_eq!(
+            engine.unkeyed_count(&coll, index.id).unwrap(),
+            1,
+            "doc 11 must be filed under UNKEYED"
+        );
+        let hold_u = KeyLog::new();
+        let spec_repair = Held {
+            inner: Operators::new(doc! { "$set": { "status": "open", "v": 99_i64 } }),
+            hold: &hold_u,
+        };
+        let out_repair = engine.modify_where(&coll, &one, &spec_repair, None).unwrap();
+        assert_eq!((out_repair.matched, out_repair.modified), (7, 7));
+        assert_eq!(hold_u.takes.get(), 0, "exact probe with UNKEYED must gather zero keys");
+        assert_eq!(
+            engine.get(&coll, &DocId::Int64(11)).unwrap().unwrap().get_i64("v").unwrap(),
+            99,
+            "unkeyed document must be visited and updated by single exact probe"
+        );
+        assert_eq!(engine.unkeyed_count(&coll, index.id).unwrap(), 0);
     }
 }
