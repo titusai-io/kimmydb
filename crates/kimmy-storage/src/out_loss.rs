@@ -624,7 +624,11 @@ impl crate::Engine {
         if !entry.kind.is_document() || late_from(txn, entry.collection)?.is_none() {
             return Ok(false);
         }
-        crate::out_retained::retain_in(txn, entry)?;
+        // A version stamped at or below what retention has collected has no oplog entry of its stamp to be kept beside: it is judged
+        // now, once, and not kept, where the next pass that collects anything would be the first to remove it.
+        if !retention_collected_above(txn, &entry.stamp)? {
+            crate::out_retained::retain_in(txn, entry)?;
+        }
         self.judge_late_write_in(txn, entry)?;
         Ok(true)
     }

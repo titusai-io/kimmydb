@@ -384,7 +384,8 @@ more of the collection's writes late, carries it onward on its own pages, and ba
 collection that is buried on this member**; a member that has not buried it has no late write to judge. **A page reads at most 4096 rows
 of the entries this member keeps as never applied** when it looks for the ones that are writes to a buried collection, so a page of a
 very large log carries them over several pages, with a cursor that resumes after the last row read. Retention collects a kept version
-with the oplog entries of its stamp.
+with the oplog entries of its stamp, and a version stamped at or below what retention has already collected is judged once and not
+kept.
 
 **Holes of a state with no entry.** A state applied as state (a snapshot page's document, a delete a page carries)
 has no oplog entry, so the writes it holds are a hole in what this member can serve: a peer behind them, pulling

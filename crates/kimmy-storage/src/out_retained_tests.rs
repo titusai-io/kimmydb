@@ -537,3 +537,55 @@ fn a_lower_event_never_reads_kept_versions_above_the_stamp_it_judged_before() {
         "the lower event reads no kept row above the binding it held: {result:?}"
     );
 }
+
+/// Retention has collected the oplog through the binding and a little above it, as a member that ran a retention pass has.
+fn collected_above_the_binding(
+    m: &Engine,
+    w: &crate::gone_arm_guard_tests::World,
+    bind: &OplogEntry,
+) {
+    let txn = m.begin_write(crate::WriterHolder::Retention).unwrap();
+    txn.open_table(crate::tables::META)
+        .unwrap()
+        .insert(
+            crate::tables::META_OPLOG_COLLECTED_THROUGH,
+            crate::codec::oplog_key(&Stamp::new(
+                Hlc::new(bind.stamp.hlc.wall_ms + 1_000, 0),
+                w.a.node_id(),
+                w.a.epoch(),
+            ))
+            .as_slice(),
+        )
+        .unwrap();
+    txn.commit().unwrap();
+}
+
+/// A page version of a buried physical stamped at or below what retention has already collected is not kept: the oplog entries of its
+/// stamp are gone, and the next retention pass that collects anything would be the first to remove it.
+#[test]
+fn a_version_below_the_collected_horizon_is_not_kept() {
+    let w = world();
+    let (m, _d, bind) = flipped(&w);
+    let (s, _ds) = engine();
+    collected_above_the_binding(&m, &w, &bind);
+    let old = write_to(&w, identity(), bind.stamp.hlc.wall_ms - 50);
+
+    apply(&m, &s, &page_of(&s, vec![doc_of(&old)], Vec::new()));
+
+    assert_eq!(retained(&m).len(), 0, "a version at or below what retention collected is kept");
+}
+
+/// It is still judged once: a write above the event that is also below the collected horizon is a late write, and is reported.
+#[test]
+fn a_version_below_the_collected_horizon_is_still_judged_once() {
+    let w = world();
+    let (m, _d, bind) = flipped(&w);
+    let (s, _ds) = engine();
+    collected_above_the_binding(&m, &w, &bind);
+    let late = write_to(&w, identity(), bind.stamp.hlc.wall_ms + 5);
+
+    apply(&m, &s, &page_of(&s, vec![doc_of(&late)], Vec::new()));
+
+    assert_eq!(retained(&m).len(), 0, "not kept");
+    assert_eq!(records(&m).len(), 1, "and reported");
+}
