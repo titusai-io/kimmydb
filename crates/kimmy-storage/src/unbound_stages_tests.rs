@@ -164,7 +164,7 @@ fn unbound_stages_for_and_summary_count_all_origins_measure_bytes_and_clear_on_b
 
     // At rest: zero across both helpers.
     assert!(a.unbound_stages_for(DB, "orders", WalkScope::Request).unwrap().is_empty());
-    let at_rest = a.unbound_stages_summary_at(physical_now_ms(), WalkScope::Background).unwrap();
+    let at_rest = a.unbound_stages_summary_at(physical_now_ms());
     assert_eq!((at_rest.count, at_rest.oldest_age_secs, at_rest.total_bytes), (0, 0, 0));
 
     // Peer B creates `orders` and two stages: one with an immediate deadline (clamped to creation)
@@ -179,6 +179,8 @@ fn unbound_stages_for_and_summary_count_all_origins_measure_bytes_and_clear_on_b
     // Replicate B's stages onto A (another origin): unlike `unbound_stages_of_this_origin`,
     // the operator gauges and `describe` report every alive unbound stage on this member.
     window(&a, &everything(&b));
+    // The bytes each stage holds are measured at open and in a retention pass, not on a read.
+    a.measure_unbound_stages().unwrap();
 
     let stages_a = a.unbound_stages_for(DB, "orders", WalkScope::Request).unwrap();
     assert_eq!(stages_a.len(), 2, "member A sees both unbound stages: {stages_a:?}");
@@ -192,10 +194,10 @@ fn unbound_stages_for_and_summary_count_all_origins_measure_bytes_and_clear_on_b
     assert!(stages_a[1].bytes > 0);
     assert!(stages_a[1].deadline > stages_a[1].created.hlc);
 
-    // Summary evaluated 120 seconds after the older stage's creation reports count=2, age=120,
+    // Summary evaluated 120 seconds after the older stage's deadline (its creation, as it was clamped) reports count=2, age=120,
     // and exact sum of stage bytes.
     let probe_now = stages_a[0].created.hlc.wall_ms + 120_000;
-    let summary_a = a.unbound_stages_summary_at(probe_now, WalkScope::Background).unwrap();
+    let summary_a = a.unbound_stages_summary_at(probe_now);
     assert_eq!(summary_a.count, 2);
     assert_eq!(summary_a.oldest_age_secs, 120);
     assert_eq!(summary_a.total_bytes, stages_a[0].bytes + stages_a[1].bytes);
@@ -209,15 +211,331 @@ fn unbound_stages_for_and_summary_count_all_origins_measure_bytes_and_clear_on_b
     window(&b, std::slice::from_ref(&bind));
 
     assert!(b.unbound_stages_for(DB, "orders", WalkScope::Request).unwrap().is_empty());
-    let summary_b = b.unbound_stages_summary_at(probe_now, WalkScope::Background).unwrap();
+    let summary_b = b.unbound_stages_summary_at(probe_now);
     assert_eq!((summary_b.count, summary_b.oldest_age_secs, summary_b.total_bytes), (0, 0, 0));
 
-    let still_a = a.unbound_stages_summary_at(probe_now, WalkScope::Background).unwrap();
+    let still_a = a.unbound_stages_summary_at(probe_now);
     assert_eq!(still_a.count, 2, "gauges are per-member until the binding arrives on A");
 
     // Once A receives the binding, A also drops to 0.
     window(&a, &[bind]);
     assert!(a.unbound_stages_for(DB, "orders", WalkScope::Request).unwrap().is_empty());
-    let done_a = a.unbound_stages_summary_at(probe_now, WalkScope::Background).unwrap();
+    let done_a = a.unbound_stages_summary_at(probe_now);
     assert_eq!((done_a.count, done_a.oldest_age_secs, done_a.total_bytes), (0, 0, 0));
+}
+
+// ---- the gauges' summary and describe's list: age from the deadline, one stored measure, no walk per read ----
+
+fn summary(e: &Engine) -> crate::unbound_stages::UnboundStagesSummary {
+    e.unbound_stages_summary_at(physical_now_ms())
+}
+
+/// What `DOCS` holds for the stage `physical`, key (the id and the key bytes) and value: the figure the member measures.
+fn stored_bytes_of(e: &Engine, physical: &str) -> u64 {
+    use redb::{ReadableDatabase, ReadableTable};
+    let txn = e.db().begin_read().unwrap();
+    let docs = txn.open_table(crate::tables::DOCS).unwrap();
+    let id = CollectionId::derive(DB, physical);
+    let mut bytes = 0u64;
+    for row in docs.range(crate::engine::doc_range_after(id, None)).unwrap() {
+        let (key, value) = row.unwrap();
+        bytes += (8 + key.value().1.len() + value.value().len()) as u64;
+    }
+    bytes
+}
+
+/// The age is this member's clock past the stage's deadline, and not past its creation: a stage 30 seconds past its deadline reads 30
+/// though it was made 90 seconds before, one within its deadline reads 0 however old it is, and the oldest deadline held decides.
+#[test]
+fn the_age_is_seconds_past_the_deadline_and_zero_within_it() {
+    let (e, _d) = engine();
+    e.create_collection(DB, "orders").unwrap();
+    e.create_stage(DB, STAGE, MergePolicy::Document, a_minute_away()).unwrap();
+    let info = &e.unbound_stages_for(DB, "orders", crate::WalkScope::Request).unwrap()[0];
+    let (created, deadline) = (info.created.hlc.wall_ms, info.deadline.wall_ms);
+    assert!(
+        (55_000..=60_000).contains(&(deadline - created)),
+        "premise: about a minute of deadline"
+    );
+    assert_eq!(
+        e.unbound_stages_summary_at(created + 10_000).oldest_age_secs,
+        0,
+        "within the deadline"
+    );
+    assert_eq!(e.unbound_stages_summary_at(deadline).oldest_age_secs, 0, "at the deadline");
+    assert_eq!(
+        e.unbound_stages_summary_at(deadline + 30_000).oldest_age_secs,
+        30,
+        "30 s past the deadline, 90 s after the creation"
+    );
+    assert_eq!(
+        e.unbound_stages_summary_at(created.saturating_sub(5_000)).oldest_age_secs,
+        0,
+        "a clock behind saturates at 0"
+    );
+
+    // A second stage whose deadline is its creation (clamped): the earliest deadline held is the one that counts.
+    e.create_stage(DB, LATER, MergePolicy::Document, Hlc::ZERO).unwrap();
+    let both = e.unbound_stages_for(DB, "orders", crate::WalkScope::Request).unwrap();
+    let clamped = both.iter().find(|stage| stage.physical == LATER).unwrap();
+    assert_eq!(clamped.deadline, clamped.created.hlc, "premise: clamped to the creation");
+    let at = clamped.created.hlc.wall_ms + 7_000;
+    assert_eq!(e.unbound_stages_summary_at(at).oldest_age_secs, 7);
+}
+
+/// A parked binding is a binding: the gauges and describe leave the stage out while it is parked.
+#[test]
+fn a_parked_binding_keeps_a_stage_out_of_the_summary_and_the_list() {
+    let (e, _d) = engine();
+    e.create_collection(DB, "orders").unwrap();
+    e.create_stage(DB, STAGE, MergePolicy::Document, a_minute_away()).unwrap();
+    assert_eq!(summary(&e).count, 1, "premise: counted before any binding");
+    let bind = bind_above(&e, &creation_of(&e, STAGE), STAGE);
+    e.apply_batch(std::slice::from_ref(&bind)).unwrap();
+    assert_eq!(
+        e.resolve(DB, "orders").unwrap().physical,
+        "orders",
+        "premise: parked, not in effect"
+    );
+    assert_eq!(summary(&e).count, 0, "a parked binding is a binding");
+    assert!(e.unbound_stages_for(DB, "orders", crate::WalkScope::Request).unwrap().is_empty());
+}
+
+/// A stage a name is served from is bound: it is a live stage, and it is not counted, listed or aged, with the name's register
+/// events read or not.
+#[test]
+fn a_stage_the_name_is_served_from_is_not_unbound() {
+    let (e, _d) = engine();
+    e.create_collection(DB, "orders").unwrap();
+    let served = e.create_stage(DB, STAGE, MergePolicy::Document, a_minute_away()).unwrap();
+    e.insert(&served, bson::doc! { "_id": "s1" }).unwrap();
+    e.create_stage(DB, LATER, MergePolicy::Document, a_minute_away()).unwrap();
+    assert_eq!(summary(&e).count, 2, "premise: two unbound stages");
+    window(&e, &[bind_above(&e, &creation_of(&e, STAGE), STAGE)]);
+    assert_eq!(
+        e.resolve(DB, "orders").unwrap().physical,
+        STAGE,
+        "premise: the name is served from the stage"
+    );
+    assert!(e.get_collection(DB, LATER).is_ok(), "premise: the other stage is alive");
+
+    // Only the other stage is unbound; the served one is not, on the gauges, on describe's list or on the restart scan's.
+    let listed_for = e.unbound_stages_for(DB, "orders", crate::WalkScope::Request).unwrap();
+    assert_eq!(listed_for.iter().map(|s| s.physical.as_str()).collect::<Vec<_>>(), vec![LATER]);
+    assert_eq!(summary(&e).count, 1);
+    assert_eq!(listed(&e), vec![LATER.to_string()]);
+}
+
+/// A deleted document is not one of the stage's documents, and the count is the kept live count: no measure of the stage has run.
+#[test]
+fn describes_document_count_is_the_live_count_and_needs_no_measure() {
+    let (e, _d) = engine();
+    e.create_collection(DB, "orders").unwrap();
+    let s = e.create_stage(DB, STAGE, MergePolicy::Document, a_minute_away()).unwrap();
+    e.insert(&s, bson::doc! { "_id": "k1" }).unwrap();
+    let gone = e.insert(&s, bson::doc! { "_id": "k2" }).unwrap();
+    e.insert(&s, bson::doc! { "_id": "k3" }).unwrap();
+    assert!(e.delete(&s, &gone).unwrap());
+    let listed = e.unbound_stages_for(DB, "orders", crate::WalkScope::Request).unwrap();
+    assert_eq!(listed[0].documents, 2, "{listed:?}");
+    assert_eq!(
+        listed[0].bytes, 0,
+        "the bytes are those the member measured, and it has not measured since the writes"
+    );
+}
+
+/// The bytes are what `DOCS` holds for the stage, key and value, pinned exactly against the rows; the gauge sums them; a measure that
+/// meets a record that does not decode counts it and does not fail.
+#[test]
+fn the_bytes_are_pinned_to_the_rows_and_a_bad_record_does_not_fail_the_measure() {
+    let (e, _d) = engine();
+    e.create_collection(DB, "orders").unwrap();
+    let s = e.create_stage(DB, STAGE, MergePolicy::Document, a_minute_away()).unwrap();
+    e.insert(&s, bson::doc! { "_id": "b1", "v": "x" }).unwrap();
+    e.insert(&s, bson::doc! { "_id": "b2", "v": "yy" }).unwrap();
+    assert_eq!(summary(&e).total_bytes, 0, "not measured yet");
+    e.measure_unbound_stages().unwrap();
+    let want = stored_bytes_of(&e, STAGE);
+    assert!(want > 0);
+    assert_eq!(summary(&e).total_bytes, want);
+    assert_eq!(
+        e.unbound_stages_for(DB, "orders", crate::WalkScope::Request).unwrap()[0].bytes,
+        want
+    );
+
+    e.store_undecodable_doc_for_test(&s, b"\x00broken");
+    e.measure_unbound_stages().unwrap();
+    assert_eq!(
+        summary(&e).total_bytes,
+        stored_bytes_of(&e, STAGE),
+        "the broken record is counted, and is no failure"
+    );
+}
+
+/// The gauges move with no measure asked for: on a stage's creation, its binding, its abandon and its doom, and a bind and an abandon
+/// that arrive in a peer's window move them as a local one does. A read of the summary measures nothing.
+#[test]
+fn the_summary_moves_with_the_register_and_a_read_of_it_measures_nothing() {
+    let (a, _da) = engine();
+    let (b, _db) = engine();
+    a.create_collection(DB, "orders").unwrap();
+    let before = a.unbound_stages_measurements();
+    a.create_stage(DB, STAGE, MergePolicy::Document, Hlc::ZERO).unwrap();
+    a.create_stage(DB, LATER, MergePolicy::Document, a_minute_away()).unwrap();
+    assert_eq!(summary(&a).count, 2, "created");
+    assert!(a.unbound_stages_measurements() > before, "the commits measured");
+
+    let measured = a.unbound_stages_measurements();
+    let rows = crate::register::register_opened_for_tests();
+    for _ in 0..3 {
+        summary(&a);
+    }
+    assert_eq!(a.unbound_stages_measurements(), measured, "a read measures nothing");
+    assert_eq!(crate::register::register_opened_for_tests(), rows, "and opens no register");
+
+    // a peer holds the same two stages, and meets the bind of the later one: it dooms the earlier, and both leave the count
+    window(&b, &everything(&a));
+    assert_eq!(summary(&b).count, 2, "a peer's window moved it");
+    let bind = bind_above(&a, &creation_of(&a, LATER), LATER);
+    window(&a, std::slice::from_ref(&bind));
+    assert_eq!(summary(&a).count, 0, "bound, and the earlier stage doomed");
+    window(&b, &[bind]);
+    assert_eq!(summary(&b).count, 0, "bound on the peer in its window");
+
+    let c_stage = "orders.__stg.a3";
+    a.create_stage(DB, c_stage, MergePolicy::Document, a_minute_away()).unwrap();
+    assert_eq!(summary(&a).count, 1);
+    assert!(a.abandon_stage_of_this_origin(DB, c_stage, &|| true).unwrap());
+    assert_eq!(summary(&a).count, 0, "abandoned");
+}
+
+/// What was measured of a stage's bytes is kept across a commit that changes the register, and measured again at the next open.
+#[test]
+fn the_bytes_of_a_stage_are_kept_across_a_register_commit_and_measured_at_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kimmy.redb");
+    let bytes = {
+        let e = Engine::open(&path).unwrap();
+        e.create_collection(DB, "orders").unwrap();
+        let s = e.create_stage(DB, STAGE, MergePolicy::Document, a_minute_away()).unwrap();
+        e.insert(&s, bson::doc! { "_id": "k1", "v": "some payload" }).unwrap();
+        e.measure_unbound_stages().unwrap();
+        let measured = summary(&e).total_bytes;
+        assert!(measured > 0);
+        e.create_stage(DB, LATER, MergePolicy::Document, a_minute_away()).unwrap();
+        assert_eq!(summary(&e).count, 2, "premise: the next stage was counted by its commit");
+        assert_eq!(summary(&e).total_bytes, measured, "the commit kept the bytes it measured");
+        measured
+    };
+    let e = Engine::open(&path).unwrap();
+    assert_eq!(summary(&e).count, 2, "the open measured who the stages are");
+    assert_eq!(summary(&e).total_bytes, bytes, "and what they hold");
+}
+
+/// The cost of the reads as the register grows and as an unbound stage fills (ignored; run by name with `--nocapture`).
+/// `n - 1` buried, bound stages of `orders` (their rows only), the last alive and bound; then one alive unbound stage of `orders`
+/// holding `KIMMY_COST_DOCS` documents. Prints what a scrape's read, a describe's list, a measure without bytes and a measure with
+/// them cost.
+#[test]
+#[ignore]
+fn unbound_stages_cost_by_register_size_and_stage_size() {
+    use kimmy_core::{RegisterEvent, StageInfo, StageMeta};
+    use std::time::Instant;
+    let ns: Vec<u64> = std::env::var("KIMMY_COST_N")
+        .ok()
+        .map(|s| s.split(',').map(|x| x.parse().unwrap()).collect())
+        .unwrap_or_else(|| vec![1_000, 10_000, 100_000]);
+    let docs_n: usize =
+        std::env::var("KIMMY_COST_DOCS").ok().map(|s| s.parse().unwrap()).unwrap_or(50_000);
+    let median = |f: &dyn Fn()| {
+        let mut v: Vec<u128> = (0..7)
+            .map(|_| {
+                let t = Instant::now();
+                f();
+                t.elapsed().as_micros()
+            })
+            .collect();
+        v.sort_unstable();
+        v[3]
+    };
+    for &n in &ns {
+        let (e, _d) = engine();
+        let node = e.node_id();
+        let epoch = e.epoch();
+        let base = physical_now_ms().saturating_sub(2 * n + 1_000);
+        let mut k = 1;
+        while k < n {
+            let end = (k + 5_000).min(n);
+            let txn = e.begin_write(crate::WriterHolder::Ddl).unwrap();
+            for j in k..end {
+                let physical = format!("orders{}{j:08x}", kimmy_core::swap::STAGE_NAME_MARK);
+                let created = Stamp::new(Hlc::new(base + 2 * j, 0), node, epoch);
+                let info = StageInfo { deadline: Hlc::new(base + 2 * j + 30_000, 0) };
+                crate::register::write_stage_row(&txn, DB, &physical, &StageMeta { created, info })
+                    .unwrap();
+                let bound = Stamp::new(Hlc::new(base + 2 * j + 1, 0), node, epoch);
+                crate::register::put(&txn, DB, "orders", bound, RegisterEvent::Bind { physical })
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+            k = end;
+        }
+        let last = format!("orders{}{n:08x}", kimmy_core::swap::STAGE_NAME_MARK);
+        let stage = e
+            .create_stage(
+                DB,
+                &last,
+                MergePolicy::Document,
+                Hlc::new(physical_now_ms() + 600_000, 0),
+            )
+            .unwrap();
+        e.insert(&stage, bson::doc! { "_id": 0i64 }).unwrap();
+        let txn = e.begin_write(crate::WriterHolder::Ddl).unwrap();
+        let bound = Stamp::new(Hlc::new(physical_now_ms() + 1, 0), node, epoch);
+        crate::register::put(&txn, DB, "orders", bound, RegisterEvent::Bind { physical: last })
+            .unwrap();
+        Engine::settle_register_in_txn(&txn, DB, "orders", Some(bound)).unwrap();
+        txn.commit().unwrap();
+        e.measure_unbound_stages().unwrap();
+        assert_eq!(summary(&e).count, 0, "premise: nothing unbound");
+        let at_rest = (
+            median(&|| {
+                summary(&e);
+            }),
+            median(&|| {
+                drop(e.unbound_stages_for(DB, "orders", crate::WalkScope::Request).unwrap())
+            }),
+            median(&|| e.refresh_unbound_stages(crate::WalkScope::Background, false).unwrap()),
+        );
+        let inflight = e
+            .create_stage(
+                DB,
+                &format!("orders{}inflight", kimmy_core::swap::STAGE_NAME_MARK),
+                MergePolicy::Document,
+                Hlc::new(physical_now_ms() + 600_000, 0),
+            )
+            .unwrap();
+        let mut i = 0usize;
+        while i < docs_n {
+            let batch: Vec<bson::Document> = (i..(i + 1_000).min(docs_n))
+                .map(|x| bson::doc! { "_id": x as i64, "sku": format!("sku-{x:08}"), "qty": x as i64, "note": "a modest payload of some sixty bytes for each document" })
+                .collect();
+            e.insert_many(&inflight, batch).unwrap();
+            i += 1_000;
+        }
+        let filling = (
+            median(&|| {
+                summary(&e);
+            }),
+            median(&|| {
+                drop(e.unbound_stages_for(DB, "orders", crate::WalkScope::Request).unwrap())
+            }),
+            median(&|| e.refresh_unbound_stages(crate::WalkScope::Background, false).unwrap()),
+            median(&|| e.measure_unbound_stages().unwrap()),
+        );
+        eprintln!(
+            "U26_COST n={n} docs={docs_n} at_rest_us(scrape,describe,measure)={at_rest:?} filling_us(scrape,describe,measure,measure_with_bytes)={filling:?} bytes={}",
+            summary(&e).total_bytes
+        );
+    }
 }

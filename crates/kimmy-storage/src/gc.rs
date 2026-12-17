@@ -123,6 +123,13 @@ impl Engine {
         if let Err(error) = self.refresh_register_carry_at(now_ms) {
             warn!(%error, "could not measure the swap register in the retention pass; its size is not refreshed");
         }
+        // The unbound stages' bytes, measured here and at open: a scrape reads the stored figure and walks no stage. Not a
+        // step that can fail the pass.
+        self.refresh_unbound_stages_or_warn(
+            crate::walk::WalkScope::Background,
+            true,
+            "in the retention pass",
+        );
         // Non-fatal fallback for any post-grant database tombstone sweep whose bounded retries
         // exhausted: never fails the retention pass.
         if let Err(error) = self.bury_under_database_tombstones() {

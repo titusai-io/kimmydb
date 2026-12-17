@@ -676,8 +676,8 @@ mod tests {
             }
             txn.commit().unwrap();
             let coll = engine.get_collection("shop", "orders").unwrap();
-            // An alive unbound stage holding documents, so `unbound_stages_for` and
-            // `unbound_stages_summary` walk `DOCS` through `collection_doc_stats_in`.
+            // An alive unbound stage holding documents, so the measure of the unbound stages reads the collections table
+            // and walks the stage's `DOCS` rows.
             let stage = engine
                 .create_stage(
                     "shop",
@@ -782,9 +782,9 @@ mod tests {
             }),
             // covers: docs::Engine::for_each_version_after
             ("for_each_doc", |e, c| e.for_each_doc(c, WalkScope::Background, |_, _| Ok(true))),
-            // covers: docs::Engine::collection_doc_stats_in
-            ("unbound_stages_summary", |e, _| {
-                e.unbound_stages_summary(WalkScope::Background).map(drop)
+            // covers: docs::Engine::collection_doc_bytes_in, unbound_stages::stage_physicals_in
+            ("unbound_stages_measure", |e, _| {
+                e.refresh_unbound_stages(WalkScope::Background, true)
             }),
             // covers: digest_probe::Engine::scan_uncovered
             ("digest_plan", |e, _| {
@@ -825,10 +825,6 @@ mod tests {
             }),
             // covers: docs::Engine::for_each_version_after
             ("count", |e, c| e.count(c, WalkScope::Request).map(drop)),
-            // covers: docs::Engine::collection_doc_stats_in
-            ("unbound_stages_for", |e, _| {
-                e.unbound_stages_for("shop", "orders", WalkScope::Request).map(drop)
-            }),
             // covers: docs::Engine::live_unique_violations_from_table
             ("live_unique_violations", |e, c| {
                 assert!(e.violations_table_ready());

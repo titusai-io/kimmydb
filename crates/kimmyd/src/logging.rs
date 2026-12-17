@@ -364,27 +364,28 @@ impl TelemetryGuard {
             "Replacing $out binds aborted with 409 out_target_changed because the target collection's indexes changed or the target was created while the stage was built.",
             |s| s.out_target_changed[2]
         );
-        // `kimmy_out_unbound_stages`, `kimmy_out_oldest_unbound_stage_age_seconds`, and
-        // `kimmy_out_unbound_stage_bytes` (ADR-272, decision 15): per-member gauges of alive unbound stages.
+        // `kimmy_out_unbound_stages`, `kimmy_out_oldest_unbound_stage_age_seconds` and `kimmy_out_unbound_stage_bytes`
+        // (ADR-272, decision 15): per-member gauges of alive unbound stages, named in the family of `kimmy.out_swaps` and
+        // `kimmy.out_buried.*`.
         observe!(
             u64_observable_gauge,
-            "kimmy.out.unbound_stages",
+            "kimmy.out_unbound_stages",
             "{stage}",
             "Alive staging copies of a replacing $out held on this member that no valid binding known here names. Per member; 0 at rest.",
             |s| s.out_unbound_stages
         );
         observe!(
             u64_observable_gauge,
-            "kimmy.out.oldest_unbound_stage_age",
+            "kimmy.out_oldest_unbound_stage_age",
             "s",
-            "Age, in whole seconds from its creation HLC, of the oldest alive unbound $out stage held on this member; 0 when none is held.",
+            "Seconds past its deadline, on this member's clock, of the oldest alive unbound $out stage held on this member; 0 while every stage is within its deadline, and 0 when none is held.",
             |s| s.out_oldest_unbound_stage_age_seconds
         );
         observe!(
             u64_observable_gauge,
-            "kimmy.out.unbound_stage_bytes",
+            "kimmy.out_unbound_stage_bytes",
             "By",
-            "Total stored bytes held in DOCS across alive unbound $out stages on this member; 0 when none is held.",
+            "Stored bytes (the keys and values of DOCS only) across alive unbound $out stages on this member, as last measured; 0 when none is held.",
             |s| s.out_unbound_stage_bytes
         );
         // `kimmy_conflicts_resolved_total{kind}` (Q7 Step 4, C8): one instrument per kind, in the order of `LossKind::ALL` (the order
@@ -3898,9 +3899,9 @@ mod tests {
             );
         }
         for (name, field) in [
-            ("kimmy.out.unbound_stages", "|s|s.out_unbound_stages"),
-            ("kimmy.out.oldest_unbound_stage_age", "|s|s.out_oldest_unbound_stage_age_seconds"),
-            ("kimmy.out.unbound_stage_bytes", "|s|s.out_unbound_stage_bytes"),
+            ("kimmy.out_unbound_stages", "|s|s.out_unbound_stages"),
+            ("kimmy.out_oldest_unbound_stage_age", "|s|s.out_oldest_unbound_stage_age_seconds"),
+            ("kimmy.out_unbound_stage_bytes", "|s|s.out_unbound_stage_bytes"),
         ] {
             let call = instrument_call(name);
             assert!(call.ends_with(field), "{name} reads {field}: {call}");

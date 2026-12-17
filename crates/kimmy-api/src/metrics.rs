@@ -233,10 +233,10 @@ pub struct StorageReadings {
     /// Alive stages on this member that no valid binding known here names (`Engine::unbound_stages_summary`): the gauge
     /// `kimmy_out_unbound_stages`.
     pub out_unbound_stages: u64,
-    /// Age, in whole seconds, of the oldest alive unbound stage on this member (`Engine::unbound_stages_summary`): the gauge
+    /// Seconds past its deadline of the oldest alive unbound stage on this member, 0 within it (`Engine::unbound_stages_summary`): the gauge
     /// `kimmy_out_oldest_unbound_stage_age_seconds`.
     pub out_oldest_unbound_stage_age_seconds: u64,
-    /// Total stored bytes held across alive unbound stages on this member (`Engine::unbound_stages_summary`): the gauge
+    /// Stored bytes held across alive unbound stages on this member, as last measured (`Engine::unbound_stages_summary`): the gauge
     /// `kimmy_out_unbound_stage_bytes`.
     pub out_unbound_stage_bytes: u64,
     /// State checks this member did not run because it was applying a change that can alter the applied register state
@@ -496,7 +496,7 @@ pub struct MetricsSnapshot {
     pub out_vector_config_discarded: u64,
     /// Alive unbound stages on this member: the gauge `kimmy_out_unbound_stages`.
     pub out_unbound_stages: u64,
-    /// Age in whole seconds of the oldest alive unbound stage on this member: the gauge `kimmy_out_oldest_unbound_stage_age_seconds`.
+    /// Seconds past its deadline of the oldest alive unbound stage on this member: the gauge `kimmy_out_oldest_unbound_stage_age_seconds`.
     pub out_oldest_unbound_stage_age_seconds: u64,
     /// Stored bytes held across alive unbound stages on this member: the gauge `kimmy_out_unbound_stage_bytes`.
     pub out_unbound_stage_bytes: u64,
@@ -2147,10 +2147,10 @@ impl Metrics {
              # HELP kimmy_out_unbound_stages Alive staging copies of a replacing `$out` held on this member that no valid binding known here names (ADR-272, decision 15). Per member: a member that holds a valid binding does not count the stage, so read every member. 0 at rest.\n\
              # TYPE kimmy_out_unbound_stages gauge\n\
              kimmy_out_unbound_stages {out_unbound_stages}\n\
-             # HELP kimmy_out_oldest_unbound_stage_age_seconds Age, in whole seconds from its creation HLC, of the oldest alive unbound `$out` stage held on this member (ADR-272, decision 15); 0 when none is held. Per member: alert on this rising past a replacing `$out` deadline.\n\
+             # HELP kimmy_out_oldest_unbound_stage_age_seconds Seconds past its deadline, on this member's clock, of the oldest alive unbound `$out` stage held on this member (ADR-272, decision 15); 0 while every stage is within its deadline, and 0 when none is held. Per member: a stage past its deadline is an orphan, so alert on this above 0, sustained.\n\
              # TYPE kimmy_out_oldest_unbound_stage_age_seconds gauge\n\
              kimmy_out_oldest_unbound_stage_age_seconds {out_oldest_unbound_stage_age_seconds}\n\
-             # HELP kimmy_out_unbound_stage_bytes Total stored bytes held in `DOCS` across alive unbound `$out` stages on this member (ADR-272, decision 15); 0 when none is held. Per member.\n\
+             # HELP kimmy_out_unbound_stage_bytes Stored bytes (the keys and values of `DOCS` only, with no index entries, oplog or page overhead) across alive unbound `$out` stages on this member (ADR-272, decision 15), as last measured: at start and in each retention pass; 0 when none is held. Per member.\n\
              # TYPE kimmy_out_unbound_stage_bytes gauge\n\
              kimmy_out_unbound_stage_bytes {out_unbound_stage_bytes}\n\
              # HELP kimmy_commits Durable write transactions committed by the storage engine.\n\
@@ -4112,10 +4112,10 @@ kimmy_out_target_changed_total{what=\"indexes\"} 8235
 # HELP kimmy_out_unbound_stages Alive staging copies of a replacing `$out` held on this member that no valid binding known here names (ADR-272, decision 15). Per member: a member that holds a valid binding does not count the stage, so read every member. 0 at rest.
 # TYPE kimmy_out_unbound_stages gauge
 kimmy_out_unbound_stages 8236
-# HELP kimmy_out_oldest_unbound_stage_age_seconds Age, in whole seconds from its creation HLC, of the oldest alive unbound `$out` stage held on this member (ADR-272, decision 15); 0 when none is held. Per member: alert on this rising past a replacing `$out` deadline.
+# HELP kimmy_out_oldest_unbound_stage_age_seconds Seconds past its deadline, on this member's clock, of the oldest alive unbound `$out` stage held on this member (ADR-272, decision 15); 0 while every stage is within its deadline, and 0 when none is held. Per member: a stage past its deadline is an orphan, so alert on this above 0, sustained.
 # TYPE kimmy_out_oldest_unbound_stage_age_seconds gauge
 kimmy_out_oldest_unbound_stage_age_seconds 8237
-# HELP kimmy_out_unbound_stage_bytes Total stored bytes held in `DOCS` across alive unbound `$out` stages on this member (ADR-272, decision 15); 0 when none is held. Per member.
+# HELP kimmy_out_unbound_stage_bytes Stored bytes (the keys and values of `DOCS` only, with no index entries, oplog or page overhead) across alive unbound `$out` stages on this member (ADR-272, decision 15), as last measured: at start and in each retention pass; 0 when none is held. Per member.
 # TYPE kimmy_out_unbound_stage_bytes gauge
 kimmy_out_unbound_stage_bytes 8238
 # HELP kimmy_commits Durable write transactions committed by the storage engine.

@@ -641,7 +641,7 @@ impl Engine {
     ///
     /// A physical under the stage prefix with no stage row (the vector shadow of a stage) is not listed: no write into it is the
     /// name's. A stage that was buried or abandoned stands no longer, and is not listed. The prefix range is usually empty and
-    /// ends at once, and the register is opened only where a stage is found (one read of the stage rows, then).
+    /// ends at once, and the register is opened only where a stage is found (one point read of a stage row per physical found, then).
     pub fn webhook_standing_stages(&self, db: &str, name: &str) -> Result<Vec<StandingStage>> {
         let txn = self.db().begin_read()?;
         let prefix = format!("{name}{}", kimmy_core::swap::STAGE_NAME_MARK);
@@ -663,12 +663,14 @@ impl Engine {
         }
         let timeline = crate::register::timeline_read(&txn, db, name)?;
         let mut standing = Vec::with_capacity(physicals.len());
-        for row in crate::register::alive_stage_rows(&txn)? {
-            if row.db != db || !physicals.contains(&row.physical) {
+        for physical in &physicals {
+            let id = CollectionId::derive(db, physical);
+            let Some(row) = crate::register::stage_row_named_read(&txn, id)? else { continue };
+            if row.db != db || row.physical != *physical {
                 continue;
             }
             standing.push(StandingStage {
-                id: CollectionId::derive(db, &row.physical),
+                id,
                 creator: row.meta.created.origin(),
                 binding: timeline.earliest_binding_of(&row.physical),
             });
