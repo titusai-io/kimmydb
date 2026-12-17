@@ -257,8 +257,12 @@ Points worth understanding:
   `GET /v1/version` reports. Both are durable when a write returns; it is here
   so a client that describes a collection before writing to it learns that in
   the same call.
+- **A staging copy of a replacing `$out` is not in MCP.** The REST answer lists this
+  member's unbound stages (`unboundStages`) and names the physical the name is served
+  from (`physicalId`); neither is in the tool's answer or in a resource's `schema`, and
+  the member reads no stage to make either.
 
-The same information is available over REST at
+The same information, with those two keys, is available over REST at
 `GET /v1/db/{db}/coll/{coll}/describe`.
 
 ---

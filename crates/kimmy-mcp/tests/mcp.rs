@@ -2529,3 +2529,37 @@ async fn a_tool_call_refused_swap_in_progress_moves_the_refused_series_by_exactl
         "one refusal over MCP moves swap_in_progress by one (the middleware saw an HTTP 200 and counted nothing) and the others by none"
     );
 }
+
+/// A stage is not in MCP (ADR-272, decision 15): the tool's answer and a resource's `schema` carry no `unboundStages`, no
+/// `physicalId` and no stage name, while the same member holds an unbound stage of the collection (which REST lists, and a test of the REST route pins).
+#[tokio::test]
+async fn describe_collection_and_the_resource_carry_no_unbound_stage() {
+    let server = Server::start().await;
+    seed(&server);
+    let token = server.root();
+    let deadline = kimmy_core::Hlc::new(kimmy_storage::physical_now_ms() + 600_000, 0);
+    let stage = server
+        .engine
+        .create_stage("sales", "orders.__stg.mcp1", kimmy_core::MergePolicy::Document, deadline)
+        .unwrap();
+    server.engine.insert(&stage, bson::doc! { "_id": "s1" }).unwrap();
+
+    let described = server
+        .call_ok(&token, "describe_collection", json!({"database":"sales","collection":"orders"}))
+        .await;
+    assert!(described.get("unboundStages").is_none(), "tool: {described}");
+    assert!(described.get("physicalId").is_none(), "tool: {described}");
+    assert_eq!(described["collection"], "orders");
+    let (_, body) = server
+        .rpc(
+            Some(&token),
+            json!({"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"kimmy://sales/orders"}}),
+        )
+        .await;
+    let text = body["result"]["contents"][0]["text"].as_str().unwrap_or_default().to_string();
+    assert!(!text.is_empty(), "premise: the resource answered: {body}");
+    assert!(
+        !text.contains("unboundStages") && !text.contains("physicalId") && !text.contains("__stg"),
+        "resource: {text}"
+    );
+}
