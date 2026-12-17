@@ -2951,8 +2951,7 @@ mod tests {
     }
 
     #[test]
-    fn rewind_across_a_replacing_flip_is_refused_in_oplog_and_after_retention_and_succeeds_after_flip()
-     {
+    fn rewind_across_a_replacing_flip_is_refused_and_a_rewind_after_it_succeeds() {
         let base = base();
         let ((target, _dt), (author, _da)) = (engine(), engine());
         at(&target, base, 100);
@@ -3050,7 +3049,8 @@ mod tests {
             "local ended marks refuse rewind across a flip even without a BindCollection oplog entry: {err_joiner}"
         );
 
-        // 4. Collecting the oplog past the flip also keeps rewind before the flip refused.
+        // 4. Once the oplog is collected past the flip, it is the collected horizon that refuses a
+        //    rewind to before it; the schema-change refusal above is what holds until then.
         at(&target, base, 5_000);
         target.insert(&after_rewind.meta, doc! { "_id": 22, "v": "post-3" }).unwrap();
         target.collect_garbage_at(base + 5_000, crate::RetentionPolicy::new(1, u64::MAX)).unwrap();
@@ -3064,8 +3064,8 @@ mod tests {
         );
         let err_after_gc = target.rewind_to(Hlc::new(base + 150, 0)).unwrap_err().to_string();
         assert!(
-            err_after_gc.contains("collected") || err_after_gc.contains("schema change"),
-            "rewind across a flip stays refused even after BindCollection is collected: {err_after_gc}"
+            err_after_gc.contains("the oplog has been collected through"),
+            "a rewind to before the collected flip is refused by the horizon: {err_after_gc}"
         );
     }
 }

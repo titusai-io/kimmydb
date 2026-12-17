@@ -246,6 +246,18 @@ pub(crate) mod hooks {
 
     thread_local! {
         static BETWEEN: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+        static LIVENESS: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Record that the delete about to be minted looked at whether its collection still stands, and
+    /// whether the expiry pass held the writer when it looked.
+    pub(crate) fn liveness_read(writer_held: bool) {
+        LIVENESS.with(|reads| reads.borrow_mut().push(writer_held));
+    }
+
+    /// The looks recorded on this thread since the last call, oldest first.
+    pub(crate) fn liveness_reads() -> Vec<bool> {
+        LIVENESS.with(|reads| std::mem::take(&mut *reads.borrow_mut()))
     }
 
     /// Run `write` once, in the next pass on this thread, after its scan.
@@ -1001,6 +1013,11 @@ mod tests {
             "a dropped collection expires nothing: {out:?}"
         );
         assert_eq!(deletes_into(&engine, &coll), 0, "and no delete is minted into it");
+        assert_eq!(
+            hooks::liveness_reads(),
+            [true],
+            "one look, with the writer held, then it stops"
+        );
     }
 
     #[test]
@@ -1041,32 +1058,15 @@ mod tests {
         assert_eq!(deletes_into(&engine, &now), 0, "no delete is minted into it");
     }
 
-    #[test]
-    fn ttl_expiry_stops_when_a_flip_buries_the_physical_mid_pass() {
-        let dir = tempfile::tempdir().unwrap();
-        let author_dir = tempfile::tempdir().unwrap();
-        let target = std::sync::Arc::new(Engine::open(&dir.path().join("store.redb")).unwrap());
+    /// The entries a peer sends to bind a new stage over `coll`'s name: the stage's creation, then the
+    /// binding, stamped above everything `target` holds; and the binding's hlc. The author's directory
+    /// belongs to the caller, which keeps it for as long as the entries are used.
+    fn a_flip_over(
+        target: &Engine,
+        coll: &CollectionMeta,
+        author_dir: &tempfile::TempDir,
+    ) -> (Vec<kimmy_core::OplogEntry>, kimmy_core::Hlc) {
         let author = Engine::open(&author_dir.path().join("store.redb")).unwrap();
-
-        target.create_collection("app", "sessions").unwrap();
-        let index = target
-            .create_index_with(
-                "app",
-                "sessions",
-                vec![crate::IndexField::ascending("seen")],
-                false,
-                crate::Enforcement::Local,
-                Some("ttl_seen".into()),
-                Some(60),
-                None,
-            )
-            .unwrap();
-        let coll = target.get_collection("app", "sessions").unwrap();
-        for id in 1..=5i64 {
-            target.insert(&coll, doc! { "_id": id, "seen": dt(0) }).unwrap();
-        }
-
-        // Author creates a stage for app.sessions and prepares a bind entry that buries identity.
         let stage = author
             .create_stage(
                 "app",
@@ -1102,56 +1102,88 @@ mod tests {
             ),
             meta: None,
         };
-        let mut window_entries = stage_entries;
-        window_entries.push(bind);
+        let mut entries = stage_entries;
+        entries.push(bind);
+        (entries, bind_hlc)
+    }
 
-        let target_hook = std::sync::Arc::clone(&target);
-        hooks::after_the_next_scan(move || {
-            let mut theirs = kimmy_core::VersionVector::default();
-            for e in &window_entries {
-                theirs.observe(e.stamp);
-            }
-            let mine = target_hook.witnessed_vector().unwrap();
-            let mut outcome = crate::SyncOutcome::default();
-            target_hook
-                .apply_peer_window_into(
-                    &theirs,
-                    Some(&mine),
-                    &window_entries,
-                    crate::PeerWindow {
-                        scanned_to: bind_hlc,
-                        exhausted: true,
-                        passed_through: None,
-                        asked_partial: false,
-                    },
-                    &mut outcome,
-                )
-                .unwrap();
-        });
+    /// Apply a peer's window of `entries` ending at `bind_hlc` to `target`.
+    fn take_the_window(
+        target: &Engine,
+        entries: &[kimmy_core::OplogEntry],
+        bind_hlc: kimmy_core::Hlc,
+    ) {
+        let mut theirs = kimmy_core::VersionVector::default();
+        for e in entries {
+            theirs.observe(e.stamp);
+        }
+        let mine = target.witnessed_vector().unwrap();
+        let mut outcome = crate::SyncOutcome::default();
+        target
+            .apply_peer_window_into(
+                &theirs,
+                Some(&mine),
+                entries,
+                crate::PeerWindow {
+                    scanned_to: bind_hlc,
+                    exhausted: true,
+                    passed_through: None,
+                    asked_partial: false,
+                },
+                &mut outcome,
+            )
+            .unwrap();
+    }
 
-        let deletes_before = target
-            .read_oplog_from(kimmy_core::Hlc::ZERO, 10_000, crate::WalkScope::Background)
-            .unwrap()
-            .into_iter()
-            .filter(|e| e.collection == coll.id && e.kind == kimmy_core::OpKind::Delete)
-            .count();
+    #[test]
+    fn ttl_expiry_stops_when_a_flip_buries_the_physical_mid_pass() {
+        let (target, _dir) = shared();
+        let (coll, index) = with_ttl(&target, 60);
+        for id in 1..=5i64 {
+            target.insert(&coll, doc! { "_id": id, "seen": dt(0) }).unwrap();
+        }
+        let author_dir = tempfile::tempdir().unwrap();
+        let (entries, bind_hlc) = a_flip_over(&target, &coll, &author_dir);
 
+        let flipped = target.clone();
+        hooks::after_the_next_scan(move || take_the_window(&flipped, &entries, bind_hlc));
+        let deletes_before = deletes_into(&target, &coll);
         let out = target.expire_documents(&coll, &index, 100_000).unwrap();
+
         assert_eq!(
             out.deleted, 0,
             "bound-out physical must not expire documents mid-pass: {out:?}"
         );
         assert_eq!(out.skipped, 0, "pass stops immediately once physical is buried: {out:?}");
-
-        let deletes_after = target
-            .read_oplog_from(kimmy_core::Hlc::ZERO, 10_000, crate::WalkScope::Background)
-            .unwrap()
-            .into_iter()
-            .filter(|e| e.collection == coll.id && e.kind == kimmy_core::OpKind::Delete)
-            .count();
         assert_eq!(
-            deletes_after, deletes_before,
+            deletes_into(&target, &coll),
+            deletes_before,
             "no delete entries may be minted into a bound-out physical"
+        );
+        assert_eq!(
+            hooks::liveness_reads(),
+            [true],
+            "one look at whether the collection stands, taken while holding the writer, and then \
+             the pass stops: five candidates do not make five looks"
+        );
+    }
+
+    #[test]
+    fn a_flip_that_buries_a_physical_forgets_where_its_expiry_scan_stopped() {
+        let (engine, _, _dir) = engine();
+        let (coll, index) = after_a_truncated_pass(&engine);
+        let author_dir = tempfile::tempdir().unwrap();
+        let (entries, bind_hlc) = a_flip_over(&engine, &coll, &author_dir);
+
+        take_the_window(&engine, &entries, bind_hlc);
+        assert_eq!(
+            engine.resolve("app", "sessions").unwrap().physical,
+            "sessions.__stg.ttlflip1",
+            "premise: the stage serves the name, and the collection it replaced is buried"
+        );
+        assert!(
+            engine.expiry_cursor((coll.id.0, index.id)).is_none(),
+            "the burial forgets where the buried collection's scan stopped"
         );
     }
 }
