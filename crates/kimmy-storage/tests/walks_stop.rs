@@ -182,6 +182,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "one chunk of the walk of a superseded physical's stored rows: at most the chunk's rows (LATE_SCAN_CHUNK) from the cursor its row in OUT_LATE_FROM keeps, in one write transaction of its own that the purger lets go of between two; it asks check_walk first, and the purger takes the physical only after the last chunk has cleared the mark (ADR-272, decision 8)",
     ),
     (
+        "recreate_tests::everything_with_observations",
+        "test code reading the whole oplog of a store it wrote itself, a few entries (ADR-272, decision 8)",
+    ),
+    (
         "out_loss_late_tests::of_kind",
         "test code reading the whole oplog of a store it wrote itself, a few entries (ADR-272, decision 8)",
     ),

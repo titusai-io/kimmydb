@@ -691,3 +691,182 @@ fn record_entry(wall_ms: u64, physical: CollectionId, loser: Stamp) -> OplogEntr
         meta: None,
     }
 }
+
+/// A burial at the sender while the carry walks its waiting rows moves a row from the waiting table to the one in effect: every record
+/// still reaches the joiner, and the tables agree.
+#[test]
+fn a_burial_at_the_sender_between_pages_loses_no_record_at_the_joiner() {
+    for drop_after_pending_rows in [0usize, 1, 5, 25] {
+        let (a, _da) = engine();
+        let (s, _ds) = holding_orders();
+        let mut minted = Vec::new();
+        for i in 0..30u64 {
+            minted.push(mint(&a, loss(identity(), lost(50 + i))).unwrap());
+        }
+        window(&s, &minted);
+        assert_eq!(rows(&s, Carried::Pending).len(), 30, "premise");
+        s.set_snapshot_room_for_test(Some(1_400));
+        let (r, _dr) = engine();
+        let mut progress = crate::SnapshotProgress::whole_database();
+        let mut pending_seen = 0usize;
+        let mut dropped = false;
+        let mut pages = 0;
+        while !progress.is_complete() {
+            let page = s.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+            pending_seen += page
+                .carried
+                .iter()
+                .filter(|row| row.table == crate::snapshot::CARRY_OUT_LOSS_PENDING)
+                .count();
+            r.apply_snapshot_page(s.node_id(), &mut progress, &page).expect("the page applies");
+            pages += 1;
+            if !dropped && pending_seen >= drop_after_pending_rows.max(1) {
+                assert!(s.drop_collection(DB, NAME).unwrap());
+                dropped = true;
+            }
+            assert!(pages < 500);
+        }
+        assert!(dropped, "premise: the burial happened mid-walk ({drop_after_pending_rows})");
+        let held = rows(&r, Carried::Records).len() + rows(&r, Carried::Pending).len();
+        assert_eq!(held, 30, "every record reaches the joiner ({drop_after_pending_rows})");
+        if r.get_collection(DB, NAME).is_ok() {
+            assert!(r.drop_collection(DB, NAME).unwrap());
+        }
+        assert_eq!(
+            table(&r, Carried::Records),
+            table(&s, Carried::Records),
+            "equal tables ({drop_after_pending_rows})"
+        );
+        assert_eq!(told(&r).len(), 30);
+    }
+}
+
+/// The same key from two minters: the entry the receiver holds as information is entered as the grant releases it, ahead of the one the
+/// grant carries, which then finds the key held. Told once, tables equal by key and body.
+#[test]
+fn two_entries_of_one_key_at_a_grant_are_told_once_and_the_receivers_own_stays() {
+    let (a, _da) = engine();
+    let (b, _db) = engine();
+    let from_a = mint(&a, loss(identity(), lost(50))).unwrap();
+    let from_b = mint(&b, loss(identity(), lost(50))).unwrap();
+    assert_ne!(from_a.stamp, from_b.stamp);
+    let (s, _ds) = engine();
+    window(&s, &[from_b.clone(), from_a.clone()]);
+    assert_eq!(rows(&s, Carried::Records).len(), 1, "premise: one record at the sender");
+    let (r, _dr) = engine();
+    r.apply_batch(std::slice::from_ref(&from_a)).unwrap();
+    assert!(marked(&r, &from_a.stamp));
+    pull(&s, &r);
+    assert_eq!(told(&r).len(), 1, "told once");
+    assert_eq!(table(&r, Carried::Records), table(&s, Carried::Records));
+    assert_eq!(
+        rows(&r, Carried::Records)[0].entry.stamp,
+        from_a.stamp,
+        "the entry this member held as information enters first, ahead of the carried one"
+    );
+    window(&r, &[from_a.clone(), from_b.clone()]);
+    assert_eq!(told(&r).len(), 1, "told once after re-delivery");
+}
+
+/// Records over many pages, waiting and in effect mixed: all arrive.
+#[test]
+fn records_carried_over_many_pages_all_arrive() {
+    let (a, _da) = engine();
+    let (s, _ds) = holding_orders();
+    let mut minted = Vec::new();
+    for i in 0..40u64 {
+        let physical =
+            if i % 2 == 0 { identity() } else { CollectionId::derive(DB, "orders.__stg.unknown") };
+        minted.push(mint(&a, loss(physical, lost(50 + i))).unwrap());
+    }
+    window(&s, &minted);
+    assert_eq!(rows(&s, Carried::Pending).len(), 40, "premise: identity alive, stage unknown");
+    s.set_snapshot_room_for_test(Some(1_400));
+    let (r, _dr) = engine();
+    let mut progress = crate::SnapshotProgress::whole_database();
+    let mut pages = 0;
+    while !progress.is_complete() {
+        let page = s.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+        let page: crate::snapshot::SnapshotPage =
+            bson::deserialize_from_slice(&bson::serialize_to_vec(&page).unwrap()).unwrap();
+        r.apply_snapshot_page(s.node_id(), &mut progress, &page).expect("the page applies");
+        pages += 1;
+        assert!(pages < 500);
+    }
+    assert!(pages > 3, "premise: many pages");
+    assert_eq!(table(&r, Carried::Pending), table(&s, Carried::Pending));
+}
+
+/// Paired with the grant rows above: a record the sender holds in effect and the receiver holds only as information, the same entry,
+/// is entered at the receiver by the grant, and the two tables are equal.
+#[test]
+fn a_record_in_effect_at_the_sender_and_information_at_the_receiver_is_one_record_in_each_after_the_grant()
+ {
+    let (a, _da) = engine();
+    let from_a = mint(&a, loss(identity(), lost(50))).unwrap();
+    let (s, _ds) = engine();
+    window(&s, std::slice::from_ref(&from_a));
+    assert_eq!(rows(&s, Carried::Records).len(), 1, "premise: in effect at the sender");
+    let (r, _dr) = engine();
+    r.apply_batch(std::slice::from_ref(&from_a)).unwrap();
+    assert!(marked(&r, &from_a.stamp), "premise: information at the receiver");
+    pull(&s, &r);
+    assert!(!marked(&r, &from_a.stamp), "the grant released the mark");
+    assert_eq!(table(&r, Carried::Records), table(&s, Carried::Records));
+    assert!(rows(&r, Carried::Pending).is_empty());
+    assert_eq!(told(&r).len(), 1, "told once");
+}
+
+/// `e` holds `entry` as information, under a mark, as an entry ahead of its position is held.
+fn hold_as_information(e: &Engine, entry: &OplogEntry) {
+    let txn = e.begin_write(WriterHolder::Replication).unwrap();
+    crate::engine::append_oplog_at(&txn, entry, Position::Hold).unwrap();
+    txn.commit().unwrap();
+}
+
+/// The sweep of covered marks leaves the mark of a `field` collection's loss entry, as it leaves a swap's record's: the entry names a
+/// document that holds a newer write, but is no write of it, and the path that releases it is the one that enters it.
+#[test]
+fn the_superseded_sweep_leaves_a_field_collections_loss_entrys_mark() {
+    use kimmy_core::MergePolicy;
+    let (a, _da) = engine();
+    let (b, _db) = engine();
+    let (m0, _dm) = engine();
+    let (r, _dr) = engine();
+    let at = |e: &Engine| e.get_collection(DB, NAME).unwrap();
+    a.create_collection_with_policy(DB, NAME, MergePolicy::Field, None).unwrap();
+    a.insert(&at(&a), doc! { "_id": 7i64, "k": 0 }).unwrap();
+    let made = everything(&a);
+    for e in [&b, &m0, &r] {
+        e.apply_batch(&made).unwrap();
+    }
+    let own = |e: &Engine| -> Vec<OplogEntry> {
+        everything(e).into_iter().filter(|entry| entry.stamp.origin() == e.origin()).collect()
+    };
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    b.replace(&at(&b), &DocId::Int64(7), doc! { "_id": 7i64, "k": 0, "s": 5 }, false).unwrap();
+    let theirs = own(&b).pop().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    a.replace(&at(&a), &DocId::Int64(7), doc! { "_id": 7i64, "k": 0, "s": { "u": 1 } }, false)
+        .unwrap();
+    let ours = own(&a).pop().unwrap();
+    m0.apply_batch(&[ours, theirs]).unwrap();
+    let report = own(&m0)
+        .into_iter()
+        .find(|entry| entry.kind.is_loss_record())
+        .expect("premise: the clash is reported by a loss entry");
+    r.advance_clock_past(&report.stamp);
+    r.replace(&at(&r), &DocId::Int64(7), doc! { "_id": 7i64, "k": 0, "v": "newer" }, false)
+        .unwrap();
+    hold_as_information(&r, &report);
+    assert!(marked(&r, &report.stamp), "premise: information under a mark");
+    m0.create_collection(DB, "other").unwrap();
+    let next: Vec<OplogEntry> = own(&m0).into_iter().filter(|e| e.stamp > report.stamp).collect();
+    assert!(!next.is_empty());
+    window(&r, &next);
+    assert!(
+        r.version_vector().unwrap().get(report.stamp.origin()) >= report.stamp.hlc,
+        "premise: the vector covers the loss entry"
+    );
+    assert!(marked(&r, &report.stamp), "the sweep left the loss entry's mark");
+}

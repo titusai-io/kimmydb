@@ -245,16 +245,25 @@ pub(crate) fn holds_read(txn: &redb::ReadTransaction, record: &Record) -> Result
 enum PhysicalHere {
     /// A collection stands under its names here.
     Alive,
-    /// The register here does not know it: a physical other than the identity, with no names row. It may yet be created here.
+    /// The register here does not know it ended: a physical other than the identity, with no names row, or one it names that no event in
+    /// effect ends. It may yet be created here, or live.
     Unknown,
-    /// The register knows it and no collection stands under its names: buried here, or never alive here.
+    /// No collection stands under its names, and the register's answer ends it: buried here, or never alive here.
     Gone,
 }
 
-/// Where the physical a record's write was addressed to stands here: the identity is the logical name itself, which the register knows
-/// from the start; any other physical is known by its names row.
-fn physical_here(txn: &redb::WriteTransaction, loss: &OutLoss) -> Result<PhysicalHere> {
-    let named = if loss.physical == CollectionId::derive(&loss.db, &loss.name) {
+/// Where the physical a record's write was addressed to stands here. The identity is the logical name itself, which the register knows
+/// from the start: alive when a collection stands under it, else gone. Any other physical is known by its names row, which says it was
+/// named, and not that it ended here: a names row crosses a join with no grant filter, so a stage created above the grant has one here
+/// before its creation does. It is gone only when the register's own answer over what this member holds of the name ends it (`dead`: a
+/// physical an event in effect buries), `answer` when the caller holds it, and otherwise it is not known to be: it waits.
+fn physical_here(
+    txn: &redb::WriteTransaction,
+    loss: &OutLoss,
+    answer: Option<&kimmy_core::register_function::Answer>,
+) -> Result<PhysicalHere> {
+    let identity = loss.physical == CollectionId::derive(&loss.db, &loss.name);
+    let named = if identity {
         Some(loss.name.clone())
     } else {
         crate::register::physical_named(txn, loss.physical, &loss.db, &loss.name)?
@@ -262,7 +271,22 @@ fn physical_here(txn: &redb::WriteTransaction, loss: &OutLoss) -> Result<Physica
     let Some(physical) = named else { return Ok(PhysicalHere::Unknown) };
     let alive =
         txn.open_table(tables::COLLECTIONS)?.get((loss.db.as_str(), physical.as_str()))?.is_some();
-    Ok(if alive { PhysicalHere::Alive } else { PhysicalHere::Gone })
+    if alive {
+        return Ok(PhysicalHere::Alive);
+    }
+    if identity {
+        return Ok(PhysicalHere::Gone);
+    }
+    let held;
+    let answer = match answer {
+        Some(answer) => answer,
+        None => {
+            held = crate::ended_marks::fold_of_what_is_held(txn, &loss.db, &loss.name)?.0;
+            &held
+        }
+    };
+    let ended = answer.dead.contains_key(&physical);
+    Ok(if ended { PhysicalHere::Gone } else { PhysicalHere::Unknown })
 }
 
 /// Where a record stands once [`enter_in_txn`] has judged it.
@@ -283,7 +307,7 @@ pub(crate) fn enter_in_txn(txn: &WriteTxn<'_>, record: &Record) -> Result<Entere
     if holds(txn, &record.key, record.loss.physical)? {
         return Ok(Entered::Held);
     }
-    if physical_here(txn, &record.loss)? != PhysicalHere::Gone {
+    if physical_here(txn, &record.loss, None)? != PhysicalHere::Gone {
         txn.open_table(tables::OUT_LOSS_PENDING)?
             .insert(record.pending_key().as_slice(), record.value().as_slice())?;
         return Ok(Entered::Waiting);
@@ -335,29 +359,41 @@ pub(crate) fn promote_buried_in(txn: &WriteTxn<'_>, physical: CollectionId) -> R
     Ok(())
 }
 
-/// The records waiting for a physical of `db.logical` that the register here now knows and that no collection stands under (it came to
-/// know a physical never alive here, or one a burial elsewhere in the transaction left) enter this member's state, each told once.
-/// Asked by the settle pass of every name it settles; reads nothing when no record waits.
-pub(crate) fn promote_known_of(txn: &WriteTxn<'_>, db: &str, logical: &str) -> Result<()> {
+/// The records waiting for a physical of `db.logical` that the register's answer `answer` now ends and that no collection stands under
+/// (a physical never alive here, or one a burial elsewhere in the transaction left) enter this member's state, each told once. Asked by
+/// the settle pass of every name it settles; reads nothing when no record waits, and then only the rows of the physicals the answer
+/// says ended.
+pub(crate) fn promote_known_of(
+    txn: &WriteTxn<'_>,
+    db: &str,
+    logical: &str,
+    answer: &kimmy_core::register_function::Answer,
+) -> Result<()> {
     if !has_table(txn, tables::OUT_LOSS_PENDING)? {
         return Ok(());
     }
-    let name = CollectionId::derive(db, logical).0.to_be_bytes();
-    let waiting: Vec<(Vec<u8>, Vec<u8>)> = {
+    let mut waiting: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    {
         let table = txn.open_table(tables::OUT_LOSS_PENDING)?;
-        let mut rows = Vec::new();
-        for row in table.iter()? {
-            let (key, value) = row?;
-            // a pending key is the physical's id, then the record's, which starts with the logical name's id
-            if key.value().get(8..16) == Some(name.as_slice()) {
-                rows.push((key.value().to_vec(), value.value().to_vec()));
+        for physical in answer.dead.keys() {
+            let from = CollectionId::derive(db, physical).0.to_be_bytes();
+            for row in table.range(from.as_slice()..)? {
+                let (key, value) = row?;
+                if !key.value().starts_with(&from) {
+                    break;
+                }
+                // a pending key is the physical's id, then the record's, which starts with the logical name's id
+                if key.value().get(8..16)
+                    == Some(CollectionId::derive(db, logical).0.to_be_bytes().as_slice())
+                {
+                    waiting.push((key.value().to_vec(), value.value().to_vec()));
+                }
             }
         }
-        rows
-    };
+    }
     for (key, value) in waiting {
         let record = judge_pending_row(&key, &value)?;
-        if physical_here(txn, &record.loss)? == PhysicalHere::Gone {
+        if physical_here(txn, &record.loss, Some(answer))? == PhysicalHere::Gone {
             promote(txn, &key, &value)?;
         }
     }
@@ -794,7 +830,7 @@ impl crate::Engine {
         let mut promoted = false;
         for (key, value) in waiting {
             let record = judge_pending_row(&key, &value)?;
-            if physical_here(&txn, &record.loss)? == PhysicalHere::Gone {
+            if physical_here(&txn, &record.loss, None)? == PhysicalHere::Gone {
                 promote(&txn, &key, &value)?;
                 promoted = true;
             }

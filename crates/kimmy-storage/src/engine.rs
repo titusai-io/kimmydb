@@ -5675,11 +5675,11 @@ impl Engine {
     /// `index::clear_index_entries` for what `retain` costs.
     fn release_held_under(txn: &WriteTxn<'_>, granted: &kimmy_core::VersionVector) -> Result<bool> {
         use std::ops::Bound;
-        let mut held = txn.open_table(tables::OPLOG_HELD)?;
         let mut released = false;
         let mut after: Option<Vec<u8>> = None;
-        let mut records: Vec<OplogEntry> = Vec::new();
         loop {
+            // reopened for each batch: a record entered below opens the tables of the register's answer, among them this one
+            let mut held = txn.open_table(tables::OPLOG_HELD)?;
             let mut covered: Vec<Vec<u8>> = Vec::new();
             let mut last = None;
             let mut exhausted = true;
@@ -5715,6 +5715,7 @@ impl Engine {
             for key in &covered {
                 held.remove(key.as_slice())?;
             }
+            drop(held);
             // A binding among them that was only information takes effect in this transaction (build item (a)).
             let stamps: Vec<Stamp> =
                 covered.iter().filter_map(|key| codec::decode_oplog_key(key).ok()).collect();
@@ -5723,45 +5724,43 @@ impl Engine {
             for (db, logical, released) in crate::register::release_covered(txn, &stamps)? {
                 txn.note_register_effect(&db, &logical, released);
             }
-            // A swap's loss record among them that was only information enters this member's state once the marks are released, as
-            // one a window releases does (ADR-272, decisions 3 and 8).
+            // Each entry is read once: a held database drop that had no `REGISTER_INFO` row when it arrived (e.g. `Position::Hold`
+            // before a stage in that database arrived) must still settle every swapped name in its database once released, and a swap's
+            // loss record that was only information enters this member's state once the marks are released, as one a window releases
+            // does (ADR-272, decisions 3 and 8).
+            let mut records: Vec<OplogEntry> = Vec::new();
             if !covered.is_empty() {
                 let oplog = txn.open_table(tables::OPLOG)?;
                 for key in &covered {
-                    if let Some(raw) = oplog.get(key.as_slice())? {
-                        let entry = codec::decode_oplog_entry(key.as_slice(), raw.value())?;
-                        if entry.kind == OpKind::OutLossRecord {
-                            records.push(entry);
+                    let Some(raw) = oplog.get(key.as_slice())? else { continue };
+                    let Ok(entry) = codec::decode_oplog_entry(key.as_slice(), raw.value()) else {
+                        continue;
+                    };
+                    match entry.kind {
+                        OpKind::OutLossRecord => records.push(entry),
+                        OpKind::DropCollection => {
+                            if let Some(body) = &entry.body
+                                && let Ok(target) =
+                                    bson::deserialize_from_slice::<kimmy_core::CollectionRef>(body)
+                                && target.name == kimmy_core::DATABASE_DROP_NAME
+                            {
+                                crate::ended_marks::note_id(kimmy_core::database_drop_id(
+                                    &target.db,
+                                ));
+                            }
                         }
+                        _ => {}
                     }
                 }
             }
-            // A held database drop that had no `REGISTER_INFO` row when it arrived (e.g. `Position::Hold` before a
-            // stage in that database arrived) must still settle every swapped name in its database once released.
-            if !covered.is_empty() {
-                let oplog = txn.open_table(tables::OPLOG)?;
-                for key in &covered {
-                    if let Some(raw) = oplog.get(key.as_slice())?
-                        && let Ok(entry) = codec::decode_oplog_entry(key.as_slice(), raw.value())
-                        && entry.kind == OpKind::DropCollection
-                        && let Some(body) = &entry.body
-                        && let Ok(target) =
-                            bson::deserialize_from_slice::<kimmy_core::CollectionRef>(body)
-                        && target.name == kimmy_core::DATABASE_DROP_NAME
-                    {
-                        crate::ended_marks::note_id(kimmy_core::database_drop_id(&target.db));
-                    }
-                }
+            for entry in &records {
+                crate::out_loss::enter_in_txn(txn, &crate::out_loss::Record::of_entry(entry)?)?;
             }
             released |= !covered.is_empty();
             if exhausted {
                 break;
             }
             after = last;
-        }
-        drop(held);
-        for entry in &records {
-            crate::out_loss::enter_in_txn(txn, &crate::out_loss::Record::of_entry(entry)?)?;
         }
         Ok(released)
     }
@@ -7962,7 +7961,7 @@ impl Engine {
                 took_effect,
             )?;
             // the swap's loss records that wait for a physical of the name the register here has come to know, and that is not alive here
-            crate::out_loss::promote_known_of(txn, &db, &logical)?;
+            crate::out_loss::promote_known_of(txn, &db, &logical, &answer)?;
             // the writes the events in effect make late (decision 8): each one this member holds is judged once against them
             self.judge_superseded_in(txn, &db, &logical, &answer, crate::out_loss::Judging::Event)?;
         }
