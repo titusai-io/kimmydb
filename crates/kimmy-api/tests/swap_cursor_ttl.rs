@@ -53,6 +53,16 @@ async fn send(
     (status, json)
 }
 
+/// A cursor the collection can no longer continue is a `400 bad_request`, as every refused cursor is,
+/// and its message names the collection and says to restart without a cursor.
+fn assert_replaced(status: StatusCode, err: &Value, db: &str, coll: &str) {
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["error"], "bad_request", "{err}");
+    let message = err["message"].as_str().unwrap_or_default();
+    assert!(message.contains(&format!("\"{db}\".\"{coll}\"")), "names the collection: {message}");
+    assert!(message.contains("restart paging without a cursor"), "says what to do: {message}");
+}
+
 fn apply_entries(target: &Engine, entries: &[OplogEntry]) {
     let mut theirs = VersionVector::default();
     for entry in entries {
@@ -176,7 +186,7 @@ async fn find_cursor_is_refused_across_flips_and_recreation_and_portable_within_
         },
     );
 
-    // Old plain cursor is refused with 409 conflict after Flip 1.
+    // The plain cursor is refused with a 400 after flip 1.
     let (status, err) = send(
         &a,
         Method::POST,
@@ -184,8 +194,7 @@ async fn find_cursor_is_refused_across_flips_and_recreation_and_portable_within_
         Some(json!({ "limit": 2, "cursor": plain_cursor })),
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{err}");
-    assert_eq!(err["error"], "conflict");
+    assert_replaced(status, &err, "shop", "orders");
 
     // Page 1 on bound stage 1 (on member A) issues a bound cursor that continues on member B!
     let (status, s1_p1) =
@@ -205,7 +214,7 @@ async fn find_cursor_is_refused_across_flips_and_recreation_and_portable_within_
     assert_eq!(s1_p2_on_b["documents"][0]["_id"], 12);
     assert_eq!(s1_p2_on_b["documents"][0]["gen"], "stage1");
 
-    // Flip 2: bind stage 2 to shop.orders -> stage 1 cursor is refused with 409 conflict.
+    // Flip 2 binds stage 2 to shop.orders, and the stage 1 cursor is refused with a 400.
     flip_collection(
         &[&a.engine],
         &author.engine,
@@ -226,10 +235,9 @@ async fn find_cursor_is_refused_across_flips_and_recreation_and_portable_within_
         Some(json!({ "limit": 2, "cursor": stage1_cursor })),
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{err}");
-    assert_eq!(err["error"], "conflict");
+    assert_replaced(status, &err, "shop", "orders");
 
-    // Page 1 on stage 2 yields a cursor; drop + recreate refuses stage 2 cursor with 409 conflict.
+    // Page 1 on stage 2 yields a cursor; a drop and recreation refuses it with a 400.
     let (status, s2_p1) =
         send(&a, Method::POST, "/v1/db/shop/coll/orders/find", Some(json!({ "limit": 2 }))).await;
     assert_eq!(status, StatusCode::OK, "{s2_p1}");
@@ -249,8 +257,7 @@ async fn find_cursor_is_refused_across_flips_and_recreation_and_portable_within_
         Some(json!({ "limit": 2, "cursor": stage2_cursor })),
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{err}");
-    assert_eq!(err["error"], "conflict");
+    assert_replaced(status, &err, "shop", "orders");
 }
 
 #[tokio::test]
@@ -335,7 +342,7 @@ async fn validator_violations_and_unkeyed_cursors_are_refused_across_a_flip() {
         },
     );
 
-    // Both old cursors are refused with 409 conflict after the flip.
+    // Both old cursors are refused with a 400 after the flip.
     let (status, err) = send(
         &s,
         Method::GET,
@@ -343,8 +350,7 @@ async fn validator_violations_and_unkeyed_cursors_are_refused_across_a_flip() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{err}");
-    assert_eq!(err["error"], "conflict");
+    assert_replaced(status, &err, "shop", "items");
 
     let (status, err) = send(
         &s,
@@ -353,8 +359,7 @@ async fn validator_violations_and_unkeyed_cursors_are_refused_across_a_flip() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{err}");
-    assert_eq!(err["error"], "conflict");
+    assert_replaced(status, &err, "shop", "items");
 
     // Fresh page 1 -> page 2 on the bound stage succeeds for both endpoints.
     let (status, v_new1) =

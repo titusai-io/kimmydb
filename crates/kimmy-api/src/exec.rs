@@ -133,7 +133,8 @@ pub(crate) fn authorize_resolved(
 }
 
 /// Refuse a paged cursor whose visible binding stamp no longer matches what `db.coll` serves now
-/// (ADR-272, decision 10).
+/// (ADR-272, decision 10), with the `400` every other refused cursor gets: the token is one this
+/// collection cannot continue.
 pub(crate) fn check_cursor_binding(
     cursor: &kimmy_core::Cursor,
     resolved: &kimmy_storage::Resolved,
@@ -141,7 +142,7 @@ pub(crate) fn check_cursor_binding(
     coll: &str,
 ) -> Result<(), ApiError> {
     if cursor.bound_at() != resolved.visible {
-        return Err(ApiError::conflict(format!(
+        return Err(ApiError::bad_request(format!(
             "collection \"{db}\".\"{coll}\" was replaced since this cursor was issued; \
              restart paging without a cursor"
         )));
