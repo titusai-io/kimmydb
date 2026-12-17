@@ -1600,7 +1600,8 @@ impl Engine {
             #[cfg(test)]
             crate::sync::race_hooks::before_stage_burial_commit()?;
             txn.commit()?;
-            // Counted by the commit that finished it, here until a later change moves this burial into the settle pass (C3)
+            // Counted by the commit that finished it. A stage the register's own pass already ended is not standing here and was counted
+            // there, so a stage's burial by a database's drop is counted once, by whichever of the two made it.
             if a_stage {
                 self.count_out_burial(crate::engine::BuryCause::Drop);
             }
