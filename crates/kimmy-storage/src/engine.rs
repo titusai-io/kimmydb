@@ -2253,6 +2253,13 @@ impl Engine {
 
         // Ensure every table exists up front so that read transactions never
         // have to handle a missing table.
+        // A store with no late-from table judges the writes of every swapped name again once it is open: a fresh or upgraded one,
+        // which has none to judge, and a restored one, whose backup does not carry the table (ADR-272, decision 8).
+        let judge_late_at_open = {
+            use redb::{ReadableDatabase as _, TableHandle as _};
+            let name = tables::OUT_LATE_FROM.name();
+            !db.begin_read()?.list_tables()?.any(|held| held.name() == name)
+        };
         let txn = db.begin_write()?;
         {
             {
@@ -2298,6 +2305,7 @@ impl Engine {
             let _ = txn.open_table(tables::VECTOR_CLEANUP_DUE)?;
             let _ = txn.open_table(tables::VECTOR_ASIDE)?;
             let _ = txn.open_table(tables::VECTOR_ASIDE_DOCS)?;
+            let _ = txn.open_table(tables::OUT_LATE_FROM)?;
             let _ = txn.open_table(tables::REGISTER_REPAIR_RECORDS)?;
             // The first write of a start that decided the rebuild is forced:
             // from here the store says "rebuild required" whatever any exit
@@ -2607,6 +2615,9 @@ impl Engine {
         // transaction, and this is for a store whose burial did not (a restored one's). A store that opens halted writes nothing.
         if engine.halted().is_none() {
             engine.promote_waiting_out_loss_at_open()?;
+            if judge_late_at_open {
+                engine.judge_late_writes_at_open()?;
+            }
         }
         engine.load_newest_epochs()?;
         engine.load_met_peer()?;
@@ -7923,6 +7934,8 @@ impl Engine {
             )?;
             // the swap's loss records that wait for a physical of the name the register here has come to know, and that is not alive here
             crate::out_loss::promote_known_of(txn, &db, &logical)?;
+            // the writes the events in effect make late (decision 8): each one this member holds is judged once against them
+            self.judge_superseded_in(txn, &db, &logical, &answer)?;
         }
         if changed {
             txn.settled_changed.store(true, std::sync::atomic::Ordering::Relaxed);

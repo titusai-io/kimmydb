@@ -149,8 +149,9 @@ use crate::tables;
 ///
 /// The same schema holds a swap's loss records (ADR-272, decision 8): the records in effect (`OUT_LOSS_RECORDS`, backup tag 28), the
 /// ones held until their physical is buried (`OUT_LOSS_PENDING`, tag 29) and how far this member has judged its late writes
-/// (`OUT_LATE_FROM`, not carried). Each table is made by its first row. A store of schema 14 holds no loss record a member reported,
-/// since nothing before 0.65.0 mints one, so the step leaves the three tables absent, which reads as empty: no row changes. A record that
+/// (`OUT_LATE_FROM`, not carried, made at open). The two record tables are made by their first row. A store of schema 14 holds no loss
+/// record a member reported, since nothing before 0.65.0 mints one, so the step leaves them absent, which reads as empty, and the open
+/// that makes `OUT_LATE_FROM` finds no swapped name's write to judge: no row changes. A record that
 /// enters a member's state is told by an oplog entry of a kind of its own, `OutReplaced` (tag 18), a member's own observation that no
 /// store of schema 14 holds.
 pub const SCHEMA_VERSION: u8 = 15;

@@ -170,6 +170,14 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "the waiting loss records, inside the write transaction of a settle pass, which reads nothing when none waits: a table holds a row per write lost to a swap and taken in position here while its physical lives or is not known here (ADR-272, decision 8)",
     ),
     (
+        "out_loss::Engine::judge_held_writes_in",
+        "the oplog above one superseding event's stamp, filtered to one physical, and, when retention has collected entries above that stamp, that one physical's stored rows, inside the write transaction of the settle pass that found the event: the writes this member made or took after the event that made them late (ADR-272, decision 8)",
+    ),
+    (
+        "out_loss_late_tests::of_kind",
+        "test code reading the whole oplog of a store it wrote itself, a few entries (ADR-272, decision 8)",
+    ),
+    (
         "out_loss_record_tests::oplog",
         "test code reading the whole oplog of a store it wrote itself, a few entries (ADR-272, decision 8)",
     ),

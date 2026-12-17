@@ -640,11 +640,12 @@ pub const OUT_LOSS_RECORDS: TableDefinition<&[u8], &[u8]> =
 pub const OUT_LOSS_PENDING: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("out_loss_pending");
 
-/// `physical collection id -> the stamp key (44) above which a write to it is late here || the stamp key from which its writes were judged
-/// || where the walk of its stored rows stands` (ADR-272, decision 8): for each physical a register event superseded on this member, how
-/// far the judgement of its late writes has gone. Its "scan owed" part holds the physical's purge. **Member-local and not carried by a
-/// backup**: a restored member judges every buried physical it holds again, which the collapse of the records makes harmless. Made by its
-/// first row.
+/// `physical collection id -> a BSON document {superseded: the stamp key (44) above which a write to it is late here, db, name: the
+/// logical name}` (ADR-272, decision 8): for each physical the events in effect on this member supersede, the lowest stamp its writes
+/// were judged against. A write that arrives above it is late and reported in its own transaction; when an event lowers it, the writes
+/// held between the two are judged in the settle pass's transaction. **Member-local and not carried by a backup**: the open of a store
+/// that lacks the table (a restored one) judges every swapped name's writes again, which the collapse of the records makes harmless.
+/// Made at open. Written only by `crate::out_loss`.
 pub const OUT_LATE_FROM: TableDefinition<u64, &[u8]> = TableDefinition::new("out_late_from");
 
 /// `buried physical collection id -> this member's wall clock, in milliseconds, before which the purger leaves its rows alone`

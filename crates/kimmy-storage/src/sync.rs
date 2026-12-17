@@ -3019,6 +3019,8 @@ impl Engine {
         let txn = self.run_txn(run)?;
         match self.apply_remote_in_txn(txn, &collection, entry, position)? {
             RemoteApplied::Applied { id, violations, unkeyed, released } => {
+                // decision 8's evaluation of a write applied to a physical that a register event superseded here, which is not buried yet
+                self.judge_late_write_in(txn, entry)?;
                 outcome.applied += 1;
                 run.released += u64::from(released);
                 run.pending.push(Pending {
@@ -3112,6 +3114,8 @@ impl Engine {
         }
         let txn = self.run_txn(run)?;
         let kept = crate::engine::keep_unapplied(txn, entry, position)?;
+        // decision 8's evaluation of a write that is history here: late, it is reported
+        self.judge_late_write_in(txn, entry)?;
         run.released += u64::from(kept.released);
         if kept.appended {
             self.witness(&entry.stamp);

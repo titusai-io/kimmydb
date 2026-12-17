@@ -1279,8 +1279,14 @@ fn free_window(
         "free premise 2: nothing stopped, nothing deferred: {outcome:?}"
     );
     let after = to.witnessed_vector().map_err(|e| err("witnessed_vector", e))?;
-    let others: BTreeSet<Origin> =
-        mine.iter().chain(after.iter()).map(|(of, _)| of).filter(|of| *of != origin).collect();
+    // This member's own position moves when it reports a late write the window brought (a record and its observation), and
+    // only then: it is not another origin's.
+    let others: BTreeSet<Origin> = mine
+        .iter()
+        .chain(after.iter())
+        .map(|(of, _)| of)
+        .filter(|of| *of != origin && *of != to.origin())
+        .collect();
     for of in others {
         assert_eq!(
             after.get(of),
@@ -1679,8 +1685,10 @@ impl Joiner {
     }
 
     /// Where the joiner is behind `member` from, if it is: whether it has taken everything `member` serves.
+    /// Asked against the member's figure: no grant stands on an observation, which no window carries, so a joiner by pages never
+    /// takes the position of a member whose last entry is one.
     fn behind(&self, member: &Engine) -> Res<Option<Hlc>> {
-        let theirs = member.version_vector().map_err(|e| err("version_vector", e))?;
+        let theirs = member.figure_vector().map_err(|e| err("figure_vector", e))?;
         let mine = self.engine.witnessed_vector().map_err(|e| err("witnessed_vector", e))?;
         Ok(mine.behind(&theirs))
     }
