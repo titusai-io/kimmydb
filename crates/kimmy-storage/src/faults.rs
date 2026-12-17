@@ -179,6 +179,18 @@ impl Engine {
         txn.commit().expect("the commit");
     }
 
+    /// Set retention's coarse horizon to `stamp`, as a pass that collected through it would: what the oplog held at or below it may
+    /// be gone.
+    pub fn set_oplog_collected_through_for_test(&self, stamp: &kimmy_core::Stamp) {
+        let txn = self.begin_write(WriterHolder::Ddl).expect("the writer");
+        {
+            let mut meta = txn.open_table(tables::META).expect("the table");
+            let key = crate::codec::oplog_key(stamp);
+            meta.insert(tables::META_OPLOG_COLLECTED_THROUGH, key.as_slice()).expect("the insert");
+        }
+        txn.commit().expect("the commit");
+    }
+
     /// Overwrite one document's record with bytes that do not decode, so a
     /// write that re-reads it fails.
     pub fn corrupt_document_for_test(&self, coll: &CollectionMeta, id: &kimmy_core::DocId) {

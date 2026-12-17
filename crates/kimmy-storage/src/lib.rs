@@ -67,6 +67,8 @@ pub mod modify;
 pub mod open_progress;
 mod out_loss;
 #[cfg(test)]
+mod out_loss_late_tests;
+#[cfg(test)]
 mod out_loss_record_tests;
 #[cfg(test)]
 mod out_loss_tests;

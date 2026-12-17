@@ -84,9 +84,10 @@ fn case() -> Case {
             x.kind == OpKind::CreateCollection && x.collection == CollectionId::derive(DB, STAGE)
         })
         .unwrap();
-    let bind = bind_of(&a, STAGE, creation.stamp.hlc.wall_ms + 1);
     let orders = b.create_collection(DB, "orders").unwrap();
     b.insert(&orders, doc! { "_id": 1, "v": "old" }).unwrap();
+    // The binding stands above the old document's write, so that write is not a late one (nothing is reported).
+    let bind = bind_of(&a, STAGE, creation.stamp.hlc.wall_ms.max(physical_now_ms()) + 1);
     b.apply_batch(std::slice::from_ref(&creation)).unwrap();
     Case { b, creation, bind, orders: orders.id, _da: da, _db: db }
 }

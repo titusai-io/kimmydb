@@ -393,7 +393,229 @@ pub(crate) fn merge_granted(
     Ok(wrote)
 }
 
+/// What a row of [`tables::OUT_LATE_FROM`] holds for a physical a register event superseded here: the stamp above which a write to it is
+/// late, and the names of the logical name it is a physical of, which a record of a late write carries.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct LateFrom {
+    #[serde(with = "serde_bytes")]
+    superseded: Vec<u8>,
+    db: String,
+    name: String,
+}
+
+impl LateFrom {
+    fn superseded(&self) -> Result<Stamp> {
+        crate::codec::decode_oplog_key(&self.superseded)
+    }
+}
+
+fn late_from(txn: &redb::WriteTransaction, physical: CollectionId) -> Result<Option<LateFrom>> {
+    let row =
+        txn.open_table(tables::OUT_LATE_FROM)?.get(physical.0)?.map(|raw| raw.value().to_vec());
+    row.map(|raw| {
+        bson::deserialize_from_slice(&raw)
+            .map_err(|_| damaged("a late-from row that does not decode"))
+    })
+    .transpose()
+}
+
+/// The record of the late write `entry` of a `document` collection, a physical of `db.name`: its post-image cut as every minter cuts
+/// it (`kimmy_core::swap::document_image`), none for a delete. `None` for an entry that is no document write of a `document` physical.
+fn loss_of_write(db: &str, name: &str, entry: &OplogEntry) -> Option<OutLoss> {
+    if !entry.kind.is_document() || entry.meta.is_some() || entry.doc_id.is_none() {
+        return None;
+    }
+    let (image, cut) = match entry.kind {
+        OpKind::Delete => (None, false),
+        _ => {
+            let (image, cut) = kimmy_core::swap::document_image(entry.body.as_deref()?)?;
+            (Some(image), cut)
+        }
+    };
+    Some(OutLoss {
+        db: db.into(),
+        name: name.into(),
+        physical: entry.collection,
+        loser: entry.stamp,
+        image,
+        cut,
+    })
+}
+
+/// The record of the version `record` of the document `id` stored in the physical `physical` of `db.name`, read by the walk of the
+/// physical's rows: its body as a write's post-image, or a delete when it is a tombstone that keeps its `_id`. `None` for a row of a
+/// `field` collection, and for a tombstone that names no document (one written before tombstones kept it).
+fn loss_of_row(
+    db: &str,
+    name: &str,
+    physical: CollectionId,
+    record: &kimmy_core::DocRecord,
+) -> Option<(kimmy_core::DocId, OutLoss)> {
+    if record.meta.is_some() {
+        return None;
+    }
+    let id = record.id_for_tombstone()?;
+    let (image, cut) = if record.deleted {
+        (None, false)
+    } else {
+        let (image, cut) = kimmy_core::swap::document_image(&record.body)?;
+        (Some(image), cut)
+    };
+    Some((
+        id,
+        OutLoss { db: db.into(), name: name.into(), physical, loser: record.stamp, image, cut },
+    ))
+}
+
+/// Keep, for `physical`, the stamp above which a write to it is late, as the settle pass keeps it for a physical a register event
+/// supersedes: a store where that physical is still alive.
+#[cfg(test)]
+pub(crate) fn note_late_from_for_test(
+    e: &crate::Engine,
+    physical: CollectionId,
+    superseded: &Stamp,
+    db: &str,
+    name: &str,
+) {
+    let row = LateFrom {
+        superseded: crate::codec::oplog_key(superseded).to_vec(),
+        db: db.into(),
+        name: name.into(),
+    };
+    let txn = e.begin_write(crate::WriterHolder::Ddl).unwrap();
+    txn.open_table(tables::OUT_LATE_FROM)
+        .unwrap()
+        .insert(physical.0, bson::serialize_to_vec(&row).unwrap().as_slice())
+        .unwrap();
+    txn.commit().unwrap();
+}
+
 impl crate::Engine {
+    /// A write's arrival (ADR-272, decision 8): a document write addressed to a physical a register event superseded here, stamped above
+    /// that event, is late, and this member mints its record in the transaction that took the write, unless it holds that record
+    /// already. Asked of every document write this member takes, applied or history. Reads one row of its physical.
+    pub(crate) fn judge_late_write_in(&self, txn: &WriteTxn<'_>, entry: &OplogEntry) -> Result<()> {
+        if !entry.kind.is_document() {
+            return Ok(());
+        }
+        let Some(row) = late_from(txn, entry.collection)? else { return Ok(()) };
+        if entry.stamp <= row.superseded()? {
+            return Ok(());
+        }
+        if let Some(loss) = loss_of_write(&row.db, &row.name, entry) {
+            let id = entry.doc_id.as_ref().expect("a document write names its document");
+            self.mint_out_loss_in_txn(txn, id, loss)?;
+        }
+        Ok(())
+    }
+
+    /// An event's arrival (ADR-272, decision 8): for each physical of `db.logical` that the events in effect here supersede, the stamp
+    /// above which a write to it is late is kept, and when it is new or lower than the one kept, the writes to that physical this member
+    /// holds above it, and not above the one kept (those were judged against it), are judged late and their records minted, in the
+    /// settle pass's transaction. The writes are those of the oplog, applied and kept alike; and when retention has collected entries
+    /// above the stamp, the physical's stored rows too, whose versions are the newest of each document.
+    pub(crate) fn judge_superseded_in(
+        &self,
+        txn: &WriteTxn<'_>,
+        db: &str,
+        logical: &str,
+        answer: &kimmy_core::register_function::Answer,
+    ) -> Result<()> {
+        for (physical_name, superseded) in &answer.superseded {
+            let Some(superseded) = *superseded else { continue };
+            let physical = CollectionId::derive(db, physical_name);
+            let held = late_from(txn, physical)?.map(|row| row.superseded()).transpose()?;
+            if held.is_some_and(|held| held <= superseded) {
+                continue;
+            }
+            let row = LateFrom {
+                superseded: crate::codec::oplog_key(&superseded).to_vec(),
+                db: db.into(),
+                name: logical.into(),
+            };
+            txn.open_table(tables::OUT_LATE_FROM)?
+                .insert(physical.0, bson::serialize_to_vec(&row)?.as_slice())?;
+            self.judge_held_writes_in(txn, db, logical, physical, superseded, held)?;
+        }
+        Ok(())
+    }
+
+    /// At the open of a store that had no late-from table (a restored one's: a backup does not carry it): every swapped name's writes
+    /// are judged against the events in effect here, as an event's arrival judges them, so a late write held, or one that arrives
+    /// later, is reported as on any member. Commits nothing when the register names no swapped name.
+    pub(crate) fn judge_late_writes_at_open(&self) -> Result<()> {
+        let txn = self.begin_write(crate::WriterHolder::Ddl)?;
+        let names = crate::register::identity_names(&txn)?;
+        if names.is_empty() {
+            return txn.abort().map_err(Into::into);
+        }
+        for (db, logical) in &names {
+            let (answer, _, _) = crate::ended_marks::fold_of_what_is_held(&txn, db, logical)?;
+            self.judge_superseded_in(&txn, db, logical, &answer)?;
+        }
+        txn.commit()
+    }
+
+    /// The writes to `physical` this member holds stamped above `from` and at or below `through` (all above `from` with none), each
+    /// judged late and its record minted.
+    fn judge_held_writes_in(
+        &self,
+        txn: &WriteTxn<'_>,
+        db: &str,
+        logical: &str,
+        physical: CollectionId,
+        from: Stamp,
+        through: Option<Stamp>,
+    ) -> Result<()> {
+        use std::ops::Bound;
+        let below = |stamp: &Stamp| through.is_none_or(|through| *stamp <= through);
+        let mut found: Vec<(kimmy_core::DocId, OutLoss)> = Vec::new();
+        {
+            let start = crate::codec::oplog_key(&from);
+            let end = through.map(|through| crate::codec::oplog_key(&through));
+            let oplog = txn.open_table(tables::OPLOG)?;
+            let upper = match &end {
+                Some(end) => Bound::Included(end.as_slice()),
+                None => Bound::Unbounded,
+            };
+            for row in oplog.range((Bound::Excluded(start.as_slice()), upper))? {
+                let (key, value) = row?;
+                let entry = crate::codec::decode_oplog_entry(key.value(), value.value())?;
+                if entry.collection != physical {
+                    continue;
+                }
+                if let (Some(loss), Some(id)) =
+                    (loss_of_write(db, logical, &entry), entry.doc_id.clone())
+                {
+                    found.push((id, loss));
+                }
+            }
+        }
+        // the versions retention has collected are found in the rows the physical stores, each the newest of its document
+        let collected =
+            match txn.open_table(tables::META)?.get(tables::META_OPLOG_COLLECTED_THROUGH)? {
+                Some(raw) => crate::codec::decode_oplog_key(raw.value())?.hlc,
+                None => kimmy_core::Hlc::ZERO,
+            };
+        if collected >= from.hlc {
+            let docs = txn.open_table(tables::DOCS)?;
+            for row in docs.range(crate::engine::doc_range(physical))? {
+                let (_, value) = row?;
+                let record = crate::codec::decode_doc_record_with_meta(value.value())?;
+                if record.stamp > from
+                    && below(&record.stamp)
+                    && let Some(found_here) = loss_of_row(db, logical, physical, &record)
+                {
+                    found.push(found_here);
+                }
+            }
+        }
+        for (id, loss) in found {
+            self.mint_out_loss_in_txn(txn, &id, loss)?;
+        }
+        Ok(())
+    }
+
     /// Mint the record of a late write this member found, in the transaction that found it (ADR-272, decision 8): under this member's
     /// origin, above everything it has witnessed, appended and served onward, and entered into this member's state. A record this member
     /// holds already, in effect or waiting for its physical's burial, is not minted again: `None`. The transaction's commit flushes on
