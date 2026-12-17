@@ -537,33 +537,120 @@ pub fn find(
                      field to where the last page ended"
                 )));
             }
-            // Ties are broken by `_id`, which is the order the scan used to
-            // feed a stable sort — so the page is the one the full sort gave,
-            // whatever order the matches arrive in.
-            let order = with_id_tiebreak(&sort);
-            let mut top = TopK::new(window, &order, projection.as_ref(), &filter);
-            // A sort key that reads a position beside a field of that name is refused, with the
-            // keys of every match taken before any is compared (the reference's 16746).
-            let stats = visit_matching_versions_until(
-                state,
-                meta,
-                &filter,
-                Order::Any,
-                None,
-                &asked,
-                |seen, doc| {
-                    top.offer(seen, doc)?;
-                    Ok(true)
-                },
-            )?;
-            // The window shaped `skip + limit` documents and `skip` of them
-            // are dropped here, with any refusal they hold. Nothing cheaper
-            // is available: which matches the offset steps over is not known
-            // until the sort is done, and the alternative — holding stored
-            // documents and projecting the survivors — is the thing this
-            // record is about.
-            let (stamps, docs) = top.into_sorted(skip)?.into_iter().unzip();
-            (stamps, docs, stats)
+            // Stream directly in index order when no primary-key lookup applies and a
+            // non-multikey index satisfies the exact sort order (including its `_id`
+            // tie-break). The storage scan re-checks `multikey` and that the unkeyed
+            // run is empty inside its read snapshot; `None` falls through to `TopK`.
+            let index_ordered = if plan::choose_primary_key(&filter).is_none() {
+                plan::choose_for_sort(&filter, &sort, &meta.indexes)
+                    .and_then(|p| p.sort_order.map(|sort_order| (p, sort_order)))
+            } else {
+                None
+            };
+            let streamed = if let Some((p, sort_order)) = index_ordered {
+                let _deadline = crate::limits::deadline_scope();
+                let mut seen = 0usize;
+                let mut refused: Option<ApiError> = None;
+                let (mut stamps, mut docs) = (Vec::new(), Vec::new());
+                let mut recheck = Recheck {
+                    filter: &filter,
+                    stop_after: Some(window),
+                    examined: 0,
+                    matched: 0,
+                    visit: |found, doc| {
+                        seen += 1;
+                        if seen > skip {
+                            let shaped = match projection.as_ref() {
+                                None => Ok(doc),
+                                Some(projection) => projection.project(&filter, &doc),
+                            };
+                            match shaped {
+                                Ok(shaped) => {
+                                    stamps.push(found);
+                                    docs.push(shaped);
+                                }
+                                Err(e) => {
+                                    refused.get_or_insert(e.into());
+                                }
+                            }
+                        }
+                        Ok(true)
+                    },
+                };
+                let scan = kimmy_storage::IndexScan {
+                    index_id: p.index_id,
+                    ranges: &p.ranges,
+                    both_bounds: p.both_bounds,
+                    exact: p.exact,
+                };
+                let delivery = kimmy_storage::CandidateOrder::IndexOrder {
+                    reverse: sort_order.reverse,
+                    tie_descending: sort_order.tie_descending,
+                };
+                let outcome = kimmy_storage::blocking(|| {
+                    state.engine.visit_index_candidates_versioned_held(
+                        meta,
+                        &scan,
+                        delivery,
+                        kimmy_storage::WalkScope::Request,
+                        kimmy_storage::ScanExtras { hold: None, asked: &asked },
+                        |_, version, doc| Ok(recheck.take(version, doc)?),
+                    )
+                })?;
+                let (examined, matched) = (recheck.examined, recheck.matched);
+                if let Some(outcome) = outcome {
+                    if let Some(e) = refused {
+                        return Err(e);
+                    }
+                    let stats = QueryStats {
+                        index: Some(p.index_name),
+                        fields_used: p.fields_used,
+                        examined,
+                        matched,
+                        probes: p.ranges.len(),
+                        index_entries: Some(outcome.entries),
+                        unkeyed: Some(outcome.unkeyed),
+                        id_lookup: false,
+                        sort_by_index: true,
+                    };
+                    Some((stamps, docs, stats))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(result) = streamed {
+                result
+            } else {
+                // Ties are broken by `_id`, which is the order the scan used to
+                // feed a stable sort — so the page is the one the full sort gave,
+                // whatever order the matches arrive in.
+                let order = with_id_tiebreak(&sort);
+                let mut top = TopK::new(window, &order, projection.as_ref(), &filter);
+                // A sort key that reads a position beside a field of that name is refused, with the
+                // keys of every match taken before any is compared (the reference's 16746).
+                let stats = visit_matching_versions_until(
+                    state,
+                    meta,
+                    &filter,
+                    Order::Any,
+                    None,
+                    &asked,
+                    |seen, doc| {
+                        top.offer(seen, doc)?;
+                        Ok(true)
+                    },
+                )?;
+                // The window shaped `skip + limit` documents and `skip` of them
+                // are dropped here, with any refusal they hold. Nothing cheaper
+                // is available: which matches the offset steps over is not known
+                // until the sort is done, and the alternative — holding stored
+                // documents and projecting the survivors — is the thing this
+                // record is about.
+                let (stamps, docs) = top.into_sorted(skip)?.into_iter().unzip();
+                (stamps, docs, stats)
+            }
         } else {
             // What is skipped is counted past, not held — and not shaped
             // either: matches arrive in the order they will be returned in,
@@ -965,6 +1052,9 @@ pub struct QueryStats {
     /// wants to see that it took the fast path, not to be told an index it
     /// never created was used.
     pub id_lookup: bool,
+    /// Whether the query's `sort` was satisfied directly by the index scan,
+    /// streaming candidates in sort order and stopping after `skip + limit`.
+    pub sort_by_index: bool,
 }
 
 impl QueryStats {
@@ -993,6 +1083,9 @@ impl QueryStats {
         }
         if let Some(unkeyed) = self.unkeyed {
             out["unkeyedCandidates"] = json!(unkeyed);
+        }
+        if self.sort_by_index {
+            out["sortByIndex"] = json!(true);
         }
         out
     }
@@ -1130,6 +1223,7 @@ impl QueryStats {
             index_entries: None,
             unkeyed: None,
             id_lookup: false,
+            sort_by_index: false,
         };
         match access {
             Access::IdLookup(pk) => {
@@ -1162,6 +1256,9 @@ impl QueryStats {
         });
         if self.probes > 1 {
             out["probes"] = json!(self.probes);
+        }
+        if self.sort_by_index {
+            out["sortByIndex"] = json!(true);
         }
         out
     }
@@ -1306,6 +1403,7 @@ where
             index_entries: None,
             unkeyed: None,
             id_lookup: true,
+            sort_by_index: false,
         });
     }
 
@@ -1385,6 +1483,7 @@ where
         index_entries: entries,
         unkeyed,
         id_lookup: false,
+        sort_by_index: false,
     })
 }
 
@@ -4908,6 +5007,7 @@ mod tests {
             index_entries: None,
             unkeyed: None,
             id_lookup: false,
+            sort_by_index: false,
         }
     }
 

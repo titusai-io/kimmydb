@@ -10,6 +10,12 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
+## Unreleased
+
+### Added
+
+- **Index-ordered scans and early-stop sorted `find`.** When a non-multikey secondary index with no unkeyed documents matches a `find` query's `sort` order (forward or reverse, after any leading equality prefix, covering every remaining index field so `_id` tie-breaking matches an unindexed sort), `find` now streams candidates directly from the index and stops after `skip + limit` matches instead of scanning every match into `TopK`. `explain` reports `"sortByIndex": true` when an index satisfies the sort. Multikey indexes, indexes with unkeyed documents, partial indexes not implied by the filter, and non-uniform compound sort directions fall back automatically to in-memory sorting.
+
 ## 0.65.1 - 2026-12-18
 
 A no-wipe patch: the storage schema stays **15**, the cluster protocol stays **7**, and the storage engine stays **redb 5.0**. Stop every member and start them all on the new build; a cluster still runs one release. See [Upgrades](docs/operations.md#upgrades).

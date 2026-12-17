@@ -869,6 +869,24 @@ mod tests {
             ("in_index_order", |e, c| {
                 candidates(e, c, doc! { "_id": { "$gte": 2 } }, crate::CandidateOrder::Any)
             }),
+            // covers: index::has_entries_at, index::Walk::in_reverse_index_order
+            ("in_reverse_index_order", |e, c| {
+                candidates(
+                    e,
+                    c,
+                    doc! { "_id": { "$gte": 2 } },
+                    crate::CandidateOrder::IndexOrder { reverse: true, tie_descending: true },
+                )
+            }),
+            // covers: index::has_entries_at, index::Walk::in_index_order_flip_ties
+            ("in_index_order_flip_ties", |e, c| {
+                candidates(
+                    e,
+                    c,
+                    doc! { "_id": { "$gte": 2 } },
+                    crate::CandidateOrder::IndexOrder { reverse: true, tie_descending: false },
+                )
+            }),
             // covers: index::has_entries_at, index::Walk::one_run
             ("one_run", |e, c| {
                 let by_id = crate::CandidateOrder::ById { after: None, want: None };

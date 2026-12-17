@@ -4905,6 +4905,12 @@ components:
             path. A partial filter now decides a `Decimal128` by its exact
             value, so a partial index holds exactly what its filter selects
             and there is no such run to read.
+        sortByIndex:
+          type: boolean
+          description: |
+            Present and `true` when the index scan delivered the query's `sort`
+            order directly without an in-memory sort, allowing `find` to stop
+            after `skip + limit` matching documents. Absent otherwise.
 
     ViolationGroup:
       type: object
