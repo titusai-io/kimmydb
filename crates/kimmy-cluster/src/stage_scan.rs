@@ -10,10 +10,26 @@ use kimmy_storage::Engine;
 
 use crate::catchup::CatchUp;
 
-/// One pass: abandon each stage of this member's current origin that an earlier run made or that was brought back here, that stands
-/// here and that no binding names, while `catch_up` lets abandons run. Answers how many it abandoned.
+/// What one pass of the scan did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pass {
+    /// Stages it abandoned.
+    pub abandoned: usize,
+    /// Stages it took and could not abandon: the gate shut at the mint, or this member's own stamps are refused. They stand until a
+    /// later pass, which is the caller's to schedule.
+    pub left: usize,
+}
+
+/// One pass: abandon each stage of this member's current origin that an earlier run made or that was brought back here, or that a
+/// `$out` of this run handed over ([`kimmy_storage::PendingBind`]'s drop), that stands here and that no binding names, while
+/// `catch_up` lets abandons run. Answers how many it abandoned.
 pub fn abandon_unbound_stages(engine: &Engine, catch_up: &CatchUp) -> kimmy_storage::Result<usize> {
-    let mut abandoned = 0;
+    Ok(pass(engine, catch_up)?.abandoned)
+}
+
+/// [`abandon_unbound_stages`], and how many stages it took and could not abandon.
+pub fn pass(engine: &Engine, catch_up: &CatchUp) -> kimmy_storage::Result<Pass> {
+    let mut done = Pass::default();
     for stage in engine.unbound_stages_of_this_origin()? {
         if engine.stage_made_this_run(&stage.db, &stage.physical) {
             continue;
@@ -21,10 +37,12 @@ pub fn abandon_unbound_stages(engine: &Engine, catch_up: &CatchUp) -> kimmy_stor
         if engine.abandon_stage_of_this_origin(&stage.db, &stage.physical, &|| {
             catch_up.abandons_may_run()
         })? {
-            abandoned += 1;
+            done.abandoned += 1;
+        } else {
+            done.left += 1;
         }
     }
-    Ok(abandoned)
+    Ok(done)
 }
 
 #[cfg(test)]
@@ -67,6 +85,46 @@ mod tests {
         );
         assert!(e.get_collection(DB, STAGE).is_err(), "and buried");
         assert!(e.unbound_stages_of_this_origin().unwrap().is_empty());
+    }
+
+    /// A `$out` that ends without binding or abandoning its stage hands it to the scan: the pass takes it in the same run, with no
+    /// restart, and the scan is woken to do so.
+    #[test]
+    fn a_pass_takes_a_stage_a_dropped_out_handed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = tempfile::tempdir().unwrap();
+        let catch_up = CatchUp::open(gate.path(), Duration::from_secs(120));
+        catch_up.forget_replay();
+        let e = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        e.create_collection(DB, "orders").unwrap();
+        let deadline = Hlc::new(kimmy_storage::physical_now_ms() + 60_000, 0);
+        let pending =
+            e.begin_out_stage(DB, "orders", MergePolicy::Document, deadline, true).unwrap();
+        let physical = pending.physical().to_string();
+        let woken = e.subscribe_stage_orphans();
+        assert_eq!(
+            pass(&e, &catch_up).unwrap(),
+            Pass::default(),
+            "a stage in flight is its `$out`'s"
+        );
+        drop(pending);
+        assert!(woken.has_changed().unwrap(), "the scan is woken by the hand-off");
+        assert_eq!(pass(&e, &catch_up).unwrap(), Pass { abandoned: 1, left: 0 });
+        assert!(e.get_collection(DB, &physical).is_err(), "and buried");
+    }
+
+    /// A stage the pass takes and cannot abandon is counted, so the caller knows to ask again.
+    #[test]
+    fn a_pass_behind_a_shut_gate_counts_the_stage_it_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = tempfile::tempdir().unwrap();
+        let catch_up = CatchUp::open(gate.path(), Duration::from_secs(120));
+        let e = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        a_stage(&e);
+        e.close().unwrap();
+        let e = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        assert!(!catch_up.abandons_may_run(), "premise: the replay is not decided");
+        assert_eq!(pass(&e, &catch_up).unwrap(), Pass { abandoned: 0, left: 1 });
     }
 
     /// A shut gate abandons nothing, and the mint shows it asked under the writer.

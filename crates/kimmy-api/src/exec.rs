@@ -2929,8 +2929,10 @@ async fn finish_outcome(
         PipelineOutcome::PendingOut { pending, inserted, commits, stats } => {
             let pending = *pending;
             let stage_created = pending.stage_created();
+            // A request cut here (the client went, the deadline came) drops `pending` at this await: the handle's drop hands the
+            // stage to the scan of this member's own stages, which abandons it as soon as this member may mint again.
             if let Err(e) = confirm_ddl(state, stage_created).await {
-                let _ = kimmy_storage::blocking(|| state.engine.abandon_out_stage(pending));
+                abandon_stage_of(state, pending);
                 return Err(e);
             }
             let bind_stamp = kimmy_storage::blocking(|| state.engine.bind_out_stage(pending))?;
@@ -3677,6 +3679,25 @@ pub(crate) fn plan_sink(
     Ok(Some(SinkPlan { db: target_db.into(), coll: target_coll.into(), existing, replacing }))
 }
 
+/// Abandon the stage of a replacing `$out` that will not be bound, in this request where this member can. Where it cannot (the writer
+/// is busy, this member's own stamps are refused, the mint failed) the stage is the scan's, handed over by the handle's drop, and the
+/// reason is logged: the request is answered with the error that ended it, never with this one.
+fn abandon_stage_of(state: &SharedState, pending: kimmy_storage::PendingBind) {
+    let stage = pending.physical().to_string();
+    match kimmy_storage::blocking(|| state.engine.abandon_out_stage(pending)) {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!(
+            stage,
+            "a replacing $out's stage could not be abandoned by its request; the scan of this member's own stages takes it"
+        ),
+        Err(error) => tracing::warn!(
+            stage,
+            %error,
+            "a replacing $out's stage could not be abandoned by its request; the scan of this member's own stages takes it"
+        ),
+    }
+}
+
 /// Result of [`write_sink`]: either already answered (`$merge` or insert-only `$out`), or staged
 /// and awaiting its async confirmation and bind tail (replacing `$out`).
 #[derive(Debug)]
@@ -3772,7 +3793,7 @@ fn write_sink(
             }),
             Err(err) => {
                 let _suspended = deadline::Deadline::suspend();
-                let _ = kimmy_storage::blocking(|| state.engine.abandon_out_stage(pending));
+                abandon_stage_of(state, pending);
                 let cause = match err {
                     kimmy_storage::StorageError::PartiallyApplied { cause, .. } => *cause,
                     other => other,

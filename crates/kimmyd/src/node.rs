@@ -3585,35 +3585,61 @@ fn spawn_stage_abandoner(
 ) -> tokio::task::JoinHandle<()> {
     kimmy_task::supervise("stage_abandoner", shutdown, async move {
         let mut gate = catch_up.subscribe_abandon_gate();
+        let mut orphans = engine.subscribe_stage_orphans();
         loop {
             catch_up.abandons_allowed().await;
             // a wake during the scan runs it again
             gate.borrow_and_update();
+            orphans.borrow_and_update();
             let (scanned, gated) = (Arc::clone(&engine), Arc::clone(&catch_up));
-            match kimmy_storage::blocking(move || {
-                kimmy_cluster::stage_scan::abandon_unbound_stages(&scanned, &gated)
-            }) {
-                Ok(0) => {}
-                Ok(abandoned) => {
-                    info!(
-                        abandoned,
-                        "abandoned stages of this member's origin that no binding names"
-                    )
+            let mut left = 0;
+            match kimmy_storage::blocking(move || kimmy_cluster::stage_scan::pass(&scanned, &gated))
+            {
+                Ok(pass) => {
+                    left = pass.left;
+                    if pass.abandoned > 0 {
+                        info!(
+                            abandoned = pass.abandoned,
+                            "abandoned stages of this member's origin that no binding names"
+                        )
+                    }
                 }
                 Err(kimmy_storage::StorageError::Stopping(reason)) => {
                     debug!(%reason, "the stage scan ended: this node is shutting down");
                 }
                 Err(e) => {
-                    warn!(error = %e, "the scan for unbound stages failed; it runs again at the gate's next wake")
+                    warn!(error = %e, "the scan for unbound stages failed; it runs again at the gate's next wake");
                 }
             }
-            if gate.changed().await.is_err() {
-                // the catch-up outlives every task; were it gone, nothing would wake this scan again
-                std::future::pending::<()>().await;
+            // A stage left because this member's own stamps are refused is abandoned once they are not, and nothing wakes the gate
+            // then: the pass is asked again after a delay while one stands.
+            let retry = async {
+                if left > 0 {
+                    tokio::time::sleep(STAGE_SCAN_RETRY).await
+                } else {
+                    std::future::pending::<()>().await
+                }
+            };
+            tokio::select! {
+                woken = gate.changed() => {
+                    if woken.is_err() {
+                        // the catch-up outlives every task; were it gone, nothing would wake this scan again
+                        std::future::pending::<()>().await;
+                    }
+                }
+                woken = orphans.changed() => {
+                    if woken.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+                () = retry => {}
             }
         }
     })
 }
+
+/// How long the stage scan waits before it asks again for a stage it took and could not abandon.
+const STAGE_SCAN_RETRY: Duration = Duration::from_secs(5);
 
 /// Start the retention collector, unless it is disabled.
 ///
