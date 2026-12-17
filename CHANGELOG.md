@@ -31,6 +31,7 @@ breaking changes and says so here; a `0.x.PATCH` bump never does.
 
 ### Fixed
 
+- **A replacement's write that reaches a node before its binding is no longer dropped from webhook delivery.** A write into a replacing `$out`'s collection, made on a node that had the binding, that reached another node first was passed over there and never sent once the binding arrived. A node now holds the subscription's delivery before such a write until it has the binding, or the stage is abandoned or buried, and then sends it; the stage's staging writes are never sent and hold nothing.
 - **A transient read error on the change stream no longer ends the process.** When a storage read failed while the embedding worker was following the change stream, and the node was not stopping, the worker returned as if it had finished and the node exited. It now logs the warning `a background task failed and will retry in place`, naming the storage error that ended the stream, waits with backoff, and reopens the stream from the last position it recorded, so no document is skipped. `kimmy_task_retries_total{task="embedding_worker"}` counts each attempt.
 
 ## 0.64.1 - 2026-12-15
