@@ -573,14 +573,15 @@ async fn a_cursor_from_a_member_ahead_is_a_503_until_this_member_has_caught_up()
 }
 
 #[tokio::test]
-async fn a_bound_frame_on_a_collection_no_swap_ever_touched_is_a_400() {
+async fn a_bound_frame_on_a_name_without_events_waits_and_a_malformed_one_is_a_400() {
     let dir = tempfile::tempdir().unwrap();
     let s = state_for(&dir);
     let items = s.engine.create_collection("shop", "items").unwrap();
     for id in 1..=4i64 {
         s.engine.insert(&items, doc! { "_id": id }).unwrap();
     }
-    // A token no member can have issued: the bound framing on a name that holds no register event.
+    // The bound framing on a name that holds no register event: the member cannot tell it from the
+    // first flip it has not heard of, so it answers that it is behind.
     let key = kimmy_core::keyenc::encode(&bson::Bson::Int64(1)).unwrap();
     let stamp =
         Stamp::new(Hlc::new(5_000_000_000_000, 0), NodeId::generate(), kimmy_core::Epoch::ZERO);
@@ -593,7 +594,9 @@ async fn a_bound_frame_on_a_collection_no_swap_ever_touched_is_a_400() {
         Some(json!({ "limit": 2, "cursor": forged })),
     )
     .await;
-    assert_replaced(status, &err, "shop", "items");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{err}");
+    assert_eq!(err["error"], "swap_in_progress", "{err}");
+    assert!(err["message"].as_str().unwrap_or_default().contains("\"shop\".\"items\""), "{err}");
 
     let (status, err) = send(
         &s,
@@ -602,9 +605,11 @@ async fn a_bound_frame_on_a_collection_no_swap_ever_touched_is_a_400() {
         None,
     )
     .await;
-    assert_replaced(status, &err, "shop", "items");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{err}");
+    assert_eq!(err["error"], "swap_in_progress", "{err}");
+    assert!(err["message"].as_str().unwrap_or_default().contains("\"shop\".\"items\""), "{err}");
 
-    // And the plain key it frames still pages, so the refusal is the frame's and not the key's.
+    // And the plain key it frames still pages, so the answer is the frame's and not the key's.
     let plain =
         kimmy_core::Cursor::from_key(kimmy_core::keyenc::encode(&bson::Bson::Int64(1)).unwrap())
             .encode();
@@ -617,4 +622,20 @@ async fn a_bound_frame_on_a_collection_no_swap_ever_touched_is_a_400() {
     .await;
     assert_eq!(status, StatusCode::OK, "{page}");
     assert_eq!(page["documents"][0]["_id"], 2);
+
+    // A frame that is not one is the client's mistake, wherever the member stands.
+    for raw in
+        [vec![0xFF, 0x01], vec![0xFF, 0x01, 0, 0, 0], vec![0xFF, 0x02, 0, 0, 0, 0, 0, 0, 0, 0]]
+    {
+        let bad = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, &raw);
+        let (status, err) = send(
+            &s,
+            Method::POST,
+            "/v1/db/shop/coll/items/find",
+            Some(json!({ "limit": 2, "cursor": bad })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{raw:?}: {err}");
+        assert_eq!(err["error"], "bad_request", "{raw:?}: {err}");
+    }
 }

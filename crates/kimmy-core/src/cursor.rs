@@ -146,9 +146,11 @@ impl Cursor {
     ///
     /// A stamp older than the visible one, or any binding on a cursor issued on no replacement while
     /// one is visible, is a replacement. A stamp newer than the visible one is a member that is
-    /// behind. Where no replacement is visible, a bound cursor is a member that is behind only when
-    /// its stamp lies above every event the member holds for the name; a cursor bound to a name this
-    /// member holds no event of is not one a peer can have issued from here, and is refused as replaced.
+    /// behind. Where no replacement is visible, a bound cursor is replaced only when the member holds
+    /// an event of the name above its stamp; otherwise the member is behind. That covers a name the
+    /// member holds no event of, which cannot tell a token for a flip it has not heard of from a
+    /// made-up one, and a stamp equal to the newest event held, a binding the member has and does
+    /// not serve yet: a token a peer can have issued is never declared dead.
     pub fn standing(&self, visible: Option<Stamp>, newest_event: Option<Stamp>) -> CursorStanding {
         match (self.bound_at, visible) {
             (None, None) => CursorStanding::Current,
@@ -157,8 +159,8 @@ impl Cursor {
             (Some(issued), Some(served)) if issued < served => CursorStanding::Replaced,
             (Some(_), Some(_)) => CursorStanding::NotYetVisible,
             (Some(issued), None) => match newest_event {
-                Some(newest) if issued > newest => CursorStanding::NotYetVisible,
-                _ => CursorStanding::Replaced,
+                Some(newest) if issued < newest => CursorStanding::Replaced,
+                _ => CursorStanding::NotYetVisible,
             },
         }
     }
@@ -315,12 +317,13 @@ mod tests {
             assert_eq!(bound(20).standing(Some(stamp(10)), newest), NotYetVisible, "{newest:?}");
         }
 
-        // No replacement is visible: a token above every event the member holds is a member that is
-        // behind. One that is not above them, or on a name that holds no event, is not one a peer
-        // can have issued from here.
+        // No replacement is visible: a token is a member that is behind unless the member holds an
+        // event of the name above it. A member that holds none cannot tell a token from a flip it
+        // has not heard of from a made-up one, and a token on the newest event it holds names a
+        // binding it has and does not serve yet.
         assert_eq!(bound(20).standing(None, Some(stamp(10))), NotYetVisible);
-        assert_eq!(bound(10).standing(None, Some(stamp(10))), Replaced);
+        assert_eq!(bound(10).standing(None, Some(stamp(10))), NotYetVisible);
         assert_eq!(bound(5).standing(None, Some(stamp(10))), Replaced);
-        assert_eq!(bound(20).standing(None, None), Replaced);
+        assert_eq!(bound(20).standing(None, None), NotYetVisible);
     }
 }
