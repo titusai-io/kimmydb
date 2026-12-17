@@ -13054,4 +13054,108 @@ pub(crate) mod tests {
             .count();
         assert_eq!(nines, 1, "CLAIM 2: the write A delivered is not sent again: heard {told:?}");
     }
+
+    /// A takeover whose first window stops short of the observation: W wrote more than three windows that B holds and A does not,
+    /// below z. A delivers (its place passes z at B's origin, and names nothing of W's writes), and B takes the subscription over.
+    /// B's first pass reads a window of W's writes only, and sends an empty delivery, because B's origin is new to the token. The
+    /// empty delivery's place keeps the lowered place at B's origin, so what B has not looked through is never claimed. CLAIM: within
+    /// six more passes the receiver hears z.
+    #[tokio::test]
+    async fn a_takeover_whose_first_window_stops_short_of_its_observation_moves_the_token_no_further_than_it_scanned()
+     {
+        const FILLER: i64 = 3 * (BATCH * 4) as i64;
+        let subscription = "wh_out_replaced_takeover_short";
+        let dirs = [
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        ];
+        let (w, a, b) = (
+            crate::state::tests::a_state(&dirs[0]),
+            crate::state::tests::a_state(&dirs[1]),
+            crate::state::tests::a_state(&dirs[2]),
+        );
+        w.engine.create_collection("shop", "orders").unwrap();
+        w.engine.create_collection("shop", "other").unwrap();
+        a.engine.apply_batch(&creations(&w)).unwrap();
+        b.engine.apply_batch(&creations(&w)).unwrap();
+        let (addr, receiver) = a_keeping_receiver().await;
+        register_seeded(&a, subscription, a_hook_listing(addr, &["insert", "outReplaced"]));
+        a_moment();
+
+        let w_other = w.engine.get_collection("shop", "other").unwrap();
+        for id in 0..FILLER {
+            w.engine.insert(&w_other, bson::doc! { "_id": id }).unwrap();
+        }
+        let fillers: Vec<_> =
+            own_logged(&w).into_iter().filter(|e| e.kind == OpKind::Insert).collect();
+        b.engine.apply_batch(&own_logged(&w)).unwrap();
+        a_moment();
+
+        let (_pd, peer, late) = a_swap_and_a_late_write(&b, 5);
+        let z = out_replaced_told(&b);
+        assert_eq!(z.len(), 1, "premise: B reported the late write once (its own observation z)");
+        let other = b.engine.get_collection("shop", "other").unwrap();
+        b.engine.insert(&other, bson::doc! { "_id": "u" }).unwrap();
+
+        a.engine.apply_batch(&own_logged(&b)).unwrap();
+        write_of(&a, 1, "a");
+        a_keeping_pass(&a, node(0xAA), &mut Backoff::default()).await;
+        let a_token = receiver.held().expect("premise: the receiver holds A's token");
+        b.engine.apply_batch(&own_logged(&a)).unwrap();
+
+        let issued = decode_token(subscription, &a_token)
+            .and_then(|t| t.issued)
+            .expect("premise: A's token reads");
+        let first = fillers.first().expect("premise: W wrote fillers").stamp;
+        let last = fillers.last().expect("premise: W wrote fillers").stamp;
+        assert!(z[0].stamp.hlc > last.hlc, "premise: z is stamped above every filler of W");
+        assert!(
+            issued.delivered.get(w.engine.origin()) < first.hlc,
+            "premise: A's token is below W's first filler: {:?}",
+            issued.delivered
+        );
+        assert!(
+            issued.delivered.get(b.engine.origin()) >= z[0].stamp.hlc,
+            "premise: A's token covers z at B's origin: {:?}",
+            issued.delivered
+        );
+        assert!(
+            !issued.delivered.names(peer.origin()),
+            "premise: A's token names no component at the stage peer's origin"
+        );
+        assert_eq!(
+            place_of(&b, subscription).as_deref(),
+            Some(a_token.as_str()),
+            "premise: B's belief names A's token"
+        );
+
+        let before = receiver.heard().len();
+        a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        let heard = receiver.heard();
+        assert!(
+            heard.len() == before + 1
+                && heard.last().is_some_and(|h| h.events().is_empty() && h.status == 200),
+            "premise: B's first pass sent an empty delivery, answered 200: {:?}",
+            summary(&heard)
+        );
+        for _ in 0..5 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+        let id = crate::out_replaced_event::out_replaced_event_id(
+            orders_id(),
+            &DocId::Int64(5),
+            &late.stamp,
+        );
+        let sent: Vec<_> = receiver
+            .heard()
+            .iter()
+            .flat_map(|h| h.events())
+            .map(|e| (e["operationType"].clone(), e["eventId"].clone()))
+            .collect();
+        assert!(
+            sent.iter().any(|(_, e)| *e == id.as_str()),
+            "CLAIM: B sends its own outReplaced of the late write; the receiver heard {sent:?}"
+        );
+    }
 }
