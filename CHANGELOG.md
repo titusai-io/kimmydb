@@ -16,6 +16,10 @@ breaking changes and says so here; a `0.x.PATCH` bump never does.
 
 - **Index-ordered scans and early-stop sorted `find` and `aggregate`.** When a non-multikey secondary index with no unkeyed documents matches a `find` query's `sort` order or an aggregation pipeline's leading `$sort` (forward or reverse, after any leading equality prefix, covering every remaining index field so `_id` tie-breaking matches an unindexed sort), `find` streams candidates directly from the index and stops after `skip + limit` matches instead of scanning every match into `TopK`, and `aggregate` elides the leading `$sort` so downstream streaming stages (such as `$skip` + `$limit` or `$group`) consume the sorted stream directly and stop early. `explain` reports `"sortByIndex": true` (`explain.sortByIndex` for `find`, `explain.source.sortByIndex` for `aggregate`) when an index satisfies the sort. Multikey indexes, indexes with unkeyed documents, partial indexes not implied by the filter, and non-uniform compound sort directions fall back automatically to in-memory sorting.
 
+### Changed
+
+- **Exact index plans in `update`, `delete`, and `find_and_modify` now stream candidates inside the write transaction ([ADR-270](docs/decisions.md), second addendum, item 11(b)).** An equality pinning every field of a secondary index (such as a queue claim `{status: "pending"}` on `{status: 1}`), or a `$in` on its last field behind equalities on the rest, now streams document keys in `_id` order straight off the index without gathering all keys upfront or drawing from the aggregation memory pool, stopping at `stop_after` or the chunk limit and seeking past the last `_id` on subsequent chunks of a `multi` write. Inexact index ranges keep the bounded gather behavior.
+
 ## 0.65.1 - 2026-12-18
 
 A no-wipe patch: the storage schema stays **15**, the cluster protocol stays **7**, and the storage engine stays **redb 5.0**. Stop every member and start them all on the new build; a cluster still runs one release. See [Upgrades](docs/operations.md#upgrades).

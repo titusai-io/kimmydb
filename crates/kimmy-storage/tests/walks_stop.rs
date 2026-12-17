@@ -69,6 +69,8 @@ const STOP_AWARE_WALKS: &[&str] = &[
     "index::Walk::in_reverse_index_order",
     "index::Walk::merged_runs",
     "index::Walk::one_run",
+    "index::exact_merged_runs_in_write",
+    "index::exact_one_run_in_write",
     "index::has_entries_at",
     "index::holders_of",
     "index::scan_table",
