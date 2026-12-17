@@ -2437,6 +2437,7 @@ impl ChangeStream {
             Err(e) => {
                 debug!(error = %e, "the read of what a name answers from failed; ending stream");
                 self.finished = true;
+                self.ended_by = Some(e);
                 return None;
             }
         }
