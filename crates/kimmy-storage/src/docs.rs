@@ -26,6 +26,14 @@ use crate::meta::CollectionMeta;
 use crate::tables;
 use crate::walk::{WalkScope, open_walk_table};
 
+/// Outcome of an expiry delete attempt that checks collection liveness inside the write txn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExpiryDelete {
+    Deleted,
+    Kept,
+    CollectionGone,
+}
+
 /// Outcome of a write, so callers can report counts without a second read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct WriteOutcome {
@@ -1355,6 +1363,47 @@ impl Engine {
     /// reason to have a TTL at all — would otherwise be deleted while live.
     /// Re-reading here means what the guard approves is exactly what the
     /// commit removes.
+    /// Guarded delete for TTL expiry: re-verifies inside the write transaction that `coll` still
+    /// stands in `COLLECTIONS` (not buried by a drop or bound out by a replacing `$out` flip) so
+    /// TTL work on a bound-out physical stops immediately without minting entries into it.
+    pub(crate) fn delete_guarded_if_alive(
+        &self,
+        coll: &CollectionMeta,
+        id: &DocId,
+        guard: impl Fn(&Document) -> bool,
+    ) -> Result<ExpiryDelete> {
+        let txn = self.begin_write(WriterHolder::Expiry)?;
+        let alive = {
+            let collections = txn.open_table(tables::COLLECTIONS)?;
+            match collections.get((coll.db.as_str(), coll.name.as_str()))? {
+                Some(raw) => {
+                    let standing: CollectionMeta = serde_json::from_slice(raw.value())?;
+                    standing.id == coll.id
+                }
+                None => false,
+            }
+        };
+        if !alive {
+            txn.abort()?;
+            return Ok(ExpiryDelete::CollectionGone);
+        }
+        match self.delete_in_txn(&txn, coll, id, None, |_, doc| Ok(guard(doc))) {
+            Ok(Some(entry)) => {
+                txn.commit()?;
+                self.publish(vec![entry]);
+                Ok(ExpiryDelete::Deleted)
+            }
+            Ok(None) => {
+                txn.abort()?;
+                Ok(ExpiryDelete::Kept)
+            }
+            Err(e) => {
+                txn.abort()?;
+                Err(e)
+            }
+        }
+    }
+
     pub(crate) fn delete_guarded(
         &self,
         coll: &CollectionMeta,
