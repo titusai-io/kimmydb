@@ -431,6 +431,14 @@ fn a_replacing_out_of_a_name_whose_old_physical_is_still_purging_never_answers_c
         e.begin_out_stage("app", "orders", MergePolicy::Document, future_deadline(), true).unwrap();
     e.insert(p1.stage_meta(), doc! { "_id": 2 }).unwrap();
     e.bind_out_stage(p1).unwrap();
+    // the premise: the old physical is bound out, its rows are still held and its purge is deferred past now
+    let old_id = target.id;
+    assert!(e.purge_pending(old_id).unwrap(), "premise: the old physical's purge is owed");
+    assert!(e.rows_under(old_id).unwrap() > 0, "premise: its rows are still there");
+    assert!(
+        e.purge_deferred_until(old_id).unwrap().is_some(),
+        "premise: its purge is deferred past now"
+    );
 
     let p2 =
         e.begin_out_stage("app", "orders", MergePolicy::Document, future_deadline(), true).unwrap();

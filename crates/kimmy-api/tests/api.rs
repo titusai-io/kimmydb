@@ -24501,6 +24501,12 @@ async fn replacing_out_refuses_target_with_vectors_at_plan_and_at_bind() {
         )
         .await;
     assert_eq!(res.status, 400, "{:?}", res.body);
+    assert!(
+        fired.load(std::sync::atomic::Ordering::SeqCst),
+        "premise: the vector configuration arrived while the stage waited, so the 400 is the bind's own re-check"
+    );
+    assert_eq!(abandons_in_the_oplog(&server), 1, "the stage was abandoned");
+    assert_eq!(binds_in_the_oplog(&server), 0, "and nothing was bound");
     assert_eq!(
         sink_dump(&server, &token, "shop", "late_vec").await,
         vec![json!({"_id": 1, "t": "orig"})]
@@ -24582,7 +24588,8 @@ async fn replacing_out_returns_409_out_target_changed_and_increments_metric_per_
 }
 
 #[tokio::test]
-async fn replacing_out_succeeds_across_concurrent_out_and_reports_cluster_confirmation() {
+async fn replacing_out_reports_confirmed_refused_and_pending_members_and_binds_past_the_pending_one()
+ {
     let server = Server::start().await;
     let token = server.root().await;
     server.post("/v1/db/shop/collections", Some(&token), json!({"name": "t"})).await;
@@ -24727,6 +24734,13 @@ async fn replacing_out_past_stage_deadline_returns_503_timeout_and_abandons_stag
         .await;
     assert_eq!(res.status, 503, "{:?}", res.body);
     assert_eq!(res.body["error"], "timeout", "{:?}", res.body);
+    assert!(
+        fired.load(std::sync::atomic::Ordering::SeqCst),
+        "premise: the clock was moved past the stage's deadline while the stage waited"
+    );
+    assert_eq!(abandons_in_the_oplog(&server), 1, "the stage was abandoned");
+    assert_eq!(binds_in_the_oplog(&server), 0, "and no binding above its deadline exists");
+    assert!(stages_for_the_scan(&server).is_empty(), "nothing is left for the scan");
     assert_eq!(sink_dump(&server, &token, "shop", "t").await, vec![json!({"_id": 1, "v": "orig"})]);
 }
 
