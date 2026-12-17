@@ -466,3 +466,74 @@ fn a_page_delete_whose_id_is_not_its_keys_mints_no_record_for_another_document()
         "a record names document 4, which the page's delete (key of document 3) is not of: {named:?}"
     );
 }
+
+/// A later, lower event reads the kept versions of the physical only up to the stamp it judged against before. A kept row above that
+/// stamp is never read: here it is damaged, so a read past the bound would fail the window.
+#[test]
+fn a_lower_event_never_reads_kept_versions_above_the_stamp_it_judged_before() {
+    let w = world();
+    let (m, _d) = crate::gone_arm_guard_tests::unflipped(&w);
+    let (b, _db) = engine();
+    let other = "orders.__stg.b1";
+    let deadline = Hlc::new(crate::physical_now_ms() + 60_000, 0);
+    b.create_stage(DB, other, kimmy_core::MergePolicy::Document, deadline).unwrap();
+    let creation = crate::gone_arm_guard_tests::everything(&b)
+        .into_iter()
+        .find(|e| {
+            e.kind == OpKind::CreateCollection
+                && e.collection == kimmy_core::CollectionId::derive(DB, other)
+        })
+        .unwrap();
+    window(&m, std::slice::from_ref(&creation));
+    let at = crate::gone_arm_guard_tests::everything(&m)
+        .iter()
+        .map(|entry| entry.stamp.hlc.wall_ms)
+        .max()
+        .unwrap()
+        + 5_000;
+    let mut later = bind_at(&w, at + 200);
+    later.stamp = Stamp::new(Hlc::new(at + 200, 0), b.node_id(), b.epoch());
+    later.body = Some(
+        bson::serialize_to_vec(&kimmy_core::CollectionBind {
+            db: DB.into(),
+            name: "orders".into(),
+            physical: other.into(),
+        })
+        .unwrap(),
+    );
+    window(&m, std::slice::from_ref(&later));
+    assert!(m.collection_dropped_at(identity()).unwrap().is_some(), "premise: buried");
+
+    // a damaged kept row of the identity, stamped above the binding held (at + 200)
+    let above = crate::gone_arm_guard_tests::stamp_at(&w.a, at + 900);
+    {
+        let txn = m.begin_write(crate::WriterHolder::Ddl).unwrap();
+        txn.open_table(crate::tables::OUT_RETAINED_VERSIONS)
+            .unwrap()
+            .insert(crate::out_retained::key_of(identity(), &above).as_slice(), &[1u8, 2, 3][..])
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    // the world's own binding, lower (at + 100): it judges what lies between the two bindings, and nothing above at + 200
+    let lower = bind_at(&w, at + 100);
+    let mut theirs = kimmy_core::VersionVector::default();
+    theirs.observe(lower.stamp);
+    let mine = m.witnessed_vector().unwrap();
+    let result = m.apply_peer_window_into(
+        &theirs,
+        Some(&mine),
+        std::slice::from_ref(&lower),
+        crate::PeerWindow {
+            scanned_to: lower.stamp.hlc,
+            exhausted: true,
+            passed_through: None,
+            asked_partial: false,
+        },
+        &mut crate::SyncOutcome::default(),
+    );
+    assert!(
+        result.is_ok(),
+        "the lower event reads no kept row above the binding it held: {result:?}"
+    );
+}
