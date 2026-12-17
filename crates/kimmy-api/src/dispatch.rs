@@ -703,13 +703,14 @@ pub fn forget_progress(state: &SharedState, subscription: &str) {
         return;
     };
     let prefix = format!("{subscription}:");
+    let registered_id = format!("{REGISTERED_ID_PREFIX}{subscription}");
     let mut stale = Vec::new();
     // The walk is subscriptions times members, and subscriptions are a
     // client's to add: off the async worker (ADR-199).
     let listed = kimmy_storage::blocking(|| {
         state.engine.for_each_doc(&meta, kimmy_storage::WalkScope::Request, |_id, document| {
             if let Ok(id) = document.get_str("_id")
-                && id.starts_with(&prefix)
+                && (id.starts_with(&prefix) || id == registered_id)
             {
                 stale.push(id.to_string());
             }
@@ -824,6 +825,44 @@ pub(crate) fn progress_seed(
         seed.insert(ENDED_THROUGH_FIELD, hlc_binary(ended));
     }
     (id, seed)
+}
+
+/// The prefix of the id of the document that holds a subscription's registration: `registered:<subscription>`.
+const REGISTERED_ID_PREFIX: &str = "registered:";
+
+/// **The registration, as a document of its own**: the version vector the registering member read when it registered
+/// `subscription`, written in the same commit as the seed and never replaced. The seed is the registrar's progress record,
+/// which its next delivery replaces, so no other member could tell what was there when the subscription began. A write lost to a
+/// swap that a member observed at or below this vector, at its own origin, was known to the registrar before the subscription
+/// was: it is not sent.
+pub(crate) fn registered_record(
+    subscription: &str,
+    registered: &VersionVector,
+) -> (kimmy_core::DocId, Document) {
+    let id = format!("{REGISTERED_ID_PREFIX}{subscription}");
+    let document = doc! { "_id": id.clone(), "delivered": delivered_document(registered) };
+    (kimmy_core::DocId::String(id), document)
+}
+
+/// What `subscription` was registered at ([`registered_record`]): empty where this member holds no such document (a
+/// subscription registered by a build that wrote none, or one the member has not been sent yet), which floors nothing.
+fn registered_of(state: &SharedState, subscription: &str) -> kimmy_storage::Result<VersionVector> {
+    let mut registered = VersionVector::new();
+    let Some(meta) = progress_collection_if_any(state)? else {
+        return Ok(registered);
+    };
+    let (id, _) = registered_record(subscription, &VersionVector::new());
+    if let Some(document) = state.engine.get(&meta, &id)?
+        && let Ok(vector) = document.get_document("delivered")
+    {
+        read_delivered(
+            subscription,
+            document.get_str("_id").unwrap_or_default(),
+            vector,
+            &mut registered,
+        );
+    }
+    Ok(registered)
 }
 
 /// The id of the progress record `node` writes for `subscription`.
@@ -1478,7 +1517,9 @@ fn lists_out_replaced(operations: &[String]) -> bool {
 /// covers (`covered_elsewhere`, which still spares the document entries it delivered, so the receiver's copy is not sent again) and
 /// what this member delivered (`told_here`, which the pass plans from at those origins). `own_token` says the token is this
 /// member's own: what it delivered is its vector there, and the coverage of the others joins nothing. For any other token this
-/// member has told nothing of it but what its own record covers, and the read starts at the origin's epoch.
+/// member has told nothing of it but what its own record covers, and the read starts at the origin's epoch. Both are floored at what the
+/// subscription was registered at ([`registered_record`]): an observation at or below it was held by the registrar before there was a
+/// subscription to tell it to.
 fn keep_own_observations_owed(
     state: &SharedState,
     job: &Job,
@@ -1493,6 +1534,8 @@ fn keep_own_observations_owed(
     if let Some(own) = own_coverage_of(state, &job.id, &from.belief.place)? {
         told.merge(&own);
     }
+    // What the registrar had seen when the subscription began is no observation of this member's to send.
+    told.merge(&registered_of(state, &job.id)?);
     let mut place = from.delivered.clone();
     place.merge(&from.coverage);
     let place = place.meet(&from.cap);
@@ -1511,23 +1554,24 @@ fn keep_own_observations_owed(
 /// adopted, and `own` is what this member's own record says it delivered (`None`: it has none). Where `place` stands above `own`
 /// at one of this node's origins, the adopted record passes writes of this member's that it never told, and an observation of a
 /// write lost to a swap among them: no member is ever sent another's. Returns the place lowered there to what this member itself
-/// delivered (absent where `own` names no such origin, which a window reads from the epoch), and what `place` covers there, by
-/// another's account.
+/// delivered, or `registered` holds if that is more (absent where neither names the origin, which a window reads from the epoch), and
+/// what `place` covers there, by another's account.
 fn told_here_at_own_origins(
     node: NodeId,
     place: VersionVector,
     own: Option<&VersionVector>,
+    registered: &VersionVector,
 ) -> (VersionVector, VersionVector) {
     let mut lowered = VersionVector::new();
     let mut elsewhere = VersionVector::new();
     for (origin, hlc) in place.iter() {
-        let told = own.map_or(Hlc::ZERO, |own| own.get(origin));
+        let told = own.map_or(Hlc::ZERO, |own| own.get(origin)).max(registered.get(origin));
         if origin.node != node || told >= hlc {
             lowered.insert(origin, hlc);
             continue;
         }
         elsewhere.insert(origin, hlc);
-        if own.is_some_and(|own| own.names(origin)) {
+        if own.is_some_and(|own| own.names(origin)) || registered.names(origin) {
             lowered.insert(origin, told);
         }
     }
@@ -3629,8 +3673,26 @@ pub async fn dispatch_once_owned(
                         let own = records.own.as_ref().map(|(own, _)| {
                             if records.before_a_rewind { own.meet(&cap) } else { own.clone() }
                         });
-                        let (lowered, elsewhere) =
-                            told_here_at_own_origins(state.engine.node_id(), place, own.as_ref());
+                        let registered = match registered_of(state, &job.id) {
+                            Ok(registered) => registered,
+                            Err(kimmy_storage::StorageError::Stopping(reason)) => {
+                                debug!(%reason, "webhook dispatch ended: this node is shutting down");
+                                return true;
+                            }
+                            Err(e) => {
+                                warn!(subscription = %job.id, error = %e, "could not read when a subscription was registered");
+                                read_failed = true;
+                                local_faults += 1;
+                                class_step::local_fault();
+                                continue;
+                            }
+                        };
+                        let (lowered, elsewhere) = told_here_at_own_origins(
+                            state.engine.node_id(),
+                            place,
+                            own.as_ref(),
+                            &registered,
+                        );
                         tokenless_covered_elsewhere = elsewhere;
                         lowered
                     } else {
@@ -7145,8 +7207,10 @@ pub(crate) mod tests {
             .write_batch(kimmy_storage::WriterHolder::Write, |scope| {
                 let now = state.engine.version_vector()?;
                 let (seed_id, seed) = progress_record(state, id, &now);
+                let (registered_id, registered) = registered_record(id, &now);
                 scope.insert(&meta, document)?;
                 scope.replace(&progress, &seed_id, seed, true)?;
+                scope.replace(&progress, &registered_id, registered, true)?;
                 Ok(())
             })
             .unwrap();
@@ -13232,6 +13296,130 @@ pub(crate) mod tests {
         assert!(
             sent.iter().any(|(_, e)| *e == id.as_str()),
             "CLAIM: B sends its own outReplaced of the late write; the receiver heard {sent:?}"
+        );
+    }
+
+    /// A tokenless subscription that lists outReplaced is registered on A AFTER B observed z (the registration covers z at B's
+    /// origin, through B's later write u). B delivers it with no record of its own. CLAIM: z, which B observed before the
+    /// subscription was registered, is not sent.
+    #[tokio::test]
+    async fn a_tokenless_member_sends_no_observation_it_made_before_the_subscription_was_registered()
+     {
+        let subscription = "wh_out_replaced_before_registration_tokenless";
+        let dirs = [
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        ];
+        let (w, a, b) = (
+            crate::state::tests::a_state(&dirs[0]),
+            crate::state::tests::a_state(&dirs[1]),
+            crate::state::tests::a_state(&dirs[2]),
+        );
+        w.engine.create_collection("shop", "orders").unwrap();
+        w.engine.create_collection("shop", "other").unwrap();
+        a.engine.apply_batch(&creations(&w)).unwrap();
+        b.engine.apply_batch(&creations(&w)).unwrap();
+        let (addr, receiver) = a_telling_receiver().await;
+        let (_pd, _peer, late) = a_swap_and_a_late_write(&b, 5);
+        let z = out_replaced_told(&b);
+        assert_eq!(z.len(), 1, "premise: B observed z");
+        let other = b.engine.get_collection("shop", "other").unwrap();
+        b.engine.insert(&other, bson::doc! { "_id": "u" }).unwrap();
+        a.engine.apply_batch(&own_logged(&b)).unwrap();
+        a_moment();
+        register_seeded(
+            &a,
+            subscription,
+            a_tokenless_hook_listing(addr, &["insert", "outReplaced"]),
+        );
+        a_moment();
+        assert!(
+            record_of(&a, subscription, &a)
+                .is_some_and(|r| r.get(b.engine.origin()) > z[0].stamp.hlc),
+            "premise: the registration seed covers z at B's origin"
+        );
+        b.engine.apply_batch(&own_logged(&a)).unwrap();
+        assert!(record_of(&b, subscription, &b).is_none(), "premise: B holds no record of its own");
+        for _ in 0..4 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+        let id = crate::out_replaced_event::out_replaced_event_id(
+            orders_id(),
+            &DocId::Int64(5),
+            &late.stamp,
+        );
+        let told = receiver.told_from(0);
+        assert!(
+            record_of(&b, subscription, &b).is_some(),
+            "control: B passed and wrote its own record"
+        );
+        assert!(
+            !told.iter().any(|e| e["eventId"] == id.as_str()),
+            "CLAIM: z predates the registration and is not sent; heard {told:?}"
+        );
+    }
+
+    /// The same with a receiver that keeps a token. Registered on A after z; A delivers first (its token covers z at B's origin);
+    /// B takes over from it. CLAIM: z, from before the registration, is not sent.
+    #[tokio::test]
+    async fn a_member_that_takes_over_sends_no_observation_it_made_before_the_subscription_was_registered()
+     {
+        let subscription = "wh_out_replaced_before_registration_takeover";
+        let dirs = [
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        ];
+        let (w, a, b) = (
+            crate::state::tests::a_state(&dirs[0]),
+            crate::state::tests::a_state(&dirs[1]),
+            crate::state::tests::a_state(&dirs[2]),
+        );
+        w.engine.create_collection("shop", "orders").unwrap();
+        w.engine.create_collection("shop", "other").unwrap();
+        a.engine.apply_batch(&creations(&w)).unwrap();
+        b.engine.apply_batch(&creations(&w)).unwrap();
+        let (addr, receiver) = a_keeping_receiver().await;
+        let (_pd, _peer, late) = a_swap_and_a_late_write(&b, 5);
+        let z = out_replaced_told(&b);
+        assert_eq!(z.len(), 1, "premise: B observed z");
+        let other = b.engine.get_collection("shop", "other").unwrap();
+        b.engine.insert(&other, bson::doc! { "_id": "u" }).unwrap();
+        a.engine.apply_batch(&own_logged(&b)).unwrap();
+        a_moment();
+        register_seeded(&a, subscription, a_hook_listing(addr, &["insert", "outReplaced"]));
+        a_moment();
+        write_of(&a, 1, "a");
+        a_keeping_pass(&a, node(0xAA), &mut Backoff::default()).await;
+        let a_token = receiver.held().expect("premise: the receiver holds A's token");
+        b.engine.apply_batch(&own_logged(&a)).unwrap();
+        assert_eq!(
+            place_of(&b, subscription).as_deref(),
+            Some(a_token.as_str()),
+            "premise: B's belief names A's token"
+        );
+        let before = receiver.heard().len();
+        for _ in 0..4 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+        let id = crate::out_replaced_event::out_replaced_event_id(
+            orders_id(),
+            &DocId::Int64(5),
+            &late.stamp,
+        );
+        let heard: Vec<_> = receiver
+            .heard()
+            .iter()
+            .flat_map(|h| h.events())
+            .map(|e| {
+                (e["operationType"].clone(), e["eventId"].clone(), e["documentKey"]["_id"].clone())
+            })
+            .collect();
+        assert!(receiver.heard().len() > before, "control: B sent something: {heard:?}");
+        assert!(
+            !heard.iter().any(|(_, e, _)| *e == id.as_str()),
+            "CLAIM: z predates the registration and is not sent; heard {heard:?}"
         );
     }
 }

@@ -266,8 +266,11 @@ pub async fn register(
             _ => None,
         };
         let (id, seed) = crate::dispatch::progress_seed(state, &subscription.id, &now, baseline);
+        let (registered_id, registered) =
+            crate::dispatch::registered_record(&subscription.id, &now);
         scope.insert(&meta, subscription.to_document())?;
         scope.replace(&progress, &id, seed, true)?;
+        scope.replace(&progress, &registered_id, registered, true)?;
         Ok(())
     })?;
 

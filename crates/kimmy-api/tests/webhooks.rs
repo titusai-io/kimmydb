@@ -967,6 +967,12 @@ async fn removing_a_subscription_stops_delivery_and_clears_its_progress() {
         !dispatch::union_progress(&state, &id).unwrap().is_empty(),
         "it delivered, so it has progress"
     );
+    let progress = state.engine.get_collection("__kimmy", "__webhook_progress").unwrap();
+    let registration_id = kimmy_core::DocId::String(format!("registered:{id}"));
+    assert!(
+        state.engine.get(&progress, &registration_id).unwrap().is_some(),
+        "CLAIM: the registration left the version it was made at"
+    );
 
     kimmy_api::webhooks::remove(&state, &auth, "shop", "orders", &id).expect("removal");
 
@@ -982,6 +988,10 @@ async fn removing_a_subscription_stops_delivery_and_clears_its_progress() {
     assert!(
         dispatch::union_progress(&state, &id).unwrap().is_empty(),
         "its progress records must go with it"
+    );
+    assert!(
+        state.engine.get(&progress, &registration_id).unwrap().is_none(),
+        "CLAIM: and so does the version it was registered at"
     );
 }
 

@@ -353,7 +353,10 @@ is the first 8 bytes of the SHA-256 of the token the receiver holds, in hex,
 and `through` is how far the node looked from it, keyed as `delivered` is.
 Every node's coverage of the token a receiver holds counts; a coverage of any
 other token is ignored. Before a first delivery, `of` names no token, and only the node
-that wrote it reads it. The collection also holds one document for each rewind of
+that wrote it reads it. The collection also holds one document for each subscription, `_id` `registered:<subscription>`, with a `delivered` document of the
+version the registering node held when it registered, written in the registration's commit and never replaced; removing the subscription
+removes it. A subscription that lists `outReplaced` reads it, so that no node sends a lost write another node's registration already held.
+It also holds one document for each rewind of
 a node, `_id` `rewind:<origin>`, with no other field, where `<origin>` is the origin
 the rewound database writes under, keyed as `delivered` is. It is never replaced,
 and removing a subscription leaves it: about 80 bytes for each rewind, for good.
@@ -871,7 +874,9 @@ keeps an entry of its own for it, and the node that delivers a subscription send
 once per member, under one `eventId`. That entry is the member's own observation and no member is ever sent another's, so a node that
 takes a subscription over, with or without a receiver token, sends its own, whatever the place the node before it had reached: where the old owner delivered later writes
 of this node's, the new owner still sends this node's observations, and may send once more one the old owner's receiver already heard,
-under the same `eventId`. The document writes that owner had delivered are not sent again, except that a first delivery that stops short of the end of
+under the same `eventId`. **A write lost before the subscription was registered is not sent:** the node that registered it recorded
+what it held then, and an observation of this node's at or below that is left out, on a takeover and on a first delivery by a node that
+did not register it. A subscription registered by a build that did not record it sends such an observation, within the retention time. The document writes that owner had delivered are not sent again, except that a first delivery that stops short of the end of
 what the node holds may send some of them once more.
 
 ## Next
