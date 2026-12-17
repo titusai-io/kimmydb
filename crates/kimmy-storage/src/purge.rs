@@ -56,6 +56,10 @@ pub const PURGE_REPORT: Duration = Duration::from_secs(60);
 /// later).
 pub const LONG_HOLD: Duration = Duration::from_secs(60);
 
+/// Maximum per-id held-back INFO lines emitted in a single `report_held_back` pass before
+/// collapsing the remainder into one summary INFO line.
+pub const MAX_HELD_LINES_PER_REPORT: usize = 10;
+
 /// What the purger knows of an id it holds back: since when it has, without a break, and when it last looked whether the
 /// id owes rows to say so at INFO (the look and the line are each at most once per [`PURGE_REPORT`]).
 #[derive(Clone, Copy)]
@@ -108,14 +112,31 @@ impl Tally {
     }
 }
 
+/// Queue plus the id currently being purged, guarded by one lock so `prioritise_purge` can tell
+/// without a race whether a requested id is already active.
+#[derive(Default)]
+struct PurgeQueue {
+    ids: VecDeque<CollectionId>,
+    active: Option<CollectionId>,
+}
+
 /// The purger's shared state, one per engine.
 #[derive(Default)]
 pub(crate) struct Purges {
-    /// Ids to purge, in order. An id is in it at most once.
-    queue: parking_lot::Mutex<VecDeque<CollectionId>>,
-    /// Set when something moved an id to the front, so the purger yields the
-    /// one it is on at the next chunk boundary.
+    /// Ids to purge, in order, plus the currently active id. An id is in `ids` at most once.
+    queue: parking_lot::Mutex<PurgeQueue>,
+    /// Set when something moved another id to the front while an id is active, so the purger
+    /// yields the active one at the next chunk boundary.
     jumped: std::sync::atomic::AtomicBool,
+    /// Optional test override for the blocked-chunk watchdog interval (defaults to [`PURGE_REPORT`]).
+    #[cfg(test)]
+    watchdog_interval: parking_lot::Mutex<Option<Duration>>,
+    /// Count of blocked-chunk watchdog fires observed on this engine (for testing live async fires).
+    #[cfg(test)]
+    watchdog_fires: std::sync::atomic::AtomicU64,
+    /// Optional test override for mid-turn held-back report cadence (defaults to [`PURGE_REPORT`]).
+    #[cfg(test)]
+    mid_turn_report_interval: parking_lot::Mutex<Option<Duration>>,
     /// Set when the retention pass asks for an owed check.
     pub(crate) owed_check_asked: std::sync::atomic::AtomicBool,
     wake: tokio::sync::Notify,
@@ -236,8 +257,8 @@ impl Engine {
         {
             let mut queue = self.purges.queue.lock();
             for id in ids {
-                if !queue.contains(id) {
-                    queue.push_back(*id);
+                if queue.active != Some(*id) && !queue.ids.contains(id) {
+                    queue.ids.push_back(*id);
                 }
             }
         }
@@ -250,14 +271,27 @@ impl Engine {
     /// is the point as much as moving: rows whose tombstone an older collector
     /// removed are found by no owed check, and would block the name for good
     /// if only a queued id could be moved.
+    ///
+    /// If the purger is already actively purging `id`, this is a no-op: jumping
+    /// a purge for the very id it is already removing only tears down and
+    /// restarts the active segment on every create retry.
     pub fn prioritise_purge(&self, id: CollectionId) {
-        {
+        let should_wake = {
             let mut queue = self.purges.queue.lock();
-            queue.retain(|queued| *queued != id);
-            queue.push_front(id);
+            if queue.active == Some(id) {
+                false
+            } else {
+                queue.ids.retain(|queued| *queued != id);
+                queue.ids.push_front(id);
+                if queue.active.is_some() {
+                    self.purges.jumped.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                true
+            }
+        };
+        if should_wake {
+            self.purges.wake.notify_one();
         }
-        self.purges.jumped.store(true, std::sync::atomic::Ordering::Relaxed);
-        self.purges.wake.notify_one();
     }
 
     /// Ask the purger for an owed check. The retention pass calls this where
@@ -342,12 +376,12 @@ impl Engine {
                 let mut queue = self.purges.queue.lock();
                 for id in owed {
                     owed_found = true;
-                    if !queue.contains(&id) {
+                    if queue.active != Some(id) && !queue.ids.contains(&id) {
                         info!(
                             collection = %id,
                             "a collection drop left rows behind; the drop purger is removing them"
                         );
-                        queue.push_back(id);
+                        queue.ids.push_back(id);
                     }
                 }
                 drop(queue);
@@ -357,23 +391,37 @@ impl Engine {
 
             let mut purged_any = false;
             // The physicals the register buried that are still inside their deferral (decision 5): left for now, taken again at
-            // their instant, and not counted as work the purger is failing at
+            // their instant, and not counted as work the purger is failing at. Deduplicated by id so a refused create re-queuing
+            // a held id during a turn never skews the idle-progress count.
             let mut held_back: Vec<(CollectionId, u64)> = Vec::new();
             let mut due: Option<u64> = None;
+            let mut last_held_report = Instant::now();
             while let Some(id) = self.next_purge() {
                 if let Some(until) = crate::blocking(|| self.purge_deferred_until(id))? {
-                    held_back.push((id, until));
+                    self.clear_active(id);
+                    match held_back.iter_mut().find(|(held, _)| *held == id) {
+                        Some((_, earliest)) => *earliest = (*earliest).min(until),
+                        None => held_back.push((id, until)),
+                    }
                     due = Some(due.map_or(until, |earliest| earliest.min(until)));
                     continue;
                 }
                 purged_any = true;
                 self.purge_one(id).await?;
+                // Report held-back ids on cadence during long turns instead of waiting for the
+                // entire queue to drain.
+                if !held_back.is_empty()
+                    && last_held_report.elapsed() >= self.mid_turn_report_interval()
+                {
+                    crate::blocking(|| self.report_held_back(&held_back));
+                    last_held_report = Instant::now();
+                }
             }
             if !held_back.is_empty() {
                 let mut queue = self.purges.queue.lock();
                 for (id, _) in &held_back {
-                    if !queue.contains(id) {
-                        queue.push_back(*id);
+                    if !queue.ids.contains(id) {
+                        queue.ids.push_back(*id);
                     }
                 }
             }
@@ -383,7 +431,7 @@ impl Engine {
             }
 
             // An idle turn is progress only when there is truly nothing to do; ids held back for their instant are not work.
-            if !purged_any && !owed_found && self.purges.queue.lock().len() == held_back.len() {
+            if !purged_any && !owed_found && self.purges.queue.lock().ids.len() == held_back.len() {
                 self.mark_progress();
             }
             let wait = match due {
@@ -396,7 +444,7 @@ impl Engine {
             // What the idle wait leaves behind: an id still owed rows here is a purge the purger is not
             // running. Looked up only when the line is wanted (two seeks per dropped id).
             if tracing::enabled!(tracing::Level::DEBUG) {
-                let queued = self.purges.queue.lock().len();
+                let queued = self.purges.queue.lock().ids.len();
                 let owed = crate::blocking(|| self.owed_purges());
                 debug!(
                     queued,
@@ -430,13 +478,54 @@ impl Engine {
     }
 
     fn next_purge(&self) -> Option<CollectionId> {
+        let mut queue = self.purges.queue.lock();
         self.purges.jumped.store(false, std::sync::atomic::Ordering::Relaxed);
-        self.purges.queue.lock().pop_front()
+        let id = queue.ids.pop_front();
+        queue.active = id;
+        id
+    }
+
+    fn clear_active(&self, id: CollectionId) {
+        let mut queue = self.purges.queue.lock();
+        if queue.active == Some(id) {
+            queue.active = None;
+        }
+    }
+
+    fn watchdog_interval(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(d) = *self.purges.watchdog_interval.lock() {
+            return d;
+        }
+        PURGE_REPORT
+    }
+
+    fn mid_turn_report_interval(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(d) = *self.purges.mid_turn_report_interval.lock() {
+            return d;
+        }
+        PURGE_REPORT
     }
 
     /// Purge `id` a chunk at a time until its ranges are empty, a collection
     /// stands over it again, or another id is moved ahead of it.
-    async fn purge_one(&self, id: CollectionId) -> Result<()> {
+    async fn purge_one(self: &Arc<Self>, id: CollectionId) -> Result<()> {
+        struct ActiveGuard<'a> {
+            engine: &'a Engine,
+            id: CollectionId,
+        }
+        impl Drop for ActiveGuard<'_> {
+            fn drop(&mut self) {
+                self.engine.clear_active(self.id);
+            }
+        }
+        {
+            let mut queue = self.purges.queue.lock();
+            queue.active = Some(id);
+        }
+        let _active = ActiveGuard { engine: self, id };
+
         let started = Instant::now();
         let mut removed = 0usize;
         let mut chunks = 0usize;
@@ -453,21 +542,68 @@ impl Engine {
         }
         debug!(
             collection = %id,
-            queued = self.purges.queue.lock().len(),
+            queued = self.purges.queue.lock().ids.len(),
             "the drop purger takes an id"
         );
         loop {
             // On entering the chunk, so a purger queued at the writer starts
             // from a fresh mark (the wait itself is held by `at_writer`).
             self.mark_progress();
+            let chunk_started = Instant::now();
+            let watchdog_every = self.watchdog_interval();
+            let counters = Arc::clone(&self.purges.counters);
+            let (base_rows, base_chunks) = self
+                .purges
+                .tallies
+                .lock()
+                .get(&id)
+                .map_or((removed, chunks), |t| (t.rows, t.chunks));
+            #[cfg(test)]
+            let fires = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            #[cfg(test)]
+            let fires_task = Arc::clone(&fires);
+            struct WatchdogGuard(tokio::task::JoinHandle<()>);
+            impl Drop for WatchdogGuard {
+                fn drop(&mut self) {
+                    self.0.abort();
+                }
+            }
+            let _watchdog = WatchdogGuard(tokio::spawn(async move {
+                let mut tick = tokio::time::interval_at(
+                    tokio::time::Instant::now() + watchdog_every,
+                    watchdog_every,
+                );
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    let waiting_for_writer =
+                        counters.at_writer.load(std::sync::atomic::Ordering::Relaxed);
+                    let elapsed_ms = chunk_started.elapsed().as_millis() as u64;
+                    #[cfg(test)]
+                    fires_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Self::log_blocked_chunk(
+                        id,
+                        elapsed_ms,
+                        waiting_for_writer,
+                        base_rows,
+                        base_chunks,
+                    );
+                }
+            }));
             let chunk = crate::blocking(|| self.purge_chunk(id));
+            drop(_watchdog);
+            #[cfg(test)]
+            self.purges.watchdog_fires.fetch_add(
+                fires.load(std::sync::atomic::Ordering::Relaxed),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             let chunk = match chunk {
                 Ok(chunk) => chunk,
                 Err(e) => {
                     self.purges.counters.failing.store(true, std::sync::atomic::Ordering::Relaxed);
                     let mut queue = self.purges.queue.lock();
-                    if !queue.contains(&id) {
-                        queue.push_back(id);
+                    if !queue.ids.contains(&id) {
+                        queue.ids.push_back(id);
                     }
                     return Err(e);
                 }
@@ -490,13 +626,13 @@ impl Engine {
             if self.purges.jumped.load(std::sync::atomic::Ordering::Relaxed) {
                 let queued = {
                     let mut queue = self.purges.queue.lock();
-                    if !queue.contains(&id) {
-                        let at = queue.len().min(1);
-                        queue.insert(at, id);
+                    if !queue.ids.contains(&id) {
+                        let at = queue.ids.len().min(1);
+                        queue.ids.insert(at, id);
                     }
                     // For the DEBUG line only: no copy of the queue when it is off.
                     if tracing::enabled!(tracing::Level::DEBUG) {
-                        queue.iter().copied().collect::<Vec<_>>()
+                        queue.ids.iter().copied().collect::<Vec<_>>()
                     } else {
                         Vec::new()
                     }
@@ -522,6 +658,23 @@ impl Engine {
             Self::tally_line(id, &tally, FINISHED);
         }
         Ok(())
+    }
+
+    fn log_blocked_chunk(
+        id: CollectionId,
+        chunk_elapsed_ms: u64,
+        waiting_for_writer: bool,
+        rows: usize,
+        chunks: usize,
+    ) {
+        info!(
+            collection = %id,
+            chunk_elapsed_ms,
+            waiting_for_writer,
+            rows,
+            chunks,
+            "the drop purger is still waiting inside one chunk"
+        );
     }
 
     /// The DEBUG line a segment of `purge_one` ends with: how it ended, and where its time went. `between_ms` is what the
@@ -599,19 +752,22 @@ impl Engine {
             }
             tally.last_owed_line = Some(Instant::now());
             let tally = *tally;
-            let queued = self.purges.queue.lock().contains(&id);
+            let queued = self.purges.queue.lock().ids.contains(&id);
             drop(tallies);
-            let ahead_ms = match self.purge_deferred_until(id) {
-                Ok(None) => "none".to_string(),
-                Ok(Some(u64::MAX)) => "indefinite".to_string(),
-                Ok(Some(until)) => until.saturating_sub(self.clock_bound_now_ms()).to_string(),
-                Err(_) => "unknown".to_string(),
+            let (hold_state, ahead_ms) = match self.purge_deferred_until(id) {
+                Ok(None) => ("none", None),
+                Ok(Some(u64::MAX)) => ("indefinite", None),
+                Ok(Some(until)) => {
+                    ("deferred", Some(until.saturating_sub(self.clock_bound_now_ms())))
+                }
+                Err(_) => ("unknown", None),
             };
             let [elapsed_ms, warm_ms, wait_ms, held_ms, between_ms] = tally.times_ms();
             info!(
                 collection = %id,
                 queued,
-                ahead_ms = %ahead_ms,
+                hold_state = %hold_state,
+                ahead_ms,
                 rows = tally.rows,
                 chunks = tally.chunks,
                 entries = tally.entries,
@@ -664,6 +820,9 @@ impl Engine {
         self.purges.held.lock().retain(|id, _| ids.iter().any(|(held, _)| held == id));
         let now = self.clock_bound_now_ms();
         let far = self.purge_deferral_ms().saturating_add(LONG_HOLD.as_millis() as u64);
+        let total_held = ids.len();
+        let mut emitted = 0usize;
+        let mut suppressed = 0usize;
         for (id, until) in ids {
             let ahead = until.saturating_sub(now);
             // Decided and marked under the lock, so the look is at most once per PURGE_REPORT per id.
@@ -683,17 +842,29 @@ impl Engine {
             if !matches!(self.purge_pending(id), Ok(true)) {
                 continue;
             }
-            let ahead_ms =
-                if until == u64::MAX { "indefinite".to_string() } else { ahead.to_string() };
-            let queued = self.purges.queue.lock().contains(&id);
+            if emitted >= MAX_HELD_LINES_PER_REPORT {
+                suppressed += 1;
+                continue;
+            }
+            emitted += 1;
+            let (hold_state, ahead_ms) =
+                if until == u64::MAX { ("indefinite", None) } else { ("deferred", Some(ahead)) };
+            let queued = self.purges.queue.lock().ids.contains(&id);
             let begun = self.purges.tallies.lock().contains_key(&id);
             info!(
                 collection = %id,
-                ahead_ms = %ahead_ms,
+                hold_state = %hold_state,
+                ahead_ms,
                 held_for_ms = held_for.as_millis() as u64,
                 queued,
                 begun,
                 "the drop purger is holding back an id that still owes rows"
+            );
+        }
+        if suppressed > 0 {
+            info!(
+                suppressed,
+                total_held, "the drop purger is holding back additional ids that still owe rows"
             );
         }
     }
@@ -840,7 +1011,7 @@ impl Engine {
     /// queued id, then every owed one. For a test in which the purge having
     /// finished is a premise rather than the subject. Returns the rows removed.
     pub fn finish_purges_now(&self) -> Result<usize> {
-        let mut ids: Vec<CollectionId> = self.purges.queue.lock().drain(..).collect();
+        let mut ids: Vec<CollectionId> = self.purges.queue.lock().ids.drain(..).collect();
         for id in self.owed_purges()? {
             if !ids.contains(&id) {
                 ids.push(id);
@@ -855,7 +1026,7 @@ impl Engine {
 
     /// The ids queued for the purger, in order.
     pub fn queued_purges(&self) -> Vec<CollectionId> {
-        self.purges.queue.lock().iter().copied().collect()
+        self.purges.queue.lock().ids.iter().copied().collect()
     }
 
     /// Rows filed under `id`, documents and index entries.
@@ -1204,7 +1375,12 @@ mod tests {
         assert!(!first.contains(FINISHED), "{first}");
         // Idle with rows owed and no hold over the id: the unexpected case, and the line says there is no hold.
         let parked = crate::log_capture::logs_of(|| engine.report_unfinished(&[]));
-        assert!(parked.contains(IDLE_OWED) && parked.contains("ahead_ms=none"), "{parked}");
+        assert!(
+            parked.contains(IDLE_OWED)
+                && parked.contains("hold_state=none")
+                && !parked.contains("ahead_ms="),
+            "{parked}"
+        );
         let idle_waits = |engine: &Engine| engine.purges.tallies.lock()[&id].owed_idle_waits;
         assert_eq!(idle_waits(&engine), 1);
         engine.purges.tallies.lock().get_mut(&id).unwrap().last_owed_line = None;
@@ -1218,7 +1394,9 @@ mod tests {
         assert!(!stopped.contains(FINISHED), "an emptied chunk is not the end:\n{stopped}");
         // Taken, not held back: the idle line, which names the hold that stopped it.
         assert!(
-            stopped.contains(IDLE_OWED) && stopped.contains("ahead_ms=indefinite"),
+            stopped.contains(IDLE_OWED)
+                && stopped.contains("hold_state=indefinite")
+                && !stopped.contains("ahead_ms="),
             "{stopped}"
         );
         assert_eq!(idle_waits(&engine), 2);
@@ -1233,7 +1411,12 @@ mod tests {
             engine.report_unfinished(&[id]);
         });
         assert_eq!(held.matches(HELD).count(), 1, "{held}");
-        assert!(held.contains("ahead_ms=indefinite") && held.contains("begun=true"), "{held}");
+        assert!(
+            held.contains("hold_state=indefinite")
+                && !held.contains("ahead_ms=")
+                && held.contains("begun=true"),
+            "{held}"
+        );
         assert!(!held.contains(IDLE_OWED), "{held}");
         assert_eq!(idle_waits(&engine), 2, "a held-back id's waits are not idle ones");
         assert_eq!(engine.purges.tallies.lock()[&id].held_turns, 2);
@@ -1378,8 +1561,192 @@ mod tests {
         };
         let indefinite = run(&|_| u64::MAX);
         assert_eq!(indefinite.matches(HELD).count(), 1, "{indefinite}");
-        assert!(indefinite.contains("ahead_ms=indefinite"), "{indefinite}");
+        assert!(
+            indefinite.contains("hold_state=indefinite") && !indefinite.contains("ahead_ms="),
+            "{indefinite}"
+        );
         let short = run(&|engine| engine.clock_bound_now_ms() + 30_000);
         assert!(!short.contains(HELD), "{short}");
+    }
+
+    const CHUNK_WATCHDOG: &str = "the drop purger is still waiting inside one chunk";
+    const HELD_SUMMARY: &str = "the drop purger is holding back additional ids that still owe rows";
+
+    /// Calling `prioritise_purge` for the id already being purged must neither re-enqueue it nor
+    /// jump the active segment; prioritising a *different* id still jumps at the next chunk boundary.
+    #[test]
+    fn prioritise_purge_for_the_active_id_does_not_jump_or_requeue_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(&dir);
+        let a = a_large_collection(&engine, "orders");
+        let b = a_large_collection(&engine, "lines");
+        engine.drop_collection("shop", "orders").unwrap();
+        engine.drop_collection("shop", "lines").unwrap();
+
+        // While `a` is active, prioritising `a` does nothing: no jump, not re-queued.
+        engine.close_purge_gate();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let purger = tokio::spawn(Arc::clone(&engine).run_drop_purger());
+            // Let chunk 1 of `a` start and pause before chunk 2.
+            engine.allow_purge_chunks(1);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while engine.purges.queue.lock().active != Some(a) {
+                assert!(Instant::now() < deadline, "purger never activated `a`");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            for _ in 0..5 {
+                engine.prioritise_purge(a);
+            }
+            assert!(
+                !engine.purges.jumped.load(std::sync::atomic::Ordering::Relaxed),
+                "prioritising the active id must not set `jumped`"
+            );
+            assert!(
+                !engine.purges.queue.lock().ids.contains(&a),
+                "prioritising the active id must not re-enqueue it"
+            );
+
+            // Prioritising a different id (`b`) DOES set `jumped` and moves `b` to the front.
+            engine.prioritise_purge(b);
+            assert!(
+                engine.purges.jumped.load(std::sync::atomic::Ordering::Relaxed),
+                "prioritising another id while `a` is active must set `jumped`"
+            );
+            assert_eq!(engine.purges.queue.lock().ids.front().copied(), Some(b));
+
+            engine.open_purge_gate();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while engine.rows_under(a).unwrap() > 0 || engine.rows_under(b).unwrap() > 0 {
+                assert!(Instant::now() < deadline, "purges did not finish");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            purger.abort();
+        });
+    }
+
+    /// A chunk blocked inside `purge_chunk` past the watchdog interval logs an INFO watchdog line
+    /// naming the collection, chunk elapsed time, and writer-wait flag.
+    #[test]
+    fn blocked_chunk_watchdog_logs_while_a_single_chunk_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(&dir);
+        let id = a_large_collection(&engine, "orders");
+        engine.drop_collection("shop", "orders").unwrap();
+        *engine.purges.watchdog_interval.lock() = Some(Duration::from_millis(30));
+
+        // Hold inside the first chunk after taking the writer, release after 120 ms.
+        engine.hold_purge_chunks_at_the_writer();
+        let releaser = Arc::clone(&engine);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            releaser.release_purge_chunks_at_the_writer();
+        });
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let eng_for_task = Arc::clone(&engine);
+        rt.block_on(async move {
+            tokio::spawn(async move { eng_for_task.purge_one(id).await }).await.unwrap().unwrap();
+        });
+        handle.join().unwrap();
+        assert!(
+            engine.purges.watchdog_fires.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+            "blocked-chunk watchdog must fire while a single chunk is held past the interval"
+        );
+        assert_eq!(engine.rows_under(id).unwrap(), 0);
+
+        // Pin the exact structured INFO line emitted by the watchdog.
+        let line =
+            crate::log_capture::logs_of(|| Engine::log_blocked_chunk(id, 61_000, true, 0, 0));
+        assert!(
+            line.contains(CHUNK_WATCHDOG)
+                && line.contains("chunk_elapsed_ms=61000")
+                && line.contains("waiting_for_writer=true"),
+            "{line}"
+        );
+    }
+
+    /// When more than `MAX_HELD_LINES_PER_REPORT` ids are held back at once, only the first
+    /// `MAX_HELD_LINES_PER_REPORT` per-id lines are emitted plus one summary line naming the
+    /// suppressed count, and a repeat call within the minute emits nothing.
+    #[test]
+    fn held_back_flood_caps_per_id_lines_and_logs_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(&dir);
+        let total = MAX_HELD_LINES_PER_REPORT + 5;
+        let mut held = Vec::with_capacity(total);
+        for i in 0..total {
+            let name = format!("coll_{i}");
+            let coll = engine.create_collection("shop", &name).unwrap();
+            engine.insert(&coll, bson::doc! { "_id": "x" }).unwrap();
+            engine.drop_collection("shop", &name).unwrap();
+            held.push((coll.id, u64::MAX));
+        }
+
+        let first = crate::log_capture::logs_of(|| engine.report_held_back(&held));
+        assert_eq!(
+            first.matches(HELD).count(),
+            MAX_HELD_LINES_PER_REPORT,
+            "capped to MAX_HELD_LINES_PER_REPORT per-id lines:\n{first}"
+        );
+        assert_eq!(first.matches(HELD_SUMMARY).count(), 1, "one flood summary line:\n{first}");
+        assert!(
+            first.contains("suppressed=5") && first.contains(&format!("total_held={total}")),
+            "{first}"
+        );
+
+        let repeat = crate::log_capture::logs_of(|| engine.report_held_back(&held));
+        assert_eq!(repeat.matches(HELD).count(), 0, "rate-limited within minute:\n{repeat}");
+        assert_eq!(repeat.matches(HELD_SUMMARY).count(), 0, "summary rate-limited too:\n{repeat}");
+    }
+
+    /// A held-back id is reported on cadence during a long turn while another id is purging,
+    /// without waiting for the entire queue to drain.
+    #[test]
+    fn mid_turn_held_back_reporting_fires_while_another_purge_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(&dir);
+        let held_id = a_large_collection(&engine, "held_orders");
+        let work_id = a_large_collection(&engine, "work_orders");
+        engine.drop_collection("shop", "held_orders").unwrap();
+        engine.drop_collection("shop", "work_orders").unwrap();
+        hold(&engine, held_id, Some(u64::MAX));
+        *engine.purges.mid_turn_report_interval.lock() = Some(Duration::from_millis(1));
+
+        // Queue `held_id` before `work_id`, then keep another id queued behind `work_id` so the
+        // mid-turn report fires right after `work_id` finishes even before the turn ends.
+        let extra_id = a_large_collection(&engine, "extra_orders");
+        engine.drop_collection("shop", "extra_orders").unwrap();
+        {
+            let mut q = engine.purges.queue.lock();
+            q.ids.clear();
+            q.ids.push_back(held_id);
+            q.ids.push_back(work_id);
+            q.ids.push_back(extra_id);
+        }
+
+        let log = crate::log_capture::logs_of(|| {
+            on_this_thread(async {
+                let purger = Arc::clone(&engine).run_drop_purger();
+                let _ = tokio::time::timeout(Duration::from_millis(400), purger).await;
+            });
+        });
+        assert_eq!(log.matches(HELD).count(), 1, "held-back id reported once mid-turn:\n{log}");
+        assert!(log.contains("hold_state=indefinite"), "{log}");
+        let held_pos = log.find(HELD).expect("held-back line present");
+        let extra_done = format!("{FINISHED} collection={extra_id}");
+        let extra_pos = log.find(&extra_done).expect("extra_id finished line present");
+        assert!(
+            held_pos < extra_pos,
+            "held-back id must be reported mid-turn before extra_id finishes:\n{log}"
+        );
     }
 }
