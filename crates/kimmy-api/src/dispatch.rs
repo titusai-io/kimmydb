@@ -1602,6 +1602,7 @@ fn told_here_at_own_origins(
 fn start_from_token(
     state: &SharedState,
     job: &Job,
+    verdict_collection: kimmy_core::CollectionId,
     removal: &kimmy_storage::RemovalTime,
     own: Option<Origin>,
 ) -> kimmy_storage::Result<KeepingStart> {
@@ -1657,11 +1658,7 @@ fn start_from_token(
             rewinds: records.rewinds,
         }));
     };
-    let verdict = state.engine.resume_verdict(
-        kimmy_core::CollectionId(job.collection_id),
-        &token,
-        &rewinds,
-    )?;
+    let verdict = state.engine.resume_verdict(verdict_collection, &token, &rewinds)?;
     if !verdict.behind.is_empty() {
         begin_wait(state, &job.id, verdict.behind);
         return Ok(KeepingStart::Waits);
@@ -2046,8 +2043,8 @@ fn pays_of(
     rewinds: &[Origin],
 ) -> kimmy_storage::Result<Pays> {
     let tops = state.engine.state_held()?;
-    let mark = match state.engine.get_collection(&job.database, &job.collection) {
-        Ok(row) => row.mark.for_webhooks(),
+    let mark = match state.engine.resolve(&job.database, &job.collection) {
+        Ok(resolved) => resolved.meta.mark.for_webhooks(),
         Err(kimmy_storage::StorageError::Core(kimmy_core::Error::CollectionNotFound {
             ..
         })) => None,
@@ -2215,6 +2212,7 @@ fn drop_notice(
     from: &FromToken,
     delivered: VersionVector,
     t: Hlc,
+    reason: kimmy_storage::InvalidateReason,
     pays: &Pays,
 ) -> Planned {
     let told = from.told.max(Some(t));
@@ -2228,12 +2226,7 @@ fn drop_notice(
         told,
         &pays.told,
     );
-    let event = invalidate_event(
-        &job,
-        kimmy_storage::InvalidateReason::CollectionDropped.as_str(),
-        t,
-        &point_of_from(&from.belief.holds),
-    );
+    let event = invalidate_event(&job, reason.as_str(), t, &point_of_from(&from.belief.holds));
     keeping_alone(job, from, to, delivered, event)
 }
 
@@ -2418,14 +2411,10 @@ fn bare_drop_notice(
     union: &VersionVector,
     told: Option<Hlc>,
     t: Hlc,
+    reason: kimmy_storage::InvalidateReason,
     pays: &Pays,
 ) -> Planned {
-    let event = invalidate_event(
-        &job,
-        kimmy_storage::InvalidateReason::CollectionDropped.as_str(),
-        t,
-        &point_of_union(union, &pays.due, None),
-    );
+    let event = invalidate_event(&job, reason.as_str(), t, &point_of_union(union, &pays.due, None));
     bare_alone(job, progress, cap, through, event, told.max(Some(t)), &pays.told)
 }
 
@@ -2482,9 +2471,13 @@ enum Landed {
     Named(String),
 }
 
-/// Whether an entry belongs to a subscription.
-fn wanted(entry: &OplogEntry, collection_id: u64, operations: &[String]) -> bool {
-    if entry.collection.0 != collection_id {
+/// Whether an entry belongs to a subscription whose target collection is judged by `matches_collection`.
+fn wanted_matching(
+    entry: &OplogEntry,
+    matches_collection: impl Fn(&OplogEntry) -> bool,
+    operations: &[String],
+) -> bool {
+    if !matches_collection(entry) {
         return false;
     }
     // Schema changes and violation records are not document changes; a webhook
@@ -2513,19 +2506,29 @@ fn wanted(entry: &OplogEntry, collection_id: u64, operations: &[String]) -> bool
     operations.is_empty() || operations.iter().any(|o| o == name)
 }
 
+/// Whether an entry belongs to a subscription (single physical collection id).
+#[cfg(test)]
+fn wanted(entry: &OplogEntry, collection_id: u64, operations: &[String]) -> bool {
+    wanted_matching(entry, |e| e.collection.0 == collection_id, operations)
+}
+
 /// **What a keeping subscription's batch is taken from**: its `operations` is judged on the name SENT, which only the
 /// read makes (a `field` entry is shown as the member holds the document), so a document entry of the collection is taken
 /// here whatever its kind, and judged after the read ([`assemble`]); what the list leaves out is then covered as an entry
 /// that is not wanted is. A list that names no document operation lists no document event under any name, so there, and
-/// for any other entry, it is judged as [`wanted`] judges it.
-fn taken_for_keeping(entry: &OplogEntry, collection_id: u64, operations: &[String]) -> bool {
+/// for any other entry, it is judged as [`wanted_matching`] judges it.
+fn taken_for_keeping_matching(
+    entry: &OplogEntry,
+    matches_collection: impl Fn(&OplogEntry) -> bool,
+    operations: &[String],
+) -> bool {
     if entry.kind.is_document()
         && (operations.is_empty()
             || operations.iter().any(|o| DOCUMENT_OPERATIONS.contains(&o.as_str())))
     {
-        return entry.collection.0 == collection_id;
+        return matches_collection(entry);
     }
-    wanted(entry, collection_id, operations)
+    wanted_matching(entry, matches_collection, operations)
 }
 
 /// The names a document event is sent under.
@@ -3436,12 +3439,14 @@ pub async fn dispatch_once_owned(
             }
             owned_jobs += 1;
 
-            // **T**: what this member holds of the collection's removals, read FIRST in the subscription's pass, ahead
-            // of the token's verdict and the window. Read after the window, a drop applied in between would be told
-            // before an entry of its life the window never saw. A failed read sends nothing for the subscription this
-            // pass: no plan is made without knowing what is owed.
-            let removal = match state.engine.removal_time(&job.database, &job.collection) {
-                Ok(removal) => removal,
+            // **T and visible physicals**: what this member holds of the collection's removals,
+            // replacements, and served physical intervals, read FIRST in the subscription's pass,
+            // ahead of the token's verdict and the window. Read after the window, a drop or flip
+            // applied in between would be told before an entry of its life the window never saw.
+            // A failed read sends nothing for the subscription this pass: no plan is made without
+            // knowing what is owed.
+            let view = match state.engine.webhook_collection_view(&job.database, &job.collection) {
+                Ok(view) => view,
                 Err(kimmy_storage::StorageError::Stopping(reason)) => {
                     debug!(%reason, "webhook dispatch ended: this node is shutting down");
                     return true;
@@ -3454,6 +3459,11 @@ pub async fn dispatch_once_owned(
                     continue;
                 }
             };
+            let removal = view.removal;
+            let removal_reason = view.cause.invalidate_reason();
+            let verdict_collection =
+                view.visible_id.unwrap_or(kimmy_core::CollectionId(job.collection_id));
+            let physical_ids = view.physical_ids();
             // **What this member holds at or below T, above its version vector** (hold (a)): the collection's changes
             // under a held mark, which a window may start above and a caught-up pass reads no window for. Read AFTER T,
             // so nothing of the ended life can come after it, and BEFORE the cap (the token's one read, or the
@@ -3465,17 +3475,15 @@ pub async fn dispatch_once_owned(
             let keeps = job.keeps_token;
             let taken = |e: &OplogEntry| {
                 if keeps {
-                    taken_for_keeping(e, job.collection_id, &job.operations)
+                    taken_for_keeping_matching(e, |e| view.matches_entry(e), &job.operations)
                 } else {
-                    wanted(e, job.collection_id, &job.operations)
+                    wanted_matching(e, |e| view.matches_entry(e), &job.operations)
                 }
             };
             let held_below_t = match removal {
-                kimmy_storage::RemovalTime::Complete(t) => state.engine.held_stamps_through(
-                    kimmy_core::CollectionId(job.collection_id),
-                    t,
-                    taken,
-                ),
+                kimmy_storage::RemovalTime::Complete(t) => {
+                    state.engine.held_stamps_through(&physical_ids, t, taken)
+                }
                 kimmy_storage::RemovalTime::Nothing | kimmy_storage::RemovalTime::Pending(_) => {
                     Ok(Vec::new())
                 }
@@ -3503,7 +3511,7 @@ pub async fn dispatch_once_owned(
                 if let Some(hook) = &backoff.before_read {
                     hook();
                 }
-                match start_from_token(state, &job, &removal, own) {
+                match start_from_token(state, &job, verdict_collection, &removal, own) {
                     Ok(KeepingStart::Waits) => continue,
                     Ok(KeepingStart::Refused(refused, mut from, not_waited_for)) => {
                         // The read-again is a delivery to the receiver, so it waits for the subscription's backoff as
@@ -3865,7 +3873,7 @@ pub async fn dispatch_once_owned(
                             take_boundary(state, &job, keeping),
                             "could not record a webhook's arrival boundary"
                         );
-                        drop_notice(state, job, keeping, progress, t, &pays)
+                        drop_notice(state, job, keeping, progress, t, removal_reason, &pays)
                     }
                     None => bare_drop_notice(
                         job,
@@ -3875,6 +3883,7 @@ pub async fn dispatch_once_owned(
                         &union,
                         told,
                         t,
+                        removal_reason,
                         &pays,
                     ),
                 });
@@ -4060,7 +4069,7 @@ pub async fn dispatch_once_owned(
                                     take_boundary(state, &job, keeping),
                                     "could not record a webhook's arrival boundary"
                                 );
-                                drop_notice(state, job, keeping, place, t, &pays)
+                                drop_notice(state, job, keeping, place, t, removal_reason, &pays)
                             }
                             None => bare_drop_notice(
                                 job,
@@ -4070,6 +4079,7 @@ pub async fn dispatch_once_owned(
                                 &union,
                                 told,
                                 t,
+                                removal_reason,
                                 &pays,
                             ),
                         });
@@ -13504,6 +13514,471 @@ pub(crate) mod tests {
         assert!(
             !heard.iter().any(|(_, e, _)| *e == id.as_str()),
             "CLAIM: z predates the registration and is not sent; heard {heard:?}"
+        );
+    }
+
+    /// Replicate all entries from `entries` (authored by `author`) into `target`.
+    fn apply_author_entries(target: &SharedState, entries: &[OplogEntry]) {
+        let mut theirs = VersionVector::default();
+        for entry in entries {
+            theirs.observe(entry.stamp);
+        }
+        let mine = target.engine.witnessed_vector().unwrap();
+        let mut outcome = kimmy_storage::SyncOutcome::default();
+        target
+            .engine
+            .apply_peer_window_into(
+                &theirs,
+                Some(&mine),
+                entries,
+                kimmy_storage::PeerWindow {
+                    scanned_to: entries.last().map_or(Hlc::ZERO, |e| e.stamp.hlc),
+                    exhausted: true,
+                    passed_through: None,
+                    asked_partial: false,
+                },
+                &mut outcome,
+            )
+            .unwrap();
+    }
+
+    /// Create a stage on `author` with one staging document, replicate the unbound stage + staging
+    /// write into `target`, and return `(stage_meta, author_entries_so_far)`.
+    fn replicate_unbound_stage(
+        target: &SharedState,
+        author: &SharedState,
+        physical: &str,
+        staging_doc_id: i64,
+        staging_val: &str,
+    ) -> (kimmy_storage::CollectionMeta, Vec<OplogEntry>) {
+        let stage = author
+            .engine
+            .create_stage(
+                "shop",
+                physical,
+                kimmy_core::MergePolicy::Document,
+                Hlc::new(u64::MAX / 2, 0),
+            )
+            .unwrap();
+        author
+            .engine
+            .insert(&stage, bson::doc! { "_id": staging_doc_id, "v": staging_val })
+            .unwrap();
+        let entries = author
+            .engine
+            .read_oplog_from(Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+            .unwrap();
+        apply_author_entries(target, &entries);
+        (stage, entries)
+    }
+
+    /// Apply a `BindCollection` entry authored by `author` for `shop.orders -> physical` at a
+    /// stamp strictly above every write on both `target` and `author`, returning its `Hlc`.
+    fn bind_orders_stage(
+        target: &SharedState,
+        author: &SharedState,
+        prior_author_entries: &[OplogEntry],
+        physical: &str,
+    ) -> Hlc {
+        let highest_target = target
+            .engine
+            .read_oplog_from(Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.stamp.hlc)
+            .max()
+            .unwrap_or(Hlc::ZERO);
+        let highest_author =
+            prior_author_entries.iter().map(|e| e.stamp.hlc).max().unwrap_or(Hlc::ZERO);
+        let highest = highest_target.max(highest_author);
+        let bind_hlc = Hlc::new(highest.wall_ms.saturating_add(50), 0);
+        let bind = OplogEntry {
+            stamp: Stamp::new(bind_hlc, author.engine.node_id(), author.engine.epoch()),
+            kind: OpKind::BindCollection,
+            collection: kimmy_core::CollectionId::derive("shop", "orders"),
+            doc_id: None,
+            body: Some(
+                bson::serialize_to_vec(&kimmy_core::swap::CollectionBind {
+                    db: "shop".into(),
+                    name: "orders".into(),
+                    physical: physical.into(),
+                })
+                .unwrap(),
+            ),
+            meta: None,
+        };
+        let mut all = prior_author_entries.to_vec();
+        all.push(bind);
+        apply_author_entries(target, &all);
+        bind_hlc
+    }
+
+    /// Write a document into whichever physical collection currently serves `shop.orders` and
+    /// return its oplog entry.
+    fn write_visible_order(state: &SharedState, id: i64, v: &str) -> OplogEntry {
+        let resolved = state.engine.resolve("shop", "orders").unwrap();
+        state.engine.insert(&resolved.meta, bson::doc! { "_id": id, "v": v }).unwrap();
+        state
+            .engine
+            .read_oplog_from(Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+            .unwrap()
+            .into_iter()
+            .rfind(|e| e.collection == resolved.meta.id && e.doc_id == Some(DocId::Int64(id)))
+            .expect("the inserted document's entry is in the oplog")
+    }
+
+    async fn run_swap_passes(s: &SharedState, me: NodeId) {
+        for _ in 0..4 {
+            a_keeping_pass(s, me, &mut Backoff::default()).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replacing_flip_sends_collection_replaced_skips_staging_writes_and_delivers_post_flip_writes()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let author_dir = tempfile::tempdir().unwrap();
+        let s = crate::state::tests::a_state(&dir);
+        let author = crate::state::tests::a_state(&author_dir);
+        s.engine.create_collection("shop", "orders").unwrap();
+
+        let (keep_addr, keep_rx) = a_keeping_receiver().await;
+        let (bare_addr, bare_rx) = a_telling_receiver().await;
+        let mut keep_hook = hook_for(keep_addr, true);
+        keep_hook.insert("operations", vec!["insert"]);
+        let mut bare_hook = hook_for(bare_addr, false);
+        bare_hook.insert("operations", vec!["insert"]);
+        register_seeded(&s, "wh_swap_keep", keep_hook);
+        register_seeded(&s, "wh_swap_bare", bare_hook);
+
+        let me = node(0x51);
+
+        // Pre-flip write on identity.
+        a_moment();
+        write_visible_order(&s, 1, "old");
+        run_swap_passes(&s, me).await;
+        assert!(
+            keep_rx.applied().iter().any(|e| e["documentKey"]["_id"] == 1
+                && e["collection"] == "orders"
+                && e["fullDocument"]["v"] == "old"),
+            "keeping receiver receives pre-flip doc 1: {:?}",
+            keep_rx.applied()
+        );
+        assert!(
+            bare_rx
+                .told_from(0)
+                .iter()
+                .any(|e| e["documentKey"]["_id"] == 1 && e["collection"] == "orders"),
+            "tokenless receiver receives pre-flip doc 1: {:?}",
+            bare_rx.told_from(0)
+        );
+
+        // Unbound stage 1 + staging write: NEVER delivered to either receiver.
+        a_moment();
+        let (stage1, stage1_entries) =
+            replicate_unbound_stage(&s, &author, "orders.__stg.swaptest1", 10, "staged-1");
+        run_swap_passes(&s, me).await;
+        assert!(
+            !keep_rx.applied().iter().any(|e| e["documentKey"]["_id"] == 10),
+            "keeping receiver must never see unbound staging doc 10: {:?}",
+            keep_rx.applied()
+        );
+        assert!(
+            !bare_rx.told_from(0).iter().any(|e| e["documentKey"]["_id"] == 10),
+            "tokenless receiver must never see unbound staging doc 10: {:?}",
+            bare_rx.told_from(0)
+        );
+        assert!(
+            !keep_rx.applied().iter().any(|e| e["operationType"] == "invalidate"),
+            "no invalidate before bind: {:?}",
+            keep_rx.applied()
+        );
+
+        // Flip 1: bind stage 1 to shop.orders.
+        let s1 = bind_orders_stage(&s, &author, &stage1_entries, &stage1.name);
+        let view1 = s.engine.webhook_collection_view("shop", "orders").unwrap();
+        assert_eq!(
+            (view1.removal, view1.cause, view1.visible_id),
+            (
+                kimmy_storage::RemovalTime::Complete(s1),
+                kimmy_storage::RemovalCause::Replaced,
+                Some(stage1.id)
+            ),
+            "premise: view1 after bind 1 = {view1:?}"
+        );
+        run_swap_passes(&s, me).await;
+
+        let keep_invs: Vec<_> =
+            keep_rx.applied().into_iter().filter(|e| e["operationType"] == "invalidate").collect();
+        assert_eq!(
+            keep_invs.len(),
+            1,
+            "keeping receiver gets ONE invalidate on flip 1: {keep_invs:?}"
+        );
+        assert_eq!(keep_invs[0]["reason"], "CollectionReplaced");
+        assert_eq!(keep_invs[0]["clusterTime"], s1.to_string());
+        assert_eq!(keep_invs[0]["collection"], "orders");
+
+        let bare_invs: Vec<_> = bare_rx
+            .told_from(0)
+            .into_iter()
+            .filter(|e| e["operationType"] == "invalidate")
+            .collect();
+        assert_eq!(
+            bare_invs.len(),
+            1,
+            "tokenless receiver gets ONE invalidate on flip 1: {bare_invs:?}"
+        );
+        assert_eq!(bare_invs[0]["reason"], "CollectionReplaced");
+        assert_eq!(bare_invs[0]["clusterTime"], s1.to_string());
+        assert_eq!(bare_invs[0]["collection"], "orders");
+
+        // Pre-flip staging write doc 10 is STILL never delivered after the flip.
+        assert!(
+            !keep_rx.applied().iter().any(|e| e["documentKey"]["_id"] == 10),
+            "keeping receiver must never receive pre-flip staging doc 10: {:?}",
+            keep_rx.applied()
+        );
+        assert!(
+            !bare_rx.told_from(0).iter().any(|e| e["documentKey"]["_id"] == 10),
+            "tokenless receiver must never receive pre-flip staging doc 10: {:?}",
+            bare_rx.told_from(0)
+        );
+
+        // Post-flip write on the visible bound stage 1 IS delivered under logical name "orders".
+        let post1 = write_visible_order(&s, 20, "after-flip-1");
+        assert!(post1.stamp.hlc > s1, "premise: post-flip write is stamped above s1");
+        assert_eq!(post1.collection, stage1.id, "premise: write went to bound stage 1");
+        run_swap_passes(&s, me).await;
+
+        assert!(
+            keep_rx.applied().iter().any(|e| e["documentKey"]["_id"] == 20
+                && e["collection"] == "orders"
+                && e["fullDocument"]["v"] == "after-flip-1"),
+            "keeping receiver receives post-flip doc 20 with logical name and fullDocument: {:?}",
+            keep_rx.applied()
+        );
+        assert!(
+            bare_rx
+                .told_from(0)
+                .iter()
+                .any(|e| e["documentKey"]["_id"] == 20 && e["collection"] == "orders"),
+            "tokenless receiver receives post-flip doc 20 with logical name: {:?}",
+            bare_rx.told_from(0)
+        );
+
+        // Second flip (stage 1 -> stage 2): staging doc 30 skipped, second CollectionReplaced sent,
+        // and post-flip-2 doc 40 delivered under logical name "orders".
+        let (stage2, stage2_entries) =
+            replicate_unbound_stage(&s, &author, "orders.__stg.swaptest2", 30, "staged-2");
+        let s2 = bind_orders_stage(&s, &author, &stage2_entries, &stage2.name);
+        assert!(s2 > s1, "premise: second flip is stamped above first");
+        run_swap_passes(&s, me).await;
+
+        let keep_invs: Vec<_> =
+            keep_rx.applied().into_iter().filter(|e| e["operationType"] == "invalidate").collect();
+        assert_eq!(keep_invs.len(), 2, "keeping receiver gets second invalidate on flip 2");
+        assert_eq!(keep_invs[1]["reason"], "CollectionReplaced");
+        assert_eq!(keep_invs[1]["clusterTime"], s2.to_string());
+
+        let bare_invs: Vec<_> = bare_rx
+            .told_from(0)
+            .into_iter()
+            .filter(|e| e["operationType"] == "invalidate")
+            .collect();
+        assert_eq!(bare_invs.len(), 2, "tokenless receiver gets second invalidate on flip 2");
+        assert_eq!(bare_invs[1]["reason"], "CollectionReplaced");
+        assert_eq!(bare_invs[1]["clusterTime"], s2.to_string());
+
+        assert!(
+            !keep_rx.applied().iter().any(|e| e["documentKey"]["_id"] == 30)
+                && !bare_rx.told_from(0).iter().any(|e| e["documentKey"]["_id"] == 30),
+            "pre-flip staging doc 30 on stage 2 is never delivered"
+        );
+
+        let post2 = write_visible_order(&s, 40, "after-flip-2");
+        assert!(post2.stamp.hlc > s2, "premise: post-flip-2 write is stamped above s2");
+        run_swap_passes(&s, me).await;
+
+        assert!(
+            keep_rx.applied().iter().any(|e| e["documentKey"]["_id"] == 40
+                && e["collection"] == "orders"
+                && e["fullDocument"]["v"] == "after-flip-2"),
+            "keeping receiver receives post-flip-2 doc 40: {:?}",
+            keep_rx.applied()
+        );
+        assert!(
+            bare_rx
+                .told_from(0)
+                .iter()
+                .any(|e| e["documentKey"]["_id"] == 40 && e["collection"] == "orders"),
+            "tokenless receiver receives post-flip-2 doc 40: {:?}",
+            bare_rx.told_from(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_drop_after_a_flip_sends_collection_dropped_and_recreated_writes_are_delivered() {
+        let dir = tempfile::tempdir().unwrap();
+        let author_dir = tempfile::tempdir().unwrap();
+        let s = crate::state::tests::a_state(&dir);
+        let author = crate::state::tests::a_state(&author_dir);
+        s.engine.create_collection("shop", "orders").unwrap();
+
+        let (keep_addr, keep_rx) = a_keeping_receiver().await;
+        let (bare_addr, bare_rx) = a_telling_receiver().await;
+        register_seeded(&s, "wh_drop_after_flip_keep", hook_for(keep_addr, true));
+        register_seeded(&s, "wh_drop_after_flip_bare", hook_for(bare_addr, false));
+
+        let me = node(0x52);
+
+        // Flip to stage 1 and deliver a post-flip write.
+        let (stage1, stage1_entries) =
+            replicate_unbound_stage(&s, &author, "orders.__stg.dropafterflip1", 10, "staged");
+        let _s1 = bind_orders_stage(&s, &author, &stage1_entries, &stage1.name);
+        run_swap_passes(&s, me).await;
+
+        let on_stage = write_visible_order(&s, 20, "on-stage");
+        assert_eq!(on_stage.collection, stage1.id, "premise: write went to bound stage 1");
+        run_swap_passes(&s, me).await;
+        assert!(keep_rx.applied().iter().any(|e| e["documentKey"]["_id"] == 20));
+        assert!(bare_rx.told_from(0).iter().any(|e| e["documentKey"]["_id"] == 20));
+
+        // Logically drop shop.orders after the flip.
+        s.engine.drop_collection("shop", "orders").unwrap();
+        run_swap_passes(&s, me).await;
+
+        let keep_reasons: Vec<_> = keep_rx
+            .applied()
+            .into_iter()
+            .filter(|e| e["operationType"] == "invalidate")
+            .map(|e| e["reason"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(
+            keep_reasons,
+            vec!["CollectionReplaced", "CollectionDropped"],
+            "keeping receiver sees CollectionReplaced then CollectionDropped"
+        );
+        let bare_reasons: Vec<_> = bare_rx
+            .told_from(0)
+            .into_iter()
+            .filter(|e| e["operationType"] == "invalidate")
+            .map(|e| e["reason"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(
+            bare_reasons,
+            vec!["CollectionReplaced", "CollectionDropped"],
+            "tokenless receiver sees CollectionReplaced then CollectionDropped"
+        );
+
+        // Recreate shop.orders (backed by a hidden __rc. physical) and write doc 50.
+        s.engine.create_collection("shop", "orders").unwrap();
+        let recreated = write_visible_order(&s, 50, "recreated");
+        assert_ne!(
+            recreated.collection,
+            kimmy_core::CollectionId::derive("shop", "orders"),
+            "premise: recreated collection is served by a hidden physical id"
+        );
+        run_swap_passes(&s, me).await;
+
+        assert!(
+            keep_rx.applied().iter().any(|e| e["documentKey"]["_id"] == 50
+                && e["collection"] == "orders"
+                && e["fullDocument"]["v"] == "recreated"),
+            "keeping receiver receives recreated doc 50 under logical name: {:?}",
+            keep_rx.applied()
+        );
+        assert!(
+            bare_rx
+                .told_from(0)
+                .iter()
+                .any(|e| e["documentKey"]["_id"] == 50 && e["collection"] == "orders"),
+            "tokenless receiver receives recreated doc 50 under logical name: {:?}",
+            bare_rx.told_from(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pre_flip_write_arrives_before_collection_replaced_and_a_post_flip_subscription_gets_no_stale_invalidate()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let author_dir = tempfile::tempdir().unwrap();
+        let s = crate::state::tests::a_state(&dir);
+        let author = crate::state::tests::a_state(&author_dir);
+        s.engine.create_collection("shop", "orders").unwrap();
+
+        let (pre_addr, pre_rx) = a_keeping_receiver().await;
+        register_seeded(&s, "wh_order_pre", hook_for(pre_addr, true));
+
+        let me = node(0x53);
+
+        // Deliver initial doc 1 so the receiver holds a token.
+        a_moment();
+        write_visible_order(&s, 1, "initial");
+        run_swap_passes(&s, me).await;
+        let before = pre_rx.applied().len();
+
+        // Commit pre-flip doc 2, staging doc 10, AND the bind all before the next pass.
+        a_moment();
+        write_visible_order(&s, 2, "last-before-flip");
+        let (stage1, stage1_entries) =
+            replicate_unbound_stage(&s, &author, "orders.__stg.ordercheck1", 10, "staged");
+        let s1 = bind_orders_stage(&s, &author, &stage1_entries, &stage1.name);
+        run_swap_passes(&s, me).await;
+
+        let order = applied_order_from(&pre_rx, before);
+        assert_eq!(
+            order,
+            vec!["2", "inv"],
+            "pre-flip doc 2 is delivered before CollectionReplaced, and staging doc 10 is skipped"
+        );
+        let inv = pre_rx
+            .applied()
+            .into_iter()
+            .find(|e| e["operationType"] == "invalidate")
+            .expect("CollectionReplaced was delivered");
+        assert_eq!(inv["reason"], "CollectionReplaced");
+        assert_eq!(inv["clusterTime"], s1.to_string());
+
+        // Register a new subscription AFTER the flip, seeding endedThrough from Engine::removal_time
+        // just as POST /webhooks does.
+        let (post_addr, post_rx) = a_keeping_receiver().await;
+        let baseline = s.engine.removal_time("shop", "orders").unwrap();
+        assert_eq!(
+            baseline,
+            kimmy_storage::RemovalTime::Complete(s1),
+            "removal_time reports the flip timestamp for new webhook registration"
+        );
+        {
+            let meta = s.engine.get_collection(WEBHOOKS_DB, WEBHOOKS_COLLECTION).unwrap();
+            let progress = progress_collection(&s).unwrap();
+            let mut doc = bson::doc! { "_id": "wh_order_post" };
+            doc.extend(hook_for(post_addr, true));
+            s.engine
+                .write_batch(kimmy_storage::WriterHolder::Write, |scope| {
+                    let now = s.engine.version_vector()?;
+                    let (seed_id, seed) = progress_seed(&s, "wh_order_post", &now, Some(s1));
+                    scope.insert(&meta, doc)?;
+                    scope.replace(&progress, &seed_id, seed, true)?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        write_visible_order(&s, 20, "post-sub-write");
+        run_swap_passes(&s, me).await;
+
+        assert!(
+            post_rx.applied().iter().any(|e| e["documentKey"]["_id"] == 20
+                && e["collection"] == "orders"
+                && e["fullDocument"]["v"] == "post-sub-write"),
+            "post-flip subscription receives doc 20: {:?}",
+            post_rx.applied()
+        );
+        assert!(
+            !post_rx.applied().iter().any(|e| e["operationType"] == "invalidate"),
+            "post-flip subscription does not receive a stale CollectionReplaced: {:?}",
+            post_rx.applied()
         );
     }
 }

@@ -1153,6 +1153,7 @@ async fn a_collection_stream_ends_on_a_lagged_notice_channel_when_the_collection
             db: "other".into(),
             name: format!("c{i}"),
             ids: vec![CollectionId(1_000_000 + i)],
+            cause: crate::BuryCause::Drop,
         }]);
     }
     assert!(dropped(next(&mut stream, &c).await));

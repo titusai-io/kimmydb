@@ -784,7 +784,7 @@ to the engine.
   arrives after the flip removes the index from the serving collection, with its entries, and leaves the documents). A
   definition of the life a flip replaced, served again after the flip, is ignored as history on the new physical. Assert it on every member: the same set of index names.
 - **A vector configuration does not cross a flip.** The flip buries the old physical's vector shadow with it
-  (the name then holds no vector configuration). A stream on the collection that was replaced is handed the binding's schema change and then ends with `Invalidate{CollectionDropped}`; the stream is told by a notice of the burial, once.
+  (the name then holds no vector configuration). A stream on the collection that was replaced ends with a single `Invalidate{CollectionReplaced}` and is handed no raw bind entry; the stream is told by a notice of the burial, once.
 
 ---
 

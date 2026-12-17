@@ -17903,20 +17903,22 @@ fn bind_stage_of_orders(
     bind
 }
 
-/// End-to-end webhook lag row: a swapped name's removal time T is told to a keeping receiver at `t_high`, then a late
-/// earlier binding arrives via ordinary peer-window replication and lowers T to `t_low < t_high` on every member (leaving
-/// every member permanently behind the told drop).
+/// End-to-end webhook swap convergence: a swapped name's binding at `t_high` is told to a keeping receiver as
+/// `CollectionReplaced`, then an earlier concurrent binding at `t_low < t_high` arrives via ordinary peer-window
+/// replication. Both members converge on the winning visible bind (`t_high`), never regressing `removal_time` to
+/// `t_low`.
 ///
 /// CLAIMS:
-/// 1. The receiver is told at `t_high`, then ordinary replication lowers `removal_time` to `t_low` on all members.
-/// 2. Over several dispatch rounds on both members (both before and after a read-again that stamps `drop_again = true`
-///    into the receiver's token), there is no repeated `invalidate` and no read-again loop.
-/// 3. A write to a live collection (`shop.items`) in the meantime is delivered.
-/// 4. A later drop above `t_high` is told exactly once, at its own time, clearing `drop_again`.
+/// 1. The receiver is told ONE `CollectionReplaced` at `t_high`, and after syncing both bindings both members converge
+///    to `removal_time == Complete(t_high)`.
+/// 2. Over several dispatch rounds on both members (both before and after a `StateApplied` read-again), there is no
+///    repeated `invalidate` and no read-again loop.
+/// 3. Writes to a live collection (`shop.items`) in the meantime are delivered.
+/// 4. A later drop above `t_high` is told as ONE `CollectionDropped` at its own time.
 #[tokio::test]
 async fn a_lowered_removal_time_after_being_told_does_not_loop_and_still_tells_a_later_drop_and_delivers_live_writes()
  {
-    let leg = "lowered removal time";
+    let leg = "concurrent swap convergence";
     let (da, db, dc) =
         (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (a, b, c) = (state_for(&da), state_for(&db), state_for(&dc));
@@ -17964,14 +17966,17 @@ async fn a_lowered_removal_time_after_being_told_does_not_loop_and_still_tells_a
     for _ in 0..3 {
         fresh_pass(&a, node(0xAA)).await;
     }
+    let replace_invalidates = |k: &Keeper| -> Vec<Value> {
+        invalidates(k).into_iter().filter(|e| e["reason"] == "CollectionReplaced").collect()
+    };
     let drop_invalidates = |k: &Keeper| -> Vec<Value> {
         invalidates(k).into_iter().filter(|e| e["reason"] == "CollectionDropped").collect()
     };
-    let told = drop_invalidates(&keeper);
+    let told = replace_invalidates(&keeper);
     assert_eq!(
         told.len(),
         1,
-        "CLAIM ({leg}, 1): ONE CollectionDropped invalidate at t_high: {:?}",
+        "CLAIM ({leg}, 1): ONE CollectionReplaced invalidate at t_high: {:?}",
         order_world_requests(&keeper)
     );
     assert_eq!(
@@ -17987,18 +17992,19 @@ async fn a_lowered_removal_time_after_being_told_does_not_loop_and_still_tells_a
     assert_eq!(token_at_high.ended_through, Some(t_high), "premise ({leg}): token records t_high");
     assert!(!token_at_high.drop_again, "premise ({leg}): drop_again is clear");
 
-    // 2. Ordinary replication brings bind_low to A and S2/bind_high + progress to B, lowering T to t_low on all members.
+    // 2. Ordinary replication brings bind_low to A and S2/bind_high + progress to B: both members
+    // converge on the winning bind at t_high without regressing to t_low.
     sync_windows(&a, &b);
     sync_windows(&b, &a);
     assert_eq!(
         a.engine.removal_time("shop", "orders").unwrap(),
-        kimmy_storage::RemovalTime::Complete(t_low),
-        "CLAIM ({leg}, 1): A's removal_time lowered to t_low"
+        kimmy_storage::RemovalTime::Complete(t_high),
+        "CLAIM ({leg}, 1): A's removal_time stays at winning bind t_high"
     );
     assert_eq!(
         b.engine.removal_time("shop", "orders").unwrap(),
-        kimmy_storage::RemovalTime::Complete(t_low),
-        "CLAIM ({leg}, 1): B's removal_time is t_low"
+        kimmy_storage::RemovalTime::Complete(t_high),
+        "CLAIM ({leg}, 1): B's removal_time advances to winning bind t_high"
     );
 
     // 3a. Several dispatch rounds on both members: no repeated invalidate and no read-again loop.
@@ -18037,7 +18043,7 @@ async fn a_lowered_removal_time_after_being_told_does_not_loop_and_still_tells_a
     assert_eq!(
         items.applied_ids(),
         vec!["1".to_string(), "2".to_string()],
-        "CLAIM ({leg}, 3): live collection write delivered while orders is at lowered T: {:?}",
+        "CLAIM ({leg}, 3): live collection write delivered after concurrent bind convergence: {:?}",
         order_world_requests(&items)
     );
     assert!(
@@ -18051,9 +18057,8 @@ async fn a_lowered_removal_time_after_being_told_does_not_loop_and_still_tells_a
         "CLAIM ({leg}, 2): orders subscription stayed quiet during live write delivery"
     );
 
-    // 3a'. Exercise the behind_a_told_drop -> drop_again = true path while T = t_low < t_high:
-    // a snapshot page of an unrelated field collection advances state_held, triggering one StateApplied read-again
-    // whose token carries drop_again = true. Over several further rounds on both members, it must not loop or re-tell.
+    // 3a'. A snapshot page of an unrelated field collection advances state_held, triggering one StateApplied read-again.
+    // Over several further rounds on both members, it must not loop or re-tell.
     let notes = c
         .engine
         .create_collection_with_policy("shop", "notes", kimmy_core::MergePolicy::Field, None)
@@ -18072,24 +18077,24 @@ async fn a_lowered_removal_time_after_being_told_does_not_loop_and_still_tells_a
         "premise ({leg}): A holds C's write as state, from the page"
     );
     fresh_pass(&a, node(0xAA)).await;
-    let token_while_lowered = read_token(keeper.held().as_deref().unwrap_or_default())
+    let token_after_page = read_token(keeper.held().as_deref().unwrap_or_default())
         .expect("premise: receiver holds a token after read-again")
         .issued
         .expect("premise: issued token");
     assert_eq!(
-        token_while_lowered.ended_through,
+        token_after_page.ended_through,
         Some(t_high),
         "premise ({leg}): read-again keeps told = t_high"
     );
     assert!(
-        token_while_lowered.drop_again,
-        "premise ({leg}): read-again built while T < told marks drop_again = true"
+        !token_after_page.drop_again,
+        "premise ({leg}): drop_again stays clear when both members hold t_high"
     );
     let seen_after_read_again = keeper.seen().len();
     let invs_after_read_again = invalidates_sent(&keeper).len();
     assert_eq!(
         invs_after_read_again, 2,
-        "premise ({leg}): one CollectionDropped + one StateApplied"
+        "premise ({leg}): one CollectionReplaced + one StateApplied"
     );
     sync_windows(&b, &a);
     for _ in 0..4 {
@@ -18103,17 +18108,17 @@ async fn a_lowered_removal_time_after_being_told_does_not_loop_and_still_tells_a
     assert_eq!(
         keeper.seen().len(),
         seen_after_read_again,
-        "CLAIM ({leg}, 2): drop_again = true with T < told does not loop or re-tell: {:?}",
+        "CLAIM ({leg}, 2): no loop or re-tell over subsequent rounds: {:?}",
         order_world_requests(&keeper)
     );
     assert_eq!(
         invalidates_sent(&keeper).len(),
         invs_after_read_again,
-        "CLAIM ({leg}, 2): no additional invalidate after drop_again = true: {:?}",
+        "CLAIM ({leg}, 2): no additional invalidate after StateApplied: {:?}",
         order_world_requests(&keeper)
     );
 
-    // Another live write while drop_again = true is still delivered.
+    // Another live write is still delivered.
     later();
     insert_in(&a, "items", 3);
     sync_windows(&b, &a);
@@ -18126,11 +18131,11 @@ async fn a_lowered_removal_time_after_being_told_does_not_loop_and_still_tells_a
     assert_eq!(
         items_docs,
         vec!["1".to_string(), "2".to_string(), "3".to_string()],
-        "CLAIM ({leg}, 3): live collection write delivered with drop_again = true: {:?}",
+        "CLAIM ({leg}, 3): live collection write delivered: {:?}",
         order_world_requests(&items)
     );
 
-    // 3b. A later drop above t_high is told exactly once, at its own time, clearing drop_again.
+    // 3b. A later drop above t_high is told exactly once as CollectionDropped, at its own time.
     later();
     assert!(
         a.engine.drop_collection("shop", "orders").unwrap(),
@@ -18157,18 +18162,18 @@ async fn a_lowered_removal_time_after_being_told_does_not_loop_and_still_tells_a
     for _ in 0..3 {
         fresh_pass(&b, node(0xBB)).await;
     }
-    let told = drop_invalidates(&keeper);
+    let dropped = drop_invalidates(&keeper);
     assert_eq!(
-        told.len(),
-        2,
-        "CLAIM ({leg}, 4): later drop above t_high told exactly once (2 total): {:?}",
+        dropped.len(),
+        1,
+        "CLAIM ({leg}, 4): later drop above t_high told exactly once as CollectionDropped: {:?}",
         order_world_requests(&keeper)
     );
     assert_eq!(
-        told[1]["clusterTime"].as_str(),
+        dropped[0]["clusterTime"].as_str(),
         Some(t_later.to_string().as_str()),
         "CLAIM ({leg}, 4): later drop told at t_later: {}",
-        told[1]
+        dropped[0]
     );
     let token_at_later = read_token(keeper.held().as_deref().unwrap_or_default())
         .expect("premise: receiver holds a token after later drop")
@@ -18179,10 +18184,7 @@ async fn a_lowered_removal_time_after_being_told_does_not_loop_and_still_tells_a
         Some(t_later),
         "CLAIM ({leg}, 4): token ended_through advanced to t_later"
     );
-    assert!(
-        !token_at_later.drop_again,
-        "CLAIM ({leg}, 4): drop_again cleared once T rose above told"
-    );
+    assert!(!token_at_later.drop_again, "CLAIM ({leg}, 4): drop_again stays clear");
 }
 
 /// A first delivery behind more than one window of writes the subscription does not take rewrites its own record (the
