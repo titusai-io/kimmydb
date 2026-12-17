@@ -48,8 +48,10 @@ use crate::hlc::Stamp;
 /// Leading magic byte for a cursor bound to a visible register stamp (ADR-272, decision 10).
 ///
 /// `keyenc::encode` only produces leading type-tag bytes in `0x01..=0xF0`, so `0xFF` can never
-/// collide with a raw encoded `_id` key. Unswapped collections keep issuing raw key bytes.
-const BOUND_CURSOR_MAGIC: u8 = 0xFF;
+/// collide with a raw encoded `_id` key. Unswapped collections keep issuing raw key bytes. The
+/// invariant is pinned by `keyenc`'s tests (`every_key_starts_below_the_bound_cursor_frame`), which
+/// read this constant.
+pub(crate) const BOUND_CURSOR_MAGIC: u8 = 0xFF;
 const BOUND_CURSOR_VERSION: u8 = 0x01;
 const BOUND_CURSOR_HEADER_LEN: usize = 2 + Stamp::KEY_LEN;
 

@@ -427,6 +427,51 @@ mod tests {
         }
     }
 
+    /// A paged cursor on a replaced name is framed by a leading byte no key can begin with
+    /// ([`crate::cursor`]): the frame is told from a plain key by that byte alone, so a document key
+    /// that began with it would be read as a frame. A tag at or above it, or a type that encodes
+    /// with another first byte, fails here instead of corrupting a walk.
+    #[test]
+    fn every_key_starts_below_the_bound_cursor_frame() {
+        let mut values = corpus();
+        values.extend([
+            Bson::ObjectId(bson::oid::ObjectId::new()),
+            Bson::String("a".into()),
+            Bson::Symbol("a".into()),
+            Bson::Int64(i64::MAX),
+            Bson::Int64(i64::MIN),
+            Bson::DateTime(bson::DateTime::from_millis(i64::MAX)),
+            Bson::RegularExpression(bson::Regex {
+                pattern: "a".to_string().try_into().expect("valid pattern"),
+                options: "i".to_string().try_into().expect("valid options"),
+            }),
+            Bson::JavaScriptCode("1".into()),
+            Bson::JavaScriptCodeWithScope(bson::JavaScriptCodeWithScope {
+                code: "1".into(),
+                scope: bson::Document::new(),
+            }),
+            Bson::Document(doc! {"a": 1}),
+            Bson::Array(vec![Bson::MaxKey]),
+        ]);
+        assert!(
+            TAG_MAX_KEY < crate::cursor::BOUND_CURSOR_MAGIC,
+            "the highest tag, {TAG_MAX_KEY:#04x}, is below the frame's byte"
+        );
+        for value in values {
+            let key = encode(&value).unwrap();
+            assert!(
+                (LEAST_KEY_TAG..=TAG_MAX_KEY).contains(&key[0]),
+                "{value:?} begins with {:#04x}, outside {LEAST_KEY_TAG:#04x}..={TAG_MAX_KEY:#04x}",
+                key[0]
+            );
+            assert_ne!(
+                key[0],
+                crate::cursor::BOUND_CURSOR_MAGIC,
+                "{value:?} reads as a bound frame"
+            );
+        }
+    }
+
     #[test]
     /// No document ever encodes to an empty key — which is what lets the empty
     /// key be the sentinel for the unkeyed run.

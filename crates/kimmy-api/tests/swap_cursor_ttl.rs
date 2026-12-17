@@ -571,3 +571,50 @@ async fn a_cursor_from_a_member_ahead_is_a_503_until_this_member_has_caught_up()
     assert_eq!(page2["documents"][0]["_id"], 22);
     assert_eq!(page2["documents"][0]["gen"], "two");
 }
+
+#[tokio::test]
+async fn a_bound_frame_on_a_collection_no_swap_ever_touched_is_a_400() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = state_for(&dir);
+    let items = s.engine.create_collection("shop", "items").unwrap();
+    for id in 1..=4i64 {
+        s.engine.insert(&items, doc! { "_id": id }).unwrap();
+    }
+    // A token no member can have issued: the bound framing on a name that holds no register event.
+    let key = kimmy_core::keyenc::encode(&bson::Bson::Int64(1)).unwrap();
+    let stamp =
+        Stamp::new(Hlc::new(5_000_000_000_000, 0), NodeId::generate(), kimmy_core::Epoch::ZERO);
+    let forged = kimmy_core::Cursor::from_key_bound(key, Some(stamp)).encode();
+
+    let (status, err) = send(
+        &s,
+        Method::POST,
+        "/v1/db/shop/coll/items/find",
+        Some(json!({ "limit": 2, "cursor": forged })),
+    )
+    .await;
+    assert_replaced(status, &err, "shop", "items");
+
+    let (status, err) = send(
+        &s,
+        Method::GET,
+        &format!("/v1/db/shop/coll/items/validator/violations?limit=2&cursor={forged}"),
+        None,
+    )
+    .await;
+    assert_replaced(status, &err, "shop", "items");
+
+    // And the plain key it frames still pages, so the refusal is the frame's and not the key's.
+    let plain =
+        kimmy_core::Cursor::from_key(kimmy_core::keyenc::encode(&bson::Bson::Int64(1)).unwrap())
+            .encode();
+    let (status, page) = send(
+        &s,
+        Method::POST,
+        "/v1/db/shop/coll/items/find",
+        Some(json!({ "limit": 2, "cursor": plain })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["documents"][0]["_id"], 2);
+}
