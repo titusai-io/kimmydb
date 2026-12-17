@@ -294,6 +294,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "the rows one pull staged of the carry, a range of the prefix of one sender and scope: a row for each collection or swapped name the sender's carry held, merged and removed in the write transaction that completes the join, or emptied by the first page of the next pull (ADR-272, unit N)",
     ),
     (
+        "snapshot::staged_version_chunk",
+        "the versions earlier pages of one pull staged, a range of the prefix of one sender, scope and table that takes at most one register apply chunk of rows and stops: the grant's merge of them reads one chunk, merges it and reads the next, inside the grant's write transaction (ADR-272, unit 17)",
+    ),
+    (
         "snapshot::Engine::carry_stage_has_rows",
         "a range of the prefix of one sender and scope that takes its first row and no other: whether the pull staged anything, in a read transaction, before the page's own (ADR-272, unit N)",
     ),
