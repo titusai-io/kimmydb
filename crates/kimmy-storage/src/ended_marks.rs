@@ -23,8 +23,8 @@
 //!   `Ended` for an id the register has buried (every write to it is history, whatever its stamp). `Ended` is never a stamp: it has no
 //!   `hlc`, and the type has no way to store or report one.
 //! - [`removal_floor_at`] and [`removal_floor_for`]: the FINITE time an id's life ended, as a removal's time T is told and stored (a
-//!   webhook's baseline): the newest of the register's burial stamp and its drop rows for the name, or [`drops_floor_at`] where no mark is
-//!   present.
+//!   webhook's baseline) of one id: the newest of the register's burial stamp and its drop rows for the name, or [`drops_floor_at`] where
+//!   no mark is present. A swapped name's T is read from the register's timeline instead (`Engine::webhook_collection_view`).
 //! - [`drops_floor_at`] and [`definition_floor_at`]: the floors that are persisted (a sweep's owed time, a definition's floor), which only
 //!   ever hold a drop's time; the second leaves the drop facts of an owned id out because a definition floor rides a page.
 //!
@@ -771,8 +771,10 @@ pub(crate) fn floor_for(
     Ok(floor)
 }
 
-/// The time the life of `coll` ended, as a removal's time T is told ([`crate::Engine::removal_time`]): the later of the collection's
-/// incarnation floor and [`removal_floor_at`] of its id and of its database. A finite stamp, never [`Floor::Ended`].
+/// The time the life of the standing collection `coll` ended, for a removal's time T that is told for a name the register has not
+/// swapped ([`crate::Engine::removal_time`]): the later of the collection's incarnation floor and [`removal_floor_at`] of its id and of
+/// its database. A finite stamp, never [`Floor::Ended`]. The T of a swapped name is not this: it is the time of the newest visible
+/// binding or drop in the register's timeline (`webhook_collection_view`), so a buried identity's own burial time does not stand for it.
 pub(crate) fn removal_floor_for(
     txn: &impl EndedReads,
     coll: &crate::meta::CollectionMeta,
