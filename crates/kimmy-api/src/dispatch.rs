@@ -12606,6 +12606,93 @@ pub(crate) mod tests {
         );
     }
 
+    /// The same takeover on a member whose retention has collected entries of its own before the observation: what it collected is
+    /// not owed, so the member is not told to read again from the lowered place, and it still sends the observation.
+    #[tokio::test]
+    async fn a_member_that_takes_over_after_retention_collected_its_early_writes_is_not_told_to_read_again()
+     {
+        let subscription = "wh_out_replaced_takeover_collected";
+        let dirs = [
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        ];
+        let (w, a, b) = (
+            crate::state::tests::a_state(&dirs[0]),
+            crate::state::tests::a_state(&dirs[1]),
+            crate::state::tests::a_state(&dirs[2]),
+        );
+        w.engine.create_collection("shop", "orders").unwrap();
+        w.engine.create_collection("shop", "other").unwrap();
+        a.engine.apply_batch(&creations(&w)).unwrap();
+        b.engine.apply_batch(&creations(&w)).unwrap();
+        let (addr, receiver) = a_keeping_receiver().await;
+        register_seeded(&a, subscription, a_hook_listing(addr, &["insert", "outReplaced"]));
+        a_moment();
+
+        let other = b.engine.get_collection("shop", "other").unwrap();
+        b.engine.insert(&other, bson::doc! { "_id": "early" }).unwrap();
+        let early = own_logged(&b).last().expect("B logged its write").stamp;
+        a_moment();
+        b.engine.insert(&other, bson::doc! { "_id": "later" }).unwrap();
+        a_moment();
+        retention_just_above(&b, &early);
+        assert!(
+            !b.engine.has_oplog_entry(&early).unwrap()
+                && b.engine.oplog_collected().unwrap().get(b.engine.origin()) >= early.hlc,
+            "premise: retention collected B's early write"
+        );
+        let (_pd, _peer, late) = a_swap_and_a_late_write(&b, 5);
+        let z = out_replaced_told(&b);
+        assert_eq!(z.len(), 1, "premise: B reported the late write once (its own observation z)");
+        let other = b.engine.get_collection("shop", "other").unwrap();
+        b.engine.insert(&other, bson::doc! { "_id": "u" }).unwrap();
+
+        a.engine.apply_batch(&own_logged(&b)).unwrap();
+        assert!(
+            out_replaced_told(&a).is_empty(),
+            "premise: A holds the record and has told nothing"
+        );
+        a_moment();
+        write_of(&a, 1, "a");
+        a_keeping_pass(&a, node(0xAA), &mut Backoff::default()).await;
+        let a_token = receiver.held().expect("premise: the receiver holds A's token");
+        let issued = decode_token(subscription, &a_token)
+            .and_then(|t| t.issued)
+            .expect("premise: A's token reads");
+        assert!(
+            issued.delivered.get(b.engine.origin()) >= z[0].stamp.hlc,
+            "premise: A's delivered vector at B's origin covers z: {:?} against {:?}",
+            issued.delivered,
+            z[0].stamp
+        );
+
+        b.engine.apply_batch(&own_logged(&a)).unwrap();
+        assert_eq!(
+            place_of(&b, subscription).as_deref(),
+            Some(a_token.as_str()),
+            "premise: B's belief names A's token"
+        );
+        for _ in 0..4 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+        let id = crate::out_replaced_event::out_replaced_event_id(
+            orders_id(),
+            &DocId::Int64(5),
+            &late.stamp,
+        );
+        let heard: Vec<_> = receiver
+            .heard()
+            .iter()
+            .flat_map(|h| h.events())
+            .map(|e| (e["operationType"].clone(), e["eventId"].clone()))
+            .collect();
+        assert!(
+            heard.iter().any(|(_, e)| *e == id.as_str()),
+            "CLAIM: B sends its own outReplaced of the late write; the receiver heard {heard:?}"
+        );
+    }
+
     /// The same takeover, for what the old owner did deliver: B wrote a document before the swap, A delivered it, and B, taking the
     /// subscription over from A's place, sends its own `outReplaced` and not that document again.
     #[tokio::test]
