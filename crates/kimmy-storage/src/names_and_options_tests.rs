@@ -2122,3 +2122,31 @@ fn forgetting_every_pull_of_a_peer_releases_the_collector_and_clears_its_rows() 
     assert!(c.snapshots_to_resume().unwrap().is_empty());
     assert!(!c.forget_snapshot_pulls_of(a.node_id()).unwrap(), "a second forget finds nothing");
 }
+
+// -- `register::names_for_id_read`: an absent row and a damaged one are different answers ---------------------------------------------------
+
+#[test]
+fn a_names_row_that_cannot_be_decoded_is_an_error_and_not_the_absence_of_a_row() {
+    let (e, _dir) = engine();
+    let id = CollectionId::derive(DB, "orders");
+    let read = |e: &Engine| {
+        let txn = e.db().begin_read().unwrap();
+        crate::register::names_for_id_read(&txn, id)
+    };
+    assert!(matches!(read(&e), Ok(None)), "no row: nothing is named");
+    in_txn(&e, |txn| {
+        crate::register::note_names(txn, DB, "orders", "orders").unwrap();
+    });
+    assert_eq!(
+        read(&e).unwrap(),
+        Some((DB.to_string(), "orders".to_string(), "orders".to_string())),
+        "a row that decodes is answered"
+    );
+    // A row under the id whose bytes are of no shape the table documents.
+    crate::register::write_names_row_for_test(&e, id, &[0u8]);
+    assert!(
+        matches!(read(&e), Err(crate::StorageError::Corrupt(_))),
+        "a damaged row is corrupt, not absent: {:?}",
+        read(&e)
+    );
+}
