@@ -515,6 +515,9 @@ pub struct Engine {
     pub(crate) replay_read_hook: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fail_next_replay_read: std::sync::atomic::AtomicBool,
+    /// How many times a bind has read its target again under the writer to compare it with the stage's snapshot, since start. A
+    /// bind that is refused before it reads its target does not count. For the tests of what a bind compared.
+    bind_rechecks: std::sync::atomic::AtomicU64,
     /// Run once, inside the next `begin_out_stage`, after the stage exists and before it returns: a definition made here is made
     /// while the job runs. See [`Engine::after_next_out_stage_made`].
     #[cfg(any(test, feature = "test-hooks"))]
@@ -2435,6 +2438,7 @@ impl Engine {
             hint_write_fails: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "test-hooks"))]
             armed_faults: Mutex::new(Vec::new()),
+            bind_rechecks: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
             after_out_stage_hook: parking_lot::Mutex::new(None),
             commits: std::sync::atomic::AtomicU64::new(0),
@@ -7854,6 +7858,11 @@ impl Engine {
         Ok(entry)
     }
 
+    /// How many binds have read their target under the writer to compare it with the stage's snapshot, since start.
+    pub fn bind_target_rechecks(&self) -> u64 {
+        self.bind_rechecks.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Run `hook` once, in the next [`Engine::begin_out_stage`], after the stage exists and before it returns, outside any
     /// transaction. A change made by the hook is one made while the job runs: the stage's snapshot of the target is already taken.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -8082,6 +8091,7 @@ impl Engine {
 
         // Resolve the target's currently visible physical inside this write transaction.
         let target_now = Self::resolve_visible_in_write(&txn, db, logical, &timeline)?;
+        self.bind_rechecks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         // Vector re-check (ADR-272, decision 12): refuse and abandon if target gained vectors.
         if target_now.as_ref().is_some_and(|m| m.vector.is_some()) {

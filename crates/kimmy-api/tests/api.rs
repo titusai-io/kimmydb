@@ -24971,6 +24971,17 @@ async fn an_index_made_before_a_replacing_out_began_is_carried_onto_what_it_make
     assert!(names.iter().any(|n| n == "v_1"), "the index stands on the new collection: {names:?}");
 }
 
+fn binds_in_the_oplog(server: &Server) -> usize {
+    server
+        .state
+        .engine
+        .read_oplog_from(kimmy_core::Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.kind == kimmy_core::OpKind::BindCollection)
+        .count()
+}
+
 fn collections_in_the_oplog(server: &Server) -> usize {
     server
         .state
@@ -24996,6 +25007,158 @@ async fn a_replacing_out_refused_for_the_clock_makes_no_stage_at_all() {
     assert_eq!(collections_in_the_oplog(&server), before, "no collection, hidden or not, was made");
     assert_eq!(abandons_in_the_oplog(&server), 0, "and so nothing was abandoned");
     assert!(stages_for_the_scan(&server).is_empty());
+}
+
+#[tokio::test]
+async fn a_replacing_out_does_not_bind_while_the_members_have_not_answered_the_stage() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    a_populated_target(&server, &token).await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (entered_c, release_c) = (Arc::clone(&entered), Arc::clone(&release));
+    server.state.set_ddl_confirmer(Arc::new(move |entry, _cap| {
+        let (entered, release) = (Arc::clone(&entered_c), Arc::clone(&release_c));
+        Box::pin(async move {
+            if entry.kind == kimmy_core::OpKind::CreateCollection {
+                entered.notify_one();
+                release.notified().await;
+            }
+            kimmy_api::state::DdlConfirmation::default()
+        })
+    }));
+    let request = server.post("/v1/db/shop/coll/t/aggregate", Some(&token), A_REPLACING_OUT());
+    let meanwhile = async {
+        entered.notified().await;
+        // the stage was made and written, and its creation is still being answered by the members
+        assert_eq!(binds_in_the_oplog(&server), 0, "the binding was minted before the answers");
+        assert_eq!(
+            sink_dump(&server, &token, "shop", "t").await,
+            vec![json!({"_id": 1, "v": "old"})],
+            "the name still serves the old collection while the stage waits"
+        );
+        release.notify_one();
+    };
+    let (res, ()) = tokio::join!(request, meanwhile);
+    assert_eq!(res.status, 200, "{:?}", res.body);
+    assert_eq!(binds_in_the_oplog(&server), 1, "the binding was minted once they had answered");
+}
+
+#[tokio::test]
+async fn a_replacing_out_whose_stage_time_is_short_abandons_and_never_binds() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    a_populated_target(&server, &token).await;
+    server.state.set_out_stage_budget_for_tests(Some(std::time::Duration::from_millis(20)));
+    server.state.set_ddl_confirmer(Arc::new(|_entry, _cap| {
+        Box::pin(async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            kimmy_api::state::DdlConfirmation::default()
+        })
+    }));
+    let res = server.post("/v1/db/shop/coll/t/aggregate", Some(&token), A_REPLACING_OUT()).await;
+    assert_eq!(res.status, 503, "{:?}", res.body);
+    assert_eq!(res.body["error"], "timeout", "{:?}", res.body);
+    assert_eq!(binds_in_the_oplog(&server), 0, "no binding above the stage's deadline exists");
+    assert_eq!(abandons_in_the_oplog(&server), 1, "the stage was abandoned");
+    assert!(stages_for_the_scan(&server).is_empty());
+    assert_eq!(sink_dump(&server, &token, "shop", "t").await, vec![json!({"_id": 1, "v": "old"})]);
+}
+
+#[tokio::test]
+async fn a_replacing_out_with_members_still_pending_at_the_end_of_the_wait_binds_and_lists_them() {
+    let server = Server::start_with_request_timeout(std::time::Duration::from_secs(3)).await;
+    let token = server.root().await;
+    a_populated_target(&server, &token).await;
+    let silent = kimmy_core::NodeId::from_bytes([5; 16]);
+    let caps = Arc::new(std::sync::Mutex::new(Vec::new()));
+    server.state.set_ddl_confirmer(silent_member_confirmer(silent, Arc::clone(&caps)));
+    let res = server.post("/v1/db/shop/coll/t/aggregate", Some(&token), A_REPLACING_OUT()).await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+    let pending = res.body["confirmation"]["pending"].as_array().expect("pending are listed");
+    assert_eq!(pending.len(), 1, "{:?}", res.body);
+    assert_eq!(pending[0]["node"], silent.to_string(), "{:?}", res.body);
+    assert!(
+        pending[0]["reason"].as_str().is_some_and(|reason| reason.contains("no answer")),
+        "{:?}",
+        res.body
+    );
+    assert_eq!(binds_in_the_oplog(&server), 1, "the pending member did not hold the bind back");
+    assert_eq!(abandons_in_the_oplog(&server), 0, "and the stage was not abandoned");
+    assert_eq!(sink_dump(&server, &token, "shop", "t").await, vec![json!({"_id": 1, "v": "new"})]);
+}
+
+#[tokio::test]
+async fn a_replacing_out_whose_source_is_replaced_before_it_reads_is_refused_with_nothing_staged() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    a_populated_target(&server, &token).await;
+    let engine = Arc::clone(&server.state.engine);
+    // Another `$out` flips the name after this one's stage exists and before it reads: the physical this request resolved is buried
+    server.state.engine.after_next_out_stage_made(move || {
+        let other = engine
+            .begin_out_stage(
+                "shop",
+                "t",
+                kimmy_core::MergePolicy::Field,
+                far_deadline(&engine),
+                true,
+            )
+            .unwrap();
+        engine.insert(other.stage_meta(), bson::doc! { "_id": 2, "v": "other" }).unwrap();
+        engine.bind_out_stage(other).unwrap();
+    });
+    let res = server.post("/v1/db/shop/coll/t/aggregate", Some(&token), A_REPLACING_OUT()).await;
+    assert_eq!(res.status, 503, "{:?}", res.body);
+    assert_eq!(res.body["retry"], "wait", "{:?}", res.body);
+    assert_eq!(binds_in_the_oplog(&server), 1, "only the other `$out` bound");
+    assert_eq!(abandons_in_the_oplog(&server), 1, "this one's stage was abandoned");
+    assert_eq!(
+        sink_dump(&server, &token, "shop", "t").await,
+        vec![json!({"_id": 2, "v": "other"})],
+        "the name serves what the other `$out` made"
+    );
+}
+
+#[tokio::test]
+async fn a_second_replacing_out_that_binds_while_the_first_stages_does_not_fail_the_first() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    a_populated_target(&server, &token).await;
+    let engine = Arc::clone(&server.state.engine);
+    server.state.engine.after_next_out_stage_made(move || {
+        let other = engine
+            .begin_out_stage(
+                "shop",
+                "t",
+                kimmy_core::MergePolicy::Field,
+                far_deadline(&engine),
+                true,
+            )
+            .unwrap();
+        engine.insert(other.stage_meta(), bson::doc! { "_id": 2, "v": "other" }).unwrap();
+        engine.bind_out_stage(other).unwrap();
+    });
+    // The first does not read the name, so nothing it resolved is buried
+    let res = server
+        .post(
+            "/v1/db/shop/aggregate",
+            Some(&token),
+            json!({ "pipeline": [{ "$documents": [{ "_id": 3, "v": "first" }] }, { "$out": "t" }] }),
+        )
+        .await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+    assert_eq!(binds_in_the_oplog(&server), 2, "both bound");
+    assert_eq!(abandons_in_the_oplog(&server), 0, "and the bind check abandoned nothing");
+    assert_eq!(
+        sink_dump(&server, &token, "shop", "t").await,
+        vec![json!({"_id": 3, "v": "first"})],
+        "the later binding wins"
+    );
+}
+
+fn far_deadline(engine: &kimmy_storage::Engine) -> kimmy_core::Hlc {
+    kimmy_core::Hlc::new(engine.logical_clock_wall_ms() + 60_000, 0)
 }
 
 // -- The flip of a replacing `$out` buries a collection's vector shadow and tells the vector cache (ADR-272, decisions 5 and 12; Q6.5-2, B3) --
