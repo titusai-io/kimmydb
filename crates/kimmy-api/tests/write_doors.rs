@@ -104,7 +104,11 @@ fn every_client_write_door_authorizes_for_write_and_the_door_refuses_a_supersede
         "a `$merge` or an insert-only `$out` into a superseded name must be refused: plan_sink resolves its target for a write"
     );
     // 3. authorize reaches resolve_for_write for a write
-    let authorize = body_of(&exec, "authorize");
+    assert!(
+        body_of(&exec, "authorize").contains("authorize_resolved("),
+        "authorize answers through authorize_resolved"
+    );
+    let authorize = body_of(&exec, "authorize_resolved");
     assert!(
         authorize.contains("collection_via(") && authorize.contains("Action::Write"),
         "authorize resolves for a write when the action is Write"
