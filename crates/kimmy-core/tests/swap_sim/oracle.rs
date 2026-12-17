@@ -611,12 +611,13 @@ pub fn finish(w: &mut World, ms: &mut [Member]) -> Res {
                 .chain(heads.iter().copied())
                 .collect();
             // the window's total order (as `Member::outranked`): loser stamp, then path
-            let later = |h: &HeadKey| {
-                minted.iter().filter(|g| g.0 == h.0 && (g.2, g.1) > (h.2, h.1)).count()
+            let outranked = |h: &HeadKey| {
+                let ranks: Vec<_> =
+                    minted.iter().filter(|g| g.0 == h.0).map(|g| (g.2, g.1)).collect();
+                kimmy_core::out_loss_oracle::outranked(&(h.2, h.1), &ranks, kk)
             };
             // every key of the required pool is judged (a non-head dropped everywhere is not an unreported one either)
-            let exempt: HashSet<HeadKey> =
-                okeys.iter().filter(|h| later(h) >= kk).copied().collect();
+            let exempt: HashSet<HeadKey> = okeys.iter().filter(|h| outranked(h)).copied().collect();
             let keep: HashSet<HeadKey> =
                 heads.iter().filter(|h| !exempt.contains(*h)).copied().collect();
             (keep, exempt)

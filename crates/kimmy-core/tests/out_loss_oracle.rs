@@ -227,3 +227,27 @@ fn a_stages_row_below_its_binding_is_not_late_and_a_write_to_the_old_physical_be
     assert_eq!(late.allowed, set(&[(1, 30, 3)]));
     assert_eq!(late.required, set(&[(1, 30, 3)]));
 }
+
+#[test]
+fn a_window_is_the_k_greatest_of_everything_that_reached_it_in_whatever_order() {
+    use kimmy_core::out_loss_oracle::{outranked, window};
+    let ranks = [(5u64, 2u8), (9, 1), (7, 3), (9, 0), (2, 2)];
+    let top: BTreeSet<_> = window(&ranks, 3);
+    assert_eq!(top, BTreeSet::from([(9, 1), (9, 0), (7, 3)]), "the stamp, then the place");
+    let mut backwards = ranks;
+    backwards.reverse();
+    assert_eq!(window(&backwards, 3), top, "the order the records reached it in changes nothing");
+    assert_eq!(window(&ranks, 9).len(), 5, "fewer than `k` ranks are all held");
+    assert_eq!(
+        window(&[(1u64, 1u8), (1, 1)], 4).len(),
+        1,
+        "a rank that reached it twice is one record"
+    );
+    // a rank is out of the window exactly when `k` others rank above it
+    for rank in ranks {
+        assert_eq!(!top.contains(&rank), outranked(&rank, &ranks, 3), "{rank:?}");
+    }
+    assert!(!outranked(&(9, 1), &ranks, 3), "nothing ranks above the greatest");
+    assert!(outranked(&(2, 2), &ranks, 4), "four rank above it");
+    assert!(!outranked(&(5, 2), &ranks, 4), "three rank above it");
+}

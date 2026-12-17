@@ -124,3 +124,19 @@ pub fn grade<K: Ord + Clone + Debug, S: PartialEq>(
     }
     Ok(())
 }
+
+/// The window of one `field` document's loss records (ADR-272, decision 8, `K` of each kind): of the ranks that reached it, the `k`
+/// greatest. Judged at entry over keys that only grow, so whatever order the records reached a member in, its table is this set over
+/// every record that any member minted. A rank is a record's (lost write's stamp, place), or whatever a test orders them by.
+pub fn window<R: Ord + Clone>(ranks: &[R], k: usize) -> BTreeSet<R> {
+    let mut all: Vec<&R> = ranks.iter().collect();
+    all.sort();
+    all.dedup();
+    all.into_iter().rev().take(k).cloned().collect()
+}
+
+/// Whether `rank` is out of a window of `k`: at least `k` of the `others` of its document rank above it. Such a record is made by no
+/// member and told by none, so a test requires none of it, and a member that holds one has more than the window allows.
+pub fn outranked<R: Ord>(rank: &R, others: &[R], k: usize) -> bool {
+    others.iter().filter(|other| *other > rank).count() >= k
+}
