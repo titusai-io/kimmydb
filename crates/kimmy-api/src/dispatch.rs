@@ -12475,6 +12475,60 @@ pub(crate) mod tests {
         }
     }
 
+    /// The opt-in, end to end: one member, two keeping subscriptions of `shop.orders`, one that lists `outReplaced` and one with the
+    /// default list. A peer's stage is bound to the name and a write stamped above the binding arrives: the member reports it. The
+    /// subscription that lists the operation is sent an `outReplaced` with the event id of the lost write, and the other is sent none.
+    #[tokio::test]
+    async fn a_late_write_is_sent_to_the_subscription_that_lists_it_and_to_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = crate::state::tests::a_state(&dir);
+        b.engine.create_collection("shop", "orders").unwrap();
+        write_of(&b, 5, "old");
+        let (listed_addr, listed) = a_keeping_receiver().await;
+        let (default_addr, default) = a_keeping_receiver().await;
+        register_seeded(
+            &b,
+            "wh_out_replaced_listed",
+            a_hook_listing(listed_addr, &["insert", "outReplaced"]),
+        );
+        register_seeded(&b, "wh_out_replaced_default", a_hook_listing(default_addr, &[]));
+        a_moment();
+        let (_pd, _peer, late) = a_swap_and_a_late_write(&b, 5);
+        assert_eq!(
+            out_replaced_told(&b).len(),
+            1,
+            "premise: the member reported the late write once"
+        );
+        for _ in 0..4 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+        let id = crate::out_replaced_event::out_replaced_event_id(
+            orders_id(),
+            &DocId::Int64(5),
+            &late.stamp,
+        );
+        let carried = |r: &KeepingReceiver| {
+            r.heard()
+                .iter()
+                .flat_map(|h| h.events())
+                .filter(|e| e["eventId"] == id.as_str())
+                .count()
+        };
+        let ops = |r: &KeepingReceiver| {
+            r.heard()
+                .iter()
+                .flat_map(|h| h.events())
+                .map(|e| e["operationType"].clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            carried(&listed) >= 1,
+            "the listing subscription is sent the outReplaced: heard {:?}",
+            ops(&listed)
+        );
+        assert_eq!(carried(&default), 0, "the default list is sent none: {:?}", ops(&default));
+    }
+
     /// A takeover from another member's place: A owns a keeping subscription of `shop.orders` that lists
     /// `outReplaced`. B reports a late write (its own observation z). A takes B's own entries (the replicated record, which waits on
     /// A where the identity still stands, and B's later write u), so A's delivered vector at B's origin passes z though A told
