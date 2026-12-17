@@ -148,9 +148,12 @@ info:
 
     - **The token is opaque.** Do not parse, compare or construct one. It
       encodes a document key, and that encoding may change.
-    - **It is portable across nodes.** It carries no server state and no node
-      identity, so a client may send it to any node in the cluster.
-      Verified on a real cluster, not only argued from the design.
+    - **It is portable across nodes.** It holds nothing on the server and names
+      no node, so a client may send it to any node in the cluster. Verified on
+      a real cluster, not only argued from the design. On a name a replacing
+      `$out` has replaced, it also carries the stamp of the replacement it was
+      issued on, which every member serving that replacement agrees on, and a
+      token is refused with `400` once the name is served by another one.
     - **Paging never repeats a document, and never misses one that was present
       and unchanged for the whole walk.** That is stronger than `skip`, where a
       delete behind the offset shifts every later page.
@@ -1652,7 +1655,6 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
-        "409": { $ref: "#/components/responses/Conflict" }
         "413":
           description: |
             `answer_too_large`: a `find` over an inexact index range, with no sort or a sort of
@@ -2760,7 +2762,9 @@ paths:
           in: query
           required: false
           schema: { type: string }
-          description: The `nextCursor` of the previous page.
+          description: |
+            The `nextCursor` of the previous page. Refused with `400` once the name is served by
+            another replacement than the one the token was issued on.
       responses:
         "200":
           description: One page of failures.
@@ -2794,7 +2798,6 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
-        "409": { $ref: "#/components/responses/Conflict" }
 
   /v1/db/{db}/coll/{coll}/indexes:
     parameters:
@@ -2992,7 +2995,9 @@ paths:
           in: query
           required: false
           schema: { type: string }
-          description: The `nextCursor` of the previous page.
+          description: |
+            The `nextCursor` of the previous page. Refused with `400` once the name is served by
+            another replacement than the one the token was issued on.
       responses:
         "200":
           description: One page of the unkeyed run.
@@ -3025,7 +3030,6 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
-        "409": { $ref: "#/components/responses/Conflict" }
 
   /v1/db/{db}/coll/{coll}/vector:
     parameters:
@@ -4699,8 +4703,12 @@ components:
         cursor:
           type: string
           description: |
-            A `nextCursor` from a previous page. Opaque, node-portable, and
-            carrying no server state.
+            A `nextCursor` from a previous page. Opaque and node-portable, and
+            holding nothing on the server. On a name a replacing `$out` has
+            replaced it carries the stamp of the replacement it was issued on,
+            and is refused with `400` once the name is served by another one:
+            the message names the collection, and the walk restarts without a
+            cursor.
 
             Refused with `400` when combined with `skip`, or with any `sort`
             other than `{"_id": 1}` — both would mean the page is not the one

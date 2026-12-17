@@ -1939,12 +1939,16 @@ rather than quadratic in it.
   should not expect it to.
 - **It does not expire**, and nothing on the server holds it. There is no
   session to keep alive and none to lose.
-- **Bound to the collection's visible replacement.** When a collection is
-  replaced by a replacing `$out` (or dropped and recreated after a swap), a
-  cursor issued before the swap is refused with `409 conflict`: restart paging
-  without a cursor so a walk never crosses two collections. A cursor issued on
-  a bound collection remains node-portable across every member serving the same
-  replacement.
+- **Bound to the collection's visible replacement.** On a name a replacing
+  `$out` has replaced, or that was dropped and recreated after one, the token
+  carries the stamp of the replacement the name was served by when it was
+  issued. After the name is served by another one, the token is refused with
+  `400 bad_request`, the message names the collection, and the walk restarts
+  without a cursor: a walk never silently crosses a replacement. A token
+  issued on a replacement is still node-portable across every member serving
+  it. A token from a collection with no replacement is the key alone, so a
+  plain collection, or a whole database, that is dropped and recreated
+  continues it: the walk then reads the new collection from that key on.
 
 `nextCursor` appears when the page filled, `skip` is `0`, *and* the query is
 one a cursor can continue — no sort, or `{"_id": 1}`. All three: a full page
