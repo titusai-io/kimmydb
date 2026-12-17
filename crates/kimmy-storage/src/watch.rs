@@ -2272,6 +2272,10 @@ impl ChangeStream {
                     if let Some(hook) = hook {
                         hook();
                     }
+                    if engine.fail_next_replay_read.swap(false, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        return Err(StorageError::Corrupt("injected replay read failure".into()));
+                    }
                 }
                 engine.read_arrival_batch_until(
                     from,
