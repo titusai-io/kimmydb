@@ -1507,6 +1507,33 @@ fn keep_own_observations_owed(
     Ok(())
 }
 
+/// [`keep_own_observations_owed`] for a pass with no token: `place` is V1-W's, this member's own record raised by the records it
+/// adopted, and `own` is what this member's own record says it delivered (`None`: it has none). Where `place` stands above `own`
+/// at one of this node's origins, the adopted record passes writes of this member's that it never told, and an observation of a
+/// write lost to a swap among them: no member is ever sent another's. Returns the place lowered there to what this member itself
+/// delivered (absent where `own` names no such origin, which a window reads from the epoch), and what `place` covers there, by
+/// another's account.
+fn told_here_at_own_origins(
+    node: NodeId,
+    place: VersionVector,
+    own: Option<&VersionVector>,
+) -> (VersionVector, VersionVector) {
+    let mut lowered = VersionVector::new();
+    let mut elsewhere = VersionVector::new();
+    for (origin, hlc) in place.iter() {
+        let told = own.map_or(Hlc::ZERO, |own| own.get(origin));
+        if origin.node != node || told >= hlc {
+            lowered.insert(origin, hlc);
+            continue;
+        }
+        elsewhere.insert(origin, hlc);
+        if own.is_some_and(|own| own.names(origin)) {
+            lowered.insert(origin, told);
+        }
+    }
+    (lowered, elsewhere)
+}
+
 /// The start of a keeping subscription's pass: the belief and the boundary this member's record holds, then
 /// [`kimmy_storage::Engine::resume_verdict`] on the token the belief names (the one read, the refusals, N1), with N1's
 /// wait answered first (E4).
@@ -3535,6 +3562,11 @@ pub async fn dispatch_once_owned(
             // **Coverage:** a token's place is its delivered vector JOINED with what quiet passes covered of
             // it ([`FromToken::coverage`]), then lowered to the cap. So E3 below reads the joined place: coverage can
             // spare a read-again, never cause one.
+            //
+            // **A tokenless pass for a subscription that lists `outReplaced` plans below the place at its own origins** where
+            // another member's record stands above what this member's own does ([`told_here_at_own_origins`]): the same rule
+            // a token's takeover keeps ([`keep_own_observations_owed`]).
+            let mut tokenless_covered_elsewhere = VersionVector::new();
             let (mut progress, cap, told, union, span, rewinds) = match keeping.as_ref() {
                 Some(from) if from.place.is_some() => (
                     from.planned_place(),
@@ -3593,6 +3625,17 @@ pub async fn dispatch_once_owned(
                     // read-again or a drop's `invalidate` names the stored union. So is what the receiver was told of
                     // the span.
                     let place = records.place(&cap);
+                    let place = if lists_out_replaced(&job.operations) {
+                        let own = records.own.as_ref().map(|(own, _)| {
+                            if records.before_a_rewind { own.meet(&cap) } else { own.clone() }
+                        });
+                        let (lowered, elsewhere) =
+                            told_here_at_own_origins(state.engine.node_id(), place, own.as_ref());
+                        tokenless_covered_elsewhere = elsewhere;
+                        lowered
+                    } else {
+                        place
+                    };
                     let told = told_since_a_rewind(
                         records.ended_through,
                         &removal,
@@ -3603,8 +3646,10 @@ pub async fn dispatch_once_owned(
             };
             // **What the place covers by another member's account** ([`FromToken::covered_elsewhere`]): a document entry at or below
             // it is delivered, whatever this member's own place says, and a write lost to a swap is not.
-            let covered_elsewhere_through =
-                keeping.as_ref().map(|from| from.covered_elsewhere.clone()).unwrap_or_default();
+            let covered_elsewhere_through = match keeping.as_ref() {
+                Some(from) => from.covered_elsewhere.clone(),
+                None => tokenless_covered_elsewhere,
+            };
             let covered_elsewhere = |e: &OplogEntry| {
                 e.kind != OpKind::OutReplaced
                     && covered_elsewhere_through.get(e.stamp.origin()) >= e.stamp.hlc
@@ -12922,5 +12967,91 @@ pub(crate) mod tests {
             heard.iter().any(|(_, e)| *e == id.as_str()),
             "CLAIM: within two passes B sends its own outReplaced; the receiver heard {heard:?}"
         );
+    }
+
+    /// [`a_hook_listing`] for a receiver that keeps no token.
+    fn a_tokenless_hook_listing(addr: std::net::SocketAddr, operations: &[&str]) -> bson::Document {
+        let mut hook = a_hook_listing(addr, operations);
+        hook.insert("receiverToken", false);
+        hook
+    }
+
+    /// The takeover of a subscription whose receiver keeps no token: A, which holds B's record of the late write pending, delivers a
+    /// later write of B's, so its own record covers B's origin past B's observation z. B takes over and adopts A's record. CLAIM 1:
+    /// B sends z, which no member is ever sent but B's own; CLAIM 2, the control: the document A delivered is not sent again.
+    #[tokio::test]
+    async fn a_member_that_takes_over_a_tokenless_webhook_sends_its_own_out_replaced_that_the_old_record_covers()
+     {
+        let subscription = "wh_out_replaced_tokenless";
+        let dirs = [
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        ];
+        let (w, a, b) = (
+            crate::state::tests::a_state(&dirs[0]),
+            crate::state::tests::a_state(&dirs[1]),
+            crate::state::tests::a_state(&dirs[2]),
+        );
+        w.engine.create_collection("shop", "orders").unwrap();
+        w.engine.create_collection("shop", "other").unwrap();
+        a.engine.apply_batch(&creations(&w)).unwrap();
+        b.engine.apply_batch(&creations(&w)).unwrap();
+        let (addr, receiver) = a_telling_receiver().await;
+        register_seeded(
+            &a,
+            subscription,
+            a_tokenless_hook_listing(addr, &["insert", "outReplaced"]),
+        );
+        a_moment();
+
+        write_of(&b, 9, "before the swap");
+        let (_pd, _peer, late) = a_swap_and_a_late_write(&b, 5);
+        let z = out_replaced_told(&b);
+        assert_eq!(z.len(), 1, "premise: B reported the late write once (its own observation z)");
+        let other = b.engine.get_collection("shop", "other").unwrap();
+        b.engine.insert(&other, bson::doc! { "_id": "u" }).unwrap();
+
+        a.engine.apply_batch(&own_logged(&b)).unwrap();
+        assert!(
+            out_replaced_told(&a).is_empty(),
+            "premise: A holds the record and has told nothing"
+        );
+        a_moment();
+        write_of(&a, 1, "a");
+        a_keeping_pass(&a, node(0xAA), &mut Backoff::default()).await;
+        let ids: Vec<_> =
+            receiver.told_from(0).iter().map(|e| e["documentKey"]["_id"].clone()).collect();
+        assert!(
+            ids.contains(&serde_json::json!(9)) && ids.contains(&serde_json::json!(1)),
+            "premise: A delivered documents 9 and 1: {ids:?}"
+        );
+        assert!(
+            record_of(&a, subscription, &a)
+                .is_some_and(|r| r.get(b.engine.origin()) >= z[0].stamp.hlc),
+            "premise: A's record covers B's origin through z"
+        );
+
+        b.engine.apply_batch(&own_logged(&a)).unwrap();
+        assert!(record_of(&b, subscription, &b).is_none(), "premise: B holds no record of its own");
+        assert!(record_of(&b, subscription, &a).is_some(), "premise: B holds A's record");
+        for _ in 0..4 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+        let id = crate::out_replaced_event::out_replaced_event_id(
+            orders_id(),
+            &DocId::Int64(5),
+            &late.stamp,
+        );
+        let told = receiver.told_from(0);
+        assert!(
+            told.iter().any(|e| e["eventId"] == id.as_str()),
+            "CLAIM 1: B sends its own outReplaced of the late write; the receiver heard {told:?}"
+        );
+        let nines = told
+            .iter()
+            .filter(|e| e["operationType"] == "insert" && e["documentKey"]["_id"] == 9)
+            .count();
+        assert_eq!(nines, 1, "CLAIM 2: the write A delivered is not sent again: heard {told:?}");
     }
 }
