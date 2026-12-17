@@ -327,6 +327,29 @@ impl TelemetryGuard {
             "Replicated vector configurations and removals this member discarded because a replacing $out has swapped the name. One per delivery. This member's own count.",
             |s| s.out_vector_config_discarded
         );
+        // `kimmy_out_unbound_stages`, `kimmy_out_oldest_unbound_stage_age_seconds`, and
+        // `kimmy_out_unbound_stage_bytes` (ADR-272, decision 15): per-member gauges of alive unbound stages.
+        observe!(
+            u64_observable_gauge,
+            "kimmy.out.unbound_stages",
+            "{stage}",
+            "Alive staging copies of a replacing $out held on this member that no valid binding known here names. Per member; 0 at rest.",
+            |s| s.out_unbound_stages
+        );
+        observe!(
+            u64_observable_gauge,
+            "kimmy.out.oldest_unbound_stage_age",
+            "s",
+            "Age, in whole seconds from its creation HLC, of the oldest alive unbound $out stage held on this member; 0 when none is held.",
+            |s| s.out_oldest_unbound_stage_age_seconds
+        );
+        observe!(
+            u64_observable_gauge,
+            "kimmy.out.unbound_stage_bytes",
+            "By",
+            "Total stored bytes held in DOCS across alive unbound $out stages on this member; 0 when none is held.",
+            |s| s.out_unbound_stage_bytes
+        );
         // `kimmy_conflicts_resolved_total{kind}` (Q7 Step 4, C8): one instrument per kind, in the order of `LossKind::ALL` (the order
         // the snapshot's array is filled in), spelled in snake case as `kimmy.catching_up.*` is.
         observe!(
@@ -3819,6 +3842,14 @@ mod tests {
             discarded.ends_with("|s|s.out_vector_config_discarded"),
             "kimmy.out_vector_config_discarded reads the discard count: {discarded}"
         );
+        for (name, field) in [
+            ("kimmy.out.unbound_stages", "|s|s.out_unbound_stages"),
+            ("kimmy.out.oldest_unbound_stage_age", "|s|s.out_oldest_unbound_stage_age_seconds"),
+            ("kimmy.out.unbound_stage_bytes", "|s|s.out_unbound_stage_bytes"),
+        ] {
+            let call = instrument_call(name);
+            assert!(call.ends_with(field), "{name} reads {field}: {call}");
+        }
     }
 
     #[test]
