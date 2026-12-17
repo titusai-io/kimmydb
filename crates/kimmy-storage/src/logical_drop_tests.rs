@@ -528,16 +528,14 @@ fn a_swap_that_began_after_an_ordinary_re_create_does_not_bury_the_new_life() {
 }
 
 #[test]
-fn a_binding_met_after_a_re_create_over_a_database_drop_seeds_no_drop_over_the_new_life() {
+fn a_binding_met_after_a_re_create_over_a_database_drop_ends_the_new_life_as_every_member_does() {
     // The swap began FIRST: the stage and its binding are stamped below the database's drop. M knows no swap: it applies the database's
     // drop, then makes the name again (the life stands over the database's tombstone, which the creation takes for its own), and then
-    // meets the stage's creation (history under the database's drop, its row written) and the binding. The tombstone the new life
-    // carries is the database's, not a drop of the life: the seed must not read it as one and bury what the drop did not end.
+    // meets the stage's creation (history under the database's drop, its row written) and the binding.
     //
-    // The database guard (ADR-272, decision 6): a stage created below a PLAIN drop of the name, met after a life made after the drop,
-    // ends that life, as it does on every member (`seed_asymmetry_tests`); the tombstone a database's drop leaves is not a drop of the
-    // life made after it, which the drop never ended, and seeds nothing over it. Without the guard the member that is late to the swap
-    // reads the name absent where the member that knew serves it.
+    // A database's drop is a drop of every swapped name in it (ADR-272, decision 17): a stage created at or below it makes the drop an
+    // event of the name, and an event of the register ends a life that an ordinary creation made above it, whichever of the two a
+    // member met first. So M ends the life it made, as every member that knew of the swap does, and the name reads absent everywhere.
     let w = world();
     let (x, _dx) = engine();
     let drop = a_database_drop(&x, w.bind.stamp.hlc.wall_ms + 5);
