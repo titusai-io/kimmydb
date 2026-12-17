@@ -153,14 +153,19 @@ pub async fn validator_violations(
     QueryParams(q): QueryParams<ViolationsQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let _span = exec::op_span("validator_violations", &db, Some(&coll)).entered();
-    let meta = exec::authorize(&state, &auth, Action::Read, &db, &coll)?;
+    let resolved = exec::authorize_resolved(&state, &auth, Action::Read, &db, &coll)?;
+    let meta = &resolved.meta;
     let limit = violations_limit(q.limit)?;
     let after = match &q.cursor {
-        Some(raw) => Some(kimmy_core::Cursor::decode(raw)?),
+        Some(raw) => {
+            let decoded = kimmy_core::Cursor::decode(raw)?;
+            exec::check_cursor_binding(&decoded, &resolved, &db, &coll)?;
+            Some(decoded)
+        }
         None => None,
     };
     let page = kimmy_storage::blocking(|| {
-        state.engine.validator_violations(&meta, after.as_ref().map(|c| c.key()), limit)
+        state.engine.validator_violations(meta, after.as_ref().map(|c| c.key()), limit)
     })?;
     let rows: Vec<Value> = page
         .rows
@@ -174,7 +179,8 @@ pub async fn validator_violations(
         "validator": meta.validator.is_some(),
     });
     if let Some(next) = page.next {
-        body["nextCursor"] = json!(kimmy_core::Cursor::from_key(next).encode());
+        body["nextCursor"] =
+            json!(kimmy_core::Cursor::from_key_bound(next, resolved.visible).encode());
     }
     Ok(Json(body))
 }

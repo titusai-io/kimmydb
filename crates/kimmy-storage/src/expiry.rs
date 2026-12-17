@@ -168,11 +168,13 @@ impl Engine {
             };
 
             // The guard re-reads inside the write transaction. Between the
-            // scan and here, something may have pushed the date forward, or
-            // moved the document out of the index's filter: both halves of
-            // what made it a candidate are checked on what stands now.
+            // scan and here, something may have pushed the date forward, moved
+            // the document out of the index's filter, or buried the physical
+            // collection (a drop or replacing `$out` flip): all three are
+            // checked on what stands now, and a buried physical stops the pass
+            // immediately without minting entries into it.
             let outside_filter = std::cell::Cell::new(false);
-            let removed = self.delete_guarded(coll, &id, |current| {
+            let status = self.delete_guarded_if_alive(coll, &id, |current| {
                 if !is_expired(current, field, cutoff_ms) {
                     return false;
                 }
@@ -182,12 +184,13 @@ impl Engine {
                 }
                 true
             })?;
-            if removed {
-                outcome.deleted += 1;
-            } else if outside_filter.get() {
-                outcome.skipped_filter += 1;
-            } else {
-                outcome.skipped += 1;
+            match status {
+                crate::docs::ExpiryDelete::Deleted => outcome.deleted += 1,
+                crate::docs::ExpiryDelete::Kept if outside_filter.get() => {
+                    outcome.skipped_filter += 1;
+                }
+                crate::docs::ExpiryDelete::Kept => outcome.skipped += 1,
+                crate::docs::ExpiryDelete::CollectionGone => break,
             }
         }
         Ok(outcome)
@@ -966,5 +969,119 @@ mod tests {
                 assert!(engine.get(&coll, &kimmy_core::DocId::Int64(id)).unwrap().is_some());
             }
         }
+    }
+
+    #[test]
+    fn ttl_expiry_stops_when_a_flip_buries_the_physical_mid_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let author_dir = tempfile::tempdir().unwrap();
+        let target = std::sync::Arc::new(Engine::open(&dir.path().join("store.redb")).unwrap());
+        let author = Engine::open(&author_dir.path().join("store.redb")).unwrap();
+
+        target.create_collection("app", "sessions").unwrap();
+        let index = target
+            .create_index_with(
+                "app",
+                "sessions",
+                vec![crate::IndexField::ascending("seen")],
+                false,
+                crate::Enforcement::Local,
+                Some("ttl_seen".into()),
+                Some(60),
+                None,
+            )
+            .unwrap();
+        let coll = target.get_collection("app", "sessions").unwrap();
+        for id in 1..=5i64 {
+            target.insert(&coll, doc! { "_id": id, "seen": dt(0) }).unwrap();
+        }
+
+        // Author creates a stage for app.sessions and prepares a bind entry that buries identity.
+        let stage = author
+            .create_stage(
+                "app",
+                "sessions.__stg.ttlflip1",
+                kimmy_core::MergePolicy::Document,
+                kimmy_core::Hlc::new(u64::MAX / 2, 0),
+            )
+            .unwrap();
+        let stage_entries = author
+            .read_oplog_from(kimmy_core::Hlc::ZERO, 10_000, crate::WalkScope::Background)
+            .unwrap();
+        let highest = target
+            .read_oplog_from(kimmy_core::Hlc::ZERO, 10_000, crate::WalkScope::Background)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.stamp.hlc)
+            .max()
+            .unwrap_or(kimmy_core::Hlc::ZERO)
+            .max(stage_entries.iter().map(|e| e.stamp.hlc).max().unwrap_or(kimmy_core::Hlc::ZERO));
+        let bind_hlc = kimmy_core::Hlc::new(highest.wall_ms + 50, 0);
+        let bind = kimmy_core::OplogEntry {
+            stamp: kimmy_core::Stamp::new(bind_hlc, author.node_id(), author.epoch()),
+            kind: kimmy_core::OpKind::BindCollection,
+            collection: coll.id,
+            doc_id: None,
+            body: Some(
+                bson::serialize_to_vec(&kimmy_core::swap::CollectionBind {
+                    db: "app".into(),
+                    name: "sessions".into(),
+                    physical: stage.name.clone(),
+                })
+                .unwrap(),
+            ),
+            meta: None,
+        };
+        let mut window_entries = stage_entries;
+        window_entries.push(bind);
+
+        let target_hook = std::sync::Arc::clone(&target);
+        hooks::after_the_next_scan(move || {
+            let mut theirs = kimmy_core::VersionVector::default();
+            for e in &window_entries {
+                theirs.observe(e.stamp);
+            }
+            let mine = target_hook.witnessed_vector().unwrap();
+            let mut outcome = crate::SyncOutcome::default();
+            target_hook
+                .apply_peer_window_into(
+                    &theirs,
+                    Some(&mine),
+                    &window_entries,
+                    crate::PeerWindow {
+                        scanned_to: bind_hlc,
+                        exhausted: true,
+                        passed_through: None,
+                        asked_partial: false,
+                    },
+                    &mut outcome,
+                )
+                .unwrap();
+        });
+
+        let deletes_before = target
+            .read_oplog_from(kimmy_core::Hlc::ZERO, 10_000, crate::WalkScope::Background)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.collection == coll.id && e.kind == kimmy_core::OpKind::Delete)
+            .count();
+
+        let out = target.expire_documents(&coll, &index, 100_000).unwrap();
+        assert_eq!(
+            out.deleted, 0,
+            "bound-out physical must not expire documents mid-pass: {out:?}"
+        );
+        assert_eq!(out.skipped, 0, "pass stops immediately once physical is buried: {out:?}");
+
+        let deletes_after = target
+            .read_oplog_from(kimmy_core::Hlc::ZERO, 10_000, crate::WalkScope::Background)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.collection == coll.id && e.kind == kimmy_core::OpKind::Delete)
+            .count();
+        assert_eq!(
+            deletes_after, deletes_before,
+            "no delete entries may be minted into a bound-out physical"
+        );
     }
 }
