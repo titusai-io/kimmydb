@@ -971,6 +971,76 @@ mod tests {
         }
     }
 
+    /// How many deletes of `coll`'s documents the oplog holds.
+    fn deletes_into(engine: &Engine, coll: &CollectionMeta) -> usize {
+        engine
+            .read_oplog_from(kimmy_core::Hlc::ZERO, 10_000, crate::WalkScope::Background)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.collection == coll.id && e.kind == kimmy_core::OpKind::Delete)
+            .count()
+    }
+
+    #[test]
+    fn ttl_expiry_stops_when_a_plain_collection_is_dropped_mid_pass() {
+        let (engine, _dir) = shared();
+        let (coll, index) = with_ttl(&engine, 60);
+        for id in 1..=5i64 {
+            engine.insert(&coll, doc! {"_id": id, "seen": dt(0)}).unwrap();
+        }
+
+        let dropper = engine.clone();
+        hooks::after_the_next_scan(move || {
+            dropper.drop_collection("app", "sessions").unwrap();
+        });
+        let out = engine.expire_documents(&coll, &index, 100_000).unwrap();
+
+        assert_eq!(
+            (out.deleted, out.skipped),
+            (0, 0),
+            "a dropped collection expires nothing: {out:?}"
+        );
+        assert_eq!(deletes_into(&engine, &coll), 0, "and no delete is minted into it");
+    }
+
+    #[test]
+    fn ttl_expiry_never_deletes_the_documents_of_a_collection_recreated_mid_pass() {
+        // The drop, the purge and the recreation all land between the scan and
+        // the deletes. A plain collection's id is derived from its name, so the
+        // new incarnation has the old one's id and only its creation stamp
+        // tells them apart; the new one's documents are as old as the policy
+        // says, and are not the pass's to delete.
+        let (engine, _dir) = shared();
+        let (coll, index) = with_ttl(&engine, 60);
+        for id in 1..=5i64 {
+            engine.insert(&coll, doc! {"_id": id, "seen": dt(0)}).unwrap();
+        }
+
+        let writer = engine.clone();
+        let old = coll.clone();
+        hooks::after_the_next_scan(move || {
+            writer.drop_collection("app", "sessions").unwrap();
+            writer.purge_dropped_collection(old.id).unwrap();
+            let fresh = writer.create_collection("app", "sessions").unwrap();
+            assert_eq!(fresh.id, old.id, "the premise: the recreation reuses the id");
+            assert_ne!(fresh.created, old.created, "and differs in its creation stamp");
+            for id in 1..=5i64 {
+                writer.insert(&fresh, doc! {"_id": id, "seen": dt(0)}).unwrap();
+            }
+        });
+        let out = engine.expire_documents(&coll, &index, 100_000).unwrap();
+
+        assert_eq!(out.deleted, 0, "the new incarnation lost documents: {out:?}");
+        let now = engine.get_collection("app", "sessions").unwrap();
+        for id in 1..=5i64 {
+            assert!(
+                engine.get(&now, &kimmy_core::DocId::Int64(id)).unwrap().is_some(),
+                "document {id} of the recreated collection survives"
+            );
+        }
+        assert_eq!(deletes_into(&engine, &now), 0, "no delete is minted into it");
+    }
+
     #[test]
     fn ttl_expiry_stops_when_a_flip_buries_the_physical_mid_pass() {
         let dir = tempfile::tempdir().unwrap();

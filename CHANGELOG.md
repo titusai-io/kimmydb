@@ -31,6 +31,8 @@ breaking changes and says so here; a `0.x.PATCH` bump never does.
 
 ### Fixed
 
+- **A TTL pass could delete documents of a collection that was dropped and recreated during the pass.** The pass checks, in the write transaction of each delete, that the collection it scanned still stands, and it compared only the collection's id. A collection's id is derived from its name, so a drop, its purge and a recreation of the name between the pass's scan and its deletes left a new collection with the old one's id, and the pass deleted the new collection's documents that matched the policy. It now also compares the collection's creation stamp, and stops the pass when the collection is not the one it scanned.
+
 - **A transient read error on the change stream no longer ends the process.** When a storage read failed while the embedding worker was following the change stream, and the node was not stopping, the worker returned as if it had finished and the node exited. It now logs the warning `a background task failed and will retry in place`, naming the storage error that ended the stream, waits with backoff, and reopens the stream from the last position it recorded, so no document is skipped. `kimmy_task_retries_total{task="embedding_worker"}` counts each attempt.
 
 ## 0.64.1 - 2026-12-15

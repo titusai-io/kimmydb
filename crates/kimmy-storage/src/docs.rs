@@ -1378,7 +1378,11 @@ impl Engine {
             match collections.get((coll.db.as_str(), coll.name.as_str()))? {
                 Some(raw) => {
                     let standing: CollectionMeta = serde_json::from_slice(raw.value())?;
-                    standing.id == coll.id
+                    // The id alone does not name an incarnation: a plain collection's id is
+                    // derived from its name, so a drop, purge and recreation within one pass
+                    // hands the same id to a new collection whose documents are not this
+                    // pass's. The creation stamp tells them apart.
+                    standing.id == coll.id && standing.created == coll.created
                 }
                 None => false,
             }
