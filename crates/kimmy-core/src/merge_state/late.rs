@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use super::loss_cut::{cut_fields, cut_value};
 use super::state::MergeState;
-use super::types::{LossAt, LossValue, MStamp, Value};
+use super::types::{LossAt, LossValue, MStamp, Path, Value};
 
 /// One lost cell of a state: where it is in the document, the stamp of the write that made it, and the value the cell kept.
 #[derive(Clone, Debug, PartialEq)]
@@ -23,9 +23,18 @@ pub struct LateCell {
     pub value: Option<LossValue>,
 }
 
-/// Whether `value` is a marker of a sub-document (it names no value of its own, so no cell is lost with it).
-fn is_marker(value: &Value) -> bool {
-    matches!(value, Value::Map | Value::ImplicitMap)
+/// Whether the register of `path` in `life`, an explicit marker of a sub-document written at `stamp`, is a cell of its own. A marker
+/// holds up the cells under it (`{ m: { a: 1 } }` writes `m` and `m.a`), and is then no cell: what the write lost is the cells. A marker
+/// with no cell of the same write under it (`{ $set: { m: {} } }`) is the whole of what the write made: its cell is the empty document.
+/// The same on every member, being a function of the state.
+fn is_a_cell_of_its_own(state: &MergeState, life: &MStamp, path: &Path, stamp: &MStamp) -> bool {
+    let regs_below =
+        state.regs.iter().any(|((l, p), reg)| l == life && reg.stamp == *stamp && p.is_below(path));
+    let slots_below = state
+        .slots
+        .iter()
+        .any(|((l, p, _, _), slot)| l == life && slot.stamp == *stamp && p.is_below(path));
+    !regs_below && !slots_below
 }
 
 /// The cells of `state` that were written after `after` (the stamp of the register event that superseded the physical), in the order of
@@ -47,8 +56,13 @@ pub fn late_cells(
 ) -> Vec<LateCell> {
     let want = |stamp: &MStamp| stamp > after && only.is_none_or(|only| only == stamp);
     let mut out: BTreeMap<(LossAt, MStamp), Option<LossValue>> = BTreeMap::new();
-    for ((_, path), reg) in &state.regs {
-        if want(&reg.stamp) && !is_marker(&reg.value) {
+    for ((life, path), reg) in &state.regs {
+        let lost = match reg.value {
+            Value::ImplicitMap => false,
+            Value::Map => is_a_cell_of_its_own(state, life, path, &reg.stamp),
+            _ => true,
+        };
+        if want(&reg.stamp) && lost {
             out.entry((LossAt::Field(path.clone()), reg.stamp))
                 .or_insert_with(|| Some(cut_value(&reg.value, cut)));
         }

@@ -388,3 +388,69 @@ fn a_late_upsert_that_creates_and_increments_reports_the_insert_and_its_values_a
         assert!(places.contains(&&field("n")), "CLAIM ({route}): and the counter: {held:?}");
     }
 }
+
+/// A spec that matches every document and answers `to(doc)`.
+struct Changing<F: Fn(&bson::Document) -> Option<bson::Document>>(F);
+
+impl<F: Fn(&bson::Document) -> Option<bson::Document>> crate::ModifySpec for Changing<F> {
+    fn matches(&self, _: &bson::Document) -> kimmy_core::Result<bool> {
+        Ok(true)
+    }
+    fn compare(&self, _: &bson::Document, _: &bson::Document) -> std::cmp::Ordering {
+        std::cmp::Ordering::Equal
+    }
+    fn apply(&self, doc: &bson::Document) -> Result<Option<bson::Document>, String> {
+        Ok((self.0)(doc))
+    }
+    fn upsert(&self) -> Option<Result<bson::Document, String>> {
+        None
+    }
+}
+
+/// A write that only sets a field to an empty document makes one cell, an explicit marker of a sub-document, which names no value of its
+/// own. It is a lost cell all the same: the write is reported, with the empty document as its value. A marker that only holds up the
+/// cells under it (`{ m: { a: 1 } }` writes `m` and `m.a`) is no cell of its own, as it was not.
+#[test]
+fn a_late_write_that_only_sets_an_empty_document_is_reported_and_one_that_sets_cells_under_it_is_not_reported_twice()
+ {
+    let w = world_of(MergePolicy::Field);
+    let wr = writer();
+    pause();
+    let known = everything(&wr.e);
+    let empty = Changing(|d: &bson::Document| {
+        let mut d = d.clone();
+        d.insert("m", bson::Document::new());
+        Some(d)
+    });
+    wr.e.modify_where(&wr.orders, &crate::Candidates::Scan, &empty, Some(1)).unwrap();
+    let only_empty = wr.made_since(&known);
+    pause();
+    let known = everything(&wr.e);
+    let under = Changing(|d: &bson::Document| {
+        let mut d = d.clone();
+        d.insert("n", doc! { "a": 1_i64 });
+        Some(d)
+    });
+    wr.e.modify_where(&wr.orders, &crate::Candidates::Scan, &under, Some(1)).unwrap();
+    let with_cells = wr.made_since(&known);
+    assert!(!only_empty.is_empty() && !with_cells.is_empty(), "premise: both wrote");
+    let all: Vec<OplogEntry> = only_empty.iter().chain(&with_cells).cloned().collect();
+    let bind = bind_below(&w, &all);
+    let (m, _d) = member(&w, &wr);
+    window(&m, std::slice::from_ref(&bind));
+    window(&m, &only_empty);
+    window(&m, &with_cells);
+    let held = cells(&m);
+    let stamp_of = |entries: &[OplogEntry]| entries[0].stamp;
+    assert!(
+        held.iter().any(|(at, s)| *at == field("m") && *s == stamp_of(&only_empty)),
+        "CLAIM: the write that only set an empty document is reported: {held:?}"
+    );
+    let under_it: Vec<&LossAt> =
+        held.iter().filter(|(_, s)| *s == stamp_of(&with_cells)).map(|(at, _)| at).collect();
+    assert_eq!(
+        under_it,
+        vec![&LossAt::Field(Path::new(["n", "a"]).unwrap())],
+        "CLAIM: the marker above a cell that was set is not a cell of its own"
+    );
+}
