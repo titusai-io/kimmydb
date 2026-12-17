@@ -548,9 +548,10 @@ fn describe(stage: &Stage, per_input: bool, runs: Option<Runs>) -> Value {
         Stage::Out(target) => {
             out["into"] = target_json(target);
             out["runs"] = json!("write");
-            "inserts the pipeline's output into the target, which must be new or empty (a run \
-             refuses one that holds documents), in chunks of storage.multi_chunk_docs; not \
-             atomic. A plan writes nothing and creates nothing"
+            "writes the pipeline's output into the target: inserts in chunks of \
+             storage.multi_chunk_docs when the target is new or empty, or stages into a hidden \
+             collection and swaps it atomically on each member when the target holds documents. \
+             A plan writes nothing and creates nothing"
                 .into()
         }
         Stage::Lookup { from, as_field, join } => {
@@ -1424,7 +1425,7 @@ mod tests {
         pin(
             json!([{"$sample": {"size": 4}}, {"$out": "o"}]),
             json!({"strategy": "collectionScan", "index": null, "indexFieldsUsed": 0, "stages": 0, "streams": true, "maxDocuments": 100000, "holds": "no document of the source: each is passed to the first stage as it is read, and the read has no ceiling of its own; maxDocuments still holds what a stage that blocks keeps and the answer"}),
-            json!([{"stage": "$sample", "runs": "inMemory", "size": 4, "hold": "state", "state": "reservoir", "detail": "keeps this many documents chosen at random, in a random order; the pipeline's document limit applies to what it keeps; holds a state, not its input: a reservoir of 4 documents, the size of the sample"}, {"stage": "$out", "runs": "write", "into": "o", "hold": "blocks", "detail": format!("inserts the pipeline's output into the target, which must be new or empty (a run refuses one that holds documents), in chunks of storage.multi_chunk_docs; not atomic. A plan writes nothing and creates nothing; {BLOCKS}")}]),
+            json!([{"stage": "$sample", "runs": "inMemory", "size": 4, "hold": "state", "state": "reservoir", "detail": "keeps this many documents chosen at random, in a random order; the pipeline's document limit applies to what it keeps; holds a state, not its input: a reservoir of 4 documents, the size of the sample"}, {"stage": "$out", "runs": "write", "into": "o", "hold": "blocks", "detail": format!("writes the pipeline's output into the target: inserts in chunks of storage.multi_chunk_docs when the target is new or empty, or stages into a hidden collection and swaps it atomically on each member when the target holds documents. A plan writes nothing and creates nothing; {BLOCKS}")}]),
         );
         // a window that takes nothing reads nothing.
         pin(

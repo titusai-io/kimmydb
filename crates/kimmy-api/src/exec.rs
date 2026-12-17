@@ -2785,21 +2785,27 @@ pub async fn aggregate_database_held(
         auth.require(Action::Read, db, None)?;
         let all_stages = parse_database_pipeline(pipeline)?;
         let sink = plan_sink(state, auth, db, "", &all_stages)?;
+        if sink.as_ref().is_some_and(|s| s.replacing) {
+            state.engine.refuse_ddl_if_own_stamps_would_be_refused()?;
+        }
         let body = all_stages.len() - usize::from(sink.is_some());
         let sink =
             sink.map(|sink| (sink, all_stages.last().expect("a sink is a stage of the pipeline")));
-        let _memo = resolve_memo::Scope::begin_bare();
-        finish_pipeline(
-            state,
-            auth,
-            db,
-            &all_stages[..body],
-            Vec::new(),
-            &limits,
-            sink,
-            None,
-            Shape::Body,
-        )
+        let outcome = {
+            let _memo = resolve_memo::Scope::begin_bare();
+            finish_pipeline(
+                state,
+                auth,
+                db,
+                &all_stages[..body],
+                Vec::new(),
+                &limits,
+                sink,
+                None,
+                Shape::Body,
+            )?
+        };
+        finish_outcome(state, outcome).await
     }
     .instrument(op_span("aggregate", db, None))
     .await?;
@@ -2823,6 +2829,9 @@ async fn aggregate_run_held(
     // A trailing `$merge` or `$out` is checked, and its target resolved, before
     // anything is read (ADR-255).
     let sink = plan_sink(state, auth, db, coll, &all_stages)?;
+    if sink.as_ref().is_some_and(|s| s.replacing) {
+        state.engine.refuse_ddl_if_own_stamps_would_be_refused()?;
+    }
     let body = all_stages.len() - usize::from(sink.is_some());
     let stages = &all_stages[..body];
 
@@ -2840,11 +2849,14 @@ async fn aggregate_run_held(
         limits.buffer.lease("the source read").charge_docs(&docs)?;
         // This request's resolutions, from its source on (ADR-272, decision 11). Begun here, after the last await, and dropped with the
         // synchronous call below: the memo is the thread's, and a future may move threads at an await.
-        let _memo = resolve_memo::Scope::begin(db, coll, &meta);
-        // The rest is synchronous: its own function, so that the guard of the request's
-        // deadline (ADR-266) cannot be alive across the `$vectorSearch` await above, which
-        // a future may leave on one thread and resume on another.
-        return finish_pipeline(state, auth, db, &stages[1..], docs, &limits, sink, None, shape);
+        let outcome = {
+            let _memo = resolve_memo::Scope::begin(db, coll, &meta);
+            // The rest is synchronous: its own function, so that the guard of the request's
+            // deadline (ADR-266) cannot be alive across the `$vectorSearch` await above, which
+            // a future may leave on one thread and resume on another.
+            finish_pipeline(state, auth, db, &stages[1..], docs, &limits, sink, None, shape)?
+        };
+        return finish_outcome(state, outcome).await;
     }
 
     // The source. A pipeline that begins with `$match` is read the way `find`
@@ -2861,17 +2873,78 @@ async fn aggregate_run_held(
     };
     // The scan is in the synchronous function with the rest, under the one guard of the
     // request's deadline, and under the request's resolutions (ADR-272, decision 11): no await from here on.
-    let _memo = resolve_memo::Scope::begin(db, coll, &meta);
-    scan_pipeline(
-        state,
-        auth,
-        db,
-        (&meta, &filter, what),
-        &stages[consumed..],
-        &limits,
-        sink,
-        shape,
-    )
+    let outcome = {
+        let _memo = resolve_memo::Scope::begin(db, coll, &meta);
+        scan_pipeline(
+            state,
+            auth,
+            db,
+            (&meta, &filter, what),
+            &stages[consumed..],
+            &limits,
+            sink,
+            shape,
+        )?
+    };
+    finish_outcome(state, outcome).await
+}
+
+/// Result of the synchronous portion of an aggregation: either ready to answer, or a replacing
+/// `$out` whose hidden stage has been written and awaits its async confirmation and bind tail.
+enum PipelineOutcome {
+    Ready {
+        answer: Answer,
+        stats: Option<QueryStats>,
+        hold: Option<kimmy_query::budget::Lease>,
+    },
+    PendingOut {
+        pending: Box<kimmy_storage::PendingBind>,
+        inserted: u64,
+        commits: u64,
+        stats: Option<QueryStats>,
+    },
+}
+
+#[cfg(test)]
+impl PipelineOutcome {
+    fn into_ready(self) -> (Answer, Option<QueryStats>, Option<kimmy_query::budget::Lease>) {
+        match self {
+            Self::Ready { answer, stats, hold } => (answer, stats, hold),
+            Self::PendingOut { .. } => {
+                panic!("expected ready pipeline outcome, got PendingOut")
+            }
+        }
+    }
+}
+
+/// Complete a [`PipelineOutcome`]: passes through an already-built answer, or runs the async
+/// confirmation and bind tail of a replacing `$out` once the thread-local resolution memo has been
+/// dropped.
+async fn finish_outcome(
+    state: &SharedState,
+    outcome: PipelineOutcome,
+) -> Result<(Answer, Option<QueryStats>, Option<kimmy_query::budget::Lease>), ApiError> {
+    match outcome {
+        PipelineOutcome::Ready { answer, stats, hold } => Ok((answer, stats, hold)),
+        PipelineOutcome::PendingOut { pending, inserted, commits, stats } => {
+            let pending = *pending;
+            let stage_created = pending.stage_created();
+            if let Err(e) = confirm_ddl(state, stage_created).await {
+                let _ = kimmy_storage::blocking(|| state.engine.abandon_out_stage(pending));
+                return Err(e);
+            }
+            let bind_stamp = kimmy_storage::blocking(|| state.engine.bind_out_stage(pending))?;
+            let mut body = json!({
+                "documents": [],
+                "count": 0,
+                "out": { "inserted": inserted, "commits": commits },
+            });
+            if let Some(confirmation) = confirm_ddl(state, bind_stamp).await? {
+                body["confirmation"] = confirmation;
+            }
+            Ok((Answer::Json(body), stats, None))
+        }
+    }
 }
 
 /// The keys of an index range, held to the request's budget while the scan collects them.
@@ -3126,7 +3199,7 @@ fn scan_pipeline(
     limits: &aggregate::Limits,
     sink: Option<(SinkPlan, &aggregate::Stage)>,
     shape: Shape,
-) -> Result<(Answer, Option<QueryStats>, Option<kimmy_query::budget::Lease>), ApiError> {
+) -> Result<PipelineOutcome, ApiError> {
     let (meta, filter, what) = source;
     // `visit_matching_until` sets the same deadline for its own walk, inside this one: the
     // earlier of two scopes holds, and both are the request's, so they are the one instant.
@@ -3241,7 +3314,7 @@ fn finish_pipeline(
     sink: Option<(SinkPlan, &aggregate::Stage)>,
     source_stats: Option<QueryStats>,
     shape: Shape,
-) -> Result<(Answer, Option<QueryStats>, Option<kimmy_query::budget::Lease>), ApiError> {
+) -> Result<PipelineOutcome, ApiError> {
     let _deadline = crate::limits::deadline_scope();
     let docs = run_stages_held(state, auth, db, stages, docs, limits, &[], pipeline::OUTPUT)?;
     conclude(state, docs, limits, sink, source_stats, shape)
@@ -3258,7 +3331,7 @@ fn conclude(
     sink: Option<(SinkPlan, &aggregate::Stage)>,
     source_stats: Option<QueryStats>,
     shape: Shape,
-) -> Result<(Answer, Option<QueryStats>, Option<kimmy_query::budget::Lease>), ApiError> {
+) -> Result<PipelineOutcome, ApiError> {
     // `held` is trusted to have charged `docs`, and only the end of a chain makes one, charged
     // for every document it holds as it took it ([`pipeline::Chain::finish_held`]).
     debug_assert!(
@@ -3276,7 +3349,16 @@ fn conclude(
                 lease
             }
         };
-        return Ok((Answer::Json(write_sink(state, sink, last, docs)?), source_stats, None));
+        return Ok(match write_sink(state, sink, last, docs)? {
+            SinkReady::Done(body) => PipelineOutcome::Ready {
+                answer: Answer::Json(body),
+                stats: source_stats,
+                hold: None,
+            },
+            SinkReady::PendingOut { pending, inserted, commits } => {
+                PipelineOutcome::PendingOut { pending, inserted, commits, stats: source_stats }
+            }
+        });
     }
 
     // The answer (ADR-269). The output documents are held while it is built beside them,
@@ -3339,7 +3421,7 @@ fn conclude(
     // written from it takes.
     let doc_bytes = answer.bytes() - json_total;
     answer.release(doc_bytes);
-    Ok((built, source_stats, Some(answer)))
+    Ok(PipelineOutcome::Ready { answer: built, stats: source_stats, hold: Some(answer) })
 }
 
 /// The bytes `value` takes as JSON, counted as it is written and never held.
@@ -3495,26 +3577,41 @@ fn run_stage(
 }
 
 /// Where a trailing `$merge` or `$out` writes, once the request is known to be
-/// allowed to write there (ADR-255).
+/// allowed to write there (ADR-255, ADR-272).
 pub(crate) struct SinkPlan {
     db: String,
     coll: String,
     /// The target as it stands: `None` when it does not exist yet, which the
     /// write creates.
     existing: Option<CollectionMeta>,
+    /// True for a `$out` whose target already holds at least one live document: it stages into a
+    /// hidden collection and swaps the name in one register event (ADR-272).
+    replacing: bool,
+}
+
+/// Whether `meta` holds at least one live document right now.
+fn collection_has_any_doc(state: &SharedState, meta: &CollectionMeta) -> Result<bool, ApiError> {
+    let mut holds = false;
+    kimmy_storage::blocking(|| {
+        state.engine.for_each_doc(meta, kimmy_storage::WalkScope::Request, |_, _| {
+            holds = true;
+            Ok(false)
+        })
+    })?;
+    Ok(holds)
 }
 
 /// Check a pipeline's trailing `$merge` or `$out`, if it has one, and resolve its
 /// target. Writes nothing, so `explain` asks it too.
 ///
-/// Refused: a target the pipeline reads, which is the source and every
-/// `$lookup`, `$graphLookup` and `$unionWith` collection however deeply nested. A pipeline
-/// that reads what it writes has no defined answer, because each stage reads
-/// storage when it runs (see [`aggregate`]), and the chunked write is already
-/// under way while a later chunk is read. Then the caller needs `write` on the
-/// target, and `ddl` as well when the target does not exist, since the write
-/// creates it: an insert never creates a collection, and a `write` grant is not
-/// a grant to shape the data.
+/// Refused: a target the pipeline reads (the source or any `$lookup`, `$graphLookup` or
+/// `$unionWith` collection at any depth) for `$merge` and for an insert-only `$out` into a
+/// missing or empty target. A replacing `$out` (into a populated target) reads the bound physical
+/// and writes only a hidden staging copy, so it may write its own source (ADR-272, decision 11).
+/// A replacing `$out` into a collection with a vector configuration is refused `400` (ADR-272,
+/// decision 12). Then the caller needs `write` on the target, and `ddl` as well when the target
+/// does not exist, since the write creates it: an insert never creates a collection, and a
+/// `write` grant is not a grant to shape the data.
 pub(crate) fn plan_sink(
     state: &SharedState,
     auth: &Auth,
@@ -3527,6 +3624,7 @@ pub(crate) fn plan_sink(
         Some(aggregate::Stage::Out(target)) => target,
         _ => return Ok(None),
     };
+    let is_out = matches!(stages.last(), Some(aggregate::Stage::Out(_)));
     let name = stages.last().map_or("", |s| s.name());
     let (target_db, target_coll) = (target.db.as_deref().unwrap_or(db), target.coll.as_str());
     kimmy_core::Error::validate_name(target_db)?;
@@ -3535,40 +3633,78 @@ pub(crate) fn plan_sink(
     kimmy_core::Error::refuse_stage_name(target_coll)?;
     let reads_it = target_db == db
         && (target_coll == coll || aggregate::foreign_collections(stages).contains(&target_coll));
-    if reads_it {
-        return Err(ApiError::bad_request(format!(
+    let self_read_err = || {
+        ApiError::bad_request(format!(
             "{name} cannot write `{target_db}`.`{target_coll}`: the pipeline reads it, as its \
              source or in a $lookup, $graphLookup or $unionWith. Write to a collection the \
              pipeline does not read"
-        )));
+        ))
+    };
+    if !is_out && reads_it {
+        return Err(self_read_err());
     }
     auth.require(Action::Write, target_db, Some(target_coll))?;
-    // The target is a name a client uses: resolved through the register FOR A WRITE (ADR-272, decision 7; D10), so a `$merge` or an
-    // insert-only `$out` into a name this member knows was superseded is refused like any write to it, and one into a swapped name
-    // writes the physical it answers from and never makes a collection named like it
+    // The target is a name a client uses: resolved through the register FOR A WRITE (ADR-272, decision 7; D10), so a `$merge` or
+    // `$out` into a name this member knows was superseded is refused like any write to it, and one into a swapped name writes the
+    // physical it answers from and never makes a collection named like it
     let existing = match state.engine.resolve_for_write(target_db, target_coll).map(|r| r.meta) {
         Ok(meta) => Some(meta),
         Err(kimmy_storage::StorageError::Core(kimmy_core::Error::CollectionNotFound {
             ..
         })) => {
+            if reads_it {
+                return Err(self_read_err());
+            }
             auth.require(Action::Ddl, target_db, Some(target_coll))?;
             None
         }
         Err(e) => return Err(e.into()),
     };
-    Ok(Some(SinkPlan { db: target_db.into(), coll: target_coll.into(), existing }))
+    let replacing = match (is_out, &existing) {
+        (true, Some(meta)) => collection_has_any_doc(state, meta)?,
+        _ => false,
+    };
+    if is_out && !replacing && reads_it {
+        return Err(self_read_err());
+    }
+    if replacing && existing.as_ref().is_some_and(|meta| meta.vector.is_some()) {
+        return Err(kimmy_storage::StorageError::OutTargetHasVectors {
+            db: target_db.into(),
+            logical: target_coll.into(),
+        }
+        .into());
+    }
+    Ok(Some(SinkPlan { db: target_db.into(), coll: target_coll.into(), existing, replacing }))
+}
+
+/// Result of [`write_sink`]: either already answered (`$merge` or insert-only `$out`), or staged
+/// and awaiting its async confirmation and bind tail (replacing `$out`).
+#[derive(Debug)]
+enum SinkReady {
+    Done(Value),
+    PendingOut { pending: Box<kimmy_storage::PendingBind>, inserted: u64, commits: u64 },
+}
+
+#[cfg(test)]
+impl SinkReady {
+    fn into_done(self) -> Value {
+        match self {
+            Self::Done(v) => v,
+            Self::PendingOut { .. } => panic!("expected synchronous sink answer, got PendingOut"),
+        }
+    }
 }
 
 /// Write a pipeline's output through the sink stage that ends it, and answer with
-/// the counts instead of documents: the shape of an aggregate answer, with no
-/// documents, and the stage's own counts under its name.
+/// the counts instead of documents (or a pending stage binding for a replacing `$out`): the shape
+/// of an aggregate answer, with no documents, and the stage's own counts under its name.
 fn write_sink(
     state: &SharedState,
     plan: SinkPlan,
     stage: &aggregate::Stage,
     docs: Vec<bson::Document>,
-) -> Result<Value, ApiError> {
-    let SinkPlan { db, coll, existing } = plan;
+) -> Result<SinkReady, ApiError> {
+    let SinkPlan { db, coll, existing, replacing } = plan;
     let is_out = matches!(stage, aggregate::Stage::Out(_));
     // A refused output creates nothing: its `_id`s are checked before the target
     // is created, as `write_documents` checks them before its first chunk.
@@ -3593,14 +3729,7 @@ fn write_sink(
         kimmy_storage::blocking(|| state.engine.check_output_indexes(meta, &docs, mode))?;
     }
     let not_empty = |meta: &CollectionMeta| -> Result<(), ApiError> {
-        let mut holds = false;
-        kimmy_storage::blocking(|| {
-            state.engine.for_each_doc(meta, kimmy_storage::WalkScope::Request, |_, _| {
-                holds = true;
-                Ok(false)
-            })
-        })?;
-        if holds {
+        if collection_has_any_doc(state, meta)? {
             return Err(ApiError::bad_request(format!(
                 "$out writes only into a new or empty collection, and `{db}`.`{coll}` holds \
                  documents. Drop the collection first, or use $merge"
@@ -3610,16 +3739,48 @@ fn write_sink(
     };
     // Checked before the pipeline's output is spent, not when it is written; a
     // writer that slips in between is an ordinary concurrent writer.
-    if let (true, Some(meta)) = (is_out, &existing) {
+    if let (true, false, Some(meta)) = (is_out, replacing, &existing) {
         not_empty(meta)?;
     }
     // After the last read and before the first write: nothing this request read has been buried since it was resolved, or nothing is
     // written and the request is told to retry (ADR-272, decision 11)
     resolve_memo::end_check(state)?;
-    // The last look at the request's deadline: from here the target is created and
-    // written, and a write that has begun goes to its end (ADR-192, ADR-266), so a
-    // request cut by the deadline has created nothing and written nothing.
+    // The last look at the request's deadline: from here the target (or hidden stage) is created
+    // and written. For `$merge` and insert-only `$out`, a write that has begun goes to its end
+    // (ADR-192, ADR-266); for a replacing `$out`, staging writes stay hidden and an interrupted
+    // stage is abandoned without touching the live target.
     deadline::check()?;
+    if is_out && replacing {
+        let target_meta = existing.as_ref().expect("a replacing $out has a resolved target");
+        let budget =
+            crate::limits::request_time_left().unwrap_or(crate::limits::DEFAULT_REQUEST_TIMEOUT);
+        let budget_ms = u64::try_from(budget.as_millis())
+            .unwrap_or(u64::MAX)
+            .min(kimmy_core::register_state::MAX_OUT_DEADLINE_MS);
+        let now_ms = state.engine.logical_clock_wall_ms().max(state.engine.clock_bound_now_ms());
+        let stage_deadline = kimmy_core::Hlc::new(now_ms.saturating_add(budget_ms), 0);
+        let pending = kimmy_storage::blocking(|| {
+            state.engine.begin_out_stage(&db, &coll, target_meta.merge_policy, stage_deadline, true)
+        })?;
+        return match kimmy_storage::blocking(|| {
+            state.engine.write_documents(pending.stage_meta(), docs, mode)
+        }) {
+            Ok(outcome) => Ok(SinkReady::PendingOut {
+                pending: Box::new(pending),
+                inserted: outcome.counts.inserted,
+                commits: outcome.commits,
+            }),
+            Err(err) => {
+                let _suspended = deadline::Deadline::suspend();
+                let _ = kimmy_storage::blocking(|| state.engine.abandon_out_stage(pending));
+                let cause = match err {
+                    kimmy_storage::StorageError::PartiallyApplied { cause, .. } => *cause,
+                    other => other,
+                };
+                Err(cause.into())
+            }
+        };
+    }
     let _suspended = deadline::Deadline::suspend();
     let meta = match existing {
         Some(meta) => meta,
@@ -3665,7 +3826,7 @@ fn write_sink(
     };
     let mut body = json!({ "documents": [], "count": 0 });
     body[if is_out { "out" } else { "merge" }] = written;
-    Ok(body)
+    Ok(SinkReady::Done(body))
 }
 
 pub(crate) fn parse_pipeline(pipeline: &Value) -> Result<Vec<aggregate::Stage>, ApiError> {

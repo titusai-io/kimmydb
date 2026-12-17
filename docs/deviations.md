@@ -512,6 +512,19 @@ Where these differ from the reference (MongoDB 6.0), they differ on purpose:
 
 ---
 
+## 🟡 A replacing `$out` is atomic per member, not cluster-wide, refuses vector targets, and aborts `409 out_target_changed` if the target's schema changes mid-run
+
+**Raised with the replacing `$out` executor ([ADR-272](decisions.md)).**
+
+- **`200` means member commit, not cluster-wide visibility.** On each member the swap from the old collection to the hidden stage is atomic once that member holds the whole stage and its `BindCollection` entry. The `200` response carries a `confirmation` block on clustered members listing which peers confirmed, refused, or are pending; a pending peer does not block the local bind and converges through replication. A write accepted on another member after the swap's stamp before that member saw the swap is not applied to the new collection (ADR-272).
+- **Target schema change mid-run (`409 out_target_changed`).** Before binding, the member compares the target's current existence, options (merge policy, conflict retention/cap, and validator), and index definitions (by name, keys, uniqueness/enforcement, TTL, and partial filter) against the snapshot taken when staging began. If the target or its database was dropped, if an absent target was created, or if its options or indexes changed, the stage is abandoned and the request answers `409 out_target_changed` (`retry: "no"`). An identical drop-and-recreate with the same options and indexes succeeds. An index created on another member that has not yet replicated to the binding member does not abort the bind and converges by stamp when replication merges definitions.
+- **Vector collections are refused (`400`).** A replacing `$out` into a target that carries a vector configuration (checked before staging and re-checked inside the bind transaction) is refused `400`.
+- **Orphan stages.** A replacing `$out` whose member is lost for good can leave a hidden staging copy on each member. It is never listed or served. It is removed by the next `$out` or drop of the collection made after the stage's deadline (at most one hour plus five minutes after the failed `$out`); a drop within that window leaves it until a later replace or drop. Unlike the reference's `tmp.agg_out` collection, it cannot be dropped by name.
+
+**To close:** none planned.
+
+---
+
 ## 🟡 A webhook is told of its collection's drop by one `invalidate` and goes on, where the reference's stream ends, and a late change from before the drop is not sent
 
 **Raised 2026-12-05, with webhooks' drop notice.**

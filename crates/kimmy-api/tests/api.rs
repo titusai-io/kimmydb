@@ -11980,6 +11980,9 @@ async fn the_metrics_body_exposes_exactly_these_series_in_exactly_this_order() {
         "kimmy_out_buried_total",
         "kimmy_out_buried_total",
         "kimmy_out_vector_config_discarded_total",
+        "kimmy_out_target_changed_total",
+        "kimmy_out_target_changed_total",
+        "kimmy_out_target_changed_total",
         "kimmy_commits",
         "kimmy_fsyncs",
         "kimmy_commits_grouped_total",
@@ -19169,18 +19172,30 @@ async fn a_database_pipeline_is_held_and_refused_as_the_collection_route_is() {
     assert_eq!(server.state.aggregate_memory().pool().used(), 0, "nothing is held afterwards");
     server.state.set_aggregate_memory(kimmy_api::AggregateMemory::new(64 << 20, 128 << 20));
 
-    // A write into a collection the pipeline reads is refused before anything is read.
+    // A `$merge` or insert-only `$out` into a collection the pipeline reads is refused before
+    // anything is read. A replacing `$out` into a populated read collection succeeds.
+    server.post("/v1/db/shop/collections", Some(&token), json!({"name": "empty_read"})).await;
     for pipeline in [
         json!([{"$documents": [{"k": "o"}]},
                {"$lookup": {"from": "orders", "localField": "k", "foreignField": "k", "as": "j"}},
                {"$merge": {"into": "orders"}}]),
-        json!([{"$documents": [{"_id": 2}]}, {"$unionWith": "orders"}, {"$out": "orders"}]),
+        json!([{"$documents": [{"_id": 2}]}, {"$unionWith": "empty_read"}, {"$out": "empty_read"}]),
     ] {
         let res =
             server.post("/v1/db/shop/aggregate", Some(&token), json!({"pipeline": pipeline})).await;
         assert_eq!(res.status, 400, "{pipeline}: {:?}", res.body);
     }
     assert_eq!(sink_dump(&server, &token, "shop", "orders").await.len(), 1);
+    let replace_union = json!([
+        {"$documents": [{"_id": 2, "k": "n"}]},
+        {"$unionWith": "orders"},
+        {"$out": "orders"}
+    ]);
+    let res = server
+        .post("/v1/db/shop/aggregate", Some(&token), json!({"pipeline": replace_union}))
+        .await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+    assert_eq!(sink_dump(&server, &token, "shop", "orders").await.len(), 2);
 
     // `$out` to a target that does not exist needs `ddl` as well as `write`.
     server
@@ -19319,28 +19334,42 @@ async fn a_merge_may_not_write_what_the_pipeline_reads() {
     for name in ["src", "other", "t"] {
         sink_seed(&server, &token, name, sink_source()).await;
     }
+    sink_seed(&server, &token, "empty_src", vec![]).await;
+    sink_seed(&server, &token, "empty_other", vec![]).await;
     let lookup = |from: &str| json!({"$lookup": {"from": from, "localField": "a", "foreignField": "a", "as": "j"}});
-    let graph = json!({"$graphLookup": {
-        "from": "other", "startWith": "$a", "connectFromField": "a", "connectToField": "a",
-        "as": "g", "maxDepth": 1
-    }});
-    let cases: Vec<(&str, Value)> = vec![
-        ("source", json!([{"$merge": {"into": "src"}}])),
-        ("source by out", json!([{"$out": "src"}])),
-        ("$lookup", json!([lookup("other"), {"$merge": {"into": "other"}}])),
+    let graph = |from: &str| {
+        json!({"$graphLookup": {
+            "from": from, "startWith": "$a", "connectFromField": "a", "connectToField": "a",
+            "as": "g", "maxDepth": 1
+        }})
+    };
+    let cases: Vec<(&str, &str, Value)> = vec![
+        ("source", "src", json!([{"$merge": {"into": "src"}}])),
+        ("empty source by insert-only out", "empty_src", json!([{"$out": "empty_src"}])),
+        ("$lookup", "src", json!([lookup("other"), {"$merge": {"into": "other"}}])),
         (
             "$lookup pipeline",
+            "src",
             json!([
                 {"$lookup": {"from": "t", "as": "j", "pipeline": [lookup("other")]}},
                 {"$merge": {"into": "other"}},
             ]),
         ),
-        ("$graphLookup", json!([graph.clone(), {"$merge": {"into": "other"}}])),
-        ("$graphLookup out", json!([graph, {"$out": "other"}])),
-        ("$unionWith", json!([{"$unionWith": "other"}, {"$merge": {"into": "other"}}])),
-        ("$unionWith out", json!([{"$unionWith": "other"}, {"$out": "other"}])),
+        ("$graphLookup", "src", json!([graph("other"), {"$merge": {"into": "other"}}])),
+        (
+            "$graphLookup insert-only out",
+            "src",
+            json!([graph("empty_other"), {"$out": "empty_other"}]),
+        ),
+        ("$unionWith", "src", json!([{"$unionWith": "other"}, {"$merge": {"into": "other"}}])),
+        (
+            "$unionWith insert-only out",
+            "src",
+            json!([{"$unionWith": "empty_other"}, {"$out": "empty_other"}]),
+        ),
         (
             "$unionWith pipeline",
+            "src",
             json!([
                 {"$unionWith": {"coll": "t", "pipeline": [{"$unionWith": "other"}]}},
                 {"$merge": {"into": "other"}},
@@ -19348,6 +19377,7 @@ async fn a_merge_may_not_write_what_the_pipeline_reads() {
         ),
         (
             "$unionWith in a $lookup",
+            "src",
             json!([
                 {"$lookup": {"from": "t", "as": "j", "pipeline": [{"$unionWith": "other"}]}},
                 {"$merge": {"into": "other"}},
@@ -19355,6 +19385,7 @@ async fn a_merge_may_not_write_what_the_pipeline_reads() {
         ),
         (
             "$unionWith in a $facet",
+            "src",
             json!([
                 {"$facet": {"f": [{"$unionWith": "other"}]}},
                 {"$unwind": "$f"},
@@ -19364,6 +19395,7 @@ async fn a_merge_may_not_write_what_the_pipeline_reads() {
         ),
         (
             "$facet",
+            "src",
             json!([
                 {"$facet": {"f": [lookup("other")]}},
                 {"$unwind": "$f"},
@@ -19372,9 +19404,9 @@ async fn a_merge_may_not_write_what_the_pipeline_reads() {
             ]),
         ),
     ];
-    for (what, pipeline) in cases {
+    for (what, source, pipeline) in cases {
         let before = sink_dump(&server, &token, "shop", "other").await;
-        let res = sink_run(&server, &token, "src", pipeline).await;
+        let res = sink_run(&server, &token, source, pipeline).await;
         assert_eq!(res.status, 400, "{what}: {:?}", res.body);
         let message = res.body["message"].as_str().unwrap_or_default();
         assert!(message.contains("the pipeline reads it"), "{what}: {message}");
@@ -19519,7 +19551,7 @@ async fn an_implicitly_created_sink_target_has_the_default_merge_policy() {
 }
 
 #[tokio::test]
-async fn out_writes_a_missing_or_empty_target_and_refuses_one_with_documents() {
+async fn out_writes_a_missing_or_empty_target_and_replaces_one_with_documents() {
     let server = Server::start().await;
     let token = server.root().await;
     sink_seed(&server, &token, "src", sink_source()).await;
@@ -19529,13 +19561,21 @@ async fn out_writes_a_missing_or_empty_target_and_refuses_one_with_documents() {
     assert_eq!(res.body["out"]["inserted"], 2, "{:?}", res.body);
     assert_eq!(res.body["documents"], json!([]));
     assert_eq!(sink_dump(&server, &token, "shop", "snap").await, sink_source());
-    // Holding documents: refused, and the documents are as they were.
-    let res = sink_run(&server, &token, "src", json!([{"$out": "snap"}])).await;
-    assert_eq!(res.status, 400, "{:?}", res.body);
-    let message = res.body["message"].as_str().unwrap_or_default();
-    assert!(message.contains("new or empty") && message.contains("$merge"), "{message}");
-    assert_eq!(sink_dump(&server, &token, "shop", "snap").await, sink_source());
-    // Empty (created and never written): accepted.
+    // Holding documents: atomically replaced by the pipeline's output (ADR-272).
+    let res = sink_run(
+        &server,
+        &token,
+        "src",
+        json!([{"$match": {"_id": 1}}, {"$set": {"v": "replaced"}}, {"$out": "snap"}]),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+    assert_eq!(res.body["out"]["inserted"], 1, "{:?}", res.body);
+    assert_eq!(
+        sink_dump(&server, &token, "shop", "snap").await,
+        vec![json!({"_id": 1, "a": 10, "c": 5, "v": "replaced"})]
+    );
+    // Empty (created and never written): accepted (insert-only).
     sink_seed(&server, &token, "blank", vec![]).await;
     let res = sink_run(&server, &token, "src", json!([{"$out": "blank"}])).await;
     assert_eq!(res.status, 200, "{:?}", res.body);
@@ -24224,31 +24264,470 @@ async fn a_database_pipeline_merging_into_a_name_whose_replacement_the_member_kn
     assert_eq!((count.status, &count.body["count"]), (200, &json!(0)), "{:?}", count.body);
 }
 
-/// ADR-272, decision 11: the self-read refusal of ADR-255 is lifted for a REPLACING `$out` (it reads the bound physical and writes only
-/// the hidden stage) and stays for `$merge` and the insert-only `$out`. The replacing `$out` is the Q6.7 executor and is not built:
-/// until then a `$out` whose pipeline reads its own, populated target is the 400 it always was. Q6.7's failing-first commit flips
-/// this test to "it succeeds and keeps its content" (the self-`$out` row, H-Q6-D1).
+/// ADR-272, decision 11: the self-read refusal of ADR-255 is lifted for a replacing `$out`
+/// (it reads the bound physical and writes only the hidden stage) and stays for `$merge` and
+/// the insert-only `$out`. Both execution and `explain` succeed for a self-read replacing `$out`.
 #[tokio::test]
-async fn an_out_that_reads_its_own_populated_target_is_still_refused_400_until_q6_7() {
+async fn a_replacing_out_that_reads_its_own_populated_target_succeeds_and_keeps_its_content() {
     let server = Server::start().await;
     let token = server.root().await;
     server.post("/v1/db/shop/collections", Some(&token), json!({"name": "src"})).await;
     server.post("/v1/db/shop/coll/src/docs", Some(&token), json!({"_id": 1, "v": "x"})).await;
+
+    let plan = server
+        .post(
+            "/v1/db/shop/coll/src/aggregate",
+            Some(&token),
+            json!({ "pipeline": [{ "$set": { "v": "y" } }, { "$out": "src" }], "explain": true }),
+        )
+        .await;
+    assert_eq!(plan.status, 200, "{:?}", plan.body);
+    assert_eq!(
+        sink_dump(&server, &token, "shop", "src").await,
+        vec![json!({"_id": 1, "v": "x"})],
+        "explain writes nothing"
+    );
+
     let res = server
         .post(
             "/v1/db/shop/coll/src/aggregate",
             Some(&token),
-            json!({ "pipeline": [{ "$out": "src" }] }),
+            json!({ "pipeline": [{ "$set": { "v": "y" } }, { "$out": "src" }] }),
+        )
+        .await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+    assert_eq!(res.body["out"]["inserted"], 1, "{:?}", res.body);
+    assert_eq!(sink_dump(&server, &token, "shop", "src").await, vec![json!({"_id": 1, "v": "y"})]);
+    // The hidden stage is never listed as a collection.
+    let list = server.get("/v1/db/shop/collections", Some(&token)).await;
+    assert_eq!(list.status, 200, "{:?}", list.body);
+    assert!(!format!("{:?}", list.body).contains(".__stg."), "{:?}", list.body);
+}
+
+#[tokio::test]
+async fn replacing_out_inherits_options_validator_and_indexes_and_abandons_on_staging_failure() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    server
+        .post(
+            "/v1/db/shop/collections",
+            Some(&token),
+            json!({
+                "name": "dest",
+                "mergePolicy": "document",
+                "validator": { "$jsonSchema": { "required": ["code"] } },
+                "validationAction": "error",
+            }),
+        )
+        .await;
+    server
+        .post(
+            "/v1/db/shop/coll/dest/indexes",
+            Some(&token),
+            json!({ "fields": [{ "path": "code" }], "unique": true, "name": "code_u" }),
+        )
+        .await;
+    server.post("/v1/db/shop/coll/dest/docs", Some(&token), json!({"_id": 1, "code": "a"})).await;
+    server.state.engine.set_multi_chunk_docs(1);
+
+    // Validator failure on chunk 2 abandons the stage and returns 422 (not 500 partially_applied),
+    // leaving the live target untouched.
+    let bad_val = server
+        .post(
+            "/v1/db/shop/aggregate",
+            Some(&token),
+            json!({
+                "pipeline": [
+                    { "$documents": [{ "_id": 10, "code": "ok" }, { "_id": 11, "missing": 1 }] },
+                    { "$out": "dest" }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(bad_val.status, 422, "{:?}", bad_val.body);
+    assert_eq!(bad_val.body["error"], "validation_failed", "{:?}", bad_val.body);
+    assert_eq!(
+        sink_dump(&server, &token, "shop", "dest").await,
+        vec![json!({"_id": 1, "code": "a"})]
+    );
+
+    // Unique index failure on chunk 2 abandons the stage and returns 409 unique_violation.
+    let bad_uniq = server
+        .post(
+            "/v1/db/shop/aggregate",
+            Some(&token),
+            json!({
+                "pipeline": [
+                    { "$documents": [{ "_id": 10, "code": "dup" }, { "_id": 11, "code": "dup" }] },
+                    { "$out": "dest" }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(bad_uniq.status, 409, "{:?}", bad_uniq.body);
+    assert_eq!(bad_uniq.body["error"], "unique_violation", "{:?}", bad_uniq.body);
+    assert_eq!(
+        sink_dump(&server, &token, "shop", "dest").await,
+        vec![json!({"_id": 1, "code": "a"})]
+    );
+
+    // Valid output succeeds, inherits merge policy, validator, and index, and enforces them after swap.
+    let ok = server
+        .post(
+            "/v1/db/shop/aggregate",
+            Some(&token),
+            json!({
+                "pipeline": [
+                    { "$documents": [{ "_id": 20, "code": "x" }, { "_id": 21, "code": "y" }] },
+                    { "$out": "dest" }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(ok.status, 200, "{:?}", ok.body);
+    assert_eq!(ok.body["out"]["inserted"], 2, "{:?}", ok.body);
+    assert_eq!(
+        sink_dump(&server, &token, "shop", "dest").await,
+        vec![json!({"_id": 20, "code": "x"}), json!({"_id": 21, "code": "y"})]
+    );
+    let post_bad = server
+        .post("/v1/db/shop/coll/dest/docs", Some(&token), json!({"_id": 22, "code": "x"}))
+        .await;
+    assert_eq!(post_bad.status, 409, "inherited unique index still enforces: {:?}", post_bad.body);
+    let post_invalid =
+        server.post("/v1/db/shop/coll/dest/docs", Some(&token), json!({"_id": 23})).await;
+    assert_eq!(
+        post_invalid.status, 422,
+        "inherited validator still enforces: {:?}",
+        post_invalid.body
+    );
+
+    // Empty output replaces the populated target with zero documents cleanly.
+    let empty = server
+        .post(
+            "/v1/db/shop/coll/dest/aggregate",
+            Some(&token),
+            json!({ "pipeline": [{ "$match": { "code": "none" } }, { "$out": "dest" }] }),
+        )
+        .await;
+    assert_eq!(empty.status, 200, "{:?}", empty.body);
+    assert_eq!(empty.body["out"]["inserted"], 0, "{:?}", empty.body);
+    assert_eq!(sink_dump(&server, &token, "shop", "dest").await, Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn replacing_out_refuses_target_with_vectors_at_plan_and_at_bind() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&token), json!({"name": "vec_target"})).await;
+    server
+        .post("/v1/db/shop/coll/vec_target/docs", Some(&token), json!({"_id": 1, "t": "a"}))
+        .await;
+    let vec_cfg = kimmy_core::VectorConfig {
+        fields: vec!["t".into()],
+        provider: kimmy_core::ProviderConfig::Byo {},
+        dim: 2,
+        metric: Default::default(),
+        chunk: Default::default(),
+        document_prefix: None,
+        query_prefix: None,
+    };
+    server.state.engine.configure_vectors("shop", "vec_target", vec_cfg.clone()).unwrap();
+
+    // Refused before staging when target already has vectors.
+    let res = server
+        .post(
+            "/v1/db/shop/coll/vec_target/aggregate",
+            Some(&token),
+            json!({ "pipeline": [{ "$out": "vec_target" }] }),
         )
         .await;
     assert_eq!(res.status, 400, "{:?}", res.body);
-    assert!(
-        res.body["message"].as_str().unwrap_or_default().contains("the pipeline reads it"),
+    assert_eq!(res.body["error"], "bad_request", "{:?}", res.body);
+
+    // Target without vectors at start, given vectors by replication mid-staging before bind:
+    // local configure_vectors is refused with SwapInFlight while staging, and a replicated
+    // ConfigureVectors causes bind_out_stage to re-check vectors, abandon the stage, and return 400.
+    server.post("/v1/db/shop/collections", Some(&token), json!({"name": "late_vec"})).await;
+    server
+        .post("/v1/db/shop/coll/late_vec/docs", Some(&token), json!({"_id": 1, "t": "orig"}))
+        .await;
+    let engine = Arc::clone(&server.state.engine);
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fired_c = Arc::clone(&fired);
+    server.state.set_ddl_confirmer(Arc::new(move |entry, _cap| {
+        if entry.kind == kimmy_core::OpKind::CreateCollection
+            && !fired_c.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            assert!(
+                matches!(
+                    engine.configure_vectors("shop", "late_vec", vec_cfg.clone()),
+                    Err(kimmy_storage::StorageError::SwapInFlight { .. })
+                ),
+                "local configure_vectors refuses while a stage is in flight"
+            );
+            let peer_dir = tempfile::tempdir().unwrap();
+            let peer = kimmy_storage::Engine::open(&peer_dir.path().join("peer.redb")).unwrap();
+            let base: Vec<_> = engine
+                .entries_for_peer(
+                    kimmy_core::Hlc::ZERO,
+                    10_000,
+                    kimmy_storage::WalkScope::Background,
+                )
+                .unwrap()
+                .entries
+                .into_iter()
+                .filter(|e| e.stamp < entry.stamp)
+                .collect();
+            peer.apply_batch(&base).unwrap();
+            peer.configure_vectors("shop", "late_vec", vec_cfg.clone()).unwrap();
+            let peer_entries = peer
+                .entries_for_peer(
+                    kimmy_core::Hlc::ZERO,
+                    10_000,
+                    kimmy_storage::WalkScope::Background,
+                )
+                .unwrap()
+                .entries;
+            engine.apply_batch(&peer_entries).unwrap();
+        }
+        Box::pin(async { kimmy_api::state::DdlConfirmation::default() })
+    }));
+    let res = server
+        .post(
+            "/v1/db/shop/coll/late_vec/aggregate",
+            Some(&token),
+            json!({ "pipeline": [{ "$set": { "t": "new" } }, { "$out": "late_vec" }] }),
+        )
+        .await;
+    assert_eq!(res.status, 400, "{:?}", res.body);
+    assert_eq!(
+        sink_dump(&server, &token, "shop", "late_vec").await,
+        vec![json!({"_id": 1, "t": "orig"})]
+    );
+}
+
+#[tokio::test]
+async fn replacing_out_returns_409_out_target_changed_and_increments_metric_per_cause() {
+    for (case, expected_what) in [
+        ("drop_coll", "dropped"),
+        ("drop_db", "dropped"),
+        ("options", "options"),
+        ("indexes", "indexes"),
+    ] {
+        let server = Server::start().await;
+        let token = server.root().await;
+        server.post("/v1/db/shop/collections", Some(&token), json!({"name": "t"})).await;
+        server.post("/v1/db/shop/coll/t/docs", Some(&token), json!({"_id": 1, "v": "old"})).await;
+
+        let engine = Arc::clone(&server.state.engine);
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fired_c = Arc::clone(&fired);
+        server.state.set_ddl_confirmer(Arc::new(move |entry, _cap| {
+            if entry.kind == kimmy_core::OpKind::CreateCollection
+                && !fired_c.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                match case {
+                    "drop_coll" => {
+                        engine.drop_collection("shop", "t").unwrap();
+                    }
+                    "drop_db" => {
+                        engine.drop_database("shop").unwrap();
+                    }
+                    "options" => {
+                        let v = kimmy_core::ValidatorSpec {
+                            schema: bson::doc! { "required": ["v"] },
+                            level: kimmy_core::ValidationLevel::Strict,
+                            action: kimmy_core::ValidationAction::Error,
+                        };
+                        engine.set_validator("shop", "t", Some(v)).unwrap();
+                    }
+                    "indexes" => {
+                        engine
+                            .create_index(
+                                "shop",
+                                "t",
+                                vec![kimmy_storage::IndexField {
+                                    path: "v".into(),
+                                    descending: false,
+                                }],
+                                false,
+                                Some("v_1".into()),
+                            )
+                            .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Box::pin(async { kimmy_api::state::DdlConfirmation::default() })
+        }));
+
+        let res = server
+            .post(
+                "/v1/db/shop/coll/t/aggregate",
+                Some(&token),
+                json!({ "pipeline": [{ "$set": { "v": "new" } }, { "$out": "t" }] }),
+            )
+            .await;
+        assert_eq!(res.status, 409, "{case}: {:?}", res.body);
+        assert_eq!(res.body["error"], "out_target_changed", "{case}: {:?}", res.body);
+        assert_eq!(res.body["retry"], "no", "{case}: {:?}", res.body);
+
+        let readings = server.state.storage_readings().unwrap();
+        let metrics = server.state.metrics.render_with(&readings);
+        let expected_line =
+            format!("kimmy_out_target_changed_total{{what=\"{expected_what}\"}} 1\n");
+        assert!(metrics.contains(&expected_line), "{case}: missing `{expected_line}` in /metrics");
+    }
+}
+
+#[tokio::test]
+async fn replacing_out_succeeds_across_concurrent_out_and_reports_cluster_confirmation() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&token), json!({"name": "t"})).await;
+    server.post("/v1/db/shop/coll/t/docs", Some(&token), json!({"_id": 1, "v": "orig"})).await;
+
+    let confirmed_peer = kimmy_core::NodeId::from_bytes([1; 16]);
+    let pending_peer = kimmy_core::NodeId::from_bytes([2; 16]);
+    let refused_peer = kimmy_core::NodeId::from_bytes([3; 16]);
+    let seen_kinds = Arc::new(parking_lot::Mutex::new(Vec::<kimmy_core::OpKind>::new()));
+    let seen_kinds_c = Arc::clone(&seen_kinds);
+    server.state.set_ddl_confirmer(Arc::new(move |entry, _cap| {
+        seen_kinds_c.lock().push(entry.kind);
+        Box::pin(async move {
+            kimmy_api::state::DdlConfirmation {
+                confirmed: vec![confirmed_peer],
+                refused: vec![refused_peer],
+                pending: vec![(pending_peer, "timeout".into())],
+            }
+        })
+    }));
+
+    // A pending peer never stops the bind; the 200 body carries `confirmation`.
+    let res = server
+        .post(
+            "/v1/db/shop/coll/t/aggregate",
+            Some(&token),
+            json!({ "pipeline": [{ "$set": { "v": "v1" } }, { "$out": "t" }] }),
+        )
+        .await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+    assert_eq!(res.body["out"]["inserted"], 1, "{:?}", res.body);
+    assert_eq!(
+        res.body["confirmation"]["confirmed"],
+        json!([confirmed_peer.to_string()]),
         "{:?}",
         res.body
     );
-    let count = server.post("/v1/db/shop/coll/src/count", Some(&token), json!({})).await;
-    assert_eq!(count.body["count"], 1, "and nothing was written: {:?}", count.body);
+    assert_eq!(
+        res.body["confirmation"]["refused"],
+        json!([refused_peer.to_string()]),
+        "{:?}",
+        res.body
+    );
+    assert_eq!(
+        res.body["confirmation"]["pending"],
+        json!([{ "node": pending_peer.to_string(), "reason": "timeout" }]),
+        "{:?}",
+        res.body
+    );
+    assert_eq!(
+        *seen_kinds.lock(),
+        vec![kimmy_core::OpKind::CreateCollection, kimmy_core::OpKind::BindCollection],
+        "pushes stage creation before bind, then confirms BindCollection"
+    );
+    assert_eq!(sink_dump(&server, &token, "shop", "t").await, vec![json!({"_id": 1, "v": "v1"})]);
+}
+
+#[tokio::test]
+async fn replacing_out_fails_closed_on_clock_ahead_and_needs_only_write_grant() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&token), json!({"name": "t"})).await;
+    server.post("/v1/db/shop/coll/t/docs", Some(&token), json!({"_id": 1, "v": "orig"})).await;
+
+    // A user with only read + write (no ddl) may run a replacing $out on an existing populated target.
+    server
+        .post(
+            "/v1/users",
+            Some(&token),
+            json!({
+                "user": "rw_only",
+                "password": "rw-only-password-long",
+                "grants": [{ "db": "shop", "collection": "t", "actions": ["read", "write"] }]
+            }),
+        )
+        .await;
+    let rw = server.login("rw_only", "rw-only-password-long").await;
+    let ok = server
+        .post(
+            "/v1/db/shop/coll/t/aggregate",
+            Some(&rw),
+            json!({ "pipeline": [{ "$set": { "v": "by_rw" } }, { "$out": "t" }] }),
+        )
+        .await;
+    assert_eq!(ok.status, 200, "{:?}", ok.body);
+    assert_eq!(
+        sink_dump(&server, &token, "shop", "t").await,
+        vec![json!({"_id": 1, "v": "by_rw"})]
+    );
+
+    // Clock ahead: fails closed with 503 clock_ahead (retry: elsewhere) before staging.
+    server.state.engine.set_clock_offset_for_tests(-400_000);
+    let refused = server
+        .post(
+            "/v1/db/shop/coll/t/aggregate",
+            Some(&token),
+            json!({ "pipeline": [{ "$set": { "v": "never" } }, { "$out": "t" }] }),
+        )
+        .await;
+    assert_eq!(refused.status, 503, "{:?}", refused.body);
+    assert_eq!(refused.body["error"], "clock_ahead", "{:?}", refused.body);
+    assert_eq!(refused.body["retry"], "elsewhere", "{:?}", refused.body);
+    server.state.engine.set_clock_offset_for_tests(0);
+    assert_eq!(
+        sink_dump(&server, &token, "shop", "t").await,
+        vec![json!({"_id": 1, "v": "by_rw"})]
+    );
+}
+
+#[tokio::test]
+async fn replacing_out_past_stage_deadline_returns_503_timeout_and_abandons_stage() {
+    let server = Server::start_with_request_timeout(std::time::Duration::from_secs(10)).await;
+    let token = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&token), json!({"name": "t"})).await;
+    server.post("/v1/db/shop/coll/t/docs", Some(&token), json!({"_id": 1, "v": "orig"})).await;
+
+    let engine = Arc::clone(&server.state.engine);
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fired_c = Arc::clone(&fired);
+    server.state.set_ddl_confirmer(Arc::new(move |entry, _cap| {
+        if entry.kind == kimmy_core::OpKind::CreateCollection
+            && !fired_c.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            // Advance the logical clock past the 30s stage deadline (still well within the
+            // 300s clock-skew bound so clock_ahead does not fire) before bind_out_stage runs.
+            let peer = kimmy_core::NodeId::from_bytes([8; 16]);
+            engine.advance_clock_past(&kimmy_core::Stamp::new(
+                kimmy_core::Hlc::new(entry.stamp.hlc.wall_ms + 60_000, 0),
+                peer,
+                kimmy_core::Epoch::ZERO,
+            ));
+        }
+        Box::pin(async { kimmy_api::state::DdlConfirmation::default() })
+    }));
+
+    let res = server
+        .post(
+            "/v1/db/shop/coll/t/aggregate",
+            Some(&token),
+            json!({ "pipeline": [{ "$set": { "v": "late" } }, { "$out": "t" }] }),
+        )
+        .await;
+    assert_eq!(res.status, 503, "{:?}", res.body);
+    assert_eq!(res.body["error"], "timeout", "{:?}", res.body);
+    assert_eq!(sink_dump(&server, &token, "shop", "t").await, vec![json!({"_id": 1, "v": "orig"})]);
 }
 
 // -- The flip of a replacing `$out` buries a collection's vector shadow and tells the vector cache (ADR-272, decisions 5 and 12; Q6.5-2, B3) --

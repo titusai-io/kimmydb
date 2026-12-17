@@ -224,6 +224,9 @@ pub struct StorageReadings {
     /// Loss records of a swap's `field` cells this member did not keep since start, by reason (`Engine::out_loss_dropped`): the series
     /// `kimmy_out_loss_records_dropped_total{reason}`.
     pub out_loss_dropped: Vec<(&'static str, u64)>,
+    /// Replacing `$out` binds refused with `409 out_target_changed`, by cause (`Engine::out_target_changed`): the series
+    /// `kimmy_out_target_changed_total{what}`.
+    pub out_target_changed: Vec<(&'static str, u64)>,
     /// Replicated vector configurations this member discarded for a swapped name since start (`Engine::out_vector_config_discarded`): the
     /// series `kimmy_out_vector_config_discarded_total`.
     pub out_vector_config_discarded: u64,
@@ -477,6 +480,9 @@ pub struct MetricsSnapshot {
     /// Loss records not kept, in the order of `kimmy_storage::OUT_LOSS_DROP_REASONS`: the series
     /// `kimmy_out_loss_records_dropped_total{reason}`.
     pub out_loss_dropped: [u64; kimmy_storage::OUT_LOSS_DROP_REASONS.len()],
+    /// Replacing `$out` binds refused with `409 out_target_changed`, in the order of `kimmy_storage::OUT_TARGET_CHANGE_KINDS`:
+    /// the series `kimmy_out_target_changed_total{what}`.
+    pub out_target_changed: [u64; kimmy_storage::OUT_TARGET_CHANGE_KINDS.len()],
     /// Replicated vector configurations discarded for a swapped name: the series `kimmy_out_vector_config_discarded_total`.
     pub out_vector_config_discarded: u64,
     /// Documents a snapshot page carried that this member skipped, in the order of `kimmy_storage::SNAPSHOT_SKIP_LABELS`: the series
@@ -1703,6 +1709,10 @@ impl Metrics {
                 &kimmy_storage::OUT_LOSS_DROP_REASONS,
                 &readings.out_loss_dropped,
             ),
+            out_target_changed: labelled(
+                &kimmy_storage::OUT_TARGET_CHANGE_KINDS,
+                &readings.out_target_changed,
+            ),
             out_vector_config_discarded: readings.out_vector_config_discarded,
             snapshot_documents_skipped: labelled(
                 &kimmy_storage::SNAPSHOT_SKIP_LABELS,
@@ -2113,6 +2123,9 @@ impl Metrics {
              # HELP kimmy_out_vector_config_discarded_total Replicated vector configurations and removals of one that this member discarded because a replacing `$out` has swapped the name (ADR-272, decision 12: a swapped name keeps no vector configuration in this release): one per delivery, so an entry that arrives twice counts twice. A configuration of a name that only has a stage held, or a binding known ahead of its position, is applied and counts none. This member's own count. Not part of any state, and not replicated.\n\
              # TYPE kimmy_out_vector_config_discarded_total counter\n\
              kimmy_out_vector_config_discarded_total {out_vector_config_discarded}\n\
+             # HELP kimmy_out_target_changed_total Replacing `$out` binds this member aborted with `409 out_target_changed` because the target collection changed while the stage was built (ADR-272), by what changed: `dropped` (the target or its database was dropped), `options` (merge policy, conflict retention/cap, or validator changed) and `indexes` (an index was added, dropped or changed, or the target was created while absent). Does not count `503 swap_in_progress` refusals. This member's own count. Not part of any state, and not replicated.\n\
+             # TYPE kimmy_out_target_changed_total counter\n\
+             {out_target_changed_lines}\
              # HELP kimmy_commits Durable write transactions committed by the storage engine.\n\
              # TYPE kimmy_commits counter\n\
              kimmy_commits {commits}\n\
@@ -2788,6 +2801,17 @@ impl Metrics {
                         .find(|(label, _)| label == cause)
                         .map_or(0, |(_, n)| *n);
                     format!("kimmy_out_buried_total{{cause=\"{cause}\"}} {n}\n")
+                })
+                .collect::<String>(),
+            out_target_changed_lines = kimmy_storage::OUT_TARGET_CHANGE_KINDS
+                .iter()
+                .map(|what| {
+                    let n = readings
+                        .out_target_changed
+                        .iter()
+                        .find(|(label, _)| label == what)
+                        .map_or(0, |(_, n)| *n);
+                    format!("kimmy_out_target_changed_total{{what=\"{what}\"}} {n}\n")
                 })
                 .collect::<String>(),
             // Every kind always has its sample, at zero before anything was reported, so a rate over it is defined.
@@ -3919,6 +3943,7 @@ mod tests {
             out_loss_records: vec![("late_write", 8_221), ("snapshot_delete", 8_222)],
             out_loss_dropped: vec![("outranked", 8_223), ("evicted", 8_224)],
             out_vector_config_discarded: 8_231,
+            out_target_changed: vec![("dropped", 8_233), ("options", 8_234), ("indexes", 8_235)],
             register_state_skipped_busy: 8_232,
             snapshot_documents_skipped: vec![("true", 8_241), ("false", 8_242)],
             snapshot_register_carry_bytes: 8_251,
@@ -4046,6 +4071,11 @@ kimmy_out_buried_total{cause=\"drop\"} 8214
 # HELP kimmy_out_vector_config_discarded_total Replicated vector configurations and removals of one that this member discarded because a replacing `$out` has swapped the name (ADR-272, decision 12: a swapped name keeps no vector configuration in this release): one per delivery, so an entry that arrives twice counts twice. A configuration of a name that only has a stage held, or a binding known ahead of its position, is applied and counts none. This member's own count. Not part of any state, and not replicated.
 # TYPE kimmy_out_vector_config_discarded_total counter
 kimmy_out_vector_config_discarded_total 8231
+# HELP kimmy_out_target_changed_total Replacing `$out` binds this member aborted with `409 out_target_changed` because the target collection changed while the stage was built (ADR-272), by what changed: `dropped` (the target or its database was dropped), `options` (merge policy, conflict retention/cap, or validator changed) and `indexes` (an index was added, dropped or changed, or the target was created while absent). Does not count `503 swap_in_progress` refusals. This member's own count. Not part of any state, and not replicated.
+# TYPE kimmy_out_target_changed_total counter
+kimmy_out_target_changed_total{what=\"dropped\"} 8233
+kimmy_out_target_changed_total{what=\"options\"} 8234
+kimmy_out_target_changed_total{what=\"indexes\"} 8235
 # HELP kimmy_commits Durable write transactions committed by the storage engine.
 # TYPE kimmy_commits counter
 kimmy_commits 44
@@ -5338,6 +5368,12 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             "kimmy_out_vector_config_discarded_total {}\n",
             s.out_vector_config_discarded
         ));
+        for (slot, what) in kimmy_storage::OUT_TARGET_CHANGE_KINDS.iter().enumerate() {
+            expect(&format!(
+                "kimmy_out_target_changed_total{{what=\"{what}\"}} {}\n",
+                s.out_target_changed[slot]
+            ));
+        }
         for (slot, label) in kimmy_storage::LIFE_BURIAL_LABELS.iter().enumerate() {
             expect(&format!(
                 "kimmy_register_life_burials_total{{by=\"{label}\"}} {}\n",
@@ -6021,6 +6057,8 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
                 + kimmy_storage::OUT_LOSS_DROP_REASONS.len()
                 // The vector configurations discarded for a swapped name (ADR-272, decision 12; Q6.5-4).
                 + 1
+                // Replacing `$out` target-changed refusals, by what changed (ADR-272).
+                + kimmy_storage::OUT_TARGET_CHANGE_KINDS.len()
                 // Vectors made from what a drop removed (ADR-231): not sent to be made, refused, and a client's removed.
                 + 3
                 // The vector records held aside, what became of them, by outcome, and the rows skipped (ADR-287).
@@ -6922,6 +6960,10 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             page.contains("kimmy_out_vector_config_discarded_total 0\n"),
             "no `kimmy_out_vector_config_discarded_total 0` in the page at rest"
         );
+        for what in kimmy_storage::OUT_TARGET_CHANGE_KINDS {
+            let line = format!("kimmy_out_target_changed_total{{what=\"{what}\"}} 0\n");
+            assert!(page.contains(&line), "no `{line}` in the page at rest");
+        }
         for label in kimmy_storage::SNAPSHOT_SKIP_LABELS {
             let line =
                 format!("kimmy_snapshot_documents_skipped_total{{within_grant=\"{label}\"}} 0\n");
@@ -6950,6 +6992,11 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             page.matches("kimmy_out_loss_records_dropped_total{").count(),
             2,
             "the two reasons and no `other`"
+        );
+        assert_eq!(
+            page.matches("kimmy_out_target_changed_total{").count(),
+            3,
+            "the three causes and no `other`"
         );
     }
 

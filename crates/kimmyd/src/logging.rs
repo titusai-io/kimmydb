@@ -342,6 +342,28 @@ impl TelemetryGuard {
             "Replicated vector configurations and removals this member discarded because a replacing $out has swapped the name. One per delivery. This member's own count.",
             |s| s.out_vector_config_discarded
         );
+        // `kimmy_out_target_changed_total{what}` (ADR-272): one instrument per cause, in the order of `OUT_TARGET_CHANGE_KINDS`.
+        observe!(
+            u64_observable_counter,
+            "kimmy.out_target_changed.dropped",
+            "{refusal}",
+            "Replacing $out binds aborted with 409 out_target_changed because the target collection or its database was dropped while the stage was built.",
+            |s| s.out_target_changed[0]
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.out_target_changed.options",
+            "{refusal}",
+            "Replacing $out binds aborted with 409 out_target_changed because the target collection's options changed while the stage was built.",
+            |s| s.out_target_changed[1]
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.out_target_changed.indexes",
+            "{refusal}",
+            "Replacing $out binds aborted with 409 out_target_changed because the target collection's indexes changed or the target was created while the stage was built.",
+            |s| s.out_target_changed[2]
+        );
         // `kimmy_conflicts_resolved_total{kind}` (Q7 Step 4, C8): one instrument per kind, in the order of `LossKind::ALL` (the order
         // the snapshot's array is filled in), spelled in snake case as `kimmy.catching_up.*` is.
         observe!(
@@ -3843,6 +3865,15 @@ mod tests {
             discarded.ends_with("|s|s.out_vector_config_discarded"),
             "kimmy.out_vector_config_discarded reads the discard count: {discarded}"
         );
+        for (slot, what) in kimmy_storage::OUT_TARGET_CHANGE_KINDS.iter().enumerate() {
+            let name = format!("kimmy.out_target_changed.{what}");
+            let call = instrument_call(&name);
+            let want = format!("|s|s.out_target_changed[{slot}]");
+            assert!(
+                call.ends_with(&want),
+                "{name} does not read slot {slot}, the slot of `{what}`: {call}"
+            );
+        }
     }
 
     #[test]
