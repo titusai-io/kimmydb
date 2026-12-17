@@ -9024,6 +9024,13 @@ impl Engine {
         self.resolve_in(&txn, db, name)
     }
 
+    /// The stamp of the newest register event stored for `name` on this member (a binding, a recreation or a logical drop),
+    /// or `None` for a name that has none: what a paged cursor's binding is judged against when the name shows no visible event.
+    pub fn newest_register_event(&self, db: &str, name: &str) -> Result<Option<Stamp>> {
+        let txn = self.db.begin_read()?;
+        crate::register::newest_stored_event_read(&txn, db, name)
+    }
+
     /// [`Self::resolve`] for a WRITE (ADR-272, decision 7; D10): the same resolution, refused with
     /// [`StorageError::NameSuperseded`] when this member knows of a register event that supersedes the physical the name answers
     /// from and has not made a newer one visible. A name that is absent answers as an absent collection, as it does for a read.
