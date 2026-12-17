@@ -155,6 +155,7 @@ pub fn state_with_policies(
         expiry_off: std::sync::OnceLock::new(),
         webhook_margin_warning: std::sync::OnceLock::new(),
         aggregate_memory: std::sync::OnceLock::new(),
+        out_stage_budget: parking_lot::Mutex::new(None),
     }))
 }
 
