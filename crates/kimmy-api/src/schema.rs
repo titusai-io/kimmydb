@@ -67,6 +67,25 @@ struct FieldStats {
     example: Option<Bson>,
 }
 
+/// The key of a describe answer that names the physical collection the name is served from on this member: the id of that
+/// collection, as 16 lowercase hex digits (ADR-272, decision 15). The id is opaque and names no stage; it is the same on every
+/// member that serves the same physical, and it changes on every swap and on every recreation of the name, so a client that
+/// reads it before and after a step knows whether the name is now served from another physical.
+pub const PHYSICAL_ID_FIELD: &str = "physicalId";
+
+/// The key of a describe answer that lists this member's unbound stages of the collection (ADR-272, decision 15).
+pub const UNBOUND_STAGES_FIELD: &str = "unboundStages";
+
+/// Who asked for a description. A stage is not in MCP (ADR-272, decision 15), so the answer an MCP tool or resource embeds carries
+/// no `unboundStages` and no `physicalId`, and the member reads no stage for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Surface {
+    /// The HTTP route `GET /v1/db/{db}/coll/{coll}/describe`.
+    Http,
+    /// An MCP tool or resource.
+    Mcp,
+}
+
 pub fn describe_collection(
     state: &SharedState,
     auth: &Auth,
@@ -74,6 +93,7 @@ pub fn describe_collection(
     coll: &str,
     sample_size: Option<usize>,
     include_examples: bool,
+    surface: Surface,
 ) -> Result<Value, ApiError> {
     let meta = authorize(state, auth, Action::Read, db, coll)?;
     let limit = sample_limit(sample_size)?;
@@ -117,14 +137,19 @@ pub fn describe_collection(
 
     let mut indexes = Vec::with_capacity(meta.indexes.len());
     // Each count walks its run of the index, which can be every document
-    // (ADR-199), and any alive unbound stages of this logical name are scanned
-    // for their document count and bytes off the worker (ADR-272, decision 15).
+    // (ADR-199). The unbound stages of the name are found by a prefix of its stage names and a point read of each, with no
+    // document read (ADR-272, decision 15); an MCP answer reads none.
     let unbound_stages = kimmy_storage::blocking(|| {
         let _deadline = crate::limits::deadline_scope();
         for index in &meta.indexes {
             indexes.push(index_to_json(index, state.engine.unkeyed_count(&meta, index.id)?));
         }
-        state.engine.unbound_stages_for(db, coll, kimmy_storage::WalkScope::Request)
+        match surface {
+            Surface::Http => {
+                state.engine.unbound_stages_for(db, coll, kimmy_storage::WalkScope::Request)
+            }
+            Surface::Mcp => Ok(Vec::new()),
+        }
     })?;
 
     let mut body = json!({
@@ -161,6 +186,10 @@ pub fn describe_collection(
     if let Value::Object(validator) = crate::validator::describe_json(&meta) {
         body.as_object_mut().expect("an object").extend(validator);
     }
+    if surface == Surface::Http {
+        // The physical the name is served from, as its id (never its name, which a stage's would leak).
+        body[PHYSICAL_ID_FIELD] = Value::String(format!("{:016x}", meta.id.0));
+    }
     // Alive, unbound staging copies for this logical name on this member (ADR-272, decision 15).
     if !unbound_stages.is_empty() {
         let now_ms = kimmy_storage::physical_now_ms();
@@ -178,13 +207,11 @@ pub fn describe_collection(
                     "agePastDeadlineSeconds": age_past_deadline_secs,
                     "documents": stage.documents,
                     "bytes": stage.bytes,
-                    "removal": format!(
-                        "removed by the next `$out` or drop of `{coll}` stamped after `{deadline}`"
-                    ),
+                    "removal": kimmy_core::swap::stage_removal_text(coll, &format!("`{deadline}`")),
                 })
             })
             .collect();
-        body["unboundStages"] = Value::Array(stages);
+        body[UNBOUND_STAGES_FIELD] = Value::Array(stages);
     }
     Ok(body)
 }

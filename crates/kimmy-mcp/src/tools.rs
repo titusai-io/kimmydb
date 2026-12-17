@@ -519,6 +519,7 @@ impl KimmyMcp {
                 &args.collection,
                 args.sample,
                 true,
+                schema::Surface::Mcp,
             ),
         )
     }

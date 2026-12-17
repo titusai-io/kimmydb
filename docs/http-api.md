@@ -607,19 +607,33 @@ absent rather than `null`.
 the node, not the collection, and is repeated here so the one call made before
 writing already says what an acknowledged write means.
 
+`physicalId` is the id of the physical collection the name is served from on this
+member, as 16 lowercase hex digits. It is opaque and names no stage, it is the same
+on every member that serves the same physical, and it changes on every swap of the
+name by a replacing `$out` and on every recreation of it after a drop, so a client
+that reads it before and after a step knows whether the name is now served from
+another physical.
+
 When this member holds any alive, **unbound staging copies** for the collection
 (in-flight or orphaned replacing `$out` stages that no valid binding known on
 this member names; [ADR-272](decisions.md), decision 15), the answer carries
 `unboundStages`: an array of objects, one per stage, each with `physical` (the
 stage's hidden physical name), `node` and `epoch` (the creating origin),
-`created` (the creation HLC), `deadline` (the clamped deadline HLC),
-`agePastDeadlineSeconds` (whole seconds past `deadline`, `0` before it),
-`documents` (live documents stored in the stage), `bytes` (stored bytes in
-`DOCS`), and `removal` (`removed by the next \`$out\` or drop of \`<name>\` stamped after \`<deadline>\``).
+`created` (the creation HLC, as `wall_ms.counter`), `deadline` (the clamped
+deadline HLC, in the same form), `agePastDeadlineSeconds` (whole seconds past
+`deadline` on this member's clock, `0` before it), `documents` (live documents
+stored in the stage), `bytes` (stored bytes in `DOCS`, keys and values only, as
+this member last measured them: at start and in each retention pass, so a stage
+that is still filling can read less than it holds), and `removal`, which is the
+sentence ``removed by the next `$out`, drop or creation of `<name>` made after
+`<deadline>` ``. A stage whose name was dropped within its deadline is not listed
+here, since the name answers `404`: the gauges show it, and creating the name
+again or running the `$out` again removes it. `describe` reads no document of a
+stage and walks no history, however many replacing `$out`s have run.
 Absent when this member holds no unbound stage for the collection.
 
-The same information backs the MCP `describe_collection` tool; see
-[MCP](mcp.md).
+**The MCP `describe_collection` tool and the `kimmy://` resources leave out
+`unboundStages` and `physicalId`**: a stage is not in MCP; see [MCP](mcp.md).
 
 ---
 

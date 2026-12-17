@@ -57,6 +57,17 @@ pub fn stage_name(logical: &str, stamp: &Stamp) -> String {
     name
 }
 
+/// What `after` names in the removal text of a stage the reader holds no deadline for: the stage's own deadline.
+pub const STAGE_DEADLINE_WORDS: &str = "the stage's deadline";
+
+/// When a hidden staging copy of `logical` is removed (ADR-272, decision 15): the ONE sentence that describe's `removal`, the
+/// refusal of a schema change addressed to a stage and the documentation all carry. `after` says the deadline, either
+/// [`STAGE_DEADLINE_WORDS`] or the stage's own deadline set in backticks. A creation of the name is the only removal that
+/// follows a drop of it, so it is named as the drop and the `$out` are.
+pub fn stage_removal_text(logical: &str, after: &str) -> String {
+    format!("removed by the next `$out`, drop or creation of `{logical}` made after {after}")
+}
+
 /// What a recreation's physical name contains: `{name}.__rc.{stamp}` (ADR-272, decision 6). Every recreate of a once-swapped
 /// name makes a NEW physical collection named by its own event, so that its birth is its stamp and the id of an earlier life
 /// is never reused: reusing one makes the physical's birth depend on arrival order. The name is hidden as a stage's is; the
@@ -399,6 +410,18 @@ impl RegisterEvent {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_removal_sentence_is_pinned_verbatim() {
+        assert_eq!(
+            stage_removal_text("orders", STAGE_DEADLINE_WORDS),
+            "removed by the next `$out`, drop or creation of `orders` made after the stage's deadline"
+        );
+        assert_eq!(
+            stage_removal_text("orders", "`7.0`"),
+            "removed by the next `$out`, drop or creation of `orders` made after `7.0`"
+        );
+    }
+
     use super::*;
     use crate::merge_state::MAX_LOSS_CUT;
     use crate::{Epoch, NodeId};

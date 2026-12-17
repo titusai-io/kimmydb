@@ -5087,10 +5087,12 @@ components:
     CollectionDescription:
       type: object
       required:
-        [database, collection, documentCount, sampled, fields, indexes, vector, nodeDurability, mergePolicy, mergePolicyGuidance]
+        [database, collection, documentCount, sampled, fields, indexes, vector, nodeDurability, mergePolicy, mergePolicyGuidance, physicalId]
       properties:
         database: { type: string }
-        collection: { type: string }
+        collection:
+          type: string
+          description: The logical name asked for, never the hidden physical collection it is served from.
         documentCount: { type: integer }
         mergePolicy: { $ref: "#/components/schemas/MergePolicy" }
         mergePolicyGuidance:
@@ -5144,12 +5146,21 @@ components:
           oneOf:
             - $ref: "#/components/schemas/VectorConfig"
             - type: "null"
+        physicalId:
+          type: string
+          pattern: "^[0-9a-f]{16}$"
+          description: |
+            The id of the physical collection the name is served from on this
+            member, as 16 lowercase hex digits (ADR-272, decision 15). Opaque,
+            and the same on every member that serves the same physical. It
+            changes on every swap of the name by a replacing `$out` and on every
+            recreation after a drop. Not in MCP.
         unboundStages:
           type: array
           description: |
             Alive, unbound staging copies of a replacing `$out` held on this
             member for this logical collection (ADR-272, decision 15). Omitted
-            when none is held.
+            when none is held, and not in MCP.
           items:
             type: object
             required:
@@ -5158,11 +5169,18 @@ components:
               physical: { type: string }
               node: { type: string }
               epoch: { type: string }
-              created: { type: string }
-              deadline: { type: string }
-              agePastDeadlineSeconds: { type: integer }
-              documents: { type: integer }
-              bytes: { type: integer }
+              created:
+                type: string
+                description: The creation HLC, as `wall_ms.counter`.
+              deadline:
+                type: string
+                description: The clamped deadline HLC, as `wall_ms.counter`.
+              agePastDeadlineSeconds: { type: integer, minimum: 0 }
+              documents: { type: integer, minimum: 0 }
+              bytes:
+                type: integer
+                minimum: 0
+                description: Keys and values of the stage's rows, as this member last measured them.
               removal: { type: string }
 
     VectorConfig:

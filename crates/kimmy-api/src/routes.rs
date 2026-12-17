@@ -1581,7 +1581,15 @@ async fn describe_collection(
     Path((db, coll)): Path<(String, String)>,
     QueryParams(q): QueryParams<DescribeQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(crate::schema::describe_collection(&state, &auth, &db, &coll, q.sample, q.examples)?))
+    Ok(Json(crate::schema::describe_collection(
+        &state,
+        &auth,
+        &db,
+        &coll,
+        q.sample,
+        q.examples,
+        crate::schema::Surface::Http,
+    )?))
 }
 
 // ---------------------------------------------------------------------------
