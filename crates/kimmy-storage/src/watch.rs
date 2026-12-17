@@ -3129,18 +3129,9 @@ impl Engine {
         if crate::ended_marks::marks_of(&txn, id)?.by_register.is_none() {
             return Ok(false);
         }
-        let Ok(names) = txn.open_table(tables::REGISTER_NAMES) else {
+        let Some((db, logical, _physical)) = crate::register::names_for_id_read(&txn, id)? else {
             return Ok(false);
         };
-        let key = id.0.to_be_bytes();
-        let Some(raw) = names.get(key.as_slice())? else {
-            return Ok(false);
-        };
-        let Ok((db, logical, _physical)) = crate::register::names_of(&key, raw.value()) else {
-            return Ok(false);
-        };
-        drop(raw);
-        drop(names);
         drop(txn);
         let view = self.webhook_collection_view(&db, &logical)?;
         Ok(view.cause == crate::RemovalCause::Replaced
