@@ -69,6 +69,7 @@ mod compact;
 mod counter;
 mod floor;
 mod join;
+mod late;
 pub mod loss_cut;
 mod loss_event;
 mod ord;
@@ -94,6 +95,8 @@ mod depth_tests;
 mod floor_tests;
 #[cfg(test)]
 mod hand_built;
+#[cfg(test)]
+mod late_tests;
 #[cfg(test)]
 mod loss_cap_tests;
 #[cfg(test)]
@@ -135,6 +138,7 @@ mod work_tests;
 pub use codec::{DecodeError, V1CannotHold};
 pub use counter::Num;
 pub use join::{InvalidIntBound, InvalidLossLimits, JoinOptions, LossCounts, join, join_counted};
+pub use late::{LateCell, late_cells};
 pub use ord::{
     Cand, FieldOrd, Floor, OrdAt, OrdEvent, OrdMode, OrderedValue, ord_events, ord_join,
 };

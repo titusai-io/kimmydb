@@ -4,12 +4,10 @@
 //!
 //! Design: the reviewed design note of phase F. Decisions the note marks ASSUMED are marked here too.
 
-use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use kimmy_core::merge_state::{
-    JoinOptions, LossAt, LossValue, MStamp, MergeState, Path, Value, Writer, join, join_counted,
-    loss_cut,
+    JoinOptions, LossAt, LossValue, MergeState, Path, Value, Writer, join, join_counted,
 };
 
 use crate::entry::*;
@@ -217,10 +215,6 @@ pub struct LateCell {
     pub value: String,
 }
 
-fn is_marker(v: &Value) -> bool {
-    matches!(v, Value::Map | Value::ImplicitMap)
-}
-
 /// A loss record's value as the oracle compares it. A value that main's cut kept only a part of (`CutValue`,
 /// `CutFields`) renders as itself, apart from the uncut form: the model's rendering of a lost value is "not yet cut", so
 /// a cut value must never compare equal to one, or a truncated value would pass as the whole (`is_cut` counts them).
@@ -261,53 +255,26 @@ pub fn rendered_loss(v: &LossValue) -> String {
     render_loss(v)
 }
 
-/// The writes of a state that are after `after` (the earliest superseding event): its registers, its counter slots, its
-/// deletes and the losers its join recorded (`MergeState.losses`: a loss record names a write whose cell the state no
-/// longer holds). `only`: restrict to the cells of one write (an entry's own write); with `None` every late cell (a page
-/// version, ASSUMED: evaluated cell by cell, design note 1.4).
+/// The writes of a state that are after `after` (the earliest superseding event): the product's own `late_cells`
+/// (`kimmy_core::merge_state::late_cells`, the one copy of the rule), with each cell's value rendered as the oracle compares it. A
+/// delete keeps no value and renders as `deleted`. `only`: restrict to the cells of one write (an entry's own write); with `None`
+/// every late cell (a page version, ASSUMED: evaluated cell by cell, design note 1.4).
 ///
 /// A cell's value is the one its loss record keeps, cut as Q7 cuts a record's value (`loss_cut`, `cut`): a register's value or a
 /// life's field order read from the state renders as the record of the same cell in a joined state's `losses` does, so a record's
 /// body is a function of its key whichever member mints it, and from whichever of the two it reads the cell.
 pub fn late_cells(st: &MergeState, after: Stamp, only: Option<Stamp>, cut: usize) -> Vec<LateCell> {
-    let want = |s: &MStamp| *s > after && only.is_none_or(|o| o == *s);
-    let mut out: BTreeMap<(Option<Path>, Stamp), String> = BTreeMap::new();
-    for ((_, path), r) in st.regs.iter() {
-        if want(&r.stamp) && !is_marker(&r.value) {
-            out.entry((Some(path.clone()), r.stamp))
-                .or_insert_with(|| render_loss(&loss_cut::cut_value(&r.value, cut)));
-        }
-    }
-    for ((_, path, _, _), s) in st.slots.iter() {
-        if want(&s.stamp) {
-            out.entry((Some(path.clone()), s.stamp)).or_insert_with(|| format!("{:?}", s.total));
-        }
-    }
-    // an insert is also a write of the whole document (Q7's `insertLost` names it at the document level, with the field
-    // list); a life's stamp is the insert's stamp
-    for (ls, life) in st.lives.iter() {
-        if want(ls) {
-            out.entry((None, *ls))
-                .or_insert_with(|| render_loss(&loss_cut::cut_fields(&life.order, cut)));
-        }
-    }
-    for d in st.deletes.keys() {
-        if want(d) {
-            out.entry((None, *d)).or_insert_with(|| "deleted".to_string());
-        }
-    }
-    if only.is_none() {
-        for (k, v) in st.losses.iter() {
-            if want(&k.stamp) {
-                let path = match &k.at {
-                    LossAt::Document => None,
-                    LossAt::Field(p) => Some(p.clone()),
-                };
-                out.entry((path, k.stamp)).or_insert_with(|| render_loss(v));
-            }
-        }
-    }
-    out.into_iter().map(|((path, stamp), value)| LateCell { path, stamp, value }).collect()
+    kimmy_core::merge_state::late_cells(st, &after, only.as_ref(), cut)
+        .into_iter()
+        .map(|cell| LateCell {
+            path: match cell.at {
+                LossAt::Document => None,
+                LossAt::Field(path) => Some(path),
+            },
+            stamp: cell.stamp,
+            value: cell.value.as_ref().map_or_else(|| "deleted".to_string(), render_loss),
+        })
+        .collect()
 }
 
 /// The body of a loss record: the lost value cut at 64 B, with a `truncated` marker line when it was cut.
