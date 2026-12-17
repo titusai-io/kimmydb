@@ -530,6 +530,47 @@ fn bind_refuses_with_clock_ahead_when_own_stamps_would_be_refused() {
     assert_eq!(oplog_abandon_count(&e), 0, "no abandon is minted while own stamps are refused");
 }
 
+/// Two members that share a target `orders` holding one document, as a replacing `$out` on either finds it.
+fn two_members_sharing_a_target() -> (Engine, tempfile::TempDir, Engine, tempfile::TempDir) {
+    use crate::gone_arm_guard_tests::{everything, window};
+    let (a, da) = engine();
+    let (b, db) = engine();
+    let target = a.create_collection("app", "orders").unwrap();
+    a.insert(&target, doc! { "_id": 1, "v": "old" }).unwrap();
+    window(&b, &everything(&a));
+    (a, da, b, db)
+}
+
+/// A peer binds its own `$out` above this writer's stage deadline. The member's own bind then answers the deadline, as any bind
+/// of a stage past its deadline does: never a corruption error (and no assertion in a debug build), because a peer's clock running
+/// ahead is an ordinary event and not a bug of the executor. The peer's binding buried the stage, so there is nothing left to abandon.
+#[test]
+fn a_peers_binding_above_the_deadline_makes_the_bind_a_deadline_refusal_and_never_corruption() {
+    use crate::gone_arm_guard_tests::{everything, window};
+    let (a, _da, b, _db) = two_members_sharing_a_target();
+    let short = Hlc::new(physical_now_ms() + 150, 0);
+    let mine = a.begin_out_stage("app", "orders", MergePolicy::Document, short, true).unwrap();
+    let mine_physical = mine.physical().to_string();
+    let theirs =
+        b.begin_out_stage("app", "orders", MergePolicy::Document, future_deadline(), true).unwrap();
+    b.insert(theirs.stage_meta(), doc! { "_id": 2 }).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    b.bind_out_stage(theirs).unwrap();
+    window(&a, &everything(&b));
+    assert!(
+        a.get_collection("app", &mine_physical).is_err(),
+        "premise: the peer's binding above the deadline buried this member's stage"
+    );
+
+    let refused = a.bind_out_stage(mine);
+    assert!(
+        matches!(refused, Err(StorageError::Core(kimmy_core::Error::DeadlineExceeded))),
+        "expected DeadlineExceeded, got {refused:?}"
+    );
+    assert_eq!(oplog_bind_count(&a), 1, "only the peer's binding is in the log");
+    assert_eq!(oplog_abandon_count(&a), 0, "a buried stage is not abandoned again");
+}
+
 /// Suppress unused import warning on CollectionBind in tests that don't directly construct it.
 #[test]
 fn collection_bind_payload_round_trips() {

@@ -8111,6 +8111,34 @@ impl Engine {
         let already_bound = timeline.earliest_binding_of(physical).is_some()
             || parked.earliest_binding_of(physical).is_some();
 
+        // A refusal that is an ordinary event comes before the single-binding guard, which refuses what only a bug of the executor
+        // can reach: a stage this member made, never bound and never abandoned, whose deadline has passed here (a peer whose clock is
+        // ahead bound above it and buried it, or this member's own clock ran past it) is the deadline's refusal, whether or not the stage
+        // still stands. The stage is abandoned where it stands; a buried one has nothing left to abandon.
+        let bind_stamp = self.next_stamp_above(stage_row.as_ref().map(|row| row.meta.created));
+        if let Some(row) = &stage_row
+            && row.meta.created.origin() == self.origin()
+            && !already_bound
+            && row.abandoned.is_none()
+            && !kimmy_core::register_state::valid_binding(
+                &bind_stamp,
+                &row.meta.created,
+                &row.meta.info,
+            )
+        {
+            if stage_meta.is_some() {
+                let entry =
+                    self.abandon_stage_in_txn(&mut txn, db, logical, physical, row.meta.created)?;
+                txn.commit()?;
+                self.publish(vec![entry]);
+            } else {
+                txn.abort()?;
+            }
+            self.stage_book.settle(db, physical);
+            *settled = true;
+            return Err(CoreError::DeadlineExceeded.into());
+        }
+
         let (stage_row, stage_meta) = match (stage_row, stage_meta) {
             (Some(row), Some(meta))
                 if row.meta.created.origin() == self.origin()
@@ -8159,22 +8187,6 @@ impl Engine {
                 return Err(StorageError::Corrupt(why));
             }
         };
-
-        // Helper closure-style abandon on any bind refusal: always flushed in this transaction.
-        let bind_stamp = self.next_stamp_above(Some(stage_row.meta.created));
-        if !kimmy_core::register_state::valid_binding(
-            &bind_stamp,
-            &stage_row.meta.created,
-            &stage_row.meta.info,
-        ) {
-            let entry =
-                self.abandon_stage_in_txn(&mut txn, db, logical, physical, stage_row.meta.created)?;
-            txn.commit()?;
-            self.stage_book.settle(db, physical);
-            *settled = true;
-            self.publish(vec![entry]);
-            return Err(CoreError::DeadlineExceeded.into());
-        }
 
         // Resolve the target's currently visible physical inside this write transaction.
         let target_now = Self::resolve_visible_in_write(&txn, db, logical, &timeline)?;
