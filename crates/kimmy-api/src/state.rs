@@ -157,6 +157,9 @@ pub struct AppState {
     /// (ADR-269). Set once at startup from `aggregate.memory_limit_bytes` and
     /// `aggregate.memory_pool_bytes`; unset reads as the defaults.
     pub(crate) aggregate_memory: std::sync::OnceLock<crate::limits::AggregateMemory>,
+    /// What a replacing `$out` is given to bind its stage in, in place of what its request has left, for the tests that need a
+    /// request whose time is short or long next to the bind's own look at the clock. Unset in a running node.
+    pub(crate) out_stage_budget: parking_lot::Mutex<Option<std::time::Duration>>,
 }
 
 /// A peer that has been away longer than tombstone retention.
@@ -399,6 +402,12 @@ impl AppState {
                 reading
             },
         })
+    }
+
+    /// Give every replacing `$out` this much time to bind its stage, whatever its request has left; `None` puts the request's own
+    /// time back. For the tests of how a stage's deadline and a request's deadline meet.
+    pub fn set_out_stage_budget_for_tests(&self, budget: Option<std::time::Duration>) {
+        *self.out_stage_budget.lock() = budget;
     }
 
     /// Install the schema-change confirmer, once, when clustering is up.

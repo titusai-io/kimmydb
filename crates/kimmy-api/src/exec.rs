@@ -2788,24 +2788,36 @@ pub async fn aggregate_database_held(
         if sink.as_ref().is_some_and(|s| s.replacing) {
             state.engine.refuse_ddl_if_own_stamps_would_be_refused()?;
         }
-        let body = all_stages.len() - usize::from(sink.is_some());
-        let sink =
-            sink.map(|sink| (sink, all_stages.last().expect("a sink is a stage of the pipeline")));
-        let outcome = {
-            let _memo = resolve_memo::Scope::begin_bare();
-            finish_pipeline(
-                state,
-                auth,
-                db,
-                &all_stages[..body],
-                Vec::new(),
-                &limits,
-                sink,
-                None,
-                Shape::Body,
-            )?
-        };
-        finish_outcome(state, outcome).await
+        // Made before the pipeline reads, and abandoned by the request if it fails before the sink takes it (ADR-272, decision 1)
+        let stage = sink.as_ref().map(|plan| plan.stage.clone());
+        if let Some(plan) = &sink {
+            begin_stage_before_the_read(state, plan)?;
+        }
+        let ran = async {
+            let body = all_stages.len() - usize::from(sink.is_some());
+            let sink = sink
+                .map(|sink| (sink, all_stages.last().expect("a sink is a stage of the pipeline")));
+            let outcome = {
+                let _memo = resolve_memo::Scope::begin_bare();
+                finish_pipeline(
+                    state,
+                    auth,
+                    db,
+                    &all_stages[..body],
+                    Vec::new(),
+                    &limits,
+                    sink,
+                    None,
+                    Shape::Body,
+                )?
+            };
+            finish_outcome(state, outcome).await
+        }
+        .await;
+        if ran.is_err() {
+            abandon_unspent_stage(state, stage.as_ref());
+        }
+        ran
     }
     .instrument(op_span("aggregate", db, None))
     .await?;
@@ -2832,61 +2844,76 @@ async fn aggregate_run_held(
     if sink.as_ref().is_some_and(|s| s.replacing) {
         state.engine.refuse_ddl_if_own_stamps_would_be_refused()?;
     }
-    let body = all_stages.len() - usize::from(sink.is_some());
-    let stages = &all_stages[..body];
+    // The stage of a replacing `$out` is made before the pipeline reads, as the target stands now, so that a definition made on the
+    // target while the pipeline reads is one the bind meets (ADR-272, decision 1). From here the request abandons the stage if it
+    // fails before the sink takes it.
+    let stage = sink.as_ref().map(|plan| plan.stage.clone());
+    if let Some(plan) = &sink {
+        begin_stage_before_the_read(state, plan)?;
+    }
+    let ran = async {
+        let body = all_stages.len() - usize::from(sink.is_some());
+        let stages = &all_stages[..body];
 
-    let sink =
-        sink.map(|sink| (sink, all_stages.last().expect("a sink is a stage of the pipeline")));
+        let sink =
+            sink.map(|sink| (sink, all_stages.last().expect("a sink is a stage of the pipeline")));
 
-    // A `$vectorSearch` first stage is the source (ADR-216): the hits, as
-    // documents, take the collection scan's place. It needs `search` as well
-    // as the `read` above, and `k` bounds what enters the pipeline.
-    if let Some(aggregate::Stage::VectorSearch(spec)) = stages.first() {
-        let docs = crate::vectors::stage_documents(state, auth, db, coll, spec, &limits).await?;
-        // The hits are bounded by `k`, and are held like any source (ADR-269).
-        // The first stage charges what it is given as its own input, so the read gives its
-        // bytes back as the documents are handed over.
-        limits.buffer.lease("the source read").charge_docs(&docs)?;
-        // This request's resolutions, from its source on (ADR-272, decision 11). Begun here, after the last await, and dropped with the
-        // synchronous call below: the memo is the thread's, and a future may move threads at an await.
+        // A `$vectorSearch` first stage is the source (ADR-216): the hits, as
+        // documents, take the collection scan's place. It needs `search` as well
+        // as the `read` above, and `k` bounds what enters the pipeline.
+        if let Some(aggregate::Stage::VectorSearch(spec)) = stages.first() {
+            let docs =
+                crate::vectors::stage_documents(state, auth, db, coll, spec, &limits).await?;
+            // The hits are bounded by `k`, and are held like any source (ADR-269).
+            // The first stage charges what it is given as its own input, so the read gives its
+            // bytes back as the documents are handed over.
+            limits.buffer.lease("the source read").charge_docs(&docs)?;
+            // This request's resolutions, from its source on (ADR-272, decision 11). Begun here, after the last await, and dropped with the
+            // synchronous call below: the memo is the thread's, and a future may move threads at an await.
+            let outcome = {
+                let _memo = resolve_memo::Scope::begin(db, coll, &meta);
+                // The rest is synchronous: its own function, so that the guard of the request's
+                // deadline (ADR-266) cannot be alive across the `$vectorSearch` await above, which
+                // a future may leave on one thread and resume on another.
+                finish_pipeline(state, auth, db, &stages[1..], docs, &limits, sink, None, shape)?
+            };
+            return finish_outcome(state, outcome).await;
+        }
+
+        // The source. A pipeline that begins with `$match` is read the way `find`
+        // reads: the leading filter goes through `collect_matching`, so an indexed
+        // equality or range fetches its candidates rather than the whole
+        // collection, and the ceiling applies to what the filter *admits* rather
+        // than to what the collection holds. Only the leading run of `$match`
+        // stages is taken — `aggregate::leading_match` says why — and every later
+        // stage runs exactly as it did, on exactly the input it had. A pipeline
+        // with no leading `$match` is the collection, through the same scan.
+        let (filter, consumed, what) = match aggregate::leading_match(stages) {
+            Some((filter, consumed)) => (filter, consumed, "the leading $match"),
+            None => (filter::Filter::AlwaysTrue, 0, "the source collection"),
+        };
+        // The scan is in the synchronous function with the rest, under the one guard of the
+        // request's deadline, and under the request's resolutions (ADR-272, decision 11): no await from here on.
         let outcome = {
             let _memo = resolve_memo::Scope::begin(db, coll, &meta);
-            // The rest is synchronous: its own function, so that the guard of the request's
-            // deadline (ADR-266) cannot be alive across the `$vectorSearch` await above, which
-            // a future may leave on one thread and resume on another.
-            finish_pipeline(state, auth, db, &stages[1..], docs, &limits, sink, None, shape)?
+            scan_pipeline(
+                state,
+                auth,
+                db,
+                (&meta, &filter, what),
+                &stages[consumed..],
+                &limits,
+                sink,
+                shape,
+            )?
         };
-        return finish_outcome(state, outcome).await;
+        finish_outcome(state, outcome).await
     }
-
-    // The source. A pipeline that begins with `$match` is read the way `find`
-    // reads: the leading filter goes through `collect_matching`, so an indexed
-    // equality or range fetches its candidates rather than the whole
-    // collection, and the ceiling applies to what the filter *admits* rather
-    // than to what the collection holds. Only the leading run of `$match`
-    // stages is taken — `aggregate::leading_match` says why — and every later
-    // stage runs exactly as it did, on exactly the input it had. A pipeline
-    // with no leading `$match` is the collection, through the same scan.
-    let (filter, consumed, what) = match aggregate::leading_match(stages) {
-        Some((filter, consumed)) => (filter, consumed, "the leading $match"),
-        None => (filter::Filter::AlwaysTrue, 0, "the source collection"),
-    };
-    // The scan is in the synchronous function with the rest, under the one guard of the
-    // request's deadline, and under the request's resolutions (ADR-272, decision 11): no await from here on.
-    let outcome = {
-        let _memo = resolve_memo::Scope::begin(db, coll, &meta);
-        scan_pipeline(
-            state,
-            auth,
-            db,
-            (&meta, &filter, what),
-            &stages[consumed..],
-            &limits,
-            sink,
-            shape,
-        )?
-    };
-    finish_outcome(state, outcome).await
+    .await;
+    if ran.is_err() {
+        abandon_unspent_stage(state, stage.as_ref());
+    }
+    ran
 }
 
 /// Result of the synchronous portion of an aggregation: either ready to answer, or a replacing
@@ -3589,7 +3616,14 @@ pub(crate) struct SinkPlan {
     /// True for a `$out` whose target already holds at least one live document: it stages into a
     /// hidden collection and swaps the name in one register event (ADR-272).
     replacing: bool,
+    /// The hidden stage of a replacing `$out`, made before the pipeline reads (ADR-272, decision 1), until the sink takes it to write
+    /// into. Shared with the request, which abandons whatever is still here when the pipeline fails; a request cut off while it
+    /// reads drops it, and the handle's drop hands the stage to the scan of this member's own stages.
+    stage: StageSlot,
 }
+
+/// Where a replacing `$out`'s unspent stage waits: the request's and its sink's, one token between them.
+type StageSlot = std::sync::Arc<parking_lot::Mutex<Option<kimmy_storage::PendingBind>>>;
 
 /// Whether `meta` holds at least one live document right now.
 fn collection_has_any_doc(state: &SharedState, meta: &CollectionMeta) -> Result<bool, ApiError> {
@@ -3676,7 +3710,52 @@ pub(crate) fn plan_sink(
         }
         .into());
     }
-    Ok(Some(SinkPlan { db: target_db.into(), coll: target_coll.into(), existing, replacing }))
+    Ok(Some(SinkPlan {
+        db: target_db.into(),
+        coll: target_coll.into(),
+        existing,
+        replacing,
+        stage: StageSlot::default(),
+    }))
+}
+
+/// Make the hidden stage of a replacing `$out` before its pipeline reads, and leave it in the plan for the sink (ADR-272, decision 1).
+/// Its deadline is this member's clock now plus what the request has left, never more than the cap every member reads the same.
+fn begin_stage_before_the_read(state: &SharedState, plan: &SinkPlan) -> Result<(), ApiError> {
+    if !plan.replacing {
+        return Ok(());
+    }
+    let target_meta = plan.existing.as_ref().expect("a replacing $out has a resolved target");
+    let given = *state.out_stage_budget.lock();
+    let budget = given.unwrap_or_else(|| {
+        crate::limits::request_time_left().unwrap_or(crate::limits::DEFAULT_REQUEST_TIMEOUT)
+    });
+    let budget_ms = u64::try_from(budget.as_millis())
+        .unwrap_or(u64::MAX)
+        .min(kimmy_core::register_state::MAX_OUT_DEADLINE_MS);
+    let now_ms = state.engine.logical_clock_wall_ms().max(state.engine.clock_bound_now_ms());
+    let stage_deadline = kimmy_core::Hlc::new(now_ms.saturating_add(budget_ms), 0);
+    let pending = kimmy_storage::blocking(|| {
+        state.engine.begin_out_stage(
+            &plan.db,
+            &plan.coll,
+            target_meta.merge_policy,
+            stage_deadline,
+            true,
+        )
+    })?;
+    *plan.stage.lock() = Some(pending);
+    Ok(())
+}
+
+/// Abandon the stage a failed request still holds, if the sink has not taken it. The request has ended, and its deadline with it, so
+/// the abandon is not cut by it.
+fn abandon_unspent_stage(state: &SharedState, slot: Option<&StageSlot>) {
+    let Some(pending) = slot.and_then(|slot| slot.lock().take()) else {
+        return;
+    };
+    let _suspended = deadline::Deadline::suspend();
+    abandon_stage_of(state, pending);
 }
 
 /// Abandon the stage of a replacing `$out` that will not be bound, in this request where this member can. Where it cannot (the writer
@@ -3725,7 +3804,7 @@ fn write_sink(
     stage: &aggregate::Stage,
     docs: Vec<bson::Document>,
 ) -> Result<SinkReady, ApiError> {
-    let SinkPlan { db, coll, existing, replacing } = plan;
+    let SinkPlan { db, coll, existing, replacing, stage: slot } = plan;
     let is_out = matches!(stage, aggregate::Stage::Out(_));
     // A refused output creates nothing: its `_id`s are checked before the target
     // is created, as `write_documents` checks them before its first chunk.
@@ -3772,17 +3851,8 @@ fn write_sink(
     // stage is abandoned without touching the live target.
     deadline::check()?;
     if is_out && replacing {
-        let target_meta = existing.as_ref().expect("a replacing $out has a resolved target");
-        let budget =
-            crate::limits::request_time_left().unwrap_or(crate::limits::DEFAULT_REQUEST_TIMEOUT);
-        let budget_ms = u64::try_from(budget.as_millis())
-            .unwrap_or(u64::MAX)
-            .min(kimmy_core::register_state::MAX_OUT_DEADLINE_MS);
-        let now_ms = state.engine.logical_clock_wall_ms().max(state.engine.clock_bound_now_ms());
-        let stage_deadline = kimmy_core::Hlc::new(now_ms.saturating_add(budget_ms), 0);
-        let pending = kimmy_storage::blocking(|| {
-            state.engine.begin_out_stage(&db, &coll, target_meta.merge_policy, stage_deadline, true)
-        })?;
+        // Made before the pipeline read (ADR-272, decision 1), and taken here; the request abandons it if anything before this fails
+        let pending = slot.lock().take().expect("a replacing $out made its stage before it read");
         return match kimmy_storage::blocking(|| {
             state.engine.write_documents(pending.stage_meta(), docs, mode)
         }) {

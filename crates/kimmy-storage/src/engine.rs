@@ -528,6 +528,10 @@ pub struct Engine {
     pub(crate) replay_read_hook: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fail_next_replay_read: std::sync::atomic::AtomicBool,
+    /// Run once, inside the next `begin_out_stage`, after the stage exists and before it returns: a definition made here is made
+    /// while the job runs. See [`Engine::after_next_out_stage_made`].
+    #[cfg(any(test, feature = "test-hooks"))]
+    after_out_stage_hook: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Entries held as state that a window released, since start (ADR-169's
     /// addendum). Added only after the run that released them commits.
     held_marks_released: std::sync::atomic::AtomicU64,
@@ -2516,6 +2520,8 @@ impl Engine {
             hint_write_fails: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "test-hooks"))]
             armed_faults: Mutex::new(Vec::new()),
+            #[cfg(any(test, feature = "test-hooks"))]
+            after_out_stage_hook: parking_lot::Mutex::new(None),
             commits: std::sync::atomic::AtomicU64::new(0),
             purge_deferral_ms: std::sync::atomic::AtomicU64::new(0),
             max_clock_skew_ms: std::sync::atomic::AtomicU64::new(
@@ -7976,6 +7982,13 @@ impl Engine {
         Ok(entry)
     }
 
+    /// Run `hook` once, in the next [`Engine::begin_out_stage`], after the stage exists and before it returns, outside any
+    /// transaction. A change made by the hook is one made while the job runs: the stage's snapshot of the target is already taken.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn after_next_out_stage_made(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.after_out_stage_hook.lock() = Some(Box::new(hook));
+    }
+
     /// Start a replacing `$out` staging collection and return the move-only [`PendingBind`] token
     /// that authorizes binding or abandoning it.
     pub fn begin_out_stage(
@@ -7990,6 +8003,13 @@ impl Engine {
         let stamp = self.next_stamp();
         let physical = kimmy_core::stage_name(logical, &stamp);
         let stage_meta = self.create_stage(db, &physical, policy, deadline)?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            let hook = self.after_out_stage_hook.lock().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         Ok(PendingBind {
             db: db.to_string(),
             logical: logical.to_string(),

@@ -24894,6 +24894,113 @@ async fn a_replacing_out_refused_for_the_clock_at_the_bind_hands_its_stage_to_th
     );
 }
 
+async fn an_index_made_while_a_replacing_out_reads_fails_it(route: &str, pipeline: Value) {
+    let server = Server::start().await;
+    let token = server.root().await;
+    a_populated_target(&server, &token).await;
+    let engine = Arc::clone(&server.state.engine);
+    // The index is made once the stage exists and before anything is read or written: while the job runs
+    server.state.engine.after_next_out_stage_made(move || {
+        engine
+            .create_index(
+                "shop",
+                "t",
+                vec![kimmy_storage::IndexField { path: "v".into(), descending: false }],
+                false,
+                Some("v_1".into()),
+            )
+            .unwrap();
+    });
+    let res = server.post(route, Some(&token), json!({ "pipeline": pipeline })).await;
+    assert_eq!(res.status, 409, "{:?}", res.body);
+    assert_eq!(res.body["error"], "out_target_changed", "{:?}", res.body);
+    let metrics = server.state.metrics.render_with(&server.state.storage_readings().unwrap());
+    assert!(
+        metrics.contains("kimmy_out_target_changed_total{what=\"indexes\"} 1\n"),
+        "the change is counted as an index change"
+    );
+    assert_eq!(abandons_in_the_oplog(&server), 1, "the stage the job made was abandoned");
+    assert!(stages_for_the_scan(&server).is_empty(), "and nothing is left for the scan");
+    let held = sink_dump(&server, &token, "shop", "t").await;
+    assert_eq!(held, vec![json!({"_id": 1, "v": "old"})], "the target was not replaced");
+}
+
+#[tokio::test]
+async fn an_index_made_on_the_target_while_a_collections_replacing_out_reads_fails_it() {
+    an_index_made_while_a_replacing_out_reads_fails_it(
+        "/v1/db/shop/coll/t/aggregate",
+        json!([{ "$set": { "v": "new" } }, { "$out": "t" }]),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_index_made_on_the_target_while_a_databases_replacing_out_reads_fails_it() {
+    an_index_made_while_a_replacing_out_reads_fails_it(
+        "/v1/db/shop/aggregate",
+        json!([{ "$documents": [{ "_id": 7, "v": "new" }] }, { "$out": "t" }]),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_index_made_before_a_replacing_out_began_is_carried_onto_what_it_makes() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    a_populated_target(&server, &token).await;
+    server
+        .state
+        .engine
+        .create_index(
+            "shop",
+            "t",
+            vec![kimmy_storage::IndexField { path: "v".into(), descending: false }],
+            false,
+            Some("v_1".into()),
+        )
+        .unwrap();
+    let res = server.post("/v1/db/shop/coll/t/aggregate", Some(&token), A_REPLACING_OUT()).await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+    let names: Vec<String> = server
+        .state
+        .engine
+        .resolve("shop", "t")
+        .unwrap()
+        .meta
+        .indexes
+        .iter()
+        .map(|index| index.name.clone())
+        .collect();
+    assert!(names.iter().any(|n| n == "v_1"), "the index stands on the new collection: {names:?}");
+}
+
+fn collections_in_the_oplog(server: &Server) -> usize {
+    server
+        .state
+        .engine
+        .read_oplog_from(kimmy_core::Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.kind == kimmy_core::OpKind::CreateCollection)
+        .count()
+}
+
+#[tokio::test]
+async fn a_replacing_out_refused_for_the_clock_makes_no_stage_at_all() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    a_populated_target(&server, &token).await;
+    let before = collections_in_the_oplog(&server);
+    server.state.engine.set_clock_offset_for_tests(-400_000);
+    let res = server.post("/v1/db/shop/coll/t/aggregate", Some(&token), A_REPLACING_OUT()).await;
+    server.state.engine.set_clock_offset_for_tests(0);
+    assert_eq!(res.status, 503, "{:?}", res.body);
+    assert_eq!(res.body["error"], "clock_ahead", "{:?}", res.body);
+    assert_eq!(collections_in_the_oplog(&server), before, "no collection, hidden or not, was made");
+    assert_eq!(abandons_in_the_oplog(&server), 0, "and so nothing was abandoned");
+    assert!(stages_for_the_scan(&server).is_empty());
+}
+
 // -- The flip of a replacing `$out` buries a collection's vector shadow and tells the vector cache (ADR-272, decisions 5 and 12; Q6.5-2, B3) --
 //
 // The cache forgets a graph on a notice of a burial that minted no entry, and it derives the shadow from the notice's database and NAME
