@@ -16740,6 +16740,7 @@ async fn a_vector_cache_that_lags_behind_burial_notices_reconciles_against_the_c
             db: "other".into(),
             name: format!("c{i}"),
             ids: vec![kimmy_core::CollectionId(1_000_000 + i)],
+            cause: kimmy_storage::BuryCause::Drop,
         }]);
     }
     assert!(

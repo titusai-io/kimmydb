@@ -329,53 +329,303 @@ pub enum RemovalPending {
     RecordsOwed(Hlc),
 }
 
+/// Why a logical collection's timeline ended at `T` for a webhook subscription.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemovalCause {
+    /// The collection (or its database) was dropped, or a sweep ended its life.
+    Dropped,
+    /// A replacing `$out` bound the logical name to a new physical collection.
+    Replaced,
+}
+
+impl RemovalCause {
+    /// The `invalidate` reason wire value for this cause.
+    pub fn invalidate_reason(self) -> crate::watch::InvalidateReason {
+        match self {
+            Self::Dropped => crate::watch::InvalidateReason::CollectionDropped,
+            Self::Replaced => crate::watch::InvalidateReason::CollectionReplaced,
+        }
+    }
+}
+
+/// One physical collection that a logical name served during a stamp interval.
+///
+/// An oplog entry addressed to `id` belongs to the logical name iff:
+/// - when `strict_lower` is true (a bound stage or recreated physical): `entry.stamp.hlc > from`;
+/// - when `strict_lower` is false (the logical identity): no lower bound;
+/// - and `until.is_none_or(|u| entry.stamp.hlc <= u)`.
+///
+/// Unbound stages never appear here, so staging writes never match a logical subscription before
+/// or after a flip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServedPhysical {
+    pub id: CollectionId,
+    pub from: Hlc,
+    pub strict_lower: bool,
+    pub until: Option<Hlc>,
+}
+
+/// Everything a webhook pass needs about its target collection in one consistent read:
+/// its removal time `T`, why `T` ended (`Dropped` vs `Replaced`), its currently visible physical
+/// id (if any), and the physical stamp windows whose entries belong to the logical name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebhookCollectionView {
+    pub removal: RemovalTime,
+    pub cause: RemovalCause,
+    pub visible_id: Option<CollectionId>,
+    pub physicals: Vec<ServedPhysical>,
+}
+
+impl WebhookCollectionView {
+    /// Whether `entry` belongs to this logical collection's visible timeline: matches the identity
+    /// or any bound/recreated physical in its visible stamp window, never an unbound stage and
+    /// never pre-flip staging writes.
+    pub fn matches_entry(&self, entry: &kimmy_core::OplogEntry) -> bool {
+        self.physicals.iter().any(|p| {
+            p.id == entry.collection
+                && (!p.strict_lower || entry.stamp.hlc > p.from)
+                && p.until.is_none_or(|until| entry.stamp.hlc <= until)
+        })
+    }
+
+    /// The distinct physical collection ids whose held entries could belong to this logical name.
+    pub fn physical_ids(&self) -> Vec<CollectionId> {
+        let mut ids = Vec::with_capacity(self.physicals.len());
+        for p in &self.physicals {
+            if !ids.contains(&p.id) {
+                ids.push(p.id);
+            }
+        }
+        ids
+    }
+}
+
 impl Engine {
-    /// **T, and whether it is complete**, for the collection `db.name`: ONE function, in ONE read transaction. It
-    /// reads the standing row (its floor, `created` and the sweep it owes) and the drop records of the collection
-    /// (D1) and of its database (D2).
-    ///
-    /// - **No row stands:** T is the later of D1 and D2, complete.
-    /// - **A row stands:** the removal is complete where, for each of D1 and D2 held, the row's life began after it and
-    ///   the row owes no sweep for it (`owes_a_sweep`), and the row's record of an owed sweep is not above its floor.
-    ///   Then T is `floor_in`'s: the later of the floor in force and both records, with no second copy of that
-    ///   rule. Otherwise it is pending, with the reason.
-    ///
-    /// A webhook's dispatcher reads it first in a subscription's pass, ahead of the window, and a registration reads it
-    /// for the subscription's baseline. **T is the time the life of the collection ended**: the time of the drop that ended it, or, where
-    /// the register has buried the collection's identity (a swapped name), the newest time the identity's life ended: its burial or a later
-    /// drop of the name ([`crate::ended_marks::removal_floor_at`]). It is always a finite stamp, the same on every member that holds the
-    /// register's mark and rows, and it is stored in a subscription's baseline and told in tokens: never a maximum standing for "ended for
-    /// all time" (that is [`crate::ended_marks::Floor`], which only the readers that compare a write ask).
-    pub fn removal_time(&self, db: &str, name: &str) -> Result<RemovalTime> {
+    /// Read a logical collection's removal time `T`, its cause (`Dropped` vs `Replaced`), its
+    /// currently visible physical id, and the physical stamp windows whose entries belong to the
+    /// logical name, all in one read transaction.
+    pub fn webhook_collection_view(&self, db: &str, name: &str) -> Result<WebhookCollectionView> {
+        use kimmy_core::register_state::{Ready, Visible};
+        use kimmy_core::swap::RegisterEvent;
+
         let txn = self.db().begin_read()?;
         let collections = txn.open_table(tables::COLLECTIONS)?;
+        let identity_id = CollectionId::derive(db, name);
         let record = |id: CollectionId| -> Result<Option<Hlc>> {
             crate::ended_marks::removal_floor_at(&txn, id)
         };
         let database = record(kimmy_core::database_drop_id(db))?;
-        let row: Option<CollectionMeta> = match collections.get((db, name))? {
-            Some(value) => Some(serde_json::from_slice(value.value())?),
-            None => None,
-        };
-        let Some(row) = row else {
-            let collection = record(CollectionId::derive(db, name))?;
-            return Ok(collection
-                .max(database)
-                .map_or(RemovalTime::Nothing, RemovalTime::Complete));
-        };
-        for at in [record(row.id)?, database].into_iter().flatten() {
-            if row.created <= at {
-                return Ok(RemovalTime::Pending(RemovalPending::NotBuried(at)));
+        let timeline = crate::register::timeline_read(&txn, db, name)?;
+
+        let plain_view = || -> Result<WebhookCollectionView> {
+            let row: Option<CollectionMeta> = match collections.get((db, name))? {
+                Some(value) => Some(serde_json::from_slice(value.value())?),
+                None => None,
+            };
+            let physicals = vec![ServedPhysical {
+                id: identity_id,
+                from: Hlc::ZERO,
+                strict_lower: false,
+                until: None,
+            }];
+            let Some(row) = row else {
+                let collection = record(identity_id)?;
+                let removal =
+                    collection.max(database).map_or(RemovalTime::Nothing, RemovalTime::Complete);
+                return Ok(WebhookCollectionView {
+                    removal,
+                    cause: RemovalCause::Dropped,
+                    visible_id: None,
+                    physicals,
+                });
+            };
+            for at in [record(row.id)?, database].into_iter().flatten() {
+                if row.created <= at {
+                    return Ok(WebhookCollectionView {
+                        removal: RemovalTime::Pending(RemovalPending::NotBuried(at)),
+                        cause: RemovalCause::Dropped,
+                        visible_id: Some(row.id),
+                        physicals,
+                    });
+                }
+                if owes_a_sweep(&row, at) {
+                    return Ok(WebhookCollectionView {
+                        removal: RemovalTime::Pending(RemovalPending::SweepOwed(at)),
+                        cause: RemovalCause::Dropped,
+                        visible_id: Some(row.id),
+                        physicals,
+                    });
+                }
             }
-            if owes_a_sweep(&row, at) {
-                return Ok(RemovalTime::Pending(RemovalPending::SweepOwed(at)));
+            if let Some(owed) = the_records_still_owed(&row) {
+                return Ok(WebhookCollectionView {
+                    removal: RemovalTime::Pending(RemovalPending::RecordsOwed(owed.hlc)),
+                    cause: RemovalCause::Dropped,
+                    visible_id: Some(row.id),
+                    physicals,
+                });
+            }
+            let removal = crate::ended_marks::removal_floor_for(&txn, &row)?
+                .map_or(RemovalTime::Nothing, RemovalTime::Complete);
+            Ok(WebhookCollectionView {
+                removal,
+                cause: RemovalCause::Dropped,
+                visible_id: Some(row.id),
+                physicals,
+            })
+        };
+
+        if timeline.events().is_empty() {
+            return plain_view();
+        }
+
+        let mut ready: std::collections::HashMap<String, Ready> = Default::default();
+        for (_, event) in timeline.events() {
+            if let Some(physical) = event.physical() {
+                let alive = collections.get((db, physical))?.is_some();
+                ready
+                    .insert(physical.to_string(), if alive { Ready::Alive } else { Ready::Buried });
             }
         }
-        if let Some(owed) = the_records_still_owed(&row) {
-            return Ok(RemovalTime::Pending(RemovalPending::RecordsOwed(owed.hlc)));
+        let visible = timeline.visible(|p| ready.get(p).copied().unwrap_or(Ready::Buried));
+        let (visible_stamp, visible_id) = match &visible {
+            Visible::Identity => return plain_view(),
+            Visible::Bound { physical, stamp } | Visible::Created { physical, stamp } => {
+                (Some(*stamp), Some(CollectionId::derive(db, physical)))
+            }
+            Visible::Dropped { stamp } => (Some(*stamp), None),
+        };
+
+        let mut physicals: Vec<ServedPhysical> = Vec::new();
+        let mut current: Option<(CollectionId, Hlc, bool)> = Some((identity_id, Hlc::ZERO, false));
+        let mut latest_t: Option<Hlc> = None;
+        let mut latest_cause = RemovalCause::Dropped;
+
+        for (ev_stamp, event) in timeline.events() {
+            if visible_stamp.is_some_and(|v| *ev_stamp > v) {
+                break;
+            }
+            match event {
+                RegisterEvent::Bind { physical } => {
+                    if let Some((id, from, strict_lower)) = current.take() {
+                        physicals.push(ServedPhysical {
+                            id,
+                            from,
+                            strict_lower,
+                            until: Some(ev_stamp.hlc),
+                        });
+                    }
+                    current = Some((CollectionId::derive(db, physical), ev_stamp.hlc, true));
+                    if latest_t.is_none_or(|t| ev_stamp.hlc >= t) {
+                        latest_t = Some(ev_stamp.hlc);
+                        latest_cause = RemovalCause::Replaced;
+                    }
+                }
+                RegisterEvent::LogicalDrop => {
+                    if let Some((id, from, strict_lower)) = current.take() {
+                        physicals.push(ServedPhysical {
+                            id,
+                            from,
+                            strict_lower,
+                            until: Some(ev_stamp.hlc),
+                        });
+                    }
+                    if latest_t.is_none_or(|t| ev_stamp.hlc >= t) {
+                        latest_t = Some(ev_stamp.hlc);
+                        latest_cause = RemovalCause::Dropped;
+                    }
+                }
+                RegisterEvent::Create { physical } => {
+                    if let Some((id, from, strict_lower)) = current.take() {
+                        physicals.push(ServedPhysical {
+                            id,
+                            from,
+                            strict_lower,
+                            until: Some(ev_stamp.hlc),
+                        });
+                        if latest_t.is_none_or(|t| ev_stamp.hlc >= t) {
+                            latest_t = Some(ev_stamp.hlc);
+                            latest_cause = RemovalCause::Dropped;
+                        }
+                    }
+                    // A recreated physical holds no pre-create staging writes: bound it by the
+                    // drop floor (if any) rather than the create stamp so cross-node writes
+                    // stamped above the drop are never filtered out.
+                    let (from, strict_lower) =
+                        latest_t.map_or((Hlc::ZERO, false), |drop_at| (drop_at, true));
+                    current = Some((CollectionId::derive(db, physical), from, strict_lower));
+                }
+            }
         }
-        Ok(crate::ended_marks::removal_floor_for(&txn, &row)?
-            .map_or(RemovalTime::Nothing, RemovalTime::Complete))
+        if let Some((id, from, strict_lower)) = current {
+            let until = database.filter(|d| *d >= from);
+            physicals.push(ServedPhysical { id, from, strict_lower, until });
+        }
+
+        // Check whether a database drop or sweep is still in progress on the visible physical row.
+        if let Visible::Bound { physical, .. } | Visible::Created { physical, .. } = &visible
+            && let Some(raw) = collections.get((db, physical.as_str()))?
+        {
+            let row: CollectionMeta = serde_json::from_slice(raw.value())?;
+            for at in [record(row.id)?, database].into_iter().flatten() {
+                if row.created <= at {
+                    return Ok(WebhookCollectionView {
+                        removal: RemovalTime::Pending(RemovalPending::NotBuried(at)),
+                        cause: RemovalCause::Dropped,
+                        visible_id,
+                        physicals,
+                    });
+                }
+                if owes_a_sweep(&row, at) {
+                    return Ok(WebhookCollectionView {
+                        removal: RemovalTime::Pending(RemovalPending::SweepOwed(at)),
+                        cause: RemovalCause::Dropped,
+                        visible_id,
+                        physicals,
+                    });
+                }
+            }
+            if let Some(owed) = the_records_still_owed(&row) {
+                return Ok(WebhookCollectionView {
+                    removal: RemovalTime::Pending(RemovalPending::RecordsOwed(owed.hlc)),
+                    cause: RemovalCause::Dropped,
+                    visible_id,
+                    physicals,
+                });
+            }
+        }
+
+        // A database drop at or above the latest register event wins (tie goes to the drop).
+        if let Some(db_drop) = database
+            && latest_t.is_none_or(|t| db_drop >= t)
+        {
+            latest_t = Some(db_drop);
+            latest_cause = RemovalCause::Dropped;
+        }
+        // When the name is dropped, also honor any newer drop floor recorded on the identity id.
+        if matches!(visible, Visible::Dropped { .. })
+            && let Some(id_drop) = record(identity_id)?
+            && latest_t.is_none_or(|t| id_drop >= t)
+        {
+            latest_t = Some(id_drop);
+            latest_cause = RemovalCause::Dropped;
+        }
+
+        let removal = latest_t.map_or(RemovalTime::Nothing, RemovalTime::Complete);
+        Ok(WebhookCollectionView { removal, cause: latest_cause, visible_id, physicals })
+    }
+
+    /// **T, and whether it is complete**, for the collection `db.name`: ONE function, in ONE read transaction. It
+    /// reads the standing row (its floor, `created` and the sweep it owes), the register timeline, and the drop
+    /// records of the collection (D1) and of its database (D2).
+    ///
+    /// A webhook's dispatcher reads it first in a subscription's pass, ahead of the window, and a registration reads it
+    /// for the subscription's baseline. **T is the time the life of the collection ended**: the time of the drop that ended it, or, where
+    /// the register has swapped the name, the newest visible binding or drop stamp. It is always a finite stamp, the same on every member
+    /// that holds the register's mark and rows, and it is stored in a subscription's baseline and told in tokens: never a maximum standing
+    /// for "ended for all time" (that is [`crate::ended_marks::Floor`], which only the readers that compare a write ask).
+    pub fn removal_time(&self, db: &str, name: &str) -> Result<RemovalTime> {
+        Ok(self.webhook_collection_view(db, name)?.removal)
     }
 }
 

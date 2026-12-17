@@ -222,8 +222,8 @@ fn notices(
     }
 }
 
-fn named(db: &str, name: &str, ids: &[CollectionId]) -> BuriedCollection {
-    BuriedCollection { db: db.into(), name: name.into(), ids: ids.to_vec() }
+fn named(db: &str, name: &str, ids: &[CollectionId], cause: crate::BuryCause) -> BuriedCollection {
+    BuriedCollection { db: db.into(), name: name.into(), ids: ids.to_vec(), cause }
 }
 
 // -- Test 12: the shadow ---------------------------------------------------------------------------------------------------------------
@@ -285,7 +285,7 @@ fn the_notice_of_the_first_flip_names_the_identity_and_its_shadow() {
     assert_eq!(physical_served(&m), FIRST, "premise: the binding is visible");
     assert_eq!(
         notices(&mut rx),
-        [named(DB, "orders", &[orders_id(), shadow_id()])],
+        [named(DB, "orders", &[orders_id(), shadow_id()], crate::BuryCause::BoundOut)],
         "one burial, announced under the physical's own name with the shadow's id beside the parent's"
     );
 }
@@ -310,7 +310,7 @@ fn the_notice_of_a_second_flip_names_the_stage_it_buries_and_neither_the_logical
     );
     assert_eq!(
         notices(&mut rx),
-        [named(DB, FIRST, &[CollectionId::derive(DB, FIRST)])],
+        [named(DB, FIRST, &[CollectionId::derive(DB, FIRST)], crate::BuryCause::BoundOut)],
         "the notice names the buried stage: not `orders`, which was buried before, and not the stage that is visible now"
     );
 }
@@ -338,8 +338,8 @@ fn every_burial_a_pass_makes_is_announced_whatever_its_cause() {
     assert_eq!(
         heard,
         [
-            named(DB, "orders", &[orders_id(), shadow_id()]),
-            named(DB, SHORT, &[CollectionId::derive(DB, SHORT)]),
+            named(DB, "orders", &[orders_id(), shadow_id()], crate::BuryCause::BoundOut),
+            named(DB, SHORT, &[CollectionId::derive(DB, SHORT)], crate::BuryCause::Doomed),
         ],
         "each burial the pass made is named once"
     );
@@ -352,7 +352,7 @@ fn every_burial_a_pass_makes_is_announced_whatever_its_cause() {
     );
     assert_eq!(
         notices(&mut rx),
-        [named(DB, FIRST, &[CollectionId::derive(DB, FIRST)])],
+        [named(DB, FIRST, &[CollectionId::derive(DB, FIRST)], crate::BuryCause::Drop)],
         "a burial by a logical drop is announced as the others are"
     );
 }
@@ -381,7 +381,7 @@ fn a_flip_that_fails_after_its_pass_announces_nothing_and_the_redelivery_announc
     assert_eq!(physical_served(&m), FIRST, "the redelivery made the binding visible");
     assert_eq!(
         notices(&mut rx),
-        [named(DB, "orders", &[orders_id(), shadow_id()])],
+        [named(DB, "orders", &[orders_id(), shadow_id()], crate::BuryCause::BoundOut)],
         "and announces its burial once"
     );
 }
@@ -394,46 +394,50 @@ async fn until_a_burial(
     stream: &mut crate::ChangeStream,
     engine: &Engine,
     quiet: Duration,
-) -> (Vec<(OpKind, CollectionId, Stamp)>, bool) {
+) -> (Vec<(OpKind, CollectionId, Stamp)>, Option<InvalidateReason>) {
     let mut passed = Vec::new();
     loop {
         match tokio::time::timeout(quiet, stream.next(engine)).await {
-            Err(_) => return (passed, false),
+            Err(_) | Ok(None) => return (passed, None),
             Ok(Some(ChangeEvent::Change { entry, .. })) if !entry.kind.is_document() => {
                 passed.push((entry.kind, entry.collection, entry.stamp));
             }
-            Ok(Some(ChangeEvent::Invalidate { reason: InvalidateReason::CollectionDropped })) => {
-                return (passed, true);
+            Ok(Some(ChangeEvent::Invalidate { reason })) => {
+                return (passed, Some(reason));
             }
             Ok(other) => panic!("the stream said something else: {other:?}"),
         }
     }
 }
 
-// This pins today's INTERIM end of a stream on a bound-out physical: the schema change of the binding is passed on, and then the stream
-// ends with `CollectionDropped`. It is not the end the design wants: a client stream must never be handed a register entry, and the end of
-// the stream is one event, the `CollectionReplaced` invalidate. The invalidate-reason unit (Q6.7, unit 8) amends this test on purpose.
+/// A collection stream on a bound-out physical yields exactly ONE event (`CollectionReplaced`)
+/// and ends, never yielding a raw `BindCollection` entry. A second flip ends the previous stage's
+/// stream with `CollectionReplaced`, and a logical drop ends the visible stage's stream with
+/// `CollectionDropped`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_collection_stream_on_the_bound_out_physical_ends_at_the_flip_and_one_on_the_visible_stage_goes_on()
  {
     let w = world();
-    let (m, _d) = member_plain(&[&w.first]);
+    let (m, _d) = member_plain(&[&w.first, &w.second]);
     let mut on_identity = m
         .watch(WatchScope::Collection(orders_id()), WatchOptions::default())
         .expect("a stream opens on the identity");
-    let mut on_stage = m
+    let mut on_first = m
         .watch(WatchScope::Collection(CollectionId::derive(DB, FIRST)), WatchOptions::default())
-        .expect("a stream opens on the stage");
+        .expect("a stream opens on the first stage");
     window(&m, std::slice::from_ref(&w.bind_first));
     assert_eq!(physical_served(&m), FIRST, "premise: the binding is visible");
     assert!(m.get_collection(DB, "orders").is_err(), "premise: the identity is buried");
 
     let (passed, ended) = until_a_burial(&mut on_identity, &m, Duration::from_secs(3)).await;
-    assert!(ended, "the stream of the physical the flip buried ends, as at any burial");
     assert_eq!(
-        passed,
-        [(OpKind::BindCollection, orders_id(), w.bind_first.stamp)],
-        "before it ended the stream carried the schema change of this binding and nothing else"
+        ended,
+        Some(InvalidateReason::CollectionReplaced),
+        "the stream of the physical the flip buried ends with CollectionReplaced"
+    );
+    assert!(
+        passed.is_empty(),
+        "no raw BindCollection or other event is yielded before CollectionReplaced: {passed:?}"
     );
     let after = tokio::time::timeout(Duration::from_secs(3), on_identity.next(&m)).await;
     assert!(
@@ -441,7 +445,44 @@ async fn a_collection_stream_on_the_bound_out_physical_ends_at_the_flip_and_one_
         "the stream is over once it has ended, and says nothing more: {after:?}"
     );
     // control: the stage the flip made visible was not buried, so its stream is still open and has nothing to say
-    let (passed, ended) = until_a_burial(&mut on_stage, &m, Duration::from_millis(300)).await;
-    assert!(!ended, "the stream of the visible stage went on");
+    let (passed, ended) = until_a_burial(&mut on_first, &m, Duration::from_millis(300)).await;
+    assert_eq!(ended, None, "the stream of the visible stage went on");
     assert!(passed.is_empty(), "and carried nothing the flip did not mean for it: {passed:?}");
+
+    // Second flip: FIRST is now bound out by SECOND -> CollectionReplaced.
+    let mut on_second = m
+        .watch(WatchScope::Collection(CollectionId::derive(DB, SECOND)), WatchOptions::default())
+        .expect("a stream opens on the second stage");
+    window(&m, std::slice::from_ref(&w.bind_second));
+    assert_eq!(physical_served(&m), SECOND, "premise: second binding is visible");
+    let (passed, ended) = until_a_burial(&mut on_first, &m, Duration::from_secs(3)).await;
+    assert_eq!(ended, Some(InvalidateReason::CollectionReplaced));
+    assert!(passed.is_empty(), "no raw BindCollection on second flip: {passed:?}");
+
+    // Logical drop: SECOND is buried by a drop -> CollectionDropped (not CollectionReplaced).
+    window(&m, std::slice::from_ref(&w.drop));
+    let (passed, ended) = until_a_burial(&mut on_second, &m, Duration::from_secs(3)).await;
+    assert_eq!(ended, Some(InvalidateReason::CollectionDropped));
+    assert!(passed.is_empty(), "no raw event before drop invalidation: {passed:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lagged_collection_stream_on_a_bound_out_physical_still_ends_with_collection_replaced() {
+    let w = world();
+    let (m, _d) = member_plain(&[&w.first]);
+    let mut on_identity = m
+        .watch(WatchScope::Collection(orders_id()), WatchOptions::default())
+        .expect("a stream opens on the identity");
+    window(&m, std::slice::from_ref(&w.bind_first));
+    for i in 0..2_000u64 {
+        m.send_buried_for_test(vec![BuriedCollection {
+            db: "other".into(),
+            name: format!("c{i}"),
+            ids: vec![CollectionId(1_000_000 + i)],
+            cause: crate::BuryCause::Drop,
+        }]);
+    }
+    let (passed, ended) = until_a_burial(&mut on_identity, &m, Duration::from_secs(3)).await;
+    assert_eq!(ended, Some(InvalidateReason::CollectionReplaced));
+    assert!(passed.is_empty(), "{passed:?}");
 }

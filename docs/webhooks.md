@@ -128,13 +128,13 @@ again, and the read shows that document at least as new.** The limits of that ar
 - **The same holds when delivery moves to another node, with no read.** An older
   change is not sent where the new node holds a newer version. The receiver has
   been shown that version, or will be sent it.
-- **A late change of a dropped collection is not sent,** to either kind of
-  receiver. Once a receiver has been told a collection was dropped (an
-  `invalidate`, reason `CollectionDropped`,
+- **A late change of a dropped or replaced collection is not sent,** to either kind of
+  receiver. Once a receiver has been told a collection was dropped or replaced (an
+  `invalidate`, reason `CollectionDropped` or `CollectionReplaced`,
   [below](#when-the-collection-is-dropped-invalidate)), a change stamped at or
-  before that drop that reaches the delivering node only afterwards is never sent
-  to it. Sent, it would put a removed document back into a copy the receiver has
-  just read again.
+  before that drop or replacement that reaches the delivering node only afterwards is
+  never sent to it. Sent, it would put a removed document back into a copy the receiver
+  has just read again.
 - **A write that had already lost when it reached the delivering node is not
   sent,** to either kind of receiver (`document` collections): the node held a
   newer version of the document, and nothing changed there. The newer version is
@@ -506,12 +506,12 @@ that has not removed the collection yet, and a read-again sent by that node has 
 receiver read the dropped documents back in. The drop is then told once more by a
 node that has finished the removal. **Read again both times.**
 
-**The receiver's part is the same for every reason** (`CollectionDropped`, and
-the read-again reasons `EventsNotRetained` and `StateApplied`): read the
-collection again, replace its copy with what it reads, and apply the events
-that follow on top. The reason only says why. `CollectionDropped` does not mean
-"delete your copy and wait": the read may find a new collection of the same
-name.
+**The receiver's part is the same for every reason** (`CollectionDropped`,
+`CollectionReplaced`, and the read-again reasons `EventsNotRetained` and
+`StateApplied`): read the collection again, replace its copy with what it reads,
+and apply the events that follow on top. The reason only says why.
+`CollectionDropped` does not mean "delete your copy and wait": the read may find
+a new collection of the same name.
 
 **Answer first, then read.** A delivery that is not answered within ten seconds has
 failed, and reading a large collection can take longer. Record that a read is due,
@@ -525,7 +525,7 @@ every event:
 
 | The event | `<B>` |
 |---|---|
-| a drop | the drop's time |
+| a drop or replacement | the drop's or bind's time |
 | a read-again that tells of state held without its changes, or of a rewind | the time of the newest such write; else the time the node took the state in, where no such write is owed; else the time the newest rewind the receiver was not told of began |
 | any other read-again | the newest position the delivery continues from: in the last token the receiver accepted or named, or, where there is none, in the recorded progress |
 
@@ -574,10 +574,17 @@ that carries one says `readAgain: null`.
 **A drop and state held without its changes** are told by one event, the drop's: no
 `StateApplied` goes beside it.
 
-**Not told yet: a name replaced in one step.** A collection replaced under its
-name in one step ([ADR-272](decisions.md)'s replacing `$out`) is to be told with
-its own reason when that writer comes. Until it comes, `$out` writes only into a
-new or empty collection, and nothing replaces a name that way.
+**When the collection is replaced in one step (`CollectionReplaced`).** When a
+replacing `$out` binds a new physical collection under the logical name
+([ADR-272](decisions.md)), every subscription on that name — with or without a
+token, whatever `operations` lists — is sent one `invalidate` with reason
+`CollectionReplaced` and `clusterTime` set to the bind's HLC, after any
+remaining changes of the replaced collection and alone in its delivery. Writes
+made into a hidden stage before it is bound are never delivered. The
+subscription goes on: writes to the visible replacement collection after the
+bind are delivered under the logical collection name, and a subsequent
+replacement sends another `CollectionReplaced`. A subscription registered after
+the replacement is not sent a stale `CollectionReplaced` for it.
 
 ---
 

@@ -3059,6 +3059,11 @@ fn the_webhook_schema_declares_the_invalidates_id_and_a_drop() {
         "CLAIM 2: the `invalidate`'s `reason` names `CollectionDropped`: {}",
         properties["reason"]
     );
+    assert!(
+        properties["reason"].to_string().contains("CollectionReplaced"),
+        "CLAIM 2b: the `invalidate`'s `reason` names `CollectionReplaced`: {}",
+        properties["reason"]
+    );
 
     let mut lists: Vec<Value> = Vec::new();
     for item in spec()["paths"]
