@@ -1376,19 +1376,49 @@ fn restage_carry(
     rows: &[Judged<'_>],
 ) -> Result<bool> {
     let news = carried_news(txn, rows)?;
-    let before = take_carry_stage(txn, peer, scope)?;
+    type Held = std::collections::BTreeMap<(u8, Vec<u8>), Vec<u8>>;
+    let news: Held = news.into_iter().map(|(tag, key, value)| ((tag, key), value)).collect();
+    let prefix = carry_stage_prefix(peer, scope);
+    if carry_stage_is(txn, &prefix, &news)? {
+        return Ok(false);
+    }
+    clear_carry_stage(txn, peer, scope)?;
     if !news.is_empty() {
-        let prefix = carry_stage_prefix(peer, scope);
         let mut table = txn.open_table(tables::SNAPSHOT_CARRY_STAGE)?;
-        for (tag, key, value) in &news {
+        for ((tag, key), value) in &news {
             table.insert(carry_stage_key(&prefix, *tag, key).as_slice(), value.as_slice())?;
         }
     }
-    type Held = std::collections::BTreeMap<(u8, Vec<u8>), Vec<u8>>;
-    let by_key = |rows: &[(u8, Vec<u8>, Vec<u8>)]| -> Held {
-        rows.iter().map(|(tag, key, value)| ((*tag, key.clone()), value.clone())).collect()
-    };
-    Ok(by_key(&before) != by_key(&news))
+    Ok(true)
+}
+
+/// Whether the staging under `prefix` is exactly `rows`. It reads a stored body only of a row that `rows` names, so what an earlier
+/// pull left is never held, whatever its size.
+fn carry_stage_is(
+    txn: &redb::WriteTransaction,
+    prefix: &[u8],
+    rows: &std::collections::BTreeMap<(u8, Vec<u8>), Vec<u8>>,
+) -> Result<bool> {
+    use std::ops::Bound;
+    if !holds_table(txn, tables::SNAPSHOT_CARRY_STAGE)? {
+        return Ok(rows.is_empty());
+    }
+    let end = carry_stage_end(prefix);
+    let table = txn.open_table(tables::SNAPSHOT_CARRY_STAGE)?;
+    let bounds = (Bound::Included(prefix), Bound::Excluded(end.as_slice()));
+    let mut seen = 0;
+    for row in table.range(bounds)? {
+        let (key, value) = row?;
+        let key = key.value();
+        let Some(&tag) = key.get(prefix.len()) else {
+            return Err(crate::StorageError::Corrupt("a staged carry row with no table".into()));
+        };
+        match rows.get(&(tag, key[prefix.len() + 1..].to_vec())) {
+            Some(held) if held.as_slice() == value.value() => seen += 1,
+            _ => return Ok(false),
+        }
+    }
+    Ok(seen == rows.len())
 }
 
 /// The page that ENDS the carry's walk: merge what the pull staged on its earlier pages for
@@ -1560,6 +1590,8 @@ fn take_carry_stage(
         let Some(&tag) = key.get(prefix.len()) else {
             return Err(crate::StorageError::Corrupt("a staged carry row with no table".into()));
         };
+        #[cfg(test)]
+        CARRY_STAGE_BODIES_READ.with(|read| read.set(read.get() + 1));
         taken.push((tag, key[prefix.len() + 1..].to_vec(), value.value().to_vec()));
     }
     for (tag, key, _) in &taken {
@@ -1568,13 +1600,49 @@ fn take_carry_stage(
     Ok(taken)
 }
 
+/// How many keys of the staging [`clear_carry_stage`] holds at a time.
+const CLEAR_CARRY_STAGE_KEYS: usize = 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// How many staged rows [`take_carry_stage`] has read the body of on this thread: a clear that reads a body is a clear that
+    /// holds it.
+    pub(crate) static CARRY_STAGE_BODIES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Empty the staging of one pull without merging it. Returns whether there was anything to remove.
+///
+/// **By key, never by body:** the staging of a pull can hold every version of a large late load, and the grant clears it in its
+/// transaction, so a key is held at a time and a body not at all.
 pub(crate) fn clear_carry_stage(
     txn: &redb::WriteTransaction,
     peer: NodeId,
     scope: Option<CollectionId>,
 ) -> Result<bool> {
-    Ok(!take_carry_stage(txn, peer, scope)?.is_empty())
+    use std::ops::Bound;
+    if !holds_table(txn, tables::SNAPSHOT_CARRY_STAGE)? {
+        return Ok(false);
+    }
+    let prefix = carry_stage_prefix(peer, scope);
+    let end = carry_stage_end(&prefix);
+    let mut table = txn.open_table(tables::SNAPSHOT_CARRY_STAGE)?;
+    let mut removed = false;
+    loop {
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        {
+            let bounds = (Bound::Included(prefix.as_slice()), Bound::Excluded(end.as_slice()));
+            for row in table.range(bounds)?.take(CLEAR_CARRY_STAGE_KEYS) {
+                keys.push(row?.0.value().to_vec());
+            }
+        }
+        if keys.is_empty() {
+            return Ok(removed);
+        }
+        for key in &keys {
+            table.remove(key.as_slice())?;
+        }
+        removed = true;
+    }
 }
 
 /// A row of a page's carry, judged once on arrival and carried on from there: the row as it crossed and what it names.
@@ -7218,6 +7286,50 @@ mod tests {
         let db = engine.db();
         let txn = db.begin_write().unwrap();
         Engine::put_collection_meta(&txn, &meta).unwrap();
+        txn.commit().unwrap();
+    }
+
+    /// The grant clears what a pull staged by key, and reads no body: the staging can hold every version of a large late load, and the
+    /// clear runs in the grant's transaction. Rows of this pull and of another are staged, with bodies; the clear removes this pull's
+    /// alone, more keys than it holds at a time, and the count of bodies read stays where it was.
+    #[test]
+    fn clearing_a_pulls_staging_reads_no_body_of_it_and_leaves_another_pulls() {
+        let (e, _d) = engine();
+        let (this, other) = (NodeId::from_bytes([1; 16]), NodeId::from_bytes([2; 16]));
+        let scope = None;
+        let rows = 2 * CLEAR_CARRY_STAGE_KEYS + 5;
+        let db = e.db();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(tables::SNAPSHOT_CARRY_STAGE).unwrap();
+            let body = vec![7u8; 64];
+            for peer in [this, other] {
+                let prefix = carry_stage_prefix(peer, scope);
+                for i in 0..rows {
+                    let tag = if i % 2 == 0 { CARRY_OUT_RETAINED } else { CARRY_OUT_KEPT_ENTRY };
+                    let key = carry_stage_key(&prefix, tag, &(i as u64).to_be_bytes());
+                    table.insert(key.as_slice(), body.as_slice()).unwrap();
+                }
+            }
+        }
+        let read_before = CARRY_STAGE_BODIES_READ.with(std::cell::Cell::get);
+        assert!(clear_carry_stage(&txn, this, scope).unwrap(), "it had rows to clear");
+        assert_eq!(
+            CARRY_STAGE_BODIES_READ.with(std::cell::Cell::get),
+            read_before,
+            "CLAIM: the clear read no staged body"
+        );
+        assert!(!clear_carry_stage(&txn, this, scope).unwrap(), "nothing is left to clear");
+        let left = {
+            let table = txn.open_table(tables::SNAPSHOT_CARRY_STAGE).unwrap();
+            redb::ReadableTableMetadata::len(&table).unwrap()
+        };
+        assert_eq!(left, rows as u64, "CLAIM: the other pull's staging is untouched");
+        assert_eq!(
+            take_carry_stage(&txn, other, scope).unwrap().len(),
+            rows,
+            "the other pull's rows are all there, with their bodies"
+        );
         txn.commit().unwrap();
     }
 
