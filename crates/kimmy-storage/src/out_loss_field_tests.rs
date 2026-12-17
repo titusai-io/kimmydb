@@ -537,3 +537,167 @@ fn a_large_late_write_does_not_hide_an_older_one_and_the_order_the_writes_arrive
         );
     }
 }
+
+/// A page's version holds the whole state of a document, the cells of every late write that made it: two writes stamped above the
+/// binding, of which the member never receives either entry, are both reported from the one version.
+#[test]
+fn a_page_version_that_holds_the_cells_of_two_late_writes_reports_both() {
+    let w = world_of(MergePolicy::Field);
+    let wr = writer();
+    pause();
+    let known = everything(&wr.e);
+    wr.e.replace(
+        &wr.orders,
+        &DocId::Int64(1),
+        doc! { "_id": 1_i64, "v": "late1", "w": 1_i64 },
+        false,
+    )
+    .unwrap();
+    let first = wr.made_since(&known);
+    pause();
+    let known = everything(&wr.e);
+    wr.e.replace(
+        &wr.orders,
+        &DocId::Int64(1),
+        doc! { "_id": 1_i64, "v": "late1", "w": 6_i64 },
+        false,
+    )
+    .unwrap();
+    let second = wr.made_since(&known);
+    let bind = bind_below(&w, &first);
+    let (m, _d) = member(&w, &wr);
+    window(&m, std::slice::from_ref(&bind));
+    let (sender, _ds) = engine();
+    let version = SnapshotDoc {
+        collection: identity(),
+        id: DocId::Int64(1),
+        stamp: second[0].stamp,
+        body: second[0].body.clone(),
+        meta: second[0].meta.clone(),
+    };
+    apply(&m, &sender, &page_of(&sender, vec![version], Vec::new()));
+    let want: Vec<(LossAt, Stamp)> = vec![(field("w"), second[0].stamp)];
+    let held = cells(&m);
+    assert!(held.contains(&want[0]), "the second write's cell: {held:?}");
+    assert!(
+        held.iter().any(|(at, s)| *at == field("v") && *s == first[0].stamp),
+        "CLAIM: the first write's cell, whose entry this member never received: {held:?}"
+    );
+}
+
+/// The same at a lower event: a version a page brought is kept as history below the binding held, and the lower binding judges the whole
+/// state it holds, the cells of both writes, and not only those of the write the version is stamped by.
+#[test]
+fn a_lower_event_judges_the_whole_state_of_a_kept_version_that_holds_two_late_writes() {
+    let w = world_of(MergePolicy::Field);
+    let wr = writer();
+    pause();
+    let known = everything(&wr.e);
+    wr.e.replace(
+        &wr.orders,
+        &DocId::Int64(1),
+        doc! { "_id": 1_i64, "v": "late1", "w": 1_i64 },
+        false,
+    )
+    .unwrap();
+    let first = wr.made_since(&known);
+    pause();
+    let known = everything(&wr.e);
+    wr.e.replace(
+        &wr.orders,
+        &DocId::Int64(1),
+        doc! { "_id": 1_i64, "v": "late1", "w": 6_i64 },
+        false,
+    )
+    .unwrap();
+    let second = wr.made_since(&known);
+    let (m, _d) = member(&w, &wr);
+    // a binding above both writes buries the name here: the version is history, and kept
+    let (b, _db) = engine();
+    let other = "orders.__stg.b1";
+    let deadline = kimmy_core::Hlc::new(crate::physical_now_ms() + 60_000, 0);
+    b.create_stage(DB, other, MergePolicy::Field, deadline).unwrap();
+    let creation = everything(&b)
+        .into_iter()
+        .find(|e| {
+            e.kind == kimmy_core::OpKind::CreateCollection
+                && e.collection == kimmy_core::CollectionId::derive(DB, other)
+        })
+        .unwrap();
+    window(&m, std::slice::from_ref(&creation));
+    let above = second[0].stamp.hlc.wall_ms + 1_000;
+    let mut higher = bind_at(&w, above);
+    higher.stamp = Stamp::new(kimmy_core::Hlc::new(above, 0), b.node_id(), b.epoch());
+    higher.body = Some(
+        bson::serialize_to_vec(&kimmy_core::CollectionBind {
+            db: DB.into(),
+            name: NAME.into(),
+            physical: other.into(),
+        })
+        .unwrap(),
+    );
+    window(&m, std::slice::from_ref(&higher));
+    let version = SnapshotDoc {
+        collection: identity(),
+        id: DocId::Int64(1),
+        stamp: second[0].stamp,
+        body: second[0].body.clone(),
+        meta: second[0].meta.clone(),
+    };
+    let (sender, _ds) = engine();
+    apply(&m, &sender, &page_of(&sender, vec![version], Vec::new()));
+    assert!(cells(&m).is_empty(), "premise: below the binding held, not late");
+    window(&m, std::slice::from_ref(&bind_below(&w, &first)));
+    let held = cells(&m);
+    assert!(
+        held.iter().any(|(at, s)| *at == field("w") && *s == second[0].stamp)
+            && held.iter().any(|(at, s)| *at == field("v") && *s == first[0].stamp),
+        "CLAIM: the cells of both writes: {held:?}"
+    );
+}
+
+/// The window is strict on the arrival route: six late writes of one register, each an entry that arrives after the binding, leave a
+/// member holding the four greatest cells whatever order they arrive in, and a lesser cell that four greater ones are held for is made
+/// into no record and told by no observation.
+#[test]
+fn six_late_writes_of_one_register_arriving_one_by_one_leave_the_four_greatest() {
+    let w = world_of(MergePolicy::Field);
+    let wr = writer();
+    pause();
+    let mut lates: Vec<Vec<OplogEntry>> = Vec::new();
+    for i in 1..=6_i64 {
+        let known = everything(&wr.e);
+        wr.e.replace(
+            &wr.orders,
+            &DocId::Int64(1),
+            doc! { "_id": 1_i64, "v": format!("late{i}"), "w": 1_i64 },
+            false,
+        )
+        .unwrap();
+        lates.push(wr.made_since(&known));
+        pause();
+    }
+    let all: Vec<OplogEntry> = lates.iter().flatten().cloned().collect();
+    let bind = bind_below(&w, &all);
+    let want: Vec<(LossAt, Stamp)> = lates[2..].iter().map(|l| (field("v"), l[0].stamp)).collect();
+
+    let (up, _du) = member(&w, &wr);
+    window(&up, std::slice::from_ref(&bind));
+    for late in &lates {
+        window(&up, late);
+    }
+    assert_eq!(cells(&up), want, "oldest first: the first two are evicted");
+    assert_eq!((late_writes(&up), told(&up).len()), (6, 6), "every cell that entered was told");
+
+    let (down, _dd) = member(&w, &wr);
+    window(&down, std::slice::from_ref(&bind));
+    for late in lates.iter().rev() {
+        window(&down, late);
+    }
+    assert_eq!(cells(&down), want, "newest first: the last two are refused");
+    assert_eq!(
+        (late_writes(&down), told(&down).len()),
+        (4, 4),
+        "a refused cell is told by no observation"
+    );
+}
