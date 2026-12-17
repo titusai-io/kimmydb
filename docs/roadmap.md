@@ -55,7 +55,7 @@ graph LR
 | **M8** | Prove, persist, polish — the cluster harness, vector durability, observability, and the API ergonomics backlog | ✅ Complete |
 | **M9** | Finish the query engine — computed expressions, TTL, `findAndModify`, partial indexes, cursors | ✅ Complete |
 | **M10** | The client protocol, formalized — a specified and versioned HTTP/WebSocket contract, and first-party Rust, Python and Go clients ([ADR-055](decisions.md)) | ✅ Complete |
-| **M11** | Index-ordered scans — sorted queries that stop early, and cursors that can sort by something other than `_id` | 🚧 Task 1 of 5 |
+| **M11** | Index-ordered scans — sorted queries that stop early, and cursors that can sort by something other than `_id` | 🚧 Tasks 1–4 of 5 |
 
 Ordering note: vectors and MCP come **before** clustering, deliberately. The
 AI-facing features are the differentiator and are useful on a single node;
@@ -67,17 +67,9 @@ clustering is the largest and riskiest piece.
 
 Secondary indexes landed last: compound and descending keys, multikey arrays,
 unique constraints, a blocking backfill, a rule-based planner, and `explain`.
-See [Indexes](indexes.md).
-
-Two deliberate gaps carried forward:
-
-- **`$in` does not use an index.** It needs a union of point lookups rather than
-  a single range. Common enough to be worth doing.
-- **A range on a descending field falls back to the equality prefix.** Correct
-  but less selective; doing it properly needs its own property test, since the
-  failure mode is a range that is too narrow.
-
-Neither affects correctness — an unused index only costs time.
+See [Indexes](indexes.md). (The two planner gaps originally carried forward from
+M1 — `$in` equality-probe unions and range scans on descending fields — were
+both completed in M7.)
 
 ---
 
@@ -805,9 +797,9 @@ one.
 | # | Task | Notes |
 |---|---|---|
 | 1 | ✅ **Explain the daemon-versus-engine write gap** | Measured, not argued. The daemon spends **two durable commits** on an insert where the engine spends one: the embedding worker records its oplog position after every entry, including ones it skips, and redb's single writer puts that commit in front of the next write. `kimmy_commits` on `/metrics` is the instrument, and it found the larger problem behind the gap — the worker commits once per *document*, so 4,000 documents ingested in 0.39 s leave the node committing for 12.3 s. Numbers and method in [Benchmarks](benchmarks.md). ✅ **Fixed** once the cluster form of it was measured on a three-member cluster running 0.20.0 — every member, the writer included, committed at ~18/s for about 75 s after a 1,000-document bulk had converged in 3–5 s, one checkpoint per replicated entry. The worker now holds its position and writes it by deadline, at most once a second ([ADR-125](decisions.md)) |
-| 2 | **`IndexPlan` carries the order it yields** | `kimmy-query/src/plan.rs` has no notion of output order today, which is the extension point. A plan that knows its order lets the executor skip the sort when the index already satisfies it |
-| 3 | **Index-ordered scans in storage** | Replace `sort`/`dedup` with a first-occurrence seen-set, so a scan yields index order and stays correct for multikey indexes and `$in` unions |
-| 4 | **Sorted `find` stops early** | With order from the index, `stop_after` applies to sorted queries too, and a sorted `find` stops reading at the limit instead of materialising every match |
+| 2 | ✅ **`IndexPlan` carries the order it yields** | `plan::choose_for_sort` attaches `IndexSortOrder` (`reverse`, `tie_descending`) when a non-multikey index's leading equality prefix and remaining fields match the query's sort and `_id` tie-break (forward or uniformly reversed), including unfiltered sorts and equality-sort-range prefixes |
+| 3 | ✅ **Index-ordered scans in storage** | `CandidateOrder::IndexOrder` streams forward, reverse, and opposite-tie-direction runs directly off `INDEX_ENTRIES` in O(1) memory, refusing in the read snapshot (`Ok(None)`) whenever the index is multikey or holds any unkeyed document so the executor falls back safely |
+| 4 | ✅ **Sorted `find` stops early** | `exec::find` streams index-ordered sorts directly with `stop_after = Some(skip + limit)` without materializing matches in `TopK`, reporting `"sortByIndex": true` in `explain` |
 | 5 | **Sorted cursors** | Lifting `exec.rs`'s refusal of any cursor sort but `{"_id": 1}`. This one **reaches the wire**: the token must carry the index key *plus* the document key, which touches `kimmy-core/src/cursor.rs`, `docs/openapi.yaml`, all three clients and the conformance scenarios |
 
 ### Decisions reserved for the maintainer

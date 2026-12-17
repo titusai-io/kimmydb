@@ -2483,6 +2483,32 @@ pub enum CandidateOrder<'a> {
     /// stops. It sizes the work an inexact range does per pass and bounds
     /// what the scan holds; `None` means every candidate, in order.
     ById { after: Option<&'a [u8]>, want: Option<usize> },
+    /// Exact index key order (forward or reverse), with `_id` tie-breaking on
+    /// identical encoded keys.
+    ///
+    /// Refused (`Ok(None)`) inside the read snapshot when the index is
+    /// multikey or holds any unkeyed document, so the caller can fall back to
+    /// an in-memory sort.
+    IndexOrder {
+        /// Walk encoded index keys descending (`true`) or ascending (`false`).
+        reverse: bool,
+        /// Break ties on identical encoded index keys by `_id` descending
+        /// (`true`) or `_id` ascending (`false`).
+        tie_descending: bool,
+    },
+}
+
+/// The smallest byte slice strictly greater than `key`.
+///
+/// For any encoded key `k`, `k < key_after(upper)` holds if and only if
+/// `k <= upper`, so `Bound::Excluded((coll, idx, key_after(upper), &[]))`
+/// forms an exact inclusive upper bound over every `(k, doc_key)` with
+/// `k <= upper` regardless of `doc_key`.
+fn key_after(key: &[u8]) -> Vec<u8> {
+    let mut next = Vec::with_capacity(key.len() + 1);
+    next.extend_from_slice(key);
+    next.push(0x00);
+    next
 }
 
 /// Where the document keys an inexact range collects in `_id` order are charged, for a caller
@@ -2651,6 +2677,145 @@ where
                 }
                 if !(self.visit)(doc_key, stamp, doc)? {
                     return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Every entry of every range, in reverse index order (`(key DESC, doc_key DESC)`).
+    ///
+    /// Only called for a non-multikey index with no unkeyed entries, so every
+    /// document appears at most once and needs no multikey deduplication.
+    fn in_reverse_index_order(&mut self) -> Result<()> {
+        use std::ops::Bound;
+        self.outcome.passes = 1;
+        for (lower, upper) in self.ranges.iter().rev() {
+            let after_upper = key_after(upper);
+            let start =
+                Bound::Included((self.coll.0, self.index.id, lower.as_slice(), [].as_slice()));
+            let end = Bound::Excluded((
+                self.coll.0,
+                self.index.id,
+                after_upper.as_slice(),
+                [].as_slice(),
+            ));
+            for entry in self.entries.range((start, end))?.rev() {
+                let (found, _) = entry?;
+                let (_, _, k, doc_key) = found.value();
+                self.read(k);
+                let Some((stamp, doc)) = self.load(doc_key)? else {
+                    continue;
+                };
+                if !(self.visit)(doc_key, stamp, doc)? {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Every entry of every range in index order with opposite `_id` tie-breaking:
+    /// `(key DESC, doc_key ASC)` when `reverse` is `true`, or `(key ASC, doc_key DESC)`
+    /// when `reverse` is `false`.
+    ///
+    /// Streams in O(1) memory without buffering tie groups: discovers each
+    /// distinct encoded index key `k` with a single seek, then walks every
+    /// entry under `k` in the requested `doc_key` direction and stops the
+    /// instant the visitor returns `false`.
+    fn in_index_order_flip_ties(&mut self, reverse: bool) -> Result<()> {
+        use std::ops::Bound;
+        self.outcome.passes = 1;
+        if reverse {
+            for (lower, upper) in self.ranges.iter().rev() {
+                let mut end_key = key_after(upper);
+                loop {
+                    let start = Bound::Included((
+                        self.coll.0,
+                        self.index.id,
+                        lower.as_slice(),
+                        [].as_slice(),
+                    ));
+                    let end = Bound::Excluded((
+                        self.coll.0,
+                        self.index.id,
+                        end_key.as_slice(),
+                        [].as_slice(),
+                    ));
+                    let Some((found, _)) =
+                        self.entries.range((start, end))?.next_back().transpose()?
+                    else {
+                        break;
+                    };
+                    let k = found.value().2.to_vec();
+                    let after_k = key_after(&k);
+                    let group_start =
+                        Bound::Included((self.coll.0, self.index.id, k.as_slice(), [].as_slice()));
+                    let group_end = Bound::Excluded((
+                        self.coll.0,
+                        self.index.id,
+                        after_k.as_slice(),
+                        [].as_slice(),
+                    ));
+                    for rev_entry in self.entries.range((group_start, group_end))? {
+                        let (found, _) = rev_entry?;
+                        let (_, _, seen_k, doc_key) = found.value();
+                        self.read(seen_k);
+                        let Some((stamp, doc)) = self.load(doc_key)? else {
+                            continue;
+                        };
+                        if !(self.visit)(doc_key, stamp, doc)? {
+                            return Ok(());
+                        }
+                    }
+                    // Exclude `(coll, idx, k, &[])` on the next iteration,
+                    // which sits below every `(coll, idx, k, doc_key)`.
+                    end_key = k;
+                }
+            }
+        } else {
+            for (lower, upper) in self.ranges {
+                let mut start_key = lower.clone();
+                let after_upper = key_after(upper);
+                loop {
+                    let start = Bound::Included((
+                        self.coll.0,
+                        self.index.id,
+                        start_key.as_slice(),
+                        [].as_slice(),
+                    ));
+                    let end = Bound::Excluded((
+                        self.coll.0,
+                        self.index.id,
+                        after_upper.as_slice(),
+                        [].as_slice(),
+                    ));
+                    let Some((found, _)) = self.entries.range((start, end))?.next().transpose()?
+                    else {
+                        break;
+                    };
+                    let k = found.value().2.to_vec();
+                    let after_k = key_after(&k);
+                    let group_start =
+                        Bound::Included((self.coll.0, self.index.id, k.as_slice(), [].as_slice()));
+                    let group_end = Bound::Excluded((
+                        self.coll.0,
+                        self.index.id,
+                        after_k.as_slice(),
+                        [].as_slice(),
+                    ));
+                    for fwd_entry in self.entries.range((group_start, group_end))?.rev() {
+                        let (found, _) = fwd_entry?;
+                        let (_, _, seen_k, doc_key) = found.value();
+                        self.read(seen_k);
+                        let Some((stamp, doc)) = self.load(doc_key)? else {
+                            continue;
+                        };
+                        if !(self.visit)(doc_key, stamp, doc)? {
+                            return Ok(());
+                        }
+                    }
+                    start_key = after_k;
                 }
             }
         }
@@ -2925,8 +3090,10 @@ impl crate::Engine {
                     Some(raw) => serde_json::from_slice(raw.value())?,
                     None => return Ok(Some(IndexScanOutcome::default())),
                 };
+            let refuses_multikey =
+                scan.both_bounds || matches!(order, CandidateOrder::IndexOrder { .. });
             match fresh.index_by_id(scan.index_id) {
-                Some(index) if !(scan.both_bounds && index.multikey) => index.clone(),
+                Some(index) if !(refuses_multikey && index.multikey) => index.clone(),
                 _ => return Ok(None),
             }
         };
@@ -2947,6 +3114,9 @@ impl crate::Engine {
         // schema 5 store holds an entry in it, see `UNDECIDABLE`.)
         for sentinel in SENTINELS {
             if has_entries_at(&entries, coll.id, scan.index_id, sentinel)? {
+                if matches!(order, CandidateOrder::IndexOrder { .. }) {
+                    return Ok(None);
+                }
                 ranges.push((sentinel.to_vec(), sentinel.to_vec()));
             }
         }
@@ -2975,6 +3145,15 @@ impl crate::Engine {
         };
         match order {
             CandidateOrder::Any => walk.in_index_order()?,
+            CandidateOrder::IndexOrder { reverse: false, tie_descending: false } => {
+                walk.in_index_order()?;
+            }
+            CandidateOrder::IndexOrder { reverse: true, tie_descending: true } => {
+                walk.in_reverse_index_order()?;
+            }
+            CandidateOrder::IndexOrder { reverse, .. } => {
+                walk.in_index_order_flip_ties(reverse)?;
+            }
             CandidateOrder::ById { after, .. } if scan.exact && ranges.len() == 1 => {
                 walk.one_run(after)?;
             }
@@ -6433,5 +6612,122 @@ mod clearing {
         assert_eq!(entries_of(&engine, "by_x"), 0, "the loser's entries are gone");
         assert_sibling_untouched(&engine);
         assert_no_growth(before, file(&path), "superseding the index");
+    }
+
+    #[test]
+    fn index_order_walks_all_four_directions_and_honors_exact_upper_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = crate::Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        let coll = engine.create_collection("shop", "items").unwrap();
+        for (id, score) in [(1i64, 10i64), (2, 20), (3, 10), (4, 30), (5, 20), (6, 40)] {
+            engine.insert(&coll, doc! { "_id": id, "score": score }).unwrap();
+        }
+        let idx = engine
+            .create_index("shop", "items", vec![IndexField::ascending("score")], false, None)
+            .unwrap();
+        let coll = engine.get_collection("shop", "items").unwrap();
+
+        // Exact inclusive bounds: [10..=30] must include score=30 (id 4) and exclude score=40 (id 6).
+        let lo = keyenc::encode(&Bson::Int64(10)).unwrap();
+        let hi = keyenc::encode(&Bson::Int64(30)).unwrap();
+        let ranges = vec![(lo, hi)];
+        let scan = IndexScan { index_id: idx.id, ranges: &ranges, both_bounds: true, exact: false };
+
+        let run = |reverse: bool, tie_descending: bool, limit: usize| {
+            let mut ids = Vec::new();
+            let outcome = engine
+                .visit_index_candidates(
+                    &coll,
+                    &scan,
+                    CandidateOrder::IndexOrder { reverse, tie_descending },
+                    WalkScope::Request,
+                    |_, _, d| {
+                        ids.push(d.get_i64("_id").unwrap());
+                        Ok(ids.len() < limit)
+                    },
+                )
+                .unwrap()
+                .expect("non-multikey index with no unkeyed docs must succeed");
+            (ids, outcome)
+        };
+
+        // (score ASC, _id ASC): 10->{1,3}, 20->{2,5}, 30->{4}
+        assert_eq!(run(false, false, 10).0, vec![1, 3, 2, 5, 4]);
+        // (score ASC, _id DESC): 10->{3,1}, 20->{5,2}, 30->{4}
+        assert_eq!(run(false, true, 10).0, vec![3, 1, 5, 2, 4]);
+        // (score DESC, _id ASC): 30->{4}, 20->{2,5}, 10->{1,3}
+        assert_eq!(run(true, false, 10).0, vec![4, 2, 5, 1, 3]);
+        // (score DESC, _id DESC): 30->{4}, 20->{5,2}, 10->{3,1}
+        assert_eq!(run(true, true, 10).0, vec![4, 5, 2, 3, 1]);
+
+        // Early stop inside a tie group reads only the stopped count.
+        let (stopped, outcome) = run(true, false, 2);
+        assert_eq!(stopped, vec![4, 2]);
+        assert_eq!(outcome.entries, 2);
+    }
+
+    #[test]
+    fn index_order_refuses_multikey_and_unkeyed_in_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = crate::Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        let coll = engine.create_collection("shop", "docs").unwrap();
+        engine.insert(&coll, doc! { "_id": 1i64, "a": 1i64, "b": 2i64 }).unwrap();
+        let idx_a = engine
+            .create_index("shop", "docs", vec![IndexField::ascending("a")], false, None)
+            .unwrap();
+        let stale = engine.get_collection("shop", "docs").unwrap();
+        assert!(!stale.index_by_id(idx_a.id).unwrap().multikey);
+
+        // Concurrent write makes `idx_a` multikey while caller still holds `stale`.
+        engine.insert(&stale, doc! { "_id": 2i64, "a": [1i64, 2i64], "b": 3i64 }).unwrap();
+        let full = vec![(Vec::new(), vec![0xFF])];
+        let scan_a =
+            IndexScan { index_id: idx_a.id, ranges: &full, both_bounds: false, exact: false };
+        let res = engine
+            .visit_index_candidates(
+                &stale,
+                &scan_a,
+                CandidateOrder::IndexOrder { reverse: true, tie_descending: false },
+                WalkScope::Request,
+                |_, _, _| Ok(true),
+            )
+            .unwrap();
+        assert!(res.is_none(), "multikey flip must refuse index-ordered scan");
+
+        // Sentinel row under `UNKEYED` while keeping `multikey == false` isolates the
+        // unkeyed refusal independently of `multikey`.
+        let dir2 = tempfile::tempdir().unwrap();
+        let engine2 = crate::Engine::open(&dir2.path().join("kimmy.redb")).unwrap();
+        let _coll2 = engine2.create_collection("shop", "rep").unwrap();
+        let idx2 = engine2
+            .create_index(
+                "shop",
+                "rep",
+                vec![IndexField::ascending("a"), IndexField::ascending("b")],
+                false,
+                None,
+            )
+            .unwrap();
+        let coll2 = engine2.get_collection("shop", "rep").unwrap();
+        {
+            let txn = engine2.begin_write(WriterHolder::Ddl).unwrap();
+            {
+                let mut entries = txn.open_table(tables::INDEX_ENTRIES).unwrap();
+                entries.insert((coll2.id.0, idx2.id, UNKEYED, b"doc99".as_slice()), ()).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        let scan_ab =
+            IndexScan { index_id: idx2.id, ranges: &full, both_bounds: false, exact: false };
+        let res2 = engine2
+            .visit_index_candidates(
+                &coll2,
+                &scan_ab,
+                CandidateOrder::IndexOrder { reverse: false, tie_descending: false },
+                WalkScope::Request,
+                |_, _, _| Ok(true),
+            )
+            .unwrap();
+        assert!(res2.is_none(), "non-empty UNKEYED run must refuse index-ordered scan");
     }
 }

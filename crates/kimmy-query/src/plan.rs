@@ -23,6 +23,16 @@ use kimmy_core::{IndexMeta, PartialOp, canonical_cmp, keyenc};
 
 use crate::filter::{Condition, Filter};
 
+/// How an index scan delivers a query's sort order without an in-memory sort.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexSortOrder {
+    /// Walk encoded index keys in reverse (`true`) or forward (`false`).
+    pub reverse: bool,
+    /// Break ties on identical index keys by `_id` descending (`true`) or
+    /// `_id` ascending (`false`).
+    pub tie_descending: bool,
+}
+
 /// A chosen access path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexPlan {
@@ -62,6 +72,15 @@ pub struct IndexPlan {
     /// `$gt`/`$lt`) spans many keys whose document keys interleave, and has to
     /// be put in order by the executor.
     pub exact: bool,
+    /// Set by [`choose_for_sort`] when this index can deliver the query's
+    /// requested sort order directly, including its `_id` tie-break, so the
+    /// executor can stream matches and stop after `skip + limit`.
+    ///
+    /// Only set when the planner saw `!index.multikey`; the storage scan
+    /// re-checks both `multikey` and absence of unkeyed documents in the same
+    /// read snapshot and returns `None` to fall back to in-memory sorting if
+    /// either changed concurrently.
+    pub sort_order: Option<IndexSortOrder>,
 }
 
 /// Greater than the first byte of any encoded component.
@@ -123,6 +142,184 @@ fn tighten(held: &mut Option<Bson>, value: &Bson, tighter: Ordering) {
     if replace {
         *held = Some(value.clone());
     }
+}
+
+/// Pick an index for this filter and sort, or `None` to scan.
+///
+/// Extends [`choose`] for sorted `find`: an index whose leading equality
+/// prefix fixes a subset of the sort keys and whose remaining fields match the
+/// remaining sort keys in order (all same direction for a forward scan, or all
+/// flipped for a reverse scan) carries `sort_order: Some(...)`, allowing the
+/// executor to stream candidates in sort order and stop after `skip + limit`.
+///
+/// # Soundness rules
+///
+/// - **Multikey indexes are excluded from index-ordered sorts.** An index that
+///   has seen an array writes both element keys and the whole-array key, whose
+///   B-tree order does not match `shape::compare`'s least/greatest-element
+///   order. The storage scan re-checks `multikey` (and that the unkeyed run is
+///   empty) in the same snapshot and returns `None` if either changed after
+///   planning.
+/// - **Partial indexes require filter containment**, even for empty-filter
+///   sorts (`usable_partial` rejects them when the filter does not prove their
+///   predicate).
+/// - **Sort paths reading an array position (`a.0`) are not index-ordered**,
+///   preserving the ambiguous-position refusal in `shape::sort_keys`.
+/// - **Tie-breaking matches `with_id_tiebreak` exactly.** Every index field
+///   after the equality prefix must be covered by the sort (or `_id` must
+///   appear immediately after the sort keys in the index), so an uncovered
+///   trailing index field never breaks ties ahead of `_id`.
+/// - **Selective filter indexes are never traded for an unfiltered sort scan.**
+///   Candidates rank by `(fields_used > 0, fields_used, sort_order.is_some())`.
+pub fn choose_for_sort(
+    filter: &Filter,
+    sort: &[crate::shape::SortKey],
+    indexes: &[IndexMeta],
+) -> Option<IndexPlan> {
+    if indexes.is_empty() {
+        return None;
+    }
+    if sort.is_empty() {
+        return choose(filter, indexes);
+    }
+
+    let predicates = extract(filter);
+    let proven = containment_predicates(filter);
+    let effective_sort = normalize_sort(sort);
+    let sort_eligible = !sort.iter().any(|k| reads_a_position(&k.path));
+
+    let mut best: Option<IndexPlan> = None;
+    for index in indexes {
+        if !usable_partial(index, &proven) {
+            continue;
+        }
+        let eq_prefix_len = equality_prefix_len(index, &predicates);
+        let sort_order = if sort_eligible && !index.multikey {
+            match_sort_order(index, eq_prefix_len, &effective_sort)
+        } else {
+            None
+        };
+        let plan = match plan_for(index, &predicates) {
+            Some(mut plan) => {
+                plan.sort_order = sort_order;
+                plan
+            }
+            None if sort_order.is_some() => IndexPlan {
+                index_id: index.id,
+                index_name: index.name.clone(),
+                ranges: vec![(Vec::new(), vec![ABOVE_ANY_CONTINUATION])],
+                fields_used: 0,
+                both_bounds: false,
+                exact: false,
+                sort_order,
+            },
+            None => continue,
+        };
+        let rank = |p: &IndexPlan| (p.fields_used > 0, p.fields_used, p.sort_order.is_some());
+        if best.as_ref().is_none_or(|b| rank(&plan) > rank(b)) {
+            best = Some(plan);
+        }
+    }
+    best
+}
+
+/// Normalize a sort specification to the total order `find` delivers:
+/// append `_id` ascending if `_id` is not present, drop duplicate paths
+/// keeping the first, and drop unreachable keys after `_id`.
+fn normalize_sort(sort: &[crate::shape::SortKey]) -> Vec<(&str, bool)> {
+    let mut out: Vec<(&str, bool)> = Vec::with_capacity(sort.len() + 1);
+    let mut has_id = false;
+    for key in sort {
+        if out.iter().any(|(path, _)| *path == key.path.as_str()) {
+            continue;
+        }
+        out.push((key.path.as_str(), key.descending));
+        if key.path == crate::shape::ID_FIELD {
+            has_id = true;
+            break;
+        }
+    }
+    if !has_id {
+        out.push((crate::shape::ID_FIELD, false));
+    }
+    out
+}
+
+/// How many leading fields of `index` have an equality predicate usable by
+/// [`plan_for`].
+fn equality_prefix_len(index: &IndexMeta, predicates: &HashMap<String, Bounds>) -> usize {
+    let mut len = 0;
+    for field in &index.fields {
+        match predicates.get(&field.path).and_then(|b| b.eq.as_ref()) {
+            Some(Bson::Null) if reads_a_position(&field.path) => break,
+            Some(_) => len += 1,
+            None => break,
+        }
+    }
+    len
+}
+
+/// Whether `index` (with its leading `eq_prefix_len` fields pinned by equality
+/// predicates) can deliver `effective_sort` in exact order, including `_id`
+/// tie-breaking.
+fn match_sort_order(
+    index: &IndexMeta,
+    eq_prefix_len: usize,
+    effective_sort: &[(&str, bool)],
+) -> Option<IndexSortOrder> {
+    let pinned = &index.fields[..eq_prefix_len];
+    let remaining_fields = &index.fields[eq_prefix_len..];
+
+    // Strip non-`_id` sort keys pinned constant by the equality prefix.
+    let mut lead: Vec<(&str, bool)> = Vec::with_capacity(effective_sort.len());
+    let mut id_desc = false;
+    for &(path, desc) in effective_sort {
+        if path == crate::shape::ID_FIELD {
+            id_desc = desc;
+            break;
+        }
+        if pinned.iter().any(|f| f.path == path) {
+            continue;
+        }
+        lead.push((path, desc));
+    }
+
+    // Shape A: every remaining index field is covered by `lead`, so ties on
+    // the full encoded index key break directly by `_id` (`doc_key`).
+    if remaining_fields.len() == lead.len() {
+        if lead.is_empty() {
+            return Some(IndexSortOrder { reverse: false, tie_descending: id_desc });
+        }
+        if remaining_fields.iter().zip(&lead).all(|(f, &(p, _))| f.path == p) {
+            if remaining_fields.iter().zip(&lead).all(|(f, &(_, d))| f.descending == d) {
+                return Some(IndexSortOrder { reverse: false, tie_descending: id_desc });
+            }
+            if remaining_fields.iter().zip(&lead).all(|(f, &(_, d))| f.descending != d) {
+                return Some(IndexSortOrder { reverse: true, tie_descending: id_desc });
+            }
+        }
+        return None;
+    }
+
+    // Shape B: the index explicitly carries `_id` immediately after `lead`,
+    // making the prefix unique so trailing fields never break ties.
+    if remaining_fields.len() > lead.len()
+        && remaining_fields[lead.len()].path == crate::shape::ID_FIELD
+    {
+        let mut with_id = lead;
+        with_id.push((crate::shape::ID_FIELD, id_desc));
+        let prefix = &remaining_fields[..with_id.len()];
+        if prefix.iter().zip(&with_id).all(|(f, &(p, _))| f.path == p) {
+            if prefix.iter().zip(&with_id).all(|(f, &(_, d))| f.descending == d) {
+                return Some(IndexSortOrder { reverse: false, tie_descending: false });
+            }
+            if prefix.iter().zip(&with_id).all(|(f, &(_, d))| f.descending != d) {
+                return Some(IndexSortOrder { reverse: true, tie_descending: true });
+            }
+        }
+    }
+
+    None
 }
 
 /// Pick an index for this filter, or `None` to scan.
@@ -444,6 +641,7 @@ fn plan_for(index: &IndexMeta, predicates: &HashMap<String, Bounds>) -> Option<I
             // Every probe is a complete key exactly when the `$in` lands on
             // the index's last field.
             exact: prefix.len() + 1 == index.fields.len(),
+            sort_order: None,
         });
     }
 
@@ -535,6 +733,7 @@ fn plan_for(index: &IndexMeta, predicates: &HashMap<String, Bounds>) -> Option<I
         // Only an equality on every field pins one key; a range component,
         // or a prefix that stops short, leaves the rest of the key free.
         exact: !ranged && used == index.fields.len(),
+        sort_order: None,
     })
 }
 
@@ -1543,5 +1742,225 @@ mod containment_is_sound {
             let d = doc! {"_id": 1, "k": k};
             assert!(!misses(&filter, &query, &d), "index {filter} used for {query} misses {d}");
         }
+    }
+}
+
+#[cfg(test)]
+mod sort_plan_tests {
+    use bson::doc;
+    use kimmy_core::IndexField;
+
+    use super::*;
+
+    fn index(id: u32, fields: Vec<IndexField>) -> IndexMeta {
+        IndexMeta {
+            id,
+            name: IndexMeta::default_name(&fields),
+            fields,
+            unique: false,
+            enforcement: Default::default(),
+            multikey: false,
+            expire_after_secs: None,
+            partial_filter: None,
+            created: None,
+        }
+    }
+
+    fn multikey(id: u32, fields: Vec<IndexField>) -> IndexMeta {
+        IndexMeta { multikey: true, ..index(id, fields) }
+    }
+
+    fn sort_plan(
+        query: bson::Document,
+        sort: bson::Document,
+        indexes: &[IndexMeta],
+    ) -> Option<IndexPlan> {
+        let filter = crate::filter::parse(&query).unwrap();
+        let sort_keys = crate::shape::parse_sort(&sort).unwrap();
+        choose_for_sort(&filter, &sort_keys, indexes)
+    }
+
+    fn field(path: &str, descending: bool) -> IndexField {
+        IndexField { path: path.into(), descending }
+    }
+
+    #[test]
+    fn sort_plan_matches_forward_and_reverse_single_field() {
+        let indexes = [index(1, vec![field("createdAt", false)])];
+
+        let asc = sort_plan(doc! {}, doc! { "createdAt": 1 }, &indexes).expect("asc plan");
+        assert_eq!(asc.fields_used, 0);
+        assert_eq!(asc.sort_order, Some(IndexSortOrder { reverse: false, tie_descending: false }));
+
+        let desc = sort_plan(doc! {}, doc! { "createdAt": -1 }, &indexes).expect("desc plan");
+        assert_eq!(desc.fields_used, 0);
+        assert_eq!(desc.sort_order, Some(IndexSortOrder { reverse: true, tie_descending: false }));
+
+        let desc_id_desc = sort_plan(doc! {}, doc! { "createdAt": -1, "_id": -1 }, &indexes)
+            .expect("desc with _id desc");
+        assert_eq!(
+            desc_id_desc.sort_order,
+            Some(IndexSortOrder { reverse: true, tie_descending: true })
+        );
+
+        let asc_id_desc = sort_plan(doc! {}, doc! { "createdAt": 1, "_id": -1 }, &indexes)
+            .expect("asc with _id desc");
+        assert_eq!(
+            asc_id_desc.sort_order,
+            Some(IndexSortOrder { reverse: false, tie_descending: true })
+        );
+    }
+
+    #[test]
+    fn sort_plan_handles_compound_esr_and_mixed_directions() {
+        let indexes =
+            [index(1, vec![field("tenant", false), field("score", true), field("name", false)])];
+
+        // Equality prefix on `tenant`, exact match on remaining directions.
+        let fwd = sort_plan(doc! { "tenant": "acme" }, doc! { "score": -1, "name": 1 }, &indexes)
+            .expect("esr forward");
+        assert_eq!(fwd.fields_used, 1);
+        assert_eq!(fwd.sort_order, Some(IndexSortOrder { reverse: false, tie_descending: false }));
+
+        // Uniformly flipped remaining directions => reverse scan.
+        let rev = sort_plan(doc! { "tenant": "acme" }, doc! { "score": 1, "name": -1 }, &indexes)
+            .expect("esr reverse");
+        assert_eq!(rev.fields_used, 1);
+        assert_eq!(rev.sort_order, Some(IndexSortOrder { reverse: true, tie_descending: false }));
+
+        // Non-uniform flip => still uses index for `tenant`, but cannot satisfy sort.
+        let mixed =
+            sort_plan(doc! { "tenant": "acme" }, doc! { "score": -1, "name": -1 }, &indexes)
+                .expect("esr filter only");
+        assert_eq!(mixed.fields_used, 1);
+        assert_eq!(mixed.sort_order, None);
+
+        // Sort naming the equality-pinned field first still works because `tenant` is constant.
+        let pinned_in_sort = sort_plan(
+            doc! { "tenant": "acme" },
+            doc! { "tenant": -1, "score": -1, "name": 1 },
+            &indexes,
+        )
+        .expect("pinned sort key stripped");
+        assert_eq!(
+            pinned_in_sort.sort_order,
+            Some(IndexSortOrder { reverse: false, tie_descending: false })
+        );
+    }
+
+    #[test]
+    fn sort_plan_handles_range_and_in_on_sort_field() {
+        let indexes =
+            [index(1, vec![field("tenant", false), field("cat", false), field("ts", true)])];
+
+        // `$in` on `cat` with sort starting at `cat`: union probes are sorted by `cat`.
+        let in_sorted = sort_plan(
+            doc! { "tenant": "a", "cat": { "$in": ["x", "y"] } },
+            doc! { "cat": 1, "ts": -1 },
+            &indexes,
+        )
+        .expect("in sorted");
+        assert_eq!(in_sorted.fields_used, 2);
+        assert_eq!(in_sorted.ranges.len(), 2);
+        assert_eq!(
+            in_sorted.sort_order,
+            Some(IndexSortOrder { reverse: false, tie_descending: false })
+        );
+
+        // `$in` on `cat` with sort skipping `cat` => cannot satisfy sort!
+        let in_skip = sort_plan(
+            doc! { "tenant": "a", "cat": { "$in": ["x", "y"] } },
+            doc! { "ts": -1 },
+            &indexes,
+        )
+        .expect("in filter only");
+        assert_eq!(in_skip.fields_used, 2);
+        assert_eq!(in_skip.sort_order, None);
+
+        // Range on trailing sort field still delivers sort order.
+        let two_field = [index(2, vec![field("tenant", false), field("ts", true)])];
+        let ranged = sort_plan(
+            doc! { "tenant": "a", "ts": { "$gte": 10, "$lte": 50 } },
+            doc! { "ts": -1 },
+            &two_field,
+        )
+        .expect("ranged sort");
+        assert_eq!(ranged.fields_used, 2);
+        assert!(ranged.both_bounds);
+        assert_eq!(
+            ranged.sort_order,
+            Some(IndexSortOrder { reverse: false, tie_descending: false })
+        );
+    }
+
+    #[test]
+    fn sort_plan_rejects_uncovered_trailing_field_multikey_partial_and_positions() {
+        // Compound index `{ a: 1, b: 1 }` must not answer `sort: { a: 1 }` because `b` would
+        // break ties on `a` ahead of `_id`.
+        let compound = [index(1, vec![field("a", false), field("b", false)])];
+        assert_eq!(sort_plan(doc! {}, doc! { "a": 1 }, &compound), None);
+
+        // Unless `_id` sits immediately after `a` in the index.
+        let with_id = [index(2, vec![field("a", false), field("_id", false), field("b", false)])];
+        let p = sort_plan(doc! {}, doc! { "a": 1 }, &with_id).expect("explicit _id covers ties");
+        assert_eq!(p.sort_order, Some(IndexSortOrder { reverse: false, tie_descending: false }));
+
+        // Multikey index is never chosen for index-ordered sort.
+        let mk = [multikey(3, vec![field("tags", false)])];
+        assert_eq!(sort_plan(doc! {}, doc! { "tags": 1 }, &mk), None);
+        let mk_filtered = sort_plan(doc! { "tags": "rust" }, doc! { "tags": 1 }, &mk)
+            .expect("multikey still answers filter");
+        assert_eq!(mk_filtered.sort_order, None);
+
+        // Partial index is never chosen on an empty filter.
+        let partial = [IndexMeta {
+            partial_filter: Some(doc! { "active": true }),
+            ..index(4, vec![field("ts", true)])
+        }];
+        assert_eq!(sort_plan(doc! {}, doc! { "ts": -1 }, &partial), None);
+        let partial_ok = sort_plan(doc! { "active": true }, doc! { "ts": -1 }, &partial)
+            .expect("partial index proven by filter");
+        assert_eq!(
+            partial_ok.sort_order,
+            Some(IndexSortOrder { reverse: false, tie_descending: false })
+        );
+
+        // Positioned sort path falls back so 16746 is checked on documents.
+        let pos = [index(5, vec![field("a.0", false)])];
+        assert_eq!(sort_plan(doc! {}, doc! { "a.0": 1 }, &pos), None);
+    }
+
+    #[test]
+    fn sort_plan_prefers_selective_filter_and_breaks_ties_by_sort_order() {
+        let status_only = index(1, vec![field("status", false)]);
+        let status_ts = index(2, vec![field("status", false), field("ts", true)]);
+        let ts_only = index(3, vec![field("ts", true)]);
+
+        // Same `fields_used` (1): ESR index wins over filter-only index.
+        let chosen = sort_plan(
+            doc! { "status": "open" },
+            doc! { "ts": -1 },
+            &[status_only.clone(), status_ts.clone()],
+        )
+        .expect("esr wins");
+        assert_eq!(chosen.index_id, status_ts.id);
+        assert!(chosen.sort_order.is_some());
+
+        // Filter index (fields_used = 1) beats unfiltered sort index (fields_used = 0).
+        let selective = sort_plan(
+            doc! { "status": "open" },
+            doc! { "ts": -1 },
+            &[status_only, ts_only.clone()],
+        )
+        .expect("selective wins");
+        assert_eq!(selective.index_id, 1);
+        assert_eq!(selective.sort_order, None);
+
+        // No filter index: unfiltered sort index beats collection scan.
+        let fallback_sort =
+            sort_plan(doc! { "status": "open" }, doc! { "ts": -1 }, &[ts_only]).expect("sort scan");
+        assert_eq!(fallback_sort.index_id, 3);
+        assert_eq!(fallback_sort.fields_used, 0);
+        assert!(fallback_sort.sort_order.is_some());
     }
 }
