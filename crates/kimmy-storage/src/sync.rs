@@ -900,18 +900,36 @@ impl Engine {
         limit: usize,
         scope: WalkScope,
     ) -> Result<OplogWindow> {
+        self.entries_for_delivery_passing(from, limit, scope, |_| false, |_| false)
+    }
+
+    /// [`Self::entries_for_delivery`], for a caller that knows some entries cannot be owed: a row `passed` by its stamp is
+    /// passed over unread, and a row `dropped` once read is not handed over. Neither counts towards `limit` and both still move
+    /// `scanned_to`, as any entry the walk skips; so a window that holds `limit` entries has gone through everything between
+    /// them that was passed or dropped. Both are pure: they are asked once per row, whatever the walk did before.
+    pub fn entries_for_delivery_passing(
+        &self,
+        from: Hlc,
+        limit: usize,
+        scope: WalkScope,
+        passed: impl Fn(&Stamp) -> bool,
+        dropped: impl Fn(&OplogEntry) -> bool,
+    ) -> Result<OplogWindow> {
         let txn = self.db().begin_read()?;
         let unapplied = txn.open_table(crate::tables::OPLOG_UNAPPLIED)?;
         // The walk's skip answers yes or no; a lookup that fails is the walk's error.
         let failed = std::cell::RefCell::new(None);
-        let skip = |stamp: &Stamp| match unapplied.get(crate::codec::oplog_key(stamp).as_slice()) {
-            Ok(marked) => marked.is_some(),
-            Err(e) => {
-                failed.borrow_mut().get_or_insert(e);
-                false
-            }
+        let skip = |stamp: &Stamp| {
+            passed(stamp)
+                || match unapplied.get(crate::codec::oplog_key(stamp).as_slice()) {
+                    Ok(marked) => marked.is_some(),
+                    Err(e) => {
+                        failed.borrow_mut().get_or_insert(e);
+                        false
+                    }
+                }
         };
-        let keep = |entry: &OplogEntry| is_delivered_to_consumers(entry.kind);
+        let keep = |entry: &OplogEntry| is_delivered_to_consumers(entry.kind) && !dropped(entry);
         let window = self.read_oplog_linear_in(&txn, from, limit, scope, skip, keep, None)?;
         match failed.into_inner() {
             Some(e) => Err(e.into()),

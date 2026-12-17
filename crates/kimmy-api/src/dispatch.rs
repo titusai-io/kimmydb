@@ -3770,11 +3770,28 @@ pub async fn dispatch_once_owned(
                 hook();
             }
             // What this node applied, and nothing its log keeps only for a peer.
-            let window = match state.engine.entries_for_delivery(
-                from,
-                BATCH * 4,
-                kimmy_storage::WalkScope::Background,
-            ) {
+            //
+            // **A lowered pass passes what cannot be owed without counting it.** Where this member plans below another
+            // member's place at its own origins ([`FromToken::covered_elsewhere`]), the read starts at the first of its own
+            // entries, which can be the start of the retained log. An entry the place stands above, or a document entry of
+            // its own the others' account covers, is not owed whatever follows ([`owed`] asks both), so it is passed
+            // over, and the window holds 256 that are not: the log is read in one window, not a window a pass.
+            let read = if covered_elsewhere_through.is_empty() {
+                state.engine.entries_for_delivery(
+                    from,
+                    BATCH * 4,
+                    kimmy_storage::WalkScope::Background,
+                )
+            } else {
+                state.engine.entries_for_delivery_passing(
+                    from,
+                    BATCH * 4,
+                    kimmy_storage::WalkScope::Background,
+                    |stamp| progress.get(stamp.origin()) >= stamp.hlc,
+                    covered_elsewhere,
+                )
+            };
+            let window = match read {
                 Ok(window) => window,
                 // The node is stopping: the pass ends quietly, and the next
                 // start's delivers what this one did not.
@@ -12820,5 +12837,90 @@ pub(crate) mod tests {
             .filter(|e| e["operationType"] == "insert" && e["documentKey"]["_id"] == 9)
             .count();
         assert_eq!(nines, 1, "the write A delivered is not sent again: heard {heard:?}");
+    }
+
+    /// A takeover behind a long history of the new owner's own: B has written many entries of its own that A's seed covers, then
+    /// the swap's observation z and a write u. A delivers (its place passes z), and B takes the subscription over. B's lowered place
+    /// starts its read at the first of its own entries, so what it reads past is the history A's place covers. CLAIM: B sends z
+    /// within two passes, and not after one pass for each window of the history.
+    #[tokio::test]
+    async fn a_member_that_takes_over_behind_a_long_history_of_its_own_sends_its_observation_within_two_passes()
+     {
+        const FILLER: i64 = 20 * (BATCH * 4) as i64;
+        let subscription = "wh_out_replaced_takeover_long";
+        let dirs = [
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        ];
+        let (w, a, b) = (
+            crate::state::tests::a_state(&dirs[0]),
+            crate::state::tests::a_state(&dirs[1]),
+            crate::state::tests::a_state(&dirs[2]),
+        );
+        w.engine.create_collection("shop", "orders").unwrap();
+        w.engine.create_collection("shop", "other").unwrap();
+        a.engine.apply_batch(&creations(&w)).unwrap();
+        b.engine.apply_batch(&creations(&w)).unwrap();
+        let other = b.engine.get_collection("shop", "other").unwrap();
+        for id in 0..FILLER {
+            b.engine.insert(&other, bson::doc! { "_id": id }).unwrap();
+        }
+        a.engine.apply_batch(&own_logged(&b)).unwrap();
+        let (addr, receiver) = a_keeping_receiver().await;
+        register_seeded(&a, subscription, a_hook_listing(addr, &["insert", "outReplaced"]));
+        a_moment();
+
+        let (_pd, _peer, late) = a_swap_and_a_late_write(&b, 5);
+        let z = out_replaced_told(&b);
+        assert_eq!(z.len(), 1, "premise: B reported the late write once (its own observation z)");
+        b.engine.insert(&other, bson::doc! { "_id": "u" }).unwrap();
+        let held = a.engine.version_vector().unwrap().get(b.engine.origin());
+        let newer: Vec<_> = own_logged(&b).into_iter().filter(|e| e.stamp.hlc > held).collect();
+        a.engine.apply_batch(&newer).unwrap();
+        assert!(
+            out_replaced_told(&a).is_empty(),
+            "premise: A holds the record and has told nothing"
+        );
+        a_moment();
+        write_of(&a, 1, "a");
+        a_keeping_pass(&a, node(0xAA), &mut Backoff::default()).await;
+        let a_token = receiver.held().expect("premise: the receiver holds A's token");
+        let issued = decode_token(subscription, &a_token)
+            .and_then(|t| t.issued)
+            .expect("premise: A's token reads");
+        assert!(
+            issued.delivered.get(b.engine.origin()) >= z[0].stamp.hlc,
+            "premise: A's delivered vector at B's origin covers z: {:?} against {:?}",
+            issued.delivered,
+            z[0].stamp
+        );
+
+        let held = b.engine.version_vector().unwrap().get(a.engine.origin());
+        let newer: Vec<_> = own_logged(&a).into_iter().filter(|e| e.stamp.hlc > held).collect();
+        b.engine.apply_batch(&newer).unwrap();
+        assert_eq!(
+            place_of(&b, subscription).as_deref(),
+            Some(a_token.as_str()),
+            "premise: B's belief names A's token"
+        );
+        for _ in 0..2 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+        let id = crate::out_replaced_event::out_replaced_event_id(
+            orders_id(),
+            &DocId::Int64(5),
+            &late.stamp,
+        );
+        let heard: Vec<_> = receiver
+            .heard()
+            .iter()
+            .flat_map(|h| h.events())
+            .map(|e| (e["operationType"].clone(), e["eventId"].clone()))
+            .collect();
+        assert!(
+            heard.iter().any(|(_, e)| *e == id.as_str()),
+            "CLAIM: within two passes B sends its own outReplaced; the receiver heard {heard:?}"
+        );
     }
 }

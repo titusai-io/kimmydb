@@ -295,7 +295,7 @@ const BOUNDED_READS: &[(&str, &str)] = &[
     ),
     (
         "snapshot::staged_version_chunk",
-        "the versions earlier pages of one pull staged, a range of the prefix of one sender, scope and table that takes at most one register apply chunk of rows and stops: the grant's merge of them reads one chunk, merges it and reads the next, inside the grant's write transaction (ADR-272, unit 17)",
+        "the versions earlier pages of one pull staged, a range of the prefix of one sender, scope and table that takes at most one register apply chunk of rows and stops: the grant's merge of them reads one chunk, merges it and reads the next, inside the grant's write transaction (ADR-272)",
     ),
     (
         "snapshot::Engine::carry_stage_has_rows",
@@ -870,7 +870,8 @@ const DELEGATES: &[(&str, &str)] = &[
     ("sync::Engine::entries_for_peer_refit", "Engine::entries_for_peer_counting"),
     ("sync::Engine::entries_for_peer_counting", "Engine::read_oplog_linear_in"),
     // The window webhook delivery is handed from.
-    ("sync::Engine::entries_for_delivery", "Engine::read_oplog_linear_in"),
+    ("sync::Engine::entries_for_delivery", "Engine::entries_for_delivery_passing"),
+    ("sync::Engine::entries_for_delivery_passing", "Engine::read_oplog_linear_in"),
     // The oplog read from a position, in each of its forms.
     ("watch::Engine::read_oplog_from", "Engine::read_oplog_from_where"),
     ("watch::Engine::read_oplog_from_where", "Engine::read_oplog_from_skipping"),
