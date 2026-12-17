@@ -355,6 +355,8 @@ mod seed_door_tests;
 #[cfg(test)]
 mod out_bind_abandon_tests;
 #[cfg(test)]
+mod out_bind_cluster_tests;
+#[cfg(test)]
 mod out_bind_tests;
 #[cfg(test)]
 mod out_counter_tests;
