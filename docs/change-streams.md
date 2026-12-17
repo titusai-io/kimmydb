@@ -295,13 +295,24 @@ enters the member's state, which is when the replaced collection is buried there
   delete.
 - **A document's lost version is reported in a `document` collection**: the newest lost version of each document, and every
   lost version that a member holds.
-- **Only a `document` collection's lost writes are reported so far.** A stream or a webhook subscription may name a collection that
-  merges `field` by `field`, and it is not refused; it is told nothing of that collection's late writes yet.
+- **A `field` collection reports each lost cell, not the document.** A write that a swap made late can have written several
+  fields, a counter, the whole document (an insert) or a delete, and the report is one event for each cell it made. The event
+  carries **`path`** (the field's path, written `a.b`; `null` for an insert or a delete, which are the whole document) and
+  **`loser.value`** (what the cell held: the value of a field, the total of a counter, the list of field paths of an insert,
+  `null` for a delete) in place of `image`. A value is cut as every lost value of the collection is, at `storage.loss_value_cut_bytes`
+  fixed at its creation, and **`truncated`** says it was cut. The same write's cells have one `loser.stamp`; the `eventId` names the
+  cell too, so two cells of one write are two events.
+- **A `field` collection reports at most `K` lost cells of one document**, the greatest by the lost write's stamp and then the
+  cell's place, where `K` is the collection's `storage.loss_records_per_document` (4 by default) fixed when it was created. A
+  cell that `K` greater cells of its document outrank is made into no record by any member and told by none; one that a greater cell
+  later puts out of the window is no longer held, though it stays told if it was told. Every member ends with the same cells
+  whatever order the writes reached it in. `kimmy_out_loss_records_dropped_total{reason}` counts, on a member, the cells it did not
+  keep ([Operations](operations.md)). A `document` collection has no such limit.
 - **It is per member and at least once.** A member reports a late write when it finds it, by the write's arrival or by the swap's, and
   not before the replaced collection is buried on that member. A member that is sent the record by another keeps it, and tells it
   when the burial reaches it. Over the union of the members' streams every lost write is reported at least once.
 - **Deduplicate on `eventId`.** It is the same on every member and in every build (a SHA-256 over the name's id, the document key and the
-  lost write's stamp, behind `or1-`; it is not the stamp-shaped `eventId` of a webhook). The server does not deduplicate.
+  lost write's stamp, and for a `field` collection the cell, behind `or1-`; it is not the stamp-shaped `eventId` of a webhook). The server does not deduplicate.
 - **A rewind reports none**, and the record a rewound member holds is not announced again.
 
 A [webhook](webhooks.md#lost-writes-outreplaced) subscription that lists `outReplaced` in its `operations` is sent the same event too.

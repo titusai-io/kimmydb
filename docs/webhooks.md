@@ -848,9 +848,9 @@ curl -X POST https://node:7878/v1/db/shop/coll/orders/webhooks \
 It is **opt-in**, like `conflictResolved`: an absent or empty `operations` never includes it. It is sent for the name the subscription is
 registered on, whichever collection the name serves now.
 
-**Only writes to a `document` collection are reported so far.** A subscription on a collection that merges `field` by `field` may list
-`outReplaced`, and it is accepted, as it is for any collection; it is sent nothing yet, because a late write into such a collection is not
-reported.
+A subscription on a collection that merges `field` by `field` is sent one event for each **cell** a late write made (a field, a
+counter, an insert, a delete), with `path` and `loser.value` where a `document` collection's event has `image`; see
+[change streams](change-streams.md#outreplaced) for what each carries and for the `K` cells of a document that are kept.
 
 ```json
 { "subscription": "wh_…",
@@ -863,9 +863,9 @@ reported.
 The fields are the ones a [change stream](change-streams.md#outreplaced) carries, without the resume token. **To a receiver that keeps
 no token, no image is sent**: `"imageOmitted": true, "omittedReason": "noReceiverToken"`, with no `truncated` (which describes the
 image). An event that alone exceeds `webhooks.max_payload_bytes` is sent the same way with `"omittedReason": "payloadTooLarge"`; an event
-is never dropped for its size.
+is never dropped for its size. A `field` cell's event leaves out `loser.value` in the same cases, and keeps `path`.
 
-**Deduplicate on `eventId`**, which is `or1-` and a SHA-256 of the name's id, the document key and the lost write's stamp. It is the same
+**Deduplicate on `eventId`**, which is `or1-` and a SHA-256 of the name's id, the document key, the cell (a `field` collection's) and the lost write's stamp. It is the same
 on every node and in every redelivery, and it never looks like the stamp `eventId` of a document event. Every member that reports the write
 keeps an entry of its own for it, and the node that delivers a subscription sends every such entry it holds: expect one lost write up to
 once per member, under one `eventId`. That entry is the member's own observation and no member is ever sent another's, so a node that
