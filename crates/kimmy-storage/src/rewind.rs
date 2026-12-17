@@ -2949,4 +2949,123 @@ mod tests {
         assert_eq!(stamp_of(&m, 1), deleted, "CLAIM: as Q's delete left it");
         assert!(marked(&m, &theirs), "CLAIM: and A's insert stays marked");
     }
+
+    #[test]
+    fn rewind_across_a_replacing_flip_is_refused_in_oplog_and_after_retention_and_succeeds_after_flip()
+     {
+        let base = base();
+        let ((target, _dt), (author, _da)) = (engine(), engine());
+        at(&target, base, 100);
+        let orders = target.create_collection("shop", "orders").unwrap();
+        at(&target, base, 110);
+        target.insert(&orders, doc! { "_id": 1, "v": "before-flip" }).unwrap();
+
+        // Author creates a stage, inserts a document, and binds it to shop.orders at base + 200.
+        at(&author, base, 150);
+        let stage = author
+            .create_stage(
+                "shop",
+                "orders.__stg.rewindflip1",
+                kimmy_core::MergePolicy::Document,
+                Hlc::new(base + 600_000, 0),
+            )
+            .unwrap();
+        at(&author, base, 160);
+        author.insert(&stage, doc! { "_id": 10, "v": "staged" }).unwrap();
+        let mut entries =
+            author.read_oplog_from(Hlc::ZERO, 10_000, crate::WalkScope::Background).unwrap();
+        let bind_hlc = Hlc::new(base + 200, 0);
+        entries.push(OplogEntry {
+            stamp: Stamp::new(bind_hlc, author.node_id(), author.epoch()),
+            kind: OpKind::BindCollection,
+            collection: orders.id,
+            doc_id: None,
+            body: Some(
+                bson::serialize_to_vec(&kimmy_core::swap::CollectionBind {
+                    db: "shop".into(),
+                    name: "orders".into(),
+                    physical: stage.name.clone(),
+                })
+                .unwrap(),
+            ),
+            meta: None,
+        });
+        let mut theirs = kimmy_core::VersionVector::default();
+        for e in &entries {
+            theirs.observe(e.stamp);
+        }
+        let mine = target.witnessed_vector().unwrap();
+        let mut outcome = crate::SyncOutcome::default();
+        target
+            .apply_peer_window_into(
+                &theirs,
+                Some(&mine),
+                &entries,
+                crate::PeerWindow {
+                    scanned_to: bind_hlc,
+                    exhausted: true,
+                    passed_through: None,
+                    asked_partial: false,
+                },
+                &mut outcome,
+            )
+            .unwrap();
+
+        // Write two post-flip documents on the visible bound stage.
+        let resolved = target.resolve("shop", "orders").unwrap();
+        assert_eq!(resolved.physical, stage.name, "premise: stage is visible after bind");
+        at(&target, base, 300);
+        target.insert(&resolved.meta, doc! { "_id": 20, "v": "post-1" }).unwrap();
+        at(&target, base, 400);
+        target.insert(&resolved.meta, doc! { "_id": 21, "v": "post-2" }).unwrap();
+
+        // 1. Rewind to before the flip (base + 150) is refused naming BindCollection.
+        let err = target.rewind_to(Hlc::new(base + 150, 0)).unwrap_err().to_string();
+        assert!(
+            err.contains("schema change") && err.contains("BindCollection"),
+            "rewind across a flip must be refused by the schema-change arm: {err}"
+        );
+
+        // 2. Rewind strictly after the flip (base + 350) succeeds on post-flip documents.
+        target.rewind_to(Hlc::new(base + 350, 0)).unwrap();
+        let after_rewind = target.resolve("shop", "orders").unwrap();
+        assert!(target.get(&after_rewind.meta, &DocId::Int64(20)).unwrap().is_some());
+        assert!(target.get(&after_rewind.meta, &DocId::Int64(21)).unwrap().is_none());
+
+        // 3. A joiner that took the flip via a whole-database snapshot holds no BindCollection
+        //    entry in its oplog; local ended marks still refuse a rewind across the flip.
+        let (joiner, _dj) = engine();
+        whole(&joiner, &target);
+        assert!(
+            joiner
+                .read_oplog_from(Hlc::ZERO, 10_000, crate::WalkScope::Background)
+                .unwrap()
+                .into_iter()
+                .all(|e| e.kind != OpKind::BindCollection),
+            "premise: snapshot joiner holds no BindCollection entry in its oplog"
+        );
+        let err_joiner = joiner.rewind_to(Hlc::new(base + 150, 0)).unwrap_err().to_string();
+        assert!(
+            err_joiner.contains("schema change"),
+            "local ended marks refuse rewind across a flip even without a BindCollection oplog entry: {err_joiner}"
+        );
+
+        // 4. Collecting the oplog past the flip also keeps rewind before the flip refused.
+        at(&target, base, 5_000);
+        target.insert(&after_rewind.meta, doc! { "_id": 22, "v": "post-3" }).unwrap();
+        target.collect_garbage_at(base + 5_000, crate::RetentionPolicy::new(1, u64::MAX)).unwrap();
+        assert!(
+            target
+                .read_oplog_from(Hlc::ZERO, 10_000, crate::WalkScope::Background)
+                .unwrap()
+                .into_iter()
+                .all(|e| e.kind != OpKind::BindCollection),
+            "premise: BindCollection entry was collected from the oplog"
+        );
+        let err_after_gc = target.rewind_to(Hlc::new(base + 150, 0)).unwrap_err().to_string();
+        assert!(
+            err_after_gc.contains("collected") || err_after_gc.contains("schema change"),
+            "rewind across a flip stays refused even after BindCollection is collected: {err_after_gc}"
+        );
+    }
 }
