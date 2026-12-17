@@ -4780,9 +4780,11 @@ pub(crate) mod tests {
         NodeId::from_bytes([byte; 16])
     }
 
-    /// **Under lag: a removal time that goes DOWN after it was told.** A swapped name's removal time T is the newest time its
-    /// identity's life ended (its burial or a later drop), and a member that learns a lower event after a higher one lowers it (the register's
-    /// value moves down when an earlier drop arrives). Told at `high`, T lowered to `low`: no `invalidate` is owed (what was told is above
+    /// **Under lag: a removal time that goes DOWN after it was told.** A swapped name's removal time T is the time of the newest
+    /// event that ended what the name answered from: the bind that replaced it, the drop that removed it, or the creation that
+    /// followed a drop it had not heard of. A binding never lowers it, since a later visible binding wins whatever order they
+    /// arrive in; a drop does where a creation above it was applied first (the creation's time, then the drop's). Told at
+    /// `high`, T lowered to `low`: no `invalidate` is owed (what was told is above
     /// it, and the member is "behind" the told drop, so a read-again it builds says "tell the drop again"); a later drop above `high` is
     /// owed, at its own time, and is not silenced; and once T is back at or above `high` the drop-again mark is owed. A write stamped
     /// between `low` and `high` is not what T decides: the window carries it (it is above T), and nothing here refuses it.
