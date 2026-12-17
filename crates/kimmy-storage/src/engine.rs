@@ -9822,6 +9822,12 @@ impl Engine {
             return Ok(false);
         }
         // The vector records held aside under its id, as a vector collection or as a parent (`vector_aside`).
+        // Fast path: when no vector records are held aside anywhere on this member (and no
+        // unreadable side row broke the 1:1 pairing with `VECTOR_ASIDE_DOCS`), skip opening both
+        // side tables.
+        if self.vector_rows_aside() == 0 && self.vector_aside_unreadable() == 0 {
+            return Ok(true);
+        }
         Ok(!crate::vector_aside::holds_rows_of(&txn, id.0)?)
     }
 
