@@ -7964,7 +7964,7 @@ impl Engine {
             // the swap's loss records that wait for a physical of the name the register here has come to know, and that is not alive here
             crate::out_loss::promote_known_of(txn, &db, &logical)?;
             // the writes the events in effect make late (decision 8): each one this member holds is judged once against them
-            self.judge_superseded_in(txn, &db, &logical, &answer)?;
+            self.judge_superseded_in(txn, &db, &logical, &answer, crate::out_loss::Judging::Event)?;
         }
         if changed {
             txn.settled_changed.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -9265,6 +9265,12 @@ impl Engine {
         let held_from = std::time::Instant::now();
         #[cfg(any(test, feature = "test-hooks"))]
         self.purges.holding_gate.pass()?;
+        // While the walk of the physical's rows for the writes a swap made late is owed, nothing is removed: a mark of its own, which no
+        // deferral stands for, asked under the writer so that an event that arrived while the chunk waited for it counts
+        if crate::out_loss::scan_owed_in(&txn, id)? {
+            txn.abort()?;
+            return Ok(0);
+        }
         let mut row_to_forget = false;
         let removed = {
             // A collection standing under this id means the name was created

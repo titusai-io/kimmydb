@@ -225,6 +225,11 @@ impl Delta {
         self.forget_row = true;
     }
 
+    /// Whether this transaction has raised a record stamp of some origin to `hlc` or above.
+    pub(crate) fn raised_at_or_above(&self, hlc: Hlc) -> bool {
+        self.raised.maxw.values().any(|stored| *stored >= hlc)
+    }
+
     fn moves_nothing(&self) -> bool {
         !self.forget_row
             && self.xor == 0

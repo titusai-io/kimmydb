@@ -132,6 +132,8 @@ pub(crate) struct Purges {
     tallies: parking_lot::Mutex<std::collections::HashMap<CollectionId, Tally>>,
     /// Per id the purger holds back for its deferral instant (`report_held_back`), forgotten at the first turn that does not.
     held: parking_lot::Mutex<std::collections::HashMap<CollectionId, Held>>,
+    /// How many rows one chunk of the walk for late writes judges, when a test has set it: zero is the constant.
+    scan_rows: std::sync::atomic::AtomicUsize,
     /// A test's hold on this engine's purge chunks.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) gate: PurgeGate,
@@ -292,6 +294,47 @@ impl Engine {
         Ok(until.filter(|until| *until > self.clock_bound_now_ms()))
     }
 
+    /// Whether a walk of `id`'s stored rows for the writes a swap made late is owed (ADR-272, decision 8): a mark in the physical's
+    /// late-from row, set when an event arrived that the oplog no longer holds every write of, and cleared by the walk's last chunk.
+    /// It holds the physical's purge whatever the deferral says, which only holds a purge until an instant.
+    pub(crate) fn scan_owed(&self, id: CollectionId) -> Result<bool> {
+        let txn = self.db().begin_read()?;
+        let rows = txn.open_table(tables::OUT_LATE_FROM)?;
+        let owed =
+            rows.get(id.0)?.map(|raw| crate::out_loss::walk_owed(raw.value())).transpose()?;
+        Ok(owed.unwrap_or(false))
+    }
+
+    /// Walk `id`'s stored rows a chunk at a time until none is owed. Where a stop lands is between two chunks, with the cursor of the
+    /// last one in the physical's row; the next run, this one's retry or the next start's, takes it from there.
+    async fn scan_one(&self, id: CollectionId) -> Result<()> {
+        loop {
+            self.mark_progress();
+            let rows = match self.purges.scan_rows.load(std::sync::atomic::Ordering::Relaxed) {
+                0 => crate::out_loss::LATE_SCAN_CHUNK,
+                rows => rows,
+            };
+            match crate::blocking(|| self.scan_chunk(id, rows)) {
+                Ok(done) => {
+                    self.purges.counters.failing.store(false, std::sync::atomic::Ordering::Relaxed);
+                    self.purges.counters.progressed();
+                    if done {
+                        return Ok(());
+                    }
+                }
+                Err(e) => {
+                    self.purges.counters.failing.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let mut queue = self.purges.queue.lock();
+                    if !queue.contains(&id) {
+                        queue.push_back(id);
+                    }
+                    return Err(e);
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
     /// Every id a drop left rows under: a tombstone with no collection
     /// standing over it, and something still filed beneath. Found, not
     /// counted: two seeks per dropped id, one read transaction.
@@ -361,6 +404,10 @@ impl Engine {
             let mut held_back: Vec<(CollectionId, u64)> = Vec::new();
             let mut due: Option<u64> = None;
             while let Some(id) = self.next_purge() {
+                // The walk of the rows a swap made late comes before the purge, deferral or none
+                if crate::blocking(|| self.scan_owed(id))? {
+                    self.scan_one(id).await?;
+                }
                 if let Some(until) = crate::blocking(|| self.purge_deferred_until(id))? {
                     held_back.push((id, until));
                     due = Some(due.map_or(until, |earliest| earliest.min(until)));
@@ -824,6 +871,11 @@ impl Engine {
     /// Fail every chunk with an injected error until the gate is set again.
     pub fn fail_every_purge_chunk(&self) {
         self.purges.gate.set(GateState::FailAlways);
+    }
+
+    /// Let one chunk of the walk for late writes judge `rows` rows, so that a walk is more than one chunk with few rows.
+    pub fn set_scan_chunk_rows(&self, rows: usize) {
+        self.purges.scan_rows.store(rows, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Hold every purge chunk after it has taken the writer, until released.

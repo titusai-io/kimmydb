@@ -170,8 +170,16 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "the waiting loss records, inside the write transaction of a settle pass, which reads nothing when none waits: a table holds a row per write lost to a swap and taken in position here while its physical lives or is not known here (ADR-272, decision 8)",
     ),
     (
-        "out_loss::Engine::judge_held_writes_in",
-        "the oplog above one superseding event's stamp, filtered to one physical, and, when retention has collected entries above that stamp, that one physical's stored rows, inside the write transaction of the settle pass that found the event: the writes this member made or took after the event that made them late (ADR-272, decision 8)",
+        "out_loss::Engine::judge_oplog_above",
+        "the oplog above one superseding event's stamp, and the entries kept as never applied above it, filtered to one physical, inside the write transaction of the settle pass that found the event: the oplog is read only when the physical's digest says something stored for it is stamped at or above the event, and what it reads is what this member took after the event that made it late, which the pass reads once (ADR-272, decision 8)",
+    ),
+    (
+        "out_loss::Engine::judge_superseded_in",
+        "one seek, for whether the physical stores a row at all, in the write transaction of the settle pass: it reads one row of the rows it is asked to walk, and walks none (ADR-272, decision 8)",
+    ),
+    (
+        "out_loss::Engine::scan_chunk",
+        "one chunk of the walk of a superseded physical's stored rows: at most the chunk's rows (LATE_SCAN_CHUNK) from the cursor its row in OUT_LATE_FROM keeps, in one write transaction of its own that the purger lets go of between two; it asks check_walk first, and the purger takes the physical only after the last chunk has cleared the mark (ADR-272, decision 8)",
     ),
     (
         "out_loss_late_tests::of_kind",
