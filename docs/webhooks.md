@@ -869,7 +869,8 @@ keeps an entry of its own for it, and the node that delivers a subscription send
 once per member, under one `eventId`. That entry is the member's own observation and no member is ever sent another's, so a node that
 takes a subscription over sends its own, whatever the place the node before it had reached: where the old owner delivered later writes
 of this node's, the new owner still sends this node's observations, and may send once more one the old owner's receiver already heard,
-under the same `eventId`. The writes that owner had delivered are not sent again.
+under the same `eventId`. The document writes that owner had delivered are not sent again, except that a first delivery that stops short of the end of
+what the node holds may send some of them once more.
 
 ## Next
 
