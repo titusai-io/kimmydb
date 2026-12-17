@@ -26,10 +26,19 @@ use crate::meta::CollectionMeta;
 use crate::tables;
 use crate::walk::{WalkScope, open_walk_table};
 
-/// Outcome of an expiry delete attempt that checks collection liveness inside the write txn.
+/// What an expiry delete found: the document deleted, kept because the guard declined it, or the
+/// collection no longer standing, which ends the pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExpiryDelete {
     Deleted,
+    Kept,
+    CollectionGone,
+}
+
+/// What the one delete body answers: the version the delete produced, a quiet decline, or a
+/// collection that does not stand (asked for only by the expiry pass).
+enum Deleted {
+    Version(kimmy_core::DocVersion),
     Kept,
     CollectionGone,
 }
@@ -1363,63 +1372,28 @@ impl Engine {
     /// reason to have a TTL at all — would otherwise be deleted while live.
     /// Re-reading here means what the guard approves is exactly what the
     /// commit removes.
-    /// Guarded delete for TTL expiry: re-verifies inside the write transaction that `coll` still
-    /// stands in `COLLECTIONS` (not buried by a drop or bound out by a replacing `$out` flip) so
-    /// TTL work on a bound-out physical stops immediately without minting entries into it.
-    pub(crate) fn delete_guarded_if_alive(
-        &self,
-        coll: &CollectionMeta,
-        id: &DocId,
-        guard: impl Fn(&Document) -> bool,
-    ) -> Result<ExpiryDelete> {
-        let txn = self.begin_write(WriterHolder::Expiry)?;
-        let alive = {
-            let collections = txn.open_table(tables::COLLECTIONS)?;
-            match collections.get((coll.db.as_str(), coll.name.as_str()))? {
-                Some(raw) => {
-                    let standing: CollectionMeta = serde_json::from_slice(raw.value())?;
-                    // The id alone does not name an incarnation: a plain collection's id is
-                    // derived from its name, so a drop, purge and recreation within one pass
-                    // hands the same id to a new collection whose documents are not this
-                    // pass's. The creation stamp tells them apart.
-                    standing.id == coll.id && standing.created == coll.created
-                }
-                None => false,
-            }
-        };
-        if !alive {
-            txn.abort()?;
-            return Ok(ExpiryDelete::CollectionGone);
-        }
-        match self.delete_in_txn(&txn, coll, id, None, |_, doc| Ok(guard(doc))) {
-            Ok(Some(entry)) => {
-                txn.commit()?;
-                self.publish(vec![entry]);
-                Ok(ExpiryDelete::Deleted)
-            }
-            Ok(None) => {
-                txn.abort()?;
-                Ok(ExpiryDelete::Kept)
-            }
-            Err(e) => {
-                txn.abort()?;
-                Err(e)
-            }
-        }
-    }
-
+    ///
+    /// The collection standing is checked in the same transaction, first
+    /// ([`Self::delete_checked`]): a delete is never minted into a collection a drop or a flip has
+    /// buried, or into one created under its name since the pass scanned.
     pub(crate) fn delete_guarded(
         &self,
         coll: &CollectionMeta,
         id: &DocId,
         guard: impl Fn(&Document) -> bool,
-    ) -> Result<bool> {
+    ) -> Result<ExpiryDelete> {
         // The expiry pass's own hold, not a client's: a TTL delete costs the
         // same transaction as a client's delete, and an operator asking what
         // held the writer needs the two apart (ADR-159).
-        Ok(self
-            .delete_where(WriterHolder::Expiry, coll, id, None, |_, doc| Ok(guard(doc)))?
-            .is_some())
+        Ok(
+            match self.delete_checked(WriterHolder::Expiry, coll, id, None, true, |_, doc| {
+                Ok(guard(doc))
+            })? {
+                Deleted::Version(_) => ExpiryDelete::Deleted,
+                Deleted::Kept => ExpiryDelete::Kept,
+                Deleted::CollectionGone => ExpiryDelete::CollectionGone,
+            },
+        )
     }
 
     /// One delete body, shared by `delete`, `delete_if` and `delete_guarded`:
@@ -1445,26 +1419,71 @@ impl Engine {
         expected_state: Option<kimmy_core::StateHash>,
         guard: impl Fn(Stamp, &Document) -> Result<bool>,
     ) -> Result<Option<kimmy_core::DocVersion>> {
+        Ok(match self.delete_checked(holder, coll, id, expected_state, false, guard)? {
+            Deleted::Version(version) => Some(version),
+            Deleted::Kept | Deleted::CollectionGone => None,
+        })
+    }
+
+    /// The transaction around [`Self::delete_in_txn`], and the only one: the guard, the commit and
+    /// the publishing are written here once.
+    ///
+    /// With `must_stand`, the delete first checks, inside the write transaction that would mint it,
+    /// that `coll` is still the collection that stands under its name: not buried by a drop or
+    /// bound out by a replacing `$out`'s flip, and not a collection created since under the same
+    /// derived id. The expiry pass reads its candidates in one transaction and deletes in others, so
+    /// what it scanned may be gone by the time it deletes; checked under the writer, a delete is
+    /// never minted into a collection that does not stand, and the pass learns to stop.
+    fn delete_checked(
+        &self,
+        holder: WriterHolder,
+        coll: &CollectionMeta,
+        id: &DocId,
+        expected_state: Option<kimmy_core::StateHash>,
+        must_stand: bool,
+        guard: impl Fn(Stamp, &Document) -> Result<bool>,
+    ) -> Result<Deleted> {
         let txn = self.begin_write(holder)?;
+        if must_stand && !self.collection_stands(&txn, coll)? {
+            txn.abort()?;
+            return Ok(Deleted::CollectionGone);
+        }
         match self.delete_in_txn(&txn, coll, id, expected_state, guard) {
             Ok(Some(entry)) => {
                 txn.commit()?;
                 let version = version_of_entry(&entry);
                 self.publish(vec![entry]);
-                Ok(Some(version))
+                Ok(Deleted::Version(version))
             }
             // Nothing to remove, or the guard declined: nothing was written,
             // so nothing is committed — a refused expiry must not cost an
             // fsync.
             Ok(None) => {
                 txn.abort()?;
-                Ok(None)
+                Ok(Deleted::Kept)
             }
             Err(e) => {
                 txn.abort()?;
                 Err(e)
             }
         }
+    }
+
+    /// Whether `coll` is the collection that stands under its name, read in the caller's write
+    /// transaction.
+    fn collection_stands(&self, txn: &WriteTxn<'_>, coll: &CollectionMeta) -> Result<bool> {
+        let collections = txn.open_table(tables::COLLECTIONS)?;
+        Ok(match collections.get((coll.db.as_str(), coll.name.as_str()))? {
+            Some(raw) => {
+                let standing: CollectionMeta = serde_json::from_slice(raw.value())?;
+                // The id alone does not name an incarnation: a plain collection's id is
+                // derived from its name, so a drop, purge and recreation within one pass
+                // hands the same id to a new collection whose documents are not this
+                // pass's. The creation stamp tells them apart.
+                standing.id == coll.id && standing.created == coll.created
+            }
+            None => false,
+        })
     }
 
     /// The whole of a delete except the transaction's lifecycle, the way
@@ -4648,7 +4667,10 @@ mod tests {
         assert!(!engine.delete(&coll, &DocId::Int64(2)).unwrap());
         assert_eq!(engine.delete_if(&coll, &DocId::Int64(99), None).unwrap(), None);
         // A guard that declines, which is a refused expiry.
-        assert!(!engine.delete_guarded(&coll, &DocId::Int64(1), |_| false).unwrap());
+        assert_eq!(
+            engine.delete_guarded(&coll, &DocId::Int64(1), |_| false).unwrap(),
+            ExpiryDelete::Kept
+        );
         // A stale stamp, and a stamp for a document that is not there.
         let other = Stamp { hlc: stamp.hlc.successor(), node: stamp.node, epoch: stamp.epoch };
         assert!(engine.delete_if(&coll, &DocId::Int64(1), Some(other)).is_err());

@@ -174,7 +174,7 @@ impl Engine {
             // checked on what stands now, and a buried physical stops the pass
             // immediately without minting entries into it.
             let outside_filter = std::cell::Cell::new(false);
-            let status = self.delete_guarded_if_alive(coll, &id, |current| {
+            let status = self.delete_guarded(coll, &id, |current| {
                 if !is_expired(current, field, cutoff_ms) {
                     return false;
                 }
