@@ -7694,3 +7694,100 @@ async fn a_founding_member_that_has_met_a_peer_keeps_its_marker_across_a_restart
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(a.catching_up_file().exists(), "the start kept the marker:\n{}", a.log());
 }
+
+/// The number of documents of `shop.orders` that match `filter`, as `node` answers it, or `None` while it cannot.
+async fn orders_matching(
+    client: &reqwest::Client,
+    node: &Node,
+    token: &str,
+    filter: serde_json::Value,
+) -> Option<i64> {
+    let res = client
+        .post(node.url("/v1/db/shop/coll/orders/count"))
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "filter": filter }))
+        .send()
+        .await
+        .ok()?;
+    let body: serde_json::Value = res.json().await.ok()?;
+    body["count"].as_i64()
+}
+
+/// A replacing `$out` made by a member whose clock is past the bound the others keep, with two honest peers. Its stage's creation is
+/// refused by both for the clock, the member learns that from their answers and refuses its own bind, so the request is answered
+/// `503 clock_ahead` and no member binds anything: the collection reads as it did on every member.
+#[tokio::test]
+#[ignore = "boots a real three-node cluster; run with --ignored"]
+async fn a_replacing_out_of_a_member_whose_clock_is_ahead_is_refused_and_binds_on_no_member() {
+    let client = reqwest::Client::new();
+    let (mut a, b, c) = three_nodes(&client).await;
+    eventually("gossip to form", || all_report(&client, vec![&a, &b, &c], 2)).await;
+    let token = a.login(&client).await;
+    let created = client
+        .post(a.url("/v1/db/shop/collections"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "name": "orders" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(created.status().is_success(), "{:?}", created.status());
+    let stored = client
+        .post(a.url("/v1/db/shop/coll/orders/docs"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "_id": 1, "v": "old" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(stored.status().is_success(), "{:?}", stored.status());
+    eventually("the document reaches every member", || async {
+        let (on_b, on_c) = (
+            orders_matching(&client, &b, &token, serde_json::json!({ "v": "old" })).await,
+            orders_matching(&client, &c, &token, serde_json::json!({ "v": "old" })).await,
+        );
+        on_b == Some(1) && on_c == Some(1)
+    })
+    .await;
+
+    // The member's clock is now ten minutes ahead of the others', which keep a bound of five: what it stamps, they refuse
+    let before = a.restart_with(&[("KIMMY_TEST_CLOCK_OFFSET_SECS", "600")]);
+    assert!(before.success(), "{before:?}");
+    a.wait_ready(&client).await;
+    let token = a.login(&client).await;
+
+    let res = client
+        .post(a.url("/v1/db/shop/coll/orders/aggregate"))
+        .bearer_auth(&token)
+        .json(
+            &serde_json::json!({ "pipeline": [{ "$set": { "v": "new" } }, { "$out": "orders" }] }),
+        )
+        .send()
+        .await
+        .unwrap();
+    let status = res.status().as_u16();
+    let body: serde_json::Value = res.json().await.unwrap_or_default();
+    assert_eq!(status, 503, "{body}\nA's log:\n{}", a.log());
+    assert_eq!(body["error"], "clock_ahead", "{body}");
+
+    for node in [&a, &b, &c] {
+        assert_eq!(
+            node.gauge(&client, "kimmy_out_swaps_total").await,
+            Some(0),
+            "{} bound a replacing `$out` that was refused",
+            node.name
+        );
+    }
+    for node in [&b, &c] {
+        assert_eq!(
+            orders_matching(&client, node, &token, serde_json::json!({ "v": "old" })).await,
+            Some(1),
+            "{} no longer reads the collection as it was",
+            node.name
+        );
+        assert_eq!(
+            orders_matching(&client, node, &token, serde_json::json!({ "v": "new" })).await,
+            Some(0),
+            "{} reads the output of the refused `$out`",
+            node.name
+        );
+    }
+}
