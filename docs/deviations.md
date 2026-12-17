@@ -512,14 +512,17 @@ Where these differ from the reference (MongoDB 6.0), they differ on purpose:
 
 ---
 
-## 🟡 A replacing `$out` is atomic per member, not cluster-wide, refuses vector targets, and aborts `409 out_target_changed` if the target's schema changes mid-run
+## 🟡 A replacing `$out` whose target changes while it runs
 
-**Raised with the replacing `$out` executor ([ADR-272](decisions.md)).**
+**Raised with the replacing `$out` executor ([ADR-272](decisions.md)).** The reference compares the target's options and indexes at its rename with the ones it copied at the start, and fails the `$out` with code 125 (CommandFailed, "... changed during processing") when they differ, which includes a target that was dropped or renamed away, and a target that did not exist when the `$out` began and was created while it ran; a database dropped while it runs fails it with 215 (DatabaseDropPending); a target dropped and recreated with the same options and indexes passes. Here the member that runs the `$out` makes the same comparison when it binds, against what it holds at that moment, and answers `409 out_target_changed` with nothing replaced. No one member's view is the cluster's, so a drop or an index change made through another member, which the writer had not received when it bound, does not fail the `$out`: both succeed and every member converges on one result by stamp, the one the reference gives when the `$out` starts after the change. The output is served, without the indexes of a collection dropped below it, and with an index change made during the job applied.
 
-- **`200` means member commit, not cluster-wide visibility.** On each member the swap from the old collection to the hidden stage is atomic once that member holds the whole stage and its `BindCollection` entry. The `200` response carries a `confirmation` block on clustered members listing which peers confirmed, refused, or are pending; a pending peer does not block the local bind and converges through replication. A write accepted on another member after the swap's stamp before that member saw the swap is not applied to the new collection (ADR-272).
-- **Target schema change mid-run (`409 out_target_changed`).** Before binding, the member compares the target's current existence, options (merge policy, conflict retention/cap, and validator), and index definitions (by name, keys, uniqueness/enforcement, TTL, and partial filter) against the snapshot taken when staging began. If the target or its database was dropped, if an absent target was created, or if its options or indexes changed, the stage is abandoned and the request answers `409 out_target_changed` (`retry: "no"`). An identical drop-and-recreate with the same options and indexes succeeds. An index created on another member that has not yet replicated to the binding member does not abort the bind and converges by stamp when replication merges definitions.
-- **Vector collections are refused (`400`).** A replacing `$out` into a target that carries a vector configuration (checked before staging and re-checked inside the bind transaction) is refused `400`.
-- **Orphan stages.** A replacing `$out` whose member is lost for good can leave a hidden staging copy on each member. It is never listed or served. It is removed by the next `$out` or drop of the collection made after the stage's deadline (at most one hour plus five minutes after the failed `$out`); a drop within that window leaves it until a later replace or drop. Unlike the reference's `tmp.agg_out` collection, it cannot be dropped by name.
+- **The stage is made before the pipeline reads.** The comparison's snapshot is the target as it stood when the stage was made, which is before the first read. A definition made on the target while the pipeline reads, on this member, is a change the `$out` meets at its bind. An output the request then refuses (a bad `_id` or index key) has made its stage by then and abandons it, so it leaves a creation and an abandon in the oplog, and no collection or document.
+- **A database dropped while the `$out` runs is `409 out_target_changed`**, not the reference's 215: the label is the same as for a dropped target, and the message says the database was dropped.
+- **A name this member knows is about to be dropped or recreated is `503 swap_in_progress`**, retryable, and is not counted as a changed target. An identical recreation that this member still holds only as news ahead of its position fails here, where the reference passes it.
+- **`200` means the binding has committed on this member.** The answer lists each live member as confirmed, pending (with why) or refused, and a pending member never holds the bind back; it converges through replication. If this member is lost for good before any peer received the binding, the replacement never happens anywhere: the peers keep the old collection and an unbound stage, and the client holds a `200`. That is the durability any acknowledged write has here.
+- **A write another member accepted above the binding, before it received the binding, is not applied to the new collection.** It is lost to the swap, as [ADR-272](decisions.md) decides.
+- **Vector collections are refused (`400`)**, at the start and again when the binding is made.
+- **A stage a `$out` leaves is abandoned by this member**, by the `$out` itself where it can, and otherwise by the scan of this member's own stages as soon as this member may mint again. A stage whose member is lost for good is buried on every other member once its deadline has passed and a later binding of the name is seen. It is never listed or served, and, unlike the reference's `tmp.agg_out` collection, it cannot be dropped by name.
 
 **To close:** none planned.
 
@@ -731,7 +734,7 @@ from other systems' version of the stage:
 
 ---
 
-## 🟡 `$merge` matches on `_id` only and has no `fail` modes, pipeline form or `let`; `$out` writes a new or empty collection only; both write in chunks and are not atomic
+## 🟡 `$merge` matches on `_id` only and has no `fail` modes, pipeline form or `let`; `$merge`, and an `$out` into a collection that holds no document, write in chunks and are not atomic
 
 **Raised 2026-10-28, with ADR-255.** `$merge` and `$out` are built
 ([aggregation.md](aggregation.md#merge)). Where they differ from other systems':
@@ -746,26 +749,16 @@ from other systems' version of the stage:
   and `let` are `400`s** naming what is refused. The two `fail` modes are checks that
   cannot hold across members, which can each accept the write the other would have
   failed on; the pipeline form and `let` are not built.
-- **`$out` writes only a new or empty collection**, `400` for one that holds documents,
-  and no `_id` already stored, as this member holds the target when the `$out` runs.
-  Across members the target can already hold documents, and an `_id` written
-  elsewhere meets the output by last-writer-wins, as any two inserts of one `_id` do
-  (ADR-006).
-  Elsewhere `$out` replaces the target atomically. A replace that swaps a collection
-  for another in one step has no equivalent here (collections are not renamed, and a
-  member that is behind would serve the old one), so it is not offered: drop the
-  collection first, or `$merge` into it. The `timeseries` form is refused by name.
-- **Both write in chunks of `storage.multi_chunk_docs` and are not atomic.** A failure
+- **`$merge`, and an `$out` into a collection that holds no document, write in chunks of `storage.multi_chunk_docs` and are not atomic.** A failure
   leaves the earlier chunks written and replicating, and is `partially_applied` with
-  the counts that landed. Elsewhere a failed `$out` leaves the target as it was.
-- **Neither may write a collection the pipeline reads**, `400`. Elsewhere a `$merge`
+  the counts that landed. Elsewhere a failed `$out` leaves the target as it was. An `$out` into a collection that holds documents replaces it and is atomic on each member, and its target is compared when it binds, as the entry on a replacing `$out` says.
+- **A `$merge`, and an `$out` into a collection that holds no document, may not write a collection the pipeline reads**, `400`. Elsewhere a `$merge`
   into its own source is allowed.
 - **A missing target is created, which needs `ddl` on it in addition to `write`.**
   An ordinary insert never creates a collection here.
 
 **To close:** none planned. A matching key other than `_id` would need uniqueness
-enforced across members ([ADR-006](decisions.md)); an atomic `$out` would need a
-collection swap the store does not have.
+enforced across members ([ADR-006](decisions.md)).
 
 ---
 

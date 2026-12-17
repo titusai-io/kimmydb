@@ -509,7 +509,10 @@ and writes nothing. `commits` is the write transactions that committed something
   a double included, is `400`. Build a compound key with `$concat` first. Every `_id`
   of the output is checked, in both stages, before the target is created and before
   the first chunk is written, so a refused output writes nothing and creates nothing.
-  (A string or binary `_id` over the size cap is refused in the same place.)
+  (A string or binary `_id` over the size cap is refused in the same place.) A replacing
+  `$out` makes its hidden stage before it reads, so one refused here has made that stage
+  and abandons it: it leaves the stage's creation and its abandon in the oplog, and the
+  target and its name are untouched.
 - **The output is checked against the target's indexes before anything is written.**
   A document that an index of the target cannot key (parallel arrays in a compound
   index, or more than 1,000 index keys) is `400` with the message a client
@@ -2601,7 +2604,7 @@ that needs longer than 30 s needs the setting raised.
 | `$lookup` without `from` (a sub-pipeline that begins with `$documents`) | Refused, `400`. Put the documents in the `$lookup`'s `let` and read them with an expression, or join from a `$documents` pipeline on the database. See [`$documents`](#documents) |
 | `$lookup` with both `localField`/`foreignField` and `pipeline` | Refused, by decision ([ADR-217](decisions.md#adr-217--the-refusals-and-differences-ruled-to-stay-are-recorded-as-a-set)). Join on the key, then `$filter`/`$map` the attached array in the next stage |
 | Date arithmetic with a `Decimal128` | Refused, `400` (`$add needs numbers or one date, found a Decimal128`) |
-| `$merge` with `on` other than `_id`, `whenMatched`/`whenNotMatched: "fail"`, a pipeline `whenMatched`, `let`; `$out` into a collection that holds documents, `$out` with `timeseries` | Refused, `400`, each naming what and why. [`$merge`](#merge), [`$out`](#out), and the [deviations register](deviations.md) |
+| `$merge` with `on` other than `_id`, `whenMatched`/`whenNotMatched: "fail"`, a pipeline `whenMatched`, `let`; `$out` with `timeseries`; a replacing `$out` into a collection with a vector configuration | Refused, `400`, each naming what and why. [`$merge`](#merge), [`$out`](#out), and the [deviations register](deviations.md) |
 | `$vectorSearch` anywhere but first, or inside a `$lookup` sub-pipeline | `400`, naming the rule: it is the pipeline's source, in place of the collection scan |
 | `$vectorSearch` fields from other systems — `queryVector`, `numCandidates`, `limit`, `index` | Refused, each naming the KimmyDB spelling (`vector`, `k`) or saying there is no such knob: KimmyDB has one vector index per collection ([ADR-216](decisions.md)) |
 | `Decimal128` in `$densify`'s field or step | Not built. Refused, `400`; `$setWindowFields` reads a `Decimal128` as a double in `$derivative` and `$integral` and in the standard deviations |

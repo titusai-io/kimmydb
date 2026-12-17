@@ -1,0 +1,20 @@
+# What the reference does with a replacing $out whose target changes while it runs.
+# case, outcome code (0 = the $out succeeds), code name, what was done. Three runs of each case agreed.
+control-nothing-changes	0	passes	nothing is changed while the aggregate is held
+drop-target	125	CommandFailed	the target is dropped
+drop-recreate-identical	0	passes	the target is dropped and recreated with no options and the _id index, other documents
+drop-recreate-identical-with-validator-and-index	0	passes	dropped and recreated with the same validator and the same index
+recreate-with-a-validator	125	CommandFailed	dropped and recreated WITH a validator (the original had none)
+recreate-with-another-validator	125	CommandFailed	dropped and recreated with a DIFFERENT validator (the original had one)
+collmod-validator-in-place	125	CommandFailed	the validator is changed in place with collMod
+recreate-without-the-index	125	CommandFailed	dropped and recreated WITHOUT the secondary index the original had
+recreate-without-the-validator	125	CommandFailed	dropped and recreated WITHOUT the validator the original had
+recreate-capped	125	CommandFailed	dropped and recreated as a capped collection
+create-index	125	CommandFailed	an index is created on the target
+drop-index	125	CommandFailed	an index of the target is dropped
+drop-database	215	DatabaseDropPending	the database is dropped
+target-absent-then-created	125	CommandFailed	the target is ABSENT when the aggregate starts and is created (no options) while it is held
+target-absent-untouched	0	passes	the target is absent when the aggregate starts and nothing is done
+target-absent-then-created-with-validator	125	CommandFailed	absent at the start, created WITH a validator while held
+rename-target-away	125	CommandFailed	the target is renamed to tgt2
+insert-into-target	0	passes	documents are inserted into the target (no schema change)

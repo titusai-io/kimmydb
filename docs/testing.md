@@ -731,8 +731,7 @@ list entry whose message is an error text rather than an assertion is the sign o
 
 ### What a lab can observe of a replacing `$out` (ADR-272)
 
-**None of these moves in 0.62.0**: it carries the swap's stored forms and none of its writers, and its
-`$out` writes only into a new or empty collection. They are listed for the release that ships the replacing `$out`.
+**None of these moves for an `$out` into a new or empty collection**, which writes none of the swap's entries. A replacing `$out` moves them.
 
 These are the observables that exist, read from the code, for a lab that has no access
 to the engine.

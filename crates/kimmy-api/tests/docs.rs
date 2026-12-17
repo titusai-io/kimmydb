@@ -1098,3 +1098,99 @@ fn the_row_of_the_register_carry_gauge_names_its_limit_with_the_number() {
         assert!(row.contains(number), "the row does not name `{number}`: {row}");
     }
 }
+
+const DEVIATIONS: &str = include_str!("../../../docs/deviations.md");
+
+/// What the reference answered to a replacing `$out` whose target was changed while it ran: one line per case, with the
+/// code it failed with, or `0` where the `$out` succeeded.
+const REFERENCE_OUT_TARGET_CHANGES: &str = include_str!("fixtures/out_target_changes.tsv");
+
+/// The section of the deviations file that says how a replacing `$out` answers a target that changed while it ran.
+fn the_target_changed_section() -> &'static str {
+    let heading = "## 🟡 A replacing `$out` whose target changes while it runs";
+    let start = DEVIATIONS.find(heading).expect("the deviations file has the section");
+    let rest = &DEVIATIONS[start + heading.len()..];
+    let end = rest.find("\n## ").unwrap_or(rest.len());
+    &rest[..end]
+}
+
+fn recorded_cases() -> Vec<(String, u32, String)> {
+    REFERENCE_OUT_TARGET_CHANGES
+        .lines()
+        .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+        .map(|line| {
+            let mut fields = line.split('\t');
+            let case = fields.next().expect("a case").to_owned();
+            let code = fields.next().expect("a code").parse().expect("a number");
+            let what = fields.last().expect("what was done").to_owned();
+            (case, code, what)
+        })
+        .collect()
+}
+
+// The section states which changes fail the reference's `$out` and with which code, and it is held to the recorded answers: a case the
+// reference fails must be a kind of change the section names, a case it passes must be one the section says passes, and the two codes
+// the section quotes are the only two the reference gave.
+#[test]
+fn the_deviation_for_a_changed_target_says_what_the_reference_recorded() {
+    let section = the_target_changed_section();
+    let cases = recorded_cases();
+    assert!(cases.len() >= 15, "the recording has lost cases: {}", cases.len());
+
+    let codes: BTreeSet<u32> = cases.iter().map(|(_, code, _)| *code).collect();
+    assert_eq!(
+        codes,
+        BTreeSet::from([0, 125, 215]),
+        "the reference gave a code the section does not know"
+    );
+    assert!(
+        section.contains("code 125"),
+        "the section does not quote the code a changed target fails with"
+    );
+    assert!(
+        section.contains("215"),
+        "the section does not quote the code a dropped database fails with"
+    );
+
+    let failing_with_215: Vec<_> = cases.iter().filter(|(_, code, _)| *code == 215).collect();
+    assert_eq!(failing_with_215.len(), 1, "only the dropped database fails with 215");
+    assert!(failing_with_215[0].2.contains("database"), "the 215 case is not the dropped database");
+
+    for (case, code, _) in &cases {
+        let named = match case.as_str() {
+            "drop-target" | "rename-target-away" => "dropped or renamed away",
+            "target-absent-then-created" | "target-absent-then-created-with-validator" => {
+                "did not exist when the `$out` began"
+            }
+            "drop-recreate-identical" | "drop-recreate-identical-with-validator-and-index" => {
+                "dropped and recreated with the same options and indexes passes"
+            }
+            "control-nothing-changes" | "target-absent-untouched" | "insert-into-target" => {
+                continue;
+            }
+            _ => "compares the target's options and indexes",
+        };
+        assert!(
+            section.contains(named),
+            "case `{case}` (code {code}) is not covered by the section: it never says `{named}`"
+        );
+    }
+}
+
+// The counter of a target that changed while a replacing `$out` ran is documented with the three values of its label, and the error
+// it goes with is in the error table of the API: an operator writes the alert from the one and a client its handling from the other.
+#[test]
+fn the_target_changed_counter_and_error_are_documented_with_their_values() {
+    let row = OPERATIONS
+        .lines()
+        .find(|line| line.starts_with("| `kimmy_out_target_changed_total{what}`"))
+        .expect("the metrics table has a row for the counter");
+    for value in ["dropped", "options", "indexes"] {
+        assert!(row.contains(value), "the row does not name the label value `{value}`: {row}");
+    }
+    let error_row = HTTP_API
+        .lines()
+        .find(|line| line.starts_with("| 409 | `out_target_changed`"))
+        .expect("the error table has a row for the 409");
+    assert!(error_row.contains("| no |"), "the 409 is not retried: {error_row}");
+}
