@@ -564,6 +564,11 @@ fn the_other_paths_of_a_write_take_no_lease_and_touch_no_pool() {
     assert_eq!(updated(&state, json!({ "_id": 5 })).unwrap()["matched"], 1);
     assert_eq!(updated(&state, json!({ "_id": { "$in": [9, 3] } })).unwrap()["matched"], 2);
     assert!(modified(&state, json!({ "_id": 7 }), false).is_ok());
+    // Exact secondary-index equality and `$in` probes stream directly without gathering keys
+    // or touching the pool (ADR-270, second addendum, item 11(b)).
+    assert_eq!(updated(&state, json!({ "u": 1 })).unwrap()["matched"], 30);
+    assert_eq!(updated(&state, json!({ "u": { "$in": [2, 3] } })).unwrap()["matched"], 60);
+    assert!(modified(&state, json!({ "u": 4 }), false).is_ok());
     // An explain, which does not write.
     let explained = WriteParams { explain: true, ..p(matching(0)) };
     assert!(update(&state, &root(), "app", "orders", &set_x(), explained).is_ok());

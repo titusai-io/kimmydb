@@ -19,6 +19,7 @@ breaking changes and says so here; a `0.x.PATCH` bump never does.
 ### Changed
 
 - **Drop purger hardening and structured hold logging.** `prioritise_purge` no longer jumps or re-enqueues the collection id that the drop purger is already actively purging, avoiding pointless segment restarts under create retries; `collection_range_is_empty` skips opening the vector-aside tables when neither side table holds rows. The purger now emits a once-a-minute blocked-chunk watchdog `INFO` line (`the drop purger is still waiting inside one chunk`), reports held-back ids on cadence between collections during long turns, caps per-id held-back lines at 10 per pass with a flood summary line, and logs `hold_state` (`none`, `deferred`, `indefinite`, `unknown`) alongside numeric `ahead_ms` instead of a mixed string field.
+- **Exact index plans in `update`, `delete`, and `find_and_modify` now stream candidates inside the write transaction ([ADR-270](docs/decisions.md), second addendum, item 11(b)).** An equality pinning every field of a secondary index (such as a queue claim `{status: "pending"}` on `{status: 1}`), or a `$in` on its last field behind equalities on the rest, now streams document keys in `_id` order straight off the index without gathering all keys upfront or drawing from the aggregation memory pool, stopping at `stop_after` or the chunk limit and seeking past the last `_id` on subsequent chunks of a `multi` write. Inexact index ranges keep the bounded gather behavior.
 
 ## 0.65.1 - 2026-12-18
 
