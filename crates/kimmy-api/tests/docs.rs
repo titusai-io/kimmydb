@@ -1121,7 +1121,7 @@ fn recorded_cases() -> Vec<(String, u32, String)> {
             let mut fields = line.split('\t');
             let case = fields.next().expect("a case").to_owned();
             let code = fields.next().expect("a code").parse().expect("a number");
-            let what = fields.last().expect("what was done").to_owned();
+            let what = fields.next_back().expect("what was done").to_owned();
             (case, code, what)
         })
         .collect()

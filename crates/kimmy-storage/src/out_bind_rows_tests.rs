@@ -435,7 +435,8 @@ fn a_target_made_while_the_job_ran_over_an_absent_one_is_a_change_however_alike_
 /// Whatever a bind does, a stage ends with a binding or with an abandon, never both.
 #[test]
 fn no_run_ends_with_both_a_binding_and_an_abandon_of_one_stage() {
-    let cases: Vec<(&str, Box<dyn Fn(&Engine)>)> = vec![
+    type Case = (&'static str, Box<dyn Fn(&Engine)>);
+    let cases: Vec<Case> = vec![
         ("nothing changes", Box::new(|_| {})),
         (
             "the target is dropped",
