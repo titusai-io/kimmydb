@@ -2381,7 +2381,13 @@ shape holds, written out apart from that function. The field names that were the
 
 - **`source`** is the plan `find` would make for the leading `$match` (the same
   planner: `strategy`, `index`, `indexFieldsUsed`, `probes`), with `stages` saying
-  how many leading stages it took. What a run holds of it is said by:
+  how many leading stages it took. When a non-multikey index satisfies a `$sort`
+  immediately following the leading `$match`, the source absorbs that `$sort` as
+  well (`sortByIndex: true`, `stages` incremented by 1, `$sort` omitted from
+  `stages`, and no `indexRange`), and streams candidates in index order directly
+  to the remaining stages; a `note` says the scan re-checks multikey and unkeyed
+  status at run time and falls back to sorting in memory if needed. What a run
+  holds of the source is said by:
   - `streams` (new): `true` when the first stage after the leading `$match` streams or keeps a
     state, so the source is read a document at a time and none of it is held, with no ceiling of
     its own on how many documents it has; `false` when that stage blocks (or there is none), when

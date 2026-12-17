@@ -385,3 +385,408 @@ fn multikey_unkeyed_and_partial_indexes_fall_back_safely_and_match_oracle() {
     assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
     assert!(err.message.contains("parallel arrays"), "{}", err.message);
 }
+
+#[tokio::test]
+async fn aggregate_index_ordered_sort_streams_and_stops_early_above_max_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, auth) = open_state(&dir);
+
+    state.engine.create_collection("app", "events").unwrap();
+    state.engine.create_collection("app", "events_ctl").unwrap();
+    state
+        .engine
+        .create_index("app", "events", vec![IndexField::descending("ts")], false, None)
+        .unwrap();
+
+    let indexed = state.engine.get_collection("app", "events").unwrap();
+    let control = state.engine.get_collection("app", "events_ctl").unwrap();
+    let docs: Vec<bson::Document> = (0..500_i64)
+        .map(|i| {
+            let ts = (i * 37) % 100;
+            doc! { "_id": i, "ts": ts, "v": i * 3 }
+        })
+        .collect();
+    state.engine.insert_many(&indexed, docs.clone()).unwrap();
+    state.engine.insert_many(&control, docs).unwrap();
+
+    // Limit max_documents far below collection size (500): an index-ordered `$sort` followed by
+    // `$limit` streams without holding the source and stops as soon as `$limit` is full.
+    let mut small = state.aggregate_limits();
+    small.max_documents = 20;
+
+    for (pipeline, expected_bound) in [
+        (json!([{ "$sort": { "ts": -1 } }, { "$limit": 5 }]), 5_u64),
+        (json!([{ "$sort": { "ts": 1 } }, { "$skip": 3 }, { "$limit": 5 }]), 8_u64),
+        (json!([{ "$sort": { "ts": -1 } }, { "$project": { "ts": 1 } }, { "$limit": 4 }]), 4_u64),
+    ] {
+        let exp = kimmy_api::explain::aggregate_explain_with_limits(
+            &state,
+            &auth,
+            "app",
+            "events",
+            &pipeline,
+            small.clone(),
+        )
+        .unwrap();
+        assert_eq!(exp["explain"]["source"]["sortByIndex"], json!(true), "{pipeline}");
+        assert_eq!(exp["explain"]["source"]["stages"], json!(1), "{pipeline}");
+        assert_eq!(exp["explain"]["source"]["streams"], json!(true), "{pipeline}");
+        assert_eq!(exp["explain"]["source"]["sourceBound"], json!(expected_bound), "{pipeline}");
+        assert!(exp["explain"]["source"].get("indexRange").is_none(), "{pipeline}");
+        assert!(exp["explain"]["source"]["note"].as_str().unwrap().contains("falls back"));
+
+        let got =
+            exec::aggregate_with_limits(&state, &auth, "app", "events", &pipeline, small.clone())
+                .await
+                .unwrap();
+        let oracle = exec::aggregate(&state, &auth, "app", "events_ctl", &pipeline).await.unwrap();
+        assert_eq!(got["documents"], oracle["documents"], "pipeline {pipeline}");
+    }
+
+    // A `$sort` followed by `$group` normally blocks and fails `400` above `max_documents` (20)
+    // on a 500-document collection; when `$sort` is satisfied by the index, `$group` streams
+    // directly over the sorted index entries (only 5 groups <= 20) and succeeds.
+    let sort_then_group = json!([
+        { "$sort": { "ts": -1 } },
+        { "$group": { "_id": { "$mod": ["$ts", 5] }, "firstId": { "$first": "$_id" } } },
+        { "$sort": { "_id": 1 } }
+    ]);
+    let got_grp = exec::aggregate_with_limits(
+        &state,
+        &auth,
+        "app",
+        "events",
+        &sort_then_group,
+        small.clone(),
+    )
+    .await
+    .unwrap();
+    let oracle_grp =
+        exec::aggregate(&state, &auth, "app", "events_ctl", &sort_then_group).await.unwrap();
+    assert_eq!(got_grp["documents"], oracle_grp["documents"]);
+    // Confirm the unindexed control collection DOES refuse with 400 under the same 20-doc ceiling.
+    let ctl_err = exec::aggregate_with_limits(
+        &state,
+        &auth,
+        "app",
+        "events_ctl",
+        &sort_then_group,
+        small.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(ctl_err.status, axum::http::StatusCode::BAD_REQUEST);
+
+    // Without a `$limit` (`rest = []`), `streams` is false and `max_documents` still guards the
+    // source read: succeeds when collection <= max_documents and refuses 400 when above.
+    let full_sort = json!([{ "$sort": { "ts": -1 } }]);
+    let got_full = exec::aggregate(&state, &auth, "app", "events", &full_sort).await.unwrap();
+    let oracle_full =
+        exec::aggregate(&state, &auth, "app", "events_ctl", &full_sort).await.unwrap();
+    assert_eq!(got_full["documents"], oracle_full["documents"]);
+    let err =
+        exec::aggregate_with_limits(&state, &auth, "app", "events", &full_sort, small.clone())
+            .await
+            .unwrap_err();
+    assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn aggregate_indexed_sorts_match_unindexed_oracle_across_esr_ranges_in_and_ties() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, auth) = open_state(&dir);
+
+    state.engine.create_collection("app", "items").unwrap();
+    state.engine.create_collection("app", "items_ctl").unwrap();
+    state
+        .engine
+        .create_index(
+            "app",
+            "items",
+            vec![
+                IndexField::ascending("a"),
+                IndexField::descending("b"),
+                IndexField::ascending("c"),
+            ],
+            false,
+            None,
+        )
+        .unwrap();
+
+    let indexed = state.engine.get_collection("app", "items").unwrap();
+    let control = state.engine.get_collection("app", "items_ctl").unwrap();
+    let cats = ["alpha", "beta", "gamma"];
+    let docs: Vec<bson::Document> = (0..120_i64)
+        .map(|i| {
+            let a = cats[(i as usize) % cats.len()];
+            let b = (i / 3) % 7;
+            let c = (i * 5) % 4;
+            doc! { "_id": i, "a": a, "b": b, "c": c, "tag": format!("t{}", i % 5) }
+        })
+        .collect();
+    state.engine.insert_many(&indexed, docs.clone()).unwrap();
+    state.engine.insert_many(&control, docs).unwrap();
+
+    let cases = vec![
+        // ESR forward & reverse with `$skip`/`$limit`/`$project`.
+        (
+            json!([
+                { "$match": { "a": "alpha" } },
+                { "$sort": { "b": -1, "c": 1 } },
+                { "$limit": 10 }
+            ]),
+            true,
+        ),
+        (
+            json!([
+                { "$match": { "a": "alpha" } },
+                { "$sort": { "b": 1, "c": -1 } },
+                { "$skip": 4 },
+                { "$limit": 8 },
+                { "$project": { "a": 1, "b": 1, "c": 1 } }
+            ]),
+            true,
+        ),
+        // Range on sort column + residual filter recheck.
+        (
+            json!([
+                { "$match": { "a": "beta", "b": { "$gte": 2, "$lte": 5 }, "tag": "t1" } },
+                { "$sort": { "b": -1, "c": 1 } },
+                { "$limit": 12 }
+            ]),
+            true,
+        ),
+        // `$in` on leading column + sort on full prefix.
+        (
+            json!([
+                { "$match": { "a": { "$in": ["alpha", "gamma"] } } },
+                { "$sort": { "a": 1, "b": -1, "c": 1 } },
+                { "$limit": 15 }
+            ]),
+            true,
+        ),
+        // Explicit `_id: -1` tie-break on reverse scan.
+        (
+            json!([
+                { "$match": { "a": "alpha" } },
+                { "$sort": { "b": 1, "c": -1, "_id": -1 } },
+                { "$limit": 10 }
+            ]),
+            true,
+        ),
+        // `$match` written after `$sort` is hoisted before `$sort` and planned together.
+        (
+            json!([
+                { "$sort": { "b": -1, "c": 1 } },
+                { "$match": { "a": "alpha" } },
+                { "$limit": 10 }
+            ]),
+            true,
+        ),
+        // Fused `$group` consuming sorted stream (`$first` depends on exact input order).
+        (
+            json!([
+                { "$match": { "a": "alpha" } },
+                { "$sort": { "b": -1, "c": 1 } },
+                { "$group": { "_id": "$b", "firstId": { "$first": "$_id" } } },
+                { "$sort": { "_id": 1 } }
+            ]),
+            true,
+        ),
+        // Window taking nothing (`$limit 3, $skip 5` -> `$limit 0`): returns empty without scanning.
+        (
+            json!([
+                { "$match": { "a": "alpha" } },
+                { "$sort": { "b": -1, "c": 1 } },
+                { "$limit": 3 },
+                { "$skip": 5 }
+            ]),
+            true,
+        ),
+        // Mixed directions incompatible with index: falls back to in-memory `$sort`.
+        (
+            json!([
+                { "$match": { "a": "alpha" } },
+                { "$sort": { "b": -1, "c": -1 } },
+                { "$limit": 10 }
+            ]),
+            false,
+        ),
+    ];
+
+    for (pipeline, expect_sort_by_index) in cases {
+        let exp = kimmy_api::explain::aggregate_explain(&state, &auth, "app", "items", &pipeline)
+            .unwrap();
+        assert_eq!(
+            exp["explain"]["source"].get("sortByIndex") == Some(&json!(true)),
+            expect_sort_by_index,
+            "sortByIndex mismatch for {pipeline}: {exp}"
+        );
+        let got = exec::aggregate(&state, &auth, "app", "items", &pipeline).await.unwrap();
+        let oracle = exec::aggregate(&state, &auth, "app", "items_ctl", &pipeline).await.unwrap();
+        assert_eq!(got["documents"], oracle["documents"], "result mismatch for {pipeline}");
+    }
+}
+
+#[tokio::test]
+async fn aggregate_multikey_unkeyed_and_partial_indexes_fall_back_safely() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, auth) = open_state(&dir);
+
+    // Multikey index: falls back to in-memory `$sort` and matches unindexed oracle.
+    state.engine.create_collection("app", "mk").unwrap();
+    state.engine.create_collection("app", "mk_ctl").unwrap();
+    state
+        .engine
+        .create_index("app", "mk", vec![IndexField::ascending("tags")], false, None)
+        .unwrap();
+    let mk_meta = state.engine.get_collection("app", "mk").unwrap();
+    let mk_ctl = state.engine.get_collection("app", "mk_ctl").unwrap();
+    let mk_docs = vec![
+        doc! { "_id": 1i64, "tags": ["c", "a"] },
+        doc! { "_id": 2i64, "tags": ["b"] },
+        doc! { "_id": 3i64, "tags": ["d", "b"] },
+    ];
+    state.engine.insert_many(&mk_meta, mk_docs.clone()).unwrap();
+    state.engine.insert_many(&mk_ctl, mk_docs).unwrap();
+
+    for dir_val in [1, -1] {
+        let pipeline = json!([{ "$sort": { "tags": dir_val } }, { "$limit": 3 }]);
+        let exp =
+            kimmy_api::explain::aggregate_explain(&state, &auth, "app", "mk", &pipeline).unwrap();
+        assert!(exp["explain"]["source"].get("sortByIndex").is_none());
+        let got = exec::aggregate(&state, &auth, "app", "mk", &pipeline).await.unwrap();
+        let oracle = exec::aggregate(&state, &auth, "app", "mk_ctl", &pipeline).await.unwrap();
+        assert_eq!(got["documents"], oracle["documents"]);
+    }
+
+    // Partial index: skipped on unfiltered `$sort`, used when `$match` proves containment.
+    state.engine.create_collection("app", "part").unwrap();
+    state
+        .engine
+        .create_index_with(
+            "app",
+            "part",
+            vec![IndexField::descending("ts")],
+            false,
+            Enforcement::Local,
+            None,
+            None,
+            Some(doc! { "active": true }),
+        )
+        .unwrap();
+    let part_meta = state.engine.get_collection("app", "part").unwrap();
+    state
+        .engine
+        .insert_many(
+            &part_meta,
+            vec![
+                doc! { "_id": 1i64, "active": true, "ts": 10i64 },
+                doc! { "_id": 2i64, "active": false, "ts": 30i64 },
+                doc! { "_id": 3i64, "active": true, "ts": 20i64 },
+            ],
+        )
+        .unwrap();
+    let unfiltered_p = json!([{ "$sort": { "ts": -1 } }]);
+    let exp_unfiltered =
+        kimmy_api::explain::aggregate_explain(&state, &auth, "app", "part", &unfiltered_p).unwrap();
+    assert!(exp_unfiltered["explain"]["source"].get("sortByIndex").is_none());
+    let unfiltered = exec::aggregate(&state, &auth, "app", "part", &unfiltered_p).await.unwrap();
+    assert_eq!(ids_of(&unfiltered), vec![json!(2), json!(3), json!(1)]);
+
+    let filtered_p = json!([{ "$match": { "active": true } }, { "$sort": { "ts": -1 } }]);
+    let exp_filtered =
+        kimmy_api::explain::aggregate_explain(&state, &auth, "app", "part", &filtered_p).unwrap();
+    assert_eq!(exp_filtered["explain"]["source"]["sortByIndex"], json!(true));
+    let filtered = exec::aggregate(&state, &auth, "app", "part", &filtered_p).await.unwrap();
+    assert_eq!(ids_of(&filtered), vec![json!(3), json!(1)]);
+
+    // Unkeyed document from replicated parallel arrays: snapshot recheck returns `Ok(None)` and
+    // falls back cleanly to in-memory `$sort`, which refuses with 400 (parallel arrays).
+    state.engine.create_collection("app", "uk").unwrap();
+    state
+        .engine
+        .create_index(
+            "app",
+            "uk",
+            vec![IndexField::ascending("a"), IndexField::ascending("b")],
+            false,
+            None,
+        )
+        .unwrap();
+    let uk_meta = state.engine.get_collection("app", "uk").unwrap();
+    state.engine.insert(&uk_meta, doc! { "_id": 1i64, "a": 1i64, "b": 1i64 }).unwrap();
+    let now_ms =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+            as u64;
+    let replicated = OplogEntry {
+        stamp: Stamp::new(Hlc::new(now_ms, 1), NodeId::from_bytes([7; 16]), Epoch::ZERO),
+        kind: OpKind::Insert,
+        collection: CollectionId::derive("app", "uk"),
+        doc_id: Some(DocId::Int64(2)),
+        body: Some(
+            bson::serialize_to_vec(&doc! { "_id": 2i64, "a": [1i64, 2i64], "b": [3i64, 4i64] })
+                .unwrap(),
+        ),
+        meta: None,
+    };
+    state.engine.apply_remote(&uk_meta, &replicated).unwrap();
+    let err =
+        exec::aggregate(&state, &auth, "app", "uk", &json!([{ "$sort": { "a": 1, "b": 1 } }]))
+            .await
+            .unwrap_err();
+    assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+    assert!(err.message.contains("parallel arrays"), "{}", err.message);
+
+    // Snapshot-level `Ok(None)` fallback while `index.multikey == false`: a replicated document
+    // with an ambiguous position at `a.0` lands in `UNKEYED` without setting `multikey`, so
+    // `plan_sort_access` selects the index for `$match { "a.0": 1 } + $sort { "b": -1 }` and the
+    // read snapshot rejects it via `Ok(None)`, falling back cleanly to the in-memory `$sort`
+    // (tested for both non-streaming and streaming downstream pipelines).
+    state.engine.create_collection("app", "uk_scalar").unwrap();
+    state
+        .engine
+        .create_index(
+            "app",
+            "uk_scalar",
+            vec![IndexField::ascending("a.0"), IndexField::descending("b")],
+            false,
+            None,
+        )
+        .unwrap();
+    let uks_meta = state.engine.get_collection("app", "uk_scalar").unwrap();
+    state
+        .engine
+        .insert_many(
+            &uks_meta,
+            vec![
+                doc! { "_id": 1i64, "a": { "0": 1i64 }, "b": 10i64 },
+                doc! { "_id": 3i64, "a": { "0": 1i64 }, "b": 30i64 },
+            ],
+        )
+        .unwrap();
+    let ambig = OplogEntry {
+        stamp: Stamp::new(Hlc::new(now_ms + 1, 1), NodeId::from_bytes([8; 16]), Epoch::ZERO),
+        kind: OpKind::Insert,
+        collection: CollectionId::derive("app", "uk_scalar"),
+        doc_id: Some(DocId::Int64(2)),
+        body: Some(
+            bson::serialize_to_vec(&doc! { "_id": 2i64, "a": [{ "0": 2i64 }], "b": 20i64 })
+                .unwrap(),
+        ),
+        meta: None,
+    };
+    state.engine.apply_remote(&uks_meta, &ambig).unwrap();
+    let uks_meta = state.engine.get_collection("app", "uk_scalar").unwrap();
+    let idx = uks_meta.indexes.first().unwrap();
+    assert!(!idx.multikey, "ambiguous position leaves index non-multikey");
+    assert_eq!(state.engine.unkeyed_count(&uks_meta, idx.id).unwrap(), 1);
+    for pipeline in [
+        json!([{ "$match": { "a.0": 1 } }, { "$sort": { "b": -1 } }]),
+        json!([{ "$match": { "a.0": 1 } }, { "$sort": { "b": -1 } }, { "$limit": 2 }]),
+    ] {
+        let fallback_out =
+            exec::aggregate(&state, &auth, "app", "uk_scalar", &pipeline).await.unwrap();
+        assert_eq!(ids_of(&fallback_out), vec![json!(3), json!(1)], "{pipeline}");
+    }
+}

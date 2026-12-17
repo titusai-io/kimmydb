@@ -541,12 +541,7 @@ pub fn find(
             // non-multikey index satisfies the exact sort order (including its `_id`
             // tie-break). The storage scan re-checks `multikey` and that the unkeyed
             // run is empty inside its read snapshot; `None` falls through to `TopK`.
-            let index_ordered = if plan::choose_primary_key(&filter).is_none() {
-                plan::choose_for_sort(&filter, &sort, &meta.indexes)
-                    .and_then(|p| p.sort_order.map(|sort_order| (p, sort_order)))
-            } else {
-                None
-            };
+            let index_ordered = plan_sort_access(&filter, &sort, &meta.indexes);
             let streamed = if let Some((p, sort_order)) = index_ordered {
                 let _deadline = crate::limits::deadline_scope();
                 let mut seen = 0usize;
@@ -1208,6 +1203,24 @@ pub(crate) fn plan_access(filter: &filter::Filter, indexes: &[kimmy_storage::Ind
         Some(index) => Access::Index(index),
         None => Access::Scan,
     }
+}
+
+/// Choose a secondary index whose native entry order satisfies `sort` (including its `_id`
+/// tie-break) without gathering or re-sorting matches. Shared between `find`, `scan_pipeline`,
+/// and `explain::aggregate_explain_with_limits` (ADR-221) so planning and execution agree.
+pub(crate) fn plan_sort_access(
+    filter: &filter::Filter,
+    sort: &[kimmy_query::SortKey],
+    indexes: &[kimmy_storage::IndexMeta],
+) -> Option<(plan::IndexPlan, plan::IndexSortOrder)> {
+    if sort.is_empty()
+        || (sort.len() == 1 && sort[0].path == "_id" && !sort[0].descending)
+        || plan::choose_primary_key(filter).is_some()
+    {
+        return None;
+    }
+    plan::choose_for_sort(filter, sort, indexes)
+        .and_then(|p| p.sort_order.map(|sort_order| (p, sort_order)))
 }
 
 impl QueryStats {
@@ -3403,6 +3416,26 @@ fn scan_pipeline(
     // earlier of two scopes holds, and both are the request's, so they are the one instant.
     let _deadline = crate::limits::deadline_scope();
 
+    // When a leading `$sort` (directly after any leading `$match`) is satisfied by a
+    // non-multikey index's entry order, stream directly in index order and elide `$sort`.
+    // The storage scan re-checks `multikey` and that the unkeyed run is empty inside its
+    // read snapshot; `Ok(None)` falls through cleanly before pushing any document.
+    if let Some(aggregate::Stage::Sort(sort_keys)) = stages.first()
+        && let Some((plan, sort_order)) = plan_sort_access(filter, sort_keys, &meta.indexes)
+        && let Some(result) = try_index_ordered_pipeline(
+            state,
+            auth,
+            db,
+            source,
+            &stages[1..],
+            limits,
+            &plan,
+            sort_order,
+        )?
+    {
+        return conclude(state, (result.0, result.1), limits, sink, Some(result.2), shape);
+    }
+
     let (docs, held, stats) = if pipeline::streams_source(stages) {
         let run = |stage: &aggregate::Stage, docs, arrived| {
             run_stage(state, auth, db, stage, docs, arrived, limits, &[])
@@ -3497,6 +3530,152 @@ fn scan_pipeline(
         (docs, held, stats)
     };
     conclude(state, (docs, held), limits, sink, Some(stats), shape)
+}
+
+/// Stream a pipeline whose leading `$sort` was satisfied by `plan` in `sort_order`, eliding
+/// `$sort` and running only `rest` (the stages after `$sort`).
+///
+/// Returns `Ok(None)` without pushing any document when the index became multikey, holds
+/// unkeyed documents, or was dropped inside the read snapshot, so the caller falls through to
+/// the standard `scan_pipeline` path with the in-memory `$sort` intact.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn try_index_ordered_pipeline(
+    state: &SharedState,
+    auth: &Auth,
+    db: &str,
+    source: (&CollectionMeta, &filter::Filter, &str),
+    rest: &[aggregate::Stage],
+    limits: &aggregate::Limits,
+    plan: &plan::IndexPlan,
+    sort_order: plan::IndexSortOrder,
+) -> Result<Option<(Vec<bson::Document>, Option<Lease>, QueryStats)>, ApiError> {
+    let (meta, filter, what) = source;
+    let scan = kimmy_storage::IndexScan {
+        index_id: plan.index_id,
+        ranges: &plan.ranges,
+        both_bounds: plan.both_bounds,
+        exact: plan.exact,
+    };
+    let delivery = kimmy_storage::CandidateOrder::IndexOrder {
+        reverse: sort_order.reverse,
+        tie_descending: sort_order.tie_descending,
+    };
+
+    if pipeline::streams_source(rest) {
+        let run = |stage: &aggregate::Stage, docs, arrived| {
+            run_stage(state, auth, db, stage, docs, arrived, limits, &[])
+        };
+        let mut chain = pipeline::build(rest, &run, limits, &[]);
+        if chain.is_full() {
+            let mut stats = QueryStats::planned(&Access::Index(plan.clone()));
+            stats.sort_by_index = true;
+            let (docs, held) = chain.finish_held()?;
+            return Ok(Some((docs, held, stats)));
+        }
+        let mut failed: Option<ApiError> = None;
+        let mut recheck = Recheck {
+            filter,
+            stop_after: None,
+            examined: 0,
+            matched: 0,
+            visit: |_, doc| match chain.push(doc) {
+                Ok(flow) => Ok(flow == pipeline::Flow::More),
+                Err(e) => {
+                    failed = Some(e);
+                    Ok(false)
+                }
+            },
+        };
+        let outcome = kimmy_storage::blocking(|| {
+            state.engine.visit_index_candidates_versioned_held(
+                meta,
+                &scan,
+                delivery,
+                kimmy_storage::WalkScope::Request,
+                kimmy_storage::ScanExtras { hold: None, asked: &[] },
+                |_, version, doc| Ok(recheck.take(version, doc)?),
+            )
+        })?;
+        let (examined, matched) = (recheck.examined, recheck.matched);
+        let Some(outcome) = outcome else {
+            return Ok(None);
+        };
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        let (docs, held) = chain.finish_held()?;
+        let stats = QueryStats {
+            index: Some(plan.index_name.clone()),
+            fields_used: plan.fields_used,
+            examined,
+            matched,
+            probes: plan.ranges.len(),
+            index_entries: Some(outcome.entries),
+            unkeyed: Some(outcome.unkeyed),
+            id_lookup: false,
+            sort_by_index: true,
+        };
+        Ok(Some((docs, held, stats)))
+    } else {
+        let mut docs = Vec::new();
+        let mut read = limits.buffer.lease("the source read");
+        let mut failed: Option<ApiError> = None;
+        let ceiling = Some(limits.max_documents + 1);
+        let mut recheck = Recheck {
+            filter,
+            stop_after: ceiling,
+            examined: 0,
+            matched: 0,
+            visit: |_, doc| {
+                if let Err(e) = read.charge_doc(&doc) {
+                    failed = Some(e.into());
+                    return Ok(false);
+                }
+                docs.push(doc);
+                Ok(true)
+            },
+        };
+        let outcome = kimmy_storage::blocking(|| {
+            state.engine.visit_index_candidates_versioned_held(
+                meta,
+                &scan,
+                delivery,
+                kimmy_storage::WalkScope::Request,
+                kimmy_storage::ScanExtras { hold: None, asked: &[] },
+                |_, version, doc| Ok(recheck.take(version, doc)?),
+            )
+        })?;
+        let (examined, matched) = (recheck.examined, recheck.matched);
+        let Some(outcome) = outcome else {
+            drop(read);
+            return Ok(None);
+        };
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        drop(read);
+        if docs.len() > limits.max_documents {
+            return Err(ApiError::bad_request(format!(
+                "{what} admits more than {} documents, the pipeline limit. Narrow it with a more \
+                 selective $match",
+                limits.max_documents
+            )));
+        }
+        let (docs, held) =
+            run_stages_held(state, auth, db, rest, docs, limits, &[], pipeline::OUTPUT)?;
+        let stats = QueryStats {
+            index: Some(plan.index_name.clone()),
+            fields_used: plan.fields_used,
+            examined,
+            matched,
+            probes: plan.ranges.len(),
+            index_entries: Some(outcome.entries),
+            unkeyed: Some(outcome.unkeyed),
+            id_lookup: false,
+            sort_by_index: true,
+        };
+        Ok(Some((docs, held, stats)))
+    }
 }
 
 /// Everything after the source of an aggregation, under the request's deadline: the
