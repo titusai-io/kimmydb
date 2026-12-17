@@ -1460,7 +1460,8 @@ mod inner {
         );
     }
 
-    /// Source guard: no production code outside `Engine::create_stage`'s own definition calls
+    /// Source guard: no production code outside `Engine::create_stage`'s own definition and
+    /// `Engine::begin_out_stage` (which mints the move-only `PendingBind` token) calls
     /// `create_stage(`.
     #[test]
     fn no_production_caller_of_create_stage() {
@@ -1526,7 +1527,10 @@ mod inner {
                         let is_def = trimmed.starts_with("pub fn create_stage(")
                             || trimmed.starts_with("pub(crate) fn create_stage(")
                             || trimmed.starts_with("fn create_stage(");
-                        if !is_def {
+                        let is_begin_out_stage = name == "engine.rs"
+                            && trimmed
+                                == "let stage_meta = self.create_stage(db, &physical, policy, deadline)?;";
+                        if !is_def && !is_begin_out_stage {
                             violations.push(format!(
                                 "{}:{}: {}",
                                 file.strip_prefix(&workspace_root).unwrap().display(),
