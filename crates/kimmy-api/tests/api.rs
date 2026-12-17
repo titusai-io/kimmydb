@@ -24730,6 +24730,170 @@ async fn replacing_out_past_stage_deadline_returns_503_timeout_and_abandons_stag
     assert_eq!(sink_dump(&server, &token, "shop", "t").await, vec![json!({"_id": 1, "v": "orig"})]);
 }
 
+// -- A replacing `$out` that ends without binding never leaves its stage unabandoned for the life of the process --
+
+/// The stages of this member's own origin that nothing binds and that this run's `$out`s do not own: what the scan of a member's own
+/// stages takes.
+fn stages_for_the_scan(server: &Server) -> Vec<String> {
+    server
+        .state
+        .engine
+        .unbound_stages_of_this_origin()
+        .unwrap()
+        .into_iter()
+        .filter(|stage| !server.state.engine.stage_made_this_run(&stage.db, &stage.physical))
+        .map(|stage| stage.physical)
+        .collect()
+}
+
+/// What the scan does with each stage it takes, in the engine's terms.
+fn the_scan_takes(server: &Server, physical: &str) -> bool {
+    server.state.engine.abandon_stage_of_this_origin("shop", physical, &|| true).unwrap()
+}
+
+fn abandons_in_the_oplog(server: &Server) -> usize {
+    server
+        .state
+        .engine
+        .read_oplog_from(kimmy_core::Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.kind == kimmy_core::OpKind::AbandonStage)
+        .count()
+}
+
+async fn a_populated_target(server: &Server, token: &str) {
+    server.post("/v1/db/shop/collections", Some(token), json!({"name": "t"})).await;
+    server.post("/v1/db/shop/coll/t/docs", Some(token), json!({"_id": 1, "v": "old"})).await;
+}
+
+const A_REPLACING_OUT: fn() -> Value =
+    || json!({ "pipeline": [{ "$set": { "v": "new" } }, { "$out": "t" }] });
+
+#[tokio::test]
+async fn a_replacing_out_whose_staging_fails_abandons_its_stage_in_its_own_request() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    server
+        .post(
+            "/v1/db/shop/collections",
+            Some(&token),
+            json!({ "name": "t", "validator": { "$jsonSchema": { "required": ["code"] } } }),
+        )
+        .await;
+    server.post("/v1/db/shop/coll/t/docs", Some(&token), json!({"_id": 1, "code": "a"})).await;
+    server.state.engine.set_multi_chunk_docs(1);
+    let woken = server.state.engine.subscribe_stage_orphans();
+
+    let res = server
+        .post(
+            "/v1/db/shop/aggregate",
+            Some(&token),
+            json!({ "pipeline": [
+                { "$documents": [{ "_id": 10, "code": "ok" }, { "_id": 11, "missing": 1 }] },
+                { "$out": "t" }
+            ] }),
+        )
+        .await;
+    assert_eq!(res.status, 422, "{:?}", res.body);
+    assert_eq!(abandons_in_the_oplog(&server), 1, "the stage was abandoned by its own request");
+    assert!(stages_for_the_scan(&server).is_empty(), "and nothing is left for the scan");
+    assert!(!woken.has_changed().unwrap(), "the scan was not asked to do the request's work");
+}
+
+#[tokio::test]
+async fn a_replacing_out_whose_abandon_fails_answers_the_staging_error_and_hands_its_stage_to_the_scan()
+ {
+    let server = Server::start().await;
+    let token = server.root().await;
+    server
+        .post(
+            "/v1/db/shop/collections",
+            Some(&token),
+            json!({ "name": "t", "validator": { "$jsonSchema": { "required": ["code"] } } }),
+        )
+        .await;
+    server.post("/v1/db/shop/coll/t/docs", Some(&token), json!({"_id": 1, "code": "a"})).await;
+    server.state.engine.set_multi_chunk_docs(1);
+    let woken = server.state.engine.subscribe_stage_orphans();
+    server.state.engine.fail_next_for_test(kimmy_storage::FailPoint::OutStageAbandon, 1);
+
+    let res = server
+        .post(
+            "/v1/db/shop/aggregate",
+            Some(&token),
+            json!({ "pipeline": [
+                { "$documents": [{ "_id": 10, "code": "ok" }, { "_id": 11, "missing": 1 }] },
+                { "$out": "t" }
+            ] }),
+        )
+        .await;
+    assert_eq!(res.status, 422, "the answer is the error that ended the `$out`: {:?}", res.body);
+    assert_eq!(abandons_in_the_oplog(&server), 0, "premise: the abandon failed");
+    assert!(woken.has_changed().unwrap(), "the scan was woken");
+    let left = stages_for_the_scan(&server);
+    assert_eq!(left.len(), 1, "the stage is the scan's, not this run's: {left:?}");
+    assert!(the_scan_takes(&server, &left[0]));
+    assert_eq!(abandons_in_the_oplog(&server), 1);
+}
+
+#[tokio::test]
+async fn a_replacing_out_the_request_deadline_cuts_during_the_confirmation_hands_its_stage_to_the_scan()
+ {
+    let server = Server::start_with_request_timeout(std::time::Duration::from_secs(2)).await;
+    let token = server.root().await;
+    a_populated_target(&server, &token).await;
+    // a confirmer that never answers, whatever cap it is given
+    server.state.set_ddl_confirmer(Arc::new(|_entry, _cap| {
+        Box::pin(async {
+            std::future::pending::<()>().await;
+            kimmy_api::state::DdlConfirmation::default()
+        })
+    }));
+    let woken = server.state.engine.subscribe_stage_orphans();
+
+    let res = server.post("/v1/db/shop/coll/t/aggregate", Some(&token), A_REPLACING_OUT()).await;
+    assert_eq!((res.status, &res.body["error"]), (503, &json!("timeout")), "{:?}", res.body);
+    assert!(
+        woken.has_changed().unwrap(),
+        "the cut request handed its stage over and woke the scan"
+    );
+    let left = stages_for_the_scan(&server);
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(the_scan_takes(&server, &left[0]), "the scan abandons it in this run");
+    assert_eq!(sink_dump(&server, &token, "shop", "t").await, vec![json!({"_id": 1, "v": "old"})]);
+}
+
+#[tokio::test]
+async fn a_replacing_out_refused_for_the_clock_at_the_bind_hands_its_stage_to_the_scan() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    a_populated_target(&server, &token).await;
+    let engine = Arc::clone(&server.state.engine);
+    server.state.set_ddl_confirmer(Arc::new(move |_entry, _cap| {
+        // this member's own stamps are refused by the time the bind asks: no abandon may be minted either
+        engine.set_clock_offset_for_tests(-400_000);
+        Box::pin(async { kimmy_api::state::DdlConfirmation::default() })
+    }));
+    let woken = server.state.engine.subscribe_stage_orphans();
+
+    let res = server.post("/v1/db/shop/coll/t/aggregate", Some(&token), A_REPLACING_OUT()).await;
+    assert_eq!((res.status, &res.body["error"]), (503, &json!("clock_ahead")), "{:?}", res.body);
+    assert_eq!(
+        abandons_in_the_oplog(&server),
+        0,
+        "no abandon is minted while own stamps are refused"
+    );
+    assert!(woken.has_changed().unwrap());
+    let left = stages_for_the_scan(&server);
+    assert_eq!(left.len(), 1, "{left:?}");
+    server.state.engine.set_clock_offset_for_tests(0);
+    assert!(
+        the_scan_takes(&server, &left[0]),
+        "once this member may mint again, the scan abandons it"
+    );
+}
+
 // -- The flip of a replacing `$out` buries a collection's vector shadow and tells the vector cache (ADR-272, decisions 5 and 12; Q6.5-2, B3) --
 //
 // The cache forgets a graph on a notice of a burial that minted no entry, and it derives the shadow from the notice's database and NAME

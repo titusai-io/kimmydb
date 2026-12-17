@@ -527,7 +527,7 @@ fn bind_refuses_with_clock_ahead_when_own_stamps_would_be_refused() {
         "expected OwnStampsRefused, got {err:?}"
     );
     assert_eq!(oplog_bind_count(&e), 0);
-    assert_eq!(oplog_abandon_count(&e), 0);
+    assert_eq!(oplog_abandon_count(&e), 0, "no abandon is minted while own stamps are refused");
 }
 
 /// Suppress unused import warning on CollectionBind in tests that don't directly construct it.

@@ -118,6 +118,8 @@ pub enum FailPoint {
     HeldStampsRead,
     /// The post-grant database tombstone sweep after a whole-database snapshot commits.
     PostGrantDatabaseSweep,
+    /// The mint of an abandon, before anything of it is written ([`Engine::abandon_out_stage`] and the abandon a refused bind mints).
+    OutStageAbandon,
 }
 
 /// What an armed fault's error says.
@@ -417,8 +419,9 @@ pub struct Engine {
     /// ([`Engine::abandon_rechecks`]).
     abandon_rechecks: std::sync::atomic::AtomicU64,
     /// The stages this run has made, by database and physical name: each is its own `$out`'s to bind or abandon, and never the
-    /// restart scan's ([`Engine::stage_made_this_run`]).
-    stages_made_this_run: parking_lot::Mutex<std::collections::BTreeSet<(String, String)>>,
+    /// restart scan's ([`Engine::stage_made_this_run`]). A stage whose `$out` ends without settling it is handed to the scan
+    /// ([`PendingBind`]'s drop, [`Engine::subscribe_stage_orphans`]).
+    stage_book: Arc<StageBook>,
     /// The mark's lock (`crate::collection_mark`): a marking commit's mint-to-commit and an open's read-to-mint.
     pub(crate) mark_lock: parking_lot::Mutex<()>,
     /// Wakes every open stream to read again when a mark rises (plan 1.5).
@@ -2578,7 +2581,7 @@ impl Engine {
             index_builds: std::sync::atomic::AtomicU64::new(0),
             out_buried: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
             abandon_rechecks: std::sync::atomic::AtomicU64::new(0),
-            stages_made_this_run: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
+            stage_book: Arc::new(StageBook::new()),
             out_loss_records: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
             out_loss_dropped: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
             out_target_changed: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
@@ -7006,7 +7009,7 @@ impl Engine {
         // no pass of the scan finds it unnoted. A creation refused is no stage of this run's: the note goes, so that a stage of the name
         // an earlier run made and never bound stays the scan's
         let noted = (db.to_string(), physical.to_string());
-        let fresh = self.stages_made_this_run.lock().insert(noted.clone());
+        let fresh = self.stage_book.note(&noted.0, &noted.1);
         let created = self.create_collection_marked(
             db,
             physical,
@@ -7022,7 +7025,7 @@ impl Engine {
             Some(StageArg { info: kimmy_core::StageInfo { deadline }, created: None, indexes }),
         );
         if created.is_err() && fresh {
-            self.stages_made_this_run.lock().remove(&noted);
+            self.stage_book.settle(&noted.0, &noted.1);
         }
         Ok(created?.expect("a creation that judges nothing history always creates"))
     }
@@ -7938,7 +7941,7 @@ impl Engine {
         }
         let entry = self.abandon_stage_in_txn(&mut txn, db, logical, physical, row.meta.created)?;
         txn.commit()?;
-        self.stages_made_this_run.lock().remove(&(db.to_string(), physical.to_string()));
+        self.stage_book.settle(db, physical);
         self.publish(vec![entry]);
         info!(
             db,
@@ -7959,6 +7962,8 @@ impl Engine {
         stage_created: Stamp,
     ) -> Result<OplogEntry> {
         txn.commits_flushed();
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.fail_if_armed(FailPoint::OutStageAbandon)?;
         let stamp = self.next_stamp_above(Some(stage_created));
         crate::register::note_abandon(txn, db, physical, stamp)?;
         let entry = ddl_entry(
@@ -7991,27 +7996,63 @@ impl Engine {
             physical,
             stage_meta,
             target_existed_at_start,
+            book: Arc::clone(&self.stage_book),
+            settled: false,
         })
     }
 
     /// Abandon an in-flight replacing `$out` stage before binding (for example, when filling the
     /// stage fails or the request is cut short). Consumes the [`PendingBind`] token by value.
-    pub fn abandon_out_stage(&self, pending: PendingBind) -> Result<bool> {
-        self.abandon_stage_of_this_origin(&pending.db, &pending.physical, &|| true)
+    ///
+    /// A stage this call cannot abandon here (the writer is busy, this member's own stamps are
+    /// refused, the mint failed) is not settled: the token's drop hands it to the scan that abandons
+    /// the stages of this member's origin, which does it as soon as this member may mint again.
+    pub fn abandon_out_stage(&self, mut pending: PendingBind) -> Result<bool> {
+        let abandoned = self.abandon_stage_of_this_origin(&pending.db, &pending.physical, &|| true);
+        pending.settled = matches!(abandoned, Ok(true));
+        abandoned
     }
 
     /// Bind a replacing `$out`'s staging collection to its logical name in one flushed
     /// transaction, or abandon it in that same transaction if the target changed, gained vectors,
     /// has a parked logical drop or recreation, or the stage's deadline has passed.
     ///
-    /// Consumes [`PendingBind`] by value so no caller can bind a stage twice.
-    pub fn bind_out_stage(&self, pending: PendingBind) -> Result<Stamp> {
-        self.bind_out_stage_inner(
-            &pending.db,
-            &pending.logical,
-            &pending.physical,
-            pending.target_existed_at_start,
-        )
+    /// Consumes [`PendingBind`] by value so no caller can bind a stage twice. A writer that stays
+    /// busy is waited for while the stage's own deadline stands: no bind can be valid after it. Where
+    /// the bind ends without binding or abandoning (the writer never freed, this member's own stamps
+    /// refused, an error), the stage is not settled and the token's drop hands it to the scan.
+    pub fn bind_out_stage(&self, mut pending: PendingBind) -> Result<Stamp> {
+        let deadline_ms = pending
+            .stage_meta
+            .stage
+            .map_or(0, |stage| stage.info.effective_deadline(&stage.created).wall_ms);
+        let mut settled = false;
+        let bound = loop {
+            let attempt = self.bind_out_stage_inner(
+                &pending.db,
+                &pending.logical,
+                &pending.physical,
+                pending.target_existed_at_start,
+                &mut settled,
+            );
+            if matches!(attempt, Err(StorageError::WriterBusy { .. }))
+                && physical_now_ms() < deadline_ms
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            break attempt;
+        };
+        if matches!(bound, Err(StorageError::WriterBusy { .. })) {
+            // the deadline passed with the writer busy: no bind can be valid now, so the stage is abandoned if the writer is free
+            // for it, and handed to the scan if it is not
+            settled = matches!(
+                self.abandon_stage_of_this_origin(&pending.db, &pending.physical, &|| true),
+                Ok(true)
+            );
+        }
+        pending.settled = settled;
+        bound
     }
 
     /// Test-only entry into [`Self::bind_out_stage_inner`] without a [`PendingBind`] token, so
@@ -8025,7 +8066,7 @@ impl Engine {
         physical: &str,
         target_existed_at_start: bool,
     ) -> Result<Stamp> {
-        self.bind_out_stage_inner(db, logical, physical, target_existed_at_start)
+        self.bind_out_stage_inner(db, logical, physical, target_existed_at_start, &mut false)
     }
 
     fn bind_out_stage_inner(
@@ -8034,6 +8075,7 @@ impl Engine {
         logical: &str,
         physical: &str,
         target_existed_at_start: bool,
+        settled: &mut bool,
     ) -> Result<Stamp> {
         CoreError::validate_name(db)?;
         CoreError::refuse_stage_name(logical)?;
@@ -8090,7 +8132,8 @@ impl Engine {
                 txn.abort()?;
                 self.out_target_changed[crate::OutTargetChange::Dropped.index()]
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.stages_made_this_run.lock().remove(&(db.to_string(), physical.to_string()));
+                self.stage_book.settle(db, physical);
+                *settled = true;
                 return Err(StorageError::OutTargetChanged {
                     db: db.to_string(),
                     logical: logical.to_string(),
@@ -8127,7 +8170,8 @@ impl Engine {
             let entry =
                 self.abandon_stage_in_txn(&mut txn, db, logical, physical, stage_row.meta.created)?;
             txn.commit()?;
-            self.stages_made_this_run.lock().remove(&(db.to_string(), physical.to_string()));
+            self.stage_book.settle(db, physical);
+            *settled = true;
             self.publish(vec![entry]);
             return Err(CoreError::DeadlineExceeded.into());
         }
@@ -8140,7 +8184,8 @@ impl Engine {
             let entry =
                 self.abandon_stage_in_txn(&mut txn, db, logical, physical, stage_row.meta.created)?;
             txn.commit()?;
-            self.stages_made_this_run.lock().remove(&(db.to_string(), physical.to_string()));
+            self.stage_book.settle(db, physical);
+            *settled = true;
             self.publish(vec![entry]);
             return Err(StorageError::OutTargetHasVectors {
                 db: db.to_string(),
@@ -8171,7 +8216,8 @@ impl Engine {
             let entry =
                 self.abandon_stage_in_txn(&mut txn, db, logical, physical, stage_row.meta.created)?;
             txn.commit()?;
-            self.stages_made_this_run.lock().remove(&(db.to_string(), physical.to_string()));
+            self.stage_book.settle(db, physical);
+            *settled = true;
             self.publish(vec![entry]);
             return Err(StorageError::NameSuperseded {
                 logical: logical.to_string(),
@@ -8215,7 +8261,8 @@ impl Engine {
             txn.commit()?;
             self.out_target_changed[what.index()]
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.stages_made_this_run.lock().remove(&(db.to_string(), physical.to_string()));
+            self.stage_book.settle(db, physical);
+            *settled = true;
             self.publish(vec![entry]);
             return Err(StorageError::OutTargetChanged {
                 db: db.to_string(),
@@ -8252,7 +8299,8 @@ impl Engine {
         )?;
         append_oplog(&txn, &entry)?;
         txn.commit()?;
-        self.stages_made_this_run.lock().remove(&(db.to_string(), physical.to_string()));
+        self.stage_book.settle(db, physical);
+        *settled = true;
         self.publish(vec![entry]);
         Ok(bind_stamp)
     }
@@ -8292,7 +8340,13 @@ impl Engine {
     /// Whether this run made the stage `physical` of `db` ([`Self::create_stage`]): such a stage is its `$out`'s to bind or abandon, and
     /// the restart scan leaves it. A stage of an earlier run, or one the replay or a pull brought back, is the scan's.
     pub fn stage_made_this_run(&self, db: &str, physical: &str) -> bool {
-        self.stages_made_this_run.lock().contains(&(db.to_string(), physical.to_string()))
+        self.stage_book.contains(db, physical)
+    }
+
+    /// A receiver woken whenever a replacing `$out` ends without binding or abandoning its stage, and so hands it to the scan of this
+    /// member's own stages (the drop of a [`PendingBind`]).
+    pub fn subscribe_stage_orphans(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.stage_book.orphaned.subscribe()
     }
 
     /// How many times [`Self::abandon_stage_of_this_origin`] has asked under the writer whether it may abandon: a caller's own read
@@ -9947,10 +10001,62 @@ pub struct Resolved {
     pub visible: Option<Stamp>,
 }
 
+/// The stages this run made that no `$out` has yet bound or abandoned, and the wake for the scan that takes the ones an `$out` left.
+///
+/// A stage in `made` is its `$out`'s: the scan of the stages of this member's origin leaves it. A stage leaves `made` when its `$out`
+/// settles it (it bound it, or abandoned it), and also when the `$out` ends without doing either (the request was cut, the writer was
+/// busy to the end, an error, a panic): that is a hand-off, and it wakes the scan, which then abandons the stage as soon as this
+/// member may mint an abandon, without waiting for a restart.
+pub(crate) struct StageBook {
+    made: parking_lot::Mutex<std::collections::BTreeSet<(String, String)>>,
+    orphaned: tokio::sync::watch::Sender<u64>,
+}
+
+impl StageBook {
+    fn new() -> Self {
+        Self {
+            made: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
+            orphaned: tokio::sync::watch::channel(0).0,
+        }
+    }
+
+    /// Note a stage as this run's. Answers whether it was not noted already.
+    fn note(&self, db: &str, physical: &str) -> bool {
+        self.made.lock().insert((db.to_string(), physical.to_string()))
+    }
+
+    fn contains(&self, db: &str, physical: &str) -> bool {
+        self.made.lock().contains(&(db.to_string(), physical.to_string()))
+    }
+
+    /// The `$out` settled the stage: it is nobody's to take.
+    fn settle(&self, db: &str, physical: &str) {
+        self.made.lock().remove(&(db.to_string(), physical.to_string()));
+    }
+
+    /// The `$out` ended without settling the stage: the scan's now, and woken. Does no I/O.
+    fn hand_off(&self, db: &str, physical: &str) {
+        let had = self.made.lock().remove(&(db.to_string(), physical.to_string()));
+        if had {
+            self.orphaned.send_modify(|woken| *woken += 1);
+        }
+    }
+}
+
+impl std::fmt::Debug for StageBook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StageBook").field("made", &*self.made.lock()).finish()
+    }
+}
+
 /// Move-only handle for an in-flight replacing `$out` staging collection.
 ///
 /// Intentionally implements neither `Clone` nor `Default`: [`Engine::bind_out_stage`] and
 /// [`Engine::abandon_out_stage`] consume it by value so no caller can bind a stage twice.
+///
+/// A handle dropped before its stage is bound or abandoned (a request cut short, an error that
+/// returned early, a panic that unwound) hands the stage to the scan of this member's own stages and
+/// wakes it ([`Engine::subscribe_stage_orphans`]); the drop does no I/O itself.
 #[derive(Debug)]
 pub struct PendingBind {
     pub(crate) db: String,
@@ -9958,6 +10064,17 @@ pub struct PendingBind {
     pub(crate) physical: String,
     pub(crate) stage_meta: CollectionMeta,
     pub(crate) target_existed_at_start: bool,
+    book: Arc<StageBook>,
+    /// Set by the engine once the stage is bound or abandoned: the drop then hands nothing off.
+    settled: bool,
+}
+
+impl Drop for PendingBind {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.book.hand_off(&self.db, &self.physical);
+        }
+    }
 }
 
 impl PendingBind {
