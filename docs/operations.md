@@ -766,7 +766,7 @@ except five that are `503`s: `collection_purging`, which the drop purger's own l
 account for; `vectors_settling`, which a member answers for a vector collection that cannot yet be read
 by its name; `document_not_here`, which a member answers to a client's put or delete of a document's vectors while it does not yet hold the version of the document those vectors were made from; `resume_not_yet`, which a member answers to a change stream resumed from another member's token while it
 lacks writes that client was shown (the body's `behind` names whom it waits for); and `swap_in_progress`, which a member answers while it holds a swap's
-binding it cannot yet make visible (`kimmy_register_waiting_for_stage` and its
+binding it cannot yet make visible, to a write to the name or to a page of a read whose cursor another member issued on it (`kimmy_register_waiting_for_stage` and its
 sync logs say why; 0.62.0 writes no such binding, so it never answers it). `swap_in_progress` is also counted by code, in
 `kimmy_api_refused_total{code}`, which counts one refusal that is logged beside them; read the authorization decisions among them in
 [the audit log](#the-audit-log), and see [HTTP API](http-api.md#errors) for what

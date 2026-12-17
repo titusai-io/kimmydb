@@ -132,22 +132,38 @@ pub(crate) fn authorize_resolved(
     collection_via(state, db, coll, action == Action::Write)
 }
 
-/// Refuse a paged cursor whose visible binding stamp no longer matches what `db.coll` serves now
-/// (ADR-272, decision 10), with the `400` every other refused cursor gets: the token is one this
-/// collection cannot continue.
+/// Refuse a paged cursor this member cannot continue (ADR-272, decision 10).
+///
+/// A cursor issued on a replacement the name is no longer served by is a `400`, like every other
+/// token the route cannot continue: the message names the collection and says to restart paging
+/// without a cursor. A cursor issued on a replacement this member has not made visible yet is a
+/// member that is behind, and is `503 swap_in_progress`: the same request succeeds once it has
+/// caught up, and restarting would walk the collection the name was served by before.
 pub(crate) fn check_cursor_binding(
+    state: &SharedState,
     cursor: &kimmy_core::Cursor,
     resolved: &kimmy_storage::Resolved,
     db: &str,
     coll: &str,
 ) -> Result<(), ApiError> {
-    if cursor.bound_at() != resolved.visible {
-        return Err(ApiError::bad_request(format!(
+    // The register is read only where the answer needs it: a bound cursor on a name that shows no
+    // visible replacement.
+    let newest = if cursor.bound_at().is_some() && resolved.visible.is_none() {
+        state.engine.newest_register_event(db, coll)?
+    } else {
+        None
+    };
+    match cursor.standing(resolved.visible, newest) {
+        kimmy_core::CursorStanding::Current => Ok(()),
+        kimmy_core::CursorStanding::Replaced => Err(ApiError::bad_request(format!(
             "collection \"{db}\".\"{coll}\" was replaced since this cursor was issued; \
              restart paging without a cursor"
-        )));
+        ))),
+        kimmy_core::CursorStanding::NotYetVisible => Err(ApiError::swap_in_progress(format!(
+            "this member has not yet made visible the replacement of collection \"{db}\".\"{coll}\" \
+             this cursor was issued on; retry the same request"
+        ))),
     }
-    Ok(())
 }
 
 /// The refusal of a client's write to a vector collection by its name: an insert, a bulk insert, a replace, an update, a
@@ -466,7 +482,7 @@ pub fn find(
                 ));
             }
             let decoded = kimmy_core::Cursor::decode(raw)?;
-            check_cursor_binding(&decoded, &resolved, db, coll)?;
+            check_cursor_binding(state, &decoded, &resolved, db, coll)?;
             Some(decoded)
         }
         None => None,
@@ -2515,7 +2531,7 @@ pub fn unkeyed_documents(
     let after = match cursor {
         Some(raw) => {
             let decoded = kimmy_core::Cursor::decode(raw)?;
-            check_cursor_binding(&decoded, &resolved, db, coll)?;
+            check_cursor_binding(state, &decoded, &resolved, db, coll)?;
             Some(decoded)
         }
         None => None,

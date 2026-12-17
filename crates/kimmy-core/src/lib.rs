@@ -44,7 +44,7 @@ mod json_schema_tests;
 
 pub use cmp::{canonical_cmp, holds_decimal128};
 pub use conflict::{UniqueViolationDetail, UnkeyedDocumentDetail};
-pub use cursor::Cursor;
+pub use cursor::{Cursor, CursorStanding};
 pub use ddl::{
     CollectionCreate, CollectionRef, DATABASE_DROP_NAME, FIELD_POLICY_BYTES_PER_FIELD,
     FIELD_POLICY_STEERING_FIELDS, IndexCreate, IndexDrop, LossLimits, MergePolicy, ValidatorSet,

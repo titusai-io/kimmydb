@@ -125,6 +125,43 @@ impl Cursor {
     }
 }
 
+/// Where a cursor's binding stands against what this member serves the name from now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorStanding {
+    /// The cursor was issued on what the name serves now, or on no replacement of a name that has none.
+    Current,
+    /// The name is served by another replacement than the one the cursor was issued on: a replacing
+    /// flip, or a drop and recreation, has happened since. The walk cannot continue.
+    Replaced,
+    /// The cursor names a replacement this member has not made visible yet (a member that is behind
+    /// the one that issued it). The same request succeeds once the member has caught up.
+    NotYetVisible,
+}
+
+impl Cursor {
+    /// Judge the cursor against the stamp the name is served from here (`visible`), and the newest
+    /// register event of the name this member holds (`newest_event`, `None` when it holds none).
+    ///
+    /// A stamp older than the visible one, or any binding on a cursor issued on no replacement while
+    /// one is visible, is a replacement. A stamp newer than the visible one is a member that is
+    /// behind. Where no replacement is visible, a bound cursor is a member that is behind only when
+    /// its stamp lies above every event the member holds for the name; a cursor bound to a name this
+    /// member holds no event of is not one a peer can have issued from here, and is refused as replaced.
+    pub fn standing(&self, visible: Option<Stamp>, newest_event: Option<Stamp>) -> CursorStanding {
+        match (self.bound_at, visible) {
+            (None, None) => CursorStanding::Current,
+            (None, Some(_)) => CursorStanding::Replaced,
+            (Some(issued), Some(served)) if issued == served => CursorStanding::Current,
+            (Some(issued), Some(served)) if issued < served => CursorStanding::Replaced,
+            (Some(_), Some(_)) => CursorStanding::NotYetVisible,
+            (Some(issued), None) => match newest_event {
+                Some(newest) if issued > newest => CursorStanding::NotYetVisible,
+                _ => CursorStanding::Replaced,
+            },
+        }
+    }
+}
+
 impl std::fmt::Display for Cursor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.encode())
@@ -243,5 +280,45 @@ mod tests {
         bad_ver.extend_from_slice(&stamp_a.to_key_bytes());
         bad_ver.extend_from_slice(&key);
         assert!(Cursor::decode(&URL_SAFE_NO_PAD.encode(&bad_ver)).is_err());
+    }
+
+    fn stamp(wall_ms: u64) -> Stamp {
+        Stamp::new(
+            crate::Hlc::new(wall_ms, 0),
+            crate::NodeId::from_bytes([7; 16]),
+            crate::Epoch::ZERO,
+        )
+    }
+
+    /// What a member answers a token, from the replacement it serves the name from (`visible`) and the
+    /// newest register event it holds for the name (`newest`).
+    #[test]
+    fn a_cursor_is_judged_against_what_the_name_serves_and_what_the_member_holds() {
+        use CursorStanding::{Current, NotYetVisible, Replaced};
+        let key = key_of(&DocId::Int64(1));
+        let plain = Cursor::from_key(key.clone());
+        let bound = |wall_ms| Cursor::from_key_bound(key.clone(), Some(stamp(wall_ms)));
+
+        // Nothing replaced the name: the plain token continues, and a plain token on a replaced
+        // name was issued on another collection.
+        assert_eq!(plain.standing(None, None), Current);
+        assert_eq!(plain.standing(None, Some(stamp(10))), Current);
+        assert_eq!(plain.standing(Some(stamp(10)), Some(stamp(10))), Replaced);
+
+        // A replacement is visible: the same one continues, an older one was replaced, a newer one
+        // is a member that is behind. What else the member holds changes none of the three.
+        for newest in [None, Some(stamp(10)), Some(stamp(99))] {
+            assert_eq!(bound(10).standing(Some(stamp(10)), newest), Current, "{newest:?}");
+            assert_eq!(bound(5).standing(Some(stamp(10)), newest), Replaced, "{newest:?}");
+            assert_eq!(bound(20).standing(Some(stamp(10)), newest), NotYetVisible, "{newest:?}");
+        }
+
+        // No replacement is visible: a token above every event the member holds is a member that is
+        // behind. One that is not above them, or on a name that holds no event, is not one a peer
+        // can have issued from here.
+        assert_eq!(bound(20).standing(None, Some(stamp(10))), NotYetVisible);
+        assert_eq!(bound(10).standing(None, Some(stamp(10))), Replaced);
+        assert_eq!(bound(5).standing(None, Some(stamp(10))), Replaced);
+        assert_eq!(bound(20).standing(None, None), Replaced);
     }
 }

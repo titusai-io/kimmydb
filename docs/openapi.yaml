@@ -1676,6 +1676,11 @@ paths:
             Nothing was done; the same request is answered when the others have finished. The
             pool is granted oldest first, as for an aggregation. Also answered, as for any
             read, when the request deadline passes.
+
+            `swap_in_progress`, `retry: wait`, `Retry-After: 2`: the `cursor` was issued by
+            another member on a replacement of the name this member has not made visible yet.
+            Send the same request again; restarting the walk would read the collection the
+            name was served by before.
           headers:
             Retry-After:
               schema: { type: integer }
@@ -4134,7 +4139,7 @@ components:
         | `snapshot` | 500 | elsewhere | A vector index snapshot on this node could not be used |
         | `stale` | 409 | no | A conditional write's `if_stamp` did not match: the document is at another version, or is gone. Nothing was written. Re-read, decide again, and send a new request with the current stamp |
         | `collection_purging` | 503 | wait | Creating a collection, or enabling vectors, under a name whose earlier collection's drop is still being removed on this node. Nothing was written, and that removal was moved to the front. Carries `Retry-After` |
-        | `swap_in_progress` | 503 | wait | Not answered by 0.62.0, which makes no replacing `$out`; kept for the release that does. A write to a name whose replacement this member knows of and cannot yet make visible (a replacing `$out`, a drop or a recreate): nothing was written, and the refusal ends by itself when the member makes the newer event visible. Reads are not refused. Carries `Retry-After` |
+        | `swap_in_progress` | 503 | wait | Not answered by 0.62.0, which makes no replacing `$out`; kept for the release that does. A write to a name whose replacement this member knows of and cannot yet make visible (a replacing `$out`, a drop or a recreate): nothing was written, and the refusal ends by itself when the member makes the newer event visible. A read is not refused, except a page of one: a `cursor` another member issued on a replacement this member has not made visible yet, to be sent again. Carries `Retry-After` |
         | `vectors_settling` | 503 | wait | A vector collection (`<collection>.__vectors`) addressed by its name **while this member is making its collection over vectors it already held, or raising the floor that collection is made with over them, and has not yet checked them, or while the vector collection stands here without its collection** ([ADR-231](decisions.md)). It refuses reads of its documents, and subscriptions: nothing is read. (A write by that name is not asked to wait: it is refused as `bad_request`, see above.) It does not refuse a schema change addressed to that name, dropping it among them, which is the way out where its collection never arrives, since nothing bounds how long that lasts. A search and a document's vectors read are answered meanwhile. Carries `Retry-After: 2` (seconds), a hint |
         | `document_not_here` | 503 | wait | A client's put or delete of a document's vectors that this member cannot take yet: it holds a set made from a version of the document above the one it stores (the vectors came before the document), or, for a delete, no record of the document at all. Nothing was written. Retry here once replication has brought the document, or on another member that has it. Carries `Retry-After: 2` (seconds), a hint |
         | `stage_collection` | 400 | no | A schema change (creating or dropping a collection, creating or dropping an index, setting a validator, configuring vectors) addressed to a name that carries the reserved mark `.__stg.`, kept for the hidden staging copy of a replacing `$out`, which 0.62.0 does not make. Refused on the name alone, before any lookup, so the answer is the same on every member. Nothing was written; the message names the collection |

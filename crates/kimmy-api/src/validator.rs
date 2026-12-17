@@ -159,7 +159,7 @@ pub async fn validator_violations(
     let after = match &q.cursor {
         Some(raw) => {
             let decoded = kimmy_core::Cursor::decode(raw)?;
-            exec::check_cursor_binding(&decoded, &resolved, &db, &coll)?;
+            exec::check_cursor_binding(&state, &decoded, &resolved, &db, &coll)?;
             Some(decoded)
         }
         None => None,
