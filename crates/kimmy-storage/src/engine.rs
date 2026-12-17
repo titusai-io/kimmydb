@@ -8248,12 +8248,12 @@ impl Engine {
                         | kimmy_core::RegisterEvent::Create { .. }
                 )
             })
-            .map(|(stamp, _)| *stamp)
-            .or_else(|| {
-                crate::register::parked_drops_of(&txn, db, logical)
-                    .ok()
-                    .and_then(|drops| drops.into_iter().next_back())
-            });
+            .map(|(stamp, _)| *stamp);
+        // A read that fails is the bind's failure, not a drop that is not parked
+        let parked_change = match parked_change {
+            Some(stamp) => Some(stamp),
+            None => crate::register::parked_drops_of(&txn, db, logical)?.into_iter().next_back(),
+        };
         if let Some(event) = parked_change {
             let entry =
                 self.abandon_stage_in_txn(&mut txn, db, logical, physical, stage_row.meta.created)?;
@@ -8355,17 +8355,10 @@ impl Engine {
         logical: &str,
         timeline: &kimmy_core::register_state::Timeline,
     ) -> Result<Option<CollectionMeta>> {
-        use kimmy_core::register_state::{Ready, Visible};
+        use kimmy_core::register_state::Visible;
         let collections = txn.open_table(tables::COLLECTIONS)?;
-        let mut ready: std::collections::HashMap<String, Ready> = Default::default();
-        for (_, event) in timeline.events() {
-            if let Some(physical) = event.physical() {
-                let alive = collections.get((db, physical))?.is_some();
-                ready
-                    .insert(physical.to_string(), if alive { Ready::Alive } else { Ready::Buried });
-            }
-        }
-        let visible = timeline.visible(|p| ready.get(p).copied().unwrap_or(Ready::Buried));
+        let visible =
+            Self::visible_of(timeline, |physical| Ok(collections.get((db, physical))?.is_some()))?;
         let physical = match &visible {
             Visible::Identity => logical,
             Visible::Bound { physical, .. } | Visible::Created { physical, .. } => {
@@ -8377,6 +8370,23 @@ impl Engine {
             Some(v) => Ok(Some(serde_json::from_slice(v.value())?)),
             None => Ok(None),
         }
+    }
+
+    /// What `timeline` makes visible, given whether each physical it names stands. Readiness is read once per physical the register
+    /// names, so a read error is an error and not a silent "buried". The one place a read and a write transaction both ask.
+    fn visible_of(
+        timeline: &kimmy_core::register_state::Timeline,
+        alive: impl Fn(&str) -> Result<bool>,
+    ) -> Result<kimmy_core::register_state::Visible> {
+        use kimmy_core::register_state::Ready;
+        let mut ready: std::collections::HashMap<String, Ready> = Default::default();
+        for (_, event) in timeline.events() {
+            if let Some(physical) = event.physical() {
+                let standing = if alive(physical)? { Ready::Alive } else { Ready::Buried };
+                ready.insert(physical.to_string(), standing);
+            }
+        }
+        Ok(timeline.visible(|p| ready.get(p).copied().unwrap_or(Ready::Buried)))
     }
 
     /// Whether this run made the stage `physical` of `db` ([`Self::create_stage`]): such a stage is its `$out`'s to bind or abandon, and
@@ -9132,7 +9142,7 @@ impl Engine {
         db: &str,
         name: &str,
     ) -> Result<Resolved> {
-        use kimmy_core::register_state::{Ready, Visible};
+        use kimmy_core::register_state::Visible;
         let timeline = crate::register::timeline_read(txn, db, name)?;
         let collections = txn.open_table(tables::COLLECTIONS)?;
         let meta_of = |physical: &str| -> Result<Option<CollectionMeta>> {
@@ -9141,16 +9151,8 @@ impl Engine {
                 None => Ok(None),
             }
         };
-        // Readiness is read once per physical the register names, so a read error is an error and not a silent "buried"
-        let mut ready: std::collections::HashMap<String, Ready> = Default::default();
-        for (_, event) in timeline.events() {
-            if let Some(physical) = event.physical() {
-                let alive = collections.get((db, physical))?.is_some();
-                ready
-                    .insert(physical.to_string(), if alive { Ready::Alive } else { Ready::Buried });
-            }
-        }
-        let visible = timeline.visible(|p| ready.get(p).copied().unwrap_or(Ready::Buried));
+        let visible =
+            Self::visible_of(&timeline, |physical| Ok(collections.get((db, physical))?.is_some()))?;
         let not_found = || -> StorageError {
             CoreError::CollectionNotFound { db: db.to_string(), collection: name.to_string() }
                 .into()
@@ -10152,7 +10154,32 @@ fn target_options_equal(stage: &CollectionMeta, target: &CollectionMeta) -> bool
     stage.merge_policy == target.merge_policy
         && stage.join_retention_ms == target.join_retention_ms
         && stage.loss_limits == target.loss_limits
-        && stage.validator == target.validator
+        && match (&stage.validator, &target.validator) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.level == b.level && a.action == b.action && documents_equal(&a.schema, &b.schema)
+            }
+            _ => false,
+        }
+}
+
+/// Whether two documents hold the same fields with the same values, in any order, a NaN equal to a NaN: a definition made again with
+/// the same NaN in it is the same definition, where `==` on a double would call it a change for good.
+fn documents_equal(a: &bson::Document, b: &bson::Document) -> bool {
+    a.len() == b.len()
+        && a.iter().all(|(key, value)| b.get(key).is_some_and(|other| values_equal(value, other)))
+}
+
+fn values_equal(a: &bson::Bson, b: &bson::Bson) -> bool {
+    use bson::Bson;
+    match (a, b) {
+        (Bson::Double(x), Bson::Double(y)) => x == y || (x.is_nan() && y.is_nan()),
+        (Bson::Document(x), Bson::Document(y)) => documents_equal(x, y),
+        (Bson::Array(x), Bson::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| values_equal(p, q))
+        }
+        _ => a == b,
+    }
 }
 
 /// Compare two index sets by content (name, keys, uniqueness/enforcement, TTL, partial filter),
@@ -10168,24 +10195,37 @@ fn target_indexes_equal(stage: &[kimmy_core::IndexMeta], target: &[kimmy_core::I
         unique: bool,
         enforcement: Option<kimmy_core::Enforcement>,
         expire_after_secs: Option<i64>,
-        partial_filter: Option<&'a bson::Document>,
     }
-    fn canonical(indexes: &[kimmy_core::IndexMeta]) -> Vec<IndexContent<'_>> {
+    fn canonical(
+        indexes: &[kimmy_core::IndexMeta],
+    ) -> Vec<(IndexContent<'_>, Option<&bson::Document>)> {
         let mut items: Vec<_> = indexes
             .iter()
-            .map(|idx| IndexContent {
-                name: idx.name.as_str(),
-                fields: idx.fields.as_slice(),
-                unique: idx.unique,
-                enforcement: idx.unique.then_some(idx.enforcement),
-                expire_after_secs: idx.expire_after_secs,
-                partial_filter: idx.partial_filter.as_ref(),
+            .map(|idx| {
+                (
+                    IndexContent {
+                        name: idx.name.as_str(),
+                        fields: idx.fields.as_slice(),
+                        unique: idx.unique,
+                        enforcement: idx.unique.then_some(idx.enforcement),
+                        expire_after_secs: idx.expire_after_secs,
+                    },
+                    idx.partial_filter.as_ref(),
+                )
             })
             .collect();
-        items.sort_by_key(|item| item.name);
+        items.sort_by_key(|(item, _)| item.name);
         items
     }
-    canonical(stage) == canonical(target)
+    // A partial filter is compared by value, a NaN in it equal to a NaN, so that a filter made again as it was is no change
+    canonical(stage).iter().zip(canonical(target).iter()).all(|((a, fa), (b, fb))| {
+        a == b
+            && match (fa, fb) {
+                (None, None) => true,
+                (Some(x), Some(y)) => documents_equal(x, y),
+                _ => false,
+            }
+    })
 }
 
 /// A stage's creation, as the creating route knows it: what the entry carries, and the creation's own stamp when the route

@@ -705,3 +705,74 @@ fn a_reader_on_another_member_sees_the_whole_old_collection_or_the_whole_new_one
         );
     }
 }
+
+// -- a value that is not equal to itself -----------------------------------------------------------------------------------------
+
+/// A partial filter that holds a NaN, dropped and made again just as it was while the job runs, is the same definition: a NaN is
+/// not equal to a NaN as a double, and the bind must not make it a change for good.
+#[test]
+fn a_partial_filter_holding_a_nan_made_again_as_it_was_is_no_change() {
+    let (e, _dir) = engine();
+    let target = e.create_collection("app", "orders").unwrap();
+    let make = |e: &Engine| {
+        e.create_index_with(
+            "app",
+            "orders",
+            vec![IndexField::ascending("k")],
+            false,
+            crate::meta::Enforcement::Local,
+            Some("by_k".into()),
+            None,
+            Some(doc! { "k": { "$gte": f64::NAN } }),
+        )
+        .unwrap();
+    };
+    make(&e);
+    e.insert(&target, doc! { "_id": 1, "k": 1 }).unwrap();
+    let pending =
+        e.begin_out_stage("app", "orders", MergePolicy::Document, future(), true).unwrap();
+    e.insert(pending.stage_meta(), doc! { "_id": 2, "k": 2 }).unwrap();
+    e.drop_index("app", "orders", "by_k").unwrap();
+    make(&e);
+    e.bind_out_stage(pending).expect("the same filter made again is no change");
+}
+
+#[test]
+fn a_partial_filter_holding_a_nan_changed_to_another_is_a_change() {
+    let (e, _dir) = engine();
+    let target = e.create_collection("app", "orders").unwrap();
+    e.create_index_with(
+        "app",
+        "orders",
+        vec![IndexField::ascending("k")],
+        false,
+        crate::meta::Enforcement::Local,
+        Some("by_k".into()),
+        None,
+        Some(doc! { "k": { "$gte": f64::NAN } }),
+    )
+    .unwrap();
+    e.insert(&target, doc! { "_id": 1, "k": 1 }).unwrap();
+    let pending =
+        e.begin_out_stage("app", "orders", MergePolicy::Document, future(), true).unwrap();
+    e.drop_index("app", "orders", "by_k").unwrap();
+    e.create_index_with(
+        "app",
+        "orders",
+        vec![IndexField::ascending("k")],
+        false,
+        crate::meta::Enforcement::Local,
+        Some("by_k".into()),
+        None,
+        Some(doc! { "k": { "$gte": 0.0 } }),
+    )
+    .unwrap();
+    let outcome = e.bind_out_stage(pending);
+    assert!(
+        matches!(
+            outcome,
+            Err(StorageError::OutTargetChanged { what: OutTargetChange::Indexes, .. })
+        ),
+        "{outcome:?}"
+    );
+}
