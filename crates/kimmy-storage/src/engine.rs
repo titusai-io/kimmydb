@@ -500,6 +500,8 @@ pub struct Engine {
     /// [`Engine::during_next_replay_read`].
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) replay_read_hook: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fail_next_replay_read: std::sync::atomic::AtomicBool,
     /// Entries held as state that a window released, since start (ADR-169's
     /// addendum). Added only after the run that released them commits.
     held_marks_released: std::sync::atomic::AtomicU64,
@@ -2503,6 +2505,8 @@ impl Engine {
             watch_resolve_hook: parking_lot::Mutex::new(None),
             #[cfg(any(test, feature = "test-hooks"))]
             replay_read_hook: parking_lot::Mutex::new(None),
+            #[cfg(any(test, feature = "test-hooks"))]
+            fail_next_replay_read: std::sync::atomic::AtomicBool::new(false),
             held_marks_released: std::sync::atomic::AtomicU64::new(0),
             mark_lock: parking_lot::Mutex::new(()),
             marked: broadcast::channel(EVENT_BUFFER).0,
@@ -3132,6 +3136,13 @@ impl Engine {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn during_next_replay_read(&self, hook: impl FnOnce() + Send + 'static) {
         *self.replay_read_hook.lock() = Some(Box::new(hook));
+    }
+
+    /// Fail the next change-stream replay batch read once with a storage error.
+    /// For testing how stream consumers recover when a storage read fails mid-stream.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn fail_next_replay_read(&self) {
+        self.fail_next_replay_read.store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Refuse every write transaction from now on, and wait up to `cap` for

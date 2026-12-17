@@ -1027,17 +1027,13 @@ impl EmbeddingWorker {
                 info!(embedded, "rescanned owned collections after a lost position");
             }
 
-            match self.drive(&mut stream).await? {
-                StreamEnd::Ended => return Ok(()),
-                StreamEnd::Invalidated(reason) => {
-                    // An invalidated stream cannot be trusted to be gap-free,
-                    // and silently continuing would leave documents
-                    // unembedded. Neither would stopping.
-                    warn!(?reason, "change stream invalidated; recovering with a rescan");
-                    resume = None;
-                    recovering = true;
-                }
-            }
+            let reason = self.drive(&mut stream).await?;
+            // An invalidated stream cannot be trusted to be gap-free,
+            // and silently continuing would leave documents
+            // unembedded. Neither would stopping.
+            warn!(?reason, "change stream invalidated; recovering with a rescan");
+            resume = None;
+            recovering = true;
         }
     }
 
@@ -1087,7 +1083,10 @@ impl EmbeddingWorker {
     /// entries the worker has nothing to do with — a replicated batch
     /// published in one burst, a bulk insert into a collection with no
     /// vector configuration — is one position write, not one per entry.
-    async fn drive(&mut self, stream: &mut kimmy_storage::ChangeStream) -> Result<StreamEnd> {
+    async fn drive(
+        &mut self,
+        stream: &mut kimmy_storage::ChangeStream,
+    ) -> Result<kimmy_storage::InvalidateReason> {
         let mut pending = Pending::default();
         loop {
             // Register wakeup on an owned Engine Arc before draining due cleanups so a commit
@@ -1177,7 +1176,7 @@ impl EmbeddingWorker {
                         return Err(stopped(reason));
                     }
                     self.flush(&mut pending).await?;
-                    return Ok(StreamEnd::Ended);
+                    return Err(VectorError::StreamEnded);
                 }
                 Ok(Err(infallible)) => match infallible {},
                 Err(_) => {
@@ -1200,7 +1199,7 @@ impl EmbeddingWorker {
                     // good when it delivered it; cheaper to finish than to
                     // leave for the rescan.
                     self.flush(&mut pending).await?;
-                    return Ok(StreamEnd::Invalidated(reason));
+                    return Ok(reason);
                 }
             };
 
@@ -3317,14 +3316,6 @@ impl EmbeddingWorker {
     }
 }
 
-/// How a stream stopped yielding.
-enum StreamEnd {
-    /// The stream closed; there is nothing further to watch.
-    Ended,
-    /// The stream can no longer be trusted to be gap-free.
-    Invalidated(kimmy_storage::InvalidateReason),
-}
-
 /// The position this worker stored, if any: the token its stream gave, kept whole, with
 /// what the stream had delivered. A stored value that does not read as a resume token
 /// ([`kimmy_core::ResumeToken::decode`], which reads the single-stamp form too) is a named
@@ -3417,7 +3408,8 @@ impl VectorError {
             VectorError::Storage(_)
             | VectorError::Core(_)
             | VectorError::Snapshot(_)
-            | VectorError::StoredPositionUnusable { .. } => Fault::Local,
+            | VectorError::StoredPositionUnusable { .. }
+            | VectorError::StreamEnded => Fault::Local,
             // A search's own deadline; the worker never searches under one.
             VectorError::DeadlineExceeded => Fault::Local,
             // The node's own lookups were busy: its state, not the provider's, and
@@ -8434,6 +8426,7 @@ pub(crate) mod tests {
                 Fault::Local,
             ),
             (VectorError::Snapshot("x".into()), Fault::Local),
+            (VectorError::StreamEnded, Fault::Local),
             (
                 VectorError::Storage(StorageError::Stopping(kimmy_storage::StopReason::Shutdown)),
                 Fault::Stopping,
@@ -8932,5 +8925,129 @@ pub(crate) mod tests {
         let owed = |id: u64| worker.backoff.get(&id).and_then(|entry| entry.rescan);
         assert_eq!(owed(other.id.0), Some(Unscanned::Check), "premise: the other's is taken");
         assert_eq!(owed(coll.id.0), None, "CLAIM: the entry that holds its own mark owes no scan");
+    }
+
+    /// A cluster stream that ends on a storage read error with no node stop underway must return
+    /// an error (and record a local fault), never `Ok(())` — returning `Ok(())` makes
+    /// `Retry::forever` exit and the supervisor terminate the node.
+    #[tokio::test]
+    async fn a_stream_read_error_returns_an_error_instead_of_ending_cleanly() {
+        let (engine, coll, mut worker, _dir) = setup().await;
+        let fake = FakeProvider::new(4);
+        worker.set_provider(coll.id.0, Arc::clone(&fake) as Arc<dyn EmbeddingProvider>);
+        let id1 = engine.insert(&coll, doc! { "_id": "first", "title": "before fault" }).unwrap();
+
+        let cell = embedding_cell();
+        let running = tokio::spawn(class_step::scope(cell, async move { worker.run().await }));
+
+        for _ in 0..2_000 {
+            if embedded_ids(&engine, &coll, std::slice::from_ref(&id1)) == 1
+                && engine.consumer_position(CONSUMER).unwrap().is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            embedded_ids(&engine, &coll, std::slice::from_ref(&id1)),
+            1,
+            "premise: first document embedded before the read fault"
+        );
+        assert!(
+            engine.consumer_position(CONSUMER).unwrap().is_some(),
+            "premise: consumer position recorded before the read fault"
+        );
+
+        // Inject a one-shot replay batch read failure and wake the stream with a new write.
+        engine.fail_next_replay_read();
+        engine.insert(&coll, doc! { "_id": "second", "title": "triggers read fault" }).unwrap();
+
+        let ended = tokio::time::timeout(Duration::from_secs(30), running)
+            .await
+            .expect("the stream read error ends the run")
+            .unwrap();
+        assert!(
+            matches!(ended, Err(VectorError::StreamEnded)),
+            "a stream ending without a stop must return Err(StreamEnded) so Retry::forever retries; got {ended:?}"
+        );
+        let reading = cell.reading();
+        assert!(reading.local_fault >= 1, "a stream read failure is a local fault: {reading:?}");
+    }
+
+    /// Under `Retry::forever`, a transient stream read error causes the worker to back off,
+    /// increment its retry counter, reopen from the last stored position, and embed subsequent
+    /// writes without returning (which would be fatal under `supervise`).
+    #[tokio::test]
+    async fn retry_forever_recovers_from_a_stream_read_error_and_embeds_later_writes() {
+        let (engine, coll, mut worker, _dir) = setup().await;
+        let fake = FakeProvider::new(4);
+        worker.set_provider(coll.id.0, Arc::clone(&fake) as Arc<dyn EmbeddingProvider>);
+        let id1 = engine.insert(&coll, doc! { "_id": "first", "title": "before fault" }).unwrap();
+
+        let shutdown = kimmy_task::Shutdown::new();
+        let retry_shutdown = shutdown.clone();
+        let retries_of = || {
+            kimmy_task::retries()
+                .into_iter()
+                .find(|(name, _)| *name == "embedding_worker")
+                .map_or(0, |(_, n)| n)
+        };
+        let running = tokio::spawn(async move {
+            let mut retry = kimmy_task::Retry::new(
+                "embedding_worker",
+                Duration::from_millis(5),
+                Duration::from_millis(50),
+            );
+            retry.forever(&retry_shutdown, &mut worker, |w| Box::pin(w.run())).await;
+        });
+
+        for _ in 0..2_000 {
+            if embedded_ids(&engine, &coll, std::slice::from_ref(&id1)) == 1
+                && engine.consumer_position(CONSUMER).unwrap().is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(embedded_ids(&engine, &coll, std::slice::from_ref(&id1)), 1);
+        let retries_before = retries_of();
+
+        // Fail one replay read and write a second document.
+        engine.fail_next_replay_read();
+        let id2 =
+            engine.insert(&coll, doc! { "_id": "second", "title": "after read fault" }).unwrap();
+
+        for _ in 0..2_000 {
+            if embedded_ids(&engine, &coll, std::slice::from_ref(&id2)) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            !running.is_finished(),
+            "Retry::forever must keep running after a transient stream read error"
+        );
+        assert_eq!(
+            embedded_ids(&engine, &coll, std::slice::from_ref(&id2)),
+            1,
+            "the reopened stream must embed writes arriving at or after the failed read"
+        );
+        assert!(
+            retries_of() > retries_before,
+            "the retry counter must increment: before={retries_before}, after={}",
+            retries_of()
+        );
+        assert_eq!(
+            fake.inputs.lock().unwrap().iter().filter(|s| s.contains("before fault")).count(),
+            1,
+            "reopening from the stored position must not re-embed the earlier document"
+        );
+
+        shutdown.begin();
+        engine.stop_walks();
+        tokio::time::timeout(Duration::from_secs(30), running)
+            .await
+            .expect("shutdown ends Retry::forever")
+            .unwrap();
     }
 }
