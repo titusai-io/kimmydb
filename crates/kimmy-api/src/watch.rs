@@ -273,8 +273,9 @@ async fn pump(
 enum Named {
     /// The database and the name a client uses for it.
     As(String, String),
-    /// A hidden physical collection (a stage, or a recreated name's physical, ADR-272) that is
-    /// not the one its logical name serves: no client can name it, so it is not shown.
+    /// A hidden physical collection (a stage, or a recreated name's physical, ADR-272), or the
+    /// vector collection of one, that is not the one its logical name serves: no client can name
+    /// it, so it is not shown.
     Hidden,
     /// A collection this member cannot name (one dropped since, say).
     Unknown,
@@ -285,9 +286,9 @@ enum Named {
 /// that name serves. A hidden physical's vector shadow (`<physical>.__vectors`) is named as its
 /// parent is, and is the shadow of the logical name (`<logical>.__vectors`) where the parent is
 /// served, as an ordinary collection's shadow is named by its own name; where the parent is not
-/// served the shadow is hidden too. `cache` keeps each collection's database and physical name, which never
-/// change; whether a hidden physical is served is asked at every event, because a bind or a
-/// recreation can make it so, or end it, while the stream is open.
+/// served the shadow is hidden too. `cache` keeps each collection's database and physical name,
+/// which never change; whether a hidden physical is served is asked at every event, because a
+/// bind or a recreation can make it so, or end it, while the stream is open.
 ///
 /// A collection met before, under a name a client uses, is named from `cache` and reads nothing;
 /// any other id is named from the store, under `kimmy_storage::blocking`.

@@ -79,10 +79,10 @@ writes once there are any.
   on with the writes made to the name after it. Resync as below.
 - **Vectors.** A vector collection's (`<collection>.__vectors`) events are
   carried, including while it is settling, when a read of it by its name is
-  refused `503 vectors_settling`. Where a stage serves a name, the stage's vector
-  collection is that name's: its events are named `<name>.__vectors`, as a plain
-  collection's are; those of a stage that serves no name are left out, as the
-  stage's are.
+  refused `503 vectors_settling`. Where a stage or a recreation's physical collection
+  serves a name, its vector collection is that name's: its events are named
+  `<name>.__vectors`, as a plain collection's are; those of one that serves no
+  name are left out, as its own are.
 - **Not ended by a collection's mark, or by a swap.** A collection's stream ends
   when the member changes the collection with no event it was handed (a sweep, a
   snapshot page, a repair: `Invalidate{StateApplied}` or

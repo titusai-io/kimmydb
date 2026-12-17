@@ -708,8 +708,9 @@ async fn a_bound_name_s_writes_reach_database_and_cluster_streams_under_the_name
 
 /// A served stage's vector shadow is named as its parent is, and as an ordinary collection's shadow
 /// is: a write to `orders.__stg.p1.__vectors` reaches both streams as `orders.__vectors`, where the
-/// stage serves `orders`, beside `other.__vectors` under its own name. The shadow of a stage that
-/// serves no name is hidden, as the stage is.
+/// stage serves `orders`, beside `other.__vectors` under its own name; so does a write to the
+/// shadow of the recreation's physical collection that serves the name after it is dropped and made
+/// again. The shadow of a stage that serves no name is hidden, as the stage is.
 #[tokio::test]
 async fn a_served_stage_s_vector_shadow_is_named_for_its_logical_collection() {
     use kimmy_core::vector_meta::shadow_name;
@@ -747,6 +748,26 @@ async fn a_served_stage_s_vector_shadow_is_named_for_its_logical_collection() {
                 "shop.other.__vectors insert \"v3\" -".to_string(),
             ],
             "{scope}: the served stage's shadow under its parent's name, the unbound stage's not at all"
+        );
+    }
+
+    // The name dropped and made again is served by a recreation's physical collection, whose shadow
+    // is named as the stage's was.
+    assert!(server.engine.drop_collection("shop", "orders").unwrap());
+    server.engine.create_collection("shop", "orders").unwrap();
+    let recreated = server.engine.resolve("shop", "orders").unwrap().physical;
+    assert!(kimmy_core::is_recreation_name(&recreated), "premise: {recreated}");
+    std::thread::sleep(Duration::from_millis(3));
+    let shadow = server.engine.create_system_collection("shop", &shadow_name(&recreated)).unwrap();
+    server.engine.insert(&shadow, bson::doc! { "_id": "v4" }).unwrap();
+    let r = server.post("/v1/db/shop/coll/other/docs", Some(&root), json!({"_id": "s2"})).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    for (scope, socket) in [("database", &mut database), ("cluster", &mut cluster)] {
+        let shown = events_until(socket, "s2").await;
+        assert_eq!(
+            shown,
+            vec!["shop.orders.__vectors insert \"v4\" -".to_string()],
+            "{scope}: the recreation's shadow under the name, and nothing of the drop"
         );
     }
 }
