@@ -64,7 +64,8 @@ fn held(m: &Engine) -> Vec<(DocId, CollectionId, u64)> {
     held.into_iter().map(|(loser, id, physical)| (id, physical, loser.hlc.wall_ms)).collect()
 }
 
-/// What a record of `write` says: the document, the physical and the wall time, and `losses` is what the records say in full.
+/// What a record of `write` is expected to say in brief: the document, the physical it went to and its wall time. `losses` has the full
+/// records.
 fn said_of(write: &OplogEntry) -> (DocId, CollectionId, u64) {
     (write.doc_id.clone().unwrap(), write.collection, write.stamp.hlc.wall_ms)
 }
@@ -324,4 +325,111 @@ fn a_database_drop_over_a_bound_stage_counts_the_stage_as_a_drop_burial_once() {
     let moved: Vec<(&str, u64)> =
         before.iter().zip(&after).map(|(b, a)| (a.0, a.1 - b.1)).filter(|(_, n)| *n > 0).collect();
     assert_eq!(moved, vec![("drop", 1)], "the stage is counted once, as a drop");
+}
+
+/// The creation of `physical` with the identity `id`, stamped at `wall_ms` by `by`.
+fn creation_by(by: &Engine, physical: &str, id: CollectionId, wall_ms: u64) -> OplogEntry {
+    let stamp = Stamp::new(Hlc::new(wall_ms, 0), by.node_id(), by.epoch());
+    crate::engine::ddl_entry(
+        stamp,
+        OpKind::CreateCollection,
+        id,
+        &CollectionCreate {
+            db: DB.into(),
+            name: physical.into(),
+            merge_policy: MergePolicy::Document,
+            validator: None,
+            join_retention_ms: None,
+            loss_limits: None,
+            stage: None,
+            indexes: Vec::new(),
+            validator_changed: None,
+        },
+    )
+    .unwrap()
+}
+
+/// The plain drop of `orders` by `by` at `wall_ms`.
+fn plain_drop_by(by: &Engine, wall_ms: u64) -> OplogEntry {
+    OplogEntry {
+        stamp: Stamp::new(Hlc::new(wall_ms, 0), by.node_id(), by.epoch()),
+        kind: OpKind::DropCollection,
+        collection: identity(),
+        doc_id: None,
+        body: Some(bson::serialize_to_vec(&CollectionRef::new(DB, "orders")).unwrap()),
+        meta: None,
+    }
+}
+
+/// The same facts as the ordinary creation row, with the database's drop in place of the plain drop: the binding, the database's drop, the
+/// creation made above it by a member that had not heard of the swap, and a write into that creation, in every order.
+#[test]
+fn a_write_into_an_ordinary_creation_made_above_a_database_drop_is_reported_in_every_order() {
+    let w = world();
+    let (probe, _d) = crate::gone_arm_guard_tests::unflipped(&w);
+    let (author, _da) = engine();
+    let base = base_above(&w, &probe);
+    let bind = bind_at(&w, base);
+    let dbd = database_drop_at(&w, base + 10);
+    let create = creation_by(&author, "orders", identity(), base + 20);
+    let written = write_by(&author, identity(), 7, base + 25);
+    let orders = orders_of(&[&bind, &dbd, &create, &written]);
+    assert_eq!(orders.len(), 24);
+    for order in orders {
+        let (m, _d) = member_given(&w, &order);
+        let named = || {
+            order
+                .iter()
+                .map(|e| match e.kind {
+                    OpKind::BindCollection => "bind",
+                    OpKind::DropCollection => "database drop",
+                    OpKind::CreateCollection => "creation",
+                    _ => "write",
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(m.resolve(DB, "orders").is_err(), "the name is gone ({:?})", named());
+        assert_eq!(held(&m), vec![said_of(&written)], "one record ({:?})", named());
+        assert_eq!(losses(&m), vec![loss_of(&written)], "and what it says ({:?})", named());
+        assert_eq!(late_writes(&m), 1, "counted once ({:?})", named());
+    }
+}
+
+/// A binding, a plain drop, a recreation made after it, then the database's drop, then a write into the recreation: the database's drop
+/// buries the recreation too, so the name is absent and the write is lost and reported, in every order.
+#[test]
+fn a_write_into_a_recreation_made_before_a_database_drop_is_reported_in_every_order() {
+    let w = world();
+    let (probe, _d) = crate::gone_arm_guard_tests::unflipped(&w);
+    let (author, _da) = engine();
+    let base = base_above(&w, &probe);
+    let bind = bind_at(&w, base);
+    let drop = plain_drop_by(&author, base + 10);
+    let recreated_at = Stamp::new(Hlc::new(base + 20, 0), author.node_id(), author.epoch());
+    let physical = kimmy_core::recreation_name("orders", &recreated_at);
+    let recreated_id = CollectionId::derive(DB, &physical);
+    let recreate = creation_by(&author, &physical, recreated_id, base + 20);
+    let dbd = database_drop_at(&w, base + 30);
+    let written = write_by(&author, recreated_id, 7, base + 35);
+    let orders = orders_of(&[&bind, &drop, &recreate, &dbd, &written]);
+    assert_eq!(orders.len(), 120);
+    for order in orders {
+        let (m, _d) = member_given(&w, &order);
+        let named = || {
+            order
+                .iter()
+                .map(|e| match e.kind {
+                    OpKind::BindCollection => "bind",
+                    OpKind::DropCollection if e.stamp == drop.stamp => "drop",
+                    OpKind::DropCollection => "database drop",
+                    OpKind::CreateCollection => "recreation",
+                    _ => "write",
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(m.resolve(DB, "orders").is_err(), "the name is gone ({:?})", named());
+        assert_eq!(held(&m), vec![said_of(&written)], "one record ({:?})", named());
+        assert_eq!(losses(&m), vec![loss_of(&written)], "and what it says ({:?})", named());
+        assert_eq!(late_writes(&m), 1, "counted once ({:?})", named());
+    }
 }
