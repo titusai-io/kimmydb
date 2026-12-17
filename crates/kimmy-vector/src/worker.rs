@@ -682,6 +682,9 @@ pub struct EmbeddingWorker {
     /// A test's way to make every scan mark fail to write.
     #[cfg(test)]
     refuse_marks: bool,
+    /// The options of every stream the worker opened, in order, for a test to read.
+    #[cfg(test)]
+    opened: Arc<std::sync::Mutex<Vec<kimmy_storage::WatchOptions>>>,
     /// Whether *this* node owns embedding work for a collection, injected by
     /// the caller because [`crate`] sits below the cluster crates that know
     /// the member set. The closure receives a stable `"{db}/{collection}"`
@@ -897,6 +900,8 @@ impl EmbeddingWorker {
             noted: Noted::default(),
             #[cfg(test)]
             refuse_marks: false,
+            #[cfg(test)]
+            opened: Arc::default(),
             am_owner: None,
             ownership_checked: None,
             ownership_settled: HashMap::new(),
@@ -960,7 +965,9 @@ impl EmbeddingWorker {
         }
     }
 
-    /// Run until the change stream ends.
+    /// Run until the worker is stopped or fails. It never returns `Ok`: a stream that
+    /// ends with no stop underway is [`VectorError::StreamEnded`], so that the retry loop
+    /// reopens it from the recorded position.
     ///
     /// Starts from the recorded position, or from the beginning of the oplog
     /// on first run — which is what backfills a collection that already had
@@ -1006,6 +1013,8 @@ impl EmbeddingWorker {
                 // pair C's boundary.
                 reader: Reader::WakeUp,
             };
+            #[cfg(test)]
+            self.opened.lock().unwrap().push(options.clone());
             let mut stream = match self.engine.watch(WatchScope::Cluster, options) {
                 Ok(stream) => stream,
                 Err(e) if is_lost_position(&e) && resume.is_some() => {
@@ -1066,7 +1075,8 @@ impl EmbeddingWorker {
         }
     }
 
-    /// Process one stream until it ends or is invalidated.
+    /// Process one stream until it is invalidated, which returns the reason, or it ends,
+    /// which is an error: a stop, or [`VectorError::StreamEnded`].
     ///
     /// Entries that need a provider call are gathered into batches — one per
     /// collection, bounded by [`BatchSettings`] — and sent when a batch is
@@ -1176,7 +1186,11 @@ impl EmbeddingWorker {
                         return Err(stopped(reason));
                     }
                     self.flush(&mut pending).await?;
-                    return Err(VectorError::StreamEnded);
+                    let cause = stream.ended_by().map_or_else(
+                        || "the stream closed with no storage error recorded".to_owned(),
+                        ToString::to_string,
+                    );
+                    return Err(VectorError::StreamEnded { cause });
                 }
                 Ok(Err(infallible)) => match infallible {},
                 Err(_) => {
@@ -3409,7 +3423,7 @@ impl VectorError {
             | VectorError::Core(_)
             | VectorError::Snapshot(_)
             | VectorError::StoredPositionUnusable { .. }
-            | VectorError::StreamEnded => Fault::Local,
+            | VectorError::StreamEnded { .. } => Fault::Local,
             // A search's own deadline; the worker never searches under one.
             VectorError::DeadlineExceeded => Fault::Local,
             // The node's own lookups were busy: its state, not the provider's, and
@@ -8426,7 +8440,7 @@ pub(crate) mod tests {
                 Fault::Local,
             ),
             (VectorError::Snapshot("x".into()), Fault::Local),
-            (VectorError::StreamEnded, Fault::Local),
+            (VectorError::StreamEnded { cause: "x".into() }, Fault::Local),
             (
                 VectorError::Storage(StorageError::Stopping(kimmy_storage::StopReason::Shutdown)),
                 Fault::Stopping,
@@ -8966,9 +8980,14 @@ pub(crate) mod tests {
             .await
             .expect("the stream read error ends the run")
             .unwrap();
+        let Err(VectorError::StreamEnded { cause }) = &ended else {
+            panic!(
+                "a stream ending without a stop must return Err(StreamEnded) so Retry::forever retries; got {ended:?}"
+            );
+        };
         assert!(
-            matches!(ended, Err(VectorError::StreamEnded)),
-            "a stream ending without a stop must return Err(StreamEnded) so Retry::forever retries; got {ended:?}"
+            cause.contains("injected replay read failure"),
+            "the error must carry the storage error that ended the stream: {cause:?}"
         );
         let reading = cell.reading();
         assert!(reading.local_fault >= 1, "a stream read failure is a local fault: {reading:?}");
@@ -8984,6 +9003,7 @@ pub(crate) mod tests {
         worker.set_provider(coll.id.0, Arc::clone(&fake) as Arc<dyn EmbeddingProvider>);
         let id1 = engine.insert(&coll, doc! { "_id": "first", "title": "before fault" }).unwrap();
 
+        let opened = Arc::clone(&worker.opened);
         let shutdown = kimmy_task::Shutdown::new();
         let retry_shutdown = shutdown.clone();
         let retries_of = || {
@@ -9011,6 +9031,7 @@ pub(crate) mod tests {
         }
         assert_eq!(embedded_ids(&engine, &coll, std::slice::from_ref(&id1)), 1);
         let retries_before = retries_of();
+        let stored = engine.consumer_position(CONSUMER).unwrap();
 
         // Fail one replay read and write a second document.
         engine.fail_next_replay_read();
@@ -9042,6 +9063,31 @@ pub(crate) mod tests {
             1,
             "reopening from the stored position must not re-embed the earlier document"
         );
+        // The count above holds even for a stream reopened from the start, which finds the
+        // earlier document's vectors current and does not embed it again. The reopen itself
+        // is what must resume after the stored position.
+        let opens = opened.lock().unwrap().clone();
+        assert!(opens.len() >= 2, "the failed stream must have been reopened: {opens:?}");
+        assert!(
+            opens[0].resume_after.is_none() && opens[0].start_at == Some(Hlc::ZERO),
+            "premise: the first open starts from the beginning: {:?}",
+            opens[0]
+        );
+        for reopen in &opens[1..] {
+            assert!(
+                reopen.resume_after.is_some() && reopen.start_at.is_none(),
+                "a reopen must resume after the stored position, not start over: {reopen:?}"
+            );
+        }
+        let stored = stored.expect("premise: a position was stored before the fault");
+        for reopen in &opens[1..] {
+            let at = reopen.resume_after.as_ref().map(|token| token.hlc);
+            assert!(
+                at >= Some(stored.hlc),
+                "a reopen must resume at or after the position stored before the fault ({:?}): {at:?}",
+                stored.hlc
+            );
+        }
 
         shutdown.begin();
         engine.stop_walks();

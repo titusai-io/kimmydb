@@ -120,13 +120,13 @@ pub enum VectorError {
     )]
     StoredPositionUnusable { consumer: String },
 
-    /// The cluster change stream ended while no stop was underway — a failed
-    /// storage read on the stream, or a closed wake-up channel. Returning an
-    /// error lets the supervisor's retry loop back off, count the retry, and
-    /// reopen from the last stored position rather than treating the return as
-    /// a clean exit.
-    #[error("the embedding change stream ended unexpectedly")]
-    StreamEnded,
+    /// The cluster change stream ended while no stop was underway. `cause` is the
+    /// storage error that ended it, as text, or says that none was recorded.
+    /// Returning an error lets the supervisor's retry loop back off, count the
+    /// retry, and reopen from the last stored position rather than treating the
+    /// return as a clean exit.
+    #[error("the embedding change stream ended unexpectedly: {cause}")]
+    StreamEnded { cause: String },
 
     #[error(transparent)]
     Storage(#[from] kimmy_storage::StorageError),

@@ -1573,7 +1573,9 @@ fn vector_error(e: kimmy_vector::VectorError) -> ApiError {
         }
         // The background worker's own errors; no request hits them. Mapped
         // anyway, as the match must be total.
-        V::StoredPositionUnusable { .. } | V::StreamEnded => ApiError::internal(e.to_string()),
+        V::StoredPositionUnusable { .. } | V::StreamEnded { .. } => {
+            ApiError::internal(e.to_string())
+        }
         // The answer a request that ran out of time gets: the search saw the
         // deadline pass itself, where the timeout layer would have.
         V::DeadlineExceeded => ApiError::timeout(

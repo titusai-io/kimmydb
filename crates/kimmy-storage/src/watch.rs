@@ -566,6 +566,7 @@ impl Engine {
             served: HashMap::new(),
             served_at: 0,
             finished: false,
+            ended_by: None,
             chain,
             marked,
             h,
@@ -2179,6 +2180,9 @@ pub struct ChangeStream {
     /// The `Engine::register_generation` `served` was read at, read before any of it.
     served_at: u64,
     finished: bool,
+    /// The storage error that ended the stream, when a failed read did; `None` for a stream
+    /// that has not ended or that ended for another reason.
+    ended_by: Option<StorageError>,
     /// A collection stream's chain: its `opened`, the mark and `created` its open read (R2).
     chain: Option<Chain>,
     /// For a collection stream: the signal that a mark rose, which wakes it to read again (plan 1.5).
@@ -2193,6 +2197,13 @@ pub struct ChangeStream {
 }
 
 impl ChangeStream {
+    /// The storage error that ended the stream, if a failed read did: what a caller that
+    /// gets `None` from [`ChangeStream::next`] can say about why. `None` while the stream
+    /// is open, and for a stream that ended with no read failing.
+    pub fn ended_by(&self) -> Option<&StorageError> {
+        self.ended_by.as_ref()
+    }
+
     /// The next change, or `None` once the engine is dropped.
     ///
     /// Safe to abandon at either of its awaits, the wake-up channel and the
@@ -2329,6 +2340,7 @@ impl ChangeStream {
                 Err(e) => {
                     debug!(error = %e, "oplog replay failed; ending stream");
                     self.finished = true;
+                    self.ended_by = Some(e);
                     return None;
                 }
             }
@@ -2533,6 +2545,7 @@ impl ChangeStream {
                     Err(e) => {
                         debug!(error = %e, "the read of a report for its event failed; ending stream");
                         self.finished = true;
+                        self.ended_by = Some(e);
                         return None;
                     }
                 }
@@ -2560,6 +2573,7 @@ impl ChangeStream {
                     Err(e) => {
                         debug!(error = %e, "the read of a document for its event failed; ending stream");
                         self.finished = true;
+                        self.ended_by = Some(e);
                         return None;
                     }
                 }

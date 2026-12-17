@@ -27,6 +27,10 @@ breaking changes and says so here; a `0.x.PATCH` bump never does.
 - **A collection's stream on a name a replacing `$out` bound begins above the bind** ([change streams](docs/change-streams.md)): nothing the stage held at or below the bind is sent, `from_start` included, and a resume token stamped at or below the bind, or from a stream that began or delivered anything at or below it (every token of the collection the bind replaced), is `410 resume_token_expired`, as one from before a drop is.
 - **The record of a database's drop is flushed by its own commit** under coalesced durability, as the other records a swap mints are.
 
+### Fixed
+
+- **A transient read error on the change stream no longer ends the process.** When a storage read failed while the embedding worker was following the change stream, and the node was not stopping, the worker returned as if it had finished and the node exited. It now logs the warning `a background task failed and will retry in place`, naming the storage error that ended the stream, waits with backoff, and reopens the stream from the last position it recorded, so no document is skipped. `kimmy_task_retries_total{task="embedding_worker"}` counts each attempt.
+
 ## 0.64.1 - 2026-12-15
 
 A no-wipe patch: the storage schema stays **14**, the cluster protocol stays **6**, and the storage engine stays **redb 5.0**. Stop every member and start them all on the new build; a cluster still runs one release. It adds log lines and changes nothing a member stores, sends or answers. See [Upgrades](docs/operations.md#upgrades).
