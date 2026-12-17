@@ -288,7 +288,8 @@ enters the member's state, which is when the replaced collection is buried there
 
 - **`name`** is the collection the lost write was addressed to, as a client names it. A stream of a database or of the whole node
   delivers the event under `database` and `collection` like any other event of those streams, and a stream of one collection delivers
-  it when that collection serves the name (the replaced collection itself, or the one the swap made the name answer from).
+  it when that collection serves the name (the one the swap made the name answer from). The collection the swap replaced is gone
+  by the time the event is sent, and a stream on it has ended.
 - **`image`** is the lost document as the record keeps it: its leading whole top-level fields, in stored order, up to 4096 bytes of
   BSON, with `truncated: true` when a field was left out (and the empty document when not even the first fits). It is `null` for a lost
   delete.

@@ -382,11 +382,13 @@ replacing `$out` has replaced and this member has buried. Such a version is hist
 must still be reported, so the member keeps it in `out_retained_versions`, judges it at once and again at each later event that makes
 more of the collection's writes late, carries it onward on its own pages, and backs it up. A joiner merges the versions earlier pages of a pull brought a chunk of rows at a
 time when the pull's grant lands, so a late load that left many of them is never held in memory whole. Two limits hold. **A version is kept only for a
-collection that is buried on this member**; a member that has not buried it has no late write to judge. **A page reads at most 4096 rows
+collection a swap has replaced on this member** (the register has superseded it here, whether or not its collection is buried yet);
+a member that holds no such swap has no late write to judge. **A page reads at most 4096 rows
 of the entries this member keeps as never applied** when it looks for the ones that are writes to a buried collection, so a page of a
 very large log carries them over several pages, with a cursor that resumes after the last row read. Retention collects a kept version
 with the oplog entries of its stamp, and a version stamped at or below what retention has already collected is judged once and not
-kept.
+kept. The row that records a collection a swap replaced here (`out_late_from`) is one small row for each such collection and is
+never pruned, so the table is bounded by the number of swaps.
 
 **Holes of a state with no entry.** A state applied as state (a snapshot page's document, a delete a page carries)
 has no oplog entry, so the writes it holds are a hole in what this member can serve: a peer behind them, pulling

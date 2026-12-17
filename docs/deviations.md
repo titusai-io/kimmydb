@@ -477,6 +477,18 @@ Where these differ from the reference (MongoDB 6.0), they differ on purpose:
 
 ---
 
+## 🟡 The `outReplaced` event is per member and at least once: a consumer of one member's stream can miss a write another member observed
+
+**What you will see.** A write that a replacing `$out` made late is told by each member that takes its record into its own state, as an observation of that member's own, and no member is ever sent another's. A consumer of one member's change stream, or a webhook that member delivers, hears the writes that member observed, within the retention time of the lost write. The same `eventId` can come from each member, and again from one member after a webhook changes owner: the member that takes a subscription over sends its own observations whatever place the member before it had reached, and does not send again the document writes that place had delivered. The event is not withdrawn when a later write overwrites the lost one.
+
+**Why.** An observation is a fact about one member's state, so a vector that another member issued or scanned says nothing of whether it was told ([Webhooks](webhooks.md#lost-writes-outreplaced), [Change streams](change-streams.md#outreplaced)).
+
+**Workaround.** Deduplicate on `eventId`, which is the same on every member and in every redelivery.
+
+**To close:** none planned.
+
+---
+
 ## 🟡 A change stream's event is what the member holds, an ended life's event carries no document, and a find and a stream are not one snapshot
 
 **Raised 2026-12-01, with unit ST (change streams; ADR-277, ADR-279, ADR-280).**
