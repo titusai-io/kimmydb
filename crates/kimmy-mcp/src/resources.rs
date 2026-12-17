@@ -123,9 +123,16 @@ impl ServerHandler for KimmyMcp {
         let auth = principal(&ctx)?;
         let (db, coll) = parse_uri(&request.uri)?;
 
-        let schema =
-            kimmy_api::schema::describe_collection(&self.state, &auth, db, coll, None, true)
-                .map_err(|e| crate::tools::refused(&self.state, e))?;
+        let schema = kimmy_api::schema::describe_collection(
+            &self.state,
+            &auth,
+            db,
+            coll,
+            None,
+            true,
+            kimmy_api::schema::Surface::Mcp,
+        )
+        .map_err(|e| crate::tools::refused(&self.state, e))?;
 
         let samples =
             kimmy_api::schema::sample_documents(&self.state, &auth, db, coll, SAMPLE_DOCUMENTS)

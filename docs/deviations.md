@@ -522,7 +522,7 @@ Where these differ from the reference (MongoDB 6.0), they differ on purpose:
 - **`200` means the binding has committed on this member.** The answer lists each live member as confirmed, pending (with why) or refused, and a pending member never holds the bind back; it converges through replication. If this member is lost for good before any peer received the binding, the replacement never happens anywhere: the peers keep the old collection and an unbound stage, and the client holds a `200`. That is the durability any acknowledged write has here.
 - **A write another member accepted above the binding, before it received the binding, is not applied to the new collection.** It is lost to the swap, as [ADR-272](decisions.md) decides.
 - **Vector collections are refused (`400`)**, at the start and again when the binding is made.
-- **A stage a `$out` leaves is abandoned by this member**, by the `$out` itself where it can, and otherwise by the scan of this member's own stages as soon as this member may mint again. A stage whose member is lost for good is buried on every other member once its deadline has passed and a later binding of the name is seen. It is never listed or served, and, unlike the reference's `tmp.agg_out` collection, it cannot be dropped by name.
+- **A stage a `$out` leaves is abandoned by this member**, by the `$out` itself where it can, and otherwise by the scan of this member's own stages as soon as this member may mint again. A stage whose member is lost for good is buried on every other member once its deadline has passed and a later `$out`, drop or creation of the name made after that deadline is seen (at most one hour plus five minutes after the failed `$out`); a drop within that window leaves it until a later replace or drop. It is never listed or served, and, unlike the reference's `tmp.agg_out` collection, it cannot be dropped by name.
 
 **To close:** none planned.
 
@@ -756,12 +756,6 @@ from other systems' version of the stage:
   into its own source is allowed.
 - **A missing target is created, which needs `ddl` on it in addition to `write`.**
   An ordinary insert never creates a collection here.
-- **Orphaned staging copies of a replacing `$out`.** A replacing `$out` whose member is
-  lost for good can leave a hidden staging copy on each member. It is never listed or
-  served. It is removed by the next `$out` or drop of the collection made after the
-  stage's deadline (at most one hour plus five minutes after the failed `$out`); a drop
-  within that window leaves it until a later replace or drop. Unlike the reference's
-  `tmp.agg_out` collection, it cannot be dropped by name.
 
 **To close:** none planned. A matching key other than `_id` would need uniqueness
 enforced across members ([ADR-006](decisions.md)).
