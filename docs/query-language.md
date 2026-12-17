@@ -1944,7 +1944,10 @@ rather than quadratic in it.
   carries the stamp of the replacement the name was served by when it was
   issued. After the name is served by another one, the token is refused with
   `400 bad_request`, the message names the collection, and the walk restarts
-  without a cursor: a walk never silently crosses a replacement. A token
+  without a cursor: a walk never silently crosses a replacement. A member that
+  has not yet made visible the replacement the token was issued on (it is
+  behind the member that issued it) answers `503 swap_in_progress` instead:
+  send the same request again, here or on another member. A token
   issued on a replacement is still node-portable across every member serving
   it. A token from a collection with no replacement is the key alone, so a
   plain collection, or a whole database, that is dropped and recreated

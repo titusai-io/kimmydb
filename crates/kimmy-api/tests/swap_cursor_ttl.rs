@@ -493,3 +493,81 @@ fn ttl_pass_skips_unbound_stage_and_sweeps_bound_stage_fresh_after_flip() {
     assert_eq!(res["count"], 1);
     assert_eq!(res["documents"][0]["_id"], 11);
 }
+
+#[tokio::test]
+async fn a_cursor_from_a_member_ahead_is_a_503_until_this_member_has_caught_up() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let dir_author = tempfile::tempdir().unwrap();
+    let a = state_for(&dir_a);
+    let b = state_for(&dir_b);
+    let author = state_for(&dir_author);
+
+    let orders = a.engine.create_collection("shop", "orders").unwrap();
+    for id in 1..=3i64 {
+        a.engine.insert(&orders, doc! { "_id": id, "gen": "plain" }).unwrap();
+    }
+    let init = a.engine.read_oplog_from(Hlc::ZERO, 10_000, WalkScope::Background).unwrap();
+    apply_entries(&b.engine, &init);
+
+    // Both members hold the first flip; only A holds the second.
+    flip_collection(
+        &[&a.engine, &b.engine],
+        &author.engine,
+        "shop",
+        "orders",
+        "orders.__stg.lag1",
+        |eng, stage| {
+            for id in 10..=15i64 {
+                eng.insert(stage, doc! { "_id": id, "gen": "one" }).unwrap();
+            }
+        },
+    );
+    flip_collection(
+        &[&a.engine],
+        &author.engine,
+        "shop",
+        "orders",
+        "orders.__stg.lag2",
+        |eng, stage| {
+            for id in 20..=25i64 {
+                eng.insert(stage, doc! { "_id": id, "gen": "two" }).unwrap();
+            }
+        },
+    );
+
+    let (status, page1) =
+        send(&a, Method::POST, "/v1/db/shop/coll/orders/find", Some(json!({ "limit": 2 }))).await;
+    assert_eq!(status, StatusCode::OK, "{page1}");
+    assert_eq!(page1["documents"][0]["gen"], "two");
+    let cursor = page1["nextCursor"].as_str().expect("a bound cursor").to_string();
+    let next = json!({ "limit": 2, "cursor": cursor });
+
+    // B is behind, not wrong: the answer is the one for a member that will serve it shortly, and
+    // restarting the walk here would read the collection the name was served by before.
+    let (status, err) =
+        send(&b, Method::POST, "/v1/db/shop/coll/orders/find", Some(next.clone())).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{err}");
+    assert_eq!(err["error"], "swap_in_progress", "{err}");
+    let message = err["message"].as_str().unwrap_or_default();
+    assert!(message.contains("\"shop\".\"orders\""), "names the collection: {message}");
+
+    // The same holds on the other two routes that page.
+    let (status, err) = send(
+        &b,
+        Method::GET,
+        &format!("/v1/db/shop/coll/orders/validator/violations?limit=2&cursor={cursor}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{err}");
+    assert_eq!(err["error"], "swap_in_progress", "{err}");
+
+    // Once B holds the second flip, the same request is served and continues the walk.
+    let all = a.engine.read_oplog_from(Hlc::ZERO, 10_000, WalkScope::Background).unwrap();
+    apply_entries(&b.engine, &all);
+    let (status, page2) = send(&b, Method::POST, "/v1/db/shop/coll/orders/find", Some(next)).await;
+    assert_eq!(status, StatusCode::OK, "{page2}");
+    assert_eq!(page2["documents"][0]["_id"], 22);
+    assert_eq!(page2["documents"][0]["gen"], "two");
+}
