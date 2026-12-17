@@ -465,8 +465,8 @@ fn judge_window(
 
 /// Put `record` in effect and tell of it, if its window keeps it: its row, and the `OutReplaced` observation, under this member's
 /// origin and in the caller's transaction, published once that transaction commits. A `field` cell is judged by its document's window of
-/// `K` first, as a key enters: refused (no row, no observation, counted) when `K` rows in effect outrank it, else it enters and evicts
-/// the least rows past `K` (their rows are deleted with no tombstone, counted; the observations they were told by stay in the oplog).
+/// `K` first, as a key enters: refused (no row, no observation, counted) when the window leaves it out, else it enters and evicts
+/// the rows the window no longer keeps (their rows are deleted with no tombstone, counted; the observations they were told by stay in the oplog).
 /// `false` when it was refused.
 fn put_in_effect(txn: &WriteTxn<'_>, record: &Record) -> Result<bool> {
     let evict = match record.window()? {
@@ -1158,8 +1158,8 @@ impl crate::Engine {
     /// Mint the record of a late write this member found, in the transaction that found it (ADR-272, decision 8): under this member's
     /// origin, above everything it has witnessed, appended and served onward, and entered into this member's state. A record this member
     /// holds already, in effect or waiting for its physical's burial, is not minted again: `None`. Nor is one that the window of its
-    /// document refuses: when `K` records in effect outrank a `field` cell, they are entries every member will hold, so every member
-    /// refuses the cell too, and this one makes no entry for it (counted). The transaction's commit flushes on its own, as every swap
+    /// document refuses: when the records in effect leave a `field` cell out of the window, they are entries every member will hold, so
+    /// every member refuses the cell too, and this one makes no entry for it (counted). The transaction's commit flushes on its own, as every swap
     /// mint's does, and counts the record (`kimmy_out_loss_records_total{kind="late_write"}`) once it has landed.
     pub(crate) fn mint_out_loss_in_txn(
         &self,

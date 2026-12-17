@@ -302,15 +302,21 @@ enters the member's state, which is when the replaced collection is buried there
   `null` for a delete) in place of `image`. A value is cut as every lost value of the collection is, at `storage.loss_value_cut_bytes`
   fixed at its creation, and **`truncated`** says it was cut. The same write's cells have one `loser.stamp`; the `eventId` names the
   cell too, so two cells of one write are two events.
-- **A `field` collection reports at most `K` lost cells of one document**, the greatest by the lost write's stamp and then the
-  cell's place, where `K` is the collection's `storage.loss_records_per_document` (4 by default) fixed when it was created. A
-  cell that `K` greater cells of its document outrank is made into no record by any member and told by none; one that a greater cell
-  later puts out of the window is no longer held, though it stays told if it was told. Every member ends with the same cells
-  whatever order the writes reached it in. `kimmy_out_loss_records_dropped_total{reason}` counts, on a member, the cells it did not
-  keep ([Operations](operations.md)). A `document` collection has no such limit.
-- **It is per member and at least once.** A member reports a late write when it finds it, by the write's arrival or by the swap's, and
-  not before the replaced collection is buried on that member. A member that is sent the record by another keeps it, and tells it
-  when the burial reaches it. Over the union of the members' streams every lost write is reported at least once.
+- **A `field` collection reports at most `K` lost cells of one document**, where `K` is the collection's
+  `storage.loss_records_per_document` (4 by default) fixed when it was created. The `K` are chosen so that each lost write has one
+  cell before any has a second: of each write the whole document (an insert or a delete) comes first and then its fields by name,
+  the newest write's cells first among those of one place, and the document's `_id` is no cell. So a late write that touched many
+  fields cannot hide an older one. A cell that the window leaves out, once this member has met the cells that leave it out, is one
+  **this member makes no record of**, and it tells nothing of it; a member that has not met them yet may hold it, and drops it when it
+  does. One that a better cell later puts out of the window is no longer held, though it stays told if it was told. Every member ends with the same
+  cells whatever order the writes reached it in. `kimmy_out_loss_records_dropped_total{reason}` counts, on a member, the cells it did
+  not keep ([Operations](operations.md)). A `document` collection has no such limit.
+- **It is per member and at least once, up to the `K` bound.** A member reports a late write when it finds it, by the write's arrival or
+  by the swap's, and not before the replaced collection is buried on that member. A member that is sent the record by another keeps
+  it, and tells it when the burial reaches it. Over the union of the members' streams every lost write of a `document` collection is
+  reported at least once. In a `field` collection, each of the `K` newest lost writes a member finds for a document is told by at least
+  one event: the insert or the delete if it was one, else one of its fields. Any room left up to `K` goes to more of their fields. An
+  older lost write may be told by no member.
 - **Deduplicate on `eventId`.** It is the same on every member and in every build (a SHA-256 over the name's id, the document key and the
   lost write's stamp, and for a `field` collection the cell, behind `or1-`; it is not the stamp-shaped `eventId` of a webhook). The server does not deduplicate.
 - **A rewind reports none**, and the record a rewound member holds is not announced again.

@@ -66,7 +66,7 @@ fn a_document_holds_its_k_greatest_cells_and_evicts_the_least_as_a_greater_one_e
 
 /// Cells that reach the window descending: once `K` greater ones are held, a lesser cell is made into no entry at all.
 #[test]
-fn a_cell_that_k_held_cells_outrank_is_minted_by_no_member_and_told_by_none() {
+fn a_cell_the_window_leaves_out_is_made_into_no_record_here_and_told_by_nothing() {
     let (a, _da) = engine();
     for wall in (12..=15).rev() {
         mint(&a, cell(wall)).unwrap();
