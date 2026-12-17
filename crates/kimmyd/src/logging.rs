@@ -319,6 +319,21 @@ impl TelemetryGuard {
             "Loss records of a replacing $out that this member minted for a delete a snapshot carried. Reserved: 0.",
             |s| s.out_loss_records[1]
         );
+        // `kimmy_out_loss_records_dropped_total{reason}`: one instrument per reason, in the order of `OUT_LOSS_DROP_REASONS`
+        observe!(
+            u64_observable_counter,
+            "kimmy.out_loss_records_dropped.outranked",
+            "{record}",
+            "Lost cells of a field collection that this member made into no loss record because as many greater lost cells of the document were already held.",
+            |s| s.out_loss_dropped[0]
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.out_loss_records_dropped.evicted",
+            "{record}",
+            "Loss records of a field collection's lost cells that this member held and put out of the window of a document because greater ones came in.",
+            |s| s.out_loss_dropped[1]
+        );
         // `kimmy_out_vector_config_discarded_total` (ADR-272, decision 12; Q6.5-4): one count, per delivery.
         observe!(
             u64_observable_counter,
@@ -3810,6 +3825,15 @@ mod tests {
             assert!(
                 call.ends_with(&want),
                 "{name} does not read slot {slot}, the slot of `{kind}`: {call}"
+            );
+        }
+        for (slot, reason) in kimmy_storage::OUT_LOSS_DROP_REASONS.iter().enumerate() {
+            let name = format!("kimmy.out_loss_records_dropped.{reason}");
+            let call = instrument_call(&name);
+            let want = format!("|s|s.out_loss_dropped[{slot}]");
+            assert!(
+                call.ends_with(&want),
+                "{name} does not read slot {slot}, the slot of `{reason}`: {call}"
             );
         }
         let swaps = instrument_call("kimmy.out_swaps");

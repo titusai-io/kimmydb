@@ -29,6 +29,7 @@ fn record_entry(stamp: Stamp, id: i64, loser: Stamp) -> OplogEntry {
         loser,
         image: Some(bson::serialize_to_vec(&doc! { "_id": id, "v": 1 }).unwrap()),
         cut: false,
+        cell: None,
     };
     OplogEntry {
         stamp,
@@ -80,7 +81,8 @@ fn backup_of(e: &Engine) -> Vec<u8> {
     bytes
 }
 
-/// A row's key is the logical name, a digest of the document, the lost write's stamp and a digest of the place: the record of one lost
+/// A row's key is the logical name, a digest of the document, the window's `K` (0 for a `document` collection), the lost write's stamp
+/// and a digest of the place: the record of one lost
 /// write has one key wherever it is minted, and two lost writes of one document two.
 #[test]
 fn a_record_is_keyed_by_its_name_document_and_lost_write_and_not_by_its_entry() {
@@ -90,8 +92,9 @@ fn a_record_is_keyed_by_its_name_document_and_lost_write_and_not_by_its_entry() 
     assert_eq!(one.key, again.key, "two members' records of one lost write share a key");
     assert_ne!(one.key, other.key, "another lost write of the document has its own");
     assert_eq!(&one.key[..8], CollectionId::derive(DB, NAME).0.to_be_bytes().as_slice());
-    assert_eq!(&one.key[24..68], crate::codec::oplog_key(&st(50, 3)).as_slice());
-    assert_eq!(&one.key[68..], [0u8; 16].as_slice(), "a document's record names no place");
+    assert_eq!(&one.key[24..26], [0u8; 2].as_slice(), "a document's record is of no window");
+    assert_eq!(&one.key[26..70], crate::codec::oplog_key(&st(50, 3)).as_slice());
+    assert_eq!(&one.key[70..], [0u8; 16].as_slice(), "a document's record names no place");
     assert_eq!(crate::out_loss::judge_row(&one.key, &one.value()).unwrap(), one);
     assert!(crate::out_loss::judge_row(&other.key, &one.value()).is_err(), "a key must derive");
 }

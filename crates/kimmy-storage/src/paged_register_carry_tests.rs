@@ -1674,6 +1674,7 @@ mod inner {
             ),
             image: None,
             cut: false,
+            cell: None,
         };
         let rec = {
             let txn = a.begin_write(crate::WriterHolder::Replication).unwrap();

@@ -378,6 +378,7 @@ fn a_record_of_a_recreation_held_as_information_waits_and_is_not_told() {
             ),
             image: None,
             cut: false,
+            cell: None,
         };
         let entry = minter.mint_out_loss_in_txn(&txn, &kimmy_core::DocId::Int64(7), found);
         txn.commit().unwrap();

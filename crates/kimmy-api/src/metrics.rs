@@ -221,6 +221,9 @@ pub struct StorageReadings {
     /// Loss records of a swap minted on this member since start, by kind (`Engine::out_loss_records`): the series
     /// `kimmy_out_loss_records_total{kind}`.
     pub out_loss_records: Vec<(&'static str, u64)>,
+    /// Loss records of a swap's `field` cells this member did not keep since start, by reason (`Engine::out_loss_dropped`): the series
+    /// `kimmy_out_loss_records_dropped_total{reason}`.
+    pub out_loss_dropped: Vec<(&'static str, u64)>,
     /// Replicated vector configurations this member discarded for a swapped name since start (`Engine::out_vector_config_discarded`): the
     /// series `kimmy_out_vector_config_discarded_total`.
     pub out_vector_config_discarded: u64,
@@ -471,6 +474,9 @@ pub struct MetricsSnapshot {
     pub out_buried: [u64; kimmy_storage::OUT_BURIAL_CAUSES.len()],
     /// Loss records of a swap, in the order of `kimmy_storage::OUT_LOSS_KINDS`: the series `kimmy_out_loss_records_total{kind}`.
     pub out_loss_records: [u64; kimmy_storage::OUT_LOSS_KINDS.len()],
+    /// Loss records not kept, in the order of `kimmy_storage::OUT_LOSS_DROP_REASONS`: the series
+    /// `kimmy_out_loss_records_dropped_total{reason}`.
+    pub out_loss_dropped: [u64; kimmy_storage::OUT_LOSS_DROP_REASONS.len()],
     /// Replicated vector configurations discarded for a swapped name: the series `kimmy_out_vector_config_discarded_total`.
     pub out_vector_config_discarded: u64,
     /// Documents a snapshot page carried that this member skipped, in the order of `kimmy_storage::SNAPSHOT_SKIP_LABELS`: the series
@@ -1693,6 +1699,10 @@ impl Metrics {
             out_swaps: readings.out_swaps,
             out_buried: labelled(&kimmy_storage::OUT_BURIAL_CAUSES, &readings.out_buried),
             out_loss_records: labelled(&kimmy_storage::OUT_LOSS_KINDS, &readings.out_loss_records),
+            out_loss_dropped: labelled(
+                &kimmy_storage::OUT_LOSS_DROP_REASONS,
+                &readings.out_loss_dropped,
+            ),
             out_vector_config_discarded: readings.out_vector_config_discarded,
             snapshot_documents_skipped: labelled(
                 &kimmy_storage::SNAPSHOT_SKIP_LABELS,
@@ -2094,6 +2104,9 @@ impl Metrics {
              # HELP kimmy_out_loss_records_total Loss records of a replacing `$out` that this member minted, by kind: `late_write` (a write that lost to a swap) and `snapshot_delete` (reserved, always 0). An event on this member, not a count of distinct records. Not part of any state, and not replicated.\n\
              # TYPE kimmy_out_loss_records_total counter\n\
              {out_loss_lines}\
+             # HELP kimmy_out_loss_records_dropped_total Loss records of a replacing `$out` that this member did not keep, by reason: `outranked` (a lost cell of a `field` collection that as many greater lost cells of its document already held the window of: it is made into no record and told by no member) and `evicted` (a record held, put out of the window by a greater one). A window holds the greatest `K` lost cells of one document, `K` being that of the collection the lost write was addressed to. This member's own count. Not part of any state, and not replicated.\n\
+             # TYPE kimmy_out_loss_records_dropped_total counter\n\
+             {out_loss_dropped_lines}\
              # HELP kimmy_out_buried_total Physicals of a replacing `$out` that this member buried, by cause: `bound_out` (a later event of the name became visible and the loser rule buried it), `doomed` (a stage no event can make visible, buried with the event that proves it), `orphan` (a stage its creator abandoned before binding it, buried at the abandon) and `drop` (a drop of the name or of its database). Counted by the commit that finished the burial, once per physical this member held; a physical it never held counts none. This member's own count. Not part of any state, and not replicated.\n\
              # TYPE kimmy_out_buried_total counter\n\
              {out_buried_lines}\
@@ -2729,6 +2742,17 @@ impl Metrics {
                         .find(|(label, _)| label == kind)
                         .map_or(0, |(_, n)| *n);
                     format!("kimmy_out_loss_records_total{{kind=\"{kind}\"}} {n}\n")
+                })
+                .collect::<String>(),
+            out_loss_dropped_lines = kimmy_storage::OUT_LOSS_DROP_REASONS
+                .iter()
+                .map(|reason| {
+                    let n = readings
+                        .out_loss_dropped
+                        .iter()
+                        .find(|(label, _)| label == reason)
+                        .map_or(0, |(_, n)| *n);
+                    format!("kimmy_out_loss_records_dropped_total{{reason=\"{reason}\"}} {n}\n")
                 })
                 .collect::<String>(),
             snapshot_register_carry_bytes = readings.snapshot_register_carry_bytes,
@@ -3893,6 +3917,7 @@ mod tests {
                 ("drop", 8_214),
             ],
             out_loss_records: vec![("late_write", 8_221), ("snapshot_delete", 8_222)],
+            out_loss_dropped: vec![("outranked", 8_223), ("evicted", 8_224)],
             out_vector_config_discarded: 8_231,
             register_state_skipped_busy: 8_232,
             snapshot_documents_skipped: vec![("true", 8_241), ("false", 8_242)],
@@ -4008,6 +4033,10 @@ kimmy_out_swaps_total 8201
 # TYPE kimmy_out_loss_records_total counter
 kimmy_out_loss_records_total{kind=\"late_write\"} 8221
 kimmy_out_loss_records_total{kind=\"snapshot_delete\"} 8222
+# HELP kimmy_out_loss_records_dropped_total Loss records of a replacing `$out` that this member did not keep, by reason: `outranked` (a lost cell of a `field` collection that as many greater lost cells of its document already held the window of: it is made into no record and told by no member) and `evicted` (a record held, put out of the window by a greater one). A window holds the greatest `K` lost cells of one document, `K` being that of the collection the lost write was addressed to. This member's own count. Not part of any state, and not replicated.
+# TYPE kimmy_out_loss_records_dropped_total counter
+kimmy_out_loss_records_dropped_total{reason=\"outranked\"} 8223
+kimmy_out_loss_records_dropped_total{reason=\"evicted\"} 8224
 # HELP kimmy_out_buried_total Physicals of a replacing `$out` that this member buried, by cause: `bound_out` (a later event of the name became visible and the loser rule buried it), `doomed` (a stage no event can make visible, buried with the event that proves it), `orphan` (a stage its creator abandoned before binding it, buried at the abandon) and `drop` (a drop of the name or of its database). Counted by the commit that finished the burial, once per physical this member held; a physical it never held counts none. This member's own count. Not part of any state, and not replicated.
 # TYPE kimmy_out_buried_total counter
 kimmy_out_buried_total{cause=\"bound_out\"} 8211
@@ -5293,6 +5322,12 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
                 s.out_loss_records[slot]
             ));
         }
+        for (slot, reason) in kimmy_storage::OUT_LOSS_DROP_REASONS.iter().enumerate() {
+            expect(&format!(
+                "kimmy_out_loss_records_dropped_total{{reason=\"{reason}\"}} {}\n",
+                s.out_loss_dropped[slot]
+            ));
+        }
         for (slot, cause) in kimmy_storage::OUT_BURIAL_CAUSES.iter().enumerate() {
             expect(&format!(
                 "kimmy_out_buried_total{{cause=\"{cause}\"}} {}\n",
@@ -5982,6 +6017,8 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
                 + 1
                 + kimmy_storage::OUT_LOSS_KINDS.len()
                 + kimmy_storage::OUT_BURIAL_CAUSES.len()
+                // The loss records of a swap's `field` cells that were not kept, by reason.
+                + kimmy_storage::OUT_LOSS_DROP_REASONS.len()
                 // The vector configurations discarded for a swapped name (ADR-272, decision 12; Q6.5-4).
                 + 1
                 // Vectors made from what a drop removed (ADR-231): not sent to be made, refused, and a client's removed.
@@ -6873,6 +6910,10 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             let line = format!("kimmy_out_loss_records_total{{kind=\"{kind}\"}} 0\n");
             assert!(page.contains(&line), "no `{line}` in the page at rest");
         }
+        for reason in kimmy_storage::OUT_LOSS_DROP_REASONS {
+            let line = format!("kimmy_out_loss_records_dropped_total{{reason=\"{reason}\"}} 0\n");
+            assert!(page.contains(&line), "no `{line}` in the page at rest");
+        }
         for cause in kimmy_storage::OUT_BURIAL_CAUSES {
             let line = format!("kimmy_out_buried_total{{cause=\"{cause}\"}} 0\n");
             assert!(page.contains(&line), "no `{line}` in the page at rest");
@@ -6904,6 +6945,11 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             page.matches("kimmy_out_loss_records_total{").count(),
             2,
             "the two kinds and no `other`"
+        );
+        assert_eq!(
+            page.matches("kimmy_out_loss_records_dropped_total{").count(),
+            2,
+            "the two reasons and no `other`"
         );
     }
 

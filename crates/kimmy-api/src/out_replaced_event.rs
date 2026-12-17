@@ -13,10 +13,14 @@
 //! * `name` is the collection the lost write was addressed to, as a client names it.
 //! * `image` is the lost document as the record keeps it, `null` for a lost delete; `truncated` says that a field was left out of it
 //!   to fit the record's size limit.
+//! * A `field` collection's lost write is told cell by cell, as one event for each lost cell, with `path` (the field, or `null` for the
+//!   whole document) and `loser.value` in the place of `image`: the value the cell kept, cut to the collection's cut (`truncated` says
+//!   it was); for the whole document, the field order of a lost insert, or `null` for a lost delete.
 //! * `eventId` is the identity of the report, the same on every member and in every process and build: a consumer that reads several
 //!   members' streams discards what it has. It is a function of the name, the document, the place in the document and the lost write's
 //!   stamp, so two members that report one lost write give one id.
 
+use kimmy_core::merge_state::LossAt;
 use kimmy_core::{DocId, OplogEntry, OutLoss, ResumeToken, Stamp};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -46,13 +50,34 @@ pub fn out_replaced_event_id(
     id: &DocId,
     loser: &Stamp,
 ) -> String {
+    out_replaced_event_id_at(collection, id, &LossAt::Document, loser)
+}
+
+/// [`out_replaced_event_id`] for the lost cell at `at` of a `field` collection's document: the place is `0` for the whole document (all
+/// a `document` collection's record names), or `1`, the segment count (4 bytes) and each segment with a 4-byte length, as the place of a
+/// `conflictResolved`'s id is.
+pub fn out_replaced_event_id_at(
+    collection: kimmy_core::CollectionId,
+    id: &DocId,
+    at: &LossAt,
+    loser: &Stamp,
+) -> String {
     let document_key = bson::serialize_to_vec(&bson::doc! { "_id": id.to_bson() })
         .expect("a document key is a document");
     let mut h = Sha256::new();
     h.update(DOMAIN);
     h.update(collection.0.to_be_bytes());
     put_len_prefixed(&mut h, &document_key);
-    h.update([0u8]);
+    match at {
+        LossAt::Document => h.update([0u8]),
+        LossAt::Field(path) => {
+            h.update([1u8]);
+            h.update((path.segments().len() as u32).to_be_bytes());
+            for segment in path.segments() {
+                put_len_prefixed(&mut h, segment.as_bytes());
+            }
+        }
+    }
     h.update(loser.hlc.to_bytes());
     h.update(loser.node.to_bytes());
     h.update(loser.epoch.0);
@@ -81,6 +106,7 @@ pub fn loss_of(entry: &OplogEntry) -> Option<OutLoss> {
 pub fn is_renderable(entry: &OplogEntry) -> bool {
     loss_of(entry).is_some_and(|loss| {
         kimmy_core::CollectionId::derive(&loss.db, &loss.name) == entry.collection
+            && loss.cell.as_ref().is_none_or(|cell| cell.parts().is_ok())
     })
 }
 
@@ -101,27 +127,48 @@ pub fn body(entry: &OplogEntry, omit_image: Option<&str>) -> Option<Value> {
     }
     let id = entry.doc_id.as_ref()?;
     let loss = loss_of(entry)?;
+    let cell = match &loss.cell {
+        Some(cell) => Some(cell.parts().ok()?),
+        None => None,
+    };
+    let at = cell.as_ref().map_or(LossAt::Document, |(at, _)| at.clone());
     let mut event = json!({
         "operationType": OUT_REPLACED,
-        "eventId": out_replaced_event_id(entry.collection, id, &loss.loser),
+        "eventId": out_replaced_event_id_at(entry.collection, id, &at, &loss.loser),
         "clusterTime": entry.stamp.hlc.to_string(),
         "name": loss.name,
         "documentKey": { "_id": crate::json::bson_to_json(&id.to_bson()) },
         "loser": { "stamp": stamp_text(&loss.loser) },
     });
+    if cell.is_some() {
+        event["path"] = match &at {
+            LossAt::Document => Value::Null,
+            LossAt::Field(path) => Value::String(path.to_string()),
+        };
+    }
     match omit_image {
         Some(reason) => {
             event["imageOmitted"] = json!(true);
             event["omittedReason"] = json!(reason);
         }
         None => {
-            event["image"] = match &loss.image {
-                Some(bytes) => {
-                    let image: bson::Document = bson::deserialize_from_slice(bytes).ok()?;
-                    crate::json::document_to_json(&image)
+            match &cell {
+                Some((_, value)) => {
+                    event["loser"]["value"] = match value {
+                        Some(value) => crate::conflict_event::loser_value_json(value),
+                        None => Value::Null,
+                    };
                 }
-                None => Value::Null,
-            };
+                None => {
+                    event["image"] = match &loss.image {
+                        Some(bytes) => {
+                            let image: bson::Document = bson::deserialize_from_slice(bytes).ok()?;
+                            crate::json::document_to_json(&image)
+                        }
+                        None => Value::Null,
+                    };
+                }
+            }
             event["truncated"] = json!(loss.cut);
         }
     }
@@ -142,6 +189,7 @@ pub fn render(entry: &OplogEntry, token: &ResumeToken) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    use kimmy_core::merge_state::{LossValue, Path, Value as KValue};
     use kimmy_core::{CollectionId, Epoch, Hlc, NodeId, OpKind};
 
     use super::*;
@@ -164,6 +212,7 @@ mod tests {
             loser,
             image: image.map(|image| bson::serialize_to_vec(&image).unwrap()),
             cut,
+            cell: None,
         };
         OplogEntry {
             stamp: Stamp::new(
@@ -199,6 +248,104 @@ mod tests {
             "or1-d9599f2d88a0082322c37db3ebedc28cf763b4df980d97239d52b0c1822bc589",
             "another lost write, another id"
         );
+    }
+
+    /// A field record's id names the cell: the place of a field is `1`, the segment count and each segment, so a field is another id
+    /// than the whole document, and a nested path is not its segments run together. Computed by the same independent implementation.
+    #[test]
+    fn the_event_id_of_a_field_record_names_the_cell() {
+        let at = |segments: &[&str]| LossAt::Field(Path::new(segments.iter().copied()).unwrap());
+        assert_eq!(
+            out_replaced_event_id_at(
+                CollectionId(7),
+                &DocId::Int64(1),
+                &LossAt::Document,
+                &loser()
+            ),
+            out_replaced_event_id(CollectionId(7), &DocId::Int64(1), &loser()),
+            "the whole document is the id a document record has"
+        );
+        assert_eq!(
+            out_replaced_event_id_at(CollectionId(7), &DocId::Int64(1), &at(&["v"]), &loser()),
+            "or1-a40f471646baeff3953df0bed2f7a24083534bde7fc0fe26a139b17f909550ac"
+        );
+        assert_eq!(
+            out_replaced_event_id_at(CollectionId(7), &DocId::Int64(1), &at(&["a", "b"]), &loser()),
+            "or1-5a625d7f82d244c8940c8a571f899b3379d52108fd756273424443a7586b76a2"
+        );
+        assert_ne!(
+            out_replaced_event_id_at(CollectionId(7), &DocId::Int64(1), &at(&["ab"]), &loser()),
+            out_replaced_event_id_at(CollectionId(7), &DocId::Int64(1), &at(&["a", "b"]), &loser()),
+        );
+    }
+
+    /// The observation of one lost cell, from a `field` collection's document `id`.
+    fn told_cell(id: i64, at: &LossAt, value: Option<LossValue>, cap: u16) -> OplogEntry {
+        let physical = CollectionId::derive("app", "orders");
+        let loss = OutLoss::of_cell("app", "orders", physical, loser(), cap, at, value.as_ref());
+        OplogEntry {
+            stamp: Stamp::new(
+                Hlc::new(1_795_000_000_500, 0),
+                NodeId::from_bytes([0x33; 16]),
+                Epoch::ZERO,
+            ),
+            kind: OpKind::OutReplaced,
+            collection: physical,
+            doc_id: Some(DocId::Int64(id)),
+            body: Some(bson::serialize_to_vec(&loss).unwrap()),
+            meta: None,
+        }
+    }
+
+    /// A cell is told with its path and the value it kept, in the form a `conflictResolved`'s loser has; a cell cut to the cut says so;
+    /// a delete keeps nothing and names no path.
+    #[test]
+    fn the_event_of_a_field_record_tells_the_path_and_the_value_the_cell_kept() {
+        let v = LossAt::Field(Path::new(["a", "b"]).unwrap());
+        let whole = told_cell(1, &v, Some(LossValue::Value(KValue::String("late".into()))), 4);
+        let event = body(&whole, None).expect("an event");
+        assert_eq!(event["operationType"], "outReplaced");
+        assert_eq!(event["path"], "a.b");
+        assert_eq!(event["loser"]["value"], "late");
+        assert_eq!(event["loser"]["stamp"].as_str().unwrap(), stamp_text(&loser()));
+        assert_eq!(event["truncated"], false);
+        assert!(event.get("image").is_none(), "a field record has no document image: {event}");
+        assert_eq!(
+            event["eventId"],
+            out_replaced_event_id_at(whole.collection, &DocId::Int64(1), &v, &loser())
+        );
+
+        let cut = told_cell(1, &v, Some(LossValue::CutValue(KValue::String("la".into()))), 4);
+        let event = body(&cut, None).unwrap();
+        assert_eq!(
+            (event["loser"]["value"].clone(), event["truncated"].clone()),
+            (json!("la"), json!(true))
+        );
+
+        let delete = body(&told_cell(1, &LossAt::Document, None, 4), None).unwrap();
+        assert_eq!(delete["path"], Value::Null, "{delete}");
+        assert_eq!(delete["loser"]["value"], Value::Null);
+        let fields = LossValue::Fields(vec![Path::flat("v").unwrap(), Path::flat("w").unwrap()]);
+        let insert = body(&told_cell(1, &LossAt::Document, Some(fields), 4), None).unwrap();
+        assert_eq!(insert["loser"]["value"], json!(["v", "w"]));
+
+        let left_out = body(&whole, Some(PAYLOAD_TOO_LARGE)).unwrap();
+        assert_eq!(left_out["imageOmitted"], true);
+        assert!(left_out.get("loser").is_some_and(|l| l.get("value").is_none()), "{left_out}");
+        assert_eq!(left_out["eventId"], event_id_of(&whole));
+        let mut damaged = whole.clone();
+        let mut loss: OutLoss =
+            bson::deserialize_from_slice(damaged.body.as_deref().unwrap()).unwrap();
+        loss.cell.as_mut().unwrap().cell = vec![9, 9, 9];
+        damaged.body = Some(bson::serialize_to_vec(&loss).unwrap());
+        assert!(
+            !is_renderable(&damaged) && body(&damaged, None).is_none(),
+            "a cell that does not decode"
+        );
+    }
+
+    fn event_id_of(entry: &OplogEntry) -> Value {
+        body(entry, None).unwrap()["eventId"].clone()
     }
 
     #[test]

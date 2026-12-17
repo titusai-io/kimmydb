@@ -67,11 +67,17 @@ pub mod modify;
 pub mod open_progress;
 mod out_loss;
 #[cfg(test)]
+mod out_loss_cell_tests;
+#[cfg(test)]
+mod out_loss_field_tests;
+#[cfg(test)]
 mod out_loss_late_tests;
 #[cfg(test)]
 mod out_loss_record_tests;
 #[cfg(test)]
 mod out_loss_tests;
+#[cfg(test)]
+mod out_loss_window_tests;
 #[cfg(test)]
 mod out_replaced_stream_tests;
 mod out_retained;
@@ -565,7 +571,10 @@ pub use engine::{
     WRITER_HOLD_BUCKETS_US, WRITER_HOLD_WARN, WRITER_WAIT_BUCKETS_US, WriterHoldSnapshot,
     WriterHolder, WriterWaitSnapshot, blocking, metered_writer_wait, with_write_wait_budget,
 };
-pub use engine::{LIFE_BURIAL_LABELS, OUT_BURIAL_CAUSES, OUT_LOSS_KINDS, SNAPSHOT_SKIP_LABELS};
+pub use engine::{
+    LIFE_BURIAL_LABELS, OUT_BURIAL_CAUSES, OUT_LOSS_DROP_REASONS, OUT_LOSS_KINDS,
+    SNAPSHOT_SKIP_LABELS,
+};
 pub use engine::{parse_test_clock_offset_secs, physical_now_ms, set_test_clock_offset_secs};
 pub use error::{Applied, RefusedKind, Result, StopReason, StorageError};
 pub use expiry::{ExpiryOutcome, MAX_EXPIRED_PER_PASS, ttl_indexes};

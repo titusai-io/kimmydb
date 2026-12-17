@@ -1,15 +1,23 @@
 //! A swap's loss records on this member (ADR-272, decision 8): the records in effect, the ones received in position whose physical is
 //! not buried here yet, and how a row of either is keyed, judged, backed up, restored and carried by a page.
 //!
-//! A record is an `OutLossRecord` entry. Its key is the logical name, the document, the place in the document (none for a `document`
-//! collection) and the lost write's stamp: several members can mint one record, and they collapse by that key. A row's value is the
-//! record's entry whole, under its stamp, so a row says everything the entry says (the document's `_id` with its type, which the
-//! order-preserving key encoding of the `_id` does not keep) and a member that holds the row can serve, report and carry the record
-//! without its entry.
+//! A record is an `OutLossRecord` entry. Its key is the logical name, the document, the window it belongs to, the place in the document
+//! (none for a `document` collection) and the lost write's stamp: several members can mint one record, and they collapse by that key. A
+//! row's value is the record's entry whole, under its stamp, so a row says everything the entry says (the document's `_id` with its
+//! type, which the order-preserving key encoding of the `_id` does not keep) and a member that holds the row can serve, report and
+//! carry the record without its entry.
 //!
 //! The key is of fixed length, so a page's carry can name any row as where it stopped: the document and the place enter it by a
 //! digest of their encodings, and the row's value holds them in full. A row whose key does not derive from its value is damaged.
+//!
+//! **The window.** A `document` physical's records are unbounded: its key's window is `0`. A `field` physical's records are one per
+//! lost cell, and a document holds at most `K` of them in effect, `K` being the loss cap of the physical the lost write was addressed
+//! to: the window of its key. So one document's rows of one `K` are one range of the table, at most `K` rows long, and a name whose
+//! physicals mix policies or `K`s keeps one window for each. The window is judged where a record enters the table (see
+//! [`put_in_effect`]), on every route, and never again: the keys a member has held only grow, so a key that `K` held keys outrank stays
+//! outranked, and a key that is refused or evicted is refused again if it comes back.
 
+use kimmy_core::merge_state::LossAt;
 use kimmy_core::{CollectionId, OpKind, OplogEntry, OutLoss, Stamp, VersionVector};
 use redb::{ReadableTable, TableDefinition};
 
@@ -20,8 +28,15 @@ use crate::tables;
 /// The length of a digest in a record's key: of the document's `_id` and of the place in the document.
 const DIGEST_LEN: usize = 16;
 
-/// The length of a record's key: the logical name's id, the document's digest, the lost write's stamp and the place's digest.
-pub(crate) const RECORD_KEY_LEN: usize = 8 + DIGEST_LEN + Stamp::KEY_LEN + DIGEST_LEN;
+/// The length of a record's key: the logical name's id, the document's digest, the window (`K`, two bytes), the lost write's stamp and
+/// the place's digest.
+pub(crate) const RECORD_KEY_LEN: usize = 8 + DIGEST_LEN + 2 + Stamp::KEY_LEN + DIGEST_LEN;
+
+/// Where the window starts in a record's key: after the logical name's id and the document's digest.
+const WINDOW_AT: usize = 8 + DIGEST_LEN;
+
+/// The length of the part of a key that names a document's window: the name, the document and `K`.
+const WINDOW_LEN: usize = WINDOW_AT + 2;
 
 /// The length of a pending row's key: the physical's id, then the record's key.
 pub(crate) const PENDING_KEY_LEN: usize = 8 + RECORD_KEY_LEN;
@@ -34,9 +49,14 @@ pub(crate) struct Record {
     pub(crate) loss: OutLoss,
 }
 
+/// Where a record ranks in its document's window: the lost write's stamp, then the place in the document. The same order on every member:
+/// the model's `rank` and the oracle's.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Rank(Stamp, LossAt);
+
 impl Record {
     /// The record an `OutLossRecord` entry is: its body must be an [`OutLoss`] whose names derive the entry's collection, and it must
-    /// name a document.
+    /// name a document. A cell that does not decode, or a cell with no window, is damaged.
     pub(crate) fn of_entry(entry: &OplogEntry) -> Result<Self> {
         if entry.kind != OpKind::OutLossRecord {
             return Err(damaged("a loss record row whose entry is not a loss record"));
@@ -51,8 +71,13 @@ impl Record {
         }
         let id =
             entry.doc_id.as_ref().ok_or_else(|| damaged("a loss record that names no document"))?;
-        let key = record_key(entry.collection, &crate::docs::doc_key(id)?, &[], &loss.loser);
+        let key = key_of(entry.collection, &loss, id)?;
         Ok(Record { key, entry: entry.clone(), loss })
+    }
+
+    /// The window the record is judged by, `None` for a `document` physical's record, which has none.
+    pub(crate) fn window(&self) -> Result<Option<Window>> {
+        window_of(&self.key, &self.loss)
     }
 
     /// The row's value: the entry's stamp, then the entry as the oplog stores it.
@@ -71,21 +96,66 @@ impl Record {
     }
 }
 
-/// The key of a record: the logical name's id, a digest of the document's key encoding, the lost write's stamp, and a digest of the
-/// place's encoding (all zero for none: a `document` collection's record names the document whole).
+/// A record's window: where its document's window of `K` is in the table, and where the record ranks in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Window {
+    prefix: [u8; WINDOW_LEN],
+    cap: usize,
+    rank: Rank,
+}
+
+/// The window of the record `loss` with key `key`; `None` for a record outside any window.
+fn window_of(key: &[u8; RECORD_KEY_LEN], loss: &OutLoss) -> Result<Option<Window>> {
+    let Some(cell) = &loss.cell else { return Ok(None) };
+    let (at, _) = cell.parts().map_err(|_| damaged("a loss record whose cell does not decode"))?;
+    let mut prefix = [0u8; WINDOW_LEN];
+    prefix.copy_from_slice(&key[..WINDOW_LEN]);
+    Ok(Some(Window { prefix, cap: usize::from(cell.cap), rank: Rank(loss.loser, at) }))
+}
+
+/// The key of the record `loss` of the document `id` of the logical name `name`: its cell, if it has one, gives the window and the place.
+/// A cell that does not decode, or one with no window, or one beside an image, is damaged.
+fn key_of(
+    name: CollectionId,
+    loss: &OutLoss,
+    id: &kimmy_core::DocId,
+) -> Result<[u8; RECORD_KEY_LEN]> {
+    let (cap, place) = match &loss.cell {
+        None => (0, Vec::new()),
+        Some(cell) => {
+            if cell.cap == 0 || loss.image.is_some() {
+                return Err(damaged("a loss record of a cell with no window, or with an image"));
+            }
+            let (at, _) =
+                cell.parts().map_err(|_| damaged("a loss record whose cell does not decode"))?;
+            (cell.cap, place_of(&at))
+        }
+    };
+    Ok(record_key(name, &crate::docs::doc_key(id)?, cap, &place, &loss.loser))
+}
+
+/// The encoding of a place in a document that enters a record's key by its digest: the cell's place alone, whatever it kept.
+fn place_of(at: &LossAt) -> Vec<u8> {
+    kimmy_core::merge_state::MergeState::encode_loss_cell(at, None)
+}
+
+/// The key of a record: the logical name's id, a digest of the document's key encoding, the window `cap` (`K` of a `field` physical's cell,
+/// `0` for a `document` physical's record), the lost write's stamp, and a digest of the place's encoding (all zero for none: a `document`
+/// collection's record names the document whole).
 pub(crate) fn record_key(
     name: CollectionId,
     doc_key: &[u8],
+    cap: u16,
     place: &[u8],
     loser: &Stamp,
 ) -> [u8; RECORD_KEY_LEN] {
     let mut key = [0u8; RECORD_KEY_LEN];
     key[..8].copy_from_slice(&name.0.to_be_bytes());
-    key[8..8 + DIGEST_LEN].copy_from_slice(&digest(doc_key));
-    let at = 8 + DIGEST_LEN;
-    key[at..at + Stamp::KEY_LEN].copy_from_slice(&crate::codec::oplog_key(loser));
+    key[8..WINDOW_AT].copy_from_slice(&digest(doc_key));
+    key[WINDOW_AT..WINDOW_LEN].copy_from_slice(&cap.to_be_bytes());
+    key[WINDOW_LEN..WINDOW_LEN + Stamp::KEY_LEN].copy_from_slice(&crate::codec::oplog_key(loser));
     if !place.is_empty() {
-        key[at + Stamp::KEY_LEN..].copy_from_slice(&digest(place));
+        key[WINDOW_LEN + Stamp::KEY_LEN..].copy_from_slice(&digest(place));
     }
     key
 }
@@ -298,11 +368,15 @@ pub(crate) enum Entered {
     Waiting,
     /// It is in effect, told by an observation of this member's own.
     InEffect,
+    /// Its physical is buried here, and `K` records of its document that outrank it are in effect: it is not entered, and never will
+    /// be, whatever route brings it again.
+    Refused,
 }
 
 /// A record enters this member's state (decision 8): in effect, told once, if the register here knows the physical its write was
 /// addressed to and it is buried here or was never alive here; else it waits for that physical's burial, which a physical the register
-/// does not know yet may still come to. One this member holds already, either way, is not entered again.
+/// does not know yet may still come to. One this member holds already, either way, is not entered again. A `field` cell enters its
+/// document's window of `K` (see [`put_in_effect`]).
 pub(crate) fn enter_in_txn(txn: &WriteTxn<'_>, record: &Record) -> Result<Entered> {
     if holds(txn, &record.key, record.loss.physical)? {
         return Ok(Entered::Held);
@@ -312,15 +386,90 @@ pub(crate) fn enter_in_txn(txn: &WriteTxn<'_>, record: &Record) -> Result<Entere
             .insert(record.pending_key().as_slice(), record.value().as_slice())?;
         return Ok(Entered::Waiting);
     }
-    put_in_effect(txn, record)?;
-    Ok(Entered::InEffect)
+    Ok(if put_in_effect(txn, record)? { Entered::InEffect } else { Entered::Refused })
 }
 
-/// Put `record` in effect and tell of it: its row, and the `OutReplaced` observation, under this member's origin and in the caller's
-/// transaction, published once that transaction commits.
-fn put_in_effect(txn: &WriteTxn<'_>, record: &Record) -> Result<()> {
-    txn.open_table(tables::OUT_LOSS_RECORDS)?
-        .insert(record.key.as_slice(), record.value().as_slice())?;
+/// Why a record that reached its window was not kept, as `kimmy_out_loss_records_dropped_total{reason}` counts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Dropped {
+    /// The window held `K` records that outrank it, so it was refused at entry.
+    Outranked,
+    /// A record that outranks it entered a window that was full, and it was the least.
+    Evicted,
+}
+
+impl Dropped {
+    /// The slot of the reason in [`crate::OUT_LOSS_DROP_REASONS`].
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Dropped::Outranked => 0,
+            Dropped::Evicted => 1,
+        }
+    }
+}
+
+/// The rows of the window `window` in effect, as (key, rank): every row of the document that shares its `K`. At most `K` rows; read by a
+/// range of the table, whatever else the document holds.
+fn window_rows(txn: &WriteTxn<'_>, window: &Window) -> Result<Vec<([u8; RECORD_KEY_LEN], Rank)>> {
+    if !has_table(txn, tables::OUT_LOSS_RECORDS)? {
+        return Ok(Vec::new());
+    }
+    let mut from = [0u8; RECORD_KEY_LEN];
+    from[..WINDOW_LEN].copy_from_slice(&window.prefix);
+    let mut through = [0xffu8; RECORD_KEY_LEN];
+    through[..WINDOW_LEN].copy_from_slice(&window.prefix);
+    let table = txn.open_table(tables::OUT_LOSS_RECORDS)?;
+    let mut rows = Vec::new();
+    for row in table.range(from.as_slice()..=through.as_slice())? {
+        let (key, value) = row?;
+        let held = judge_row(key.value(), value.value())?;
+        let Some(held_window) = held.window()? else {
+            return Err(damaged("a row of a window that is no cell's"));
+        };
+        rows.push((held.key, held_window.rank));
+    }
+    Ok(rows)
+}
+
+/// What a window says of a record that would enter it, read: `Err` when `K` rows in effect outrank it, else the rows it would put out
+/// (the least ones past `K`, once it is in).
+fn judge_window(
+    txn: &WriteTxn<'_>,
+    window: &Window,
+) -> Result<std::result::Result<Vec<[u8; RECORD_KEY_LEN]>, Dropped>> {
+    let mut rows = window_rows(txn, window)?;
+    if rows.iter().filter(|(_, held)| *held > window.rank).count() >= window.cap {
+        return Ok(Err(Dropped::Outranked));
+    }
+    rows.sort_by(|a, b| a.1.cmp(&b.1));
+    let out = rows.len().saturating_sub(window.cap.saturating_sub(1));
+    Ok(Ok(rows.into_iter().take(out).map(|(key, _)| key).collect()))
+}
+
+/// Put `record` in effect and tell of it, if its window keeps it: its row, and the `OutReplaced` observation, under this member's
+/// origin and in the caller's transaction, published once that transaction commits. A `field` cell is judged by its document's window of
+/// `K` first, as a key enters: refused (no row, no observation, counted) when `K` rows in effect outrank it, else it enters and evicts
+/// the least rows past `K` (their rows are deleted with no tombstone, counted; the observations they were told by stay in the oplog).
+/// `false` when it was refused.
+fn put_in_effect(txn: &WriteTxn<'_>, record: &Record) -> Result<bool> {
+    let evict = match record.window()? {
+        None => Vec::new(),
+        Some(window) => match judge_window(txn, &window)? {
+            Ok(evict) => evict,
+            Err(dropped) => {
+                txn.note_out_loss_dropped(dropped);
+                return Ok(false);
+            }
+        },
+    };
+    {
+        let mut table = txn.open_table(tables::OUT_LOSS_RECORDS)?;
+        for key in &evict {
+            table.remove(key.as_slice())?;
+            txn.note_out_loss_dropped(Dropped::Evicted);
+        }
+        table.insert(record.key.as_slice(), record.value().as_slice())?;
+    }
     let told = OplogEntry {
         stamp: txn.engine().next_stamp(),
         kind: OpKind::OutReplaced,
@@ -331,7 +480,7 @@ fn put_in_effect(txn: &WriteTxn<'_>, record: &Record) -> Result<()> {
     };
     crate::engine::append_oplog(txn, &told)?;
     txn.note_out_loss_written(told);
-    Ok(())
+    Ok(true)
 }
 
 /// The records waiting for `physical`, now buried here, enter this member's state in the burial's own transaction: each one told
@@ -424,7 +573,7 @@ pub(crate) fn merge_granted(
         if record.entry.stamp.hlc > granted.get(record.entry.stamp.origin()) {
             continue;
         }
-        wrote |= enter_in_txn(txn, record)? != Entered::Held;
+        wrote |= matches!(enter_in_txn(txn, record)?, Entered::Waiting | Entered::InEffect);
     }
     Ok(wrote)
 }
@@ -514,9 +663,9 @@ fn stored_at_or_above(
 }
 
 /// The record of the late write `entry` of a `document` collection, a physical of `db.name`: its post-image cut as every minter cuts
-/// it (`kimmy_core::swap::document_image`), none for a delete. `None` for an entry that is no document write of a `document` physical.
+/// it (`kimmy_core::swap::document_image`), none for a delete. `None` for an entry that is no document write.
 fn loss_of_write(db: &str, name: &str, entry: &OplogEntry) -> Option<OutLoss> {
-    if !entry.kind.is_document() || entry.meta.is_some() || entry.doc_id.is_none() {
+    if !entry.kind.is_document() || entry.doc_id.is_none() {
         return None;
     }
     let (image, cut) = match entry.kind {
@@ -526,39 +675,146 @@ fn loss_of_write(db: &str, name: &str, entry: &OplogEntry) -> Option<OutLoss> {
             (Some(image), cut)
         }
     };
-    Some(OutLoss {
-        db: db.into(),
-        name: name.into(),
-        physical: entry.collection,
-        loser: entry.stamp,
-        image,
-        cut,
-    })
+    Some(OutLoss::of_document(db, name, entry.collection, entry.stamp, image, cut))
 }
 
-/// The record of the version `record` of the document `id` stored in the physical `physical` of `db.name`, read by the walk of the
-/// physical's rows: its body as a write's post-image, or a delete when it is a tombstone that keeps its `_id`. `None` for a row of a
-/// `field` collection, and for a tombstone that names no document (one written before tombstones kept it).
-fn loss_of_row(
+/// The loss limits a `field` physical's cells are cut and windowed by: `K` and the cut of the options its creation fixed, a fact of the
+/// physical and the same on every member (a member's own configuration is not).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FieldLimits {
+    cap: u16,
+    cut: usize,
+}
+
+/// The limits of the physical `physical`, read once and asked again for the same physical: what a scan or a walk of one physical
+/// needs for each of its rows.
+#[derive(Default)]
+struct LimitsOf(Option<(CollectionId, Option<FieldLimits>)>);
+
+impl LimitsOf {
+    /// `None` when the physical is no `field` physical, or its options are not held here.
+    fn of(&mut self, txn: &WriteTxn<'_>, physical: CollectionId) -> Result<Option<FieldLimits>> {
+        if let Some((held, limits)) = self.0
+            && held == physical
+        {
+            return Ok(limits);
+        }
+        let limits = match crate::register::base_options_in(txn, physical)? {
+            Some(options) if options.merge_policy == kimmy_core::MergePolicy::Field => {
+                options.loss_limits.map(|l| FieldLimits { cap: l.cap, cut: l.cut_bytes as usize })
+            }
+            _ => None,
+        };
+        self.0 = Some((physical, limits));
+        Ok(limits)
+    }
+}
+
+/// The records of the late cells of a `field` document's state `meta`, a physical's write or version: the cells stamped above `after`
+/// (`late_cells`), each one record, cut at the physical's cut, carrying the physical's `K`. `own` limits it to the cells one write made.
+#[allow(clippy::too_many_arguments)]
+fn cell_losses(
+    db: &str,
+    name: &str,
+    physical: CollectionId,
+    limits: FieldLimits,
+    id: &kimmy_core::DocId,
+    meta: &[u8],
+    after: &Stamp,
+    own: Option<&Stamp>,
+) -> Result<Vec<(kimmy_core::DocId, OutLoss)>> {
+    let state = kimmy_core::merge_state::MergeState::decode_compact(meta)
+        .map_err(|e| StorageError::Corrupt(format!("the merge state of a late write: {e:?}")))?;
+    let own = own.map(|stamp| crate::vector_source::mstamp_of(*stamp));
+    let cells = kimmy_core::merge_state::late_cells(
+        &state,
+        &crate::vector_source::mstamp_of(*after),
+        own.as_ref(),
+        limits.cut,
+    );
+    Ok(cells
+        .into_iter()
+        .map(|cell| {
+            let loss = OutLoss::of_cell(
+                db,
+                name,
+                physical,
+                crate::vector_source::life_stamp(cell.stamp),
+                limits.cap,
+                &cell.at,
+                cell.value.as_ref(),
+            );
+            (id.clone(), loss)
+        })
+        .collect())
+}
+
+/// The records of the late write or version `entry` of a physical of `db.name` that a register event at `after` superseded: one for a
+/// `document` write, one for each late cell of a `field` write's state. `own`: the entry is a write's own entry, so only the cells
+/// that write made are its (a page's version of a document is judged whole). A `field` physical whose options this member does not hold
+/// cannot be judged and is logged.
+fn losses_of_entry(
+    txn: &WriteTxn<'_>,
+    db: &str,
+    name: &str,
+    entry: &OplogEntry,
+    after: &Stamp,
+    own: bool,
+    limits: &mut LimitsOf,
+) -> Result<Vec<(kimmy_core::DocId, OutLoss)>> {
+    let Some(id) = entry.doc_id.as_ref().filter(|_| entry.kind.is_document()) else {
+        return Ok(Vec::new());
+    };
+    let Some(meta) = entry.meta.as_deref() else {
+        return Ok(loss_of_write(db, name, entry)
+            .map(|loss| (id.clone(), loss))
+            .into_iter()
+            .collect());
+    };
+    let Some(limits) = limits.of(txn, entry.collection)? else {
+        tracing::warn!(
+            db,
+            name,
+            "a late write of a field physical whose loss limits are not held here is not reported"
+        );
+        return Ok(Vec::new());
+    };
+    cell_losses(db, name, entry.collection, limits, id, meta, after, own.then_some(&entry.stamp))
+}
+
+/// The records of the stored row `record` of the document of a physical of `db.name`, read by the walk of the physical's rows: its body
+/// as a write's post-image, or a delete when it is a tombstone that keeps its `_id`; the late cells of its state, when it is a `field`
+/// row. Nothing for a tombstone that names no document (one written before tombstones kept it).
+fn losses_of_row(
+    txn: &WriteTxn<'_>,
     db: &str,
     name: &str,
     physical: CollectionId,
     record: &kimmy_core::DocRecord,
-) -> Option<(kimmy_core::DocId, OutLoss)> {
-    if record.meta.is_some() {
-        return None;
+    after: &Stamp,
+    limits: &mut LimitsOf,
+) -> Result<Vec<(kimmy_core::DocId, OutLoss)>> {
+    let Some(id) = record.id_for_tombstone() else { return Ok(Vec::new()) };
+    if let Some(meta) = record.meta.as_deref() {
+        let Some(limits) = limits.of(txn, physical)? else {
+            tracing::warn!(
+                db,
+                name,
+                "a stored row of a field physical whose loss limits are not held here is not reported"
+            );
+            return Ok(Vec::new());
+        };
+        return cell_losses(db, name, physical, limits, &id, meta, after, None);
     }
-    let id = record.id_for_tombstone()?;
     let (image, cut) = if record.deleted {
         (None, false)
     } else {
-        let (image, cut) = kimmy_core::swap::document_image(&record.body)?;
+        let Some((image, cut)) = kimmy_core::swap::document_image(&record.body) else {
+            return Ok(Vec::new());
+        };
         (Some(image), cut)
     };
-    Some((
-        id,
-        OutLoss { db: db.into(), name: name.into(), physical, loser: record.stamp, image, cut },
-    ))
+    Ok(vec![(id, OutLoss::of_document(db, name, physical, record.stamp, image, cut))])
 }
 
 /// Where the walk of `physical`'s stored rows stands: `None` when none is owed, else the key of the last row judged (empty before the
@@ -596,20 +852,33 @@ pub(crate) fn note_late_from_for_test(
 impl crate::Engine {
     /// A write's arrival (ADR-272, decision 8): a document write addressed to a physical a register event superseded here, stamped above
     /// that event, is late, and this member mints its record in the transaction that took the write, unless it holds that record
-    /// already. Asked of every document write this member takes, applied or history. Reads one row of its physical.
+    /// already: one for a `document` write, one for each cell the write made of a `field` write. Asked of every document write this
+    /// member takes, applied or history. Reads one row of its physical.
     pub(crate) fn judge_late_write_in(&self, txn: &WriteTxn<'_>, entry: &OplogEntry) -> Result<()> {
+        self.judge_late_entry_in(txn, entry, true)
+    }
+
+    /// [`Self::judge_late_write_in`], for an entry that is a write's own (`own`: a `field` write is judged by the cells it made) or a
+    /// page's version of a document, which holds the whole state and is judged cell by cell.
+    fn judge_late_entry_in(&self, txn: &WriteTxn<'_>, entry: &OplogEntry, own: bool) -> Result<()> {
         if !entry.kind.is_document() {
             return Ok(());
         }
         let Some(row) = late_from(txn, entry.collection)? else { return Ok(()) };
-        if entry.stamp <= row.superseded()? {
+        let superseded = row.superseded()?;
+        if entry.stamp <= superseded {
             return Ok(());
         }
-        if let Some(loss) = loss_of_write(&row.db, &row.name, entry) {
-            let id = entry.doc_id.as_ref().expect("a document write names its document");
-            self.mint_out_loss_in_txn(txn, id, loss)?;
-        }
-        Ok(())
+        let found = losses_of_entry(
+            txn,
+            &row.db,
+            &row.name,
+            entry,
+            &superseded,
+            own,
+            &mut LimitsOf::default(),
+        )?;
+        self.mint_found(txn, found)
     }
 
     /// A page's version of a document of a physical, that is history here: when a register event here superseded the physical, the version
@@ -629,7 +898,7 @@ impl crate::Engine {
         if !retention_collected_above(txn, &entry.stamp)? {
             crate::out_retained::retain_in(txn, entry)?;
         }
-        self.judge_late_write_in(txn, entry)?;
+        self.judge_late_entry_in(txn, entry, false)?;
         Ok(true)
     }
 
@@ -727,13 +996,13 @@ impl crate::Engine {
             None => Bound::Unbounded,
         };
         let mut found: Vec<(kimmy_core::DocId, OutLoss)> = Vec::new();
-        let mut take = |entry: &OplogEntry| {
-            if entry.collection == physical
-                && let (Some(loss), Some(id)) =
-                    (loss_of_write(db, logical, entry), entry.doc_id.clone())
-            {
-                found.push((id, loss));
+        let mut limits = LimitsOf::default();
+        // an entry of the oplog is a write's own; a version a page brought is the whole state of the document
+        let mut take = |entry: &OplogEntry, own: bool| -> Result<()> {
+            if entry.collection == physical {
+                found.extend(losses_of_entry(txn, db, logical, entry, &from, own, &mut limits)?);
             }
+            Ok(())
         };
         {
             let oplog = txn.open_table(tables::OPLOG)?;
@@ -741,24 +1010,21 @@ impl crate::Engine {
             for row in unapplied.range((Bound::Excluded(start.as_slice()), upper()))? {
                 let (key, _) = row?;
                 if let Some(raw) = oplog.get(key.value())? {
-                    take(&crate::codec::decode_oplog_entry(key.value(), raw.value())?);
+                    take(&crate::codec::decode_oplog_entry(key.value(), raw.value())?, true)?;
                 }
             }
             if stored_at_or_above(txn, physical, from.hlc)? {
                 for row in oplog.range((Bound::Excluded(start.as_slice()), upper()))? {
                     let (key, value) = row?;
-                    take(&crate::codec::decode_oplog_entry(key.value(), value.value())?);
+                    take(&crate::codec::decode_oplog_entry(key.value(), value.value())?, true)?;
                 }
             }
         }
         // the versions pages brought of this physical, which were history on arrival and are no entry of the oplog
         for entry in crate::out_retained::read_in(txn, physical, &from, through.as_ref())? {
-            take(&entry);
+            take(&entry, false)?;
         }
-        for (id, loss) in found {
-            self.mint_out_loss_in_txn(txn, &id, loss)?;
-        }
-        Ok(())
+        self.mint_found(txn, found)
     }
 
     /// One chunk of the walk of `physical`'s stored rows that its row in [`tables::OUT_LATE_FROM`] says is owed: at most `rows` rows
@@ -778,6 +1044,7 @@ impl crate::Engine {
         };
         let from = row.superseded()?;
         let mut found: Vec<(kimmy_core::DocId, OutLoss)> = Vec::new();
+        let mut limits = LimitsOf::default();
         let mut last: Option<Vec<u8>> = None;
         let mut visited = 0usize;
         {
@@ -788,16 +1055,20 @@ impl crate::Engine {
                 visited += 1;
                 last = Some(key.value().1.to_vec());
                 let record = crate::codec::decode_doc_record_with_meta(value.value())?;
-                if record.stamp > from
-                    && let Some(found_here) = loss_of_row(&row.db, &row.name, physical, &record)
-                {
-                    found.push(found_here);
+                if record.stamp > from {
+                    found.extend(losses_of_row(
+                        &txn,
+                        &row.db,
+                        &row.name,
+                        physical,
+                        &record,
+                        &from,
+                        &mut limits,
+                    )?);
                 }
             }
         }
-        for (id, loss) in found {
-            self.mint_out_loss_in_txn(&txn, &id, loss)?;
-        }
+        self.mint_found(&txn, found)?;
         let done = visited < rows;
         if !done {
             row.walk = last.map(serde_bytes::ByteBuf::from);
@@ -807,10 +1078,59 @@ impl crate::Engine {
         Ok(done)
     }
 
+    /// Mint the records of the late writes this member found, in the transaction that found them (see [`Self::mint_out_loss_in_txn`]).
+    /// The cells of one document that one window judges are minted from the one that ranks highest down, and only `K` of them: the
+    /// others are outranked by `K` cells that are entries every member will hold, so no member keeps them whichever way they come, and
+    /// a late insert of a hundred fields is `K` records, not a hundred (the rest are counted as refused).
+    fn mint_found(
+        &self,
+        txn: &WriteTxn<'_>,
+        mut found: Vec<(kimmy_core::DocId, OutLoss)>,
+    ) -> Result<()> {
+        if found.iter().any(|(_, loss)| loss.cell.is_some()) {
+            let name_of = |loss: &OutLoss| CollectionId::derive(&loss.db, &loss.name);
+            let mut ranked = Vec::with_capacity(found.len());
+            for (id, loss) in found {
+                let window = window_of(&key_of(name_of(&loss), &loss, &id)?, &loss)?;
+                ranked.push((crate::docs::doc_key(&id)?, window, id, loss));
+            }
+            ranked.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| {
+                        a.1.as_ref().map(|w| w.prefix).cmp(&b.1.as_ref().map(|w| w.prefix))
+                    })
+                    .then_with(|| b.1.as_ref().map(|w| &w.rank).cmp(&a.1.as_ref().map(|w| &w.rank)))
+            });
+            let mut kept: Vec<(kimmy_core::DocId, OutLoss)> = Vec::with_capacity(ranked.len());
+            let mut run: Option<([u8; WINDOW_LEN], usize)> = None;
+            for (_, window, id, loss) in ranked {
+                if let Some(window) = &window {
+                    let seen = match run {
+                        Some((prefix, seen)) if prefix == window.prefix => seen,
+                        _ => 0,
+                    };
+                    run = Some((window.prefix, seen + 1));
+                    if seen >= window.cap {
+                        txn.note_out_loss_dropped(Dropped::Outranked);
+                        continue;
+                    }
+                }
+                kept.push((id, loss));
+            }
+            found = kept;
+        }
+        for (id, loss) in found {
+            self.mint_out_loss_in_txn(txn, &id, loss)?;
+        }
+        Ok(())
+    }
+
     /// Mint the record of a late write this member found, in the transaction that found it (ADR-272, decision 8): under this member's
     /// origin, above everything it has witnessed, appended and served onward, and entered into this member's state. A record this member
-    /// holds already, in effect or waiting for its physical's burial, is not minted again: `None`. The transaction's commit flushes on
-    /// its own, as every swap mint's does, and counts the record (`kimmy_out_loss_records_total{kind="late_write"}`) once it has landed.
+    /// holds already, in effect or waiting for its physical's burial, is not minted again: `None`. Nor is one that the window of its
+    /// document refuses: when `K` records in effect outrank a `field` cell, they are entries every member will hold, so every member
+    /// refuses the cell too, and this one makes no entry for it (counted). The transaction's commit flushes on its own, as every swap
+    /// mint's does, and counts the record (`kimmy_out_loss_records_total{kind="late_write"}`) once it has landed.
     pub(crate) fn mint_out_loss_in_txn(
         &self,
         txn: &WriteTxn<'_>,
@@ -818,8 +1138,14 @@ impl crate::Engine {
         loss: OutLoss,
     ) -> Result<Option<OplogEntry>> {
         let name = CollectionId::derive(&loss.db, &loss.name);
-        let key = record_key(name, &crate::docs::doc_key(id)?, &[], &loss.loser);
+        let key = key_of(name, &loss, id)?;
         if holds(txn, &key, loss.physical)? {
+            return Ok(None);
+        }
+        if let Some(window) = window_of(&key, &loss)?
+            && let Err(dropped) = judge_window(txn, &window)?
+        {
+            txn.note_out_loss_dropped(dropped);
             return Ok(None);
         }
         let entry = OplogEntry {

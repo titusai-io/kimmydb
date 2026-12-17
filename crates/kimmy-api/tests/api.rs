@@ -11973,6 +11973,8 @@ async fn the_metrics_body_exposes_exactly_these_series_in_exactly_this_order() {
         "kimmy_out_swaps_total",
         "kimmy_out_loss_records_total",
         "kimmy_out_loss_records_total",
+        "kimmy_out_loss_records_dropped_total",
+        "kimmy_out_loss_records_dropped_total",
         "kimmy_out_buried_total",
         "kimmy_out_buried_total",
         "kimmy_out_buried_total",

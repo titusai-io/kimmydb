@@ -62,6 +62,7 @@ fn the_record_of(write: &OplogEntry, image: Option<bson::Document>, cut: bool) -
         loser: write.stamp,
         image: image.map(|image| bson::serialize_to_vec(&image).unwrap()),
         cut,
+        cell: None,
     }
 }
 

@@ -77,6 +77,7 @@ fn the_swap_entries(wall_ms: u64) -> Vec<(&'static str, OplogEntry)> {
                     ),
                     image: Some(vec![1, 2, 3]),
                     cut: false,
+                    cell: None,
                 })
                 .unwrap(),
             ),

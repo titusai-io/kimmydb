@@ -6091,6 +6091,7 @@ pub(crate) mod tests {
             loser: Stamp::new(Hlc::new(5, 0), NodeId::from_bytes([3; 16]), Epoch::ZERO),
             image: Some(bson::serialize_to_vec(&bson::doc! { "_id": 1_i64, "v": "late" }).unwrap()),
             cut: false,
+            cell: None,
         };
         OplogEntry {
             body: Some(bson::serialize_to_vec(&loss).unwrap()),

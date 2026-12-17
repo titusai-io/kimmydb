@@ -81,6 +81,11 @@ pub(crate) enum BuryCause {
 /// The kinds of loss record of a swap, in the order `kimmy_out_loss_records_total{kind}` renders them. `snapshot_delete` is reserved.
 pub const OUT_LOSS_KINDS: [&str; 2] = ["late_write", "snapshot_delete"];
 
+/// Why a loss record of a swap's `field` cell was not kept, in the order `kimmy_out_loss_records_dropped_total{reason}` renders them:
+/// `outranked` (its document's window held `K` records that outrank it, so it was refused where it entered, or was never made) and
+/// `evicted` (a record that outranks it entered a full window and it was the least).
+pub const OUT_LOSS_DROP_REASONS: [&str; 2] = ["outranked", "evicted"];
+
 /// What an open reads, or makes, of who this member is; see `Engine::load_identity`.
 struct Identity {
     node_id: NodeId,
@@ -420,6 +425,9 @@ pub struct Engine {
     /// Loss records of a swap minted on this member (`kimmy_out_loss_records_total{kind}`, [`OUT_LOSS_KINDS`]): moved by the commit of
     /// a transaction that minted one ([`WriteTxn::note_out_loss_minted`]). `snapshot_delete` is reserved.
     out_loss_records: [std::sync::atomic::AtomicU64; 2],
+    /// Loss records of a swap's `field` cells this member did not keep (`kimmy_out_loss_records_dropped_total{reason}`,
+    /// [`OUT_LOSS_DROP_REASONS`]): moved by the commit of a transaction that refused or evicted one ([`WriteTxn::note_out_loss_dropped`]).
+    out_loss_dropped: [std::sync::atomic::AtomicU64; 2],
     /// The queue for the single writer (ADR-151). Taken before redb's own
     /// writer lock, held for the life of the [`WriteTxn`], and released when
     /// the transaction commits, aborts or is dropped. Two things redb's lock
@@ -1394,6 +1402,9 @@ pub(crate) struct WriteTxn<'a> {
     /// The swap loss records this transaction minted (ADR-272, decision 8): added to `kimmy_out_loss_records_total{kind="late_write"}`
     /// by [`Self::commit`] once the inner commit has succeeded, and by nothing else, so an aborted or dropped transaction adds none.
     out_loss_minted: std::sync::atomic::AtomicU64,
+    /// The swap loss records of `field` cells this transaction refused or evicted, by reason ([`OUT_LOSS_DROP_REASONS`]): added to
+    /// `kimmy_out_loss_records_dropped_total` by [`Self::commit`] once the inner commit has succeeded, and by nothing else.
+    out_loss_dropped: [std::sync::atomic::AtomicU64; 2],
     /// Whether this transaction minted a swap entry where it could not ask for its own flush: a mint inside the commit's settle pass
     /// holds the transaction by a shared reference. [`Self::commit`] flushes it on its own then ([`Self::commits_flushed`]).
     flush_owed: std::sync::atomic::AtomicBool,
@@ -1622,6 +1633,12 @@ impl WriteTxn<'_> {
         self.out_loss_written.lock().push(entry);
     }
 
+    /// Note a swap's loss record of a `field` cell that this transaction refused at its window, or evicted from it: the commit counts it
+    /// once it has landed.
+    pub(crate) fn note_out_loss_dropped(&self, dropped: crate::out_loss::Dropped) {
+        self.out_loss_dropped[dropped.index()].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Note an entry about a swap's loss record this transaction wrote, for the commit to publish once it has landed.
     pub(crate) fn note_out_loss_written(&self, entry: OplogEntry) {
         self.out_loss_written.lock().push(entry);
@@ -1822,6 +1839,13 @@ impl WriteTxn<'_> {
             if out_loss_minted > 0 {
                 engine.out_loss_records[0]
                     .fetch_add(out_loss_minted, std::sync::atomic::Ordering::Relaxed);
+            }
+            for (reason, dropped) in self.out_loss_dropped.iter().enumerate() {
+                let dropped = dropped.load(std::sync::atomic::Ordering::Relaxed);
+                if dropped > 0 {
+                    engine.out_loss_dropped[reason]
+                        .fetch_add(dropped, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             let out_loss_written = std::mem::take(&mut *self.out_loss_written.lock());
             if !out_loss_written.is_empty() {
@@ -2546,6 +2570,7 @@ impl Engine {
             abandon_rechecks: std::sync::atomic::AtomicU64::new(0),
             stages_made_this_run: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
             out_loss_records: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+            out_loss_dropped: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
             writer_gate: WriterGate::new(),
             writer_hold: Arc::new(crate::writer_hold::WriterHoldWord::new()),
             writer_wait_buckets: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
@@ -3614,6 +3639,18 @@ impl Engine {
             .enumerate()
             .map(|(slot, kind)| {
                 (*kind, self.out_loss_records[slot].load(std::sync::atomic::Ordering::Relaxed))
+            })
+            .collect()
+    }
+
+    /// Loss records of a swap's `field` cells this member did not keep since start, by reason, in the order of
+    /// [`OUT_LOSS_DROP_REASONS`].
+    pub fn out_loss_dropped(&self) -> Vec<(&'static str, u64)> {
+        OUT_LOSS_DROP_REASONS
+            .iter()
+            .enumerate()
+            .map(|(slot, reason)| {
+                (*reason, self.out_loss_dropped[slot].load(std::sync::atomic::Ordering::Relaxed))
             })
             .collect()
     }
@@ -6320,6 +6357,7 @@ impl Engine {
             live_counts: Default::default(),
             loss_minted: Default::default(),
             out_loss_minted: std::sync::atomic::AtomicU64::new(0),
+            out_loss_dropped: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
             flush_owed: std::sync::atomic::AtomicBool::new(false),
             out_loss_written: Default::default(),
             burials: Default::default(),

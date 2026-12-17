@@ -93,7 +93,7 @@ fn path_text(at: &LossAt) -> Value {
 }
 
 /// The lost value as JSON.
-fn loser_value_json(value: &LossValue) -> Value {
+pub(crate) fn loser_value_json(value: &LossValue) -> Value {
     match value {
         LossValue::Value(v) | LossValue::CutValue(v) => value_json(v),
         LossValue::Total(Num::Decimal128(bytes)) => {

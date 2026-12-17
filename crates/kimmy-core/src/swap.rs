@@ -191,6 +191,81 @@ pub struct OutLoss {
     /// Whether `image` was cut: part of the record, so two members that cut one image to equal
     /// bytes hold one record.
     pub cut: bool,
+    /// The lost cell of a `field` physical's document. `None` for a `document` physical, whose record names the document whole by
+    /// `image`; for a `field` physical `image` is `None` and `cut` says whether the cell's value was cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell: Option<OutCell>,
+}
+
+impl OutLoss {
+    /// A `document` physical's record of a lost write: no cell.
+    pub fn of_document(
+        db: &str,
+        name: &str,
+        physical: crate::CollectionId,
+        loser: Stamp,
+        image: Option<Vec<u8>>,
+        cut: bool,
+    ) -> Self {
+        OutLoss { db: db.into(), name: name.into(), physical, loser, image, cut, cell: None }
+    }
+
+    /// A `field` physical's record of one lost cell: `cap` is the loss cap `K` of the physical the write was addressed to; the cell is cut
+    /// already (as `merge_state::late_cells` gives it), so `cut` is whether its value is one of the `Cut*` forms.
+    pub fn of_cell(
+        db: &str,
+        name: &str,
+        physical: crate::CollectionId,
+        loser: Stamp,
+        cap: u16,
+        at: &crate::merge_state::LossAt,
+        value: Option<&crate::merge_state::LossValue>,
+    ) -> Self {
+        use crate::merge_state::LossValue;
+        let cut = matches!(value, Some(LossValue::CutValue(_) | LossValue::CutFields(_)));
+        OutLoss {
+            db: db.into(),
+            name: name.into(),
+            physical,
+            loser,
+            image: None,
+            cut,
+            cell: Some(OutCell::new(cap, at, value)),
+        }
+    }
+}
+
+/// The cell of a `field` document that a loss record names: where it is in the document and the value it kept, in the merge state's
+/// compact form (so the cut is the one Q7 cuts a record's value by), with `K`, the loss cap of the physical the lost write was addressed
+/// to. A document's out-records are windowed per `K` (decision 8): the cap travels with the record, so a member that holds the record
+/// judges it by the physical's own `K` without reading the physical's options.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutCell {
+    /// `K` of the physical the lost write was addressed to, fixed for the life of that physical.
+    pub cap: u16,
+    /// [`crate::merge_state::MergeState::encode_loss_cell`] of the place and the value.
+    #[serde(with = "serde_bytes")]
+    pub cell: Vec<u8>,
+}
+
+impl OutCell {
+    pub fn new(
+        cap: u16,
+        at: &crate::merge_state::LossAt,
+        value: Option<&crate::merge_state::LossValue>,
+    ) -> Self {
+        OutCell { cap, cell: crate::merge_state::MergeState::encode_loss_cell(at, value) }
+    }
+
+    /// Where the cell is and what it kept, `None` for a delete's value. A cell that does not decode is damaged.
+    pub fn parts(
+        &self,
+    ) -> Result<
+        (crate::merge_state::LossAt, Option<crate::merge_state::LossValue>),
+        crate::merge_state::DecodeError,
+    > {
+        crate::merge_state::MergeState::decode_loss_cell(&self.cell)
+    }
 }
 
 /// The image a `document` collection's loss record keeps of a lost post-image, and whether it was cut (ADR-272, decision 8): the
@@ -441,6 +516,7 @@ mod tests {
             loser: stamp(),
             image: Some(vec![1, 2, 3]),
             cut: true,
+            cell: None,
         };
         let bytes = bson::serialize_to_vec(&cut).unwrap();
         assert_eq!(bson::deserialize_from_slice::<OutLoss>(&bytes).unwrap(), cut);

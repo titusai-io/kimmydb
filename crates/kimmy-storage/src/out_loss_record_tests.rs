@@ -18,30 +18,30 @@ use crate::gone_arm_guard_tests::{everything, window};
 use crate::out_loss::{Carried, Record};
 use crate::{Engine, WriterHolder};
 
-const DB: &str = "app";
-const NAME: &str = "orders";
+pub(crate) const DB: &str = "app";
+pub(crate) const NAME: &str = "orders";
 const STAGE: &str = "orders.__stg.a1";
 
-fn engine_at(path: &std::path::Path) -> Engine {
+pub(crate) fn engine_at(path: &std::path::Path) -> Engine {
     Engine::open(&path.join("kimmy.redb")).unwrap()
 }
 
-fn engine() -> (Engine, tempfile::TempDir) {
+pub(crate) fn engine() -> (Engine, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     (engine_at(dir.path()), dir)
 }
 
-fn identity() -> CollectionId {
+pub(crate) fn identity() -> CollectionId {
     CollectionId::derive(DB, NAME)
 }
 
 /// The stamp of a lost write, from an origin none of the members here is.
-fn lost(wall_ms: u64) -> Stamp {
+pub(crate) fn lost(wall_ms: u64) -> Stamp {
     Stamp::new(Hlc::new(wall_ms, 0), NodeId::from_bytes([3; 16]), Epoch::ZERO)
 }
 
 /// The record of the write stamped `loser`, addressed to `physical`, of `app.orders`.
-fn loss(physical: CollectionId, loser: Stamp) -> OutLoss {
+pub(crate) fn loss(physical: CollectionId, loser: Stamp) -> OutLoss {
     OutLoss {
         db: DB.into(),
         name: NAME.into(),
@@ -49,11 +49,12 @@ fn loss(physical: CollectionId, loser: Stamp) -> OutLoss {
         loser,
         image: Some(bson::serialize_to_vec(&doc! { "_id": 7i64, "v": "late" }).unwrap()),
         cut: false,
+        cell: None,
     }
 }
 
 /// `e` mints the record of `found` for document 7 in a transaction of its own, which commits.
-fn mint(e: &Engine, found: OutLoss) -> Option<OplogEntry> {
+pub(crate) fn mint(e: &Engine, found: OutLoss) -> Option<OplogEntry> {
     let txn = e.begin_write(WriterHolder::Replication).unwrap();
     let minted = e.mint_out_loss_in_txn(&txn, &DocId::Int64(7), found).unwrap();
     txn.commit().unwrap();
@@ -61,7 +62,7 @@ fn mint(e: &Engine, found: OutLoss) -> Option<OplogEntry> {
 }
 
 /// Every entry of `e`'s oplog, its own observations included (a peer is served none of them).
-fn oplog(e: &Engine) -> Vec<OplogEntry> {
+pub(crate) fn oplog(e: &Engine) -> Vec<OplogEntry> {
     let txn = e.db().begin_read().unwrap();
     let table = txn.open_table(crate::tables::OPLOG).unwrap();
     table
@@ -74,12 +75,12 @@ fn oplog(e: &Engine) -> Vec<OplogEntry> {
         .collect()
 }
 
-fn of_kind(e: &Engine, kind: OpKind) -> Vec<OplogEntry> {
+pub(crate) fn of_kind(e: &Engine, kind: OpKind) -> Vec<OplogEntry> {
     oplog(e).into_iter().filter(|entry| entry.kind == kind).collect()
 }
 
 /// The records `e` holds in `which`, each row judged.
-fn rows(e: &Engine, which: Carried) -> Vec<Record> {
+pub(crate) fn rows(e: &Engine, which: Carried) -> Vec<Record> {
     let txn = e.db().begin_read().unwrap();
     crate::out_loss::carried_rows(&txn, which)
         .unwrap()
@@ -92,17 +93,17 @@ fn rows(e: &Engine, which: Carried) -> Vec<Record> {
 }
 
 /// `kimmy_out_loss_records_total{kind="late_write"}` on `e`.
-fn late_writes(e: &Engine) -> u64 {
+pub(crate) fn late_writes(e: &Engine) -> u64 {
     e.out_loss_records().into_iter().find(|(kind, _)| *kind == "late_write").unwrap().1
 }
 
 /// The observation `e` wrote for each record that entered its state, as (document, body).
-fn told(e: &Engine) -> Vec<(Option<DocId>, Option<Vec<u8>>)> {
+pub(crate) fn told(e: &Engine) -> Vec<(Option<DocId>, Option<Vec<u8>>)> {
     of_kind(e, OpKind::OutReplaced).into_iter().map(|entry| (entry.doc_id, entry.body)).collect()
 }
 
 /// A member that holds `orders` with document 7 in it: the identity is alive here.
-fn holding_orders() -> (Engine, tempfile::TempDir) {
+pub(crate) fn holding_orders() -> (Engine, tempfile::TempDir) {
     let (e, dir) = engine();
     let orders = e.create_collection(DB, NAME).unwrap();
     e.insert(&orders, doc! { "_id": 7i64, "v": "kept" }).unwrap();
@@ -406,7 +407,7 @@ fn an_open_puts_in_effect_a_waiting_record_whose_physical_is_buried() {
 }
 
 /// A whole-database pull of `from` into `to`, page by page until it completes.
-fn pull(from: &Engine, to: &Engine) {
+pub(crate) fn pull(from: &Engine, to: &Engine) {
     let mut progress = crate::SnapshotProgress::whole_database();
     while !progress.is_complete() {
         let page = from.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
@@ -415,7 +416,7 @@ fn pull(from: &Engine, to: &Engine) {
 }
 
 /// Whether `e` holds the entry stamped `stamp` under a held mark (`OPLOG_HELD`).
-fn marked(e: &Engine, stamp: &Stamp) -> bool {
+pub(crate) fn marked(e: &Engine, stamp: &Stamp) -> bool {
     let txn = e.db().begin_read().unwrap();
     txn.open_table(crate::tables::OPLOG_HELD)
         .unwrap()
@@ -425,7 +426,10 @@ fn marked(e: &Engine, stamp: &Stamp) -> bool {
 }
 
 /// The records `e` holds in `which`, as two members' tables are compared: each record's key and body, and not the entry it came in.
-fn table(e: &Engine, which: Carried) -> Vec<([u8; crate::out_loss::RECORD_KEY_LEN], OutLoss)> {
+pub(crate) fn table(
+    e: &Engine,
+    which: Carried,
+) -> Vec<([u8; crate::out_loss::RECORD_KEY_LEN], OutLoss)> {
     rows(e, which).into_iter().map(|record| (record.key, record.loss)).collect()
 }
 

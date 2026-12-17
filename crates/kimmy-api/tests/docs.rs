@@ -565,6 +565,7 @@ fn nothing_the_endpoint_exposes_depends_on_the_engine_readings() {
         out_swaps: 0,
         out_buried: Vec::new(),
         out_loss_records: Vec::new(),
+        out_loss_dropped: Vec::new(),
         out_vector_config_discarded: 0,
         register_state_skipped_busy: 0,
         snapshot_documents_skipped: Vec::new(),

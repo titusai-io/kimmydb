@@ -765,6 +765,47 @@ impl MergeState {
         }
     }
 
+    /// The compact form of one lost cell: where it is (the whole document, or a field's path) and the value its record keeps, or none (a
+    /// delete keeps nothing). What a swap's loss record of a `field` collection's cell carries, so two members that cut one cell to equal
+    /// bytes hold one record.
+    pub fn encode_loss_cell(at: &LossAt, value: Option<&LossValue>) -> Vec<u8> {
+        let mut w = W::scanning();
+        match at {
+            LossAt::Document => w.u8(0),
+            LossAt::Field(p) => {
+                w.u8(1);
+                w.path(p);
+            }
+        }
+        match value {
+            None => w.u8(0),
+            Some(v) => {
+                w.u8(1);
+                w.loss_value(v);
+            }
+        }
+        w.out
+    }
+
+    /// The inverse of [`MergeState::encode_loss_cell`]: refuses bytes it does not account for.
+    pub fn decode_loss_cell(bytes: &[u8]) -> Result<(LossAt, Option<LossValue>), DecodeError> {
+        let mut r = R::new(bytes);
+        let at = match r.u8()? {
+            0 => LossAt::Document,
+            1 => LossAt::Field(r.path()?),
+            t => return Err(DecodeError::BadTag(t)),
+        };
+        let value = match r.u8()? {
+            0 => None,
+            1 => Some(r.loss_value()?),
+            t => return Err(DecodeError::BadTag(t)),
+        };
+        if !r.rest.is_empty() {
+            return Err(DecodeError::NotCanonical);
+        }
+        Ok((at, value))
+    }
+
     /// The inverse of [`MergeState::encode_compact`].
     pub fn decode_compact(bytes: &[u8]) -> Result<MergeState, DecodeError> {
         let mut r = R::new(bytes);

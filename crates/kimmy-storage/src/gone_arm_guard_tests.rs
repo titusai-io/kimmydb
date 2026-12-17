@@ -65,9 +65,14 @@ pub(crate) struct World {
 }
 
 pub(crate) fn world() -> World {
+    world_of(MergePolicy::Document)
+}
+
+/// [`world`], with a stage of `policy`.
+pub(crate) fn world_of(policy: MergePolicy) -> World {
     let (a, dir) = engine();
     let deadline = Hlc::new(physical_now_ms() + 60_000, 0);
-    a.create_stage(DB, STAGE, MergePolicy::Document, deadline).unwrap();
+    a.create_stage(DB, STAGE, policy, deadline).unwrap();
     let creation = everything(&a)
         .into_iter()
         .find(|e| e.kind == OpKind::CreateCollection && e.collection == stage_id())

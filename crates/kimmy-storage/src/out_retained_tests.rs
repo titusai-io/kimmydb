@@ -45,7 +45,7 @@ fn told(e: &Engine) -> usize {
 }
 
 /// The one page of an empty sender that holds `docs` and `deletes`: what a sender that holds those and nothing else sends.
-fn page_of(
+pub(crate) fn page_of(
     sender: &Engine,
     docs: Vec<SnapshotDoc>,
     deletes: Vec<SnapshotTombstone>,
@@ -60,7 +60,7 @@ fn page_of(
     page
 }
 
-fn apply(to: &Engine, from: &Engine, page: &SnapshotPage) {
+pub(crate) fn apply(to: &Engine, from: &Engine, page: &SnapshotPage) {
     let mut progress = crate::SnapshotProgress::whole_database();
     to.apply_snapshot_page(from.node_id(), &mut progress, page).expect("the page applies");
 }

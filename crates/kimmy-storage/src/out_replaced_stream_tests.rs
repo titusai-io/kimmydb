@@ -175,6 +175,7 @@ async fn a_collection_stream_is_told_only_for_the_database_and_the_name_it_serve
         loser: bind.stamp,
         image: None,
         cut: false,
+        cell: None,
     };
     let observation = kimmy_core::OplogEntry {
         stamp: bind.stamp,
