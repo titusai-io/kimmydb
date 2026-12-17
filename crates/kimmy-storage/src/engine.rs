@@ -6255,6 +6255,12 @@ impl Engine {
         &self.db
     }
 
+    /// Whether the expiry pass holds the writer now, for a test that asks where a check was made.
+    #[cfg(test)]
+    pub(crate) fn writer_held_by_expiry(&self) -> bool {
+        self.writer_hold.reading().is_some_and(|hold| hold.holder == WriterHolder::Expiry)
+    }
+
     /// Begin a counted write transaction, held as `holder`.
     ///
     /// Every write an open engine performs goes through here rather than
