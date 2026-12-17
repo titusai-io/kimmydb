@@ -16,6 +16,10 @@ breaking changes and says so here; a `0.x.PATCH` bump never does.
 
 - **Index-ordered scans and early-stop sorted `find` and `aggregate`.** When a non-multikey secondary index with no unkeyed documents matches a `find` query's `sort` order or an aggregation pipeline's leading `$sort` (forward or reverse, after any leading equality prefix, covering every remaining index field so `_id` tie-breaking matches an unindexed sort), `find` streams candidates directly from the index and stops after `skip + limit` matches instead of scanning every match into `TopK`, and `aggregate` elides the leading `$sort` so downstream streaming stages (such as `$skip` + `$limit` or `$group`) consume the sorted stream directly and stop early. `explain` reports `"sortByIndex": true` (`explain.sortByIndex` for `find`, `explain.source.sortByIndex` for `aggregate`) when an index satisfies the sort. Multikey indexes, indexes with unkeyed documents, partial indexes not implied by the filter, and non-uniform compound sort directions fall back automatically to in-memory sorting.
 
+### Changed
+
+- **Drop purger hardening and structured hold logging.** `prioritise_purge` no longer jumps or re-enqueues the collection id that the drop purger is already actively purging, avoiding pointless segment restarts under create retries; `collection_range_is_empty` skips opening the vector-aside tables when no records are held aside. The purger now emits a once-a-minute blocked-chunk watchdog `INFO` line (`the drop purger is still waiting inside one chunk`), reports held-back ids on cadence mid-turn during long purges, caps per-id held-back lines at 10 per pass with a flood summary line, and logs `hold_state` (`none`, `deferred`, `indefinite`, `unknown`) alongside numeric `ahead_ms` instead of a mixed string field.
+
 ## 0.65.1 - 2026-12-18
 
 A no-wipe patch: the storage schema stays **15**, the cluster protocol stays **7**, and the storage engine stays **redb 5.0**. Stop every member and start them all on the new build; a cluster still runs one release. See [Upgrades](docs/operations.md#upgrades).
