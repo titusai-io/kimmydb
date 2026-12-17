@@ -1655,20 +1655,23 @@ fn names_value(db: &str, logical: &str, physical: &str) -> Vec<u8> {
 }
 
 /// Look up `(db, logical, physical)` for `id` in `REGISTER_NAMES` inside a read transaction.
-/// Returns `Ok(None)` if the table does not exist, no row is stored for `id`, or the row cannot
-/// be decoded.
+/// Returns `Ok(None)` if the table does not exist or no row is stored for `id`. A table that
+/// cannot be opened, or a row that cannot be decoded, is an error: a damaged names row is not
+/// the absence of one.
 pub(crate) fn names_for_id_read(
     txn: &redb::ReadTransaction,
     id: CollectionId,
 ) -> Result<Option<(String, String, String)>> {
-    let Ok(names) = txn.open_table(tables::REGISTER_NAMES) else {
-        return Ok(None);
+    let names = match txn.open_table(tables::REGISTER_NAMES) {
+        Ok(names) => names,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(e) => return Err(e.into()),
     };
     let key = id.0.to_be_bytes();
     let Some(raw) = names.get(key.as_slice())? else {
         return Ok(None);
     };
-    Ok(names_of(&key, raw.value()).ok())
+    names_of(&key, raw.value()).map(Some).map_err(corrupt)
 }
 
 /// The database, logical name and physical a names row holds, or why the row is damaged: of the wrong shape, a name that is not text, or
@@ -3150,6 +3153,17 @@ pub(crate) fn remove_stage_row_for_test(engine: &crate::Engine, physical: Collec
     txn.open_table(tables::REGISTER_STAGES)
         .unwrap()
         .remove(physical.0.to_be_bytes().as_slice())
+        .unwrap();
+    txn.commit().unwrap();
+}
+
+/// Test only: store `value` as the names row of `id`, whatever shape it has, as a damaged store would hold it.
+#[cfg(test)]
+pub(crate) fn write_names_row_for_test(engine: &crate::Engine, id: CollectionId, value: &[u8]) {
+    let txn = engine.begin_write(crate::WriterHolder::Ddl).unwrap();
+    txn.open_table(tables::REGISTER_NAMES)
+        .unwrap()
+        .insert(id.0.to_be_bytes().as_slice(), value)
         .unwrap();
     txn.commit().unwrap();
 }
