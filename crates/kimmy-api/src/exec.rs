@@ -2968,8 +2968,14 @@ async fn finish_outcome(
                 "count": 0,
                 "out": { "inserted": inserted, "commits": commits },
             });
-            if let Some(confirmation) = confirm_ddl(state, bind_stamp).await? {
-                body["confirmation"] = confirmation;
+            // The binding has committed: a confirmation that cannot be read is a body without one, never a failed `$out`.
+            match confirm_ddl(state, bind_stamp).await {
+                Ok(Some(confirmation)) => body["confirmation"] = confirmation,
+                Ok(None) => {}
+                Err(e) => tracing::warn!(
+                    error = %e.message,
+                    "the confirmation of a binding that has committed could not be read; the answer carries none"
+                ),
             }
             Ok((Answer::Json(body), stats, None))
         }
