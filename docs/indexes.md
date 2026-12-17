@@ -121,15 +121,21 @@ charged to the node's memory pool and refused `413` past the request limit
 ([Operations](operations.md#aggregation-memory)). `explain` reports the
 entries read as `indexEntriesRead`, beside the documents examined.
 
-**Sorted `find` can stream in index order too.** When a non-multikey index with
-no unkeyed documents satisfies the query's `sort` (either directly or in
-reverse, after any leading equality prefix, with every remaining index field
-covered so `_id` tie-breaking agrees with an unindexed sort), `find` streams
-candidates straight off the index and stops after `skip + limit` matching
-documents instead of scanning every match into an in-memory `TopK` heap.
-`explain` reports `"sortByIndex": true` when that path runs; multikey indexes,
-indexes holding unkeyed documents, and sorts whose directions cannot be read
-uniformly forward or backward fall back automatically to in-memory sorting.
+**Sorted `find` and leading `$sort` in `aggregate` can stream in index order too.**
+When a non-multikey index with no unkeyed documents satisfies a `find`'s `sort`
+or an aggregation's leading `$sort` (directly after any leading `$match`, either
+forward or uniformly reversed after any leading equality prefix, with every
+remaining index field covered so `_id` tie-breaking agrees with an unindexed
+sort), the executor streams candidates straight off the index without gathering
+keys or sorting in memory. A sorted `find` stops after `skip + limit` matching
+documents; an aggregation elides the `$sort` stage and feeds the remaining
+stages directly (so a trailing `$limit` or `$skip` + `$limit` stops the index
+walk early without materializing the source collection). `explain` reports
+`"sortByIndex": true` (on `explain` for `find` and on `explain.source` for
+`aggregate`) when that path is planned or runs; multikey indexes, indexes
+holding unkeyed documents, partial indexes not implied by the filter, and sorts
+whose directions cannot be read uniformly forward or backward fall back
+automatically to in-memory sorting.
 
 A **write** is the exception to "streamed": an `update`, `delete` or `find_and_modify`
 whose filter an index serves matches inside the write transaction, under the node's

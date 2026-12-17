@@ -68,19 +68,45 @@ pub fn aggregate_explain_with_limits(
     let (source, consumed) = match stages.first() {
         Some(Stage::VectorSearch(spec)) => (vector_source(&meta, spec), 1),
         _ => {
-            let (filter, consumed) = match aggregate::leading_match(&stages[..body]) {
+            let (filter, mut consumed) = match aggregate::leading_match(&stages[..body]) {
                 Some((filter, consumed)) => (filter, consumed),
                 None => (kimmy_query::Filter::AlwaysTrue, 0),
             };
-            let access = exec::plan_access(&filter, &meta.indexes);
-            let mut source = QueryStats::planned(&access).plan_json();
+            let sort_plan = match stages[consumed..body].first() {
+                Some(Stage::Sort(sort_keys)) => {
+                    exec::plan_sort_access(&filter, sort_keys, &meta.indexes)
+                }
+                _ => None,
+            };
+            let (access, sort_by_index) = match sort_plan {
+                Some((plan, _)) => {
+                    consumed += 1;
+                    (Access::Index(plan), true)
+                }
+                None => (exec::plan_access(&filter, &meta.indexes), false),
+            };
+            let mut planned = QueryStats::planned(&access);
+            planned.sort_by_index = sort_by_index;
+            let mut source = planned.plan_json();
             source["stages"] = json!(consumed);
-            describe_source(&mut source, &access, &stages[consumed..body], limits.max_documents);
-            // The one way a plan is overtaken: a range plan that intersected both
-            // ends is re-read against the index's multikey flag in the snapshot the
-            // scan runs in, and falls back to a collection scan if a write has made
-            // the index multikey since the plan was chosen.
-            if matches!(&access, Access::Index(p) if p.both_bounds) {
+            describe_source(
+                &mut source,
+                &access,
+                sort_by_index,
+                &stages[consumed..body],
+                limits.max_documents,
+            );
+            // The ways a plan can be overtaken inside the read snapshot: an index-ordered
+            // sort re-checks multikey and unkeyed status (falling back to in-memory $sort),
+            // and a range plan that intersected both ends re-checks multikey (falling back
+            // to a collection scan).
+            if sort_by_index {
+                source["note"] = json!(
+                    "this index-ordered sort is re-checked when the scan runs and falls back to \
+                     sorting in memory if the index has become multikey or holds unkeyed \
+                     documents since"
+                );
+            } else if matches!(&access, Access::Index(p) if p.both_bounds) {
                 source["note"] = json!(
                     "this range plan is re-checked when the scan runs and falls back to a \
                      collection scan if the index has become multikey since"
@@ -164,7 +190,13 @@ pub fn database_explain(
 /// takes the source a document at a time ([`pipeline::streams_source`]), what the pipeline
 /// takes of it when that is known ([`pipeline::source_bound`]), and whether the access path is
 /// an index range read in `_id` order, which holds its keys.
-fn describe_source(source: &mut Value, access: &Access, chain: &[Stage], max_documents: usize) {
+fn describe_source(
+    source: &mut Value,
+    access: &Access,
+    sort_by_index: bool,
+    chain: &[Stage],
+    max_documents: usize,
+) {
     let streams = pipeline::streams_source(chain);
     let nothing = streams && pipeline::takes_nothing(chain);
     source["streams"] = json!(streams);
@@ -194,8 +226,9 @@ fn describe_source(source: &mut Value, access: &Access, chain: &[Stage], max_doc
     }
     // An index range that is not one complete key (or a union of them) delivers its documents
     // in key order, not `_id` order, so a read in `_id` order collects the keys of the range.
-    // A pipeline that takes nothing reads none of it.
-    if !nothing && matches!(access, Access::Index(plan) if !plan.exact) {
+    // A pipeline that takes nothing reads none of it, and an index-ordered sort streams
+    // directly in key order without gathering keys.
+    if !nothing && !sort_by_index && matches!(access, Access::Index(plan) if !plan.exact) {
         let keys = "charged to the request's memory as `the index range of $match`, and a range \
                     too large is refused 413";
         let read = "read whole, in time proportional to the range, to deliver its documents in \
@@ -1108,8 +1141,25 @@ mod tests {
             ["$group", "$limit 3", "$project"]
         );
         assert_eq!(
-            names(json!([{ "$sort": { "n": 1 } }, { "$project": { "n": 1 } }, { "$limit": 3 }])),
+            names(json!([{ "$sort": { "k": 1 } }, { "$project": { "k": 1 } }, { "$limit": 3 }])),
             ["$sort", "$limit 3", "$project"]
+        );
+        // When an index satisfies the leading `$sort`, the source consumes `$sort` and the moved
+        // `$limit` becomes the head of the remaining streaming stages.
+        let indexed_sort = explain(
+            &state,
+            &root(),
+            "a",
+            json!([{ "$sort": { "n": 1 } }, { "$project": { "n": 1 } }, { "$limit": 3 }]),
+        )
+        .unwrap();
+        assert_eq!(indexed_sort["explain"]["source"]["sortByIndex"], json!(true));
+        assert_eq!(indexed_sort["explain"]["source"]["stages"], json!(1));
+        assert_eq!(indexed_sort["explain"]["source"]["sourceBound"], json!(3));
+        assert!(indexed_sort["explain"]["source"].get("indexRange").is_none());
+        assert_eq!(
+            names(json!([{ "$sort": { "n": 1 } }, { "$project": { "n": 1 } }, { "$limit": 3 }])),
+            ["$limit 3", "$project"]
         );
         assert_eq!(
             names(json!([{ "$match": { "n": 1 } }, { "$limit": 3 }, { "$unwind": "$n" }])),
