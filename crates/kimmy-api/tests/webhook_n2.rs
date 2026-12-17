@@ -18189,7 +18189,8 @@ async fn a_lowered_removal_time_after_being_told_does_not_loop_and_still_tells_a
 /// registration's seed) with the coverage of what it scanned. That rewrite keeps the baseline: the receiver is told of no
 /// drop from before it registered, though the quiet passes wrote the record again.
 #[tokio::test]
-async fn a_first_delivery_behind_a_long_run_after_a_drop_and_a_remake_is_told_of_no_drop_before_it_registered() {
+async fn a_first_delivery_behind_a_long_run_after_a_drop_and_a_remake_is_told_of_no_drop_before_it_registered()
+ {
     let dir = tempfile::tempdir().unwrap();
     let state = state_for(&dir);
     document_orders(&state);

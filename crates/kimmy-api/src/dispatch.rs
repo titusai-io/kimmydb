@@ -13159,4 +13159,79 @@ pub(crate) mod tests {
             "CLAIM: B sends its own outReplaced of the late write; the receiver heard {sent:?}"
         );
     }
+    /// A first delivery's coverage of nothing is read from the member's own record only. B writes the swap's observation z and then
+    /// more than two windows of writes the subscription does not take; A takes them all, and its first-delivery passes walk past z
+    /// and write its coverage of nothing. B takes over before the receiver has been sent anything, and adopts A's record. CLAIM: B
+    /// sends z, which no member is ever sent but B's own. Planning from A's coverage as well would pass z, and nobody would send it.
+    #[tokio::test]
+    async fn a_member_that_takes_over_a_first_delivery_sends_its_observation_a_scan_of_the_old_owner_passed()
+     {
+        const RUN: i64 = 2 * (BATCH * 4) as i64 + 50;
+        let subscription = "wh_out_replaced_first_delivery_own_coverage";
+        let dirs = [
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        ];
+        let (w, a, b) = (
+            crate::state::tests::a_state(&dirs[0]),
+            crate::state::tests::a_state(&dirs[1]),
+            crate::state::tests::a_state(&dirs[2]),
+        );
+        w.engine.create_collection("shop", "orders").unwrap();
+        w.engine.create_collection("shop", "other").unwrap();
+        a.engine.apply_batch(&creations(&w)).unwrap();
+        b.engine.apply_batch(&creations(&w)).unwrap();
+        let (addr, receiver) = a_keeping_receiver().await;
+        register_seeded(&a, subscription, a_hook_listing(addr, &["insert", "outReplaced"]));
+        a_moment();
+
+        let (_pd, _peer, late) = a_swap_and_a_late_write(&b, 5);
+        let z = out_replaced_told(&b);
+        assert_eq!(z.len(), 1, "premise: B reported the late write once (its own observation z)");
+        let other = b.engine.get_collection("shop", "other").unwrap();
+        for id in 0..RUN {
+            b.engine.insert(&other, bson::doc! { "_id": id }).unwrap();
+        }
+        a.engine.apply_batch(&own_logged(&b)).unwrap();
+        for _ in 0..2 {
+            a_keeping_pass(&a, node(0xAA), &mut Backoff::default()).await;
+        }
+        assert!(
+            receiver.held().is_none() && receiver.heard().is_empty(),
+            "premise: nothing has been sent to the receiver: {:?}",
+            summary(&receiver.heard())
+        );
+        assert!(
+            own_coverage_of(&a, subscription, "")
+                .unwrap()
+                .is_some_and(|c| c.get(b.engine.origin()) >= z[0].stamp.hlc),
+            "premise: A's coverage of nothing passes z at B's origin"
+        );
+
+        b.engine.apply_batch(&own_logged(&a)).unwrap();
+        assert!(record_of(&b, subscription, &b).is_none(), "premise: B holds no record of its own");
+        assert!(
+            read_coverage(&b, subscription, "").unwrap().get(b.engine.origin()) >= z[0].stamp.hlc,
+            "premise: B holds A's coverage of nothing"
+        );
+        for _ in 0..4 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+        let id = crate::out_replaced_event::out_replaced_event_id(
+            orders_id(),
+            &DocId::Int64(5),
+            &late.stamp,
+        );
+        let sent: Vec<_> = receiver
+            .heard()
+            .iter()
+            .flat_map(|h| h.events())
+            .map(|e| (e["operationType"].clone(), e["eventId"].clone()))
+            .collect();
+        assert!(
+            sent.iter().any(|(_, e)| *e == id.as_str()),
+            "CLAIM: B sends its own outReplaced of the late write; the receiver heard {sent:?}"
+        );
+    }
 }
