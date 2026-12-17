@@ -3466,15 +3466,16 @@ paths:
                   type: array
                   description: |
                     Absent means every document operation: `insert`, `update`,
-                    `replace` and `delete`. `conflictResolved` is never in that
-                    default; a subscription is sent it only if it lists it, and
-                    only a collection whose `mergePolicy` is `field` can be
-                    subscribed to it (`400` otherwise). `invalidate` is not an
+                    `replace` and `delete`. `conflictResolved` and `outReplaced` are
+                    never in that default; a subscription is sent one only if it
+                    lists it, and only a collection whose `mergePolicy` is `field`
+                    can be subscribed to `conflictResolved` (`400` otherwise).
+                    `invalidate` is not an
                     operation to list: it is sent whatever this says (`400` if
                     listed).
                   items:
                     type: string
-                    enum: [insert, update, replace, delete, conflictResolved]
+                    enum: [insert, update, replace, delete, conflictResolved, outReplaced]
                 receiverToken:
                   type: boolean
                   default: false
@@ -5285,10 +5286,10 @@ components:
         url: { type: string }
         operations:
           type: array
-          description: Empty means every document operation; `conflictResolved` only if listed.
+          description: Empty means every document operation; `conflictResolved` and `outReplaced` only if listed.
           items:
             type: string
-            enum: [insert, update, replace, delete, conflictResolved]
+            enum: [insert, update, replace, delete, conflictResolved, outReplaced]
         receiverToken:
           type: boolean
           description: |
@@ -5554,6 +5555,51 @@ components:
                     stamp: { type: string }
                     valueOmitted: { const: true }
                     omittedReason: { enum: [payloadTooLarge, noReceiverToken] }
+        - type: object
+          title: outReplaced
+          description: |
+            A write to a collection that a replacing `$out` has since replaced, which the replacement
+            does not hold: a late write. Made by the member that finds it, once, when the record of it
+            enters that member's state, and only once the replaced collection is buried on that member.
+            At least once over the members' streams: deduplicate on `eventId`, which is the same on every
+            member for one lost write. The lost write is `(name, documentKey, loser.stamp)`. Not a
+            document change; the collection the name now serves is unchanged by it.
+          required: [operationType, eventId, resumeToken, clusterTime, name, documentKey, loser]
+          properties:
+            operationType:
+              const: outReplaced
+            eventId:
+              type: string
+              description: |
+                `or1-` and 64 hex digits: a SHA-256 over the name's id, the document key and the loser's
+                stamp. Not the stamp-shaped `eventId` of a webhook's document event.
+            resumeToken: { type: string }
+            clusterTime: { type: string }
+            name:
+              type: string
+              description: The collection the lost write was addressed to, as a client names it.
+            documentKey:
+              type: object
+              properties:
+                _id: {}
+            loser:
+              type: object
+              required: [stamp]
+              properties:
+                stamp: { type: string }
+            image:
+              type: [object, "null"]
+              description: |
+                The lost document as the record keeps it; `null` for a lost delete. Cut to its leading
+                whole fields when it is larger than the record keeps (`truncated`). A webhook leaves it out
+                where the event alone exceeds `webhooks.max_payload_bytes` (`imageOmitted: true`,
+                `omittedReason: payloadTooLarge`) and where its receiver keeps no token
+                (`omittedReason: noReceiverToken`).
+            truncated:
+              type: boolean
+              description: Fields were left out of `image` to fit the record.
+            imageOmitted: { const: true }
+            omittedReason: { enum: [payloadTooLarge, noReceiverToken] }
         - type: object
           title: invalidate
           description: |

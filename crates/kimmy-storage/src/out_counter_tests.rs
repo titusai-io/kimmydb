@@ -393,16 +393,46 @@ fn a_physical_this_member_never_held_is_not_counted_as_buried() {
 }
 
 #[test]
-fn the_loss_series_nothing_mints_yet_stays_at_zero() {
+fn a_swap_that_loses_no_write_leaves_the_loss_series_at_zero() {
     let w = world();
     let (m, _d) = member_with(&[&w.s2]);
     window(&m, std::slice::from_ref(&w.bind_s2));
     assert_eq!(
         m.out_loss_records(),
         vec![("late_write", 0), ("snapshot_delete", 0)],
-        "no code mints a swap's loss record yet"
+        "a swap that makes no write late mints no record"
     );
     assert_eq!(buried(&m)[2], 0, "a binding abandons nothing: `orphan` stays 0");
+}
+
+/// A write addressed to the physical a swap replaced, stamped above the binding, is found by this member: `late_write` moves by one, and
+/// the same write again moves nothing. `snapshot_delete` stays 0.
+#[test]
+fn a_late_write_lost_to_a_swap_moves_kimmy_out_loss_records_total_by_one() {
+    let w = world();
+    let (m, _d) = member_with(&[&w.s2]);
+    window(&m, std::slice::from_ref(&w.bind_s2));
+    assert_eq!(m.out_loss_records(), vec![("late_write", 0), ("snapshot_delete", 0)], "premise");
+    let late = OplogEntry {
+        stamp: kimmy_core::Stamp::new(
+            Hlc::new(w.bind_s2.stamp.hlc.wall_ms + 5, 0),
+            kimmy_core::NodeId::from_bytes([5; 16]),
+            kimmy_core::Epoch::ZERO,
+        ),
+        kind: OpKind::Replace,
+        collection: kimmy_core::CollectionId::derive(DB, "orders"),
+        doc_id: Some(kimmy_core::DocId::Int64(1)),
+        body: Some(bson::serialize_to_vec(&bson::doc! { "_id": 1_i64, "v": "late" }).unwrap()),
+        meta: None,
+    };
+    window(&m, std::slice::from_ref(&late));
+    assert_eq!(m.out_loss_records(), vec![("late_write", 1), ("snapshot_delete", 0)]);
+    window(&m, std::slice::from_ref(&late));
+    assert_eq!(
+        m.out_loss_records(),
+        vec![("late_write", 1), ("snapshot_delete", 0)],
+        "the same write again is counted once"
+    );
 }
 
 /// A stage its creator abandons is buried at the abandon: `orphan` moves by one on the writer and by one on a member that meets the abandon

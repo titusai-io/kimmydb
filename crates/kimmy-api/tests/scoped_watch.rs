@@ -706,6 +706,78 @@ async fn a_bound_name_s_writes_reach_database_and_cluster_streams_under_the_name
     }
 }
 
+/// A write to the collection a bind replaced, stamped above the bind by a member that had not met it, is lost to the replacement and
+/// is reported: a database stream and a cluster stream are told an `outReplaced` event under the name, though the identity it was
+/// addressed to is buried and no register answer names it, and a stream of another database is told nothing.
+#[tokio::test]
+async fn a_write_a_bind_made_late_reaches_database_and_cluster_streams_as_an_out_replaced_event() {
+    use kimmy_core::{CollectionId, Hlc, OpKind, OplogEntry, Stamp, VersionVector};
+    let server = Server::start().await;
+    let root = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "orders"})).await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "other"})).await;
+    server.post("/v1/db/elsewhere/collections", Some(&root), json!({"name": "other"})).await;
+    let r = server
+        .post("/v1/db/shop/coll/orders/docs", Some(&root), json!({"_id": 1, "v": "old"}))
+        .await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    let mut database = server.open_watch("/v1/db/shop/watch", &root).await;
+    let mut cluster = server.open_watch("/v1/watch", &root).await;
+    let mut elsewhere = server.open_watch("/v1/db/elsewhere/watch", &root).await;
+    let (_peer_dir, peer, staged) = a_peer_s_filled_stage(STAGE);
+    server.engine.apply_batch(&staged).unwrap();
+    bind_the_stage(&server, &peer, &staged, STAGE);
+
+    let late = OplogEntry {
+        stamp: Stamp::new(
+            Hlc::new(kimmy_storage::physical_now_ms() + 20, 0),
+            peer.node_id(),
+            peer.epoch(),
+        ),
+        kind: OpKind::Replace,
+        collection: CollectionId::derive("shop", "orders"),
+        doc_id: Some(kimmy_core::DocId::Int64(1)),
+        body: Some(bson::serialize_to_vec(&bson::doc! { "_id": 1_i64, "v": "late" }).unwrap()),
+        meta: None,
+    };
+    let mut theirs = VersionVector::default();
+    theirs.observe(late.stamp);
+    let mine = server.engine.witnessed_vector().unwrap();
+    server
+        .engine
+        .apply_peer_window_into(
+            &theirs,
+            Some(&mine),
+            std::slice::from_ref(&late),
+            kimmy_storage::PeerWindow {
+                scanned_to: late.stamp.hlc,
+                exhausted: true,
+                passed_through: None,
+                asked_partial: false,
+            },
+            &mut kimmy_storage::SyncOutcome::default(),
+        )
+        .unwrap();
+    let r = server.post("/v1/db/shop/coll/other/docs", Some(&root), json!({"_id": "s1"})).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    let r =
+        server.post("/v1/db/elsewhere/coll/other/docs", Some(&root), json!({"_id": "s1"})).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+
+    for (scope, socket) in [("database", &mut database), ("cluster", &mut cluster)] {
+        let told = events_until(socket, "s1")
+            .await
+            .into_iter()
+            .filter(|event| event.starts_with("shop.orders"))
+            .collect::<Vec<_>>();
+        assert_eq!(told, vec!["shop.orders outReplaced 1 -".to_string()], "{scope}");
+    }
+    assert!(
+        events_until(&mut elsewhere, "s1").await.is_empty(),
+        "another database is told nothing"
+    );
+}
+
 /// A served stage's vector shadow is named as its parent is, and as an ordinary collection's shadow
 /// is: a write to `orders.__stg.p1.__vectors` reaches both streams as `orders.__vectors`, where the
 /// stage serves `orders`, beside `other.__vectors` under its own name; so does a write to the

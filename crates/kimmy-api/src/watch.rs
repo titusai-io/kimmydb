@@ -204,6 +204,31 @@ async fn pump(
                 // enforce ADR-079 system-database isolation on the cluster scope.
                 let namespace = match (&stream_scope, &event) {
                     (StreamScope::Collection, _) | (_, ChangeEvent::Invalidate { .. }) => None,
+                    // A write lost to a swap names its collection itself: its identity is buried by the time it is told, so
+                    // no register read could name it.
+                    (StreamScope::Database, ChangeEvent::Change { entry, .. })
+                        if entry.kind == kimmy_core::OpKind::OutReplaced =>
+                    {
+                        match crate::out_replaced_event::names_of(entry) {
+                            Some((db, name)) => Some((db, Some(name))),
+                            None => continue,
+                        }
+                    }
+                    (StreamScope::Cluster { principal }, ChangeEvent::Change { entry, .. })
+                        if entry.kind == kimmy_core::OpKind::OutReplaced =>
+                    {
+                        match crate::out_replaced_event::names_of(entry) {
+                            Some((db, name)) => {
+                                if db == kimmy_auth::SYSTEM_DB
+                                    && !principal.can(Action::Watch, &db, Some(&name))
+                                {
+                                    continue;
+                                }
+                                Some((db, Some(name)))
+                            }
+                            None => continue,
+                        }
+                    }
                     (StreamScope::Database, ChangeEvent::Change { entry, .. }) => {
                         match name_for_stream(&state.engine, &mut namespaces, entry.collection) {
                             Named::As(db, coll) => Some((db, Some(coll))),
@@ -245,6 +270,12 @@ async fn pump(
                         crate::conflict_event::render_reported(entry, token, report)
                     }
                     ChangeEvent::Change { entry, .. } if entry.kind.is_loss_record() => None,
+                    // This member's own observation that a late write's record entered its state: an event of its own kind
+                    ChangeEvent::Change { entry, token, .. }
+                        if entry.kind == kimmy_core::OpKind::OutReplaced =>
+                    {
+                        crate::out_replaced_event::render(entry, token)
+                    }
                     _ => render(&event, full_document),
                 };
                 let mut payload = match rendered {
@@ -553,18 +584,13 @@ mod tests {
     }
 
     /// A swap's entries (ADR-272) are no document change either, and a swap's loss record, which names a document, is
-    /// not rendered as a `conflictResolved` (Q7's) or as anything else. Nor, until the stream has its event, is this member's
-    /// own observation that a record entered its state.
+    /// not rendered as a `conflictResolved` (Q7's) or as anything else. This member's own observation that a record entered its
+    /// state is told by an event of its own ([`crate::out_replaced_event`]), which the stream route renders and this one does not.
     #[test]
     fn a_swaps_entries_are_not_rendered() {
         let token =
             ResumeToken::from_stamp(Stamp::new(Hlc::new(5, 0), NodeId::generate(), Epoch::ZERO));
-        for kind in [
-            OpKind::BindCollection,
-            OpKind::AbandonStage,
-            OpKind::OutLossRecord,
-            OpKind::OutReplaced,
-        ] {
+        for kind in [OpKind::BindCollection, OpKind::AbandonStage, OpKind::OutLossRecord] {
             let swap = entry(kind, DocId::Int64(1), Some(vec![1, 2, 3]));
             assert!(
                 render(

@@ -16,8 +16,9 @@ curl -X POST https://node:7878/v1/db/shop/coll/orders/webhooks \
  "note":"the secret is shown once and cannot be retrieved later"}
 ```
 
-`operations` is optional: absent or empty is `insert`, `update`, `replace` and `delete`. `conflictResolved` is the one operation that is
-never implied: name it to be told of [lost writes](#lost-writes-conflictresolved).
+`operations` is optional: absent or empty is `insert`, `update`, `replace` and `delete`. `conflictResolved` and `outReplaced` are the
+operations that are never implied: name one to be told of [lost writes](#lost-writes-conflictresolved) or of [writes a replacing `$out`
+made late](#lost-writes-outreplaced).
 
 `receiverToken` is optional. `true` registers a receiver that keeps a token: every
 delivery names where the receiver stands ([Keeping a token](#keeping-a-token)), and it
@@ -829,6 +830,43 @@ Until 0.62.0 this `omittedReason` was the sentence `"value exceeds webhooks.max_
 collection"`, which the token `payloadTooLarge` replaces.
 
 ---
+
+
+## Lost writes: `outReplaced`
+
+A replacing `$out` swaps a collection for a new one. A write to the old collection that lands after the swap is late: the new collection
+does not hold it. A subscription that **lists** `outReplaced` is sent a record of each, once the replaced collection is buried:
+
+```bash
+curl -X POST https://node:7878/v1/db/shop/coll/orders/webhooks \
+  -H "Authorization: Bearer $TOKEN" \
+  -d '{"url":"https://example.com/hook","operations":["outReplaced"]}'
+```
+
+It is **opt-in**, like `conflictResolved`: an absent or empty `operations` never includes it. It is sent for the name the subscription is
+registered on, whichever collection the name serves now.
+
+**Only writes to a `document` collection are reported so far.** A subscription on a collection that merges `field` by `field` may list
+`outReplaced`, and it is accepted, as it is for any collection; it is sent nothing yet, because a late write into such a collection is not
+reported.
+
+```json
+{ "subscription": "wh_…",
+  "events": [ { "eventId": "or1-5c1f0a6e…", "operationType": "outReplaced",
+                "database": "shop", "collection": "orders", "name": "orders", "clusterTime": "1795…",
+                "documentKey": {"_id": 1}, "loser": {"stamp": "1795…-1a2b…-0000…"},
+                "image": {"_id": 1, "v": "late"}, "truncated": false } ] }
+```
+
+The fields are the ones a [change stream](change-streams.md#outreplaced) carries, without the resume token. **To a receiver that keeps
+no token, no image is sent**: `"imageOmitted": true, "omittedReason": "noReceiverToken"`, with no `truncated` (which describes the
+image). An event that alone exceeds `webhooks.max_payload_bytes` is sent the same way with `"omittedReason": "payloadTooLarge"`; an event
+is never dropped for its size.
+
+**Deduplicate on `eventId`**, which is `or1-` and a SHA-256 of the name's id, the document key and the lost write's stamp. It is the same
+on every node and in every redelivery, and it never looks like the stamp `eventId` of a document event. Every member that reports the write
+keeps an entry of its own for it, and the node that delivers a subscription sends every such entry it holds: expect one lost write up to
+once per member, under one `eventId`.
 
 ## Next
 

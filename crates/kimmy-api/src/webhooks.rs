@@ -39,9 +39,9 @@ pub const WEBHOOKS_COLLECTION: &str = "__webhooks";
 /// Which operations a subscription wants.
 ///
 /// Absent means every *document* operation (`insert`, `update`, `replace`, `delete`), which is what a
-/// caller who did not think about it almost certainly wants. `conflictResolved` is never in that
-/// default: a subscription that does not name it is not sent it, so a new event type cannot arrive at
-/// a receiver that was registered before it existed.
+/// caller who did not think about it almost certainly wants. `conflictResolved` and `outReplaced` are
+/// never in that default: a subscription that does not name one is not sent it, so a new event type
+/// cannot arrive at a receiver that was registered before it existed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WebhookOperation {
@@ -52,6 +52,9 @@ pub enum WebhookOperation {
     /// A write the merge of a `field` collection lost (Q7). Opt-in only.
     #[serde(rename = "conflictResolved")]
     ConflictResolved,
+    /// A write a replacing `$out` made late (ADR-272). Opt-in only.
+    #[serde(rename = "outReplaced")]
+    OutReplaced,
 }
 
 impl WebhookOperation {
@@ -62,8 +65,9 @@ impl WebhookOperation {
             "replace" => Ok(Self::Replace),
             "delete" => Ok(Self::Delete),
             "conflictResolved" => Ok(Self::ConflictResolved),
+            "outReplaced" => Ok(Self::OutReplaced),
             other => Err(ApiError::bad_request(format!(
-                "unknown operation {other:?}; expected insert, update, replace, delete or conflictResolved"
+                "unknown operation {other:?}; expected insert, update, replace, delete, conflictResolved or outReplaced"
             ))),
         }
     }
@@ -75,6 +79,7 @@ impl WebhookOperation {
             Self::Replace => "replace",
             Self::Delete => "delete",
             Self::ConflictResolved => "conflictResolved",
+            Self::OutReplaced => "outReplaced",
         }
     }
 }
@@ -499,7 +504,9 @@ mod tests {
         assert!(err.message.contains("upsert"), "{}", err.message);
         assert!(err.message.contains("insert"), "should list valid ones: {}", err.message);
         assert!(err.message.contains("conflictResolved"), "and the opt-in one: {}", err.message);
+        assert!(err.message.contains("outReplaced"), "and the other opt-in one: {}", err.message);
         assert_eq!(WebhookOperation::parse("conflictResolved").unwrap().name(), "conflictResolved");
+        assert_eq!(WebhookOperation::parse("outReplaced").unwrap().name(), "outReplaced");
         assert!(
             WebhookOperation::parse("conflictresolved").is_err(),
             "the name is exact, like the others"

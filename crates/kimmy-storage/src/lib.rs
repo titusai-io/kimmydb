@@ -72,6 +72,8 @@ mod out_loss_late_tests;
 mod out_loss_record_tests;
 #[cfg(test)]
 mod out_loss_tests;
+#[cfg(test)]
+mod out_replaced_stream_tests;
 mod out_retained;
 #[cfg(test)]
 mod out_retained_tests;
@@ -613,7 +615,8 @@ pub use snapshot::{
 };
 pub use sync::{
     EntryWait, MarkedRange, PeerWindow, PullTiming, SyncOutcome, UnknownCollection, WindowEnd,
-    coverage_up_to, lacks_collected, lag_behind_ms, lag_beyond_horizon_ms,
+    coverage_up_to, is_delivered_to_consumers, lacks_collected, lag_behind_ms,
+    lag_beyond_horizon_ms,
 };
 pub use vector_source::{
     SourceRead, extract_text, oldest_counted_cell, source_version, text_fingerprint,

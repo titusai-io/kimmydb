@@ -115,7 +115,7 @@ Each event is one JSON text frame:
 | `full_document=true` | Include the post-image on every event |
 
 `operationType` is `insert`, `update`, `replace`, `delete`, `uniqueViolation`,
-`unkeyedDocument`, `conflictResolved`, or `invalidate`. Requires the `watch` action on the collection — which is
+`unkeyedDocument`, `conflictResolved`, `outReplaced`, or `invalidate`. Requires the `watch` action on the collection — which is
 **not** implied by `read`. See [Security](security.md).
 
 **On a `field` collection an event is what the member holds, not the write**
@@ -264,6 +264,46 @@ The `kimmy_conflicts_resolved_total{kind}` counter on `/metrics` counts the even
 
 A [webhook](webhooks.md#lost-writes-conflictresolved) subscription that lists `conflictResolved` in its `operations` is sent the same
 event too, without the resume token and with `database` and `collection`. Its delivery is cluster-wide and at least once, so one lost write can arrive up to once per member under one `eventId`: deduplicate on it.
+
+### `outReplaced`
+
+A replacing `$out` swaps a collection for a new one. A write that a member took for the old collection **after** the swap's place in
+the order of writes is **late**: the new collection does not hold it, and without a report it would be lost without a trace. The member
+that finds a late write keeps a record of it, and an `outReplaced` event tells a client of that record, once, when the record
+enters the member's state, which is when the replaced collection is buried there. It names the document and the version that was lost:
+
+```json
+{
+  "operationType": "outReplaced",
+  "eventId": "or1-5c1f0a6e0e5ad4a6cb3f1b3c2b43ec3f6b9c0f2c5a9d3e7b1f0a2c4d6e8f1a3b",
+  "name": "orders",
+  "documentKey": { "_id": 1 },
+  "loser": { "stamp": "…" },
+  "image": { "_id": 1, "v": "late" },
+  "truncated": false,
+  "resumeToken": "…",
+  "clusterTime": "…"
+}
+```
+
+- **`name`** is the collection the lost write was addressed to, as a client names it. A stream of a database or of the whole node
+  delivers the event under `database` and `collection` like any other event of those streams, and a stream of one collection delivers
+  it when that collection serves the name (the replaced collection itself, or the one the swap made the name answer from).
+- **`image`** is the lost document as the record keeps it: its leading whole top-level fields, in stored order, up to 4096 bytes of
+  BSON, with `truncated: true` when a field was left out (and the empty document when not even the first fits). It is `null` for a lost
+  delete.
+- **A document's lost version is reported in a `document` collection**: the newest lost version of each document, and every
+  lost version that a member holds.
+- **Only a `document` collection's lost writes are reported so far.** A stream or a webhook subscription may name a collection that
+  merges `field` by `field`, and it is not refused; it is told nothing of that collection's late writes yet.
+- **It is per member and at least once.** A member reports a late write when it finds it, by the write's arrival or by the swap's, and
+  not before the replaced collection is buried on that member. A member that is sent the record by another keeps it, and tells it
+  when the burial reaches it. Over the union of the members' streams every lost write is reported at least once.
+- **Deduplicate on `eventId`.** It is the same on every member and in every build (a SHA-256 over the name's id, the document key and the
+  lost write's stamp, behind `or1-`; it is not the stamp-shaped `eventId` of a webhook). The server does not deduplicate.
+- **A rewind reports none**, and the record a rewound member holds is not announced again.
+
+A [webhook](webhooks.md#lost-writes-outreplaced) subscription that lists `outReplaced` in its `operations` is sent the same event too.
 
 ---
 

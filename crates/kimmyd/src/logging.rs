@@ -309,7 +309,7 @@ impl TelemetryGuard {
             u64_observable_counter,
             "kimmy.out_loss_records.late_write",
             "{record}",
-            "Loss records of a replacing $out that this member minted for a write that lost to a swap. 0 until the executor builds the mint.",
+            "Loss records of a replacing $out that this member minted for a write that lost to a swap.",
             |s| s.out_loss_records[0]
         );
         observe!(

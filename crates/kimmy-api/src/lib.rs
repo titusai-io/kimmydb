@@ -32,6 +32,7 @@ pub mod json;
 pub mod limits;
 pub mod local_login;
 pub mod metrics;
+pub mod out_replaced_event;
 pub mod ownership;
 pub mod ratelimit;
 pub mod roles;

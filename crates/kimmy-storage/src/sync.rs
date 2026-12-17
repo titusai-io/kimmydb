@@ -377,6 +377,20 @@ impl EntryWait {
     }
 }
 
+/// Whether a consumer of this member's changes (a webhook delivery) is handed an entry of `kind`: the one place that says so, and the
+/// one a filter of a consumer's own must honour.
+///
+/// Every entry that is not a local observation is, since a consumer is told of what was written. The one local observation it is
+/// handed too is [`OpKind::OutReplaced`], a write lost to a swap, which the member that reported it tells its own subscriptions: the
+/// others record what this member found for itself, and are not events.
+///
+/// An `OutReplaced` entry names the **logical** identity of its collection (the id its database and name derive), and keeps it after
+/// the swap has buried the physical it was minted under, so a filter by the collection a subscription watches must match that id (or
+/// the database and name its body gives), not only the ids the register now maps the name to.
+pub fn is_delivered_to_consumers(kind: OpKind) -> bool {
+    !kind.is_local_observation() || kind == OpKind::OutReplaced
+}
+
 /// How far behind in time `mine` is against `theirs`, in milliseconds, as of
 /// `now_ms`.
 ///
@@ -873,6 +887,11 @@ impl Engine {
     /// is served those, to judge for itself; a consumer is told of what happened
     /// here, and nothing happened.
     ///
+    /// **A write lost to a swap is kept** ([`OpKind::OutReplaced`], this member's own observation that a record entered its state):
+    /// it is the one local observation a consumer is told of, and no peer is served it.
+    ///
+    /// Which entries a consumer is handed is [`is_delivered_to_consumers`], and only that.
+    ///
     /// One passed over moves the window's end and does not count towards
     /// `limit`, as any entry the walk skips.
     pub fn entries_for_delivery(
@@ -892,7 +911,7 @@ impl Engine {
                 false
             }
         };
-        let keep = |entry: &OplogEntry| !entry.kind.is_local_observation();
+        let keep = |entry: &OplogEntry| is_delivered_to_consumers(entry.kind);
         let window = self.read_oplog_linear_in(&txn, from, limit, scope, skip, keep, None)?;
         match failed.into_inner() {
             Some(e) => Err(e.into()),

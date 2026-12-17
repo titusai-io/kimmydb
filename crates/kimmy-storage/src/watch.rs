@@ -2645,6 +2645,11 @@ impl ChangeStream {
     /// stream takes an entry only where the register says it is a change of what a name answers from on this member
     /// ([`Served`]), and a database stream only of a collection of its database.
     fn in_scope(&mut self, engine: &Engine, entry: &OplogEntry) -> Result<bool> {
+        // A write lost to a swap is told by the name the swap replaced, whose identity is buried here by the time it is told, so the
+        // register has no answer for it: it is the stream's by the names it carries.
+        if entry.kind == OpKind::OutReplaced {
+            return self.out_replaced_in_scope(engine, entry);
+        }
         if let WatchScope::Collection(id) = self.scope {
             return Ok(entry.collection == id);
         }
@@ -2657,6 +2662,35 @@ impl ChangeStream {
         Ok(match &self.scope {
             WatchScope::Database(db) => delivered && served.database() == Some(db.as_str()),
             _ => delivered,
+        })
+    }
+
+    /// Whether an `outReplaced` observation is this stream's: a cluster stream takes it, a database stream takes it when the name it
+    /// tells of is of its database, and a collection stream when the collection serves that name here (it is the name's own
+    /// collection, or the physical a swap made the name answer from). An observation whose body does not decode is no stream's.
+    pub(crate) fn out_replaced_in_scope(
+        &mut self,
+        engine: &Engine,
+        entry: &OplogEntry,
+    ) -> Result<bool> {
+        let Some(body) = entry.body.as_deref() else { return Ok(false) };
+        let Ok(loss) = bson::deserialize_from_slice::<kimmy_core::OutLoss>(body) else {
+            return Ok(false);
+        };
+        Ok(match &self.scope {
+            WatchScope::Cluster => true,
+            WatchScope::Database(db) => loss.db == *db,
+            WatchScope::Collection(id) => {
+                let id = *id;
+                let Some(row) = crate::engine::blocking(|| engine.collection_by_id(id))? else {
+                    return Ok(false);
+                };
+                let physical = kimmy_core::vector_meta::base_name(&row.name).unwrap_or(&row.name);
+                let logical = kimmy_core::swap::logical_of_stage(physical)
+                    .or_else(|| kimmy_core::logical_of_recreation(physical))
+                    .unwrap_or(physical);
+                row.db == loss.db && logical == loss.name
+            }
         })
     }
 

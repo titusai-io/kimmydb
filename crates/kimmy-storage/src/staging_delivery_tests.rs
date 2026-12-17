@@ -393,8 +393,9 @@ async fn an_orphaned_stage_s_rows_are_never_delivered() {
 // -- A late write to the collection the binding replaced --------------------------------------------------------------
 
 /// A write to the collection a binding replaced, stamped above the binding by a member that had not met it, is applied
-/// to nothing here and appended as taken and not applied; it is delivered on neither scope. The sentinel is a write to
-/// the name, which the stage serves.
+/// to nothing here and appended as taken and not applied; it is delivered on neither scope. What each scope is told is this
+/// member's own observation that the write was lost (an `outReplaced`, of the name's identity), and no change of any collection.
+/// The sentinel is a write to the name, which the stage serves.
 #[tokio::test]
 async fn a_late_write_to_the_replaced_collection_is_never_delivered() {
     let (m, _d) = member(true);
@@ -421,7 +422,11 @@ async fn a_late_write_to_the_replaced_collection_is_never_delivered() {
 
     write_to_name(&m, "orders", "s1");
     for (scope, stream) in scopes().iter().zip(&mut streams) {
-        assert_eq!(before(stream, &m, "s1").await, [], "{scope:?}: the late write was delivered");
+        assert_eq!(
+            before(stream, &m, "s1").await,
+            [(OpKind::OutReplaced, id("orders"), text("late"))],
+            "{scope:?}: the late write was delivered, or its observation was not the only thing told"
+        );
     }
 }
 

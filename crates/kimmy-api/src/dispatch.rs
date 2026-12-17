@@ -2336,6 +2336,12 @@ fn wanted(entry: &OplogEntry, collection_id: u64, operations: &[String]) -> bool
             return crate::conflict_event::is_renderable(entry)
                 && operations.iter().any(|o| o == CONFLICT_RESOLVED);
         }
+        // A write a replacing `$out` made late is told the same way: to a subscription that NAMES `outReplaced`, of the name the
+        // write was addressed to.
+        OpKind::OutReplaced => {
+            return crate::out_replaced_event::is_renderable(entry)
+                && operations.iter().any(|o| o == crate::out_replaced_event::OUT_REPLACED);
+        }
         _ => return false,
     };
     operations.is_empty() || operations.iter().any(|o| o == name)
@@ -2563,7 +2569,7 @@ fn assemble(
         }
 
         if out.events.len() == ahead {
-            if entry.kind.is_loss_record() {
+            if entry.kind.is_loss_record() || entry.kind == OpKind::OutReplaced {
                 // Rule 2 for a lost write: the winner can be a whole subdocument or array (the loser's value is
                 // cut at the collection's cut), so the winner's value comes off, and says so, rather than the
                 // event being skipped. Its `eventId`, kind, path, loser and the winner's stamp stay.
@@ -2580,7 +2586,7 @@ fn assemble(
                 out.take(entry, &shown);
                 warn!(
                     subscription,
-                    "webhook event exceeds the payload cap; delivering it without the winner's value"
+                    "webhook event exceeds the payload cap; delivering it without the winner's or the lost image"
                 );
                 break;
             }
@@ -2685,6 +2691,19 @@ fn render_entry(
     keeps_token: bool,
     omit_winner_value: bool,
 ) -> Option<Value> {
+    if entry.kind == OpKind::OutReplaced {
+        // the image is left out where the event would not fit its payload cap, and for a receiver that keeps no token
+        let mut event = if !keeps_token {
+            crate::out_replaced_event::body_without_values(entry)?
+        } else if omit_winner_value {
+            crate::out_replaced_event::body(entry, Some(crate::conflict_event::PAYLOAD_TOO_LARGE))?
+        } else {
+            crate::out_replaced_event::body(entry, None)?
+        };
+        event["database"] = json!(database);
+        event["collection"] = json!(collection);
+        return Some(event);
+    }
     if !entry.kind.is_loss_record() {
         return Some(if keeps_token {
             render_shown(entry, database, collection, shown.shown.as_ref(), true)
@@ -5903,6 +5922,114 @@ pub(crate) mod tests {
         }
     }
 
+    /// An observation of a write a replacing `$out` made late, of the name `app.orders`, whose body decodes.
+    fn an_out_replaced_entry() -> OplogEntry {
+        let loss = kimmy_core::OutLoss {
+            db: "app".into(),
+            name: "orders".into(),
+            physical: kimmy_core::ids::CollectionId::derive("app", "orders"),
+            loser: Stamp::new(Hlc::new(5, 0), NodeId::from_bytes([3; 16]), Epoch::ZERO),
+            image: Some(bson::serialize_to_vec(&bson::doc! { "_id": 1_i64, "v": "late" }).unwrap()),
+            cut: false,
+        };
+        OplogEntry {
+            body: Some(bson::serialize_to_vec(&loss).unwrap()),
+            ..entry(
+                OpKind::OutReplaced,
+                kimmy_core::ids::CollectionId::derive("app", "orders").0,
+                9,
+            )
+        }
+    }
+
+    /// `outReplaced` is opt-in: only a subscription that lists it is told the observation, on the name it was addressed to, and one that
+    /// cannot be rendered is told to no one.
+    #[test]
+    fn an_out_replaced_entry_is_wanted_only_by_a_subscription_that_lists_it() {
+        let told = an_out_replaced_entry();
+        let id = told.collection.0;
+        let listed = vec!["outReplaced".to_string()];
+        assert!(wanted(&told, id, &listed), "a subscription that lists it is told");
+        assert!(wanted(&told, id, &["insert".to_string(), "outReplaced".to_string()]));
+        assert!(!wanted(&told, id, &[]), "an empty list is the document operations, not this one");
+        assert!(!wanted(&told, id, &["conflictResolved".to_string()]), "nor is the other opt-in");
+        assert!(!wanted(&told, id + 1, &listed), "another name's is not its");
+        let mut garbled = told.clone();
+        garbled.body = Some(vec![1, 2, 3]);
+        assert!(!wanted(&garbled, id, &listed), "one whose body does not decode cannot be told");
+        let mut elsewhere = told.clone();
+        elsewhere.collection = kimmy_core::ids::CollectionId(id + 1);
+        assert!(
+            !wanted(&elsewhere, id + 1, &listed),
+            "one whose names derive another collection than its own is not told"
+        );
+    }
+
+    /// An event of a lost write that alone would not fit the payload cap is sent, without its image and saying why, and never skipped.
+    #[test]
+    fn an_out_replaced_event_that_alone_exceeds_the_payload_cap_is_sent_without_its_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = kimmy_storage::Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        let mut told = an_out_replaced_entry();
+        let loss = kimmy_core::OutLoss {
+            image: Some(
+                bson::serialize_to_vec(&bson::doc! { "_id": 1_i64, "v": "x".repeat(3000) })
+                    .unwrap(),
+            ),
+            ..bson::deserialize_from_slice(told.body.as_deref().unwrap()).unwrap()
+        };
+        told.body = Some(bson::serialize_to_vec(&loss).unwrap());
+        let job = Job {
+            id: "wh_test".into(),
+            url: "http://hook.example/".into(),
+            secret: "s".into(),
+            database: "app".into(),
+            collection: "orders".into(),
+            collection_id: told.collection.0,
+            operations: vec!["outReplaced".into()],
+            keeps_token: true,
+        };
+        let cap = envelope_overhead("wh_test") + 1_000;
+        let shown = ShownForDelivery::default();
+        assert!(
+            render_entry(&told, "app", "orders", &shown, true, false).unwrap().to_string().len()
+                > cap,
+            "premise: the whole event does not fit"
+        );
+
+        let assembled =
+            assemble(&engine, &job, std::slice::from_ref(&told), cap, None, Vec::new()).unwrap();
+
+        assert_eq!(assembled.events.len(), 1, "the event is sent, not skipped");
+        assert_eq!(assembled.events[0]["imageOmitted"], true, "{}", assembled.events[0]);
+        assert_eq!(assembled.events[0]["omittedReason"], "payloadTooLarge");
+        assert!(assembled.events[0].get("image").is_none(), "{}", assembled.events[0]);
+    }
+
+    /// A subscription that keeps a token is sent the lost image, one that keeps none is sent none, and one whose event alone would not
+    /// fit its payload cap is sent it without the image: the same event, under one `eventId`.
+    #[test]
+    fn an_out_replaced_event_is_sent_with_the_image_only_where_it_is_wanted() {
+        let told = an_out_replaced_entry();
+        let shown = ShownForDelivery::default();
+        let full = render_entry(&told, "app", "orders", &shown, true, false).unwrap();
+        assert_eq!(full["operationType"], "outReplaced", "{full}");
+        assert_eq!(full["image"], json!({ "_id": 1, "v": "late" }), "{full}");
+        assert_eq!(
+            (full["database"].as_str(), full["collection"].as_str()),
+            (Some("app"), Some("orders"))
+        );
+        let bare = render_entry(&told, "app", "orders", &shown, false, false).unwrap();
+        assert_eq!(bare["imageOmitted"], true, "{bare}");
+        assert_eq!(bare["omittedReason"], "noReceiverToken", "{bare}");
+        assert!(bare.get("image").is_none() && bare.get("truncated").is_none(), "{bare}");
+        let trimmed = render_entry(&told, "app", "orders", &shown, true, true).unwrap();
+        assert_eq!(trimmed["omittedReason"], "payloadTooLarge", "{trimmed}");
+        for other in [&bare, &trimmed] {
+            assert_eq!(other["eventId"], full["eventId"], "one id whatever is left out");
+        }
+    }
+
     /// `conflictResolved` is opt-in: only a subscription that lists it is told a loss entry, on its own collection, and one that
     /// cannot be rendered is told to no one.
     #[test]
@@ -5940,7 +6067,7 @@ pub(crate) mod tests {
             OpKind::LossRecord,
             // A swap's entries (ADR-272): a register event is a schema change and its loss record is a record of
             // its own, whose bytes a `conflictResolved` consumer would read as merge state. The observation that a
-            // record entered this member's state is not delivered until a subscription can list it.
+            // record entered this member's state is told only to a subscription that lists `outReplaced`.
             OpKind::BindCollection,
             OpKind::AbandonStage,
             OpKind::OutLossRecord,

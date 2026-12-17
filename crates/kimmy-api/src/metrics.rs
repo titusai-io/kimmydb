@@ -2091,7 +2091,7 @@ impl Metrics {
              # HELP kimmy_out_swaps_total Swaps this member applied live (ADR-272): replacing `$out` bindings that took effect on this member and were the event the name answered from when the pass ended. A binding that took effect and is not visible, and a swap that arrived inside a snapshot grant, count none. This member's own count: two members that meet the same events in another order can differ. Not part of any state, and not replicated.\n\
              # TYPE kimmy_out_swaps_total counter\n\
              kimmy_out_swaps_total {out_swaps}\n\
-             # HELP kimmy_out_loss_records_total Loss records of a replacing `$out` that this member minted, by kind: `late_write` (a write that lost to a swap) and `snapshot_delete` (reserved). Both are 0 until the executor builds the mint. An event on this member, not a count of distinct records. Not part of any state, and not replicated.\n\
+             # HELP kimmy_out_loss_records_total Loss records of a replacing `$out` that this member minted, by kind: `late_write` (a write that lost to a swap) and `snapshot_delete` (reserved, always 0). An event on this member, not a count of distinct records. Not part of any state, and not replicated.\n\
              # TYPE kimmy_out_loss_records_total counter\n\
              {out_loss_lines}\
              # HELP kimmy_out_buried_total Physicals of a replacing `$out` that this member buried, by cause: `bound_out` (a later event of the name became visible and the loser rule buried it), `doomed` (a stage no event can make visible, buried with the event that proves it), `orphan` (a stage its creator abandoned before binding it, buried at the abandon) and `drop` (a drop of the name or of its database). Counted by the commit that finished the burial, once per physical this member held; a physical it never held counts none. This member's own count. Not part of any state, and not replicated.\n\
@@ -4004,7 +4004,7 @@ kimmy_conflicts_resolved_total{kind=\"arrayClash\"} 8106
 # HELP kimmy_out_swaps_total Swaps this member applied live (ADR-272): replacing `$out` bindings that took effect on this member and were the event the name answered from when the pass ended. A binding that took effect and is not visible, and a swap that arrived inside a snapshot grant, count none. This member's own count: two members that meet the same events in another order can differ. Not part of any state, and not replicated.
 # TYPE kimmy_out_swaps_total counter
 kimmy_out_swaps_total 8201
-# HELP kimmy_out_loss_records_total Loss records of a replacing `$out` that this member minted, by kind: `late_write` (a write that lost to a swap) and `snapshot_delete` (reserved). Both are 0 until the executor builds the mint. An event on this member, not a count of distinct records. Not part of any state, and not replicated.
+# HELP kimmy_out_loss_records_total Loss records of a replacing `$out` that this member minted, by kind: `late_write` (a write that lost to a swap) and `snapshot_delete` (reserved, always 0). An event on this member, not a count of distinct records. Not part of any state, and not replicated.
 # TYPE kimmy_out_loss_records_total counter
 kimmy_out_loss_records_total{kind=\"late_write\"} 8221
 kimmy_out_loss_records_total{kind=\"snapshot_delete\"} 8222

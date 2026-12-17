@@ -765,9 +765,12 @@ to the engine.
   one that meets them the other way round counts only the newer), and expect a snapshot grant's
   swap to count a `bound_out` burial and no swap. `cause="orphan"` moves by one on each member
   that buries a stage at its abandon (`an_abandoned_stage_moves_kimmy_out_buried_total_orphan_by_one`).
-  `kimmy_out_loss_records_total` is present at `0` and nothing moves it until the loss record is
-  minted; the tests owed there are `a_late_write_lost_to_a_swap_moves_kimmy_out_loss_records_total_by_one`
-  and `a_local_binding_and_a_replicated_one_count_one_swap_each`.
+  `kimmy_out_loss_records_total` is present at `0` and moves only when this member mints the record
+  of a late write (`a_late_write_lost_to_a_swap_moves_kimmy_out_loss_records_total_by_one`); a swap
+  that makes no write late leaves it at `0`
+  (`a_swap_that_loses_no_write_leaves_the_loss_series_at_zero`). A member that is sent the record
+  by another mints none. The test owed on the swap count is
+  `a_local_binding_and_a_replicated_one_count_one_swap_each`.
 - **The discarded vector configurations.** `kimmy_out_vector_config_discarded_total` counts
   deliveries, not entries: deliver a discarded entry twice and expect two. It moves only once the
   identity is not the physical the name answers from (a binding or a recreation is visible, or the
