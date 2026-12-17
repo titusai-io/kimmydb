@@ -345,6 +345,73 @@ fn parked_logical_drop_refuses_bind_with_name_superseded_and_no_target_changed_c
     assert_eq!(target_changed_count(&e, OutTargetChange::Indexes), 0);
 }
 
+/// A parked recreation of the name (a `Create` that arrived ahead of its position) refuses the bind the same way a parked
+/// logical drop does: `NameSuperseded` (`parked: true`), the stage abandoned, no target change counted.
+#[test]
+fn parked_recreation_refuses_bind_with_name_superseded_and_no_target_changed_count() {
+    let (e, _d) = engine();
+    let target = e.create_collection("app", "orders").unwrap();
+    e.insert(&target, doc! { "_id": 1 }).unwrap();
+
+    let pending =
+        e.begin_out_stage("app", "orders", MergePolicy::Document, future_deadline(), true).unwrap();
+    let stage_created = pending.stage_created();
+
+    let create_stamp =
+        Stamp::new(Hlc::new(stage_created.hlc.wall_ms + 5, 0), NodeId::generate(), Epoch::ZERO);
+    let txn = e.begin_write(WriterHolder::Ddl).unwrap();
+    crate::register::park(
+        &txn,
+        "app",
+        "orders",
+        create_stamp,
+        RegisterEvent::Create { physical: "orders.__rc.x".into() },
+    )
+    .unwrap();
+    txn.commit().unwrap();
+
+    let err = e.bind_out_stage(pending);
+    assert!(
+        matches!(err, Err(StorageError::NameSuperseded { parked: true, event, .. }) if event == create_stamp),
+        "expected NameSuperseded(parked: true) at the recreation's stamp, got {err:?}"
+    );
+    assert_eq!(oplog_abandon_count(&e), 1);
+    assert_eq!(orphan_burials(&e), 1);
+    assert_eq!(target_changed_count(&e, OutTargetChange::Dropped), 0);
+    assert_eq!(target_changed_count(&e, OutTargetChange::Options), 0);
+    assert_eq!(target_changed_count(&e, OutTargetChange::Indexes), 0);
+}
+
+/// A database drop held ahead of its position (parked for every name of the database that has a stage below it) refuses the
+/// bind with `NameSuperseded` (`parked: true`) at the drop's stamp, and abandons the stage.
+#[test]
+fn parked_database_drop_refuses_bind_with_name_superseded_and_no_target_changed_count() {
+    let (e, _d) = engine();
+    let target = e.create_collection("app", "orders").unwrap();
+    e.insert(&target, doc! { "_id": 1 }).unwrap();
+
+    let pending =
+        e.begin_out_stage("app", "orders", MergePolicy::Document, future_deadline(), true).unwrap();
+    let stage_created = pending.stage_created();
+
+    let drop_stamp =
+        Stamp::new(Hlc::new(stage_created.hlc.wall_ms + 5, 0), NodeId::generate(), Epoch::ZERO);
+    let txn = e.begin_write(WriterHolder::Ddl).unwrap();
+    assert!(crate::register::park_database_drop_in(&txn, "app", drop_stamp).unwrap());
+    txn.commit().unwrap();
+
+    let err = e.bind_out_stage(pending);
+    assert!(
+        matches!(err, Err(StorageError::NameSuperseded { parked: true, event, .. }) if event == drop_stamp),
+        "expected NameSuperseded(parked: true) at the database drop's stamp, got {err:?}"
+    );
+    assert_eq!(oplog_abandon_count(&e), 1);
+    assert_eq!(orphan_burials(&e), 1);
+    assert_eq!(target_changed_count(&e, OutTargetChange::Dropped), 0);
+    assert_eq!(target_changed_count(&e, OutTargetChange::Options), 0);
+    assert_eq!(target_changed_count(&e, OutTargetChange::Indexes), 0);
+}
+
 /// Target gains a vector config before bind: refused with `OutTargetHasVectors` and abandoned.
 #[test]
 fn target_with_vectors_at_bind_is_refused_and_abandoned() {
