@@ -711,7 +711,9 @@ impl LimitsOf {
 }
 
 /// The records of the late cells of a `field` document's state `meta`, a physical's write or version: the cells stamped above `after`
-/// (`late_cells`), each one record, cut at the physical's cut, carrying the physical's `K`. `own` limits it to the cells one write made.
+/// (`late_cells`), each one record, cut at the physical's cut, carrying the physical's `K`. The whole state is judged, whichever route
+/// reads it: a write that makes cells of two stamps in one entry (an upsert that creates a document and increments it) carries the
+/// later, and the cells of the earlier are as late.
 #[allow(clippy::too_many_arguments)]
 fn cell_losses(
     db: &str,
@@ -721,15 +723,13 @@ fn cell_losses(
     id: &kimmy_core::DocId,
     meta: &[u8],
     after: &Stamp,
-    own: Option<&Stamp>,
 ) -> Result<Vec<(kimmy_core::DocId, OutLoss)>> {
     let state = kimmy_core::merge_state::MergeState::decode_compact(meta)
         .map_err(|e| StorageError::Corrupt(format!("the merge state of a late write: {e:?}")))?;
-    let own = own.map(|stamp| crate::vector_source::mstamp_of(*stamp));
     let cells = kimmy_core::merge_state::late_cells(
         &state,
         &crate::vector_source::mstamp_of(*after),
-        own.as_ref(),
+        None,
         limits.cut,
     );
     Ok(cells
@@ -750,16 +750,14 @@ fn cell_losses(
 }
 
 /// The records of the late write or version `entry` of a physical of `db.name` that a register event at `after` superseded: one for a
-/// `document` write, one for each late cell of a `field` write's state. `own`: the entry is a write's own entry, so only the cells
-/// that write made are its (a page's version of a document is judged whole). A `field` physical whose options this member does not hold
-/// cannot be judged and is logged.
+/// `document` write, one for each late cell of a `field` write's state, the whole state whether the entry is a write's own or a page's
+/// version of the document. A `field` physical whose options this member does not hold cannot be judged and is logged.
 fn losses_of_entry(
     txn: &WriteTxn<'_>,
     db: &str,
     name: &str,
     entry: &OplogEntry,
     after: &Stamp,
-    own: bool,
     limits: &mut LimitsOf,
 ) -> Result<Vec<(kimmy_core::DocId, OutLoss)>> {
     let Some(id) = entry.doc_id.as_ref().filter(|_| entry.kind.is_document()) else {
@@ -779,7 +777,7 @@ fn losses_of_entry(
         );
         return Ok(Vec::new());
     };
-    cell_losses(db, name, entry.collection, limits, id, meta, after, own.then_some(&entry.stamp))
+    cell_losses(db, name, entry.collection, limits, id, meta, after)
 }
 
 /// The records of the stored row `record` of the document of a physical of `db.name`, read by the walk of the physical's rows: its body
@@ -804,7 +802,7 @@ fn losses_of_row(
             );
             return Ok(Vec::new());
         };
-        return cell_losses(db, name, physical, limits, &id, meta, after, None);
+        return cell_losses(db, name, physical, limits, &id, meta, after);
     }
     let (image, cut) = if record.deleted {
         (None, false)
@@ -855,12 +853,12 @@ impl crate::Engine {
     /// already: one for a `document` write, one for each cell the write made of a `field` write. Asked of every document write this
     /// member takes, applied or history. Reads one row of its physical.
     pub(crate) fn judge_late_write_in(&self, txn: &WriteTxn<'_>, entry: &OplogEntry) -> Result<()> {
-        self.judge_late_entry_in(txn, entry, true)
+        self.judge_late_entry_in(txn, entry)
     }
 
-    /// [`Self::judge_late_write_in`], for an entry that is a write's own (`own`: a `field` write is judged by the cells it made) or a
-    /// page's version of a document, which holds the whole state and is judged cell by cell.
-    fn judge_late_entry_in(&self, txn: &WriteTxn<'_>, entry: &OplogEntry, own: bool) -> Result<()> {
+    /// [`Self::judge_late_write_in`], for an entry that is a write's own or a page's version of a document: a `field` document's whole
+    /// state is judged cell by cell either way.
+    fn judge_late_entry_in(&self, txn: &WriteTxn<'_>, entry: &OplogEntry) -> Result<()> {
         if !entry.kind.is_document() {
             return Ok(());
         }
@@ -869,15 +867,8 @@ impl crate::Engine {
         if entry.stamp <= superseded {
             return Ok(());
         }
-        let found = losses_of_entry(
-            txn,
-            &row.db,
-            &row.name,
-            entry,
-            &superseded,
-            own,
-            &mut LimitsOf::default(),
-        )?;
+        let found =
+            losses_of_entry(txn, &row.db, &row.name, entry, &superseded, &mut LimitsOf::default())?;
         self.mint_found(txn, found)
     }
 
@@ -898,7 +889,7 @@ impl crate::Engine {
         if !retention_collected_above(txn, &entry.stamp)? {
             crate::out_retained::retain_in(txn, entry)?;
         }
-        self.judge_late_entry_in(txn, entry, false)?;
+        self.judge_late_entry_in(txn, entry)?;
         Ok(true)
     }
 
@@ -997,10 +988,9 @@ impl crate::Engine {
         };
         let mut found: Vec<(kimmy_core::DocId, OutLoss)> = Vec::new();
         let mut limits = LimitsOf::default();
-        // an entry of the oplog is a write's own; a version a page brought is the whole state of the document
-        let mut take = |entry: &OplogEntry, own: bool| -> Result<()> {
+        let mut take = |entry: &OplogEntry| -> Result<()> {
             if entry.collection == physical {
-                found.extend(losses_of_entry(txn, db, logical, entry, &from, own, &mut limits)?);
+                found.extend(losses_of_entry(txn, db, logical, entry, &from, &mut limits)?);
             }
             Ok(())
         };
@@ -1010,19 +1000,19 @@ impl crate::Engine {
             for row in unapplied.range((Bound::Excluded(start.as_slice()), upper()))? {
                 let (key, _) = row?;
                 if let Some(raw) = oplog.get(key.value())? {
-                    take(&crate::codec::decode_oplog_entry(key.value(), raw.value())?, true)?;
+                    take(&crate::codec::decode_oplog_entry(key.value(), raw.value())?)?;
                 }
             }
             if stored_at_or_above(txn, physical, from.hlc)? {
                 for row in oplog.range((Bound::Excluded(start.as_slice()), upper()))? {
                     let (key, value) = row?;
-                    take(&crate::codec::decode_oplog_entry(key.value(), value.value())?, true)?;
+                    take(&crate::codec::decode_oplog_entry(key.value(), value.value())?)?;
                 }
             }
         }
         // the versions pages brought of this physical, which were history on arrival and are no entry of the oplog
         for entry in crate::out_retained::read_in(txn, physical, &from, through.as_ref())? {
-            take(&entry, false)?;
+            take(&entry)?;
         }
         self.mint_found(txn, found)
     }

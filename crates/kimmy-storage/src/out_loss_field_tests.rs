@@ -313,3 +313,78 @@ fn a_page_version_of_a_field_document_reports_the_cells_above_the_binding() {
     assert_eq!(cells(&m), vec![(field("v"), stamp), (field("w"), stamp)]);
     assert_eq!((late_writes(&m), told(&m).len()), (2, 2));
 }
+
+/// An upsert spec: nothing matches, the engine inserts `seed`, created as `fx`.
+struct Upserting {
+    seed: bson::Document,
+    fx: fn() -> kimmy_core::effects::UpsertEffects,
+}
+
+impl crate::ModifySpec for Upserting {
+    fn matches(&self, _: &bson::Document) -> kimmy_core::Result<bool> {
+        Ok(false)
+    }
+    fn compare(&self, _: &bson::Document, _: &bson::Document) -> std::cmp::Ordering {
+        std::cmp::Ordering::Equal
+    }
+    fn apply(&self, _: &bson::Document) -> Result<Option<bson::Document>, String> {
+        Ok(None)
+    }
+    fn upsert(&self) -> Option<Result<bson::Document, String>> {
+        Some(Ok(self.seed.clone()))
+    }
+    fn upsert_effects(
+        &self,
+        _: &bson::Document,
+    ) -> Option<Result<kimmy_core::effects::UpsertEffects, String>> {
+        Some(Ok((self.fx)()))
+    }
+}
+
+/// An upsert that creates a document and increments in the same write takes two stamps in one entry, the creation's and the
+/// increments', and the entry carries the later. A late one is reported whole, by its arrival and by the scan of the oplog: the insert
+/// and the values it set, which have the earlier stamp, as well as the counter.
+#[test]
+fn a_late_upsert_that_creates_and_increments_reports_the_insert_and_its_values_as_well_as_the_counter()
+ {
+    let w = world_of(MergePolicy::Field);
+    let wr = writer();
+    pause();
+    let known = everything(&wr.e);
+    let spec = Upserting {
+        seed: doc! { "_id": 9_i64, "a": "set", "n": 3 },
+        fx: || kimmy_core::effects::UpsertEffects {
+            set: vec![(Path::flat("a").unwrap(), Value::String("set".into()))],
+            inc: vec![(Path::flat("n").unwrap(), Value::Int32(3))],
+            ..Default::default()
+        },
+    };
+    wr.e.find_and_modify(&wr.orders, &crate::Candidates::Scan, &spec).unwrap();
+    let late = wr.made_since(&known);
+    assert_eq!(late.len(), 1, "premise: one entry");
+    let bind = bind_below(&w, &late);
+
+    // by its arrival
+    let (m, _d) = member(&w, &wr);
+    window(&m, std::slice::from_ref(&bind));
+    window(&m, &late);
+    let by_arrival = cells(&m);
+    // by the scan of the oplog, when the binding arrives after the write
+    let (n, _dn) = member(&w, &wr);
+    window(&n, &late);
+    window(&n, std::slice::from_ref(&bind));
+    let by_scan = cells(&n);
+
+    for (route, held) in [("arrival", by_arrival), ("scan", by_scan)] {
+        let places: Vec<&LossAt> = held.iter().map(|(at, _)| at).collect();
+        assert!(
+            places.contains(&&LossAt::Document),
+            "CLAIM ({route}): the insert is reported: {held:?}"
+        );
+        assert!(
+            places.contains(&&field("a")),
+            "CLAIM ({route}): the value it set is reported: {held:?}"
+        );
+        assert!(places.contains(&&field("n")), "CLAIM ({route}): and the counter: {held:?}");
+    }
+}
