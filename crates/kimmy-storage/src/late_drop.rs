@@ -376,6 +376,16 @@ pub struct WebhookCollectionView {
     pub physicals: Vec<ServedPhysical>,
 }
 
+/// A stage of a logical name whose collection stands on this member, as a webhook pass judges a write into it that its view did not
+/// classify: the origin of the stage's creation, the one origin whose binding of it is valid and whose writes into it before that
+/// binding are its staging writes, and the binding of it in effect here, if any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StandingStage {
+    pub id: CollectionId,
+    pub creator: kimmy_core::Origin,
+    pub binding: Option<Stamp>,
+}
+
 impl WebhookCollectionView {
     /// Whether `entry` belongs to this logical collection's visible timeline: matches the identity
     /// or any bound/recreated physical in its visible stamp window, never an unbound stage and
@@ -613,6 +623,49 @@ impl Engine {
 
         let removal = latest_t.map_or(RemovalTime::Nothing, RemovalTime::Complete);
         Ok(WebhookCollectionView { removal, cause: latest_cause, visible_id, physicals })
+    }
+
+    /// The stages of the logical name `name` whose collection stands on this member, each with the origin of its creation and the
+    /// binding of it in effect here, all in one read transaction. What a webhook pass judges a write into a stage that its
+    /// [`WebhookCollectionView`] did not classify by: only the stage's creator can bind it, so the writes into it that come from
+    /// another origin were made where the name answered from it, and a write of the creator's below the binding in effect here
+    /// (or with none in effect) is a staging write of an `$out` that may still be running.
+    ///
+    /// A physical under the stage prefix with no stage row (the vector shadow of a stage) is not listed: no write into it is the
+    /// name's. A stage that was buried or abandoned stands no longer, and is not listed. The prefix range is usually empty and
+    /// ends at once, and the register is opened only where a stage is found (one read of the stage rows, then).
+    pub fn webhook_standing_stages(&self, db: &str, name: &str) -> Result<Vec<StandingStage>> {
+        let txn = self.db().begin_read()?;
+        let prefix = format!("{name}{}", kimmy_core::swap::STAGE_NAME_MARK);
+        let physicals: Vec<String> = {
+            let collections = txn.open_table(tables::COLLECTIONS)?;
+            let mut found = Vec::new();
+            for row in collections.range((db, prefix.as_str())..=(db, "\u{10FFFF}"))? {
+                let (key, _) = row?;
+                let physical = key.value().1;
+                if !physical.starts_with(&prefix) {
+                    break;
+                }
+                found.push(physical.to_string());
+            }
+            found
+        };
+        if physicals.is_empty() {
+            return Ok(Vec::new());
+        }
+        let timeline = crate::register::timeline_read(&txn, db, name)?;
+        let mut standing = Vec::with_capacity(physicals.len());
+        for row in crate::register::alive_stage_rows(&txn)? {
+            if row.db != db || !physicals.contains(&row.physical) {
+                continue;
+            }
+            standing.push(StandingStage {
+                id: CollectionId::derive(db, &row.physical),
+                creator: row.meta.created.origin(),
+                binding: timeline.earliest_binding_of(&row.physical),
+            });
+        }
+        Ok(standing)
     }
 
     /// **T, and whether it is complete**, for the collection `db.name`: ONE function, in ONE read transaction. It
