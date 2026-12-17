@@ -196,7 +196,7 @@ async fn find_cursor_is_refused_across_flips_and_recreation_and_portable_within_
     .await;
     assert_replaced(status, &err, "shop", "orders");
 
-    // Page 1 on bound stage 1 (on member A) issues a bound cursor that continues on member B!
+    // Page 1 on bound stage 1 (on member A) issues a bound cursor that continues on member B.
     let (status, s1_p1) =
         send(&a, Method::POST, "/v1/db/shop/coll/orders/find", Some(json!({ "limit": 2 }))).await;
     assert_eq!(status, StatusCode::OK, "{s1_p1}");
@@ -441,7 +441,7 @@ fn ttl_pass_skips_unbound_stage_and_sweeps_bound_stage_fresh_after_flip() {
         author.engine.read_oplog_from(Hlc::ZERO, 10_000, WalkScope::Background).unwrap();
     apply_entries(&s.engine, &stage_entries);
 
-    // Before flip: expiry::pass expires doc 1 on identity, leaves doc 10 on unbound stage alone!
+    // Before flip: expiry::pass expires doc 1 on identity, leaves doc 10 on the unbound stage alone.
     let me = NodeId::generate();
     let members = BTreeSet::new();
     let before = expiry::pass(&s.engine, me, &members, 100_000);
@@ -481,7 +481,7 @@ fn ttl_pass_skips_unbound_stage_and_sweeps_bound_stage_fresh_after_flip() {
     assert!(s.engine.get(&resolved.meta, &kimmy_core::DocId::Int64(10)).unwrap().is_none());
     assert!(s.engine.get(&resolved.meta, &kimmy_core::DocId::Int64(11)).unwrap().is_some());
 
-    // Ensure Auth import stays meaningful by also reading through exec::find on the bound stage.
+    // A read through the executor sees the bound stage's surviving document and nothing else.
     let res = kimmy_api::exec::find(
         &s,
         &Auth(Principal::insecure_root()),
