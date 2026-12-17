@@ -3139,9 +3139,21 @@ async fn a_quiet_members_write_reaches_its_peers_after_a_large_load_elsewhere() 
         assert!(bulk.status().is_success());
     }
     pulls_settle(&client, &[&a, &b, &c]).await;
+    // `pulls_settle` takes two equal samples a second apart for settled, and a sync tick on a loaded host can run longer than that:
+    // the premise waits for C to hold the load instead of reading it once.
     let last = format!("/v1/db/shop/coll/orders/docs/{}", LOAD - 1);
-    let held = client.get(c.url(&last)).bearer_auth(&token).send().await.unwrap();
-    assert!(held.status().is_success(), "premise: C holds the load");
+    eventually("C to hold the load", || {
+        let (client, url, token) = (client.clone(), c.url(&last), token.clone());
+        async move {
+            client
+                .get(url)
+                .bearer_auth(&token)
+                .send()
+                .await
+                .is_ok_and(|held| held.status().is_success())
+        }
+    })
+    .await;
 
     // Every walk row on C takes 20 ms from here: a walk over the load, 44 s; a
     // window of 300 rows, 6 s.
