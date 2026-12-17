@@ -1654,6 +1654,23 @@ fn names_value(db: &str, logical: &str, physical: &str) -> Vec<u8> {
     value
 }
 
+/// Look up `(db, logical, physical)` for `id` in `REGISTER_NAMES` inside a read transaction.
+/// Returns `Ok(None)` if the table does not exist, no row is stored for `id`, or the row cannot
+/// be decoded.
+pub(crate) fn names_for_id_read(
+    txn: &redb::ReadTransaction,
+    id: CollectionId,
+) -> Result<Option<(String, String, String)>> {
+    let Ok(names) = txn.open_table(tables::REGISTER_NAMES) else {
+        return Ok(None);
+    };
+    let key = id.0.to_be_bytes();
+    let Some(raw) = names.get(key.as_slice())? else {
+        return Ok(None);
+    };
+    Ok(names_of(&key, raw.value()).ok())
+}
+
 /// The database, logical name and physical a names row holds, or why the row is damaged: of the wrong shape, a name that is not text, or
 /// names that derive another key than the row's own.
 pub(crate) fn names_of(
