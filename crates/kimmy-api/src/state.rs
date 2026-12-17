@@ -232,6 +232,8 @@ impl AppState {
         // are: a gauge that lags is a gauge an alert fires late on.
         let memory = crate::metrics::ProcessMemory::read();
         let subscriptions = crate::dispatch::subscription_counts(self)?;
+        let unbound_stages =
+            self.engine.unbound_stages_summary(kimmy_storage::WalkScope::Background)?;
         Ok(crate::metrics::StorageReadings {
             databases: databases.len() as u64,
             collections,
@@ -343,6 +345,9 @@ impl AppState {
             out_loss_dropped: self.engine.out_loss_dropped(),
             out_vector_config_discarded: self.engine.out_vector_config_discarded(),
             out_target_changed: self.engine.out_target_changed(),
+            out_unbound_stages: unbound_stages.count,
+            out_oldest_unbound_stage_age_seconds: unbound_stages.oldest_age_secs,
+            out_unbound_stage_bytes: unbound_stages.total_bytes,
             register_state_skipped_busy: self.engine.state_skipped_busy(),
             snapshot_documents_skipped: self.engine.snapshot_documents_skipped(),
             snapshot_register_carry_bytes: self.engine.snapshot_register_carry_bytes(),

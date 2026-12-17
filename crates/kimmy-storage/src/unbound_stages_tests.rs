@@ -154,3 +154,70 @@ fn a_buried_stage_of_this_origin_is_not_listed() {
     assert!(e.get_collection(DB, STAGE).is_err(), "premise: the earlier stage was buried");
     assert!(listed(&e).is_empty(), "a buried stage and a bound one: nothing is listed");
 }
+
+#[test]
+fn unbound_stages_for_and_summary_count_all_origins_measure_bytes_and_clear_on_bind_or_burial() {
+    use crate::WalkScope;
+
+    let (a, _da) = engine();
+    let (b, _db) = engine();
+
+    // At rest: zero across both helpers.
+    assert!(a.unbound_stages_for(DB, "orders", WalkScope::Request).unwrap().is_empty());
+    let at_rest = a.unbound_stages_summary_at(physical_now_ms(), WalkScope::Background).unwrap();
+    assert_eq!((at_rest.count, at_rest.oldest_age_secs, at_rest.total_bytes), (0, 0, 0));
+
+    // Peer B creates `orders` and two stages: one with an immediate deadline (clamped to creation)
+    // and one with a future deadline, inserting documents into both.
+    b.create_collection(DB, "orders").unwrap();
+    let s1 = b.create_stage(DB, STAGE, MergePolicy::Document, Hlc::ZERO).unwrap();
+    b.insert(&s1, bson::doc! { "_id": "d1", "payload": "alpha" }).unwrap();
+    b.insert(&s1, bson::doc! { "_id": "d2", "payload": "beta" }).unwrap();
+    let s2 = b.create_stage(DB, LATER, MergePolicy::Document, a_minute_away()).unwrap();
+    b.insert(&s2, bson::doc! { "_id": "d3", "payload": "gamma" }).unwrap();
+
+    // Replicate B's stages onto A (another origin): unlike `unbound_stages_of_this_origin`,
+    // the operator gauges and `describe` report every alive unbound stage on this member.
+    window(&a, &everything(&b));
+
+    let stages_a = a.unbound_stages_for(DB, "orders", WalkScope::Request).unwrap();
+    assert_eq!(stages_a.len(), 2, "member A sees both unbound stages: {stages_a:?}");
+    assert_eq!(stages_a[0].physical, STAGE);
+    assert_eq!(stages_a[0].documents, 2);
+    assert!(stages_a[0].bytes > 0);
+    // Clamped deadline: Hlc::ZERO was clamped up to creation's HLC.
+    assert_eq!(stages_a[0].deadline, stages_a[0].created.hlc);
+    assert_eq!(stages_a[1].physical, LATER);
+    assert_eq!(stages_a[1].documents, 1);
+    assert!(stages_a[1].bytes > 0);
+    assert!(stages_a[1].deadline > stages_a[1].created.hlc);
+
+    // Summary evaluated 120 seconds after the older stage's creation reports count=2, age=120,
+    // and exact sum of stage bytes.
+    let probe_now = stages_a[0].created.hlc.wall_ms + 120_000;
+    let summary_a = a.unbound_stages_summary_at(probe_now, WalkScope::Background).unwrap();
+    assert_eq!(summary_a.count, 2);
+    assert_eq!(summary_a.oldest_age_secs, 120);
+    assert_eq!(summary_a.total_bytes, stages_a[0].bytes + stages_a[1].bytes);
+
+    // Unrelated collection sees no unbound stages.
+    assert!(a.unbound_stages_for(DB, "other", WalkScope::Request).unwrap().is_empty());
+
+    // Bind LATER on B (dooming STAGE whose deadline was clamped to its creation).
+    // B now has 0 unbound stages, while A (which has not received the bind yet) still has 2.
+    let bind = bind_above(&b, &creation_of(&b, LATER), LATER);
+    window(&b, std::slice::from_ref(&bind));
+
+    assert!(b.unbound_stages_for(DB, "orders", WalkScope::Request).unwrap().is_empty());
+    let summary_b = b.unbound_stages_summary_at(probe_now, WalkScope::Background).unwrap();
+    assert_eq!((summary_b.count, summary_b.oldest_age_secs, summary_b.total_bytes), (0, 0, 0));
+
+    let still_a = a.unbound_stages_summary_at(probe_now, WalkScope::Background).unwrap();
+    assert_eq!(still_a.count, 2, "gauges are per-member until the binding arrives on A");
+
+    // Once A receives the binding, A also drops to 0.
+    window(&a, &[bind]);
+    assert!(a.unbound_stages_for(DB, "orders", WalkScope::Request).unwrap().is_empty());
+    let done_a = a.unbound_stages_summary_at(probe_now, WalkScope::Background).unwrap();
+    assert_eq!((done_a.count, done_a.oldest_age_secs, done_a.total_bytes), (0, 0, 0));
+}

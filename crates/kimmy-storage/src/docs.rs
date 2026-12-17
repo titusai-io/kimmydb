@@ -720,6 +720,33 @@ impl Engine {
         Ok(n)
     }
 
+    /// Live document count and stored bytes (key + value lengths across `DOCS`)
+    /// for one physical collection, inside the caller's read transaction.
+    ///
+    /// Stop-aware via `open_walk_table`: used to report an unbound stage's
+    /// documents and bytes in `describe` and the unbound-stage gauges (ADR-272,
+    /// decision 15).
+    pub(crate) fn collection_doc_stats_in(
+        &self,
+        txn: &redb::ReadTransaction,
+        id: CollectionId,
+        scope: WalkScope,
+    ) -> Result<(u64, u64)> {
+        let docs = open_walk_table(txn, tables::DOCS, self.walk(scope))?;
+        let mut live_docs = 0u64;
+        let mut bytes = 0u64;
+        for entry in docs.range(doc_range_after(id, None))? {
+            let (key, value) = entry?;
+            let key_bytes = std::mem::size_of::<u64>() + key.value().1.len();
+            bytes = bytes.saturating_add((key_bytes + value.value().len()) as u64);
+            let record = codec::decode_doc_record(value.value())?;
+            if !record.deleted {
+                live_docs += 1;
+            }
+        }
+        Ok((live_docs, bytes))
+    }
+
     // -----------------------------------------------------------------------
     // Writes
     // -----------------------------------------------------------------------
