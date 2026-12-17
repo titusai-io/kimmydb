@@ -599,7 +599,8 @@ fn the_answer_takes_over_the_lease_that_charged_the_output() {
     handed.charge_docs(&docs).unwrap();
     let (answer, _, hold) =
         conclude(&state, (docs.clone(), Some(handed)), &limits, None, None, Shape::Value)
-            .expect("the output was charged by the lease handed over");
+            .expect("the output was charged by the lease handed over")
+            .into_ready();
     assert_eq!(answer.into_value()["count"], 5);
     let hold = hold.expect("the answer's lease is held until it is sent");
     assert!(hold.bytes() > 0 && limits.buffer.used() == hold.bytes());
@@ -609,7 +610,9 @@ fn the_answer_takes_over_the_lease_that_charged_the_output() {
     // With no lease the documents are charged now, as `the answer`, and the same limit
     // admits them.
     let (answer, _, hold) =
-        conclude(&state, (docs.clone(), None), &limits, None, None, Shape::Value).unwrap();
+        conclude(&state, (docs.clone(), None), &limits, None, None, Shape::Value)
+            .unwrap()
+            .into_ready();
     assert_eq!(answer.into_value()["count"], 5);
     drop(hold);
     assert_eq!(limits.buffer.used(), 0);

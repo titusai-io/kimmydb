@@ -49,7 +49,7 @@ database: `POST /v1/db/{db}/aggregate`, with the same body, and a first stage of
 | `$densify` | Documents generated to close the gaps in a numeric or date field. [Holds its whole input](#the-memory-limit). [Below](#densify) |
 | `$fill` | Null and missing values filled from a constant, an expression or the neighbouring documents. [Below](#fill) |
 | `$merge` | Write the pipeline's output into a collection, each document matched to a stored one by `_id`. **Last stage only; writes**. [Below](#merge) |
-| `$out` | Insert the pipeline's output into a collection that is **new or empty**. **Last stage only; writes**. [Below](#out) |
+| `$out` | Write the pipeline's output into a collection: inserts into a new or empty target, or atomically replaces a populated target on each member. **Last stage only; writes**. [Below](#out) |
 | `$vectorSearch` | Semantic search as the pipeline's **source**: the hits, as documents, flow into the rest of the pipeline. **First stage only**. [Below](#vectorsearch) |
 
 **Stage operands with a fixed key set are closed; field-path maps stay
@@ -552,29 +552,41 @@ and writes nothing. `commits` is the write transactions that committed something
   { "$out": "orders_2026" } ]
 ```
 
-inserts the pipeline's output into `orders_2026`, or into `{db, coll}` of another
-database. **The target must be new or empty, and no `_id` already stored, as this
-member holds the target when the `$out` runs.** A collection that holds any live
-document is `400` (`$out writes only into a new or empty collection ... Drop the
-collection first, or use $merge`), and a missing one is created. A collection
-emptied by deletes is empty. Across members the target can already hold documents,
-and an `_id` written elsewhere meets the output by last-writer-wins, as any two
-inserts of one `_id` do ([ADR-006](decisions.md)): the check is a guard against an
-obvious mistake on this member, not a promise about the cluster. There is no atomic replace of a collection that holds
-documents; drop it first, or `$merge` into it.
+writes the pipeline's output into `orders_2026`, or into `{db, coll}` of another
+database ([ADR-255](decisions.md), [ADR-272](decisions.md)).
 
-It is the insert half of `$merge`, with the same rules: last stage only, never
-inside a `$facet` or a `$lookup` sub-pipeline, never a collection the pipeline
-reads, `write` on the target and `ddl` when it must be created, the ordinary write
-path, chunks of `storage.multi_chunk_docs` and **not atomic**. The answer is
-`{"documents": [], "count": 0, "out": {"inserted": 2, "commits": 1}}`.
+- **New or empty target (insert-only).** When this member holds the target as missing
+  or empty (including one emptied by deletes), `$out` creates it if missing and inserts
+  in chunks of `storage.multi_chunk_docs` (not atomic). The pipeline may not read its
+  own target (`400`). Across members the target can already hold documents, and an `_id`
+  written elsewhere meets the output by last-writer-wins ([ADR-006](decisions.md)).
+- **Populated target (replacing `$out`).** When this member holds at least one live
+  document in the target, `$out` stages the output into a hidden physical collection
+  inheriting the target's merge policy, conflict settings, validator, and indexes, then
+  binds the logical name to the stage in one replicated register event (`BindCollection`).
+  On each member the swap is atomic: readers see either the whole old collection or the
+  whole new one. Because it writes only to the hidden stage, a replacing `$out` **may
+  read its own target** (as its source or through `$lookup`, `$graphLookup`, or
+  `$unionWith`). A populated target with a vector configuration is refused (`400`). If
+  the target is dropped, created, or has its options or indexes changed while the stage
+  is built, the stage is abandoned and the request answers `409 out_target_changed`
+  (`retry: "no"`); a concurrent replacing `$out` succeeds and the later binding wins. If
+  this member's logical clock is ahead of what the cluster will accept, it fails closed
+  with `503 clock_ahead`.
+
+Last stage only, never inside a `$facet` or a `$lookup` sub-pipeline, `write` on the
+target (and `ddl` when creating a missing target). The answer is
+`{"documents": [], "count": 0, "out": {"inserted": 2, "commits": 1}}`; on a clustered
+member a replacing `$out` also carries a top-level `confirmation` object (`confirmed`,
+`refused`, `pending`) reporting how live peers took the binding (a pending peer never
+stops the local bind).
 
 Two output documents with one `_id` are refused **before anything is written**
 (`409 duplicate_key`, as a bulk insert refuses them, and the target is not
-created). An `_id` that is already stored cannot happen in a target
-this member holds as new or empty, except to a writer that slips in between the
-check and the write, which is a `409` in the first chunk and `partially_applied`
-after it. The `timeseries` form,
+created). For an insert-only `$out`, a writer that slips in between the check and
+the write can cause a `409` in the first chunk or `partially_applied` after it; for a
+replacing `$out`, a validation, unique-index, size, or deadline failure during staging
+abandons the hidden stage and leaves the live target untouched. The `timeseries` form,
 `{db, coll, timeseries: ...}`, is refused by name.
 
 ### Names and paths a stage refuses
