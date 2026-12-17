@@ -118,6 +118,10 @@ pub(crate) fn read_in(
 }
 
 /// Collect the versions retention has collected the oplog's entries of: every one stamped at or below `through`. Returns how many.
+///
+/// It reads the whole table under the retention writer, as the other tables kept beside the oplog are pruned: a row is keyed by its
+/// physical and then its stamp, so no range of the keys is the rows below a stamp. The table holds the late writes of the names a swap
+/// replaced, which are few, and the rows go with the oplog entries of their stamps.
 pub(crate) fn prune_through(txn: &WriteTxn<'_>, through: kimmy_core::Hlc) -> Result<usize> {
     if !has_table(txn)? {
         return Ok(0);

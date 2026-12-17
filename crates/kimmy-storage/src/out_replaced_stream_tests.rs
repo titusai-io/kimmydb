@@ -205,3 +205,16 @@ fn a_consumer_is_handed_what_was_written_and_the_one_observation_of_a_late_write
         );
     }
 }
+
+/// The name a collection stream is told `outReplaced` events of is the one its collection was made for: a stage's and a recreation's
+/// physical name give the logical name, and a vector shadow, which no lost write is addressed to, gives none.
+#[test]
+fn a_collection_stream_is_told_by_the_name_its_collection_was_made_for_and_a_vector_shadow_by_none()
+{
+    let named = |name: &str| crate::watch::told_name_of(DB.into(), name);
+    assert_eq!(named("orders"), Some((DB.into(), "orders".into())));
+    assert_eq!(named("orders.__stg.0a1b"), Some((DB.into(), "orders".into())));
+    assert_eq!(named("orders.__rc.0a1b"), Some((DB.into(), "orders".into())));
+    assert_eq!(named("orders.__vectors"), None);
+    assert_eq!(named("orders.__stg.0a1b.__vectors"), None);
+}

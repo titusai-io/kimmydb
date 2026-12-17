@@ -545,6 +545,7 @@ impl Engine {
             spares_field_documents_from,
             reader: options.reader,
             named: HashMap::new(),
+            watched_name: None,
             batch_spares_documents: false,
             scope,
             next_replay_from: Some(start),
@@ -2087,6 +2088,19 @@ enum Woken {
     ),
 }
 
+/// The database and the logical name a collection stream on `name` is told `outReplaced` events of: a stage's or a recreation's physical
+/// name is the name it was made for. A vector shadow (`<name>.__vectors`) is a collection of its own that a stream can be opened on, and
+/// it is no collection a lost write was addressed to: it hears none, as it hears none of its base's document events.
+pub(crate) fn told_name_of(db: String, name: &str) -> Option<(String, String)> {
+    if kimmy_core::vector_meta::is_shadow(name) {
+        return None;
+    }
+    let logical = kimmy_core::swap::logical_of_stage(name)
+        .or_else(|| kimmy_core::logical_of_recreation(name))
+        .unwrap_or(name);
+    Some((db, logical.to_owned()))
+}
+
 /// A gap-free stream of changes.
 pub struct ChangeStream {
     rx: broadcast::Receiver<Arc<OplogEntry>>,
@@ -2149,6 +2163,9 @@ pub struct ChangeStream {
     /// The database and name of each collection an event was made for: derived with the id, so they do not change,
     /// and S2's read is then a point read of the row.
     named: HashMap<CollectionId, (String, String)>,
+    /// For a collection stream: the database and the logical name of its collection (a stage's or a recreation's name is the name it
+    /// was made for), read once, for the `outReplaced` events a name tells. `Some(None)`: a vector shadow, which hears none.
+    watched_name: Option<Option<(String, String)>>,
     /// For a collection stream resumed from another member's token, the drop
     /// its incarnation began after: entries of the collection stamped at or
     /// before it belong to the previous one, and so does a creation in the
@@ -2682,14 +2699,18 @@ impl ChangeStream {
             WatchScope::Database(db) => loss.db == *db,
             WatchScope::Collection(id) => {
                 let id = *id;
-                let Some(row) = crate::engine::blocking(|| engine.collection_by_id(id))? else {
-                    return Ok(false);
-                };
-                let physical = kimmy_core::vector_meta::base_name(&row.name).unwrap_or(&row.name);
-                let logical = kimmy_core::swap::logical_of_stage(physical)
-                    .or_else(|| kimmy_core::logical_of_recreation(physical))
-                    .unwrap_or(physical);
-                row.db == loss.db && logical == loss.name
+                // The database and the logical name of the collection are derived with its id and do not change, so the row is read
+                // once for the stream. A collection that is gone is read again: nothing is kept of it.
+                if self.watched_name.is_none() {
+                    let Some(row) = crate::engine::blocking(|| engine.collection_by_id(id))? else {
+                        return Ok(false);
+                    };
+                    self.watched_name = Some(told_name_of(row.db, &row.name));
+                }
+                self.watched_name
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|(db, logical)| *db == loss.db && *logical == loss.name)
             }
         })
     }

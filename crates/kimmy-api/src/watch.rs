@@ -219,6 +219,10 @@ async fn pump(
                     {
                         match crate::out_replaced_event::names_of(entry) {
                             Some((db, name)) => {
+                                // The system database cannot be the database of a lost write: a swap needs a stage, and creating
+                                // a stage validates the database's name, which refuses the `__` prefix, so no loss record names it.
+                                // The check is the one the document arm below makes, kept so that a record that ever did would not
+                                // leave the principal's scope.
                                 if db == kimmy_auth::SYSTEM_DB
                                     && !principal.can(Action::Watch, &db, Some(&name))
                                 {

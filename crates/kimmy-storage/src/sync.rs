@@ -1327,7 +1327,7 @@ impl Engine {
             };
             let entry = crate::codec::decode_oplog_entry(key.value(), value.value())?;
             if entry.collection == collection
-                && !entry.kind.is_local_observation()
+                && is_delivered_to_consumers(entry.kind)
                 && takes(&entry)
                 && unapplied.get(key.value())?.is_none()
             {
