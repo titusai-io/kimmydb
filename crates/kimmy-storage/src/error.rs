@@ -245,7 +245,50 @@ pub enum StorageError {
          page has for it: it cannot be sent until it is compacted"
     )]
     SnapshotRegisterCarryTooLarge { bytes: usize, cap: usize },
+
+    /// A replacing `$out` refused to bind because its target collection changed while the pipeline
+    /// ran (ADR-272): dropped, created when absent at start, options changed, or indexes changed.
+    /// The staging collection was abandoned in the same transaction; nothing was replaced.
+    #[error("cannot complete replacing $out into `{db}`.`{logical}`: {detail}")]
+    OutTargetChanged { db: String, logical: String, what: OutTargetChange, detail: String },
+
+    /// A replacing `$out` refused because its target collection has a vector configuration
+    /// (ADR-272, decision 12): a swapped name keeps no vector configuration in this release.
+    #[error(
+        "cannot run a replacing $out into `{db}`.`{logical}`: the target has vectors configured, \
+         and a swapped name keeps no vector configuration in this release (ADR-272, decision 12)"
+    )]
+    OutTargetHasVectors { db: String, logical: String },
 }
+
+/// Which aspect of a replacing `$out` target changed while the job ran.
+///
+/// The label values of `kimmy_out_target_changed_total{what}` (ordered by [`OUT_TARGET_CHANGE_KINDS`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutTargetChange {
+    Dropped = 0,
+    Options = 1,
+    Indexes = 2,
+}
+
+impl OutTargetChange {
+    pub const ALL: [Self; 3] = [Self::Dropped, Self::Options, Self::Indexes];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dropped => "dropped",
+            Self::Options => "options",
+            Self::Indexes => "indexes",
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Label values of `kimmy_out_target_changed_total{what}`, in slot order.
+pub const OUT_TARGET_CHANGE_KINDS: [&str; 3] = ["dropped", "options", "indexes"];
 
 /// What kind of refusal a [`StorageError::RefusedStore`] is (ADR-204).
 ///

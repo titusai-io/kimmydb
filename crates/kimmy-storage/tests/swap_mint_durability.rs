@@ -506,7 +506,8 @@ const MINTS_BY_FILE: &[(&str, &str, &str)] = &[
     ("engine.rs", "drop_swapped_name", "drop_swapped_name"),
     ("engine.rs", "recreate_swapped_name", "recreate_swapped_name"),
     ("database_tombstone.rs", "record_database_drop", "record_database_drop"),
-    ("engine.rs", "abandon_stage_of_this_origin", "abandon_stage_of_this_origin"),
+    ("engine.rs", "abandon_stage_in_txn", "abandon_stage_in_txn"),
+    ("engine.rs", "bind_out_stage_inner", "bind_out_stage_inner"),
 ];
 
 /// What a function does that mints one of the kinds, read in its source: it puts a register event, makes a stage, writes an entry of

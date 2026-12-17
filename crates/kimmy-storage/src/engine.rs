@@ -411,6 +411,10 @@ pub struct Engine {
     /// Loss records of a swap minted on this member (`kimmy_out_loss_records_total{kind}`, [`OUT_LOSS_KINDS`]). Nothing mints one yet
     /// (Q6.7), so both stay 0.
     out_loss_records: [std::sync::atomic::AtomicU64; 2],
+    /// Replacing `$out` swaps refused because the target changed while the pipeline ran
+    /// (`kimmy_out_target_changed_total{what}`, [`crate::OUT_TARGET_CHANGE_KINDS`]). Incremented
+    /// only on the `409 out_target_changed` abandon commit, never on `503 swap_in_progress`.
+    out_target_changed: [std::sync::atomic::AtomicU64; 3],
     /// The queue for the single writer (ADR-151). Taken before redb's own
     /// writer lock, held for the life of the [`WriteTxn`], and released when
     /// the transaction commits, aborts or is dropped. Two things redb's lock
@@ -2473,6 +2477,7 @@ impl Engine {
             abandon_rechecks: std::sync::atomic::AtomicU64::new(0),
             stages_made_this_run: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
             out_loss_records: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+            out_target_changed: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
             writer_gate: WriterGate::new(),
             writer_hold: Arc::new(crate::writer_hold::WriterHoldWord::new()),
             writer_wait_buckets: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
@@ -3524,6 +3529,18 @@ impl Engine {
             .enumerate()
             .map(|(slot, kind)| {
                 (*kind, self.out_loss_records[slot].load(std::sync::atomic::Ordering::Relaxed))
+            })
+            .collect()
+    }
+
+    /// Replacing `$out` swaps refused because the target changed while the job ran, since start,
+    /// in the order of [`crate::OUT_TARGET_CHANGE_KINDS`].
+    pub fn out_target_changed(&self) -> Vec<(&'static str, u64)> {
+        crate::OUT_TARGET_CHANGE_KINDS
+            .iter()
+            .enumerate()
+            .map(|(slot, what)| {
+                (*what, self.out_target_changed[slot].load(std::sync::atomic::Ordering::Relaxed))
             })
             .collect()
     }
@@ -7763,16 +7780,9 @@ impl Engine {
             txn.abort()?;
             return Ok(false);
         }
-        let stamp = self.next_stamp_above(Some(row.meta.created));
-        crate::register::note_abandon(&txn, db, physical, stamp)?;
-        let entry = ddl_entry(
-            stamp,
-            OpKind::AbandonStage,
-            CollectionId::derive(db, logical),
-            &kimmy_core::StageAbandon { db: db.to_string(), physical: physical.to_string() },
-        )?;
-        append_oplog(&txn, &entry)?;
+        let entry = self.abandon_stage_in_txn(&mut txn, db, logical, physical, row.meta.created)?;
         txn.commit()?;
+        self.stages_made_this_run.lock().remove(&(db.to_string(), physical.to_string()));
         self.publish(vec![entry]);
         info!(
             db,
@@ -7780,6 +7790,347 @@ impl Engine {
             "abandoned a stage of this member's origin that no binding names"
         );
         Ok(true)
+    }
+
+    /// Mint an `AbandonStage` inside an already-open write transaction, ensuring the commit is
+    /// flushed. Returns the oplog entry for the caller to publish after committing.
+    fn abandon_stage_in_txn(
+        &self,
+        txn: &mut WriteTxn<'_>,
+        db: &str,
+        logical: &str,
+        physical: &str,
+        stage_created: Stamp,
+    ) -> Result<OplogEntry> {
+        txn.commits_flushed();
+        let stamp = self.next_stamp_above(Some(stage_created));
+        crate::register::note_abandon(txn, db, physical, stamp)?;
+        let entry = ddl_entry(
+            stamp,
+            OpKind::AbandonStage,
+            CollectionId::derive(db, logical),
+            &kimmy_core::StageAbandon { db: db.to_string(), physical: physical.to_string() },
+        )?;
+        append_oplog(txn, &entry)?;
+        Ok(entry)
+    }
+
+    /// Start a replacing `$out` staging collection and return the move-only [`PendingBind`] token
+    /// that authorizes binding or abandoning it.
+    pub fn begin_out_stage(
+        &self,
+        db: &str,
+        logical: &str,
+        policy: kimmy_core::MergePolicy,
+        deadline: Hlc,
+        target_existed_at_start: bool,
+    ) -> Result<PendingBind> {
+        CoreError::refuse_stage_name(logical)?;
+        let stamp = self.next_stamp();
+        let physical = kimmy_core::stage_name(logical, &stamp);
+        let stage_meta = self.create_stage(db, &physical, policy, deadline)?;
+        Ok(PendingBind {
+            db: db.to_string(),
+            logical: logical.to_string(),
+            physical,
+            stage_meta,
+            target_existed_at_start,
+        })
+    }
+
+    /// Abandon an in-flight replacing `$out` stage before binding (for example, when filling the
+    /// stage fails or the request is cut short). Consumes the [`PendingBind`] token by value.
+    pub fn abandon_out_stage(&self, pending: PendingBind) -> Result<bool> {
+        self.abandon_stage_of_this_origin(&pending.db, &pending.physical, &|| true)
+    }
+
+    /// Bind a replacing `$out`'s staging collection to its logical name in one flushed
+    /// transaction, or abandon it in that same transaction if the target changed, gained vectors,
+    /// has a parked logical drop or recreation, or the stage's deadline has passed.
+    ///
+    /// Consumes [`PendingBind`] by value so no caller can bind a stage twice.
+    pub fn bind_out_stage(&self, pending: PendingBind) -> Result<Stamp> {
+        self.bind_out_stage_inner(
+            &pending.db,
+            &pending.logical,
+            &pending.physical,
+            pending.target_existed_at_start,
+        )
+    }
+
+    /// Test-only entry into [`Self::bind_out_stage_inner`] without a [`PendingBind`] token, so
+    /// tests can exercise the runtime single-binding guard against a stage that was already bound
+    /// or abandoned.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn bind_out_stage_raw_for_test(
+        &self,
+        db: &str,
+        logical: &str,
+        physical: &str,
+        target_existed_at_start: bool,
+    ) -> Result<Stamp> {
+        self.bind_out_stage_inner(db, logical, physical, target_existed_at_start)
+    }
+
+    fn bind_out_stage_inner(
+        &self,
+        db: &str,
+        logical: &str,
+        physical: &str,
+        target_existed_at_start: bool,
+    ) -> Result<Stamp> {
+        CoreError::validate_name(db)?;
+        CoreError::refuse_stage_name(logical)?;
+        self.refuse_ddl_if_own_stamps_would_be_refused()?;
+        if kimmy_core::swap::logical_of_stage(physical) != Some(logical) {
+            return Err(StorageError::Corrupt(format!(
+                "stage `{physical}` does not belong to logical collection `{db}`.`{logical}`"
+            )));
+        }
+
+        let stage_id = CollectionId::derive(db, physical);
+        let mut txn = self.begin_write_as(WriterHolder::Ddl, Continuing::No)?;
+        txn.commits_flushed();
+
+        // Re-check clock health under the writer before writing any register event.
+        if let Err(e) = self.refuse_ddl_if_own_stamps_would_be_refused() {
+            txn.abort()?;
+            return Err(e);
+        }
+
+        // Single-binding runtime guard: refuse without abandoning if the stage does not belong to
+        // this origin, is no longer alive, or already has a binding in effect or parked.
+        let stage_row = crate::register::stage_row_named(&txn, stage_id)?;
+        let stage_meta: Option<CollectionMeta> = {
+            let collections = txn.open_table(tables::COLLECTIONS)?;
+            match collections.get((db, physical))? {
+                Some(v) => Some(serde_json::from_slice(v.value())?),
+                None => None,
+            }
+        };
+        let timeline = crate::register::timeline(&txn, db, logical)?;
+        let parked = crate::register::parked(&txn, db, logical)?;
+        let already_bound = timeline.earliest_binding_of(physical).is_some()
+            || parked.earliest_binding_of(physical).is_some();
+
+        let (stage_row, stage_meta) = match (stage_row, stage_meta) {
+            (Some(row), Some(meta))
+                if row.meta.created.origin() == self.origin()
+                    && !already_bound
+                    && row.abandoned.is_none() =>
+            {
+                (row, meta)
+            }
+            // A database drop during the job buries both the target and the stage without
+            // setting `abandoned` or binding the stage. That is a 409 `dropped` target change,
+            // not a single-binding guard violation.
+            (Some(row), None)
+                if row.meta.created.origin() == self.origin()
+                    && !already_bound
+                    && row.abandoned.is_none()
+                    && target_existed_at_start
+                    && Self::resolve_visible_in_write(&txn, db, logical, &timeline)?.is_none() =>
+            {
+                txn.abort()?;
+                self.out_target_changed[crate::OutTargetChange::Dropped.index()]
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.stages_made_this_run.lock().remove(&(db.to_string(), physical.to_string()));
+                return Err(StorageError::OutTargetChanged {
+                    db: db.to_string(),
+                    logical: logical.to_string(),
+                    what: crate::OutTargetChange::Dropped,
+                    detail: "the target database was dropped while the $out ran".into(),
+                });
+            }
+            (row, meta) => {
+                txn.abort()?;
+                let why = if already_bound {
+                    format!("a second binding of stage `{db}`.`{physical}` was attempted")
+                } else if row.as_ref().is_some_and(|r| r.abandoned.is_some()) {
+                    format!("stage `{db}`.`{physical}` was already abandoned")
+                } else if row.as_ref().is_some_and(|r| r.meta.created.origin() != self.origin()) {
+                    format!("stage `{db}`.`{physical}` was not created by this member's origin")
+                } else if meta.is_none() {
+                    format!("stage `{db}`.`{physical}` is not alive on this member")
+                } else {
+                    format!("stage `{db}`.`{physical}` has no stage row in the register")
+                };
+                #[cfg(all(debug_assertions, not(test), not(feature = "test-hooks")))]
+                debug_assert!(false, "{why}");
+                return Err(StorageError::Corrupt(why));
+            }
+        };
+
+        // Helper closure-style abandon on any bind refusal: always flushed in this transaction.
+        let bind_stamp = self.next_stamp_above(Some(stage_row.meta.created));
+        if !kimmy_core::register_state::valid_binding(
+            &bind_stamp,
+            &stage_row.meta.created,
+            &stage_row.meta.info,
+        ) {
+            let entry =
+                self.abandon_stage_in_txn(&mut txn, db, logical, physical, stage_row.meta.created)?;
+            txn.commit()?;
+            self.stages_made_this_run.lock().remove(&(db.to_string(), physical.to_string()));
+            self.publish(vec![entry]);
+            return Err(CoreError::DeadlineExceeded.into());
+        }
+
+        // Resolve the target's currently visible physical inside this write transaction.
+        let target_now = Self::resolve_visible_in_write(&txn, db, logical, &timeline)?;
+
+        // Vector re-check (ADR-272, decision 12): refuse and abandon if target gained vectors.
+        if target_now.as_ref().is_some_and(|m| m.vector.is_some()) {
+            let entry =
+                self.abandon_stage_in_txn(&mut txn, db, logical, physical, stage_row.meta.created)?;
+            txn.commit()?;
+            self.stages_made_this_run.lock().remove(&(db.to_string(), physical.to_string()));
+            self.publish(vec![entry]);
+            return Err(StorageError::OutTargetHasVectors {
+                db: db.to_string(),
+                logical: logical.to_string(),
+            });
+        }
+
+        // Check parked logical drop or parked recreation (503 swap_in_progress, abandon in-txn,
+        // does not increment kimmy_out_target_changed_total).
+        let parked_change = parked
+            .events()
+            .iter()
+            .rev()
+            .find(|(_, ev)| {
+                matches!(
+                    ev,
+                    kimmy_core::RegisterEvent::LogicalDrop
+                        | kimmy_core::RegisterEvent::Create { .. }
+                )
+            })
+            .map(|(stamp, _)| *stamp)
+            .or_else(|| {
+                crate::register::parked_drops_of(&txn, db, logical)
+                    .ok()
+                    .and_then(|drops| drops.into_iter().next_back())
+            });
+        if let Some(event) = parked_change {
+            let entry =
+                self.abandon_stage_in_txn(&mut txn, db, logical, physical, stage_row.meta.created)?;
+            txn.commit()?;
+            self.stages_made_this_run.lock().remove(&(db.to_string(), physical.to_string()));
+            self.publish(vec![entry]);
+            return Err(StorageError::NameSuperseded {
+                logical: logical.to_string(),
+                event,
+                parked: true,
+            });
+        }
+
+        // Target existence and definition comparison by content.
+        let target_change: Option<(crate::OutTargetChange, String)> =
+            match (target_existed_at_start, &target_now) {
+                (true, None) => Some((
+                    crate::OutTargetChange::Dropped,
+                    "the target collection was dropped while the $out ran".into(),
+                )),
+                (false, Some(_)) => Some((
+                    crate::OutTargetChange::Indexes,
+                    "the target collection was created while the $out ran".into(),
+                )),
+                (true, Some(now)) => {
+                    if !target_options_equal(&stage_meta, now) {
+                        Some((
+                            crate::OutTargetChange::Options,
+                            "the target collection's options changed while the $out ran".into(),
+                        ))
+                    } else if !target_indexes_equal(&stage_meta.indexes, &now.indexes) {
+                        Some((
+                            crate::OutTargetChange::Indexes,
+                            "the target collection's indexes changed while the $out ran".into(),
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                (false, None) => None,
+            };
+
+        if let Some((what, detail)) = target_change {
+            let entry =
+                self.abandon_stage_in_txn(&mut txn, db, logical, physical, stage_row.meta.created)?;
+            txn.commit()?;
+            self.out_target_changed[what.index()]
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.stages_made_this_run.lock().remove(&(db.to_string(), physical.to_string()));
+            self.publish(vec![entry]);
+            return Err(StorageError::OutTargetChanged {
+                db: db.to_string(),
+                logical: logical.to_string(),
+                what,
+                detail,
+            });
+        }
+
+        // All checks passed: mint BindCollection in this flushed transaction.
+        let put = crate::register::put(
+            &txn,
+            db,
+            logical,
+            bind_stamp,
+            kimmy_core::RegisterEvent::Bind { physical: physical.to_string() },
+        )?;
+        if !put.took_effect() {
+            txn.abort()?;
+            return Err(StorageError::Corrupt(format!(
+                "local binding of `{db}`.`{physical}` did not take effect: {put:?}"
+            )));
+        }
+        txn.note_register_effect(db, logical, bind_stamp);
+        let entry = ddl_entry(
+            bind_stamp,
+            OpKind::BindCollection,
+            CollectionId::derive(db, logical),
+            &kimmy_core::CollectionBind {
+                db: db.to_string(),
+                name: logical.to_string(),
+                physical: physical.to_string(),
+            },
+        )?;
+        append_oplog(&txn, &entry)?;
+        txn.commit()?;
+        self.stages_made_this_run.lock().remove(&(db.to_string(), physical.to_string()));
+        self.publish(vec![entry]);
+        Ok(bind_stamp)
+    }
+
+    /// Resolve a logical name's currently visible physical collection inside an open write
+    /// transaction, using the already-loaded timeline so no table is opened twice.
+    fn resolve_visible_in_write(
+        txn: &WriteTxn<'_>,
+        db: &str,
+        logical: &str,
+        timeline: &kimmy_core::register_state::Timeline,
+    ) -> Result<Option<CollectionMeta>> {
+        use kimmy_core::register_state::{Ready, Visible};
+        let collections = txn.open_table(tables::COLLECTIONS)?;
+        let mut ready: std::collections::HashMap<String, Ready> = Default::default();
+        for (_, event) in timeline.events() {
+            if let Some(physical) = event.physical() {
+                let alive = collections.get((db, physical))?.is_some();
+                ready
+                    .insert(physical.to_string(), if alive { Ready::Alive } else { Ready::Buried });
+            }
+        }
+        let visible = timeline.visible(|p| ready.get(p).copied().unwrap_or(Ready::Buried));
+        let physical = match &visible {
+            Visible::Identity => logical,
+            Visible::Bound { physical, .. } | Visible::Created { physical, .. } => {
+                physical.as_str()
+            }
+            Visible::Dropped { .. } => return Ok(None),
+        };
+        match collections.get((db, physical))? {
+            Some(v) => Ok(Some(serde_json::from_slice(v.value())?)),
+            None => Ok(None),
+        }
     }
 
     /// Whether this run made the stage `physical` of `db` ([`Self::create_stage`]): such a stage is its `$out`'s to bind or abandon, and
@@ -9403,6 +9754,88 @@ pub struct Resolved {
     pub meta: CollectionMeta,
     pub physical: String,
     pub visible: Option<Stamp>,
+}
+
+/// Move-only handle for an in-flight replacing `$out` staging collection.
+///
+/// Intentionally implements neither `Clone` nor `Default`: [`Engine::bind_out_stage`] and
+/// [`Engine::abandon_out_stage`] consume it by value so no caller can bind a stage twice.
+#[derive(Debug)]
+pub struct PendingBind {
+    pub(crate) db: String,
+    pub(crate) logical: String,
+    pub(crate) physical: String,
+    pub(crate) stage_meta: CollectionMeta,
+    pub(crate) target_existed_at_start: bool,
+}
+
+impl PendingBind {
+    pub fn db(&self) -> &str {
+        &self.db
+    }
+
+    pub fn logical(&self) -> &str {
+        &self.logical
+    }
+
+    pub fn physical(&self) -> &str {
+        &self.physical
+    }
+
+    pub fn stage_meta(&self) -> &CollectionMeta {
+        &self.stage_meta
+    }
+
+    pub fn stage_created(&self) -> Stamp {
+        self.stage_meta.stage.expect("a stage always carries StageMeta").created
+    }
+
+    pub fn target_existed_at_start(&self) -> bool {
+        self.target_existed_at_start
+    }
+}
+
+/// Compare target options by content between the stage's creation snapshot and the target's
+/// currently visible physical collection: merge policy, join retention, loss limits, and
+/// validator (schema, level, and action).
+fn target_options_equal(stage: &CollectionMeta, target: &CollectionMeta) -> bool {
+    stage.merge_policy == target.merge_policy
+        && stage.join_retention_ms == target.join_retention_ms
+        && stage.loss_limits == target.loss_limits
+        && stage.validator == target.validator
+}
+
+/// Compare two index sets by content (name, keys, uniqueness/enforcement, TTL, partial filter),
+/// ignoring per-incarnation metadata (`created`, `id`, and node-local `multikey`).
+fn target_indexes_equal(stage: &[kimmy_core::IndexMeta], target: &[kimmy_core::IndexMeta]) -> bool {
+    if stage.len() != target.len() {
+        return false;
+    }
+    #[derive(PartialEq, Eq)]
+    struct IndexContent<'a> {
+        name: &'a str,
+        fields: &'a [kimmy_core::IndexField],
+        unique: bool,
+        enforcement: Option<kimmy_core::Enforcement>,
+        expire_after_secs: Option<i64>,
+        partial_filter: Option<&'a bson::Document>,
+    }
+    fn canonical(indexes: &[kimmy_core::IndexMeta]) -> Vec<IndexContent<'_>> {
+        let mut items: Vec<_> = indexes
+            .iter()
+            .map(|idx| IndexContent {
+                name: idx.name.as_str(),
+                fields: idx.fields.as_slice(),
+                unique: idx.unique,
+                enforcement: idx.unique.then_some(idx.enforcement),
+                expire_after_secs: idx.expire_after_secs,
+                partial_filter: idx.partial_filter.as_ref(),
+            })
+            .collect();
+        items.sort_by_key(|item| item.name);
+        items
+    }
+    canonical(stage) == canonical(target)
 }
 
 /// A stage's creation, as the creating route knows it: what the entry carries, and the creation's own stamp when the route

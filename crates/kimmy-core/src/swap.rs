@@ -41,6 +41,20 @@ pub fn logical_of_stage(name: &str) -> Option<&str> {
     name.split_once(STAGE_NAME_MARK).map(|(logical, _)| logical)
 }
 
+/// The physical name of a stage created for `logical` at `stamp`: the name, the mark, and the
+/// stamp's key bytes (`hlc ‖ node ‖ epoch`) in lowercase hex, so no two stages of any node or
+/// epoch ever share a name.
+pub fn stage_name(logical: &str, stamp: &Stamp) -> String {
+    let mut name =
+        String::with_capacity(logical.len() + STAGE_NAME_MARK.len() + 2 * Stamp::KEY_LEN);
+    name.push_str(logical);
+    name.push_str(STAGE_NAME_MARK);
+    for byte in stamp.to_key_bytes() {
+        name.push_str(&format!("{byte:02x}"));
+    }
+    name
+}
+
 /// What a recreation's physical name contains: `{name}.__rc.{stamp}` (ADR-272, decision 6). Every recreate of a once-swapped
 /// name makes a NEW physical collection named by its own event, so that its birth is its stamp and the id of an earlier life
 /// is never reused: reusing one makes the physical's birth depend on arrival order. The name is hidden as a stage's is; the
