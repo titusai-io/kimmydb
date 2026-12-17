@@ -66,7 +66,7 @@ pub const SNAPSHOT_SKIP_LABELS: [&str; 2] = ["true", "false"];
 /// below the drop is met after the life) and `drop` (a replicated drop that takes effect as a logical drop over a life made after it).
 pub const LIFE_BURIAL_LABELS: [&str; 2] = ["seed", "drop"];
 /// Why the settle pass buried a physical: the slot of its cause in [`OUT_BURIAL_CAUSES`]. Read from the pass, never stored.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuryCause {
     /// The loser rule: a later event of the name is visible and this physical is not the one it serves.
     BoundOut = 0,
@@ -75,7 +75,6 @@ pub enum BuryCause {
     /// A stage its creator abandoned before any binding of it (`AbandonStage`), buried at the abandon's stamp.
     Orphan = 2,
     /// A logical drop of the name is visible, or a database's drop buried a stage whole.
-    #[default]
     Drop = 3,
 }
 
@@ -1322,7 +1321,7 @@ impl Drop for Leading<'_> {
 /// question this exists to answer is how many times a write path reaches the
 /// disk. Derefs to the redb transaction, so `open_table` and the rest are
 /// unchanged at the call sites.
-type PendingBurial = (String, String, Burial, BuryCause, bool);
+type PendingBurial = (String, String, Burial, BuryCause, BuryCause, bool);
 
 pub(crate) struct WriteTxn<'a> {
     /// `None` only once `commit` or `abort` has taken it; `Drop` handles the
@@ -1789,15 +1788,15 @@ impl WriteTxn<'_> {
                 engine.wake_for_a_mark();
             }
             // The inner commit landed: the burials the register made are finished (published, handed to the purger)
-            for (db, name, burial, cause, count_as_swap) in
+            for (db, name, burial, cause, told_as, count_as_swap) in
                 std::mem::take(&mut *self.burials.lock())
             {
                 let ids = engine.finish_burial(&db, &name, burial);
                 // ... and announced, under the name of the physical that was buried and with the ids that went with it: a replicated
-                // burial mints no entry, so this is all the vector cache and a stream of the collection are told. The cause is this
-                // member's own, as the count's is.
+                // burial mints no entry, so this is all the vector cache and a stream of the collection are told. The cause it is
+                // announced with is this member's own, as the count's is; it is the count's but for a name made again.
                 crate::database_tombstone::Notify::Each
-                    .buried_with_cause(engine, &db, &name, &ids, cause);
+                    .buried_with_cause(engine, &db, &name, &ids, told_as);
                 if count_as_swap {
                     engine.out_buried[cause as usize]
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -8233,7 +8232,22 @@ impl Engine {
                 );
                 crate::register::write_post_row(txn, db, logical, &row)?;
             }
-            txn.burials.lock().push((db.to_string(), physical, buried, cause, count_as_swap));
+            // A collection a name made again took the place of is told as dropped, as a webhook of the name is told: the stream
+            // and the webhook say one thing of one end. The count keeps its own cause, which also decides what is joined.
+            let told_as =
+                if cause == BuryCause::BoundOut && matches!(visible, Visible::Created { .. }) {
+                    BuryCause::Drop
+                } else {
+                    cause
+                };
+            txn.burials.lock().push((
+                db.to_string(),
+                physical,
+                buried,
+                cause,
+                told_as,
+                count_as_swap,
+            ));
             changed = true;
         }
         #[cfg(test)]

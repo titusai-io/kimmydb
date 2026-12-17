@@ -559,7 +559,9 @@ replacement.
 register holds when the stream ends. A member that holds the bind and no later removal
 of the name says `CollectionReplaced`. A member that has also learned of a later drop
 of the name (the replacement dropped, or its database dropped) before it told the end
-says `CollectionDropped`, for the same stream and the same bind. Streams of one
+says `CollectionDropped`, for the same stream and the same bind. So does a stream of a
+collection that a recreation of the name took the place of, as a webhook of the name is
+told. Streams of one
 collection on two members can therefore end with different reasons, and the reason
 carries no more than that. What the client does is the same for both: read the
 collection again, and open a new stream. A resume token from before the end is

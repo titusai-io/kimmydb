@@ -357,6 +357,40 @@ fn every_burial_a_pass_makes_is_announced_whatever_its_cause() {
     );
 }
 
+/// A stream of the collection a recreation of the name took the place of ends as a webhook of the name is told: the collection
+/// was dropped, whatever order the drop and the recreation reached this member in. The count keeps the cause of the pass.
+#[test]
+fn the_collection_a_name_made_again_took_the_place_of_is_announced_as_dropped() {
+    let w = world();
+    let (m, _d) = member_plain(&[&w.first]);
+    window(&m, std::slice::from_ref(&w.bind_first));
+    assert_eq!(physical_served(&m), FIRST, "premise: the flip is visible");
+    // Another member holds the flip and the drop above it, and makes the name again.
+    let (x, _dx) = member_plain(&[&w.first]);
+    window(&x, &[w.bind_first.clone(), w.drop.clone()]);
+    x.advance_clock_past(&w.drop.stamp);
+    std::thread::sleep(Duration::from_millis(5));
+    x.create_collection(DB, "orders").expect("the name is made again");
+    let again = everything(&x)
+        .into_iter()
+        .filter(|e| e.kind == OpKind::CreateCollection && e.stamp > w.drop.stamp)
+        .max_by_key(|e| e.stamp)
+        .expect("the recreation is in the maker's oplog");
+    // This member is told of the recreation and not of the drop below it.
+    let mut rx = m.subscribe_buried();
+    window(&m, std::slice::from_ref(&again));
+    assert_ne!(physical_served(&m), FIRST, "premise: the recreation serves the name here");
+    let heard = notices(&mut rx);
+    let told = heard.iter().find(|n| n.name == FIRST).expect("the stage's burial is announced");
+    assert_eq!(told.cause, crate::BuryCause::Drop, "announced as dropped: {heard:?}");
+    assert_eq!(
+        m.out_buried()[0],
+        ("bound_out", 2),
+        "the count keeps the pass's cause: the identity at the flip and the stage at the recreation: {:?}",
+        m.out_buried()
+    );
+}
+
 #[test]
 fn a_flip_that_fails_after_its_pass_announces_nothing_and_the_redelivery_announces_once() {
     let w = world();
