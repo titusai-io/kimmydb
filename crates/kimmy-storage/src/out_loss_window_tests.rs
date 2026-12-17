@@ -430,3 +430,90 @@ fn cells(e: &Engine) -> Vec<(LossAt, Stamp)> {
     held.sort();
     held
 }
+
+/// A key a member evicted is refused when it comes back by the route of a window (an entry sent again) and by the member's own mint (a
+/// walk after the eviction), as it is by a grant: no row, no observation, counted as outranked.
+#[test]
+fn an_evicted_key_is_refused_by_the_window_route_and_by_the_members_own_mint() {
+    let (a, _da) = engine();
+    for wall in 10..=15 {
+        mint(&a, cell(wall)).unwrap();
+    }
+    let entries = minted_by(&a);
+    assert_eq!(held(&a), vec![12, 13, 14, 15], "premise: 10 and 11 were evicted");
+    let (told_before, outranked) = (told(&a).len(), dropped(&a, "outranked"));
+    window(&a, &entries[..2]);
+    assert_eq!(held(&a), vec![12, 13, 14, 15], "no row by the window route");
+    assert_eq!(told(&a).len(), told_before, "and no observation");
+    assert_eq!(dropped(&a, "outranked"), outranked + 2, "counted, in the outranked slot");
+    assert!(
+        mint(&a, cell(10)).is_none(),
+        "the member's own walk finds the cell again and refuses it"
+    );
+    assert_eq!(held(&a), vec![12, 13, 14, 15]);
+    assert_eq!(told(&a).len(), told_before);
+    assert_eq!(dropped(&a, "outranked"), outranked + 3);
+    assert_eq!(dropped(&a, "evicted"), 2, "the eviction was counted once, when it happened");
+}
+
+/// The counter of a record that is not kept has a slot for each reason, and an eviction and a refusal move their own.
+#[test]
+fn the_dropped_counters_slots_are_the_reasons_a_record_is_not_kept() {
+    assert_eq!(
+        crate::OUT_LOSS_DROP_REASONS[crate::out_loss::Dropped::Outranked.index()],
+        "outranked"
+    );
+    assert_eq!(crate::OUT_LOSS_DROP_REASONS[crate::out_loss::Dropped::Evicted.index()], "evicted");
+    let (a, _da) = engine();
+    for wall in 10..=15 {
+        mint(&a, cell(wall)).unwrap();
+    }
+    assert_eq!(a.out_loss_dropped(), vec![("outranked", 0), ("evicted", 2)]);
+    assert!(mint(&a, cell(10)).is_none());
+    assert_eq!(a.out_loss_dropped(), vec![("outranked", 1), ("evicted", 2)]);
+}
+
+/// A window is graded by the oracle over the test's own writes, not by the product's function: three writes of three cells each (the
+/// whole document, `a` and `b`) minted in two opposite orders by two members leave each with the rows the oracle's window names, which
+/// are the three whole-document cells and then the newest write's `a`.
+#[test]
+fn the_cells_two_members_hold_in_opposite_orders_are_the_oracles_window() {
+    let places = [LossAt::Document, at("a"), at("b")];
+    let forward: Vec<OutLoss> = [20, 30, 40]
+        .iter()
+        .flat_map(|wall| places.iter().map(move |p| cell_of(identity(), *wall, p, K)))
+        .collect();
+    let backward: Vec<OutLoss> = forward.iter().rev().cloned().collect();
+    let held_by = |order: &[OutLoss]| {
+        let (e, _d) = engine();
+        for loss in order {
+            mint(&e, loss.clone());
+        }
+        let mut cells: Vec<(u64, (bool, String))> = rows(&e, Carried::Records)
+            .iter()
+            .map(|r| {
+                let (place, _) = r.loss.cell.as_ref().unwrap().parts().unwrap();
+                let place = match place {
+                    LossAt::Document => (false, String::new()),
+                    LossAt::Field(path) => (true, path.to_string()),
+                };
+                (r.loss.loser.hlc.wall_ms, place)
+            })
+            .collect();
+        cells.sort();
+        cells
+    };
+    let wrote: Vec<(u64, (bool, String))> = [20u64, 30, 40]
+        .iter()
+        .flat_map(|wall| {
+            [(false, ""), (true, "a"), (true, "b")]
+                .into_iter()
+                .map(move |(field, name)| (*wall, (field, name.to_string())))
+        })
+        .collect();
+    let graded: Vec<(u64, (bool, String))> =
+        kimmy_core::out_loss_oracle::window(&wrote, K as usize).into_iter().collect();
+    assert_eq!(graded.len(), 4, "premise: the oracle keeps K");
+    assert_eq!(held_by(&forward), graded, "oldest first");
+    assert_eq!(held_by(&backward), graded, "newest first");
+}
