@@ -40,6 +40,8 @@ mod collection_mark;
 #[cfg(test)]
 mod conflict_event_tests;
 mod conflict_winner;
+#[cfg(test)]
+mod database_drop_loss_tests;
 mod empty_collector;
 mod empty_cutoff;
 mod ended_marks;
