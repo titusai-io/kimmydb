@@ -2512,6 +2512,28 @@ fn wanted(entry: &OplogEntry, collection_id: u64, operations: &[String]) -> bool
     wanted_matching(entry, |e| e.collection.0 == collection_id, operations)
 }
 
+/// **Whether a scanned entry waits for its stage's binding**: it is addressed to a stage of the name that stands here (`stages`,
+/// read after the window) and that the pass's view did not classify (`classified`: the view's physical ids), and it is not a
+/// staging write. A staging write is the stage creator's, below the binding of the stage in effect here, or with none in
+/// effect: the creator's writes arrive in its stamp order, so a member that holds one holds every binding below it. Any other
+/// write into the stage was made where the name answered from it, above its binding: this member cannot yet say whether it is
+/// a change of the name, so the pass's place may not pass it.
+fn waits_for_a_binding(
+    entry: &OplogEntry,
+    stages: &[kimmy_storage::StandingStage],
+    classified: &[kimmy_core::CollectionId],
+) -> bool {
+    let Some(stage) = stages.iter().find(|stage| stage.id == entry.collection) else {
+        return false;
+    };
+    if classified.contains(&stage.id) {
+        return false;
+    }
+    let staging = entry.stamp.origin() == stage.creator
+        && stage.binding.is_none_or(|bound| entry.stamp < bound);
+    !staging
+}
+
 /// **What a keeping subscription's batch is taken from**: its `operations` is judged on the name SENT, which only the
 /// read makes (a `field` entry is shown as the member holds the document), so a document entry of the collection is taken
 /// here whatever its kind, and judged after the read ([`assemble`]); what the list leaves out is then covered as an entry
@@ -4019,6 +4041,47 @@ pub async fn dispatch_once_owned(
                     && !covered_elsewhere(e)
                     && e.stamp.hlc <= cap.get(e.stamp.origin())
             };
+            // **A write into a stage that this member's view did not classify waits for the stage's binding.** The view
+            // matches an entry of a stage only once the binding of that stage is in effect here, so a write that was made
+            // where the name answers from the stage (above its binding), and that reached this member first, is not
+            // wanted by the view, and a place that passes it would cover it for good: the binding, when it comes, finds
+            // `told` at its own time and owes no `invalidate`. So the window is cut before such a write, and the place
+            // goes no further, until the binding reaches this member or the stage is gone.
+            //
+            // The stages are read AFTER the window, so a stage that landed between the view and the cap is in the list.
+            // A stage's own creator's writes below its binding (or with none in effect) are its staging writes and never
+            // wait: they are never the name's, and an `$out` in flight holds nothing back.
+            let stages = if scanned.is_empty() {
+                Vec::new()
+            } else {
+                or_skip!(
+                    job.id,
+                    state.engine.webhook_standing_stages(&job.database, &job.collection),
+                    "could not read the stages of a subscription's collection"
+                )
+            };
+            let taken_if_bound = |e: &OplogEntry| {
+                if keeps {
+                    taken_for_keeping_matching(e, |_| true, &job.operations)
+                } else {
+                    wanted_matching(e, |_| true, &job.operations)
+                }
+            };
+            let waiting = scanned.iter().position(|e| {
+                waits_for_a_binding(e, &stages, &physical_ids)
+                    && taken_if_bound(e)
+                    && untold(e)
+                    && progress.get(e.stamp.origin()) < e.stamp.hlc
+                    && e.stamp.hlc <= cap.get(e.stamp.origin())
+            });
+            let held_at: Option<Hlc> = waiting.map(|at| {
+                    let held = scanned[at].stamp;
+                    debug!(subscription = %job.id, entry = %stamp_event_id(&held), "a write into a replacement collection waits for its binding to reach this member");
+                    backlog_ms = backlog_ms.max(now_ms.saturating_sub(held.hlc.wall_ms));
+                    end = WindowEnd::Before(held);
+                    scanned.truncate(at);
+                    held.hlc
+                });
             let undelivered_wanted = scanned.iter().filter(owed).count();
             let mut batch: Vec<OplogEntry> =
                 scanned.iter().filter(owed).take(BATCH).cloned().collect();
@@ -4044,7 +4107,8 @@ pub async fn dispatch_once_owned(
                                 && e.stamp.hlc <= t
                         })
                         .map(|e| e.stamp);
-                    let past = exhausted || scanned_to > t;
+                    // A window cut at a write that waits for its binding was scanned only below that write.
+                    let past = held_at.map_or(exhausted || scanned_to > t, |at| at > t);
                     if let Some(at) = scanned.iter().position(|e| owed(&e) && e.stamp.hlc > t) {
                         end = WindowEnd::Before(scanned[at].stamp);
                         scanned.truncate(at);
@@ -13521,14 +13585,18 @@ pub(crate) mod tests {
 
     /// Replicate all entries from `entries` (authored by `author`) into `target`.
     fn apply_author_entries(target: &SharedState, entries: &[OplogEntry]) {
+        apply_entries_to(&target.engine, entries);
+    }
+
+    /// [`apply_author_entries`] for an engine, so that a test hook that holds only the engine can apply entries too.
+    fn apply_entries_to(engine: &kimmy_storage::Engine, entries: &[OplogEntry]) {
         let mut theirs = VersionVector::default();
         for entry in entries {
             theirs.observe(entry.stamp);
         }
-        let mine = target.engine.witnessed_vector().unwrap();
+        let mine = engine.witnessed_vector().unwrap();
         let mut outcome = kimmy_storage::SyncOutcome::default();
-        target
-            .engine
+        engine
             .apply_peer_window_into(
                 &theirs,
                 Some(&mine),
@@ -14110,12 +14178,664 @@ pub(crate) mod tests {
             "the receiver is owed the serving stage's mark, as this member's"
         );
     }
+    /// A post-flip write made on another member (A, which has the flip) reaches the delivering member (S) before the
+    /// binding does, because the binding's origin (the `$out` writer) is another member. The receiver was already told
+    /// the flip (`endedThrough` = the bind's time, as after a takeover from A). S's view does not match the write while
+    /// the stage is unbound here, so S holds its place below the write until the binding arrives, and then sends it. The
+    /// write S's own client made to the name before it flipped, above the bind, is a late write of the replaced
+    /// collection and is never sent. S tells nothing of the flip: the receiver was told.
+    #[tokio::test]
+    async fn a_post_flip_write_that_reaches_a_member_before_the_binding_is_sent_once_the_binding_arrives()
+     {
+        let (sd, cd, ad) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let s = crate::state::tests::a_state(&sd);
+        let author = crate::state::tests::a_state(&cd);
+        let a = crate::state::tests::a_state(&ad);
+        s.engine.create_collection("shop", "orders").unwrap();
+        a_moment();
+        write_visible_order(&s, 1, "identity");
+        a_moment();
+        let (stage, stage_entries) =
+            replicate_unbound_stage(&s, &author, "orders.__stg.takeover1", 10, "staged");
+        // A has the stage and the binding; S has the stage only.
+        let t2 = bind_orders_stage(&a, &author, &stage_entries, &stage.name);
+        assert_eq!(
+            a.engine.resolve("shop", "orders").unwrap().physical,
+            stage.name,
+            "premise: A flipped"
+        );
+        let bind = a
+            .engine
+            .read_oplog_from(Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.kind == OpKind::BindCollection)
+            .expect("premise: A holds the binding");
+        // The receiver was told the flip by A (a takeover), and S's place is S's version vector now.
+        let (keep_addr, keep_rx) = a_keeping_receiver().await;
+        {
+            let meta =
+                s.engine.create_system_collection(WEBHOOKS_DB, WEBHOOKS_COLLECTION).unwrap_or_else(
+                    |_| s.engine.get_collection(WEBHOOKS_DB, WEBHOOKS_COLLECTION).unwrap(),
+                );
+            let progress = progress_collection(&s).unwrap();
+            let mut doc = bson::doc! { "_id": "wh_takeover" };
+            doc.extend(hook_for(keep_addr, true));
+            s.engine
+                .write_batch(kimmy_storage::WriterHolder::Write, |scope| {
+                    let now = s.engine.version_vector()?;
+                    let (seed_id, seed) = progress_seed(&s, "wh_takeover", &now, Some(t2));
+                    scope.insert(&meta, doc)?;
+                    scope.replace(&progress, &seed_id, seed, true)?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let me = node(0x64);
+        // A post-flip write on A, to the stage it serves, reaches S ahead of the binding.
+        a_moment();
+        let post = write_visible_order(&a, 77, "post-flip-on-A");
+        assert!(
+            post.stamp.hlc > t2 && post.collection == stage.id,
+            "premise: post-flip, on the stage"
+        );
+        apply_author_entries(&s, std::slice::from_ref(&post));
+        assert!(
+            s.engine.resolve("shop", "orders").unwrap().physical == "orders",
+            "premise: S has not flipped"
+        );
+        // A client of S, which has not flipped, writes to the name: the identity, stamped above A's write.
+        let on_s = write_visible_order(&s, 66, "late-on-S");
+        assert!(on_s.stamp > post.stamp, "premise: S's write is stamped above A's");
+        run_swap_passes(&s, me).await;
+        // The binding reaches S.
+        let mut all = stage_entries.clone();
+        all.push(bind);
+        apply_author_entries(&s, &all);
+        assert_eq!(
+            s.engine.resolve("shop", "orders").unwrap().physical,
+            stage.name,
+            "premise: S flipped"
+        );
+        run_swap_passes(&s, me).await;
+        // Sentinel: a write on S after its flip is delivered.
+        a_moment();
+        write_visible_order(&s, 88, "post-flip-on-S");
+        run_swap_passes(&s, me).await;
+        assert!(
+            keep_rx.applied().iter().any(|e| e["documentKey"]["_id"] == 88),
+            "premise: S delivers its own post-flip write: {:?}",
+            keep_rx.applied()
+        );
+        let applied = keep_rx.applied();
+        assert!(
+            applied.iter().any(|e| e["documentKey"]["_id"] == 77),
+            "the write that reached the member before the binding is sent once it has the binding: {applied:?}"
+        );
+        assert!(
+            !applied.iter().any(|e| e["documentKey"]["_id"] == 66),
+            "the write made to the replaced collection above the bind is never sent: {applied:?}"
+        );
+        assert!(
+            !applied.iter().any(|e| e["operationType"] == "invalidate"),
+            "this member owes the receiver no invalidate: it was told the flip: {applied:?}"
+        );
+    }
 
+    /// The entry of `state`'s oplog that binds `shop.orders`.
+    fn the_binding_in(state: &SharedState) -> OplogEntry {
+        state
+            .engine
+            .read_oplog_from(Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.kind == OpKind::BindCollection)
+            .expect("premise: the member holds the binding")
+    }
 
+    /// A receiver with no token. S has the stage's writes and the post-flip write of a third member (C, which has the flip), and
+    /// learns neither the binding nor what the receiver was told of it until later: the record that tells it arrives
+    /// together with the binding. S's passes before that do not know that the flip was told, so a hold that depended on that
+    /// knowledge would let its place pass the write; the write waits for the binding whatever S knows, and is sent once it
+    /// has it.
+    #[tokio::test]
+    async fn a_receiver_with_no_token_gets_a_post_flip_write_held_before_this_member_learned_the_flip_was_told()
+     {
+        let (sd, cd, ad) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let s = crate::state::tests::a_state(&sd);
+        let author = crate::state::tests::a_state(&cd);
+        let c = crate::state::tests::a_state(&ad);
+        s.engine.create_collection("shop", "orders").unwrap();
+        let (bare_addr, bare_rx) = a_telling_receiver().await;
+        register_seeded(&s, "wh_toldlate", hook_for(bare_addr, false));
+        let me = node(0x67);
+        a_moment();
+        write_visible_order(&s, 1, "identity");
+        run_swap_passes(&s, me).await;
+        a_moment();
+        let (stage, stage_entries) =
+            replicate_unbound_stage(&s, &author, "orders.__stg.toldlate", 10, "staged");
+        let tb = bind_orders_stage(&c, &author, &stage_entries, &stage.name);
+        let bind = the_binding_in(&c);
+        a_moment();
+        let post = write_visible_order(&c, 77, "post-flip-on-C");
+        assert!(
+            post.stamp.hlc > tb && post.collection == stage.id,
+            "premise: post-flip, on the stage"
+        );
+        apply_author_entries(&s, std::slice::from_ref(&post));
+        a_moment();
+        write_visible_order(&s, 66, "late-on-S");
+        run_swap_passes(&s, me).await;
+        assert!(
+            !bare_rx.told_from(0).iter().any(|e| e["documentKey"]["_id"] == 77),
+            "premise: the write is not sent while the binding is not here: {:?}",
+            bare_rx.told_from(0)
+        );
+        // What the receiver was told of the flip reaches S, with the binding.
+        {
+            let progress = progress_collection(&s).unwrap();
+            let (id, mut record) =
+                progress_record_of(node(0x66), "wh_toldlate", &VersionVector::new());
+            record.insert(ENDED_THROUGH_FIELD, hlc_binary(tb));
+            s.engine
+                .write_batch(kimmy_storage::WriterHolder::Write, |scope| {
+                    scope.replace(&progress, &id, record, true)?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let mut all = stage_entries.clone();
+        all.push(bind);
+        apply_author_entries(&s, &all);
+        assert_eq!(
+            s.engine.resolve("shop", "orders").unwrap().physical,
+            stage.name,
+            "premise: S flipped"
+        );
+        let at = bare_rx.told_from(0).len();
+        run_swap_passes(&s, me).await;
+        let told = bare_rx.told_from(0);
+        assert!(
+            told[at..].iter().any(|e| e["documentKey"]["_id"] == 77),
+            "the write held for the binding is sent once the member has it: {told:?}"
+        );
+        assert!(
+            !told[at..].iter().any(|e| e["operationType"] == "invalidate"),
+            "the receiver was told the flip, so none is owed: {told:?}"
+        );
+        assert!(
+            !told.iter().any(|e| e["documentKey"]["_id"] == 66),
+            "the write made to the replaced collection above the bind is never sent: {told:?}"
+        );
+    }
 
+    /// The stage and the post-flip write land on S between the pass's view and its cap, so the view has no stage to
+    /// classify the write by: the stage list is read after the window, and holds the write for the binding.
+    #[tokio::test]
+    async fn a_stage_and_a_post_flip_write_that_land_between_the_view_and_the_cap_wait_for_the_binding()
+     {
+        let (sd, cd, ad) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let s = crate::state::tests::a_state(&sd);
+        let author = crate::state::tests::a_state(&cd);
+        let a = crate::state::tests::a_state(&ad);
+        s.engine.create_collection("shop", "orders").unwrap();
+        a_moment();
+        write_visible_order(&s, 1, "identity");
+        a_moment();
+        let (stage, stage_entries) =
+            replicate_unbound_stage(&a, &author, "orders.__stg.between1", 10, "staged");
+        let t2 = bind_orders_stage(&a, &author, &stage_entries, &stage.name);
+        let bind = the_binding_in(&a);
+        a_moment();
+        let post = write_visible_order(&a, 77, "post-flip-on-A");
+        assert!(
+            post.stamp.hlc > t2 && post.collection == stage.id,
+            "premise: post-flip, on the stage"
+        );
+        let (keep_addr, keep_rx) = a_keeping_receiver().await;
+        {
+            let meta =
+                s.engine.create_system_collection(WEBHOOKS_DB, WEBHOOKS_COLLECTION).unwrap_or_else(
+                    |_| s.engine.get_collection(WEBHOOKS_DB, WEBHOOKS_COLLECTION).unwrap(),
+                );
+            let progress = progress_collection(&s).unwrap();
+            let mut doc = bson::doc! { "_id": "wh_between" };
+            doc.extend(hook_for(keep_addr, true));
+            s.engine
+                .write_batch(kimmy_storage::WriterHolder::Write, |scope| {
+                    let now = s.engine.version_vector()?;
+                    let (seed_id, seed) = progress_seed(&s, "wh_between", &now, Some(t2));
+                    scope.insert(&meta, doc)?;
+                    scope.replace(&progress, &seed_id, seed, true)?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let me = node(0x68);
+        let engine = Arc::clone(&s.engine);
+        let (landing, post_in) = (stage_entries.clone(), post.clone());
+        let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran = Arc::clone(&once);
+        let mut backoff = Backoff::default().with_before_read_hook(move || {
+            if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                apply_entries_to(&engine, &landing);
+                apply_entries_to(&engine, std::slice::from_ref(&post_in));
+                let r = engine.resolve("shop", "orders").unwrap();
+                engine.insert(&r.meta, bson::doc! { "_id": 66, "v": "late-on-S" }).unwrap();
+            }
+        });
+        a_keeping_pass(&s, me, &mut backoff).await;
+        assert!(ran.load(std::sync::atomic::Ordering::SeqCst), "premise: the seam ran");
+        assert!(
+            !keep_rx.applied().iter().any(|e| e["documentKey"]["_id"] == 77),
+            "the write is not sent while the binding is not here: {:?}",
+            keep_rx.applied()
+        );
+        apply_entries_to(&s.engine, std::slice::from_ref(&bind));
+        assert_eq!(
+            s.engine.resolve("shop", "orders").unwrap().physical,
+            stage.name,
+            "premise: S flipped"
+        );
+        run_swap_passes(&s, me).await;
+        assert!(
+            keep_rx.applied().iter().any(|e| e["documentKey"]["_id"] == 77),
+            "the write is sent once the member has the binding: {:?}",
+            keep_rx.applied()
+        );
+    }
 
+    /// A stage that is not bound holds back nothing, and one that is abandoned owes the receiver nothing: the identity's
+    /// writes go on while the stage stands unbound, with the stage's own creator's staging writes never sent, and when the
+    /// stage is abandoned instead of bound nothing is told and nothing of the stage is sent.
+    #[tokio::test]
+    async fn an_unbound_stage_holds_back_no_change_and_an_abandoned_stage_owes_nothing() {
+        let (sd, cd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let s = crate::state::tests::a_state(&sd);
+        let author = crate::state::tests::a_state(&cd);
+        s.engine.create_collection("shop", "orders").unwrap();
+        let (keep_addr, keep_rx) = a_keeping_receiver().await;
+        let (bare_addr, bare_rx) = a_telling_receiver().await;
+        register_seeded(&s, "wh_abandon_keep", hook_for(keep_addr, true));
+        register_seeded(&s, "wh_abandon_bare", hook_for(bare_addr, false));
+        let me = node(0x69);
+        a_moment();
+        write_visible_order(&s, 1, "identity");
+        run_swap_passes(&s, me).await;
+        let (stage, _) =
+            replicate_unbound_stage(&s, &author, "orders.__stg.abandoned", 10, "staged");
+        a_moment();
+        write_visible_order(&s, 5, "while-staged");
+        run_swap_passes(&s, me).await;
+        let ids = |events: Vec<serde_json::Value>| -> Vec<String> {
+            events
+                .iter()
+                .filter(|e| e["operationType"] != "invalidate")
+                .map(|e| e["documentKey"]["_id"].to_string())
+                .collect()
+        };
+        for (leg, events) in [("keeping", keep_rx.applied()), ("tokenless", bare_rx.told_from(0))] {
+            assert!(
+                ids(events.clone()).contains(&"5".to_string()),
+                "the {leg} receiver is sent doc 5 while the stage stands unbound: {events:?}"
+            );
+            assert!(
+                !ids(events.clone()).contains(&"10".to_string())
+                    && !events.iter().any(|e| e["operationType"] == "invalidate"),
+                "the {leg} receiver is sent no staging write and told nothing: {events:?}"
+            );
+        }
+        // The stage's creator abandons it, and S hears of it.
+        assert!(
+            author.engine.abandon_stage_of_this_origin("shop", &stage.name, &|| true).unwrap(),
+            "premise: the creator abandoned the stage"
+        );
+        let everything = author
+            .engine
+            .read_oplog_from(Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+            .unwrap();
+        apply_author_entries(&s, &everything);
+        assert!(
+            s.engine.get_collection("shop", &stage.name).is_err(),
+            "premise: the stage is gone on S"
+        );
+        assert_eq!(
+            s.engine.resolve("shop", "orders").unwrap().physical,
+            "orders",
+            "premise: no flip"
+        );
+        run_swap_passes(&s, me).await;
+        a_moment();
+        write_visible_order(&s, 6, "after");
+        run_swap_passes(&s, me).await;
+        for (leg, events) in [("keeping", keep_rx.applied()), ("tokenless", bare_rx.told_from(0))] {
+            let sent = ids(events.clone());
+            assert!(
+                !events.iter().any(|e| e["operationType"] == "invalidate"),
+                "an abandoned stage owes the {leg} receiver no invalidate: {events:?}"
+            );
+            assert!(
+                !sent.contains(&"10".to_string()),
+                "no staging write is sent to the {leg} receiver: {sent:?}"
+            );
+            assert_eq!(
+                sent.iter().filter(|id| id.as_str() == "5").count(),
+                1,
+                "doc 5 reached the {leg} receiver exactly once: {sent:?}"
+            );
+            assert!(sent.contains(&"6".to_string()), "and the write after is sent: {sent:?}");
+        }
+    }
 
+    /// The creator's own write above its binding is not a staging write: it arrives with the binding inside one pass, after the
+    /// pass's view, and the other write of the pass covers nothing it must not.
+    #[tokio::test]
+    async fn a_post_flip_write_by_the_stages_creator_that_arrives_with_the_binding_inside_a_pass_is_not_taken_for_staging()
+     {
+        let (sd, cd, ad) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let s = crate::state::tests::a_state(&sd);
+        let author = crate::state::tests::a_state(&cd);
+        let a = crate::state::tests::a_state(&ad);
+        s.engine.create_collection("shop", "orders").unwrap();
+        a_moment();
+        write_visible_order(&s, 1, "identity");
+        a_moment();
+        let (stage, stage_entries) =
+            replicate_unbound_stage(&s, &author, "orders.__stg.creator1", 10, "staged");
+        let t2 = bind_orders_stage(&a, &author, &stage_entries, &stage.name);
+        let bind = the_binding_in(&a);
+        // The creator writes into its stage again, above the binding.
+        std::thread::sleep(Duration::from_millis(80));
+        author
+            .engine
+            .insert(&stage, bson::doc! { "_id": 78, "v": "post-flip-by-creator" })
+            .unwrap();
+        let e2 = author
+            .engine
+            .read_oplog_from(Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+            .unwrap()
+            .into_iter()
+            .rfind(|e| e.collection == stage.id && e.doc_id == Some(DocId::Int64(78)))
+            .expect("premise: the creator's write is logged");
+        assert!(
+            e2.stamp.hlc > t2 && e2.stamp.origin() == bind.stamp.origin(),
+            "premise: above the binding, by its origin"
+        );
+        let (keep_addr, keep_rx) = a_keeping_receiver().await;
+        {
+            let meta =
+                s.engine.create_system_collection(WEBHOOKS_DB, WEBHOOKS_COLLECTION).unwrap_or_else(
+                    |_| s.engine.get_collection(WEBHOOKS_DB, WEBHOOKS_COLLECTION).unwrap(),
+                );
+            let progress = progress_collection(&s).unwrap();
+            let mut doc = bson::doc! { "_id": "wh_creator" };
+            doc.extend(hook_for(keep_addr, true));
+            s.engine
+                .write_batch(kimmy_storage::WriterHolder::Write, |scope| {
+                    let now = s.engine.version_vector()?;
+                    let (seed_id, seed) = progress_seed(&s, "wh_creator", &now, Some(t2));
+                    scope.insert(&meta, doc)?;
+                    scope.replace(&progress, &seed_id, seed, true)?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let me = node(0x6A);
+        let engine = Arc::clone(&s.engine);
+        let (binding, written) = (bind.clone(), e2.clone());
+        let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran = Arc::clone(&once);
+        let mut backoff = Backoff::default().with_before_read_hook(move || {
+            if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let r = engine.resolve("shop", "orders").unwrap();
+                engine
+                    .insert(&r.meta, bson::doc! { "_id": 66, "v": "before-the-flip-on-S" })
+                    .unwrap();
+                apply_entries_to(&engine, &[binding.clone(), written.clone()]);
+            }
+        });
+        a_keeping_pass(&s, me, &mut backoff).await;
+        assert!(ran.load(std::sync::atomic::Ordering::SeqCst), "premise: the seam ran");
+        assert_eq!(
+            s.engine.resolve("shop", "orders").unwrap().physical,
+            stage.name,
+            "premise: S flipped"
+        );
+        run_swap_passes(&s, me).await;
+        assert!(
+            keep_rx.applied().iter().any(|e| e["documentKey"]["_id"] == 78),
+            "the creator's write above its binding is sent: {:?}",
+            keep_rx.applied()
+        );
+    }
 
+    /// A write that waits for its stage's binding holds the place only while the stage stands: when the stage's creator abandons it
+    /// and the member hears of it, the stage is gone, the write is no change of the name, and delivery goes on at once, with nothing
+    /// told. While it waits, the writes after it wait behind it.
+    #[tokio::test]
+    async fn a_write_waiting_for_a_binding_is_let_go_when_the_stage_is_abandoned() {
+        let (sd, cd, ad) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let s = crate::state::tests::a_state(&sd);
+        let author = crate::state::tests::a_state(&cd);
+        let a = crate::state::tests::a_state(&ad);
+        s.engine.create_collection("shop", "orders").unwrap();
+        a_moment();
+        write_visible_order(&s, 1, "identity");
+        a_moment();
+        let (stage, stage_entries) =
+            replicate_unbound_stage(&s, &author, "orders.__stg.letgo1", 10, "staged");
+        // A holds the stage and the binding, which only A has: the author never heard of it.
+        bind_orders_stage(&a, &author, &stage_entries, &stage.name);
+        let (keep_addr, keep_rx) = a_keeping_receiver().await;
+        register_seeded(&s, "wh_letgo", hook_for(keep_addr, true));
+        let me = node(0x6C);
+        run_swap_passes(&s, me).await;
+        a_moment();
+        let post = write_visible_order(&a, 77, "post-flip-on-A");
+        assert_eq!(post.collection, stage.id, "premise: the write is on the stage");
+        apply_author_entries(&s, std::slice::from_ref(&post));
+        a_moment();
+        write_visible_order(&s, 5, "after-the-wait-begins");
+        run_swap_passes(&s, me).await;
+        let ids = |events: Vec<serde_json::Value>| -> Vec<String> {
+            events
+                .iter()
+                .filter(|e| e["operationType"] != "invalidate")
+                .map(|e| e["documentKey"]["_id"].to_string())
+                .collect()
+        };
+        assert!(
+            !ids(keep_rx.applied()).contains(&"5".to_string()),
+            "the write after the waiting one waits behind it: {:?}",
+            keep_rx.applied()
+        );
+        // The stage's creator abandons it, and S hears of it.
+        assert!(
+            author.engine.abandon_stage_of_this_origin("shop", &stage.name, &|| true).unwrap(),
+            "premise: the creator, which has no binding, abandoned the stage"
+        );
+        let everything = author
+            .engine
+            .read_oplog_from(Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+            .unwrap();
+        apply_author_entries(&s, &everything);
+        assert!(
+            s.engine.get_collection("shop", &stage.name).is_err(),
+            "premise: the stage is gone on S"
+        );
+        run_swap_passes(&s, me).await;
+        a_moment();
+        write_visible_order(&s, 6, "after");
+        run_swap_passes(&s, me).await;
+        let applied = keep_rx.applied();
+        let sent = ids(applied.clone());
+        assert!(
+            sent.contains(&"5".to_string()) && sent.contains(&"6".to_string()),
+            "the writes that waited behind it, and the one after, are sent: {applied:?}"
+        );
+        assert!(
+            !sent.contains(&"77".to_string()) && !sent.contains(&"10".to_string()),
+            "nothing of the abandoned stage is sent: {applied:?}"
+        );
+        assert!(
+            !applied.iter().any(|e| e["operationType"] == "invalidate"),
+            "an abandoned stage owes the receiver no invalidate: {applied:?}"
+        );
+    }
 
+    /// A write held for an earlier binding goes ahead of the `invalidate` of a later replacement: the place may not pass it, and
+    /// the removal told for the later replacement would filter it for good.
+    #[tokio::test]
+    async fn a_write_held_for_an_earlier_binding_goes_before_a_later_replacements_invalidate() {
+        let (sd, c1, c2, ad) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let s = crate::state::tests::a_state(&sd);
+        let author1 = crate::state::tests::a_state(&c1);
+        let author2 = crate::state::tests::a_state(&c2);
+        let a = crate::state::tests::a_state(&ad);
+        s.engine.create_collection("shop", "orders").unwrap();
+        a_moment();
+        write_visible_order(&s, 1, "identity");
+        a_moment();
+        let (stage1, entries1) =
+            replicate_unbound_stage(&a, &author1, "orders.__stg.first1", 10, "staged-1");
+        let t2 = bind_orders_stage(&a, &author1, &entries1, &stage1.name);
+        let bind1 = the_binding_in(&a);
+        a_moment();
+        let post = write_visible_order(&a, 77, "post-flip-on-A");
+        assert!(
+            post.stamp.hlc > t2 && post.collection == stage1.id,
+            "premise: post-flip, on the first stage"
+        );
+        // S has the first stage and the write, but not the binding.
+        apply_entries_to(&s.engine, &entries1);
+        let before_the_write = s.engine.version_vector().unwrap();
+        apply_author_entries(&s, std::slice::from_ref(&post));
+        let (keep_addr, keep_rx) = a_keeping_receiver().await;
+        {
+            let meta =
+                s.engine.create_system_collection(WEBHOOKS_DB, WEBHOOKS_COLLECTION).unwrap_or_else(
+                    |_| s.engine.get_collection(WEBHOOKS_DB, WEBHOOKS_COLLECTION).unwrap(),
+                );
+            let progress = progress_collection(&s).unwrap();
+            let mut doc = bson::doc! { "_id": "wh_two_stages" };
+            doc.extend(hook_for(keep_addr, true));
+            s.engine
+                .write_batch(kimmy_storage::WriterHolder::Write, |scope| {
+                    let (seed_id, seed) =
+                        progress_seed(&s, "wh_two_stages", &before_the_write, Some(t2));
+                    scope.insert(&meta, doc)?;
+                    scope.replace(&progress, &seed_id, seed, true)?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        // A second replacement, bound above the write, reaches S whole.
+        a_moment();
+        let (stage2, entries2) =
+            replicate_unbound_stage(&s, &author2, "orders.__stg.second2", 20, "staged-2");
+        let t3 = bind_orders_stage(&s, &author2, &entries2, &stage2.name);
+        assert!(t3 > post.stamp.hlc, "premise: the second binding is above the write");
+        let me = node(0x6B);
+        run_swap_passes(&s, me).await;
+        assert!(
+            keep_rx.applied().is_empty(),
+            "nothing is sent while the write waits for its binding, and the later replacement waits behind it: {:?}",
+            keep_rx.applied()
+        );
+        apply_entries_to(&s.engine, std::slice::from_ref(&bind1));
+        run_swap_passes(&s, me).await;
+        assert_eq!(
+            applied_order_from(&keep_rx, 0),
+            vec!["77", "inv"],
+            "the write goes first, then the invalidate of the later replacement: {:?}",
+            keep_rx.applied()
+        );
+        let invalidates: Vec<_> =
+            keep_rx.applied().into_iter().filter(|e| e["operationType"] == "invalidate").collect();
+        assert_eq!(invalidates[0]["clusterTime"], t3.to_string());
+    }
 
+    fn an_entry_of(stamp: Stamp, collection: kimmy_core::CollectionId) -> OplogEntry {
+        OplogEntry {
+            stamp,
+            kind: OpKind::Insert,
+            collection,
+            doc_id: Some(DocId::Int64(1)),
+            body: None,
+            meta: None,
+        }
+    }
+
+    #[test]
+    fn a_write_waits_for_a_binding_only_into_an_unclassified_stage_and_not_as_its_creators_staging_write()
+     {
+        let creator = kimmy_core::Origin::new(node(0x10), Epoch::ZERO);
+        let other = kimmy_core::Origin::new(node(0x20), Epoch::ZERO);
+        let at = |origin: kimmy_core::Origin, wall: u64| {
+            Stamp::new(Hlc::new(wall, 0), origin.node, origin.epoch)
+        };
+        let (x, y) = (kimmy_core::CollectionId(1), kimmy_core::CollectionId(2));
+        let unbound = [kimmy_storage::StandingStage { id: x, creator, binding: None }];
+        let bound =
+            [kimmy_storage::StandingStage { id: x, creator, binding: Some(at(creator, 100)) }];
+        let wait = |entry: &OplogEntry,
+                    stages: &[kimmy_storage::StandingStage],
+                    classified: &[kimmy_core::CollectionId]| {
+            waits_for_a_binding(entry, stages, classified)
+        };
+        assert!(
+            !wait(&an_entry_of(at(other, 150), y), &bound, &[]),
+            "an id that is no stage here: no"
+        );
+        assert!(
+            !wait(&an_entry_of(at(other, 150), x), &bound, &[x]),
+            "a stage the view classified: no"
+        );
+        assert!(
+            !wait(&an_entry_of(at(creator, 50), x), &unbound, &[]),
+            "the creator's, with no binding here: no"
+        );
+        assert!(
+            !wait(&an_entry_of(at(creator, 50), x), &bound, &[]),
+            "the creator's, below the binding: no"
+        );
+        assert!(
+            wait(&an_entry_of(at(creator, 150), x), &bound, &[]),
+            "the creator's, above the binding: yes"
+        );
+        assert!(
+            wait(&an_entry_of(at(other, 50), x), &unbound, &[]),
+            "another origin's, with no binding here: yes"
+        );
+        assert!(
+            wait(&an_entry_of(at(other, 150), x), &bound, &[]),
+            "another origin's, above the binding: yes"
+        );
+    }
 }

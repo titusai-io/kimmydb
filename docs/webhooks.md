@@ -587,10 +587,14 @@ replacing `$out` binds a new physical collection under the logical name
 token, whatever `operations` lists — is sent one `invalidate` with reason
 `CollectionReplaced` and `clusterTime` set to the bind's HLC, after any
 remaining changes of the replaced collection and alone in its delivery. Writes
-made into a hidden stage before it is bound are never delivered, and neither
-is a write to the replaced collection that is stamped above the bind, however
-late it reaches the delivering node: it is not a change of the collection the
-name answers with ([ADR-272](decisions.md), decision 8). The
+made into a hidden stage before it is bound are never delivered. A write into the
+replacement from another node, made where the name already answered from it, that
+reaches a node before that node holds the binding holds the subscription's delivery on
+that node until the binding arrives or the stage is abandoned or buried, and is then
+sent; a stage's own writes from before its binding never hold anything. A write to
+the replaced collection that is stamped above the bind is not sent, however late it
+reaches the delivering node: it is not a change of the collection the name answers
+with ([ADR-272](decisions.md), decision 8). The
 subscription goes on: writes to the visible replacement collection after the
 bind are delivered under the logical collection name, and a subsequent
 replacement sends another `CollectionReplaced`. A subscription registered after
@@ -614,6 +618,13 @@ the replacement is not sent a stale `CollectionReplaced` for it.
   never comes back, every other node waits for that write and sends the receiver
   nothing. `waitingOn` in the listing names the node. Remove the subscription, have
   the receiver forget its token, register again, and read the collection.
+- **A node that dies for good before a replacement's binding reaches a node can leave
+  that node's delivery waiting.** A write into the replacement that reaches a node
+  before the node holds the binding holds the subscription's delivery there until the
+  binding arrives or the replacement is abandoned or buried. If every node that holds
+  the binding is lost for good, and no later replacement or drop of the collection
+  ends the replacement, the node waits for ever. Remove the subscription, register
+  again, and read the collection.
 - **A node that dies for good can take a drop with it.** If the delivering node holds
   a drop that has not replicated, and never comes back, no other node knows of it. A
   receiver that was already told has read an empty collection, and is told nothing
@@ -622,10 +633,11 @@ the replacement is not sent a stale `CollectionReplaced` for it.
   had counted and did not have, it tells its own receivers. A receiver that has
   already moved to another node, one that held that write all along, is not told, and
   keeps the older document until that document is next written.
-- **With no token, a drop is told once.** If delivery then moves to a node that has
-  not removed the collection yet, and that node sends a read-again, the receiver can
-  read the dropped documents back in and keep them. A receiver that keeps a token is
-  told the drop again.
+- **With no token, a drop or a replacement is told once.** If delivery then moves to a
+  node that has not removed the collection yet (or has not yet bound its replacement),
+  and that node sends a read-again, the receiver can read the dropped documents, or the
+  replaced collection, back in and keep them. A receiver that keeps a token is told
+  again.
 - **A rewound node that leaves for good before a webhook is registered** leaves no
   document of its rewind, so no other node learns of it. A receiver that still holds a
   copy from before the rewind, and that is registered on another node, is not told.
