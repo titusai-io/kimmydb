@@ -1379,6 +1379,18 @@ struct FromToken {
     /// of it ([`read_coverage`]). Empty for the first delivery. The pass plans from the token's delivered vector joined
     /// with it, lowered to the cap.
     coverage: VersionVector,
+    /// **What the place covers of this member's own writes by another member's account**, for a subscription that lists
+    /// `outReplaced`: at each of this node's origins, where the token's delivered vector joined with the coverage (under the
+    /// cap) is above what this member itself delivered of it ([`Self::told_here`]). Empty for any other. A document entry at or
+    /// below it was delivered, by the member that issued the token or scanned, and is not owed again. A write lost to a swap
+    /// ([`OpKind::OutReplaced`]) is this member's own observation, which no other member is ever sent: a vector that passes it
+    /// says nothing of whether it was told, so it is not covered by this.
+    covered_elsewhere: VersionVector,
+    /// What this member itself delivered at the origins of [`Self::covered_elsewhere`]: the delivered vector of a token it
+    /// issued, joined with the coverage its own record holds of the token. The pass plans from it there, so its read starts
+    /// below the observations the others' place passes and its own place never claims one it did not send; absent where it
+    /// delivered nothing, which a window reads from the origin's epoch.
+    told_here: VersionVector,
     /// This pass rewrote this member's own record for N2-D (a token another member issued): its stamp is this pass's,
     /// and says nothing of when coverage was last written.
     rewrote_record: bool,
@@ -1406,6 +1418,31 @@ struct FromToken {
 }
 
 impl FromToken {
+    /// The place the pass plans from: the token's delivered vector joined with the coverage, under the cap, and at the origins
+    /// the others' account passes ([`Self::covered_elsewhere`]) only what this member itself delivered there.
+    fn planned_place(&self) -> VersionVector {
+        let mut place = self.delivered.clone();
+        place.merge(&self.coverage);
+        self.lowered(place.meet(&self.cap))
+    }
+
+    /// `place` with, at the origins the others' account passes ([`Self::covered_elsewhere`]), only what this member itself
+    /// delivered there.
+    fn lowered(&self, place: VersionVector) -> VersionVector {
+        if self.covered_elsewhere.is_empty() {
+            return place;
+        }
+        let mut lowered = VersionVector::new();
+        for (origin, hlc) in place.iter() {
+            if !self.covered_elsewhere.names(origin) {
+                lowered.insert(origin, hlc);
+            } else if self.told_here.names(origin) {
+                lowered.insert(origin, self.told_here.get(origin).min(hlc));
+            }
+        }
+        lowered
+    }
+
     /// The receiver holds none, and this member knows a place: it is owed one read-again with `from` empty, ahead of
     /// what is sent from the place.
     fn lost(&self) -> bool {
@@ -1422,6 +1459,50 @@ enum KeepingStart {
     Refused(ResumeRefusal, FromToken, Vec<NodeId>),
     /// Plan from the token.
     Plan(FromToken),
+}
+
+/// Whether `operations` names the operation that tells a write lost to a swap.
+fn lists_out_replaced(operations: &[String]) -> bool {
+    operations.iter().any(|o| o == crate::out_replaced_event::OUT_REPLACED)
+}
+
+/// **A write lost to a swap is told by the member that observed it, and only its own place says it was.** The observation is
+/// stamped at this member's own origin among its ordinary writes, and no member is ever sent another's. So a vector another member
+/// issued, or scanned, can pass its stamp without anyone having told it: the old owner of a subscription delivers a later write
+/// of this member's, and its delivered vector then stands above an observation it never held. A pass that takes the subscription
+/// over from that place would never send it.
+///
+/// Where the place at this node's origins is above what this member itself delivered of it, `from` keeps both: what the place
+/// covers (`covered_elsewhere`, which still spares the document entries it delivered, so the receiver's copy is not sent again) and
+/// what this member delivered (`told_here`, which the pass plans from at those origins). `own_token` says the token is this
+/// member's own: what it delivered is its vector there, and the coverage of the others joins nothing. For any other token this
+/// member has told nothing of it but what its own record covers, and the read starts at the origin's epoch.
+fn keep_own_observations_owed(
+    state: &SharedState,
+    job: &Job,
+    from: &mut FromToken,
+    own_token: bool,
+) -> kimmy_storage::Result<()> {
+    let node = state.engine.node_id();
+    let mut told = VersionVector::new();
+    if own_token {
+        told.merge(&from.delivered);
+    }
+    if let Some(own) = own_coverage_of(state, &job.id, &from.belief.place)? {
+        told.merge(&own);
+    }
+    let mut place = from.delivered.clone();
+    place.merge(&from.coverage);
+    let place = place.meet(&from.cap);
+    for (origin, hlc) in place.iter() {
+        if origin.node == node && told.get(origin) < hlc {
+            from.covered_elsewhere.insert(origin, hlc);
+            if told.names(origin) {
+                from.told_here.insert(origin, told.get(origin));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The start of a keeping subscription's pass: the belief and the boundary this member's record holds, then
@@ -1488,6 +1569,8 @@ fn start_from_token(
             lowest: None,
             boundary: recorded,
             coverage: VersionVector::new(),
+            covered_elsewhere: VersionVector::new(),
+            told_here: VersionVector::new(),
             rewrote_record: false,
             told: told_since_a_rewind(records.ended_through, removal, records.rewinds.is_empty()),
             below_the_floor: false,
@@ -1519,6 +1602,8 @@ fn start_from_token(
         lowest: issued.lowest,
         boundary: recorded,
         coverage: read_coverage(state, &job.id, &belief_place)?,
+        covered_elsewhere: VersionVector::new(),
+        told_here: VersionVector::new(),
         rewrote_record: false,
         told: told_since_a_rewind(
             issued.ended_through,
@@ -1535,6 +1620,9 @@ fn start_from_token(
         },
         rewinds,
     };
+    if lists_out_replaced(&job.operations) {
+        keep_own_observations_owed(state, job, &mut from, !another_members)?;
+    }
     // **The floor is not a refusal here**: ADR-278's floor refusal is the stream's, and stays so in `resume_verdict`.
     // Here, in the webhook's own reading of it, it is REPLACED by T's judgement, and never sends an `EventsNotRetained`:
     // only drops set a floor. The pass plans from the token, and its owed test ([`owes_the_drop`]) reads the refusal with
@@ -2155,7 +2243,7 @@ fn empty_delivery(
     from: &FromToken,
     scan: &VersionVector,
 ) -> Planned {
-    let mut delivered = from.delivered.clone();
+    let mut delivered = from.lowered(from.delivered.clone());
     delivered.merge(scan);
     let delivered = delivered.meet(&from.cap);
     let stamp = stamp_for(state, from, &delivered);
@@ -3442,19 +3530,14 @@ pub async fn dispatch_once_owned(
             // it ([`FromToken::coverage`]), then lowered to the cap. So E3 below reads the joined place: coverage can
             // spare a read-again, never cause one.
             let (mut progress, cap, told, union, span, rewinds) = match keeping.as_ref() {
-                Some(from) if from.place.is_some() => {
-                    let mut place = from.delivered.clone();
-                    place.merge(&from.coverage);
-                    let place = place.meet(&from.cap);
-                    (
-                        place,
-                        from.cap.clone(),
-                        from.told,
-                        VersionVector::new(),
-                        from.span.clone(),
-                        from.rewinds.clone(),
-                    )
-                }
+                Some(from) if from.place.is_some() => (
+                    from.planned_place(),
+                    from.cap.clone(),
+                    from.told,
+                    VersionVector::new(),
+                    from.span.clone(),
+                    from.rewinds.clone(),
+                ),
                 Some(from) => (
                     from.delivered.clone(),
                     from.cap.clone(),
@@ -3512,6 +3595,14 @@ pub async fn dispatch_once_owned(
                     (place, cap, told, records.union, records.span, records.rewinds)
                 }
             };
+            // **What the place covers by another member's account** ([`FromToken::covered_elsewhere`]): a document entry at or below
+            // it is delivered, whatever this member's own place says, and a write lost to a swap is not.
+            let covered_elsewhere_through =
+                keeping.as_ref().map(|from| from.covered_elsewhere.clone()).unwrap_or_default();
+            let covered_elsewhere = |e: &OplogEntry| {
+                e.kind != OpKind::OutReplaced
+                    && covered_elsewhere_through.get(e.stamp.origin()) >= e.stamp.hlc
+            };
             // **The span, read AFTER the cap** (see [`pays_of`]): what this pass owes the receiver of the state this
             // member holds with no change of its own, and what it will have been told once an `invalidate` that pays it
             // is accepted. Read before anything moves `progress`: the place the receiver stands at is what was planned
@@ -3544,6 +3635,7 @@ pub async fn dispatch_once_owned(
             let waits_for = |held: &Stamp, t: Hlc| {
                 told.is_none_or(|told| held.hlc > told)
                     && progress.get(held.origin()) < held.hlc
+                    && covered_elsewhere_through.get(held.origin()) < held.hlc
                     && held.hlc <= t
             };
             let waited_for = owed_drop
@@ -3729,10 +3821,10 @@ pub async fn dispatch_once_owned(
                     continue;
                 }
             };
-            if collected
-                .iter()
-                .any(|(origin, removed)| removed.min(cap.get(origin)) > progress.get(origin))
-            {
+            if collected.iter().any(|(origin, removed)| {
+                removed.min(cap.get(origin))
+                    > progress.get(origin).max(covered_elsewhere_through.get(origin))
+            }) {
                 debug!(subscription = %job.id, "a webhook's events were collected; its receiver is told to read again");
                 planned.push(match keeping.as_mut() {
                     Some(from) => {
@@ -3776,6 +3868,7 @@ pub async fn dispatch_once_owned(
                 taken(e)
                     && untold(e)
                     && progress.get(e.stamp.origin()) < e.stamp.hlc
+                    && !covered_elsewhere(e)
                     && e.stamp.hlc <= cap.get(e.stamp.origin())
             };
             let undelivered_wanted = scanned.iter().filter(owed).count();
@@ -3799,6 +3892,7 @@ pub async fn dispatch_once_owned(
                             taken(e)
                                 && untold(e)
                                 && progress.get(e.stamp.origin()) < e.stamp.hlc
+                                && !covered_elsewhere(e)
                                 && e.stamp.hlc <= t
                         })
                         .map(|e| e.stamp);
@@ -12283,5 +12377,260 @@ pub(crate) mod tests {
             "CLAIM ({leg}, 3): the pass after it sends none: {:?}",
             receiver.ids_from(0)
         );
+    }
+
+    // ---- outReplaced through the dispatcher ------------------------------------------------------------------------------------
+
+    /// A peer's filled stage of `shop.orders`, its binding, and a late write of document `id` to the identity, stamped above the
+    /// binding: the three windows a member that takes them in turn is sent. The peer is returned so it outlives the entries.
+    fn a_swap_and_a_late_write(
+        onto: &SharedState,
+        id: i64,
+    ) -> (tempfile::TempDir, kimmy_storage::Engine, OplogEntry) {
+        use kimmy_core::{CollectionBind, MergePolicy};
+        let stage = "orders.__stg.p1";
+        let peer_dir = tempfile::tempdir().unwrap();
+        let peer = kimmy_storage::Engine::open(&peer_dir.path().join("kimmy.redb")).unwrap();
+        let deadline = Hlc::new(kimmy_storage::physical_now_ms() + 60_000, 0);
+        let made = peer.create_stage("shop", stage, MergePolicy::Document, deadline).unwrap();
+        peer.insert(&made, bson::doc! { "_id": 1, "v": "new" }).unwrap();
+        let staged: Vec<OplogEntry> = peer
+            .entries_for_peer(Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+            .unwrap()
+            .entries
+            .into_iter()
+            .filter(|e| e.collection == kimmy_core::ids::CollectionId::derive("shop", stage))
+            .collect();
+        onto.engine.apply_batch(&staged).unwrap();
+        let last = staged.iter().map(|e| e.stamp.hlc.wall_ms).max().unwrap();
+        let served = onto.engine.resolve("shop", "orders").unwrap();
+        let life = served.meta.created.wall_ms.max(served.visible.map_or(0, |v| v.hlc.wall_ms));
+        let wall = [life, last, kimmy_storage::physical_now_ms()].into_iter().max().unwrap() + 1;
+        let bind = OplogEntry {
+            stamp: Stamp::new(Hlc::new(wall, 0), peer.node_id(), peer.epoch()),
+            kind: OpKind::BindCollection,
+            collection: orders_id(),
+            doc_id: None,
+            body: Some(
+                bson::serialize_to_vec(&CollectionBind {
+                    db: "shop".into(),
+                    name: "orders".into(),
+                    physical: stage.into(),
+                })
+                .unwrap(),
+            ),
+            meta: None,
+        };
+        let late = OplogEntry {
+            stamp: Stamp::new(Hlc::new(wall + 5, 0), peer.node_id(), peer.epoch()),
+            kind: OpKind::Replace,
+            collection: orders_id(),
+            doc_id: Some(DocId::Int64(id)),
+            body: Some(bson::serialize_to_vec(&bson::doc! { "_id": id, "v": "late" }).unwrap()),
+            meta: None,
+        };
+        for entry in [&bind, &late] {
+            let mut theirs = VersionVector::default();
+            for e in &staged {
+                theirs.observe(e.stamp);
+            }
+            theirs.observe(bind.stamp);
+            theirs.observe(entry.stamp);
+            let mine = onto.engine.witnessed_vector().unwrap();
+            onto.engine
+                .apply_peer_window_into(
+                    &theirs,
+                    Some(&mine),
+                    std::slice::from_ref(entry),
+                    kimmy_storage::PeerWindow {
+                        scanned_to: entry.stamp.hlc,
+                        exhausted: true,
+                        passed_through: None,
+                        asked_partial: false,
+                    },
+                    &mut kimmy_storage::SyncOutcome::default(),
+                )
+                .unwrap();
+        }
+        (peer_dir, peer, late)
+    }
+
+    fn out_replaced_told(state: &SharedState) -> Vec<OplogEntry> {
+        state
+            .engine
+            .entries_for_delivery(Hlc::ZERO, 100_000, kimmy_storage::WalkScope::Background)
+            .unwrap()
+            .entries
+            .into_iter()
+            .filter(|e| e.kind == OpKind::OutReplaced)
+            .collect()
+    }
+
+    fn a_hook_listing(addr: std::net::SocketAddr, operations: &[&str]) -> bson::Document {
+        bson::doc! {
+            "url": format!("http://{addr}/hook"), "secret": "s", "database": "shop",
+            "collection": "orders",
+            "operations": operations.iter().map(|o| o.to_string()).collect::<Vec<_>>(),
+            "receiverToken": true,
+        }
+    }
+
+    /// A takeover from another member's place: A owns a keeping subscription of `shop.orders` that lists
+    /// `outReplaced`. B reports a late write (its own observation z). A takes B's own entries (the replicated record, which waits on
+    /// A where the identity still stands, and B's later write u), so A's delivered vector at B's origin passes z though A told
+    /// nothing; A delivers its own write and the receiver holds A's token. B then delivers from A's token, and sends its observation
+    /// of the lost write: no member is sent another's, so A's place cannot have covered it.
+    #[tokio::test]
+    async fn a_member_that_takes_over_sends_its_own_out_replaced_that_the_old_place_covers() {
+        let subscription = "wh_out_replaced_takeover";
+        let dirs = [
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        ];
+        let (w, a, b) = (
+            crate::state::tests::a_state(&dirs[0]),
+            crate::state::tests::a_state(&dirs[1]),
+            crate::state::tests::a_state(&dirs[2]),
+        );
+        w.engine.create_collection("shop", "orders").unwrap();
+        w.engine.create_collection("shop", "other").unwrap();
+        a.engine.apply_batch(&creations(&w)).unwrap();
+        b.engine.apply_batch(&creations(&w)).unwrap();
+        let (addr, receiver) = a_keeping_receiver().await;
+        register_seeded(&a, subscription, a_hook_listing(addr, &["insert", "outReplaced"]));
+        a_moment();
+
+        let (_pd, _peer, late) = a_swap_and_a_late_write(&b, 5);
+        let z = out_replaced_told(&b);
+        assert_eq!(z.len(), 1, "premise: B reported the late write once (its own observation z)");
+        let other = b.engine.get_collection("shop", "other").unwrap();
+        b.engine.insert(&other, bson::doc! { "_id": "u" }).unwrap();
+
+        a.engine.apply_batch(&own_logged(&b)).unwrap();
+        assert!(
+            out_replaced_told(&a).is_empty(),
+            "premise: A holds the record and has told nothing"
+        );
+        a_moment();
+        write_of(&a, 1, "a");
+        a_keeping_pass(&a, node(0xAA), &mut Backoff::default()).await;
+        let a_token = receiver.held().expect("premise: the receiver holds A's token");
+        let issued = decode_token(subscription, &a_token)
+            .and_then(|t| t.issued)
+            .expect("premise: A's token reads");
+        assert!(
+            issued.delivered.get(b.engine.origin()) >= z[0].stamp.hlc,
+            "premise: A's delivered vector at B's origin covers z: {:?} against {:?}",
+            issued.delivered,
+            z[0].stamp
+        );
+
+        b.engine.apply_batch(&own_logged(&a)).unwrap();
+        assert_eq!(
+            place_of(&b, subscription).as_deref(),
+            Some(a_token.as_str()),
+            "premise: B's belief names A's token"
+        );
+        for _ in 0..4 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+        let id = crate::out_replaced_event::out_replaced_event_id(
+            orders_id(),
+            &DocId::Int64(5),
+            &late.stamp,
+        );
+        let heard: Vec<_> = receiver
+            .heard()
+            .iter()
+            .flat_map(|h| h.events())
+            .map(|e| (e["operationType"].clone(), e["eventId"].clone()))
+            .collect();
+        assert!(
+            heard.iter().any(|(_, e)| *e == id.as_str()),
+            "CLAIM: B sends its own outReplaced of the late write; the receiver heard {heard:?}"
+        );
+    }
+
+    /// The same takeover, for what the old owner did deliver: B wrote a document before the swap, A delivered it, and B, taking the
+    /// subscription over from A's place, sends its own `outReplaced` and not that document again.
+    #[tokio::test]
+    async fn a_member_that_takes_over_does_not_send_again_the_writes_the_old_place_delivered() {
+        let subscription = "wh_out_replaced_takeover_documents";
+        let dirs = [
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        ];
+        let (w, a, b) = (
+            crate::state::tests::a_state(&dirs[0]),
+            crate::state::tests::a_state(&dirs[1]),
+            crate::state::tests::a_state(&dirs[2]),
+        );
+        w.engine.create_collection("shop", "orders").unwrap();
+        w.engine.create_collection("shop", "other").unwrap();
+        a.engine.apply_batch(&creations(&w)).unwrap();
+        b.engine.apply_batch(&creations(&w)).unwrap();
+        let (addr, receiver) = a_keeping_receiver().await;
+        register_seeded(&a, subscription, a_hook_listing(addr, &["insert", "outReplaced"]));
+        a_moment();
+
+        write_of(&b, 9, "before the swap");
+        let (_pd, _peer, late) = a_swap_and_a_late_write(&b, 5);
+        let z = out_replaced_told(&b);
+        assert_eq!(z.len(), 1, "premise: B reported the late write once (its own observation z)");
+        let other = b.engine.get_collection("shop", "other").unwrap();
+        b.engine.insert(&other, bson::doc! { "_id": "u" }).unwrap();
+
+        a.engine.apply_batch(&own_logged(&b)).unwrap();
+        assert!(
+            out_replaced_told(&a).is_empty(),
+            "premise: A holds the record and has told nothing"
+        );
+        a_moment();
+        write_of(&a, 1, "a");
+        a_keeping_pass(&a, node(0xAA), &mut Backoff::default()).await;
+        let a_token = receiver.held().expect("premise: the receiver holds A's token");
+        let issued = decode_token(subscription, &a_token)
+            .and_then(|t| t.issued)
+            .expect("premise: A's token reads");
+        assert!(
+            issued.delivered.get(b.engine.origin()) >= z[0].stamp.hlc,
+            "premise: A's delivered vector at B's origin covers z: {:?} against {:?}",
+            issued.delivered,
+            z[0].stamp
+        );
+
+        b.engine.apply_batch(&own_logged(&a)).unwrap();
+        assert_eq!(
+            place_of(&b, subscription).as_deref(),
+            Some(a_token.as_str()),
+            "premise: B's belief names A's token"
+        );
+        for _ in 0..4 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+        let id = crate::out_replaced_event::out_replaced_event_id(
+            orders_id(),
+            &DocId::Int64(5),
+            &late.stamp,
+        );
+        let heard: Vec<_> = receiver
+            .heard()
+            .iter()
+            .flat_map(|h| h.events())
+            .map(|e| (e["operationType"].clone(), e["eventId"].clone()))
+            .collect();
+        assert!(
+            heard.iter().any(|(_, e)| *e == id.as_str()),
+            "B sends its own outReplaced of the late write; the receiver heard {heard:?}"
+        );
+        let nines = receiver
+            .heard()
+            .iter()
+            .flat_map(|h| h.events())
+            .filter(|e| e["operationType"] == "insert" && e["documentKey"]["_id"] == 9)
+            .count();
+        assert_eq!(nines, 1, "the write A delivered is not sent again: heard {heard:?}");
     }
 }

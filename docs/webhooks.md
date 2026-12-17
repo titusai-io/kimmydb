@@ -866,7 +866,10 @@ is never dropped for its size.
 **Deduplicate on `eventId`**, which is `or1-` and a SHA-256 of the name's id, the document key and the lost write's stamp. It is the same
 on every node and in every redelivery, and it never looks like the stamp `eventId` of a document event. Every member that reports the write
 keeps an entry of its own for it, and the node that delivers a subscription sends every such entry it holds: expect one lost write up to
-once per member, under one `eventId`.
+once per member, under one `eventId`. That entry is the member's own observation and no member is ever sent another's, so a node that
+takes a subscription over sends its own, whatever the place the node before it had reached: where the old owner delivered later writes
+of this node's, the new owner still sends this node's observations, and may send once more one the old owner's receiver already heard,
+under the same `eventId`. The writes that owner had delivered are not sent again.
 
 ## Next
 
