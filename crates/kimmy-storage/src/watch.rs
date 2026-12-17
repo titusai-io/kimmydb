@@ -3134,9 +3134,7 @@ impl Engine {
         };
         drop(txn);
         let view = self.webhook_collection_view(&db, &logical)?;
-        Ok(view.cause == crate::RemovalCause::Replaced
-            && view.visible_id != Some(id)
-            && view.physicals.iter().any(|s| s.id == id))
+        Ok(view.cause == crate::RemovalCause::Replaced && view.physicals.iter().any(|s| s.id == id))
     }
 
     /// What the register says of the entries of the collection `id` on this member, for a database or cluster stream
