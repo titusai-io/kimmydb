@@ -300,7 +300,7 @@ enters the member's state, which is when the replaced collection is buried there
   carries **`path`** (the field's path, written `a.b`; `null` for an insert or a delete, which are the whole document) and
   **`loser.value`** (what the cell held: the value of a field, the total of a counter, the list of field paths of an insert,
   `null` for a delete) in place of `image`. A value is cut as every lost value of the collection is, at `storage.loss_value_cut_bytes`
-  fixed at its creation, and **`truncated`** says it was cut. The same write's cells have one `loser.stamp`; the `eventId` names the
+  fixed at its creation, and **`truncated`** says it was cut. The cells of one write have one `loser.stamp`, except that a late upsert that creates its document and increments carries two, its creation's and its increments', and is told, and counted in the window, as two writes; the `eventId` names the
   cell too, so two cells of one write are two events.
 - **A `field` collection reports at most `K` lost cells of one document**, where `K` is the collection's
   `storage.loss_records_per_document` (4 by default) fixed when it was created. The `K` are chosen so that each lost write has one
@@ -314,7 +314,7 @@ enters the member's state, which is when the replaced collection is buried there
 - **It is per member and at least once, up to the `K` bound.** A member reports a late write when it finds it, by the write's arrival or
   by the swap's, and not before the replaced collection is buried on that member. A member that is sent the record by another keeps
   it, and tells it when the burial reaches it. Over the union of the members' streams every lost write of a `document` collection is
-  reported at least once. In a `field` collection, each of the `K` newest lost writes a member finds for a document is told by at least
+  reported at least once. In a `field` collection, each of the `K` newest lost writes any member finds for a document is told by at least
   one event: the insert or the delete if it was one, else one of its fields. Any room left up to `K` goes to more of their fields. An
   older lost write may be told by no member.
 - **Deduplicate on `eventId`.** It is the same on every member and in every build (a SHA-256 over the name's id, the document key and the

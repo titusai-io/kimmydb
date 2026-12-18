@@ -875,9 +875,9 @@ keeps an entry of its own for it, and the node that delivers a subscription send
 once per member, under one `eventId`. That entry is the member's own observation and no member is ever sent another's, so a node that
 takes a subscription over, with or without a receiver token, sends its own, whatever the place the node before it had reached: where the old owner delivered later writes
 of this node's, the new owner still sends this node's observations, and may send once more one the old owner's receiver already heard,
-under the same `eventId`. **A write lost before the subscription was registered is not sent:** the node that registered it recorded
+under the same `eventId`. **The registration is a floor under what a node sends, and never raises the place:** the node that registered it recorded
 what it held then, and an observation of this node's at or below that is left out, on a takeover and on a first delivery by a node that
-did not register it. A subscription registered by a build that did not record it sends such an observation, within the retention time. The document writes that owner had delivered are not sent again, except that the new owner's first delivery, if it stops short of the end of
+did not register it, where the place it plans from is at or above that floor. A place below the registration at this node's origin (the member that delivered first lagged this node) stays where it is, and the observations between it and the registration are still sent. A subscription registered by a build that did not record it sends such an observation, within the retention time. The document writes that owner had delivered are not sent again, except that the new owner's first delivery, if it stops short of the end of
 what the node holds, may send some of them once more.
 
 ## Next

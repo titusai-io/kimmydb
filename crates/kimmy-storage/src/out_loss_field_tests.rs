@@ -701,3 +701,53 @@ fn six_late_writes_of_one_register_arriving_one_by_one_leave_the_four_greatest()
         "a refused cell is told by no observation"
     );
 }
+
+/// A write's state carries the cells of the earlier writes it did not overwrite, so a member judges a cell it holds again. Five writes
+/// of one field each, `K` = 4: the fifth finds the first's cell again, held, and the window puts it out as the fifth's enters. CLAIM: it
+/// is evicted, once, and not counted as refused as well.
+#[test]
+fn a_held_cell_that_a_later_writes_state_carries_and_the_window_puts_out_is_counted_once() {
+    let w = world_of(MergePolicy::Field);
+    let wr = writer();
+    pause();
+    let mut writes: Vec<Vec<OplogEntry>> = Vec::new();
+    for name in ["p", "q", "r", "s", "t"] {
+        let known = everything(&wr.e);
+        let sets = Changing(|d: &bson::Document| {
+            let mut d = d.clone();
+            d.insert(name, 1_i64);
+            Some(d)
+        });
+        wr.e.modify_where(&wr.orders, &crate::Candidates::Scan, &sets, Some(1)).unwrap();
+        writes.push(wr.made_since(&known));
+        pause();
+    }
+    let all: Vec<OplogEntry> = writes.iter().flatten().cloned().collect();
+    let bind = bind_below(&w, &all);
+    let (m, _d) = member(&w, &wr);
+    window(&m, std::slice::from_ref(&bind));
+    for entries in &writes[..4] {
+        window(&m, entries);
+    }
+    assert_eq!(
+        cells(&m).iter().map(|(at, _)| at.clone()).collect::<Vec<_>>(),
+        vec![field("p"), field("q"), field("r"), field("s")],
+        "premise: four cells held"
+    );
+    let dropped =
+        |reason: &str| m.out_loss_dropped().into_iter().find(|(r, _)| *r == reason).unwrap().1;
+    assert_eq!((dropped("outranked"), dropped("evicted")), (0, 0), "premise: nothing dropped yet");
+
+    window(&m, &writes[4]);
+
+    assert_eq!(
+        cells(&m).iter().map(|(at, _)| at.clone()).collect::<Vec<_>>(),
+        vec![field("q"), field("r"), field("s"), field("t")],
+        "the four newest writes' cells"
+    );
+    assert_eq!(
+        (dropped("outranked"), dropped("evicted")),
+        (0, 1),
+        "CLAIM: the first write's cell, held and found again, is evicted once and not refused"
+    );
+}

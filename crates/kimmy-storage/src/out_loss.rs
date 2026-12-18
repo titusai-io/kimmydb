@@ -1142,7 +1142,9 @@ impl crate::Engine {
                 for (_, found_window, id, loss) in group {
                     if found_window.is_some_and(|w| keep.contains(&w.rank.cell())) {
                         kept.push((id, loss));
-                    } else {
+                    } else if !holds(txn, &key_of(name_of(&loss), &loss, &id)?, loss.physical)? {
+                        // a cell held already is found again by the state of a later write; it is counted when the cell that outranks it
+                        // enters and evicts it, and refused only if it is not here to be evicted
                         txn.note_out_loss_dropped(Dropped::Outranked);
                     }
                 }
