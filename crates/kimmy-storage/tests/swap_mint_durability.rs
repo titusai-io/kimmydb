@@ -580,7 +580,7 @@ const TEST_ONLY_FILES: &[&str] = &["register_growth_bench.rs"];
 /// `(file, function, body)` for every function of `text`, a file's source as far as its first test module. A comment names the
 /// kinds too and mints nothing, so a line that begins one is left out of the body.
 fn functions_of(file: &str, text: &str) -> Vec<(String, String, String)> {
-    let end = ["#[cfg(test)]\nmod tests", "#[cfg(test)]\npub(crate) mod tests"]
+    let end = ["#[cfg(test)]\nmod tests {", "#[cfg(test)]\npub(crate) mod tests {"]
         .iter()
         .filter_map(|module| text.find(module))
         .min()
@@ -707,10 +707,22 @@ fn through_an_entry() {
     let entry = OplogEntry { stamp, kind: OpKind::BindCollection, body };
 }
 ";
+    let after_a_test_module_declared_in_its_own_file = "\
+#[cfg(test)]
+mod tests;
+
+fn sneaky(db: String) {
+    let bound = CollectionBind { db, name: n, physical: p };
+}
+";
     for (case, text) in [
         ("after an item gated for tests", after_a_gated_item),
         ("through the register", by_the_register),
         ("as an entry of its kind", by_an_entry),
+        (
+            "after a test module declared in its own file",
+            after_a_test_module_declared_in_its_own_file,
+        ),
     ] {
         let functions = functions_of("x.rs", text);
         assert!(
