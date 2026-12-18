@@ -102,6 +102,15 @@ pub enum OpKind {
     /// state under its own stamp, once per record, so it **must not be replicated**. A replicated
     /// record's arrival is never what tells of it.
     OutReplaced,
+    /// A replacing `$out` binding took effect and became visible on this member (ADR-272, decision
+    /// 10): carries [`crate::CollectionReplacedDetail`] naming the logical collection and the
+    /// binding's stamp; `collection` is the logical name's id and `doc_id` is `None`.
+    ///
+    /// Local like [`OpKind::UnkeyedDocument`] and [`OpKind::OutReplaced`]: each member records the
+    /// flips that become visible on it under its own stamp so database- and cluster-scoped change
+    /// streams deliver a non-terminal `collectionReplaced` event, and it **must not be
+    /// replicated** or delivered to webhooks.
+    CollectionReplaced,
 }
 
 impl OpKind {
@@ -135,7 +144,13 @@ impl OpKind {
     /// Whether this entry is a member's own observation of its data, written
     /// to the oplog so change streams carry it, and never shipped to a peer.
     pub fn is_local_observation(self) -> bool {
-        matches!(self, Self::UniqueViolation | Self::UnkeyedDocument | Self::OutReplaced)
+        matches!(
+            self,
+            Self::UniqueViolation
+                | Self::UnkeyedDocument
+                | Self::OutReplaced
+                | Self::CollectionReplaced
+        )
     }
 
     /// Whether this entry carries a document change to merge.
@@ -730,6 +745,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_collection_replaced_is_this_members_own_observation() {
+        let told = OpKind::CollectionReplaced;
+        assert!(told.is_local_observation(), "it is never served to a peer");
+        assert!(!told.is_document() && !told.is_ddl(), "it changes no document and no schema");
+        assert!(
+            !told.is_loss_record() && !told.is_out_loss_record(),
+            "it carries no record onward"
+        );
+    }
+
     /// The names a kind has on the wire (serde, camel case). A rename is a protocol change.
     #[test]
     fn the_swap_kinds_have_these_wire_names() {
@@ -742,6 +768,7 @@ mod tests {
             (OpKind::AbandonStage, "abandonStage"),
             (OpKind::OutLossRecord, "outLossRecord"),
             (OpKind::OutReplaced, "outReplaced"),
+            (OpKind::CollectionReplaced, "collectionReplaced"),
         ] {
             let bytes = bson::serialize_to_vec(&K { kind }).unwrap();
             let doc: bson::Document = bson::deserialize_from_slice(&bytes).unwrap();
