@@ -1395,3 +1395,52 @@ async fn parked_binding_emits_collection_replaced_only_on_release_over_websocket
         after.iter().any(|e| e["operationType"] == "insert" && e["documentKey"]["_id"] == "post")
     );
 }
+
+#[tokio::test]
+async fn live_websocket_parked_wakes_on_grant_release_without_later_write() {
+    use kimmy_core::{CollectionBind, CollectionId, Hlc, OpKind, OplogEntry, Stamp, VersionVector};
+    let server = Server::start().await;
+    let root = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "orders"})).await;
+
+    let (_peer_dir, peer, staged) = a_peer_s_filled_stage("orders.__stg.cr_wake");
+    server.engine.apply_batch(&staged).unwrap();
+    let mut db_live = server.open_watch("/v1/db/shop/watch", &root).await;
+
+    let last = staged.iter().map(|e| e.stamp.hlc.wall_ms).max().unwrap();
+    let wall = last.max(kimmy_storage::physical_now_ms()) + 5;
+    let bind = OplogEntry {
+        stamp: Stamp::new(Hlc::new(wall, 0), peer.node_id(), peer.epoch()),
+        kind: OpKind::BindCollection,
+        collection: CollectionId::derive("shop", "orders"),
+        doc_id: None,
+        body: Some(
+            bson::serialize_to_vec(&CollectionBind {
+                db: "shop".into(),
+                name: "orders".into(),
+                physical: "orders.__stg.cr_wake".into(),
+            })
+            .unwrap(),
+        ),
+        meta: None,
+    };
+    server.engine.apply_batch(std::slice::from_ref(&bind)).unwrap();
+
+    // Park a WebSocket reader task on `read_event` before releasing via grant.
+    let reader = tokio::spawn(async move {
+        let ev = tokio::time::timeout(Duration::from_secs(3), read_event(&mut db_live)).await;
+        (ev, db_live)
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let mut vv = VersionVector::default();
+    vv.observe(bind.stamp);
+    server.engine.absorb_version_vector(&vv).unwrap();
+
+    let (ev, _db_live) = reader.await.unwrap();
+    let ev = ev.expect("live WebSocket must wake immediately on grant release with no later write");
+    assert_eq!(ev["operationType"], "collectionReplaced", "{ev}");
+    assert_eq!(ev["database"], "shop", "{ev}");
+    assert_eq!(ev["collection"], "orders", "{ev}");
+    assert_eq!(ev["bindingStamp"], stamp_text(&bind.stamp), "{ev}");
+}

@@ -777,3 +777,92 @@ async fn snapshot_join_with_prior_parked_binding_emits_no_collection_replaced() 
         .collect();
     assert!(cr_in_log.is_empty(), "snapshot join must write no CollectionReplaced: {cr_in_log:?}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_parked_stream_wakes_immediately_on_grant_release() {
+    let (m, _d) = member_with_orders_and_other();
+    let m = std::sync::Arc::new(m);
+    let (peer, _dp) = engine();
+    let staged = make_peer_stage(&peer, FIRST);
+    window(&m, &staged);
+    let mut live = m.watch(WatchScope::Database(DB.into()), WatchOptions::default()).unwrap();
+    let bind = bind_entry(&peer, FIRST, next_wall_above(&m));
+    m.apply_batch(std::slice::from_ref(&bind)).expect("binding parks");
+
+    let m_reader = std::sync::Arc::clone(&m);
+    let waiter = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(2), live.next(&m_reader)).await
+    });
+    // Let the spawned task enter `rx.recv().await` before releasing.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let mut vv = VersionVector::default();
+    vv.observe(bind.stamp);
+    m.absorb_version_vector(&vv).expect("grant releases parked binding");
+
+    let ev = waiter
+        .await
+        .expect("task joins")
+        .expect("stream must wake immediately without any subsequent write")
+        .expect("stream stays open");
+    match ev {
+        ChangeEvent::Change { entry, .. } => {
+            assert_eq!(entry.kind, OpKind::CollectionReplaced);
+            assert_eq!(decode_detail(&entry).binding_stamp, bind.stamp);
+        }
+        other => panic!("expected CollectionReplaced, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn aborted_write_txn_publishes_no_collection_replaced_and_corrupt_body_skips() {
+    let (m, _d) = member_with_orders_and_other();
+    let mut live = m.watch(WatchScope::Database(DB.into()), WatchOptions::default()).unwrap();
+
+    // Abort a WriteTxn after noting a CollectionReplaced.
+    let txn = m.begin_write(crate::WriterHolder::Ddl).unwrap();
+    let bogus = OplogEntry {
+        stamp: m.next_stamp(),
+        kind: OpKind::CollectionReplaced,
+        collection: id("orders"),
+        doc_id: None,
+        body: Some(
+            bson::serialize_to_vec(&CollectionReplacedDetail {
+                db: DB.into(),
+                name: "orders".into(),
+                binding_stamp: m.next_stamp(),
+            })
+            .unwrap(),
+        ),
+        meta: None,
+    };
+    crate::engine::append_oplog(&txn, &bogus).unwrap();
+    txn.note_collection_replaced(bogus.clone());
+    txn.abort().unwrap();
+
+    // Append a corrupt CollectionReplaced body via committed WriteTxn and verify the live stream
+    // skips it without panicking or stopping, then delivers a sentinel.
+    let txn = m.begin_write(crate::WriterHolder::Ddl).unwrap();
+    let corrupt_cr = OplogEntry {
+        stamp: m.next_stamp(),
+        kind: OpKind::CollectionReplaced,
+        collection: id("orders"),
+        doc_id: None,
+        body: Some(vec![0xff, 0x00, 0x01]),
+        meta: None,
+    };
+    crate::engine::append_oplog(&txn, &corrupt_cr).unwrap();
+    txn.note_collection_replaced(corrupt_cr);
+    txn.commit().unwrap();
+
+    later();
+    write_to(&m, DB, "orders", "after_bad");
+    write_to(&m, DB, "other", "s_bad");
+
+    let events = entries_before(&mut live, &m, "s_bad").await;
+    assert_eq!(
+        events.iter().map(|(e, _)| (e.kind, e.doc_id.clone())).collect::<Vec<_>>(),
+        vec![(OpKind::Insert, text("after_bad"))],
+        "aborted tx published nothing and corrupt CollectionReplaced was safely skipped"
+    );
+}
