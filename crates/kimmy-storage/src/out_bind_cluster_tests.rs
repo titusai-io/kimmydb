@@ -2,7 +2,7 @@
 //! result, and that every member ends on the same physical with the same definitions and documents, whatever order the entries are
 //! delivered in.
 //!
-//! The partition hook is [`Pair::cut`]: while it holds, nothing a member makes reaches the other, so a change made on the second member
+//! The partition hook is [`Pair::sever`]: while it holds, nothing a member makes reaches the other, so a change made on the second member
 //! is kept from the writer until after the bind. The deliveries are the engine's own replicated apply, as a pull makes them.
 
 use bson::doc;
@@ -31,7 +31,7 @@ struct Pair {
     a: Engine,
     b: Engine,
     _dirs: (tempfile::TempDir, tempfile::TempDir),
-    cut: bool,
+    severed: bool,
     withheld: usize,
 }
 
@@ -52,19 +52,19 @@ impl Pair {
             .unwrap();
         }
         a.insert(&target, doc! { "_id": 1, "k": 1 }).unwrap();
-        let pair = Self { a, b, _dirs: (da, db), cut: false, withheld: 0 };
+        let pair = Self { a, b, _dirs: (da, db), severed: false, withheld: 0 };
         pair.exchange();
         pair
     }
 
     /// The partition hook: from here on nothing either member makes reaches the other, until [`Self::heal`].
-    fn cut(&mut self) {
-        self.cut = true;
+    fn sever(&mut self) {
+        self.severed = true;
     }
 
     /// Lift the partition and let everything through, in both directions and twice over, as repeated pulls would.
     fn heal(&mut self) {
-        self.cut = false;
+        self.severed = false;
         self.exchange();
         self.exchange();
     }
@@ -74,9 +74,9 @@ impl Pair {
         window(&self.a, &everything(&self.b));
     }
 
-    /// A delivery in one direction while the link is up, and none while it is cut (counted, so a test can say it was kept back).
+    /// A delivery in one direction while the link is up, and none while it is severed (counted, so a test can say it was kept back).
     fn deliver_to(&mut self, to_a: bool) {
-        if self.cut {
+        if self.severed {
             self.withheld += 1;
             return;
         }
@@ -87,7 +87,7 @@ impl Pair {
         }
     }
 
-    /// A staged `$out` on `a`, its output a second document with the key 2, made while the link is up or cut as it stands.
+    /// A staged `$out` on `a`, its output a second document with the key 2, made while the link is up or severed as it stands.
     fn stage_on_a(&self) -> PendingBind {
         let pending =
             self.a.begin_out_stage("app", "orders", MergePolicy::Document, future(), true).unwrap();
@@ -159,7 +159,7 @@ fn ids(ids: &[i32]) -> Vec<String> {
 #[test]
 fn an_index_made_on_another_member_during_the_job_is_on_the_new_physical_of_every_member() {
     let mut pair = Pair::new(false);
-    pair.cut();
+    pair.sever();
     let pending = pair.stage_on_a();
     pair.b
         .create_index("app", "orders", vec![IndexField::ascending("k")], false, Some("by_k".into()))
@@ -184,7 +184,7 @@ fn an_index_made_on_another_member_during_the_job_is_on_the_new_physical_of_ever
 fn an_index_dropped_on_another_member_during_the_job_is_gone_from_the_new_physical_with_its_tombstone_on_every_member()
  {
     let mut pair = Pair::new(true);
-    pair.cut();
+    pair.sever();
     let pending = pair.stage_on_a();
     let stage = pending.physical().to_string();
     assert_eq!(
@@ -220,7 +220,7 @@ fn an_index_dropped_on_another_member_during_the_job_is_gone_from_the_new_physic
 fn the_writers_own_flip_and_a_replicas_end_with_the_same_definitions_in_either_delivery_order() {
     for writer_first in [true, false] {
         let mut pair = Pair::new(true);
-        pair.cut();
+        pair.sever();
         let pending = pair.stage_on_a();
         let spec = ValidatorSpec {
             schema: doc! { "required": ["k"] },
@@ -231,7 +231,7 @@ fn the_writers_own_flip_and_a_replicas_end_with_the_same_definitions_in_either_d
         assert!(pair.b.drop_index("app", "orders", "by_k").unwrap());
         tick();
         pair.a.bind_out_stage(pending).unwrap();
-        pair.cut = false;
+        pair.severed = false;
         if writer_first {
             window(&pair.b, &everything(&pair.a));
             window(&pair.a, &everything(&pair.b));
@@ -254,7 +254,7 @@ fn the_writers_own_flip_and_a_replicas_end_with_the_same_definitions_in_either_d
 fn a_unique_index_made_on_another_member_during_the_job_that_the_output_violates_stands_and_is_reported_once()
  {
     let mut pair = Pair::new(false);
-    pair.cut();
+    pair.sever();
     let pending =
         pair.a.begin_out_stage("app", "orders", MergePolicy::Document, future(), true).unwrap();
     pair.a.insert(pending.stage_meta(), doc! { "_id": 2, "k": 7 }).unwrap();
@@ -314,7 +314,7 @@ fn an_index_made_on_another_member_and_delivered_to_the_writer_before_the_bind_r
 fn a_drop_made_elsewhere_below_the_binding_and_met_by_the_writer_after_it_leaves_both_members_equal()
  {
     let mut pair = Pair::new(true);
-    pair.cut();
+    pair.sever();
     let pending = pair.stage_on_a();
     let stage = pending.physical().to_string();
     assert!(pair.b.drop_collection("app", "orders").unwrap());
@@ -381,7 +381,7 @@ fn a_drop_made_elsewhere_and_met_by_the_writer_during_the_wait_abandons_the_out(
 #[test]
 fn two_members_that_each_replace_one_name_converge_on_the_later_binding() {
     let mut pair = Pair::new(false);
-    pair.cut();
+    pair.sever();
     let on_a =
         pair.a.begin_out_stage("app", "orders", MergePolicy::Document, future(), true).unwrap();
     pair.a.insert(on_a.stage_meta(), doc! { "_id": "a" }).unwrap();
@@ -433,7 +433,7 @@ fn a_second_out_that_binds_while_the_first_stages_does_not_fail_the_first() {
 #[test]
 fn a_vector_configuration_made_on_another_member_during_the_job_is_discarded_on_every_member() {
     let mut pair = Pair::new(false);
-    pair.cut();
+    pair.sever();
     let pending = pair.stage_on_a();
     let config = VectorConfig {
         fields: vec!["k".into()],
