@@ -513,6 +513,7 @@ pub fn is_a_touch(kind: OpKind) -> bool {
         | OpKind::BindCollection
         | OpKind::AbandonStage
         | OpKind::OutLossRecord
-        | OpKind::OutReplaced => false,
+        | OpKind::OutReplaced
+        | OpKind::CollectionReplaced => false,
     }
 }
