@@ -546,7 +546,7 @@ fn unbound_stages_cost_by_register_size_and_stage_size() {
             median(&|| e.measure_unbound_stages().unwrap()),
         );
         eprintln!(
-            "U26_COST n={n} docs={docs_n} at_rest_us(scrape,describe,measure)={at_rest:?} filling_us(scrape,describe,measure,measure_with_bytes)={filling:?} bytes={}",
+            "unbound stages cost n={n} docs={docs_n} at_rest_us(scrape,describe,measure)={at_rest:?} filling_us(scrape,describe,measure,measure_with_bytes)={filling:?} bytes={}",
             summary(&e).total_bytes
         );
     }
