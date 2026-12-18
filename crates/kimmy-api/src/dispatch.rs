@@ -2477,7 +2477,8 @@ fn wanted_matching(
     matches_collection: impl Fn(&OplogEntry) -> bool,
     operations: &[String],
 ) -> bool {
-    if !matches_collection(entry) {
+    // What a consumer is handed is `is_delivered_to_consumers`, and only that: every other local observation is no event.
+    if !kimmy_storage::is_delivered_to_consumers(entry.kind) || !matches_collection(entry) {
         return false;
     }
     // Schema changes and violation records are not document changes; a webhook
