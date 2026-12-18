@@ -3706,9 +3706,11 @@ struct Round {
     positions: Vec<(Origin, Hlc, Hlc)>,
 }
 
-/// The positions of `joiner` against `member`'s, for every origin `member` holds.
+/// The positions of `joiner` against `member`'s figure, for every origin `member` serves
+/// (matching [`Joiner::behind`]: snapshot grants advertise the figure vector under ADR-282, so a
+/// page joiner does not witness `member`'s member-local observations before an oplog sync round).
 fn the_positions(joiner: &Engine, member: &Engine) -> Vec<(Origin, Hlc, Hlc)> {
-    let theirs = member.version_vector().unwrap();
+    let theirs = member.figure_vector().unwrap();
     let mine = joiner.witnessed_vector().unwrap();
     theirs.iter().map(|(origin, held)| (origin, mine.get(origin), held)).collect()
 }

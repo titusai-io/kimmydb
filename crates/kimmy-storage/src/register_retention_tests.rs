@@ -194,7 +194,10 @@ fn a_released_events_entry_ages_out_on_the_next_pass() {
     assert!(held_entry(&c, &c.bind), "premise: the release left the entry where it was");
 
     let outcome = pass(&c);
-    assert_eq!(outcome.oplog_removed, 1, "the next pass collects the entry and only it");
+    assert_eq!(
+        outcome.oplog_removed, 2,
+        "the next pass collects the released binding and the former tail (now behind CollectionReplaced)"
+    );
     assert!(!held_entry(&c, &c.bind), "the released event's entry aged out");
     assert_eq!(in_effect(&c.b), 1, "and the binding stays in effect");
 }
