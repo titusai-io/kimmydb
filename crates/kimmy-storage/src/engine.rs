@@ -1447,7 +1447,9 @@ pub(crate) struct WriteTxn<'a> {
     pub(crate) joined: parking_lot::Mutex<crate::join::JoinedPost>,
     /// Register events that just took effect in this transaction (by `(db, logical)`), so the commit's settle pass counts a swap
     /// when a binding just took effect and became visible. Snapshot carries never note here so a join counts no swap.
-    took_effect: parking_lot::Mutex<std::collections::BTreeMap<(String, String), Stamp>>,
+    took_effect: parking_lot::Mutex<
+        std::collections::BTreeMap<(String, String), std::collections::BTreeSet<Stamp>>,
+    >,
     /// Whether any call to [`Engine::settle_noted_names_in_txn`] during this transaction changed collection metadata or
     /// buried a physical, so [`Self::commit`] still bumps `collections_generation` when a caller settled early.
     settled_changed: std::sync::atomic::AtomicBool,
@@ -1487,7 +1489,17 @@ impl WriteTxn<'_> {
     /// Record that the register event at `stamp` just took effect for `(db, logical)` in this transaction, so the settle pass
     /// counts a swap if that event is the visible binding.
     pub(crate) fn note_register_effect(&self, db: &str, logical: &str, stamp: Stamp) {
-        self.took_effect.lock().insert((db.to_string(), logical.to_string()), stamp);
+        self.took_effect
+            .lock()
+            .entry((db.to_string(), logical.to_string()))
+            .or_default()
+            .insert(stamp);
+    }
+
+    /// Discard any register effects noted in this transaction so snapshot grant settlement never
+    /// counts a live swap or emits a live `CollectionReplaced` observation.
+    pub(crate) fn clear_register_effects(&self) {
+        self.took_effect.lock().clear();
     }
     /// Note that this transaction changed what a read of `db.collection` returns with no new arrival naming the
     /// document (R2): its mark's `applied` is raised at the commit.
@@ -8495,7 +8507,7 @@ impl Engine {
                 txn, &db, &logical, &answer, &physicals,
             )?;
             crate::register::sync_logical_drops_from_fold(txn, &db, &logical, &answer.register)?;
-            let took_effect = effects.get(&(db.clone(), logical.clone())).copied();
+            let took_effect = effects.get(&(db.clone(), logical.clone()));
             changed |= Self::settle_register_from_fold_in_txn(
                 txn,
                 &db,
@@ -8524,7 +8536,7 @@ impl Engine {
         logical: &str,
         answer: &kimmy_core::register_function::Answer,
         definition_floor: Option<Hlc>,
-        took_effect: Option<Stamp>,
+        took_effect: Option<&std::collections::BTreeSet<Stamp>>,
     ) -> Result<bool> {
         use kimmy_core::register_function::{FoldEvent, Serves};
         use kimmy_core::register_state::{Ready, Visible};
@@ -8593,8 +8605,8 @@ impl Engine {
             }
         };
 
-        if let (Some(effect), Visible::Bound { stamp, .. }) = (took_effect, &visible)
-            && *stamp == effect
+        if let (Some(effects), Visible::Bound { stamp, .. }) = (took_effect, &visible)
+            && effects.contains(stamp)
         {
             *txn.swaps.lock() += 1;
             let detail = kimmy_core::CollectionReplacedDetail {
@@ -8880,13 +8892,14 @@ impl Engine {
             crate::ended_marks::fold_of_what_is_held(txn, db, logical)?;
         crate::ended_marks::write_settled_marks_and_drops(txn, db, logical, &answer, &physicals)?;
         crate::register::sync_logical_drops_from_fold(txn, db, logical, &answer.register)?;
+        let took_effect = took_effect.map(|stamp| std::collections::BTreeSet::from([stamp]));
         let _ = Self::settle_register_from_fold_in_txn(
             txn,
             db,
             logical,
             &answer,
             definition_floor,
-            took_effect,
+            took_effect.as_ref(),
         )?;
         Ok(())
     }

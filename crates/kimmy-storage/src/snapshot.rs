@@ -3496,6 +3496,9 @@ impl Engine {
             }
             if let Some(granted) = &grant {
                 wrote |= Engine::absorb_version_vector_in_txn(&txn, granted)?;
+                // Snapshot grant settlement never counts a live swap or emits `CollectionReplaced`,
+                // even if this joiner previously held a parked binding covered by the grant.
+                txn.clear_register_effects();
                 for name in &carried {
                     crate::ended_marks::note_name(&name.db, &name.logical);
                 }

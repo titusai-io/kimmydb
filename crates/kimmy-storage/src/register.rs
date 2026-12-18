@@ -1231,8 +1231,7 @@ pub(crate) fn release_covered(
             for name in release_database_drop_in(txn, &db, stamp)? {
                 took_effect.push((db.clone(), name, *stamp));
             }
-        } else {
-            release(txn, &db, &logical, stamp)?;
+        } else if release(txn, &db, &logical, stamp)?.is_some_and(|put| put.took_effect()) {
             took_effect.push((db, logical, *stamp));
         }
     }
