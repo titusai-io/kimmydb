@@ -10,6 +10,15 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
+## 0.65.1 - 2026-12-18
+
+A no-wipe patch: the storage schema stays **15**, the cluster protocol stays **7**, and the storage engine stays **redb 5.0**. Stop every member and start them all on the new build; a cluster still runs one release. See [Upgrades](docs/operations.md#upgrades).
+
+### Fixed
+
+- **Direct vector-shadow drops (`DELETE /v1/db/{db}/coll/{coll}/vector?drop_vectors=true`) now apply the same shadow standing rules as late-drop sweeps and shadow remakes.** Previously, a direct shadow drop only checked whether the drop was at or below the parent collection's creation stamp and otherwise buried the shadow unconditionally, which could leave cluster members permanently diverged when a concurrent vector-shadow write, empty-set marker, delete fact, shadow index change, or parent vector reconfiguration was stamped above the drop.
+- **A snapshot page hold on a vector shadow's drop sweep is no longer forwarded into its parent collection's prerequisite sweep.** Previously, forwarding that hold could spare an empty re-dated parent collection from burial when only its vector shadow was kept by the snapshot page.
+
 ## 0.65.0 - 2026-12-18
 
 **Read before upgrading**
