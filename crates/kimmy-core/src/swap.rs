@@ -410,6 +410,10 @@ impl RegisterEvent {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::merge_state::MAX_LOSS_CUT;
+    use crate::{Epoch, NodeId};
+
     #[test]
     fn the_removal_sentence_is_pinned_verbatim() {
         assert_eq!(
@@ -421,10 +425,6 @@ mod tests {
             "removed by the next `$out`, drop or creation of `orders` made after `7.0`"
         );
     }
-
-    use super::*;
-    use crate::merge_state::MAX_LOSS_CUT;
-    use crate::{Epoch, NodeId};
 
     /// A string field `key` whose encoding in a document takes exactly `bytes` bytes (type, name, length, text, terminator).
     fn field_of(key: &str, bytes: usize) -> (String, bson::Bson) {
