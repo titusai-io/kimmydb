@@ -583,7 +583,12 @@ fn a_peer_s_filled_stage(stage: &str) -> (tempfile::TempDir, Engine, Vec<kimmy_c
 /// The peer's `BindCollection` of `stage` to `shop.orders`, applied to `server` as a pull's
 /// window would bring it after `staged`, which `server` already holds; it returns once the
 /// physical clock has passed the bind.
-fn bind_the_stage(server: &Server, peer: &Engine, staged: &[kimmy_core::OplogEntry], stage: &str) {
+fn bind_the_stage(
+    server: &Server,
+    peer: &Engine,
+    staged: &[kimmy_core::OplogEntry],
+    stage: &str,
+) -> kimmy_core::Stamp {
     use kimmy_core::{CollectionBind, CollectionId, Hlc, OpKind, OplogEntry, Stamp, VersionVector};
     let last = staged.iter().map(|e| e.stamp.hlc.wall_ms).max().unwrap();
     let served = server.engine.resolve("shop", "orders").unwrap();
@@ -632,6 +637,7 @@ fn bind_the_stage(server: &Server, peer: &Engine, staged: &[kimmy_core::OplogEnt
     );
     // A write the caller makes next is stamped above the bind, whatever the clock has observed.
     std::thread::sleep(Duration::from_millis(3));
+    bind.stamp
 }
 
 /// A name whose served physical is a bound stage (ADR-272: a peer's stage, filled, then its
@@ -682,8 +688,11 @@ async fn a_bound_name_s_writes_reach_database_and_cluster_streams_under_the_name
         let shown = events_until(socket, "s2").await;
         assert_eq!(
             shown,
-            vec!["shop.orders insert 3 -".to_string()],
-            "{scope}: the write to the bound name, under the name, and nothing else"
+            vec![
+                "shop.orders collectionReplaced null -".to_string(),
+                "shop.orders insert 3 -".to_string(),
+            ],
+            "{scope}: the replacement event, the write to the bound name under the name, and nothing else"
         );
     }
     for (scope, socket) in [("database", &mut replay), ("cluster", &mut replay_all)] {
@@ -700,8 +709,11 @@ async fn a_bound_name_s_writes_reach_database_and_cluster_streams_under_the_name
         let replayed = events_until(socket, "s2").await;
         assert_eq!(
             replayed,
-            vec!["shop.orders insert 3 after".to_string()],
-            "{scope}: the replay delivers the write to the name made after the bind"
+            vec![
+                "shop.orders collectionReplaced null -".to_string(),
+                "shop.orders insert 3 after".to_string(),
+            ],
+            "{scope}: the replay delivers the replacement event and the write to the name made after the bind"
         );
     }
 }
@@ -770,7 +782,14 @@ async fn a_write_a_bind_made_late_reaches_database_and_cluster_streams_as_an_out
             .into_iter()
             .filter(|event| event.starts_with("shop.orders"))
             .collect::<Vec<_>>();
-        assert_eq!(told, vec!["shop.orders outReplaced 1 -".to_string()], "{scope}");
+        assert_eq!(
+            told,
+            vec![
+                "shop.orders collectionReplaced null -".to_string(),
+                "shop.orders outReplaced 1 -".to_string(),
+            ],
+            "{scope}"
+        );
     }
     assert!(
         events_until(&mut elsewhere, "s1").await.is_empty(),
@@ -876,8 +895,11 @@ async fn an_open_stream_that_reads_a_stage_s_writes_after_its_bind_gets_none_of_
         let shown = events_until(socket, "s1").await;
         assert_eq!(
             shown,
-            vec!["shop.orders insert 3 after".to_string()],
-            "{scope}: none of the stage's writes made before the bind, and the write after it"
+            vec![
+                "shop.orders collectionReplaced null -".to_string(),
+                "shop.orders insert 3 after".to_string(),
+            ],
+            "{scope}: the replacement event, none of the stage's writes made before the bind, and the write after it"
         );
     }
 }
@@ -921,8 +943,11 @@ async fn the_collection_a_bind_replaced_says_nothing_once_the_bind_is_visible() 
         let shown = events_until(socket, "s1").await;
         assert_eq!(
             shown,
-            vec!["shop.orders insert 3 -".to_string()],
-            "{scope}: nothing of the replaced collection or of the stage below the bind, and the \
+            vec![
+                "shop.orders collectionReplaced null -".to_string(),
+                "shop.orders insert 3 -".to_string(),
+            ],
+            "{scope}: the replacement event, nothing of the replaced collection or of the stage below the bind, and the \
              write to the name after it"
         );
     }
@@ -939,7 +964,10 @@ async fn the_collection_a_bind_replaced_says_nothing_once_the_bind_is_visible() 
         .collect();
     assert_eq!(
         replayed,
-        vec!["shop.orders insert 3 -".to_string()],
+        vec![
+            "shop.orders collectionReplaced null -".to_string(),
+            "shop.orders insert 3 -".to_string(),
+        ],
         "the replay after the first sentinel"
     );
 }
@@ -969,8 +997,11 @@ async fn a_stage_bound_away_after_a_stream_named_it_is_left_out_of_that_stream()
         let shown = events_until(socket, "s1").await;
         assert_eq!(
             shown,
-            vec!["shop.orders insert 3 -".to_string()],
-            "{scope}: the first stage met while it serves the name, above its bind"
+            vec![
+                "shop.orders collectionReplaced null -".to_string(),
+                "shop.orders insert 3 -".to_string(),
+            ],
+            "{scope}: the replacement event and the first stage met while it serves the name, above its bind"
         );
     }
 
@@ -992,8 +1023,11 @@ async fn a_stage_bound_away_after_a_stream_named_it_is_left_out_of_that_stream()
         let shown = events_until(socket, "s2").await;
         assert_eq!(
             shown,
-            vec!["shop.orders insert 8 -".to_string()],
-            "{scope}: the write to the name after the second bind, and not the first stage's write \
+            vec![
+                "shop.orders collectionReplaced null -".to_string(),
+                "shop.orders insert 8 -".to_string(),
+            ],
+            "{scope}: the second replacement event and the write to the name after the second bind, and not the first stage's write \
              or the second stage's writes before its bind"
         );
     }
@@ -1108,4 +1142,256 @@ async fn an_unnamed_collection_s_events_reach_only_a_caller_who_may_watch_the_sy
         }
         assert_eq!(seen, shown, "{who}: the dropped system collection's write");
     }
+}
+
+async fn raw_events_until(socket: &mut TcpStream, sentinel: &str) -> Vec<serde_json::Value> {
+    let mut seen = Vec::new();
+    loop {
+        let event = read_event(socket).await;
+        if event["documentKey"]["_id"] == json!(sentinel) {
+            return seen;
+        }
+        seen.push(event);
+    }
+}
+
+fn stamp_text(stamp: &kimmy_core::Stamp) -> String {
+    format!("{}-{}-{}", stamp.hlc, stamp.node, stamp.epoch.to_hex())
+}
+
+/// End-to-end WebSocket coverage of `collectionReplaced` on database and cluster streams:
+/// 1. Live database and cluster streams deliver `collectionReplaced` once with `database`,
+///    `collection`, `resumeToken`, `clusterTime`, and `bindingStamp`, stay open, and deliver the
+///    post-flip sentinel; another database's stream sees nothing; a collection stream ends with
+///    `invalidate` (`CollectionReplaced`) and never receives `collectionReplaced`.
+/// 2. Resuming from the `collectionReplaced` event's `resumeToken` does not repeat it and delivers
+///    the post-flip sentinel.
+/// 3. Opening `from_start=true` after the flip delivers `collectionReplaced` once as history,
+///    followed by the sentinel.
+/// 4. A second flip delivers a second `collectionReplaced` with a distinct `bindingStamp`,
+///    followed by the sentinel.
+#[tokio::test]
+async fn collection_replaced_event_on_database_and_cluster_streams_live_resume_history_and_two_flips()
+ {
+    let server = Server::start().await;
+    let root = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "orders"})).await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "other"})).await;
+    server.post("/v1/db/elsewhere/collections", Some(&root), json!({"name": "items"})).await;
+
+    let mut db_live = server.open_watch("/v1/db/shop/watch", &root).await;
+    let mut cluster_live = server.open_watch("/v1/watch", &root).await;
+    let mut elsewhere_live = server.open_watch("/v1/db/elsewhere/watch", &root).await;
+    let mut coll_live = server.open_watch("/v1/db/shop/coll/orders/watch", &root).await;
+
+    // Pre-flip write, drained on all live streams before the bind buries the old physical.
+    let r = server.post("/v1/db/shop/coll/orders/docs", Some(&root), json!({"_id": "pre"})).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    for (scope, socket) in
+        [("database", &mut db_live), ("cluster", &mut cluster_live), ("collection", &mut coll_live)]
+    {
+        let pre = read_event(socket).await;
+        assert_eq!(pre["operationType"], "insert", "{scope}: pre-flip write: {pre}");
+        assert_eq!(pre["documentKey"]["_id"], "pre", "{scope}: pre-flip write: {pre}");
+    }
+
+    // Flip 1.
+    let (_p1_dir, peer1, staged1) = a_peer_s_filled_stage("orders.__stg.cr_api_1");
+    server.engine.apply_batch(&staged1).unwrap();
+    let bind1 = bind_the_stage(&server, &peer1, &staged1, "orders.__stg.cr_api_1");
+
+    let r = server.post("/v1/db/shop/coll/orders/docs", Some(&root), json!({"_id": "post1"})).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    let r = server.post("/v1/db/shop/coll/other/docs", Some(&root), json!({"_id": "s1"})).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    let r =
+        server.post("/v1/db/elsewhere/coll/items/docs", Some(&root), json!({"_id": "se1"})).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+
+    let mut db_cr_token = String::new();
+    for (scope, socket) in [("database", &mut db_live), ("cluster", &mut cluster_live)] {
+        let events = raw_events_until(socket, "s1").await;
+        let relevant: Vec<&serde_json::Value> = events
+            .iter()
+            .filter(|e| e["database"] == "shop" && e["collection"] == "orders")
+            .collect();
+        let ops: Vec<&str> =
+            relevant.iter().map(|e| e["operationType"].as_str().unwrap_or("")).collect();
+        assert_eq!(
+            ops,
+            vec!["collectionReplaced", "insert"],
+            "{scope}: one collectionReplaced, then post-flip write: {relevant:?}"
+        );
+        let cr = relevant[0];
+        assert_eq!(cr["database"], "shop", "{scope}: {cr}");
+        assert_eq!(cr["collection"], "orders", "{scope}: {cr}");
+        assert_eq!(cr["bindingStamp"], stamp_text(&bind1), "{scope}: {cr}");
+        assert!(cr["resumeToken"].is_string(), "{scope}: {cr}");
+        assert!(cr["clusterTime"].is_string(), "{scope}: {cr}");
+        assert!(cr.get("documentKey").is_none(), "{scope}: {cr}");
+        if scope == "database" {
+            db_cr_token = cr["resumeToken"].as_str().unwrap().to_string();
+        }
+    }
+
+    // Other database saw nothing.
+    let elsewhere_events = raw_events_until(&mut elsewhere_live, "se1").await;
+    assert!(
+        elsewhere_events.is_empty(),
+        "elsewhere database must not receive shop.orders collectionReplaced: {elsewhere_events:?}"
+    );
+
+    // Collection stream ends with invalidate(CollectionReplaced) and never receives
+    // collectionReplaced.
+    let end_coll = read_event(&mut coll_live).await;
+    assert_eq!(end_coll["operationType"], "invalidate");
+    assert_eq!(end_coll["reason"], "CollectionReplaced");
+
+    // 2. Resuming from the collectionReplaced resumeToken does not repeat it and delivers post1.
+    let mut resumed =
+        server.open_watch(&format!("/v1/db/shop/watch?resume_after={db_cr_token}"), &root).await;
+    let after_resume = raw_events_until(&mut resumed, "s1").await;
+    assert!(
+        after_resume.iter().all(|e| e["operationType"] != "collectionReplaced"),
+        "resume after collectionReplaced must not repeat it: {after_resume:?}"
+    );
+    assert!(
+        after_resume
+            .iter()
+            .any(|e| e["operationType"] == "insert" && e["documentKey"]["_id"] == "post1"),
+        "resume delivers post-flip write: {after_resume:?}"
+    );
+
+    // 3. from_start=true after flip delivers collectionReplaced once as history, then post1.
+    let mut replay = server.open_watch("/v1/db/shop/watch?from_start=true", &root).await;
+    let hist = raw_events_until(&mut replay, "s1").await;
+    let hist_crs: Vec<&serde_json::Value> =
+        hist.iter().filter(|e| e["operationType"] == "collectionReplaced").collect();
+    assert_eq!(hist_crs.len(), 1, "from_start delivers collectionReplaced once: {hist:?}");
+    assert_eq!(hist_crs[0]["bindingStamp"], stamp_text(&bind1));
+    assert!(
+        hist.iter().any(|e| e["operationType"] == "insert" && e["documentKey"]["_id"] == "post1"),
+        "from_start delivers post-flip write after collectionReplaced: {hist:?}"
+    );
+
+    // 4. Flip 2: live stream and from_start both see two flips with distinct bindingStamps.
+    let (_p2_dir, peer2, staged2) = a_peer_s_filled_stage("orders.__stg.cr_api_2");
+    server.engine.apply_batch(&staged2).unwrap();
+    let bind2 = bind_the_stage(&server, &peer2, &staged2, "orders.__stg.cr_api_2");
+    assert_ne!(bind1, bind2);
+
+    let r = server.post("/v1/db/shop/coll/orders/docs", Some(&root), json!({"_id": "post2"})).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    let r = server.post("/v1/db/shop/coll/other/docs", Some(&root), json!({"_id": "s2"})).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+
+    let live2 = raw_events_until(&mut db_live, "s2").await;
+    let live2_crs: Vec<&serde_json::Value> =
+        live2.iter().filter(|e| e["operationType"] == "collectionReplaced").collect();
+    assert_eq!(live2_crs.len(), 1, "second flip delivers one more collectionReplaced: {live2:?}");
+    assert_eq!(live2_crs[0]["bindingStamp"], stamp_text(&bind2));
+    assert!(
+        live2.iter().any(|e| e["operationType"] == "insert" && e["documentKey"]["_id"] == "post2")
+    );
+
+    let mut replay2 = server.open_watch("/v1/db/shop/watch?from_start=true", &root).await;
+    let hist2 = raw_events_until(&mut replay2, "s2").await;
+    let hist2_stamps: Vec<&str> = hist2
+        .iter()
+        .filter(|e| e["operationType"] == "collectionReplaced")
+        .map(|e| e["bindingStamp"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        hist2_stamps,
+        vec![stamp_text(&bind1), stamp_text(&bind2)],
+        "two flips deliver two collectionReplaced events with distinct bindingStamps"
+    );
+    assert!(
+        hist2.iter().any(|e| e["operationType"] == "insert" && e["documentKey"]["_id"] == "post2")
+    );
+}
+
+/// A parked binding emits no `collectionReplaced` on WebSocket streams while parked, and delivers
+/// exactly one `collectionReplaced` once released and taking effect, followed by the post-flip
+/// sentinel.
+#[tokio::test]
+async fn parked_binding_emits_collection_replaced_only_on_release_over_websocket() {
+    use kimmy_core::{CollectionBind, CollectionId, Hlc, OpKind, OplogEntry, Stamp, VersionVector};
+    let server = Server::start().await;
+    let root = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "orders"})).await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "other"})).await;
+
+    let (_peer_dir, peer, staged) = a_peer_s_filled_stage("orders.__stg.cr_park");
+    server.engine.apply_batch(&staged).unwrap();
+    let mut db_live = server.open_watch("/v1/db/shop/watch", &root).await;
+
+    let last = staged.iter().map(|e| e.stamp.hlc.wall_ms).max().unwrap();
+    let wall = last.max(kimmy_storage::physical_now_ms()) + 5;
+    let bind = OplogEntry {
+        stamp: Stamp::new(Hlc::new(wall, 0), peer.node_id(), peer.epoch()),
+        kind: OpKind::BindCollection,
+        collection: CollectionId::derive("shop", "orders"),
+        doc_id: None,
+        body: Some(
+            bson::serialize_to_vec(&CollectionBind {
+                db: "shop".into(),
+                name: "orders".into(),
+                physical: "orders.__stg.cr_park".into(),
+            })
+            .unwrap(),
+        ),
+        meta: None,
+    };
+    // Park ahead of position.
+    server.engine.apply_batch(std::slice::from_ref(&bind)).unwrap();
+    let r =
+        server.post("/v1/db/shop/coll/other/docs", Some(&root), json!({"_id": "s_parked"})).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    let while_parked = raw_events_until(&mut db_live, "s_parked").await;
+    assert!(
+        while_parked.iter().all(|e| e["operationType"] != "collectionReplaced"),
+        "parked binding must not emit collectionReplaced: {while_parked:?}"
+    );
+
+    // Release in position.
+    let mut theirs = VersionVector::default();
+    for entry in &staged {
+        theirs.observe(entry.stamp);
+    }
+    theirs.observe(bind.stamp);
+    let mine = server.engine.witnessed_vector().unwrap();
+    server
+        .engine
+        .apply_peer_window_into(
+            &theirs,
+            Some(&mine),
+            std::slice::from_ref(&bind),
+            kimmy_storage::PeerWindow {
+                scanned_to: bind.stamp.hlc,
+                exhausted: true,
+                passed_through: None,
+                asked_partial: false,
+            },
+            &mut kimmy_storage::SyncOutcome::default(),
+        )
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(3));
+
+    let r = server.post("/v1/db/shop/coll/orders/docs", Some(&root), json!({"_id": "post"})).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    let r =
+        server.post("/v1/db/shop/coll/other/docs", Some(&root), json!({"_id": "s_released"})).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+
+    let after = raw_events_until(&mut db_live, "s_released").await;
+    let crs: Vec<&serde_json::Value> =
+        after.iter().filter(|e| e["operationType"] == "collectionReplaced").collect();
+    assert_eq!(crs.len(), 1, "released parked binding emits one collectionReplaced: {after:?}");
+    assert_eq!(crs[0]["database"], "shop");
+    assert_eq!(crs[0]["collection"], "orders");
+    assert_eq!(crs[0]["bindingStamp"], stamp_text(&bind.stamp));
+    assert!(
+        after.iter().any(|e| e["operationType"] == "insert" && e["documentKey"]["_id"] == "post")
+    );
 }

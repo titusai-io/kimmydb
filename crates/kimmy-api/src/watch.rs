@@ -233,6 +233,31 @@ async fn pump(
                             None => continue,
                         }
                     }
+                    // A member-local observation that a replacing `$out` binding became visible on
+                    // this member names its logical collection itself.
+                    (StreamScope::Database, ChangeEvent::Change { entry, .. })
+                        if entry.kind == kimmy_core::OpKind::CollectionReplaced =>
+                    {
+                        match collection_replaced_detail(entry) {
+                            Some(detail) => Some((detail.db, Some(detail.name))),
+                            None => continue,
+                        }
+                    }
+                    (StreamScope::Cluster { principal }, ChangeEvent::Change { entry, .. })
+                        if entry.kind == kimmy_core::OpKind::CollectionReplaced =>
+                    {
+                        match collection_replaced_detail(entry) {
+                            Some(detail) => {
+                                if detail.db == kimmy_auth::SYSTEM_DB
+                                    && !principal.can(Action::Watch, &detail.db, Some(&detail.name))
+                                {
+                                    continue;
+                                }
+                                Some((detail.db, Some(detail.name)))
+                            }
+                            None => continue,
+                        }
+                    }
                     (StreamScope::Database, ChangeEvent::Change { entry, .. }) => {
                         match name_for_stream(&state.engine, &mut namespaces, entry.collection) {
                             Named::As(db, coll) => Some((db, Some(coll))),
@@ -412,9 +437,20 @@ fn render(event: &ChangeEvent, full_document: bool) -> Option<Value> {
             if !entry.kind.is_document() && !entry.kind.is_local_observation() {
                 return None;
             }
-            // This member's own telling that a swap's loss record entered its state (ADR-272, decision 8): no event yet.
+            // This member's own telling that a swap's loss record entered its state (ADR-272, decision 8): rendered by `out_replaced_event`.
             if entry.kind == kimmy_core::OpKind::OutReplaced {
                 return None;
+            }
+            // A replacing `$out` binding became visible on this member (ADR-272, decision 10):
+            // non-terminal event delivered on database and cluster streams.
+            if entry.kind == kimmy_core::OpKind::CollectionReplaced {
+                let detail = collection_replaced_detail(entry)?;
+                return Some(json!({
+                    "operationType": "collectionReplaced",
+                    "resumeToken": token.encode(),
+                    "clusterTime": entry.stamp.hlc.to_string(),
+                    "bindingStamp": crate::out_replaced_event::stamp_text(&detail.binding_stamp),
+                }));
             }
             // A document an index could not key, filed unkeyed on this member
             // (ADR-258). The document is in the body: the entry names none.
@@ -500,7 +536,17 @@ fn operation_name(kind: kimmy_core::OpKind) -> &'static str {
         kimmy_core::OpKind::AbandonStage => "abandonStage",
         kimmy_core::OpKind::OutLossRecord => "outLossRecord",
         kimmy_core::OpKind::OutReplaced => "outReplaced",
+        kimmy_core::OpKind::CollectionReplaced => "collectionReplaced",
     }
+}
+
+fn collection_replaced_detail(
+    entry: &kimmy_core::OplogEntry,
+) -> Option<kimmy_core::CollectionReplacedDetail> {
+    if entry.kind != kimmy_core::OpKind::CollectionReplaced {
+        return None;
+    }
+    bson::deserialize_from_slice(entry.body.as_deref()?).ok()
 }
 
 #[cfg(test)]
@@ -610,6 +656,28 @@ mod tests {
                 "{kind:?} is rendered as no event"
             );
         }
+    }
+
+    #[test]
+    fn a_collection_replaced_event_carries_the_binding_stamp() {
+        let binding_stamp = Stamp::new(Hlc::new(42, 3), NodeId::generate(), Epoch::ZERO);
+        let detail = kimmy_core::CollectionReplacedDetail {
+            db: "shop".into(),
+            name: "orders".into(),
+            binding_stamp,
+        };
+        let body = bson::serialize_to_vec(&detail).unwrap();
+        let mut replaced = entry(OpKind::CollectionReplaced, DocId::Int64(0), Some(body));
+        replaced.doc_id = None;
+        let event = rendered(replaced);
+        assert_eq!(event["operationType"], "collectionReplaced", "{event}");
+        assert_eq!(
+            event["bindingStamp"],
+            crate::out_replaced_event::stamp_text(&binding_stamp),
+            "{event}"
+        );
+        assert!(event["resumeToken"].is_string() && event["clusterTime"].is_string(), "{event}");
+        assert!(event.get("documentKey").is_none(), "{event}");
     }
 
     /// A loss record is replicated history, not a change a client asked for: until the stream has an event for
