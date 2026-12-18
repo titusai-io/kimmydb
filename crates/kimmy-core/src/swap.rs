@@ -158,6 +158,17 @@ pub struct CollectionBind {
     pub physical: String,
 }
 
+/// Body of a member-local [`crate::OpKind::CollectionReplaced`] observation: a replacing `$out`
+/// binding became visible on this member under logical name `(db, name)` at `binding_stamp`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollectionReplacedDetail {
+    pub db: String,
+    /// The logical collection name, as clients address it.
+    pub name: String,
+    /// The stamp of the binding that became visible.
+    pub binding_stamp: Stamp,
+}
+
 /// A writer giving up a stage it never bound: the body of an `AbandonStage` entry.
 ///
 /// An ordinary entry of the writer's own origin, appended and served onward. A member that holds
