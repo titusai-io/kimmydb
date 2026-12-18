@@ -383,7 +383,8 @@ fn parked_recreation_refuses_bind_with_name_superseded_and_no_target_changed_cou
 }
 
 /// A database drop held ahead of its position (parked for every name of the database that has a stage below it) refuses the
-/// bind with `NameSuperseded` (`parked: true`) at the drop's stamp, and abandons the stage.
+/// bind with `NameSuperseded` (`parked: true`) at the drop's stamp, and abandons the stage. A database drop parks as a `LogicalDrop`
+/// row in the name's own timeline, so the one search of that timeline finds it; this row pins that path.
 #[test]
 fn parked_database_drop_refuses_bind_with_name_superseded_and_no_target_changed_count() {
     let (e, _d) = engine();

@@ -8249,11 +8249,6 @@ impl Engine {
                 )
             })
             .map(|(stamp, _)| *stamp);
-        // A read that fails is the bind's failure, not a drop that is not parked
-        let parked_change = match parked_change {
-            Some(stamp) => Some(stamp),
-            None => crate::register::parked_drops_of(&txn, db, logical)?.into_iter().next_back(),
-        };
         if let Some(event) = parked_change {
             let entry =
                 self.abandon_stage_in_txn(&mut txn, db, logical, physical, stage_row.meta.created)?;
