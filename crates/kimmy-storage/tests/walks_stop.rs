@@ -158,7 +158,7 @@ const BOUNDED_READS: &[(&str, &str)] = &[
     ),
     (
         "late_drop::Engine::webhook_standing_stages",
-        "the collection index range under ONE name's stage prefix, usually empty, which ends at the first row off the prefix; where a stage is found, one read of the stage rows, which are as many as the stages in flight on the member",
+        "the collection index range under ONE name's stage prefix, usually empty, which ends at the first row off the prefix; then one point read of the stage row of each physical found there, which are as many as the stages of that name in flight on the member",
     ),
     (
         "late_drop::Engine::what_is_stamped_after",
