@@ -539,3 +539,66 @@ fn a_grant_that_only_refuses_a_carried_record_reports_that_it_wrote() {
     assert_eq!(dropped(&a, "outranked"), before + 1, "premise: the record was refused and counted");
     assert!(wrote, "a refusal that moved the counter is a write");
 }
+
+/// A lower binding's scan of writes of two cells each, fewer writes than `K`, reads a kept entry twice: one cell found twice is one cell,
+/// or a copy of a kept entry's cell would take a second place of its own and push out the newest write's second cell.
+#[test]
+fn a_lower_events_scan_of_two_cell_writes_counts_each_cell_once() {
+    let w = world_of(MergePolicy::Field);
+    let (b, _db) = engine();
+    let other = "orders.__stg.b1";
+    let deadline = Hlc::new(crate::physical_now_ms() + 60_000, 0);
+    b.create_stage(DB, other, MergePolicy::Field, deadline).unwrap();
+    let other_creation = everything(&b)
+        .into_iter()
+        .find(|e| {
+            e.kind == OpKind::CreateCollection && e.collection == CollectionId::derive(DB, other)
+        })
+        .unwrap();
+    let (wr, _dw) = engine();
+    let orders = wr.create_collection_with_policy(DB, NAME, MergePolicy::Field, None).unwrap();
+    wr.insert(&orders, doc! { "_id": 1_i64, "v": 0_i64, "w": 0_i64 }).unwrap();
+    let early = everything(&wr);
+    pause();
+    let mut lates: Vec<Vec<OplogEntry>> = Vec::new();
+    let mut known = everything(&wr);
+    for i in 1..=3_i64 {
+        wr.replace(&orders, &DocId::Int64(1), doc! { "_id": 1_i64, "v": i, "w": i }, false)
+            .unwrap();
+        let now = everything(&wr);
+        lates.push(now.iter().filter(|e| !known.contains(e)).cloned().collect());
+        known = now;
+        pause();
+    }
+    let all: Vec<OplogEntry> = lates.iter().flatten().cloned().collect();
+    let low = all.iter().map(|e| e.stamp.hlc.wall_ms).min().unwrap();
+    let high = all.iter().map(|e| e.stamp.hlc.wall_ms).max().unwrap();
+
+    let (m, _dm) = engine();
+    m.apply_batch(&early).unwrap();
+    m.apply_batch(std::slice::from_ref(&w.creation)).unwrap();
+    window(&m, std::slice::from_ref(&other_creation));
+    window(&m, &lates[0]);
+    let mut higher = bind_at(&w, high + 200);
+    higher.stamp = Stamp::new(Hlc::new(high + 200, 0), b.node_id(), b.epoch());
+    higher.body = Some(
+        bson::serialize_to_vec(&kimmy_core::CollectionBind {
+            db: DB.into(),
+            name: NAME.into(),
+            physical: other.into(),
+        })
+        .unwrap(),
+    );
+    window(&m, std::slice::from_ref(&higher));
+    assert!(m.collection_dropped_at(identity()).unwrap().is_some(), "premise: buried");
+    window(&m, &lates[1]);
+    window(&m, &lates[2]);
+    assert!(cells(&m).is_empty(), "premise: nothing is late below the binding held");
+
+    window(&m, std::slice::from_ref(&bind_at(&w, low - 1)));
+
+    let s = |n: usize| lates[n][0].stamp;
+    let want: Vec<(LossAt, Stamp)> =
+        vec![(at("v"), s(0)), (at("v"), s(1)), (at("v"), s(2)), (at("w"), s(2))];
+    assert_eq!(cells(&m), want, "each write's first cell, then the newest write's second");
+}
