@@ -580,7 +580,12 @@ const TEST_ONLY_FILES: &[&str] = &["register_growth_bench.rs"];
 /// `(file, function, body)` for every function of `text`, a file's source as far as its first test module. A comment names the
 /// kinds too and mints nothing, so a line that begins one is left out of the body.
 fn functions_of(file: &str, text: &str) -> Vec<(String, String, String)> {
-    let text = text.split("#[cfg(test)]\nmod tests").next().unwrap();
+    let end = ["#[cfg(test)]\nmod tests", "#[cfg(test)]\npub(crate) mod tests"]
+        .iter()
+        .filter_map(|module| text.find(module))
+        .min()
+        .unwrap_or(text.len());
+    let text = &text[..end];
     let mut out = Vec::new();
     let mut current: Option<(String, String)> = None;
     for line in text.lines() {
@@ -735,6 +740,22 @@ mod tests {
         assert!(
             !builds_a_binding(&body),
             "{file}::{function} reads or declares and builds nothing"
+        );
+    }
+    let in_a_crate_visible_test_module = "\
+fn reads(entry: &OplogEntry) {}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    fn builds() {
+        let bound = CollectionBind { db, name, physical };
+    }
+}
+";
+    for (file, function, body) in functions_of("x.rs", in_a_crate_visible_test_module) {
+        assert!(
+            !builds_a_binding(&body),
+            "{file}::{function}: a test module the crate sees is no product source"
         );
     }
 }
