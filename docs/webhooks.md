@@ -623,8 +623,10 @@ the replacement is not sent a stale `CollectionReplaced` for it.
   before the node holds the binding holds the subscription's delivery there until the
   binding arrives or the replacement is abandoned or buried. If every node that holds
   the binding is lost for good, and no later replacement or drop of the collection
-  ends the replacement, the node waits for ever. Remove the subscription, register
-  again, and read the collection.
+  ends the replacement, the node waits until oplog retention collects the write: the
+  receiver is then sent an `invalidate` with reason `EventsNotRetained`, reads again,
+  and the delivery moves past the write. To end the wait sooner, remove the
+  subscription, register again, and read the collection.
 - **A node that dies for good can take a drop with it.** If the delivering node holds
   a drop that has not replicated, and never comes back, no other node knows of it. A
   receiver that was already told has read an empty collection, and is told nothing
