@@ -123,11 +123,12 @@ impl Engine {
         if let Err(error) = self.refresh_register_carry_at(now_ms) {
             warn!(%error, "could not measure the swap register in the retention pass; its size is not refreshed");
         }
-        // The unbound stages' bytes, measured here and not at open, so that a start does not read every row of every stage: a
-        // scrape reads the stored figure and walks no stage. Not a step that can fail the pass.
+        // Which stages are unbound, and so the count and the age, measured first for the same reason: a cheap read of the
+        // collections table and of one stage row each. Their bytes are the pass's last step, below. Not a step that can fail
+        // the pass.
         self.refresh_unbound_stages_or_warn(
             crate::walk::WalkScope::Background,
-            true,
+            false,
             "in the retention pass",
         );
         // Non-fatal fallback for any post-grant database tombstone sweep whose bounded retries
@@ -167,10 +168,19 @@ impl Engine {
         // the table is ready, in every pass: a start that found no violation
         // leaves it behind and counts on this, so the rescan at the next start
         // is a pass's writes and not the oplog's retention. A pass with nothing
-        // written since the last commits nothing (ADR-200). Last, so that a
-        // failure of it, which like any storage error here stops the node
+        // written since the last commits nothing (ADR-200). The last step that
+        // can fail the pass, so that a failure of it, which like any storage error here stops the node
         // (ADR-188), has not kept this pass from its collection.
         self.advance_violations_through()?;
+        // The unbound stages' bytes, measured here and not at open, so that a start does not read every row of every stage: a
+        // scrape reads the stored figure and walks no stage. It reads every row of each unbound stage, a stage that is still
+        // filling included, so it comes after every collection of the pass and delays none of them. Not a step that can fail
+        // the pass.
+        self.refresh_unbound_stages_or_warn(
+            crate::walk::WalkScope::Background,
+            true,
+            "in the retention pass",
+        );
 
         // Always, not only when something was removed: a pass that collects
         // nothing still reads, and how long it took is the one thing an
